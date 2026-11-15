@@ -384,6 +384,47 @@ def test_recovery_refuses_new_root_policy_before_opening_selected_content(retain
         _report(retained)
 
 
+@pytest.mark.parametrize("source", ["repository", "global", "config"])
+def test_recovery_refuses_repository_exclude_change_before_candidate_open(retained, tmp_path, monkeypatch, source):
+    repo, worktree, _registration, _head = retained
+    (worktree / "local-secret").write_text("must never be opened while ignored")
+    if source == "global":
+        target = tmp_path / "global-ignore"
+        target.write_bytes(b"# initial\n")
+        _git(repo, "config", "core.excludesfile", str(target))
+        change = b"\nlocal-secret\n"
+    elif source == "config":
+        policy = tmp_path / "other-ignore"
+        policy.write_bytes(b"local-secret\n")
+        target = repo / ".git/config"
+        change = f"\n[core]\n excludesfile = {policy}\n".encode()
+    else:
+        target = repo / ".git/info/exclude"
+        change = b"\nlocal-secret\n"
+    original_policy = target.read_bytes()
+    original_git = agent_worktree._recovery_git
+    selected = False
+    def change_after_selection(path, *args, **kwargs):
+        nonlocal selected
+        result = original_git(path, *args, **kwargs)
+        if args[:2] == ("ls-files", "--others") and not selected:
+            target.write_bytes(original_policy + change)
+            selected = True
+        return result
+    monkeypatch.setattr(agent_worktree, "_recovery_git", change_after_selection)
+    original_open = os.open
+    def catch_open(path, *args, **kwargs):
+        if os.fspath(path) == "local-secret":
+            # Re-create the ABA the reviewer described: the second observation
+            # would see the old policy even though this file was opened ignored.
+            target.write_bytes(original_policy)
+            raise AssertionError("ignored content was opened before policy revalidation")
+        return original_open(path, *args, **kwargs)
+    monkeypatch.setattr(agent_worktree.os, "open", catch_open)
+    with pytest.raises(agent_worktree.WorktreeLifecycleError, match="policy changed"):
+        _report(retained)
+
+
 def test_recovery_refuses_replaced_worktree_without_traversing_target(retained, tmp_path, monkeypatch):
     _repo, worktree, _registration, _head = retained
     other = tmp_path / "symlink-target"

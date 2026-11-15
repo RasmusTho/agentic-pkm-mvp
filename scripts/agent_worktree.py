@@ -159,7 +159,69 @@ def _recovery_git(worktree: Path, *args: str, index_fd: int | None = None,
             os.close(root_fd)
 
 
-def _recovery_metadata(path: Path, limit: int) -> bytes:
+class _RecoveryPolicyGuard:
+    """Recheck source identities before opening or reading selected content."""
+
+    def __init__(self) -> None:
+        self.paths: dict[Path, tuple[Any, ...]] = {}
+        self.roots: list[tuple[int, str, tuple[int, ...] | None]] = []
+
+    @staticmethod
+    def _state(path: Path) -> tuple[Any, ...]:
+        parent = path.parent
+        while True:
+            try:
+                fd = _recovery_directory(parent)
+                break
+            except FileNotFoundError:
+                if parent == parent.parent:
+                    raise
+                parent = parent.parent
+        try:
+            parent_info = _recovery_file_identity(os.fstat(fd))
+            try:
+                info = os.stat(path.name, dir_fd=fd, follow_symlinks=False) if parent == path.parent else None
+            except FileNotFoundError:
+                info = None
+            return (parent, parent_info, _recovery_file_identity(info) if info is not None else None)
+        finally:
+            os.close(fd)
+
+    def remember(self, path: Path, expected: tuple[int, ...] | None) -> None:
+        state = self._state(path)
+        if state[2] != expected or (path in self.paths and self.paths[path] != state):
+            raise WorktreeLifecycleError("recovery policy changed during observation")
+        self.paths[path] = state
+
+    def remember_current(self, path: Path) -> None:
+        state = self._state(path)
+        self.remember(path, state[2])
+
+    def remember_root(self, fd: int, name: str, expected: tuple[int, ...] | None) -> None:
+        try:
+            actual = _recovery_file_identity(os.stat(name, dir_fd=fd, follow_symlinks=False))
+        except FileNotFoundError:
+            actual = None
+        if actual != expected:
+            raise WorktreeLifecycleError("recovery policy changed during observation")
+        self.roots.append((fd, name, expected))
+
+    def verify(self) -> None:
+        try:
+            if any(self._state(path) != expected for path, expected in self.paths.items()):
+                raise WorktreeLifecycleError("recovery policy changed during observation")
+            for fd, name, expected in self.roots:
+                try:
+                    actual = _recovery_file_identity(os.stat(name, dir_fd=fd, follow_symlinks=False))
+                except FileNotFoundError:
+                    actual = None
+                if actual != expected:
+                    raise WorktreeLifecycleError("recovery policy changed during observation")
+        except OSError as exc:
+            raise WorktreeLifecycleError("recovery policy changed or became unavailable") from exc
+
+
+def _recovery_metadata(path: Path, limit: int, *, guard: _RecoveryPolicyGuard | None = None) -> bytes:
     """Read small regular metadata without following any path component."""
     try:
         parent = _recovery_directory(path.parent)
@@ -176,21 +238,25 @@ def _recovery_metadata(path: Path, limit: int) -> bytes:
             after = os.fstat(handle.fileno())
             if len(data) > limit or _recovery_file_identity(before) != _recovery_file_identity(after):
                 raise WorktreeLifecycleError("recovery metadata changed during observation")
+            if guard is not None:
+                guard.remember(path, _recovery_file_identity(after))
             return data
     except OSError as exc:
         raise WorktreeLifecycleError("recovery metadata is unavailable") from exc
 
 
-def _recovery_optional_metadata(path: Path, limit: int) -> bytes | None:
+def _recovery_optional_metadata(path: Path, limit: int, *, guard: _RecoveryPolicyGuard | None = None) -> bytes | None:
     try:
-        return _recovery_metadata(path, limit)
+        return _recovery_metadata(path, limit, guard=guard)
     except WorktreeLifecycleError as exc:
         if isinstance(exc.__cause__, FileNotFoundError):
+            if guard is not None:
+                guard.remember(path, None)
             return None
         raise
 
 
-def _recovery_refuse_existing(path: Path) -> None:
+def _recovery_refuse_existing(path: Path, guard: _RecoveryPolicyGuard | None = None) -> None:
     """Reject an unsupported metadata path without opening it or following links."""
     try:
         parent = _recovery_directory(path.parent)
@@ -199,6 +265,8 @@ def _recovery_refuse_existing(path: Path) -> None:
         finally:
             os.close(parent)
     except FileNotFoundError:
+        if guard is not None:
+            guard.remember(path, None)
         return
     except OSError as exc:
         raise WorktreeLifecycleError("recovery metadata path is unavailable or unsupported") from exc
@@ -253,16 +321,16 @@ def _recovery_gitdirs(worktree: Path) -> tuple[Path, Path]:
         raise WorktreeLifecycleError("recovery Git directory is unavailable or unsupported") from exc
 
 
-def _recovery_head(gitdir: Path, common: Path, expected: str) -> str:
-    head = _recovery_metadata(gitdir / "HEAD", 4096).removesuffix(b"\n")
+def _recovery_head(gitdir: Path, common: Path, expected: str, guard: _RecoveryPolicyGuard) -> str:
+    head = _recovery_metadata(gitdir / "HEAD", 4096, guard=guard).removesuffix(b"\n")
     if not head.startswith(b"ref: refs/heads/"):
         raise WorktreeLifecycleError("recovery worktree branch is unsupported")
     ref = os.fsdecode(head[len(b"ref: "):])
     if any(part in {"", ".", "..", ".git"} for part in ref.split("/")):
         raise WorktreeLifecycleError("recovery worktree branch is malformed")
-    raw = _recovery_optional_metadata(common / ref, 4096)
+    raw = _recovery_optional_metadata(common / ref, 4096, guard=guard)
     if raw is None:
-        packed = _recovery_optional_metadata(common / "packed-refs", RECOVERY_MAX_GIT_BYTES)
+        packed = _recovery_optional_metadata(common / "packed-refs", RECOVERY_MAX_GIT_BYTES, guard=guard)
         matches = [] if packed is None else [line.split(b" ", 1)[0] for line in packed.splitlines()
                                             if line.endswith(b" " + os.fsencode(ref))]
         if len(matches) != 1:
@@ -402,7 +470,7 @@ def _recovery_index(data: bytes, object_length: int) -> dict[str, tuple[int, str
 
 
 def _recovery_config(worktree: Path, gitdir: Path, common: Path,
-                     sandbox: Path, root_fd: int) -> dict[str, str]:
+                     sandbox: Path, root_fd: int, guard: _RecoveryPolicyGuard) -> dict[str, str]:
     """Read relevant configuration from bounded snapshots without following includes."""
     if any(key.startswith("GIT_CONFIG_") for key in os.environ):
         raise WorktreeLifecycleError("recovery Git configuration overrides are unsupported")
@@ -444,7 +512,7 @@ def _recovery_config(worktree: Path, gitdir: Path, common: Path,
     for source in sources:
         if source.is_relative_to(worktree):
             raise WorktreeLifecycleError("recovery Git configuration inside the worktree is unsupported")
-        raw = _recovery_optional_metadata(source, RECOVERY_MAX_GIT_BYTES)
+        raw = _recovery_optional_metadata(source, RECOVERY_MAX_GIT_BYTES, guard=guard)
         if raw is not None:
             total += len(raw)
             if total > RECOVERY_MAX_GIT_BYTES:
@@ -454,7 +522,7 @@ def _recovery_config(worktree: Path, gitdir: Path, common: Path,
     if enabled not in {"true", "false", "yes", "no", "on", "off", "1", "0"}:
         raise WorktreeLifecycleError("recovery Git worktree configuration is unsupported")
     if enabled in {"true", "yes", "on", "1"}:
-        raw = _recovery_optional_metadata(gitdir / "config.worktree", RECOVERY_MAX_GIT_BYTES)
+        raw = _recovery_optional_metadata(gitdir / "config.worktree", RECOVERY_MAX_GIT_BYTES, guard=guard)
         if raw is not None:
             if total + len(raw) > RECOVERY_MAX_GIT_BYTES:
                 raise WorktreeLifecycleError("recovery Git configuration exceeds its byte bound")
@@ -464,7 +532,8 @@ def _recovery_config(worktree: Path, gitdir: Path, common: Path,
 
 def _recovery_control_policy(worktree: Path, common: Path, settings: dict[str, str],
                              indexed: dict[str, tuple[int, str]],
-                             root_info: os.stat_result | None, root_fd: int) -> tuple[bytes, bytes | None, str]:
+                             root_info: os.stat_result | None, root_fd: int,
+                             guard: _RecoveryPolicyGuard) -> tuple[bytes, bytes | None, str]:
     # Do not open a per-directory rule file whose inclusion has not already
     # been established. Nested and untracked rule files need a richer policy
     # model and are explicitly unsupported.
@@ -476,10 +545,12 @@ def _recovery_control_policy(worktree: Path, common: Path, settings: dict[str, s
         global_path = Path(os.path.normpath(worktree / global_path))
     if global_path.is_relative_to(worktree) or common.is_relative_to(worktree):
         raise WorktreeLifecycleError("recovery ignore policy inside the worktree is unsupported")
-    global_rules = _recovery_optional_metadata(global_path, RECOVERY_MAX_GIT_BYTES) or b""
-    local_rules = _recovery_optional_metadata(common / "info" / "exclude", RECOVERY_MAX_GIT_BYTES) or b""
+    global_rules = _recovery_optional_metadata(global_path, RECOVERY_MAX_GIT_BYTES, guard=guard) or b""
+    local_rules = _recovery_optional_metadata(common / "info" / "exclude", RECOVERY_MAX_GIT_BYTES, guard=guard) or b""
     root_rules = None
+    guard.remember_root(root_fd, ".gitignore", _recovery_file_identity(root_info) if root_info is not None else None)
     if ".gitignore" in indexed and root_info is not None:
+        guard.verify()
         fd = os.open(".gitignore", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
                      dir_fd=root_fd)
         with os.fdopen(fd, "rb") as handle:
@@ -492,6 +563,7 @@ def _recovery_control_policy(worktree: Path, common: Path, settings: dict[str, s
             if (len(root_rules) != before.st_size
                     or _recovery_file_identity(before) != _recovery_file_identity(after)):
                 raise WorktreeLifecycleError("recovery ignore policy changed during observation")
+            guard.remember_root(root_fd, ".gitignore", _recovery_file_identity(after))
     policy = b"\n".join((global_rules, local_rules, root_rules or b""))
     if len(policy) > RECOVERY_MAX_GIT_BYTES:
         raise WorktreeLifecycleError("recovery ignore policy exceeds its byte bound")
@@ -569,15 +641,21 @@ def _recovery_candidate(worktree: Path, expected_head: str) -> dict[str, Any]:
 
 
 def _recovery_candidate_opened(worktree: Path, expected_head: str, anchor_fd: int) -> dict[str, Any]:
+    guard = _RecoveryPolicyGuard()
     gitdir, common = _recovery_gitdirs(worktree)
+    dotgit = os.stat(".git", dir_fd=anchor_fd, follow_symlinks=False)
+    guard.remember_root(anchor_fd, ".git", _recovery_file_identity(dotgit))
+    guard.remember_current(gitdir / "commondir")
+    if _recovery_gitdirs(worktree) != (gitdir, common):
+        raise WorktreeLifecycleError("recovery worktree identity changed")
     if common.is_relative_to(worktree):
         raise WorktreeLifecycleError("recovery Git directory inside the worktree is unsupported")
     scratch = Path(os.path.realpath(tempfile.gettempdir()))
     if scratch.is_relative_to(worktree) or scratch.is_relative_to(common.parent):
         raise WorktreeLifecycleError("recovery temporary directory inside the repository is unsupported")
-    _recovery_refuse_existing(common / "objects" / "info" / "alternates")
-    head = _recovery_head(gitdir, common, expected_head)
-    index = _recovery_metadata(gitdir / "index", RECOVERY_MAX_GIT_BYTES)
+    _recovery_refuse_existing(common / "objects" / "info" / "alternates", guard)
+    head = _recovery_head(gitdir, common, expected_head, guard)
+    index = _recovery_metadata(gitdir / "index", RECOVERY_MAX_GIT_BYTES, guard=guard)
     indexed = _recovery_index(index, len(head))
     check_fd = _recovery_directory(worktree)
     try:
@@ -632,7 +710,7 @@ def _recovery_candidate_opened(worktree: Path, expected_head: str, anchor_fd: in
             if len(head) == 64:
                 base_config = "[core]\n\trepositoryformatversion = 1\n\tbare = false\n[extensions]\n\tobjectformat = sha256\n"
             (sandbox / "config").write_text(base_config)
-            settings = _recovery_config(worktree, gitdir, common, sandbox, anchor_fd)
+            settings = _recovery_config(worktree, gitdir, common, sandbox, anchor_fd, guard)
             for key in ("core.ignorecase", "core.precomposeunicode"):
                 if key in settings:
                     value = settings[key].lower()
@@ -671,7 +749,7 @@ def _recovery_candidate_opened(worktree: Path, expected_head: str, anchor_fd: in
                 os.close(root_fd)
             _recovery_scan_policy_files(anchor_fd, indexed)
             policy, root_rules, policy_sha256 = _recovery_control_policy(
-                worktree, common, settings, indexed, root_info, anchor_fd)
+                worktree, common, settings, indexed, root_info, anchor_fd, guard)
             untracked_rows = rows(_recovery_git(worktree, "ls-files", "--others", "--exclude-from=/dev/stdin", "-z",
                                                 input_data=policy, **kwargs))
     except OSError as exc:
@@ -721,12 +799,14 @@ def _recovery_candidate_opened(worktree: Path, expected_head: str, anchor_fd: in
             # Recheck policy-file presence after selection and before opening
             # candidate content; discovery uses directory metadata only.
             _recovery_scan_policy_files(anchor_fd, indexed)
+            guard.verify()
             for name, before in declared.items():
                 if before is None:
                     physical[name] = {"path": name, "worktree": "absent"}
                     raw_blobs[name] = None
                     continue
                 if name == ".gitignore" and root_rules is not None:
+                    guard.verify()
                     if root_info is None or _recovery_file_identity(root_info) != _recovery_file_identity(before):
                         raise WorktreeLifecycleError("recovery ignore policy changed before content observation")
                     digest = hashlib.sha256(root_rules).hexdigest()
@@ -736,6 +816,7 @@ def _recovery_candidate_opened(worktree: Path, expected_head: str, anchor_fd: in
                                       "mode": stat.S_IMODE(before.st_mode), "sha256": digest}
                     raw_blobs[name] = (0o100755 if before.st_mode & 0o111 else 0o100644, blob.hexdigest())
                     continue
+                guard.verify()
                 with _recovery_parent(root_fd, name) as (parent_fd, leaf):
                     fd = os.open(leaf, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
                                  dir_fd=parent_fd)
@@ -743,12 +824,15 @@ def _recovery_candidate_opened(worktree: Path, expected_head: str, anchor_fd: in
                 with os.fdopen(fd, "rb") as handle:
                     if _recovery_file_identity(os.fstat(handle.fileno())) != _recovery_file_identity(before):
                         raise WorktreeLifecycleError("recovery candidate input changed before reading")
+                    guard.verify()
                     digest = hashlib.sha256()
                     blob = hashlib.new("sha1" if len(head) == 40 else "sha256", usedforsecurity=False)
                     blob.update(b"blob " + str(before.st_size).encode() + b"\0")
                     count = 0
                     while True:
+                        guard.verify()
                         chunk = handle.read(min(65536, before.st_size + 1 - count))
+                        guard.verify()
                         if not chunk:
                             break
                         count += len(chunk)
@@ -762,6 +846,7 @@ def _recovery_candidate_opened(worktree: Path, expected_head: str, anchor_fd: in
                 physical[name] = {"path": name, "size": count,
                                   "mode": stat.S_IMODE(before.st_mode), "sha256": digest.hexdigest()}
                 raw_blobs[name] = (0o100755 if before.st_mode & 0o111 else 0o100644, blob.hexdigest())
+            guard.verify()
     except OSError as exc:
         raise WorktreeLifecycleError("recovery candidate input is unavailable or unsupported") from exc
     entries = []
