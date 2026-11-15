@@ -84,14 +84,19 @@ Supply the expected selectors from the current bounded inventory; do not adopt c
 make a refused report pass. The command reads the existing repository registry without updating it,
 compares two raw-byte candidate observations and the complete registry readbacks, and outputs
 hashes and selected metadata, not file contents. The raw walk includes every tracked file and
-non-ignored untracked file, not only Git's status-dirty paths. Git plumbing reads tree/index/name
-and standard ignore-policy metadata; the command never uses status or content conversion filters.
-All raw-walk file types and declared sizes are checked before its first content read, with at most
-8192 paths and 128 MiB per observation (one extra returned byte detects unexpected growth).
-Tracked bytes are compared without Git normalization, and only one content FD is held at a time.
-Index hints
-such as Git's assume-unchanged or skip-worktree refuse before candidate content reads; the command
-does not clear them. Unsupported, oversized or differing readbacks refuse rather than truncate.
+non-ignored untracked file, not only Git's status-dirty paths. Git runs against disposable isolated
+metadata and an unlinked snapshot of the index; it does not reopen the source index or live ignore
+files. Global, repository and tracked root ignore rules are bounded and applied in Git order, and
+Git status and content conversion filters are not used. The tracked root policy must be read to
+select paths: its own type and size, and the tracked-file budget, are checked first; its bytes count
+towards the candidate budget. All selected paths and declared sizes are checked before any other
+candidate file is read, with at most 8192 paths and 128 MiB per observation (one extra returned byte
+detects unexpected growth). Tracked bytes are compared without Git normalization.
+Nested or untracked `.gitignore` files, nested repositories, Git config includes, alternate object
+stores, split/sparse indexes, intent-to-add, assume-unchanged and skip-worktree are unsupported and
+refuse; these checks do not clear or modify the original state. Directory metadata discovery is
+bounded and does not open ignored file contents. Oversized, unsafe or differing readbacks also
+refuse rather than truncate.
 This is not an atomic snapshot, and Git's candidate inventory is not a census of filesystem
 objects or writers. It is not a
 preservation backup, authenticated handoff, ownership recovery, writer fence or proof of process,

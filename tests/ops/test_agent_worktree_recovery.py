@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import os
 import subprocess
 import sys
@@ -234,20 +235,184 @@ def test_recovery_cli_refuses_hidden_index_changes(retained, flag):
     assert (worktree / "base.txt").read_text() == "hidden unpublished content\n"
 
 
-@pytest.mark.parametrize("flags", [b"H base.txt", b"H \0", b"\0"])
-def test_recovery_refuses_malformed_index_flags_before_status(retained, monkeypatch, flags):
-    _repo, worktree, _registration, head = retained
-    original = agent_worktree._recovery_git
+@pytest.mark.parametrize("damage", ["truncated", "checksum"])
+def test_recovery_refuses_malformed_index_before_candidate_reads(retained, damage):
+    _repo, worktree, _registration, _head = retained
+    index = Path(_git(worktree, "rev-parse", "--git-path", "index"))
+    data = index.read_bytes()
+    index.write_bytes(data[:8] if damage == "truncated" else data[:-1] + bytes([data[-1] ^ 1]))
+    result = _cli(retained)
+    assert result.returncode == 1
+    assert "index" in json.loads(result.stdout)["error"]
 
-    def observe(path, *args):
-        if args == ("ls-files", "-v", "-z"):
-            return flags
-        assert args[0] != "status", "index refusal must precede candidate selection and content reads"
-        return original(path, *args)
 
-    monkeypatch.setattr(agent_worktree, "_recovery_git", observe)
-    with pytest.raises(agent_worktree.WorktreeLifecycleError, match="index flags"):
-        agent_worktree._recovery_candidate(worktree, head)
+def test_recovery_refuses_intent_to_add_but_accepts_staged_empty_blobs(retained):
+    _repo, worktree, _registration, _head = retained
+    for number in range(82):
+        (worktree / f"empty-{number}").write_bytes(b"")
+    _git(worktree, "add", ".")
+    accepted = _cli(retained)
+    assert accepted.returncode == 0, accepted.stdout
+    (worktree / "intent").write_bytes(b"")
+    _git(worktree, "add", "-N", "intent")
+    index = Path(_git(worktree, "rev-parse", "--git-path", "index"))
+    before = index.read_bytes()
+    refused = _cli(retained)
+    assert refused.returncode == 1
+    assert "index flags" in json.loads(refused.stdout)["error"]
+    assert index.read_bytes() == before
+
+
+def test_recovery_refuses_unsorted_index_with_valid_checksum(retained):
+    _repo, worktree, _registration, _head = retained
+    index = Path(_git(worktree, "rev-parse", "--git-path", "index"))
+    data = index.read_bytes()
+    def entry_end(start):
+        end = data.index(b"\0", start + 62) + 1
+        return start + ((end - start + 7) & ~7)
+    first_end = entry_end(12)
+    second_end = entry_end(first_end)
+    body = data[:12] + data[first_end:second_end] + data[12:first_end] + data[second_end:-20]
+    index.write_bytes(body + hashlib.sha1(body, usedforsecurity=False).digest())
+    result = _cli(retained)
+    assert result.returncode == 1
+    assert "index" in json.loads(result.stdout)["error"]
+
+
+def test_recovery_uses_snapshotted_ignore_precedence_without_reading_ignored_files(retained, tmp_path, monkeypatch):
+    repo, worktree, _registration, _head = retained
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    global_policy = tmp_path / "global-ignore"
+    global_policy.write_text("private*\n*.log\n")
+    _git(repo, "config", "core.excludesfile", str(global_policy))
+    (repo / ".git/info/exclude").write_text("!private-keep\nlocal-only\n")
+    (worktree / ".gitignore").write_text("!keep.log\nignored-private\nignored-dir/\n")
+    for name in ("private-hidden", "private-keep", "local-only", "drop.log", "keep.log", "visible"):
+        (worktree / name).write_text(name)
+    (worktree / "ignored-private").write_text("private bytes must not be opened")
+    ignored_dir = worktree / "ignored-dir"
+    ignored_dir.mkdir()
+    for number in range(2565):
+        (ignored_dir / str(number)).write_text("ignored material")
+    expected = set(_git(worktree, "ls-files", "--others", "--exclude-standard").splitlines())
+    original_open = os.open
+    def refuse_ignored_content(path, *args, **kwargs):
+        if os.fspath(path) in {"ignored-private", str(worktree / "ignored-private")}:
+            raise AssertionError("ignored file content was opened")
+        return original_open(path, *args, **kwargs)
+    monkeypatch.setattr(agent_worktree.os, "open", refuse_ignored_content)
+    report = _report(retained)["candidate"]
+    actual = {item["path"] for item in report["files"] if item["status"] == "??"}
+    assert actual == expected == {"private-keep", "keep.log", "visible"}
+    assert report["observed_files"] == 6
+
+
+@pytest.mark.parametrize("case", ["untracked-policy", "nested-policy", "case-policy", "policy-symlink",
+                                  "global-policy-symlink", "policy-hardlink", "oversized-root-policy",
+                                  "oversized-global-policy", "config-include", "split-index", "alternates"])
+def test_recovery_refuses_unsafe_policy_and_index_inputs(retained, tmp_path, monkeypatch, case):
+    repo, worktree, _registration, _head = retained
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join(sys.path))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    if case == "untracked-policy":
+        _git(worktree, "rm", "--cached", ".gitignore")
+    elif case == "nested-policy":
+        (worktree / "sub").mkdir()
+        (worktree / "sub/.gitignore").write_text("secret\n")
+    elif case == "case-policy":
+        (worktree / "sub").mkdir()
+        (worktree / "sub/.GITIGNORE").write_text("secret\n")
+    elif case == "policy-symlink":
+        (worktree / ".gitignore").unlink()
+        (worktree / ".gitignore").symlink_to(repo / "private-target")
+    elif case == "global-policy-symlink":
+        policy = tmp_path / "global-ignore"
+        policy.symlink_to(worktree / "ignored-private")
+        _git(repo, "config", "core.excludesfile", str(policy))
+    elif case == "policy-hardlink":
+        os.link(worktree / ".gitignore", worktree / "ignored-private")
+    elif case == "oversized-root-policy":
+        (worktree / ".gitignore").write_bytes(b"x" * (agent_worktree.RECOVERY_MAX_GIT_BYTES + 1))
+    elif case == "oversized-global-policy":
+        policy = tmp_path / "global-ignore"
+        policy.write_bytes(b"x" * (agent_worktree.RECOVERY_MAX_GIT_BYTES + 1))
+        _git(repo, "config", "core.excludesfile", str(policy))
+    elif case == "config-include":
+        os.mkfifo(worktree / "ignored-private")
+        _git(repo, "config", "include.path", str(worktree / "ignored-private"))
+    elif case == "split-index":
+        _git(worktree, "update-index", "--split-index")
+    else:
+        (repo / ".git/objects/info/alternates").write_text(str(worktree / "ignored-private") + "\n")
+    result = _cli(retained)
+    assert result.returncode == 1
+    assert result.stdout, result.stderr
+    assert json.loads(result.stdout)["ok"] is False
+
+
+def test_recovery_refuses_ignore_policy_drift_before_candidate_content(retained, monkeypatch):
+    _repo, worktree, _registration, _head = retained
+    original = agent_worktree._recovery_control_policy
+    def change_after_snapshot(*args):
+        policy = original(*args)
+        (worktree / ".gitignore").write_text("changed policy\n")
+        return policy
+    monkeypatch.setattr(agent_worktree, "_recovery_control_policy", change_after_snapshot)
+    with pytest.raises(agent_worktree.WorktreeLifecycleError, match="policy changed"):
+        _report(retained)
+
+
+def test_recovery_refuses_new_root_policy_before_opening_selected_content(retained, monkeypatch):
+    _repo, worktree, _registration, _head = retained
+    (worktree / ".gitignore").unlink()
+    (worktree / "local-secret").write_text("must never be opened")
+    original = agent_worktree._recovery_control_policy
+    def create_after_snapshot(*args):
+        policy = original(*args)
+        (worktree / ".gitignore").write_text("local-secret\n")
+        return policy
+    monkeypatch.setattr(agent_worktree, "_recovery_control_policy", create_after_snapshot)
+    original_open = os.open
+    def refuse_secret(path, *args, **kwargs):
+        if os.fspath(path) == "local-secret":
+            raise AssertionError("newly ignored content was opened")
+        return original_open(path, *args, **kwargs)
+    monkeypatch.setattr(agent_worktree.os, "open", refuse_secret)
+    with pytest.raises(agent_worktree.WorktreeLifecycleError, match="policy changed"):
+        _report(retained)
+
+
+def test_recovery_refuses_replaced_worktree_without_traversing_target(retained, tmp_path, monkeypatch):
+    _repo, worktree, _registration, _head = retained
+    other = tmp_path / "symlink-target"
+    other.mkdir()
+    (other / "private").write_text("must never be opened")
+    original = agent_worktree._recovery_control_policy
+    def swap_root(*args):
+        policy = original(*args)
+        worktree.rename(tmp_path / "moved-worker")
+        worktree.symlink_to(other, target_is_directory=True)
+        return policy
+    monkeypatch.setattr(agent_worktree, "_recovery_control_policy", swap_root)
+    original_open = os.open
+    def refuse_target(path, *args, **kwargs):
+        if os.fspath(path).startswith(str(other)):
+            raise AssertionError("replacement target was traversed")
+        return original_open(path, *args, **kwargs)
+    monkeypatch.setattr(agent_worktree.os, "open", refuse_target)
+    with pytest.raises(agent_worktree.WorktreeLifecycleError):
+        _report(retained)
+
+
+def test_recovery_refuses_temporary_storage_inside_candidate(retained, monkeypatch):
+    _repo, worktree, _registration, _head = retained
+    before = set(worktree.iterdir())
+    monkeypatch.setattr(agent_worktree.tempfile, "tempdir", str(worktree))
+    with pytest.raises(agent_worktree.WorktreeLifecycleError, match="temporary directory"):
+        _report(retained)
+    assert set(worktree.iterdir()) == before
 
 
 def test_recovery_cli_never_runs_configured_clean_filter(retained):
@@ -264,6 +429,62 @@ def test_recovery_cli_never_runs_configured_clean_filter(retained):
     assert result.returncode == 0, result.stdout
     assert not trap.exists()
     assert json.loads(result.stdout)["candidate"]["clean"] is False
+
+
+def test_recovery_cli_does_not_emit_git_traces(retained, monkeypatch, tmp_path):
+    trace = tmp_path / "git-trace"
+    trace2 = tmp_path / "git-trace2"
+    trap = tmp_path / "candidate-helper-ran"
+    helper = tmp_path / "candidate-helper"
+    helper.write_text(f"#!/bin/sh\ntouch '{trap}'\n")
+    helper.chmod(0o700)
+    monkeypatch.setenv("GIT_TRACE", str(trace))
+    monkeypatch.setenv("GIT_TRACE2_EVENT", str(trace2))
+    monkeypatch.setenv("GIT_EDITOR", str(helper))
+    monkeypatch.setenv("ENV", str(helper))
+    monkeypatch.setenv("BASH_ENV", str(helper))
+    result = _cli(retained)
+    assert result.returncode == 0, result.stdout
+    assert not trace.exists()
+    assert not trace2.exists()
+    assert not trap.exists()
+
+
+def test_git_system_path_probe_does_not_open_or_edit_config(tmp_path):
+    config = tmp_path / "system-config"
+    ignored = tmp_path / "ignored-fifo"
+    os.mkfifo(ignored)
+    contents = f"[include]\n path = {ignored}\n".encode()
+    config.write_bytes(contents)
+    env = {"PATH": os.defpath, "HOME": str(tmp_path), "LC_ALL": "C",
+           "GIT_CONFIG_SYSTEM": str(config), "GIT_CONFIG_NOSYSTEM": "1",
+           "GIT_CONFIG_GLOBAL": os.devnull, "GIT_EDITOR": "printf '%s\\n'"}
+    result = subprocess.run(["git", "config", "--system", "--edit"], cwd=tmp_path,
+                            env=env, capture_output=True, timeout=5)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == os.fsencode(config) + b"\n"
+    assert config.read_bytes() == contents
+
+
+def test_recovery_never_executes_git_from_candidate_path(retained, tmp_path, monkeypatch):
+    _repo, worktree, _registration, _head = retained
+    trap = tmp_path / "candidate-git-ran"
+    helper = worktree / "git"
+    helper.write_text(f"#!/bin/sh\ntouch '{trap}'\n")
+    helper.chmod(0o700)
+    monkeypatch.setenv("PATH", f"{worktree}{os.pathsep}{os.defpath}")
+    result = _cli(retained)
+    assert result.returncode == 1
+    assert json.loads(result.stdout)["ok"] is False
+    assert not trap.exists()
+
+
+def test_recovery_worktree_identity_uses_bounded_metadata_not_git(retained, monkeypatch):
+    repo, worktree, _registration, _head = retained
+    def no_git(*_args, **_kwargs):
+        raise AssertionError("identity must not load Git configuration")
+    monkeypatch.setattr(agent_worktree, "_recovery_git", no_git)
+    assert agent_worktree._recovery_worktree_identity(repo, worktree) == (worktree, BRANCH)
 
 
 def test_recovery_cli_binds_bytes_hidden_by_git_normalization(retained):
@@ -294,9 +515,9 @@ def test_recovery_never_asks_git_to_read_blobs_before_refusal(retained, monkeypa
         os.link(worktree / "base.txt", worktree / "ignored-private")
     original = agent_worktree._recovery_git
 
-    def metadata_only(path, *args):
-        assert args[0] in {"rev-parse", "ls-files", "ls-tree"}, "Git must not compare or read candidate blobs"
-        return original(path, *args)
+    def metadata_only(path, *args, **kwargs):
+        assert args[0] in {"config", "ls-files", "ls-tree"}, "Git must not compare or read candidate blobs"
+        return original(path, *args, **kwargs)
 
     def no_content_hash(*_args, **_kwargs):
         raise AssertionError("whole-vector input validation must precede raw content hashing")
