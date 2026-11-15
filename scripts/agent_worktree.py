@@ -44,8 +44,8 @@ MAX_PRIOR_BINDINGS = 8
 # Transfer and move snapshots live inside the existing lifecycle record. Refuse
 # rather than silently truncate an ownership chain that exceeds this bound.
 MAX_TRANSFER_HISTORY = 32
-RECOVERY_MAX_FILES = 64
-RECOVERY_MAX_CONTENT_BYTES = 16 * 1024 * 1024
+RECOVERY_MAX_FILES = 8192
+RECOVERY_MAX_CONTENT_BYTES = 128 * 1024 * 1024
 RECOVERY_MAX_GIT_BYTES = 4 * 1024 * 1024
 RECOVERY_GIT_TIMEOUT = 10.0
 
@@ -56,7 +56,8 @@ class WorktreeLifecycleError(RuntimeError):
 
 def _recovery_git(worktree: Path, *args: str) -> bytes:
     """Bound a read-only Git probe; never return stderr or invoke candidate helpers."""
-    command = ["git", "--no-optional-locks", "-c", "core.fsmonitor=false",
+    command = ["git", "--no-optional-locks", "--no-replace-objects", "--no-lazy-fetch",
+               "-c", "core.fsmonitor=false",
                "-c", "core.untrackedCache=false", "-c", "status.renames=false",
                "-C", str(worktree), *args]
     try:
@@ -115,10 +116,11 @@ def _recovery_file_identity(info: os.stat_result) -> tuple[int, ...]:
 
 
 def _recovery_target(cwd: Path, worktree: Path, *, owner: str, branch: str,
-                     generation: str) -> dict[str, Any]:
+                     generation: str) -> tuple[dict[str, Any], bytes]:
     path = _default_registry_path(cwd)
     try:
-        payload = json.loads(_recovery_metadata(path, RECOVERY_MAX_GIT_BYTES))
+        registry_bytes = _recovery_metadata(path, RECOVERY_MAX_GIT_BYTES)
+        payload = json.loads(registry_bytes)
     except (ValueError, TypeError, RecursionError) as exc:
         raise WorktreeLifecycleError("recovery registry is invalid") from exc
     if (not isinstance(payload, dict) or payload.get("schema") != REGISTRY_SCHEMA
@@ -136,7 +138,22 @@ def _recovery_target(cwd: Path, worktree: Path, *, owner: str, branch: str,
     actual_generation = _recovery_metadata(marker, 128).decode("ascii").strip()
     if actual_path != worktree or actual_branch != branch or actual_generation != generation:
         raise WorktreeLifecycleError("recovery worktree identity changed")
-    return record
+    return record, registry_bytes
+
+
+@contextmanager
+def _recovery_parent(root_fd: int, name: str) -> Iterator[tuple[int, str]]:
+    descriptor = os.dup(root_fd)
+    try:
+        parts = name.split("/")
+        for part in parts[:-1]:
+            child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                            dir_fd=descriptor)
+            os.close(descriptor)
+            descriptor = child
+        yield descriptor, parts[-1]
+    finally:
+        os.close(descriptor)
 
 
 def _recovery_candidate(worktree: Path, expected_head: str) -> dict[str, Any]:
@@ -151,80 +168,130 @@ def _recovery_candidate(worktree: Path, expected_head: str) -> dict[str, Any]:
         len(row) <= 2 or row[:2] != b"H " for row in index_flags.split(b"\0")[:-1]
     ):
         raise WorktreeLifecycleError("recovery index flags are unsupported or malformed")
-    status_bytes = _recovery_git(worktree, "status", "--porcelain=v1", "-z", "--untracked-files=all")
-    statuses: dict[str, str] = {}
-    for row in status_bytes.split(b"\0"):
-        if not row:
-            continue
-        if (len(row) < 4 or row[2:3] != b" " or any(c not in b" MADT?" for c in row[:2])):
-            raise WorktreeLifecycleError("recovery status contains an unsupported or conflicted entry")
-        name = os.fsdecode(row[3:])
-        if (name in statuses or name.startswith("/")
+
+    def rows(data: bytes) -> list[bytes]:
+        if data and not data.endswith(b"\0"):
+            raise WorktreeLifecycleError("recovery Git inventory is malformed")
+        result = data.split(b"\0")[:-1]
+        if any(not row for row in result):
+            raise WorktreeLifecycleError("recovery Git inventory is malformed")
+        return result
+
+    def path(raw: bytes) -> str:
+        name = os.fsdecode(raw)
+        if (not name or name.startswith("/")
                 or any(part in {"", ".", "..", ".git"} for part in name.split("/"))):
-            raise WorktreeLifecycleError("recovery status contains an ambiguous path")
-        statuses[name] = row[:2].decode("ascii")
-    if len(statuses) > RECOVERY_MAX_FILES:
+            raise WorktreeLifecycleError("recovery Git inventory contains an ambiguous path")
+        return name
+
+    def tracked(data: bytes, *, tree: bool) -> dict[str, tuple[int, str]]:
+        result: dict[str, tuple[int, str]] = {}
+        for row in rows(data):
+            metadata, separator, raw_name = row.partition(b"\t")
+            fields = metadata.split(b" ")
+            if not separator or len(fields) != 3:
+                raise WorktreeLifecycleError("recovery Git inventory is malformed")
+            mode, middle, last = fields
+            oid = last if tree else middle
+            if (mode not in {b"100644", b"100755"} or (middle != b"blob" if tree else last != b"0")
+                    or not re.fullmatch(rb"[0-9a-f]{" + str(len(head)).encode() + rb"}", oid)):
+                raise WorktreeLifecycleError("recovery Git inventory contains an unsupported entry")
+            name = path(raw_name)
+            if name in result:
+                raise WorktreeLifecycleError("recovery Git inventory contains duplicate entries")
+            result[name] = (int(mode, 8), oid.decode("ascii"))
+        return result
+
+    indexed = tracked(index, tree=False)
+    if {path(row[2:]) for row in rows(index_flags)} != set(indexed):
+        raise WorktreeLifecycleError("recovery index inventory changed")
+    committed = tracked(_recovery_git(worktree, "ls-tree", "-r", "-z", head), tree=True)
+    # These plumbing commands enumerate names/index/tree metadata only. Unlike status,
+    # they do not compare worktree blobs, normalize them or invoke clean/process filters.
+    untracked_rows = rows(_recovery_git(worktree, "ls-files", "--others", "--exclude-standard", "-z"))
+    untracked = {path(row) for row in untracked_rows}
+    if len(untracked) != len(untracked_rows) or untracked & indexed.keys():
+        raise WorktreeLifecycleError("recovery Git inventory contains duplicate entries")
+    names = sorted(indexed.keys() | untracked)
+    if len(set(names) | committed.keys()) > RECOVERY_MAX_FILES:
         raise WorktreeLifecycleError("recovery candidate exceeds its file bound")
 
-    entries: list[dict[str, Any]] = []
+    physical: dict[str, dict[str, Any]] = {}
+    raw_blobs: dict[str, tuple[int, str] | None] = {}
     try:
-        # Open every selected input and validate the aggregate BEFORE the first content read.
-        # Directory-relative no-follow opens exclude parent aliases, symlinks and special files.
         with ExitStack() as stack:
             root_fd = os.open(worktree, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
             stack.callback(os.close, root_fd)
-            opened = []
+            root_device = os.fstat(root_fd).st_dev
+            declared: dict[str, os.stat_result | None] = {}
             total = 0
-            for name, status_code in sorted(statuses.items()):
-                parent_fd = os.dup(root_fd)
+            # Declare the ENTIRE raw-byte walk before reading the first blob. Do not
+            # trust Git's stat cache to omit allegedly unchanged physical tracked files.
+            for name in names:
                 try:
-                    parts = name.split("/")
-                    try:
-                        for part in parts[:-1]:
-                            child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
-                                            dir_fd=parent_fd)
-                            os.close(parent_fd)
-                            parent_fd = child
-                        fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
-                                     dir_fd=parent_fd)
-                    except FileNotFoundError:
-                        if status_code[1] != "D" and status_code != "D ":
-                            raise WorktreeLifecycleError("recovery candidate input disappeared")
-                        entries.append({"path": name, "status": status_code, "worktree": "absent"})
-                        continue
-                    handle = stack.enter_context(os.fdopen(fd, "rb"))
-                    info = os.fstat(handle.fileno())
+                    with _recovery_parent(root_fd, name) as (parent_fd, leaf):
+                        info = os.stat(leaf, dir_fd=parent_fd, follow_symlinks=False)
                     if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
-                            or info.st_dev != os.fstat(root_fd).st_dev):
+                            or info.st_dev != root_device):
                         raise WorktreeLifecycleError("recovery candidate contains an unsupported input")
                     total += info.st_size
                     if total > RECOVERY_MAX_CONTENT_BYTES:
                         raise WorktreeLifecycleError("recovery candidate exceeds its aggregate byte bound")
-                    opened.append((name, status_code, handle, info))
-                finally:
-                    os.close(parent_fd)
-            for name, status_code, handle, before in opened:
-                digest = hashlib.sha256()
-                count = 0
-                while True:
-                    chunk = handle.read(min(65536, before.st_size + 1 - count))
-                    if not chunk:
-                        break
-                    count += len(chunk)
-                    if count > before.st_size:
-                        raise WorktreeLifecycleError("recovery candidate input grew during observation")
-                    digest.update(chunk)
-                after = os.fstat(handle.fileno())
-                if count != before.st_size or _recovery_file_identity(before) != _recovery_file_identity(after):
-                    raise WorktreeLifecycleError("recovery candidate input changed during observation")
-                entries.append({"path": name, "status": status_code, "size": count,
-                                "mode": stat.S_IMODE(before.st_mode), "sha256": digest.hexdigest()})
+                    declared[name] = info
+                except FileNotFoundError:
+                    if name not in indexed:
+                        raise WorktreeLifecycleError("recovery candidate input disappeared")
+                    declared[name] = None
+            for name, before in declared.items():
+                if before is None:
+                    physical[name] = {"path": name, "worktree": "absent"}
+                    raw_blobs[name] = None
+                    continue
+                with _recovery_parent(root_fd, name) as (parent_fd, leaf):
+                    fd = os.open(leaf, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+                                 dir_fd=parent_fd)
+                # Only one content FD is held, regardless of the declared path count.
+                with os.fdopen(fd, "rb") as handle:
+                    if _recovery_file_identity(os.fstat(handle.fileno())) != _recovery_file_identity(before):
+                        raise WorktreeLifecycleError("recovery candidate input changed before reading")
+                    digest = hashlib.sha256()
+                    blob = hashlib.new("sha1" if len(head) == 40 else "sha256", usedforsecurity=False)
+                    blob.update(b"blob " + str(before.st_size).encode() + b"\0")
+                    count = 0
+                    while True:
+                        chunk = handle.read(min(65536, before.st_size + 1 - count))
+                        if not chunk:
+                            break
+                        count += len(chunk)
+                        if count > before.st_size:
+                            raise WorktreeLifecycleError("recovery candidate input grew during observation")
+                        digest.update(chunk)
+                        blob.update(chunk)
+                    after = os.fstat(handle.fileno())
+                    if count != before.st_size or _recovery_file_identity(before) != _recovery_file_identity(after):
+                        raise WorktreeLifecycleError("recovery candidate input changed during observation")
+                physical[name] = {"path": name, "size": count,
+                                  "mode": stat.S_IMODE(before.st_mode), "sha256": digest.hexdigest()}
+                raw_blobs[name] = (0o100755 if before.st_mode & 0o111 else 0o100644, blob.hexdigest())
     except OSError as exc:
         raise WorktreeLifecycleError("recovery candidate input is unavailable or unsupported") from exc
+    entries = []
+    for name in sorted(committed.keys() | indexed.keys() | untracked):
+        if name in untracked:
+            code = "??"
+        else:
+            staged = ("D" if name not in indexed else "A" if name not in committed else
+                      "M" if indexed[name] != committed[name] else " ")
+            working = (" " if name not in indexed else "D" if raw_blobs[name] is None else
+                       "M" if raw_blobs[name] != indexed[name] else " ")
+            code = staged + working
+        if code != "  ":
+            entries.append({"status": code, **physical.get(name, {"path": name, "worktree": "not-in-index"})})
     return {"head": head, "index_sha256": hashlib.sha256(index).hexdigest(),
             "index_flags_sha256": hashlib.sha256(index_flags).hexdigest(),
-            "status_sha256": hashlib.sha256(status_bytes).hexdigest(),
-            "clean": not statuses, "files": sorted(entries, key=lambda entry: entry["path"])}
+            "raw_worktree_sha256": hashlib.sha256(json.dumps(physical, sort_keys=True).encode()).hexdigest(),
+            "observed_files": len(names), "declared_bytes": total,
+            "clean": not entries, "files": entries}
 
 
 def recovery_report(cwd: Path, *, worktree: Path, owner: str, branch: str, generation: str,
@@ -236,11 +303,11 @@ def recovery_report(cwd: Path, *, worktree: Path, owner: str, branch: str, gener
             or not re.fullmatch(r"[0-9a-f]{40,64}", expected_head)):
         raise WorktreeLifecycleError("exact recovery target selectors are required")
     try:
-        before = _recovery_target(cwd, requested, owner=owner, branch=branch, generation=generation)
+        before, registry_before = _recovery_target(cwd, requested, owner=owner, branch=branch, generation=generation)
         candidate = _recovery_candidate(requested, expected_head)
         repeated = _recovery_candidate(requested, expected_head)
-        after = _recovery_target(cwd, requested, owner=owner, branch=branch, generation=generation)
-        if before != after or candidate != repeated:
+        after, registry_after = _recovery_target(cwd, requested, owner=owner, branch=branch, generation=generation)
+        if registry_before != registry_after or before != after or candidate != repeated:
             raise WorktreeLifecycleError("recovery candidate or registration changed; no report accepted")
     except (UnicodeError, ValueError, TypeError) as exc:
         raise WorktreeLifecycleError("recovery observation is malformed") from exc
@@ -250,6 +317,7 @@ def recovery_report(cwd: Path, *, worktree: Path, owner: str, branch: str, gener
         "expires_at", "authority_since", "registration_epoch") if key in before}
     binding = {"registration": registration,
                "registration_sha256": hashlib.sha256(json.dumps(before, sort_keys=True).encode()).hexdigest(),
+               "registry_sha256": hashlib.sha256(registry_before).hexdigest(),
                "candidate": candidate}
     return {"ok": True, "mode": "recovery-report", "authority": "observation-only",
             "ownership_transferred": False, "writer_absence": "not-proven", "process_closure": "unknown",

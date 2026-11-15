@@ -97,6 +97,8 @@ def test_recovery_cli_binds_candidate_without_writes(retained, dirty):
     assert report["registration"]["expires_at"] == 11  # Expiry was not renewed.
     assert report["candidate"]["head"] == head
     assert len(report["candidate"]["index_flags_sha256"]) == 64
+    assert len(report["candidate"]["raw_worktree_sha256"]) == 64
+    assert len(report["registry_sha256"]) == 64
     assert report["candidate"]["clean"] is not dirty
     assert len(report["candidate_sha256"]) == 64
     assert "must not" not in result.stdout
@@ -120,7 +122,8 @@ def test_recovery_cli_binds_candidate_without_writes(retained, dirty):
         assert staged["candidate"]["head"] == head
 
 
-@pytest.mark.parametrize("change", ["owner", "branch", "generation", "head", "bytes", "registry"])
+@pytest.mark.parametrize("change", ["owner", "branch", "generation", "head", "bytes", "registry",
+                                  "registry-envelope", "foreign-registry"])
 def test_recovery_report_refuses_drift(retained, monkeypatch, change):
     repo, worktree, registration, _head = retained
     if change in {"owner", "branch", "generation", "head"}:
@@ -143,7 +146,12 @@ def test_recovery_report_refuses_drift(retained, monkeypatch, change):
             else:
                 registry = agent_worktree._default_registry_path(repo)
                 payload = json.loads(registry.read_text())
-                payload["worktrees"][str(worktree)]["heartbeat_at"] = registration["heartbeat_at"] + 0.5
+                if change == "registry-envelope":
+                    payload["unrelated_envelope"] = "changed"
+                elif change == "foreign-registry":
+                    payload["worktrees"]["unrelated"] = {"status": "changed"}
+                else:
+                    payload["worktrees"][str(worktree)]["heartbeat_at"] = registration["heartbeat_at"] + 0.5
                 registry.write_text(json.dumps(payload))
         return result
 
@@ -157,7 +165,9 @@ def test_recovery_report_bounds_and_exclusions(retained, monkeypatch, case):
     repo, worktree, _registration, _head = retained
     if case == "ignored":
         (worktree / "ignored-private").write_bytes(b"secret" * 100)
-        monkeypatch.setattr(agent_worktree, "RECOVERY_MAX_CONTENT_BYTES", 0)
+        tracked_bytes = sum((worktree / name).stat().st_size for name in (
+            "base.txt", "committed.py", ".gitignore"))
+        monkeypatch.setattr(agent_worktree, "RECOVERY_MAX_CONTENT_BYTES", tracked_bytes)
         assert _report(retained)["candidate"]["files"] == []
         return
     if case == "symlink":
@@ -237,4 +247,61 @@ def test_recovery_refuses_malformed_index_flags_before_status(retained, monkeypa
 
     monkeypatch.setattr(agent_worktree, "_recovery_git", observe)
     with pytest.raises(agent_worktree.WorktreeLifecycleError, match="index flags"):
+        agent_worktree._recovery_candidate(worktree, head)
+
+
+def test_recovery_cli_never_runs_configured_clean_filter(retained):
+    repo, worktree, _registration, _head = retained
+    trap = repo / "filter-ran"
+    helper = repo / "clean-helper"
+    helper.write_text(f"#!/bin/sh\nprintf x >> '{trap}'\ncat\n")
+    helper.chmod(0o700)
+    (worktree / ".gitattributes").write_text("base.txt filter=fixture\n")
+    _git(repo, "config", "filter.fixture.clean", str(helper))
+    _git(repo, "config", "filter.fixture.required", "true")
+    (worktree / "base.txt").write_text("dirty raw bytes\n")
+    result = _cli(retained)
+    assert result.returncode == 0, result.stdout
+    assert not trap.exists()
+    assert json.loads(result.stdout)["candidate"]["clean"] is False
+
+
+def test_recovery_cli_binds_bytes_hidden_by_git_normalization(retained):
+    _repo, worktree, _registration, _head = retained
+    initial = json.loads(_cli(retained).stdout)
+    _git(worktree, "config", "core.autocrlf", "true")
+    (worktree / ".gitattributes").write_text("base.txt text eol=crlf\n")
+    (worktree / "base.txt").unlink()  # Force materialization, not checkout-index's unchanged-file fast path.
+    _git(worktree, "checkout-index", "--force", "--index", "--", "base.txt")
+    assert (worktree / "base.txt").read_bytes() == b"base\r\n", _git(
+        worktree, "check-attr", "text", "eol", "--", "base.txt")
+    assert _git(worktree, "status", "--porcelain", "--", "base.txt") == ""  # Actual Git-hidden bytes.
+    result = _cli(retained)
+    assert result.returncode == 0, result.stdout
+    candidate = json.loads(result.stdout)["candidate"]
+    assert candidate["clean"] is False
+    base = next(entry for entry in candidate["files"] if entry["path"] == "base.txt")
+    assert base["size"] == 6
+    assert candidate["raw_worktree_sha256"] != initial["candidate"]["raw_worktree_sha256"]
+
+
+@pytest.mark.parametrize("case", ["oversized", "hardlink"])
+def test_recovery_never_asks_git_to_read_blobs_before_refusal(retained, monkeypatch, case):
+    _repo, worktree, _registration, head = retained
+    if case == "oversized":
+        monkeypatch.setattr(agent_worktree, "RECOVERY_MAX_CONTENT_BYTES", 1)
+    else:
+        os.link(worktree / "base.txt", worktree / "ignored-private")
+    original = agent_worktree._recovery_git
+
+    def metadata_only(path, *args):
+        assert args[0] in {"rev-parse", "ls-files", "ls-tree"}, "Git must not compare or read candidate blobs"
+        return original(path, *args)
+
+    def no_content_hash(*_args, **_kwargs):
+        raise AssertionError("whole-vector input validation must precede raw content hashing")
+
+    monkeypatch.setattr(agent_worktree, "_recovery_git", metadata_only)
+    monkeypatch.setattr(agent_worktree.hashlib, "sha256", no_content_hash)
+    with pytest.raises(agent_worktree.WorktreeLifecycleError):
         agent_worktree._recovery_candidate(worktree, head)

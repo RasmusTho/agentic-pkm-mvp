@@ -82,8 +82,14 @@ python3 -B scripts/agent_worktree.py --cwd <trusted-checkout> recovery-report \
 
 Supply the expected selectors from the current bounded inventory; do not adopt changed values to
 make a refused report pass. The command reads the existing repository registry without updating it,
-compares two content-bound Git candidate observations, and outputs hashes and selected metadata,
-not file contents. It includes staged, unstaged and non-ignored untracked changes. Index hints
+compares two raw-byte candidate observations and the complete registry readbacks, and outputs
+hashes and selected metadata, not file contents. The raw walk includes every tracked file and
+non-ignored untracked file, not only Git's status-dirty paths. Git plumbing reads tree/index/name
+and standard ignore-policy metadata; the command never uses status or content conversion filters.
+All raw-walk file types and declared sizes are checked before its first content read, with at most
+8192 paths and 128 MiB per observation (one extra returned byte detects unexpected growth).
+Tracked bytes are compared without Git normalization, and only one content FD is held at a time.
+Index hints
 such as Git's assume-unchanged or skip-worktree refuse before candidate content reads; the command
 does not clear them. Unsupported, oversized or differing readbacks refuse rather than truncate.
 This is not an atomic snapshot, and Git's candidate inventory is not a census of filesystem
