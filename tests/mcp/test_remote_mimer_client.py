@@ -686,28 +686,13 @@ def test_outbound_trace_rule_matches_the_ingress():
     assert entrypoint._OUTBOUND_TRACE.pattern == REMOTE_TRACE.pattern
 
 
-def test_health_trace_is_prefixed_on_the_way_out(tmp_path, monkeypatch):
-    rig = Rig(tmp_path, monkeypatch)
-    token = rig.access_token()
-    traces: list[str] = []
+def test_health_trace_is_prefixed_on_the_way_out():
+    """Ids the v1 layer mints itself (health carries no trace input) leave in the remote namespace."""
 
-    class _Recording(httpx.BaseTransport):
-        def __init__(self, inner: httpx.BaseTransport) -> None:
-            self.inner = inner
-
-        def handle_request(self, request: httpx.Request) -> httpx.Response:
-            traces.append(request.headers.get("x-trace-id", ""))
-            return self.inner.handle_request(request)
-
-    recording = httpx.Client(
-        transport=_Recording(rig.ingress._transport),
-        base_url=str(rig.ingress.base_url),
-        headers=dict(rig.ingress.headers),
-    )
-    with rig.entry(recording) as client:
-        is_error, _payload = tool_payload(
-            rpc(client, token, "tools/call", {"name": "mimer.health", "arguments": {}})
-        )
-    assert is_error is False
-    assert traces and all(t.startswith("remote-") for t in traces if t)
-    assert any(t for t in traces)
+    semantic = entrypoint.build_semantic(httpx.Client(base_url="http://remote-ingress"))
+    headers = semantic._operations._headers
+    minted = headers("0f3c2a")
+    assert minted == {"x-trace-id": "remote-0f3c2a"}
+    assert entrypoint._OUTBOUND_TRACE.fullmatch(minted["x-trace-id"])
+    assert headers("remote-abc") == {"x-trace-id": "remote-abc"}
+    assert headers(None) is None
