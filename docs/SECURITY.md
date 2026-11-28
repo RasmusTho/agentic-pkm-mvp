@@ -54,20 +54,25 @@ Shipped mapping — `app/instance/local_operator_principal.py`, `app/auth.py`:
   monotonic revision, and migration provenance.
 - `local_operator_role_id` is CSPRNG-minted and opaque. It is **not derived** from the
   credential, from its fingerprint, from `appInstallId`, or from any path.
-- Three **server-derived** subjects map to that one role: `trusted_loopback` (bindable when
+- Four **server-derived** subjects can map to that one role: `trusted_loopback` (bindable when
   the operator declares a loopback-local listener at bootstrap, and re-proved on **every
   request** from the effective client host before it is ever used — the request-path proof is
   what enforces it, the bootstrap flag only decides whether the subject exists),
   `trusted_companion_proxy` (the immediate peer is the server-configured,
   middleware-validated Companion UI container), and
   `api_key_credential` (the configured #2223 key, matched by non-reversible fingerprint —
-  the raw key never reaches durable state, a log, a receipt, or a cache key). A proxy,
+  the raw key never reaches durable state, a log, a receipt, or a cache key), and
+  `remote_mcp_grant` (ADR-0070: established only by the separate remote MCP ingress after it
+  verified the host grant; bound only by the governed `principal-add-subject` command, never by
+  bootstrap or cutover). A proxy,
   forwarding, or client header can claim none of them; `resolve_auth_subject` and
   `require_loopback_or_api_key` share one decision path so the admitting subject and the
   admission decision cannot diverge.
 - Configuring or rotating an API key binds the credential fingerprint to the **same** role id
   and does not disable the already-supported loopback/proxy subjects. Only an explicit
-  governed posture change (`revoke_subject`) may drop one, and it is atomic.
+  governed posture change (`revoke_subject`) may drop one, and it is atomic. The only subject a
+  governed `add_subject` may bind afterwards is `remote_mcp_grant`; revoking it refuses the next
+  remote request, while revoking the host grant remains the authoritative remote kill.
 - An explicitly added human or agent role receives a **distinct** principal id; roles never
   merge or alias.
 - **Fail-closed principal resolution.** A governed operation with no resolved

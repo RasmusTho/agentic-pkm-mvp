@@ -106,16 +106,9 @@ def resolve_principal(
     no anonymous fallback and no "derive it from the instance" branch.
     """
 
-    if subject == "remote_mcp_grant":
-        # ADR-0070 single-owner grant: the remote ingress already verified the
-        # host-provisioned grant, so the subject acts for the local operator role
-        # while staying distinguishable in every context and receipt.
-        return PrincipalContext(
-            principal_id=record.local_operator_role_id,
-            principal_kind="delegated_operator_role",
-            subject=subject,
-            revision=record.revision,
-        )
+    # ADR-0070: ``remote_mcp_grant`` (established only by the remote ingress after it verified
+    # the host grant) resolves through the record's subject set like every other subject, so an
+    # unbound or revoked remote subject fails closed here.
     if subject == "api_key_credential":
         if not presented_credential:
             raise PrincipalPreflightError(

@@ -3157,6 +3157,12 @@ python -m app.instance.runtime principal-add-role \
 python -m app.instance.runtime principal-revoke-subject \
   --registry-path "$REG" --subject trusted_companion_proxy
 
+# ADR-0070 remote MCP: bind the remote subject before the remote ingress can act for the role.
+# Revoking it (principal-revoke-subject --subject remote_mcp_grant) refuses the next remote
+# request; revoking the host grant remains the authoritative kill.
+python -m app.instance.runtime principal-add-subject \
+  --registry-path "$REG" --subject remote_mcp_grant
+
 # Roll-forward lineage. The export carries the PRIOR IMAGE's configured credential (read from
 # its environment inside the stopped window), not the role record's own fingerprint. The
 # reconcile consumes the export on success, so it can never be replayed over a later rotation.

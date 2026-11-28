@@ -5727,6 +5727,7 @@ PRINCIPAL_COMMANDS = (
     "principal-bootstrap",
     "principal-rotate-credential",
     "principal-add-role",
+    "principal-add-subject",
     "principal-revoke-subject",
     "principal-export-auth-state",
     "principal-roll-forward",
@@ -6211,6 +6212,12 @@ def _principal_command(args: argparse.Namespace) -> int:
                 "exported_fork_revision": record.revision,
                 "exported_credential_bound": configured is not None,
             }
+        elif args.command == "principal-add-subject":
+            record = store.add_subject(
+                args.subject,  # type: ignore[arg-type]
+                _capability=local_operator_storage_capability(),
+            )
+            extra = {"added_subject": args.subject}
         elif args.command == "principal-revoke-subject":
             record = store.revoke_subject(
                 args.subject,  # type: ignore[arg-type]
@@ -6623,9 +6630,12 @@ def _main(argv: list[str] | None = None) -> int:
                     "trusted_loopback",
                     "trusted_companion_proxy",
                     "api_key_credential",
+                    "remote_mcp_grant",
                 ),
                 required=True,
             )
+        if name == "principal-add-subject":
+            command.add_argument("--subject", choices=("remote_mcp_grant",), required=True)
         if name == "principal-export-auth-state":
             command.add_argument("--credential-stdin", action="store_true")
         if name == "principal-bootstrap":
