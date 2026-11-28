@@ -1348,6 +1348,7 @@ apply_changed_migrations() {
   # allowed to resume after commit and create a legacy-only row. Drain every
   # runtime writer before Alembic takes its snapshot, then run the one-shot
   # migration authority explicitly before any target runtime is recreated.
+  retire_remote_mcp_services || return $?
   compose stop api worker watcher heimdal-capture-watch companion-ui || return $?
   MIGRATION_EXECUTION_STARTED=1
   if [ "${FORWARD_ONLY_COUNT}" -gt 0 ] || \
@@ -1781,6 +1782,11 @@ native_source_projection_gate() {
     [ -f "${HOST_SECRET_RUNTIME_ENV_FILE_API}" ] && \
     [ -r "${HOST_SECRET_RUNTIME_ENV_FILE_API}" ] || { native_source_failure source_preflight_failed; return 78; }
   name="pkm-${channel}-source-bootstrap-${operation}"
+  retire_remote_mcp_services || {
+    rc=$?
+    native_source_failure source_writer_stop_failed
+    return "${rc}"
+  }
   compose stop api worker watcher heimdal-capture-watch companion-ui || {
     rc=$?
     native_source_failure source_writer_stop_failed

@@ -25,52 +25,61 @@ IMAGE = "ghcr.io/example/pkm-app:0123456789abcdef@sha256:" + "a" * 64
 FAKE_SECRET = "ghp_fake_token_for_tests_only"
 
 
-def _resolved() -> dict:
-    """A trimmed `docker compose config --format json` of a channel stack."""
+def _inspect() -> list:
+    """A trimmed `docker inspect <project>-api-1` of a running channel API."""
 
-    return {
-        "name": "pkm-example",
-        "services": {
-            "db": {"image": "pgvector/pgvector:pg16"},
-            "api": {
-                "image": IMAGE,
-                "user": "1000:1000",
-                "working_dir": "/app",
-                "build": {"context": "."},
-                "ports": [{"target": 8000, "published": "18001", "protocol": "tcp"}],
-                "healthcheck": {"test": ["CMD", "true"]},
-                "depends_on": {"db": {"condition": "service_healthy"}},
-                "command": ["/bin/bash", "-c", "exec bash /app/scripts/start_api.sh"],
-                "environment": {
-                    "DATABASE_PASSWORD_FILE": "/run/secrets/postgres_password",
-                    "VAULT_ROOT": "/srv/vault",
-                    "PKM_ENVIRONMENT": "dev",
-                    # What `compose config` inlines from a host-secret env_file layer.
-                    "GITHUB_TOKEN": FAKE_SECRET,
+    return [
+        {
+            "State": {"Running": True},
+            "Config": {
+                "Image": IMAGE,
+                "User": "1000:1000",
+                "WorkingDir": "/app",
+                "Labels": {
+                    "com.docker.compose.project": "pkm-example",
+                    "com.docker.compose.service": "api",
                 },
-                "secrets": [{"source": "postgres_password"}],
-                "volumes": [
-                    {"type": "volume", "source": "instance-state", "target": "/app/instance-state"},
-                    {"type": "bind", "source": "/srv/vault", "target": "/srv/vault"},
+                "Env": [
+                    "DATABASE_PASSWORD_FILE=/run/secrets/postgres_password",
+                    "VAULT_ROOT=/srv/vault",
+                    "PKM_ENVIRONMENT=dev",
+                    # What the deploy wrapper's host-secret env layer delivers.
+                    f"GITHUB_TOKEN={FAKE_SECRET}",
+                    "PRICE=$5",
                 ],
-                "networks": {"default": None},
-                "logging": {"driver": "json-file"},
             },
-        },
-        "secrets": {"postgres_password": {"file": "/run/example/pg"}},
-        "volumes": {"instance-state": {"name": "pkm-example_instance-state"}},
-    }
+            "HostConfig": {
+                "NetworkMode": "pkm-example_default",
+                "LogConfig": {"Type": "json-file", "Config": {"max-size": "50m"}},
+            },
+            "NetworkSettings": {"Networks": {"pkm-example_default": {}}},
+            "Mounts": [
+                {
+                    "Type": "volume",
+                    "Name": "pkm-example_instance-state",
+                    "Source": "/var/lib/docker/volumes/pkm-example_instance-state/_data",
+                    "Destination": "/app/instance-state",
+                    "RW": True,
+                },
+                {"Type": "bind", "Source": "/srv/vault", "Destination": "/srv/vault", "RW": True},
+                {
+                    "Type": "bind",
+                    "Source": "/run/example/postgres/password",
+                    "Destination": "/run/secrets/postgres_password",
+                    "RW": False,
+                },
+            ],
+        }
+    ]
 
 
-def _render(resolved: dict | None = None, **overrides) -> dict:
-    params = {
-        "state_dir": STATE,
-        "public_port": 18471,
-        "consent_port": 18472,
-        "expect_image": IMAGE,
-        **overrides,
-    }
-    return render_overlay(resolved or _resolved(), **params)
+def _api(inspected: list | None = None) -> dict:
+    return (inspected or _inspect())[0]
+
+
+def _render(inspected: list | None = None, **overrides) -> dict:
+    params = {"state_dir": STATE, "public_port": 18471, "consent_port": 18472, **overrides}
+    return render_overlay(inspected if inspected is not None else _inspect(), **params)
 
 
 def _dockerfile_builder() -> str:
@@ -118,19 +127,25 @@ def test_remote_overlay_binds_loopback_or_uds_only():
     script = ingress["command"][-1]
     assert f"app.api.remote_ingress --uds {CONTAINER_STATE_DIR}/run/ingress.sock" in script
     assert "--port" not in script and "network_mode" not in ingress
-    api = _resolved()["services"]["api"]
-    for key in ("image", "user", "environment", "secrets", "networks", "working_dir"):
-        assert ingress[key] == api[key], key
-    for key in ("build", "healthcheck", "depends_on"):
+    api = _api()
+    assert ingress["image"] == IMAGE and ingress["user"] == "1000:1000"
+    assert ingress["networks"] == {"pkm-example_default": {}}
+    assert ingress["environment"]["PKM_ENVIRONMENT"] == "dev"
+    # Values are literal: a `$` in the API environment is never re-interpolated by compose.
+    assert ingress["environment"]["PRICE"] == "$$5"
+    targets = {volume["target"]: volume for volume in ingress["volumes"]}
+    for mount in api["Mounts"]:
+        assert targets[mount["Destination"]]["read_only"] is (mount["RW"] is False)
+    assert targets["/app/instance-state"]["source"] == "pkm-example_instance-state"
+    for key in ("ports", "healthcheck", "depends_on", "build"):
         assert key not in ingress
-    assert all(volume in ingress["volumes"] for volume in api["volumes"])
 
     for name in ("remote-mcp", "remote-consent"):
         service = services[name]
         # Host network so the process' 127.0.0.1 listener (enforced in code) is the host
         # loopback that Tailscale maps; nothing else of the API environment is inherited.
         assert service["network_mode"] == "host"
-        assert service["image"] == IMAGE and service["user"] == api["user"]
+        assert service["image"] == IMAGE and service["user"] == "1000:1000"
         assert "secrets" not in service and set(service["environment"]) == {
             "PYTHONUNBUFFERED",
             "PYTHONDONTWRITEBYTECODE",
@@ -166,26 +181,32 @@ def test_admin_service_is_the_only_writer_and_logs_nothing():
     assert admin["cap_drop"] == ["ALL"] and admin["read_only"] is True
 
 
+def _without_user(api):
+    api["Config"].pop("User")
+
+
 @pytest.mark.parametrize(
     ("change", "message"),
     [
-        (lambda api: api.update(user="0:0"), "non-root"),
-        (lambda api: api.pop("user"), "non-root"),
-        (lambda api: api.update(user="root"), "non-root"),
-        (lambda api: api.update(image="ghcr.io/example/pkm-app:dev-local"), "digest"),
-        (lambda api: api["environment"].pop("PKM_ENVIRONMENT"), "PKM_ENVIRONMENT"),
+        (lambda api: api["Config"].update(User="0:0"), "non-root"),
+        (_without_user, "non-root"),
+        (lambda api: api["Config"].update(User="root"), "non-root"),
+        (lambda api: api["Config"].update(Image="ghcr.io/example/pkm-app:dev-local"), "digest"),
+        (lambda api: api["Config"].update(Env=["A=1"]), "PKM_ENVIRONMENT"),
+        (lambda api: api["State"].update(Running=False), "not running"),
+        (
+            lambda api: api["Config"]["Labels"].update({"com.docker.compose.service": "worker"}),
+            "api service",
+        ),
+        (lambda api: api["HostConfig"].update(NetworkMode="host"), "compose network"),
+        (lambda api: api["Mounts"].append({"Type": "tmpfs", "Destination": "/x"}), "mount type"),
     ],
 )
-def test_overlay_refuses_root_unpinned_or_unbound_api(change, message):
-    resolved = _resolved()
-    change(resolved["services"]["api"])
+def test_overlay_refuses_root_unpinned_or_foreign_api(change, message):
+    inspected = _inspect()
+    change(inspected[0])
     with pytest.raises(OverlayError, match=message):
-        _render(resolved)
-
-
-def test_overlay_refuses_a_config_that_is_not_the_running_api():
-    with pytest.raises(OverlayError, match="running api image"):
-        _render(expect_image="ghcr.io/example/pkm-app:other@sha256:" + "b" * 64)
+        _render(inspected)
 
 
 @pytest.mark.parametrize(
@@ -202,13 +223,17 @@ def test_overlay_refuses_unsafe_parameters(kwargs, message):
         _render(**kwargs)
 
 
-def test_overlay_refuses_a_stack_without_api_or_with_remote_services():
-    with pytest.raises(OverlayError, match="no api service"):
-        _render({"services": {}})
-    resolved = _resolved()
-    resolved["services"]["remote-mcp"] = {"image": "x"}
-    with pytest.raises(OverlayError, match="already defines"):
-        _render(resolved)
+def test_overlay_is_self_contained_in_the_api_project():
+    overlay = _render()
+    assert overlay["name"] == "pkm-example"
+    assert overlay["networks"] == {
+        "pkm-example_default": {"external": True, "name": "pkm-example_default"}
+    }
+    assert overlay["volumes"] == {
+        "pkm-example_instance-state": {"external": True, "name": "pkm-example_instance-state"}
+    }
+    with pytest.raises(OverlayError, match="exactly one"):
+        _render([*_inspect(), *_inspect()])
 
 
 def test_default_stack_has_no_remote_service():
@@ -224,10 +249,10 @@ def test_default_stack_has_no_remote_service():
 def test_overlay_cli_writes_owner_only_file_and_no_secret_to_stdout(tmp_path, capsys, monkeypatch):
     import io
 
-    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(_resolved())))
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(_inspect())))
     out = tmp_path / "state" / "remote.json"
     argv = ["--state-dir", STATE, "--public-port", "18471", "--consent-port", "18472"]
-    argv += ["--expect-image", IMAGE, "--out", str(out)]
+    argv += ["--out", str(out)]
     assert compose_overlay.main(argv) == 0
     printed = capsys.readouterr().out
     # The file carries the API's resolved environment (secrets included): owner-only, and
@@ -269,6 +294,14 @@ def test_channel_deploy_retires_remote_services_first():
     body = body[: body.index("\n}\n")]
     first = body.index("retire_remote_mcp_services || return $?")
     assert first < body.index("compose stop") and first < body.index("compose up")
+    # Every place that drains the runtime writers (migration, native source bootstrap, the
+    # scalar-rollback switch) drains the remote ingress first.
+    stop = "compose stop api worker watcher heimdal-capture-watch companion-ui"
+    sites = [match.start() for match in re.finditer(re.escape(stop), script)]
+    assert len(sites) >= 3
+    for site in sites:
+        before = script[max(0, script.rfind("\n}\n", 0, site)) : site]
+        assert "retire_remote_mcp_services" in before, script[site - 200 : site]
     retire = script[script.index("retire_remote_mcp_services() {") :]
     for service in (*REMOTE_SERVICES, ADMIN_SERVICE):
         assert service in retire[: retire.index("\n}\n")]
@@ -279,15 +312,10 @@ def test_overlay_validates_with_docker_compose(tmp_path):
     probe = subprocess.run(["docker", "compose", "version"], capture_output=True, check=False)
     if probe.returncode != 0:
         pytest.skip("docker compose not available")
-    resolved = _resolved()
-    (tmp_path / "pg").write_text("x", encoding="utf-8")
-    resolved["secrets"]["postgres_password"]["file"] = str(tmp_path / "pg")
-    base = tmp_path / "resolved.json"
-    base.write_text(json.dumps(resolved), encoding="utf-8")
     overlay = tmp_path / "remote.json"
-    overlay.write_text(json.dumps(_render(resolved)), encoding="utf-8")
+    overlay.write_text(json.dumps(_render()), encoding="utf-8")
     result = subprocess.run(
-        ["docker", "compose", "-f", str(base), "-f", str(overlay), "config", "-q"],
+        ["docker", "compose", "-f", str(overlay), "config", "-q"],
         capture_output=True,
         text=True,
         check=False,

@@ -2976,9 +2976,10 @@ binding ids).
 
 **Packaging.** The app image carries the MCP SDK and `mimer-mcp-sidecar` (pinned by
 `mimer-mcp-sidecar/requirements.txt`), so all remote processes run from the channel's own
-pinned image. `python -m app.remote_mcp.compose_overlay` renders them from the channel's
-*resolved* compose configuration, because the ingress must run with exactly the API's image,
-user, vault, database and secret environment:
+pinned image. `python -m app.remote_mcp.compose_overlay` renders them from the *running* API
+container (`docker inspect`), because the ingress must run with exactly the API's image, user,
+environment, mounts and network, and the deploy wrapper assembles those from transient inputs.
+The result is one self-contained compose file in the API's compose project:
 
 | Service | Process | Listener | Mounts from `<state-dir>` |
 | --- | --- | --- | --- |
@@ -2989,42 +2990,38 @@ user, vault, database and secret environment:
 
 `remote-mcp`, `remote-consent` and `remote-admin` drop all capabilities, set
 `no-new-privileges` and run with a read-only root filesystem. The renderer refuses a relative
-state directory, privileged ports, an `api` without an explicit non-root numeric user, an image
-not pinned by digest, an image other than the running API's, a missing `PKM_ENVIRONMENT`, or a
-stack that already defines a remote service. `<state-dir>` is one absolute host directory, mode
-0700, with the subdirectories `grant/`, `credential/`, `oauth/` and `run/` (each 0700), all owned
-by the API container's numeric user: the grant and credential readers refuse a file that is not
-owned by the process user with mode 0600. A missing directory fails closed. Docker host
-networking is assumed to be a Linux host's own network namespace.
+state directory, privileged ports, a container that is not the running `api` service of a compose
+project, an API without an explicit non-root numeric user, an image not pinned by digest, a
+missing `PKM_ENVIRONMENT`, host or no networking, or an unsupported mount type. `<state-dir>` is
+one absolute host directory, mode 0700, with the subdirectories `grant/`, `credential/`, `oauth/`
+and `run/` (each 0700), all owned by the API container's numeric user: the grant and credential
+readers refuse a file that is not owned by the process user with mode 0600. A missing directory
+fails closed. Docker host networking is assumed to be a Linux host's own network namespace.
 
-**The rendered overlay holds secrets.** `compose config` inlines the API's `env_file` layers,
-including its host-secret layer, so the renderer reads the resolved configuration from stdin
-only and writes the overlay owner-only (0600) to `--out`, never to stdout. Do not write the
-resolved configuration to a file.
+**The rendered file holds secrets.** It carries the API's environment, including its host-secret
+layer, so the renderer reads the inspect output from stdin only and writes the file owner-only
+(0600) to `--out`, never to stdout. Do not write the inspect output to a file.
 
 **Every deploy removes the remote services.** `scripts/deploy_channel.sh` removes
-`remote-ingress`, `remote-mcp`, `remote-consent` and any `remote-admin` container before it
-recreates the channel services, so the ingress never keeps writing on an old image past a
-migration, fence or rollback. After a deploy, render again (step 1) and start again (step 5).
+`remote-ingress`, `remote-mcp`, `remote-consent` and any `remote-admin` container of the channel
+project before it drains the writers for a migration or a native source bootstrap, and before it
+recreates the channel services, so the ingress never writes on an old image past a migration,
+fence or rollback. After a deploy, render again (step 1) and start again (step 5).
 
-**Enable (DEV/TEST qualification, after the owner go-ahead).** Run on the channel host, from the
-deploy working directory of the running stack:
+**Enable (DEV/TEST qualification, after the owner go-ahead).** Run on the channel host, with the
+release tree of the running image for the renderer:
 
-1. Render with the deployed inputs. Read the compose files, project and environment file from
-   the running API container's labels (`com.docker.compose.project`,
-   `com.docker.compose.project.config_files`, `com.docker.compose.project.environment_file`) and
-   its image from `docker inspect --format '{{.Config.Image}}' <project>-api-1`, then:
-   `docker compose -p <project> --env-file <environment-file> <-f each config file> config --format json | python3 -m app.remote_mcp.compose_overlay --state-dir <state-dir> --public-port <public-port> --consent-port <consent-port> --expect-image <api-image> --out <state-dir>/remote-overlay.json`
-   (run the renderer from the same pinned release tree). `<remote>` below means
-   `docker compose -p <project> --env-file <environment-file> <-f each config file> -f <state-dir>/remote-overlay.json`.
+1. Render from the running API: `docker inspect <project>-api-1 | python3 -m app.remote_mcp.compose_overlay --state-dir <state-dir> --public-port <public-port> --consent-port <consent-port> --out <state-dir>/remote-overlay.json`.
+   `<remote>` below means `docker compose -p <project> -f <state-dir>/remote-overlay.json`; it
+   needs none of the channel's compose files.
 2. Grant (the authoritative kill switch, one vault binding, finite days), credential straight to
-   its file: `<remote> run --rm --no-deps remote-admin app.remote_mcp.grant issue --path /app/remote-mcp/grant/remote-grant.json --vault-binding-id <binding-id> --tool mimer.health --tool mimer.capture --days <n> --credential-out /app/remote-mcp/credential/remote-credential`.
-3. OAuth client: `<remote> run --rm --no-deps remote-admin app.remote_mcp.oauth provision --config /app/remote-mcp/oauth/oauth.json --handover-out /app/remote-mcp/oauth/handover --issuer https://<public-name> --resource https://<public-name>/mcp --authorization-origin https://<public-name>:8443 --owner-login <owner-tailnet-login> --store-path /app/remote-mcp/oauth/oauth.sqlite3 --grant-path /app/remote-mcp/grant/remote-grant.json`.
+   its file: `<remote> run --rm remote-admin app.remote_mcp.grant issue --path /app/remote-mcp/grant/remote-grant.json --vault-binding-id <binding-id> --tool mimer.health --tool mimer.capture --days <n> --credential-out /app/remote-mcp/credential/remote-credential`.
+3. OAuth client: `<remote> run --rm remote-admin app.remote_mcp.oauth provision --config /app/remote-mcp/oauth/oauth.json --handover-out /app/remote-mcp/oauth/handover --issuer https://<public-name> --resource https://<public-name>/mcp --authorization-origin https://<public-name>:8443 --owner-login <owner-tailnet-login> --store-path /app/remote-mcp/oauth/oauth.sqlite3 --grant-path /app/remote-mcp/grant/remote-grant.json`.
    The owner moves the client id and secret from `handover` into the Claude connector and the
    operator deletes the file before step 5.
-4. Bind the remote subject to the role record: `<remote> exec api python -m app.instance.runtime principal-add-subject --subject remote_mcp_grant --registry-path <registry-path>` (re-running principal bootstrap afterwards stays idempotent).
-5. Start, ingress first: `<remote> up -d --no-deps remote-ingress`, then
-   `<remote> up -d --no-deps remote-mcp remote-consent` once `run/ingress.sock` exists.
+4. Bind the remote subject to the role record: `docker exec <project>-api-1 python -m app.instance.runtime principal-add-subject --subject remote_mcp_grant --registry-path <registry-path>` (re-running principal bootstrap afterwards stays idempotent).
+5. Start, ingress first: `<remote> up -d remote-ingress`, then
+   `<remote> up -d remote-mcp remote-consent` once `run/ingress.sock` exists.
 6. Map Tailscale on that host. First confirm `tailscale serve status` shows no existing handler:
    Funnel is per port, so any other handler on 443 would become public. Serve (tailnet only):
    `tailscale serve --bg --https=8443 http://127.0.0.1:<consent-port>`. Funnel (public) maps only
@@ -3036,13 +3033,14 @@ deploy working directory of the running stack:
 7. Check: the discovery documents answer through Funnel; `/mcp` without a token answers 401;
    `/`, an arbitrary path and `/oauth/authorize` are not reachable through Funnel.
 
-**Kill and rollback.** In order of authority:
-`<remote> run --rm --no-deps remote-admin app.remote_mcp.grant revoke --path /app/remote-mcp/grant/remote-grant.json`
-(the next request fails; needs no provider cooperation);
-`<remote> run --rm --no-deps remote-admin app.remote_mcp.oauth revoke-tokens --config /app/remote-mcp/oauth/oauth.json`;
+**Kill and rollback.** In order of authority. The grant revoke needs only the image and the
+grant directory, so it works even if the rendered file is gone:
+`docker run --rm --network none --log-driver none --cap-drop ALL --read-only -u <api-uid:gid> -v <state-dir>/grant:/app/remote-mcp/grant <api-image> python -m app.remote_mcp.grant revoke --path /app/remote-mcp/grant/remote-grant.json`
+(the next request fails; needs no provider cooperation). Then
+`<remote> run --rm remote-admin app.remote_mcp.oauth revoke-tokens --config /app/remote-mcp/oauth/oauth.json`;
 `tailscale funnel --https=443 off` and `tailscale serve --https=8443 off`;
-`<remote> rm -sf remote-mcp remote-consent remote-ingress`;
-`<remote> exec api python -m app.instance.runtime principal-revoke-subject --subject remote_mcp_grant --registry-path <registry-path>`.
+`<remote> rm -sf remote-mcp remote-consent remote-ingress` (or any channel deploy, which removes
+them); `docker exec <project>-api-1 python -m app.instance.runtime principal-revoke-subject --subject remote_mcp_grant --registry-path <registry-path>`.
 Local v1 use, vault content and receipts are unaffected. An image older than #6691 reads the role
 record without the remote subject, so an image rollback needs no extra step.
 
