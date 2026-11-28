@@ -22,7 +22,7 @@ from app.remote_mcp.compose_overlay import (
 REPO = Path(__file__).resolve().parents[2]
 STATE = "/srv/example-channel/remote-mcp"
 IMAGE = "ghcr.io/example/pkm-app:0123456789abcdef@sha256:" + "a" * 64
-FAKE_SECRET = "ghp_fake_token_for_tests_only"
+FAKE_SECRET = "host-layer-value-for-tests-only"
 
 
 def _inspect() -> list:
