@@ -98,6 +98,13 @@ connector. It does not change the stdio sidecar above.
     through the ingress Unix socket and refuses any TCP API address.
   - **Owner tooling:** owner CLIs issue and revoke the grant and provision the client, writing secrets
     to owner-only files.
+  - **Role record binding (#6684, #6691):** the remote subject is bound with
+    `principal-add-subject --subject remote_mcp_grant` and stored in the record's own
+    `added_subjects` key, outside the posture `subjects` list. A valid grant whose subject is not
+    bound is refused with `403 remote_subject_unbound` (not `401`), so a client does not loop on
+    re-authentication; the operator binds the subject. An image older than #6691 reads the record
+    without the remote subject (remote fails closed, local use unchanged); if such an image writes the
+    record, re-bind after rolling forward.
 
   Retrieval and `read_note` are not implemented for remote use. Nothing is provisioned, deployed or
   exposed. DEV/TEST qualification (#6669) still has to show that Serve preserves `Host`, that the
