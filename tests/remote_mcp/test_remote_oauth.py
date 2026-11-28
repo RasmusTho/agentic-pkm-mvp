@@ -859,3 +859,16 @@ def test_unexpected_server_error_logs_no_secret(rig, caplog, monkeypatch):
     logged = caplog.text + "\n".join(str(r.exc_info[1]) for r in caplog.records if r.exc_info)
     for secret in (tokens["refresh_token"], tokens["access_token"], rig.secret):
         assert secret not in logged
+
+
+def test_grace_retry_after_successor_was_used_revokes_the_family(rig):
+    tokens = _tokens(rig)
+    first = _refresh(rig, tokens["refresh_token"]).json()  # R0 -> R1
+    second = _refresh(rig, first["refresh_token"]).json()  # R1 -> R3
+    rig.clock.advance(5)
+    # R0 again inside its grace window, after R1 was already used: a replay, not a retry.
+    assert _refresh(rig, tokens["refresh_token"]).json()["error"] == "invalid_grant"
+    assert _live_refresh_tokens(rig) == 0
+    assert _refresh(rig, second["refresh_token"]).status_code == 400
+    with pytest.raises(OAuthError):
+        rig.server.verify_access_token(second["access_token"])

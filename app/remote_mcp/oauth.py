@@ -660,6 +660,23 @@ class AuthorizationServer:
             return None, OAuthError("invalid_grant", "remote grant changed")
         return live, None
 
+    @staticmethod
+    def _successor_used(db: sqlite3.Connection, token_sha256: str) -> bool:
+        """True when a refresh token issued from this one has itself been rotated.
+
+        The grace retry is only for a provider that never received the first rotation's
+        response; once that response's refresh token has been used, a retry is a replay.
+        """
+
+        return (
+            db.execute(
+                "SELECT 1 FROM tokens WHERE issued_from = ? AND kind = 'refresh'"
+                " AND rotated_at IS NOT NULL LIMIT 1",
+                (token_sha256,),
+            ).fetchone()
+            is not None
+        )
+
     def _exchange_refresh(
         self, form: Mapping[str, Sequence[str]], client_id: str
     ) -> dict[str, object]:
@@ -680,7 +697,9 @@ class AuthorizationServer:
             elif row["expires_at"] <= now:
                 failure = OAuthError("invalid_grant", "refresh token expired")
             elif row["rotated_at"] is not None and (
-                now - row["rotated_at"] > REFRESH_GRACE_SECONDS or row["grace_used"]
+                now - row["rotated_at"] > REFRESH_GRACE_SECONDS
+                or row["grace_used"]
+                or self._successor_used(db, row["token_sha256"])
             ):
                 self.store.revoke_family(db, row["family_id"])
                 failure = OAuthError("invalid_grant", "refresh token already rotated")
