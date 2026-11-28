@@ -62,6 +62,33 @@ class OAuthError(Exception):
         self.redirectable = redirectable
 
 
+def normalise_resource(value: str) -> str | None:
+    """RFC 3986 normal form of an https resource URL, or None when it is not one.
+
+    Scheme and host compare case-insensitively, the default port is dropped and a trailing
+    slash is ignored; the path otherwise compares exactly. Query and fragment are refused.
+    """
+
+    try:
+        parts = urlsplit(value)
+        port = parts.port
+    except ValueError:
+        return None
+    if (
+        parts.scheme.lower() != "https"
+        or not parts.hostname
+        or parts.query
+        or parts.fragment
+        or parts.username
+        or parts.password
+    ):
+        return None
+    host = parts.hostname.lower()
+    if port not in (None, 443):
+        host = f"{host}:{port}"
+    return f"https://{host}{parts.path.rstrip('/')}"
+
+
 def _sha256(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
@@ -168,16 +195,20 @@ CREATE TABLE IF NOT EXISTS pending (
     created_at REAL NOT NULL, consumed INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS codes (
     code_sha256 TEXT PRIMARY KEY, client_id TEXT NOT NULL, redirect_uri TEXT NOT NULL,
-    code_challenge TEXT NOT NULL, audience TEXT NOT NULL, state TEXT NOT NULL,
+    code_challenge TEXT NOT NULL, audience TEXT NOT NULL,
     grant_id TEXT NOT NULL, family_id TEXT NOT NULL, expires_at REAL NOT NULL,
     used INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS tokens (
     token_sha256 TEXT PRIMARY KEY, kind TEXT NOT NULL, client_id TEXT NOT NULL,
     audience TEXT NOT NULL, grant_id TEXT NOT NULL, family_id TEXT NOT NULL,
     expires_at REAL NOT NULL, revoked INTEGER NOT NULL DEFAULT 0, rotated_at REAL,
-    grace_used INTEGER NOT NULL DEFAULT 0);
+    grace_used INTEGER NOT NULL DEFAULT 0, issued_from TEXT);
 CREATE INDEX IF NOT EXISTS tokens_family ON tokens(family_id);
+CREATE INDEX IF NOT EXISTS tokens_issued_from ON tokens(issued_from);
 """
+
+#: Codes are kept this long past expiry so a late replay still revokes its family.
+CODE_RETENTION_SECONDS = ACCESS_TTL_SECONDS
 
 
 class OAuthStore:
@@ -185,14 +216,32 @@ class OAuthStore:
 
     def __init__(self, path: Path) -> None:
         self.path = path
-        path.parent.mkdir(parents=True, exist_ok=True)
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         if not path.exists():
             os.close(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+        # SQLite creates its WAL and shared-memory files with the database file's mode, so
+        # the 0600 main file keeps them owner-only too.
         db = sqlite3.connect(path, timeout=5)
         try:
+            # WAL lets token verification read while an exchange holds the write lock.
+            db.execute("PRAGMA journal_mode=WAL")
+            self._migrate(db)
             db.executescript(_SCHEMA_SQL)  # executescript manages its own commit
         finally:
             db.close()
+
+    @staticmethod
+    def _migrate(db: sqlite3.Connection) -> None:
+        """Bring a store written by the first #6668 slice to the current schema."""
+
+        codes = {row[1] for row in db.execute("PRAGMA table_info(codes)")}
+        if "state" in codes:
+            # Codes live 60 seconds and the column was never read: drop in-flight codes.
+            db.execute("DROP TABLE codes")
+        tokens = {row[1] for row in db.execute("PRAGMA table_info(tokens)")}
+        if tokens and "issued_from" not in tokens:
+            db.execute("ALTER TABLE tokens ADD COLUMN issued_from TEXT")
+        db.commit()
 
     @contextmanager
     def transaction(self) -> Iterator[sqlite3.Connection]:
@@ -207,6 +256,28 @@ class OAuthStore:
             raise
         finally:
             db.close()
+
+    @contextmanager
+    def reader(self) -> Iterator[sqlite3.Connection]:
+        """A read-only snapshot that never takes the write lock."""
+
+        db = sqlite3.connect(self.path, isolation_level=None, timeout=5)
+        db.row_factory = sqlite3.Row
+        try:
+            yield db
+        finally:
+            db.close()
+
+    @staticmethod
+    def prune(db: sqlite3.Connection, now: float) -> None:
+        """Delete transport state that can no longer be used."""
+
+        db.execute(
+            "DELETE FROM pending WHERE consumed = 1 OR created_at < ?", (now - PENDING_TTL_SECONDS,)
+        )
+        db.execute("DELETE FROM codes WHERE expires_at < ?", (now - CODE_RETENTION_SECONDS,))
+        # A pair never outlives the refresh token it came from, so an expired row is inert.
+        db.execute("DELETE FROM tokens WHERE expires_at < ?", (now,))
 
     def revoke_family(self, db: sqlite3.Connection, family_id: str) -> None:
         db.execute("UPDATE tokens SET revoked = 1 WHERE family_id = ?", (family_id,))
@@ -312,9 +383,7 @@ class AuthorizationServer:
                 challenge or ""
             ):
                 raise OAuthError("invalid_request", "PKCE S256 is required")
-            resource = _single(params, "resource", required=False)
-            if resource is not None and resource != self.config.resource:
-                raise OAuthError("invalid_target", "unknown resource")
+            self._require_resource(_single(params, "resource", required=False))
             grant = self._live_grant()
         except OAuthError as exc:
             exc.redirectable = True
@@ -324,7 +393,7 @@ class AuthorizationServer:
         csrf = secrets.token_urlsafe(32)
         now = self._clock()
         with self.store.transaction() as db:
-            db.execute("DELETE FROM pending WHERE created_at < ?", (now - PENDING_TTL_SECONDS,))
+            self.store.prune(db, now)
             db.execute(
                 "INSERT INTO pending (id, csrf_sha256, owner, client_id, code_challenge, state, grant_id, created_at)"
                 " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
@@ -367,15 +436,14 @@ class AuthorizationServer:
         code = secrets.token_urlsafe(32)
         with self.store.transaction() as db:
             db.execute(
-                "INSERT INTO codes (code_sha256, client_id, redirect_uri, code_challenge, audience, state,"
-                " grant_id, family_id, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO codes (code_sha256, client_id, redirect_uri, code_challenge, audience,"
+                " grant_id, family_id, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     _sha256(code),
                     row["client_id"],
                     REDIRECT_URI,
                     row["code_challenge"],
                     self.config.resource,
-                    state,
                     grant.grant_id,
                     secrets.token_hex(12),
                     now + CODE_TTL_SECONDS,
@@ -432,10 +500,15 @@ class AuthorizationServer:
             raise OAuthError("invalid_client", "client authentication failed", status=401)
         return client_id
 
-    def _check_resource(self, form: Mapping[str, Sequence[str]]) -> None:
-        resource = _single(form, "resource", required=False)
-        if resource is not None and resource != self.config.resource:
+    def _require_resource(self, resource: str | None) -> None:
+        if resource is None:
+            return
+        presented = normalise_resource(resource)
+        if presented is None or presented != normalise_resource(self.config.resource):
             raise OAuthError("invalid_target", "unknown resource")
+
+    def _check_resource(self, form: Mapping[str, Sequence[str]]) -> None:
+        self._require_resource(_single(form, "resource", required=False))
 
     def _issue_pair(
         self,
@@ -445,6 +518,7 @@ class AuthorizationServer:
         grant: RemoteGrant,
         family_id: str,
         refresh_expires_at: float,
+        issued_from: str | None = None,
     ) -> dict[str, object]:
         now = self._clock()
         access = secrets.token_urlsafe(32)
@@ -456,9 +530,18 @@ class AuthorizationServer:
         )
         for digest, kind, expires in rows:
             db.execute(
-                "INSERT INTO tokens (token_sha256, kind, client_id, audience, grant_id, family_id, expires_at)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (digest, kind, client_id, self.config.resource, grant.grant_id, family_id, expires),
+                "INSERT INTO tokens (token_sha256, kind, client_id, audience, grant_id, family_id,"
+                " expires_at, issued_from) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    digest,
+                    kind,
+                    client_id,
+                    self.config.resource,
+                    grant.grant_id,
+                    family_id,
+                    expires,
+                    issued_from,
+                ),
             )
         return {
             "access_token": access,
@@ -502,9 +585,11 @@ class AuthorizationServer:
         verifier = _single(form, "code_verifier")
         assert code is not None and verifier is not None
         now = self._clock()
+        live = self._read_grant()
         failure: OAuthError | None = None
         result: dict[str, object] = {}
         with self.store.transaction() as db:
+            self.store.prune(db, now)
             row = db.execute(
                 "SELECT * FROM codes WHERE code_sha256 = ?", (_sha256(code),)
             ).fetchone()
@@ -514,13 +599,16 @@ class AuthorizationServer:
                 # A replayed code revokes everything issued from it (OAuth 2.1 §4.1.3).
                 self.store.revoke_family(db, row["family_id"])
                 failure = OAuthError("invalid_grant", "code already used")
+            elif isinstance(live, OAuthError) and live.status == 503:
+                # The grant could not be read: refuse without spending the code.
+                failure = live
             else:
                 db.execute("UPDATE codes SET used = 1 WHERE code_sha256 = ?", (row["code_sha256"],))
                 failure = self._code_failure(
                     row, client_id=client_id, redirect_uri=redirect_uri, verifier=verifier, now=now
                 )
                 if failure is None:
-                    grant, failure = self._grant_matching(row["grant_id"])
+                    grant, failure = self._grant_matching(live, row["grant_id"])
                     if grant is not None:
                         result = self._issue_pair(
                             db,
@@ -552,14 +640,42 @@ class AuthorizationServer:
             return OAuthError("invalid_grant", "PKCE verification failed")
         return None
 
-    def _grant_matching(self, grant_id: str) -> tuple[RemoteGrant | None, OAuthError | None]:
+    def _read_grant(self) -> RemoteGrant | OAuthError:
+        """Read the runtime grant before any store lock is taken."""
+
         try:
-            grant = self._live_grant()
+            return self._live_grant()
         except OAuthError as exc:
-            return None, OAuthError("invalid_grant", exc.description)
-        if grant.grant_id != grant_id:
+            if exc.status == 503:
+                return OAuthError("temporarily_unavailable", exc.description, status=503)
+            return OAuthError("invalid_grant", exc.description)
+
+    @staticmethod
+    def _grant_matching(
+        live: RemoteGrant | OAuthError, grant_id: str
+    ) -> tuple[RemoteGrant | None, OAuthError | None]:
+        if isinstance(live, OAuthError):
+            return None, live
+        if live.grant_id != grant_id:
             return None, OAuthError("invalid_grant", "remote grant changed")
-        return grant, None
+        return live, None
+
+    @staticmethod
+    def _successor_used(db: sqlite3.Connection, token_sha256: str) -> bool:
+        """True when a refresh token issued from this one has itself been rotated.
+
+        The grace retry is only for a provider that never received the first rotation's
+        response; once that response's refresh token has been used, a retry is a replay.
+        """
+
+        return (
+            db.execute(
+                "SELECT 1 FROM tokens WHERE issued_from = ? AND kind = 'refresh'"
+                " AND rotated_at IS NOT NULL LIMIT 1",
+                (token_sha256,),
+            ).fetchone()
+            is not None
+        )
 
     def _exchange_refresh(
         self, form: Mapping[str, Sequence[str]], client_id: str
@@ -567,9 +683,11 @@ class AuthorizationServer:
         presented = _single(form, "refresh_token")
         assert presented is not None
         now = self._clock()
+        live = self._read_grant()
         failure: OAuthError | None = None
         result: dict[str, object] = {}
         with self.store.transaction() as db:
+            self.store.prune(db, now)
             row = db.execute(
                 "SELECT * FROM tokens WHERE token_sha256 = ? AND kind = 'refresh'",
                 (_sha256(presented),),
@@ -579,31 +697,43 @@ class AuthorizationServer:
             elif row["expires_at"] <= now:
                 failure = OAuthError("invalid_grant", "refresh token expired")
             elif row["rotated_at"] is not None and (
-                now - row["rotated_at"] > REFRESH_GRACE_SECONDS or row["grace_used"]
+                now - row["rotated_at"] > REFRESH_GRACE_SECONDS
+                or row["grace_used"]
+                or self._successor_used(db, row["token_sha256"])
             ):
                 self.store.revoke_family(db, row["family_id"])
                 failure = OAuthError("invalid_grant", "refresh token already rotated")
             else:
-                if row["rotated_at"] is None:
-                    db.execute(
-                        "UPDATE tokens SET rotated_at = ? WHERE token_sha256 = ?",
-                        (now, row["token_sha256"]),
-                    )
-                else:  # the one retry admitted inside the grace window
-                    db.execute(
-                        "UPDATE tokens SET grace_used = 1 WHERE token_sha256 = ?",
-                        (row["token_sha256"],),
-                    )
-                grant, failure = self._grant_matching(row["grant_id"])
+                grant, failure = self._grant_matching(live, row["grant_id"])
                 if grant is None:
-                    self.store.revoke_family(db, row["family_id"])
+                    # Only a definitive grant change or revocation ends the family; a grant
+                    # that could not be read refuses this request and changes nothing.
+                    if failure is not None and failure.status != 503:
+                        self.store.revoke_family(db, row["family_id"])
                 else:
+                    if row["rotated_at"] is None:
+                        db.execute(
+                            "UPDATE tokens SET rotated_at = ? WHERE token_sha256 = ?",
+                            (now, row["token_sha256"]),
+                        )
+                    else:
+                        # The one retry admitted inside the grace window supersedes the
+                        # pair the first rotation issued: at most one live chain remains.
+                        db.execute(
+                            "UPDATE tokens SET grace_used = 1 WHERE token_sha256 = ?",
+                            (row["token_sha256"],),
+                        )
+                        db.execute(
+                            "UPDATE tokens SET revoked = 1 WHERE issued_from = ?",
+                            (row["token_sha256"],),
+                        )
                     result = self._issue_pair(
                         db,
                         client_id=client_id,
                         grant=grant,
                         family_id=row["family_id"],
                         refresh_expires_at=row["expires_at"],
+                        issued_from=row["token_sha256"],
                     )
         if failure is not None:
             raise failure
@@ -616,7 +746,7 @@ class AuthorizationServer:
 
         if not presented:
             raise OAuthError("invalid_token", "missing access token", status=401)
-        with self.store.transaction() as db:
+        with self.store.reader() as db:
             row = db.execute(
                 "SELECT * FROM tokens WHERE token_sha256 = ? AND kind = 'access'",
                 (_sha256(presented),),

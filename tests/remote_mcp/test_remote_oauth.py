@@ -627,3 +627,248 @@ def test_secret_rotation_takes_effect_on_the_running_server(rig, tmp_path, capsy
         + base64.b64encode(f"{rig.client_id}:{new_secret}".encode()).decode()
     }
     assert client.post("/oauth/token", data=form, headers=new_basic).status_code == 200
+
+
+# --- #6682: repairs before DEV exposure ------------------------------------------------------
+
+
+def _live_refresh_tokens(rig: Rig) -> int:
+    db = sqlite3.connect(rig.server.config.store_path)
+    try:
+        return db.execute(
+            "SELECT COUNT(*) FROM tokens WHERE kind = 'refresh' AND revoked = 0 AND rotated_at IS NULL"
+        ).fetchone()[0]
+    finally:
+        db.close()
+
+
+def test_refresh_grace_retry_leaves_one_live_chain(rig):
+    tokens = _tokens(rig)
+    first = _refresh(rig, tokens["refresh_token"]).json()
+    rig.clock.advance(5)
+    retry = _refresh(rig, tokens["refresh_token"])
+    assert retry.status_code == 200
+    retry = retry.json()
+    # The grace retry supersedes the first rotation's pair: one live chain only.
+    assert _live_refresh_tokens(rig) == 1
+    with pytest.raises(OAuthError):
+        rig.server.verify_access_token(first["access_token"])
+    assert _refresh(rig, first["refresh_token"]).status_code == 400
+    assert rig.server.verify_access_token(retry["access_token"]).vault_binding_id == "binding-a"
+    assert _refresh(rig, retry["refresh_token"]).status_code == 200
+
+
+def test_transient_grant_failure_keeps_refresh_family(rig):
+    tokens = _tokens(rig)
+    os.chmod(rig.grant_path, 0o644)  # unreadable for the server: transient, not a revocation
+    try:
+        refused = _refresh(rig, tokens["refresh_token"])
+        assert refused.status_code == 503
+        assert refused.json()["error"] == "temporarily_unavailable"
+    finally:
+        os.chmod(rig.grant_path, 0o600)
+    # The same refresh token still works once the grant is readable again.
+    assert _refresh(rig, tokens["refresh_token"]).status_code == 200
+
+
+def test_transient_grant_failure_does_not_burn_the_code_or_lock_out(rig):
+    verifier, challenge = _pkce()
+    code = _code(rig, challenge)
+    os.chmod(rig.grant_path, 0o644)
+    try:
+        for _ in range(FAILED_TOKEN_ATTEMPTS_CAP + 1):
+            assert _exchange(rig, code, verifier).status_code == 503
+    finally:
+        os.chmod(rig.grant_path, 0o600)
+    assert _exchange(rig, code, verifier).status_code == 200
+
+
+def test_verify_access_token_does_not_block_on_writer(rig):
+    tokens = _tokens(rig)
+    writer = sqlite3.connect(rig.server.config.store_path, isolation_level=None, timeout=0.1)
+    try:
+        writer.execute("BEGIN IMMEDIATE")
+        started = time.monotonic()
+        assert (
+            rig.server.verify_access_token(tokens["access_token"]).vault_binding_id == "binding-a"
+        )
+        assert time.monotonic() - started < 1
+    finally:
+        writer.execute("ROLLBACK")
+        writer.close()
+
+
+@pytest.mark.parametrize(
+    ("resource", "accepted"),
+    [
+        (RESOURCE, True),
+        ("HTTPS://MIMER.example.ts.net/mcp", True),
+        ("https://mimer.example.ts.net:443/mcp", True),
+        (f"{RESOURCE}/", True),
+        (f"{ISSUER}/other", False),
+        (f"{ISSUER}/MCP", False),
+        ("https://evil.example/mcp", False),
+        (f"{RESOURCE}?x=1", False),
+    ],
+)
+def test_resource_is_compared_after_normalisation(rig, resource, accepted):
+    _verifier, challenge = _pkce()
+    response = rig.tailnet.get(
+        "/oauth/authorize",
+        params=_auth_params(rig, challenge, resource=resource),
+        headers=OWNER_HEADERS,
+        follow_redirects=False,
+    )
+    assert (response.status_code == 200) is accepted
+    tokens = _tokens(rig)
+    refreshed = rig.public.post(
+        "/oauth/token",
+        data={
+            "grant_type": "refresh_token",
+            "refresh_token": tokens["refresh_token"],
+            "resource": resource,
+        },
+        headers=rig.basic,
+    )
+    assert (refreshed.status_code == 200) is accepted
+
+
+def test_request_log_lines_share_trace_id(rig, caplog):
+    caplog.set_level(logging.DEBUG, logger="mimer.remote_oauth")
+    first = rig.public.post("/oauth/token", data={"grant_type": "x"})
+    second = rig.public.post("/oauth/token", data={"grant_type": "x"})
+    traces = [first.headers["x-trace-id"], second.headers["x-trace-id"]]
+    assert traces[0] != traces[1]
+    for trace in traces:
+        assert re.fullmatch(r"[0-9a-f]{16}", trace)
+        assert any(f"trace={trace}" in r.getMessage() for r in caplog.records)
+    lines = [r.getMessage() for r in caplog.records if r.name == "mimer.remote_oauth"]
+    assert all(re.search(r"trace=([0-9a-f]{16})", line).group(1) in traces for line in lines)
+
+
+def test_store_side_files_owner_only_and_expired_rows_pruned(rig):
+    tokens = _tokens(rig)
+    rig.server.verify_access_token(tokens["access_token"])
+    store = rig.server.config.store_path
+    for candidate in store.parent.iterdir():
+        if candidate.name.startswith(store.name):
+            assert candidate.stat().st_mode & 0o077 == 0, candidate.name
+    # Everything issued so far expires; a later write prunes it.
+    rig.clock.advance(31 * 24 * 3600)
+    _tokens(rig)
+    db = sqlite3.connect(store)
+    try:
+        assert db.execute("SELECT COUNT(*) FROM tokens").fetchone()[0] == 2
+        assert db.execute("SELECT COUNT(*) FROM codes").fetchone()[0] == 1
+        # Consumed consent requests are pruned too.
+        assert db.execute("SELECT COUNT(*) FROM pending").fetchone()[0] == 0
+    finally:
+        db.close()
+
+
+def test_grant_read_refuses_fifo_without_blocking(tmp_path):
+    import threading
+
+    fifo = tmp_path / "grant.json"
+    os.mkfifo(fifo, 0o600)
+    outcome: list[object] = []
+
+    def read() -> None:
+        try:
+            load_grant(fifo)
+        except GrantRefused as exc:
+            outcome.append(exc)
+
+    worker = threading.Thread(target=read, daemon=True)
+    worker.start()
+    worker.join(2)
+    if worker.is_alive():  # unblock the reader so the suite can finish
+        os.close(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK))
+        pytest.fail("reading a FIFO grant blocked")
+    assert outcome and isinstance(outcome[0], GrantRefused)
+
+
+def test_metadata_endpoints_have_separate_budgets(rig):
+    for _ in range(PUBLIC_RATE_PER_MINUTE):
+        assert rig.public.get("/.well-known/oauth-protected-resource/mcp").status_code == 200
+    assert rig.public.get("/.well-known/oauth-protected-resource").status_code == 429
+    assert rig.public.get("/.well-known/oauth-authorization-server").status_code == 200
+
+
+def test_authenticated_token_requests_have_global_cap(rig, monkeypatch):
+    from app.remote_mcp import oauth_http
+
+    monkeypatch.setattr(oauth_http, "TOKEN_RATE_PER_MINUTE", 3)
+    client = TestClient(public_app(rig.server))
+    tokens = _tokens(rig)
+    form = {"grant_type": "refresh_token", "refresh_token": tokens["refresh_token"]}
+    for _ in range(3):
+        issued = client.post("/oauth/token", data=form, headers=rig.basic)
+        assert issued.status_code == 200
+        form["refresh_token"] = issued.json()["refresh_token"]
+    capped = client.post("/oauth/token", data=form, headers=rig.basic)
+    assert capped.status_code == 429
+    # The capped request consumed nothing: the token still rotates once the window passes.
+    assert _refresh(rig, form["refresh_token"]).status_code == 200
+
+
+def test_concurrent_code_exchange_issues_one_pair(rig):
+    from concurrent.futures import ThreadPoolExecutor
+
+    verifier, challenge = _pkce()
+    code = _code(rig, challenge)
+    servers = [
+        AuthorizationServer(rig.server.config, clock=rig.clock) for _ in range(4)
+    ]  # separate connections, as separate worker processes would have
+    form = {
+        "grant_type": ["authorization_code"],
+        "code": [code],
+        "redirect_uri": [REDIRECT_URI],
+        "code_verifier": [verifier],
+    }
+
+    def attempt(server: AuthorizationServer) -> str:
+        try:
+            server.exchange_authenticated(form, rig.client_id)
+            return "issued"
+        except OAuthError as exc:
+            return exc.error
+
+    with ThreadPoolExecutor(4) as pool:
+        outcomes = list(pool.map(attempt, servers))
+    assert outcomes.count("issued") == 1
+    assert set(outcomes) == {"issued", "invalid_grant"}
+
+
+def test_unexpected_server_error_logs_no_secret(rig, caplog, monkeypatch):
+    caplog.set_level(logging.DEBUG)
+    tokens = _tokens(rig)
+
+    def boom(*_args, **_kwargs):
+        raise RuntimeError("store failure")
+
+    monkeypatch.setattr(rig.server, "exchange_authenticated", boom)
+    client = TestClient(public_app(rig.server), raise_server_exceptions=False)
+    response = client.post(
+        "/oauth/token",
+        data={"grant_type": "refresh_token", "refresh_token": tokens["refresh_token"]},
+        headers=rig.basic,
+    )
+    assert response.status_code == 500
+    assert tokens["refresh_token"] not in response.text
+    logged = caplog.text + "\n".join(str(r.exc_info[1]) for r in caplog.records if r.exc_info)
+    for secret in (tokens["refresh_token"], tokens["access_token"], rig.secret):
+        assert secret not in logged
+
+
+def test_grace_retry_after_successor_was_used_revokes_the_family(rig):
+    tokens = _tokens(rig)
+    first = _refresh(rig, tokens["refresh_token"]).json()  # R0 -> R1
+    second = _refresh(rig, first["refresh_token"]).json()  # R1 -> R3
+    rig.clock.advance(5)
+    # R0 again inside its grace window, after R1 was already used: a replay, not a retry.
+    assert _refresh(rig, tokens["refresh_token"]).json()["error"] == "invalid_grant"
+    assert _live_refresh_tokens(rig) == 0
+    assert _refresh(rig, second["refresh_token"]).status_code == 400
+    with pytest.raises(OAuthError):
+        rig.server.verify_access_token(second["access_token"])

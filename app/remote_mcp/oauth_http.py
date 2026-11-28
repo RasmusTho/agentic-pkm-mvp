@@ -8,11 +8,14 @@ Two separate ASGI apps, each for its own loopback listener:
   and consent endpoints. It admits only the owner's Tailscale identity and refuses any
   Funnel-forwarded request and any tagged node (which carries no user identity headers).
 
-Logs carry operation, outcome, and a server-generated trace id only.
+Logs carry operation, outcome, and a server-generated per-request trace id only; the same id is
+returned in the ``X-Trace-Id`` response header so a request can be found in the logs.
 """
 
 from __future__ import annotations
 
+import contextvars
+import functools
 import html
 import logging
 import secrets
@@ -34,6 +37,8 @@ logger = logging.getLogger("mimer.remote_oauth")
 
 MAX_FORM_BYTES = 8 * 1024
 PUBLIC_RATE_PER_MINUTE = 60
+#: Global budget for token requests that passed client authentication (ADR-0070 §5).
+TOKEN_RATE_PER_MINUTE = 60
 FAILED_TOKEN_ATTEMPTS_CAP = 10
 FAILED_TOKEN_WINDOW_SECONDS = 600
 
@@ -87,8 +92,31 @@ class SlidingWindow:
             return False
 
 
+#: One server-generated trace id per HTTP request, shared by every log line it writes.
+_TRACE: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "remote_oauth_trace", default=None
+)
+
+
+def _traced(
+    handler: Callable[[Request], Awaitable[Response]],
+) -> Callable[[Request], Awaitable[Response]]:
+    @functools.wraps(handler)
+    async def endpoint(request: Request) -> Response:
+        trace = secrets.token_hex(8)
+        reset = _TRACE.set(trace)
+        try:
+            response = await handler(request)
+        finally:
+            _TRACE.reset(reset)
+        response.headers["X-Trace-Id"] = trace
+        return response
+
+    return endpoint
+
+
 def _log(op: str, outcome: str, *, security: bool = False) -> None:
-    trace = secrets.token_hex(8)
+    trace = _TRACE.get() or secrets.token_hex(8)
     if security:
         logger.warning("remote_oauth security_event op=%s outcome=%s trace=%s", op, outcome, trace)
     else:
@@ -132,8 +160,13 @@ def public_app(server: AuthorizationServer) -> Starlette:
 def public_routes(server: AuthorizationServer) -> list[Route]:
     """Discovery metadata and the token endpoint (the MCP path is added by the entrypoint)."""
 
-    rate = {"metadata": SlidingWindow(PUBLIC_RATE_PER_MINUTE, 60)}
+    # One budget per endpoint, so noise on one discovery document cannot starve the other.
+    rate = {
+        name: SlidingWindow(PUBLIC_RATE_PER_MINUTE, 60)
+        for name in ("protected_resource", "authorization_server")
+    }
     unauthenticated = SlidingWindow(PUBLIC_RATE_PER_MINUTE, 60)
+    authenticated = SlidingWindow(TOKEN_RATE_PER_MINUTE, 60)
     grant_failures = SlidingWindow(FAILED_TOKEN_ATTEMPTS_CAP, FAILED_TOKEN_WINDOW_SECONDS)
 
     def limited(
@@ -171,23 +204,33 @@ def public_routes(server: AuthorizationServer) -> list[Route]:
         if grant_failures.exceeded():
             _log("token", "locked_out", security=True)
             return _too_many()
+        if authenticated.hit():
+            _log("token", "rate_limited", security=True)
+            return _too_many()
         try:
             issued = server.exchange_authenticated(form, client_id)
         except OAuthError as exc:
-            grant_failures.record()
+            if exc.status != 503:  # an unreadable grant is not a failed attempt
+                grant_failures.record()
             _log("token", exc.error, security=exc.error == "invalid_grant")
             return _oauth_json(exc)
         _log("token", "issued")
         return JSONResponse(issued, headers=_NO_STORE)
 
     return [
-        Route("/.well-known/oauth-protected-resource", limited("metadata", protected_resource)),
+        Route(
+            "/.well-known/oauth-protected-resource",
+            _traced(limited("protected_resource", protected_resource)),
+        ),
         Route(
             "/.well-known/oauth-protected-resource/{rest:path}",
-            limited("metadata", protected_resource),
+            _traced(limited("protected_resource", protected_resource)),
         ),
-        Route("/.well-known/oauth-authorization-server", limited("metadata", authorization_server)),
-        Route("/oauth/token", token, methods=["POST"]),
+        Route(
+            "/.well-known/oauth-authorization-server",
+            _traced(limited("authorization_server", authorization_server)),
+        ),
+        Route("/oauth/token", _traced(token), methods=["POST"]),
     ]
 
 
@@ -317,8 +360,8 @@ def tailnet_app(server: AuthorizationServer) -> Starlette:
 
     return Starlette(
         routes=[
-            Route("/oauth/authorize", authorize, methods=["GET"]),
-            Route("/oauth/authorize/decision", decision, methods=["POST"]),
+            Route("/oauth/authorize", _traced(authorize), methods=["GET"]),
+            Route("/oauth/authorize/decision", _traced(decision), methods=["POST"]),
         ]
     )
 
