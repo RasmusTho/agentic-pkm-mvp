@@ -42,6 +42,14 @@ class GrantRefused(Exception):
         self.reason = reason
 
 
+class GrantRemoved(GrantRefused):
+    """The grant file is gone from its directory: a definitive end, not a transient failure.
+
+    Rollback by removal must end OAuth token families (ADR-0070 §4), so restoring the same file
+    later does not revive them. A missing directory (an unmounted volume) stays transient.
+    """
+
+
 @dataclass(frozen=True)
 class RemoteGrant:
     grant_id: str
@@ -106,6 +114,10 @@ def load_grant(path: Path) -> RemoteGrant:
             raise ValueError("credential digest")
         if not isinstance(raw["active"], bool):
             raise ValueError("active")
+    except FileNotFoundError as exc:
+        if path.parent.is_dir():
+            raise GrantRemoved(503, "remote_grant_unavailable") from exc
+        raise GrantRefused(503, "remote_grant_unavailable") from exc
     except (OSError, ValueError, KeyError, TypeError) as exc:
         raise GrantRefused(503, "remote_grant_unavailable") from exc
     return RemoteGrant(
