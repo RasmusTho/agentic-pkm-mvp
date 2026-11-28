@@ -371,3 +371,49 @@ def test_unbound_remote_subject_is_typed_refusal_not_401(tmp_path, monkeypatch):
     assert refused.status_code == 403, refused.text
     assert refused.json()["detail"].startswith("remote_subject_unbound")
     assert "Unbound typed" not in _inbox(first) + _inbox(other)
+
+
+def test_ingress_ingests_settings_at_startup(tmp_path, monkeypatch):
+    from app.api import remote_ingress
+
+    reasons: list[str] = []
+    monkeypatch.setattr(
+        "app.settings.ingestion.ingest_settings", lambda *, reason, **_kw: reasons.append(reason)
+    )
+    grant_path = tmp_path / "g.json"
+    issue_grant(grant_path, vault_binding_id="b", tools=["mimer.health"], days=1)
+    with TestClient(remote_ingress.RemoteIngress(app, grant_path=grant_path)):
+        assert reasons == ["remote_ingress_startup"]
+
+
+def test_capture_and_health_without_api_startup(tmp_path, monkeypatch):
+    import app.api.app as api_app
+
+    _runtime, _first, other, _local, _carrier = setup_capture(tmp_path, monkeypatch)
+    ran: list[str] = []
+    for name in ("_ingest_settings_at_startup", "_warm_retrieval_cache"):
+        monkeypatch.setattr(api_app, name, lambda name=name: ran.append(name))
+    _bind_remote_subject()
+    grant_path = tmp_path / "remote-grant.json"
+    _grant, credential = issue_grant(
+        grant_path,
+        vault_binding_id=other.vault_binding_id,
+        tools=["mimer.health", "mimer.capture"],
+        days=1,
+    )
+    # Entering the client runs the ingress lifespan only, never the runtime app's startup.
+    with TestClient(RemoteIngress(app, grant_path=grant_path)) as remote:
+        health = remote.get(
+            "/healthz", headers={_CRED: credential, "x-trace-id": "remote-health-1"}
+        )
+        assert health.status_code == 200, health.text
+        captured = remote.post(
+            "/api/companion/capture/scoped",
+            json={"text": "Fresh process capture"},
+            headers={_CRED: credential, "x-trace-id": "remote-cap-1"},
+        )
+        assert captured.status_code == 200, captured.text
+    assert ran == []
+    assert _inbox(other).count("Fresh process capture") == 1
+    receipt = captured.json()["governed_write"]["authority_receipt"]
+    assert receipt["trace_id"] == "remote-cap-1"

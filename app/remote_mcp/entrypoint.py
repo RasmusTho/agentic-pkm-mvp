@@ -64,6 +64,16 @@ _SERVER_ERRORS = "uvicorn.error"
 #: trace id that collides with or impersonates a local one.
 _CALLER_TRACE = re.compile(r"[A-Za-z0-9._-]{1,56}")
 REMOTE_TRACE_PREFIX = "remote-"
+#: The outbound rule the remote ingress enforces (``app/api/remote_ingress.py`` ``REMOTE_TRACE``).
+#: The final, prefixed trace id is checked against it, so a caller value the ingress would
+#: refuse (for example exactly ``remote-``) is a validation error here, never a 400 there.
+_OUTBOUND_TRACE = re.compile(r"remote-[A-Za-z0-9._-]{1,64}")
+
+
+def _remote_trace(trace: str) -> str:
+    """Put a trace id in the remote namespace (an already-prefixed id is kept as is)."""
+
+    return trace if trace.startswith(REMOTE_TRACE_PREFIX) else REMOTE_TRACE_PREFIX + trace
 
 
 @dataclass(frozen=True)
@@ -121,9 +131,7 @@ def build_semantic(client: httpx.Client) -> Any:
             # check compares like with like); this covers ids the v1 layer mints itself.
             if not trace_id:
                 return None
-            if not trace_id.startswith(REMOTE_TRACE_PREFIX):
-                trace_id = REMOTE_TRACE_PREFIX + trace_id
-            return {"x-trace-id": trace_id}
+            return {"x-trace-id": _remote_trace(trace_id)}
 
         def capture(self, *, text: str, trace_id: str | None) -> httpx.Response:
             return self._client.post(
@@ -181,7 +189,11 @@ def _mcp_server(semantic: Any) -> Any:
         if (
             name in traced
             and supplied is not None
-            and (not isinstance(supplied, str) or _CALLER_TRACE.fullmatch(supplied) is None)
+            and (
+                not isinstance(supplied, str)
+                or _CALLER_TRACE.fullmatch(supplied) is None
+                or _OUTBOUND_TRACE.fullmatch(_remote_trace(supplied)) is None
+            )
         ):
             _LOG.info("remote_mcp op=tools/call outcome=trace_id_invalid")
             payload = json.dumps(
@@ -194,10 +206,7 @@ def _mcp_server(semantic: Any) -> Any:
                 content=[types.TextContent(type="text", text=payload)], isError=True
             )
         if name in traced:
-            trace = supplied or uuid.uuid4().hex
-            if not trace.startswith(REMOTE_TRACE_PREFIX):
-                trace = REMOTE_TRACE_PREFIX + trace
-            args["trace_id"] = trace
+            args["trace_id"] = _remote_trace(supplied or uuid.uuid4().hex)
         result = await anyio.to_thread.run_sync(semantic.call_tool, name, args)
         _LOG.info(
             "remote_mcp op=tools/call tool=%s outcome=%s trace=%s",
@@ -295,16 +304,31 @@ class _BearerGate:
         await self._manager.handle_request(inner, receive, send)
 
 
+def issuer_allowed_hosts(issuer_url: str) -> list[str]:
+    """The ``Host`` values that name the issuer: with and without its default port.
+
+    ``urlsplit().hostname`` drops IPv6 brackets, which the ``Host`` header keeps, and the
+    default port depends on the scheme (80 for http, 443 for https).
+    """
+
+    issuer = urlsplit(issuer_url)
+    host = (issuer.hostname or "").lower()
+    if ":" in host:
+        host = f"[{host}]"
+    default_port = 80 if issuer.scheme == "http" else 443
+    port = issuer.port
+    if port is None or port == default_port:
+        return [host, f"{host}:{default_port}"]
+    return [f"{host}:{port}"]
+
+
 def build_app(oauth: AuthorizationServer, client: httpx.Client) -> Starlette:
     """The complete public-listener app: OAuth discovery/token plus the gated MCP path."""
 
     from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
     from mcp.server.transport_security import TransportSecuritySettings
 
-    issuer = urlsplit(oauth.config.issuer)
-    host = (issuer.hostname or "").lower()
-    port = issuer.port
-    allowed_hosts = [f"{host}:{port}"] if port not in (None, 443) else [host, f"{host}:443"]
+    allowed_hosts = issuer_allowed_hosts(oauth.config.issuer)
     manager = StreamableHTTPSessionManager(
         app=_mcp_server(build_semantic(client)),
         json_response=True,
@@ -339,7 +363,8 @@ class _DropLibraryRecords(logging.Filter):
         if record.name == _SERVER_ERRORS and record.levelno >= logging.ERROR:
             if record.exc_info:
                 kind = record.exc_info[0].__name__ if record.exc_info[0] else "Exception"
-                record.msg = f"{record.getMessage().splitlines()[0]} [{kind}]"
+                lines = record.getMessage().splitlines()
+                record.msg = f"{lines[0] if lines else ''} [{kind}]".lstrip()
                 record.args = ()
                 record.exc_info = None
                 record.exc_text = None

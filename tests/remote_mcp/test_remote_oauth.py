@@ -827,17 +827,26 @@ def test_concurrent_code_exchange_issues_one_pair(rig):
         "code_verifier": [verifier],
     }
 
-    def attempt(server: AuthorizationServer) -> str:
+    issued: list[dict[str, object]] = []
+
+    def attempt_and_keep(server: AuthorizationServer) -> str:
         try:
-            server.exchange_authenticated(form, rig.client_id)
+            issued.append(server.exchange_authenticated(form, rig.client_id))
             return "issued"
         except OAuthError as exc:
             return exc.error
 
     with ThreadPoolExecutor(4) as pool:
-        outcomes = list(pool.map(attempt, servers))
+        outcomes = list(pool.map(attempt_and_keep, servers))
     assert outcomes.count("issued") == 1
     assert set(outcomes) == {"issued", "invalid_grant"}
+    # Every losing attempt is a replay of a used code, which revokes the family: the one
+    # issued pair ends revoked (OAuth 2.1 §4.1.3), whatever order the attempts ran in.
+    (pair,) = issued
+    assert _live_refresh_tokens(rig) == 0
+    with pytest.raises(OAuthError):
+        rig.server.verify_access_token(str(pair["access_token"]))
+    assert _refresh(rig, str(pair["refresh_token"])).status_code == 400
 
 
 def test_unexpected_server_error_logs_no_secret(rig, caplog, monkeypatch):
@@ -872,3 +881,107 @@ def test_grace_retry_after_successor_was_used_revokes_the_family(rig):
     assert _refresh(rig, second["refresh_token"]).status_code == 400
     with pytest.raises(OAuthError):
         rig.server.verify_access_token(second["access_token"])
+
+
+def test_removed_grant_revokes_family_and_restore_does_not_revive(rig):
+    tokens = _tokens(rig)
+    saved = rig.grant_path.read_bytes()
+    rig.grant_path.unlink()  # rollback by removal (ADR-0070 §4)
+    refused = _refresh(rig, tokens["refresh_token"])
+    assert (refused.status_code, refused.json()["error"]) == (400, "invalid_grant")
+    with pytest.raises(OAuthError):
+        rig.server.verify_access_token(tokens["access_token"])
+    # Restoring the very same grant file does not bring the old tokens back.
+    fd = os.open(rig.grant_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "wb") as handle:
+        handle.write(saved)
+    assert load_grant(rig.grant_path).grant_id
+    with pytest.raises(OAuthError):
+        rig.server.verify_access_token(tokens["access_token"])
+    assert _refresh(rig, tokens["refresh_token"]).status_code == 400
+    assert _live_refresh_tokens(rig) == 0
+
+
+def test_removed_grant_revokes_access_token_family_without_refresh(rig):
+    tokens = _tokens(rig)
+    saved = rig.grant_path.read_bytes()
+    rig.grant_path.unlink()
+    with pytest.raises(OAuthError):
+        rig.server.verify_access_token(tokens["access_token"])
+    fd = os.open(rig.grant_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "wb") as handle:
+        handle.write(saved)
+    with pytest.raises(OAuthError):
+        rig.server.verify_access_token(tokens["access_token"])
+    assert _refresh(rig, tokens["refresh_token"]).status_code == 400
+
+
+def test_missing_grant_directory_stays_transient(tmp_path):
+    from app.remote_mcp.grant import GrantRemoved
+
+    with pytest.raises(GrantRefused) as excinfo:
+        load_grant(tmp_path / "unmounted" / "grant.json")
+    assert not isinstance(excinfo.value, GrantRemoved)
+    assert excinfo.value.status_code == 503
+
+
+def test_late_code_replay_revokes_family(rig):
+    verifier, challenge = _pkce()
+    code = _code(rig, challenge)
+    first = _exchange(rig, code, verifier).json()
+    # Well past the access-token lifetime, inside the refresh lifetime; a write prunes.
+    rig.clock.advance(2 * 3600)
+    second = _refresh(rig, first["refresh_token"])
+    assert second.status_code == 200
+    rig.clock.advance(5 * 24 * 3600)
+    _tokens(rig)  # another exchange runs prune
+    replay = _exchange(rig, code, verifier)
+    assert (replay.status_code, replay.json()["error"]) == (400, "invalid_grant")
+    assert _refresh(rig, second.json()["refresh_token"]).status_code == 400
+
+
+def test_store_refuses_when_wal_not_enabled(tmp_path, monkeypatch):
+    from app.remote_mcp import oauth as oauth_module
+
+    monkeypatch.setattr(oauth_module.time, "sleep", lambda _seconds: None)
+    store = tmp_path / "store" / "oauth.sqlite3"
+    store.parent.mkdir(mode=0o700)
+    holder = sqlite3.connect(store)
+    try:
+        holder.execute("CREATE TABLE hold (x INTEGER)")
+        holder.execute("BEGIN EXCLUSIVE")  # another connection holds the store
+        with pytest.raises(OSError, match="WAL"):
+            oauth_module.OAuthStore(store)
+    finally:
+        holder.rollback()
+        holder.close()
+    # Once released, the store starts in WAL mode.
+    oauth_module.OAuthStore(store)
+    db = sqlite3.connect(store)
+    try:
+        assert db.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
+    finally:
+        db.close()
+
+
+def test_existing_store_is_hardened_at_startup(tmp_path):
+    from app.remote_mcp.oauth import OAuthStore
+
+    folder = tmp_path / "store"
+    folder.mkdir(mode=0o755)
+    os.chmod(folder, 0o755)
+    store = folder / "oauth.sqlite3"
+    OAuthStore(store)
+    db = sqlite3.connect(store)
+    db.execute("CREATE TABLE IF NOT EXISTS touch (x INTEGER)")
+    db.commit()  # leaves -wal/-shm side files behind while open
+    try:
+        for item in folder.iterdir():
+            os.chmod(item, 0o644)
+        os.chmod(folder, 0o755)
+        OAuthStore(store)  # an upgraded or hand-made store with loose modes
+        assert folder.stat().st_mode & 0o077 == 0
+        for item in folder.iterdir():
+            assert item.stat().st_mode & 0o077 == 0, item.name
+    finally:
+        db.close()
