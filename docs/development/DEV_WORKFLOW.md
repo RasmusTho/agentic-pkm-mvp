@@ -308,8 +308,10 @@ Follow **Open sandbox Canvas** to <https://builder-system.tailcfb3a1.ts.net:9444
 one admitted conversation for bounded read-only or scratch work. New chat creation remains disabled.
 The owner controller uses the provisioned `codex_home` or `claude_env_file` for the chosen engine.
 For catalog selections, owner readiness and Canvas access both require model proof from the same
-initialized native session. An unavailable subscription, catalog or native readback blocks readiness. The installed owner
-image and controller require separate qualification before these source changes take effect.
+initialized native session. An unavailable subscription, catalog or native readback blocks readiness.
+The BOB-1 owner launcher pins the qualified Linux worker with Codex ACP 2.12.1, native Codex
+0.172.0 and Claude ACP 0.99.1. Install and qualify the owner controller and its image between
+reconciled runs, and retain the prior installed release and image for recovery.
 
 Within a live sandbox conversation, **Stop** interrupts it; a subsequent message can continue it.
 That UI state does not prove native descendants stopped. For a verified contained stop, return to

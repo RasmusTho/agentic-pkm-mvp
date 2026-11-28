@@ -89,7 +89,7 @@ def test_start_producer_uses_the_qualified_native_configuration(monkeypatch):
     calls = []
     monkeypatch.setattr(owner.subprocess, "run", lambda args, **kwargs: calls.append(args) or SimpleNamespace(returncode=0, stdout="{}"))
     owner._controller({"runner": "/frozen", "root": "/workspaces", "sandbox_epic": 6630}, "openhands-start")
-    assert "epic-worker@sha256:3c3c2472" in calls[0][2]
+    assert "epic-worker@sha256:f6bcab26f4c4611b9bc9e65ad4b933eae7453997650df45fa80be62afc2ed830" in calls[0][2]
     assert "epicws-6615-egress-20261114" in calls[0][2]
     assert "range(18840,18848)" in calls[0][2]
 

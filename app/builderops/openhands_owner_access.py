@@ -26,7 +26,7 @@ def _controller(config: dict[str, Any], *args: str) -> dict[str, Any]:
         "from app.builderops import epic_workspace as e;"
         "from functools import partial;"
         "e.start_openhands_worker=partial(e.start_openhands_worker,"
-        "image='epic-worker@sha256:3c3c2472b35ea3ccb0df57df7cc9d2303f582dcb2987b259124c9df946d56644',"
+        "image='epic-worker@sha256:f6bcab26f4c4611b9bc9e65ad4b933eae7453997650df45fa80be62afc2ed830',"
         "network='epicws-6615-egress-20261114');"
         "e.OPENHANDS_PORT_RANGE=range(18840,18848);raise SystemExit(e.main())"
     )
