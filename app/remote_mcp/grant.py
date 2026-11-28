@@ -70,7 +70,9 @@ def _digest(credential: str) -> str:
 def read_owner_only(path: Path) -> str:
     """Read the grant without following a symlink; refuse a file others can read or write."""
 
-    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    # O_NONBLOCK: opening a FIFO (or device) must not wait for a writer; the fstat check
+    # below refuses it before any read.
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0))
     with os.fdopen(fd, "r", encoding="utf-8") as handle:
         info = os.fstat(handle.fileno())
         if not stat.S_ISREG(info.st_mode):
