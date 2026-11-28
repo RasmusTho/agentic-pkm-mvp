@@ -110,6 +110,21 @@ class PrincipalPreflightError(RegistryError):
         self.provisioning_action = provisioning_action
 
 
+class PrincipalSubjectUnboundError(PrincipalPreflightError):
+    """A server-derived subject is not bound to the delegated role.
+
+    Carries the subject so a caller can tell an unbound *addable* subject (an operator binding
+    step, ADR-0070) from a stale selection, without exposing anything about the record.
+    """
+
+    def __init__(self, subject: AuthSubject, *, provisioning_action: str) -> None:
+        super().__init__(
+            f"subject {subject} is not bound to the local delegated role",
+            provisioning_action=provisioning_action,
+        )
+        self.subject = subject
+
+
 class PrincipalFloorNotRecordedError(CapabilityNotReadyError):
     """A durable role write was attempted before the minimum-runtime principal floor."""
 
@@ -225,25 +240,47 @@ class LocalOperatorPrincipalRecord:
     updated_at: float
     additional_roles: tuple[AdditionalRole, ...] = ()
 
+    @property
+    def posture_subjects(self) -> tuple[AuthSubject, ...]:
+        """The deployment-posture subjects, without governed additions such as remote MCP."""
+
+        return tuple(subject for subject in self.subjects if subject not in ADDABLE_SUBJECTS)
+
+    @property
+    def added_subjects(self) -> tuple[AuthSubject, ...]:
+        return tuple(subject for subject in self.subjects if subject in ADDABLE_SUBJECTS)
+
     def as_payload(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "schema": self.schema,
             "revision": self.revision,
             "local_operator_role_id": self.local_operator_role_id,
-            "subjects": sorted(self.subjects),
+            # Posture subjects only: an image older than #6684 rejects an unknown subject in
+            # this list and would fail closed for every governed request after a rollback.
+            "subjects": sorted(self.posture_subjects),
             "credential_fingerprint": self.credential_fingerprint,
             "migration_provenance": self.migration_provenance,
             "created_at": self.created_at,
             "updated_at": self.updated_at,
             "additional_roles": [role.as_payload() for role in self.additional_roles],
         }
+        if self.added_subjects:
+            # Governed additions live in their own key. An older image ignores it, so after a
+            # rollback the remote subject is simply unbound (fail closed for remote only), and
+            # a write by that image drops it; re-bind with ``principal-add-subject``.
+            payload["added_subjects"] = sorted(self.added_subjects)
+        return payload
 
     def principal_for(self, subject: AuthSubject) -> PrincipalContext:
         if subject not in self.subjects:
-            raise PrincipalPreflightError(
-                f"subject {subject} is not bound to the local delegated role",
-                provisioning_action="run principal bootstrap for this deployment posture",
-            )
+            if subject in ADDABLE_SUBJECTS:
+                action = (
+                    "bind it with `python -m app.instance.runtime principal-add-subject "
+                    f"--subject {subject} --registry-path <path>`"
+                )
+            else:
+                action = "run principal bootstrap for this deployment posture"
+            raise PrincipalSubjectUnboundError(subject, provisioning_action=action)
         return PrincipalContext(
             principal_id=self.local_operator_role_id,
             principal_kind="delegated_operator_role",
@@ -534,9 +571,12 @@ class LocalOperatorPrincipalStore:
                     if credential
                     else existing.credential_fingerprint is None
                 )
+                # Governed additions (``add_subject``) are not posture: a bootstrap re-run
+                # compares posture subjects only, so it stays idempotent once remote MCP is
+                # bound, and keeps the additions.
                 if (
                     credential_matches
-                    and existing.subjects == normalized
+                    and existing.posture_subjects == normalized
                     and existing.migration_provenance == migration_provenance
                 ):
                     return existing
@@ -900,9 +940,15 @@ def _parse_record(payload: Mapping[str, Any]) -> LocalOperatorPrincipalRecord:
             provisioning_action="restore the principal record from backup, then re-run preflight",
         )
     raw_subjects = payload["subjects"]
-    if not isinstance(raw_subjects, list):
+    raw_added = payload.get("added_subjects", [])
+    if not isinstance(raw_subjects, list) or not isinstance(raw_added, list):
         raise PrincipalPreflightError(
             "principal record subjects are invalid",
+            provisioning_action="restore the principal record from backup, then re-run preflight",
+        )
+    if not set(raw_added) <= set(ADDABLE_SUBJECTS):
+        raise PrincipalPreflightError(
+            "principal record added subjects are invalid",
             provisioning_action="restore the principal record from backup, then re-run preflight",
         )
     fingerprint = payload.get("credential_fingerprint")
@@ -930,7 +976,9 @@ def _parse_record(payload: Mapping[str, Any]) -> LocalOperatorPrincipalRecord:
         schema=LOCAL_OPERATOR_PRINCIPAL_SCHEMA,
         revision=revision,
         local_operator_role_id=role_id,
-        subjects=_normalize_subjects(tuple(raw_subjects)),
+        # A record written by #6684 itself kept the addition in ``subjects``; both forms parse,
+        # and the next write moves it to ``added_subjects``.
+        subjects=_normalize_subjects((*raw_subjects, *raw_added)),
         credential_fingerprint=fingerprint,
         migration_provenance=str(payload["migration_provenance"]),
         created_at=float(payload["created_at"]),
@@ -1000,6 +1048,7 @@ def preflight_auth_posture(posture: AuthPosture) -> tuple[AuthSubject, ...]:
 
 __all__ = [
     "ADDABLE_SUBJECTS",
+    "PrincipalSubjectUnboundError",
     "ALL_SUBJECTS",
     "LOCAL_OPERATOR_PRINCIPAL_SCHEMA",
     "MIGRATION_PROVENANCES",

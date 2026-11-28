@@ -114,3 +114,29 @@ def test_active_registry_rejects_mismatched_binding_id(
         RegistryError, match="outbox binding does not match the configured scalar root"
     ):
         resolve_scalar_binding_runtime(requested_binding_id="binding-mismatch")
+
+
+def test_binding_effect_label_ignores_remote_subject(tmp_path: Path, monkeypatch) -> None:
+    from app.governance import binding_authority
+    from app.instance import scalar_binding_runtime
+    from app.instance.runtime import open_local_operator_principal_store
+
+    from tests.api.test_multi_vault_governed_writes import setup_capture
+
+    runtime, first, _other, _local, _carrier = setup_capture(tmp_path, monkeypatch)
+    store = open_local_operator_principal_store(runtime.layout.registry_path)
+    store.add_subject("remote_mcp_grant", _capability=STORAGE_MUTATION_CAPABILITY)
+    assert sorted(store.require().subjects)[0] == "remote_mcp_grant"  # sorts first
+
+    seen: list[str] = []
+    original = binding_authority.RegistryBindingAuthorizer.authorize
+
+    def recording(self, request):
+        seen.append(request.principal.subject)
+        return original(self, request)
+
+    monkeypatch.setattr(binding_authority.RegistryBindingAuthorizer, "authorize", recording)
+    scalar_binding_runtime._authorize_binding(
+        runtime.registry.load(), first.vault_binding_id, runtime.layout.registry_path
+    )
+    assert seen and seen[0] != "remote_mcp_grant"

@@ -362,3 +362,12 @@ def test_principal_revoke_subject_revokes_remote_subject(tmp_path, monkeypatch):
             )
         assert code == expected, buffer.getvalue()
     assert _capture(remote, credential, "Rebound").status_code == 200
+
+
+def test_unbound_remote_subject_is_typed_refusal_not_401(tmp_path, monkeypatch):
+    _runtime, first, other, _local, _carrier = setup_capture(tmp_path, monkeypatch)
+    remote, _path, credential = _remote(tmp_path, other.vault_binding_id, bind=False)
+    refused = _capture(remote, credential, "Unbound typed")
+    assert refused.status_code == 403, refused.text
+    assert refused.json()["detail"].startswith("remote_subject_unbound")
+    assert "Unbound typed" not in _inbox(first) + _inbox(other)
