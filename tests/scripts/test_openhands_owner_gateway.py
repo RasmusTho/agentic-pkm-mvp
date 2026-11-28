@@ -345,7 +345,7 @@ def test_missing_identity_configuration_refuses():
 def _fake_sandbox_controller(tmp_path):
     # The gateway launches the real controller checks in a child. Substitute only the
     # controller's local state and external auth/endpoint effects.
-    (tmp_path / "sitecustomize.py").write_text('''import contextlib,json,os
+    (tmp_path / "sitecustomize.py").write_text('''import contextlib,json,os,time
 from pathlib import Path
 from app.builderops import epic_workspace as e
 
@@ -371,6 +371,9 @@ def http(method,port,key,path,body,timeout):
 def endpoint(l,*args):
  (l.root/'holder.pid').write_text(str(os.getpid()))
  with (l.root/'holders.log').open('a') as history: history.write(f'{os.getpid()}\\n')
+ if (l.root/'pause-verification').exists():
+  (l.root/'verification-waiting').write_text(str(os.getpid()))
+  while (l.root/'pause-verification').exists(): time.sleep(.02)
  yield 18840,'synthetic-private-key'
 e._load_state=load
 e._http=http
@@ -483,3 +486,62 @@ assert.equal(pids().length,3);
 """
     subprocess.run([node, "--input-type=module", "-e", code], check=True, timeout=12, capture_output=True,
                    env={**os.environ, "PYTHONPATH": fixture_path})
+
+
+@pytest.mark.parametrize("disconnect", ["fin", "reset"])
+def test_disconnected_canvas_upgrade_releases_inflight_endpoint_check(tmp_path, disconnect):
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("Node is required")
+    script, fixture_path = _fake_sandbox_controller(tmp_path)
+    cid = "12345678-1234-1234-1234-123456789abc"
+    (tmp_path / "state.json").write_text(json.dumps({"session": "original", "issue_mappings": {"6630": {
+        "worker": "owner-sandbox", "conversation": {"id": cid, "engine": "codex", "model": "gpt-6.2-sol",
+        "effort": "high", "status": "created", "selection_policy": "catalog", "selection_proof": {
+            "conversation_id": cid, "engine": "codex", "model": "gpt-6.2-sol", "effort": "high",
+            "session_id": "original"}}}}}))
+    (tmp_path / "pause-verification").touch()
+    config = {"sandbox": True, "runner": str(tmp_path), "root": str(tmp_path), "sandboxEpic": 6630,
+              "port": 0, "conversationId": cid, "ownerLogin": "owner@example.test",
+              "publicOrigin": "https://owner.example:9444", "backend": "http://127.0.0.1:18840/",
+              "canvas": "http://127.0.0.1:18821/"}
+    code = "import {endpoint, start} from " + json.dumps(script.as_uri()) + ";\n"
+    code += "const config=" + json.dumps(config) + ";\n"
+    code += "const disconnect=" + json.dumps(disconnect) + ";\n"
+    code += r"""
+import assert from 'node:assert/strict';
+import { once } from 'node:events';
+import { createConnection } from 'node:net';
+import { existsSync, readFileSync, unlinkSync } from 'node:fs';
+import { setTimeout as delay } from 'node:timers/promises';
+const marker = config.root+'/verification-waiting';
+const server = start(config);
+await once(server,'listening');
+const client = createConnection(server.address().port,'127.0.0.1');
+await once(client,'connect');
+client.write(`GET /sockets/events/${config.conversationId} HTTP/1.1\r\n`
+  + 'Host: owner.example:9444\r\nOrigin: https://owner.example:9444\r\n'
+  + 'Tailscale-User-Login: owner@example.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n');
+for (let i=0; i<100 && !existsSync(marker); i++) await delay(20);
+assert.ok(existsSync(marker),'the endpoint check must be in flight');
+const abandoned = Number(readFileSync(marker,'utf8'));
+const closed = once(client,'close');
+if (disconnect === 'reset') client.resetAndDestroy();
+else client.end();
+await Promise.race([closed, delay(2000).then(()=>{throw Error('upgrade was left half-open');})]);
+for (let i=0; i<100; i++) {
+  try { process.kill(abandoned,0); } catch (error) { if (error.code==='ESRCH') break; throw error; }
+  await delay(20);
+}
+assert.throws(()=>process.kill(abandoned,0), {code:'ESRCH'});
+unlinkSync(config.root+'/pause-verification');
+const next = await endpoint(config);
+assert.notEqual(Number(readFileSync(config.root+'/holder.pid','utf8')),abandoned);
+next.release();
+server.close();
+"""
+    try:
+        subprocess.run([node, "--input-type=module", "-e", code], check=True, timeout=12, capture_output=True,
+                       env={**os.environ, "PYTHONPATH": fixture_path})
+    finally:
+        (tmp_path / "pause-verification").unlink(missing_ok=True)

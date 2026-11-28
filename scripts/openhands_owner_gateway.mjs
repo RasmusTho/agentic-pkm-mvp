@@ -61,10 +61,14 @@ export async function endpoint(config, signal) {
   if (!config.sandbox) return {config, release:()=>{}};
   let batch = pendingNativeChecks.get(config);
   if (!batch) {
-    batch = {clients:0, holder:null, lost:false, lossHandlers:new Set()};
+    batch = {clients:0, holder:null, lost:false, lossHandlers:new Set(), cancel:new AbortController()};
+    const seal = () => {
+      if (pendingNativeChecks.get(config) === batch) pendingNativeChecks.delete(config);
+    };
+    batch.seal = seal;
     pendingNativeChecks.set(config, batch);
-    batch.ready = holdNativeEndpoint(config, () => batch.clients > 0).then(holder => {
-      pendingNativeChecks.delete(config);
+    batch.ready = holdNativeEndpoint(config, batch.cancel.signal).then(holder => {
+      seal();
       batch.holder = holder;
       holder.onLost(() => {
         batch.lost = true;
@@ -73,7 +77,7 @@ export async function endpoint(config, signal) {
       if (!batch.clients) holder.release();
       return holder;
     }, error => {
-      pendingNativeChecks.delete(config);
+      seal();
       throw error;
     });
   }
@@ -85,7 +89,10 @@ export async function endpoint(config, signal) {
       released = true;
       signal?.removeEventListener('abort', onAbort);
       batch.lossHandlers.delete(notifyLoss);
-      if (!--batch.clients) batch.holder?.release();
+      if (!--batch.clients) {
+        if (batch.holder) batch.holder.release();
+        else { batch.seal(); batch.cancel.abort(); }
+      }
     };
     const onAbort = () => { release(); reject(Error('client disconnected')); };
     signal?.addEventListener('abort', onAbort, {once:true});
@@ -100,12 +107,12 @@ export async function endpoint(config, signal) {
   });
 }
 
-async function holdNativeEndpoint(config, hasClients) {
+async function holdNativeEndpoint(config, signal) {
   const previous = nativeEndpointQueue;
   let unlock;
   nativeEndpointQueue = new Promise(resolve=>{unlock=resolve;});
   await previous;
-  if (!hasClients()) { unlock(); throw Error('client disconnected'); }
+  if (signal.aborted) { unlock(); throw Error('client disconnected'); }
   const code = `import sys,json
 from pathlib import Path
 sys.path.insert(0,sys.argv[1])
@@ -136,6 +143,8 @@ with e._endpoint_session(l,'owner-sandbox',int(sys.argv[3]),m,e.subprocess.run) 
   return new Promise((resolve,reject) => {
     const child=spawn('python3',['-c',code,config.runner,config.root,String(config.sandboxEpic)],{stdio:['pipe','pipe','ignore']});
     let buffer='', settled=false, released=false, lost=false, onLost=()=>{};
+    const abort = () => child.kill();
+    signal.addEventListener('abort', abort, {once:true});
     const timer=setTimeout(()=>{child.kill();if(!settled){settled=true;reject(Error('sandbox busy'));}},10000);
     child.stdout.on('data',chunk=>{
       buffer+=chunk.toString();
@@ -152,8 +161,13 @@ with e._endpoint_session(l,'owner-sandbox',int(sys.argv[3]),m,e.subprocess.run) 
       }
     });
     child.stdin.on('error',()=>{});
-    child.on('error',()=>{unlock();clearTimeout(timer);if(!settled){settled=true;reject(Error('sandbox unavailable'));}});
-    child.on('close',()=>{unlock();clearTimeout(timer);if(!released){lost=true;onLost();}if(!settled){settled=true;reject(Error('sandbox unavailable'));}});
+    child.on('error',()=>{if(!settled){settled=true;reject(Error('sandbox unavailable'));}});
+    child.on('close',()=>{
+      signal.removeEventListener('abort', abort);
+      unlock();clearTimeout(timer);
+      if(!released){lost=true;onLost();}
+      if(!settled){settled=true;reject(Error('sandbox unavailable'));}
+    });
   });
 }
 
@@ -227,6 +241,9 @@ export function start(config) {
     } catch { binding.release(); if (!res.headersSent) res.writeHead(503); res.end('Owner service unavailable'); }
   });
   server.on('upgrade', async (req, socket, head) => {
+    // An upgraded socket can stay half-open after the browser sends FIN.
+    socket.once('end', () => socket.destroy());
+    socket.on('error', () => socket.destroy());
     let path, current, binding;
     try { path = new URL(req.url, config.publicOrigin).pathname; } catch { socket.destroy(); return; }
     if (!admitted(req, config, true)) { socket.destroy(); return; }
