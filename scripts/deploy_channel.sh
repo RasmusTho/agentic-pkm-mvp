@@ -1189,9 +1189,33 @@ retire_scalar_rollback_services() {
   done
 }
 
+retire_remote_mcp_services() {
+  # ADR-0070 remote MCP (#6692): the opt-in remote services are not part of the managed stack,
+  # but the ingress writes captures with the API's authority. Every deploy, rollback or restart
+  # removes them first, so none keeps running on an old image past a migration or fence; the
+  # operator re-renders and restarts them afterwards (DEPLOYMENT_AND_ENVIRONMENTS.md).
+  local service container_ids cid rc=0
+  for service in remote-mcp remote-consent remote-ingress remote-admin; do
+    container_ids="$(
+      docker ps -aq \
+        --filter "label=com.docker.compose.project=${compose_project}" \
+        --filter "label=com.docker.compose.service=${service}"
+    )" || rc=$?
+    if [ "${rc}" -ne 0 ]; then
+      echo "remote MCP retirement: ${service} lookup failed" >&2
+      return "${rc}"
+    fi
+    while IFS= read -r cid; do
+      [ -n "${cid}" ] || continue
+      docker rm -f "${cid}" >/dev/null || return $?
+    done <<<"${container_ids}"
+  done
+}
+
 recreate_channel_services() {
   local rc=0
   local -a runtime_services=(api worker watcher)
+  retire_remote_mcp_services || return $?
   if [ "$(_deploy_channel_pin_activation_scope "${pin_file}" "${channel}")" = text-capture ]; then
     compose stop worker watcher heimdal-capture-watch || return $?
     compose up -d --force-recreate --no-deps api || return $?

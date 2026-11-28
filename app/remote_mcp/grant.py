@@ -191,18 +191,35 @@ def main(argv: Sequence[str] | None = None) -> int:
     issue.add_argument("--vault-binding-id", required=True)
     issue.add_argument("--tool", action="append", dest="tools", required=True)
     issue.add_argument("--days", type=int, default=30)
+    issue.add_argument(
+        "--credential-out",
+        type=Path,
+        help="new owner-only (0600) file for the credential; it is then not printed",
+    )
     revoke = sub.add_parser("revoke", help="revoke the grant (authoritative kill)")
     revoke.add_argument("--path", type=Path, required=True)
     args = parser.parse_args(argv)
     try:
         if args.command == "issue":
+            out = args.credential_out
+            if out is not None and (out.exists() or out.is_symlink()):
+                raise ValueError("--credential-out must not exist")
             grant, credential = issue_grant(
                 args.path, vault_binding_id=args.vault_binding_id, tools=args.tools, days=args.days
             )
-            print(json.dumps({"grant_id": grant.grant_id, "credential": credential}))
+            if out is None:
+                print(json.dumps({"grant_id": grant.grant_id, "credential": credential}))
+            else:
+                # The credential never reaches stdout (or a container log): create-only, 0600.
+                fd = os.open(
+                    out, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600
+                )
+                with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                    handle.write(credential + "\n")
+                print(json.dumps({"grant_id": grant.grant_id, "credential_file": str(out)}))
         else:
             print(json.dumps({"grant_id": revoke_grant(args.path).grant_id, "revoked": True}))
-    except (ValueError, GrantRefused) as exc:
+    except (OSError, ValueError, GrantRefused) as exc:
         print(f"refused: {exc}", file=sys.stderr)
         return 2
     return 0
