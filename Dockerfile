@@ -30,7 +30,9 @@ RUN pip install --no-cache-dir -r requirements-tts.txt
 # in-repo v1 semantic layer lazily, so core Mimer never depends on them, but the three remote
 # processes must run from this same immutable image. The sidecar's own lock pins the SDK.
 COPY mimer-mcp-sidecar/ ./mimer-mcp-sidecar/
-RUN pip install --no-cache-dir -r mimer-mcp-sidecar/requirements.txt ./mimer-mcp-sidecar \
+# Same two steps as CI: the pinned lock first, then the package itself without resolving more.
+RUN pip install --no-cache-dir --requirement mimer-mcp-sidecar/requirements.txt \
+  && pip install --no-cache-dir --no-deps ./mimer-mcp-sidecar \
   && rm -rf ./mimer-mcp-sidecar
 
 

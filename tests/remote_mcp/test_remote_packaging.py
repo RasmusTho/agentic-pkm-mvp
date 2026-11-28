@@ -90,10 +90,8 @@ def _dockerfile_builder() -> str:
 def test_image_requirements_include_mcp_sdk_and_sidecar():
     builder = _dockerfile_builder()
     assert re.search(r"^COPY mimer-mcp-sidecar/ \./mimer-mcp-sidecar/$", builder, re.M)
-    assert re.search(
-        r"pip install --no-cache-dir -r mimer-mcp-sidecar/requirements\.txt \./mimer-mcp-sidecar",
-        builder,
-    )
+    assert "pip install --no-cache-dir --requirement mimer-mcp-sidecar/requirements.txt" in builder
+    assert "pip install --no-cache-dir --no-deps ./mimer-mcp-sidecar" in builder
     lock = (REPO / "mimer-mcp-sidecar" / "requirements.txt").read_text(encoding="utf-8")
     assert re.search(r"^mcp==\d", lock, re.M), "the SDK must be pinned by the sidecar lock"
     ignored = {
