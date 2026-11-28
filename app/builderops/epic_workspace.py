@@ -3936,12 +3936,17 @@ def _start_conversation_locked(
     def finish(value: dict[str, Any]) -> bool:
         def updater(current: dict[str, Any]) -> dict[str, Any]:
             entry = _worker_mapping(current, worker)
-            if _same_assignment(entry, mapping) and (expected_owner_binding is None or all(
-                    entry.get(field) == bound for field, bound in expected_owner_binding.items())):
+            if (not _same_assignment(entry, mapping)
+                    or entry["conversation"].get("operation_id") != operation_id):
+                value["status"] = "unknown"
+            elif expected_owner_binding is not None and any(
+                    entry.get(field) != bound for field, bound in expected_owner_binding.items()):
+                # Preserve the exact reservation without accepting the old owner's result.
+                value["status"] = "unknown"
+                entry["conversation"] = {**entry["conversation"], "status": "unknown"}
+            else:
                 entry["conversation"] = value
                 _complete_engine_handoff(entry, value)
-            else:
-                value["status"] = "unknown"
             return current
         epic_run_state.update_epic_run_state(layout.run_id, root=layout.run_state_dir, updater=updater,
                                              expected_epic_issue_number=layout.epic)
