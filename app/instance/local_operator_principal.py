@@ -70,12 +70,20 @@ _ROLL_FORWARD_EXPORT_SCHEMA = f"{LOCAL_OPERATOR_PRINCIPAL_SCHEMA}.roll-forward-e
 SUBJECT_LOOPBACK: AuthSubject = "trusted_loopback"
 SUBJECT_COMPANION_PROXY: AuthSubject = "trusted_companion_proxy"
 SUBJECT_API_KEY: AuthSubject = "api_key_credential"
+#: ADR-0070: the remote MCP ingress subject. The host grant remains the authoritative kill;
+#: binding it here makes the role record a second governed control, like every other subject.
+SUBJECT_REMOTE_MCP_GRANT: AuthSubject = "remote_mcp_grant"
 
 ALL_SUBJECTS: tuple[AuthSubject, ...] = (
     SUBJECT_LOOPBACK,
     SUBJECT_COMPANION_PROXY,
     SUBJECT_API_KEY,
+    SUBJECT_REMOTE_MCP_GRANT,
 )
+
+#: Subjects the governed ``add_subject`` command may bind to an existing record. The others are
+#: deployment posture (bootstrap/cutover) or credential-bound (rotate-credential).
+ADDABLE_SUBJECTS: tuple[AuthSubject, ...] = (SUBJECT_REMOTE_MCP_GRANT,)
 
 PROVENANCE_EXISTING_CREDENTIAL = "existing_single_user_credential_migration"
 PROVENANCE_FRESH_BOOTSTRAP = "fresh_instance_bootstrap"
@@ -649,6 +657,46 @@ class LocalOperatorPrincipalStore:
             self._atomic_private_write(self.path, self._serialize(record.as_payload()))
             return record
 
+    def add_subject(
+        self,
+        subject: AuthSubject,
+        *,
+        _capability: Any = None,
+    ) -> LocalOperatorPrincipalRecord:
+        """Explicit governed posture change: atomically bind one addable subject."""
+
+        _require_storage_mutation_capability(_capability)
+        if subject not in ADDABLE_SUBJECTS:
+            raise PrincipalPreflightError(
+                f"subject {subject} cannot be added to an existing role",
+                provisioning_action=(
+                    "bind deployment subjects through principal bootstrap/cutover and the API "
+                    "key through principal-rotate-credential"
+                ),
+            )
+        with self._locked():
+            current = self.require()
+            if subject in current.subjects:
+                # A second bind would bump the revision for no change and invalidate any
+                # roll-forward export taken at the current revision.
+                raise PrincipalPreflightError(
+                    f"subject {subject} is already bound to the local delegated role",
+                    provisioning_action="nothing to do",
+                )
+            record = LocalOperatorPrincipalRecord(
+                schema=current.schema,
+                revision=current.revision + 1,
+                local_operator_role_id=current.local_operator_role_id,
+                subjects=_normalize_subjects((*current.subjects, subject)),
+                credential_fingerprint=current.credential_fingerprint,
+                migration_provenance=current.migration_provenance,
+                created_at=current.created_at,
+                updated_at=_now(),
+                additional_roles=current.additional_roles,
+            )
+            self._atomic_private_write(self.path, self._serialize(record.as_payload()))
+            return record
+
     def add_role(
         self,
         *,
@@ -951,6 +999,7 @@ def preflight_auth_posture(posture: AuthPosture) -> tuple[AuthSubject, ...]:
 
 
 __all__ = [
+    "ADDABLE_SUBJECTS",
     "ALL_SUBJECTS",
     "LOCAL_OPERATOR_PRINCIPAL_SCHEMA",
     "MIGRATION_PROVENANCES",

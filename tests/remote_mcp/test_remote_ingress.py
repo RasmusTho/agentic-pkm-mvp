@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+from contextlib import redirect_stdout
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -22,12 +24,27 @@ from app.remote_mcp.grant import (
     revoke_grant,
 )
 from app.api.remote_ingress import CREDENTIAL_HEADER, RemoteIngress
+from app.instance.runtime import main as instance_runtime_main
+from app.instance.runtime import open_local_operator_principal_store
+from tests.helpers.instance_storage_capability import STORAGE_MUTATION_CAPABILITY
 from tests.api.test_multi_vault_governed_writes import setup_capture
 
 _CRED = CREDENTIAL_HEADER.decode()
 
 
-def _remote(tmp_path: Path, binding: str, tools=("mimer.health", "mimer.capture")):
+def _bind_remote_subject() -> None:
+    """Bind ``remote_mcp_grant`` to the role record, as the governed command does (#6684)."""
+
+    store = open_local_operator_principal_store(Path(os.environ["INSTANCE_VAULT_REGISTRY_PATH"]))
+    if SUBJECT_REMOTE_MCP_GRANT not in store.require().subjects:
+        store.add_subject(SUBJECT_REMOTE_MCP_GRANT, _capability=STORAGE_MUTATION_CAPABILITY)
+
+
+def _remote(
+    tmp_path: Path, binding: str, tools=("mimer.health", "mimer.capture"), *, bind: bool = True
+):
+    if bind:
+        _bind_remote_subject()
     grant_path = tmp_path / "remote-grant.json"
     _grant, credential = issue_grant(grant_path, vault_binding_id=binding, tools=tools, days=1)
     return TestClient(RemoteIngress(app, grant_path=grant_path)), grant_path, credential
@@ -283,3 +300,65 @@ def test_rejected_carriers_are_not_in_drop_list():
     from app.api import remote_ingress
 
     assert not remote_ingress._DROPPED_HEADERS & remote_ingress._CARRIER_HEADERS
+
+
+# --- #6684: the principal record governs the remote subject ---------------------------------
+
+
+def _capture(remote, credential: str, text: str):
+    return remote.post(
+        "/api/companion/capture/scoped", json={"text": text}, headers={_CRED: credential}
+    )
+
+
+def test_remote_subject_requires_principal_binding(tmp_path, monkeypatch):
+    _runtime, first, other, _local, _carrier = setup_capture(tmp_path, monkeypatch)
+    remote, _path, credential = _remote(tmp_path, other.vault_binding_id, bind=False)
+    refused = _capture(remote, credential, "Unbound note")
+    assert refused.status_code in (401, 403), refused.text
+    assert "Unbound note" not in _inbox(first) + _inbox(other)
+
+    _bind_remote_subject()
+    assert _capture(remote, credential, "Bound note").status_code == 200
+    assert "Bound note" in _inbox(other)
+
+
+def test_principal_revoke_subject_revokes_remote_subject(tmp_path, monkeypatch):
+    import io
+
+    runtime, _first, other, _local, _carrier = setup_capture(tmp_path, monkeypatch)
+    remote, _path, credential = _remote(tmp_path, other.vault_binding_id)
+    assert _capture(remote, credential, "Before revoke").status_code == 200
+
+    registry = str(runtime.layout.registry_path)
+    buffer = io.StringIO()
+    with redirect_stdout(buffer):
+        code = instance_runtime_main(
+            [
+                "principal-revoke-subject",
+                "--registry-path",
+                registry,
+                "--subject",
+                "remote_mcp_grant",
+            ]
+        )
+    assert code == 0, buffer.getvalue()
+    refused = _capture(remote, credential, "After revoke")
+    assert refused.status_code in (401, 403), refused.text
+    assert "After revoke" not in _inbox(other)
+
+    # Binding again goes through the governed add command; a second bind is refused.
+    for expected in (0, 1):
+        buffer = io.StringIO()
+        with redirect_stdout(buffer):
+            code = instance_runtime_main(
+                [
+                    "principal-add-subject",
+                    "--registry-path",
+                    registry,
+                    "--subject",
+                    "remote_mcp_grant",
+                ]
+            )
+        assert code == expected, buffer.getvalue()
+    assert _capture(remote, credential, "Rebound").status_code == 200

@@ -24,10 +24,12 @@ from fastapi.testclient import TestClient  # noqa: E402
 
 from app.api.app import app  # noqa: E402
 from app.api.remote_ingress import CREDENTIAL_HEADER, RemoteIngress  # noqa: E402
+from app.instance.runtime import open_local_operator_principal_store  # noqa: E402
 from app.remote_mcp import entrypoint  # noqa: E402
 from app.remote_mcp.grant import issue_grant, revoke_grant  # noqa: E402
 from app.remote_mcp.oauth import REDIRECT_URI, AuthorizationServer, provision  # noqa: E402
 from tests.api.test_multi_vault_governed_writes import setup_capture  # noqa: E402
+from tests.helpers.instance_storage_capability import STORAGE_MUTATION_CAPABILITY  # noqa: E402
 
 ISSUER = "https://mimer.example.ts.net"
 RESOURCE = f"{ISSUER}/mcp"
@@ -49,6 +51,9 @@ class Rig:
         _runtime, self.first, self.other, _local, self.carrier = setup_capture(
             tmp_path, monkeypatch
         )
+        # #6684: the role record must bind the remote subject.
+        store = open_local_operator_principal_store(_runtime.layout.registry_path)
+        store.add_subject("remote_mcp_grant", _capability=STORAGE_MUTATION_CAPABILITY)
         self.grant_path = tmp_path / "grant.json"
         _grant, self.credential = issue_grant(
             self.grant_path, vault_binding_id=self.other.vault_binding_id, tools=tools, days=1
