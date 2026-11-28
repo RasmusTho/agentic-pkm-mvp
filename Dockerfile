@@ -26,6 +26,15 @@ RUN pip install --no-cache-dir -r requirements.txt
 # so the Python 3.12 default image can carry the same TTS manifest everywhere.
 RUN pip install --no-cache-dir -r requirements-tts.txt
 
+# ADR-0070 remote MCP profile (#6692): the remote entrypoint imports the MCP SDK and the
+# in-repo v1 semantic layer lazily, so core Mimer never depends on them, but the three remote
+# processes must run from this same immutable image. The sidecar's own lock pins the SDK.
+COPY mimer-mcp-sidecar/ ./mimer-mcp-sidecar/
+# Same two steps as CI: the pinned lock first, then the package itself without resolving more.
+RUN pip install --no-cache-dir --requirement mimer-mcp-sidecar/requirements.txt \
+  && pip install --no-cache-dir --no-deps ./mimer-mcp-sidecar \
+  && rm -rf ./mimer-mcp-sidecar
+
 
 FROM mirror.gcr.io/library/python:3.12-slim@sha256:c3d81d25b3154142b0b42eb1e61300024426268edeb5b5a26dd7ddf64d9daf28 AS runtime
 
