@@ -30,7 +30,7 @@ from pathlib import Path
 from typing import Callable, Iterator, Mapping, Sequence
 from urllib.parse import unquote_plus, urlencode, urlsplit
 
-from app.remote_mcp.grant import GrantRefused, RemoteGrant, load_grant
+from app.remote_mcp.grant import GrantRefused, GrantRemoved, RemoteGrant, load_grant
 
 CONFIG_SCHEMA = "mimer_remote_oauth.v1"
 CONFIG_PATH_ENV = "MIMER_REMOTE_OAUTH_CONFIG"
@@ -207,8 +207,23 @@ CREATE INDEX IF NOT EXISTS tokens_family ON tokens(family_id);
 CREATE INDEX IF NOT EXISTS tokens_issued_from ON tokens(issued_from);
 """
 
-#: Codes are kept this long past expiry so a late replay still revokes its family.
+#: Unused codes are kept this long past expiry; they never produced a family.
 CODE_RETENTION_SECONDS = ACCESS_TTL_SECONDS
+#: Used codes are kept as long as the family they produced can live, so a late replay still
+#: revokes it (OAuth 2.1 §4.1.3). Refresh lifetimes are fixed from the code exchange.
+USED_CODE_RETENTION_SECONDS = REFRESH_TTL_SECONDS + CODE_TTL_SECONDS
+_WAL_ATTEMPTS = 5
+
+
+def _harden(path: Path, mode: int) -> None:
+    """Tighten an existing path this process owns to ``mode`` (never loosen, never chown)."""
+
+    try:
+        info = os.stat(path, follow_symlinks=False)
+    except FileNotFoundError:
+        return
+    if info.st_uid == os.getuid() and info.st_mode & 0o777 & ~mode:
+        os.chmod(path, mode)
 
 
 class OAuthStore:
@@ -219,16 +234,34 @@ class OAuthStore:
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         if not path.exists():
             os.close(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+        # A store written by an earlier build or by hand may be looser: tighten it before use.
         # SQLite creates its WAL and shared-memory files with the database file's mode, so
-        # the 0600 main file keeps them owner-only too.
+        # the 0600 main file keeps new side files owner-only; existing ones are tightened here.
+        _harden(path.parent, 0o700)
+        for item in (path, Path(f"{path}-wal"), Path(f"{path}-shm"), Path(f"{path}-journal")):
+            _harden(item, 0o600)
         db = sqlite3.connect(path, timeout=5)
         try:
-            # WAL lets token verification read while an exchange holds the write lock.
-            db.execute("PRAGMA journal_mode=WAL")
+            # WAL lets token verification read while an exchange holds the write lock. The
+            # switch silently stays in rollback mode while another connection holds the
+            # store, so the result is checked and the store refuses to start without WAL.
+            self._enable_wal(db)
             self._migrate(db)
             db.executescript(_SCHEMA_SQL)  # executescript manages its own commit
         finally:
             db.close()
+
+    @staticmethod
+    def _enable_wal(db: sqlite3.Connection) -> None:
+        for attempt in range(_WAL_ATTEMPTS):
+            try:
+                row = db.execute("PRAGMA journal_mode=WAL").fetchone()
+            except sqlite3.OperationalError:
+                row = None
+            if row is not None and str(row[0]).lower() == "wal":
+                return
+            time.sleep(0.05 * (attempt + 1))
+        raise OSError("OAuth store could not enable WAL journal mode")
 
     @staticmethod
     def _migrate(db: sqlite3.Connection) -> None:
@@ -275,7 +308,10 @@ class OAuthStore:
         db.execute(
             "DELETE FROM pending WHERE consumed = 1 OR created_at < ?", (now - PENDING_TTL_SECONDS,)
         )
-        db.execute("DELETE FROM codes WHERE expires_at < ?", (now - CODE_RETENTION_SECONDS,))
+        db.execute(
+            "DELETE FROM codes WHERE (used = 0 AND expires_at < ?) OR expires_at < ?",
+            (now - CODE_RETENTION_SECONDS, now - USED_CODE_RETENTION_SECONDS),
+        )
         # A pair never outlives the refresh token it came from, so an expired row is inert.
         db.execute("DELETE FROM tokens WHERE expires_at < ?", (now,))
 
@@ -348,6 +384,11 @@ class AuthorizationServer:
     def _live_grant(self, *, redirectable: bool = False) -> RemoteGrant:
         try:
             grant = load_grant(self.config.grant_path)
+        except GrantRemoved as exc:
+            # Rollback by removal ends the grant: callers revoke rather than wait it out.
+            raise OAuthError(
+                "access_denied", "remote grant removed", status=403, redirectable=redirectable
+            ) from exc
         except GrantRefused as exc:
             raise OAuthError(
                 "temporarily_unavailable",
@@ -761,6 +802,11 @@ class AuthorizationServer:
         try:
             grant = self._live_grant()
         except OAuthError as exc:
+            if isinstance(exc.__cause__, GrantRemoved):
+                # A removed grant ends this token's family, so restoring the same grant file
+                # later does not revive it. Only this rare path takes the write lock.
+                with self.store.transaction() as db:
+                    self.store.revoke_family(db, row["family_id"])
             raise OAuthError("invalid_token", "remote grant is not active", status=401) from exc
         if grant.grant_id != row["grant_id"]:
             raise OAuthError("invalid_token", "remote grant changed", status=401)

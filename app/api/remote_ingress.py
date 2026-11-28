@@ -22,6 +22,7 @@ import re
 from pathlib import Path
 from typing import Any, Sequence
 
+import anyio
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from app.remote_mcp.grant import GRANT_PATH_ENV, GrantRefused, RemoteGrant, admit
@@ -152,16 +153,20 @@ class RemoteIngress:
 
     @staticmethod
     async def _lifespan(receive: Receive, send: Send) -> None:
-        """Answer the lifespan protocol without running the runtime's startup work.
+        """Answer the lifespan protocol without running the runtime's background work.
 
-        The main runtime process owns its background workers, settings compilation, index
-        preflight and cache warm-up. Running them again here would duplicate workers and race
-        on the compiled settings projection; the admitted routes read what that process wrote.
+        The main runtime process owns its background workers, index preflight and cache
+        warm-up; running them again here would duplicate workers. Settings are different: each
+        process compiles the selected vault's settings into its own projection, and a process
+        that never ingests serves whatever projection it finds. So the ingress ingests settings
+        at startup, as every runtime service does; later edits arrive through the
+        cross-process reload signal (``app/settings/runtime.py``).
         """
 
         while True:
             message = await receive()
             if message["type"] == "lifespan.startup":
+                await anyio.to_thread.run_sync(_ingest_settings_at_startup)
                 await send({"type": "lifespan.startup.complete"})
             elif message["type"] == "lifespan.shutdown":
                 await send({"type": "lifespan.shutdown.complete"})
@@ -206,6 +211,17 @@ def _replay(body: bytes) -> Receive:
         return {"type": "http.request", "body": body, "more_body": False}
 
     return receive
+
+
+def _ingest_settings_at_startup() -> None:
+    """Resolve vault-authored settings for this process; degrade, never fail startup."""
+
+    from app.settings.ingestion import ingest_settings
+
+    try:
+        ingest_settings(reason="remote_ingress_startup")
+    except Exception as exc:  # pragma: no cover - ingest already degrades on bad sources
+        _LOG.warning("remote_ingress op=settings_ingest outcome=failed kind=%s", type(exc).__name__)
 
 
 def build_ingress(grant_path: Path | None = None) -> RemoteIngress:
