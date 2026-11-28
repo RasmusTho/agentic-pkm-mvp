@@ -2964,6 +2964,64 @@ wrapper preserves upstream initialization but scrubs both password environment v
 `pg_ctl` and the final server exec. Repository evidence uses fake values/adapters and static Compose
 rendering. It does not establish installation, runtime operation, or live qualification.
 
+## Remote MCP profile operation
+
+ADR-0070 admits one separately enabled remote MCP profile (Claude custom connector over
+OAuth, published with Tailscale Funnel). It is **off by default**: no compose file in the
+repository defines a remote service, and turning Funnel on for any channel needs the owner's
+go-ahead at that time (ADR-0070 §6). This section is the operator procedure once that go-ahead
+exists; it never authorizes exposure by itself. Placeholders in `<angle brackets>` stand for
+host-local values that stay out of the repository (host, tailnet and public DNS names, ports,
+binding ids).
+
+**Packaging.** The app image carries the MCP SDK and `mimer-mcp-sidecar` (pinned by
+`mimer-mcp-sidecar/requirements.txt`), so all three remote processes run from the channel's own
+pinned image. `python -m app.remote_mcp.compose_overlay` renders them from the channel's
+*resolved* compose configuration, because the ingress must run with exactly the API's image,
+user, vault, database and secret environment:
+
+| Service | Process | Listener | Mounts from `<state-dir>` |
+| --- | --- | --- | --- |
+| `remote-ingress` | `app.api.remote_ingress` | Unix socket `run/ingress.sock` only | `grant/` (ro), `run/` |
+| `remote-mcp` | `app.remote_mcp.entrypoint` | host loopback `<public-port>` (Funnel backend) | `oauth/`, `grant/` (ro), `credential/` (ro), `run/` |
+| `remote-consent` | `app.remote_mcp.oauth_http --surface tailnet` | host loopback `<consent-port>` (Serve backend) | `oauth/`, `grant/` (ro) |
+
+`<state-dir>` is one absolute, owner-only (0700) host directory with the subdirectories `grant/`,
+`credential/`, `oauth/` and `run/`, owned by the API container's user. It is mounted at
+`/app/remote-mcp` in every remote service; the overlay refuses a relative path, privileged
+ports, or a stack that already defines a remote service. A missing directory fails closed.
+
+**Enable (DEV/TEST qualification, after the owner go-ahead).** Run from the channel's deploy
+working directory with the same compose files and project as the running stack:
+
+1. Resolve and render: `docker compose -p <project> <-f files> config --format json > <resolved.json>`,
+   then `python -m app.remote_mcp.compose_overlay <resolved.json> --state-dir <state-dir> --public-port <public-port> --consent-port <consent-port> > <remote.json>`.
+2. Grant (the authoritative kill switch, one vault binding, finite days):
+   `python -m app.remote_mcp.grant issue --path /app/remote-mcp/grant/remote-grant.json --vault-binding-id <binding-id> --tool mimer.health --tool mimer.capture --days <n>`
+   in a one-off `remote-mcp` container. The command prints the remote credential once; write it to
+   `credential/remote-credential` (0600) without echoing it to a log.
+3. OAuth client: `python -m app.remote_mcp.oauth provision --config /app/remote-mcp/oauth/oauth.json --handover-out /app/remote-mcp/oauth/handover --issuer https://<public-name> --resource https://<public-name>/mcp --authorization-origin https://<public-name>:8443 --owner-login <owner-tailnet-login> --store-path /app/remote-mcp/oauth/oauth.sqlite3 --grant-path /app/remote-mcp/grant/remote-grant.json`.
+   The owner moves the client id and secret from `handover` into the Claude connector and deletes the file.
+4. Bind the remote subject to the role record: `python -m app.instance.runtime principal-add-subject --subject remote_mcp_grant --registry-path <registry-path>` (re-running principal bootstrap afterwards stays idempotent).
+5. Start, ingress first: `docker compose -p <project> <-f files> -f <remote.json> up -d --no-deps remote-ingress`,
+   then `remote-mcp remote-consent` once `run/ingress.sock` exists.
+6. Map Tailscale on that host. Serve (tailnet only): `tailscale serve --bg --https=8443 http://127.0.0.1:<consent-port>`.
+   Funnel (public) maps only the MCP path, both discovery documents and the token endpoint:
+   `tailscale funnel --bg --set-path=<path> http://127.0.0.1:<public-port><path>` for each of `/mcp`,
+   `/.well-known/oauth-protected-resource`, `/.well-known/oauth-authorization-server` and `/oauth/token`.
+   No other mapping, no inbound firewall rule. The host must not be one where
+   `scripts/builderops/configure_tailnet_tls.sh` removes active Funnel.
+7. Check: the discovery documents answer through Funnel, `/mcp` without a token answers 401, and
+   `/oauth/authorize` is not reachable through Funnel.
+
+**Kill and rollback.** In order of authority: `python -m app.remote_mcp.grant revoke --path /app/remote-mcp/grant/remote-grant.json`
+(the next request fails; needs no provider cooperation); `python -m app.remote_mcp.oauth revoke-tokens --config /app/remote-mcp/oauth/oauth.json`;
+`tailscale funnel reset` and `tailscale serve reset` (or remove only the remote mappings);
+`docker compose ... -f <remote.json> rm -sf remote-mcp remote-consent remote-ingress`;
+`python -m app.instance.runtime principal-revoke-subject --subject remote_mcp_grant --registry-path <registry-path>`.
+Local v1 use, vault content and receipts are unaffected. An image older than #6691 reads the role
+record without the remote subject, so an image rollback needs no extra step.
+
 ## Promotion workflow binding
 
 The governed executor skills for this deploy procedure are `.codex/skills/prepare-promotion/SKILL.md`,
