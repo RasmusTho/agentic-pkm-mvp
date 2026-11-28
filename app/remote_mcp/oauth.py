@@ -246,7 +246,16 @@ class OAuthStore:
             # switch silently stays in rollback mode while another connection holds the
             # store, so the result is checked and the store refuses to start without WAL.
             self._enable_wal(db)
-            self._migrate(db)
+            # Bring a store written by the first #6668 slice to the current schema. Kept on
+            # this connection, opened here, so the durable-DDL gate sees it runs on SQLite.
+            codes = {row[1] for row in db.execute("PRAGMA table_info(codes)")}
+            if "state" in codes:
+                # Codes live 60 seconds and the column was never read: drop in-flight codes.
+                db.execute("DROP TABLE codes")
+            tokens = {row[1] for row in db.execute("PRAGMA table_info(tokens)")}
+            if tokens and "issued_from" not in tokens:
+                db.execute("ALTER TABLE tokens ADD COLUMN issued_from TEXT")
+            db.commit()
             db.executescript(_SCHEMA_SQL)  # executescript manages its own commit
         finally:
             db.close()
@@ -262,19 +271,6 @@ class OAuthStore:
                 return
             time.sleep(0.05 * (attempt + 1))
         raise OSError("OAuth store could not enable WAL journal mode")
-
-    @staticmethod
-    def _migrate(db: sqlite3.Connection) -> None:
-        """Bring a store written by the first #6668 slice to the current schema."""
-
-        codes = {row[1] for row in db.execute("PRAGMA table_info(codes)")}
-        if "state" in codes:
-            # Codes live 60 seconds and the column was never read: drop in-flight codes.
-            db.execute("DROP TABLE codes")
-        tokens = {row[1] for row in db.execute("PRAGMA table_info(tokens)")}
-        if tokens and "issued_from" not in tokens:
-            db.execute("ALTER TABLE tokens ADD COLUMN issued_from TEXT")
-        db.commit()
 
     @contextmanager
     def transaction(self) -> Iterator[sqlite3.Connection]:
