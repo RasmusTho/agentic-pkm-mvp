@@ -18,6 +18,7 @@ import argparse
 import json
 import logging
 import os
+import re
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -52,11 +53,16 @@ _DROPPED_HEADERS = frozenset(
         b"x-real-ip",
         b"forwarded",
         b"x-api-key",
-        b"x-active-context-session",
-        b"x-active-context-override",
         CREDENTIAL_HEADER,
     }
 )
+
+
+#: Remote trace ids live in their own namespace, so a remote caller can never choose a trace
+#: id that collides with or impersonates a local one. The entrypoint sets the prefix; the id
+#: is kept (not dropped) because the governed receipt must echo the outbound trace id.
+TRACE_HEADER = b"x-trace-id"
+REMOTE_TRACE = re.compile(r"remote-[A-Za-z0-9._-]{1,64}")
 
 
 def _drop(name: bytes) -> bool:
@@ -87,7 +93,7 @@ class RemoteIngress:
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] == "lifespan":
-            await self._app(scope, receive, send)
+            await self._lifespan(receive, send)
             return
         if scope["type"] != "http":
             await send({"type": "websocket.close", "code": 1008})
@@ -113,6 +119,13 @@ class RemoteIngress:
             _LOG.warning("remote_ingress_refused reason=remote_context_carrier_rejected")
             await _send_json(send, 403, "remote_context_carrier_rejected")
             return
+        traces = [value for name, value in headers if name.lower() == TRACE_HEADER]
+        if len(traces) > 1 or (
+            traces and REMOTE_TRACE.fullmatch(traces[0].decode("latin-1")) is None
+        ):
+            _LOG.warning("remote_ingress_refused reason=remote_trace_invalid")
+            await _send_json(send, 400, "remote_trace_invalid")
+            return
         if route not in {TOOL_ROUTES[tool] for tool in grant.tools}:
             _LOG.warning("remote_ingress_refused reason=remote_route_not_granted")
             await _send_json(send, 404, "remote_route_not_granted")
@@ -136,6 +149,23 @@ class RemoteIngress:
             inner["headers"].append((b"content-length", str(len(pinned)).encode()))
             receive = _replay(pinned)
         await self._app(inner, receive, send)
+
+    @staticmethod
+    async def _lifespan(receive: Receive, send: Send) -> None:
+        """Answer the lifespan protocol without running the runtime's startup work.
+
+        The main runtime process owns its background workers, settings compilation, index
+        preflight and cache warm-up. Running them again here would duplicate workers and race
+        on the compiled settings projection; the admitted routes read what that process wrote.
+        """
+
+        while True:
+            message = await receive()
+            if message["type"] == "lifespan.startup":
+                await send({"type": "lifespan.startup.complete"})
+            elif message["type"] == "lifespan.shutdown":
+                await send({"type": "lifespan.shutdown.complete"})
+                return
 
     @staticmethod
     async def _pinned_capture_body(receive: Receive, grant: RemoteGrant) -> bytes | tuple[int, str]:

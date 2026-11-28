@@ -23,7 +23,9 @@ import contextlib
 import json
 import logging
 import os
+import re
 import stat
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, AsyncIterator, Mapping, Sequence
@@ -54,6 +56,14 @@ FAILED_BEARER_CAP = 30
 FAILED_BEARER_WINDOW_SECONDS = 600
 # Libraries whose diagnostics may carry request payloads, headers, or tool arguments.
 _QUIET_LOGGERS = ("mcp", "httpx", "httpcore", "uvicorn", "sse_starlette")
+#: Server lifecycle errors (bind failure, app load failure) stay visible, stripped of any
+#: exception text or traceback, so the process does not fail silently.
+_SERVER_ERRORS = "uvicorn.error"
+#: A caller trace id: bounded and header-safe. The entrypoint puts every outbound trace id in
+#: the remote namespace the ingress requires (``remote-``), so a remote caller can never pick a
+#: trace id that collides with or impersonates a local one.
+_CALLER_TRACE = re.compile(r"[A-Za-z0-9._-]{1,56}")
+REMOTE_TRACE_PREFIX = "remote-"
 
 
 @dataclass(frozen=True)
@@ -104,6 +114,17 @@ def build_semantic(client: httpx.Client) -> Any:
     from mimer_mcp_sidecar.semantic import MimerMcpServer, _GovernedMimerHttpOperations
 
     class _RemoteOperations(_GovernedMimerHttpOperations):  # type: ignore[misc, valid-type]
+        @staticmethod
+        def _headers(trace_id: str | None) -> dict[str, str] | None:
+            # Every outbound trace id is in the remote namespace the ingress requires. A tool
+            # that takes ``trace_id`` already has it prefixed by ``call_tool`` (so the receipt
+            # check compares like with like); this covers ids the v1 layer mints itself.
+            if not trace_id:
+                return None
+            if not trace_id.startswith(REMOTE_TRACE_PREFIX):
+                trace_id = REMOTE_TRACE_PREFIX + trace_id
+            return {"x-trace-id": trace_id}
+
         def capture(self, *, text: str, trace_id: str | None) -> httpx.Response:
             return self._client.post(
                 CAPTURE_ROUTE,
@@ -131,6 +152,9 @@ def _mcp_server(semantic: Any) -> Any:
     from mimer_mcp_sidecar.transport import _result_content, _tool_definitions
 
     server: Any = Server("mimer-mcp", version="1")
+    traced = frozenset(
+        tool.name for tool in semantic.list_tools() if "trace_id" in tool.input_schema["properties"]
+    )
 
     def grant() -> RemoteGrant:
         request = server.request_context.request
@@ -152,7 +176,29 @@ def _mcp_server(semantic: Any) -> Any:
             return types.CallToolResult(
                 content=[types.TextContent(type="text", text=payload)], isError=True
             )
-        result = await anyio.to_thread.run_sync(semantic.call_tool, name, dict(arguments or {}))
+        args = dict(arguments or {})
+        supplied = args.get("trace_id")
+        if (
+            name in traced
+            and supplied is not None
+            and (not isinstance(supplied, str) or _CALLER_TRACE.fullmatch(supplied) is None)
+        ):
+            _LOG.info("remote_mcp op=tools/call outcome=trace_id_invalid")
+            payload = json.dumps(
+                {
+                    "error": "validation_error",
+                    "message": "trace_id must be 1-56 characters of [A-Za-z0-9._-]",
+                }
+            )
+            return types.CallToolResult(
+                content=[types.TextContent(type="text", text=payload)], isError=True
+            )
+        if name in traced:
+            trace = supplied or uuid.uuid4().hex
+            if not trace.startswith(REMOTE_TRACE_PREFIX):
+                trace = REMOTE_TRACE_PREFIX + trace
+            args["trace_id"] = trace
+        result = await anyio.to_thread.run_sync(semantic.call_tool, name, args)
         _LOG.info(
             "remote_mcp op=tools/call tool=%s outcome=%s trace=%s",
             name,
@@ -257,13 +303,15 @@ def build_app(oauth: AuthorizationServer, client: httpx.Client) -> Starlette:
 
     issuer = urlsplit(oauth.config.issuer)
     host = (issuer.hostname or "").lower()
+    port = issuer.port
+    allowed_hosts = [f"{host}:{port}"] if port not in (None, 443) else [host, f"{host}:443"]
     manager = StreamableHTTPSessionManager(
         app=_mcp_server(build_semantic(client)),
         json_response=True,
         stateless=True,  # no per-session server state survives a request or a restart
         security_settings=TransportSecuritySettings(
             enable_dns_rebinding_protection=True,
-            allowed_hosts=[host, f"{host}:443"],
+            allowed_hosts=allowed_hosts,
             allowed_origins=[oauth.config.issuer, "https://claude.ai"],
         ),
         max_request_body_size=64 * 1024,
@@ -276,27 +324,50 @@ def build_app(oauth: AuthorizationServer, client: httpx.Client) -> Starlette:
 
     mcp_path = urlsplit(oauth.config.resource).path or "/"
     gate = _BearerGate(oauth, manager)
+    # POST only: in stateless mode a GET would open a standalone SSE stream that nothing ever
+    # writes to, and DELETE has no session to end. Both get 405 (Streamable HTTP allows it).
     return Starlette(
-        routes=[*public_routes(oauth), Route(mcp_path, gate, methods=["GET", "POST", "DELETE"])],
+        routes=[*public_routes(oauth), Route(mcp_path, gate, methods=["POST"])],
         lifespan=lifespan,
     )
 
 
 class _DropLibraryRecords(logging.Filter):
+    """Drop library records, except server errors, which pass without exception detail."""
+
     def filter(self, record: logging.LogRecord) -> bool:
+        if record.name == _SERVER_ERRORS and record.levelno >= logging.ERROR:
+            if record.exc_info:
+                kind = record.exc_info[0].__name__ if record.exc_info[0] else "Exception"
+                record.msg = f"{record.getMessage().splitlines()[0]} [{kind}]"
+                record.args = ()
+                record.exc_info = None
+                record.exc_text = None
+                record.stack_info = None
+            return True
         return not record.name.startswith(_QUIET_LOGGERS)
 
 
 def quiet_library_diagnostics() -> None:
-    """Keep SDK, HTTP-client and server diagnostics (which may carry payloads) out of the logs."""
+    """Keep SDK, HTTP-client and server diagnostics (which may carry payloads) out of the logs.
+
+    Server lifecycle errors still reach the log, reduced to uvicorn's own message and the
+    exception type, so a failed start (for example a port in use) is visible.
+    """
 
     guard = _DropLibraryRecords()
     for handler in logging.getLogger().handlers:
         handler.addFilter(guard)
-    for name in _QUIET_LOGGERS:
+    for name in (*_QUIET_LOGGERS, "uvicorn.access", "uvicorn.asgi"):
         library = logging.getLogger(name)
         library.setLevel(logging.CRITICAL + 1)
-        library.propagate = False
+        # ``uvicorn`` must keep propagating, or its ``uvicorn.error`` child could not reach
+        # the root handlers; its own records are still dropped by level and by ``guard``.
+        library.propagate = name == "uvicorn"
+    server_errors = logging.getLogger(_SERVER_ERRORS)
+    server_errors.setLevel(logging.ERROR)
+    server_errors.propagate = True
+    server_errors.addFilter(guard)
 
 
 def main(argv: Sequence[str] | None = None) -> int:  # pragma: no cover - process entrypoint
