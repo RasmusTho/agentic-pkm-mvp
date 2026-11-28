@@ -342,21 +342,7 @@ def test_missing_identity_configuration_refuses():
     subprocess.run([node, "--input-type=module", "-e", code], check=True)
 
 
-@pytest.mark.parametrize("state", ["ended_with_container", "creating", "unknown", "created"])
-@pytest.mark.parametrize("engine,model,effort,selector,live,catalog,changed_session", [
-    ("codex", "gpt-6.1-terra", None, None, None, False, False),
-    ("codex", "gpt-6.1-sol", "high", None, None, False, False),
-    ("codex", "gpt-6.1-terra", "high", None, None, True, True),
-    ("claude-code", "claude-sonnet-6-2", None, None, None, True, False),
-    ("claude-code", "claude-sonnet-6-2", None, None, None, True, True),
-    ("claude-code", "claude-sonnet-5-5", None, "sonnet", "sonnet", True, False),
-    ("claude-code", "claude-sonnet-5-5", None, "sonnet", "default", True, False),
-])
-def test_endpoint_holder_generation_and_loss(tmp_path, monkeypatch, state, engine, model, effort, selector, live,
-                                             catalog, changed_session):
-    node = shutil.which("node")
-    if not node:
-        pytest.skip("Node is required")
+def _fake_sandbox_controller(tmp_path):
     # The gateway launches the real controller checks in a child. Substitute only the
     # controller's local state and external auth/endpoint effects.
     (tmp_path / "sitecustomize.py").write_text('''import contextlib,json,os
@@ -384,12 +370,33 @@ def http(method,port,key,path,body,timeout):
 @contextlib.contextmanager
 def endpoint(l,*args):
  (l.root/'holder.pid').write_text(str(os.getpid()))
+ with (l.root/'holders.log').open('a') as history: history.write(f'{os.getpid()}\\n')
  yield 18840,'synthetic-private-key'
 e._load_state=load
 e._http=http
 e._endpoint_session=endpoint
 e.verify_codex_subscription=e.verify_claude_subscription=lambda *args:None
 ''')
+    script = Path(__file__).resolve().parents[2] / "scripts/openhands_owner_gateway.mjs"
+    return script, os.pathsep.join((str(tmp_path), str(script.parents[1])))
+
+
+@pytest.mark.parametrize("state", ["ended_with_container", "creating", "unknown", "created"])
+@pytest.mark.parametrize("engine,model,effort,selector,live,catalog,changed_session", [
+    ("codex", "gpt-6.1-terra", None, None, None, False, False),
+    ("codex", "gpt-6.1-sol", "high", None, None, False, False),
+    ("codex", "gpt-6.1-terra", "high", None, None, True, True),
+    ("claude-code", "claude-sonnet-6-2", None, None, None, True, False),
+    ("claude-code", "claude-sonnet-6-2", None, None, None, True, True),
+    ("claude-code", "claude-sonnet-5-5", None, "sonnet", "sonnet", True, False),
+    ("claude-code", "claude-sonnet-5-5", None, "sonnet", "default", True, False),
+])
+def test_endpoint_holder_generation_and_loss(tmp_path, monkeypatch, state, engine, model, effort, selector, live,
+                                             catalog, changed_session):
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("Node is required")
+    script, fixture_path = _fake_sandbox_controller(tmp_path)
     cid = "12345678-1234-1234-1234-123456789abc"
     conversation = {"id": cid, "engine": engine, "model": model, "effort": effort, "status": state}
     if catalog:
@@ -401,7 +408,6 @@ e.verify_codex_subscription=e.verify_claude_subscription=lambda *args:None
     session = "replacement-session" if changed_session else "fixture-session"
     (tmp_path / "state.json").write_text(json.dumps({"live": live, "session": session, "issue_mappings": {"6630": {
         "worker": "owner-sandbox", "conversation": conversation}}}))
-    script = Path(__file__).resolve().parents[2] / "scripts/openhands_owner_gateway.mjs"
     config = {"sandbox": True, "runner": str(tmp_path), "root": str(tmp_path), "sandboxEpic": 6630}
     code = "import {endpoint} from " + json.dumps(script.as_uri()) + ";import {readFileSync} from 'node:fs';"
     code += "const config=" + json.dumps(config) + ";"
@@ -412,7 +418,6 @@ e.verify_codex_subscription=e.verify_claude_subscription=lambda *args:None
                  "await new Promise(resolve=>{binding.onLost(resolve);"
                  "process.kill(Number(readFileSync(config.root+'/holder.pid','utf8')),'SIGTERM')});"
                  "binding.release();binding.release();")
-    fixture_path = os.pathsep.join((str(tmp_path), str(script.parents[1])))
     subprocess.run([node, "--input-type=module", "-e", code], check=True, timeout=15, capture_output=True,
                    env={**os.environ, "PYTHONPATH": fixture_path})
     if state == "created" and changed_session:
@@ -421,3 +426,60 @@ e.verify_codex_subscription=e.verify_claude_subscription=lambda *args:None
             owner._sandbox_profile({"runner": str(tmp_path), "root": str(tmp_path), "sandbox_epic": 6630},
                                    engine, model, effort)
         assert not (tmp_path / "profile-engaged").exists()
+
+
+def test_concurrent_canvas_requests_share_only_a_live_endpoint_check(tmp_path):
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("Node is required")
+    script, fixture_path = _fake_sandbox_controller(tmp_path)
+    cid = "12345678-1234-1234-1234-123456789abc"
+    state_file = tmp_path / "state.json"
+    state_file.write_text(json.dumps({"session": "original", "issue_mappings": {"6630": {
+        "worker": "owner-sandbox", "conversation": {"id": cid, "engine": "codex", "model": "gpt-6.2-sol",
+        "effort": "high", "status": "created", "selection_policy": "catalog", "selection_proof": {
+            "conversation_id": cid, "engine": "codex", "model": "gpt-6.2-sol", "effort": "high",
+            "session_id": "original"}}}}}))
+    config = {"sandbox": True, "runner": str(tmp_path), "root": str(tmp_path), "sandboxEpic": 6630}
+    code = "import {endpoint} from " + json.dumps(script.as_uri()) + ";\n"
+    code += "const config=" + json.dumps(config) + ";\n"
+    code += """
+import assert from 'node:assert/strict';
+import { readFileSync, writeFileSync } from 'node:fs';
+const pids = () => readFileSync(config.root+'/holders.log','utf8').trim().split('\\n');
+const cancelled = new AbortController();
+const first = endpoint(config);
+const second = endpoint(config);
+const gone = assert.rejects(endpoint(config,cancelled.signal), /disconnected/);
+cancelled.abort();
+await gone;
+const [a,b] = await Promise.all([first,second]);
+assert.equal(pids().length,1);
+assert.equal(a.config.conversationId,b.config.conversationId);
+
+// The sealed holder is still in use. A newly queued client can leave without running a check.
+const queued = new AbortController();
+const abandoned = assert.rejects(endpoint({...config},queued.signal), /disconnected/);
+queued.abort();
+await abandoned;
+a.release();
+assert.doesNotThrow(() => process.kill(Number(pids()[0]),0));
+let nextAcquired = false;
+const next = endpoint(config).then(result => { nextAcquired = true; return result; });
+await new Promise(resolve => setImmediate(resolve));
+assert.equal(nextAcquired,false);
+b.release();
+const newest = await next;
+assert.equal(pids().length,2);
+newest.release();
+
+// A later request must recheck the real session, even when the conversation ID is unchanged.
+const file = config.root+'/state.json';
+const state = JSON.parse(readFileSync(file,'utf8'));
+state.session = 'replacement';
+writeFileSync(file,JSON.stringify(state));
+await assert.rejects(endpoint(config), /sandbox unavailable/);
+assert.equal(pids().length,3);
+"""
+    subprocess.run([node, "--input-type=module", "-e", code], check=True, timeout=12, capture_output=True,
+                   env={**os.environ, "PYTHONPATH": fixture_path})

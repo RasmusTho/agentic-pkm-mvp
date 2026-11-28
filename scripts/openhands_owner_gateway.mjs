@@ -52,14 +52,60 @@ export function allowed(method, path, config, websocket = false) {
 // Hold the existing exact-assignment lifecycle/port locks until TCP connection is bound.
 // The private pipe is consumed only by this process; it is never logged or returned to Canvas.
 let nativeEndpointQueue = Promise.resolve();
-export async function endpoint(config) {
+const pendingNativeChecks = new WeakMap();
+
+// Share the check only with clients arriving while it is pending. The child still holds the
+// exact assignment until the last client in that batch binds its upstream socket or leaves.
+export async function endpoint(config, signal) {
+  if (signal?.aborted) throw Error('client disconnected');
   if (!config.sandbox) return {config, release:()=>{}};
-  // Canvas fetches metadata concurrently. Queue this gateway's brief lock holds rather than
-  // turning harmless sibling requests into LifecycleBusy failures or polling another worker.
+  let batch = pendingNativeChecks.get(config);
+  if (!batch) {
+    batch = {clients:0, holder:null, lost:false, lossHandlers:new Set()};
+    pendingNativeChecks.set(config, batch);
+    batch.ready = holdNativeEndpoint(config, () => batch.clients > 0).then(holder => {
+      pendingNativeChecks.delete(config);
+      batch.holder = holder;
+      holder.onLost(() => {
+        batch.lost = true;
+        for (const notify of batch.lossHandlers) notify();
+      });
+      if (!batch.clients) holder.release();
+      return holder;
+    }, error => {
+      pendingNativeChecks.delete(config);
+      throw error;
+    });
+  }
+  batch.clients++;
+  return new Promise((resolve, reject) => {
+    let released = false, notifyLoss;
+    const release = () => {
+      if (released) return;
+      released = true;
+      signal?.removeEventListener('abort', onAbort);
+      batch.lossHandlers.delete(notifyLoss);
+      if (!--batch.clients) batch.holder?.release();
+    };
+    const onAbort = () => { release(); reject(Error('client disconnected')); };
+    signal?.addEventListener('abort', onAbort, {once:true});
+    batch.ready.then(holder => {
+      if (released) return;
+      resolve({config:holder.config, key:holder.key, release, onLost:callback=>{
+        if (released) return;
+        if (batch.lost) callback();
+        else { notifyLoss = callback; batch.lossHandlers.add(callback); }
+      }});
+    }, error => { release(); reject(error); });
+  });
+}
+
+async function holdNativeEndpoint(config, hasClients) {
   const previous = nativeEndpointQueue;
   let unlock;
   nativeEndpointQueue = new Promise(resolve=>{unlock=resolve;});
   await previous;
+  if (!hasClients()) { unlock(); throw Error('client disconnected'); }
   const code = `import sys,json
 from pathlib import Path
 sys.path.insert(0,sys.argv[1])
@@ -111,6 +157,15 @@ with e._endpoint_session(l,'owner-sandbox',int(sys.argv[3]),m,e.subprocess.run) 
   });
 }
 
+async function bindToPeer(config, peer) {
+  const abort = new AbortController();
+  const disconnect = () => abort.abort();
+  if (peer.destroyed) disconnect();
+  else peer.once('close', disconnect);
+  try { return await endpoint(config, abort.signal); }
+  finally { peer.off('close', disconnect); }
+}
+
 export function start(config) {
   if (typeof config.ownerLogin !== 'string' || !config.ownerLogin ||
       new URL(config.publicOrigin).protocol !== 'https:' || !/^[0-9a-f-]{36}$/.test(config.conversationId)) throw Error('owner identity, HTTPS origin and conversation are required');
@@ -138,7 +193,12 @@ export function start(config) {
       } catch {return deny(res);}
     }
     const backend = /^\/(api|settings|agent-profiles|server_info|alive|health|ready)(\/|$)/.test(path);
-    try { binding = backend ? await endpoint(config) : {config,release:()=>{}}; current=binding.config; } catch { res.writeHead(503); res.end('Sandbox stopped or not verified. Return to owner access and request sandbox status.'); return; }
+    try { binding = backend ? await bindToPeer(config, res) : {config,release:()=>{}}; current=binding.config; }
+    catch {
+      if (!res.destroyed) { res.writeHead(503); res.end('Sandbox stopped or not verified. Return to owner access and request sandbox status.'); }
+      return;
+    }
+    if (res.destroyed) { binding.release(); return; }
     if (!allowed(req.method, path, current)) { binding.release(); return deny(res); }
     if (path === '/api/conversations') {
       const ids=new URL(req.url,config.publicOrigin).searchParams.getAll('ids');
@@ -157,7 +217,7 @@ export function start(config) {
         reply.on('error',()=>res.destroy());
         reply.pipe(res);
       });
-      res.on('close',()=>upstream.destroy());
+      res.once('close',()=>{upstream.destroy();binding.release();});
       binding.onLost?.(()=>upstream.destroy());
       upstream.on('socket',sock=>{if(sock.connecting)sock.once('connect',binding.release);else binding.release();});
       upstream.on('error', () => { binding.release(); if (!res.headersSent) res.writeHead(503); res.end('Owner service unavailable'); });
@@ -170,7 +230,8 @@ export function start(config) {
     let path, current, binding;
     try { path = new URL(req.url, config.publicOrigin).pathname; } catch { socket.destroy(); return; }
     if (!admitted(req, config, true)) { socket.destroy(); return; }
-    try { binding=await endpoint(config);current=binding.config; } catch { socket.destroy(); return; }
+    try { binding=await bindToPeer(config, socket);current=binding.config; } catch { socket.destroy(); return; }
+    if (socket.destroyed) { binding.release(); return; }
     if (!allowed('GET', path, current, true)) {
       binding.release();socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n'); return;
     }
@@ -179,6 +240,7 @@ export function start(config) {
       req.headers['x-session-api-key'] = binding.key ?? privateKey(config.keyFile);
       const target = new URL(current.backend);
       const upstream = request({hostname:target.hostname,port:target.port,path:req.url,headers:req.headers});
+      socket.once('close', () => {upstream.destroy();binding.release();});
       binding.onLost?.(()=>upstream.destroy());
       upstream.on('socket',sock=>{if(sock.connecting)sock.once('connect',binding.release);else binding.release();});
       upstream.on('upgrade', (reply, peer, peerHead) => {
