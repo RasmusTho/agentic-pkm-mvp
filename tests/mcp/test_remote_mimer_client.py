@@ -12,6 +12,7 @@ import json
 import logging
 import secrets
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import httpx
 import pytest
@@ -36,8 +37,15 @@ PROTOCOL = "2025-06-18"
 
 class Rig:
     def __init__(
-        self, tmp_path: Path, monkeypatch, *, tools=("mimer.health", "mimer.capture")
+        self,
+        tmp_path: Path,
+        monkeypatch,
+        *,
+        tools=("mimer.health", "mimer.capture"),
+        issuer: str = ISSUER,
     ) -> None:
+        self.issuer = issuer
+        self.resource = f"{issuer}/mcp"
         _runtime, self.first, self.other, _local, self.carrier = setup_capture(
             tmp_path, monkeypatch
         )
@@ -47,9 +55,9 @@ class Rig:
         )
         config, self.client_secret = provision(
             tmp_path / "oauth.json",
-            issuer=ISSUER,
-            resource=RESOURCE,
-            authorization_origin=f"{ISSUER}:8443",
+            issuer=issuer,
+            resource=self.resource,
+            authorization_origin=f"https://{urlsplit(issuer).hostname}:8443",
             owner_login=OWNER,
             store_path=tmp_path / "oauth.sqlite3",
             grant_path=self.grant_path,
@@ -75,7 +83,7 @@ class Rig:
                 "code_challenge": [challenge],
                 "code_challenge_method": ["S256"],
                 "state": ["s"],
-                "resource": [RESOURCE],
+                "resource": [self.resource],
             },
             owner=OWNER,
         )
@@ -97,7 +105,9 @@ class Rig:
         return str(issued["access_token"])
 
     def entry(self, client: httpx.Client | None = None) -> TestClient:
-        return TestClient(entrypoint.build_app(self.oauth, client or self.ingress), base_url=ISSUER)
+        return TestClient(
+            entrypoint.build_app(self.oauth, client or self.ingress), base_url=self.issuer
+        )
 
     def inbox(self, registration) -> str:
         path = Path(registration.path, "Inbox/inbox.md")
@@ -353,12 +363,13 @@ def test_remote_transport_failure_recovery_and_disable(tmp_path, monkeypatch, ca
     # Library diagnostics that may carry payloads are silenced in the process entrypoint.
     entrypoint.quiet_library_diagnostics()
     try:
-        for name in ("mcp.server.lowlevel.server", "httpx", "uvicorn.error"):
+        for name in ("mcp.server.lowlevel.server", "httpx", "uvicorn.access"):
             assert not logging.getLogger(name).isEnabledFor(logging.CRITICAL)
     finally:
-        for name in entrypoint._QUIET_LOGGERS:
+        for name in (*entrypoint._QUIET_LOGGERS, "uvicorn.access", "uvicorn.asgi", "uvicorn.error"):
             logging.getLogger(name).setLevel(logging.NOTSET)
             logging.getLogger(name).propagate = True
+            logging.getLogger(name).filters = []
         for handler in logging.getLogger().handlers:
             handler.filters = [
                 f for f in handler.filters if not isinstance(f, entrypoint._DropLibraryRecords)
@@ -406,3 +417,198 @@ def test_mcp_path_bounds_failed_bearers_and_total_rate(tmp_path, monkeypatch, ca
         assert rpc(client, token, "tools/list").status_code == 429
     bursts = [r for r in caplog.records if "failure_cap_reached" in r.getMessage()]
     assert len(bursts) == 1
+
+
+# --- #6683: repairs before DEV exposure ------------------------------------------------------
+
+
+@pytest.fixture
+def restore_logging():
+    names = (*entrypoint._QUIET_LOGGERS, "uvicorn.access", "uvicorn.asgi", "uvicorn.error")
+    saved = {
+        name: (logging.getLogger(name).level, logging.getLogger(name).propagate) for name in names
+    }
+    root = logging.getLogger()
+    root_handlers = list(root.handlers)
+    yield
+    for name, (level, propagate) in saved.items():
+        logger = logging.getLogger(name)
+        logger.setLevel(level)
+        logger.propagate = propagate
+        logger.filters = [
+            f for f in logger.filters if not isinstance(f, entrypoint._DropLibraryRecords)
+        ]
+    for handler in root.handlers:
+        handler.filters = [
+            f for f in handler.filters if not isinstance(f, entrypoint._DropLibraryRecords)
+        ]
+    for handler in list(root.handlers):
+        if handler not in root_handlers:
+            root.removeHandler(handler)
+
+
+def test_entrypoint_allows_configured_issuer_port(tmp_path, monkeypatch):
+    rig = Rig(tmp_path, monkeypatch, issuer="https://mimer.example.ts.net:8444")
+    token = rig.access_token()
+    with rig.entry() as client:
+        listed = rpc(client, token, "tools/list")
+        assert listed.status_code == 200, listed.text
+        # The default-port spelling is a different host for this issuer.
+        wrong = rpc(client, token, "tools/list", headers={"Host": "mimer.example.ts.net"})
+        assert wrong.status_code == 421
+
+
+def test_entrypoint_rejects_unsafe_trace_id(tmp_path, monkeypatch, caplog):
+    caplog.set_level(logging.DEBUG)
+    rig = Rig(tmp_path, monkeypatch)
+    token = rig.access_token()
+    with rig.entry() as client:
+        for unsafe in ("a\r\nb", "x" * 57, "has space", ""):
+            is_error, payload = tool_payload(
+                rpc(
+                    client,
+                    token,
+                    "tools/call",
+                    {"name": "mimer.capture", "arguments": {"text": "Traced", "trace_id": unsafe}},
+                )
+            )
+            assert is_error is True and payload["error"] == "validation_error"
+        assert "Traced" not in rig.inbox(rig.other)
+        response = rpc(
+            client,
+            token,
+            "tools/call",
+            {"name": "mimer.capture", "arguments": {"text": "Traced", "trace_id": "abc-1"}},
+        )
+        is_error, payload = tool_payload(response)
+    assert is_error is False, payload
+    assert payload["trace_id"] == "remote-abc-1"
+    assert payload["result"]["governed_write"]["authority_receipt"]["trace_id"] == "remote-abc-1"
+    assert rig.inbox(rig.other).count("Traced") == 1
+    assert "a\r\nb" not in caplog.text
+
+
+def test_mcp_get_opens_no_stream(tmp_path, monkeypatch):
+    rig = Rig(tmp_path, monkeypatch)
+    token = rig.access_token()
+    with rig.entry() as client:
+        headers = {"Authorization": f"Bearer {token}", "Accept": "text/event-stream"}
+        assert client.get("/mcp", headers=headers).status_code == 405
+        assert client.delete("/mcp", headers=headers).status_code == 405
+
+
+def test_remote_disconnect_and_restart_mid_call_no_replay(tmp_path, monkeypatch):
+    rig = Rig(tmp_path, monkeypatch)
+    token = rig.access_token()
+    app = entrypoint.build_app(rig.oauth, rig.ingress)
+    body = json.dumps(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "mimer.capture", "arguments": {"text": "Disconnected note"}},
+        }
+    ).encode()
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "https",
+        "path": "/mcp",
+        "raw_path": b"/mcp",
+        "root_path": "",
+        "query_string": b"",
+        "server": ("mimer.example.ts.net", 443),
+        "client": ("100.64.0.1", 5000),
+        "headers": [
+            (b"host", b"mimer.example.ts.net"),
+            (b"authorization", f"Bearer {token}".encode()),
+            (b"content-type", b"application/json"),
+            (b"accept", b"application/json, text/event-stream"),
+            (b"mcp-protocol-version", PROTOCOL.encode()),
+            (b"content-length", str(len(body)).encode()),
+        ],
+    }
+    delivered = False
+
+    async def receive():
+        nonlocal delivered
+        if not delivered:
+            delivered = True
+            return {"type": "http.request", "body": body, "more_body": False}
+        return {"type": "http.disconnect"}
+
+    async def send(_message):
+        raise OSError("client went away")  # the response can no longer be written
+
+    with TestClient(app) as running:  # runs the session manager (lifespan)
+        try:
+            running.portal.call(app, scope, receive, send)
+        except Exception:  # noqa: BLE001 - the lost connection may surface either way
+            pass
+    # The append landed exactly once even though the client never saw the result.
+    assert rig.inbox(rig.other).count("Disconnected note") == 1
+    # Restart: a fresh process starts with no request state and replays nothing.
+    with rig.entry() as client:
+        assert rpc(client, token, "tools/list").status_code == 200
+    assert rig.inbox(rig.other).count("Disconnected note") == 1
+
+
+def test_entrypoint_binds_loopback_only(tmp_path, monkeypatch, restore_logging):
+    import uvicorn
+
+    rig = Rig(tmp_path, monkeypatch)
+    credential = tmp_path / "credential"
+    credential.write_text(rig.credential)
+    credential.chmod(0o600)
+    calls: list[dict] = []
+    monkeypatch.setattr(uvicorn, "run", lambda app, **kwargs: calls.append(kwargs))
+    monkeypatch.setattr(entrypoint, "ingress_client", lambda _path, _credential: httpx.Client())
+    assert (
+        entrypoint.main(
+            [
+                "--oauth-config",
+                str(tmp_path / "oauth.json"),
+                "--ingress-uds",
+                str(tmp_path / "ingress.sock"),
+                "--credential-file",
+                str(credential),
+                "--port",
+                "8765",
+            ]
+        )
+        == 0
+    )
+    assert calls and calls[0]["host"] == "127.0.0.1" and calls[0]["port"] == 8765
+
+
+def test_entrypoint_logging_keeps_startup_errors_and_redacts_all_loggers(
+    tmp_path, monkeypatch, caplog, restore_logging
+):
+    caplog.set_level(logging.DEBUG)
+    entrypoint.quiet_library_diagnostics()
+    rig = Rig(tmp_path, monkeypatch)
+    token = rig.access_token()
+    with rig.entry() as client:
+        tool_payload(
+            rpc(
+                client,
+                token,
+                "tools/call",
+                {"name": "mimer.capture", "arguments": {"text": "Quiet boiler note"}},
+            )
+        )
+    server = logging.getLogger("uvicorn.error")
+    server.error("[Errno 48] error while attempting to bind on address: address already in use")
+    try:
+        raise RuntimeError(f"failed with {rig.client_secret}")
+    except RuntimeError:
+        server.exception("Exception in ASGI application")
+    messages = [r.getMessage() for r in caplog.records]
+    assert any("address already in use" in m for m in messages)
+    assert any(m.startswith("Exception in ASGI application [RuntimeError]") for m in messages)
+    # Every logger, not only Mimer's: no token, credential, secret or captured text.
+    everything = caplog.text + "\n".join(messages)
+    for secret in (token, rig.credential, rig.client_secret, "Quiet boiler note"):
+        assert secret not in everything

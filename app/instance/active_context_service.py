@@ -468,9 +468,10 @@ class ActiveContextSelectionService:
         Same one-binding, bearer-free resolution as a sealed compatibility target,
         through the same live GOV authorizer; only the provenance differs.
         """
-        result = self.resolve_compatibility_write_context(
+        result = self._resolve_sealed_target(
             derived=derived, binding_id=binding_id, action=action,
             write_class=write_class, required_permission=required_permission,
+            context_prefix="ctx_remote_grant_",
         )
         return replace(result, snapshot=replace(result.snapshot, selection_provenance="remote_grant"))
 
@@ -483,9 +484,20 @@ class ActiveContextSelectionService:
         This ephemeral request snapshot has no bearer and cannot change any
         session. It preserves every server-derived cognitive input.
         """
+        result = self._resolve_sealed_target(
+            derived=derived, binding_id=binding_id, action=action,
+            write_class=write_class, required_permission=required_permission,
+            context_prefix="ctx_compatibility_",
+        )
+        return replace(result, snapshot=replace(result.snapshot, selection_provenance="compatibility_write"))
+
+    def _resolve_sealed_target(
+        self, *, derived: DerivedContext, binding_id: str,
+        action: str, write_class: str, required_permission: str, context_prefix: str,
+    ) -> ResolutionResult:
         snapshot = self._registry.load()
         now = time.time()
-        context_id = f"ctx_compatibility_{uuid4().hex}"
+        context_id = f"{context_prefix}{uuid4().hex}"
         selection = ContextSelectionRecord(
             context_id=context_id, generation=1,
             selection_capability_digest=hashlib.sha256(context_id.encode()).hexdigest(),
@@ -495,14 +507,13 @@ class ActiveContextSelectionService:
             situated_identity=derived.situated_identity, binding_ids=(binding_id,),
             created_at=now, expires_at=now + 60,
         )
-        result = ActiveContextSelectionResolver(
+        return ActiveContextSelectionResolver(
             binding_facts=lambda: binding_facts(self._registry.load()),
             registry_revision=lambda: self._registry.load().revision,
             authorizer=_LiveRegistryAuthorizer(self._registry),
             instance_identity=snapshot.app_install_id,
         ).resolve(selection=selection, principal=derived.principal, action=action,
                   write_class=write_class, required_permission=required_permission)
-        return replace(result, snapshot=replace(result.snapshot, selection_provenance="compatibility_write"))
 
     def clear(self, raw_selection_id: str, *, derived: DerivedContext) -> None:
         self._selections.clear(

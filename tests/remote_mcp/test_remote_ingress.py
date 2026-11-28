@@ -223,3 +223,63 @@ def test_grant_file_lifecycle(tmp_path, capsys):
     assert grant_main(["revoke", "--path", str(path)]) == 0
     with pytest.raises(GrantRefused):
         admit(path, issued["credential"])
+
+
+# --- #6683: repairs before DEV exposure ------------------------------------------------------
+
+
+def test_ingress_refuses_trace_id_outside_remote_namespace(tmp_path, monkeypatch):
+    _runtime, first, other, _local, _carrier = setup_capture(tmp_path, monkeypatch)
+    remote, _path, credential = _remote(tmp_path, other.vault_binding_id)
+    for trace in ("local-trace-1", "remote-", "remote-a b", "remote-" + "x" * 80):
+        refused = remote.post(
+            "/api/companion/capture/scoped",
+            json={"text": "Traced"},
+            headers={_CRED: credential, "x-trace-id": trace},
+        )
+        assert (refused.status_code, refused.json()["detail"]) == (400, "remote_trace_invalid")
+    assert "Traced" not in _inbox(other)
+    accepted = remote.post(
+        "/api/companion/capture/scoped",
+        json={"text": "Traced"},
+        headers={_CRED: credential, "x-trace-id": "remote-abc.123"},
+    )
+    assert accepted.status_code == 200, accepted.text
+    receipt = accepted.json()["governed_write"]["authority_receipt"]
+    assert receipt["trace_id"] == "remote-abc.123"
+
+
+def test_remote_grant_context_has_own_prefix(tmp_path, monkeypatch):
+    _runtime, _first, other, _local, _carrier = setup_capture(tmp_path, monkeypatch)
+    remote, _path, credential = _remote(tmp_path, other.vault_binding_id)
+    response = remote.post(
+        "/api/companion/capture/scoped", json={"text": "Prefixed"}, headers={_CRED: credential}
+    )
+    assert response.status_code == 200, response.text
+    context = response.json()["governed_write"]["authority_receipt"]["active_context"]
+    assert context["context_id"].startswith("ctx_remote_grant_")
+
+
+def test_ingress_lifespan_starts_no_background_workers(tmp_path):
+    from starlette.applications import Starlette
+
+    from app.remote_mcp.grant import issue_grant as _issue
+
+    started: list[str] = []
+
+    @__import__("contextlib").asynccontextmanager
+    async def lifespan(_app):
+        started.append("runtime-lifespan")
+        yield
+
+    grant_path = tmp_path / "g.json"
+    _issue(grant_path, vault_binding_id="b", tools=["mimer.health"], days=1)
+    with TestClient(RemoteIngress(Starlette(lifespan=lifespan), grant_path=grant_path)):
+        pass
+    assert started == []
+
+
+def test_rejected_carriers_are_not_in_drop_list():
+    from app.api import remote_ingress
+
+    assert not remote_ingress._DROPPED_HEADERS & remote_ingress._CARRIER_HEADERS
