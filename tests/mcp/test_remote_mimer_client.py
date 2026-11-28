@@ -617,3 +617,97 @@ def test_entrypoint_logging_keeps_startup_errors_and_redacts_all_loggers(
     everything = caplog.text + "\n".join(messages)
     for secret in (token, rig.credential, rig.client_secret, "Quiet boiler note"):
         assert secret not in everything
+
+
+def test_bare_remote_prefix_trace_is_refused_before_ingress(tmp_path, monkeypatch):
+    rig = Rig(tmp_path, monkeypatch)
+    token = rig.access_token()
+    sent: list[str] = []
+
+    class _Recording(httpx.BaseTransport):
+        def __init__(self, inner: httpx.BaseTransport) -> None:
+            self.inner = inner
+
+        def handle_request(self, request: httpx.Request) -> httpx.Response:
+            sent.append(request.url.path)
+            return self.inner.handle_request(request)
+
+    recording = httpx.Client(
+        transport=_Recording(rig.ingress._transport),
+        base_url=str(rig.ingress.base_url),
+        headers=dict(rig.ingress.headers),
+    )
+    with rig.entry(recording) as client:
+        is_error, payload = tool_payload(
+            rpc(
+                client,
+                token,
+                "tools/call",
+                {"name": "mimer.capture", "arguments": {"text": "Bare", "trace_id": "remote-"}},
+            )
+        )
+    assert is_error is True and payload["error"] == "validation_error"
+    assert sent == []  # nothing reached the ingress
+    assert "Bare" not in rig.inbox(rig.other)
+
+
+def test_log_filter_tolerates_empty_message():
+    record = logging.LogRecord("uvicorn.error", logging.ERROR, __file__, 1, "", (), None)
+    try:
+        raise RuntimeError("detail that must not be logged")
+    except RuntimeError:
+        import sys
+
+        record.exc_info = sys.exc_info()
+    assert entrypoint._DropLibraryRecords().filter(record) is True
+    assert record.getMessage() == "[RuntimeError]"
+    assert record.exc_info is None
+
+
+@pytest.mark.parametrize(
+    ("issuer", "expected"),
+    [
+        ("https://mimer.example.ts.net", ["mimer.example.ts.net", "mimer.example.ts.net:443"]),
+        ("https://mimer.example.ts.net:443", ["mimer.example.ts.net", "mimer.example.ts.net:443"]),
+        ("https://mimer.example.ts.net:8444", ["mimer.example.ts.net:8444"]),
+        ("http://127.0.0.1", ["127.0.0.1", "127.0.0.1:80"]),
+        ("http://127.0.0.1:80", ["127.0.0.1", "127.0.0.1:80"]),
+        ("https://[::1]", ["[::1]", "[::1]:443"]),
+        ("https://[fd7a:115c::1]:8444", ["[fd7a:115c::1]:8444"]),
+    ],
+)
+def test_allowed_hosts_from_ipv6_and_default_port_issuer(issuer, expected):
+    assert entrypoint.issuer_allowed_hosts(issuer) == expected
+
+
+def test_outbound_trace_rule_matches_the_ingress():
+    from app.api.remote_ingress import REMOTE_TRACE
+
+    assert entrypoint._OUTBOUND_TRACE.pattern == REMOTE_TRACE.pattern
+
+
+def test_health_trace_is_prefixed_on_the_way_out(tmp_path, monkeypatch):
+    rig = Rig(tmp_path, monkeypatch)
+    token = rig.access_token()
+    traces: list[str] = []
+
+    class _Recording(httpx.BaseTransport):
+        def __init__(self, inner: httpx.BaseTransport) -> None:
+            self.inner = inner
+
+        def handle_request(self, request: httpx.Request) -> httpx.Response:
+            traces.append(request.headers.get("x-trace-id", ""))
+            return self.inner.handle_request(request)
+
+    recording = httpx.Client(
+        transport=_Recording(rig.ingress._transport),
+        base_url=str(rig.ingress.base_url),
+        headers=dict(rig.ingress.headers),
+    )
+    with rig.entry(recording) as client:
+        is_error, _payload = tool_payload(
+            rpc(client, token, "tools/call", {"name": "mimer.health", "arguments": {}})
+        )
+    assert is_error is False
+    assert traces and all(t.startswith("remote-") for t in traces if t)
+    assert any(t for t in traces)
