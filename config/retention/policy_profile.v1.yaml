@@ -1,0 +1,52 @@
+# Shared retention policy profile (v1).
+#
+# Human-editable, versioned thresholds for retention assessment. Meaning is owned by
+# docs/CONCEPTS/ARTIFACT_RETENTION_POLICY_CONTRACT.md; this file only binds numbers.
+# Edit values here; no code change is needed. The loader in app/retention/policy_profile.py
+# validates every field and refuses an invalid profile instead of defaulting.
+#
+# This profile is NOT an age or size cutoff. Bands are relative priority interpretations of an
+# assessment, not retention durations. It is unrelated to data/context/retention.yaml, which
+# declares relevance-ranking signals only.
+version: 1
+
+# Score cut-offs on a 0.0-1.0 relative retention score. A score >= high is High, >= medium is
+# Medium, >= low is Low. Must satisfy 0 <= low < medium < high <= 1.
+bands:
+  high: 0.7
+  medium: 0.4
+  low: 0.0
+
+# Minimum assessment confidence (0.0-1.0) before a Low-band artifact may be marked as a
+# deletion candidate. Below this, the artifact keeps its placement and is retried later.
+candidacy:
+  min_confidence: 0.75
+
+# An assessment older than this many days is stale and cannot support candidacy.
+assessment:
+  max_age_days: 42
+
+# Review cadence for periodic reassessment.
+review:
+  cadence_days: 21
+  # A user Keep postpones candidate status for this many review cycles.
+  keep_postpone_cycles: 2
+
+# Evidence factors the assessor considers (the contract's evidence table). Each must be listed;
+# set enabled: false to switch one off. Unknown factors are refused.
+evidence_factors:
+  uniqueness_and_recoverability: {enabled: true}
+  human_effort_and_development: {enabled: true}
+  access_frequency_and_recent_use: {enabled: true}
+  evergreen_or_long_term_retention: {enabled: true}
+  file_size_and_available_storage: {enabled: true}
+  source_quality_and_verification_need: {enabled: true}
+  transcript_quality_and_raw_audio_value: {enabled: true}
+  legal_evidentiary_or_user_stated_need: {enabled: true}
+  relations_and_dependencies: {enabled: true}
+
+# Reclaim is off (owner decision D5: assess and mark only; nothing is deleted, moved or
+# archived). The loader refuses enabled: true. Pools are schema-only and stay empty in v1.
+reclaim:
+  enabled: false
+pools: {}
