@@ -195,7 +195,8 @@ Implementation tasks (one task file per slice in this directory):
 - #6711 `ASSESS_MEETING_ARTIFACT_RETENTION` (blocked)
 
 Retention reclaim (deletion) is not filed. The external prerequisite `SHARED_RETENTION_POLICY_PROFILE`
-(R0) has no issue yet and blocks the retention-assessment slice.
+(R0) is tracked by #6713 (children #6714-#6718; see `docs/SHARED_RETENTION_POLICY_PROFILE/README.md`)
+and blocks the retention-assessment slice until its assessor (#6716) and candidate records (#6717) merge.
 
 ## Out of scope
 
