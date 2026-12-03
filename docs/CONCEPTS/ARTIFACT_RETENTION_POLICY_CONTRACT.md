@@ -5,7 +5,7 @@ Owner: Knowledge & Artifact owns retention semantics; Capability owns reusable A
 Temporal class: timeless
 Review cadence: event-driven
 Source of truth: mixed
-Last reviewed: 2026-09-27
+Last reviewed: 2026-12-03
 Last verified against: docs/MODULAR_ARCHITECTURE.md, docs/SYSTEM_BREAKDOWN_STRUCTURE.md, docs/CAPABILITY_CONTRACT_MODEL.md, docs/INTEGRATION_FABRIC_CONTRACT.md, docs/MEETING_CONTEXT_ASSISTANCE/README.md, docs/CONTEXTUALIZATION_LAYER/ARTIFACT_LIFECYCLE_MODEL.md, docs/SEPARATING_PERSISTENCE_SURFACES/README.md, docs/CONCEPTS/ARTIFACT_PROJECTION_AND_SOURCE_CONTRACT.md, docs/CONCEPTS/TEMPORAL_VALIDITY_AND_STALENESS_CONTRACT.md, docs/PRIVACY.md, data/context/retention.yaml, data/context/security.yaml, app/media/transcribe.py, scripts/rotate_storage.py
 
 # Artifact Retention Policy Contract
@@ -123,6 +123,81 @@ the recording remains until storage pressure calls for reclaiming space and the 
 checks pass. If transcription fails or is delayed, do not infer low value from the absence of a
 transcript; reassess when better evidence is available.
 
+## Retention assessment capability contract
+
+This section is the typed capability contract for artifact retention assessment, written in the
+thirteen-field shape of `docs/CAPABILITY_CONTRACT_MODEL.md :: Standard capability contract shape`.
+It is target-state: no assessor runtime exists yet. It binds the assessment semantics above to a
+callable contract; it does not change them.
+
+- **Name** — `artifact_retention_assessment`.
+- **Subsystem owner** — Capability (primary). Collaborators: Knowledge & Artifact owns the policy
+  meaning, the evidence interpretation rules, the policy profile and candidate semantics; Agent /
+  Orchestration schedules reviews and gathers the evidence bundle; Governance / Authority decides
+  candidacy, holds and any effect; Observability / Fitness reports assessment outcomes. None of
+  those responsibilities moves into the capability.
+- **Purpose** — give a reasoned, explainable answer to "how valuable is it to keep this artifact,
+  relative to other stored material, and how sure is that judgment?" so that policy can decide
+  whether the artifact may be marked as a low-value candidate.
+- **Inputs** — all explicit; the capability reads no hidden global state and does not fetch
+  artifact content on its own.
+
+  | Input | Type | Required | Constraints |
+  | --- | --- | --- | --- |
+  | `artifact_ref` | stable artifact identifier plus version or content digest | yes | Identifies exactly one artifact version; never a path glob or a batch. |
+  | `artifact_class` | artifact class name from the class contracts | yes | Selects class-specific evidence interpretation; the capability does not reclassify. |
+  | `evidence_bundle` | bounded list of evidence items, each with an `evidence_id`, a signal name from the evidence table above, and a value or bounded excerpt | yes (may be empty) | Bounded in size by the caller; carries metadata and short excerpts, not whole artifacts. Missing signals are absent, not defaulted. |
+  | `profile_version` | policy profile version identifier | yes | The assessment uses only that version's band and confidence interpretation; an unknown version is refused. |
+
+- **Outputs** — one typed assessment record per call.
+
+  | Output | Type | Meaning |
+  | --- | --- | --- |
+  | `outcome` | `assessed` \| `unavailable` \| `insufficient_evidence` | Whether a usable judgment was produced. Only `assessed` carries a score. |
+  | `score` | relative number in the profile's range, or null | Relative retention priority; not a retention duration or expiry. |
+  | `band` | `high` \| `medium` \| `low`, or null | Band derived from `score` under `profile_version`. |
+  | `confidence` | number in [0, 1], or null | Assessor confidence in the band. |
+  | `rationale` | short human-readable text | Explains the trade-off made across the evidence; contains no verbatim artifact content beyond what the evidence bundle already carried. |
+  | `evidence_ids` | list of `evidence_id` | The evidence items that the rationale relied on. |
+  | `profile_version` | profile version identifier | Echo of the version applied. |
+  | `assessed_at` | UTC timestamp | Assessment time; staleness is judged by policy against the profile's maximum age. |
+  | `provenance` | record (see below) | Traceability metadata for this assessment. |
+
+- **Allowed callers** — Agent / Orchestration runtimes running retention review, and governed
+  internal callers that need an assessment of a specific artifact (for example, a class-specific
+  retention flow such as meeting artifacts). Not called directly from an interaction surface to
+  change state.
+- **Authority class** — **read-only**. The capability returns an assessment record and nothing
+  else. It does not set or clear candidate status, apply or release Keep or Hold, move or copy
+  artifacts, change storage tiers, archive, or delete. Candidacy is a separate deterministic policy
+  decision by Governance / Authority under the profile; a model-generated assessment never
+  overrides a hold or authorizes an effect.
+- **Side effects** — none beyond emitting the observability events below. Persisting the returned
+  record is the caller's responsibility under the candidate/record contract, not the capability's.
+- **Provenance requirements** — every record carries the capability name and version, the model
+  and provider identity when inference was used (local only; see fallback), the `artifact_ref` and
+  `profile_version` it was computed for, the `evidence_ids` used, `assessed_at`, and a correlation
+  or trace identifier supplied by the caller.
+- **Deterministic fallback** — when the local model is unavailable, fails, or returns output that
+  does not validate, the capability returns `outcome: unavailable`; when evidence is missing,
+  conflicting, or below the profile's minimum confidence, it returns `outcome:
+  insufficient_evidence` or an `assessed` record whose confidence fails the profile threshold.
+  Either way the artifact gets no candidacy from this assessment, keeps its current placement, and
+  is retried at a later review. There is no blind age- or size-based substitute score, and no
+  remote model call is made as a fallback.
+- **Observability** — call counts, latency, outcome class (`assessed`, `unavailable`,
+  `insufficient_evidence`), error class, band and confidence distributions, profile version, and
+  whether the caller used the result. Logs and metrics carry identifiers, classes and outcome
+  fields only; they never contain artifact content, excerpts, or the rationale text by default.
+- **Maturity** — Planned. It moves to Active only when the assessor implementation (R0-3) merges
+  with tests against this contract.
+- **Replacement strategy** — callers depend only on this record shape and the profile version, not
+  on a model, prompt, or provider. A successor assessor (a different local model, a deterministic
+  scorer, or a remoted implementation) attaches behind the same inputs and outputs; during a
+  transition, `unavailable` remains the safe outcome. Records produced by an earlier assessor stay
+  valid evidence until they are stale under the profile, and they keep their own provenance so that
+  successor output is never mistaken for them.
+
 ## Physical retention and garbage-collection path
 
 The physical retention state is separate from each artifact class's semantic lifecycle. A possible
@@ -204,7 +279,7 @@ new deletion authority:
 | Human Surface | Shows batched candidate notices and storage summaries; accepts `Keep`, `Hold`, and policy-control intent from the user. |
 | Knowledge & Artifact | Owns retention-policy meaning, artifact identity/class semantics, evidence interpretation rules, and candidate meaning. |
 | Runtime Projection | May maintain rebuildable indexes or views over artifact locations, scores, and reclaimable-space estimates; those projections do not decide value or authorize deletion. |
-| Capability | Provides the reusable AI-assisted retention assessment as a typed, provenance-bearing function. It returns a score/rationale and never manages files or authorizes an effect. Its exact contract is a follow-on capability specification. |
+| Capability | Provides the reusable AI-assisted retention assessment as a typed, provenance-bearing function. It returns a score/rationale and never manages files or authorizes an effect. Its typed contract is `Retention assessment capability contract` above. |
 | Agent / Orchestration | Schedules the periodic review (every few weeks is a reasonable initial target), gathers assessment inputs, coordinates deterministic checks, and prepares candidate batches. It does not own policy meaning or deletion authority. |
 | Governance / Authority | Applies holds, notice, pressure, eligibility, and policy checks; admits tier moves and destructive cleanup; records receipts. |
 | Integration Fabric | Supplies filesystem/storage adapters and deterministic measurements for available, used, and reclaimable bytes by storage pool. |
