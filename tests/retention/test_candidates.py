@@ -134,7 +134,7 @@ def test_hold_excludes_candidacy(ledger: RetentionLedger, clock: Clock) -> None:
     assert ledger.candidate_status(_ref()).is_candidate
 
     clock.advance(hours=1)
-    ledger.place_hold("meeting-audio-42", actor="rasmus")
+    ledger.place_hold("meeting-audio-42", actor="vault-owner")
     status = ledger.candidate_status(_ref())
     assert not status.is_candidate and status.reason == "hold_in_effect"
     assert ledger.candidates() == []
@@ -157,7 +157,7 @@ def test_hold_excludes_candidacy(ledger: RetentionLedger, clock: Clock) -> None:
     assert ledger.candidate_status(_ref()).reason == "hold_in_effect"
 
     clock.advance(minutes=1)
-    ledger.release_hold("meeting-audio-42", actor="rasmus")
+    ledger.release_hold("meeting-audio-42", actor="vault-owner")
     assert ledger.candidate_status(_ref()).is_candidate
 
 
@@ -166,9 +166,9 @@ def test_hold_wins_when_controls_arrive_out_of_order(tmp_path: Path, clock: Cloc
     ledger.record_assessment(_assess(), artifact_class=AUDIO_CLASS)
     # A newer hold, then an older release that arrives late (e.g. synced from another device).
     clock.now = T0 + timedelta(hours=2)
-    ledger.place_hold("meeting-audio-42", actor="rasmus")
+    ledger.place_hold("meeting-audio-42", actor="vault-owner")
     clock.now = T0 + timedelta(hours=1)
-    ledger.release_hold("meeting-audio-42", actor="rasmus")
+    ledger.release_hold("meeting-audio-42", actor="vault-owner")
     clock.now = T0 + timedelta(hours=3)
     assert ledger.candidate_status(_ref()).reason == "hold_in_effect"
 
@@ -179,7 +179,7 @@ def test_keep_postpones_then_reassesses(ledger: RetentionLedger, clock: Clock) -
     ledger.record_assessment(_assess(), artifact_class=AUDIO_CLASS)
     assert ledger.candidate_status(_ref()).is_candidate
 
-    keep = ledger.keep("meeting-audio-42", actor="rasmus")
+    keep = ledger.keep("meeting-audio-42", actor="vault-owner")
     assert keep.keep_until == T0 + postpone
     assert ledger.candidate_status(_ref()).reason == "keep_postponed"
 
@@ -255,7 +255,7 @@ def test_class_exclusion_and_ineligible_while_open(tmp_path: Path, clock: Clock)
 
 def test_corrupt_ledger_fails_closed(ledger: RetentionLedger) -> None:
     ledger.record_assessment(_assess(), artifact_class=AUDIO_CLASS)
-    ledger.place_hold("meeting-audio-42", actor="rasmus")
+    ledger.place_hold("meeting-audio-42", actor="vault-owner")
     # A truncated hold-release line must not be skipped: that could silently drop a control.
     with ledger.path.open("a", encoding="utf-8") as handle:
         handle.write('{"entry": "control", "kind": "rel')
