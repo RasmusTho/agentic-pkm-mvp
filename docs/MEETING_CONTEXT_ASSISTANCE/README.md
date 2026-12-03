@@ -159,8 +159,20 @@ lifecycle state. The shared retention contract governs those physical decisions.
   advice.
 - Unknown speaker identity, incomplete transcript spans, and conflicting sources remain explicit.
   An uncertain assessment does not silently become a confident fact.
-- An implementation issue must define measurable latency and freshness limits before runtime work
-  begins. Outputs that miss those limits are marked stale or withheld.
+- Live cards and meeting context must meet the [latency and freshness bounds](#latency-and-freshness-bounds).
+
+## Latency and freshness bounds
+
+The owner set these v1 limits in decision D4. Observability / Fitness records the timing signals
+in #6707 as operational metadata without transcript text.
+
+| Limit | Measurement source | Outcome when missed |
+| --- | --- | --- |
+| A card is available in the private sidecar within 20 seconds of the triggering utterance. | Elapsed time from the end of the triggering utterance in the time-aligned transcript to the card's first availability in the sidecar. | Mark a late card stale or withhold it. |
+| Refresh meeting context at least every 120 seconds during live assistance. | Elapsed time since the last successful context bundle assembly or refresh. | Cards that depend on overdue context are stale or withheld until context is refreshed. |
+| A card becomes stale or is withheld 60 seconds after the discussion moves on from its topic. | Elapsed time since the meeting orchestrator recorded that the discussion moved on from the card's topic. | At 60 seconds, mark the card stale or withhold it, including cards already visible. |
+
+A card that misses any applicable limit is never presented as live guidance.
 
 ## Dependencies and sequencing
 
@@ -175,13 +187,13 @@ low-latency routing remain future work. Runtime work also depends on:
 - policy-governed artifact retention and deletion receipts.
 
 The work remains spec-first until each slice ships. Implementation work is filed and tracked on the
-parent validation issue #6699; this document does not claim any slice is delivered. Owner decisions
+parent validation issue #6699. Owner decisions
 for v1 (2026-12-03): local-only; CDLM ledger extended for desktop; relaxed latency profile; assess-only
 retention (no deletion); sidecar on both the Companion shell and Chat; user-typed meeting metadata.
 
 Implementation tasks (one task file per slice in this directory):
 
-- #6700 `DEFINE_MEETING_LATENCY_AND_FRESHNESS_BOUNDS` (ready)
+- #6700 `DEFINE_MEETING_LATENCY_AND_FRESHNESS_BOUNDS` (specified above)
 - #6701 `RESOLVE_PARTICIPANT_CONTEXT` (ready)
 - #6702 `DEFINE_MEETING_CONSENT_AND_PROVIDER_DISCLOSURE` (ready)
 - #6703 `STREAM_LOCAL_ASR_SEGMENTS` (ready)
