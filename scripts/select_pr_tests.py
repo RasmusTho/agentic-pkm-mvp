@@ -1411,6 +1411,12 @@ SUBSYSTEMS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
         ("tests/integration/test_multi_vault_picker_context.py",),
     ),
     (
+        # Shared retention policy profile loader and its versioned config (#6714).
+        "retention",
+        ("app/retention/", "config/retention/", "tests/retention/"),
+        ("tests/retention",),
+    ),
+    (
         "ops",
         ("app/ops/", "tests/ops/"),
         ("tests/ops",),

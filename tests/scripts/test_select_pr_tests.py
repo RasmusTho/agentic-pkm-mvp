@@ -3925,3 +3925,18 @@ def test_bws_cli_baseline_evidence(evidence, tmp_path, monkeypatch):
     if evidence not in {'existing', 'moving-refs', 'unknown-diff'}:
         assert 'tests/ops' in fields['pytest_args'].split()
         assert 'tests/deploy' in fields['pytest_args'].split()
+
+
+def test_retention_policy_profile_has_ci_owner() -> None:
+    selection = select_tests(
+        [
+            "app/retention/policy_profile.py",
+            "config/retention/policy_profile.v1.yaml",
+            "tests/retention/test_policy_profile.py",
+        ]
+    )
+
+    assert selection.full_suite is False
+    assert selection.subsystems == ("retention",)
+    assert selection.unowned_paths == ()
+    assert "tests/retention" in selection.targets
