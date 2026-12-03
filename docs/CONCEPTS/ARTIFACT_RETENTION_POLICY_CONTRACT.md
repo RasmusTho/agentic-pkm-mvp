@@ -1,4 +1,4 @@
-State: Target-state concept contract; shared policy semantics are specified here but are not enforced by the current runtime.
+State: Target-state concept contract; the versioned policy profile and the read-only assessment capability are implemented, while candidacy, holds, reclaim and garbage collection are not enforced by the current runtime.
 Doc role: Concept contract
 Authority: Owns the value-aware assessment and physical retention/deletion policy across stored artifact classes. It does not replace class-specific lifecycle, persistence-surface, provenance, or authority contracts and does not prescribe a storage backend or schema.
 Owner: Knowledge & Artifact owns retention semantics; Capability owns reusable AI-assisted assessment; Agent / Orchestration coordinates scheduled review; Integration Fabric supplies deterministic storage inventory and tier adapters; Governance / Authority owns deletion admission, garbage collection, and receipts.
@@ -6,7 +6,7 @@ Temporal class: timeless
 Review cadence: event-driven
 Source of truth: mixed
 Last reviewed: 2026-12-03
-Last verified against: docs/MODULAR_ARCHITECTURE.md, docs/SYSTEM_BREAKDOWN_STRUCTURE.md, docs/CAPABILITY_CONTRACT_MODEL.md, docs/INTEGRATION_FABRIC_CONTRACT.md, docs/MEETING_CONTEXT_ASSISTANCE/README.md, docs/CONTEXTUALIZATION_LAYER/ARTIFACT_LIFECYCLE_MODEL.md, docs/SEPARATING_PERSISTENCE_SURFACES/README.md, docs/CONCEPTS/ARTIFACT_PROJECTION_AND_SOURCE_CONTRACT.md, docs/CONCEPTS/TEMPORAL_VALIDITY_AND_STALENESS_CONTRACT.md, docs/PRIVACY.md, data/context/retention.yaml, data/context/security.yaml, app/media/transcribe.py, scripts/rotate_storage.py
+Last verified against: docs/MODULAR_ARCHITECTURE.md, docs/SYSTEM_BREAKDOWN_STRUCTURE.md, docs/CAPABILITY_CONTRACT_MODEL.md, docs/INTEGRATION_FABRIC_CONTRACT.md, docs/MEETING_CONTEXT_ASSISTANCE/README.md, docs/CONTEXTUALIZATION_LAYER/ARTIFACT_LIFECYCLE_MODEL.md, docs/SEPARATING_PERSISTENCE_SURFACES/README.md, docs/CONCEPTS/ARTIFACT_PROJECTION_AND_SOURCE_CONTRACT.md, docs/CONCEPTS/TEMPORAL_VALIDITY_AND_STALENESS_CONTRACT.md, docs/PRIVACY.md, data/context/retention.yaml, data/context/security.yaml, app/media/transcribe.py, scripts/rotate_storage.py, config/retention/policy_profile.v1.yaml, app/retention/policy_profile.py, app/retention/assessor.py
 
 # Artifact Retention Policy Contract
 
@@ -110,8 +110,9 @@ controls must be visible and easy to apply to a batch. Score interpretation, con
 requirements, tiering, reassessment cadence and triggers, storage-pressure thresholds, candidate
 notice behavior, and user controls belong in a documented, versioned, human-editable policy profile.
 This contract owns the policy meaning; runtime binding and numeric calibration are follow-on
-implementation decisions. `data/context/retention.yaml` is not that profile today; its current
-relevance-ranking semantics are documented in the crosswalk below.
+implementation decisions. The versioned profile is `config/retention/policy_profile.v1.yaml`
+(loader `app/retention/policy_profile.py`); `data/context/retention.yaml` is not that profile, and
+its relevance-ranking semantics are documented in the crosswalk below.
 
 ### Raw audio and transcript timing
 
@@ -127,8 +128,9 @@ transcript; reassess when better evidence is available.
 
 This section is the typed capability contract for artifact retention assessment, written in the
 thirteen-field shape of `docs/CAPABILITY_CONTRACT_MODEL.md :: Standard capability contract shape`.
-It is target-state: no assessor runtime exists yet. It binds the assessment semantics above to a
-callable contract; it does not change them.
+It binds the assessment semantics above to a callable contract; it does not change them. The
+runtime is `app/retention/assessor.py` (`assess_artifact`); see the implementation notes at the end
+of this section.
 
 - **Name** — `artifact_retention_assessment`.
 - **Subsystem owner** — Capability (primary). Collaborators: Knowledge & Artifact owns the policy
@@ -189,14 +191,30 @@ callable contract; it does not change them.
   `insufficient_evidence`), error class, band and confidence distributions, profile version, and
   whether the caller used the result. Logs and metrics carry identifiers, classes and outcome
   fields only; they never contain artifact content, excerpts, or the rationale text by default.
-- **Maturity** — Planned. It moves to Active only when the assessor implementation (R0-3) merges
-  with tests against this contract.
+- **Maturity** — Active. The assessor implementation (R0-3, #6716) is tested against this contract
+  in `tests/retention/test_assessor.py` and `tests/retention/test_assessor_uses_profile.py`.
 - **Replacement strategy** — callers depend only on this record shape and the profile version, not
   on a model, prompt, or provider. A successor assessor (a different local model, a deterministic
   scorer, or a remoted implementation) attaches behind the same inputs and outputs; during a
   transition, `unavailable` remains the safe outcome. Records produced by an earlier assessor stay
   valid evidence until they are stale under the profile, and they keep their own provenance so that
   successor output is never mistaken for them.
+
+Implementation notes (R0-3; bindings, not new meaning):
+
+- The local model seam is the loopback-only Ollama adapter (`app/model_access/ollama_http.py`),
+  bound from the Ollama host variables and `RETENTION_ASSESSOR_MODEL`. A missing model, a
+  non-loopback endpoint (including a container-network hostname) or the OpenAI-compatible base URL
+  all yield `unavailable`; nothing is dialled outside the host.
+- Evidence signals are the profile's evidence-factor keys plus the metadata signal `artifact_age`
+  (time since creation). Evidence for a factor disabled in the profile is not passed to the model.
+  An evidence bundle of only size/storage or age evidence, or a below-High judgment that cites only
+  such evidence, returns `insufficient_evidence`.
+- The band is derived from `score` by the profile cut-offs, never taken from the model. The record
+  carries `recommends_candidacy` (Low band and confidence at or above `candidacy.min_confidence`)
+  and a content-free `reason` class for non-assessed outcomes. `recommends_candidacy` is the
+  contract's "may recommend"; candidacy itself, freshness, holds and Keep stay with the
+  candidate/record layer.
 
 ## Physical retention and garbage-collection path
 
@@ -313,6 +331,8 @@ These existing rules have narrower roles and are not a unified physical retentio
 
 | Existing surface | Current role | Boundary for this contract |
 | --- | --- | --- |
+| `config/retention/policy_profile.v1.yaml`, `app/retention/policy_profile.py` | The versioned, human-editable shared retention policy profile (v1) and its validating loader: band cut-offs, candidacy minimum confidence, assessment maximum age, review cadence, Keep postponement cycles, the nine evidence factors with on/off, `reclaim.enabled: false` (the loader refuses `true`, D5), and schema-only empty `pools`. | Binds numbers only; meaning stays in this contract. It is not an age or size cutoff and authorizes no reclaim. |
+| `app/retention/assessor.py` | The read-only `artifact_retention_assessment` capability: one typed assessment record per artifact version from a bounded evidence bundle, through the loopback-only local model seam. | Information only: it sets no candidate status, Keep or Hold, and moves, archives or deletes nothing. Unavailable or uncertain assessments never fall back to age or size. |
 | `data/context/retention.yaml` | Declares `keep_if` and `downrank_if` relevance signals, including provenance, answerability, age, and context links. Repository search found no runtime consumer. | Keep its ranking meaning distinct; do not treat it as deletion permission or as the shared retention profile. |
 | `data/context/security.yaml` | Lists embedding retention durations for external seed, curated, and evergreen content, plus security settings. | These are embedding/security-specific declarations, not cross-artifact deletion authority. |
 | `docs/PRIVACY.md` | Describes local execution/logging posture and specific temporary media/outbox retention behavior. | Existing per-surface behaviors require reconciliation when a shared policy is implemented; this contract does not claim they are currently enforced uniformly. |
