@@ -1,4 +1,4 @@
-State: Target-state feature specification; planned, not shipped.
+State: Target-state feature specification; planned, not shipped. Implementation filed under #6699.
 Doc role: Feature specification
 Authority: Owns the user-facing outcome, scope, flow, and subsystem composition for meeting context assistance. It is not itself a capability contract and does not claim that live capture, in-meeting context retrieval, or post-meeting note proposals are implemented.
 Owner: Product / architecture; Agent/Orchestration owns feature composition, with subsystem responsibilities below.
@@ -174,9 +174,28 @@ low-latency routing remain future work. Runtime work also depends on:
 - a private sidecar hosted within an existing interaction-surface authority model;
 - policy-governed artifact retention and deletion receipts.
 
-The work remains spec-first. After these contracts are accepted, use `docs-to-issue` or
-`feature-breakdown` to create bounded implementation work; this document does not create GitHub
-backlog items.
+The work remains spec-first until each slice ships. Implementation work is filed and tracked on the
+parent validation issue #6699; this document does not claim any slice is delivered. Owner decisions
+for v1 (2026-12-03): local-only; CDLM ledger extended for desktop; relaxed latency profile; assess-only
+retention (no deletion); sidecar on both the Companion shell and Chat; user-typed meeting metadata.
+
+Implementation tasks (one task file per slice in this directory):
+
+- #6700 `DEFINE_MEETING_LATENCY_AND_FRESHNESS_BOUNDS` (ready)
+- #6701 `RESOLVE_PARTICIPANT_CONTEXT` (ready)
+- #6702 `DEFINE_MEETING_CONSENT_AND_PROVIDER_DISCLOSURE` (ready)
+- #6703 `STREAM_LOCAL_ASR_SEGMENTS` (ready)
+- #6704 `RECORD_MEETING_SESSION_LEDGER` (ready)
+- #6705 `CAPTURE_DESKTOP_AUDIO_SESSION` (blocked)
+- #6706 `ASSEMBLE_MEETING_CONTEXT_BUNDLE` (blocked)
+- #6707 `OBSERVE_MEETING_CONTEXT_QUALITY` (blocked)
+- #6708 `SURFACE_PRIVATE_SIDECAR_CARDS` (blocked)
+- #6709 `ANSWER_DIRECT_MEETING_QUESTIONS` (blocked)
+- #6710 `PROPOSE_POST_MEETING_NOTE` (blocked)
+- #6711 `ASSESS_MEETING_ARTIFACT_RETENTION` (blocked)
+
+Retention reclaim (deletion) is not filed. The external prerequisite `SHARED_RETENTION_POLICY_PROFILE`
+(R0) has no issue yet and blocks the retention-assessment slice.
 
 ## Out of scope
 
