@@ -50,6 +50,7 @@ import logging
 import os
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -297,15 +298,22 @@ def _resolve_outbox_path() -> Path:
 
 
 def _emit_admission_event(
-    payload: Dict[str, Any], *, trace_id: str, receipt_id: str, content_sha256: str
+    payload: Dict[str, Any],
+    *,
+    trace_id: str,
+    receipt_id: str,
+    content_sha256: str,
+    conn: Any = None,
 ) -> bool:
-    """Commit the admission event; return True once at least one sink persisted it.
+    """Write the admission event and report whether an event sink accepted it.
 
     Same sink discipline as the governed text capture
     (`app/api/routes/capture.py::_emit_capture_event`): the JSONL audit log is
     the required local accountability sink and the DB outbox mirror is used when
     a pg backend is configured. The DB write is keyed by a *derived* idempotency
     key, so a retry after a partial failure produces one row, not two.
+
+    Desktop Postgres admission writes to the outbox in the receipt transaction.
 
     The sinks are reached through module attributes
     (`outbox_service.append_jsonl_outbox_event`) rather than direct imports so
@@ -319,14 +327,15 @@ def _emit_admission_event(
         trace_id=trace_id,
     )
     emitted = False
-    try:
-        emitted = outbox_service.append_jsonl_outbox_event(
-            _resolve_outbox_path(), evt, default_source=_EVENT_SOURCE
-        )
-    except Exception as exc:
-        logger.warning(
-            "media admission event jsonl write failed trace_id=%s err=%s", trace_id, exc
-        )
+    if conn is None:
+        try:
+            emitted = outbox_service.append_jsonl_outbox_event(
+                _resolve_outbox_path(), evt, default_source=_EVENT_SOURCE
+            )
+        except Exception as exc:
+            logger.warning(
+                "media admission event jsonl write failed trace_id=%s err=%s", trace_id, exc
+            )
 
     # Ask the outbox policy whether a self-owned write will actually connect,
     # instead of re-deriving that from STORE_BACKEND/DATABASE_URL here (#4214
@@ -334,12 +343,13 @@ def _emit_admission_event(
     # and since the memory-mode skip branch landed a skipped write returns
     # normally — which would make the `emitted = True` below report success for
     # an event no sink took, exactly the class #4214 exists to close.
-    if not outbox_service.self_owned_write_would_skip():
+    if conn is not None or not outbox_service.self_owned_write_would_skip():
         outbox_evt = outbox_service.coerce_outbox_event(evt, default_source=_EVENT_SOURCE)
         if outbox_evt is not None:
             try:
                 outbox_service.write_outbox_event(
                     outbox_evt,
+                    conn=conn,
                     idempotency_key=outbox_service.derive_idempotency_key(
                         outbox_evt.event, receipt_id, content_sha256
                     ),
@@ -375,17 +385,17 @@ def record_media_admission(
     event_payload: Dict[str, Any],
     receipt_payload: Optional[Dict[str, Any]] = None,
 ) -> tuple[MediaReceipt, bool]:
-    """Commit the admission event, then persist the receipt.
+    """Write the admission event before writing the immutable receipt.
 
     Returns ``(receipt, newly_acknowledged)``. ``newly_acknowledged=False`` means
     this identity was already acknowledged, which is what lets the caller report
     ``idempotent_replay`` truthfully even when the acknowledgement was made by a
     concurrent request rather than by an earlier one this caller saw.
 
-    This is the shared acknowledgement seam for both lanes, and the ordering
-    inside it is the contract: the receipt is written **after** the event is
-    committed, never before, because the receipt is the acknowledgement. A
-    caller must only reach this function once the raw write is durable.
+    The raw write must already be durable. The receipt is the acknowledgement,
+    so a visible receipt always has a committed event. Desktop Postgres writes
+    both rows in the session-locked transaction; the other lanes commit the
+    event first.
 
     An identity that is already acknowledged short-circuits here: it returns the
     existing receipt and emits **no** second event. The guard lives in this
@@ -394,8 +404,8 @@ def record_media_admission(
     without it, one file would emit an unbounded number of admission events while
     holding a single receipt, and CDLM-02/CDLM-06 would double-count it.
 
-    Two concurrent admissions of the same identity can still both pass that
-    unlocked read. The derived primary key makes the second receipt insert a
+    Concurrent admissions outside the desktop session lock can both pass the
+    first lookup. The derived primary key makes the second receipt insert a
     no-op returning the first row, so the acknowledgement stays single; the DB
     outbox likewise dedupes on a derived idempotency key. Only the JSONL audit
     log can record the attempt twice, and an audit line is a trace, not an
@@ -405,9 +415,10 @@ def record_media_admission(
     event, or :class:`media_receipts.MediaReceiptPersistenceError` when the
     receipt itself could not be persisted. In both cases nothing is acknowledged.
     """
-    if capture_id.strip().startswith(_DESKTOP_CAPTURE_PREFIX):
-        metadata = receipt_payload or {}
-        if lane != LANE_MEDIA_INGRESS or metadata.get("ingress_source") != meeting_ledger.SOURCE_DESKTOP:
+    metadata = dict(receipt_payload or {})
+    desktop = metadata.get("ingress_source") == meeting_ledger.SOURCE_DESKTOP
+    if desktop or capture_id.strip().startswith(_DESKTOP_CAPTURE_PREFIX):
+        if not desktop or lane != LANE_MEDIA_INGRESS or kind != "audio":
             raise meeting_ledger.MeetingSessionAdmissionError("desktop transfer identity is reserved")
         _validate_capture_source(
             capture_id, True, metadata["device_id"], metadata["session_id"], metadata["session_seq"]
@@ -416,44 +427,56 @@ def record_media_admission(
             "device_id", "session_id", "session_seq", "ingress_source"
         )):
             raise meeting_ledger.MeetingSessionAdmissionError("desktop event and receipt binding disagree")
-    already_acknowledged = media_receipts.get_media_receipt(capture_id, content_sha256)
-    if already_acknowledged is not None:
-        # The response lease is issued by the concrete producer after any
-        # ledger/replay repair, immediately before it returns success.
-        return already_acknowledged, False
 
-    receipt_id = media_receipts.derive_receipt_id(capture_id, content_sha256)
-    if not _emit_admission_event(
-        event_payload,
-        trace_id=trace_id,
-        receipt_id=receipt_id,
-        content_sha256=content_sha256,
-    ):
-        raise MediaAdmissionEventPersistenceError(
-            f"admission event {MEDIA_ADMITTED_EVENT!r} was not persisted to any outbox sink "
-            f"for capture_id={capture_id!r}; no receipt was written."
+    window = (
+        meeting_ledger._desktop_receipt_window(
+            session_id=metadata["session_id"], device_id=metadata["device_id"],
+            session_seq=metadata["session_seq"],
         )
-    try:
-        receipt, created = media_receipts.append_media_receipt(
-            capture_id=capture_id,
-            content_sha256=content_sha256,
-            raw_ref=raw_ref,
-            kind=kind,
-            lane=lane,
+        if desktop
+        else nullcontext()
+    )
+    with window as conn:
+        already_acknowledged = media_receipts.get_media_receipt(capture_id, content_sha256)
+        if already_acknowledged is not None:
+            # The response lease is issued by the concrete producer after any
+            # ledger/replay repair, immediately before it returns success.
+            return already_acknowledged, False
+
+        receipt_id = media_receipts.derive_receipt_id(capture_id, content_sha256)
+        if not _emit_admission_event(
+            event_payload,
             trace_id=trace_id,
-            payload=dict(receipt_payload or {}),
-        )
-    except media_receipts.MediaReceiptPersistenceError:
-        raise
-    except Exception as exc:
-        # Any storage failure here must surface as a *named* not-acknowledged
-        # state rather than an unnamed error: the caller was about to tell a
-        # client its capture was accepted.
-        raise media_receipts.MediaReceiptPersistenceError(
-            f"receipt for capture_id={capture_id!r} could not be persisted: {exc}. "
-            "Nothing was acknowledged."
-        ) from exc
-    return receipt, created
+            receipt_id=receipt_id,
+            content_sha256=content_sha256,
+            conn=conn,
+        ):
+            raise MediaAdmissionEventPersistenceError(
+                f"admission event {MEDIA_ADMITTED_EVENT!r} was not persisted to any outbox sink "
+                f"for capture_id={capture_id!r}; no receipt was written."
+            )
+        try:
+            receipt, created = media_receipts.append_media_receipt(
+                capture_id=capture_id,
+                content_sha256=content_sha256,
+                raw_ref=raw_ref,
+                kind=kind,
+                lane=lane,
+                trace_id=trace_id,
+                payload=metadata,
+                conn=conn,
+            )
+        except media_receipts.MediaReceiptPersistenceError:
+            raise
+        except Exception as exc:
+            # Any storage failure here must surface as a *named* not-acknowledged
+            # state rather than an unnamed error: the caller was about to tell a
+            # client its capture was accepted.
+            raise media_receipts.MediaReceiptPersistenceError(
+                f"receipt for capture_id={capture_id!r} could not be persisted: {exc}. "
+                "Nothing was acknowledged."
+            ) from exc
+        return receipt, created
 
 
 def admit_media_bytes(

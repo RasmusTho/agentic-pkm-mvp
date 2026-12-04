@@ -59,16 +59,19 @@ segment duration must be shorter than the 20-second card budget. Capture and ASR
 own the actual end-to-end timing. The desktop admission path checks the recorded source and
 device. `desktop_segment_capture_id` derives a transfer identity from the device, session and
 slot so replay commits the same binding to the event and receipt. The raw write, admission event,
-receipt and live response lease precede the ledger write. The legacy HTTP routes retain their
-cross-device authority. Desktop sessions and receipts are read through the local controller.
+receipt and live response lease precede the ledger write. On Postgres, desktop admission writes
+the event and receipt in the same transaction that checks the session range. The legacy HTTP routes
+retain their cross-device authority. Desktop sessions and receipts are read through the local controller.
 
 The controller allocates one monotonically increasing sequence per segment slot. It reserves a
 slot for a pause or dropped segment, so the gap becomes visible when a later segment arrives or
 when the session closes. Resume uses the same session ID. After a crash, the recovered controller
 for the recorded device can close the session by declaring its next unallocated sequence as
 `final_seq_count`, including allocated slots that never transferred. If the controller cannot
-recover this count, it leaves the session open. Closing below an admitted sequence is refused.
-The first close is immutable. A late segment can only fill a slot within the declared count.
+recover this count, it leaves the session open. Closing and receipt publication take the same session
+lock. Closing checks durable receipts as well as ledger rows, so a crash after a receipt cannot hide
+an accepted slot from the declared range. The first close is immutable. A late segment can only fill
+a slot within the declared count.
 
 Desktop ledger rows preserve receipt IDs and content hashes as admission history. Raw availability
 is resolved through the receipt projection, which reports erasure under the existing retention

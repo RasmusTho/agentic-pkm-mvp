@@ -181,6 +181,21 @@ class _MemoryReceiptStore:
                     found[row.capture_id] = row
             return found
 
+    def has_desktop_receipt_at_or_after(self, session_id: str, device_id: str, seq: int) -> bool:
+        with self._lock:
+            for row in self._rows:
+                payload = row.payload
+                slot = payload.get("session_seq")
+                if (
+                    payload.get("ingress_source") == "desktop"
+                    and payload.get("session_id") == session_id
+                    and payload.get("device_id") == device_id
+                    and type(slot) is int
+                    and slot >= seq
+                ):
+                    return True
+        return False
+
     def all_rows(self) -> List[MediaReceipt]:
         with self._lock:
             return list(self._rows)
@@ -342,43 +357,50 @@ class _PgReceiptStore:
     def append(self, receipt: MediaReceipt) -> tuple[MediaReceipt, bool]:
         conn = _pg_connect()
         try:
-            _assert_pg_schema(conn)
-            cur = conn.cursor()
-            # `ON CONFLICT DO NOTHING` (never DO UPDATE): the append-only
-            # trigger rejects UPDATE, and a replay must return the receipt
-            # that was already durably acknowledged, unchanged.
-            cur.execute(
-                f"""
-                INSERT INTO {_TABLE}
-                    (receipt_id, capture_id, content_sha256, raw_ref, kind, lane, admitted_at, trace_id, payload)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb)
-                ON CONFLICT (receipt_id) DO NOTHING
-                RETURNING {_SELECT_COLUMNS}
-                """,
-                (
-                    receipt.receipt_id,
-                    receipt.capture_id,
-                    receipt.content_sha256,
-                    receipt.raw_ref,
-                    receipt.kind,
-                    receipt.lane,
-                    receipt.admitted_at,
-                    receipt.trace_id,
-                    json.dumps(receipt.payload),
-                ),
-            )
-            row = cur.fetchone()
-            if row is not None:
-                return _row_from_db(row), True
-            existing = self.get_by_receipt_id(receipt.receipt_id)
-            if existing is None:
-                raise MediaReceiptPersistenceError(
-                    f"receipt {receipt.receipt_id!r} was neither inserted nor readable in "
-                    f"'{_TABLE}'; refusing to report an acknowledgement that is not durable."
-                )
-            return existing, False
+            return self.append_on_connection(conn, receipt)
         finally:
             conn.close()
+
+    @staticmethod
+    def append_on_connection(conn: Any, receipt: MediaReceipt) -> tuple[MediaReceipt, bool]:
+        _assert_pg_schema(conn)
+        cur = conn.cursor()
+        # `ON CONFLICT DO NOTHING` (never DO UPDATE): the append-only
+        # trigger rejects UPDATE, and a replay must return the receipt
+        # that was already durably acknowledged, unchanged.
+        cur.execute(
+            f"""
+            INSERT INTO {_TABLE}
+                (receipt_id, capture_id, content_sha256, raw_ref, kind, lane, admitted_at, trace_id, payload)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb)
+            ON CONFLICT (receipt_id) DO NOTHING
+            RETURNING {_SELECT_COLUMNS}
+            """,
+            (
+                receipt.receipt_id,
+                receipt.capture_id,
+                receipt.content_sha256,
+                receipt.raw_ref,
+                receipt.kind,
+                receipt.lane,
+                receipt.admitted_at,
+                receipt.trace_id,
+                json.dumps(receipt.payload),
+            ),
+        )
+        row = cur.fetchone()
+        if row is not None:
+            return _row_from_db(row), True
+        cur.execute(
+            f"SELECT {_SELECT_COLUMNS} FROM {_TABLE} WHERE receipt_id = %s", (receipt.receipt_id,)
+        )
+        existing_row = cur.fetchone()
+        if existing_row is None:
+            raise MediaReceiptPersistenceError(
+                f"receipt {receipt.receipt_id!r} was neither inserted nor readable in "
+                f"'{_TABLE}'; refusing to report an acknowledgement that is not durable."
+            )
+        return _row_from_db(existing_row), False
 
     def get_by_receipt_id(self, receipt_id: str) -> Optional[MediaReceipt]:
         conn = _pg_connect()
@@ -449,6 +471,7 @@ def append_media_receipt(
     trace_id: str = "",
     payload: Optional[Dict[str, Any]] = None,
     admitted_at: Optional[datetime] = None,
+    conn: Any = None,
 ) -> tuple[MediaReceipt, bool]:
     """Persist one admission receipt. Returns ``(row, created)``.
 
@@ -457,8 +480,8 @@ def append_media_receipt(
     answer clients rely on after a lost response (INV-CDLM-3).
 
     Callers must not invoke this before the raw write is durable and the
-    admission event is committed: this row *is* the acknowledgement, so writing
-    it early would manufacture the false receipt INV-CDLM-1 forbids.
+    admission event has been written: this row *is* the acknowledgement. A
+    caller-supplied Postgres transaction commits the event and receipt together.
     """
     for name, value in (("raw_ref", raw_ref), ("kind", kind), ("lane", lane)):
         if not isinstance(value, str) or not value.strip():
@@ -476,7 +499,27 @@ def append_media_receipt(
         payload=dict(payload or {}),
         sequence=-1,
     )
+    if conn is not None:
+        return _PgReceiptStore.append_on_connection(conn, receipt)
     return _backend().append(receipt)
+
+
+def has_desktop_receipt_at_or_after(
+    session_id: str, device_id: str, seq: int, *, conn: Any = None
+) -> bool:
+    """Check durable admission history while the meeting session lock is held."""
+    if conn is None:
+        return _MEMORY_STORE.has_desktop_receipt_at_or_after(session_id, device_id, seq)
+    _assert_pg_schema(conn)
+    cur = conn.cursor()
+    cur.execute(
+        f"SELECT 1 FROM {_TABLE} "
+        "WHERE payload->>'ingress_source' = 'desktop' AND payload->>'session_id' = %s "
+        "AND payload->>'device_id' = %s AND jsonb_typeof(payload->'session_seq') = 'number' "
+        "AND payload->'session_seq' >= to_jsonb(%s::integer) LIMIT 1",
+        (session_id, device_id, seq),
+    )
+    return cur.fetchone() is not None
 
 
 def get_media_receipt(capture_id: str, content_sha256: str) -> Optional[MediaReceipt]:

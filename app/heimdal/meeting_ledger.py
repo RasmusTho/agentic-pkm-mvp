@@ -374,6 +374,17 @@ class _SqliteLedgerStore:
             )
         return existing, created
 
+    @contextmanager
+    def desktop_receipt_window(
+        self, session_id: str, device_id: str, session_seq: int
+    ) -> Iterator[None]:
+        # Desktop receipt storage in the dev/test lane is process-local, but
+        # close still takes the same SQLite write lock before reading it.
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            _validate_ingress(self._get_session(conn, session_id), SOURCE_DESKTOP, device_id, session_seq)
+            yield
+
     def close_session(
         self, session_id: str, final_seq_count: int, closed_at: datetime
     ) -> tuple[MeetingSession, bool]:
@@ -384,7 +395,9 @@ class _SqliteLedgerStore:
                 if conn.execute(
                     f"SELECT 1 FROM {_SEGMENT_TABLE} WHERE session_id = ? AND session_seq >= ? LIMIT 1",
                     (session_id, final_seq_count),
-                ).fetchone():
+                ).fetchone() or media_receipts.has_desktop_receipt_at_or_after(
+                    session_id, session.device_id, final_seq_count
+                ):
                     raise MeetingSessionAdmissionError("desktop close count excludes an admitted segment")
             cur = conn.execute(
                 f"UPDATE {_SESSION_TABLE} SET closed = 1, final_seq_count = ?, closed_at = ? "
@@ -707,6 +720,21 @@ class _PgLedgerStore:
         finally:
             conn.close()
 
+    @contextmanager
+    def desktop_receipt_window(
+        self, session_id: str, device_id: str, session_seq: int
+    ) -> Iterator[Any]:
+        conn = _pg_connect()
+        try:
+            _assert_pg_schema(conn)
+            with conn.transaction():
+                cur = conn.cursor()
+                self._lock_session(cur, session_id)
+                _validate_ingress(self._get_session(conn, session_id), SOURCE_DESKTOP, device_id, session_seq)
+                yield conn
+        finally:
+            conn.close()
+
     def close_session(
         self, session_id: str, final_seq_count: int, closed_at: datetime
     ) -> tuple[MeetingSession, bool]:
@@ -722,7 +750,9 @@ class _PgLedgerStore:
                         f"SELECT 1 FROM {_SEGMENT_TABLE} WHERE session_id = %s AND session_seq >= %s LIMIT 1",
                         (session_id, final_seq_count),
                     )
-                    if cur.fetchone():
+                    if cur.fetchone() or media_receipts.has_desktop_receipt_at_or_after(
+                        session_id, session.device_id, final_seq_count, conn=conn
+                    ):
                         raise MeetingSessionAdmissionError("desktop close count excludes an admitted segment")
                 cur.execute(
                     f"UPDATE {_SESSION_TABLE} SET closed = true, final_seq_count = %s, "
@@ -1075,6 +1105,15 @@ def validate_segment_ingress(
     _validate_ingress(
         get_meeting_session(session_id), ingress_source, device_id, _validate_seq(session_seq)
     )
+
+
+@contextmanager
+def _desktop_receipt_window(
+    *, session_id: str, device_id: str, session_seq: int
+) -> Iterator[Any | None]:
+    """Bind receipt publication to the same session lock as closing."""
+    with _backend().desktop_receipt_window(session_id, device_id, _validate_seq(session_seq)) as conn:
+        yield conn
 
 
 def record_segment_admission(

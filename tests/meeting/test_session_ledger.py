@@ -36,10 +36,13 @@ DESKTOP = meeting_ledger.SOURCE_DESKTOP
 
 
 @pytest.fixture(autouse=True)
-def desktop_runtime(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    monkeypatch.setenv("STORE_BACKEND", "memory")
-    monkeypatch.delenv("DATABASE_URL", raising=False)
-    monkeypatch.delenv("DB_DSN", raising=False)
+def desktop_runtime(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    if request.node.get_closest_marker("pg") is not None:
+        monkeypatch.setenv("STORE_BACKEND", "pg")
+    else:
+        monkeypatch.setenv("STORE_BACKEND", "memory")
+        monkeypatch.delenv("DATABASE_URL", raising=False)
+        monkeypatch.delenv("DB_DSN", raising=False)
     monkeypatch.setenv("HEIMDAL_RAW_STORE_KEY", "9f" * 32)
     monkeypatch.setenv("INDEX_OUTBOX_PATH", str(tmp_path / "outbox.jsonl"))
     for store in ("LEDGER", "PROJECTION", "BLOCKS", "FINALIZATION"):
@@ -61,8 +64,11 @@ def session_id() -> str:
     return identity
 
 
-def _admit(session_id: str, seq: int, *, capture_id: str | None = None, **overrides):
-    audio = f"synthetic audio segment {seq}".encode()
+def _admit(
+    session_id: str, seq: int, *, capture_id: str | None = None, audio: bytes | None = None, **overrides
+):
+    if audio is None:
+        audio = f"synthetic audio segment {seq}".encode()
     if capture_id is None:
         if overrides.get("ingress_source", DESKTOP) == DESKTOP:
             capture_id = media_ingress.desktop_segment_capture_id(DEVICE, session_id, seq)
@@ -166,7 +172,12 @@ def test_failed_admission_event_never_creates_segment(session_id, monkeypatch):
     assert meeting_ledger.build_gap_report(session_id)["segments"] == []
 
 
-def test_retry_heals_desktop_receipt_committed_before_ledger_write(session_id, monkeypatch):
+@pytest.mark.parametrize(
+    "_backend", [pytest.param("sqlite", id="sqlite"), pytest.param("pg", marks=pytest.mark.pg, id="postgres")]
+)
+def test_retry_heals_desktop_receipt_committed_before_ledger_write(session_id, monkeypatch, _backend):
+    audio = f"unledgered synthetic segment {session_id}".encode()
+    content_sha256 = hashlib.sha256(audio).hexdigest()
     capture_id = media_ingress.desktop_segment_capture_id(DEVICE, session_id, 0)
 
     def failed_ledger_write(**_kwargs):
@@ -175,13 +186,40 @@ def test_retry_heals_desktop_receipt_committed_before_ledger_write(session_id, m
     with monkeypatch.context() as interrupted:
         interrupted.setattr(meeting_ledger, "record_segment_admission", failed_ledger_write)
         with pytest.raises(meeting_ledger.MeetingLedgerPersistenceError, match="interrupted"):
-            _admit(session_id, 0, capture_id=capture_id)
-    persisted, = media_receipts.all_media_receipts()
+            _admit(session_id, 0, capture_id=capture_id, audio=audio)
+    persisted = media_receipts.get_media_receipt(capture_id, content_sha256)
+    assert persisted is not None
+    assert media_ingress.receipt_answer(persisted, capture_id)["outcome"] == "admitted"
     assert meeting_ledger.build_gap_report(session_id)["segments"] == []
-    replay = _admit(session_id, 0, capture_id=capture_id)
+    with pytest.raises(meeting_ledger.MeetingSessionAdmissionError, match="excludes"):
+        _close(session_id, 0)
+    assert _close(session_id, 1)[1]
+    pending = meeting_ledger.build_gap_report(session_id)
+    assert pending["missing"] == [0] and not pending["complete"]
+
+    replay = _admit(session_id, 0, capture_id=capture_id, audio=audio)
     assert replay.idempotent_replay and replay.receipt == persisted
-    assert meeting_ledger.build_gap_report(session_id)["received"] == [0]
-    assert len(raw_store.all_raw_records()) == 1
+    repaired = meeting_ledger.build_gap_report(session_id)
+    assert repaired["received"] == [0] and repaired["complete"]
+    assert repaired["segments"][0]["late"]
+    assert raw_store.get_raw_record_by_content_identity(content_sha256) is not None
+
+
+def test_desktop_close_before_receipt_refuses_out_of_range_admission(session_id, monkeypatch, tmp_path):
+    insert = raw_store.insert_raw_record
+
+    def close_after_raw_write(**kwargs):
+        record = insert(**kwargs)
+        assert _close(session_id, 0)[1]
+        return record
+
+    monkeypatch.setattr(raw_store, "insert_raw_record", close_after_raw_write)
+    with pytest.raises(meeting_ledger.MeetingSessionAdmissionError, match="outside"):
+        _admit(session_id, 0)
+
+    assert media_receipts.all_media_receipts() == []
+    assert not (tmp_path / "outbox.jsonl").exists()
+    assert meeting_ledger.build_gap_report(session_id)["received"] == []
 
 
 def test_desktop_transfer_identity_is_bound_before_event_commit(session_id, tmp_path):
