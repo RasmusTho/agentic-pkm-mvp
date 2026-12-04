@@ -75,8 +75,11 @@ is resolved through the receipt projection, which reports erasure under the exis
 authority. Final transcript provenance uses the admission receipt ID and content hash for each
 audio source. Pending transcription leaves the artifact incomplete even when all audio slots
 have arrived. The gap report is a sequence record and the transcript projection is derived.
-The desktop controller owns binding-authorized finalization and can reconcile it using the
-ledger's late-admission event. Desktop admission itself has no vault write authority.
+The desktop controller can prepare the exact transcript locator before it requests existing
+binding authorization. Finalization writes only that transcript in the authorized effect window.
+It serializes snapshot and receipt publication and rejects a prepared locator if late audio
+changed the snapshot. The controller can reconcile using the ledger's late-admission event.
+Desktop admission itself has no vault write authority.
 
 Postgres adds the source column through the meeting ingress migration. Existing sessions retain
 the cross-device default. The Postgres backend verifies the column before use, and the local

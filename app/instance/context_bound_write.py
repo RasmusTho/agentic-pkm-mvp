@@ -30,9 +30,11 @@ class ContextBoundSourceRefused(InvalidDecisionTokenError):
     """The state-owner admission hook refused before publishing source bytes."""
 
 
-def require_effect_locator(root: Path, resource: str) -> None:
+def require_effect_locator(root: Path, resource: str, *, required: bool = False) -> None:
     boundary = _WRITE_BOUNDARY.get()
     if boundary is None:
+        if required:
+            raise ContextBoundSourceRefused("write requires an active governed effect window")
         return
     expected_root, expected_resource, check = boundary
     if (

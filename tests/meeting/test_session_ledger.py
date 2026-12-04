@@ -1,10 +1,13 @@
 """Desktop capture uses the real admission, ledger, erasure and finalization seams."""
 
 from datetime import datetime, timedelta, timezone
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 import hashlib
 import json
 from pathlib import Path
 import sqlite3
+from threading import Event
 from uuid import uuid4
 
 import pytest
@@ -12,9 +15,19 @@ import yaml
 from fastapi.testclient import TestClient
 
 from app.api.app import app
+from app.api.routes import active_context_selection as selections
+from app.governance.governed_write import GovernedWriteAdapter
 from app.heimdal import meeting_finalization, meeting_ledger, meeting_projection
 from app.heimdal import media_ingress, media_receipts, raw_liveness, raw_store
 from app.heimdal.consent_ledger import reset_memory_consent_ledger
+from app.instance.active_context_service import (
+    ACTION_SELECTION_INSPECT,
+    PERMISSION_SELECTION_READ,
+    WRITE_CLASS_READ,
+)
+from app.instance.context_bound_write import ContextBoundSourceRefused, context_bound_write_window
+from app.write_guard import DEFAULT_WRITE_GUARD
+from tests.api.test_multi_vault_governed_writes import setup_capture
 
 pytestmark = pytest.mark.not_pg
 DEVICE = "local-desktop"
@@ -74,6 +87,42 @@ def _close(session_id: str, count: int):
     return meeting_ledger.close_meeting_session(
         session_id=session_id, final_seq_count=count, desktop_device_id=DEVICE
     )
+
+
+@pytest.fixture
+def transcript_authority(tmp_path, monkeypatch):
+    runtime, registration, _, _, headers = setup_capture(tmp_path, monkeypatch)
+    root = Path(registration.path).resolve()
+    binding_id = registration.vault_binding_id
+    monkeypatch.setenv("HEIMDAL_MEETING_VAULT_ROOT", str(root))
+    service = selections.build_selection_service(selections.get_selection_store())
+    context = service.resolve_request_context(
+        derived=service.derive("trusted_loopback"),
+        session_bearer=headers["X-Active-Context-Session"],
+        override_bearer=None,
+        action=ACTION_SELECTION_INSPECT,
+        write_class=WRITE_CLASS_READ,
+        required_permission=PERMISSION_SELECTION_READ,
+    ).snapshot
+
+    @contextmanager
+    def authorize(resource):
+        gov = GovernedWriteAdapter()
+        fields = {
+            "action": meeting_finalization.FINALIZATION_WRITE_ACTION,
+            "write_class": "vault_capture_append",
+            "actor": "desktop-meeting-test-controller",
+            "resource": resource,
+        }
+        grant = gov.issue_decision_token(write_guard=DEFAULT_WRITE_GUARD, **fields)
+        grant = gov.bind_context(grant, context=context, target_binding_id=binding_id)
+        with context_bound_write_window(
+            context, target_binding_id=binding_id, token=grant.decision_token,
+            registry_store=runtime.registry, **fields,
+        ):
+            yield
+
+    return root, binding_id, authorize
 
 
 def test_desktop_segments_admitted_via_receipt_seam(session_id, monkeypatch):
@@ -250,14 +299,24 @@ def test_erased_receipt_cannot_backfill_an_unwritten_desktop_slot(session_id, mo
     assert meeting_ledger.build_gap_report(session_id)["received"] == []
 
 
-def test_transcript_links_audio_provenance(session_id, tmp_path):
+def test_transcript_links_audio_provenance(session_id, transcript_authority):
+    root, binding_id, authorize = transcript_authority
     admission = _admit(session_id, 0)
     _close(session_id, 1)
-    finalized = meeting_finalization.finalize_session(session_id)
+    path = meeting_finalization.prepare_desktop_finalization(
+        session_id, desktop_device_id=DEVICE, vault_root=root
+    )
+    args = {"vault_binding_id": binding_id, "desktop_device_id": DEVICE}
+    with pytest.raises(ContextBoundSourceRefused, match="active governed"):
+        meeting_finalization.finalize_session(session_id, **args)
+    assert not (root / path).exists()
+    with authorize(path):
+        finalized = meeting_finalization.finalize_session(session_id, **args)
     assert finalized["status"] == "finalized"
     assert finalized["receipt"]["completeness"] == "needs_attention"
     assert finalized["receipt"]["missing_seqs"] == [0]
-    transcript = tmp_path / "vault" / finalized["receipt"]["artifact_refs"]["transcript"]
+    assert finalized["receipt"]["artifact_refs"] == {"transcript": path}
+    transcript = root / path
     frontmatter = yaml.safe_load(transcript.read_text(encoding="utf-8").split("---", 2)[1])
     assert frontmatter["provenance"]["audio_sources"] == [{
         "sequence": 0,
@@ -269,19 +328,79 @@ def test_transcript_links_audio_provenance(session_id, tmp_path):
     ) == admission.receipt
 
 
-def test_authorized_desktop_finalization_reconciles_late_audio(session_id, tmp_path):
+def test_authorized_desktop_finalization_reconciles_late_audio(session_id, transcript_authority):
+    root, binding_id, authorize = transcript_authority
+    args = {"vault_binding_id": binding_id, "desktop_device_id": DEVICE}
     _admit(session_id, 0)
     _close(session_id, 2)
-    first = meeting_finalization.finalize_session(session_id)["receipt"]
+    before_path = meeting_finalization.prepare_desktop_finalization(
+        session_id, desktop_device_id=DEVICE, vault_root=root
+    )
+    with authorize(before_path):
+        first = meeting_finalization.finalize_session(session_id, **args)["receipt"]
     late = _admit(session_id, 1)
-    assert meeting_finalization.latest_receipt(session_id) == first
-    meeting_finalization.maybe_refinalize(session_id, trace_id="authorized-reconciliation")
-    current = meeting_finalization.latest_receipt(session_id)
+    assert meeting_finalization.latest_receipt(session_id, vault_binding_id=binding_id) == first
+    after_path = meeting_finalization.prepare_desktop_finalization(
+        session_id, desktop_device_id=DEVICE, vault_root=root
+    )
+    assert after_path != before_path
+    with authorize(before_path):
+        with pytest.raises(ContextBoundSourceRefused, match="locator changed"):
+            meeting_finalization.finalize_session(session_id, **args)
+    with authorize(after_path):
+        meeting_finalization.maybe_refinalize(session_id, **args)
+    current = meeting_finalization.latest_receipt(session_id, vault_binding_id=binding_id)
     assert current is not None
     assert current["supersedes"] == first["finalization_state"]
-    transcript = tmp_path / "vault" / current["artifact_refs"]["transcript"]
+    transcript = root / current["artifact_refs"]["transcript"]
     frontmatter = yaml.safe_load(transcript.read_text(encoding="utf-8").split("---", 2)[1])
     assert frontmatter["provenance"]["audio_sources"][1]["admission_receipt_id"] == late.receipt.receipt_id
+
+
+def test_desktop_finalizations_cannot_publish_in_reverse_order(
+    session_id, transcript_authority, monkeypatch
+):
+    root, binding_id, authorize = transcript_authority
+    args = {"vault_binding_id": binding_id, "desktop_device_id": DEVICE}
+    _admit(session_id, 0)
+    _close(session_id, 2)
+
+    def prepare():
+        return meeting_finalization.prepare_desktop_finalization(
+            session_id, desktop_device_id=DEVICE, vault_root=root
+        )
+
+    def commit(path):
+        with authorize(path):
+            return meeting_finalization.finalize_session(session_id, **args)["receipt"]
+
+    older = prepare()
+    entered, release = Event(), Event()
+    create = meeting_finalization.create_candidate_note_once
+
+    def pause(path, *args, **kwargs):
+        if path == older:
+            entered.set()
+            assert release.wait(timeout=10)
+        return create(path, *args, **kwargs)
+
+    monkeypatch.setattr(meeting_finalization, "create_candidate_note_once", pause)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        in_flight = pool.submit(commit, older)
+        try:
+            assert entered.wait(timeout=10)
+            _admit(session_id, 1)
+            newer = prepare()
+            assert newer != older
+            with pytest.raises(meeting_finalization.MeetingFinalizationError, match="already in progress"):
+                commit(newer)
+            assert not (root / newer).exists()
+        finally:
+            release.set()
+        first = in_flight.result(timeout=10)
+    second = commit(newer)
+    assert second["supersedes"] == first["finalization_state"]
+    assert meeting_finalization.latest_receipt(session_id, vault_binding_id=binding_id) == second
 
 
 def test_projection_not_canonical(session_id, tmp_path):
