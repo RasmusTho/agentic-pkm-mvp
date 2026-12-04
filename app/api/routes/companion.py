@@ -5976,6 +5976,26 @@ def read_companion_episode_debriefs() -> EpisodeDebriefListResponse | VaultSelec
     return EpisodeDebriefListResponse(fresh=fresh)
 
 
+@router.get("/retention-candidates")
+def read_companion_retention_candidates() -> dict[str, Any]:
+    """Read-only list of retention candidates with rationale (#6718); declares no action."""
+
+    from app.retention.candidates_view import (
+        RetentionLedgerCorruptError,
+        read_configured_retention_candidates_view,
+    )
+
+    try:
+        view = read_configured_retention_candidates_view()
+    except RetentionLedgerCorruptError as exc:
+        # Unknown, not empty: a corrupt ledger is never "no candidates".
+        raise HTTPException(
+            status_code=409,
+            detail={"error": "retention_ledger_unreadable", "message": str(exc)},
+        ) from exc
+    return jsonable_encoder(view)
+
+
 @router.post(
     "/episode-debriefs/{debrief_id}/review",
     response_model=EpisodeDebriefReviewResponse | VaultSelectionRequiredResponse,

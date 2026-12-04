@@ -126,6 +126,12 @@ from companion_ui.workspace.episode_debrief_review import (
     episode_debrief_review_script,
     episode_debrief_review_style,
 )
+from companion_ui.workspace.retention_candidates_view import (
+    RETENTION_CANDIDATES_ENDPOINT,
+    retention_candidates_markup,
+    retention_candidates_script,
+    retention_candidates_style,
+)
 from companion_ui.workspace.standing_question_review import (
     standing_question_review_script,
 )
@@ -3565,6 +3571,8 @@ def _render_note_section(fields: dict) -> tuple[str, str, str]:
     )
     # DEBRIEF-03: client-loaded from the runtime projection; never SSR-invented.
     episode_debrief_review_html = episode_debrief_review_markup()
+    # R0-5 (#6718): read-only candidate list, client-loaded; declares no action.
+    retention_candidates_html = retention_candidates_markup()
     act_mode_html = _render_act_mode(
         proposals=fields.get("panel_proposals") or [],
         response=fields.get("panel_last_response") or {},
@@ -3764,6 +3772,7 @@ def _render_note_section(fields: dict) -> tuple[str, str, str]:
         {reflection_offer_html}
         {calibration_revisit_html}
         {episode_debrief_review_html}
+        {retention_candidates_html}
         {canvas_lane_html}
         {active_note_body_update_html}
         {suggestion_flow_html}
@@ -11695,6 +11704,9 @@ def render_index_html(
     episode_debrief_review_script_html = (
         episode_debrief_review_script() if fields is not None else ""
     )
+    retention_candidates_script_html = (
+        retention_candidates_script() if fields is not None else ""
+    )
     # CUIDR-04 (#2447): the relocated runtime/diagnostic telemetry block lives
     # inside the operator drawer (the operator layer). _render_note_section
     # builds it where its derived inputs are in scope and hands it back so the
@@ -13909,6 +13921,7 @@ def render_index_html(
       color: var(--fg-2);
     }}
 {episode_debrief_review_style()}
+{retention_candidates_style()}
     /* ---- CAL-03 decision calibration revisit card ---- */
     .calibration-revisit-card {{
       display: flex;
@@ -15990,6 +16003,7 @@ def render_index_html(
   {standing_question_review_script()}
   {calibration_revisit_script_html}
   {episode_debrief_review_script_html}
+  {retention_candidates_script_html}
   {receipts_history_script()}
   {operations_client_script()}
   {operations_workspace_script()}
@@ -17492,6 +17506,7 @@ def make_handler(
                 "/api/companion/orientation",
                 "/api/companion/briefing/today",
                 EPISODE_DEBRIEFS_ENDPOINT,
+                RETENTION_CANDIDATES_ENDPOINT,
                 "/api/companion/workspace",
                 "/api/companion/vault/notes",
                 "/api/companion/vault/notes/scoped",
