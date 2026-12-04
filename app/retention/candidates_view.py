@@ -1,0 +1,117 @@
+"""Read-only view of retention candidates (R0-5, #6718).
+
+Implements ``docs/SHARED_RETENTION_POLICY_PROFILE/SURFACE_RETENTION_CANDIDATES.md``: a list of the
+artifact versions the ledger (:mod:`app.retention.candidates`) currently marks as candidates, each
+with its class, band, confidence, rationale and the evidence ids the assessment relied on, so the
+owner can judge assessment quality before deletion is ever enabled.
+
+The view is information only (owner decisions D5 and option B). It reads the ledger and returns
+rows; it offers no Keep, Hold, write or delete operation, and it shows no artifact content beyond
+the rationale. Held, Keep-postponed, stale and otherwise non-candidate versions are absent because
+the ledger's derived candidate status already excludes them.
+
+The ledger location is not wired by default: #6711 chooses it for meeting artifacts. Until a
+location is configured through :data:`RETENTION_LEDGER_PATH_ENV`, the view reports
+``not_configured`` instead of an empty list. A corrupt ledger raises
+:class:`~app.retention.candidates.RetentionLedgerCorruptError`; callers show it as unreadable,
+never as "no candidates".
+"""
+
+from __future__ import annotations
+
+import os
+from datetime import datetime
+from pathlib import Path
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict
+
+from app.retention.candidates import (
+    CandidateStatus,
+    RetentionLedger,
+    RetentionLedgerCorruptError,
+)
+
+__all__ = [
+    "RETENTION_LEDGER_PATH_ENV",
+    "RetentionCandidateRow",
+    "RetentionCandidatesView",
+    "RetentionLedgerCorruptError",
+    "build_retention_candidates_view",
+    "configured_ledger_path",
+    "read_configured_retention_candidates_view",
+]
+
+#: Environment variable naming the retention ledger file the view reads.
+RETENTION_LEDGER_PATH_ENV = "RETENTION_LEDGER_PATH"
+
+
+class _Frozen(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+
+class RetentionCandidateRow(_Frozen):
+    """One candidate artifact version as shown in the list."""
+
+    artifact_id: str
+    version: str
+    artifact_class: str | None
+    band: str | None
+    confidence: float | None
+    rationale: str | None
+    evidence_ids: tuple[str, ...]
+    profile_version: int
+    assessed_at: datetime | None
+
+
+class RetentionCandidatesView(_Frozen):
+    """The candidate list. ``read_only`` is always true: the view declares no actions."""
+
+    state: Literal["ok", "not_configured"]
+    read_only: Literal[True] = True
+    candidates: tuple[RetentionCandidateRow, ...] = ()
+    evaluated_at: datetime | None = None
+
+
+def configured_ledger_path() -> Path | None:
+    """The configured ledger path, or ``None`` when no location is configured."""
+    raw = os.environ.get(RETENTION_LEDGER_PATH_ENV, "").strip()
+    return Path(raw) if raw else None
+
+
+def build_retention_candidates_view(ledger: RetentionLedger | None) -> RetentionCandidatesView:
+    """Project the ledger's current candidates into read-only rows; ``None`` means not configured."""
+    if ledger is None:
+        return RetentionCandidatesView(state="not_configured")
+    statuses = ledger.candidates()
+    rows = tuple(_row(ledger, status) for status in statuses)
+    evaluated_at = statuses[0].evaluated_at if statuses else None
+    return RetentionCandidatesView(state="ok", candidates=rows, evaluated_at=evaluated_at)
+
+
+def read_configured_retention_candidates_view() -> RetentionCandidatesView:
+    """The view over the configured ledger; ``not_configured`` when no location is set."""
+    path = configured_ledger_path()
+    return build_retention_candidates_view(RetentionLedger(path) if path is not None else None)
+
+
+def _row(ledger: RetentionLedger, status: CandidateStatus) -> RetentionCandidateRow:
+    # The same "latest" the ledger derived the status from: latest assessment time, then append order.
+    assessments = ledger.assessments_for(status.artifact_ref)
+    latest = max(
+        enumerate(assessments),
+        key=lambda pair: (pair[1].assessment.assessed_at, pair[0]),
+        default=(None, None),
+    )[1]
+    evidence_ids = latest.assessment.evidence_ids if latest is not None else ()
+    return RetentionCandidateRow(
+        artifact_id=status.artifact_ref.artifact_id,
+        version=status.artifact_ref.version,
+        artifact_class=status.artifact_class,
+        band=status.band,
+        confidence=status.confidence,
+        rationale=status.rationale,
+        evidence_ids=tuple(evidence_ids),
+        profile_version=status.profile_version,
+        assessed_at=status.assessed_at,
+    )

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import json
+import re
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -305,13 +306,15 @@ def test_no_reclaim_path_in_v1(ledger: RetentionLedger) -> None:
                 offenders.append(f"{source.name}:{node.lineno}:import shutil")
     assert offenders == []
 
-    # And nothing outside the package consumes candidate status yet (v1: information only).
+    # And nothing outside the package consumes candidate status except through the read-only
+    # candidate view (#6718), which the AST check above already covers (v1: information only).
     app_root = package.parent
+    direct_ledger_reference = re.compile(r"retention\.candidates(?!_view)")
     consumers = [
         str(path.relative_to(app_root))
         for path in app_root.rglob("*.py")
         if package not in path.parents
-        and "retention.candidates" in path.read_text(encoding="utf-8", errors="ignore")
+        and direct_ledger_reference.search(path.read_text(encoding="utf-8", errors="ignore"))
     ]
     assert consumers == []
 
