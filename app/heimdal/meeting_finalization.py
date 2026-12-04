@@ -44,6 +44,7 @@ honest and loud.
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import logging
@@ -51,9 +52,9 @@ import os
 import sqlite3
 import tempfile
 import threading
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional
 
@@ -64,6 +65,7 @@ from app.events.types import HEIMDAL_MEETING_FINALIZED
 from app.heimdal import meeting_blocks, meeting_ledger, meeting_projection
 from app.heimdal._backend import resolve_heimdal_backend
 from app.instance.binding_ids import COMPATIBILITY_BINDING_ID
+from app.instance.context_bound_write import require_effect_locator
 from app.instance.scalar_binding_runtime import resolve_scalar_binding_runtime
 from app.knowledge.write_ops import create_candidate_note_once
 from app.outbox.events import INDEX_OUTBOX_PATH
@@ -84,6 +86,7 @@ _FINALIZATION_PATH_ENV = "HEIMDAL_MEETING_FINALIZATION_PATH"
 _VAULT_ROOT_ENV = "HEIMDAL_MEETING_VAULT_ROOT"
 _EVENT_SOURCE = "heimdal.meeting.finalization"
 FINALIZATION_WRITE_ACTION = "heimdal.meeting_finalization.write"
+FINALIZATION_WRITE_CLASS = "durable_effect"
 
 # Path-safe charset for the session's directory component. Session ids are
 # client-minted opaque strings (CDLM-02); one that is not path-safe is mapped
@@ -335,9 +338,9 @@ CREATE TABLE IF NOT EXISTS {_RECEIPT_TABLE} (
 
 
 class _PgReceiptStore:
-    def __init__(self) -> None:
-        conn = _pg_connect()
-        try:
+    def __init__(self, *, connection: Any = None) -> None:
+        self._connection = connection
+        with self._connect() as conn:
             if _schema_autocreate_enabled():
                 conn.cursor().execute(_PG_AUTOCREATE_DDL)
             else:
@@ -375,8 +378,13 @@ class _PgReceiptStore:
                     raise MeetingFinalizationSchemaMissingError(
                         f"Stale binding key on '{_RECEIPT_TABLE}'. {_MIGRATION_HINT}"
                     )
-        finally:
-            conn.close()
+    @contextmanager
+    def _connect(self) -> Iterator[Any]:
+        if self._connection is not None:
+            yield self._connection
+        else:
+            with _pg_connect() as conn:
+                yield conn
 
     def get(
         self, vault_binding_id: str, session_id: str, state_sha256: str
@@ -394,8 +402,7 @@ class _PgReceiptStore:
         )
 
     def _one(self, clause: str, params: tuple) -> Optional[FinalizationReceipt]:
-        conn = _pg_connect()
-        try:
+        with self._connect() as conn:
             cur = conn.cursor()
             cur.execute(
                 f"SELECT session_id, state_sha256, complete, missing_seqs, artifact_refs, "
@@ -404,12 +411,9 @@ class _PgReceiptStore:
             )
             row = cur.fetchone()
             return self._from_row(row) if row else None
-        finally:
-            conn.close()
 
     def insert(self, receipt: FinalizationReceipt) -> bool:
-        conn = _pg_connect()
-        try:
+        with self._connect() as conn:
             cur = conn.cursor()
             cur.execute(
                 f"INSERT INTO {_RECEIPT_TABLE} "
@@ -429,8 +433,6 @@ class _PgReceiptStore:
                 ),
             )
             return cur.rowcount == 1
-        finally:
-            conn.close()
 
     @staticmethod
     def _from_row(row: tuple) -> FinalizationReceipt:
@@ -462,7 +464,10 @@ def _backend() -> "_SqliteReceiptStore | _PgReceiptStore":
 # ---------------------------------------------------------------------------
 
 
-def _state_identity(report: Dict[str, Any], projection: Dict[str, Any]) -> str:
+def _state_identity(
+    report: Dict[str, Any], projection: Dict[str, Any], *,
+    audio_sources: List[Dict[str, Any]] | None = None,
+) -> str:
     """Identity of the state a finalization's artifact bytes derive from.
 
     The ledger set alone is not enough: a failed ASR derivation later healed
@@ -480,17 +485,18 @@ def _state_identity(report: Dict[str, Any], projection: Dict[str, Any]) -> str:
             )
         elif kind in ("needs_attention", "pending"):
             derivations.append((row["seq"], kind, ""))
-    canonical = json.dumps(
-        {
-            "segments": sorted(
-                (seg["seq"], seg["content_sha256"]) for seg in report["segments"]
-            ),
-            "missing": report["missing"],
-            "final_seq_count": report["final_seq_count"],
-            "derivations": derivations,
-        },
-        sort_keys=True,
-    )
+    state = {
+        "segments": sorted(
+            (seg["seq"], seg["content_sha256"]) for seg in report["segments"]
+        ),
+        "missing": report["missing"],
+        "final_seq_count": report["final_seq_count"],
+        "derivations": derivations,
+    }
+    if audio_sources is not None:
+        state["audio_sources"] = audio_sources
+        state["session_id"] = report["session_id"]
+    canonical = json.dumps(state, sort_keys=True)
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
@@ -511,7 +517,8 @@ def _completeness_fields(
 
 
 def _render_transcript(
-    projection: Dict[str, Any], state_sha256: str, supersedes: Optional[str]
+    projection: Dict[str, Any], state_sha256: str, supersedes: Optional[str],
+    *, audio_sources: List[Dict[str, Any]] | None = None,
 ) -> str:
     front = {
         "artifact_class": "meeting_transcript",
@@ -520,11 +527,14 @@ def _render_transcript(
         **_completeness_fields(projection, state_sha256, supersedes),
         "provenance": {
             "kind": "derived",
-            "engine": "app.media.transcribe.run_asr",
             "materialized_by": "heimdal-meeting-finalization",
-            "written_at": _iso(_utcnow()),
         },
     }
+    if audio_sources is not None:
+        front["provenance"]["audio_sources"] = audio_sources
+    else:
+        front["provenance"]["engine"] = "app.media.transcribe.run_asr"
+        front["provenance"]["written_at"] = _iso(_utcnow())
     lines: List[str] = [f"# Meeting transcript — {projection['session_id']}", ""]
     if not projection["complete"]:
         lines.append(
@@ -542,7 +552,12 @@ def _render_transcript(
                 f"**[{row['from']}–{row['to']}]** _[{row['count']} missing segments]_"
             )
         elif row["kind"] == "needs_attention":
-            lines.append(f"**[{row['seq']}]** _[derivation failed: {row['error']}]_")
+            if audio_sources is not None:
+                # Provider diagnostics can change across failed retries of
+                # the same audio. Only the durable outcome belongs here.
+                lines.append(f"**[{row['seq']}]** _[transcript segment unavailable]_")
+            else:
+                lines.append(f"**[{row['seq']}]** _[derivation failed: {row['error']}]_")
         else:
             lines.append(f"**[{row['seq']}]** _[not yet derived]_")
         lines.append("")
@@ -642,7 +657,7 @@ def _resolve_outbox_path() -> Path:
 
 
 def _emit_finalized_event(
-    payload: Dict[str, Any], *, trace_id: str, vault_binding_id: str
+    payload: Dict[str, Any], *, trace_id: str, vault_binding_id: str, connection: Any = None
 ) -> bool:
     evt = make_outbox_event(
         event=HEIMDAL_MEETING_FINALIZED,
@@ -651,24 +666,26 @@ def _emit_finalized_event(
         trace_id=trace_id,
     )
     emitted = False
-    try:
-        emitted = outbox_service.append_jsonl_outbox_event(
-            _resolve_outbox_path(), evt, default_source=_EVENT_SOURCE
-        )
-    except Exception as exc:
-        logger.warning("meeting finalized event jsonl write failed: %s", exc)
+    if connection is None:
+        try:
+            emitted = outbox_service.append_jsonl_outbox_event(
+                _resolve_outbox_path(), evt, default_source=_EVENT_SOURCE
+            )
+        except Exception as exc:
+            logger.warning("meeting finalized event jsonl write failed: %s", exc)
     # Ask the outbox policy whether a self-owned write will actually connect,
     # instead of re-deriving that from STORE_BACKEND/DATABASE_URL here (#4214
     # D1). The local predicate was narrower than the connection's own resolver,
     # and since the memory-mode skip branch landed a skipped write returns
     # normally — which would make the `emitted = True` below report a finalized
     # acknowledgement for an event no sink took.
-    if not outbox_service.self_owned_write_would_skip():
+    if connection is not None or not outbox_service.self_owned_write_would_skip():
         outbox_evt = outbox_service.coerce_outbox_event(evt, default_source=_EVENT_SOURCE)
         if outbox_evt is not None:
             try:
                 outbox_service.write_outbox_event(
                     outbox_evt,
+                    conn=connection,
                     idempotency_key=outbox_service.derive_idempotency_key(
                         outbox_evt.event,
                         str(payload.get("session_id", "")),
@@ -700,6 +717,74 @@ def _resolve_binding_id(
     return requested
 
 
+@contextmanager
+def _serialize_desktop_finalization(session_id: str) -> Iterator[Any]:
+    """Keep the live snapshot and receipt publication in one writer window."""
+    if resolve_heimdal_backend() == "pg":
+        with _pg_connect() as conn, conn.transaction():
+            row = conn.execute(
+                "SELECT pg_try_advisory_xact_lock(hashtext('heimdal.finalize:' || %s))",
+                (session_id,),
+            ).fetchone()
+            if not row or not row[0]:
+                raise MeetingFinalizationError("desktop finalization is already in progress")
+            yield conn
+    else:
+        path = Path(_sqlite_path()).resolve().with_suffix(".desktop-finalization.lock")
+        fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise MeetingFinalizationError("desktop finalization is already in progress") from exc
+            yield None
+        finally:
+            os.close(fd)
+
+
+def _desktop_snapshot(session_id: str) -> tuple[Dict[str, Any], List[Dict[str, Any]], str]:
+    report = meeting_ledger.build_gap_report(session_id)
+    projection = meeting_projection.build_projection(session_id, gap_report=report)
+    underived = {
+        row["seq"] for row in projection["transcript"]
+        if row["kind"] in ("pending", "needs_attention")
+    }
+    projection["missing"] = sorted(set(projection["missing"]) | underived)
+    projection["complete"] = bool(projection["complete"] and not underived)
+    audio_sources = [
+        {
+            "sequence": segment["seq"],
+            "admission_receipt_id": segment["receipt_id"],
+            "content_sha256": segment["content_sha256"],
+        }
+        for segment in report["segments"]
+    ]
+    return projection, audio_sources, _state_identity(report, projection, audio_sources=audio_sources)
+
+
+def _desktop_transcript_path(session_id: str, state_sha256: str, vault_root: Path) -> str:
+    directory = "desktop-" + hashlib.sha256(session_id.encode("utf-8")).hexdigest()
+    return (
+        f"{meetings_dir_rel(vault_root)}/{directory}"
+        f"/transcript-{state_sha256}.md"
+    )
+
+
+def prepare_desktop_finalization(
+    session_id: str, *, desktop_device_id: str, vault_root: Path
+) -> str:
+    """Read the exact transcript locator a controller must authorize before writing."""
+    session = meeting_ledger.get_meeting_session(session_id)
+    if (
+        session is None or not session.closed or session.ingress_source != meeting_ledger.SOURCE_DESKTOP
+        or session.device_id != desktop_device_id
+    ):
+        raise MeetingFinalizationError("desktop finalization requires its closed, owned session")
+    session_id = session.session_id
+    _, _, state_sha256 = _desktop_snapshot(session_id)
+    return _desktop_transcript_path(session_id, state_sha256, vault_root)
+
+
 # ---------------------------------------------------------------------------
 # The finalization
 # ---------------------------------------------------------------------------
@@ -710,6 +795,7 @@ def finalize_session(
     *,
     trace_id: str = "",
     vault_binding_id: str | None = None,
+    desktop_device_id: str | None = None,
 ) -> Dict[str, Any]:
     """Finalize one closed session; idempotent per ledger completeness state.
 
@@ -725,6 +811,11 @@ def finalize_session(
         raise MeetingFinalizationError(
             f"session {session_id!r} is not closed; finalization runs on close"
         )
+    desktop = session.ingress_source == meeting_ledger.SOURCE_DESKTOP
+    if desktop and (desktop_device_id != session.device_id or not vault_binding_id):
+        raise MeetingFinalizationError("desktop finalization requires its owner and an explicit binding")
+    if desktop:
+        session_id = session.session_id
 
     vault_root = resolve_vault_root()
     if vault_root is None:
@@ -743,19 +834,45 @@ def finalize_session(
         vault_binding_id=vault_binding_id,
         vault_root=vault_root,
     )
+    if desktop and resolved_binding_id != vault_binding_id:
+        raise MeetingFinalizationError("desktop finalization binding must match the admitted effect")
 
-    projection = meeting_projection.build_projection(session_id)
-    report = meeting_ledger.build_gap_report(session_id)
-    state_sha256 = _state_identity(report, projection)
+    writer_window = _serialize_desktop_finalization(session_id) if desktop else nullcontext()
+    with writer_window as connection:
+        return _publish_finalization(
+            session_id, trace_id, resolved_binding_id, vault_root,
+            desktop=desktop, connection=connection,
+        )
 
-    short = state_sha256[:8]
-    try:
+
+def _publish_finalization(
+    session_id: str, trace_id: str, resolved_binding_id: str, vault_root: Path, *,
+    desktop: bool, connection: Any = None,
+) -> Dict[str, Any]:
+    audio_sources = None
+    if desktop:
+        projection, audio_sources, state_sha256 = _desktop_snapshot(session_id)
+        artifact_refs = {"transcript": _desktop_transcript_path(session_id, state_sha256, vault_root)}
+        require_effect_locator(
+            vault_root, artifact_refs["transcript"], required=True,
+            action=FINALIZATION_WRITE_ACTION, write_class=FINALIZATION_WRITE_CLASS,
+        )
+        finalized_coverage = projection
+    else:
+        projection = meeting_projection.build_projection(session_id)
+        report = meeting_ledger.build_gap_report(session_id)
+        state_sha256 = _state_identity(report, projection)
+        finalized_coverage = report
         base = f"{meetings_dir_rel(vault_root)}/{_session_path_component(session_id)}"
+        short = state_sha256[:8]
         artifact_refs = {
             "transcript": f"{base}/transcript-{short}.md",
             "analysis": f"{base}/analysis-{short}.md",
             "user_notes": f"{base}/user-notes-{short}.md",
         }
+
+    short = state_sha256 if desktop else state_sha256[:8]
+    try:
         assert_targets_do_not_overlap_capture_note(
             list(artifact_refs.values()),
             vault_root=vault_root,
@@ -765,7 +882,7 @@ def finalize_session(
             f"meeting artifact targets are unresolved or overlap the capture note: {exc}"
         ) from exc
 
-    store = _backend()
+    store = _backend() if connection is None else _PgReceiptStore(connection=connection)
     existing = store.get(resolved_binding_id, session_id, state_sha256)
     if existing is not None:
         return {"status": "replayed", "receipt": _receipt_dict(existing)}
@@ -773,17 +890,19 @@ def finalize_session(
     previous = store.latest(resolved_binding_id, session_id)
     supersedes = previous.state_sha256 if previous else None
 
-    notes = [
-        block
-        for block in meeting_blocks.blocks_for_session(session_id)
-        if block.block_type == meeting_blocks.TYPE_USER_NOTE and not block.retired
-    ]
-
     contents = {
-        "transcript": _render_transcript(projection, state_sha256, supersedes),
-        "analysis": _render_analysis(projection, state_sha256, supersedes),
-        "user_notes": _render_user_notes(projection, notes, state_sha256, supersedes),
+        "transcript": _render_transcript(
+            projection, state_sha256, supersedes, audio_sources=audio_sources
+        ),
     }
+    if not desktop:
+        notes = [
+            block
+            for block in meeting_blocks.blocks_for_session(session_id)
+            if block.block_type == meeting_blocks.TYPE_USER_NOTE and not block.retired
+        ]
+        contents["analysis"] = _render_analysis(projection, state_sha256, supersedes)
+        contents["user_notes"] = _render_user_notes(projection, notes, state_sha256, supersedes)
 
     # Create-once, atomically: `create_candidate_note_once` opens the target
     # with O_EXCL, so an already-existing artifact at the deterministic path
@@ -797,40 +916,43 @@ def finalize_session(
             contents[name],
             vault_root=vault_root,
             action=FINALIZATION_WRITE_ACTION,
+            bound_write_class=FINALIZATION_WRITE_CLASS if desktop else None,
         )
         if result not in ("written", "already_exists"):
             raise MeetingFinalizationError(
                 f"artifact {name} could not be materialized at {rel_path!r}: {result!r}"
             )
 
-    # Finalization's own block write goes through the CDLM-07 guard as the
-    # derived finalization writer — the same seam that structurally refuses it
-    # any user_note mutation.
-    guard_outcome = meeting_blocks.apply_block_write(
-        session_id=session_id,
-        writer=FINALIZATION_WRITER,
-        action=meeting_blocks.ACTION_CREATE,
-        block_id=f"{session_id}:finalization:{short}",
-        block_type=meeting_blocks.TYPE_DERIVED_PROJECTION,
-        content=json.dumps(
-            {"state": state_sha256, "artifact_refs": artifact_refs}, sort_keys=True
-        ),
-        position=2_000_000,
-        provenance_extra={"finalization_state": state_sha256},
-    )
-    if not guard_outcome.allowed:
-        raise MeetingFinalizationError(
-            f"finalization block registration refused: {guard_outcome.reason}"
+    if not desktop:
+        # CDLM-07 guards legacy derived blocks from touching user notes.
+        guard_outcome = meeting_blocks.apply_block_write(
+            session_id=session_id,
+            writer=FINALIZATION_WRITER,
+            action=meeting_blocks.ACTION_CREATE,
+            block_id=f"{session_id}:finalization:{short}",
+            block_type=meeting_blocks.TYPE_DERIVED_PROJECTION,
+            content=json.dumps(
+                {"state": state_sha256, "artifact_refs": artifact_refs}, sort_keys=True
+            ),
+            position=2_000_000,
+            provenance_extra={"finalization_state": state_sha256},
         )
+        if not guard_outcome.allowed:
+            raise MeetingFinalizationError(
+                f"finalization block registration refused: {guard_outcome.reason}"
+            )
 
+    finalized_at = _utcnow()
+    if desktop and previous is not None:
+        finalized_at = max(finalized_at, previous.finalized_at + timedelta(microseconds=1))
     receipt = FinalizationReceipt(
         session_id=session_id,
         state_sha256=state_sha256,
-        complete=bool(report["complete"]),
-        missing_seqs=list(report["missing"]),
+        complete=bool(finalized_coverage["complete"]),
+        missing_seqs=list(finalized_coverage["missing"]),
         artifact_refs=artifact_refs,
         supersedes=supersedes,
-        finalized_at=_utcnow(),
+        finalized_at=finalized_at,
         vault_binding_id=resolved_binding_id,
     )
 
@@ -849,6 +971,7 @@ def finalize_session(
         },
         trace_id=trace_id,
         vault_binding_id=resolved_binding_id,
+        connection=connection,
     ):
         raise MeetingFinalizationError(
             "the finalized event could not be committed; the session is NOT "
@@ -866,7 +989,8 @@ def finalize_session(
 
 
 def maybe_refinalize(
-    session_id: str, *, trace_id: str = "", vault_binding_id: str | None = None
+    session_id: str, *, trace_id: str = "", vault_binding_id: str | None = None,
+    desktop_device_id: str | None = None,
 ) -> None:
     """Post-close reconciliation trigger: re-finalize after a late admission.
 
@@ -878,6 +1002,8 @@ def maybe_refinalize(
         session = meeting_ledger.get_meeting_session(session_id)
         if session is None or not session.closed:
             return
+        if session.ingress_source == meeting_ledger.SOURCE_DESKTOP:
+            session_id = session.session_id
         vault_root = resolve_vault_root()
         if vault_root is None:
             return
@@ -894,11 +1020,21 @@ def maybe_refinalize(
             session_id,
             trace_id=trace_id,
             vault_binding_id=resolved_binding_id,
+            desktop_device_id=desktop_device_id,
         )
     except Exception as exc:
         logger.error(
             "meeting re-finalization failed session=%s: %s", session_id, exc
         )
+
+
+def _receipt_session_id(session_id: str) -> str:
+    # Existing cross-device receipt lookup keeps its historical spelling rules.
+    if session_id != session_id.strip() and session_id.strip():
+        session = meeting_ledger.get_meeting_session(session_id)
+        if session is not None and session.ingress_source == meeting_ledger.SOURCE_DESKTOP:
+            return session.session_id
+    return session_id
 
 
 def latest_receipt(
@@ -909,7 +1045,7 @@ def latest_receipt(
         vault_binding_id=vault_binding_id,
         vault_root=vault_root,
     )
-    receipt = _backend().latest(resolved_binding_id, session_id)
+    receipt = _backend().latest(resolved_binding_id, _receipt_session_id(session_id))
     return _receipt_dict(receipt) if receipt else None
 
 
@@ -923,7 +1059,7 @@ def latest_receipt_for_binding(session_id: str, *, vault_binding_id: str) -> Opt
     binding = (vault_binding_id or "").strip()
     if not binding:
         raise MeetingFinalizationError("vault_binding_id must be a non-empty string")
-    receipt = _backend().latest(binding, session_id)
+    receipt = _backend().latest(binding, _receipt_session_id(session_id))
     return _receipt_dict(receipt) if receipt else None
 
 

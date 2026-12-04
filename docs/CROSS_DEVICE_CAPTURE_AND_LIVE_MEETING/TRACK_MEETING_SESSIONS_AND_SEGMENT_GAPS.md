@@ -50,6 +50,46 @@ guess. Live projections (CDLM-06), reconnect resend (CDLM-03/09), and honest fin
 - **Restart truth:** ledger and close state live in durable hub storage (PDM); a hub restart
   rebuilds nothing from memory — the ledger *is* the state.
 
+## Local desktop meeting ingress
+
+The local desktop controller opens a session with `ingress_source="desktop"` in the same
+ledger. Source and device are recorded at open. The controller admits each complete audio
+segment through `admit_media_bytes`. The current audio byte cap still applies, and the declared
+segment duration must be shorter than the 20-second card budget. Capture and ASR orchestration
+own the actual end-to-end timing. The desktop admission path checks the recorded source and
+device. `desktop_segment_capture_id` derives a transfer identity from the device, session and
+slot so replay commits the same binding to the event and receipt. The raw write, admission event,
+receipt and live response lease precede the ledger write. On Postgres, desktop admission writes
+the event and receipt in the same transaction that checks the session range. The legacy HTTP routes
+retain their cross-device authority. Desktop sessions and receipts are read through the local controller.
+
+The controller allocates one monotonically increasing sequence per segment slot. It reserves a
+slot for a pause or dropped segment, so the gap becomes visible when a later segment arrives or
+when the session closes. Resume uses the same session ID. After a crash, the recovered controller
+for the recorded device can close the session by declaring its next unallocated sequence as
+`final_seq_count`, including allocated slots that never transferred. If the controller cannot
+recover this count, it leaves the session open. Closing and receipt publication take the same session
+lock. Closing checks durable receipts as well as ledger rows, so a crash after a receipt cannot hide
+an accepted slot from the declared range. The first close is immutable. A late segment can only fill
+a slot within the declared count.
+
+Desktop ledger rows preserve receipt IDs and content hashes as admission history. Raw availability
+is resolved through the receipt projection, which reports erasure under the existing retention
+authority. Final transcript provenance uses the admission receipt ID and content hash for each
+audio source. Pending transcription leaves the artifact incomplete even when all audio slots
+have arrived. The gap report is a sequence record and the transcript projection is derived.
+The desktop controller can prepare the exact transcript locator before it requests existing
+binding authorization for the finalization action. Finalization writes only that transcript in
+the authorized effect window. It serializes snapshot and receipt publication and rejects a
+prepared locator if late audio changed the snapshot. On Postgres the event and receipt commit in
+the writer lock's transaction. The controller can reconcile using the ledger's late-admission event.
+Desktop admission itself has no vault write authority.
+
+Postgres adds the source column through the meeting ingress migration. Existing sessions retain
+the cross-device default. The Postgres backend verifies the column before use, and the local
+SQLite ledger upgrades existing files in place. The migration is forward-only because dropping
+the column would discard recorded desktop ownership.
+
 ## Concretely
 
 ```bash

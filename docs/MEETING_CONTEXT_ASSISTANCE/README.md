@@ -197,7 +197,7 @@ Implementation tasks (one task file per slice in this directory):
 - #6701 `RESOLVE_PARTICIPANT_CONTEXT` (ready)
 - #6702 `DEFINE_MEETING_CONSENT_AND_PROVIDER_DISCLOSURE` (ready)
 - #6703 `STREAM_LOCAL_ASR_SEGMENTS` (ready)
-- #6704 `RECORD_MEETING_SESSION_LEDGER` (ready)
+- #6704 `RECORD_MEETING_SESSION_LEDGER` (shared ledger and desktop admission seam)
 - #6705 `CAPTURE_DESKTOP_AUDIO_SESSION` (blocked)
 - #6706 `ASSEMBLE_MEETING_CONTEXT_BUNDLE` (blocked)
 - #6707 `OBSERVE_MEETING_CONTEXT_QUALITY` (blocked)

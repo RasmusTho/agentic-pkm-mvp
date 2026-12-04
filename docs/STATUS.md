@@ -576,7 +576,12 @@ promote public internet readiness.
   `HEIMDAL_RAW_STORE_KEY` posture above (provisioning delivered, key material an operator Keychain
   step) bounds live use of the admission-fed segment path the same way it bounds CDLM-01. Contract detail is owned by `docs/EVENTS.md` and
   `docs/CROSS_DEVICE_CAPTURE_AND_LIVE_MEETING/TRACK_MEETING_SESSIONS_AND_SEGMENT_GAPS.md`.
-- Live meeting projections are shipped (CDLM-06, #4386): every admitted meeting segment derives ASR
+- The shared meeting ledger supports local desktop admission (#6704). Desktop audio uses the
+  governed admission receipt and keeps gaps in the same session through pause, resume and recovery.
+  The local capture controller and streaming ASR are separate slices. The
+  [session ledger contract](CROSS_DEVICE_CAPTURE_AND_LIVE_MEETING/TRACK_MEETING_SESSIONS_AND_SEGMENT_GAPS.md#local-desktop-meeting-ingress)
+  owns the desktop boundary.
+- Live meeting projections are shipped (CDLM-06, #4386): every admitted cross-device meeting segment derives ASR
   exactly once per content hash through the shared engine seam (`app.media.transcribe.run_asr`),
   durably, so replays and hub restarts re-derive nothing; a failed derivation is per-segment
   needs-attention state, isolated from other segments, retried on resend, and never an admission
