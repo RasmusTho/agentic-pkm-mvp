@@ -26,6 +26,7 @@ from app.instance.active_context_service import (
     WRITE_CLASS_READ,
 )
 from app.instance.context_bound_write import ContextBoundSourceRefused, context_bound_write_window
+from app.media import transcribe
 from app.write_guard import DEFAULT_WRITE_GUARD
 from tests.api.test_multi_vault_governed_writes import setup_capture
 
@@ -406,6 +407,44 @@ def test_desktop_finalization_retries_an_identical_artifact_without_receipt(
                 meeting_finalization.finalize_session(session_id, **args)
     before = (root / path).read_bytes()
     assert meeting_finalization.latest_receipt(session_id, vault_binding_id=binding_id) is None
+    with authorize(path):
+        assert meeting_finalization.finalize_session(session_id, **args)["status"] == "finalized"
+    assert (root / path).read_bytes() == before
+
+
+def test_desktop_replay_bytes_ignore_changed_asr_failure_diagnostics(
+    session_id, transcript_authority, monkeypatch
+):
+    root, binding_id, authorize = transcript_authority
+    cross_device = meeting_ledger.SOURCE_CROSS_DEVICE
+    legacy_id = str(uuid4())
+    meeting_ledger.open_meeting_session(session_id=legacy_id, device_id=DEVICE)
+    diagnostic = "first provider diagnostic"
+
+    def fail_asr(*_args, **_kwargs):
+        raise RuntimeError(diagnostic)
+
+    monkeypatch.setattr(transcribe, "run_asr", fail_asr)
+    _admit(session_id, 0)
+    legacy = _admit(legacy_id, 0, ingress_source=cross_device)
+    _close(session_id, 1)
+    path = meeting_finalization.prepare_desktop_finalization(
+        session_id, desktop_device_id=DEVICE, vault_root=root
+    )
+    args = {"desktop_device_id": DEVICE, "vault_binding_id": binding_id}
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(meeting_finalization, "_emit_finalized_event", lambda *a, **k: False)
+        with authorize(path):
+            with pytest.raises(meeting_finalization.MeetingFinalizationError, match="event could not"):
+                meeting_finalization.finalize_session(session_id, **args)
+    before = (root / path).read_bytes()
+    assert b"transcript segment unavailable" in before
+    assert diagnostic.encode() not in before
+
+    diagnostic = "second provider diagnostic"
+    _admit(legacy_id, 0, ingress_source=cross_device, capture_id=legacy.receipt.capture_id)
+    row, = meeting_projection.build_projection(session_id)["transcript"]
+    assert diagnostic in row["error"]
     with authorize(path):
         assert meeting_finalization.finalize_session(session_id, **args)["status"] == "finalized"
     assert (root / path).read_bytes() == before

@@ -552,7 +552,12 @@ def _render_transcript(
                 f"**[{row['from']}–{row['to']}]** _[{row['count']} missing segments]_"
             )
         elif row["kind"] == "needs_attention":
-            lines.append(f"**[{row['seq']}]** _[derivation failed: {row['error']}]_")
+            if audio_sources is not None:
+                # Provider diagnostics can change across failed retries of
+                # the same audio. Only the durable outcome belongs here.
+                lines.append(f"**[{row['seq']}]** _[transcript segment unavailable]_")
+            else:
+                lines.append(f"**[{row['seq']}]** _[derivation failed: {row['error']}]_")
         else:
             lines.append(f"**[{row['seq']}]** _[not yet derived]_")
         lines.append("")
