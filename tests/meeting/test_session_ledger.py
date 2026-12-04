@@ -106,11 +106,14 @@ def transcript_authority(tmp_path, monkeypatch):
     ).snapshot
 
     @contextmanager
-    def authorize(resource):
+    def authorize(
+        resource, *, action=meeting_finalization.FINALIZATION_WRITE_ACTION,
+        write_class=meeting_finalization.FINALIZATION_WRITE_CLASS,
+    ):
         gov = GovernedWriteAdapter()
         fields = {
-            "action": meeting_finalization.FINALIZATION_WRITE_ACTION,
-            "write_class": "vault_capture_append",
+            "action": action,
+            "write_class": write_class,
             "actor": "desktop-meeting-test-controller",
             "resource": resource,
         }
@@ -309,6 +312,10 @@ def test_transcript_links_audio_provenance(session_id, transcript_authority):
     args = {"vault_binding_id": binding_id, "desktop_device_id": DEVICE}
     with pytest.raises(ContextBoundSourceRefused, match="active governed"):
         meeting_finalization.finalize_session(session_id, **args)
+    for different_grant in ({"action": "companion.capture.append"}, {"write_class": "vault_capture_append"}):
+        with authorize(path, **different_grant):
+            with pytest.raises(ContextBoundSourceRefused, match="action or class"):
+                meeting_finalization.finalize_session(session_id, **args)
     assert not (root / path).exists()
     with authorize(path):
         finalized = meeting_finalization.finalize_session(session_id, **args)
@@ -328,7 +335,9 @@ def test_transcript_links_audio_provenance(session_id, transcript_authority):
     ) == admission.receipt
 
 
-def test_authorized_desktop_finalization_reconciles_late_audio(session_id, transcript_authority):
+def test_authorized_desktop_finalization_reconciles_late_audio(
+    session_id, transcript_authority, monkeypatch
+):
     root, binding_id, authorize = transcript_authority
     args = {"vault_binding_id": binding_id, "desktop_device_id": DEVICE}
     _admit(session_id, 0)
@@ -347,11 +356,14 @@ def test_authorized_desktop_finalization_reconciles_late_audio(session_id, trans
     with authorize(before_path):
         with pytest.raises(ContextBoundSourceRefused, match="locator changed"):
             meeting_finalization.finalize_session(session_id, **args)
+    rolled_back_clock = datetime.fromisoformat(first["finalized_at"]) - timedelta(hours=1)
+    monkeypatch.setattr(meeting_finalization, "_utcnow", lambda: rolled_back_clock)
     with authorize(after_path):
         meeting_finalization.maybe_refinalize(session_id, **args)
     current = meeting_finalization.latest_receipt(session_id, vault_binding_id=binding_id)
     assert current is not None
     assert current["supersedes"] == first["finalization_state"]
+    assert current["finalized_at"] > first["finalized_at"]
     transcript = root / current["artifact_refs"]["transcript"]
     frontmatter = yaml.safe_load(transcript.read_text(encoding="utf-8").split("---", 2)[1])
     assert frontmatter["provenance"]["audio_sources"][1]["admission_receipt_id"] == late.receipt.receipt_id

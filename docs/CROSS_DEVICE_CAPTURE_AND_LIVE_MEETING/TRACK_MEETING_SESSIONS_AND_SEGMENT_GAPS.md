@@ -76,9 +76,10 @@ authority. Final transcript provenance uses the admission receipt ID and content
 audio source. Pending transcription leaves the artifact incomplete even when all audio slots
 have arrived. The gap report is a sequence record and the transcript projection is derived.
 The desktop controller can prepare the exact transcript locator before it requests existing
-binding authorization. Finalization writes only that transcript in the authorized effect window.
-It serializes snapshot and receipt publication and rejects a prepared locator if late audio
-changed the snapshot. The controller can reconcile using the ledger's late-admission event.
+binding authorization for the finalization action. Finalization writes only that transcript in
+the authorized effect window. It serializes snapshot and receipt publication and rejects a
+prepared locator if late audio changed the snapshot. On Postgres the event and receipt commit in
+the writer lock's transaction. The controller can reconcile using the ledger's late-admission event.
 Desktop admission itself has no vault write authority.
 
 Postgres adds the source column through the meeting ingress migration. Existing sessions retain

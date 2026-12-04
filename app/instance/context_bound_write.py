@@ -21,7 +21,7 @@ from app.vault.active_context_v1 import ActiveContextSetV1
 from app.vault.manager import nearest_enclosing_vault_root
 
 
-_WRITE_BOUNDARY: ContextVar[tuple[Path, str, Callable[[], None]] | None] = ContextVar(
+_WRITE_BOUNDARY: ContextVar[tuple[Path, str, str, str, Callable[[], None]] | None] = ContextVar(
     "governed_write_boundary", default=None
 )
 
@@ -30,19 +30,26 @@ class ContextBoundSourceRefused(InvalidDecisionTokenError):
     """The state-owner admission hook refused before publishing source bytes."""
 
 
-def require_effect_locator(root: Path, resource: str, *, required: bool = False) -> None:
+def require_effect_locator(
+    root: Path, resource: str, *, required: bool = False,
+    action: str | None = None, write_class: str | None = None,
+) -> None:
     boundary = _WRITE_BOUNDARY.get()
     if boundary is None:
         if required:
             raise ContextBoundSourceRefused("write requires an active governed effect window")
         return
-    expected_root, expected_resource, check = boundary
+    expected_root, expected_resource, expected_action, expected_write_class, check = boundary
     if (
         root.resolve() != expected_root
         or resource != expected_resource
         or nearest_enclosing_vault_root(root / resource, search_root=expected_root) != expected_root
     ):
         raise ContextBoundSourceRefused("write locator changed at the state-owner seam")
+    if (action is not None and action != expected_action) or (
+        write_class is not None and write_class != expected_write_class
+    ):
+        raise ContextBoundSourceRefused("write action or class does not match the governed effect")
     try:
         check()
     except InvalidDecisionTokenError as exc:
@@ -146,7 +153,7 @@ def context_bound_write_window(
 
         from app.services.outbox_producers import active_context_emission
 
-        boundary = _WRITE_BOUNDARY.set((root, resource, check))
+        boundary = _WRITE_BOUNDARY.set((root, resource, action, write_class, check))
         try:
             # MVR-05D: outbox emissions inside this window carry the request
             # ActiveContextSet identity and may only route to this target.

@@ -693,7 +693,7 @@ def create_candidate_note_once(
     vault_root: Path | str,
     action: str,
     write_guard: "WriteGuard | None" = None,
-    require_bound_effect: bool = False,
+    bound_write_class: str | None = None,
 ) -> CandidateCreateResult:
     """Create one candidate atomically, preserving any existing target.
 
@@ -709,8 +709,11 @@ def create_candidate_note_once(
     resolved_root = Path(vault_root).expanduser().resolve()
     guard = write_guard or DEFAULT_WRITE_GUARD
     guard.assert_writes_allowed(action)
-    if require_bound_effect:
-        require_effect_locator(resolved_root, note_rel_path, required=True)
+    if bound_write_class is not None:
+        require_effect_locator(
+            resolved_root, note_rel_path, required=True,
+            action=action, write_class=bound_write_class,
+        )
     # ``bytes`` lets a derived binary attachment (e.g. a retained source frame) reuse the
     # same first-write-wins, no-follow descriptor walk; text is encoded as UTF-8.
     payload = content if isinstance(content, bytes) else content.encode("utf-8")
@@ -768,8 +771,11 @@ def create_candidate_note_once(
         stage_fd = None
         os.close(owned_stage_fd)
 
-        if require_bound_effect:
-            require_effect_locator(resolved_root, note_rel_path, required=True)
+        if bound_write_class is not None:
+            require_effect_locator(
+                resolved_root, note_rel_path, required=True,
+                action=action, write_class=bound_write_class,
+            )
         try:
             _atomic_rename_noreplace_at(
                 current_dir_fd,
