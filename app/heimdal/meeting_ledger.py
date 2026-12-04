@@ -675,6 +675,10 @@ class _PgLedgerStore:
 
     @staticmethod
     def _lock_session(cur: Any, session_id: str) -> None:
+        # The lock query must be the first read. Use READ COMMITTED so reads
+        # after a lock wait observe the transaction that just released it, even
+        # if the connection defaults to REPEATABLE READ.
+        cur.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
         # A legacy segment may precede its open record. Lock the identity
         # rather than a row so an orphan insert cannot race a desktop open.
         cur.execute(
