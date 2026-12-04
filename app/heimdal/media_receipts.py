@@ -491,6 +491,11 @@ def get_media_receipt(capture_id: str, content_sha256: str) -> Optional[MediaRec
     return _backend().get_by_receipt_id(derive_receipt_id(capture_id, content_sha256))
 
 
+def get_media_receipt_by_id(receipt_id: str) -> Optional[MediaReceipt]:
+    """Resolve immutable admission history for a provenance reference."""
+    return _backend().get_by_receipt_id(receipt_id)
+
+
 def find_media_receipts_by_capture_ids(capture_ids: List[str]) -> Dict[str, MediaReceipt]:
     """Resolve the earliest receipt per requested ``capture_id``, in one backend pass.
 

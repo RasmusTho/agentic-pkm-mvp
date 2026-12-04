@@ -81,6 +81,7 @@ from app.heimdal import (
     raw_liveness,
 )
 from app.heimdal.consent_ledger import ConsentRefusedError
+from app.heimdal.meeting_ledger import MeetingSessionAdmissionError
 from app.heimdal.media_ingress import (
     MediaAdmissionError,
     MediaAdmissionEventPersistenceError,
@@ -554,6 +555,16 @@ async def admit_media(request: Request) -> MediaReceiptResponse:
             status_code=422,
             detail={
                 "error": "content_hash_mismatch",
+                "message": str(exc),
+                "trace_id": trace_id,
+            },
+        ) from exc
+    except MeetingSessionAdmissionError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "error": "meeting_segment_refused",
+                "state": "not_acknowledged",
                 "message": str(exc),
                 "trace_id": trace_id,
             },

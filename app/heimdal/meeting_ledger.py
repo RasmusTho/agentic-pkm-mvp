@@ -59,6 +59,7 @@ from typing import Any, Dict, Iterator, List, Optional
 
 from app.events.schema import make_outbox_event
 from app.events.types import HEIMDAL_MEETING_SEGMENT_LATE_ADMITTED
+from app.heimdal import media_receipts
 from app.heimdal._backend import resolve_heimdal_backend
 from app.outbox.events import INDEX_OUTBOX_PATH
 from app.services import outbox as outbox_service
@@ -74,7 +75,7 @@ _CONFLICT_TABLE = "heimdal_meeting_segment_conflict"
 
 _MIGRATION_HINT = (
     "heimdal meeting-ledger schema is migration-owned: run 'alembic upgrade head' "
-    "against this database. See app/alembic/versions/a7c2e9f4b1d3_heim_meeting_ledger_v0.py."
+    "against this database. See the Heimdal meeting ledger and ingress-source revisions."
 )
 
 _LEDGER_PATH_ENV = "HEIMDAL_MEETING_LEDGER_PATH"
@@ -91,10 +92,16 @@ MAX_SESSION_SEQ = 100_000
 OUTCOME_RECORDED = "recorded"
 OUTCOME_REPLAY = "replay"
 OUTCOME_CONFLICT = "conflict"
+SOURCE_CROSS_DEVICE = "cross_device"
+SOURCE_DESKTOP = "desktop"
 
 
 class MeetingSessionNotFoundError(LookupError):
     """The named session has no open record in the ledger."""
+
+
+class MeetingSessionAdmissionError(ValueError):
+    """The source, owner, sequence, or receipt does not match the session."""
 
 
 class MeetingLedgerSchemaMissingError(RuntimeError):
@@ -117,6 +124,7 @@ class MeetingSession:
     final_seq_count: Optional[int]
     closed_at: Optional[datetime]
     trace_id: str
+    ingress_source: str = SOURCE_CROSS_DEVICE
 
 
 @dataclass(frozen=True)
@@ -207,7 +215,9 @@ CREATE TABLE IF NOT EXISTS {_SESSION_TABLE} (
     closed INTEGER NOT NULL DEFAULT 0,
     final_seq_count INTEGER,
     closed_at TEXT,
-    trace_id TEXT NOT NULL DEFAULT ''
+    trace_id TEXT NOT NULL DEFAULT '',
+    ingress_source TEXT NOT NULL DEFAULT 'cross_device'
+        CHECK (ingress_source IN ('cross_device', 'desktop'))
 );
 CREATE TABLE IF NOT EXISTS {_SEGMENT_TABLE} (
     session_id TEXT NOT NULL,
@@ -273,6 +283,20 @@ class _SqliteLedgerStore:
         self._path = path
         with self._connect() as conn:
             conn.executescript(_SQLITE_SCHEMA)
+            if not self._has_ingress_source(conn):
+                conn.execute("BEGIN IMMEDIATE")
+                if not self._has_ingress_source(conn):
+                    conn.execute(
+                        f"ALTER TABLE {_SESSION_TABLE} ADD COLUMN ingress_source TEXT "
+                        "NOT NULL DEFAULT 'cross_device' "
+                        "CHECK (ingress_source IN ('cross_device', 'desktop'))"
+                    )
+
+    @staticmethod
+    def _has_ingress_source(conn: sqlite3.Connection) -> bool:
+        return any(row[1] == "ingress_source" for row in conn.execute(
+            f"PRAGMA table_info({_SESSION_TABLE})"
+        ))
 
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
@@ -289,17 +313,25 @@ class _SqliteLedgerStore:
 
     def open_session(self, session: MeetingSession) -> tuple[MeetingSession, bool]:
         with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if session.ingress_source == SOURCE_DESKTOP and self._get_session(conn, session.session_id) is None:
+                if conn.execute(
+                    f"SELECT 1 FROM {_SEGMENT_TABLE} WHERE session_id = ? LIMIT 1",
+                    (session.session_id,),
+                ).fetchone():
+                    raise MeetingSessionAdmissionError("desktop session identity already has cross-device segments")
             cur = conn.execute(
                 f"INSERT OR IGNORE INTO {_SESSION_TABLE} "
                 "(session_id, device_id, template_selection, opened_at, closed, "
-                " final_seq_count, closed_at, trace_id) "
-                "VALUES (?, ?, ?, ?, 0, NULL, NULL, ?)",
+                " final_seq_count, closed_at, trace_id, ingress_source) "
+                "VALUES (?, ?, ?, ?, 0, NULL, NULL, ?, ?)",
                 (
                     session.session_id,
                     session.device_id,
                     json.dumps(session.template_selection),
                     _iso(session.opened_at),
                     session.trace_id,
+                    session.ingress_source,
                 ),
             )
             created = cur.rowcount == 1
@@ -314,6 +346,14 @@ class _SqliteLedgerStore:
         self, session_id: str, final_seq_count: int, closed_at: datetime
     ) -> tuple[MeetingSession, bool]:
         with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            session = self._get_session(conn, session_id)
+            if session and not session.closed and session.ingress_source == SOURCE_DESKTOP:
+                if conn.execute(
+                    f"SELECT 1 FROM {_SEGMENT_TABLE} WHERE session_id = ? AND session_seq >= ? LIMIT 1",
+                    (session_id, final_seq_count),
+                ).fetchone():
+                    raise MeetingSessionAdmissionError("desktop close count excludes an admitted segment")
             cur = conn.execute(
                 f"UPDATE {_SESSION_TABLE} SET closed = 1, final_seq_count = ?, closed_at = ? "
                 "WHERE session_id = ? AND closed = 0",
@@ -327,12 +367,16 @@ class _SqliteLedgerStore:
 
     def get_session(self, session_id: str) -> Optional[MeetingSession]:
         with self._connect() as conn:
-            row = conn.execute(
-                f"SELECT session_id, device_id, template_selection, opened_at, closed, "
-                f"final_seq_count, closed_at, trace_id FROM {_SESSION_TABLE} "
-                "WHERE session_id = ?",
-                (session_id,),
-            ).fetchone()
+            return self._get_session(conn, session_id)
+
+    @staticmethod
+    def _get_session(conn: sqlite3.Connection, session_id: str) -> Optional[MeetingSession]:
+        row = conn.execute(
+            f"SELECT session_id, device_id, template_selection, opened_at, closed, "
+            f"final_seq_count, closed_at, trace_id, ingress_source FROM {_SESSION_TABLE} "
+            "WHERE session_id = ?",
+            (session_id,),
+        ).fetchone()
         if row is None:
             return None
         return MeetingSession(
@@ -344,10 +388,17 @@ class _SqliteLedgerStore:
             final_seq_count=row[5],
             closed_at=_parse_ts(row[6]) if row[6] else None,
             trace_id=row[7] or "",
+            ingress_source=row[8],
         )
 
-    def insert_segment(self, segment: SegmentRow) -> bool:
+    def insert_segment(
+        self, segment: SegmentRow, ingress_source: str, device_id: str
+    ) -> tuple[bool, bool]:
         with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            session = self._get_session(conn, segment.session_id)
+            _validate_ingress(session, ingress_source, device_id, segment.session_seq)
+            late = bool(session and session.closed)
             cur = conn.execute(
                 f"INSERT OR IGNORE INTO {_SEGMENT_TABLE} "
                 "(session_id, session_seq, receipt_id, content_sha256, raw_ref, admitted_at, late) "
@@ -359,10 +410,10 @@ class _SqliteLedgerStore:
                     segment.content_sha256,
                     segment.raw_ref,
                     _iso(segment.admitted_at),
-                    1 if segment.late else 0,
+                    1 if late else 0,
                 ),
             )
-            return cur.rowcount == 1
+            return cur.rowcount == 1, late
 
     def get_segment(self, session_id: str, session_seq: int) -> Optional[SegmentRow]:
         with self._connect() as conn:
@@ -477,6 +528,14 @@ def _assert_pg_schema(conn: Any) -> None:
         row = cur.fetchone()
         if not (row and row[0]):
             raise MeetingLedgerSchemaMissingError(f"Missing table '{table}'. {_MIGRATION_HINT}")
+    cur.execute(
+        "SELECT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = to_regclass(%s) "
+        "AND attname = 'ingress_source' AND NOT attisdropped)",
+        (_SESSION_TABLE,),
+    )
+    row = cur.fetchone()
+    if not (row and row[0]):
+        raise MeetingLedgerSchemaMissingError(f"Missing meeting ingress source. {_MIGRATION_HINT}")
 
 
 _PG_AUTOCREATE_DDL = f"""
@@ -488,7 +547,9 @@ CREATE TABLE IF NOT EXISTS {_SESSION_TABLE} (
     closed BOOLEAN NOT NULL DEFAULT false,
     final_seq_count INTEGER,
     closed_at TIMESTAMPTZ,
-    trace_id TEXT NOT NULL DEFAULT ''
+    trace_id TEXT NOT NULL DEFAULT '',
+    ingress_source TEXT NOT NULL DEFAULT 'cross_device'
+        CHECK (ingress_source IN ('cross_device', 'desktop'))
 );
 CREATE TABLE IF NOT EXISTS {_SEGMENT_TABLE} (
     session_id TEXT NOT NULL,
@@ -546,31 +607,50 @@ class _PgLedgerStore:
         finally:
             conn.close()
 
+    @staticmethod
+    def _lock_session(cur: Any, session_id: str) -> None:
+        # A legacy segment may precede its open record. Lock the identity
+        # rather than a row so an orphan insert cannot race a desktop open.
+        cur.execute(
+            "SELECT pg_advisory_xact_lock(hashtext('heimdal.meeting:' || %s))",
+            (session_id,),
+        )
+
     def open_session(self, session: MeetingSession) -> tuple[MeetingSession, bool]:
         conn = _pg_connect()
         try:
             _assert_pg_schema(conn)
-            cur = conn.cursor()
-            cur.execute(
-                f"INSERT INTO {_SESSION_TABLE} "
-                "(session_id, device_id, template_selection, opened_at, trace_id) "
-                "VALUES (%s, %s, %s::jsonb, %s, %s) "
-                "ON CONFLICT (session_id) DO NOTHING",
-                (
-                    session.session_id,
-                    session.device_id,
-                    json.dumps(session.template_selection),
-                    session.opened_at,
-                    session.trace_id,
-                ),
-            )
-            created = cur.rowcount == 1
-            existing = self._get_session(conn, session.session_id)
-            if existing is None:
-                raise MeetingLedgerPersistenceError(
-                    f"session {session.session_id!r} was neither inserted nor readable"
+            with conn.transaction():
+                cur = conn.cursor()
+                self._lock_session(cur, session.session_id)
+                if session.ingress_source == SOURCE_DESKTOP and self._get_session(conn, session.session_id) is None:
+                    cur.execute(
+                        f"SELECT 1 FROM {_SEGMENT_TABLE} WHERE session_id = %s LIMIT 1",
+                        (session.session_id,),
+                    )
+                    if cur.fetchone():
+                        raise MeetingSessionAdmissionError("desktop session identity already has cross-device segments")
+                cur.execute(
+                    f"INSERT INTO {_SESSION_TABLE} "
+                    "(session_id, device_id, template_selection, opened_at, trace_id, ingress_source) "
+                    "VALUES (%s, %s, %s::jsonb, %s, %s, %s) "
+                    "ON CONFLICT (session_id) DO NOTHING",
+                    (
+                        session.session_id,
+                        session.device_id,
+                        json.dumps(session.template_selection),
+                        session.opened_at,
+                        session.trace_id,
+                        session.ingress_source,
+                    ),
                 )
-            return existing, created
+                created = cur.rowcount == 1
+                existing = self._get_session(conn, session.session_id)
+                if existing is None:
+                    raise MeetingLedgerPersistenceError(
+                        f"session {session.session_id!r} was neither inserted nor readable"
+                    )
+                return existing, created
         finally:
             conn.close()
 
@@ -580,19 +660,29 @@ class _PgLedgerStore:
         conn = _pg_connect()
         try:
             _assert_pg_schema(conn)
-            cur = conn.cursor()
-            cur.execute(
-                f"UPDATE {_SESSION_TABLE} SET closed = true, final_seq_count = %s, "
-                "closed_at = %s WHERE session_id = %s AND closed = false",
-                (final_seq_count, closed_at, session_id),
-            )
-            newly_closed = cur.rowcount == 1
-            session = self._get_session(conn, session_id)
-            if session is None:
-                raise MeetingSessionNotFoundError(
-                    f"session {session_id!r} is not in the ledger"
+            with conn.transaction():
+                cur = conn.cursor()
+                self._lock_session(cur, session_id)
+                session = self._get_session(conn, session_id)
+                if session and not session.closed and session.ingress_source == SOURCE_DESKTOP:
+                    cur.execute(
+                        f"SELECT 1 FROM {_SEGMENT_TABLE} WHERE session_id = %s AND session_seq >= %s LIMIT 1",
+                        (session_id, final_seq_count),
+                    )
+                    if cur.fetchone():
+                        raise MeetingSessionAdmissionError("desktop close count excludes an admitted segment")
+                cur.execute(
+                    f"UPDATE {_SESSION_TABLE} SET closed = true, final_seq_count = %s, "
+                    "closed_at = %s WHERE session_id = %s AND closed = false",
+                    (final_seq_count, closed_at, session_id),
                 )
-            return session, newly_closed
+                newly_closed = cur.rowcount == 1
+                session = self._get_session(conn, session_id)
+                if session is None:
+                    raise MeetingSessionNotFoundError(
+                        f"session {session_id!r} is not in the ledger"
+                    )
+                return session, newly_closed
         finally:
             conn.close()
 
@@ -609,7 +699,7 @@ class _PgLedgerStore:
         cur = conn.cursor()
         cur.execute(
             f"SELECT session_id, device_id, template_selection, opened_at, closed, "
-            f"final_seq_count, closed_at, trace_id FROM {_SESSION_TABLE} "
+            f"final_seq_count, closed_at, trace_id, ingress_source FROM {_SESSION_TABLE} "
             "WHERE session_id = %s",
             (session_id,),
         )
@@ -628,29 +718,37 @@ class _PgLedgerStore:
             final_seq_count=row[5],
             closed_at=_parse_ts(row[6]) if row[6] else None,
             trace_id=row[7] or "",
+            ingress_source=row[8],
         )
 
-    def insert_segment(self, segment: SegmentRow) -> bool:
+    def insert_segment(
+        self, segment: SegmentRow, ingress_source: str, device_id: str
+    ) -> tuple[bool, bool]:
         conn = _pg_connect()
         try:
             _assert_pg_schema(conn)
-            cur = conn.cursor()
-            cur.execute(
-                f"INSERT INTO {_SEGMENT_TABLE} "
-                "(session_id, session_seq, receipt_id, content_sha256, raw_ref, admitted_at, late) "
-                "VALUES (%s, %s, %s, %s, %s, %s, %s) "
-                "ON CONFLICT (session_id, session_seq) DO NOTHING",
-                (
-                    segment.session_id,
-                    segment.session_seq,
-                    segment.receipt_id,
-                    segment.content_sha256,
-                    segment.raw_ref,
-                    segment.admitted_at,
-                    segment.late,
-                ),
-            )
-            return cur.rowcount == 1
+            with conn.transaction():
+                cur = conn.cursor()
+                self._lock_session(cur, segment.session_id)
+                session = self._get_session(conn, segment.session_id)
+                _validate_ingress(session, ingress_source, device_id, segment.session_seq)
+                late = bool(session and session.closed)
+                cur.execute(
+                    f"INSERT INTO {_SEGMENT_TABLE} "
+                    "(session_id, session_seq, receipt_id, content_sha256, raw_ref, admitted_at, late) "
+                    "VALUES (%s, %s, %s, %s, %s, %s, %s) "
+                    "ON CONFLICT (session_id, session_seq) DO NOTHING",
+                    (
+                        segment.session_id,
+                        segment.session_seq,
+                        segment.receipt_id,
+                        segment.content_sha256,
+                        segment.raw_ref,
+                        segment.admitted_at,
+                        late,
+                    ),
+                )
+                return cur.rowcount == 1, late
         finally:
             conn.close()
 
@@ -821,6 +919,7 @@ def open_meeting_session(
     device_id: str,
     template_selection: Optional[Dict[str, Any]] = None,
     trace_id: str = "",
+    ingress_source: str = SOURCE_CROSS_DEVICE,
 ) -> tuple[MeetingSession, bool]:
     """Open a session, idempotent by the client-minted ``session_id``.
 
@@ -831,6 +930,8 @@ def open_meeting_session(
     session_id = _validate_session_id(session_id)
     if not isinstance(device_id, str) or not device_id.strip():
         raise ValueError(f"device_id must be a non-empty string, got {device_id!r}")
+    if ingress_source not in (SOURCE_DESKTOP, SOURCE_CROSS_DEVICE):
+        raise MeetingSessionAdmissionError("unknown meeting ingress source")
     session = MeetingSession(
         session_id=session_id,
         device_id=device_id.strip(),
@@ -840,12 +941,18 @@ def open_meeting_session(
         final_seq_count=None,
         closed_at=None,
         trace_id=trace_id or "",
+        ingress_source=ingress_source,
     )
-    return _backend().open_session(session)
+    recorded, created = _backend().open_session(session)
+    if recorded.ingress_source != ingress_source or (
+        ingress_source == SOURCE_DESKTOP and recorded.device_id != session.device_id
+    ):
+        raise MeetingSessionAdmissionError("session identity is already owned by another source or device")
+    return recorded, created
 
 
 def close_meeting_session(
-    *, session_id: str, final_seq_count: int
+    *, session_id: str, final_seq_count: int, desktop_device_id: str | None = None
 ) -> tuple[MeetingSession, bool]:
     """Record the client's declared final segment count and close the session.
 
@@ -870,14 +977,49 @@ def close_meeting_session(
             f"got {final_seq_count!r}"
         )
     store = _backend()
-    if store.get_session(session_id) is None:
+    session = store.get_session(session_id)
+    if session is None:
         raise MeetingSessionNotFoundError(f"session {session_id!r} is not in the ledger")
+    if session.ingress_source == SOURCE_DESKTOP:
+        if desktop_device_id != session.device_id:
+            raise MeetingSessionAdmissionError("only the owning desktop controller may close this session")
+    elif desktop_device_id is not None:
+        raise MeetingSessionAdmissionError("desktop controller cannot close a cross-device session")
     return store.close_session(session_id, final_seq_count, _utcnow())
 
 
 def get_meeting_session(session_id: str) -> Optional[MeetingSession]:
     """Read one session's recorded state, or None."""
     return _backend().get_session(_validate_session_id(session_id))
+
+
+def _validate_ingress(
+    session: MeetingSession | None, ingress_source: str, device_id: str, session_seq: int
+) -> None:
+    if ingress_source == SOURCE_CROSS_DEVICE:
+        if session is not None and session.ingress_source == SOURCE_DESKTOP:
+            raise MeetingSessionAdmissionError("desktop sessions require desktop admission")
+        return
+    if (
+        ingress_source != SOURCE_DESKTOP
+        or session is None
+        or session.ingress_source != SOURCE_DESKTOP
+        or session.device_id != device_id
+    ):
+        raise MeetingSessionAdmissionError("desktop admission requires an open record owned by this device")
+    if session_seq >= MAX_SESSION_SEQ or (
+        session.final_seq_count is not None and session_seq >= session.final_seq_count
+    ):
+        raise MeetingSessionAdmissionError("desktop sequence is outside the session count")
+
+
+def validate_segment_ingress(
+    *, session_id: str, session_seq: int, ingress_source: str, device_id: str
+) -> None:
+    """Check the desktop admission boundary before storing any media."""
+    _validate_ingress(
+        get_meeting_session(session_id), ingress_source, device_id, _validate_seq(session_seq)
+    )
 
 
 def record_segment_admission(
@@ -888,6 +1030,8 @@ def record_segment_admission(
     content_sha256: str,
     raw_ref: str = "",
     trace_id: str = "",
+    ingress_source: str = SOURCE_CROSS_DEVICE,
+    device_id: str = "",
 ) -> SegmentOutcome:
     """Ledger one admitted segment; the production admission path's hook.
 
@@ -908,6 +1052,26 @@ def record_segment_admission(
     session_id = _validate_session_id(session_id)
     session_seq = _validate_seq(session_seq)
     store = _backend()
+    session = store.get_session(session_id)
+    _validate_ingress(session, ingress_source, device_id, session_seq)
+    if ingress_source == SOURCE_DESKTOP:
+        receipt = media_receipts.get_media_receipt_by_id(receipt_id)
+        expected = {
+            "ingress_source": SOURCE_DESKTOP,
+            "session_id": session_id,
+            "session_seq": session_seq,
+            "device_id": device_id,
+        }
+        if (
+            receipt is None
+            or receipt.kind != "audio"
+            or receipt.content_sha256 != content_sha256
+            or any(receipt.payload.get(key) != value for key, value in expected.items())
+        ):
+            raise MeetingSessionAdmissionError("desktop segment requires its matching durable admission receipt")
+        # The receipt is immutable history. Resolve current raw availability via
+        # the admission receipt seam, never by persisting a second raw pointer.
+        raw_ref = ""
 
     existing = store.get_segment(session_id, session_seq)
     if existing is not None:
@@ -932,9 +1096,7 @@ def record_segment_admission(
         )
         return SegmentOutcome(outcome=OUTCOME_CONFLICT, late=False)
 
-    session = store.get_session(session_id)
-    late = bool(session is not None and session.closed)
-    created = store.insert_segment(
+    created, late = store.insert_segment(
         SegmentRow(
             session_id=session_id,
             session_seq=session_seq,
@@ -942,8 +1104,10 @@ def record_segment_admission(
             content_sha256=content_sha256,
             raw_ref=raw_ref or "",
             admitted_at=_utcnow(),
-            late=late,
-        )
+            late=False,
+        ),
+        ingress_source,
+        device_id,
     )
     if not created:
         # A concurrent admission won the insert between our read and write.
@@ -961,7 +1125,7 @@ def record_segment_admission(
         )
         return SegmentOutcome(outcome=OUTCOME_CONFLICT, late=False)
 
-    if late and session is not None:
+    if late:
         report = build_gap_report(session_id)
         _emit_late_admitted_event(
             {

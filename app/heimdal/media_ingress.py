@@ -210,6 +210,21 @@ def _lease_receipt_or_erased(
     return receipt, lease
 
 
+def _check_meeting_receipt_source(
+    receipt: MediaReceipt, *, desktop: bool, device_id: str,
+    session_id: str | None, session_seq: int | None,
+) -> None:
+    receipt_is_desktop = receipt.payload.get("ingress_source") == meeting_ledger.SOURCE_DESKTOP
+    if desktop != receipt_is_desktop or (desktop and (
+        receipt.payload.get("device_id") != device_id
+        or receipt.payload.get("session_id") != session_id
+        or receipt.payload.get("session_seq") != session_seq
+    )):
+        raise meeting_ledger.MeetingSessionAdmissionError(
+            "capture identity is already acknowledged for a different ingress or segment"
+        )
+
+
 def resolve_media_kind_max_bytes(kind: str) -> int:
     """Resolve the configured byte cap for ``kind``.
 
@@ -415,6 +430,8 @@ def admit_media_bytes(
     trace_id: str,
     key: Optional[bytes] = None,
     scope: Optional[str] = None,
+    ingress_source: str = meeting_ledger.SOURCE_CROSS_DEVICE,
+    desktop_duration_ms: int | None = None,
 ) -> MediaAdmission:
     """Admit one media original and return its durable-acceptance receipt.
 
@@ -452,10 +469,33 @@ def admit_media_bytes(
             f"({computed!r}); nothing was admitted."
         )
 
+    desktop = ingress_source == meeting_ledger.SOURCE_DESKTOP
+    if ingress_source not in (meeting_ledger.SOURCE_CROSS_DEVICE, meeting_ledger.SOURCE_DESKTOP):
+        raise meeting_ledger.MeetingSessionAdmissionError("unknown meeting ingress source")
+    if desktop and (
+        kind != "audio"
+        or session_id is None
+        or session_seq is None
+        or type(desktop_duration_ms) is not int
+        or not 0 < desktop_duration_ms < 20_000
+    ):
+        raise meeting_ledger.MeetingSessionAdmissionError(
+            "desktop segments require session audio shorter than the 20-second card budget"
+        )
+    if session_id is not None and session_seq is not None:
+        meeting_ledger.validate_segment_ingress(
+            session_id=session_id, session_seq=session_seq, ingress_source=ingress_source,
+            device_id=device_id,
+        )
+
     # INV-CDLM-3: a resend after a lost response re-admits nothing. Checked
     # before consent/encryption/write so a replay costs one lookup.
     existing = media_receipts.get_media_receipt(capture_id, content_sha256)
     if existing is not None:
+        _check_meeting_receipt_source(
+            existing, desktop=desktop, device_id=device_id,
+            session_id=session_id, session_seq=session_seq,
+        )
         existing, response_lease = _lease_receipt_or_erased(existing)
         # The replay must still reach the ledger (CDLM-02): if a prior attempt
         # acknowledged the capture but crashed before the ledger row landed, the
@@ -468,6 +508,8 @@ def admit_media_bytes(
             trace_id=trace_id,
             media_bytes=media_bytes,
             kind=kind,
+            ingress_source=ingress_source,
+            device_id=device_id,
         )
         return MediaAdmission(
             receipt=existing,
@@ -501,6 +543,9 @@ def admit_media_bytes(
         lineage["session_seq"] = session_seq
     if sidecar_extra:
         lineage["sidecar_extra"] = dict(sidecar_extra)
+    if desktop:
+        lineage["ingress_source"] = ingress_source
+        lineage["duration_ms"] = desktop_duration_ms
 
     encryption_key = key if key is not None else raw_store.resolve_raw_store_key()
     ciphertext, nonce = raw_store.encrypt_raw_bytes(media_bytes, key=encryption_key)
@@ -539,7 +584,7 @@ def admit_media_bytes(
     # Both the event and the receipt carry the same lineage keys the raw record
     # got, minus the None-valued optional session fields, so neither the audit
     # log nor the receipt row records a field the client never sent.
-    admission_metadata = {
+    admission_metadata: Dict[str, Any] = {
         key_name: value
         for key_name, value in (
             ("device_id", device_id),
@@ -550,6 +595,9 @@ def admit_media_bytes(
         )
         if value is not None
     }
+    if desktop:
+        admission_metadata["ingress_source"] = ingress_source
+        admission_metadata["duration_ms"] = desktop_duration_ms
     receipt, newly_acknowledged = record_media_admission(
         capture_id=capture_id,
         content_sha256=content_sha256,
@@ -568,6 +616,10 @@ def admit_media_bytes(
         },
         receipt_payload=admission_metadata,
     )
+    _check_meeting_receipt_source(
+        receipt, desktop=desktop, device_id=device_id,
+        session_id=session_id, session_seq=session_seq,
+    )
     receipt, response_lease = _lease_receipt_or_erased(receipt)
     _ledger_session_segment(
         session_id=session_id,
@@ -576,6 +628,8 @@ def admit_media_bytes(
         trace_id=trace_id,
         media_bytes=media_bytes,
         kind=kind,
+        ingress_source=ingress_source,
+        device_id=device_id,
     )
     # A concurrent request may have acknowledged this identity between the
     # short-circuit above and the seam's own guard; report that truthfully rather
@@ -595,6 +649,8 @@ def _ledger_session_segment(
     trace_id: str,
     media_bytes: Optional[bytes] = None,
     kind: str = "",
+    ingress_source: str = meeting_ledger.SOURCE_CROSS_DEVICE,
+    device_id: str = "",
 ) -> None:
     """Ledger one admission's `(session_id, session_seq)` (CDLM-02 hook).
 
@@ -620,7 +676,13 @@ def _ledger_session_segment(
         content_sha256=receipt.content_sha256,
         raw_ref=receipt.raw_ref,
         trace_id=trace_id,
+        ingress_source=ingress_source,
+        device_id=device_id,
     )
+    # Desktop capture's local ASR and orchestration are separate slices. The
+    # CDLM route may use a configured provider and must not run for desktop.
+    if ingress_source == meeting_ledger.SOURCE_DESKTOP:
+        return
     # CDLM-06: the recorded (or replayed) segment triggers per-segment ASR
     # derivation and analysis re-derivation. Runs on both branches so a resend
     # completes a derivation an earlier crash left unfinished; an

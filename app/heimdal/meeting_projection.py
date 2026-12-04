@@ -1135,14 +1135,16 @@ def _register_analysis_blocks(session_id: str, revision: AnalysisRevision) -> No
             )
 
 
-def build_projection(session_id: str) -> Dict[str, Any]:
+def build_projection(
+    session_id: str, *, gap_report: Dict[str, Any] | None = None
+) -> Dict[str, Any]:
     """Assemble the projection read: transcript, analysis, revisions, gaps.
 
     Side-effect-free: reads the CDLM-02 ledger and the durable projection
     state, derives nothing, writes nothing. Raises
     :class:`meeting_ledger.MeetingSessionNotFoundError` for an unknown session.
     """
-    report = meeting_ledger.build_gap_report(session_id)
+    report = meeting_ledger.build_gap_report(session_id) if gap_report is None else gap_report
     store = _backend()
     hashes = [seg["content_sha256"] for seg in report["segments"]]
     derivations = store.derivations_for(hashes)

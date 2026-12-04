@@ -462,7 +462,10 @@ def _backend() -> "_SqliteReceiptStore | _PgReceiptStore":
 # ---------------------------------------------------------------------------
 
 
-def _state_identity(report: Dict[str, Any], projection: Dict[str, Any]) -> str:
+def _state_identity(
+    report: Dict[str, Any], projection: Dict[str, Any], *,
+    audio_sources: List[Dict[str, Any]] | None = None,
+) -> str:
     """Identity of the state a finalization's artifact bytes derive from.
 
     The ledger set alone is not enough: a failed ASR derivation later healed
@@ -480,17 +483,17 @@ def _state_identity(report: Dict[str, Any], projection: Dict[str, Any]) -> str:
             )
         elif kind in ("needs_attention", "pending"):
             derivations.append((row["seq"], kind, ""))
-    canonical = json.dumps(
-        {
-            "segments": sorted(
-                (seg["seq"], seg["content_sha256"]) for seg in report["segments"]
-            ),
-            "missing": report["missing"],
-            "final_seq_count": report["final_seq_count"],
-            "derivations": derivations,
-        },
-        sort_keys=True,
-    )
+    state = {
+        "segments": sorted(
+            (seg["seq"], seg["content_sha256"]) for seg in report["segments"]
+        ),
+        "missing": report["missing"],
+        "final_seq_count": report["final_seq_count"],
+        "derivations": derivations,
+    }
+    if audio_sources is not None:
+        state["audio_sources"] = audio_sources
+    canonical = json.dumps(state, sort_keys=True)
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
@@ -511,7 +514,8 @@ def _completeness_fields(
 
 
 def _render_transcript(
-    projection: Dict[str, Any], state_sha256: str, supersedes: Optional[str]
+    projection: Dict[str, Any], state_sha256: str, supersedes: Optional[str],
+    *, audio_sources: List[Dict[str, Any]] | None = None,
 ) -> str:
     front = {
         "artifact_class": "meeting_transcript",
@@ -525,6 +529,8 @@ def _render_transcript(
             "written_at": _iso(_utcnow()),
         },
     }
+    if audio_sources is not None:
+        front["provenance"]["audio_sources"] = audio_sources
     lines: List[str] = [f"# Meeting transcript — {projection['session_id']}", ""]
     if not projection["complete"]:
         lines.append(
@@ -744,9 +750,22 @@ def finalize_session(
         vault_root=vault_root,
     )
 
-    projection = meeting_projection.build_projection(session_id)
-    report = meeting_ledger.build_gap_report(session_id)
-    state_sha256 = _state_identity(report, projection)
+    audio_sources = None
+    if session.ingress_source == meeting_ledger.SOURCE_DESKTOP:
+        report = meeting_ledger.build_gap_report(session_id)
+        projection = meeting_projection.build_projection(session_id, gap_report=report)
+        audio_sources = [
+            {
+                "sequence": segment["seq"],
+                "admission_receipt_id": segment["receipt_id"],
+                "content_sha256": segment["content_sha256"],
+            }
+            for segment in report["segments"]
+        ]
+    else:
+        projection = meeting_projection.build_projection(session_id)
+        report = meeting_ledger.build_gap_report(session_id)
+    state_sha256 = _state_identity(report, projection, audio_sources=audio_sources)
 
     short = state_sha256[:8]
     try:
@@ -780,7 +799,9 @@ def finalize_session(
     ]
 
     contents = {
-        "transcript": _render_transcript(projection, state_sha256, supersedes),
+        "transcript": _render_transcript(
+            projection, state_sha256, supersedes, audio_sources=audio_sources
+        ),
         "analysis": _render_analysis(projection, state_sha256, supersedes),
         "user_notes": _render_user_notes(projection, notes, state_sha256, supersedes),
     }
