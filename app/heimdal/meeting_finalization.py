@@ -495,6 +495,7 @@ def _state_identity(
     }
     if audio_sources is not None:
         state["audio_sources"] = audio_sources
+        state["session_id"] = report["session_id"]
     canonical = json.dumps(state, sort_keys=True)
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
@@ -526,13 +527,14 @@ def _render_transcript(
         **_completeness_fields(projection, state_sha256, supersedes),
         "provenance": {
             "kind": "derived",
-            "engine": "app.media.transcribe.run_asr",
             "materialized_by": "heimdal-meeting-finalization",
-            "written_at": _iso(_utcnow()),
         },
     }
     if audio_sources is not None:
         front["provenance"]["audio_sources"] = audio_sources
+    else:
+        front["provenance"]["engine"] = "app.media.transcribe.run_asr"
+        front["provenance"]["written_at"] = _iso(_utcnow())
     lines: List[str] = [f"# Meeting transcript — {projection['session_id']}", ""]
     if not projection["complete"]:
         lines.append(
@@ -756,8 +758,9 @@ def _desktop_snapshot(session_id: str) -> tuple[Dict[str, Any], List[Dict[str, A
 
 
 def _desktop_transcript_path(session_id: str, state_sha256: str, vault_root: Path) -> str:
+    directory = "desktop-" + hashlib.sha256(session_id.encode("utf-8")).hexdigest()
     return (
-        f"{meetings_dir_rel(vault_root)}/{_session_path_component(session_id)}"
+        f"{meetings_dir_rel(vault_root)}/{directory}"
         f"/transcript-{state_sha256}.md"
     )
 
@@ -772,6 +775,7 @@ def prepare_desktop_finalization(
         or session.device_id != desktop_device_id
     ):
         raise MeetingFinalizationError("desktop finalization requires its closed, owned session")
+    session_id = session.session_id
     _, _, state_sha256 = _desktop_snapshot(session_id)
     return _desktop_transcript_path(session_id, state_sha256, vault_root)
 
@@ -805,6 +809,8 @@ def finalize_session(
     desktop = session.ingress_source == meeting_ledger.SOURCE_DESKTOP
     if desktop and (desktop_device_id != session.device_id or not vault_binding_id):
         raise MeetingFinalizationError("desktop finalization requires its owner and an explicit binding")
+    if desktop:
+        session_id = session.session_id
 
     vault_root = resolve_vault_root()
     if vault_root is None:
@@ -991,6 +997,8 @@ def maybe_refinalize(
         session = meeting_ledger.get_meeting_session(session_id)
         if session is None or not session.closed:
             return
+        if session.ingress_source == meeting_ledger.SOURCE_DESKTOP:
+            session_id = session.session_id
         vault_root = resolve_vault_root()
         if vault_root is None:
             return
@@ -1015,6 +1023,15 @@ def maybe_refinalize(
         )
 
 
+def _receipt_session_id(session_id: str) -> str:
+    # Existing cross-device receipt lookup keeps its historical spelling rules.
+    if session_id != session_id.strip() and session_id.strip():
+        session = meeting_ledger.get_meeting_session(session_id)
+        if session is not None and session.ingress_source == meeting_ledger.SOURCE_DESKTOP:
+            return session.session_id
+    return session_id
+
+
 def latest_receipt(
     session_id: str, *, vault_binding_id: str | None = None
 ) -> Optional[Dict[str, Any]]:
@@ -1023,7 +1040,7 @@ def latest_receipt(
         vault_binding_id=vault_binding_id,
         vault_root=vault_root,
     )
-    receipt = _backend().latest(resolved_binding_id, session_id)
+    receipt = _backend().latest(resolved_binding_id, _receipt_session_id(session_id))
     return _receipt_dict(receipt) if receipt else None
 
 
@@ -1037,7 +1054,7 @@ def latest_receipt_for_binding(session_id: str, *, vault_binding_id: str) -> Opt
     binding = (vault_binding_id or "").strip()
     if not binding:
         raise MeetingFinalizationError("vault_binding_id must be a non-empty string")
-    receipt = _backend().latest(binding, session_id)
+    receipt = _backend().latest(binding, _receipt_session_id(session_id))
     return _receipt_dict(receipt) if receipt else None
 
 

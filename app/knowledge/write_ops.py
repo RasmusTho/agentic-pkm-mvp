@@ -791,6 +791,21 @@ def create_candidate_note_once(
             stage_owned = False
             os.fsync(current_dir_fd)
             _require_regular_candidate_target(current_dir_fd, parts[-1])
+            if bound_write_class is not None:
+                # The producer's deterministic locator is a replay target.
+                # Existing content must match before it can earn a receipt.
+                existing_fd = os.open(
+                    parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                    dir_fd=current_dir_fd,
+                )
+                with os.fdopen(existing_fd, "rb") as existing:
+                    if (
+                        not stat.S_ISREG(os.fstat(existing.fileno()).st_mode)
+                        or existing.read(len(payload) + 1) != payload
+                    ):
+                        raise FileExistsError(
+                            "existing artifact differs from the authorized replay", note_rel_path
+                        )
             return "already_exists"
 
         stage_owned = False

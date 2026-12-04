@@ -333,6 +333,82 @@ def test_transcript_links_audio_provenance(session_id, transcript_authority):
     assert media_receipts.get_media_receipt_by_id(
         frontmatter["provenance"]["audio_sources"][0]["admission_receipt_id"]
     ) == admission.receipt
+    padded = f" {session_id} "
+    assert meeting_finalization.prepare_desktop_finalization(
+        padded, desktop_device_id=DEVICE, vault_root=root
+    ) == path
+    with authorize(path):
+        assert meeting_finalization.finalize_session(padded, **args) == {
+            "status": "replayed", "receipt": finalized["receipt"],
+        }
+    assert meeting_finalization.latest_receipt(padded, vault_binding_id=binding_id) == finalized["receipt"]
+
+
+def test_desktop_transcript_paths_do_not_alias_opaque_sessions(transcript_authority):
+    root, binding_id, authorize = transcript_authority
+    first = "meeting/one"
+    second = "sess-" + hashlib.sha256(first.encode()).hexdigest()[:16]
+    paths = []
+    for session_id in (first, second):
+        meeting_ledger.open_meeting_session(
+            session_id=session_id, device_id=DEVICE, ingress_source=DESKTOP
+        )
+        _close(session_id, 0)
+        path = meeting_finalization.prepare_desktop_finalization(
+            session_id, desktop_device_id=DEVICE, vault_root=root
+        )
+        with authorize(path):
+            receipt = meeting_finalization.finalize_session(
+                session_id, desktop_device_id=DEVICE, vault_binding_id=binding_id
+            )["receipt"]
+        assert receipt["session_id"] == session_id
+        frontmatter = yaml.safe_load((root / path).read_text(encoding="utf-8").split("---", 2)[1])
+        assert frontmatter["session_id"] == session_id
+        paths.append(path)
+    assert paths[0] != paths[1]
+
+
+def test_desktop_finalization_refuses_an_unrelated_file_at_the_authorized_locator(
+    session_id, transcript_authority
+):
+    root, binding_id, authorize = transcript_authority
+    _admit(session_id, 0)
+    _close(session_id, 1)
+    path = meeting_finalization.prepare_desktop_finalization(
+        session_id, desktop_device_id=DEVICE, vault_root=root
+    )
+    existing = root / path
+    existing.parent.mkdir(parents=True)
+    existing.write_text("unrelated human text", encoding="utf-8")
+    with authorize(path):
+        with pytest.raises(FileExistsError, match="authorized replay"):
+            meeting_finalization.finalize_session(
+                session_id, desktop_device_id=DEVICE, vault_binding_id=binding_id
+            )
+    assert existing.read_text(encoding="utf-8") == "unrelated human text"
+    assert meeting_finalization.latest_receipt(session_id, vault_binding_id=binding_id) is None
+
+
+def test_desktop_finalization_retries_an_identical_artifact_without_receipt(
+    session_id, transcript_authority, monkeypatch
+):
+    root, binding_id, authorize = transcript_authority
+    _admit(session_id, 0)
+    _close(session_id, 1)
+    path = meeting_finalization.prepare_desktop_finalization(
+        session_id, desktop_device_id=DEVICE, vault_root=root
+    )
+    args = {"desktop_device_id": DEVICE, "vault_binding_id": binding_id}
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(meeting_finalization, "_emit_finalized_event", lambda *a, **k: False)
+        with authorize(path):
+            with pytest.raises(meeting_finalization.MeetingFinalizationError, match="event could not"):
+                meeting_finalization.finalize_session(session_id, **args)
+    before = (root / path).read_bytes()
+    assert meeting_finalization.latest_receipt(session_id, vault_binding_id=binding_id) is None
+    with authorize(path):
+        assert meeting_finalization.finalize_session(session_id, **args)["status"] == "finalized"
+    assert (root / path).read_bytes() == before
 
 
 def test_authorized_desktop_finalization_reconciles_late_audio(
