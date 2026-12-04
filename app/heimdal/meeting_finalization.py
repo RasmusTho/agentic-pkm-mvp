@@ -754,6 +754,12 @@ def finalize_session(
     if session.ingress_source == meeting_ledger.SOURCE_DESKTOP:
         report = meeting_ledger.build_gap_report(session_id)
         projection = meeting_projection.build_projection(session_id, gap_report=report)
+        underived = {
+            row["seq"] for row in projection["transcript"]
+            if row["kind"] in ("pending", "needs_attention")
+        }
+        projection["missing"] = sorted(set(projection["missing"]) | underived)
+        projection["complete"] = bool(projection["complete"] and not underived)
         audio_sources = [
             {
                 "sequence": segment["seq"],
@@ -844,11 +850,12 @@ def finalize_session(
             f"finalization block registration refused: {guard_outcome.reason}"
         )
 
+    finalized_coverage = projection if audio_sources is not None else report
     receipt = FinalizationReceipt(
         session_id=session_id,
         state_sha256=state_sha256,
-        complete=bool(report["complete"]),
-        missing_seqs=list(report["missing"]),
+        complete=bool(finalized_coverage["complete"]),
+        missing_seqs=list(finalized_coverage["missing"]),
         artifact_refs=artifact_refs,
         supersedes=supersedes,
         finalized_at=_utcnow(),

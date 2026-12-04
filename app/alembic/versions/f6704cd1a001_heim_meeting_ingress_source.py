@@ -20,6 +20,20 @@ def upgrade() -> None:
         "heimdal_meeting_session",
         "ingress_source IN ('cross_device', 'desktop')",
     )
+    op.execute(
+        """
+        CREATE OR REPLACE FUNCTION heimdal_meeting_source_guard_mutation()
+        RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+            RAISE EXCEPTION 'meeting ingress source is immutable';
+        END;
+        $$;
+        CREATE TRIGGER heimdal_meeting_source_guard
+        BEFORE UPDATE OF ingress_source ON heimdal_meeting_session
+        FOR EACH ROW WHEN (OLD.ingress_source IS DISTINCT FROM NEW.ingress_source)
+        EXECUTE FUNCTION heimdal_meeting_source_guard_mutation();
+        """
+    )
 
 
 def downgrade() -> None:

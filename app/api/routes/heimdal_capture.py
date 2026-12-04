@@ -81,7 +81,7 @@ from app.heimdal import (
     raw_liveness,
 )
 from app.heimdal.consent_ledger import ConsentRefusedError
-from app.heimdal.meeting_ledger import MeetingSessionAdmissionError
+from app.heimdal.meeting_ledger import SOURCE_DESKTOP, MeetingSessionAdmissionError
 from app.heimdal.media_ingress import (
     MediaAdmissionError,
     MediaAdmissionEventPersistenceError,
@@ -758,7 +758,11 @@ def query_receipts(
 
     try:
         found = media_receipts.find_media_receipts_by_capture_ids(requested)
-        answers = media_ingress.receipt_answers(found, requested)
+        answers = media_ingress.receipt_answers(
+            {key: receipt for key, receipt in found.items()
+             if receipt.payload.get("ingress_source") != SOURCE_DESKTOP},
+            requested,
+        )
     except raw_liveness.RawLivenessUnavailableError as exc:
         logger.exception("heimdal raw liveness query failed trace_id=%s", trace_id)
         raise HTTPException(

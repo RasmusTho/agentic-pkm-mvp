@@ -52,6 +52,7 @@ import sqlite3
 import tempfile
 import threading
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -61,6 +62,7 @@ from app.events.schema import make_outbox_event
 from app.events.types import HEIMDAL_MEETING_SEGMENT_LATE_ADMITTED
 from app.heimdal import media_receipts
 from app.heimdal._backend import resolve_heimdal_backend
+from app.heimdal.raw_liveness import RawResponseLease
 from app.outbox.events import INDEX_OUTBOX_PATH
 from app.services import outbox as outbox_service
 
@@ -94,6 +96,9 @@ OUTCOME_REPLAY = "replay"
 OUTCOME_CONFLICT = "conflict"
 SOURCE_CROSS_DEVICE = "cross_device"
 SOURCE_DESKTOP = "desktop"
+_active_desktop_admission: ContextVar[tuple[str, RawResponseLease] | None] = ContextVar(
+    "active_desktop_admission", default=None
+)
 
 
 class MeetingSessionNotFoundError(LookupError):
@@ -110,6 +115,27 @@ class MeetingLedgerSchemaMissingError(RuntimeError):
 
 class MeetingLedgerPersistenceError(RuntimeError):
     """A ledger write or read-back could not be completed durably."""
+
+
+@contextmanager
+def _desktop_admission(receipt_id: str, lease: RawResponseLease) -> Iterator[None]:
+    """Propagate the admission seam's live receipt only across its ledger call."""
+    token = _active_desktop_admission.set((receipt_id, lease))
+    try:
+        yield
+    finally:
+        _active_desktop_admission.reset(token)
+
+
+def _require_desktop_admission(receipt_id: str, content_sha256: str) -> RawResponseLease:
+    active = _active_desktop_admission.get()
+    if (
+        active is None or active[0] != receipt_id
+        or active[1].content_identity != content_sha256
+        or _utcnow() >= active[1].expires_at
+    ):
+        raise MeetingSessionAdmissionError("desktop ledger write requires the live admission seam")
+    return active[1]
 
 
 @dataclass(frozen=True)
@@ -291,6 +317,12 @@ class _SqliteLedgerStore:
                         "NOT NULL DEFAULT 'cross_device' "
                         "CHECK (ingress_source IN ('cross_device', 'desktop'))"
                     )
+            conn.execute(
+                f"CREATE TRIGGER IF NOT EXISTS heimdal_meeting_source_guard "
+                f"BEFORE UPDATE OF ingress_source ON {_SESSION_TABLE} "
+                "WHEN OLD.ingress_source <> NEW.ingress_source "
+                "BEGIN SELECT RAISE(ABORT, 'meeting ingress source is immutable'); END"
+            )
 
     @staticmethod
     def _has_ingress_source(conn: sqlite3.Connection) -> bool:
@@ -398,6 +430,8 @@ class _SqliteLedgerStore:
             conn.execute("BEGIN IMMEDIATE")
             session = self._get_session(conn, segment.session_id)
             _validate_ingress(session, ingress_source, device_id, segment.session_seq)
+            if ingress_source == SOURCE_DESKTOP:
+                _require_desktop_admission(segment.receipt_id, segment.content_sha256)
             late = bool(session and session.closed)
             cur = conn.execute(
                 f"INSERT OR IGNORE INTO {_SEGMENT_TABLE} "
@@ -536,6 +570,15 @@ def _assert_pg_schema(conn: Any) -> None:
     row = cur.fetchone()
     if not (row and row[0]):
         raise MeetingLedgerSchemaMissingError(f"Missing meeting ingress source. {_MIGRATION_HINT}")
+    cur.execute(
+        "SELECT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid = to_regclass(%s) "
+        "AND tgname = 'heimdal_meeting_source_guard' AND tgenabled IN ('O', 'A') "
+        "AND tgfoid = to_regprocedure('heimdal_meeting_source_guard_mutation()'))",
+        (_SESSION_TABLE,),
+    )
+    row = cur.fetchone()
+    if not (row and row[0]):
+        raise MeetingLedgerSchemaMissingError(f"Missing meeting ingress source guard. {_MIGRATION_HINT}")
 
 
 _PG_AUTOCREATE_DDL = f"""
@@ -573,6 +616,16 @@ CREATE TABLE IF NOT EXISTS {_CONFLICT_TABLE} (
 );
 CREATE INDEX IF NOT EXISTS heimdal_meeting_segment_conflict_session_idx
     ON {_CONFLICT_TABLE} (session_id);
+CREATE OR REPLACE FUNCTION heimdal_meeting_source_guard_mutation()
+RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    RAISE EXCEPTION 'meeting ingress source is immutable';
+END;
+$$;
+CREATE TRIGGER heimdal_meeting_source_guard
+BEFORE UPDATE OF ingress_source ON {_SESSION_TABLE}
+FOR EACH ROW WHEN (OLD.ingress_source IS DISTINCT FROM NEW.ingress_source)
+EXECUTE FUNCTION heimdal_meeting_source_guard_mutation();
 """
 
 
@@ -732,6 +785,8 @@ class _PgLedgerStore:
                 self._lock_session(cur, segment.session_id)
                 session = self._get_session(conn, segment.session_id)
                 _validate_ingress(session, ingress_source, device_id, segment.session_seq)
+                if ingress_source == SOURCE_DESKTOP:
+                    _require_desktop_admission(segment.receipt_id, segment.content_sha256)
                 late = bool(session and session.closed)
                 cur.execute(
                     f"INSERT INTO {_SEGMENT_TABLE} "
@@ -1055,6 +1110,7 @@ def record_segment_admission(
     session = store.get_session(session_id)
     _validate_ingress(session, ingress_source, device_id, session_seq)
     if ingress_source == SOURCE_DESKTOP:
+        lease = _require_desktop_admission(receipt_id, content_sha256)
         receipt = media_receipts.get_media_receipt_by_id(receipt_id)
         expected = {
             "ingress_source": SOURCE_DESKTOP,
@@ -1066,6 +1122,7 @@ def record_segment_admission(
             receipt is None
             or receipt.kind != "audio"
             or receipt.content_sha256 != content_sha256
+            or receipt.raw_ref != lease.raw_ref
             or any(receipt.payload.get(key) != value for key, value in expected.items())
         ):
             raise MeetingSessionAdmissionError("desktop segment requires its matching durable admission receipt")

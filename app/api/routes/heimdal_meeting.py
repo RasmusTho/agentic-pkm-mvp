@@ -152,6 +152,12 @@ def _session_refused(exc: MeetingSessionAdmissionError, trace_id: str) -> HTTPEx
     )
 
 
+def _require_cross_device_session(session_id: str) -> None:
+    session = meeting_ledger.get_meeting_session(session_id)
+    if session is None or session.ingress_source != meeting_ledger.SOURCE_CROSS_DEVICE:
+        raise MeetingSessionNotFoundError(session_id)
+
+
 @router.post("/session", response_model=SessionResponse, response_model_exclude_none=True)
 def open_session(request: Request, body: OpenSessionRequest) -> SessionResponse:
     """Open a meeting session, idempotent by the client-minted identity."""
@@ -285,9 +291,7 @@ def write_user_note(
     trace_id = _trace_id(request)
     _assert_lan_posture(request, trace_id)
     try:
-        session = meeting_ledger.get_meeting_session(session_id)
-        if session is None:
-            raise MeetingSessionNotFoundError(session_id)
+        _require_cross_device_session(session_id)
 
         writer = meeting_blocks.WriterIdentity(
             kind=meeting_blocks.WRITER_USER_EDITOR,
@@ -528,6 +532,7 @@ def projection(request: Request, session_id: str) -> Dict[str, Any]:
     trace_id = _trace_id(request)
     _assert_lan_posture(request, trace_id)
     try:
+        _require_cross_device_session(session_id)
         report = meeting_projection.build_projection(session_id)
         report["finalization"] = _request_finalization(session_id)
     except MeetingSessionNotFoundError as exc:
@@ -563,6 +568,7 @@ def gap_report(request: Request, session_id: str) -> Dict[str, Any]:
     trace_id = _trace_id(request)
     _assert_lan_posture(request, trace_id)
     try:
+        _require_cross_device_session(session_id)
         report = meeting_ledger.build_gap_report(session_id)
     except MeetingSessionNotFoundError as exc:
         raise _session_unknown(session_id, trace_id) from exc

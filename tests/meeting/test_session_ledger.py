@@ -9,7 +9,9 @@ from uuid import uuid4
 
 import pytest
 import yaml
+from fastapi.testclient import TestClient
 
+from app.api.app import app
 from app.heimdal import meeting_finalization, meeting_ledger, meeting_projection
 from app.heimdal import media_ingress, media_receipts, raw_liveness, raw_store
 from app.heimdal.consent_ledger import reset_memory_consent_ledger
@@ -47,8 +49,13 @@ def session_id() -> str:
 
 def _admit(session_id: str, seq: int, *, capture_id: str | None = None, **overrides):
     audio = f"synthetic audio segment {seq}".encode()
+    if capture_id is None:
+        if overrides.get("ingress_source", DESKTOP) == DESKTOP:
+            capture_id = media_ingress.desktop_segment_capture_id(DEVICE, session_id, seq)
+        else:
+            capture_id = str(uuid4())
     args = {
-        "capture_id": capture_id or str(uuid4()),
+        "capture_id": capture_id,
         "content_sha256": hashlib.sha256(audio).hexdigest(),
         "kind": "audio",
         "captured_at": "2026-12-03T08:30:00Z",
@@ -74,7 +81,7 @@ def test_desktop_segments_admitted_via_receipt_seam(session_id, monkeypatch):
         pytest.fail("Desktop ingress must not invoke the cross-device ASR path")
 
     monkeypatch.setattr(meeting_projection, "derive_segment", unexpected_asr)
-    with pytest.raises(meeting_ledger.MeetingSessionAdmissionError, match="matching durable"):
+    with pytest.raises(meeting_ledger.MeetingSessionAdmissionError, match="live admission seam"):
         meeting_ledger.record_segment_admission(
             session_id=session_id, session_seq=0, receipt_id="invented", content_sha256="0" * 64,
             ingress_source=DESKTOP, device_id=DEVICE,
@@ -91,7 +98,7 @@ def test_desktop_segments_admitted_via_receipt_seam(session_id, monkeypatch):
     assert admission.receipt.payload["ingress_source"] == DESKTOP
     report = meeting_ledger.build_gap_report(session_id)
     assert [row["receipt_id"] for row in report["segments"]] == [admission.receipt.receipt_id]
-    with pytest.raises(meeting_ledger.MeetingSessionAdmissionError, match="different ingress"):
+    with pytest.raises(meeting_ledger.MeetingSessionAdmissionError, match="reserved"):
         _admit(
             session_id, 0, capture_id=admission.receipt.capture_id,
             ingress_source=meeting_ledger.SOURCE_CROSS_DEVICE, session_seq=None,
@@ -107,7 +114,7 @@ def test_failed_admission_event_never_creates_segment(session_id, monkeypatch):
 
 
 def test_retry_heals_desktop_receipt_committed_before_ledger_write(session_id, monkeypatch):
-    capture_id = str(uuid4())
+    capture_id = media_ingress.desktop_segment_capture_id(DEVICE, session_id, 0)
 
     def failed_ledger_write(**_kwargs):
         raise meeting_ledger.MeetingLedgerPersistenceError("interrupted ledger write")
@@ -122,6 +129,33 @@ def test_retry_heals_desktop_receipt_committed_before_ledger_write(session_id, m
     assert replay.idempotent_replay and replay.receipt == persisted
     assert meeting_ledger.build_gap_report(session_id)["received"] == [0]
     assert len(raw_store.all_raw_records()) == 1
+
+
+def test_desktop_transfer_identity_is_bound_before_event_commit(session_id, tmp_path):
+    with pytest.raises(meeting_ledger.MeetingSessionAdmissionError, match="canonical"):
+        _admit(f" {session_id} ", 0)
+    capture_id = media_ingress.desktop_segment_capture_id(DEVICE, session_id, 0)
+    with pytest.raises(meeting_ledger.MeetingSessionAdmissionError, match="canonical"):
+        _admit(session_id, 1, capture_id=capture_id)
+    assert media_receipts.all_media_receipts() == []
+    assert raw_store.all_raw_records() == []
+    admission = _admit(session_id, 0, capture_id=capture_id)
+    event, = [
+        json.loads(line) for line in (tmp_path / "outbox.jsonl").read_text().splitlines()
+    ]
+    assert event["payload"]["receipt_id"] == admission.receipt.receipt_id
+    for field in ("device_id", "session_id", "session_seq", "ingress_source"):
+        assert event["payload"][field] == admission.receipt.payload[field]
+
+
+def test_legacy_http_reads_do_not_expose_desktop_receipts_or_sessions(session_id):
+    receipt = _admit(session_id, 0).receipt
+    with TestClient(app) as client:
+        assert client.get(f"/api/heimdal/meeting/{session_id}/segments").status_code == 404
+        assert client.get(f"/api/heimdal/meeting/{session_id}/projection").status_code == 404
+        response = client.get("/api/heimdal/capture/receipts", params={"capture_id": receipt.capture_id})
+    assert response.status_code == 200
+    assert response.json()["receipts"][0]["outcome"] == "unknown"
 
 
 def test_pause_resume_same_session_gap(session_id):
@@ -191,11 +225,38 @@ def test_retention_erasure_keeps_ledger_consistent(session_id):
     assert meeting_ledger.build_gap_report(session_id)["segments"] == [row]
 
 
+def test_erased_receipt_cannot_backfill_an_unwritten_desktop_slot(session_id, monkeypatch):
+    with monkeypatch.context() as interrupted:
+        def fail_write(**_kwargs):
+            raise meeting_ledger.MeetingLedgerPersistenceError("interrupted ledger write")
+
+        interrupted.setattr(meeting_ledger, "record_segment_admission", fail_write)
+        with pytest.raises(meeting_ledger.MeetingLedgerPersistenceError):
+            _admit(session_id, 0)
+    receipt, = media_receipts.all_media_receipts()
+    raw, = raw_store.all_raw_records()
+    raw_liveness.governed_delete_raw_record(
+        record_id=raw.id, reason="retention_window_expired", retention_window_days=30,
+        deleted_at=datetime.now(timezone.utc) + timedelta(days=31),
+    )
+    with pytest.raises(meeting_ledger.MeetingSessionAdmissionError, match="live admission seam"):
+        meeting_ledger.record_segment_admission(
+            session_id=session_id, session_seq=0, receipt_id=receipt.receipt_id,
+            content_sha256=receipt.content_sha256, raw_ref=receipt.raw_ref,
+            ingress_source=DESKTOP, device_id=DEVICE,
+        )
+    with pytest.raises(media_ingress.MediaEvidenceErasedError):
+        _admit(session_id, 0)
+    assert meeting_ledger.build_gap_report(session_id)["received"] == []
+
+
 def test_transcript_links_audio_provenance(session_id, tmp_path):
     admission = _admit(session_id, 0)
     _close(session_id, 1)
     finalized = meeting_finalization.finalize_session(session_id)
     assert finalized["status"] == "finalized"
+    assert finalized["receipt"]["completeness"] == "needs_attention"
+    assert finalized["receipt"]["missing_seqs"] == [0]
     transcript = tmp_path / "vault" / finalized["receipt"]["artifact_refs"]["transcript"]
     frontmatter = yaml.safe_load(transcript.read_text(encoding="utf-8").split("---", 2)[1])
     assert frontmatter["provenance"]["audio_sources"] == [{
@@ -206,6 +267,21 @@ def test_transcript_links_audio_provenance(session_id, tmp_path):
     assert media_receipts.get_media_receipt_by_id(
         frontmatter["provenance"]["audio_sources"][0]["admission_receipt_id"]
     ) == admission.receipt
+
+
+def test_authorized_desktop_finalization_reconciles_late_audio(session_id, tmp_path):
+    _admit(session_id, 0)
+    _close(session_id, 2)
+    first = meeting_finalization.finalize_session(session_id)["receipt"]
+    late = _admit(session_id, 1)
+    assert meeting_finalization.latest_receipt(session_id) == first
+    meeting_finalization.maybe_refinalize(session_id, trace_id="authorized-reconciliation")
+    current = meeting_finalization.latest_receipt(session_id)
+    assert current is not None
+    assert current["supersedes"] == first["finalization_state"]
+    transcript = tmp_path / "vault" / current["artifact_refs"]["transcript"]
+    frontmatter = yaml.safe_load(transcript.read_text(encoding="utf-8").split("---", 2)[1])
+    assert frontmatter["provenance"]["audio_sources"][1]["admission_receipt_id"] == late.receipt.receipt_id
 
 
 def test_projection_not_canonical(session_id, tmp_path):
@@ -225,6 +301,7 @@ def test_existing_sqlite_session_keeps_cross_device_ownership(tmp_path):
     session_id = str(uuid4())
     meeting_ledger.open_meeting_session(session_id=session_id, device_id="ipad-1")
     with sqlite3.connect(tmp_path / "LEDGER.sqlite3") as conn:
+        conn.execute("DROP TRIGGER heimdal_meeting_source_guard")
         conn.execute("ALTER TABLE heimdal_meeting_session DROP COLUMN ingress_source")
     session = meeting_ledger.get_meeting_session(session_id)
     assert session is not None
@@ -234,6 +311,9 @@ def test_existing_sqlite_session_keeps_cross_device_ownership(tmp_path):
             session_id=session_id, device_id=DEVICE, ingress_source=DESKTOP
         )
     assert meeting_ledger.close_meeting_session(session_id=session_id, final_seq_count=0)[1]
+    with sqlite3.connect(tmp_path / "LEDGER.sqlite3") as conn:
+        with pytest.raises(sqlite3.IntegrityError, match="immutable"):
+            conn.execute("UPDATE heimdal_meeting_session SET ingress_source = 'desktop'")
 
 
 def test_desktop_open_refuses_existing_orphan_segments():

@@ -57,9 +57,10 @@ ledger. Source and device are recorded at open. The controller admits each compl
 segment through `admit_media_bytes`. The current audio byte cap still applies, and the declared
 segment duration must be shorter than the 20-second card budget. Capture and ASR orchestration
 own the actual end-to-end timing. The desktop admission path checks the recorded source and
-device, then commits the existing raw write, admission event, and receipt before it records the
-sequence. The legacy HTTP session open, session close and media upload paths retain their
-cross-device authority and refuse desktop mutations.
+device. `desktop_segment_capture_id` derives a transfer identity from the device, session and
+slot so replay commits the same binding to the event and receipt. The raw write, admission event,
+receipt and live response lease precede the ledger write. The legacy HTTP routes retain their
+cross-device authority. Desktop sessions and receipts are read through the local controller.
 
 The controller allocates one monotonically increasing sequence per segment slot. It reserves a
 slot for a pause or dropped segment, so the gap becomes visible when a later segment arrives or
@@ -72,7 +73,10 @@ The first close is immutable. A late segment can only fill a slot within the dec
 Desktop ledger rows preserve receipt IDs and content hashes as admission history. Raw availability
 is resolved through the receipt projection, which reports erasure under the existing retention
 authority. Final transcript provenance uses the admission receipt ID and content hash for each
-audio source. The gap report is a sequence record and the transcript projection is derived.
+audio source. Pending transcription leaves the artifact incomplete even when all audio slots
+have arrived. The gap report is a sequence record and the transcript projection is derived.
+The desktop controller owns binding-authorized finalization and can reconcile it using the
+ledger's late-admission event. Desktop admission itself has no vault write authority.
 
 Postgres adds the source column through the meeting ingress migration. Existing sessions retain
 the cross-device default. The Postgres backend verifies the column before use, and the local

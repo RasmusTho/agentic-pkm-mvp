@@ -44,6 +44,8 @@ uploads, auth keys, and public ingress (owner-reserved).
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 import os
 from dataclasses import dataclass
@@ -208,6 +210,34 @@ def _lease_receipt_or_erased(
     except raw_liveness.RawEvidenceErasedError as exc:
         raise MediaEvidenceErasedError(receipt) from exc
     return receipt, lease
+
+
+_DESKTOP_CAPTURE_PREFIX = "desktop-meeting:"
+
+
+def desktop_segment_capture_id(device_id: str, session_id: str, session_seq: int) -> str:
+    """Derive the stable desktop transfer identity for one session slot."""
+    identity = json.dumps([device_id, session_id, session_seq], separators=(",", ":"))
+    return _DESKTOP_CAPTURE_PREFIX + hashlib.sha256(identity.encode()).hexdigest()
+
+
+def _validate_capture_source(
+    capture_id: str, desktop: bool, device_id: str,
+    session_id: str | None, session_seq: int | None,
+) -> None:
+    if desktop:
+        if (
+            not session_id
+            or session_id != session_id.strip()
+            or device_id != device_id.strip()
+            or type(session_seq) is not int
+            or capture_id != desktop_segment_capture_id(device_id, session_id, session_seq)
+        ):
+            raise meeting_ledger.MeetingSessionAdmissionError(
+                "desktop transfer identity must match its canonical device, session and slot"
+            )
+    elif capture_id.strip().startswith(_DESKTOP_CAPTURE_PREFIX):
+        raise meeting_ledger.MeetingSessionAdmissionError("desktop transfer identity is reserved")
 
 
 def _check_meeting_receipt_source(
@@ -375,6 +405,17 @@ def record_media_admission(
     event, or :class:`media_receipts.MediaReceiptPersistenceError` when the
     receipt itself could not be persisted. In both cases nothing is acknowledged.
     """
+    if capture_id.strip().startswith(_DESKTOP_CAPTURE_PREFIX):
+        metadata = receipt_payload or {}
+        if lane != LANE_MEDIA_INGRESS or metadata.get("ingress_source") != meeting_ledger.SOURCE_DESKTOP:
+            raise meeting_ledger.MeetingSessionAdmissionError("desktop transfer identity is reserved")
+        _validate_capture_source(
+            capture_id, True, metadata["device_id"], metadata["session_id"], metadata["session_seq"]
+        )
+        if any(event_payload.get(field) != metadata[field] for field in (
+            "device_id", "session_id", "session_seq", "ingress_source"
+        )):
+            raise meeting_ledger.MeetingSessionAdmissionError("desktop event and receipt binding disagree")
     already_acknowledged = media_receipts.get_media_receipt(capture_id, content_sha256)
     if already_acknowledged is not None:
         # The response lease is issued by the concrete producer after any
@@ -482,6 +523,7 @@ def admit_media_bytes(
         raise meeting_ledger.MeetingSessionAdmissionError(
             "desktop segments require session audio shorter than the 20-second card budget"
         )
+    _validate_capture_source(capture_id, desktop, device_id, session_id, session_seq)
     if session_id is not None and session_seq is not None:
         meeting_ledger.validate_segment_ingress(
             session_id=session_id, session_seq=session_seq, ingress_source=ingress_source,
@@ -510,6 +552,7 @@ def admit_media_bytes(
             kind=kind,
             ingress_source=ingress_source,
             device_id=device_id,
+            response_lease=response_lease,
         )
         return MediaAdmission(
             receipt=existing,
@@ -630,6 +673,7 @@ def admit_media_bytes(
         kind=kind,
         ingress_source=ingress_source,
         device_id=device_id,
+        response_lease=response_lease,
     )
     # A concurrent request may have acknowledged this identity between the
     # short-circuit above and the seam's own guard; report that truthfully rather
@@ -651,6 +695,7 @@ def _ledger_session_segment(
     kind: str = "",
     ingress_source: str = meeting_ledger.SOURCE_CROSS_DEVICE,
     device_id: str = "",
+    response_lease: raw_liveness.RawResponseLease,
 ) -> None:
     """Ledger one admission's `(session_id, session_seq)` (CDLM-02 hook).
 
@@ -669,16 +714,17 @@ def _ledger_session_segment(
     """
     if session_id is None or session_seq is None:
         return
-    segment_outcome = meeting_ledger.record_segment_admission(
-        session_id=session_id,
-        session_seq=session_seq,
-        receipt_id=receipt.receipt_id,
-        content_sha256=receipt.content_sha256,
-        raw_ref=receipt.raw_ref,
-        trace_id=trace_id,
-        ingress_source=ingress_source,
-        device_id=device_id,
-    )
+    with meeting_ledger._desktop_admission(receipt.receipt_id, response_lease):
+        segment_outcome = meeting_ledger.record_segment_admission(
+            session_id=session_id,
+            session_seq=session_seq,
+            receipt_id=receipt.receipt_id,
+            content_sha256=receipt.content_sha256,
+            raw_ref=receipt.raw_ref,
+            trace_id=trace_id,
+            ingress_source=ingress_source,
+            device_id=device_id,
+        )
     # Desktop capture's local ASR and orchestration are separate slices. The
     # CDLM route may use a configured provider and must not run for desktop.
     if ingress_source == meeting_ledger.SOURCE_DESKTOP:
@@ -735,6 +781,8 @@ def record_watched_folder_admission(
     content_sha256 = record.content_identity
     raw_ref = raw_ref_for(record)
     sidecar_capture_id = media_receipts.canonical_capture_id(capture_id)
+    if sidecar_capture_id.startswith(_DESKTOP_CAPTURE_PREFIX):
+        sidecar_capture_id = ""
     resolved_capture_id = sidecar_capture_id or content_sha256
     receipt, newly_acknowledged = record_media_admission(
         capture_id=resolved_capture_id,
