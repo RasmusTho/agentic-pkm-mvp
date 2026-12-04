@@ -56,7 +56,7 @@ REGISTERED_SOURCE_WRITERS = {
     ("app/heimdal/candidate_projection.py", "write_candidate_note"),
     ("app/heimdal/candidate_projection.py", "write_reading_candidate_note"),
     ("app/heimdal/candidate_projection.py", "project_pending_candidates"),
-    ("app/heimdal/meeting_finalization.py", "finalize_session"),
+    ("app/heimdal/meeting_finalization.py", "_publish_finalization"),
     ("app/ops/native_operator_identity_restoration.py", "run_worker"),
 }
 
@@ -212,7 +212,12 @@ SOURCE_DEFAULT_ROOT_FORWARDING_CALLERS = {
     ): ("youtube_attachment_root",),
     (
         "app/heimdal/meeting_finalization.py",
-        "finalize_session",
+        "_desktop_transcript_path",
+        "app.heimdal.meeting_finalization.meetings_dir_rel",
+    ): ("vault_root",),
+    (
+        "app/heimdal/meeting_finalization.py",
+        "_publish_finalization",
         "app.heimdal.meeting_finalization.meetings_dir_rel",
     ): ("vault_root",),
 }

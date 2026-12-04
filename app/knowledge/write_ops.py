@@ -798,14 +798,20 @@ def create_candidate_note_once(
                     parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
                     dir_fd=current_dir_fd,
                 )
-                with os.fdopen(existing_fd, "rb") as existing:
-                    if (
-                        not stat.S_ISREG(os.fstat(existing.fileno()).st_mode)
-                        or existing.read(len(payload) + 1) != payload
-                    ):
+                try:
+                    existing_info = os.fstat(existing_fd)
+                    matches = stat.S_ISREG(existing_info.st_mode) and existing_info.st_size == len(payload)
+                    checked = 0
+                    while matches and checked < len(payload):
+                        chunk = os.read(existing_fd, min(65536, len(payload) - checked))
+                        matches = bool(chunk) and chunk == payload[checked:checked + len(chunk)]
+                        checked += len(chunk)
+                    if not matches or os.read(existing_fd, 1):
                         raise FileExistsError(
                             "existing artifact differs from the authorized replay", note_rel_path
                         )
+                finally:
+                    os.close(existing_fd)
             return "already_exists"
 
         stage_owned = False
