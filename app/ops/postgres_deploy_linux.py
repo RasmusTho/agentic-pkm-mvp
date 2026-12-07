@@ -215,6 +215,29 @@ def _emit_deploy_failure(stage: str, reason: str = 'command_failed') -> None:
     _emit_native_diagnostic(payload)
 
 
+def _retire_stale_consumer_handle(path: Path) -> None:
+    """Remove a per-operation env handle left by an activation that never reached cleanup.
+
+    Handles exist only between creation and the activation's ``finally`` unlink.
+    The caller holds the exclusive channel lock, so no live activation can own
+    one. A supervisor stopped mid-activation skips that ``finally`` and its
+    ``ExecStopPost`` cleanup removes only the password file; without this, every
+    later activation fails on ``O_EXCL`` before any deploy stage is recorded.
+    Only a plain, single-link, root-owned file is retired; anything else refuses.
+    """
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_nlink != 1:
+        raise PostgresDeployError()
+    path.unlink()
+    _emit_native_diagnostic(
+        b'PRIORITY=4\nSYSLOG_IDENTIFIER=yggdrasil-bws-deploy\n'
+        b'MESSAGE=stale consumer handle retired before activation\n'
+    )
+
+
 def _emit_pg_deadline() -> None:
     _emit_native_diagnostic(
         b'PRIORITY=3\nSYSLOG_IDENTIFIER=yggdrasil-bws-deploy\n'
@@ -3167,6 +3190,7 @@ class LinuxEffects:
                         if secret.startswith('youtube.')
                     }
                 path = self.config.source_directory / (consumer + '.env')
+                _retire_stale_consumer_handle(path)
                 descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
                 paths.append(path)
                 with os.fdopen(descriptor, 'w') as stream:

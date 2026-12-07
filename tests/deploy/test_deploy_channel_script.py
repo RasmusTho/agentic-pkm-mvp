@@ -7687,6 +7687,66 @@ def test_deploy_does_not_create_plaintext_postgres_env_file(tmp_path, monkeypatc
     assert list(source.iterdir()) == []
 
 
+def _stale_handle_activation(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from app.ops import postgres_deploy_linux as linux
+    from app.ops.host_secret_contract import DATABASE_CONSUMERS
+    from app.ops.postgres_deploy import DeployPlan
+    _, journal, _, identifier = _bws_worker(tmp_path, _BwsVmEffects())
+    for stage in ('prepared', 'preflighted', 'materialized', 'activating'):
+        journal.write(identifier, stage)
+    source = tmp_path / 'tmpfs'
+    source.mkdir()
+    cfg = SimpleNamespace(channel='test', journal=journal, source_directory=source, root=tmp_path)
+    effects = linux.LinuxEffects(cfg)
+    effects.lock_fd = 123
+    effects.source = SimpleNamespace(verify=lambda: None)
+    effects.environment = lambda: {'HOST_SECRET_PROVIDER': 'bws'}
+    effects.consumer_values = {'heimdal-api-ingress': {}, 'heimdal-capture-watch': {}, 'heimdal-raw-migrate': {}}
+    effects.active_consumers = (*DATABASE_CONSUMERS, 'heimdal-api-ingress',
+                                'heimdal-capture-watch', 'heimdal-raw-migrate')
+    plan = DeployPlan('test', 'a' * 40, tuple(DATABASE_CONSUMERS.values()), tuple(DATABASE_CONSUMERS))
+    calls = []
+    monkeypatch.setattr(linux, '_command', lambda argv, **kwargs: calls.append(argv) or '')
+    diagnostics = []
+    monkeypatch.setattr(linux, '_emit_native_diagnostic', diagnostics.append)
+    return linux, effects, plan, source, calls, diagnostics
+
+
+def test_activation_retires_stale_consumer_handle_from_killed_operation(tmp_path, monkeypatch):
+    linux, effects, plan, source, calls, diagnostics = _stale_handle_activation(tmp_path, monkeypatch)
+    stale = source / 'heimdal-api-ingress.env'
+    stale.write_text('STALE=1\n')
+    stale.chmod(0o600)
+    password = source / 'password'
+    password.write_text('kept')
+    effects.activate(plan)
+    assert len(calls) == 1
+    assert sorted(path.name for path in source.iterdir()) == ['password']
+    assert b'stale consumer handle retired before activation' in b''.join(diagnostics)
+    assert all(b'STALE' not in entry for entry in diagnostics)
+
+
+@pytest.mark.parametrize('kind', ['symlink', 'directory', 'hardlink'])
+def test_activation_refuses_unexpected_consumer_handle_shape(tmp_path, monkeypatch, kind):
+    from app.ops.postgres_deploy import PostgresDeployError
+    linux, effects, plan, source, calls, _ = _stale_handle_activation(tmp_path, monkeypatch)
+    stale = source / 'heimdal-api-ingress.env'
+    target = tmp_path / 'outside'
+    target.write_text('outside')
+    if kind == 'symlink':
+        stale.symlink_to(target)
+    elif kind == 'directory':
+        stale.mkdir()
+    else:
+        os.link(target, stale)
+    with pytest.raises(PostgresDeployError):
+        effects.activate(plan)
+    assert calls == []
+    assert target.read_text() == 'outside'
+    assert stale.exists() or stale.is_symlink()
+
+
 def test_bws_candidate_and_rollback_images_require_file_resolver_protocol(tmp_path, monkeypatch):
     from app.ops import postgres_deploy_linux as linux
     from app.ops.postgres_deploy import PostgresDeployError
