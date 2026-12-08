@@ -235,7 +235,7 @@ Implementation tasks (one task file per slice in this directory):
 - #6704 `RECORD_MEETING_SESSION_LEDGER` (shared ledger and desktop admission seam)
 - #6705 `CAPTURE_DESKTOP_AUDIO_SESSION` (blocked)
 - #6706 `ASSEMBLE_MEETING_CONTEXT_BUNDLE` (meeting profile over production retrieval implemented in `app/meeting_context/context_bundle.py`)
-- #6707 `OBSERVE_MEETING_CONTEXT_QUALITY` (blocked)
+- #6707 `OBSERVE_MEETING_CONTEXT_QUALITY` (timing and fallback metrics implemented in `app/observability/meeting_quality.py`)
 - #6708 `SURFACE_PRIVATE_SIDECAR_CARDS` (blocked)
 - #6709 `ANSWER_DIRECT_MEETING_QUESTIONS` (blocked)
 - #6710 `PROPOSE_POST_MEETING_NOTE` (blocked)
