@@ -67,6 +67,19 @@ class _Frozen(BaseModel):
 
 _SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
 _ALLOWED_SCHEMES = ("http:", "https:", "obsidian:")
+_CONTROL = re.compile(r"[\x00-\x1f\x7f]")
+_MARKDOWN_SPECIAL = re.compile(r"([\\`*_\[\]()<>#!|])")
+
+
+def _md(text: str) -> str:
+    return _MARKDOWN_SPECIAL.sub(r"\\\1", text)
+
+
+def _chat_source(source: SourceLink) -> str:
+    """An allowed absolute URL becomes a link; a vault path is shown as escaped text."""
+    if source.is_absolute_url and not re.search(r"[\s()<>]", source.ref):
+        return f"[{_md(source.label)}]({source.ref})"
+    return f"{_md(source.label)} ({_md(source.ref)})"
 
 
 class SourceLink(_Frozen):
@@ -78,9 +91,18 @@ class SourceLink(_Frozen):
     @field_validator("ref")
     @classmethod
     def _safe_ref(cls, value: str) -> str:
+        # Browsers strip leading/trailing C0 controls and spaces and every tab/newline before
+        # parsing a URL, so " javascript:" or "java\tscript:" would become executable. Refuse any
+        # control character or surrounding whitespace, then check the scheme of what remains.
+        if _CONTROL.search(value) or value.strip() != value:
+            raise ValueError("source link contains control characters or surrounding whitespace")
         if _SCHEME.match(value) and not value.lower().startswith(_ALLOWED_SCHEMES):
             raise ValueError("source link scheme is not allowed")
         return value
+
+    @property
+    def is_absolute_url(self) -> bool:
+        return self.ref.lower().startswith(_ALLOWED_SCHEMES)
 
 
 class SidecarCard(_Frozen):
@@ -231,10 +253,10 @@ def render_chat_text(view: SidecarView) -> str:
     lines: list[str] = []
     for card in view.cards:
         prefix = "Stale — " if card.state == "stale" else ""
-        lines.append(f"**{prefix}{card.headline}** _({card.kind_label})_")
+        lines.append(f"**{prefix}{_md(card.headline)}** _({card.kind_label})_")
         if card.body:
-            lines.append(card.body)
-        lines.append("Sources: " + ", ".join(f"[{s.label}]({s.ref})" for s in card.sources))
+            lines.append(_md(card.body))
+        lines.append("Sources: " + ", ".join(_chat_source(s) for s in card.sources))
         lines.append("")
     return "\n".join(lines).rstrip()
 

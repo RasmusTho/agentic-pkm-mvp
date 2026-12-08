@@ -8,7 +8,10 @@ Every acceptance criterion is checked on both hosts through their production rou
 from __future__ import annotations
 
 import ast
+import json
 import re
+import shutil
+import subprocess
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -280,8 +283,9 @@ def test_card_source_and_interpretation_marked(monkeypatch: pytest.MonkeyPatch) 
         assert all(card["sources"] for card in shown.values())
     text = hosts["chat_text"]["text"]
     assert f"**Anna may be waiting on the budget sign-off** _({INTERPRETATION_LABEL})_" in text
-    assert "[Budget thread](Projects/Budget/Thread.md)" in text
-    assert "[Q3 review](Projects/Budget/Q3 review.md)" in text
+    # Vault paths are shown as escaped text in Chat; only allowed absolute URLs become links.
+    assert "Budget thread (Projects/Budget/Thread.md)" in text
+    assert "Q3 review (Projects/Budget/Q3 review.md)" in text
 
     # The shell renders the label and every source link.
     controller = _shell_controller(_shell_html())
@@ -291,8 +295,51 @@ def test_card_source_and_interpretation_marked(monkeypatch: pytest.MonkeyPatch) 
     # A card without a source, or with an unsafe link, cannot be built.
     with pytest.raises(ValueError):
         _card("no-source", sources=())
-    with pytest.raises(ValueError):
-        SourceLink(label="x", ref="javascript:alert(1)")
+    # Browser URL parsing strips leading whitespace/controls and inner tabs/newlines, so every
+    # such variant of an executable scheme is refused, not just the literal one.
+    for unsafe in (
+        "javascript:alert(1)",
+        " javascript:alert(1)",
+        "java\tscript:alert(1)",
+        "\njavascript:alert(1)",
+        "javascript:alert(1) ",
+        "data:text/html,x",
+        "vbscript:x",
+    ):
+        with pytest.raises(ValueError):
+            SourceLink(label="x", ref=unsafe)
+    assert SourceLink(label="web", ref="https://example.org/doc").is_absolute_url
+
+
+def test_shell_source_links_never_take_a_raw_reference() -> None:
+    """The shell resolves each source through sourceHref; vault paths open in the workspace."""
+    controller = _shell_controller(_shell_html())
+    assert "link.setAttribute('href', href)" in controller
+    assert "setAttribute('href', source.ref)" not in controller
+    helper = controller.split("function sourceHref(ref) {")[1].split("function render")[0]
+    node = shutil.which("node")
+    if node is None:
+        assert "/workspace?note_path=" in helper and "encodeURIComponent(value)" in helper
+        return
+    cases = {
+        "Projects/Budget/Q3 review.md": "/workspace?note_path=Projects%2FBudget%2FQ3%20review.md",
+        "//evil.example/x": "/workspace?note_path=%2F%2Fevil.example%2Fx",
+        "https://example.org/doc": "https://example.org/doc",
+        "obsidian://open?vault=v": "obsidian://open?vault=v",
+        "javascript:alert(1)": "",
+        " javascript:alert(1)": "",
+        "java\tscript:alert(1)": "",
+        "data:text/html,x": "",
+    }
+    script = (
+        "function sourceHref(ref) {"
+        + helper.replace("{{", "{").replace("}}", "}")
+        + "\nprocess.stdout.write(JSON.stringify("
+        + json.dumps(list(cases))
+        + ".map(sourceHref)));"
+    )
+    result = subprocess.run([node, "-e", script], capture_output=True, text=True, check=True)
+    assert json.loads(result.stdout) == list(cases.values())
 
 
 def test_no_card_over_ledger_gap(monkeypatch: pytest.MonkeyPatch) -> None:

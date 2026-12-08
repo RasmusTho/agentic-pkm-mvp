@@ -71,6 +71,15 @@ def meeting_sidecar_script() -> str:
       node.textContent = value == null ? '' : String(value);
       return node;
     }}
+    function sourceHref(ref) {{
+      /* Browsers strip controls/whitespace before parsing a URL: refuse them outright. An allowed
+         absolute URL is kept; any other scheme gets no link; a vault path opens in the workspace. */
+      var value = ref == null ? '' : String(ref);
+      if (!value || /[\\u0000-\\u001f\\u007f]/.test(value) || value.trim() !== value) {{ return ''; }}
+      if (/^(https?:|obsidian:)/i.test(value)) {{ return value; }}
+      if (/^[a-z][a-z0-9+.-]*:/i.test(value)) {{ return ''; }}
+      return '/workspace?note_path=' + encodeURIComponent(value);
+    }}
     function render(payload) {{
       list.textContent = '';
       var cards = payload.cards || [];
@@ -88,9 +97,8 @@ def meeting_sidecar_script() -> str:
         sources.className = 'meeting-sidecar-sources';
         (card.sources || []).forEach(function(source) {{
           var link = text('a', 'meeting-sidecar-source', source.label);
-          if (/^(https?:|obsidian:)/i.test(source.ref) || !/^[a-z][a-z0-9+.-]*:/i.test(source.ref)) {{
-            link.setAttribute('href', source.ref);
-          }}
+          var href = sourceHref(source.ref);
+          if (href) {{ link.setAttribute('href', href); }}
           link.setAttribute('data-source-ref', source.ref);
           sources.appendChild(link);
         }});
