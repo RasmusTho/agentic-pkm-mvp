@@ -34,7 +34,7 @@ from app.context_bundles.schema import (
 )
 from app.meeting_context.resolve_context import MeetingContextResolution
 from app.receipts.bundle_receipts import BundleReceipt
-from app.retrieval.capability import RetrievalRequest, retrieve
+from app.retrieval.capability import RetrievalHit, RetrievalRequest, retrieve
 from app.retrieval.production_bundle import emit_bundle_from_response
 
 # Owner decision D4 (docs/MEETING_CONTEXT_ASSISTANCE/README.md :: Latency and freshness bounds).
@@ -72,6 +72,8 @@ class MeetingBundleRequest:
 class MeetingBundleResult:
     bundle: ContextBundle
     receipt: BundleReceipt
+    #: The ranked hits the bundle selected, in rank order (their text stays in process).
+    selected_hits: tuple[RetrievalHit, ...] = ()
 
 
 def _aware(value: datetime) -> datetime:
@@ -144,7 +146,8 @@ def assemble_meeting_bundle(request: MeetingBundleRequest) -> MeetingBundleResul
         )
     )
     cap = max(request.selected_cap, 0)
-    selected = [hit.object_id for hit in response.hits[:cap]]
+    selected_hits = tuple(response.hits[:cap])
+    selected = [hit.object_id for hit in selected_hits]
     excluded.extend(
         ExcludedItem(
             artifact_id=hit.object_id,
@@ -172,7 +175,7 @@ def assemble_meeting_bundle(request: MeetingBundleRequest) -> MeetingBundleResul
             ),
         }
     )
-    return MeetingBundleResult(bundle=bundle, receipt=receipt)
+    return MeetingBundleResult(bundle=bundle, receipt=receipt, selected_hits=selected_hits)
 
 
 def is_current(bundle: ContextBundle, now: datetime) -> bool:
