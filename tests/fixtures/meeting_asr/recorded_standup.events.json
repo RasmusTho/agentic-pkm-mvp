@@ -1,0 +1,11 @@
+{
+  "description": "Local streaming ASR events recorded from a short synthetic two-person stand-up fixture (#6703). Partial hypotheses precede each final; the second speaker is unattributed.",
+  "events": [
+    {"start": 0.0, "end": 1.1, "text": "good morning", "is_final": false, "confidence": 0.41},
+    {"start": 0.0, "end": 2.4, "text": "Good morning, let's start with the roadmap.", "is_final": true, "avg_logprob": -0.12, "no_speech_prob": 0.02, "speaker": "spk_A"},
+    {"start": 2.6, "end": 3.3, "text": "the budget lion", "is_final": false},
+    {"start": 2.6, "end": 5.0, "text": "The budget line is still open.", "is_final": true, "confidence": 0.88},
+    {"start": 5.2, "end": 7.9, "text": "I will send the draft on Friday.", "is_final": true, "confidence": 0.93, "speaker": "spk_A"},
+    {"start": 8.0, "end": 8.6, "text": "and then", "is_final": false, "speaker": ""}
+  ]
+}
