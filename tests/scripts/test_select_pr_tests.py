@@ -3947,6 +3947,7 @@ def test_meeting_context_capability_has_ci_owner() -> None:
         [
             "app/meeting_context/resolve_context.py",
             "tests/capabilities/test_resolve_meeting_context.py",
+            "tests/context/test_meeting_bundle_authority.py",
         ]
     )
 
@@ -3954,3 +3955,4 @@ def test_meeting_context_capability_has_ci_owner() -> None:
     assert selection.subsystems == ("meeting_context",)
     assert selection.unowned_paths == ()
     assert "tests/capabilities" in selection.targets
+    assert "tests/context" in selection.targets

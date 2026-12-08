@@ -234,7 +234,7 @@ Implementation tasks (one task file per slice in this directory):
 - #6703 `STREAM_LOCAL_ASR_SEGMENTS` (ready)
 - #6704 `RECORD_MEETING_SESSION_LEDGER` (shared ledger and desktop admission seam)
 - #6705 `CAPTURE_DESKTOP_AUDIO_SESSION` (blocked)
-- #6706 `ASSEMBLE_MEETING_CONTEXT_BUNDLE` (blocked)
+- #6706 `ASSEMBLE_MEETING_CONTEXT_BUNDLE` (meeting profile over production retrieval implemented in `app/meeting_context/context_bundle.py`)
 - #6707 `OBSERVE_MEETING_CONTEXT_QUALITY` (blocked)
 - #6708 `SURFACE_PRIVATE_SIDECAR_CARDS` (blocked)
 - #6709 `ANSWER_DIRECT_MEETING_QUESTIONS` (blocked)
