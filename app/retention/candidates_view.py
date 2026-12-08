@@ -10,8 +10,10 @@ rows; it offers no Keep, Hold, write or delete operation, and it shows no artifa
 the rationale. Held, Keep-postponed, stale and otherwise non-candidate versions are absent because
 the ledger's derived candidate status already excludes them.
 
-The ledger location is not wired by default: #6711 chooses it for meeting artifacts. Until a
-location is configured through :data:`RETENTION_LEDGER_PATH_ENV`, the view reports
+The ledger location is not wired by default. The configured ledger is opened through
+:func:`app.retention.meeting_artifacts.meeting_retention_ledger` (#6711), so a meeting artifact of
+a session that is not yet finalized never appears as a candidate here. Until a location is
+configured through :data:`RETENTION_LEDGER_PATH_ENV`, the view reports
 ``not_configured`` instead of an empty list. A corrupt ledger raises
 :class:`~app.retention.candidates.RetentionLedgerCorruptError`; callers show it as unreadable,
 never as "no candidates".
@@ -31,6 +33,7 @@ from app.retention.candidates import (
     RetentionLedger,
     RetentionLedgerCorruptError,
 )
+from app.retention.meeting_artifacts import meeting_retention_ledger
 
 __all__ = [
     "RETENTION_LEDGER_PATH_ENV",
@@ -92,7 +95,9 @@ def build_retention_candidates_view(ledger: RetentionLedger | None) -> Retention
 def read_configured_retention_candidates_view() -> RetentionCandidatesView:
     """The view over the configured ledger; ``not_configured`` when no location is set."""
     path = configured_ledger_path()
-    return build_retention_candidates_view(RetentionLedger(path) if path is not None else None)
+    return build_retention_candidates_view(
+        meeting_retention_ledger(path) if path is not None else None
+    )
 
 
 def _row(ledger: RetentionLedger, status: CandidateStatus) -> RetentionCandidateRow:
