@@ -1201,3 +1201,66 @@ def test_terminal_readback_fences_retained_cleanup(monkeypatch, tmp_path, matchi
     assert flags == [legacy_allowed]
     assert lock.exists() is not matching_owner
     assert calls == ([('start', *request['writers'])] if matching_owner else [])
+
+
+@pytest.mark.parametrize("companion", [None, "image-binding", "image-pull-finished"])
+def test_cached_image_owner_without_receipt_reconciles_before_backup(monkeypatch, tmp_path, companion):
+    runtime, receipts = _patch_directories(monkeypatch, tmp_path)
+    request = _request()
+    with pytest.raises(admission.InstallationAdmissionRefused):
+        with admission.installation_admission(**request):
+            raise RuntimeError("synthetic transaction loss before any receipt")
+    prefix = f"bws-source-installation-{request['operation_id']}"
+    assert not (runtime / (prefix + ".image-intent.json")).exists()
+    if companion is not None:
+        stray = runtime / f"{prefix}.{companion}.json"
+        stray.write_text("{}")
+        stray.chmod(0o600)
+    with pytest.raises(admission.InstallationAdmissionRefused):
+        with admission.installation_admission("dev", mode="shared"):
+            pytest.fail("an unrecorded owner must block new source callers")
+    recovery = {"action": "source-installation-reconcile", **{
+        key: request[key] for key in ("operation_id", "candidate_sha", "image_digest", "bundle_name")
+    }}
+    proof_calls = []
+
+    def prove(owner):
+        assert owner["operation_id"] == request["operation_id"]
+        proof_calls.append("channel owner absent")
+
+    result = admission.reconcile_installation_operation("dev", recovery, prove_before_backup=prove)
+    receipt_path = receipts / (prefix + ".receipt.json")
+    if companion is not None:
+        assert result["source_installation"]["status"] == "unresolved"
+        assert proof_calls == [] and not receipt_path.exists()
+        return
+    assert result["source_installation"]["status"] == "refused_before_backup"
+    assert result["source_installation"]["prebackup_gate"] == "source_transaction_unrecorded"
+    assert proof_calls == ["channel owner absent"]
+    assert json.loads(receipt_path.read_text())["prebackup_gate"] == "source_transaction_unrecorded"
+    with admission.installation_admission("dev", mode="shared"):
+        pass
+    with pytest.raises(admission.InstallationAdmissionRefused):
+        with admission.installation_admission(**request):
+            pytest.fail("recovery must not permit replay")
+
+
+def test_cached_image_owner_reconcile_requires_closed_transaction_lock(monkeypatch, tmp_path):
+    _, receipts = _patch_directories(monkeypatch, tmp_path)
+    request = _request()
+    with pytest.raises(admission.InstallationAdmissionRefused):
+        with admission.installation_admission(**request):
+            raise RuntimeError("synthetic transaction loss")
+    recovery = {"action": "source-installation-reconcile", **{
+        key: request[key] for key in ("operation_id", "candidate_sha", "image_digest", "bundle_name")
+    }}
+
+    def lock_still_held(_owner):
+        raise RuntimeError("bws_source_installation_recovery_refused")
+
+    result = admission.reconcile_installation_operation("dev", recovery, prove_before_backup=lock_still_held)
+    assert result["source_installation"]["status"] == "unresolved"
+    assert not list(receipts.iterdir())
+    with pytest.raises(admission.InstallationAdmissionRefused):
+        with admission.installation_admission("dev", mode="shared"):
+            pytest.fail("an unproven owner stays blocking")

@@ -156,7 +156,11 @@ combinations in the table below. The diagnostic contains no exception
 text or operation input; it identifies the producer gate for that caught refusal. The
 `authority_cutover` value names a real current-writer predicate after the bound plan is read, but
 does not establish that it caused any previously observed refusal. Legacy receipts without this
-field remain valid. Descriptor-specific gates separate unknown metadata, qualified inadequate
+field remain valid. Same-operation reconciliation of a cached-image source owner that lost its
+transaction before any receipt records `source_transaction_unrecorded`. A source-installation RPC
+that fails without a receipt also writes one stderr line, `source installation failure location:`,
+naming only exception class names and repository `module.function:line` frames across the
+suppressed context chain, never exception text, paths or values. Descriptor-specific gates separate unknown metadata, qualified inadequate
 capacity, ineligible process context and failed resource admission without numeric values; the
 legacy `descriptor_capacity` gate and Source19's inner predicate remain unclassified. The
 `refused_before_backup` status and null generation and backup fields retain

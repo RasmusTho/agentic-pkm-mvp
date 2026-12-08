@@ -5332,6 +5332,43 @@ def serve(config: LinuxConfig) -> None:
         os.close(singleton)
 
 
+_SOURCE_INSTALLATION_RPC_ACTIONS = frozenset({'source-installation', 'source-installation-reconcile'})
+_FAILURE_LOCATION_FRAMES = 8
+_FAILURE_LOCATION_CHAIN = 4
+
+
+def _value_free_failure_location(exc: BaseException) -> str:
+    """Name where a source-installation RPC failed without any exception text or value.
+
+    Only exception class names and repository-relative ``module.function:line``
+    frames are emitted, across the suppressed context chain, so a lost receipt
+    can still be traced to the refusing code without exposing paths or secrets.
+    """
+    import traceback
+
+    parts: list[str] = []
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen and len(parts) < _FAILURE_LOCATION_CHAIN:
+        seen.add(id(current))
+        frames = []
+        for frame in traceback.extract_tb(current.__traceback__):
+            normalized = frame.filename.replace('\\', '/')
+            for package in ('/app/', '/scripts/'):
+                index = normalized.rfind(package)
+                if index >= 0:
+                    module = normalized[index + 1:].removesuffix('.py').replace('/', '.')
+                    if re.fullmatch(r'[A-Za-z0-9_.]+', module) and re.fullmatch(r'[A-Za-z0-9_<>]+', frame.name):
+                        frames.append(f'{module}.{frame.name}:{frame.lineno}')
+                    break
+        name = type(current).__name__
+        if re.fullmatch(r'[A-Za-z0-9_]+', name) is None:
+            name = 'Exception'
+        parts.append(f"{name}@{'>'.join(frames[-_FAILURE_LOCATION_FRAMES:]) or 'unknown'}")
+        current = current.__cause__ or current.__context__
+    return 'source installation failure location: ' + ' <- '.join(parts)
+
+
 def rpc(channel: str, request: dict[str, Any]) -> dict[str, Any]:
     if channel not in {'dev', 'test', 'prod'} or os.geteuid() != 0:
         raise PostgresDeployError()
@@ -6240,13 +6277,16 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({'profile_version': WEB_PROFILE, 'result': 'refused', 'reason': exc.reason,
                           'cleanup': 'not_started'}, sort_keys=True))
         return 78
-    except Exception:
+    except Exception as exc:
         if args.action == 'qualify-journaling':
             from app.ops.native_journaling_acceptance import PROFILE
             print(json.dumps({'profile_version': PROFILE, 'result': 'unknown' if journaling_started else 'refused',
                               'reason': 'native_journaling_boundary_unavailable',
                               'cleanup': 'unknown' if journaling_started else 'not_started'}, sort_keys=True))
             return 78
+        if (args.action == 'rpc' and isinstance(rpc_request, dict)
+                and rpc_request.get('action') in _SOURCE_INSTALLATION_RPC_ACTIONS):
+            print(_value_free_failure_location(exc), file=sys.stderr)
         print('database deployment refused; operation remains pending', file=sys.stderr)
         return 78
     finally:
