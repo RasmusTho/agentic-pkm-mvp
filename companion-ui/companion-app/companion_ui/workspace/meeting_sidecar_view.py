@@ -1,0 +1,135 @@
+"""MCA-S8 rail card: the private, read-only meeting sidecar on the Companion shell (#6708).
+
+The runtime owns the sidecar rules (``GET /api/companion/meeting-sidecar/<meeting_id>``,
+``app.meeting_context.sidecar_cards``). This module renders the API's cards with textContent:
+headline, a "Stale" marker on any card that is not live, the source/interpretation label and the
+source links. The card declares no action and only ever issues a GET. It speaks nothing and posts
+nothing to the meeting. The meeting comes from the page's ``?meeting=`` parameter; without one the
+card says there is no active meeting and makes no request.
+"""
+
+from __future__ import annotations
+
+import re
+
+MEETING_SIDECAR_ENDPOINT_PREFIX = "/api/companion/meeting-sidecar/"
+MEETING_SIDECAR_PATH_PATTERN = re.compile(
+    r"^/api/companion/meeting-sidecar/[A-Za-z0-9_.:-]{1,256}$"
+)
+#: How often the open card re-reads the sidecar (well inside the 20 s card limit, D4).
+MEETING_SIDECAR_REFRESH_MS = 5000
+
+
+def meeting_sidecar_markup() -> str:
+    return f"""
+        <section class="meeting-sidecar-card" data-testid="meeting-sidecar"
+          data-endpoint-prefix="{MEETING_SIDECAR_ENDPOINT_PREFIX}" data-read-only="true"
+          data-audience="private" aria-label="Meeting sidecar">
+          <button type="button" class="meeting-sidecar-open" data-testid="meeting-sidecar-open"
+            aria-expanded="false" aria-controls="meeting-sidecar-body">Meeting sidecar</button>
+          <div id="meeting-sidecar-body" hidden>
+            <p class="meeting-sidecar-hint">Private to you. Read-only; nothing is sent to the meeting.</p>
+            <p class="meeting-sidecar-state" data-testid="meeting-sidecar-state" aria-live="polite"></p>
+            <ul class="meeting-sidecar-cards" data-testid="meeting-sidecar-cards"></ul>
+          </div>
+        </section>"""
+
+
+def meeting_sidecar_style() -> str:
+    return """
+    /* ---- MCA-S8 meeting sidecar (private, read-only) ---- */
+    .meeting-sidecar-card { font-size: var(--text-sm); }
+    .meeting-sidecar-open { background: none; border: 0; color: var(--fg-2); cursor: pointer; font: inherit; padding: 0; }
+    .meeting-sidecar-card [hidden] { display: none !important; }
+    .meeting-sidecar-cards { list-style: none; margin: 8px 0 0; padding: 0; }
+    .meeting-sidecar-cards li { border-top: 1px solid var(--border); padding: 6px 0; }
+    .meeting-sidecar-cards li[data-state="stale"] { opacity: 0.6; }
+    .meeting-sidecar-kind, .meeting-sidecar-stale { color: var(--fg-2); font-size: var(--text-xs, var(--text-sm)); margin-left: 6px; }
+    .meeting-sidecar-hint, .meeting-sidecar-state { color: var(--fg-2); font-size: var(--text-sm); }
+    .meeting-sidecar-state[data-tone="danger"] { color: var(--status-danger); }
+"""
+
+
+def meeting_sidecar_script() -> str:
+    return f"""
+  <script>
+  /* meeting-sidecar-controller (private, read-only: GET only, no actions) */
+  (function() {{
+    var root = document.querySelector('[data-testid="meeting-sidecar"]');
+    if (!root) {{ return; }}
+    var list = root.querySelector('[data-testid="meeting-sidecar-cards"]');
+    var state = root.querySelector('[data-testid="meeting-sidecar-state"]');
+    var meetingId = new URLSearchParams(window.location.search).get('meeting') || '';
+    var timer = null;
+    function setState(message, tone) {{
+      state.textContent = message || '';
+      state.setAttribute('data-tone', tone || 'calm');
+    }}
+    function text(tag, className, value) {{
+      var node = document.createElement(tag);
+      if (className) {{ node.className = className; }}
+      node.textContent = value == null ? '' : String(value);
+      return node;
+    }}
+    function render(payload) {{
+      list.textContent = '';
+      var cards = payload.cards || [];
+      if (!cards.length) {{ setState('No meeting cards right now.'); return; }}
+      cards.forEach(function(card) {{
+        var item = document.createElement('li');
+        item.setAttribute('data-state', card.state);
+        item.setAttribute('data-kind', card.kind);
+        var head = text('p', 'meeting-sidecar-headline', card.headline);
+        head.appendChild(text('span', 'meeting-sidecar-kind', card.kind_label));
+        if (card.state !== 'live') {{ head.appendChild(text('span', 'meeting-sidecar-stale', 'Stale')); }}
+        item.appendChild(head);
+        if (card.body) {{ item.appendChild(text('p', 'meeting-sidecar-body', card.body)); }}
+        var sources = document.createElement('p');
+        sources.className = 'meeting-sidecar-sources';
+        (card.sources || []).forEach(function(source) {{
+          var link = text('a', 'meeting-sidecar-source', source.label);
+          if (/^(https?:|obsidian:)/i.test(source.ref) || !/^[a-z][a-z0-9+.-]*:/i.test(source.ref)) {{
+            link.setAttribute('href', source.ref);
+          }}
+          link.setAttribute('data-source-ref', source.ref);
+          sources.appendChild(link);
+        }});
+        item.appendChild(sources);
+        list.appendChild(item);
+      }});
+      setState(cards.length + (cards.length === 1 ? ' card.' : ' cards.'));
+    }}
+    function load() {{
+      if (!meetingId) {{ list.textContent = ''; setState('No active meeting.'); return; }}
+      var url = '{MEETING_SIDECAR_ENDPOINT_PREFIX}' + encodeURIComponent(meetingId);
+      return fetch(url, {{method: 'GET'}}).then(function(response) {{
+        return response.json().catch(function() {{ return {{}}; }}).then(function(payload) {{
+          if (!response.ok) {{ throw new Error('The sidecar could not be read.'); }}
+          render(payload);
+        }});
+      }}).catch(function(error) {{
+        list.textContent = '';
+        setState('Meeting sidecar unavailable: ' + error.message, 'danger');
+      }});
+    }}
+    var opener = root.querySelector('[data-testid="meeting-sidecar-open"]');
+    var body = root.querySelector('#meeting-sidecar-body');
+    opener.addEventListener('click', function() {{
+      var open = opener.getAttribute('aria-expanded') !== 'true';
+      opener.setAttribute('aria-expanded', open ? 'true' : 'false');
+      body.hidden = !open;
+      if (timer) {{ window.clearInterval(timer); timer = null; }}
+      if (open) {{ load(); timer = window.setInterval(load, {MEETING_SIDECAR_REFRESH_MS}); }}
+    }});
+  }})();
+  </script>"""
+
+
+__all__ = [
+    "MEETING_SIDECAR_ENDPOINT_PREFIX",
+    "MEETING_SIDECAR_PATH_PATTERN",
+    "MEETING_SIDECAR_REFRESH_MS",
+    "meeting_sidecar_markup",
+    "meeting_sidecar_script",
+    "meeting_sidecar_style",
+]
