@@ -252,6 +252,7 @@ _PREBACKUP_REFUSAL_GATES = frozenset({
     "source_pull_unresolved",
     "source_pull_complete_before_backup",
     "source_pull_not_started",
+    "source_transaction_unrecorded",
     "authority_cutover",
     "candidate_verification",
     "old_disk_state",

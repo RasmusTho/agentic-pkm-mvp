@@ -249,6 +249,7 @@ _PREBACKUP_REFUSAL_GATES = frozenset({
     "source_pull_unresolved",
     "source_pull_complete_before_backup",
     "source_pull_not_started",
+    "source_transaction_unrecorded",
     "authority_cutover",
     "candidate_verification",
     "old_disk_state",
@@ -1133,14 +1134,25 @@ def _read_image_companion(parent: int, name: str) -> bytes | None:
             os.close(descriptor)
 
 
-def _source_pull_recovery_gate(parent: int, owner: dict[str, object]) -> tuple[str, bytes, bytes | None, bytes | None]:
-    """Validate this owner's immutable image binding and optional completion."""
+def _source_pull_recovery_gate(
+    parent: int, owner: dict[str, object],
+) -> tuple[str, bytes | None, bytes | None, bytes | None]:
+    """Validate this owner's immutable image binding and optional completion.
+
+    A pull-mode owner always publishes its image intent before the owner marker,
+    so an owner with no image companion at all is a cached-image (non-pull)
+    installation whose transaction never recorded a receipt.  Any partial
+    companion set without the intent stays unresolved.
+    """
     from app.ops.pg_acceptance import IMAGE_REPOSITORY
 
     prefix = f"bws-source-installation-{owner['operation_id']}"
     intent_raw = _read_image_companion(parent, prefix + ".image-intent.json")
     if intent_raw is None:
-        _refuse()
+        if (_read_image_companion(parent, prefix + ".image-binding.json") is not None
+                or _read_image_companion(parent, prefix + ".image-pull-finished.json") is not None):
+            _refuse()
+        return "source_transaction_unrecorded", None, None, None
     try:
         intent = json.loads(intent_raw, object_pairs_hook=_unique)
         if (type(intent) is not dict

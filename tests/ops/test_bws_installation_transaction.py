@@ -3346,11 +3346,15 @@ def test_source_installation_recovery_refuses_unknown_or_foreign_owner_without_e
     marker = runtime / "dev.source-installation.lock"
     marker_before = marker.read_bytes()
 
-    monkeypatch.setattr(
-        linux.LinuxConfig, "load", staticmethod(
-            lambda _channel: pytest.fail("recovery must not construct effects for unproven evidence"),
-        ),
-    )
+    proof_attempts = []
+
+    def unproven_transaction_lock(_channel):
+        # A cached-image owner without a receipt may close only after the
+        # transaction lock is proved closed; an unprovable lock keeps every hold.
+        proof_attempts.append(_channel)
+        raise RuntimeError("transaction lock state unproven")
+
+    monkeypatch.setattr(linux.LinuxConfig, "load", staticmethod(unproven_transaction_lock))
     recovery = {
         key: install_request[key]
         for key in ("operation_id", "candidate_sha", "image_digest", "bundle_name")
@@ -3360,6 +3364,7 @@ def test_source_installation_recovery_refuses_unknown_or_foreign_owner_without_e
     assert result == {
         "source_installation": {"status": "unresolved", "reason": "receipt_invalid"},
     }
+    assert proof_attempts == ["dev"]
     assert marker.read_bytes() == marker_before
     assert not list(receipts.iterdir())
 
@@ -3368,6 +3373,7 @@ def test_source_installation_recovery_refuses_unknown_or_foreign_owner_without_e
     assert result == {
         "source_installation": {"status": "unresolved", "reason": "owner_mismatch"},
     }
+    assert proof_attempts == ["dev"]
     assert marker.read_bytes() == marker_before
     assert not list(receipts.iterdir())
 

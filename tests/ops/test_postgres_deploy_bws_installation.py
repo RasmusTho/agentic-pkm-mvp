@@ -10,7 +10,7 @@ import uuid
 
 import pytest
 
-from app.ops import bws_installation_transaction, postgres_deploy_linux
+from app.ops import bws_installation_admission, bws_installation_transaction, postgres_deploy_linux
 
 
 def test_source_installation_rpc_dispatches_only_dev_test_to_transaction(monkeypatch):
@@ -285,3 +285,48 @@ def test_source_profile_supervisor_requires_kernel_peer_credentials(monkeypatch)
         "supervisor_idle": True,
         "exec_stop_post_no_write": True,
     }
+
+
+def test_source_installation_rpc_failure_names_value_free_location(monkeypatch, capsys):
+    monkeypatch.setattr(postgres_deploy_linux.os, "geteuid", lambda: 0)
+    canary = "PRIVATE-CANARY-/var/lib/secret-value"
+
+    def nested_refusal():
+        raise RuntimeError(canary)
+
+    def failing(channel, request):
+        try:
+            nested_refusal()
+        except RuntimeError:
+            raise ValueError(canary) from None
+
+    monkeypatch.setattr(bws_installation_transaction, "run_source_installation", failing)
+    request = {"action": "source-installation", "operation_id": "operation-at-rpc-boundary"}
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(request) + "\n"))
+
+    assert postgres_deploy_linux.main(["rpc", "dev"]) == 78
+
+    stderr = capsys.readouterr().err
+    location = next(line for line in stderr.splitlines()
+                    if line.startswith("source installation failure location: "))
+    assert canary not in stderr and "/var/lib" not in stderr
+    assert location.startswith("source installation failure location: ValueError@")
+    assert "app.ops.postgres_deploy_linux.main:" in location
+    assert "<- RuntimeError@" in location
+    assert stderr.rstrip().endswith("database deployment refused; operation remains pending")
+
+
+def test_ordinary_rpc_failure_does_not_emit_source_installation_location(monkeypatch, capsys):
+    monkeypatch.setattr(postgres_deploy_linux.os, "geteuid", lambda: 0)
+
+    @contextmanager
+    def shared_reservation(channel):
+        yield
+
+    monkeypatch.setattr(bws_installation_admission, "shared_caller_reservation", shared_reservation)
+    monkeypatch.setattr(postgres_deploy_linux, "_rpc_via_supervisor",
+                        lambda channel, request: (_ for _ in ()).throw(RuntimeError("boom")))
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({"action": "status"}) + "\n"))
+
+    assert postgres_deploy_linux.main(["rpc", "dev"]) == 78
+    assert "failure location" not in capsys.readouterr().err

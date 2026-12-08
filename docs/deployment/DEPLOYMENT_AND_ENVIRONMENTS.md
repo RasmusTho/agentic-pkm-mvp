@@ -858,7 +858,10 @@ an image binding before pull, and a pull-completion companion only after a verif
 Recovery can close a source installation before backup when its exact intent and absence of a
 channel owner are proved, while retaining the image evidence. A `source_pull_unresolved` refusal
 describes the source installation only: it does not prove that the Docker pull has terminated or
-permit its possible capacity budget to be removed from admission accounting. Inventory must preserve orphan intents and all retained companions
+permit its possible capacity budget to be removed from admission accounting. An already cached
+(non-pull) installation publishes no image intent; when its owner has no receipt, no image
+companion at all and no channel owner, recovery closes it before backup as
+`source_transaction_unrecorded`. Any image companion without an intent stays unresolved. Inventory must preserve orphan intents and all retained companions
 even after the source owner becomes terminal. A missing or malformed companion cannot establish
 a negative outcome. The new pull is closed by default until the capacity guard is delivered;
 an already cached verified candidate remains usable. Do not retire the existing operational
