@@ -118,7 +118,7 @@ contracts.
 
 | Meeting function | Owner and treatment |
 | --- | --- |
-| Resolve participants and project references | Planned meeting-specific read-only capability, `resolve_meeting_context`, owned by the Capability subsystem. Its eventual contract must return confidence, source references, and explicit unresolved/ambiguous results. |
+| Resolve participants and project references | Meeting-specific read-only capability `resolve_meeting_context`, owned by the Capability subsystem (implemented by #6701). It returns confidence, source references, and explicit unresolved/ambiguous results; see `:: resolve_meeting_context capability contract`. |
 | Retrieve and assemble project context | Reuse Retrieval, Context building, and the context-bundle contract. Meeting-specific scope, freshness, and transcript cues are a profile over those capabilities; do not create a duplicate `assemble_meeting_context` capability. |
 | Answer questions and surface timely cards | Compose retrieval, resurfacing, synthesis/review, and citation-checking capabilities under meeting-session orchestration. Create a standalone meeting-turn capability only if later scenarios establish an independently reusable contract. |
 | Capture, transcribe, and read calendar metadata | Integration Fabric adapters for desktop audio, ASR, and configured calendar providers. These are integrations, not cognitive capabilities; session control belongs to Agent / Orchestration and visible controls to Human Surface. |
@@ -129,6 +129,41 @@ Before implementation issues are created, any genuinely new capability must name
 subsystem owner, answer the standard capability contract, and show how it fits the existing
 capability set. Logs contain operational metadata rather than full transcript text by default; any
 change to that privacy posture requires an explicit contract update.
+
+### resolve_meeting_context capability contract
+
+The thirteen fields required by `docs/CAPABILITY_CONTRACT_MODEL.md :: Standard capability contract shape`:
+
+- **Name**: `resolve_meeting_context`.
+- **Subsystem owner**: Capability. Collaborators: Knowledge / Mimer owns the entity register notes it
+  reads (`app/heimdal/entity_register.py`); Agent / Orchestration owns the meeting session that calls it.
+- **Purpose**: turn the names and project the user typed at meeting start into vault identities
+  without ever presenting a guess as a fact, so a live card never shows the wrong person.
+- **Inputs**: `MeetingContextRequest` with `participants` (sequence of typed names), optional
+  `project` (typed name), and `description` (free text, accepted but not mined in v1); plus the vault
+  root and the register directory (default `_heimdal/register`).
+- **Outputs**: `MeetingContextResolution` with one `ReferenceResolution` per non-empty typed
+  reference (`surface_form`, `role` participant/project, `state`, `confidence`, ranked `candidates`
+  with `entity_id`, `label`, `kind`, `match` exact/partial, `confidence`, and a `source` naming the
+  register note path), plus `register_status` (`ok`, `partial`, `missing`) and `skipped_note_count`.
+  `resolved` requires exactly one exact label/alias match of the expected kind (person for
+  participants, project for the project); one partial match or several candidates give `ambiguous`
+  with no chosen entity; no candidate gives `unresolved` with no invented entity. Merged entities
+  are never candidates. Confidence: exact canonical 1.0, exact provisional 0.6, partial canonical
+  0.5, partial provisional 0.3, unresolved 0.0.
+- **Allowed callers**: meeting-session orchestration and any interaction surface hosting the sidecar.
+- **Authority class**: read-only.
+- **Side effects**: none. Unlike `EntityRegister.resolve`, it never mints a provisional entity.
+- **Provenance requirements**: capability name and version on every result; each candidate carries
+  its entity id and register-note path.
+- **Deterministic fallback**: fully local and deterministic, with no model or network call. A
+  missing register returns every reference `unresolved` with status `missing`; a malformed note is
+  skipped and counted (`partial`) without hiding healthy entities.
+- **Observability**: one log record per call with reference counts per state, register status,
+  skipped-note count, and latency; never names, labels, entity ids, or meeting text.
+- **Maturity**: Active (`app/meeting_context/resolve_context.py`, #6701).
+- **Replacement strategy**: a successor (for example, fuzzy or calendar-assisted matching) keeps the
+  three-state result and the read-only call site; callers depend only on the result types.
 
 ## Artifact and authority boundaries
 
@@ -194,7 +229,7 @@ retention (no deletion); sidecar on both the Companion shell and Chat; user-type
 Implementation tasks (one task file per slice in this directory):
 
 - #6700 `DEFINE_MEETING_LATENCY_AND_FRESHNESS_BOUNDS` (specified above)
-- #6701 `RESOLVE_PARTICIPANT_CONTEXT` (ready)
+- #6701 `RESOLVE_PARTICIPANT_CONTEXT` (read-only capability implemented; see contract below)
 - #6702 `DEFINE_MEETING_CONSENT_AND_PROVIDER_DISCLOSURE` (ready)
 - #6703 `STREAM_LOCAL_ASR_SEGMENTS` (ready)
 - #6704 `RECORD_MEETING_SESSION_LEDGER` (shared ledger and desktop admission seam)

@@ -3940,3 +3940,17 @@ def test_retention_policy_profile_has_ci_owner() -> None:
     assert selection.subsystems == ("retention",)
     assert selection.unowned_paths == ()
     assert "tests/retention" in selection.targets
+
+
+def test_meeting_context_capability_has_ci_owner() -> None:
+    selection = select_tests(
+        [
+            "app/meeting_context/resolve_context.py",
+            "tests/capabilities/test_resolve_meeting_context.py",
+        ]
+    )
+
+    assert selection.full_suite is False
+    assert selection.subsystems == ("meeting_context",)
+    assert selection.unowned_paths == ()
+    assert "tests/capabilities" in selection.targets
