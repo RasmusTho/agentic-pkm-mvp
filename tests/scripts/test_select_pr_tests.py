@@ -3956,3 +3956,11 @@ def test_meeting_context_capability_has_ci_owner() -> None:
     assert selection.unowned_paths == ()
     assert "tests/capabilities" in selection.targets
     assert "tests/context" in selection.targets
+
+
+def test_meeting_capture_gate_has_ci_owner() -> None:
+    selection = select_tests(["app/governance/meeting_capture_gate.py"])
+
+    assert selection.full_suite is False
+    assert selection.unowned_paths == ()
+    assert "tests/governance/test_meeting_capture_start_gate.py" in selection.targets

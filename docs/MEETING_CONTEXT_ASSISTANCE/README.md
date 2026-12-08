@@ -230,7 +230,7 @@ Implementation tasks (one task file per slice in this directory):
 
 - #6700 `DEFINE_MEETING_LATENCY_AND_FRESHNESS_BOUNDS` (specified above)
 - #6701 `RESOLVE_PARTICIPANT_CONTEXT` (read-only capability implemented; see contract below)
-- #6702 `DEFINE_MEETING_CONSENT_AND_PROVIDER_DISCLOSURE` (ready)
+- #6702 `DEFINE_MEETING_CONSENT_AND_PROVIDER_DISCLOSURE` (start gate in `app/governance/meeting_capture_gate.py`, invoked by the desktop start command `app/heimdal/desktop_capture_start.py`; acknowledgement receipts in the vault via `app/receipts/meeting_consent_receipts.py`)
 - #6703 `STREAM_LOCAL_ASR_SEGMENTS` (ready)
 - #6704 `RECORD_MEETING_SESSION_LEDGER` (shared ledger and desktop admission seam)
 - #6705 `CAPTURE_DESKTOP_AUDIO_SESSION` (blocked)
