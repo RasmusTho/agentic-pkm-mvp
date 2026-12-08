@@ -1417,6 +1417,12 @@ SUBSYSTEMS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
         ("tests/retention",),
     ),
     (
+        # Read-only meeting-context capabilities (#6701).
+        "meeting_context",
+        ("app/meeting_context/", "tests/capabilities/"),
+        ("tests/capabilities",),
+    ),
+    (
         "ops",
         ("app/ops/", "tests/ops/"),
         ("tests/ops",),
