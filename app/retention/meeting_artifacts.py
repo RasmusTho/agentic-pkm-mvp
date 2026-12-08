@@ -114,11 +114,15 @@ def session_is_finalized(
     Production defaults read the CDLM session ledger (:mod:`app.heimdal.meeting_ledger`) and the
     finalization receipts (:mod:`app.heimdal.meeting_finalization`). Any failure answers ``False``.
     """
-    if session_lookup is None:
-        from app.heimdal.meeting_ledger import get_meeting_session as session_lookup
-    if receipt_lookup is None:
-        from app.heimdal.meeting_finalization import latest_receipt as receipt_lookup
     try:
+        if session_lookup is None:
+            from app.heimdal.meeting_ledger import get_meeting_session
+
+            session_lookup = get_meeting_session
+        if receipt_lookup is None:
+            from app.heimdal.meeting_finalization import latest_receipt
+
+            receipt_lookup = latest_receipt
         session = session_lookup(session_id)
         if session is None or not getattr(session, "closed", False):
             return False
