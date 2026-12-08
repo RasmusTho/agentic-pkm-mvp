@@ -157,7 +157,10 @@ text or operation input; it identifies the producer gate for that caught refusal
 `authority_cutover` value names a real current-writer predicate after the bound plan is read, but
 does not establish that it caused any previously observed refusal. Legacy receipts without this
 field remain valid. Same-operation reconciliation of a cached-image source owner that lost its
-transaction before any receipt records `source_transaction_unrecorded`. A source-installation RPC
+transaction before any receipt records `source_transaction_unrecorded`. That reconcile may be
+launched from the exact owner candidate checkout or from a clean descendant of it, so a recovery
+fix that ships later can close an older owner; source installation itself stays exact-candidate
+only. A source-installation RPC
 that fails without a receipt also writes one stderr line, `source installation failure location:`,
 naming only exception class names and repository `module.function:line` frames across the
 suppressed context chain, never exception text, paths or values. Descriptor-specific gates separate unknown metadata, qualified inadequate

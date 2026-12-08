@@ -379,6 +379,105 @@ def test_candidate_rpc_checkout_requires_exact_clean_head(secure_tmp_path, monke
         service._candidate_checkout_root(revision)
 
 
+def test_recovery_checkout_accepts_exact_or_descendant_and_binds_launch_head(secure_tmp_path, monkeypatch):
+    """A fixed recovery can run from a later reviewed checkout of the owner's candidate."""
+    import subprocess
+
+    secure_tmp_path.chmod(0o750)
+    checkout = secure_tmp_path / 'candidate'
+    script = checkout / 'scripts' / 'postgres_deploy_service.py'
+    application = checkout / 'app' / 'ops'
+    contract = checkout / 'config' / 'secrets' / 'host_secret_contract.json'
+    application.mkdir(parents=True)
+    script.parent.mkdir(parents=True)
+    contract.parent.mkdir(parents=True)
+    original_source = (ROOT / 'scripts/postgres_deploy_service.py').read_bytes()
+    script.write_bytes(original_source)
+    script.chmod(0o755)
+    contract.write_bytes((ROOT / 'config/secrets/host_secret_contract.json').read_bytes())
+    (application / 'postgres_deploy_linux.py').write_text('VALUE = 1\n')
+    env = {
+        **os.environ, 'GIT_AUTHOR_NAME': 'test', 'GIT_AUTHOR_EMAIL': 'test@example.invalid',
+        'GIT_COMMITTER_NAME': 'test', 'GIT_COMMITTER_EMAIL': 'test@example.invalid',
+    }
+
+    def git(*args: str) -> str:
+        return subprocess.run(['git', '-C', str(checkout), *args], check=True, env=env,
+                              capture_output=True, text=True).stdout.strip()
+
+    subprocess.run(['git', 'init', '-q', str(checkout)], check=True, env=env)
+    git('add', 'app', 'scripts', 'config')
+    git('commit', '-q', '-m', 'owner candidate')
+    owner_revision = git('rev-parse', 'HEAD')
+    (application / 'postgres_deploy_linux.py').write_text('VALUE = 2\n')
+    fixed_source = original_source + b'\n# fixed recovery\n'
+    script.write_bytes(fixed_source)
+    git('add', 'app', 'scripts')
+    git('commit', '-q', '-m', 'recovery fix')
+    fixed_revision = git('rev-parse', 'HEAD')
+    git('checkout', '-q', '--orphan', 'unrelated')
+    git('commit', '-q', '-m', 'unrelated history')
+    unrelated_revision = git('rev-parse', 'HEAD')
+
+    monkeypatch.setattr(service, '__file__', str(script))
+    monkeypatch.setattr(service, '_OWNER_UID', os.geteuid())
+    monkeypatch.setattr(service, '_OWNER_GID', os.getegid())
+
+    git('checkout', '-q', '--detach', owner_revision)
+    assert service._recovery_checkout_root(owner_revision) == (checkout.resolve(), owner_revision)
+
+    git('checkout', '-q', '--detach', fixed_revision)
+    root, revision = service._recovery_checkout_root(owner_revision)
+    assert (root, revision) == (checkout.resolve(), fixed_revision)
+    binding, source = service._candidate_launcher_binding(root, revision)
+    assert source == fixed_source
+    assert binding['candidate_sha'] == fixed_revision
+
+    # Installation itself remains bound to the exact candidate.
+    with pytest.raises(RuntimeError, match='bws_candidate_checkout_refused'):
+        service._candidate_checkout_root(owner_revision)
+
+    # Unrelated history, unknown commits, a descendant-to-ancestor launch and a
+    # dirty descendant are all refused.
+    for refused in (unrelated_revision, 'a' * 40, 'not-a-sha'):
+        with pytest.raises(RuntimeError, match='bws_candidate_checkout_refused'):
+            service._recovery_checkout_root(refused)
+    git('checkout', '-q', '--detach', owner_revision)
+    with pytest.raises(RuntimeError, match='bws_candidate_checkout_refused'):
+        service._recovery_checkout_root(fixed_revision)
+    git('checkout', '-q', '--detach', fixed_revision)
+    (application / 'postgres_deploy_linux.py').write_text('VALUE = 3\n')
+    with pytest.raises(RuntimeError, match='bws_candidate_checkout_refused'):
+        service._recovery_checkout_root(owner_revision)
+
+
+def test_source_installation_does_not_use_recovery_descendant_selection(tmp_path, monkeypatch):
+    request = {
+        "action": "source-installation", "operation_id": "019ff695-00a6-7072-a082-57cbf2b3ee22",
+        "candidate_sha": "a" * 40, "image_digest": "sha256:" + "b" * 64, "bundle_name": "candidate",
+    }
+
+    class Reservation:
+        skip_cleanup = False
+
+        def release(self):
+            pass
+
+    def no_recovery_selector(_sha):
+        raise AssertionError("installation must not select a descendant checkout")
+
+    def refuse_exact(_sha):
+        raise RuntimeError("bws_candidate_checkout_refused")
+
+    monkeypatch.setattr(service, "_preimport_reservation", lambda *_args: Reservation())
+    monkeypatch.setattr(service, "_source_installation_request", lambda _raw: True)
+    monkeypatch.setattr(service, "_recovery_checkout_root", no_recovery_selector)
+    monkeypatch.setattr(service, "_candidate_checkout_root", refuse_exact)
+    monkeypatch.setattr(service.sys, "stdin", io.StringIO(json.dumps(request)))
+    with pytest.raises(RuntimeError, match="bws_candidate_checkout_refused"):
+        service._dispatch(tmp_path, "dev", ["rpc", "dev"], caller_checkout=tmp_path)
+
+
 def test_candidate_admission_refuses_legacy_direct_caller_without_verified_entrypoint(tmp_path, monkeypatch):
     from app.ops import bws_installation_admission as admission
 
@@ -498,7 +597,7 @@ def test_source_installation_recovery_reexecs_exact_candidate_before_import(tmp_
         "script_sha256": "c" * 64,
     }
     monkeypatch.setattr(service, "_preimport_reservation", lambda *_args: Reservation())
-    monkeypatch.setattr(service, "_candidate_checkout_root", lambda _sha: candidate_root)
+    monkeypatch.setattr(service, "_recovery_checkout_root", lambda sha: (candidate_root, sha))
     monkeypatch.setattr(service, "_candidate_launcher_binding", lambda *_args: (binding, b"exact recovery C1"))
     monkeypatch.setattr(service.sys, "stdin", io.StringIO(raw))
 
@@ -584,7 +683,7 @@ def test_source_installation_transport_unknown_reconciles_only_exact_terminal_re
         "candidate_sha": install_request["candidate_sha"],
         "checkout": str(tmp_path), "script_sha256": "c" * 64,
     }
-    monkeypatch.setattr(service, "_candidate_checkout_root", lambda _sha: tmp_path)
+    monkeypatch.setattr(service, "_recovery_checkout_root", lambda sha: (tmp_path, sha))
     monkeypatch.setattr(service, "_candidate_launcher_binding",
                         lambda *_args: (binding, b"synthetic candidate launcher"))
     monkeypatch.setattr(service.sys, service._VERIFIED_CANDIDATE_ENTRYPOINT, binding, raising=False)
