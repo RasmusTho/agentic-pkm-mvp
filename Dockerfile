@@ -175,7 +175,7 @@ EXPOSE 8000
 # healthcheck consumes (config/runtime.defaults.env sets it to
 # http://127.0.0.1:8000/readyz); the fallback keeps bare `docker run` covered.
 # Compose services define their own healthcheck: blocks, which override this.
-HEALTHCHECK --interval=30s --timeout=3s --start-period=15s --retries=3 \
-  CMD python -c "import os, urllib.request; urllib.request.urlopen(os.environ.get('API_HEALTHCHECK_URL') or 'http://127.0.0.1:8000/readyz', timeout=2)" || exit 1
+HEALTHCHECK --interval=30s --timeout=12s --start-period=15s --retries=3 \
+  CMD python -c "import os, urllib.request; urllib.request.urlopen(os.environ.get('API_HEALTHCHECK_URL') or 'http://127.0.0.1:8000/readyz', timeout=10)" || exit 1
 
 CMD ["/app/scripts/start_api.sh"]
