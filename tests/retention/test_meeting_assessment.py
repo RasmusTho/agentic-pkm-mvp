@@ -303,3 +303,34 @@ def test_module_exposes_no_deletion_surface() -> None:
     names = {name.lower() for name in dir(meeting_retention)}
     for verb in ("delete", "remove", "reclaim", "purge", "archive", "unlink"):
         assert not any(verb in name for name in names), verb
+
+
+def test_configured_candidates_view_excludes_open_meeting_sessions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The Companion read view opens the configured ledger with the meeting predicate."""
+    from app.retention.candidates_view import (
+        RETENTION_LEDGER_PATH_ENV,
+        read_configured_retention_candidates_view,
+    )
+
+    ledger_path = tmp_path / "retention.jsonl"
+    monkeypatch.setenv(RETENTION_LEDGER_PATH_ENV, str(ledger_path))
+    monkeypatch.setattr(
+        "app.heimdal.meeting_finalization.latest_receipt", lambda _session_id, **_kw: None
+    )
+    meeting_ledger.open_meeting_session(
+        session_id=SESSION, device_id="desk-1", ingress_source=meeting_ledger.SOURCE_DESKTOP
+    )
+    writer = meeting_retention_ledger(ledger_path, profile=load_policy_profile())
+    model = PerClassModel({MEETING_RAW_AUDIO: (0.05, 0.99)})
+    assess_meeting_artifacts(
+        [_artifact(MEETING_RAW_AUDIO)],
+        ledger=writer,
+        trace_id="trace-view",
+        local_model=_binding(model),
+    )
+
+    view = read_configured_retention_candidates_view()
+    assert view.state == "ok"
+    assert view.candidates == ()
