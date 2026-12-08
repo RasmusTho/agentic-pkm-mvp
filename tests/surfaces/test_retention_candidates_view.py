@@ -24,6 +24,7 @@ from app.retention.candidates_view import (
     RETENTION_LEDGER_PATH_ENV,
     build_retention_candidates_view,
 )
+from app.retention.meeting_artifacts import meeting_retention_ledger
 from app.retention.policy_profile import load_policy_profile
 from companion_ui.workspace.retention_candidates_view import RETENTION_CANDIDATES_ENDPOINT
 from companion_ui.workspace.serve_dev_page import make_handler, render_index_html
@@ -130,9 +131,9 @@ def test_lists_candidates_with_rationale(
 
     # The runtime route serves the same rows from the configured ledger.
     monkeypatch.setenv(RETENTION_LEDGER_PATH_ENV, str(ledger.path))
-    real_ledger = RetentionLedger
+    real_ledger = meeting_retention_ledger
     monkeypatch.setattr(
-        "app.retention.candidates_view.RetentionLedger",
+        "app.retention.candidates_view.meeting_retention_ledger",
         lambda path: real_ledger(path, clock=lambda: T0 + timedelta(hours=1)),
     )
     payload = companion_routes.read_companion_retention_candidates()
