@@ -179,6 +179,13 @@ finite `InstallationRefused` reason from preparing the backup and target handle 
 contains no path, value or exception text, and no stop or apply has run. Receipts without it
 remain valid.
 
+A candidate may add files below directories the installed generation lacks (a new package).
+Preparation never creates those directories; apply creates each one once, root-owned with mode
+`0755`, immediately before its first file, and refuses if anything already occupies that name.
+Compensation removes created directories deepest first, only while each is still empty and keeps
+its created identity; otherwise it reports that directory as `refused`. An existing target below a
+missing directory still refuses.
+
 OLD-kernel refusals retain the coarse `old_kernel_qualification` fallback. Supported
 new refusals use `old_kernel_initial_<family>` for service setup, retained-runtime
 entry and the first qualification, or `old_kernel_empty_control_<family>` for the
