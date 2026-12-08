@@ -637,6 +637,50 @@ def _candidate_checkout_root(candidate_sha: str) -> Path:
         raise RuntimeError("bws_candidate_checkout_refused") from None
 
 
+def _recovery_checkout_root(candidate_sha: str) -> tuple[Path, str]:
+    """Select the launching checkout for read-only recovery of one owner.
+
+    A recovery defect can only be repaired in a commit after the candidate that
+    left the owner, so recovery may launch from the exact candidate or from a
+    clean descendant of it.  The returned revision is the launching checkout's
+    own HEAD; the verified entrypoint is bound to that revision, never to
+    unrelated history.  Source installation itself stays exact-candidate only.
+    """
+    try:
+        script = Path(__file__).resolve(strict=True)
+        root = script.parent.parent
+        if (script != root / "scripts" / "postgres_deploy_service.py"
+                or not re.fullmatch(r"[0-9a-f]{40}", candidate_sha)):
+            raise RuntimeError("bws_candidate_checkout_refused")
+        environment = {
+            "PATH": "/usr/bin:/bin", "LANG": "C", "LC_ALL": "C",
+            "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0",
+            "GIT_NO_REPLACE_OBJECTS": "1",
+        }
+        safe = "safe.directory=" + str(root)
+        head = subprocess.run(
+            ["git", "-c", safe, "-C", str(root), "rev-parse", "--verify", "HEAD^{commit}"],
+            env=environment, stdin=subprocess.DEVNULL, capture_output=True, check=False, timeout=20,
+        )
+        revision = head.stdout.rstrip(b"\n").decode("ascii")
+        if head.returncode != 0 or head.stderr or re.fullmatch(r"[0-9a-f]{40}", revision) is None:
+            raise RuntimeError("bws_candidate_checkout_refused")
+        if revision != candidate_sha:
+            ancestry = subprocess.run(
+                ["git", "-c", safe, "-C", str(root), "merge-base", "--is-ancestor",
+                 candidate_sha + "^{commit}", revision],
+                env=environment, stdin=subprocess.DEVNULL, capture_output=True, check=False, timeout=20,
+            )
+            if ancestry.returncode != 0 or ancestry.stderr:
+                raise RuntimeError("bws_candidate_checkout_refused")
+        # The exact-checkout proof (ownership, clean tree, HEAD) still applies
+        # to the revision that will actually run.
+        return _candidate_checkout_root(revision), revision
+    except Exception:
+        raise RuntimeError("bws_candidate_checkout_refused") from None
+
+
 def _candidate_launcher_binding(root: Path, candidate_sha: str) -> tuple[dict[str, str], bytes]:
     """Read the fixed launcher blob from the exact candidate tree without executing it."""
     try:
@@ -755,12 +799,14 @@ def _dispatch(root: Path, channel: str, arguments: list[str], *, caller_checkout
             source_installation = channel in {"dev", "test"} and _source_installation_request(raw)
             if source_installation or source_recovery:
                 request = json.loads(raw, object_pairs_hook=_unique_json_object)
-                selected_root = _candidate_checkout_root(request["candidate_sha"])
-                if source_installation and (caller_checkout is None or selected_root != caller_checkout):
-                    raise RuntimeError("bws_candidate_checkout_refused")
-                binding, candidate_source = _candidate_launcher_binding(
-                    selected_root, request["candidate_sha"],
-                )
+                if source_installation:
+                    selected_root = _candidate_checkout_root(request["candidate_sha"])
+                    launch_revision = request["candidate_sha"]
+                    if caller_checkout is None or selected_root != caller_checkout:
+                        raise RuntimeError("bws_candidate_checkout_refused")
+                else:
+                    selected_root, launch_revision = _recovery_checkout_root(request["candidate_sha"])
+                binding, candidate_source = _candidate_launcher_binding(selected_root, launch_revision)
                 verified_entrypoint = getattr(sys, _VERIFIED_CANDIDATE_ENTRYPOINT, None)
                 if verified_entrypoint is None:
                     # A process may have been started from an older checkout and
