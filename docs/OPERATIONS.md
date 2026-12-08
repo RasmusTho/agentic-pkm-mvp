@@ -162,6 +162,16 @@ legacy `descriptor_capacity` gate and Source19's inner predicate remain unclassi
 `refused_before_backup` status and null generation and backup fields retain
 their existing meanings.
 
+A `refused_before_stop` receipt whose prepare step refused also carries `prepare_refusal`: the
+finite `InstallationRefused` reason from preparing the backup and target handle (`ancestor_drift`,
+`backup_refused`, `before_mismatch`, `bundle_exists`, `bundle_name_refused`, the four
+`descriptor_capacity_*` values, `directory_refused`, `file_alias_refused`, `file_drift`,
+`file_missing`, `file_refused`, `filesystem_refused`, `installation_descriptor_refused`,
+`manifest_refused`, `path_refused`, `root_alias_refused`, `root_refused`, `short_write`,
+`temporary_drift`), or `unclassified` for any other failure. It never appears on another status,
+contains no path, value or exception text, and no stop or apply has run. Receipts without it
+remain valid.
+
 OLD-kernel refusals retain the coarse `old_kernel_qualification` fallback. Supported
 new refusals use `old_kernel_initial_<family>` for service setup, retained-runtime
 entry and the first qualification, or `old_kernel_empty_control_<family>` for the

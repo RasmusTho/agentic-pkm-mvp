@@ -336,10 +336,29 @@ def _validate_image_store(store: object) -> None:
         _refuse()
 
 
+# Finite InstallationRefused reasons that `prepare` may raise before any service
+# stop. A refused_before_stop receipt carries one of them (or `unclassified`) as
+# `prepare_refusal`; no path, value or exception text enters the receipt.
+_PREPARE_REFUSAL_REASONS = frozenset({
+    "ancestor_drift", "backup_refused", "before_mismatch", "bundle_exists", "bundle_name_refused",
+    "descriptor_capacity_admission_refused", "descriptor_capacity_ineligible",
+    "descriptor_capacity_insufficient", "descriptor_capacity_unknown", "directory_refused",
+    "file_alias_refused", "file_drift", "file_missing", "file_refused", "filesystem_refused",
+    "installation_descriptor_refused", "manifest_refused", "path_refused", "root_alias_refused",
+    "root_refused", "short_write", "temporary_drift", "unclassified",
+})
+
+
 def _receipt_generations(
     status: object, old: object, new: object, backup: object, *,
     prebackup_gate_present: bool = False, prebackup_gate: object = None,
+    prepare_refusal_present: bool = False, prepare_refusal: object = None,
 ) -> bool:
+    if prepare_refusal_present and (
+        status != "refused_before_stop" or type(prepare_refusal) is not str
+        or prepare_refusal not in _PREPARE_REFUSAL_REASONS
+    ):
+        return False
     if prebackup_gate_present and (
         status != "refused_before_backup" or type(prebackup_gate) is not str
         or prebackup_gate not in _PREBACKUP_REFUSAL_GATES
@@ -898,14 +917,18 @@ def _terminal_receipt(owner: dict[str, object]) -> dict[str, object]:
             "old_generation_sha256", "new_generation_sha256", "backup_manifest_sha256", "status",
         }
         gate_present = type(receipt) is dict and "prebackup_gate" in receipt
+        refusal_present = type(receipt) is dict and "prepare_refusal" in receipt
         if (type(receipt) is not dict or any(receipt.get(key) != value for key, value in expected.items())
                 or receipt.get("status") not in _RECEIPT_STATUSES
                 or not _receipt_generations(receipt.get("status"), receipt.get("old_generation_sha256"),
                                             receipt.get("new_generation_sha256"),
                                             receipt.get("backup_manifest_sha256"),
                                             prebackup_gate_present=gate_present,
-                                            prebackup_gate=receipt.get("prebackup_gate"))
-                or set(receipt) not in (receipt_fields, receipt_fields | {"prebackup_gate"})):
+                                            prebackup_gate=receipt.get("prebackup_gate"),
+                                            prepare_refusal_present=refusal_present,
+                                            prepare_refusal=receipt.get("prepare_refusal"))
+                or set(receipt) not in (receipt_fields, receipt_fields | {"prebackup_gate"},
+                                        receipt_fields | {"prepare_refusal"})):
             _refuse()
         return receipt
     except Exception:
@@ -1797,7 +1820,9 @@ class InstallationAdmission:
             "old_generation_sha256", "new_generation_sha256", "backup_manifest_sha256", "status",
         }
         gate_present = type(receipt) is dict and "prebackup_gate" in receipt
-        if (type(receipt) is not dict or set(receipt) not in (fields, fields | {"prebackup_gate"})
+        refusal_present = type(receipt) is dict and "prepare_refusal" in receipt
+        if (type(receipt) is not dict
+                or set(receipt) not in (fields, fields | {"prebackup_gate"}, fields | {"prepare_refusal"})
                 or receipt["schema"] != _RECEIPT_SCHEMA
                 or receipt["operation_id"] != self.operation_id
                 or receipt["channel"] != self.channel
@@ -1808,7 +1833,9 @@ class InstallationAdmission:
                                             receipt["new_generation_sha256"],
                                             receipt["backup_manifest_sha256"],
                                             prebackup_gate_present=gate_present,
-                                            prebackup_gate=receipt.get("prebackup_gate"))):
+                                            prebackup_gate=receipt.get("prebackup_gate"),
+                                            prepare_refusal_present=refusal_present,
+                                            prepare_refusal=receipt.get("prepare_refusal"))):
             _refuse()
         return dict(receipt)
 
