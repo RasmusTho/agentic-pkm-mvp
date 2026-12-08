@@ -1419,8 +1419,13 @@ SUBSYSTEMS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
     (
         # Read-only meeting-context capability (#6701) and meeting bundle profile (#6706).
         "meeting_context",
-        ("app/meeting_context/", "tests/capabilities/", "tests/context/"),
-        ("tests/capabilities", "tests/context"),
+        (
+            "app/meeting_context/",
+            "app/governance/meeting_capture_gate.py",
+            "tests/capabilities/",
+            "tests/context/",
+        ),
+        ("tests/capabilities", "tests/context", "tests/governance/test_meeting_capture_start_gate.py"),
     ),
     (
         "ops",
