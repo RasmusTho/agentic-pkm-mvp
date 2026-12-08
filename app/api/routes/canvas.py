@@ -387,6 +387,29 @@ def open_session(req: OpenSessionRequest) -> OpenSessionResponse | JSONResponse:
     )
 
 
+@router.get("/sessions/{session_id}/meeting-sidecar/{meeting_id}")
+def read_meeting_sidecar(session_id: str, meeting_id: str) -> dict[str, Any]:
+    """Private, read-only meeting sidecar inside an open canvas Chat session (#6708, D6).
+
+    The Chat host is authorized by an open canvas session; the sidecar is one read-only
+    assistant message rendered from the same view the Companion shell shows. No action is
+    declared and nothing is written to the session log, the note or the meeting.
+    """
+
+    from fastapi.encoders import jsonable_encoder
+
+    from app.meeting_context.sidecar_cards import read_sidecar_view, render_chat_text
+
+    _require_canvas()
+    if session_id not in _sessions:
+        raise HTTPException(status_code=404, detail="Canvas session not found")
+    view = read_sidecar_view(meeting_id, host="chat")
+    return {
+        "view": jsonable_encoder(view),
+        "message": {"role": "assistant", "read_only": True, "text": render_chat_text(view)},
+    }
+
+
 @router.post("/sessions/{session_id}/edits", response_model=EditResponse)
 def apply_edit(session_id: str, req: EditRequest) -> EditResponse | JSONResponse:
     _require_canvas()

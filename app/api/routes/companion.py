@@ -5996,6 +5996,15 @@ def read_companion_retention_candidates() -> dict[str, Any]:
     return jsonable_encoder(view)
 
 
+@router.get("/meeting-sidecar/{meeting_id}")
+def read_companion_meeting_sidecar(meeting_id: str) -> dict[str, Any]:
+    """Private, read-only meeting sidecar cards on the Companion shell (#6708); no actions."""
+
+    from app.meeting_context.sidecar_cards import read_sidecar_view
+
+    return jsonable_encoder(read_sidecar_view(meeting_id, host="companion_shell"))
+
+
 @router.post(
     "/episode-debriefs/{debrief_id}/review",
     response_model=EpisodeDebriefReviewResponse | VaultSelectionRequiredResponse,
