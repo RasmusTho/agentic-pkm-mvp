@@ -285,6 +285,17 @@ _PREBACKUP_REFUSAL_GATES |= frozenset(
     gate + '__provenance_unavailable' for gate in _PREBACKUP_REFUSAL_GATES
     if gate.startswith('old_kernel_initial_')
 )
+# Finite InstallationRefused reasons that `prepare` may raise before any service
+# stop. A refused_before_stop receipt carries one of them (or `unclassified`) as
+# `prepare_refusal`; no path, value or exception text enters the receipt.
+_PREPARE_REFUSAL_REASONS = frozenset({
+    "ancestor_drift", "backup_refused", "before_mismatch", "bundle_exists", "bundle_name_refused",
+    "descriptor_capacity_admission_refused", "descriptor_capacity_ineligible",
+    "descriptor_capacity_insufficient", "descriptor_capacity_unknown", "directory_refused",
+    "file_alias_refused", "file_drift", "file_missing", "file_refused", "filesystem_refused",
+    "installation_descriptor_refused", "manifest_refused", "path_refused", "root_alias_refused",
+    "root_refused", "short_write", "temporary_drift", "unclassified",
+})
 _LOCAL_SOURCE_REFERENCE = re.compile(
     rb"(?<![A-Za-z0-9_])c?(?:app|scripts|llm_contract|mimer_runtime|companion_ui)"
     rb"(?:(?:\.[A-Za-z_][A-Za-z_0-9]*)|(?:/[A-Za-z_][A-Za-z_0-9]*))*(?![A-Za-z0-9_])",
@@ -2323,11 +2334,16 @@ def _receipt(
     request: dict[str, str], *, status: str, old_generation: str | None,
     new_generation: str | None, backup_manifest: str | None,
     prebackup_gate: str | None = None,
+    prepare_refusal: str | None = None,
 ) -> dict[str, object]:
     if status == "refused_before_backup":
         if type(prebackup_gate) is not str or prebackup_gate not in _PREBACKUP_REFUSAL_GATES:
             _refuse()
     elif prebackup_gate is not None:
+        _refuse()
+    if prepare_refusal is not None and (
+            status != "refused_before_stop" or type(prepare_refusal) is not str
+            or prepare_refusal not in _PREPARE_REFUSAL_REASONS):
         _refuse()
     receipt: dict[str, object] = {
         "schema": "agentic-pkm.bws-source-installation-receipt.v1",
@@ -2342,6 +2358,8 @@ def _receipt(
     }
     if status == "refused_before_backup":
         receipt["prebackup_gate"] = prebackup_gate
+    if prepare_refusal is not None:
+        receipt["prepare_refusal"] = prepare_refusal
     return receipt
 
 
@@ -2693,6 +2711,7 @@ def _execute_source_installation(channel: str, raw_request: object, ports: Any) 
     backup_manifest: str | None = None
     old_qualification_stage = "initial"
     prebackup_gate = "channel_lock_entry"
+    prepare_refusal: str | None = None
 
     with ports.admission(channel, request) as admission:
         prepare_source_image = getattr(ports, "prepare_source_image", None)
@@ -2829,7 +2848,8 @@ def _execute_source_installation(channel: str, raw_request: object, ports: Any) 
                     and (service is None or not service.runtime_context_started
                          or service.runtime_close_completed)):
                 receipt = _receipt(request, status="refused_before_stop", old_generation=old_generation,
-                                   new_generation=proposed_generation, backup_manifest=backup_manifest)
+                                   new_generation=proposed_generation, backup_manifest=backup_manifest,
+                                   prepare_refusal=prepare_refusal)
                 terminal_safe = lock_owned
             elif (phase in {"stopped", "new_kernel", "new_stopped", "new_kernel_closed",
                             "restored_old_closed", "unknown", "compensated_stopped"}
@@ -2950,6 +2970,14 @@ def _execute_source_installation(channel: str, raw_request: object, ports: Any) 
                         except Exception as exc:
                             handle = getattr(exc, "installation", None)
                             backup_manifest = _backup_manifest_sha(handle) if handle is not None else None
+                            if phase == "qualified":
+                                from app.ops.bws_control_installation import InstallationRefused
+                                reason = getattr(exc, "reason", None)
+                                prepare_refusal = (
+                                    reason if isinstance(exc, InstallationRefused)
+                                    and type(reason) is str and reason in _PREPARE_REFUSAL_REASONS
+                                    else "unclassified"
+                                )
                             raise
                         phase = "prepared"
                         backup_manifest = _backup_manifest_sha(handle)
@@ -3091,6 +3119,7 @@ def _execute_source_installation(channel: str, raw_request: object, ports: Any) 
                         receipt = _receipt(
                             request, status=status, old_generation=old_generation,
                             new_generation=proposed_generation, backup_manifest=backup_manifest,
+                            prepare_refusal=prepare_refusal,
                         )
                     elif phase == "unknown":
                         status = "unknown"

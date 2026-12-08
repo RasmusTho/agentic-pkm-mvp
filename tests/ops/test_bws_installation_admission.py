@@ -619,3 +619,26 @@ def test_initial_roots_below_role_pair_receipts_match_finite_contract(monkeypatc
     recovery['action'] = 'source-installation-reconcile'
     assert admission.reconcile_installation_operation('dev', recovery) == {'source_installation': legacy}
     assert receipt_path.read_bytes() == retained_bytes
+
+
+def test_refused_before_stop_receipt_accepts_only_allowlisted_prepare_refusal(monkeypatch, tmp_path):
+    _patch_directories(monkeypatch, tmp_path)
+    assert admission._PREPARE_REFUSAL_REASONS == transaction._PREPARE_REFUSAL_REASONS
+    request = _request()
+    legacy = _receipt(request, status="refused_before_stop")
+    legacy["backup_manifest_sha256"] = None
+
+    with admission.installation_admission(**request) as lease:
+        assert lease._validate_receipt(legacy) == legacy
+        for reason in sorted(admission._PREPARE_REFUSAL_REASONS):
+            specific = {**legacy, "prepare_refusal": reason}
+            assert lease._validate_receipt(specific) == specific
+            for status in ("installed", "refused_before_backup", "compensated_stopped", "unknown"):
+                with pytest.raises(admission.InstallationAdmissionRefused):
+                    lease._validate_receipt({**_receipt(request, status=status), "prepare_refusal": reason})
+        with pytest.raises(admission.InstallationAdmissionRefused):
+            lease._validate_receipt({**legacy, "prepare_refusal": "private exception text"})
+        with pytest.raises(admission.InstallationAdmissionRefused):
+            lease._validate_receipt({**legacy, "prepare_refusal": "bundle_exists",
+                                     "prebackup_gate": "caller_census"})
+        lease.complete({**legacy, "prepare_refusal": "bundle_exists"})

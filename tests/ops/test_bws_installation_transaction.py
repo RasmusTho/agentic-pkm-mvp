@@ -4181,3 +4181,47 @@ def test_initial_roots_below_role_pairs_preserve_privacy_and_fallback(metadata):
     _assert_old_refusal({'source_installation': result}, events, expected)
     assert result['prebackup_gate'] == expected
     assert 'PRIVATE_CANARY' not in repr(result)
+
+
+@pytest.mark.parametrize(("failure", "expected"), [
+    ("bundle_exists", "bundle_exists"),
+    ("before_mismatch", "before_mismatch"),
+    ("filesystem_refused", "filesystem_refused"),
+    ("not_an_allowlisted_reason", "unclassified"),
+    (None, "unclassified"),
+])
+def test_prepare_refusal_is_recorded_on_refused_before_stop(failure, expected):
+    from app.ops.bws_control_installation import InstallationRefused
+
+    request, ports, _admission, _service, events, _old_state, _candidate = _transaction_fixture()
+
+    def refuse_prepare(*_args, **_kwargs):
+        events.append("prepare_refused")
+        if failure is None:
+            raise RuntimeError("synthetic untyped prepare failure with private detail")
+        raise InstallationRefused(failure, None)
+
+    ports.prepare = refuse_prepare
+
+    result = transaction._execute_source_installation("dev", request, ports)
+    receipt = result["source_installation"]
+
+    assert receipt["status"] == "refused_before_stop"
+    assert receipt["prepare_refusal"] == expected
+    assert "prebackup_gate" not in receipt
+    assert receipt["backup_manifest_sha256"] is None
+    assert "private" not in json.dumps(receipt)
+    assert "prepare_refused" in events
+    assert not {"apply_launcher", "stop_old", "apply_source"} & set(events)
+
+
+def test_receipt_refuses_prepare_refusal_outside_refused_before_stop():
+    request, *_rest = _transaction_fixture()
+    with pytest.raises(Exception):
+        transaction._receipt(request, status="installed", old_generation="a" * 64,
+                             new_generation="b" * 64, backup_manifest="c" * 64,
+                             prepare_refusal="bundle_exists")
+    with pytest.raises(Exception):
+        transaction._receipt(request, status="refused_before_stop", old_generation="a" * 64,
+                             new_generation="b" * 64, backup_manifest=None,
+                             prepare_refusal="raw exception text")
