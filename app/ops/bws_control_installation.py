@@ -18,7 +18,7 @@ import stat
 import sys
 import threading
 from dataclasses import dataclass, field
-from typing import Mapping, NoReturn
+from typing import Mapping, NoReturn, cast
 from uuid import uuid4
 import weakref
 
@@ -72,13 +72,17 @@ class _File:
 @dataclass
 class _Target:
     change: Change
-    parent: int
+    parent: int | None
     before: _File | None
     after: bytes
     uid: int
     gid: int
     written: _File | None = None
     applied: bool = False
+    # A new target below directories absent at preparation: ``base`` is the
+    # deepest existing directory and ``pending`` the names apply must create.
+    base: int | None = None
+    pending: tuple[str, ...] = ()
 
 
 @dataclass
@@ -97,6 +101,10 @@ class Installation:
     _directories: list[_Directory] = field(default_factory=list, repr=False)
     _targets: list[_Target] = field(default_factory=list, repr=False)
     _backup_files: dict[str, _File] = field(default_factory=dict, repr=False)
+    _created_directories: dict[tuple[tuple[int, int], tuple[str, ...]], _Directory] = field(
+        default_factory=dict, repr=False)
+    _created_paths: dict[tuple[tuple[int, int], tuple[str, ...]], str] = field(
+        default_factory=dict, repr=False)
     _fds: list[int] = field(default_factory=list, repr=False)
     _bundle: int | None = field(default=None, repr=False)
     _backup_parent: int | None = field(default=None, repr=False)
@@ -480,6 +488,101 @@ def _same(parent: int, name: str, expected: _File | None) -> None:
         _refuse("file_drift")
 
 
+def _pending_key(target: _Target, length: int) -> tuple[tuple[int, int], tuple[str, ...]]:
+    info = os.fstat(cast(int, target.base))
+    return (info.st_dev, info.st_ino), target.pending[:length]
+
+
+def _target_parent(handle: Installation, target: _Target) -> int | None:
+    """Return the bound parent, or None while part of its directory chain is absent.
+
+    Every existing prefix of a pending chain must be a directory this exact
+    invocation created; any other occupant is foreign and refuses.
+    """
+    if target.parent is not None:
+        return target.parent
+    parent = cast(int, target.base)
+    for length, name in enumerate(target.pending, start=1):
+        created = handle._created_directories.get(_pending_key(target, length))
+        if created is None:
+            if _exists(parent, name):
+                _refuse("directory_refused")
+            return None
+        current = os.stat(name, dir_fd=parent, follow_symlinks=False)
+        if _identity(current) != _identity(created.info):
+            _refuse("ancestor_drift")
+        parent = created.fd
+    return parent
+
+
+def _same_target(handle: Installation, target: _Target, expected: _File | None) -> None:
+    parent = _target_parent(handle, target)
+    if parent is None:
+        if expected is not None:
+            _refuse("file_missing")
+        return
+    _same(parent, PurePosixPath(target.change.path).name, expected)
+
+
+def _make_directory(handle: Installation, parent: int, name: str, uid: int, gid: int) -> _Directory:
+    os.mkdir(name, 0o700, dir_fd=parent)
+    fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+    handle._fds.append(fd)
+    os.fchown(fd, uid, gid)
+    os.fchmod(fd, 0o755)
+    os.fsync(fd)
+    os.fsync(parent)
+    info = os.fstat(fd)
+    named = os.stat(name, dir_fd=parent, follow_symlinks=False)
+    if (_identity(named) != _identity(info) or not stat.S_ISDIR(info.st_mode)
+            or info.st_uid != uid or info.st_gid != gid or stat.S_IMODE(info.st_mode) != 0o755):
+        _refuse("directory_refused")
+    directory = _Directory(fd, info, parent, name)
+    handle._directories.append(directory)
+    return directory
+
+
+def _bind_target_parent(handle: Installation, target: _Target) -> None:
+    """Create this invocation's missing directory chain just before its first write."""
+    if target.parent is not None:
+        return
+    parent = cast(int, target.base)
+    parts = _path(target.change.path)
+    existing_depth = len(parts) - 1 - len(target.pending)
+    for length, name in enumerate(target.pending, start=1):
+        key = _pending_key(target, length)
+        created = handle._created_directories.get(key)
+        if created is None:
+            _tree(handle)
+            created = _make_directory(handle, parent, name, target.uid, target.gid)
+            handle._created_directories[key] = created
+            handle._created_paths[key] = "/".join(parts[:existing_depth + length])
+        parent = created.fd
+    target.parent = parent
+
+
+def _remove_created_directories(handle: Installation) -> bool:
+    """Remove directories this invocation created, deepest first, only while empty."""
+    complete = True
+    for key in sorted(handle._created_directories, key=lambda item: len(item[1]), reverse=True):
+        directory = handle._created_directories[key]
+        path = handle._created_paths[key]
+        parent = cast(int, directory.parent)
+        try:
+            current = os.stat(directory.name, dir_fd=parent, follow_symlinks=False)
+            if _identity(current) != _identity(directory.info) or os.listdir(directory.fd):
+                _refuse("directory_drift")
+            os.rmdir(directory.name, dir_fd=parent)
+            os.fsync(parent)
+            handle._directories.remove(directory)
+            del handle._created_directories[key]
+            handle.compensation.append((path, "removed"))
+        except (OSError, InstallationRefused):
+            handle.compensation.append((path, "refused"))
+            complete = False
+    return complete
+
+
 def _create(handle: Installation, parent: int, name: str, data: bytes, mode: int,
             *, preserve: bool = True) -> _File:
     fd = os.open(name, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=parent)
@@ -546,6 +649,8 @@ def _backup(handle: Installation, parent: int, name: str) -> None:
 
 def _replace(handle: Installation, target: _Target, data: bytes, mode: int,
              expected: _File | None) -> _File:
+    if target.parent is None:
+        _refuse("directory_refused")
     name = PurePosixPath(target.change.path).name
     temporary = ".bws-install-" + uuid4().hex
     staged = _create(handle, target.parent, temporary, data, mode, preserve=False)
@@ -604,9 +709,11 @@ def _compensate(handle: Installation) -> bool:
                 # Already-matching and not-yet-written files are still part of
                 # the recovery proof. Do not start the old service if any one
                 # of these targets drifted after its preflight snapshot.
-                _same(target.parent, name, target.before)
+                _same_target(handle, target, target.before)
                 outcome = "unchanged"
             else:
+                if target.parent is None:
+                    _refuse("directory_refused")
                 _same(target.parent, name, target.written)
                 if target.before is None:
                     os.unlink(name, dir_fd=target.parent)
@@ -628,6 +735,8 @@ def _compensate(handle: Installation) -> bool:
             handle.compensation.append((target.change.path, outcome))
         if outcome == "refused":
             complete = False
+    if complete and handle._created_directories:
+        complete = _remove_created_directories(handle)
     return complete
 
 
@@ -684,8 +793,18 @@ def _prepare_public_files(*, roots: Mapping[str, Root], changes: tuple[Change, .
             parent = opened[change.root]
             root = roots[change.root]
             parts = _path(change.path)
-            for part in parts[:-1]:
+            pending: tuple[str, ...] = ()
+            for index, part in enumerate(parts[:-1]):
+                if change.before_sha256 is None and not _exists(parent, part):
+                    # A new file may introduce new directories (a new package).
+                    # Preparation never creates them; apply does, owned by this handle.
+                    pending = parts[index:-1]
+                    break
                 parent = _directory(handle, part, parent, root.uid)
+            if pending:
+                handle._targets.append(_Target(change, None, None, payloads[(change.root, change.path)],
+                                               root.uid, root.gid, base=parent, pending=pending))
+                continue
             before = None
             if change.before_sha256 is not None:
                 before = _file(handle, parent, parts[-1], root.uid, root.gid, change.before_mode)  # type: ignore[arg-type]
@@ -700,7 +819,7 @@ def _prepare_public_files(*, roots: Mapping[str, Root], changes: tuple[Change, .
         _tree(handle)
         _backup(handle, backup_fd, bundle_name)
         for target in handle._targets:
-            _same(target.parent, PurePosixPath(target.change.path).name, target.before)
+            _same_target(handle, target, target.before)
         handle.state = "prepared"
         _LIVE_INSTALLATIONS[id(handle)] = handle
         return handle
@@ -762,14 +881,15 @@ def apply_public_files(
         _backup_valid(handle)
         for target in handle._targets:
             expected = target.written if target.applied and target.written is not None else target.before
-            _same(target.parent, PurePosixPath(target.change.path).name, expected)
+            _same_target(handle, target, expected)
         handle.state = "installing" if selected_keys == all_keys else "partially_installing"
         for target in handle._targets:
             key = (target.change.root, target.change.path)
             if key not in selected_keys or target.applied:
                 continue
             _backup_valid(handle)
-            _same(target.parent, PurePosixPath(target.change.path).name, target.before)
+            _same_target(handle, target, target.before)
+            _bind_target_parent(handle, target)
             if (target.before is not None and target.before.data == target.after
                     and stat.S_IMODE(target.before.info.st_mode) == target.change.mode):
                 target.applied = True
@@ -778,8 +898,8 @@ def apply_public_files(
             target.applied = True
         _backup_valid(handle)
         for target in handle._targets:
-            _same(target.parent, PurePosixPath(target.change.path).name,
-                  target.written if target.applied and target.written is not None else target.before)
+            _same_target(handle, target,
+                         target.written if target.applied and target.written is not None else target.before)
         handle.state = ("installed" if all(target.applied for target in handle._targets)
                         else "partially_installed")
         return handle

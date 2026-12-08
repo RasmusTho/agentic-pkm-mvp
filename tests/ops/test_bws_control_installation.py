@@ -1008,3 +1008,110 @@ def test_control_path_slot_descriptor_envelope_and_close_uncertainty(monkeypatch
     assert failed_close_index is not None
     assert close_calls[failed_close_index:].count(failed_fd) == 1
     assert not fixture.service.control_path_binding.fds
+
+
+def _with_new_package(module, args):
+    """Add new files below directories that do not exist yet (a new package)."""
+    changes, payloads = list(args["changes"]), dict(args["payloads"])
+    for name, raw in (("app/retention/__init__.py", b"package\n"),
+                      ("app/retention/policy/__init__.py", b"nested\n"),
+                      ("app/retention/policy/profile.py", b"profile\n")):
+        changes.append(module.Change("application", name, None, None, digest(raw), 0o644))
+        payloads[("application", name)] = raw
+    return {**args, "changes": tuple(changes), "payloads": payloads}
+
+
+def test_new_package_directories_are_created_on_apply_and_removed_by_compensation(case):
+    module, paths, args = case
+    args = _with_new_package(module, args)
+    package = paths["application"] / "app/retention"
+    before = snapshot(paths)
+
+    handle = module.prepare_public_files(**args)
+    # Preparation never creates directories or files.
+    assert not package.exists()
+    assert snapshot(paths) == before
+
+    module.apply_public_files(handle)
+    assert handle.state == "installed"
+    assert (package / "policy/profile.py").read_bytes() == b"profile\n"
+    for directory in (package, package / "policy"):
+        info = directory.stat()
+        assert stat.S_IMODE(info.st_mode) == 0o755
+        assert (info.st_uid, info.st_gid) == (args["roots"]["application"].uid,
+                                              args["roots"]["application"].gid)
+
+    outcomes = dict(module.compensate_public_files(handle))
+    assert handle.compensation_complete is True
+    assert outcomes["app/retention"] == "removed"
+    assert outcomes["app/retention/policy"] == "removed"
+    assert not package.exists()
+    assert {k: v[:2] for k, v in snapshot(paths).items()} == {k: v[:2] for k, v in before.items()}
+    handle.close()
+
+
+def test_failed_apply_removes_only_its_own_new_package_directories(case, monkeypatch):
+    module, paths, args = case
+    args = _with_new_package(module, args)
+    package = paths["application"] / "app/retention"
+    before = snapshot(paths)
+    original_link = os.link
+
+    def link(src, dst, **kwargs):
+        if dst == "profile.py":
+            raise OSError("late publication failure")
+        return original_link(src, dst, **kwargs)
+
+    monkeypatch.setattr(os, "link", link)
+    error = refused(module, args)
+    assert error.installation.compensation_complete is True
+    assert dict(error.installation.compensation)["app/retention"] == "removed"
+    assert not package.exists()
+    assert {k: v[:2] for k, v in snapshot(paths).items()} == {k: v[:2] for k, v in before.items()}
+
+
+def test_foreign_directory_after_preparation_refuses_without_adoption(case):
+    module, paths, args = case
+    args = _with_new_package(module, args)
+    handle = module.prepare_public_files(**args)
+    foreign = paths["application"] / "app/retention"
+    foreign.mkdir(mode=0o755)
+    (foreign / "foreign.py").write_bytes(b"foreign\n")
+
+    with pytest.raises(module.InstallationRefused) as raised:
+        module.apply_public_files(handle)
+    assert raised.value.reason == "directory_refused"
+    assert (foreign / "foreign.py").read_bytes() == b"foreign\n"
+    assert not (foreign / "__init__.py").exists()
+    handle.close()
+
+
+def test_compensation_keeps_a_created_directory_that_gained_foreign_content(case):
+    module, paths, args = case
+    args = _with_new_package(module, args)
+    handle = module.prepare_public_files(**args)
+    module.apply_public_files(handle)
+    stray = paths["application"] / "app/retention/policy/stray.py"
+    stray.write_bytes(b"foreign\n")
+
+    with pytest.raises(module.InstallationRefused, match="compensation_refused"):
+        module.compensate_public_files(handle)
+    outcomes = dict(handle.compensation)
+    assert handle.compensation_complete is False
+    assert outcomes["app/retention/policy/profile.py"] == "removed"
+    assert outcomes["app/retention/policy"] == "refused"
+    assert outcomes["app/retention"] == "refused"
+    assert stray.read_bytes() == b"foreign\n"
+    assert not (paths["application"] / "app/retention/policy/profile.py").exists()
+    handle.close()
+
+
+def test_existing_target_below_a_missing_directory_still_refuses(case):
+    module, paths, args = case
+    changes = list(args["changes"])
+    changes.append(module.Change("application", "app/missing/existing.py", "0" * 64, 0o644,
+                                 digest(b"x\n"), 0o644))
+    payloads = {**args["payloads"], ("application", "app/missing/existing.py"): b"x\n"}
+    error = refused(module, {**args, "changes": tuple(changes), "payloads": payloads})
+    assert error.reason == "filesystem_refused"
+    assert not (paths["application"] / "app/missing").exists()
