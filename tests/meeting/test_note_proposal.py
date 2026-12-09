@@ -137,13 +137,15 @@ def test_apply_uses_governed_path(vault: Path, monkeypatch: pytest.MonkeyPatch) 
 
     monkeypatch.setattr(governed_write.GovernedWriteAdapter, "issue_human_decision_token", spy)
 
-    outcome = apply_meeting_note(proposal, actor="rasmus", vault_root=vault, write_guard=HEALTHY)
+    outcome = apply_meeting_note(
+        proposal, actor="note-reviewer", vault_root=vault, write_guard=HEALTHY
+    )
     assert outcome.status == "applied"
     assert issued == [
         {
             "action": MEETING_NOTE_APPLY_ACTION,
             "write_class": "durable_effect",
-            "actor": "rasmus",
+            "actor": "note-reviewer",
             "resource": proposal.target_path,
         }
     ]
@@ -151,13 +153,37 @@ def test_apply_uses_governed_path(vault: Path, monkeypatch: pytest.MonkeyPatch) 
     assert outcome.write_receipt.locator.path == proposal.target_path
     receipt = outcome.authority_receipt
     assert receipt is not None
-    assert receipt.outcome == "applied" and receipt.actor == "rasmus"
+    assert receipt.outcome == "applied" and receipt.actor == "note-reviewer"
     assert receipt.action == MEETING_NOTE_APPLY_ACTION
     assert receipt.resource == proposal.target_path
     assert (vault / proposal.target_path).read_text(encoding="utf-8") == proposal.render()
 
+    # Re-applying the same proposal is an idempotent replay with no second authority receipt.
+    again = apply_meeting_note(
+        proposal, actor="note-reviewer", vault_root=vault, write_guard=HEALTHY
+    )
+    assert again.status == "already_applied" and again.authority_receipt is None
 
-def test_proposal_links_transcript(vault: Path) -> None:
+    # A second accepted proposal for the same meeting gets its own note; nothing is dropped.
+    second = _propose(vault, title="Orion weekly, take two")
+    assert second.target_path != proposal.target_path
+    assert (
+        apply_meeting_note(
+            second, actor="note-reviewer", vault_root=vault, write_guard=HEALTHY
+        ).status
+        == "applied"
+    )
+
+    # A different note already at the target is a conflict: no success, no authority receipt.
+    clash = second.model_copy(update={"proposal_id": "meeting-note-clash", "title": "Different"})
+    conflict = apply_meeting_note(
+        clash, actor="note-reviewer", vault_root=vault, write_guard=HEALTHY
+    )
+    assert conflict.status == "conflict" and conflict.authority_receipt is None
+    assert (vault / second.target_path).read_text(encoding="utf-8") == second.render()
+
+
+def test_proposal_links_transcript(vault: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     proposal = _propose(vault)
     assert proposal.transcript_ref == TRANSCRIPT
     for item in proposal.items:
@@ -184,12 +210,35 @@ def test_proposal_links_transcript(vault: Path) -> None:
     # No finalized transcript, no proposal.
     with pytest.raises(MeetingNoteProposalError):
         _propose(vault, finalization_lookup=lambda _meeting: None)
+    # Spans are always verified: a transcript that cannot be read refuses the proposal, so an
+    # out-of-range span such as (999, 999) can never be linked (also when vault_root is omitted).
+    complete = {**RECEIPT, "missing_seqs": []}
+    with pytest.raises(MeetingNoteProposalError):
+        _propose(vault.parent / "elsewhere", finalization_lookup=lambda _meeting: complete)
+    monkeypatch.setattr(note_proposal, "_default_vault_root", lambda: None)
+    with pytest.raises(MeetingNoteProposalError):
+        propose_meeting_note(
+            MEETING,
+            [("decision", "x", [(999, 999)])],
+            finalization_lookup=lambda _meeting: complete,
+            consent_lookup=lambda _meeting: CONSENT,
+        )
+    monkeypatch.setattr(note_proposal, "_default_vault_root", lambda: vault)
+    with pytest.raises(MeetingNoteProposalError):
+        propose_meeting_note(
+            MEETING,
+            [("decision", "x", [(999, 999)])],
+            finalization_lookup=lambda _meeting: complete,
+            consent_lookup=lambda _meeting: CONSENT,
+        )
 
 
 def test_blocked_apply_keeps_proposal(vault: Path) -> None:
     proposal = _propose(vault)
     before = _files(vault)
-    outcome = apply_meeting_note(proposal, actor="rasmus", vault_root=vault, write_guard=BLOCKED)
+    outcome = apply_meeting_note(
+        proposal, actor="note-reviewer", vault_root=vault, write_guard=BLOCKED
+    )
     assert outcome.status == "blocked"
     assert outcome.proposal == proposal
     assert outcome.write_receipt is None and outcome.authority_receipt is None
@@ -199,7 +248,7 @@ def test_blocked_apply_keeps_proposal(vault: Path) -> None:
 
     # The kept proposal applies once writes are allowed again.
     retried = apply_meeting_note(
-        outcome.proposal, actor="rasmus", vault_root=vault, write_guard=HEALTHY
+        outcome.proposal, actor="note-reviewer", vault_root=vault, write_guard=HEALTHY
     )
     assert retried.status == "applied"
     assert (vault / proposal.target_path).is_file()

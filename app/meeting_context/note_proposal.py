@@ -15,7 +15,10 @@ Two steps, kept apart:
   reuses the existing governed write path: a GOV human-decision token
   (``GovernedWriteAdapter.issue_human_decision_token``), WriteGuard, the create-once vault write
   (``write_note_relative``) and the GOV authority receipt. A WriteGuard block happens before any
-  write, so it leaves the proposal unchanged and no partial note.
+  write, so it leaves the proposal unchanged and no partial note. An APPLY reports ``applied``
+  (with an authority receipt) only when the note was actually written; re-applying an already
+  written proposal is ``already_applied`` only if the stored note is byte-identical, and any other
+  file at the target is a ``conflict``.
 
 Commitments stay on their own artifact contract; this module does not create them.
 """
@@ -158,9 +161,10 @@ def _yaml_scalar(value: str) -> str:
 
 @dataclass(frozen=True)
 class ApplyOutcome:
-    """The result of APPLY: ``applied`` with both receipts, or ``blocked`` with the proposal kept."""
+    """The result of APPLY. Only ``applied`` carries an authority receipt; every other status
+    keeps the proposal and records no authority for a write that did not happen."""
 
-    status: Literal["applied", "blocked"]
+    status: Literal["applied", "already_applied", "blocked", "conflict"]
     proposal: MeetingNoteProposal
     write_receipt: WriteReceipt | None = None
     authority_receipt: AuthorityReceipt | None = None
@@ -175,6 +179,12 @@ def _default_finalization(meeting_id: str) -> Mapping[str, Any] | None:
     from app.heimdal.meeting_finalization import latest_receipt
 
     return latest_receipt(meeting_id)
+
+
+def _default_vault_root() -> Path | None:
+    from app.heimdal.meeting_finalization import resolve_vault_root
+
+    return resolve_vault_root()
 
 
 def _default_consent(meeting_id: str) -> Mapping[str, Any] | None:
@@ -198,10 +208,8 @@ def _consent_snapshot(receipt: Mapping[str, Any] | None) -> ConsentSnapshot:
     )
 
 
-def _transcript_seqs(transcript_text: str | None) -> set[int] | None:
-    """Sequence numbers that carry transcript text (``**[seq]** text``), or ``None`` if unread."""
-    if transcript_text is None:
-        return None
+def _transcript_seqs(transcript_text: str) -> set[int]:
+    """Sequence numbers that carry transcript text (``**[seq]** text``)."""
     seqs: set[int] = set()
     for line in transcript_text.splitlines():
         if not line.startswith("**[") or "]** " not in line:
@@ -237,11 +245,12 @@ def propose_meeting_note(
     if not transcript_ref or not state:
         raise MeetingNoteProposalError("the finalization receipt names no transcript artifact")
     missing = {int(seq) for seq in receipt.get("missing_seqs") or ()}
-    transcript_text = None
-    if vault_root is not None:
-        path = Path(vault_root) / transcript_ref
-        transcript_text = path.read_text(encoding="utf-8") if path.is_file() else ""
-    available = _transcript_seqs(transcript_text)
+    root = vault_root if vault_root is not None else _default_vault_root()
+    path = Path(root) / transcript_ref if root is not None else None
+    if path is None or not path.is_file():
+        # Without the finalized transcript the spans cannot be verified: refuse, never guess.
+        raise MeetingNoteProposalError("the finalized transcript cannot be read to verify spans")
+    available = _transcript_seqs(path.read_text(encoding="utf-8"))
 
     built: list[ProposalItem] = []
     for section, text, spans in items:
@@ -249,7 +258,7 @@ def propose_meeting_note(
         for first, last in spans:
             span = TranscriptSpan(transcript_ref=transcript_ref, first_seq=first, last_seq=last)
             covered = set(range(span.first_seq, span.last_seq + 1))
-            if covered & missing or (available is not None and not covered <= available):
+            if covered & missing or not covered <= available:
                 raise MeetingNoteProposalError(
                     f"span {first}-{last} is not on finalized transcript segments"
                 )
@@ -260,7 +269,8 @@ def propose_meeting_note(
 
     proposal_id = f"meeting-note-{uuid.uuid4().hex[:12]}"
     directory = transcript_ref.rsplit("/", 1)[0] if "/" in transcript_ref else ""
-    short = hashlib.sha256(f"{meeting_id}\x00{state}".encode()).hexdigest()[:8]
+    # One target per proposal: two accepted proposals never collide on one create-once path.
+    short = hashlib.sha256(f"{meeting_id}\x00{state}\x00{proposal_id}".encode()).hexdigest()[:12]
     target = f"{directory}/meeting-note-{short}.md" if directory else f"meeting-note-{short}.md"
     return MeetingNoteProposal(
         proposal_id=proposal_id,
@@ -306,10 +316,11 @@ def apply_meeting_note(
         guard.assert_writes_allowed(MEETING_NOTE_APPLY_ACTION)
     except WritesBlockedError as exc:
         return ApplyOutcome(status="blocked", proposal=proposal, blocked_reason=str(exc))
+    content = proposal.render()
     try:
         write_receipt = write_note_relative(
             proposal.target_path,
-            proposal.render(),
+            content,
             vault_root=vault_root,
             action=MEETING_NOTE_APPLY_ACTION,
             write_guard=guard,
@@ -318,6 +329,19 @@ def apply_meeting_note(
         )
     except WritesBlockedError as exc:
         return ApplyOutcome(status="blocked", proposal=proposal, blocked_reason=str(exc))
+    if write_receipt.outcome != "written":
+        existing = Path(vault_root) / proposal.target_path
+        stored = existing.read_text(encoding="utf-8") if existing.is_file() else None
+        if write_receipt.outcome == "already_exists" and stored == content:
+            return ApplyOutcome(
+                status="already_applied", proposal=proposal, write_receipt=write_receipt
+            )
+        return ApplyOutcome(
+            status="conflict",
+            proposal=proposal,
+            write_receipt=write_receipt,
+            blocked_reason=f"the target already holds a different note ({write_receipt.outcome})",
+        )
     authority = _GOVERNED_WRITE_ADAPTER.record_authority_receipt(
         decision_token=token,
         mutation_receipt=cast(Any, write_receipt),
