@@ -149,11 +149,14 @@ class DesktopMeetingSession:
         self._lock = threading.RLock()
         self._buffer = bytearray()
         self._buffer_started_at: datetime | None = None
+        self._last_chunk_at: datetime | None = None
         self._next_seq = 0
         self._turns: list[tuple[int, MeetingTurn]] = []
         self._last_refresh_at: datetime | None = None
         self._closed = False
         self._audio_offset_s = 0.0
+        self._admitted = 0
+        self._timed_cards: set[str] = set()
         # Local-only ASR (D2): the S4 engine binding refuses any non-local provider.
         self._asr = StreamingAsrAdapter(
             asr_engine if asr_engine is not None else resolve_streaming_asr_engine()
@@ -174,6 +177,7 @@ class DesktopMeetingSession:
                 raise MeetingSessionError("the meeting session is closed")
             if self._buffer_started_at is None:
                 self._buffer_started_at = self._clock()
+            self._last_chunk_at = self._clock()
             self._buffer.extend(chunk.pcm)
             while len(self._buffer) >= self._segment_bytes:
                 pcm = bytes(self._buffer[: self._segment_bytes])
@@ -206,6 +210,9 @@ class DesktopMeetingSession:
         offset_s = self._audio_offset_s
         self._audio_offset_s += duration_ms / 1000
         captured_at = self._buffer_started_at or self._clock()
+        # Wall time the segment's last audio arrived (a chunk is delivered once it was read): the
+        # D4 card latency bar is measured from here, so admission and local ASR count against it.
+        audio_ended_at = self._last_chunk_at or self._clock()
         try:
             media_ingress.admit_media_bytes(
                 media,
@@ -224,13 +231,17 @@ class DesktopMeetingSession:
                 desktop_duration_ms=duration_ms,
             )
         except Exception as exc:
+            # The slot is spent even though nothing was admitted, so the ledger's final count
+            # leaves a visible gap: lost audio is never finalized as a complete meeting.
+            self._next_seq = seq + 1
             self._quality.record_fallback(
                 self.session_id, capability="capture", kind="error", error=exc
             )
             raise
         self._next_seq = seq + 1
+        self._admitted += 1
         self._derive(seq, media, offset_s)
-        turn = self._derived_turn(seq)
+        turn = self._derived_turn(seq, audio_ended_at)
         if turn is None:
             # Not derived (ASR failed or produced no speech): no card may rest on this segment.
             return
@@ -274,14 +285,14 @@ class DesktopMeetingSession:
             ],
         )
 
-    def _derived_turn(self, seq: int) -> MeetingTurn | None:
+    def _derived_turn(self, seq: int, audio_ended_at: datetime) -> MeetingTurn | None:
         projection = meeting_projection.build_projection(self.session_id)
         for row in projection["transcript"]:
             if row.get("seq") == seq and row.get("kind") == "segment":
                 text = str(row.get("text") or "").strip()
                 if text:
                     return MeetingTurn(
-                        turn_id=f"{self.session_id}:{seq}", text=text, ended_at=self._clock()
+                        turn_id=f"{self.session_id}:{seq}", text=text, ended_at=audio_ended_at
                     )
         return None
 
@@ -339,9 +350,14 @@ class DesktopMeetingSession:
                     segment_seqs=(last_seq,),
                 )
                 self._board.publish(card)
-                self._quality.record_card_latency(
-                    self.session_id, utterance_ended_at=last_turn.ended_at, card_available_at=now
-                )
+                if card_id not in self._timed_cards:
+                    # One latency observation per card: a reselected card is not a new delivery.
+                    self._timed_cards.add(card_id)
+                    self._quality.record_card_latency(
+                        self.session_id,
+                        utterance_ended_at=last_turn.ended_at,
+                        card_available_at=now,
+                    )
                 published.append(card)
             for card in self._board.cards_for(self.session_id):
                 if card.card_id not in selected_ids and card.topic_moved_on_at is None:
@@ -352,14 +368,21 @@ class DesktopMeetingSession:
 
     @property
     def admitted_segments(self) -> int:
-        return self._next_seq
+        return self._admitted
 
     def close(self) -> int:
-        """Flush, then close the ledger session with its final sequence count."""
+        """Flush, then close the ledger session with its final sequence count.
+
+        The count covers every segment slot, including one whose admission failed, so the
+        finalized transcript marks that audio as missing instead of reading as complete.
+        """
         with self._lock:
             if self._closed:
                 return self._next_seq
-            self.flush()
+            try:
+                self.flush()
+            except Exception:  # noqa: BLE001 - the failed slot is already counted as a gap.
+                logger.warning("desktop meeting final flush failed; the segment is left as a gap")
             meeting_ledger.close_meeting_session(
                 session_id=self.session_id,
                 final_seq_count=self._next_seq,

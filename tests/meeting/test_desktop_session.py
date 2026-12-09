@@ -339,3 +339,55 @@ def test_desktop_derivation_seam_refuses_foreign_segments() -> None:
         session_id=session.session_id, session_seq=0, content_sha256=sha, text="overwrite"
     )
     assert again.text == "Hello."
+
+
+def test_slow_asr_card_is_late_and_counted_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    quality = MeetingQualityRecorder()
+    clock = [datetime.now(timezone.utc) - timedelta(minutes=5)]
+
+    def slow_asr(path_wav: Path, **kwargs: Any) -> dict[str, Any]:
+        clock[0] += timedelta(seconds=25)  # local ASR takes longer than the 20 s card budget
+        return _fixture_asr(path_wav, **kwargs)
+
+    # The local engine binds the ASR seam when the session is built.
+    monkeypatch.setattr(transcribe, "run_asr", slow_asr)
+    session = _session(quality=quality, clock=lambda: clock[0])
+    _say(session, "Orion status?", "Orion again?")
+    card = SIDECAR_BOARD.cards_for(session.session_id)[0]
+    assert (card.available_at - card.utterance_ended_at).total_seconds() >= 25
+    view = read_sidecar_view(session.session_id, host="chat", now=clock[0])
+    assert "late_card" in view.cards[0].stale_reasons
+    snapshot = quality.snapshot()
+    # Reselecting the Orion card on the second turn is not a second delivery.
+    assert snapshot["observations"]["card_latency"] == 1
+    assert snapshot["limit_misses"]["card_latency"] == 1
+
+
+def test_failed_admission_leaves_a_gap(
+    monkeypatch: pytest.MonkeyPatch, transcript_authority
+) -> None:
+    root, binding_id, authorize = transcript_authority
+    from app.heimdal import media_ingress
+
+    real_admit = media_ingress.admit_media_bytes
+    calls = {"n": 0}
+
+    def flaky_admit(*args: Any, **kwargs: Any) -> Any:
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise media_ingress.MediaAdmissionError("ledger write failed")
+        return real_admit(*args, **kwargs)
+
+    monkeypatch.setattr(media_ingress, "admit_media_bytes", flaky_admit)
+    session = _session()
+    _say(session, "First part.")
+    with pytest.raises(media_ingress.MediaAdmissionError):
+        _say(session, "Lost part.")
+    # The capture now reports failure; its listener flushes and closing records the lost slot.
+    session.on_capture_state(_change(session, CaptureState.FAILED))
+    _say(session, "Third part.")
+    assert session.admitted_segments == 2
+    assert session.close() == 3
+    finalized = session.finalize(vault_root=root, vault_binding_id=binding_id, authorize=authorize)
+    assert finalized["receipt"]["completeness"] == "needs_attention"
+    assert finalized["receipt"]["missing_seqs"] == [1]
