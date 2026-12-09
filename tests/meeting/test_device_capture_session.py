@@ -1,0 +1,203 @@
+"""A registered capture device drives a live-assisted meeting on the hub (#6773).
+
+The device routes run through the real app: the S2 gate, the session runner with its ledger,
+cards and governed finalization. Only local ASR and retrieval are stand-ins.
+"""
+
+from __future__ import annotations
+
+import functools
+import io
+import wave
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app.api.app import app
+from app.governance.meeting_capture_gate import notice_sha256
+from app.heimdal import consent_ledger
+from app.meeting_context import capture_controller
+from app.meeting_context.capture_controller import MeetingCaptureController
+from app.meeting_context.desktop_session import DesktopMeetingSession
+from app.meeting_context.notice_acknowledgement import record_notice_acknowledgement
+from app.meeting_context.sidecar_cards import SIDECAR_BOARD
+from app.receipts import meeting_consent_receipts
+from app.write_guard import WriteGuard
+from tests.meeting.test_desktop_session import (  # noqa: F401 - pytest fixtures
+    SEGMENT_SECONDS,
+    _speech,
+    runtime,
+    transcript_authority,
+)
+from tests.meeting.test_meeting_journey import SCRIPT
+
+pytestmark = pytest.mark.not_pg
+
+MAC = "rasmus-mac"
+LOOPBACK = ("127.0.0.1", 50000)
+
+
+def _wav(pcm: bytes, *, rate: int = 16000, channels: int = 1) -> bytes:
+    buffer = io.BytesIO()
+    with wave.open(buffer, "wb") as handle:
+        handle.setnchannels(channels)
+        handle.setsampwidth(2)
+        handle.setframerate(rate)
+        handle.writeframes(pcm)
+    return buffer.getvalue()
+
+
+@pytest.fixture
+def hub(transcript_authority, monkeypatch: pytest.MonkeyPatch):  # noqa: F811
+    root, binding_id, _authorize = transcript_authority
+    consent_ledger.reset_memory_consent_ledger()
+    monkeypatch.setattr(
+        meeting_consent_receipts,
+        "DEFAULT_WRITE_GUARD",
+        WriteGuard(snapshot_fn=lambda: {"state": "healthy"}),
+    )
+    controller = MeetingCaptureController(
+        session_factory=functools.partial(DesktopMeetingSession, segment_seconds=SEGMENT_SECONDS),
+    )
+    monkeypatch.setattr(capture_controller, "MEETING_CAPTURE", controller)
+    yield root, controller, TestClient(app, client=LOOPBACK)
+    consent_ledger.reset_memory_consent_ledger()
+
+
+def _acknowledge() -> None:
+    record_notice_acknowledgement(
+        device_id=MAC, notice_language="sv", notice_sha256=notice_sha256("sv")
+    )
+
+
+def _start(client: TestClient, **body) -> dict:
+    response = client.post(
+        "/api/heimdal/meeting/device/start", json={"device_id": MAC, "source": "teams", **body}
+    )
+    assert response.status_code == 200, response.text
+    return response.json()["capture"]
+
+
+def _post(client: TestClient, meeting_id: str, seq: int, data: bytes, device: str = MAC):
+    return client.post(
+        f"/api/heimdal/meeting/device/{meeting_id}/audio",
+        params={"device_id": device, "seq": seq},
+        content=data,
+        headers={"Content-Type": "audio/wav"},
+    )
+
+
+def _files(root: Path) -> set[str]:
+    return {str(path.relative_to(root)) for path in root.rglob("*") if path.is_file()}
+
+
+def test_device_journey_from_segments_to_transcript(hub) -> None:
+    root, controller, client = hub
+    _acknowledge()
+    started = _start(client, title="Orion weekly")
+    meeting_id = started["meeting_id"]
+    assert started["state"] == "recording" and started["source"] == "teams"
+    assert started["device_id"] == MAC and started["input_source"] == f"Device {MAC}"
+
+    for seq, line in enumerate(SCRIPT, start=1):
+        posted = _post(client, meeting_id, seq, _wav(_speech(line)))
+        assert posted.status_code == 200, posted.text
+        assert posted.json()["outcome"] == "accepted"
+    controller.wait_idle()
+    assert SIDECAR_BOARD.cards_for(meeting_id), "the device's audio produced no cards"
+    assert controller.status()["admitted_segments"] == len(SCRIPT)
+
+    # Pause refuses audio (the device keeps it); resume takes it again.
+    control = {"device_id": MAC}
+    paused = client.post(f"/api/heimdal/meeting/device/{meeting_id}/pause", json=control)
+    assert paused.json()["capture"]["state"] == "paused"
+    refused = _post(client, meeting_id, len(SCRIPT) + 1, _wav(_speech("While paused.")))
+    assert refused.status_code == 409
+    assert refused.json()["detail"]["error"] == "capture_not_recording"
+    client.post(f"/api/heimdal/meeting/device/{meeting_id}/resume", json=control)
+    assert (
+        _post(client, meeting_id, len(SCRIPT) + 1, _wav(_speech("Back again."))).json()["outcome"]
+        == "accepted"
+    )
+
+    # Another device cannot control this meeting.
+    foreign = client.post(
+        f"/api/heimdal/meeting/device/{meeting_id}/stop", json={"device_id": "other-mac"}
+    )
+    assert foreign.status_code == 409
+
+    before = _files(root)
+    stopped = client.post(f"/api/heimdal/meeting/device/{meeting_id}/stop", json=control)
+    assert stopped.status_code == 200, stopped.text
+    capture = stopped.json()["capture"]
+    receipt = capture["finalization"]["receipt"]
+    assert receipt["completeness"] == "complete"
+    assert _files(root) - before == {receipt["artifact_refs"]["transcript"]}
+    assert capture["controls"] == ["start"]
+
+
+def test_start_refused_without_device_acknowledgement(hub) -> None:
+    root, controller, client = hub
+    before = _files(root)
+    response = client.post("/api/heimdal/meeting/device/start", json={"device_id": MAC})
+    assert response.status_code == 403
+    assert "notice_not_acknowledged" in response.json()["detail"]["refusals"]
+    assert controller.status()["active"] is False
+    assert _files(root) == before
+
+    # Acknowledging in the start command itself works once and is then remembered.
+    started = _start(client, notice_language="sv", acknowledged_notice_sha256=notice_sha256("sv"))
+    assert started["state"] == "recording"
+
+
+def test_duplicate_and_missing_segments(hub) -> None:
+    _root, controller, client = hub
+    _acknowledge()
+    meeting_id = _start(client)["meeting_id"]
+    first = _wav(_speech(SCRIPT[0]))
+    assert _post(client, meeting_id, 1, first).json()["outcome"] == "accepted"
+    assert _post(client, meeting_id, 1, first).json()["outcome"] == "duplicate"
+    skipped = _post(client, meeting_id, 4, _wav(_speech(SCRIPT[1]))).json()
+    assert skipped["outcome"] == "accepted" and skipped["gaps"] == [2, 3]
+    controller.wait_idle()
+    assert controller.status()["admitted_segments"] == 2  # the duplicate was not captured twice
+    assert controller.status()["device_gaps"] == [2, 3]
+
+    # Malformed audio is refused with a typed error and captures nothing.
+    assert _post(client, meeting_id, 5, b"not a wav").json()["detail"]["error"] == "segment_not_wav"
+    stereo = _post(client, meeting_id, 5, _wav(b"\0\0\0\0" * 100, channels=2))
+    assert stereo.status_code == 422
+    assert stereo.json()["detail"]["error"] == "segment_format_unsupported"
+    too_long = _post(client, meeting_id, 5, _wav(b"\0\0" * 16000 * 21))
+    assert too_long.json()["detail"]["error"] == "segment_too_long"
+    # Audio for another device's meeting is refused.
+    assert _post(client, meeting_id, 5, first, device="other-mac").status_code == 409
+    client.post(f"/api/heimdal/meeting/device/{meeting_id}/stop", json={"device_id": MAC})
+
+
+def test_device_routes_refuse_public_peers(hub) -> None:
+    _root, controller, _client = hub
+    _acknowledge()
+    public = TestClient(app, client=("203.0.113.7", 50000))
+    for method, path, kwargs in (
+        ("post", "/api/heimdal/meeting/device/start", {"json": {"device_id": MAC}}),
+        ("post", "/api/heimdal/meeting/device/m/audio?device_id=x&seq=1", {"content": b""}),
+        ("post", "/api/heimdal/meeting/device/m/stop", {"json": {"device_id": MAC}}),
+        ("get", "/api/heimdal/meeting/device/notice?device_id=x", {}),
+        (
+            "post",
+            "/api/heimdal/meeting/device/acknowledge",
+            {
+                "json": {
+                    "device_id": MAC,
+                    "notice_language": "sv",
+                    "notice_sha256": notice_sha256("sv"),
+                }
+            },
+        ),
+    ):
+        response = getattr(public, method)(path, **kwargs)
+        assert response.status_code == 403, (path, response.text)
+        assert response.json()["detail"]["error"] == "public_ingress_refused"
+    assert controller.status()["active"] is False

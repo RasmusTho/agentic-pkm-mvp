@@ -634,3 +634,207 @@ def acknowledge_device_notice(
             detail={"error": "notice_acknowledgement_mismatch", "message": str(exc), "trace_id": trace_id},
         ) from exc
     return {"notice_acknowledgement": acknowledgement}
+
+
+# ---------------------------------------------------------------------------
+# Device-driven live meetings (#6773, feature #6772)
+# ---------------------------------------------------------------------------
+
+
+class DeviceMeetingStartRequest(BaseModel):
+    """A capture device starts a live-assisted meeting; the notice is needed only once (#6774)."""
+
+    device_id: str = Field(min_length=1, max_length=200, pattern=r"\S")
+    source: str = Field(default="manual", pattern=r"^(manual|teams)$")
+    title: str = Field(default="", max_length=200)
+    agenda: str = Field(default="", max_length=2000)
+    notice_language: Optional[str] = Field(default=None, pattern=r"^(sv|en)$")
+    acknowledged_notice_sha256: Optional[str] = Field(default=None, max_length=64)
+
+
+class DeviceMeetingControlRequest(BaseModel):
+    device_id: str = Field(min_length=1, max_length=200, pattern=r"\S")
+
+
+def _device_refusal(exc: Exception, trace_id: str) -> HTTPException:
+    from app.heimdal.desktop_capture_start import CaptureStartRefused
+    from app.meeting_context.capture_controller import MeetingCaptureControlError
+
+    if isinstance(exc, CaptureStartRefused):
+        return HTTPException(
+            status_code=403,
+            detail={
+                "error": "capture_start_refused",
+                "refusals": list(exc.decision.refusals),
+                "trace_id": trace_id,
+            },
+        )
+    if isinstance(exc, MeetingCaptureControlError):
+        status = 422 if exc.code.startswith("segment_") else 409
+        return HTTPException(
+            status_code=status,
+            detail={"error": exc.code, "message": str(exc), "trace_id": trace_id},
+        )
+    raise exc
+
+
+def _device_status(status: Dict[str, Any]) -> Dict[str, Any]:
+    from fastapi.encoders import jsonable_encoder
+
+    return {"capture": jsonable_encoder(status)}
+
+
+@router.post("/device/start")
+def start_device_meeting(request: Request, body: DeviceMeetingStartRequest) -> Dict[str, Any]:
+    """Start a live-assisted meeting fed by the device's own audio segments.
+
+    The consent receipt and later the transcript go to the configured meeting vault, which must be
+    the hub's selected vault. A device that never acknowledged the current notice is refused.
+    """
+    from app.api.meeting_capture_authority import compatibility_binding_id
+    from app.meeting_context.capture_controller import MEETING_CAPTURE
+    from app.meeting_context.device_audio import DeviceAudioInput
+
+    trace_id = _trace_id(request)
+    _assert_lan_posture(request, trace_id)
+    try:
+        meeting_root = meeting_finalization.configured_meeting_vault_root()
+    except meeting_finalization.MeetingFinalizationError:
+        meeting_root = None
+    binding_id = compatibility_binding_id(meeting_root) if meeting_root is not None else None
+    if meeting_root is None or binding_id is None:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "error": "meeting_vault_unavailable",
+                "message": "No registered meeting vault is configured on the hub.",
+                "trace_id": trace_id,
+            },
+        )
+    require_compatibility_write_root(request, meeting_root)
+    device_id = body.device_id.strip()
+    try:
+        status = MEETING_CAPTURE.start(
+            explicit_user_start=True,
+            notice_language=body.notice_language,  # type: ignore[arg-type]
+            acknowledged_notice_sha256=body.acknowledged_notice_sha256,
+            title=body.title,
+            agenda=body.agenda,
+            vault_root=meeting_root,
+            vault_binding_id=binding_id,
+            trace_id=trace_id,
+            device_input=DeviceAudioInput(device_id=device_id),
+            source=body.source,
+        )
+    except Exception as exc:  # noqa: BLE001 - mapped to 403/409 or re-raised
+        raise _device_refusal(exc, trace_id) from exc
+    return _device_status(status)
+
+
+@router.post("/device/{session_id}/audio")
+async def post_device_meeting_audio(
+    request: Request, session_id: str, device_id: str, seq: int
+) -> Dict[str, Any]:
+    """One numbered segment of 16 kHz mono 16-bit PCM WAV, at most 20 s.
+
+    A repeated ``seq`` is acknowledged again without being captured twice; skipped numbers are
+    reported as gaps. Audio posted while the meeting is paused or stopped is refused (409).
+    """
+    from app.meeting_context.capture_controller import (
+        MEETING_CAPTURE,
+        MeetingCaptureControlError,
+    )
+    from app.meeting_context.device_audio import (
+        MAX_SEGMENT_BYTES,
+        DeviceSegmentRejected,
+        decode_segment,
+    )
+
+    trace_id = _trace_id(request)
+    _assert_lan_posture(request, trace_id)
+    declared = request.headers.get("content-length")
+    if declared is not None and declared.isdigit() and int(declared) > MAX_SEGMENT_BYTES:
+        raise _device_refusal(
+            MeetingCaptureControlError("segment_too_long", "A segment may be at most 20 seconds."),
+            trace_id,
+        )
+    data = await request.body()
+    try:
+        pcm = decode_segment(data)
+        receipt = MEETING_CAPTURE.push_audio(
+            device_id=device_id.strip(), session_id=session_id, seq=seq, pcm=pcm
+        )
+    except DeviceSegmentRejected as exc:
+        raise _device_refusal(MeetingCaptureControlError(exc.code, str(exc)), trace_id) from exc
+    except Exception as exc:  # noqa: BLE001 - mapped to 409/422 or re-raised
+        raise _device_refusal(exc, trace_id) from exc
+    return receipt
+
+
+def _device_control(
+    request: Request, session_id: str, body: DeviceMeetingControlRequest, command: str
+) -> Dict[str, Any]:
+    from app.meeting_context.capture_controller import MEETING_CAPTURE
+
+    trace_id = _trace_id(request)
+    _assert_lan_posture(request, trace_id)
+    try:
+        MEETING_CAPTURE.device_meeting(device_id=body.device_id.strip(), session_id=session_id)
+        status = getattr(MEETING_CAPTURE, command)()
+    except Exception as exc:  # noqa: BLE001 - mapped to 409 or re-raised
+        raise _device_refusal(exc, trace_id) from exc
+    return _device_status(status)
+
+
+@router.post("/device/{session_id}/pause")
+def pause_device_meeting(
+    request: Request, session_id: str, body: DeviceMeetingControlRequest
+) -> Dict[str, Any]:
+    return _device_control(request, session_id, body, "pause")
+
+
+@router.post("/device/{session_id}/resume")
+def resume_device_meeting(
+    request: Request, session_id: str, body: DeviceMeetingControlRequest
+) -> Dict[str, Any]:
+    return _device_control(request, session_id, body, "resume")
+
+
+@router.post("/device/{session_id}/stop")
+def stop_device_meeting(
+    request: Request, session_id: str, body: DeviceMeetingControlRequest
+) -> Dict[str, Any]:
+    """Stop the meeting, then write its transcript inside a governed, context-bound window.
+
+    Without that authority nothing is written; the meeting stays closed with ``finalize``
+    available on the Companion shell.
+    """
+    from app.api.meeting_capture_authority import governed_authorize
+    from app.meeting_context.capture_controller import MEETING_CAPTURE
+
+    stopped = _device_control(request, session_id, body, "stop")
+    if "finalize" not in stopped["capture"].get("controls", []):
+        return stopped
+    trace_id = _trace_id(request)
+    meeting = MEETING_CAPTURE.device_meeting(
+        device_id=body.device_id.strip(), session_id=session_id
+    )
+    try:
+        authorize = governed_authorize(
+            request,
+            binding_id=meeting.vault_binding_id,
+            action=meeting_finalization.FINALIZATION_WRITE_ACTION,
+            write_class=meeting_finalization.FINALIZATION_WRITE_CLASS,
+        )
+        status = MEETING_CAPTURE.finalize(
+            vault_binding_id=meeting.vault_binding_id, authorize=authorize
+        )
+    except Exception:  # noqa: BLE001 - no governed authority: nothing written, finalize stays
+        logger.warning(
+            "device meeting finalization deferred trace_id=%s binding=%s",
+            trace_id,
+            meeting.vault_binding_id,
+            exc_info=True,
+        )
+        return stopped
+    return _device_status(status)
