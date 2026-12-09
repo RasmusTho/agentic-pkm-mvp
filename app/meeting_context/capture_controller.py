@@ -9,10 +9,11 @@ The controller owns at most one live desktop meeting per process. It joins the S
 - **Processing off the capture lock** (KD-00A90743F170): the capture adapter calls its sink and
   listeners while holding its own lock, so the runner's admission, local ASR and card refresh run
   on one worker thread fed by a queue. Pause and stop then close the device at once.
-- **Stop** stops the capture, waits for the queued audio, closes the ledger session and then
-  finalizes the transcript only inside the host's governed write window (``authorize``). Without
-  that authority the session stays closed and unfinalized, and a later stop with authority
-  finalizes it. The controller never authorizes a write itself.
+- **Stop** stops the capture, waits for the queued audio and closes the ledger session. It needs
+  no write authority and writes nothing to the vault, so the host can always turn the microphone
+  off. **Finalize** then writes the transcript only inside the host's governed write window
+  (``authorize``) for the meeting's own binding; without it nothing is written and finalize stays
+  available. The controller never authorizes a write itself.
 """
 
 from __future__ import annotations
@@ -159,9 +160,11 @@ class _Meeting:
     vault_root: Path
     vault_binding_id: str
     pump: threading.Thread | None = None
+    # Guards ``pump``: the reader thread decides to exit and clears it under this lock, so a
+    # resume either sees the live reader or starts a new one, never neither.
+    pump_lock: threading.Lock = field(default_factory=threading.Lock)
     closed: bool = False
     finalization: dict[str, Any] | None = None
-    history: list[str] = field(default_factory=list)
 
 
 class MeetingCaptureController:
@@ -192,10 +195,12 @@ class MeetingCaptureController:
         capture = meeting.capture.status()
         finalized = meeting.finalization is not None
         controls = list(capture.controls)
-        if meeting.closed and not finalized:
-            controls = ["stop"]  # retry finalization with the host's authority
-        elif finalized:
+        if finalized:
             controls = ["start"]
+        elif meeting.closed:
+            controls = ["finalize"]  # write the transcript with the host's authority
+        elif capture.state is CaptureState.STOPPED:
+            controls = ["stop"]  # the microphone is off; closing the session can be retried
         return {
             "active": not finalized,
             "meeting_id": meeting.session.session_id,
@@ -243,8 +248,9 @@ class MeetingCaptureController:
                 metadata=MeetingMetadata(title=title, agenda=agenda),
                 trace_id=trace_id,
             )
+            audio_input = self._input_factory()
             sink = QueuedSessionSink(session)
-            capture = DesktopAudioCapture(self._input_factory(), sink=sink, vault_root=vault_root)
+            capture = DesktopAudioCapture(audio_input, sink=sink, vault_root=vault_root)
             capture.subscribe(sink.on_capture_state)
             try:
                 capture.start(
@@ -284,12 +290,11 @@ class MeetingCaptureController:
             self._start_pump(meeting)
             return self.status()
 
-    def stop(self, *, vault_binding_id: str | None, authorize: Authorize | None) -> dict[str, Any]:
-        """Stop and close the meeting, then finalize it inside the host's governed window.
+    def stop(self) -> dict[str, Any]:
+        """Stop the microphone, process what was captured and close the ledger session.
 
-        Stopping the microphone never needs write authority. Finalization does: without an
-        ``authorize`` for the meeting's own vault binding the transcript is not written and the
-        status keeps ``stop`` available so the host can finalize later.
+        Needs no write authority and writes nothing to the vault; ``finalize`` writes the
+        transcript. A repeated stop of a closed meeting returns its status unchanged.
         """
         with self._lock:
             meeting = self._meeting
@@ -297,28 +302,47 @@ class MeetingCaptureController:
                 raise MeetingCaptureControlError(
                     "meeting_not_active", "There is no meeting to stop."
                 )
-            if not meeting.closed:
-                state = meeting.capture.status().state
-                if state in (CaptureState.RECORDING, CaptureState.PAUSED, CaptureState.FAILED):
-                    self._control(meeting.capture.stop)
-                if meeting.capture.status().state is not CaptureState.STOPPED:
-                    # The device did not close: never report a stopped meeting while it may record.
-                    raise MeetingCaptureControlError(
-                        "capture_stop_failed",
-                        meeting.capture.status().error or "capture did not stop",
-                    )
-                if meeting.pump is not None:
-                    meeting.pump.join(timeout=5.0)
-                if not meeting.sink.drain():
-                    raise MeetingCaptureControlError(
-                        "meeting_still_processing", "Captured audio is still being transcribed."
-                    )
-                meeting.session.close()
-                meeting.closed = True
+            if meeting.closed:
+                return self.status()
+            state = meeting.capture.status().state
+            if state in (CaptureState.RECORDING, CaptureState.PAUSED, CaptureState.FAILED):
+                self._control(meeting.capture.stop)
+            if meeting.capture.status().state is not CaptureState.STOPPED:
+                # The device did not close: never report a stopped meeting while it may record.
+                raise MeetingCaptureControlError(
+                    "capture_stop_failed",
+                    meeting.capture.status().error or "capture did not stop",
+                )
+            pump = meeting.pump
+            if pump is not None:
+                pump.join(timeout=5.0)
+            if not meeting.sink.drain():
+                raise MeetingCaptureControlError(
+                    "meeting_still_processing", "Captured audio is still being transcribed."
+                )
+            meeting.session.close()
+            meeting.closed = True
+            return self.status()
+
+    def finalize(
+        self, *, vault_binding_id: str | None, authorize: Authorize | None
+    ) -> dict[str, Any]:
+        """Write the closed meeting's transcript inside the host's governed window.
+
+        Only an ``authorize`` for the meeting's own vault binding is accepted; anything else
+        writes nothing and leaves ``finalize`` available.
+        """
+        with self._lock:
+            meeting = self._meeting
+            if meeting is None or meeting.finalization is not None or not meeting.closed:
+                raise MeetingCaptureControlError(
+                    "meeting_not_closed", "Stop the meeting before saving its transcript."
+                )
             if authorize is None or vault_binding_id != meeting.vault_binding_id:
-                status = self.status()
-                status["finalization"] = {"status": "authority_required"}
-                return status
+                raise MeetingCaptureControlError(
+                    "finalization_authority_required",
+                    "Select the meeting's vault to save its transcript.",
+                )
             meeting.finalization = meeting.session.finalize(
                 vault_root=meeting.vault_root,
                 vault_binding_id=meeting.vault_binding_id,
@@ -348,14 +372,30 @@ class MeetingCaptureController:
     def _start_pump(self, meeting: _Meeting) -> None:
         if not self._run_pump:
             return
-        if meeting.pump is not None and meeting.pump.is_alive():
-            return
-        meeting.pump = threading.Thread(
-            target=meeting.capture.run,
-            name=f"meeting-capture-{meeting.session.session_id}",
-            daemon=True,
-        )
-        meeting.pump.start()
+        with meeting.pump_lock:
+            if meeting.pump is not None:
+                return  # the live reader keeps reading after a resume
+            meeting.pump = threading.Thread(
+                target=self._read_while_recording,
+                args=(meeting,),
+                name=f"meeting-capture-{meeting.session.session_id}",
+                daemon=True,
+            )
+            meeting.pump.start()
+
+    @staticmethod
+    def _read_while_recording(meeting: _Meeting) -> None:
+        """Read the device for as long as the meeting records, across pause/resume cycles.
+
+        A read that was in flight across a pause and resume returns nothing (its generation is
+        stale); the loop then reads again rather than leaving a recording meeting unread.
+        """
+        while True:
+            with meeting.pump_lock:
+                if meeting.capture.status().state is not CaptureState.RECORDING:
+                    meeting.pump = None
+                    return
+            meeting.capture.pump(max_chunks=1)
 
     def pump(self, max_chunks: int) -> int:
         """Deliver captured chunks inline (hosts without a pump thread, and tests)."""

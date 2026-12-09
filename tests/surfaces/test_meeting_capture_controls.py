@@ -8,15 +8,19 @@ from __future__ import annotations
 
 import functools
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
 import pytest
 from fastapi import HTTPException
+from fastapi.testclient import TestClient
 from starlette.requests import Request
 
 from app.api.routes import canvas as canvas_routes
+from app.api.app import app
 from app.api.routes import companion as companion_routes
+from app.api.routes import meeting_capture as meeting_capture_routes
 from app.governance.meeting_capture_gate import notice_sha256
 from app.meeting_context import capture_controller
 from app.meeting_context.capture_controller import (
@@ -103,7 +107,7 @@ def _files(root: Path) -> set[str]:
 
 def test_start_requires_notice(host, monkeypatch: pytest.MonkeyPatch) -> None:
     root, _binding_id, controller, device = host
-    shown = companion_routes.read_companion_meeting_capture()
+    shown = meeting_capture_routes.read_meeting_capture()
     assert shown["capture"]["controls"] == ["start"]
     assert shown["notice"]["texts"]["en"]["sha256"] == notice_sha256("en")
     assert "locally" in shown["notice"]["texts"]["en"]["text"]
@@ -138,28 +142,42 @@ def test_start_requires_notice(host, monkeypatch: pytest.MonkeyPatch) -> None:
     assert caught.value.detail["error"] == "meeting_already_active"
 
 
+def _finalize() -> dict[str, Any]:
+    return companion_routes.finalize_companion_meeting_capture(_request())["capture"]
+
+
 def test_controls_and_governed_stop(host) -> None:
     root, _binding_id, controller, device = host
     meeting_id = _start()["meeting_id"]
     assert controller.pump(max_chunks=2) == 2
 
-    paused = companion_routes.pause_companion_meeting_capture()["capture"]
-    assert paused["state"] == "paused" and not device.is_open
-    assert paused["controls"] == ["resume", "stop"]
-    resumed = companion_routes.resume_companion_meeting_capture()["capture"]
-    assert resumed["state"] == "recording" and device.is_open
+    # The microphone commands go through the real app, carrying a scoped selection carrier
+    # as the shell proxy does: no vault-mutation seal can refuse them.
+    client = TestClient(app)
+    carrier = {"X-Active-Context-Session": "stale-or-foreign-selection"}
+    paused = client.post("/api/companion/meeting-capture/pause", headers=carrier)
+    assert paused.status_code == 200, paused.text
+    assert paused.json()["capture"]["state"] == "paused" and not device.is_open
+    assert paused.json()["capture"]["controls"] == ["resume", "stop"]
+    resumed = client.post("/api/companion/meeting-capture/resume", headers=carrier).json()
+    assert resumed["capture"]["state"] == "recording" and device.is_open
     assert controller.pump(max_chunks=1) == 1
     controller.wait_idle()
     assert SIDECAR_BOARD.cards_for(meeting_id)
 
     before = _files(root)
-    stopped = companion_routes.stop_companion_meeting_capture(_request())["capture"]
-    assert stopped["state"] == "stopped" and not device.is_open
-    assert stopped["closed"] is True and stopped["active"] is False
-    receipt = stopped["finalization"]["receipt"]
+    stopped = client.post("/api/companion/meeting-capture/stop", headers=carrier)
+    assert stopped.status_code == 200, stopped.text
+    capture = stopped.json()["capture"]
+    assert capture["state"] == "stopped" and not device.is_open
+    assert capture["closed"] is True and capture["controls"] == ["finalize"]
+    assert _files(root) == before  # stopping writes nothing
+
+    finalized = _finalize()
+    receipt = finalized["finalization"]["receipt"]
     assert receipt["completeness"] == "complete"
     assert _files(root) - before == {receipt["artifact_refs"]["transcript"]}
-    assert stopped["controls"] == ["start"]
+    assert finalized["active"] is False and finalized["controls"] == ["start"]
 
 
 def test_stop_without_authority_writes_nothing(host, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -167,31 +185,36 @@ def test_stop_without_authority_writes_nothing(host, monkeypatch: pytest.MonkeyP
     _start()
     assert controller.pump(max_chunks=1) == 1
     before = _files(root)
+    # A meeting cannot be finalized while it records.
+    with pytest.raises(HTTPException) as caught:
+        _finalize()
+    assert caught.value.detail["error"] == "meeting_not_closed"
 
-    # No vault selected on the shell: the microphone stops, but nothing is written.
+    stopped = meeting_capture_routes.stop_meeting_capture()["capture"]
+    assert stopped["state"] == "stopped" and not device.is_open
+
+    # No vault selected on the shell: nothing is written and finalize stays available.
     picker = companion_routes.VaultSelectionRequiredResponse.model_construct()
     with monkeypatch.context() as unselected:
         unselected.setattr(
             companion_routes, "_active_companion_vault_root_or_picker", lambda **_: picker
         )
-        stopped = companion_routes.stop_companion_meeting_capture(_request())["capture"]
-    assert stopped["state"] == "stopped" and not device.is_open
-    assert stopped["finalization"] == {"status": "authority_required"}
-    assert stopped["controls"] == ["stop"]
-    assert _files(root) == before
-
+        with pytest.raises(HTTPException) as caught:
+            _finalize()
+    assert caught.value.detail["error"] == "finalization_authority_required"
     # Another vault's authority does not finalize this meeting either.
     with monkeypatch.context() as other:
         other.setattr(
             companion_routes, "_active_companion_vault_root_or_picker", lambda **_: root.parent
         )
-        assert companion_routes.stop_companion_meeting_capture(_request())["capture"][
-            "finalization"
-        ] == {"status": "authority_required"}
+        with pytest.raises(HTTPException) as caught:
+            _finalize()
+    assert caught.value.detail["error"] == "finalization_authority_required"
     assert _files(root) == before
+    assert controller.status()["controls"] == ["finalize"]
 
-    # With the meeting's own vault selected, a later stop finalizes it.
-    finalized = companion_routes.stop_companion_meeting_capture(_request())["capture"]
+    # With the meeting's own vault selected, finalize writes the transcript.
+    finalized = _finalize()
     assert finalized["finalization"]["receipt"]["completeness"] == "complete"
 
 
@@ -209,23 +232,79 @@ def test_chat_shows_capture_state(host) -> None:
 
 
 def test_processing_never_holds_the_capture_lock(host, monkeypatch: pytest.MonkeyPatch) -> None:
-    """KD-00A90743F170: slow ASR must not delay pause or keep the microphone open."""
+    """KD-00A90743F170: slow ASR must not delay delivery or pause, or keep the microphone open."""
     _root, _binding_id, controller, device = host
     release = threading.Event()
     real_call = DesktopMeetingSession.__call__
 
-    def slow_call(self: DesktopMeetingSession, chunk: Any) -> None:
-        release.wait(timeout=10)
+    def blocked_call(self: DesktopMeetingSession, chunk: Any) -> None:
+        release.wait()  # no timeout: the session stays busy until the test releases it
         real_call(self, chunk)
 
-    monkeypatch.setattr(DesktopMeetingSession, "__call__", slow_call)
+    monkeypatch.setattr(DesktopMeetingSession, "__call__", blocked_call)
     _start()
-    assert controller.pump(max_chunks=1) == 1  # returns while the session is still busy
-    paused = companion_routes.pause_companion_meeting_capture()["capture"]
-    assert paused["state"] == "paused" and not device.is_open
-    release.set()
+    outcome: dict[str, Any] = {}
+
+    def capture_and_pause() -> None:
+        outcome["delivered"] = controller.pump(max_chunks=1)
+        outcome["paused"] = meeting_capture_routes.pause_meeting_capture()["capture"]
+
+    worker = threading.Thread(target=capture_and_pause, daemon=True)
+    worker.start()
+    worker.join(timeout=2)
+    try:
+        assert not worker.is_alive(), "capture or pause waited for session processing"
+        assert not release.is_set()
+        assert outcome["delivered"] == 1
+        assert outcome["paused"]["state"] == "paused" and not device.is_open
+    finally:
+        release.set()
     controller.wait_idle()
     assert controller.status()["admitted_segments"] == 1
+
+
+class _LateDevice:
+    """A device whose blocking read returns only after a pause has already closed it."""
+
+    source_name = "Late microphone"
+
+    def __init__(self) -> None:
+        self.is_open = False
+        self.reads_while_open = 0
+
+    def open(self) -> None:
+        self.is_open = True
+
+    def read(self) -> bytes:
+        time.sleep(0.15)
+        if self.is_open:
+            self.reads_while_open += 1
+        return _speech("Orion status?")
+
+    def close(self) -> None:
+        self.is_open = False
+
+
+def test_reader_survives_pause_and_resume(host, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A read in flight across pause→resume must not leave a recording meeting unread."""
+    _root, _binding_id, _controller, _device = host
+    device = _LateDevice()
+    controller = MeetingCaptureController(
+        input_factory=lambda: device,
+        session_factory=functools.partial(DesktopMeetingSession, segment_seconds=SEGMENT_SECONDS),
+        run_pump=True,
+    )
+    monkeypatch.setattr(capture_controller, "MEETING_CAPTURE", controller)
+    _start()
+    time.sleep(0.05)  # the reader is now blocked in its first read
+    meeting_capture_routes.pause_meeting_capture()
+    meeting_capture_routes.resume_meeting_capture()
+    reads_after_resume = device.reads_while_open
+    time.sleep(0.8)
+    assert controller.status()["state"] == "recording"
+    assert device.reads_while_open > reads_after_resume + 2, "nobody reads the open microphone"
+    meeting_capture_routes.stop_meeting_capture()
+    assert not device.is_open
 
 
 def test_shell_controls_view() -> None:
@@ -233,7 +312,7 @@ def test_shell_controls_view() -> None:
     script = meeting_capture_controls_script()
     assert 'data-testid="meeting-capture-notice"' in markup
     assert 'data-testid="meeting-capture-acknowledge"' in markup
-    for command in ("start", "pause", "resume", "stop"):
+    for command in ("start", "pause", "resume", "stop", "finalize"):
         assert MEETING_CAPTURE_CONTROL_PATH_PATTERN.fullmatch(
             f"/api/companion/meeting-capture/{command}"
         )
@@ -251,6 +330,6 @@ def test_shell_proxies_only_the_capture_commands() -> None:
 
     handler_cls = make_handler(client=_Client(), api_base_url="http://runtime")
     assert handler_cls.route_allowed("GET", "/api/companion/meeting-capture")
-    for command in ("start", "pause", "resume", "stop"):
+    for command in ("start", "pause", "resume", "stop", "finalize"):
         assert handler_cls.route_allowed("POST", f"/api/companion/meeting-capture/{command}")
-    assert not handler_cls.route_allowed("POST", "/api/companion/meeting-capture/finalize")
+    assert not handler_cls.route_allowed("POST", "/api/companion/meeting-capture/delete")

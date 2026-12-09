@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import sys
 import threading
+import time
 from pathlib import Path
 from uuid import uuid4
 
@@ -333,6 +334,9 @@ def test_ffmpeg_stderr_is_drained() -> None:
         reader.start()
         reader.join(timeout=10)
         assert read and len(read[0]) == 16_000, "audio stalled behind a full stderr pipe"
+        deadline = time.monotonic() + 5
+        while "dropped frame 19999" not in live.stderr_tail and time.monotonic() < deadline:
+            time.sleep(0.05)  # the drain thread may still be catching up
         assert "dropped frame 19999" in live.stderr_tail
         assert live.stderr_tail.count("\n") <= 20  # only a bounded tail is kept
     finally:

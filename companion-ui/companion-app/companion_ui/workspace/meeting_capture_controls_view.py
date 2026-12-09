@@ -15,7 +15,7 @@ import re
 
 MEETING_CAPTURE_ENDPOINT = "/api/companion/meeting-capture"
 MEETING_CAPTURE_CONTROL_PATH_PATTERN = re.compile(
-    r"^/api/companion/meeting-capture/(?:start|pause|resume|stop)$"
+    r"^/api/companion/meeting-capture/(?:start|pause|resume|stop|finalize)$"
 )
 #: How often the card re-reads the capture state while it is open.
 MEETING_CAPTURE_REFRESH_MS = 3000
@@ -52,6 +52,7 @@ def meeting_capture_controls_markup() -> str:
               <button type="button" data-command="pause" hidden>Pause</button>
               <button type="button" data-command="resume" hidden>Resume</button>
               <button type="button" data-command="stop" hidden>Stop</button>
+              <button type="button" data-command="finalize" hidden>Save transcript</button>
             </div>
             <a class="meeting-capture-sidecar" data-testid="meeting-capture-sidecar" hidden>Open the meeting sidecar</a>
           </div>
@@ -108,8 +109,8 @@ def meeting_capture_controls_script() -> str:
     function describe(capture) {{
       var text = capture.active ? 'Meeting ' + (capture.title || '(untitled)') + ': ' + capture.state : 'No meeting running.';
       if (capture.input_source && capture.active) {{ text += ' · ' + capture.input_source; }}
-      if (capture.finalization && capture.finalization.status === 'authority_required') {{
-        text += ' · Stopped. Select the meeting vault and press Stop again to save the transcript.';
+      if (capture.closed && !capture.finalization) {{
+        text += ' · Stopped. Select the meeting vault and save the transcript.';
       }} else if (capture.finalization && capture.finalization.receipt) {{
         text += ' · Transcript saved.';
       }}
@@ -163,6 +164,10 @@ def meeting_capture_controls_script() -> str:
       }}).then(function(body) {{
         busy = false;
         render(body.capture);
+        // Stopping never writes; saving the transcript is the separate governed step.
+        if (name === 'stop' && (body.capture.controls || []).indexOf('finalize') >= 0) {{
+          return command('finalize');
+        }}
       }}).catch(function(error) {{
         busy = false;
         setState(error.message, 'danger');
