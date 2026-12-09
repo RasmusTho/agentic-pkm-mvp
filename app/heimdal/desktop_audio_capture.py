@@ -318,11 +318,11 @@ class DesktopAudioCapture:
         self._transition(CaptureState.RECORDING, reason=reason)
 
     def _close_input(self, *, reason: str) -> bool:
-        """Close the input; on failure the session is ``failed`` (never paused/stopped while live)."""
+        """Close the input; on failure the session is ``failed`` (never paused/stopped while live).
+
+        A failed session keeps its ``stop`` control until a close actually succeeds.
+        """
         self._generation += 1
-        if self._state is CaptureState.FAILED and reason == "stop":
-            self._safe_close()
-            return True
         try:
             self._input.close()
         except Exception as exc:  # noqa: BLE001
@@ -440,7 +440,7 @@ class FfmpegAudioInput:
         return bytes(buffer)
 
     def close(self) -> None:
-        process, self._process = self._process, None
+        process = self._process
         if process is None:
             return
         if process.poll() is None:
@@ -449,7 +449,12 @@ class FfmpegAudioInput:
                 process.wait(timeout=2.0)
             except subprocess.TimeoutExpired:
                 process.kill()
-                process.wait(timeout=2.0)
+                try:
+                    process.wait(timeout=2.0)
+                except subprocess.TimeoutExpired as exc:
+                    # Keep the handle: the process may still be capturing, so a later close retries.
+                    raise AudioInputError("local audio capture process did not exit") from exc
+        self._process = None
         for stream in (process.stdout, process.stderr):
             if stream is not None:
                 stream.close()

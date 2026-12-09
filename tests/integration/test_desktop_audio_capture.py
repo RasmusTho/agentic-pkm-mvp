@@ -253,14 +253,24 @@ def test_capture_failure_reports_not_recording(runtime: Path) -> None:
 
     # A close that fails on pause reports failed, never paused while the device may run.
     class StuckInput(FakeAudioInput):
+        stuck = True
+
         def close(self) -> None:
-            raise OSError("cannot release device")
+            if self.stuck:
+                raise OSError("cannot release device")
+            super().close()
 
     device = StuckInput()
     capture, _ = _capture(device, runtime)
     capture.start(_request())
     status = capture.pause()
     assert status.state is CaptureState.FAILED and status.recording is False
+    # Stop cannot report stopped while the input is still open: it stays failed with stop offered.
+    status = capture.stop()
+    assert status.state is CaptureState.FAILED and status.controls == ("stop",)
+    assert status.error == "OSError: cannot release device"
+    device.stuck = False
+    assert capture.stop().state is CaptureState.STOPPED
 
 
 def _stand_in(script: str) -> list[str]:
