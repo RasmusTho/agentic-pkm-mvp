@@ -23,6 +23,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict
 
+from app.meeting_context.note_review import NoteAcceptRequest, NoteProposalRequest
 from app.meeting_context.sidecar_cards import MeetingQuestionRequest
 
 from app.services.artifact_identity import resolve_note_artifact_identity
@@ -44,6 +45,7 @@ from app.api.routes.vault_resolution import (
 )
 from app.api.compatibility_mutation import (
     require_compatibility_write_root,
+    require_compatibility_write_target,
     seal_vault_mutation,
 )
 from app.reasoning.facade import ReasoningModeFacade, get_reasoning_mode_facade
@@ -437,6 +439,77 @@ def ask_meeting_sidecar_question(
         "view": jsonable_encoder(view),
         "message": {"role": "assistant", "read_only": True, "text": render_chat_text(view)},
     }
+
+
+def _note_review_error(exc: Exception) -> HTTPException:
+    from app.meeting_context.note_proposal import MeetingNoteProposalError, UnknownNoteProposalError
+
+    if isinstance(exc, UnknownNoteProposalError):
+        return HTTPException(status_code=404, detail={"error": "note_proposal_not_found"})
+    if isinstance(exc, MeetingNoteProposalError):
+        return HTTPException(
+            status_code=409, detail={"error": "note_proposal_refused", "message": str(exc)}
+        )
+    raise exc
+
+
+def _chat_session_vault_root(session_id: str) -> Path:
+    """The vault the open canvas Chat session is pinned to (never a process-global root)."""
+
+    _require_canvas()
+    session = _sessions.get(session_id)
+    if session is None:
+        raise HTTPException(status_code=404, detail="Canvas session not found")
+    return _session_vault_root(session)
+
+
+@router.get("/sessions/{session_id}/meeting-sidecar/{meeting_id}/note-draft")
+def read_meeting_note_draft(session_id: str, meeting_id: str) -> dict[str, Any]:
+    """Editable post-meeting note draft in an open canvas Chat session (#6764). Writes nothing."""
+
+    from app.meeting_context.note_review import read_note_draft
+
+    vault_root = _chat_session_vault_root(session_id)
+    try:
+        return read_note_draft(meeting_id, vault_root=vault_root)
+    except Exception as exc:  # noqa: BLE001 - mapped to 404/409 or re-raised
+        raise _note_review_error(exc) from exc
+
+
+@router.post("/sessions/{session_id}/meeting-sidecar/{meeting_id}/note-proposals")
+def create_meeting_note_proposal(
+    session_id: str, meeting_id: str, req: NoteProposalRequest
+) -> dict[str, Any]:
+    """Build a transcript-verified note proposal from Chat (#6764). Writes nothing."""
+
+    from app.meeting_context.note_review import create_note_proposal
+
+    vault_root = _chat_session_vault_root(session_id)
+    try:
+        payload = create_note_proposal(meeting_id, req, vault_root=vault_root)
+    except Exception as exc:  # noqa: BLE001 - mapped to 404/409 or re-raised
+        raise _note_review_error(exc) from exc
+    payload["message"] = {"role": "assistant", "read_only": True, "text": payload["preview"]}
+    return payload
+
+
+@router.post("/sessions/{session_id}/meeting-sidecar/{meeting_id}/note-proposals/{proposal_id}/accept")
+def accept_meeting_note_proposal(
+    session_id: str, meeting_id: str, proposal_id: str, req: NoteAcceptRequest, request: Request
+) -> dict[str, Any]:
+    """The user's explicit acceptance from Chat: APPLY the stored proposal by id (#6764)."""
+
+    from app.meeting_context.note_review import accept_note_proposal, stored_target
+
+    vault_root = _chat_session_vault_root(session_id)
+    try:
+        target = stored_target(meeting_id, proposal_id)
+        require_compatibility_write_target(request, vault_root / target)
+        return accept_note_proposal(meeting_id, proposal_id, req, vault_root=vault_root)
+    except HTTPException:
+        raise
+    except Exception as exc:  # noqa: BLE001 - mapped to 404/409 or re-raised
+        raise _note_review_error(exc) from exc
 
 
 @router.post("/sessions/{session_id}/edits", response_model=EditResponse)
