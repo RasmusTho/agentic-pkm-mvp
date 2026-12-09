@@ -109,6 +109,7 @@ def meeting_capture_controls_script() -> str:
     var editAgenda = root.querySelector('[data-testid="meeting-capture-edit-agenda"]');
     var acknowledged = false;
     var shownMeeting = null;
+    var shownNoticeSha = null;  // the hash of the text on screen; only this is ever acknowledged
     var buttons = root.querySelectorAll('[data-command]');
     var notices = {{}};
     var timer = null;
@@ -126,6 +127,7 @@ def meeting_capture_controls_script() -> str:
     function showNotice() {{
       var shown = notices[language.value];
       notice.textContent = shown ? shown.text : '';
+      shownNoticeSha = shown ? shown.sha256 : null;
       resetAcknowledgement();
     }}
     function describe(capture) {{
@@ -179,10 +181,11 @@ def meeting_capture_controls_script() -> str:
         if (!response.ok) {{ return refusal(response); }}
         return response.json();
       }}).then(function(body) {{
-        var first = !Object.keys(notices).length;
         notices = body.notice.texts || {{}};
         acknowledged = !!body.notice_acknowledgement;
-        if (first) {{ showNotice(); }}
+        var current = notices[language.value];
+        // First load, or the notice text changed: show the new text and ask again.
+        if (!current || current.sha256 !== shownNoticeSha) {{ showNotice(); }}
         render(body.capture);
       }}).catch(function(error) {{ setState(error.message, 'danger'); }});
     }}
@@ -215,10 +218,9 @@ def meeting_capture_controls_script() -> str:
       event.preventDefault();
       var payload = {{explicit_user_start: true, title: title.value, agenda: agenda.value}};
       if (!acknowledged) {{
-        var shown = notices[language.value];
-        if (!ack.checked || !shown) {{ return; }}
+        if (!ack.checked || !shownNoticeSha) {{ return; }}
         payload.notice_language = language.value;
-        payload.acknowledged_notice_sha256 = shown.sha256;
+        payload.acknowledged_notice_sha256 = shownNoticeSha;
         resetAcknowledgement();  // spent on this start, whether it succeeds or not
       }}
       command('start', payload);

@@ -378,3 +378,24 @@ def test_shell_one_click_start_after_acknowledgement(host) -> None:
     assert "noticeBlock.hidden = acknowledged;" in script
     assert "acknowledged = !!body.notice_acknowledgement;" in script
     assert "command('metadata'" in script
+
+
+def test_capture_state_stays_readable_when_the_ledger_fails(
+    host, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review P1: a consent-ledger error never hides the running meeting's stop control."""
+    _root, _binding_id, controller, _device = host
+    _start()
+
+    def ledger_down() -> None:
+        raise RuntimeError("consent ledger unavailable")
+
+    monkeypatch.setattr(controller, "notice_acknowledgement", ledger_down)
+    shown = meeting_capture_routes.read_meeting_capture()
+    assert "stop" in shown["capture"]["controls"]
+    assert shown["notice_acknowledgement"] is None
+    meeting_capture_routes.stop_meeting_capture()
+    script = meeting_capture_controls_script()
+    # Only the hash of the text on screen is ever sent, and a changed text is shown again.
+    assert "payload.acknowledged_notice_sha256 = shownNoticeSha;" in script
+    assert "current.sha256 !== shownNoticeSha" in script

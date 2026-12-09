@@ -149,3 +149,33 @@ def test_metadata_optional_and_editable(controller) -> None:
     after = host.update_metadata(title="", agenda="decided: ship")
     assert after["title"].startswith("Möte ") and after["agenda"] == "decided: ship"
     assert host.meeting_title("another-meeting") is None
+
+
+def test_ledger_failure_opens_no_microphone(controller, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Review P1: the acknowledgement is recorded before the input opens, so a ledger failure
+    leaves nothing recording and the next start still works."""
+    from app.meeting_context import capture_controller as controller_module
+
+    host, root, binding_id = controller
+    opened: list[FixtureAudioInput] = []
+
+    def fixture_input() -> FixtureAudioInput:
+        opened.append(FixtureAudioInput(SCRIPT))
+        return opened[-1]
+
+    host._input_factory = fixture_input
+
+    def ledger_down(**_kwargs):
+        raise RuntimeError("consent ledger unavailable")
+
+    monkeypatch.setattr(controller_module, "record_notice_acknowledgement", ledger_down)
+    with pytest.raises(RuntimeError):
+        _start(
+            host,
+            root,
+            binding_id,
+            notice_language="en",
+            acknowledged_notice_sha256=notice_sha256("en"),
+        )
+    assert not any(device.is_open for device in opened)
+    assert host.status()["active"] is False

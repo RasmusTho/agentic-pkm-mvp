@@ -52,6 +52,7 @@ from app.heimdal.desktop_audio_capture import (
 )
 from app.meeting_context.desktop_session import DesktopMeetingSession, MeetingMetadata
 from app.meeting_context.notice_acknowledgement import (
+    NoticeAcknowledgementMismatch,
     current_notice_acknowledgement,
     record_notice_acknowledgement,
 )
@@ -274,7 +275,8 @@ class MeetingCaptureController:
         """Start a meeting behind the S2 gate. ``CaptureStartRefused`` propagates unchanged.
 
         Without a hash in the command, the device's recorded acknowledgement of the current notice
-        is used; a hash in the command that passes the gate is recorded for the device.
+        is used; a hash in the command that matches the current notice is recorded for the device
+        before the microphone opens.
         """
         with self._lock:
             if self.is_active():
@@ -283,8 +285,19 @@ class MeetingCaptureController:
                 )
             session_id = str(uuid.uuid4())
             device_id = self._device_id()
-            acknowledged_now = bool(acknowledged_notice_sha256)
-            if not acknowledged_now:
+            if acknowledged_notice_sha256:
+                # Record the acknowledgement before anything opens, so a ledger failure leaves no
+                # microphone running. A stale or altered hash is not recorded; the gate refuses it.
+                if explicit_user_start is True and notice_language is not None:
+                    try:
+                        record_notice_acknowledgement(
+                            device_id=device_id,
+                            notice_language=notice_language,
+                            notice_sha256=acknowledged_notice_sha256,
+                        )
+                    except NoticeAcknowledgementMismatch:
+                        pass
+            else:
                 recorded = current_notice_acknowledgement(device_id)
                 if recorded is not None:
                     notice_language = recorded["notice_language"]
@@ -316,13 +329,6 @@ class MeetingCaptureController:
             except BaseException:
                 sink.drain(timeout=5.0)
                 raise
-            if acknowledged_now and acknowledged_notice_sha256:
-                # The gate accepted this hash, so it is the current notice text.
-                record_notice_acknowledgement(
-                    device_id=device_id,
-                    notice_language=language,
-                    notice_sha256=acknowledged_notice_sha256,
-                )
             meeting = _Meeting(
                 session=session,
                 capture=capture,

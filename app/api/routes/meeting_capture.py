@@ -10,6 +10,7 @@ selection, handoff or registry refusal can never keep a microphone recording. St
 
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 from fastapi import APIRouter, HTTPException
@@ -21,6 +22,8 @@ from app.meeting_context.capture_controller import (
     MeetingMetadataUpdate,
     notice_payload,
 )
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/companion/meeting-capture", tags=["companion"])
 
@@ -40,10 +43,16 @@ def _run(command: str) -> dict[str, Any]:
 def read_meeting_capture() -> dict[str, Any]:
     """The capture state, the notice and whether this device has already acknowledged it."""
     controller = capture_controller.MEETING_CAPTURE
+    capture = jsonable_encoder(controller.status())
+    try:
+        acknowledgement = controller.notice_acknowledgement()
+    except Exception:  # noqa: BLE001 - the capture state (and its stop) must stay readable
+        logger.warning("meeting notice acknowledgement could not be read", exc_info=True)
+        acknowledgement = None
     return {
-        "capture": jsonable_encoder(controller.status()),
+        "capture": capture,
         "notice": notice_payload(),
-        "notice_acknowledgement": controller.notice_acknowledgement(),
+        "notice_acknowledgement": acknowledgement,
     }
 
 
