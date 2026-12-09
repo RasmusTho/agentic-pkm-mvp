@@ -236,10 +236,11 @@ Implementation tasks (one task file per slice in this directory):
 - #6705 `CAPTURE_DESKTOP_AUDIO_SESSION` (desktop audio adapter `app/heimdal/desktop_audio_capture.py`: starts only through the #6702 start command, closes the input on pause/stop before the state changes, exposes state, input source and controls to the surface, and reports any device or sink failure as not recording)
 - #6706 `ASSEMBLE_MEETING_CONTEXT_BUNDLE` (meeting profile over production retrieval implemented in `app/meeting_context/context_bundle.py`)
 - #6707 `OBSERVE_MEETING_CONTEXT_QUALITY` (timing and fallback metrics implemented in `app/observability/meeting_quality.py`)
-- #6708 `SURFACE_PRIVATE_SIDECAR_CARDS` (blocked)
-- #6709 `ANSWER_DIRECT_MEETING_QUESTIONS` (blocked)
-- #6710 `PROPOSE_POST_MEETING_NOTE` (blocked)
-- #6711 `ASSESS_MEETING_ARTIFACT_RETENTION` (blocked)
+- #6708 `SURFACE_PRIVATE_SIDECAR_CARDS` (private read-only card view in `app/meeting_context/sidecar_cards.py`, read by the Companion shell and an open canvas Chat session)
+- #6709 `ANSWER_DIRECT_MEETING_QUESTIONS` (sourced read-only answers in `app/meeting_context/direct_question.py`; asked from either sidecar host since #6763)
+- #6710 `PROPOSE_POST_MEETING_NOTE` (transcript-linked proposal and governed APPLY in `app/meeting_context/note_proposal.py`; reviewed and accepted from either host by proposal id since #6764)
+- #6711 `ASSESS_MEETING_ARTIFACT_RETENTION` (assess-and-mark only, in `app/retention/meeting_artifacts.py`)
+- #6768 desktop session runner (`app/meeting_context/desktop_session.py`): admits captured audio as desktop segments shorter than 20 s, transcribes each with the local-only S4 adapter and records it through `meeting_projection.record_desktop_derivation`, refreshes the meeting bundle and publishes source-linked cards on new turns, then closes the session and finalizes the transcript inside a host-authorized governed write window. `tests/meeting/test_meeting_journey.py` runs the fixture-audio journey from capture through note acceptance. Host start/pause/stop controls are not wired yet, so there is no live run from a sidecar host.
 
 Retention reclaim (deletion) is not filed. The external prerequisite `SHARED_RETENTION_POLICY_PROFILE`
 (R0) is tracked by #6713 (children #6714-#6718; see `docs/SHARED_RETENTION_POLICY_PROFILE/README.md`)

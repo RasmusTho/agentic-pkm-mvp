@@ -81,7 +81,7 @@ def vault(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
     monkeypatch.setattr(note_proposal, "_default_vault_root", lambda: root)
     monkeypatch.setattr(meeting_finalization, "latest_receipt", lambda _meeting, **_: RECEIPT)
     monkeypatch.setattr(
-        meeting_consent_receipts, "get_meeting_consent_receipt", lambda _meeting, *_: CONSENT
+        meeting_consent_receipts, "get_meeting_consent_receipt", lambda _meeting, *_, **__: CONSENT
     )
     monkeypatch.setattr(
         note_proposal, "DEFAULT_WRITE_GUARD", WriteGuard(snapshot_fn=lambda: {"state": "healthy"})
