@@ -3964,3 +3964,20 @@ def test_meeting_capture_gate_has_ci_owner() -> None:
     assert selection.full_suite is False
     assert selection.unowned_paths == ()
     assert "tests/governance/test_meeting_capture_start_gate.py" in selection.targets
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "app/heimdal/desktop_audio_capture.py",
+        "app/heimdal/desktop_capture_start.py",
+        "app/receipts/meeting_consent_receipts.py",
+    ],
+)
+def test_desktop_capture_paths_select_capture_tests(path: str) -> None:
+    selection = select_tests([path])
+
+    assert selection.full_suite is False
+    assert selection.unowned_paths == ()
+    assert "tests/integration/test_desktop_audio_capture.py" in selection.targets
+    assert "tests/governance/test_meeting_capture_start_gate.py" in selection.targets

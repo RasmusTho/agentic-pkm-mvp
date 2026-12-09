@@ -1417,15 +1417,24 @@ SUBSYSTEMS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
         ("tests/retention",),
     ),
     (
-        # Read-only meeting-context capability (#6701) and meeting bundle profile (#6706).
+        # Read-only meeting-context capability (#6701), meeting bundle profile (#6706), capture
+        # start gate (#6702) and desktop audio capture adapter (#6705).
         "meeting_context",
         (
             "app/meeting_context/",
             "app/governance/meeting_capture_gate.py",
+            "app/heimdal/desktop_capture_start.py",
+            "app/heimdal/desktop_audio_capture.py",
+            "app/receipts/meeting_consent_receipts.py",
             "tests/capabilities/",
             "tests/context/",
         ),
-        ("tests/capabilities", "tests/context", "tests/governance/test_meeting_capture_start_gate.py"),
+        (
+            "tests/capabilities",
+            "tests/context",
+            "tests/governance/test_meeting_capture_start_gate.py",
+            "tests/integration/test_desktop_audio_capture.py",
+        ),
     ),
     (
         "ops",

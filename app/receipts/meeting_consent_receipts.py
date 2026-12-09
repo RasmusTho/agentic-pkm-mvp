@@ -7,12 +7,20 @@ live in the selected vault at
 following ``app.receipts.revisit_dismissal_log``: dated append-only shards,
 an exclusive append lock, and idempotency by ``session_id`` (a replay returns
 the stored receipt and never writes a second one).
+
+Durability: the appended line is flushed and fsynced, and a newly created shard
+also fsyncs its directory entry, before the append returns, so capture can never
+start ahead of its acknowledgement on disk. A replay whose identity fields
+(device, notice version/language/hash, provider disclosures) differ from the
+stored receipt is refused with :class:`MeetingConsentReceiptConflictError`: one
+session's receipt never authorizes a different device or notice.
 """
 
 from __future__ import annotations
 
 import fcntl
 import json
+import os
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -44,6 +52,36 @@ class MeetingConsentReceipt(BaseModel):
 
 class MeetingConsentReceiptWriteError(RuntimeError):
     """Raised when a receipt cannot be durably appended."""
+
+
+class MeetingConsentReceiptConflictError(ValueError):
+    """A replay for a session carries identity fields that differ from its stored receipt."""
+
+
+#: Fields that identify what a session's acknowledgement authorizes. A replay must match them.
+_IDENTITY_FIELDS = (
+    "device_id",
+    "notice_version",
+    "notice_language",
+    "notice_sha256",
+    "remote_providers",
+    "acknowledged_provider_disclosures",
+)
+
+
+def _identity(record: dict[str, Any]) -> tuple[Any, ...]:
+    return tuple(
+        sorted(record.get(name) or []) if isinstance(record.get(name), list) else record.get(name)
+        for name in _IDENTITY_FIELDS
+    )
+
+
+def _fsync_dir(directory: Path) -> None:
+    descriptor = os.open(directory, os.O_RDONLY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
 
 
 def meeting_consent_dir(vault_root: Path | None = None) -> Path:
@@ -95,10 +133,20 @@ def append_meeting_consent_receipt(
             fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX)
             existing = get_meeting_consent_receipt(receipt.session_id, vault_root)
             if existing is not None:
+                if _identity(existing) != _identity(payload):
+                    raise MeetingConsentReceiptConflictError(
+                        f"session_id={receipt.session_id} already has an acknowledgement receipt "
+                        "with different identity fields"
+                    )
                 return existing, False
             shard = directory / f"{_SHARD_PREFIX}{receipt.acknowledged_at.astimezone(timezone.utc).strftime('%Y%m')}.jsonl"
+            created_shard = not shard.exists()
             with shard.open("a", encoding="utf-8") as handle:
                 handle.write(json.dumps(payload, ensure_ascii=False, sort_keys=True) + "\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+            if created_shard:
+                _fsync_dir(directory)
     except OSError as exc:
         raise MeetingConsentReceiptWriteError(
             f"meeting consent receipt append failed for session_id={receipt.session_id}: {exc}"
@@ -113,6 +161,7 @@ def utcnow() -> datetime:
 __all__ = [
     "MEETING_CONSENT_WRITE_ACTION",
     "MeetingConsentReceipt",
+    "MeetingConsentReceiptConflictError",
     "MeetingConsentReceiptWriteError",
     "append_meeting_consent_receipt",
     "get_meeting_consent_receipt",
