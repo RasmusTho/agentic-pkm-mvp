@@ -114,6 +114,24 @@ class DeviceAudioInput:
             except queue.Empty:
                 return
 
+    def close_out(self, last_seq: int, on_gap: Callable[[int], None]) -> None:
+        """Record the segments after the last one taken, up to the device's ``last_seq``, as missing.
+
+        Called on stop; ``on_gap(count)`` spends their slots before the session closes.
+        """
+        with self._delivery:
+            if last_seq <= self._last_seq:
+                return
+            if last_seq - self._last_seq > MAX_SEQ_JUMP:
+                raise DeviceSegmentRejected(
+                    "segment_seq_jump", "The segment number jumps too far ahead."
+                )
+            skipped = range(self._last_seq + 1, last_seq + 1)
+            on_gap(len(skipped))
+            self.gaps.extend(skipped)
+            self._gap_set.update(skipped)
+            self._last_seq = last_seq
+
     def deliver(
         self,
         seq: int,

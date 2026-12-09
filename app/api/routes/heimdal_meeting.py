@@ -654,6 +654,8 @@ class DeviceMeetingStartRequest(BaseModel):
 
 class DeviceMeetingControlRequest(BaseModel):
     device_id: str = Field(min_length=1, max_length=200, pattern=r"\S")
+    #: On stop: the device's last segment number, so audio lost just before stop is reported.
+    last_seq: Optional[int] = Field(default=None, ge=0)
 
 
 def _device_refusal(exc: Exception, trace_id: str) -> HTTPException:
@@ -780,7 +782,10 @@ def _device_control(
     _assert_lan_posture(request, trace_id)
     try:
         status = MEETING_CAPTURE.device_command(
-            device_id=body.device_id.strip(), session_id=session_id, command=command
+            device_id=body.device_id.strip(),
+            session_id=session_id,
+            command=command,
+            last_seq=body.last_seq if command == "stop" else None,
         )
     except Exception as exc:  # noqa: BLE001 - mapped to 409 or re-raised
         raise _device_refusal(exc, trace_id) from exc

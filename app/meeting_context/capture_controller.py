@@ -156,6 +156,10 @@ class QueuedSessionSink:
         """Device audio is missing before the next chunk; ``0`` withdraws a pending gap."""
         self._queue.put(("gap", slots))
 
+    def trailing_gap(self, slots: int) -> None:
+        """Device audio is missing at the end of the meeting; spent before the stop closes it."""
+        self._queue.put(("trailing_gap", slots))
+
     def on_capture_state(self, change: CaptureStateChange) -> None:
         self._queue.put(("state", change))
 
@@ -169,6 +173,8 @@ class QueuedSessionSink:
                 kind, value = item
                 if kind == "gap":
                     pending_gap = int(value)
+                elif kind == "trailing_gap":
+                    self._session.mark_gap(int(value))
                 elif kind == "chunk":
                     if pending_gap:
                         slots, pending_gap = pending_gap, 0
@@ -407,12 +413,31 @@ class MeetingCaptureController:
             )
         return meeting
 
-    def device_command(self, *, device_id: str, session_id: str, command: str) -> dict[str, Any]:
-        """Pause, resume or stop the device's own meeting; checked and run under one lock."""
+    def device_command(
+        self, *, device_id: str, session_id: str, command: str, last_seq: int | None = None
+    ) -> dict[str, Any]:
+        """Pause, resume or stop the device's own meeting; checked and run under one lock.
+
+        On stop, ``last_seq`` is the device's last segment number: segments after the last one
+        taken are recorded as missing before the session closes, never read as complete.
+        """
         if command not in ("pause", "resume", "stop"):
             raise ValueError(command)
         with self._lock:
-            self.device_meeting(device_id=device_id, session_id=session_id)
+            meeting = self.device_meeting(device_id=device_id, session_id=session_id)
+            audio_input = meeting.audio_input
+            if (
+                command == "stop"
+                and last_seq
+                and isinstance(audio_input, DeviceAudioInput)
+                and not meeting.closed
+                and meeting.capture.status().state
+                in (CaptureState.RECORDING, CaptureState.PAUSED, CaptureState.FAILED)
+            ):  # the session worker still runs, so the missing slots are spent before close
+                try:
+                    audio_input.close_out(last_seq, meeting.sink.trailing_gap)
+                except DeviceSegmentRejected as exc:
+                    raise MeetingCaptureControlError(exc.code, str(exc)) from exc
             result: dict[str, Any] = getattr(self, command)()
             return result
 

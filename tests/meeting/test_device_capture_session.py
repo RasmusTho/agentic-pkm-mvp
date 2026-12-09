@@ -128,7 +128,10 @@ def test_device_journey_from_segments_to_transcript(hub) -> None:
     assert foreign.status_code == 409
 
     before = _files(root)
-    stopped = client.post(f"/api/heimdal/meeting/device/{meeting_id}/stop", json=control)
+    stopped = client.post(
+        f"/api/heimdal/meeting/device/{meeting_id}/stop",
+        json={**control, "last_seq": len(SCRIPT) + 1},
+    )
     assert stopped.status_code == 200, stopped.text
     capture = stopped.json()["capture"]
     receipt = capture["finalization"]["receipt"]
@@ -295,3 +298,19 @@ def test_a_failed_gap_flush_still_captures_the_accepted_segment() -> None:
     assert sink.drain()
     assert session.chunks == ["chunk-after-gap"]
     assert sink.last_error is not None and "admission failed" in sink.last_error
+
+
+def test_audio_lost_just_before_stop_is_reported_missing(hub) -> None:
+    """Review: segments the device numbered but the hub never took before stop are missing."""
+    _root, controller, client = hub
+    _acknowledge()
+    meeting_id = _start(client)["meeting_id"]
+    assert _post(client, meeting_id, 1, _wav(_speech(SCRIPT[0]))).json()["outcome"] == "accepted"
+    stopped = client.post(
+        f"/api/heimdal/meeting/device/{meeting_id}/stop", json={"device_id": MAC, "last_seq": 3}
+    )
+    assert stopped.status_code == 200, stopped.text
+    receipt = stopped.json()["capture"]["finalization"]["receipt"]
+    assert receipt["completeness"] != "complete"
+    assert len(receipt["missing_seqs"]) == 2
+    assert stopped.json()["capture"]["device_gaps"] == [2, 3]
