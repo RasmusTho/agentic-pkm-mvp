@@ -26,6 +26,7 @@ Commitments stay on their own artifact contract; this module does not create the
 from __future__ import annotations
 
 import hashlib
+import threading
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -220,6 +221,103 @@ def _transcript_seqs(transcript_text: str) -> set[int]:
     return seqs
 
 
+@dataclass(frozen=True)
+class _FinalizedTranscript:
+    ref: str
+    state: str
+    missing: frozenset[int]
+    text: str
+
+
+def _finalized_transcript(
+    meeting_id: str, vault_root: Path | None, finalization_lookup: FinalizationLookup
+) -> _FinalizedTranscript:
+    receipt = finalization_lookup(meeting_id)
+    if not receipt:
+        raise MeetingNoteProposalError("the meeting has no finalized transcript to link to")
+    transcript_ref = str((receipt.get("artifact_refs") or {}).get("transcript") or "")
+    state = str(receipt.get("finalization_state") or "")
+    if not transcript_ref or not state:
+        raise MeetingNoteProposalError("the finalization receipt names no transcript artifact")
+    root = vault_root if vault_root is not None else _default_vault_root()
+    path = Path(root) / transcript_ref if root is not None else None
+    if path is None or not path.is_file():
+        # Without the finalized transcript the spans cannot be verified: refuse, never guess.
+        raise MeetingNoteProposalError("the finalized transcript cannot be read to verify spans")
+    return _FinalizedTranscript(
+        ref=transcript_ref,
+        state=state,
+        missing=frozenset(int(seq) for seq in receipt.get("missing_seqs") or ()),
+        text=path.read_text(encoding="utf-8"),
+    )
+
+
+# Deterministic draft markers (English and Swedish); the user edits the draft before proposing.
+_DECISION_MARKERS = (
+    "decide",
+    "decision",
+    "agreed",
+    "we will go with",
+    "settled on",
+    "beslut",
+    "bestämde",
+    "kom överens",
+)
+
+
+class DraftItem(_Frozen):
+    """One editable draft line taken from a single finalized transcript segment."""
+
+    section: Literal["summary", "decision", "open_question"]
+    text: str
+    first_seq: int
+    last_seq: int
+
+
+class MeetingNoteDraft(_Frozen):
+    """An editable starting point for a proposal. Building it writes nothing."""
+
+    meeting_id: str
+    transcript_ref: str
+    finalization_state: str
+    items: tuple[DraftItem, ...]
+
+
+def draft_meeting_note(
+    meeting_id: str,
+    *,
+    vault_root: Path | None = None,
+    finalization_lookup: FinalizationLookup = _default_finalization,
+) -> MeetingNoteDraft:
+    """Draft decision and open-question lines from the finalized transcript (local, no LLM)."""
+    transcript = _finalized_transcript(meeting_id, vault_root, finalization_lookup)
+    items: list[DraftItem] = []
+    for line in transcript.text.splitlines():
+        if not line.startswith("**[") or "]** " not in line:
+            continue
+        label, text = line[3:].split("]** ", 1)
+        text = text.strip()
+        if not label.isdigit() or not text or text.startswith("_["):
+            continue
+        seq = int(label)
+        if seq in transcript.missing:
+            continue
+        lowered = text.casefold()
+        if any(marker in lowered for marker in _DECISION_MARKERS):
+            section: Literal["decision", "open_question"] = "decision"
+        elif text.endswith("?"):
+            section = "open_question"
+        else:
+            continue
+        items.append(DraftItem(section=section, text=text[:1_000], first_seq=seq, last_seq=seq))
+    return MeetingNoteDraft(
+        meeting_id=meeting_id,
+        transcript_ref=transcript.ref,
+        finalization_state=transcript.state,
+        items=tuple(items),
+    )
+
+
 def propose_meeting_note(
     meeting_id: str,
     items: Sequence[tuple[str, str, Sequence[tuple[int, int]]]],
@@ -237,26 +335,21 @@ def propose_meeting_note(
     on finalized transcript segments; a span over a gap, a missing segment or an unknown sequence
     number is refused rather than linked.
     """
-    receipt = finalization_lookup(meeting_id)
-    if not receipt:
-        raise MeetingNoteProposalError("the meeting has no finalized transcript to link to")
-    transcript_ref = str((receipt.get("artifact_refs") or {}).get("transcript") or "")
-    state = str(receipt.get("finalization_state") or "")
-    if not transcript_ref or not state:
-        raise MeetingNoteProposalError("the finalization receipt names no transcript artifact")
-    missing = {int(seq) for seq in receipt.get("missing_seqs") or ()}
-    root = vault_root if vault_root is not None else _default_vault_root()
-    path = Path(root) / transcript_ref if root is not None else None
-    if path is None or not path.is_file():
-        # Without the finalized transcript the spans cannot be verified: refuse, never guess.
-        raise MeetingNoteProposalError("the finalized transcript cannot be read to verify spans")
-    available = _transcript_seqs(path.read_text(encoding="utf-8"))
+    transcript = _finalized_transcript(meeting_id, vault_root, finalization_lookup)
+    transcript_ref, state, missing = transcript.ref, transcript.state, transcript.missing
+    available = _transcript_seqs(transcript.text)
+    last_available = max(available, default=-1)
 
     built: list[ProposalItem] = []
     for section, text, spans in items:
         linked: list[TranscriptSpan] = []
         for first, last in spans:
             span = TranscriptSpan(transcript_ref=transcript_ref, first_seq=first, last_seq=last)
+            if span.last_seq > last_available:
+                # Bound the span before building its range: an out-of-range span never expands.
+                raise MeetingNoteProposalError(
+                    f"span {first}-{last} is not on finalized transcript segments"
+                )
             covered = set(range(span.first_seq, span.last_seq + 1))
             if covered & missing or not covered <= available:
                 raise MeetingNoteProposalError(
@@ -317,6 +410,17 @@ def apply_meeting_note(
     except WritesBlockedError as exc:
         return ApplyOutcome(status="blocked", proposal=proposal, blocked_reason=str(exc))
     content = proposal.render()
+    target = Path(vault_root) / proposal.target_path
+    if target.exists():
+        # Compare before writing, so a replay or a clash leaves no conflict artifact behind.
+        same = target.is_file() and target.read_text(encoding="utf-8") == content
+        if same:
+            return ApplyOutcome(status="already_applied", proposal=proposal)
+        return ApplyOutcome(
+            status="conflict",
+            proposal=proposal,
+            blocked_reason="the target already holds a different note",
+        )
     try:
         write_receipt = write_note_relative(
             proposal.target_path,
@@ -357,8 +461,81 @@ def apply_meeting_note(
     )
 
 
+class UnknownNoteProposalError(LookupError):
+    """No stored proposal has this id for this meeting."""
+
+
+class NoteProposalStore:
+    """Process-local store of server-built proposals and their APPLY outcomes (#6764).
+
+    Hosts accept a proposal by id only, so APPLY never runs on a client-supplied proposal. The
+    first ``applied`` outcome is kept with its authority receipt; a replayed acceptance returns
+    that original receipt. Proposals are rebuildable from the finalized transcript, so the store
+    is not durable.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._proposals: dict[str, MeetingNoteProposal] = {}
+        self._applied: dict[str, ApplyOutcome] = {}
+
+    def put(self, proposal: MeetingNoteProposal) -> MeetingNoteProposal:
+        with self._lock:
+            self._proposals[proposal.proposal_id] = proposal
+        return proposal
+
+    def get(self, meeting_id: str, proposal_id: str) -> MeetingNoteProposal:
+        with self._lock:
+            proposal = self._proposals.get(proposal_id)
+        if proposal is None or proposal.meeting_id != meeting_id:
+            raise UnknownNoteProposalError(proposal_id)
+        return proposal
+
+    def accept(
+        self,
+        meeting_id: str,
+        proposal_id: str,
+        *,
+        actor: str,
+        vault_root: Path | str,
+        write_guard: WriteGuard | None = None,
+    ) -> ApplyOutcome:
+        proposal = self.get(meeting_id, proposal_id)
+        with self._lock:
+            applied = self._applied.get(proposal_id)
+        if applied is not None:
+            return ApplyOutcome(
+                status="already_applied",
+                proposal=applied.proposal,
+                write_receipt=applied.write_receipt,
+                authority_receipt=applied.authority_receipt,
+            )
+        outcome = apply_meeting_note(
+            proposal, actor=actor, vault_root=vault_root, write_guard=write_guard
+        )
+        if outcome.status == "applied":
+            with self._lock:
+                self._applied.setdefault(proposal_id, outcome)
+        return outcome
+
+    def clear(self) -> None:
+        with self._lock:
+            self._proposals.clear()
+            self._applied.clear()
+
+
+#: The process store both sidecar hosts use.
+NOTE_PROPOSAL_STORE = NoteProposalStore()
+
+
 __all__ = [
     "MEETING_NOTE_APPLY_ACTION",
+    "NOTE_PROPOSAL_STORE",
+    "DraftItem",
+    "MeetingNoteDraft",
+    "NoteProposalStore",
+    "UnknownNoteProposalError",
+    "draft_meeting_note",
     "MEETING_NOTE_WRITE_CLASS",
     "ApplyOutcome",
     "ConsentSnapshot",

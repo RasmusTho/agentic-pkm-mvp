@@ -27,6 +27,7 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel, Field
 
+from app.meeting_context.note_review import NoteAcceptRequest, NoteProposalRequest
 from app.meeting_context.sidecar_cards import MeetingQuestionRequest
 
 import app.api.routes.canvas as canvas_module
@@ -117,6 +118,7 @@ from app.api.compatibility_mutation import (
     reject_scoped_vault_mutation,
     require_compatibility_mutation,
     require_compatibility_write_root,
+    require_compatibility_write_target,
     issue_compatibility_precondition,
 )
 from app.events.panel import (
@@ -6022,6 +6024,67 @@ def ask_companion_meeting_question(meeting_id: str, req: MeetingQuestionRequest)
         "answer": jsonable_encoder(answer),
         "view": jsonable_encoder(read_sidecar_view(meeting_id, host="companion_shell")),
     }
+
+
+def _note_review_error(exc: Exception) -> HTTPException:
+    from app.meeting_context.note_proposal import MeetingNoteProposalError, UnknownNoteProposalError
+
+    if isinstance(exc, UnknownNoteProposalError):
+        return HTTPException(status_code=404, detail={"error": "note_proposal_not_found"})
+    if isinstance(exc, MeetingNoteProposalError):
+        return HTTPException(
+            status_code=409, detail={"error": "note_proposal_refused", "message": str(exc)}
+        )
+    raise exc
+
+
+@router.get("/meeting-sidecar/{meeting_id}/note-draft")
+def read_companion_meeting_note_draft(meeting_id: str) -> dict[str, Any]:
+    """Editable draft of the post-meeting note from the finalized transcript (#6764). Writes nothing."""
+
+    from app.meeting_context.note_review import read_note_draft
+
+    try:
+        return read_note_draft(meeting_id)
+    except Exception as exc:  # noqa: BLE001 - mapped to 404/409 or re-raised
+        raise _note_review_error(exc) from exc
+
+
+@router.post("/meeting-sidecar/{meeting_id}/note-proposals")
+def create_companion_meeting_note_proposal(meeting_id: str, req: NoteProposalRequest) -> dict[str, Any]:
+    """Build a transcript-verified proposal from the user's edited draft (#6764). Writes nothing."""
+
+    from app.meeting_context.note_review import create_note_proposal
+
+    try:
+        return create_note_proposal(meeting_id, req)
+    except Exception as exc:  # noqa: BLE001 - mapped to 404/409 or re-raised
+        raise _note_review_error(exc) from exc
+
+
+@router.post("/meeting-sidecar/{meeting_id}/note-proposals/{proposal_id}/accept")
+def accept_companion_meeting_note_proposal(
+    meeting_id: str, proposal_id: str, req: NoteAcceptRequest, request: Request
+) -> dict[str, Any]:
+    """The user's explicit acceptance: APPLY the stored proposal by id (#6764).
+
+    Runs the governed write path (GOV human-decision token, WriteGuard, create-once write,
+    authority receipt). A client never supplies the proposal body.
+    """
+
+    from app.meeting_context.note_review import accept_note_proposal, resolve_vault_root, stored_target
+
+    try:
+        target = stored_target(meeting_id, proposal_id)
+        vault_root = resolve_vault_root()
+        if vault_root is None:
+            raise HTTPException(status_code=409, detail={"error": "vault_not_selected"})
+        require_compatibility_write_target(request, Path(vault_root) / target)
+        return accept_note_proposal(meeting_id, proposal_id, req, vault_root=Path(vault_root))
+    except HTTPException:
+        raise
+    except Exception as exc:  # noqa: BLE001 - mapped to 404/409 or re-raised
+        raise _note_review_error(exc) from exc
 
 
 @router.post(
