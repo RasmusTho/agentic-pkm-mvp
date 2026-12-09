@@ -341,3 +341,72 @@ def test_no_remote_call_in_local_mode(monkeypatch: pytest.MonkeyPatch) -> None:
     assert record.outcome == "assessed"
     assert seen == ["http://127.0.0.1:11434/api/chat"]
     assert not hasattr(assessor_module, "generate")
+
+
+def test_contentless_evidence_is_insufficient() -> None:
+    """KD-FB87598956B3: an id plus a signal, with no value or excerpt, is not evidence."""
+    contentless = (
+        EvidenceItem(evidence_id="ev-transcript", signal="transcript_quality_and_raw_audio_value"),
+        EvidenceItem(
+            evidence_id="ev-access", signal="access_frequency_and_recent_use", value="  ", excerpt=""
+        ),
+    )
+    model = FakeLocalModel(_judgment())
+    record = assess_artifact(
+        _request(*contentless), local_model=LocalModelBinding(client=model, model="m")
+    )
+    assert record.outcome == "insufficient_evidence"
+    assert record.reason == "no_evidence"
+    assert record.recommends_candidacy is False
+    assert record.band is None
+    assert model.calls == []
+
+    # Alongside substantive evidence, a contentless item is never shown to or citable by the model.
+    effort = EvidenceItem(
+        evidence_id="ev-effort", signal="human_effort_and_development", value="heavily edited"
+    )
+    model = FakeLocalModel(_judgment(evidence_ids=["ev-transcript"]))
+    record = assess_artifact(
+        _request(*contentless, effort), local_model=LocalModelBinding(client=model, model="m")
+    )
+    sent = json.loads(model.calls[0]["user_input"])["evidence"]
+    assert [item["evidence_id"] for item in sent] == ["ev-effort"]
+    assert record.outcome == "unavailable"
+    assert record.reason == "model_output_invalid"
+    assert record.recommends_candidacy is False
+
+    # Falsy but real values (0, False) still count as content.
+    zero = EvidenceItem(evidence_id="ev-zero", signal="access_frequency_and_recent_use", value=0)
+    no = EvidenceItem(evidence_id="ev-no", signal="human_effort_and_development", value=False)
+    assert zero.has_content and no.has_content
+    assert not contentless[0].has_content and not contentless[1].has_content
+
+
+def test_post_inference_size_or_age_only_keeps_provenance() -> None:
+    """KD-E88AE37A0EF0: a record produced after the model ran names that model."""
+    size = EvidenceItem(
+        evidence_id="ev-size", signal="file_size_and_available_storage", value=9_000_000_000
+    )
+    age = EvidenceItem(evidence_id="ev-age", signal="artifact_age", value=900)
+    other = EvidenceItem(
+        evidence_id="ev-effort", signal="human_effort_and_development", value="heavily edited"
+    )
+
+    post = assess_artifact(
+        _request(size, age, other),
+        local_model=_binding(_judgment(score=0.1, evidence_ids=["ev-size"])),
+    )
+    assert post.outcome == "insufficient_evidence" and post.reason == "size_or_age_only"
+    assert post.provenance.provider == assessor_module.LOCAL_PROVIDER
+    assert post.provenance.model == "llama3.1:8b"
+
+    model = FakeLocalModel(_judgment())
+    pre = assess_artifact(
+        _request(size, age), local_model=LocalModelBinding(client=model, model="m")
+    )
+    assert pre.reason == "size_or_age_only" and model.calls == []
+    assert pre.provenance.provider is None and pre.provenance.model is None
+
+    empty = assess_artifact(_request(), local_model=_binding(_judgment()))
+    assert empty.reason == "no_evidence"
+    assert empty.provenance.provider is None and empty.provenance.model is None

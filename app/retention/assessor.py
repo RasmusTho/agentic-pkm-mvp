@@ -111,6 +111,16 @@ class EvidenceItem(_Strict):
             raise ValueError("evidence value exceeds the excerpt bound")
         return value
 
+    @property
+    def has_content(self) -> bool:
+        """True when the item carries a usable value or excerpt; an id plus a signal is not evidence."""
+        if isinstance(self.value, str):
+            if self.value.strip():
+                return True
+        elif self.value is not None:
+            return True
+        return bool(self.excerpt and self.excerpt.strip())
+
 
 class AssessmentRequest(_Strict):
     artifact_ref: ArtifactRef
@@ -289,9 +299,15 @@ def _assess(
     assessed_at: datetime,
 ) -> RetentionAssessmentRecord:
     enabled = set(profile.enabled_factors()) | {AGE_SIGNAL}
-    evidence = tuple(item for item in request.evidence_bundle if item.signal in enabled)
+    # An item without a usable value or excerpt is no evidence: it never reaches the guards below,
+    # the model input, or a cited evidence id.
+    evidence = tuple(
+        item for item in request.evidence_bundle if item.signal in enabled and item.has_content
+    )
     model_name = local_model.model if local_model is not None else None
     provider = LOCAL_PROVIDER if local_model is not None else None
+    # Set once the local model is invoked; provenance names the model only on records after that.
+    inferred = False
 
     def _non_assessed(outcome: Outcome, reason: str, rationale: str) -> RetentionAssessmentRecord:
         return _record(
@@ -303,6 +319,7 @@ def _assess(
             rationale=rationale,
             provider=provider,
             model=model_name,
+            used_model=inferred,
         )
 
     if not evidence:
@@ -320,6 +337,7 @@ def _assess(
             "unavailable", "local_model_unconfigured", "No local model is available."
         )
 
+    inferred = True
     try:
         raw = local_model.client.complete(
             model=local_model.model,
@@ -373,6 +391,7 @@ def _assess(
         rationale=judgment.rationale,
         provider=provider,
         model=model_name,
+        used_model=True,
         score=judgment.score,
         band=band,
         confidence=judgment.confidence,
@@ -412,13 +431,13 @@ def _record(
     rationale: str,
     provider: str | None,
     model: str | None,
+    used_model: bool,
     score: float | None = None,
     band: Band | None = None,
     confidence: float | None = None,
     evidence_ids: tuple[str, ...] = (),
     recommends_candidacy: bool = False,
 ) -> RetentionAssessmentRecord:
-    used_model = outcome == "assessed" or reason not in {"no_evidence", "size_or_age_only"}
     return RetentionAssessmentRecord(
         outcome=outcome,
         score=score,
