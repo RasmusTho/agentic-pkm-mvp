@@ -154,7 +154,6 @@ class DesktopMeetingSession:
         self._turns: list[tuple[int, MeetingTurn]] = []
         self._last_refresh_at: datetime | None = None
         self._closed = False
-        self._audio_offset_s = 0.0
         self._admitted = 0
         self._timed_cards: set[str] = set()
         # Local-only ASR (D2): the S4 engine binding refuses any non-local provider.
@@ -207,8 +206,6 @@ class DesktopMeetingSession:
         if duration_ms <= 0:
             return
         media = _wav(pcm)
-        offset_s = self._audio_offset_s
-        self._audio_offset_s += duration_ms / 1000
         captured_at = self._buffer_started_at or self._clock()
         # Wall time the segment's last audio arrived (a chunk is delivered once it was read): the
         # D4 card latency bar is measured from here, so admission and local ASR count against it.
@@ -240,7 +237,7 @@ class DesktopMeetingSession:
             raise
         self._next_seq = seq + 1
         self._admitted += 1
-        self._derive(seq, media, offset_s)
+        self._derive(seq, media)
         turn = self._derived_turn(seq, audio_ended_at)
         if turn is None:
             # Not derived (ASR failed or produced no speech): no card may rest on this segment.
@@ -249,7 +246,7 @@ class DesktopMeetingSession:
         del self._turns[:-RECENT_TURN_CAP]
         self.refresh()
 
-    def _derive(self, seq: int, media: bytes, offset_s: float) -> None:
+    def _derive(self, seq: int, media: bytes) -> None:
         """Transcribe one admitted segment locally and record it as the segment's derivation."""
         content_sha256 = capture_adapter.compute_content_identity(media)
         with tempfile.TemporaryDirectory(prefix="desktop-meeting-") as directory:
@@ -259,7 +256,9 @@ class DesktopMeetingSession:
                 finals = [
                     segment
                     for segment in self._asr.stream(
-                        [AudioChunk(wav_path=wav_path, offset_s=offset_s)]
+                        # Segment-relative times: the derivation is cached by content hash, so
+                        # it must not carry this session's position (the CDLM path does the same).
+                        [AudioChunk(wav_path=wav_path, offset_s=0.0)]
                     )
                     if not segment.provisional and segment.text
                 ]
@@ -323,6 +322,8 @@ class DesktopMeetingSession:
                 )
             self._last_refresh_at = now
 
+            # Cards become available only once assembly is done: retrieval time counts against D4.
+            available_at = self._clock()
             published: list[SidecarCard] = []
             selected_ids: set[str] = set()
             for hit in result.selected_hits:
@@ -345,7 +346,7 @@ class DesktopMeetingSession:
                     confidence=score,
                     relevance=score,
                     utterance_ended_at=last_turn.ended_at,
-                    available_at=now,
+                    available_at=available_at,
                     bundle_stale_after=result.bundle.expiry.stale_after,
                     segment_seqs=(last_seq,),
                 )
@@ -356,12 +357,12 @@ class DesktopMeetingSession:
                     self._quality.record_card_latency(
                         self.session_id,
                         utterance_ended_at=last_turn.ended_at,
-                        card_available_at=now,
+                        card_available_at=available_at,
                     )
                 published.append(card)
             for card in self._board.cards_for(self.session_id):
                 if card.card_id not in selected_ids and card.topic_moved_on_at is None:
-                    self._board.publish(card.model_copy(update={"topic_moved_on_at": now}))
+                    self._board.publish(card.model_copy(update={"topic_moved_on_at": available_at}))
             return tuple(published)
 
     # -- stop and finalization --------------------------------------------------------------

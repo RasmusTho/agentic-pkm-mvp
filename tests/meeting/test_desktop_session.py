@@ -391,3 +391,37 @@ def test_failed_admission_leaves_a_gap(
     finalized = session.finalize(vault_root=root, vault_binding_id=binding_id, authorize=authorize)
     assert finalized["receipt"]["completeness"] == "needs_attention"
     assert finalized["receipt"]["missing_seqs"] == [1]
+
+
+def test_slow_assembly_card_is_late() -> None:
+    from app.meeting_context.context_bundle import assemble_meeting_bundle
+
+    clock = [datetime.now(timezone.utc) - timedelta(minutes=5)]
+
+    def slow_assemble(request: Any) -> Any:
+        clock[0] += timedelta(seconds=25)  # retrieval takes longer than the 20 s card budget
+        return assemble_meeting_bundle(request)
+
+    session = _session(clock=lambda: clock[0], assemble=slow_assemble)
+    _say(session, "Orion status?")
+    card = SIDECAR_BOARD.cards_for(session.session_id)[0]
+    assert (card.available_at - card.utterance_ended_at).total_seconds() >= 25
+    view = read_sidecar_view(session.session_id, host="chat", now=clock[0])
+    assert "late_card" in view.cards[0].stale_reasons
+
+
+def test_derivation_timing_is_segment_relative() -> None:
+    from app.heimdal import meeting_projection
+
+    first = _session()
+    _say(first, "Opening words.", "Same words again.")
+    second = _session()
+    _say(second, "Same words again.")
+    timing = {
+        (session.session_id, row["seq"]): row["timing"]
+        for session in (first, second)
+        for row in meeting_projection.build_projection(session.session_id)["transcript"]
+    }
+    # Identical audio shares one cached derivation, so its times must not depend on position.
+    assert timing[(first.session_id, 1)] == timing[(second.session_id, 0)]
+    assert timing[(first.session_id, 1)][0]["start"] == 0.0
