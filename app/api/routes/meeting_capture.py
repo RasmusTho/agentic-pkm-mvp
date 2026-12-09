@@ -1,0 +1,62 @@
+"""Microphone control for the Companion's desktop meeting (#6770).
+
+Reading the capture state and pausing, resuming or stopping the microphone write nothing to any
+vault: stop closes the device and the ledger session (runtime state) and never the transcript.
+These routes are therefore outside the Companion router's pre-05C vault-mutation seal, so a
+selection, handoff or registry refusal can never keep a microphone recording. Starting a meeting
+(which writes the consent receipt) and finalizing its transcript stay sealed in
+``app.api.routes.companion``.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from fastapi import APIRouter, HTTPException
+from fastapi.encoders import jsonable_encoder
+
+from app.meeting_context import capture_controller
+from app.meeting_context.capture_controller import MeetingCaptureControlError, notice_payload
+
+router = APIRouter(prefix="/companion/meeting-capture", tags=["companion"])
+
+
+def _run(command: str) -> dict[str, Any]:
+    controller = capture_controller.MEETING_CAPTURE
+    try:
+        status = getattr(controller, command)()
+    except MeetingCaptureControlError as exc:
+        raise HTTPException(
+            status_code=409, detail={"error": exc.code, "message": str(exc)}
+        ) from exc
+    return {"capture": jsonable_encoder(status)}
+
+
+@router.get("")
+def read_meeting_capture() -> dict[str, Any]:
+    """The capture state and the notice a host shows before start."""
+    return {
+        "capture": jsonable_encoder(capture_controller.MEETING_CAPTURE.status()),
+        "notice": notice_payload(),
+    }
+
+
+@router.post("/pause")
+def pause_meeting_capture() -> dict[str, Any]:
+    """Pause: the microphone closes; nothing is written."""
+    return _run("pause")
+
+
+@router.post("/resume")
+def resume_meeting_capture() -> dict[str, Any]:
+    """Resume a paused meeting."""
+    return _run("resume")
+
+
+@router.post("/stop")
+def stop_meeting_capture() -> dict[str, Any]:
+    """Stop the microphone and close the meeting; the transcript is written by ``finalize``."""
+    return _run("stop")
+
+
+__all__ = ["router"]

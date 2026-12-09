@@ -35,6 +35,7 @@ import logging
 import subprocess
 import sys
 import threading
+from collections import deque
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -49,6 +50,10 @@ from app.heimdal.desktop_capture_start import (
 )
 
 logger = logging.getLogger(__name__)
+
+#: ffmpeg stderr kept while capturing (KD-3AC6E8E1E061): a bounded tail, the rest is discarded.
+_STDERR_TAIL_LINES = 20
+_STDERR_LINE_BYTES = 500
 
 #: Audio format the live input produces and the ASR adapter expects: 16 kHz mono s16le PCM.
 SAMPLE_RATE_HZ = 16_000
@@ -405,6 +410,8 @@ class FfmpegAudioInput:
         )
         self._startup_grace_s = startup_grace_s
         self._process: subprocess.Popen[bytes] | None = None
+        self._stderr_tail: deque[bytes] = deque(maxlen=_STDERR_TAIL_LINES)
+        self._stderr_thread: threading.Thread | None = None
 
     @property
     def source_name(self) -> str:
@@ -423,9 +430,31 @@ class FfmpegAudioInput:
             code = process.wait(timeout=self._startup_grace_s)
         except subprocess.TimeoutExpired:
             self._process = process
+            # KD-3AC6E8E1E061: drain stderr for the process lifetime so a chatty ffmpeg never
+            # fills the pipe and blocks capture; only a short tail is kept for diagnostics.
+            self._stderr_tail.clear()
+            self._stderr_thread = threading.Thread(
+                target=self._drain_stderr, args=(process,), name="ffmpeg-stderr-drain", daemon=True
+            )
+            self._stderr_thread.start()
             return
         stderr = (process.stderr.read() if process.stderr else b"").decode("utf-8", "replace")
         raise AudioInputError(f"local audio capture exited with {code}: {stderr.strip()[-300:]}")
+
+    def _drain_stderr(self, process: subprocess.Popen[bytes]) -> None:
+        stream = process.stderr
+        if stream is None:
+            return
+        try:
+            for line in iter(stream.readline, b""):
+                self._stderr_tail.append(line[-_STDERR_LINE_BYTES:])
+        except (OSError, ValueError):
+            return  # the stream was closed by close()
+
+    @property
+    def stderr_tail(self) -> str:
+        """The last few lines ffmpeg wrote to stderr (diagnostics only)."""
+        return b"".join(self._stderr_tail).decode("utf-8", "replace")
 
     def read(self) -> bytes:
         process = self._process
@@ -455,6 +484,9 @@ class FfmpegAudioInput:
                     # Keep the handle: the process may still be capturing, so a later close retries.
                     raise AudioInputError("local audio capture process did not exit") from exc
         self._process = None
+        drain, self._stderr_thread = self._stderr_thread, None
+        if drain is not None:
+            drain.join(timeout=2.0)
         for stream in (process.stdout, process.stderr):
             if stream is not None:
                 stream.close()

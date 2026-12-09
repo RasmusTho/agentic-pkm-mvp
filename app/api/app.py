@@ -125,6 +125,11 @@ except ImportError:
     companion_router = None
 
 try:
+    from app.api.routes.meeting_capture import router as meeting_capture_router
+except ImportError:
+    meeting_capture_router = None
+
+try:
     from app.api.routes.builderops import router as builderops_router
 except ImportError:
     builderops_router = None
@@ -429,6 +434,8 @@ def _create_app() -> FastAPI:
         application.include_router(artifacts_router, prefix="/api")
     if companion_router is not None:
         application.include_router(companion_router, prefix="/api")
+    if meeting_capture_router is not None:
+        application.include_router(meeting_capture_router, prefix="/api")
     if instance_default_vault_router is not None:
         application.include_router(instance_default_vault_router, prefix="/api")
     if instance_background_bindings_router is not None:
