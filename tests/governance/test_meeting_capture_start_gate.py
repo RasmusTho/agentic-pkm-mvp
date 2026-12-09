@@ -156,3 +156,40 @@ def test_blocked_write_guard_prevents_start(runtime: Path, monkeypatch: pytest.M
         start_desktop_meeting_capture(request, vault_root=runtime)
     # No receipt means no session: capture cannot start without the durable acknowledgement.
     assert meeting_ledger.get_meeting_session(request.session_id) is None
+
+
+def test_ack_receipt_is_fsynced_before_start(runtime: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """KD-A5D9D8C34864: the receipt line and a new shard's directory entry are fsynced."""
+    synced: list[int] = []
+    real_fsync = meeting_consent_receipts.os.fsync
+
+    def spy(descriptor: int) -> None:
+        synced.append(descriptor)
+        real_fsync(descriptor)
+
+    monkeypatch.setattr(meeting_consent_receipts.os, "fsync", spy)
+    start_desktop_meeting_capture(_request(), vault_root=runtime)
+    assert len(synced) == 2  # the shard line, then the directory entry of the new shard
+    start_desktop_meeting_capture(_request(), vault_root=runtime)
+    assert len(synced) == 3  # an existing shard needs only the line fsync
+
+
+def test_conflicting_receipt_replay_is_refused(runtime: Path) -> None:
+    """KD-27766AC8F74F: a replay from another device never reuses the stored receipt."""
+    request = _request()
+    receipt = meeting_consent_receipts.MeetingConsentReceipt(
+        session_id=request.session_id,
+        device_id=DEVICE,
+        notice_version=gate.NOTICE_VERSION,
+        notice_language="sv",
+        notice_sha256=notice_sha256("sv"),
+        acknowledged_at=meeting_consent_receipts.utcnow(),
+    )
+    meeting_consent_receipts.append_meeting_consent_receipt(receipt, vault_root=runtime)
+    other = _request(session_id=request.session_id, device_id="desk-2")
+    with pytest.raises(meeting_consent_receipts.MeetingConsentReceiptConflictError):
+        start_desktop_meeting_capture(other, vault_root=runtime)
+    assert meeting_ledger.get_meeting_session(request.session_id) is None
+    # The matching replay still succeeds and opens the session once.
+    result = start_desktop_meeting_capture(request, vault_root=runtime)
+    assert result.receipt_created is False and result.session_created is True
