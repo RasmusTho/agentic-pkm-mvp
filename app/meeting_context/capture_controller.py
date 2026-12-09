@@ -172,7 +172,11 @@ class QueuedSessionSink:
                 elif kind == "chunk":
                     if pending_gap:
                         slots, pending_gap = pending_gap, 0
-                        self._session.mark_gap(slots)
+                        try:
+                            self._session.mark_gap(slots)
+                        except Exception as exc:  # noqa: BLE001 - the slots are spent; the chunk still counts
+                            self.last_error = f"{type(exc).__name__}: {exc}"[:300]
+                            logger.warning("desktop meeting gap flush failed", exc_info=True)
                     self._session(value)
                 else:
                     self._session.on_capture_state(value)

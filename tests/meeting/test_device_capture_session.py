@@ -267,3 +267,31 @@ def test_withdrawn_gap_spends_no_slot() -> None:
     assert audio_input.deliver(3, b"\0\0", lambda: 1, on_gap=calls.append) == "accepted"
     assert calls == [2, 0, 2]
     assert audio_input.gaps == [1, 2]
+
+
+def test_a_failed_gap_flush_still_captures_the_accepted_segment() -> None:
+    """Review P1: when flushing before a gap fails, the acknowledged segment is still processed."""
+    from app.meeting_context.capture_controller import QueuedSessionSink
+
+    class FakeSession:
+        session_id = "m-gap"
+
+        def __init__(self) -> None:
+            self.chunks: list[object] = []
+
+        def mark_gap(self, slots: int) -> None:
+            raise RuntimeError("admission failed")
+
+        def __call__(self, chunk: object) -> None:
+            self.chunks.append(chunk)
+
+        def on_capture_state(self, change: object) -> None:
+            pass
+
+    session = FakeSession()
+    sink = QueuedSessionSink(session)  # type: ignore[arg-type]
+    sink.gap(2)
+    sink("chunk-after-gap")  # type: ignore[arg-type]
+    assert sink.drain()
+    assert session.chunks == ["chunk-after-gap"]
+    assert sink.last_error is not None and "admission failed" in sink.last_error
