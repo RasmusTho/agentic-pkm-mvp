@@ -52,7 +52,9 @@ other participants.
    as fact.
 2. **Start and control capture.** The user explicitly starts the session. The active capture state
    and input sources remain visible, and the user can pause or stop. The configured participant
-   notice and provider-disclosure rules are shown before capture begins.
+   notice and provider-disclosure rules are shown before the first capture on a device and
+   acknowledged once per device (owner decision 2026-12-09, #6772); a changed notice text is shown
+   again. Title and agenda are optional and editable during and after the meeting.
 3. **Transcribe.** Local ASR produces time-aligned transcript segments. Speaker attribution carries
    confidence and may remain unknown. Audio, transcript, temporary stream state, and later notes
    remain distinct artifacts with explicit provenance links.
@@ -83,7 +85,8 @@ other participants.
 - The live experience is quiet and non-interruptive. It does not speak or inject content into the
   meeting. Only relevant, high-confidence cards appear without a direct question.
 - Capture has an explicit user start, visible active state, and pause/stop controls. Participant
-  notice and any configured remote-provider disclosure are prerequisites to starting capture.
+  notice and any configured remote-provider disclosure are prerequisites to starting capture: the
+  device must hold an acknowledgement of the current notice text.
 - In-meeting cards and answers are read-only. The post-meeting note is a proposal. Neither an agent
   nor a capability writes directly to the durable surface.
 - Context is presented with source links and enough explanation to inspect why it was surfaced.
@@ -242,6 +245,7 @@ Implementation tasks (one task file per slice in this directory):
 - #6711 `ASSESS_MEETING_ARTIFACT_RETENTION` (assess-and-mark only, in `app/retention/meeting_artifacts.py`)
 - #6768 desktop session runner (`app/meeting_context/desktop_session.py`): admits captured audio as desktop segments shorter than 20 s, transcribes each with the local-only S4 adapter and records it through `meeting_projection.record_desktop_derivation`, refreshes the meeting bundle and publishes source-linked cards on new turns, then closes the session and finalizes the transcript inside a host-authorized governed write window. `tests/meeting/test_meeting_journey.py` runs the fixture-audio journey from capture through note acceptance.
 - #6770 host controls (`app/meeting_context/capture_controller.py`): the shell's meeting capture card shows the owner-approved notice first. Start (`POST /api/companion/meeting-capture/start`, a sealed Companion route) needs the user's explicit start, the acknowledged notice hash and the typed title/agenda (D7). It is refused unless the selected vault is the configured meeting vault. One worker thread runs admission, local ASR and card refresh, so pause and stop close the microphone at once (KD-00A90743F170). Pause, resume and stop (`app/api/routes/meeting_capture.py`) write nothing to any vault and sit outside the pre-05C seal, so no selection or registry refusal can keep a microphone on. Stop closes the ledger session. `POST /api/companion/meeting-capture/finalize` (sealed) then writes the transcript only inside a GOV-token, context-bound window derived from the request's compatibility write context for the meeting's own binding. Otherwise it writes nothing and stays available. The shell runs finalize right after stop. Chat shows the capture state read-only (`GET /api/canvas/sessions/{id}/meeting-capture`); control stays on the shell in v1. ffmpeg stderr is drained for the whole capture (KD-3AC6E8E1E061).
+- #6774 one-time notice and optional metadata (`app/meeting_context/notice_acknowledgement.py`): owner decision 2026-12-09 (#6772, Wispr Flow-style capture) supersedes #6699 D3 and D7. A device acknowledges the notice once, as an append-only grant in the Heimdal consent ledger (scope `meeting_notice:<device_id>`) bound to the notice hash; a changed text needs a new acknowledgement. Every start still runs the S2 gate and writes its per-meeting consent receipt, using the device's recorded hash when the command carries none. Devices acknowledge through `POST /api/heimdal/meeting/device/acknowledge` and read the notice and their acknowledgement through `GET /api/heimdal/meeting/device/notice`; the shell's first start records the acknowledgement for its own device. Title and agenda are optional (an untitled meeting is named `Möte <date time>`) and editable with `POST /api/companion/meeting-capture/metadata` during and after the meeting; the edited title becomes the note proposal's default title.
 
 Retention reclaim (deletion) is not filed. The external prerequisite `SHARED_RETENTION_POLICY_PROFILE`
 (R0) is tracked by #6713 (children #6714-#6718; see `docs/SHARED_RETENTION_POLICY_PROFILE/README.md`)

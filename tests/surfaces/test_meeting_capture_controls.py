@@ -22,6 +22,7 @@ from app.api.app import app
 from app.api.routes import companion as companion_routes
 from app.api.routes import meeting_capture as meeting_capture_routes
 from app.governance.meeting_capture_gate import notice_sha256
+from app.heimdal import consent_ledger
 from app.meeting_context import capture_controller
 from app.meeting_context.capture_controller import (
     MeetingCaptureController,
@@ -66,6 +67,7 @@ def _request() -> Request:
 @pytest.fixture
 def host(transcript_authority, monkeypatch: pytest.MonkeyPatch):  # noqa: F811
     root, binding_id, _authorize = transcript_authority
+    consent_ledger.reset_memory_consent_ledger()  # no notice acknowledgement carries over
     monkeypatch.setenv(capture_controller.DESKTOP_DEVICE_ID_ENV, DEVICE)
     monkeypatch.setattr(
         meeting_consent_receipts,
@@ -84,7 +86,8 @@ def host(transcript_authority, monkeypatch: pytest.MonkeyPatch):  # noqa: F811
         run_pump=False,
     )
     monkeypatch.setattr(capture_controller, "MEETING_CAPTURE", controller)
-    return root, binding_id, controller, device
+    yield root, binding_id, controller, device
+    consent_ledger.reset_memory_consent_ledger()
 
 
 def _start(**overrides: Any) -> dict[str, Any]:
@@ -312,7 +315,7 @@ def test_shell_controls_view() -> None:
     script = meeting_capture_controls_script()
     assert 'data-testid="meeting-capture-notice"' in markup
     assert 'data-testid="meeting-capture-acknowledge"' in markup
-    for command in ("start", "pause", "resume", "stop", "finalize"):
+    for command in ("start", "pause", "resume", "stop", "finalize", "metadata"):
         assert MEETING_CAPTURE_CONTROL_PATH_PATTERN.fullmatch(
             f"/api/companion/meeting-capture/{command}"
         )
@@ -335,6 +338,43 @@ def test_shell_proxies_only_the_capture_commands() -> None:
 
     handler_cls = make_handler(client=_Client(), api_base_url="http://runtime")
     assert handler_cls.route_allowed("GET", "/api/companion/meeting-capture")
-    for command in ("start", "pause", "resume", "stop", "finalize"):
+    for command in ("start", "pause", "resume", "stop", "finalize", "metadata"):
         assert handler_cls.route_allowed("POST", f"/api/companion/meeting-capture/{command}")
     assert not handler_cls.route_allowed("POST", "/api/companion/meeting-capture/delete")
+
+
+def test_shell_one_click_start_after_acknowledgement(host) -> None:
+    """#6774: the notice is acknowledged once; later starts are one click with no form."""
+    _root, _binding_id, controller, device = host
+    shown = meeting_capture_routes.read_meeting_capture()
+    assert shown["notice_acknowledgement"] is None
+
+    # The first start carries the acknowledgement, which is recorded for this device.
+    _start(title="", agenda="")
+    assert meeting_capture_routes.read_meeting_capture()["notice_acknowledgement"][
+        "notice_sha256"
+    ] == notice_sha256("en")
+    meeting_capture_routes.stop_meeting_capture()
+    companion_routes.finalize_companion_meeting_capture(_request())
+
+    # The next start needs neither the notice nor a title.
+    started = companion_routes.start_companion_meeting_capture(
+        MeetingCaptureStartRequest.model_validate({"explicit_user_start": True}), _request()
+    )["capture"]
+    assert started["state"] == "recording" and device.is_open
+    assert started["title"].startswith("Möte ")
+
+    # Details are editable during the meeting.
+    edited = meeting_capture_routes.update_meeting_capture_metadata(
+        capture_controller.MeetingMetadataUpdate(title="Orion weekly", agenda="launch date")
+    )["capture"]
+    assert (edited["title"], edited["agenda"]) == ("Orion weekly", "launch date")
+    meeting_capture_routes.stop_meeting_capture()
+
+    markup = meeting_capture_controls_markup()
+    script = meeting_capture_controls_script()
+    assert 'data-testid="meeting-capture-notice-block"' in markup
+    assert 'data-testid="meeting-capture-details"' in markup
+    assert "noticeBlock.hidden = acknowledged;" in script
+    assert "acknowledged = !!body.notice_acknowledgement;" in script
+    assert "command('metadata'" in script
