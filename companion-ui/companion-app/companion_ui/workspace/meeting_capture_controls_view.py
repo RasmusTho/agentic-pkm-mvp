@@ -100,11 +100,15 @@ def meeting_capture_controls_script() -> str:
       state.textContent = text;
       if (tone) {{ state.setAttribute('data-tone', tone); }} else {{ state.removeAttribute('data-tone'); }}
     }}
+    function resetAcknowledgement() {{
+      // Each meeting needs its own confirmation that the participants were informed.
+      ack.checked = false;
+      submit.disabled = true;
+    }}
     function showNotice() {{
       var shown = notices[language.value];
       notice.textContent = shown ? shown.text : '';
-      ack.checked = false;
-      submit.disabled = true;
+      resetAcknowledgement();
     }}
     function describe(capture) {{
       var text = capture.active ? 'Meeting ' + (capture.title || '(untitled)') + ': ' + capture.state : 'No meeting running.';
@@ -120,7 +124,9 @@ def meeting_capture_controls_script() -> str:
     }}
     function render(capture) {{
       var controls = capture.controls || [];
-      form.hidden = controls.indexOf('start') < 0;
+      var startOffered = controls.indexOf('start') >= 0;
+      if (startOffered && form.hidden) {{ resetAcknowledgement(); }}  // a new meeting's form
+      form.hidden = !startOffered;
       buttons.forEach(function(button) {{
         button.hidden = controls.indexOf(button.getAttribute('data-command')) < 0;
         button.disabled = busy;
@@ -180,10 +186,12 @@ def meeting_capture_controls_script() -> str:
       event.preventDefault();
       var shown = notices[language.value];
       if (!ack.checked || !shown) {{ return; }}
+      var acknowledged = shown.sha256;
+      resetAcknowledgement();  // spent on this start, whether it succeeds or not
       command('start', {{
         explicit_user_start: true,
         notice_language: language.value,
-        acknowledged_notice_sha256: shown.sha256,
+        acknowledged_notice_sha256: acknowledged,
         title: title.value,
         agenda: agenda.value
       }});

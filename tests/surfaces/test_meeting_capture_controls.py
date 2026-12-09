@@ -320,6 +320,11 @@ def test_shell_controls_view() -> None:
         "/api/companion/meeting-capture/delete"
     )
     assert "innerHTML" not in script
+    # A previous meeting's acknowledgement never carries over to the next start.
+    assert script.count("resetAcknowledgement();") >= 3
+    assert "if (startOffered && form.hidden) { resetAcknowledgement(); }" in script
+    start = script.index("form.addEventListener('submit'")
+    assert script.index("resetAcknowledgement();", start) < script.index("command('start'", start)
 
 
 def test_shell_proxies_only_the_capture_commands() -> None:
