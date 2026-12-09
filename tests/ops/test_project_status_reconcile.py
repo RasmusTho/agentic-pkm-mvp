@@ -1873,7 +1873,7 @@ def test_rate_limit_wait_prefers_retry_after_header(monkeypatch) -> None:
 
 
 HUB = "RasmusTho/agentic-pkm-mvp"
-FOREIGN = "RasmusTho/bifrost"
+FOREIGN = "RasmusTho/sibling-repo"
 
 
 def _card(item_id: str, repo: str, kind: str, number: int, status: str | None) -> dict[str, object]:
@@ -1896,7 +1896,7 @@ def test_scan_skips_cards_from_other_repositories(monkeypatch, tmp_path, capsys)
         reconcile_project_status, "SCAN_WATERMARK_PATH", tmp_path / "watermark.json"
     )
     items = [
-        # bifrost#13 sits on the shared board; hub #13 is a PR (the 2026-12-03 failure).
+        # sibling-repo#13 sits on the shared board; hub #13 is a PR (the 2026-12-03 failure).
         _card("foreign-issue-13", FOREIGN, "Issue", 13, "Ready"),
         _card("foreign-pr-14", FOREIGN, "PullRequest", 14, "In Progress"),
         _card("hub-pr-13", HUB, "PullRequest", 13, "In Progress"),
