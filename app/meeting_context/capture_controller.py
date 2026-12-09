@@ -5,7 +5,10 @@ The controller owns at most one live desktop meeting per process. It joins the S
 (``DesktopMeetingSession``):
 
 - **Start** runs the S2 gate through the capture adapter: explicit start plus the acknowledged
-  notice hash, with the typed title/agenda (D7). A refused gate opens nothing.
+  notice hash. A device acknowledges the notice once (#6774, ``notice_acknowledgement``); later
+  starts use that acknowledgement, so a start needs no form. A refused gate opens nothing.
+- **Metadata** (#6774) is optional: an untitled meeting gets a dated default title, and title and
+  agenda can be edited while the meeting runs and after it stops.
 - **Processing off the capture lock** (KD-00A90743F170): the capture adapter calls its sink and
   listeners while holding its own lock, so the runner's admission, local ASR and card refresh run
   on one worker thread fed by a queue. Pause and stop then close the device at once.
@@ -24,6 +27,7 @@ import queue
 import threading
 import uuid
 from collections.abc import Callable
+from datetime import datetime
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -47,6 +51,11 @@ from app.heimdal.desktop_audio_capture import (
     FfmpegAudioInput,
 )
 from app.meeting_context.desktop_session import DesktopMeetingSession, MeetingMetadata
+from app.meeting_context.notice_acknowledgement import (
+    NoticeAcknowledgementMismatch,
+    current_notice_acknowledgement,
+    record_notice_acknowledgement,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -64,15 +73,32 @@ SessionFactory = Callable[..., DesktopMeetingSession]
 
 
 class MeetingCaptureStartRequest(BaseModel):
-    """The host's start command: explicit start, the acknowledged notice and typed metadata (D7)."""
+    """The host's start command: explicit start and optional metadata (#6774).
+
+    The notice language and hash are needed only on a device that has not yet acknowledged the
+    current notice; the acknowledgement is then recorded for the device.
+    """
 
     model_config = ConfigDict(extra="forbid")
 
     explicit_user_start: bool
-    notice_language: Literal["sv", "en"]
+    notice_language: Literal["sv", "en"] | None = None
     acknowledged_notice_sha256: str | None = Field(default=None, max_length=64)
     title: str = Field(default="", max_length=200)
     agenda: str = Field(default="", max_length=2000)
+
+
+class MeetingMetadataUpdate(BaseModel):
+    """Edited title and agenda for the current meeting (#6774)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    title: str = Field(default="", max_length=200)
+    agenda: str = Field(default="", max_length=2000)
+
+
+def default_meeting_title(now: datetime | None = None) -> str:
+    return f"Möte {(now or datetime.now()).strftime('%Y-%m-%d %H:%M')}"
 
 
 class MeetingCaptureControlError(RuntimeError):
@@ -205,6 +231,7 @@ class MeetingCaptureController:
             "active": not finalized,
             "meeting_id": meeting.session.session_id,
             "title": meeting.session.metadata.title,
+            "agenda": meeting.session.metadata.agenda,
             "state": capture.state.value,
             "input_source": capture.input_source,
             "changed_at": capture.changed_at.isoformat(),
@@ -216,6 +243,17 @@ class MeetingCaptureController:
             "controls": controls,
         }
 
+    def notice_acknowledgement(self) -> dict[str, Any] | None:
+        """This host device's acknowledgement of the current notice, if any."""
+        return current_notice_acknowledgement(self._device_id())
+
+    def meeting_title(self, meeting_id: str) -> str | None:
+        """The current title of ``meeting_id`` while this controller still holds it."""
+        meeting = self._meeting
+        if meeting is None or meeting.session.session_id != meeting_id:
+            return None
+        return meeting.session.metadata.title or None
+
     def is_active(self) -> bool:
         with self._lock:
             return self._meeting is not None and self._meeting.finalization is None
@@ -226,7 +264,7 @@ class MeetingCaptureController:
         self,
         *,
         explicit_user_start: bool,
-        notice_language: NoticeLanguage,
+        notice_language: NoticeLanguage | None,
         acknowledged_notice_sha256: str | None,
         title: str,
         agenda: str,
@@ -234,7 +272,12 @@ class MeetingCaptureController:
         vault_binding_id: str,
         trace_id: str = "",
     ) -> dict[str, Any]:
-        """Start a meeting behind the S2 gate. ``CaptureStartRefused`` propagates unchanged."""
+        """Start a meeting behind the S2 gate. ``CaptureStartRefused`` propagates unchanged.
+
+        Without a hash in the command, the device's recorded acknowledgement of the current notice
+        is used; a hash in the command that matches the current notice is recorded for the device
+        before the microphone opens.
+        """
         with self._lock:
             if self.is_active():
                 raise MeetingCaptureControlError(
@@ -242,10 +285,30 @@ class MeetingCaptureController:
                 )
             session_id = str(uuid.uuid4())
             device_id = self._device_id()
+            if acknowledged_notice_sha256:
+                # Record the acknowledgement before anything opens, so a ledger failure leaves no
+                # microphone running. A stale or altered hash is not recorded; the gate refuses it.
+                if explicit_user_start is True and notice_language is not None:
+                    try:
+                        record_notice_acknowledgement(
+                            device_id=device_id,
+                            notice_language=notice_language,
+                            notice_sha256=acknowledged_notice_sha256,
+                        )
+                    except NoticeAcknowledgementMismatch:
+                        pass
+            else:
+                recorded = current_notice_acknowledgement(device_id)
+                if recorded is not None:
+                    notice_language = recorded["notice_language"]
+                    acknowledged_notice_sha256 = recorded["notice_sha256"]
+            language: NoticeLanguage = notice_language or "sv"
             session = self._session_factory(
                 session_id=session_id,
                 device_id=device_id,
-                metadata=MeetingMetadata(title=title, agenda=agenda),
+                metadata=MeetingMetadata(
+                    title=title.strip() or default_meeting_title(), agenda=agenda.strip()
+                ),
                 trace_id=trace_id,
             )
             audio_input = self._input_factory()
@@ -258,7 +321,7 @@ class MeetingCaptureController:
                         session_id=session_id,
                         device_id=device_id,
                         explicit_user_start=explicit_user_start,
-                        notice_language=notice_language,
+                        notice_language=language,
                         acknowledged_notice_sha256=acknowledged_notice_sha256,
                     ),
                     trace_id=trace_id,
@@ -275,6 +338,22 @@ class MeetingCaptureController:
             )
             self._meeting = meeting
             self._start_pump(meeting)
+            return self.status()
+
+    def update_metadata(self, *, title: str, agenda: str) -> dict[str, Any]:
+        """Edit the current meeting's title and agenda, during or after the meeting.
+
+        The next card refresh uses the new agenda; a cleared title falls back to a dated default.
+        """
+        with self._lock:
+            meeting = self._meeting
+            if meeting is None:
+                raise MeetingCaptureControlError(
+                    "meeting_not_active", "There is no meeting to edit."
+                )
+            meeting.session.metadata = MeetingMetadata(
+                title=title.strip() or default_meeting_title(), agenda=agenda.strip()
+            )
             return self.status()
 
     def pause(self) -> dict[str, Any]:
@@ -419,6 +498,8 @@ __all__ = [
     "MeetingCaptureControlError",
     "MeetingCaptureStartRequest",
     "MeetingCaptureController",
+    "MeetingMetadataUpdate",
+    "default_meeting_title",
     "QueuedSessionSink",
     "desktop_device_id",
     "notice_payload",

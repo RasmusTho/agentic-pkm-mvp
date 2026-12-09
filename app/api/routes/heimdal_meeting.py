@@ -582,3 +582,55 @@ def gap_report(request: Request, session_id: str) -> Dict[str, Any]:
 
 
 __all__ = ["router", "OpenSessionRequest", "CloseSessionRequest", "SessionResponse"]
+
+
+class DeviceNoticeAcknowledgementRequest(BaseModel):
+    """A device's one-time acknowledgement of the participant notice (#6774)."""
+
+    device_id: str = Field(min_length=1, max_length=200)
+    notice_language: str = Field(min_length=2, max_length=8)
+    notice_sha256: str = Field(min_length=64, max_length=64)
+
+
+@router.get("/device/notice")
+def device_notice(request: Request, device_id: str) -> Dict[str, Any]:
+    """The participant notice and whether ``device_id`` has acknowledged its current text."""
+    from app.meeting_context.capture_controller import notice_payload
+    from app.meeting_context.notice_acknowledgement import current_notice_acknowledgement
+
+    trace_id = _trace_id(request)
+    _assert_lan_posture(request, trace_id)
+    return {
+        "notice": notice_payload(),
+        "notice_acknowledgement": current_notice_acknowledgement(device_id.strip()),
+    }
+
+
+@router.post("/device/acknowledge")
+def acknowledge_device_notice(
+    request: Request, body: DeviceNoticeAcknowledgementRequest
+) -> Dict[str, Any]:
+    """Record that the user acknowledged the current notice on this device, once (#6774).
+
+    Later starts from the device need no acknowledgement in the command; a changed notice text
+    has a new hash and needs a new acknowledgement. A stale hash is refused (409).
+    """
+    from app.meeting_context.notice_acknowledgement import (
+        NoticeAcknowledgementMismatch,
+        record_notice_acknowledgement,
+    )
+
+    trace_id = _trace_id(request)
+    _assert_lan_posture(request, trace_id)
+    try:
+        acknowledgement = record_notice_acknowledgement(
+            device_id=body.device_id,
+            notice_language=body.notice_language,
+            notice_sha256=body.notice_sha256,
+        )
+    except NoticeAcknowledgementMismatch as exc:
+        raise HTTPException(
+            status_code=409,
+            detail={"error": "notice_acknowledgement_mismatch", "message": str(exc), "trace_id": trace_id},
+        ) from exc
+    return {"notice_acknowledgement": acknowledgement}
