@@ -188,11 +188,14 @@ def _default_vault_root() -> Path | None:
     return resolve_vault_root()
 
 
-def _default_consent(meeting_id: str) -> Mapping[str, Any] | None:
+def _default_consent(
+    meeting_id: str, *, vault_root: Path | None = None
+) -> Mapping[str, Any] | None:
     from app.receipts.meeting_consent_receipts import get_meeting_consent_receipt
 
     try:
-        return get_meeting_consent_receipt(meeting_id)
+        # The capture wrote its acknowledgement into the meeting's vault: read it there.
+        return get_meeting_consent_receipt(meeting_id, vault_root=vault_root)
     except Exception:  # noqa: BLE001 - an unreadable consent log is shown as missing, never as given.
         return None
 
@@ -227,6 +230,7 @@ class _FinalizedTranscript:
     state: str
     missing: frozenset[int]
     text: str
+    root: Path
 
 
 def _finalized_transcript(
@@ -241,7 +245,7 @@ def _finalized_transcript(
         raise MeetingNoteProposalError("the finalization receipt names no transcript artifact")
     root = vault_root if vault_root is not None else _default_vault_root()
     path = Path(root) / transcript_ref if root is not None else None
-    if path is None or not path.is_file():
+    if root is None or path is None or not path.is_file():
         # Without the finalized transcript the spans cannot be verified: refuse, never guess.
         raise MeetingNoteProposalError("the finalized transcript cannot be read to verify spans")
     return _FinalizedTranscript(
@@ -249,6 +253,7 @@ def _finalized_transcript(
         state=state,
         missing=frozenset(int(seq) for seq in receipt.get("missing_seqs") or ()),
         text=path.read_text(encoding="utf-8"),
+        root=Path(root),
     )
 
 
@@ -327,7 +332,7 @@ def propose_meeting_note(
     now: datetime | None = None,
     vault_root: Path | None = None,
     finalization_lookup: FinalizationLookup = _default_finalization,
-    consent_lookup: ConsentLookup = _default_consent,
+    consent_lookup: ConsentLookup | None = None,
 ) -> MeetingNoteProposal:
     """Build a transcript-linked proposal for a finalized meeting. Writes nothing.
 
@@ -373,7 +378,11 @@ def propose_meeting_note(
         transcript_ref=transcript_ref,
         finalization_state=state,
         items=tuple(built),
-        consent=_consent_snapshot(consent_lookup(meeting_id)),
+        consent=_consent_snapshot(
+            consent_lookup(meeting_id)
+            if consent_lookup is not None
+            else _default_consent(meeting_id, vault_root=transcript.root)
+        ),
         bundle_id=bundle_id,
         created_at=now if now is not None else datetime.now(timezone.utc),
     )

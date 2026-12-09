@@ -106,7 +106,7 @@ def extractive_answer(question: str, hits: Sequence[RetrievalHit]) -> ComposedAn
     return ComposedAnswer(text=excerpt, cited_ids=(hit.object_id,))
 
 
-def _source_link(hit: RetrievalHit) -> SourceLink | None:
+def hit_source_link(hit: RetrievalHit) -> SourceLink | None:
     """The hit's source as a sidecar link, or ``None`` when it has no usable source."""
     ref = (hit.source_ref or "").strip()
     if not ref or not _hit_text(hit):
@@ -129,7 +129,7 @@ def check_citations(
     links: list[SourceLink] = []
     for cited in dict.fromkeys(composed.cited_ids):
         hit = by_id.get(cited)
-        link = _source_link(hit) if hit is not None else None
+        link = hit_source_link(hit) if hit is not None else None
         if link is None:
             return None
         links.append(link)
@@ -220,4 +220,5 @@ __all__ = [
     "ask_meeting_question",
     "check_citations",
     "extractive_answer",
+    "hit_source_link",
 ]

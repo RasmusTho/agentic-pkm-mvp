@@ -982,6 +982,76 @@ def _derive_segment_inner(
     return derivation
 
 
+#: Engine identity stamped on desktop derivations: the S4 local streaming-ASR adapter (#6703).
+DESKTOP_ASR_ENGINE = {"seam": "app.media.streaming_asr.LocalWhisperChunkEngine", **ANALYSIS_ENGINE}
+
+
+def record_desktop_derivation(
+    *,
+    session_id: str,
+    session_seq: int,
+    content_sha256: str,
+    text: str = "",
+    segments: List[Dict[str, Any]] | None = None,
+    language: str = "unknown",
+    error: str = "",
+) -> AsrDerivation:
+    """Record one desktop segment's local ASR result (Meeting Context Assistance, #6768).
+
+    Desktop admission deliberately skips the CDLM derivation route
+    (``media_ingress``), because desktop transcription runs in the meeting session runner through
+    the local-only S4 adapter (owner decision D2). This is that runner's one recording seam. It
+    accepts only an admitted segment of a desktop session whose content hash matches the ledger
+    row. It writes the same durable derivation row, transcript block and analysis re-derivation
+    as the CDLM path, so the projection and the finalized transcript treat both sources alike.
+    A failed transcription is recorded as ``failed`` and surfaces as needs-attention.
+    """
+    session = meeting_ledger.get_meeting_session(session_id)
+    if session is None or session.ingress_source != meeting_ledger.SOURCE_DESKTOP:
+        raise meeting_ledger.MeetingSessionAdmissionError("desktop derivation requires a desktop session")
+    report = meeting_ledger.build_gap_report(session.session_id)
+    if not any(
+        seg["seq"] == session_seq and seg["content_sha256"] == content_sha256 for seg in report["segments"]
+    ):
+        raise meeting_ledger.MeetingSessionAdmissionError("desktop derivation requires an admitted segment")
+
+    store = _backend()
+    existing = store.get_derivation(content_sha256)
+    if existing is not None and existing.status == DERIVATION_OK:
+        _register_transcript_block(session.session_id, session_seq, content_sha256, existing)
+        _rederive_analysis(session.session_id)
+        return existing
+    derivation = AsrDerivation(
+        content_sha256=content_sha256,
+        status=DERIVATION_FAILED if error else DERIVATION_OK,
+        text="" if error else text.strip(),
+        segments=[] if error else list(segments or []),
+        language="unknown" if error else (language or "unknown"),
+        error=error,
+        engine=dict(DESKTOP_ASR_ENGINE),
+        derived_at=_utcnow(),
+    )
+    if existing is not None:
+        created = store.replace_failed_derivation(derivation)
+    else:
+        created = store.insert_derivation(derivation)
+    if not created:
+        stored = store.get_derivation(content_sha256)
+        if stored is not None:
+            derivation = stored
+    if derivation.status == DERIVATION_OK:
+        _register_transcript_block(session.session_id, session_seq, content_sha256, derivation)
+    try:
+        _rederive_analysis(session.session_id)
+    except Exception as exc:
+        logger.error(
+            "meeting projection analysis re-derivation failed session_id=%s: %s",
+            session.session_id,
+            exc,
+        )
+    return derivation
+
+
 def _register_transcript_block(
     session_id: str, session_seq: int, content_sha256: str, derivation: AsrDerivation
 ) -> None:
@@ -1308,6 +1378,7 @@ __all__ = [
     "MeetingProjectionSchemaMissingError",
     "build_projection",
     "derive_segment",
+    "record_desktop_derivation",
     "reset_process_meeting_projection",
     "resolve_template",
     "revision_retention",
