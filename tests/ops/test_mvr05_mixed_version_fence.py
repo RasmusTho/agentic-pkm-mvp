@@ -3325,3 +3325,55 @@ def test_compatibility_translator_keeps_existing_producers_live_without_legacy_r
     assert '"binding_authority":"allow"' in stored
     assert '"binding_authorization_epoch":' in stored
     assert f'"binding_revision":{registry.load().revision}' in stored
+
+
+def test_deployment_begin_refuses_when_admission_lock_is_held(
+    tmp_path, monkeypatch, capsys
+) -> None:
+    """#6733: a held admission lock is a finite, value-free refusal, never an indefinite wait."""
+
+    import fcntl
+    import time
+
+    state_root = tmp_path / "instance-state"
+    ownership_root = tmp_path / "host-global"
+    state_root.mkdir(mode=0o700)
+    ownership_root.mkdir(mode=0o700)
+    monkeypatch.setattr(runtime_module, "DEPLOYMENT_BEGIN_ADMISSION_TIMEOUT_S", 0.5)
+    lock_path = ownership_root / "deployment-admission.lock"
+    holder = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    fcntl.flock(holder, fcntl.LOCK_EX)
+    try:
+        started = time.monotonic()
+        code = runtime_module.main(
+            [
+                "deployment-begin",
+                "--channel", "test",
+                "--instance-state-root", str(state_root),
+                "--host-global-root", str(ownership_root),
+                "--legacy-path", str(tmp_path / "absent-app-local.md"),
+                "--controller-pid", str(os.getpid()),
+                "--controller-start-token", "linux:" + "0" * 64,
+            ]
+        )
+        elapsed = time.monotonic() - started
+    finally:
+        fcntl.flock(holder, fcntl.LOCK_UN)
+        os.close(holder)
+
+    assert code == 1
+    assert 0.4 <= elapsed < 5.0
+    output = capsys.readouterr().out.strip()
+    assert json.loads(output) == {
+        "channel": "test",
+        "outcome": "refused",
+        "prepared": False,
+        "reason": "deployment_admission_busy",
+    }
+    assert str(tmp_path) not in output and str(os.getpid()) not in output
+    # No lease or fence was installed, and no instance-state layout was created.
+    assert not runtime_module._deployment_lease_path(ownership_root).exists()
+    assert not runtime_module._legacy_deployment_lease_path(ownership_root).exists()
+    assert not runtime_module._any_deployment_lease_exists(ownership_root)
+    assert sorted(path.name for path in ownership_root.iterdir()) == ["deployment-admission.lock"]
+    assert list(state_root.iterdir()) == []
