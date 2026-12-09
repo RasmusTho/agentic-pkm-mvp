@@ -149,9 +149,13 @@ indeterminate and refuses recovery. A valid receipt replays only the
 notification stage.
 
 A same-process guard serializes lookup and append for one effect. This is the
-only concurrency guarantee in this slice. Cross-process cooperating-writer
-serialization and anchored identity CAS remain owned by Issue #4659's whole
-append transaction, and #4659 does not migrate this orchestrator consumer. If
+only concurrency guarantee in this slice. No cross-process cooperating-writer
+serialization or anchored identity CAS exists for this consumer. Issue #4659
+delivered only a single-writer in-place append primitive
+(`atomic_append_reconcile_relative`: one `O_APPEND` write and one sync,
+replay-safe by operation id, no state outside the note), which promises no
+vault-global locking (`GOVERNED_WRITE_PROTOCOL.md :: Vault-bound atomic
+append/reconcile`), and #4659 does not migrate this orchestrator consumer. If
 the #3553 parent acceptance contract requires cross-process same-effect
 exclusion for this consumer, that requirement needs a separately owned
 consumer gate with an explicit owner and `Verify:` target. This slice adds no
