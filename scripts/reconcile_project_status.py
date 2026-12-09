@@ -517,12 +517,38 @@ def list_project_items_for_scan(owner: str, project_number: int) -> list[dict[st
             raise ProjectItemListDeferred("project scan pagination did not return an end cursor")
 
 
+_CARD_URL_PATHS = {"Issue": "issues", "PullRequest": "pull"}
+
+
+def card_belongs_to_repo(item: dict[str, Any], repo: str) -> bool:
+    """True unless the card's content URL names another repository, kind or number.
+
+    A shared Project board can hold cards from several repositories with the same kind and
+    number (#6727). GitHub always returns the content URL for Issue and PR cards; a card without
+    one keeps the previous number-only identity.
+    """
+    content = item.get("content") or {}
+    url = content.get("url")
+    if not url:
+        return True
+    path = _CARD_URL_PATHS.get(content.get("type") or "")
+    if path is None:
+        return False
+    expected = f"https://github.com/{repo}/{path}/{content.get('number')}"
+    return str(url).rstrip("/").lower() == expected.lower()
+
+
 def find_item_by_number(
-    items: list[dict[str, Any]], kind: str, number: int
+    items: list[dict[str, Any]], kind: str, number: int, repo: str
 ) -> dict[str, Any] | None:
+    """The card for ``repo``'s Issue or PR ``number``; a foreign card with the same number never matches."""
     for item in items:
         content = item.get("content") or {}
-        if content.get("type") == kind and content.get("number") == number:
+        if (
+            content.get("type") == kind
+            and content.get("number") == number
+            and card_belongs_to_repo(item, repo)
+        ):
             return item
     return None
 
@@ -746,7 +772,7 @@ def reconcile_issue(
     except ProjectItemListDeferred as exc:
         print(f"skip issue #{args.issue}: {exc}")
         return 0
-    item = find_item_by_number(items, "Issue", args.issue)
+    item = find_item_by_number(items, "Issue", args.issue, args.repo)
     current_status = item.get("status") if item is not None else None
     desired = (
         desired_issue_status(issue, current_status)
@@ -766,7 +792,7 @@ def reconcile_issue(
                     return soft_fail_project_add("issue", args.issue, project["title"], exc)
                 raise
             items = list_project_items(owner, project["number"])
-            item = find_item_by_number(items, "Issue", args.issue)
+            item = find_item_by_number(items, "Issue", args.issue, args.repo)
         if item is None and args.dry_run:
             return 0
         if item is None:
@@ -805,7 +831,7 @@ def reconcile_pr(
     except ProjectItemListDeferred as exc:
         print(f"skip pr #{args.pr}: {exc}")
         return 0
-    item = find_item_by_number(items, "PullRequest", args.pr)
+    item = find_item_by_number(items, "PullRequest", args.pr, args.repo)
     if item is None:
         print(f'add pr #{args.pr} to project "{project["title"]}"')
         if not args.dry_run:
@@ -816,7 +842,7 @@ def reconcile_pr(
                     return soft_fail_project_add("pr", args.pr, project["title"], exc)
                 raise
             items = list_project_items(owner, project["number"])
-            item = find_item_by_number(items, "PullRequest", args.pr)
+            item = find_item_by_number(items, "PullRequest", args.pr, args.repo)
         if item is None and args.dry_run:
             return 0
         if item is None:
@@ -855,11 +881,16 @@ def reconcile_scan(
     repo = args.repo
     changes = 0
     invalid_ready_count = 0
+    foreign_cards = 0
     for item in items:
         content = item.get("content") or {}
         kind = content.get("type")
         number = content.get("number")
         if kind not in {"Issue", "PullRequest"} or not number:
+            continue
+        if not card_belongs_to_repo(item, repo):
+            # Another repository's card on a shared board: its own reconciliation owns it.
+            foreign_cards += 1
             continue
         content_updated_at = _github_timestamp(content.get("updatedAt"))
         if (
@@ -906,6 +937,8 @@ def reconcile_scan(
         return 1
     if not args.dry_run:
         persist_scan_watermark(scan_started_at)
+    if foreign_cards:
+        print(f"scan skipped {foreign_cards} card(s) from other repositories")
     print(f"scan complete: {changes} change(s)")
     return 0
 
