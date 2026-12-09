@@ -779,8 +779,9 @@ def _device_control(
     trace_id = _trace_id(request)
     _assert_lan_posture(request, trace_id)
     try:
-        MEETING_CAPTURE.device_meeting(device_id=body.device_id.strip(), session_id=session_id)
-        status = getattr(MEETING_CAPTURE, command)()
+        status = MEETING_CAPTURE.device_command(
+            device_id=body.device_id.strip(), session_id=session_id, command=command
+        )
     except Exception as exc:  # noqa: BLE001 - mapped to 409 or re-raised
         raise _device_refusal(exc, trace_id) from exc
     return _device_status(status)

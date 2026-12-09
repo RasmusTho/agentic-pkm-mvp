@@ -164,6 +164,15 @@ def test_duplicate_and_missing_segments(hub) -> None:
     assert controller.status()["admitted_segments"] == 2  # the duplicate was not captured twice
     assert controller.status()["device_gaps"] == [2, 3]
 
+    # A skipped number posted later is refused, never acknowledged as a duplicate (review P1).
+    late = _post(client, meeting_id, 2, _wav(_speech(SCRIPT[2])))
+    assert late.status_code == 422
+    assert late.json()["detail"]["error"] == "segment_gap_closed"
+    # A runaway number is refused instead of recording a huge gap.
+    runaway = _post(client, meeting_id, 10**9, first)
+    assert runaway.json()["detail"]["error"] == "segment_seq_jump"
+    assert controller.status()["device_gaps"] == [2, 3]
+
     # Malformed audio is refused with a typed error and captures nothing.
     assert _post(client, meeting_id, 5, b"not a wav").json()["detail"]["error"] == "segment_not_wav"
     stereo = _post(client, meeting_id, 5, _wav(b"\0\0\0\0" * 100, channels=2))
@@ -201,3 +210,39 @@ def test_device_routes_refuse_public_peers(hub) -> None:
         assert response.status_code == 403, (path, response.text)
         assert response.json()["detail"]["error"] == "public_ingress_refused"
     assert controller.status()["active"] is False
+
+
+def test_segment_refused_while_paused_is_not_acknowledged_later(hub) -> None:
+    """Review P1: a segment refused during a pause, retried after resume, is never acknowledged."""
+    _root, controller, client = hub
+    _acknowledge()
+    meeting_id = _start(client)["meeting_id"]
+    control = {"device_id": MAC}
+    assert _post(client, meeting_id, 1, _wav(_speech(SCRIPT[0]))).json()["outcome"] == "accepted"
+    client.post(f"/api/heimdal/meeting/device/{meeting_id}/pause", json=control)
+    assert _post(client, meeting_id, 2, _wav(_speech(SCRIPT[1]))).status_code == 409
+    client.post(f"/api/heimdal/meeting/device/{meeting_id}/resume", json=control)
+    assert _post(client, meeting_id, 3, _wav(_speech(SCRIPT[2]))).json()["outcome"] == "accepted"
+    retried = _post(client, meeting_id, 2, _wav(_speech(SCRIPT[1])))
+    assert retried.status_code == 422 and retried.json()["detail"]["error"] == "segment_gap_closed"
+    controller.wait_idle()
+    assert controller.status()["admitted_segments"] == 2
+
+
+def test_stop_without_authority_writes_nothing(hub, monkeypatch: pytest.MonkeyPatch) -> None:
+    root, controller, client = hub
+    _acknowledge()
+    meeting_id = _start(client)["meeting_id"]
+    assert _post(client, meeting_id, 1, _wav(_speech(SCRIPT[0]))).status_code == 200
+    from app.api import meeting_capture_authority
+
+    def no_authority(*_args, **_kwargs):
+        raise LookupError("no governed write context")
+
+    monkeypatch.setattr(meeting_capture_authority, "governed_authorize", no_authority)
+    before = _files(root)
+    stopped = client.post(f"/api/heimdal/meeting/device/{meeting_id}/stop", json={"device_id": MAC})
+    assert stopped.status_code == 200, stopped.text
+    capture = stopped.json()["capture"]
+    assert capture["closed"] is True and capture["controls"] == ["finalize"]
+    assert _files(root) == before

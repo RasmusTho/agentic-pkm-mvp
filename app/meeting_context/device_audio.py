@@ -24,6 +24,8 @@ from app.heimdal.desktop_audio_capture import CHANNELS, SAMPLE_RATE_HZ, SAMPLE_W
 #: The longest segment a device may post, in seconds (the hub cuts cards at ≤20 s segments).
 MAX_SEGMENT_SECONDS = 20.0
 MAX_SEGMENT_BYTES = int(MAX_SEGMENT_SECONDS * SAMPLE_RATE_HZ * CHANNELS * SAMPLE_WIDTH_BYTES) + 4096
+#: The largest forward jump in segment numbers a device may make (about a day of 10 s segments).
+MAX_SEQ_JUMP = 10_000
 
 
 class DeviceSegmentRejected(ValueError):
@@ -67,7 +69,8 @@ class DeviceAudioInput:
     There is no reader thread: ``deliver`` puts one segment in the queue and runs one capture pump
     step in the posting request, so the segment is handed to the session (or refused) before the
     device gets its answer. A segment is acknowledged only once the capture took it, so a pause or
-    stop racing the post can never acknowledge audio that was not captured.
+    stop racing the post can never acknowledge audio that was not captured. "Taken" means handed to
+    the live session, not yet durable: the device keeps its copy until the meeting is finalized.
     """
 
     device_id: str
@@ -78,6 +81,7 @@ class DeviceAudioInput:
     _open: bool = field(default=False, init=False)
     _last_seq: int = field(default=0, init=False)
     gaps: list[int] = field(default_factory=list, init=False)
+    _gap_set: set[int] = field(default_factory=set, init=False, repr=False)
 
     @property
     def source_name(self) -> str:
@@ -98,7 +102,6 @@ class DeviceAudioInput:
     def close(self) -> None:
         with self._lock:
             self._open = False
-        self._queue.put(b"")  # a pump step that reads this after close is stale and ignored
 
     def read(self) -> bytes:
         # Only called by the pump step inside ``deliver``, which queued a segment first.
@@ -114,14 +117,23 @@ class DeviceAudioInput:
     def deliver(self, seq: int, pcm: bytes, pump: Callable[[], int]) -> str:
         """Capture one segment through ``pump`` (one capture step). ``accepted`` or ``duplicate``.
 
-        Raises ``DeviceSegmentRejected`` when the meeting is not recording: that audio is not
-        captured, and the device keeps it.
+        Raises ``DeviceSegmentRejected`` when the meeting is not recording, when the segment's slot
+        was already passed over (a gap), or on a runaway number: that audio is not captured.
         """
         if seq < 1:
             raise DeviceSegmentRejected("segment_seq_invalid", "Segments are numbered from 1.")
         with self._delivery:
+            if seq in self._gap_set:
+                # Its slot was already passed over: it can no longer be captured in order.
+                raise DeviceSegmentRejected(
+                    "segment_gap_closed", "This segment's place in the meeting has passed."
+                )
             if seq <= self._last_seq:
                 return "duplicate"
+            if seq - self._last_seq > MAX_SEQ_JUMP:
+                raise DeviceSegmentRejected(
+                    "segment_seq_jump", "The segment number jumps too far ahead."
+                )
             if not self._open:
                 raise DeviceSegmentRejected(
                     "capture_not_recording", "The meeting is not recording."
@@ -134,7 +146,9 @@ class DeviceAudioInput:
                 raise DeviceSegmentRejected(
                     "capture_not_recording", "The meeting is not recording."
                 )
-            self.gaps.extend(range(self._last_seq + 1, seq))
+            skipped = range(self._last_seq + 1, seq)
+            self.gaps.extend(skipped)
+            self._gap_set.update(skipped)
             self._last_seq = seq
         return "accepted"
 
@@ -144,5 +158,6 @@ __all__ = [
     "DeviceSegmentRejected",
     "MAX_SEGMENT_BYTES",
     "MAX_SEGMENT_SECONDS",
+    "MAX_SEQ_JUMP",
     "decode_segment",
 ]

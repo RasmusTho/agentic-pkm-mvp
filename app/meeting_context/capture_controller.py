@@ -391,6 +391,15 @@ class MeetingCaptureController:
             )
         return meeting
 
+    def device_command(self, *, device_id: str, session_id: str, command: str) -> dict[str, Any]:
+        """Pause, resume or stop the device's own meeting; checked and run under one lock."""
+        if command not in ("pause", "resume", "stop"):
+            raise ValueError(command)
+        with self._lock:
+            self.device_meeting(device_id=device_id, session_id=session_id)
+            result: dict[str, Any] = getattr(self, command)()
+            return result
+
     def update_metadata(self, *, title: str, agenda: str) -> dict[str, Any]:
         """Edit the current meeting's title and agenda, during or after the meeting.
 
@@ -531,7 +540,9 @@ class MeetingCaptureController:
         """Deliver captured chunks inline (hosts without a pump thread, and tests)."""
         with self._lock:
             meeting = self._meeting
-        return 0 if meeting is None else meeting.capture.pump(max_chunks=max_chunks)
+        if meeting is None or isinstance(meeting.audio_input, DeviceAudioInput):
+            return 0  # a device meeting is pumped only by its posted segments
+        return meeting.capture.pump(max_chunks=max_chunks)
 
     def wait_idle(self) -> None:
         """Wait until everything captured so far has been processed (inline hosts and tests)."""
