@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
@@ -188,40 +187,47 @@ def test_doctor_resolves_accepted_gates_from_active_context(
     assert result["data"]["enabled"] is True
 
 
-def test_resolve_active_vault_context_loads_last_active_inside_selection_window(
+def test_resolve_active_vault_context_classifies_last_active_without_selecting(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """The gates still see the persisted vault, but the read never binds it (#6605)."""
+
     import app.knowledge_acquisition.sync_observability as observed
     import app.vault.manager as vault_manager
+
+    classified = SimpleNamespace(status="selected")
+    known = SimpleNamespace(path="/vaults/main")
+
+    class Store:
+        def load_if_present(self):
+            return SimpleNamespace(last_active_vault_ref="main", known_vaults={"main": known})
 
     class Manager:
         def __init__(self) -> None:
             self.context = SimpleNamespace(status="none")
-            self.in_selection_window = False
-            self.load_calls = 0
+            self.app_local_store = Store()
+            self.validated = []
 
-        @contextmanager
-        def selection_window(self):
-            self.in_selection_window = True
-            try:
-                yield
-            finally:
-                self.in_selection_window = False
+        def validate_vault(self, path, *, heal_identity=True):
+            self.validated.append((str(path), heal_identity))
+            return classified
 
         def load_last_active(self):
-            assert self.in_selection_window is True
-            self.load_calls += 1
-            self.context = SimpleNamespace(status="selected")
-            return self.context
+            raise AssertionError("status must not select the last-active vault")
+
+        select_vault = load_last_active
 
     manager = Manager()
     monkeypatch.setattr(vault_manager, "get_vault_manager", lambda: manager)
 
-    context = observed.resolve_active_vault_context()
+    assert observed.resolve_active_vault_context() is classified
+    assert manager.validated == [("/vaults/main", False)]
+    assert manager.context.status == "none"
 
-    assert context is manager.context
-    assert context.status == "selected"
-    assert manager.load_calls == 1
+    bound = SimpleNamespace(status="selected")
+    manager.context = bound
+    assert observed.resolve_active_vault_context() is bound
+    assert len(manager.validated) == 1
 
 
 def test_accepted_gates_use_the_selected_vault_context(

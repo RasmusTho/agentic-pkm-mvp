@@ -1285,34 +1285,20 @@ def _get_heimdal_ingress_status():
 
 
 def _get_youtube_sync_status() -> YouTubeSyncStatus:
-    """Project YSS-09 signals without making status depend on sync runtime."""
-    try:
-        from app.knowledge_acquisition.sync_observability import (
-            collect_youtube_sync_status,
-            resolve_active_vault_context,
-        )
+    """Project YSS-09 signals without making status depend on sync runtime.
 
-        return YouTubeSyncStatus(
-            **collect_youtube_sync_status(
-                vault_context=resolve_active_vault_context()
-            )
-        )
+    The shared read is non-mutating and never raises; the guard below only
+    keeps a malformed payload from taking down the existing status route.
+    """
+    from app.knowledge_acquisition.sync_observability import (
+        unavailable_youtube_sync_status,
+        read_youtube_sync_status,
+    )
+
+    try:
+        return YouTubeSyncStatus(**read_youtube_sync_status())
     except Exception:
-        # Optional status must never take down the existing status route. Keep
-        # the fallback bounded and secret-free.
-        return YouTubeSyncStatus(**{
-            "status": "degraded",
-            "ok": False,
-            "reason_code": "status_unavailable",
-            "reason_codes": ["status_unavailable"],
-            "enabled": False,
-            "runner_enabled": False,
-            "runner_offline": False,
-            "sources": {"total": 0, "enabled": 0, "degraded": 0, "next_due_at": None},
-            "queue": {"depth": 0, "pending": 0, "in_progress": 0, "dead_letters": 0},
-            "quota": {"spent_today": None, "budget": None, "remaining": None, "exhausted": False, "available": False},
-            "suggested_actions": [],
-        })
+        return YouTubeSyncStatus(**unavailable_youtube_sync_status())
 
 
 def get_system_status() -> SystemStatus:

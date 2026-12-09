@@ -10,6 +10,7 @@ material.
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any, Mapping
 
 from app.config.environment import active_environment
@@ -49,17 +50,30 @@ def _setting_value(settings: Mapping[str, Any], key: str, default: bool = False)
 
 
 def resolve_active_vault_context() -> Any:
-    """Resolve the current vault context, loading the persisted selection lazily."""
+    """Resolve the vault context for this read without selecting a vault.
+
+    Returns the process's already-bound context when there is one. Otherwise
+    the persisted last-active vault is only classified, write-free
+    (``heal_identity=False``): no ``select_vault``, settings rebind, remembered
+    selection, change event or app-local settings file creation. An absent or
+    unreadable selection returns ``None`` so the accepted gates fail closed.
+    """
 
     try:
         from app.vault.manager import get_vault_manager
 
         manager = get_vault_manager()
-        with manager.selection_window():
-            context = manager.context
-            if getattr(context, "status", None) == "none":
-                context = manager.load_last_active()
+        context = manager.context
+        if getattr(context, "status", None) != "none":
             return context
+        settings = manager.app_local_store.load_if_present()
+        if settings is None:
+            return None
+        ref = settings.last_active_vault_ref
+        item = settings.known_vaults.get(ref) if ref else None
+        if item is None:
+            return None
+        return manager.validate_vault(Path(item.path), heal_identity=False)
     except Exception:
         return None
 
@@ -81,19 +95,15 @@ def _accepted_gates(vault_context: Any = None) -> dict[str, bool]:
     return values
 
 
-def _source_rows(source_registry: Any) -> tuple[Any, ...]:
-    try:
-        rows = source_registry.list_all()
-    except Exception:
-        return ()
-    return tuple(rows or ())
+def _list_rows(store: Any) -> tuple[Any, ...] | None:
+    """Read every row; ``None`` means the store could not be read (not empty)."""
 
-
-def _queue_rows(request_store: Any) -> tuple[Any, ...]:
+    if store is None:
+        return None
     try:
-        rows = request_store.list_all()
+        rows = store.list_all()
     except Exception:
-        return ()
+        return None
     return tuple(rows or ())
 
 
@@ -118,11 +128,22 @@ def _safe_error(error: Any) -> dict[str, str] | None:
     }
 
 
+def _auth_unavailable() -> dict[str, Any]:
+    return {
+        "status": "degraded",
+        "reason_code": "auth_unavailable",
+        "binding_id": None,
+        "token_record_present": False,
+        "token_store_key_present": False,
+    }
+
+
 def _auth_projection(account_store: Any, token_store: Any) -> dict[str, Any]:
-    try:
-        bindings = tuple(account_store.list_all() or ())
-    except Exception:
-        bindings = ()
+    # An unreadable binding store or token state (malformed, or legacy state
+    # awaiting migration) is reported as unavailable, never as "no account".
+    bindings = _list_rows(account_store)
+    if bindings is None or token_store is None:
+        return _auth_unavailable()
     binding = bindings[0] if bindings else None
     binding_id = getattr(binding, "account_binding_id", None)
     state = getattr(binding, "state", None) if binding is not None else None
@@ -130,7 +151,7 @@ def _auth_projection(account_store: Any, token_store: Any) -> dict[str, Any]:
     try:
         token_record_present = bool(binding_id and token_store.has_record(binding_id))
     except Exception:
-        token_record_present = False
+        return _auth_unavailable()
 
     # Checking key validity is intentionally boolean.  The key itself is
     # never copied into this projection, a log message, or a receipt.
@@ -174,8 +195,8 @@ def _quota_projection(quota_store: Any) -> dict[str, Any]:
         quota = dict(quota_store.status(DEFAULT_QUOTA_BUDGET))
     except Exception:
         quota = {
-            "spent_today": 0,
-            "budget": 0,
+            "spent_today": None,
+            "budget": None,
             "exhausted": False,
             "available": False,
         }
@@ -209,7 +230,7 @@ def _health_contract_projection() -> dict[str, Any]:
         return {
             "dead_lettered_count": None,
             "oldest_undelivered_age_seconds": None,
-            "dead_letter_status": "unknown",
+            "dead_letter_status": "unavailable",
         }
 
 
@@ -226,12 +247,14 @@ def collect_youtube_sync_status(
     runner_stale_seconds: int = RUNNER_STALE_SECONDS,
     gates: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Return one bounded, secret-free sync projection.
+    """Return one bounded, secret-free, read-only sync projection.
 
     Collaborators are optional so tests can inject the memory backends without
-    changing production composition. Runtime construction remains lazy and all
-    failures degrade this optional diagnostic instead of breaking `/healthz` or
-    `/api/status`.
+    changing production composition. Runtime construction is lazy and
+    read-only: no schema DDL, OAuth state migration or write. A collaborator
+    that cannot be built or read adds a ``*_unavailable`` reason code, so
+    missing data can never project as ``connected``; failures still degrade
+    this optional diagnostic instead of breaking `/healthz` or `/api/status`.
     """
 
     moment = now or datetime.now(timezone.utc)
@@ -245,35 +268,35 @@ def collect_youtube_sync_status(
         try:
             from app.knowledge_acquisition.source_registry import SourceRegistry
 
-            source_registry = SourceRegistry.for_runtime()
+            source_registry = SourceRegistry.for_runtime_read_only()
         except Exception:
             source_registry = None
     if request_store is None:
         try:
             from app.knowledge_acquisition.acquisition_requests import AcquisitionRequests
 
-            request_store = AcquisitionRequests.for_runtime()
+            request_store = AcquisitionRequests.for_runtime(read_only=True)
         except Exception:
             request_store = None
     if account_store is None:
         try:
             from app.knowledge_acquisition.youtube_account_binding import AccountBindingStore
 
-            account_store = AccountBindingStore.for_runtime()
+            account_store = AccountBindingStore.for_runtime(read_only=True)
         except Exception:
             account_store = None
     if token_store is None:
         try:
             from app.knowledge_acquisition.youtube_token_store import YouTubeTokenStore
 
-            token_store = YouTubeTokenStore()
+            token_store = YouTubeTokenStore(read_only=True)
         except Exception:
             token_store = None
     if quota_store is None:
         try:
             from app.knowledge_acquisition.youtube_api_client import YouTubeQuotaStore
 
-            quota_store = YouTubeQuotaStore.for_runtime()
+            quota_store = YouTubeQuotaStore.for_runtime(read_only=True)
         except Exception:
             quota_store = None
     if sync_state is None:
@@ -284,8 +307,10 @@ def collect_youtube_sync_status(
         except Exception:
             sync_state = None
 
-    sources = _source_rows(source_registry) if source_registry is not None else ()
-    requests = _queue_rows(request_store) if request_store is not None else ()
+    source_rows = _list_rows(source_registry)
+    request_rows = _list_rows(request_store)
+    sources = source_rows or ()
+    requests = request_rows or ()
     enabled_sources = tuple(row for row in sources if bool(getattr(row, "enabled", False)))
     source_errors = tuple(
         error
@@ -298,13 +323,7 @@ def collect_youtube_sync_status(
     dead_lettered = tuple(row for row in requests if getattr(row, "status", None) == "dead_lettered")
     queue_depth = len(pending) + len(in_progress)
 
-    auth = _auth_projection(account_store, token_store) if account_store and token_store else {
-        "status": "degraded",
-        "reason_code": "auth_missing",
-        "binding_id": None,
-        "token_record_present": False,
-        "token_store_key_present": False,
-    }
+    auth = _auth_projection(account_store, token_store)
     quota = _quota_projection(quota_store) if quota_store is not None else {
         "spent_today": None,
         "budget": None,
@@ -313,6 +332,15 @@ def collect_youtube_sync_status(
         "available": False,
     }
     health_contract = _health_contract_projection()
+    unavailable: list[str] = []
+    if source_rows is None:
+        unavailable.append("sources_unavailable")
+    if request_rows is None:
+        unavailable.append("queue_unavailable")
+    if not quota.get("available", True):
+        unavailable.append("quota_unavailable")
+    if health_contract.get("dead_letter_status") == "unavailable":
+        unavailable.append("dead_letters_unavailable")
 
     tick: dict[str, Any] | None = None
     if sync_state is not None:
@@ -388,6 +416,7 @@ def collect_youtube_sync_status(
         code = error.get("reason_code")
         if code and code not in reason_codes:
             reason_codes.append(code)
+    reason_codes.extend(code for code in unavailable if code not in reason_codes)
 
     if runner_offline:
         state = "offline"
@@ -447,6 +476,35 @@ def collect_youtube_sync_status(
     }
 
 
+def unavailable_youtube_sync_status() -> dict[str, Any]:
+    return {
+        "status": "degraded",
+        "ok": False,
+        "reason_code": "status_unavailable",
+        "reason_codes": ["status_unavailable"],
+        "enabled": False,
+        "runner_enabled": False,
+        "runner_offline": False,
+        "sources": {"total": 0, "enabled": 0, "degraded": 0, "next_due_at": None},
+        "queue": {"depth": 0, "pending": 0, "in_progress": 0, "dead_letters": 0},
+        "quota": {"spent_today": None, "budget": None, "remaining": None, "exhausted": False, "available": False},
+        "suggested_actions": [],
+    }
+
+
+def read_youtube_sync_status() -> dict[str, Any]:
+    """The one production read of the YSS-09 projection (status API and CLI).
+
+    Resolves the vault context without selecting one and never raises: an
+    unexpected failure is a bounded, secret-free ``status_unavailable``.
+    """
+
+    try:
+        return collect_youtube_sync_status(vault_context=resolve_active_vault_context())
+    except Exception:
+        return unavailable_youtube_sync_status()
+
+
 def _suggested_actions(reason_codes: list[str]) -> list[dict[str, str]]:
     actions: list[dict[str, str]] = []
     if any(code in reason_codes for code in {"auth_missing", "auth_expired", "auth_revoked", "auth_disconnected"}):
@@ -465,5 +523,7 @@ def _suggested_actions(reason_codes: list[str]) -> list[dict[str, str]]:
 __all__ = [
     "RUNNER_STALE_SECONDS",
     "collect_youtube_sync_status",
+    "read_youtube_sync_status",
     "resolve_active_vault_context",
+    "unavailable_youtube_sync_status",
 ]

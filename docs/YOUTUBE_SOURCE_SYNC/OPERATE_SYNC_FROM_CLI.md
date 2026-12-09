@@ -25,6 +25,16 @@ only the keys shown under Concretely: identifier- and credential-bearing source 
 excluded, and `last_error` is `{reason_code, at}` or null. A title containing a listed
 collection reference or account binding id is reported as null; other titles are shown as
 stored, so an arbitrary secret pasted into a free-text title cannot be detected.
+The `youtube-sync status [--json]` command is implemented as a read-only, secret-free view of
+the one YSS-09 projection that `/api/status` also reads (`read_youtube_sync_status` in
+`app/knowledge_acquisition/sync_observability.py`, #6605). That projection opens every store
+read-only (no schema DDL, no OAuth state migration) and classifies the persisted vault without
+selecting it. A store that cannot be read is reported as `sources_unavailable`,
+`queue_unavailable`, `auth_unavailable`, `quota_unavailable` or `dead_letters_unavailable`, never
+as empty. The command prints a fixed key set (status, reason codes, auth status, source, queue and
+quota summaries, last tick/success); reason codes outside the known set print as
+`unknown_reason`. It exits 0 when connected, or when deliberately paused with nothing else wrong,
+and 1 otherwise.
 The remaining command family remains pending; the separate backfill hold remains open.
 
 Two new click groups in the existing CLI structure (`app/cli/`, registered via
