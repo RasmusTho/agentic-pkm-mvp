@@ -478,6 +478,9 @@ class NoteProposalStore:
         self._lock = threading.Lock()
         self._proposals: dict[str, MeetingNoteProposal] = {}
         self._applied: dict[str, ApplyOutcome] = {}
+        # One lock per proposal: acceptances of one proposal from both hosts run one at a time,
+        # so a second acceptance sees the first one's outcome instead of racing it to the vault.
+        self._apply_locks: dict[str, threading.Lock] = {}
 
     def put(self, proposal: MeetingNoteProposal) -> MeetingNoteProposal:
         with self._lock:
@@ -502,26 +505,30 @@ class NoteProposalStore:
     ) -> ApplyOutcome:
         proposal = self.get(meeting_id, proposal_id)
         with self._lock:
-            applied = self._applied.get(proposal_id)
-        if applied is not None:
-            return ApplyOutcome(
-                status="already_applied",
-                proposal=applied.proposal,
-                write_receipt=applied.write_receipt,
-                authority_receipt=applied.authority_receipt,
-            )
-        outcome = apply_meeting_note(
-            proposal, actor=actor, vault_root=vault_root, write_guard=write_guard
-        )
-        if outcome.status == "applied":
+            apply_lock = self._apply_locks.setdefault(proposal_id, threading.Lock())
+        with apply_lock:
             with self._lock:
-                self._applied.setdefault(proposal_id, outcome)
-        return outcome
+                applied = self._applied.get(proposal_id)
+            if applied is not None:
+                return ApplyOutcome(
+                    status="already_applied",
+                    proposal=applied.proposal,
+                    write_receipt=applied.write_receipt,
+                    authority_receipt=applied.authority_receipt,
+                )
+            outcome = apply_meeting_note(
+                proposal, actor=actor, vault_root=vault_root, write_guard=write_guard
+            )
+            if outcome.status == "applied":
+                with self._lock:
+                    self._applied[proposal_id] = outcome
+            return outcome
 
     def clear(self) -> None:
         with self._lock:
             self._proposals.clear()
             self._applied.clear()
+            self._apply_locks.clear()
 
 
 #: The process store both sidecar hosts use.

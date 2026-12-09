@@ -9,6 +9,7 @@ pointed at a temporary vault.
 
 from __future__ import annotations
 
+import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -269,3 +270,46 @@ def test_review_on_both_hosts(vault: Path) -> None:
     script = meeting_note_review_script()
     assert "innerHTML" not in script
     assert script.count("/accept'") == 1 and "acceptButton.addEventListener('click'" in script
+
+
+def test_accept_concurrent_hosts_write_once(vault: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Both hosts accepting one proposal at once write one note and share one receipt."""
+    draft = companion_routes.read_companion_meeting_note_draft(MEETING)
+    proposal = companion_routes.create_companion_meeting_note_proposal(
+        MEETING, _proposal_request(draft)
+    )
+    real_apply = note_proposal.apply_meeting_note
+    entered = threading.Event()
+    applies: list[str] = []
+
+    def slow_apply(*args: Any, **kwargs: Any) -> Any:
+        applies.append("apply")
+        entered.set()
+        time.sleep(0.2)  # hold the first acceptance inside APPLY while the second arrives
+        return real_apply(*args, **kwargs)
+
+    monkeypatch.setattr(note_proposal, "apply_meeting_note", slow_apply)
+    results: list[dict[str, Any]] = []
+
+    def shell() -> None:
+        results.append(
+            companion_routes.accept_companion_meeting_note_proposal(
+                MEETING, proposal["proposal_id"], NoteAcceptRequest(), REQUEST
+            )
+        )
+
+    first = threading.Thread(target=shell)
+    first.start()
+    assert entered.wait(5)
+    results.append(
+        canvas_routes.accept_meeting_note_proposal(
+            CHAT_SESSION, MEETING, proposal["proposal_id"], NoteAcceptRequest(), REQUEST
+        )
+    )
+    first.join(5)
+
+    assert applies == ["apply"]
+    assert sorted(result["status"] for result in results) == ["already_applied", "applied"]
+    assert results[0]["authority_receipt"] == results[1]["authority_receipt"]
+    notes = [name for name in _files(vault) if name != TRANSCRIPT]
+    assert notes == [proposal["target_path"]]
