@@ -314,3 +314,12 @@ def test_audio_lost_just_before_stop_is_reported_missing(hub) -> None:
     assert receipt["completeness"] != "complete"
     assert len(receipt["missing_seqs"]) == 2
     assert stopped.json()["capture"]["device_gaps"] == [2, 3]
+
+
+def test_a_runaway_last_seq_still_stops_the_meeting() -> None:
+    from app.meeting_context.device_audio import MAX_SEQ_JUMP, DeviceAudioInput
+
+    spent: list[int] = []
+    audio_input = DeviceAudioInput(MAC)
+    audio_input.close_out(10**9, spent.append)
+    assert spent == [MAX_SEQ_JUMP]

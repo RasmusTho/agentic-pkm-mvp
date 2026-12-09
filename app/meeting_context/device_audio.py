@@ -122,10 +122,8 @@ class DeviceAudioInput:
         with self._delivery:
             if last_seq <= self._last_seq:
                 return
-            if last_seq - self._last_seq > MAX_SEQ_JUMP:
-                raise DeviceSegmentRejected(
-                    "segment_seq_jump", "The segment number jumps too far ahead."
-                )
+            # A stop is never refused: a runaway number records at most MAX_SEQ_JUMP missing slots.
+            last_seq = min(last_seq, self._last_seq + MAX_SEQ_JUMP)
             skipped = range(self._last_seq + 1, last_seq + 1)
             on_gap(len(skipped))
             self.gaps.extend(skipped)
