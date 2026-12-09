@@ -126,6 +126,13 @@ from companion_ui.workspace.episode_debrief_review import (
     episode_debrief_review_script,
     episode_debrief_review_style,
 )
+from companion_ui.workspace.meeting_capture_controls_view import (
+    MEETING_CAPTURE_CONTROL_PATH_PATTERN,
+    MEETING_CAPTURE_ENDPOINT,
+    meeting_capture_controls_markup,
+    meeting_capture_controls_script,
+    meeting_capture_controls_style,
+)
 from companion_ui.workspace.meeting_note_review_view import (
     MEETING_NOTE_ACCEPT_PATH_PATTERN,
     MEETING_NOTE_DRAFT_PATH_PATTERN,
@@ -3588,6 +3595,8 @@ def _render_note_section(fields: dict) -> tuple[str, str, str]:
     episode_debrief_review_html = episode_debrief_review_markup()
     # R0-5 (#6718): read-only candidate list, client-loaded; declares no action.
     retention_candidates_html = retention_candidates_markup()
+    # #6770: explicit desktop meeting start behind the notice, then pause/resume/stop.
+    meeting_capture_html = meeting_capture_controls_markup()
     # MCA-S8 (#6708): private, read-only meeting sidecar, client-loaded; declares no action.
     meeting_sidecar_html = meeting_sidecar_markup()
     # #6764: post-meeting note review; writes only on the user's explicit Save note.
@@ -3792,6 +3801,7 @@ def _render_note_section(fields: dict) -> tuple[str, str, str]:
         {calibration_revisit_html}
         {episode_debrief_review_html}
         {retention_candidates_html}
+        {meeting_capture_html}
         {meeting_sidecar_html}
         {meeting_note_review_html}
         {canvas_lane_html}
@@ -11728,6 +11738,7 @@ def render_index_html(
     retention_candidates_script_html = (
         retention_candidates_script() if fields is not None else ""
     )
+    meeting_capture_script_html = meeting_capture_controls_script() if fields is not None else ""
     meeting_sidecar_script_html = meeting_sidecar_script() if fields is not None else ""
     meeting_note_review_script_html = meeting_note_review_script() if fields is not None else ""
     # CUIDR-04 (#2447): the relocated runtime/diagnostic telemetry block lives
@@ -13945,6 +13956,7 @@ def render_index_html(
     }}
 {episode_debrief_review_style()}
 {retention_candidates_style()}
+{meeting_capture_controls_style()}
 {meeting_sidecar_style()}
 {meeting_note_review_style()}
     /* ---- CAL-03 decision calibration revisit card ---- */
@@ -16029,6 +16041,7 @@ def render_index_html(
   {calibration_revisit_script_html}
   {episode_debrief_review_script_html}
   {retention_candidates_script_html}
+  {meeting_capture_script_html}
   {meeting_sidecar_script_html}
   {meeting_note_review_script_html}
   {receipts_history_script()}
@@ -17555,6 +17568,7 @@ def make_handler(
             re.compile(r"^/api/companion/tts/audio/[a-f0-9]{64}\.wav$"),
             MEETING_SIDECAR_PATH_PATTERN,
             MEETING_NOTE_DRAFT_PATH_PATTERN,
+            re.compile("^" + re.escape(MEETING_CAPTURE_ENDPOINT) + "$"),
         )
 
         @classmethod
@@ -17651,6 +17665,8 @@ def make_handler(
             # #6764: build a verified note proposal, and accept a stored proposal by id.
             MEETING_NOTE_PROPOSAL_PATH_PATTERN,
             MEETING_NOTE_ACCEPT_PATH_PATTERN,
+            # #6770: desktop meeting start/pause/resume/stop (start is gated by the notice).
+            MEETING_CAPTURE_CONTROL_PATH_PATTERN,
         )
 
         def _post_path_allowed(self, path: str) -> bool:

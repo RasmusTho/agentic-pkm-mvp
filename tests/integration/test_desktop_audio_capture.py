@@ -7,6 +7,7 @@ Fake-device tests drive the real start command (S2 gate, receipt, ledger session
 from __future__ import annotations
 
 import sys
+import threading
 from pathlib import Path
 from uuid import uuid4
 
@@ -310,3 +311,29 @@ def test_ffmpeg_input_failures_are_input_errors(runtime: Path) -> None:
     capture = DesktopAudioCapture(exits, vault_root=runtime)
     status = capture.start(_request())
     assert status.recording is False and "permission denied" in (status.error or "")
+
+
+def test_ffmpeg_stderr_is_drained() -> None:
+    """KD-3AC6E8E1E061: a chatty ffmpeg must not fill its stderr pipe and stall the audio."""
+    live = FfmpegAudioInput(
+        argv=_stand_in(
+            "import sys,time\n"
+            # Far more than a pipe buffer (64 KiB) of warnings before any audio arrives.
+            "[sys.stderr.write('warning: dropped frame %d\\n' % i) for i in range(20000)]\n"
+            "sys.stderr.flush()\n"
+            "sys.stdout.buffer.write(b'\\x00\\x01'*16000); sys.stdout.buffer.flush(); time.sleep(30)"
+        ),
+        chunk_seconds=0.5,
+        startup_grace_s=0.3,
+    )
+    live.open()
+    try:
+        read: list[bytes] = []
+        reader = threading.Thread(target=lambda: read.append(live.read()), daemon=True)
+        reader.start()
+        reader.join(timeout=10)
+        assert read and len(read[0]) == 16_000, "audio stalled behind a full stderr pipe"
+        assert "dropped frame 19999" in live.stderr_tail
+        assert live.stderr_tail.count("\n") <= 20  # only a bounded tail is kept
+    finally:
+        live.close()

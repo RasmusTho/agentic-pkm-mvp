@@ -28,6 +28,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel, Field
 
 from app.meeting_context.note_review import NoteAcceptRequest, NoteProposalRequest
+from app.meeting_context.capture_controller import MeetingCaptureStartRequest
 from app.meeting_context.sidecar_cards import MeetingQuestionRequest
 
 import app.api.routes.canvas as canvas_module
@@ -6099,6 +6100,138 @@ def accept_companion_meeting_note_proposal(
         raise
     except Exception as exc:  # noqa: BLE001 - mapped to 404/409 or re-raised
         raise _note_review_error(exc) from exc
+
+
+def _meeting_capture_refusal(exc: Exception) -> HTTPException:
+    from app.heimdal.desktop_capture_start import CaptureStartRefused
+    from app.meeting_context.capture_controller import MeetingCaptureControlError
+
+    if isinstance(exc, CaptureStartRefused):
+        return HTTPException(
+            status_code=403,
+            detail={"error": "capture_start_refused", "refusals": list(exc.decision.refusals)},
+        )
+    if isinstance(exc, MeetingCaptureControlError):
+        return HTTPException(status_code=409, detail={"error": exc.code, "message": str(exc)})
+    raise exc
+
+
+@router.get("/meeting-capture")
+def read_companion_meeting_capture() -> dict[str, Any]:
+    """The desktop meeting's capture state and the notice a host shows before start (#6770)."""
+
+    from app.meeting_context.capture_controller import MEETING_CAPTURE, notice_payload
+
+    return {"capture": jsonable_encoder(MEETING_CAPTURE.status()), "notice": notice_payload()}
+
+
+@router.post("/meeting-capture/start")
+def start_companion_meeting_capture(
+    req: MeetingCaptureStartRequest, request: Request
+) -> dict[str, Any]:
+    """Explicitly start a local desktop meeting behind the S2 notice gate (#6770).
+
+    The consent receipt goes to the Companion's selected vault, which must be the configured
+    meeting vault so the transcript can later be finalized there.
+    """
+
+    from app.api.meeting_capture_authority import compatibility_binding_id
+    from app.heimdal import meeting_finalization
+    from app.meeting_context.capture_controller import MEETING_CAPTURE
+
+    vault_root = _meeting_note_vault_root(write=True)
+    try:
+        meeting_root = meeting_finalization.configured_meeting_vault_root()
+    except meeting_finalization.MeetingFinalizationError:
+        meeting_root = None
+    if meeting_root is None or meeting_root.resolve() != vault_root.resolve():
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "error": "meeting_vault_mismatch",
+                "message": "Meetings are finalized into the configured meeting vault; select it first.",
+            },
+        )
+    binding_id = compatibility_binding_id(vault_root)
+    if binding_id is None:
+        raise HTTPException(status_code=409, detail={"error": "active_context_write_unavailable"})
+    require_compatibility_write_root(request, vault_root)
+    try:
+        status = MEETING_CAPTURE.start(
+            explicit_user_start=req.explicit_user_start,
+            notice_language=req.notice_language,
+            acknowledged_notice_sha256=req.acknowledged_notice_sha256,
+            title=req.title.strip(),
+            agenda=req.agenda.strip(),
+            vault_root=vault_root,
+            vault_binding_id=binding_id,
+            trace_id=request.headers.get("X-Trace-Id", ""),
+        )
+    except Exception as exc:  # noqa: BLE001 - mapped to 403/409 or re-raised
+        raise _meeting_capture_refusal(exc) from exc
+    return {"capture": jsonable_encoder(status)}
+
+
+@router.post("/meeting-capture/pause")
+def pause_companion_meeting_capture() -> dict[str, Any]:
+    """Pause the desktop meeting: the microphone closes; nothing is written (#6770)."""
+
+    from app.meeting_context.capture_controller import MEETING_CAPTURE
+
+    try:
+        return {"capture": jsonable_encoder(MEETING_CAPTURE.pause())}
+    except Exception as exc:  # noqa: BLE001 - mapped to 409 or re-raised
+        raise _meeting_capture_refusal(exc) from exc
+
+
+@router.post("/meeting-capture/resume")
+def resume_companion_meeting_capture() -> dict[str, Any]:
+    """Resume a paused desktop meeting (#6770)."""
+
+    from app.meeting_context.capture_controller import MEETING_CAPTURE
+
+    try:
+        return {"capture": jsonable_encoder(MEETING_CAPTURE.resume())}
+    except Exception as exc:  # noqa: BLE001 - mapped to 409 or re-raised
+        raise _meeting_capture_refusal(exc) from exc
+
+
+@router.post("/meeting-capture/stop")
+def stop_companion_meeting_capture(request: Request) -> dict[str, Any]:
+    """Stop the desktop meeting and finalize its transcript under governed authority (#6770).
+
+    Stopping the microphone never needs write authority. The transcript is written only when
+    the Companion's selected vault is the meeting's own binding and the request's compatibility
+    write context admits it, inside a GOV-token-bound window for the exact transcript locator.
+    Otherwise the meeting is closed but not finalized, and a later stop finalizes it.
+    """
+
+    from app.api.meeting_capture_authority import compatibility_binding_id, governed_authorize
+    from app.heimdal import meeting_finalization
+    from app.meeting_context.capture_controller import MEETING_CAPTURE
+
+    authorize = None
+    binding_id = None
+    root = _active_companion_vault_root_or_picker(require_initialized=True)
+    if not isinstance(root, VaultSelectionRequiredResponse):
+        binding_id = compatibility_binding_id(Path(root))
+        if binding_id is not None:
+            try:
+                require_compatibility_write_root(request, Path(root))
+                authorize = governed_authorize(
+                    request,
+                    binding_id=binding_id,
+                    action=meeting_finalization.FINALIZATION_WRITE_ACTION,
+                    write_class=meeting_finalization.FINALIZATION_WRITE_CLASS,
+                )
+            except Exception:  # noqa: BLE001 - no authority: stop anyway, finalize later
+                logger.warning("meeting stop has no governed write authority", exc_info=True)
+                authorize = None
+    try:
+        status = MEETING_CAPTURE.stop(vault_binding_id=binding_id, authorize=authorize)
+    except Exception as exc:  # noqa: BLE001 - mapped to 409 or re-raised
+        raise _meeting_capture_refusal(exc) from exc
+    return {"capture": jsonable_encoder(status)}
 
 
 @router.post(

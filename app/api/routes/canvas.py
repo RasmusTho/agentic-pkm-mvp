@@ -414,6 +414,25 @@ def read_meeting_sidecar(session_id: str, meeting_id: str) -> dict[str, Any]:
     }
 
 
+@router.get("/sessions/{session_id}/meeting-capture")
+def read_meeting_capture(session_id: str) -> dict[str, Any]:
+    """Read-only desktop meeting capture state inside an open canvas Chat session (#6770, D6).
+
+    Control stays on the Companion shell in v1; Chat shows the state and declares no action.
+    """
+
+    from fastapi.encoders import jsonable_encoder
+
+    from app.meeting_context.capture_controller import MEETING_CAPTURE
+
+    _require_canvas()
+    if session_id not in _sessions:
+        raise HTTPException(status_code=404, detail="Canvas session not found")
+    status = dict(MEETING_CAPTURE.status())
+    status["controls"] = []
+    return {"capture": jsonable_encoder(status), "read_only": True}
+
+
 @router.post("/sessions/{session_id}/meeting-sidecar/{meeting_id}/questions")
 def ask_meeting_sidecar_question(
     session_id: str, meeting_id: str, req: MeetingQuestionRequest

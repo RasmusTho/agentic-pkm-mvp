@@ -158,7 +158,7 @@ class DesktopMeetingSession:
         self._timed_cards: set[str] = set()
         # Local-only ASR (D2): the S4 engine binding refuses any non-local provider.
         self._asr = StreamingAsrAdapter(
-            asr_engine if asr_engine is not None else resolve_streaming_asr_engine()
+            resolve_streaming_asr_engine(local_engine=asr_engine)
         )
 
     # -- the capture sink -------------------------------------------------------------------
