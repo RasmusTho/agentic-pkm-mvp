@@ -23,6 +23,8 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict
 
+from app.meeting_context.sidecar_cards import MeetingQuestionRequest
+
 from app.services.artifact_identity import resolve_note_artifact_identity
 from app.chat.canvas_writer import CanvasWriter, GovernanceBearingMutationError
 from app.text.helpers import content_hash as _content_hash, split_frontmatter as _split_frontmatter
@@ -405,6 +407,33 @@ def read_meeting_sidecar(session_id: str, meeting_id: str) -> dict[str, Any]:
         raise HTTPException(status_code=404, detail="Canvas session not found")
     view = read_sidecar_view(meeting_id, host="chat")
     return {
+        "view": jsonable_encoder(view),
+        "message": {"role": "assistant", "read_only": True, "text": render_chat_text(view)},
+    }
+
+
+@router.post("/sessions/{session_id}/meeting-sidecar/{meeting_id}/questions")
+def ask_meeting_sidecar_question(
+    session_id: str, meeting_id: str, req: MeetingQuestionRequest
+) -> dict[str, Any]:
+    """Ask a direct question from the Chat sidecar inside an open canvas session (#6763, D6).
+
+    Same gates as the sidecar read. The answer is a private, read-only assistant message;
+    nothing is written to the session log, the note or the meeting.
+    """
+
+    from fastapi.encoders import jsonable_encoder
+
+    from app.meeting_context.direct_question import ask_meeting_question
+    from app.meeting_context.sidecar_cards import read_sidecar_view, render_chat_text
+
+    _require_canvas()
+    if session_id not in _sessions:
+        raise HTTPException(status_code=404, detail="Canvas session not found")
+    answer = ask_meeting_question(meeting_id=meeting_id, question=req.question)
+    view = read_sidecar_view(meeting_id, host="chat")
+    return {
+        "answer": jsonable_encoder(answer),
         "view": jsonable_encoder(view),
         "message": {"role": "assistant", "read_only": True, "text": render_chat_text(view)},
     }

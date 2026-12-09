@@ -203,14 +203,17 @@ def test_cards_read_only(monkeypatch: pytest.MonkeyPatch) -> None:
     assert methods(companion_routes.router, "/meeting-sidecar/{meeting_id}") == {"GET"}
     assert methods(canvas_routes.router, "/meeting-sidecar/{meeting_id}") == {"GET"}
 
-    # The shell card has only its opener, no forms or inputs, and its controller only reads.
+    # Cards declare no action: the shell card's only form is the user's own question box (#6763),
+    # its controller reads the sidecar and POSTs only the question, and no card gets a button.
     html = _shell_html()
     card = _shell_card(html)
     controller = _shell_controller(html)
-    assert card.count("<button") == 1
-    assert "<form" not in card and "<input" not in card
+    assert card.count("<button") == 2  # the opener and the question box's submit
+    assert card.count("<form") == 1 and 'data-testid="meeting-sidecar-ask"' in card
+    assert card.count("<input") == 1 and 'data-testid="meeting-sidecar-question"' in card
     assert 'data-read-only="true"' in card
-    assert re.findall(r"method: '([A-Z]+)'", controller) == ["GET"]
+    assert sorted(re.findall(r"method: '([A-Z]+)'", controller)) == ["GET", "POST"]
+    assert "'/questions'" in controller
     assert "createElement('button')" not in controller
     handler_cls = make_handler(client=_Client(), api_base_url="http://runtime")
     path = MEETING_SIDECAR_ENDPOINT_PREFIX + MEETING
@@ -252,7 +255,7 @@ def test_no_meeting_output(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> N
     html = _shell_html()
     controller = _shell_controller(html)
     assert "speechSynthesis" not in controller and "Audio(" not in controller
-    assert controller.count("fetch(") == 1
+    assert controller.count("fetch(") == 2  # the sidecar read and the user's own question
     assert 'data-audience="private"' in _shell_card(html)
 
 
