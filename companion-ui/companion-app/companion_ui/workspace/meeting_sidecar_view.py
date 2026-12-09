@@ -3,7 +3,8 @@
 The runtime owns the sidecar rules (``GET /api/companion/meeting-sidecar/<meeting_id>``,
 ``app.meeting_context.sidecar_cards``). This module renders the API's cards with textContent:
 headline, a "Stale" marker on any card that is not live, the source/interpretation label and the
-source links. The card declares no action and only ever issues a GET. It speaks nothing and posts
+source links. Answers to the user's direct questions (MCA-S9, #6709) are listed first with their
+status label, so an unsupported or withheld answer reads as such and never as fact. The card declares no action and only ever issues a GET. It speaks nothing and posts
 nothing to the meeting. The meeting comes from the page's ``?meeting=`` parameter; without one the
 card says there is no active meeting and makes no request.
 """
@@ -80,10 +81,35 @@ def meeting_sidecar_script() -> str:
       if (/^[a-z][a-z0-9+.-]*:/i.test(value)) {{ return ''; }}
       return '/workspace?note_path=' + encodeURIComponent(value);
     }}
+    function appendSources(item, sourceList) {{
+      var sources = document.createElement('p');
+      sources.className = 'meeting-sidecar-sources';
+      (sourceList || []).forEach(function(source) {{
+        var link = text('a', 'meeting-sidecar-source', source.label);
+        var href = sourceHref(source.ref);
+        if (href) {{ link.setAttribute('href', href); }}
+        link.setAttribute('data-source-ref', source.ref);
+        sources.appendChild(link);
+      }});
+      item.appendChild(sources);
+    }}
     function render(payload) {{
       list.textContent = '';
       var cards = payload.cards || [];
-      if (!cards.length) {{ setState('No meeting cards right now.'); return; }}
+      var answers = payload.answers || [];
+      if (!cards.length && !answers.length) {{ setState('No meeting cards right now.'); return; }}
+      answers.forEach(function(answer) {{
+        var item = document.createElement('li');
+        item.setAttribute('data-state', answer.state);
+        item.setAttribute('data-answer-status', answer.status);
+        var head = text('p', 'meeting-sidecar-headline', 'Q: ' + answer.question);
+        head.appendChild(text('span', 'meeting-sidecar-kind', answer.status_label));
+        if (answer.state !== 'live') {{ head.appendChild(text('span', 'meeting-sidecar-stale', 'Stale')); }}
+        item.appendChild(head);
+        if (answer.text) {{ item.appendChild(text('p', 'meeting-sidecar-body', answer.text)); }}
+        appendSources(item, answer.sources);
+        list.appendChild(item);
+      }});
       cards.forEach(function(card) {{
         var item = document.createElement('li');
         item.setAttribute('data-state', card.state);
@@ -93,19 +119,13 @@ def meeting_sidecar_script() -> str:
         if (card.state !== 'live') {{ head.appendChild(text('span', 'meeting-sidecar-stale', 'Stale')); }}
         item.appendChild(head);
         if (card.body) {{ item.appendChild(text('p', 'meeting-sidecar-body', card.body)); }}
-        var sources = document.createElement('p');
-        sources.className = 'meeting-sidecar-sources';
-        (card.sources || []).forEach(function(source) {{
-          var link = text('a', 'meeting-sidecar-source', source.label);
-          var href = sourceHref(source.ref);
-          if (href) {{ link.setAttribute('href', href); }}
-          link.setAttribute('data-source-ref', source.ref);
-          sources.appendChild(link);
-        }});
-        item.appendChild(sources);
+        appendSources(item, card.sources);
         list.appendChild(item);
       }});
-      setState(cards.length + (cards.length === 1 ? ' card.' : ' cards.'));
+      var parts = [];
+      if (answers.length) {{ parts.push(answers.length + (answers.length === 1 ? ' answer' : ' answers')); }}
+      if (cards.length) {{ parts.push(cards.length + (cards.length === 1 ? ' card' : ' cards')); }}
+      setState(parts.join(', ') + '.');
     }}
     function load() {{
       if (!meetingId) {{ list.textContent = ''; setState('No active meeting.'); return; }}

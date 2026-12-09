@@ -21,6 +21,10 @@ surface. Both hosts render the same :class:`SidecarView`, built once by
   interpretation is labelled as interpretation, not as source fact.
 - **Read-only and private.** A view declares no actions and its audience is the user alone.
   Nothing here speaks, posts to the meeting, writes the vault, or emits an outbox event.
+- **Direct answers (MCA-S9, #6709).** An answer to the user's own direct question is shown in the
+  same view. It is ``supported`` only with at least one source; otherwise it is ``unsupported``
+  (no answer text, never a guess) or ``withheld`` (retrieval unavailable). A supported answer
+  resting on a context bundle past its ``stale_after`` is shown as ``stale``.
 
 The card board is a transient runtime projection (process memory, rebuildable by the meeting
 orchestrator); it is not a durable artifact.
@@ -34,7 +38,7 @@ from collections.abc import Iterable, Mapping
 from datetime import datetime, timedelta, timezone
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 # Owner decision D4 (docs/MEETING_CONTEXT_ASSISTANCE/README.md :: Latency and freshness bounds).
 CARD_LATENCY_LIMIT = timedelta(seconds=20)
@@ -59,6 +63,13 @@ WithheldReason = Literal[
 
 INTERPRETATION_LABEL = "Interpretation"
 SOURCE_LABEL = "From your notes"
+
+AnswerStatus = Literal["supported", "unsupported", "withheld"]
+ANSWER_STATUS_LABELS: dict[str, str] = {
+    "supported": SOURCE_LABEL,
+    "unsupported": "Unsupported: no source in your notes supports an answer",
+    "withheld": "Withheld: retrieval is unavailable",
+}
 
 
 class _Frozen(BaseModel):
@@ -143,6 +154,47 @@ class WithheldCard(_Frozen):
     reason: WithheldReason
 
 
+class DirectAnswer(_Frozen):
+    """The answer to one direct question, as meeting orchestration hands it to the sidecar.
+
+    ``supported`` requires answer text and at least one source. ``unsupported`` and ``withheld``
+    carry neither, so an unsourced answer can never be shown as fact.
+    """
+
+    answer_id: str = Field(min_length=1, max_length=128)
+    meeting_id: str = Field(min_length=1, max_length=256)
+    question: str = Field(min_length=1, max_length=500)
+    status: AnswerStatus
+    reason: str = Field(default="", max_length=64)
+    text: str = Field(default="", max_length=2_000)
+    sources: tuple[SourceLink, ...] = ()
+    answered_at: datetime
+    bundle_stale_after: datetime | None = None
+
+    @model_validator(mode="after")
+    def _status_matches_content(self) -> DirectAnswer:
+        if self.status == "supported":
+            if not self.text.strip() or not self.sources:
+                raise ValueError("a supported answer needs answer text and at least one source")
+        elif self.text or self.sources:
+            raise ValueError(f"an {self.status} answer carries no answer text and no sources")
+        return self
+
+
+class AnswerDisplay(_Frozen):
+    """A direct answer as a host shows it."""
+
+    answer_id: str
+    question: str
+    status: AnswerStatus
+    status_label: str
+    text: str
+    sources: tuple[SourceLink, ...]
+    state: CardState
+    stale_reasons: tuple[str, ...]
+    answered_at: datetime
+
+
 class SidecarView(_Frozen):
     """The private sidecar for one meeting at one instant. Declares no actions."""
 
@@ -153,6 +205,7 @@ class SidecarView(_Frozen):
     actions: tuple[()] = ()
     cards: tuple[CardDisplay, ...] = ()
     withheld: tuple[WithheldCard, ...] = ()
+    answers: tuple[AnswerDisplay, ...] = ()
     evaluated_at: datetime
 
 
@@ -199,6 +252,25 @@ def _stale_reasons(card: SidecarCard, now: datetime) -> tuple[str, ...]:
     return tuple(reasons)
 
 
+def _answer_display(answer: DirectAnswer, now: datetime) -> AnswerDisplay:
+    stale: tuple[str, ...] = ()
+    if answer.status == "supported" and (
+        answer.bundle_stale_after is None or now >= _aware(answer.bundle_stale_after)
+    ):
+        stale = ("context_stale",)
+    return AnswerDisplay(
+        answer_id=answer.answer_id,
+        question=answer.question,
+        status=answer.status,
+        status_label=ANSWER_STATUS_LABELS[answer.status],
+        text=answer.text,
+        sources=answer.sources,
+        state="stale" if stale else "live",
+        stale_reasons=stale,
+        answered_at=answer.answered_at,
+    )
+
+
 def build_sidecar_view(
     cards: Iterable[SidecarCard],
     *,
@@ -206,6 +278,7 @@ def build_sidecar_view(
     host: Host,
     now: datetime,
     gap_report: Mapping[str, Any] | None,
+    answers: Iterable[DirectAnswer] = (),
 ) -> SidecarView:
     """Apply the sidecar rules to one meeting's cards for one host. Pure; no side effects."""
     if host not in HOSTS:
@@ -237,20 +310,35 @@ def build_sidecar_view(
             )
         )
     shown.sort(key=lambda display: (display.state != "live", display.card_id))
+    answered = [
+        _answer_display(answer, now)
+        for answer in answers
+        if answer.meeting_id == meeting_id and _aware(answer.answered_at) <= now
+    ]
+    answered.sort(key=lambda display: _aware(display.answered_at), reverse=True)
     return SidecarView(
         meeting_id=meeting_id,
         host=host,
         cards=tuple(shown),
         withheld=tuple(withheld),
+        answers=tuple(answered),
         evaluated_at=now,
     )
 
 
 def render_chat_text(view: SidecarView) -> str:
     """The sidecar as one private, read-only Chat message (markdown, no actions)."""
-    if not view.cards:
+    if not view.cards and not view.answers:
         return "No meeting cards right now."
     lines: list[str] = []
+    for answer in view.answers:
+        prefix = "Stale — " if answer.state == "stale" else ""
+        lines.append(f"**{prefix}Q: {_md(answer.question)}** _({_md(answer.status_label)})_")
+        if answer.text:
+            lines.append(_md(answer.text))
+        if answer.sources:
+            lines.append("Sources: " + ", ".join(_chat_source(s) for s in answer.sources))
+        lines.append("")
     for card in view.cards:
         prefix = "Stale — " if card.state == "stale" else ""
         lines.append(f"**{prefix}{_md(card.headline)}** _({card.kind_label})_")
@@ -267,21 +355,32 @@ class SidecarCardBoard:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._cards: dict[str, dict[str, SidecarCard]] = {}
+        self._answers: dict[str, dict[str, DirectAnswer]] = {}
 
     def publish(self, card: SidecarCard) -> None:
         with self._lock:
             self._cards.setdefault(card.meeting_id, {})[card.card_id] = card
 
+    def publish_answer(self, answer: DirectAnswer) -> None:
+        with self._lock:
+            self._answers.setdefault(answer.meeting_id, {})[answer.answer_id] = answer
+
     def cards_for(self, meeting_id: str) -> tuple[SidecarCard, ...]:
         with self._lock:
             return tuple(self._cards.get(meeting_id, {}).values())
+
+    def answers_for(self, meeting_id: str) -> tuple[DirectAnswer, ...]:
+        with self._lock:
+            return tuple(self._answers.get(meeting_id, {}).values())
 
     def clear(self, meeting_id: str | None = None) -> None:
         with self._lock:
             if meeting_id is None:
                 self._cards.clear()
+                self._answers.clear()
             else:
                 self._cards.pop(meeting_id, None)
+                self._answers.pop(meeting_id, None)
 
 
 #: The process card board the host routes read from.
@@ -313,10 +412,12 @@ def read_sidecar_view(
         host=host,
         now=now if now is not None else datetime.now(timezone.utc),
         gap_report=gap_report_or_none(meeting_id),
+        answers=source.answers_for(meeting_id),
     )
 
 
 __all__ = [
+    "ANSWER_STATUS_LABELS",
     "CARD_LATENCY_LIMIT",
     "CARD_MIN_CONFIDENCE",
     "CARD_MIN_RELEVANCE",
@@ -324,7 +425,10 @@ __all__ = [
     "INTERPRETATION_LABEL",
     "SIDECAR_BOARD",
     "TOPIC_STALE_LIMIT",
+    "AnswerDisplay",
+    "AnswerStatus",
     "CardDisplay",
+    "DirectAnswer",
     "SidecarCard",
     "SidecarCardBoard",
     "SidecarView",
