@@ -182,7 +182,12 @@ def test_duplicate_and_missing_segments(hub) -> None:
     assert too_long.json()["detail"]["error"] == "segment_too_long"
     # Audio for another device's meeting is refused.
     assert _post(client, meeting_id, 5, first, device="other-mac").status_code == 409
-    client.post(f"/api/heimdal/meeting/device/{meeting_id}/stop", json={"device_id": MAC})
+
+    # The device's gap reaches finalization: the transcript is never saved as complete (review P1).
+    stopped = client.post(f"/api/heimdal/meeting/device/{meeting_id}/stop", json={"device_id": MAC})
+    receipt = stopped.json()["capture"]["finalization"]["receipt"]
+    assert receipt["completeness"] != "complete"
+    assert len(receipt["missing_seqs"]) == 2
 
 
 def test_device_routes_refuse_public_peers(hub) -> None:
@@ -246,3 +251,19 @@ def test_stop_without_authority_writes_nothing(hub, monkeypatch: pytest.MonkeyPa
     capture = stopped.json()["capture"]
     assert capture["closed"] is True and capture["controls"] == ["finalize"]
     assert _files(root) == before
+
+
+def test_withdrawn_gap_spends_no_slot() -> None:
+    """A gap announced for a segment the capture then refused is withdrawn, not counted."""
+    from app.meeting_context.device_audio import DeviceAudioInput, DeviceSegmentRejected
+
+    calls: list[int] = []
+    audio_input = DeviceAudioInput(MAC)
+    audio_input.open()
+    with pytest.raises(DeviceSegmentRejected):
+        audio_input.deliver(3, b"\0\0", lambda: 0, on_gap=calls.append)
+    assert calls == [2, 0]
+    assert audio_input.gaps == []
+    assert audio_input.deliver(3, b"\0\0", lambda: 1, on_gap=calls.append) == "accepted"
+    assert calls == [2, 0, 2]
+    assert audio_input.gaps == [1, 2]

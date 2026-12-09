@@ -152,17 +152,27 @@ class QueuedSessionSink:
     def __call__(self, chunk: CapturedAudio) -> None:
         self._queue.put(("chunk", chunk))
 
+    def gap(self, slots: int) -> None:
+        """Device audio is missing before the next chunk; ``0`` withdraws a pending gap."""
+        self._queue.put(("gap", slots))
+
     def on_capture_state(self, change: CaptureStateChange) -> None:
         self._queue.put(("state", change))
 
     def _work(self) -> None:
+        pending_gap = 0  # applied just before the next chunk, so a withdrawn gap spends nothing
         while True:
             item = self._queue.get()
             try:
                 if item is None:
                     return
                 kind, value = item
-                if kind == "chunk":
+                if kind == "gap":
+                    pending_gap = int(value)
+                elif kind == "chunk":
+                    if pending_gap:
+                        slots, pending_gap = pending_gap, 0
+                        self._session.mark_gap(slots)
                     self._session(value)
                 else:
                     self._session.on_capture_state(value)
@@ -373,7 +383,9 @@ class MeetingCaptureController:
                 "meeting_not_device_driven", "This meeting does not take device audio."
             )
         try:
-            outcome = audio_input.deliver(seq, pcm, lambda: meeting.capture.pump(max_chunks=1))
+            outcome = audio_input.deliver(
+                seq, pcm, lambda: meeting.capture.pump(max_chunks=1), on_gap=meeting.sink.gap
+            )
         except DeviceSegmentRejected as exc:
             raise MeetingCaptureControlError(exc.code, str(exc)) from exc
         return {"seq": seq, "outcome": outcome, "gaps": list(audio_input.gaps)}

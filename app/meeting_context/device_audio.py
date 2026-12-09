@@ -114,8 +114,18 @@ class DeviceAudioInput:
             except queue.Empty:
                 return
 
-    def deliver(self, seq: int, pcm: bytes, pump: Callable[[], int]) -> str:
+    def deliver(
+        self,
+        seq: int,
+        pcm: bytes,
+        pump: Callable[[], int],
+        on_gap: Callable[[int], None] | None = None,
+    ) -> str:
         """Capture one segment through ``pump`` (one capture step). ``accepted`` or ``duplicate``.
+
+        When numbers were skipped, ``on_gap(count)`` is called just before the pump step, so the
+        session records the missing audio in order and finalization never reads as complete; it is
+        withdrawn with ``on_gap(0)`` when the step captured nothing.
 
         Raises ``DeviceSegmentRejected`` when the meeting is not recording, when the segment's slot
         was already passed over (a gap), or on a runaway number: that audio is not captured.
@@ -138,15 +148,22 @@ class DeviceAudioInput:
                 raise DeviceSegmentRejected(
                     "capture_not_recording", "The meeting is not recording."
                 )
+            skipped = range(self._last_seq + 1, seq)
+            if skipped and on_gap is not None:
+                on_gap(len(skipped))
             self._clear()
             self._queue.put(pcm)
-            delivered = pump()
-            self._clear()
+            delivered = 0
+            try:
+                delivered = pump()
+            finally:
+                self._clear()
+                if delivered != 1 and skipped and on_gap is not None:
+                    on_gap(0)
             if delivered != 1:
                 raise DeviceSegmentRejected(
                     "capture_not_recording", "The meeting is not recording."
                 )
-            skipped = range(self._last_seq + 1, seq)
             self.gaps.extend(skipped)
             self._gap_set.update(skipped)
             self._last_seq = seq

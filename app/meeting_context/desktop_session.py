@@ -189,6 +189,22 @@ class DesktopMeetingSession:
         if change.current in (CaptureState.PAUSED, CaptureState.STOPPED, CaptureState.FAILED):
             self.flush()
 
+    def mark_gap(self, slots: int) -> None:
+        """Spend ``slots`` segment slots for device audio that never arrived.
+
+        What was captured before the gap is flushed first, so the missing slots sit between the
+        audio before and after it, and finalization reports them missing instead of complete.
+        """
+        if slots <= 0:
+            return
+        with self._lock:
+            if self._closed:
+                raise MeetingSessionError("the meeting session is closed")
+            try:
+                self.flush()
+            finally:
+                self._next_seq += slots
+
     def flush(self) -> None:
         with self._lock:
             if self._closed or not self._buffer:
