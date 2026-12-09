@@ -529,6 +529,19 @@ def _read_proc_entry(directory_fd: int, name: str, limit: int) -> bytes:
                 _refuse()
 
 
+def _proc_stat_identity(raw: bytes) -> tuple[bytes, bytes]:
+    """Return the run-invariant ``pid (comm)`` prefix and start time of one procfs stat read.
+
+    State, CPU times and fault counters change whenever the process runs, so a raw
+    byte comparison refuses any live, busy process.
+    """
+    closing = raw.rfind(b")")
+    fields = raw[closing + 2:].split()
+    if closing < 0 or len(fields) <= 19 or not fields[19].isdigit():
+        _refuse()
+    return raw[:closing + 1], fields[19]
+
+
 def _proc_identity(pid: int) -> dict[str, object]:
     """Read a stable PID/start-time/argv/executable identity from procfs."""
     if type(pid) is not int or not 0 < pid < 2**31:
@@ -547,7 +560,8 @@ def _proc_identity(pid: int) -> dict[str, object]:
         second_executable = os.stat("exe", dir_fd=process)
         named = os.stat(str(pid), dir_fd=proc_root, follow_symlinks=False)
         if ((initial.st_dev, initial.st_ino) != (named.st_dev, named.st_ino)
-                or first_stat != second_stat or first_command != second_command
+                or _proc_stat_identity(first_stat) != _proc_stat_identity(second_stat)
+                or first_command != second_command
                 or _stat_identity(first_executable) != _stat_identity(second_executable)
                 or not first_command or not first_command.endswith(b"\0")):
             _refuse()
