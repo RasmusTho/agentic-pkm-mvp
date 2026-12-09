@@ -74,8 +74,10 @@ def vault(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
     path.write_text(TRANSCRIPT_TEXT, encoding="utf-8")
     monkeypatch.setenv("CANVAS_ENABLED", "1")
     monkeypatch.setenv("INDEX_OUTBOX_PATH", str(tmp_path / "outbox.jsonl"))
-    monkeypatch.setitem(canvas_routes._sessions, CHAT_SESSION, object())
-    monkeypatch.setattr(note_review, "_vault_root", lambda: root)
+    # Each host resolves its own vault: the Companion's active selection, the Chat session's pin.
+    monkeypatch.setitem(canvas_routes._sessions, CHAT_SESSION, SimpleNamespace(vault_root=root))
+    monkeypatch.setattr(companion_routes, "_active_companion_vault_root_or_picker", lambda **_: root)
+    monkeypatch.setattr(note_review, "_vault_root", lambda: None)
     monkeypatch.setattr(note_proposal, "_default_vault_root", lambda: root)
     monkeypatch.setattr(meeting_finalization, "latest_receipt", lambda _meeting, **_: RECEIPT)
     monkeypatch.setattr(

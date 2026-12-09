@@ -453,10 +453,14 @@ def _note_review_error(exc: Exception) -> HTTPException:
     raise exc
 
 
-def _require_chat_session(session_id: str) -> None:
+def _chat_session_vault_root(session_id: str) -> Path:
+    """The vault the open canvas Chat session is pinned to (never a process-global root)."""
+
     _require_canvas()
-    if session_id not in _sessions:
+    session = _sessions.get(session_id)
+    if session is None:
         raise HTTPException(status_code=404, detail="Canvas session not found")
+    return _session_vault_root(session)
 
 
 @router.get("/sessions/{session_id}/meeting-sidecar/{meeting_id}/note-draft")
@@ -465,9 +469,9 @@ def read_meeting_note_draft(session_id: str, meeting_id: str) -> dict[str, Any]:
 
     from app.meeting_context.note_review import read_note_draft
 
-    _require_chat_session(session_id)
+    vault_root = _chat_session_vault_root(session_id)
     try:
-        return read_note_draft(meeting_id)
+        return read_note_draft(meeting_id, vault_root=vault_root)
     except Exception as exc:  # noqa: BLE001 - mapped to 404/409 or re-raised
         raise _note_review_error(exc) from exc
 
@@ -480,9 +484,9 @@ def create_meeting_note_proposal(
 
     from app.meeting_context.note_review import create_note_proposal
 
-    _require_chat_session(session_id)
+    vault_root = _chat_session_vault_root(session_id)
     try:
-        payload = create_note_proposal(meeting_id, req)
+        payload = create_note_proposal(meeting_id, req, vault_root=vault_root)
     except Exception as exc:  # noqa: BLE001 - mapped to 404/409 or re-raised
         raise _note_review_error(exc) from exc
     payload["message"] = {"role": "assistant", "read_only": True, "text": payload["preview"]}
@@ -495,16 +499,13 @@ def accept_meeting_note_proposal(
 ) -> dict[str, Any]:
     """The user's explicit acceptance from Chat: APPLY the stored proposal by id (#6764)."""
 
-    from app.meeting_context.note_review import accept_note_proposal, resolve_vault_root, stored_target
+    from app.meeting_context.note_review import accept_note_proposal, stored_target
 
-    _require_chat_session(session_id)
+    vault_root = _chat_session_vault_root(session_id)
     try:
         target = stored_target(meeting_id, proposal_id)
-        vault_root = resolve_vault_root()
-        if vault_root is None:
-            raise HTTPException(status_code=409, detail={"error": "vault_not_selected"})
-        require_compatibility_write_target(request, Path(vault_root) / target)
-        return accept_note_proposal(meeting_id, proposal_id, req, vault_root=Path(vault_root))
+        require_compatibility_write_target(request, vault_root / target)
+        return accept_note_proposal(meeting_id, proposal_id, req, vault_root=vault_root)
     except HTTPException:
         raise
     except Exception as exc:  # noqa: BLE001 - mapped to 404/409 or re-raised

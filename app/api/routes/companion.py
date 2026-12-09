@@ -6038,6 +6038,18 @@ def _note_review_error(exc: Exception) -> HTTPException:
     raise exc
 
 
+def _meeting_note_vault_root(*, write: bool) -> Path:
+    """The Companion's own active vault for meeting-note review (never a process-global root)."""
+
+    root = _active_companion_vault_root_or_picker(require_initialized=write)
+    if isinstance(root, VaultSelectionRequiredResponse):
+        raise HTTPException(
+            status_code=409,
+            detail={"error": "vault_not_selected", "message": "Select a vault to review the meeting note."},
+        )
+    return Path(root)
+
+
 @router.get("/meeting-sidecar/{meeting_id}/note-draft")
 def read_companion_meeting_note_draft(meeting_id: str) -> dict[str, Any]:
     """Editable draft of the post-meeting note from the finalized transcript (#6764). Writes nothing."""
@@ -6045,7 +6057,9 @@ def read_companion_meeting_note_draft(meeting_id: str) -> dict[str, Any]:
     from app.meeting_context.note_review import read_note_draft
 
     try:
-        return read_note_draft(meeting_id)
+        return read_note_draft(meeting_id, vault_root=_meeting_note_vault_root(write=False))
+    except HTTPException:
+        raise
     except Exception as exc:  # noqa: BLE001 - mapped to 404/409 or re-raised
         raise _note_review_error(exc) from exc
 
@@ -6057,7 +6071,9 @@ def create_companion_meeting_note_proposal(meeting_id: str, req: NoteProposalReq
     from app.meeting_context.note_review import create_note_proposal
 
     try:
-        return create_note_proposal(meeting_id, req)
+        return create_note_proposal(meeting_id, req, vault_root=_meeting_note_vault_root(write=False))
+    except HTTPException:
+        raise
     except Exception as exc:  # noqa: BLE001 - mapped to 404/409 or re-raised
         raise _note_review_error(exc) from exc
 
@@ -6072,15 +6088,13 @@ def accept_companion_meeting_note_proposal(
     authority receipt). A client never supplies the proposal body.
     """
 
-    from app.meeting_context.note_review import accept_note_proposal, resolve_vault_root, stored_target
+    from app.meeting_context.note_review import accept_note_proposal, stored_target
 
     try:
         target = stored_target(meeting_id, proposal_id)
-        vault_root = resolve_vault_root()
-        if vault_root is None:
-            raise HTTPException(status_code=409, detail={"error": "vault_not_selected"})
-        require_compatibility_write_target(request, Path(vault_root) / target)
-        return accept_note_proposal(meeting_id, proposal_id, req, vault_root=Path(vault_root))
+        vault_root = _meeting_note_vault_root(write=True)
+        require_compatibility_write_target(request, vault_root / target)
+        return accept_note_proposal(meeting_id, proposal_id, req, vault_root=vault_root)
     except HTTPException:
         raise
     except Exception as exc:  # noqa: BLE001 - mapped to 404/409 or re-raised

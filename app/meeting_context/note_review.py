@@ -160,10 +160,6 @@ def stored_target(
     )
 
 
-def resolve_vault_root() -> Path | None:
-    return _vault_root()
-
-
 __all__ = [
     "DEFAULT_REVIEWER",
     "NoteAcceptRequest",
@@ -173,6 +169,5 @@ __all__ = [
     "create_note_proposal",
     "outcome_payload",
     "read_note_draft",
-    "resolve_vault_root",
     "stored_target",
 ]
