@@ -1870,3 +1870,145 @@ def test_rate_limit_wait_prefers_retry_after_header(monkeypatch) -> None:
     )
     # Explicit Retry-After wins over the (far) reset epoch.
     assert reconcile_project_status._rate_limit_wait_seconds(exc) == 7
+
+
+HUB = "RasmusTho/agentic-pkm-mvp"
+FOREIGN = "RasmusTho/bifrost"
+
+
+def _card(item_id: str, repo: str, kind: str, number: int, status: str | None) -> dict[str, object]:
+    path = "issues" if kind == "Issue" else "pull"
+    return {
+        "id": item_id,
+        "content": {
+            "type": kind,
+            "number": number,
+            "url": f"https://github.com/{repo}/{path}/{number}",
+            "updatedAt": "2026-12-03T12:00:00Z",
+        },
+        "status": status,
+    }
+
+
+def test_scan_skips_cards_from_other_repositories(monkeypatch, tmp_path, capsys) -> None:
+    """#6727: a shared board's foreign cards never reach repo-scoped reads or writes."""
+    monkeypatch.setattr(
+        reconcile_project_status, "SCAN_WATERMARK_PATH", tmp_path / "watermark.json"
+    )
+    items = [
+        # bifrost#13 sits on the shared board; hub #13 is a PR (the 2026-12-03 failure).
+        _card("foreign-issue-13", FOREIGN, "Issue", 13, "Ready"),
+        _card("foreign-pr-14", FOREIGN, "PullRequest", 14, "In Progress"),
+        _card("hub-pr-13", HUB, "PullRequest", 13, "In Progress"),
+        _card("hub-issue-15", HUB, "Issue", 15, "Backlog"),
+    ]
+    issue_calls: list[tuple[str, int]] = []
+    pr_calls: list[tuple[str, int]] = []
+    status_calls: list[str] = []
+
+    def fake_get_issue(repo: str, number: int) -> dict[str, object]:
+        issue_calls.append((repo, number))
+        return {
+            "number": number,
+            "state": "CLOSED",
+            "labels": [],
+            "url": f"https://github.com/{repo}/issues/{number}",
+            "body": "",
+        }
+
+    def fake_get_pr(repo: str, number: int) -> dict[str, object]:
+        pr_calls.append((repo, number))
+        return {
+            "number": number,
+            "state": "OPEN",
+            "isDraft": False,
+            "mergedAt": None,
+            "url": f"https://github.com/{repo}/pull/{number}",
+        }
+
+    monkeypatch.setattr(
+        reconcile_project_status, "list_project_items_for_scan", lambda *_args: items
+    )
+    monkeypatch.setattr(reconcile_project_status, "get_issue", fake_get_issue)
+    monkeypatch.setattr(reconcile_project_status, "get_pr", fake_get_pr)
+    monkeypatch.setattr(
+        reconcile_project_status,
+        "set_project_status",
+        lambda _owner, _project, item_id, *_rest: status_calls.append(item_id),
+    )
+    args = reconcile_project_status.argparse.Namespace(repo=HUB, dry_run=False, status=None)
+    project = {"id": "project-1", "number": 1, "title": "Agent Delivery Control Plane"}
+    options = {"Review": "review-id", "Done": "done-id"}
+
+    assert (
+        reconcile_project_status.reconcile_scan(args, "RasmusTho", project, "field", options) == 0
+    )
+    assert issue_calls == [(HUB, 15)]
+    assert pr_calls == [(HUB, 13)]
+    assert status_calls == ["hub-pr-13", "hub-issue-15"]
+    output = capsys.readouterr().out
+    assert "scan skipped 2 card(s) from other repositories" in output
+    assert "scan complete: 2 change(s)" in output
+
+
+@pytest.mark.parametrize("kind", ["Issue", "PullRequest"])
+def test_targeted_reconcile_matches_repository_identity(monkeypatch, kind) -> None:
+    """#6727: targeted reconciliation picks the configured repository's card, not a same-number foreign one."""
+    foreign = _card("foreign-7", FOREIGN, kind, 7, "Review")
+    hub = _card("hub-7", HUB, kind, 7, "Backlog")
+    other_kind = _card(
+        "hub-other-7", HUB, "PullRequest" if kind == "Issue" else "Issue", 7, "Ready"
+    )
+    items = [foreign, other_kind, hub]
+
+    assert reconcile_project_status.find_item_by_number(items, kind, 7, HUB) is hub
+    assert reconcile_project_status.find_item_by_number(items, kind, 7, FOREIGN) is foreign
+    assert reconcile_project_status.find_item_by_number([foreign], kind, 7, HUB) is None
+
+    monkeypatch.setattr(reconcile_project_status, "list_project_items", lambda *_args: items)
+    calls: list[tuple[object, ...]] = []
+    monkeypatch.setattr(
+        reconcile_project_status, "set_project_status", lambda *args: calls.append(args)
+    )
+    project = {"id": "project", "number": 1, "title": "P"}
+    if kind == "Issue":
+        monkeypatch.setattr(
+            reconcile_project_status,
+            "get_issue",
+            lambda repo, number: {
+                "number": number,
+                "state": "CLOSED",
+                "labels": [],
+                "url": f"https://github.com/{repo}/issues/{number}",
+                "body": "",
+            },
+        )
+        args = reconcile_project_status.argparse.Namespace(
+            repo=HUB, issue=7, status=None, dry_run=False
+        )
+        code = reconcile_project_status.reconcile_issue(
+            args, "owner", project, "field", {"Done": "done"}
+        )
+        expected_option = "done"
+    else:
+        monkeypatch.setattr(
+            reconcile_project_status,
+            "get_pr",
+            lambda repo, number: {
+                "number": number,
+                "state": "OPEN",
+                "isDraft": False,
+                "mergedAt": None,
+                "url": f"https://github.com/{repo}/pull/{number}",
+            },
+        )
+        args = reconcile_project_status.argparse.Namespace(
+            repo=HUB, pr=7, status=None, dry_run=False
+        )
+        code = reconcile_project_status.reconcile_pr(
+            args, "owner", project, "field", {"Review": "review"}
+        )
+        expected_option = "review"
+
+    assert code == 0
+    assert calls == [("owner", "project", "hub-7", "field", expected_option, False)]
