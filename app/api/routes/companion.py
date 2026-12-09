@@ -27,6 +27,8 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel, Field
 
+from app.meeting_context.sidecar_cards import MeetingQuestionRequest
+
 import app.api.routes.canvas as canvas_module
 import app.panel.confirmation as confirm_module
 from app.chat.reflection_conversation import (
@@ -6003,6 +6005,23 @@ def read_companion_meeting_sidecar(meeting_id: str) -> dict[str, Any]:
     from app.meeting_context.sidecar_cards import read_sidecar_view
 
     return jsonable_encoder(read_sidecar_view(meeting_id, host="companion_shell"))
+
+
+@router.post("/meeting-sidecar/{meeting_id}/questions")
+def ask_companion_meeting_question(meeting_id: str, req: MeetingQuestionRequest) -> dict[str, Any]:
+    """Ask a direct question from the Companion shell sidecar (#6763).
+
+    Read-only: the S9 answer path writes nothing and its answer joins the private sidecar.
+    """
+
+    from app.meeting_context.direct_question import ask_meeting_question
+    from app.meeting_context.sidecar_cards import read_sidecar_view
+
+    answer = ask_meeting_question(meeting_id=meeting_id, question=req.question)
+    return {
+        "answer": jsonable_encoder(answer),
+        "view": jsonable_encoder(read_sidecar_view(meeting_id, host="companion_shell")),
+    }
 
 
 @router.post(

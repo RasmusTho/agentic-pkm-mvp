@@ -4,7 +4,9 @@ The runtime owns the sidecar rules (``GET /api/companion/meeting-sidecar/<meetin
 ``app.meeting_context.sidecar_cards``). This module renders the API's cards with textContent:
 headline, a "Stale" marker on any card that is not live, the source/interpretation label and the
 source links. Answers to the user's direct questions (MCA-S9, #6709) are listed first with their
-status label, so an unsupported or withheld answer reads as such and never as fact. The card declares no action and only ever issues a GET. It speaks nothing and posts
+status label, so an unsupported or withheld answer reads as such and never as fact. Cards
+declare no action. The one input is the user's own direct question (#6763): it POSTs only to
+``.../questions`` and its answer arrives read-only like any other. It speaks nothing and posts
 nothing to the meeting. The meeting comes from the page's ``?meeting=`` parameter; without one the
 card says there is no active meeting and makes no request.
 """
@@ -17,6 +19,11 @@ MEETING_SIDECAR_ENDPOINT_PREFIX = "/api/companion/meeting-sidecar/"
 MEETING_SIDECAR_PATH_PATTERN = re.compile(
     r"^/api/companion/meeting-sidecar/[A-Za-z0-9_.:-]{1,256}$"
 )
+MEETING_SIDECAR_QUESTION_PATH_PATTERN = re.compile(
+    r"^/api/companion/meeting-sidecar/[A-Za-z0-9_.:-]{1,256}/questions$"
+)
+#: Same limit the runtime enforces (``app.meeting_context.sidecar_cards.MAX_QUESTION_CHARS``).
+MEETING_QUESTION_MAX_CHARS = 500
 #: How often the open card re-reads the sidecar (well inside the 20 s card limit, D4).
 MEETING_SIDECAR_REFRESH_MS = 5000
 
@@ -30,6 +37,12 @@ def meeting_sidecar_markup() -> str:
             aria-expanded="false" aria-controls="meeting-sidecar-body">Meeting sidecar</button>
           <div id="meeting-sidecar-body" hidden>
             <p class="meeting-sidecar-hint">Private to you. Read-only; nothing is sent to the meeting.</p>
+            <form class="meeting-sidecar-ask" data-testid="meeting-sidecar-ask">
+              <label for="meeting-sidecar-question">Ask about this meeting</label>
+              <input id="meeting-sidecar-question" name="question" type="text" autocomplete="off"
+                maxlength="{MEETING_QUESTION_MAX_CHARS}" data-testid="meeting-sidecar-question">
+              <button type="submit" data-testid="meeting-sidecar-ask-submit">Ask</button>
+            </form>
             <p class="meeting-sidecar-state" data-testid="meeting-sidecar-state" aria-live="polite"></p>
             <ul class="meeting-sidecar-cards" data-testid="meeting-sidecar-cards"></ul>
           </div>
@@ -48,6 +61,9 @@ def meeting_sidecar_style() -> str:
     .meeting-sidecar-kind, .meeting-sidecar-stale { color: var(--fg-2); font-size: var(--text-xs, var(--text-sm)); margin-left: 6px; }
     .meeting-sidecar-hint, .meeting-sidecar-state { color: var(--fg-2); font-size: var(--text-sm); }
     .meeting-sidecar-state[data-tone="danger"] { color: var(--status-danger); }
+    .meeting-sidecar-ask { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin: 6px 0; }
+    .meeting-sidecar-ask label { color: var(--fg-2); flex-basis: 100%; }
+    .meeting-sidecar-ask input { flex: 1; min-width: 0; font: inherit; }
 """
 
 
@@ -140,6 +156,30 @@ def meeting_sidecar_script() -> str:
         setState('Meeting sidecar unavailable: ' + error.message, 'danger');
       }});
     }}
+    var askForm = root.querySelector('[data-testid="meeting-sidecar-ask"]');
+    var askInput = root.querySelector('[data-testid="meeting-sidecar-question"]');
+    askForm.addEventListener('submit', function(event) {{
+      event.preventDefault();
+      var question = (askInput.value || '').trim();
+      if (!meetingId) {{ setState('No active meeting.'); return; }}
+      if (!question) {{ return; }}
+      askInput.disabled = true;
+      setState('Looking in your notes…');
+      var url = '{MEETING_SIDECAR_ENDPOINT_PREFIX}' + encodeURIComponent(meetingId) + '/questions';
+      fetch(url, {{
+        method: 'POST',
+        headers: {{'Content-Type': 'application/json'}},
+        body: JSON.stringify({{question: question}})
+      }}).then(function(response) {{
+        return response.json().catch(function() {{ return {{}}; }}).then(function(payload) {{
+          if (!response.ok) {{ throw new Error('The question could not be asked.'); }}
+          askInput.value = '';
+          render(payload.view || {{}});
+        }});
+      }}).catch(function(error) {{
+        setState(error.message, 'danger');
+      }}).then(function() {{ askInput.disabled = false; }});
+    }});
     var opener = root.querySelector('[data-testid="meeting-sidecar-open"]');
     var body = root.querySelector('#meeting-sidecar-body');
     opener.addEventListener('click', function() {{
@@ -155,7 +195,9 @@ def meeting_sidecar_script() -> str:
 
 __all__ = [
     "MEETING_SIDECAR_ENDPOINT_PREFIX",
+    "MEETING_QUESTION_MAX_CHARS",
     "MEETING_SIDECAR_PATH_PATTERN",
+    "MEETING_SIDECAR_QUESTION_PATH_PATTERN",
     "MEETING_SIDECAR_REFRESH_MS",
     "meeting_sidecar_markup",
     "meeting_sidecar_script",

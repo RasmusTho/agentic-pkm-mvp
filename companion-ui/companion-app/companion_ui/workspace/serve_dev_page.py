@@ -128,6 +128,7 @@ from companion_ui.workspace.episode_debrief_review import (
 )
 from companion_ui.workspace.meeting_sidecar_view import (
     MEETING_SIDECAR_PATH_PATTERN,
+    MEETING_SIDECAR_QUESTION_PATH_PATTERN,
     meeting_sidecar_markup,
     meeting_sidecar_script,
     meeting_sidecar_style,
@@ -17630,6 +17631,8 @@ def make_handler(
             re.compile(r"^/api/companion/calibration/revisits/[^/]+/(?:decision|dismiss)$"),
             # DEBRIEF-03 accept/dismiss disposition (dismiss archives, never deletes).
             re.compile(r"^/api/companion/episode-debriefs/debrief-[0-9a-f]{64}/review$"),
+            # MCA #6763: the user's direct meeting question (answer is read-only).
+            MEETING_SIDECAR_QUESTION_PATH_PATTERN,
         )
 
         def _post_path_allowed(self, path: str) -> bool:

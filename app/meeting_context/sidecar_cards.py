@@ -36,9 +36,16 @@ import re
 import threading
 from collections.abc import Iterable, Mapping
 from datetime import datetime, timedelta, timezone
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StringConstraints,
+    field_validator,
+    model_validator,
+)
 
 # Owner decision D4 (docs/MEETING_CONTEXT_ASSISTANCE/README.md :: Latency and freshness bounds).
 CARD_LATENCY_LIMIT = timedelta(seconds=20)
@@ -152,6 +159,20 @@ class CardDisplay(_Frozen):
 class WithheldCard(_Frozen):
     card_id: str
     reason: WithheldReason
+
+
+#: Longest direct question a host accepts (the answer model's ``question`` limit).
+MAX_QUESTION_CHARS = 500
+
+
+class MeetingQuestionRequest(BaseModel):
+    """A direct question as either sidecar host receives it (#6763). Its text is never logged."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    question: Annotated[
+        str, StringConstraints(strip_whitespace=True, min_length=1, max_length=MAX_QUESTION_CHARS)
+    ]
 
 
 class DirectAnswer(_Frozen):
@@ -423,12 +444,14 @@ __all__ = [
     "CARD_MIN_RELEVANCE",
     "HOSTS",
     "INTERPRETATION_LABEL",
+    "MAX_QUESTION_CHARS",
     "SIDECAR_BOARD",
     "TOPIC_STALE_LIMIT",
     "AnswerDisplay",
     "AnswerStatus",
     "CardDisplay",
     "DirectAnswer",
+    "MeetingQuestionRequest",
     "SidecarCard",
     "SidecarCardBoard",
     "SidecarView",
