@@ -185,6 +185,8 @@ Preparation never creates those directories; apply creates each one once, root-o
 Compensation removes created directories deepest first, only while each is still empty and keeps
 its created identity; otherwise it reports that directory as `refused`. An existing target below a
 missing directory still refuses.
+The installer keeps only read-only descriptors on staged and published files, so the replaced
+launcher stays executable for the old unit's `ExecStopPost` during the stop.
 
 OLD-kernel refusals retain the coarse `old_kernel_qualification` fallback. Supported
 new refusals use `old_kernel_initial_<family>` for service setup, retained-runtime

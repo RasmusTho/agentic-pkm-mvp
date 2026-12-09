@@ -596,6 +596,15 @@ def _create(handle: Installation, parent: int, name: str, data: bytes, mode: int
             offset += count
         os.fchmod(fd, mode)
         os.fsync(fd)
+        # Keep only a read-only handle on the staged inode. A retained writer
+        # makes a published executable (the launcher) fail exec with ETXTBSY.
+        readonly = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+        handle._fds.append(readonly)
+        if _identity(os.fstat(readonly)) != _identity(os.fstat(fd)):
+            _refuse("temporary_drift")
+        handle._fds.remove(fd)
+        os.close(fd)
+        fd = readonly
         result = _File(fd, os.fstat(fd), data)
         if (not stat.S_ISREG(result.info.st_mode) or result.info.st_nlink != 1
                 or result.info.st_uid != os.geteuid()):

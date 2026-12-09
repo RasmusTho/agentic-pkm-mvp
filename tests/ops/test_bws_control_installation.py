@@ -1115,3 +1115,17 @@ def test_existing_target_below_a_missing_directory_still_refuses(case):
     error = refused(module, {**args, "changes": tuple(changes), "payloads": payloads})
     assert error.reason == "filesystem_refused"
     assert not (paths["application"] / "app/missing").exists()
+
+
+def test_installation_retains_no_writable_descriptor_on_published_files(case):
+    """A writer left open on the installed launcher makes its next exec fail with ETXTBSY."""
+    import fcntl
+
+    module, paths, args = case
+    with module.install_public_files(**args) as handle:
+        assert handle.state == "installed"
+        launcher = (paths["launcher"] / "yggdrasil-bws-deploy").stat()
+        held = [os.fstat(fd) for fd in handle._fds]
+        assert any((info.st_dev, info.st_ino) == (launcher.st_dev, launcher.st_ino) for info in held)
+        for fd in handle._fds:
+            assert fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE == os.O_RDONLY
