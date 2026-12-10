@@ -316,6 +316,10 @@ def _exercise(base: Path, repository: Path, channel: str, fault: str, journal_ro
     contract = checkout / "config/secrets/host_secret_contract.json"
     contract.parent.mkdir(mode=0o755, parents=True)
     shutil.copyfile(repository / "config/secrets/host_secret_contract.json", contract)
+    for tooling, mode in (("docker-compose.yaml", 0o644), ("docker-compose.dev.yml", 0o644),
+                          ("docker-compose.test.yml", 0o644), ("scripts/deploy_channel.sh", 0o755)):
+        shutil.copyfile(repository / tooling, checkout / tooling)
+        (checkout / tooling).chmod(mode)
     if fault in {'root-matrix-proposed', 'path-diagnostic:proposed-hint'}:
         # A genuine exact Git launcher whose supported code is unchanged but
         # whose bytes carry a forbidden empty-topology hint. No payload shim.
@@ -324,7 +328,9 @@ def _exercise(base: Path, repository: Path, channel: str, fault: str, journal_ro
                                        + b'\n# synthetic support hint: ' + str(base / 'control').encode() + b'\n')
     git_env = {**os.environ, "GIT_AUTHOR_NAME": "test", "GIT_AUTHOR_EMAIL": "test@example.invalid",
                "GIT_COMMITTER_NAME": "test", "GIT_COMMITTER_EMAIL": "test@example.invalid"}
-    for args in (("init", "-q"), ("add", "app", "scripts", "config"),
+    for args in (("init", "-q"),
+                 ("add", "app", "scripts", "config", "docker-compose.yaml",
+                  "docker-compose.dev.yml", "docker-compose.test.yml"),
                  ("commit", "-qm", "synthetic source candidate")):
         subprocess.run(["git", "-C", str(checkout), *args], env=git_env, check=True)
     revision = subprocess.check_output(["git", "-C", str(checkout), "rev-parse", "HEAD"], text=True).strip()
@@ -368,6 +374,8 @@ def _exercise(base: Path, repository: Path, channel: str, fault: str, journal_ro
             previous = installed / relative
             previous.write_bytes(b'# public synthetic previous generation\n' + previous.read_bytes())
         (installed / "config/secrets").mkdir(mode=0o755, parents=True)
+        for tooling in ("docker-compose.yaml", "docker-compose.dev.yml", "docker-compose.test.yml"):
+            shutil.copy2(checkout / tooling, installed / tooling)
         shutil.copyfile(repository / "tests/ops/fixtures/host_secret_contract_legacy.json",
                         installed / "config/secrets/host_secret_contract.json")
         old_source = installed / "app/ops/bws_control_installation.py"

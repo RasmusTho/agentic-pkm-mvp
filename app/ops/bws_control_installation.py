@@ -18,7 +18,6 @@ import stat
 import sys
 import threading
 from dataclasses import dataclass, field
-from types import MappingProxyType
 from typing import Mapping, NoReturn, cast
 from uuid import uuid4
 import weakref
@@ -145,12 +144,12 @@ _MAX_SOURCE_FILE_BYTES = 8 * 1024 * 1024
 _MAX_TOTAL_SOURCE_BYTES = 64 * 1024 * 1024
 _MAX_SOURCE_MANIFEST_CHANGES = 2 * _MAX_SOURCE_FILES + 2
 # Non-Python deploy tooling the supervisor runs from the application root.
-_DEPLOY_TOOLING_MODES: Mapping[str, int] = MappingProxyType({
+_DEPLOY_TOOLING_MODES: Mapping[str, int] = {
     "docker-compose.yaml": 0o644,
     "docker-compose.dev.yml": 0o644,
     "docker-compose.test.yml": 0o644,
     "scripts/deploy_channel.sh": 0o755,
-})
+}
 # Reserve a conservative sum of transient descriptors in the fixed source
 # lifecycle: one retained runtime FD, all seven parent-side descriptors that
 # subprocess.Popen may hold while starting a DEV/TEST service command with
