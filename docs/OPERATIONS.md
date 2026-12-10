@@ -190,6 +190,8 @@ launcher stays executable for the old unit's `ExecStopPost` during the stop.
 Caller identity checks read procfs twice and compare only the run-invariant identity (`pid (comm)`,
 start time, Tgid/Pid/Uid/Gid lines, argv and executable); CPU-time, fault, state and context-switch
 counters may change while the installing caller is running.
+Before answering the installation profile, the new supervisor loads every module that the installing
+caller imports lazily while reading the deploy journal; a caller module it has not loaded refuses.
 
 OLD-kernel refusals retain the coarse `old_kernel_qualification` fallback. Supported
 new refusals use `old_kernel_initial_<family>` for service setup, retained-runtime
