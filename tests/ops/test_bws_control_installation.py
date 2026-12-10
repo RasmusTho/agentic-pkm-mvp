@@ -362,6 +362,30 @@ def test_source_descriptor_budget_covers_apply_and_compensation(secure_tmp_path,
     assert (backups / "source-descriptor-budget" / "manifest.json").is_file()
 
 
+@pytest.mark.parametrize(("root", "path", "mode", "existing", "accepted"), [
+    ("application", "docker-compose.yaml", 0o644, True, True),
+    ("application", "scripts/deploy_channel.sh", 0o755, True, True),
+    ("application", "docker-compose.yaml", 0o644, False, False),
+    ("application", "docker-compose.yaml", 0o755, True, False),
+    ("application", "scripts/deploy_channel.sh", 0o644, True, False),
+    ("application", "docker-compose.prod.yml", 0o644, True, False),
+    ("application", "scripts/other.sh", 0o755, True, False),
+    ("control", "docker-compose.yaml", 0o644, True, False),
+])
+def test_manifest_admits_only_fixed_deploy_tooling(case, root, path, mode, existing, accepted):
+    module, _paths, args = case
+    data = b"tooling\n"
+    digest = hashlib.sha256(data).hexdigest()
+    change = module.Change(root, path, digest if existing else None, mode if existing else None,
+                           digest, mode)
+    roots, backup = {root: args["roots"][root]}, args["backup_root"]
+    if accepted:
+        module._source_manifest(roots, (change,), {(root, path): data}, backup)
+    else:
+        with pytest.raises(module.InstallationRefused):
+            module._source_manifest(roots, (change,), {(root, path): data}, backup)
+
+
 @pytest.mark.parametrize("fault", [
     "traversal", "absolute", "double_slash", "backslash", "extra_payload", "duplicate", "wrong_kind",
     "control_json", "control_scripts", "other_launcher", "bad_hash", "hash_mismatch", "bad_before", "bad_mode", "absence_mode",
