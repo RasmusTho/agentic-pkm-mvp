@@ -302,6 +302,24 @@ def test_compensation_starts_only_the_restored_old_launcher_generation(monkeypat
     assert service.phase == "old_kernel_restored"
 
 
+@pytest.mark.parametrize("processes", [[], [["", 5, "x"]]])
+def test_crashed_restored_start_is_stopped_only_when_no_process_remains(monkeypatch, processes):
+    service, calls, _payload = _qualified_service(monkeypatch)
+    service.phase = "restore_start_requested"
+    values = {"ActiveState": "failed", "MainPID": 0, "ControlPID": 0}
+    monkeypatch.setattr(service, "_get", lambda _interface, name, _signature: values[name])
+    monkeypatch.setattr(service, "_call", lambda *_args: processes)
+
+    if processes:
+        with pytest.raises(RuntimeError):
+            service.stop_unproved_restored_start()
+        assert service.phase == "restored_stop_requested"
+    else:
+        service.stop_unproved_restored_start()
+        assert service.phase == "restored_stopped_checked"
+    assert calls[-1][-2:] == ("stop", "yggdrasil-bws-deploy@dev.service")
+
+
 def test_old_generation_mismatch_refuses_before_lifecycle_effect(monkeypatch):
     service = lifecycle.FixedBwsService(
         unit="yggdrasil-bws-deploy@dev.service", channel="dev",

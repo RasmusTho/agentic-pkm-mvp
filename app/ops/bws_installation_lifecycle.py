@@ -1727,6 +1727,26 @@ class FixedBwsService:
         _run(['systemctl', '--system', '--no-pager', '--no-ask-password',
               '--job-mode=ignore-dependencies', 'start', self.unit])
 
+    def stop_unproved_restored_start(self) -> None:
+        """Quiesce a restored start whose process already exited or was never proved.
+
+        The fixed unit can only run the restored launcher here. A crashed process
+        leaves a failed result, so prove absence instead of a clean exit.
+        """
+        if (self.phase != 'restore_start_requested'
+                or self._launcher_bytes() != self.launcher_before):
+            _refuse()
+        self.phase = 'restored_stop_requested'
+        _run(['systemctl', '--system', '--no-pager', '--no-ask-password',
+              '--job-mode=ignore-dependencies', 'stop', self.unit])
+        if (self._config() != self.contract
+                or self._get('Unit', 'ActiveState', 's') not in {'inactive', 'failed'}
+                or self._get('Service', 'MainPID', 'u') != 0
+                or self._get('Service', 'ControlPID', 'u') != 0
+                or self._call('GetUnitProcesses', 'a(sus)') != []):
+            _refuse()
+        self.phase = 'restored_stopped_checked'
+
     def require_restored_old_kernel(self) -> str:
         if self.phase != 'restore_start_requested' or self._config() != self.contract:
             _refuse()

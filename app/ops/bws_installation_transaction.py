@@ -21,6 +21,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 import re
+import socket
 import stat
 import sys
 from typing import Any, NoReturn, cast
@@ -2486,6 +2487,25 @@ def _restore_from_handle(
     return "compensated_stopped", None
 
 
+def _require_supervisor_socket(channel: str) -> None:
+    """Prove that the fixed supervisor socket accepts a connection, without a request."""
+    if channel not in {"dev", "test"}:
+        _refuse()
+    path = f"/run/yggdrasil/bws-deploy/{channel}.sock"
+    deadline = time.monotonic() + _PROFILE_READINESS_TIMEOUT_SECONDS
+    while True:
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+                connection.settimeout(5)
+                connection.connect(path)
+            return
+        except OSError as exc:
+            remaining = deadline - time.monotonic()
+            if exc.errno not in {errno.ENOENT, errno.ECONNREFUSED} or remaining <= 0:
+                raise
+            time.sleep(min(_PROFILE_READINESS_POLL_SECONDS, remaining))
+
+
 # A launcher that predates the one-use start permit cannot prove that it was
 # admitted under this operation's reservation, so it must stay stopped.
 _RESTORED_START_MARKERS = (b"bws-source-installation-start.v1", b"restored-old")
@@ -2503,22 +2523,29 @@ def _restart_restored_old(
     """
     launcher = getattr(service, "launcher_before", None)
     if (type(launcher) is not bytes
-            or any(marker not in launcher for marker in _RESTORED_START_MARKERS)
-            or ports.old_state(config, request) != old_state):
+            or any(marker not in launcher for marker in _RESTORED_START_MARKERS)):
+        return "compensated_stopped"
+    try:
+        if ports.old_state(config, request) != old_state:
+            return "compensated_stopped"
+    except Exception:
+        # Nothing was started, so the proven stop still stands.
         return "compensated_stopped"
     try:
         admission.authorize_service_start("restored-old", old_generation)
         service.start_restored_old()
         admission.confirm_service_start_consumed("restored-old", old_generation)
         service.require_restored_old_kernel()
+        # The permit is consumed before imports; only a bound socket serves.
+        ports.require_supervisor_socket(config.channel)
         if ports.old_state(config, request) != old_state:
             _refuse()
         service.require_same_restored_old_kernel()
     except Exception:
         admission.revoke_service_start()
         if service.phase == "restore_start_requested":
-            service.require_restored_old_kernel()
-        if service.phase == "old_kernel_restored":
+            service.stop_unproved_restored_start()
+        elif service.phase == "old_kernel_restored":
             service.stop_restored_old()
         if service.phase not in {"stopped_checked", "new_stopped_checked", "restored_stopped_checked"}:
             raise
@@ -2617,6 +2644,9 @@ class _NativePorts:
     def cleanup_callers(self, channel: str) -> None:
         from app.ops.bws_installation_lifecycle import require_no_cleanup_callers
         require_no_cleanup_callers(channel, caller_pid=os.getpid())
+
+    def require_supervisor_socket(self, channel: str) -> None:
+        _require_supervisor_socket(channel)
 
     def old_state(self, config: Any, request: dict[str, str]) -> dict[str, object]:
         return _old_disk_state(config, request)

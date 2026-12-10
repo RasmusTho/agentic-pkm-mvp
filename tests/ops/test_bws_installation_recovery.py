@@ -11,7 +11,7 @@ _PERMIT_LAUNCHER = b"bws-source-installation-start.v1 restored-old launcher"
 
 
 def _recoverable(*, start_error=False, consume_error=False, drift_after_start=False,
-                 final_error=False, stop_error=False, **options):
+                 final_error=False, stop_error=False, socket_error=False, dead=False, **options):
     request, ports, admission, service, events, old_state, _candidate = _transaction_fixture(
         profile_mismatch=True, **options,
     )
@@ -27,6 +27,8 @@ def _recoverable(*, start_error=False, consume_error=False, drift_after_start=Fa
 
     def require_restored_old_kernel():
         assert service.phase == "restore_start_requested"
+        if dead:
+            raise RuntimeError("synthetic exited process")
         service.phase = "old_kernel_restored"
         events.append("restored_old_kernel")
 
@@ -43,6 +45,20 @@ def _recoverable(*, start_error=False, consume_error=False, drift_after_start=Fa
         service.phase = "restored_stopped_checked"
         events.append("stop_restored_old")
 
+    def stop_unproved_restored_start():
+        assert service.phase == "restore_start_requested"
+        if stop_error:
+            raise RuntimeError("synthetic stop failure")
+        service.phase = "restored_stopped_checked"
+        events.append("stop_unproved_start")
+
+    def require_supervisor_socket(_channel):
+        events.append("socket_ready")
+        if socket_error:
+            raise OSError("synthetic refused socket")
+
+    ports.require_supervisor_socket = require_supervisor_socket
+    service.stop_unproved_restored_start = stop_unproved_restored_start
     service.start_restored_old = start_restored_old
     service.require_restored_old_kernel = require_restored_old_kernel
     service.require_same_restored_old_kernel = require_same_restored_old_kernel
@@ -95,7 +111,9 @@ def test_unproven_restore_stays_stopped():
     assert "retire_channel_owner" not in events
 
 
-@pytest.mark.parametrize("fault", ["start_error", "consume_error", "drift_after_start"])
+@pytest.mark.parametrize("fault", [
+    "start_error", "consume_error", "dead", "socket_error", "drift_after_start",
+])
 def test_failed_restart_stops_the_restored_process_and_retains_owner(fault):
     request, ports, admission, service, events, _old = _recoverable(**{fault: True})
 
@@ -103,7 +121,8 @@ def test_failed_restart_stops_the_restored_process_and_retains_owner(fault):
 
     assert receipt["status"] == "compensated_stopped"
     assert service.phase == "restored_stopped_checked"
-    assert "stop_restored_old" in events
+    assert ("stop_unproved_start" in events) is (fault in {"start_error", "consume_error", "dead"})
+    assert ("stop_restored_old" in events) is (fault in {"socket_error", "drift_after_start"})
     assert "retire_channel_owner" not in events
     assert admission.start_authorization is None
 
@@ -129,6 +148,21 @@ def test_late_drift_stops_the_restored_process(option):
     assert receipt["status"] == "unknown"
     assert service.phase == "restored_stopped_checked"
     assert "retire_channel_owner" not in events
+
+
+def test_unreadable_disk_state_before_restart_stays_stopped():
+    request, ports, _admission, service, events, old_state = _recoverable()
+
+    def unreadable_after_compensation(*_args):
+        if "compensate_same_handle" in events:
+            raise RuntimeError("synthetic scan failure")
+        return old_state
+
+    ports.old_state = unreadable_after_compensation
+    receipt = transaction._execute_source_installation("dev", request, ports)["source_installation"]
+
+    assert receipt["status"] == "compensated_stopped"
+    assert "start_restored_old" not in events
 
 
 def test_launcher_without_start_permit_support_stays_stopped():
