@@ -489,13 +489,13 @@ WRITE_FRONTMATTER_SITE_CLASSIFICATION: dict[tuple[str, int], str] = {
         "then MARR-11 (#5794) added a clone-local model-profile definition "
         "earlier in the file."
     ),
-    ("app/instance/vault_registry.py", 3837): (
+    ("app/instance/vault_registry.py", 3840): (
         "out_of_scope: AppLocalSettingsStore persists the app-local device "
         "registry (default_app_local_settings_path(), typically an XDG data "
         "dir) -- a machine-local app config store outside the vault content "
         "plane Sigma (formal-model.md sec 2.3), not a Human Knowledge Artifact. "
         "Line drifted 1373 -> 1394 -> 1403 -> 1953 -> 2266 -> 2330 -> 2357 -> 2496 -> 2503 -> 2745 -> 2838 -> 2893 -> 2926 -> 2930 -> 2935 -> 2948 -> 2977 -> 2995 "
-        "(site unchanged); #6056 adds the read-only existing-registry reader; #5432 adds the transaction-refusal lock option. Re-pinned after directly related SETTINGS-05A (#4967) inserted "
+        "(site unchanged); #6605 split the settings-file read out of load() just above it (3837 -> 3840); #6056 adds the read-only existing-registry reader; #5432 adds the transaction-refusal lock option. Re-pinned after directly related SETTINGS-05A (#4967) inserted "
         "the durable dormant-rebind schema and producers earlier in vault_registry.py. "
         "SETTINGS-05A adds no new "
         "write_frontmatter site: like MVR-02/MVR-04, it writes the registry through "
@@ -914,6 +914,11 @@ WRITE_NOTE_RELATIVE_SITE_CLASSIFICATION: dict[tuple[str, str, int], str] = {
         "the caller also issues/validates the existing GOV token and records the "
         "actual mutation outcome (#6560)."
     ),
+    ("app/meeting_context/note_proposal.py", "apply_meeting_note", 1): (
+        "guarded_by_caller: apply_meeting_note asserts guard.assert_writes_allowed("
+        "MEETING_NOTE_APPLY_ACTION) before rendering or resolving the target, and "
+        "passes the same guard/action to the port's own guard (#6757)."
+    ),
     ("app/ops/native_web_fixture.py", "bootstrap_fixture", 1): (
         "guarded_by_port: bootstrap_fixture writes the synthetic primary source "
         "through write_note_relative without a caller-side WriteGuard assertion; "
@@ -974,6 +979,10 @@ WRITE_NOTE_RELATIVE_INTENT_CLASSIFICATION: dict[tuple[str, str, int], str] = {
     ),
     ("app/services/commitment_persistence.py", "persist_commitment", 2): (
         "create_once: first persistence is first-writer-wins; existing targets use the separate CAS site."
+    ),
+    ("app/meeting_context/note_proposal.py", "apply_meeting_note", 1): (
+        "create_once: an accepted meeting note never replaces an existing target; "
+        "a replay or clash is reported instead (#6757)."
     ),
     ("app/mcp/vault_tools.py", "append_note", 1): (
         "append_only: next-available note allocation preserves every earlier MCP artifact."

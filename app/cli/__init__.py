@@ -43,6 +43,7 @@ from app.cli.journaling import journaling_group
 from app.cli.youtube_inbox_dev import youtube_inbox_dev
 from app.cli.youtube_auth import youtube_auth
 from app.cli.youtube_sources import youtube_sources
+from app.cli.youtube_sync import youtube_sync
 
 
 from app.config.paths import resolve_system_settings_path
@@ -334,6 +335,7 @@ cli.add_command(calibration_cli, name="calibration")
 cli.add_command(youtube_inbox_dev)
 cli.add_command(youtube_auth)
 cli.add_command(youtube_sources)
+cli.add_command(youtube_sync)
 
 # ---------------------------------------------------------------------------
 # Canvas CLI group

@@ -216,12 +216,13 @@ class YouTubeSyncStatus(BaseModel):
     auth_reason_code: str | None = None
     token_store_key_present: bool = False
     sources: Dict[str, Any] = Field(default_factory=dict)
-    sources_total: int = 0
-    sources_enabled: int = 0
-    sources_degraded: int = 0
+    # ``None`` means the store could not be read, as distinct from zero.
+    sources_total: int | None = 0
+    sources_enabled: int | None = 0
+    sources_degraded: int | None = 0
     queue: Dict[str, Any] = Field(default_factory=dict)
-    queue_depth: int = 0
-    dead_letters: int = 0
+    queue_depth: int | None = 0
+    dead_letters: int | None = 0
     health_contract: Dict[str, Any] = Field(default_factory=dict)
     quota: Dict[str, Any] = Field(default_factory=dict)
     last_tick_at: str | None = None

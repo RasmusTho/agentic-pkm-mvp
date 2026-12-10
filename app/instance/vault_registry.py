@@ -3774,6 +3774,9 @@ class AppLocalSettingsStore:
             settings = AppLocalSettings(app_install_id=f"app-{uuid4()}")
             self.save(settings)
             return settings
+        return self._read_settings_file()
+
+    def _read_settings_file(self) -> AppLocalSettings:
         doc = self.markdown_store.read(self.path)
         raw_known = doc.frontmatter.get("knownVaults") or {}
         known: dict[str, KnownVaultRef] = {}
@@ -3851,6 +3854,23 @@ class AppLocalSettingsStore:
             file=self.path,
         )
 
+    def load_if_present(self) -> AppLocalSettings | None:
+        """Write-free load for status readers; ``None`` when nothing is stored.
+
+        :meth:`load` creates a missing settings file and, when an instance
+        registry is bound, opens it through the recovering loader (exclusive
+        lock, lock-file creation, corrupt-main repair). A diagnostic must do
+        none of that, so registry state that would need repair raises here.
+        """
+        registry_path = self._bound_registry_path()
+        if registry_path is not None:
+            snapshot = VaultRegistryStore(registry_path).read_existing()
+            if snapshot.authority == REGISTRY_AUTHORITY_ACTIVE:
+                return _app_local_from_registry(snapshot)
+        if not self.path.exists():
+            return None
+        return self._read_settings_file()
+
     def upsert_known_vault(self, item: KnownVaultRef, *, make_active: bool = True) -> AppLocalSettings:
         runtime = self._active_registry_runtime()
         if runtime is not None:
@@ -3863,7 +3883,8 @@ class AppLocalSettingsStore:
         self.save(settings)
         return settings
 
-    def _active_registry_runtime(self) -> InstanceRegistryRuntime | None:
+    def _bound_registry_path(self) -> Path | None:
+        """The existing instance registry this store is bound to, if any."""
         if not self._authority_aware:
             return None
         registry_value = os.getenv("INSTANCE_VAULT_REGISTRY_PATH", "").strip()
@@ -3871,7 +3892,11 @@ class AppLocalSettingsStore:
         if not registry_value or not ownership_value:
             return None
         registry_path = Path(registry_value).expanduser().resolve(strict=False)
-        if not registry_path.is_file():
+        return registry_path if registry_path.is_file() else None
+
+    def _active_registry_runtime(self) -> InstanceRegistryRuntime | None:
+        registry_path = self._bound_registry_path()
+        if registry_path is None:
             return None
         snapshot = VaultRegistryStore(registry_path).load()
         if snapshot.authority != REGISTRY_AUTHORITY_ACTIVE:
@@ -3880,7 +3905,9 @@ class AppLocalSettingsStore:
 
         return _load_active_registry_runtime(
             registry_path=registry_path,
-            ownership_root=Path(ownership_value).expanduser().resolve(strict=False),
+            ownership_root=Path(os.environ["INSTANCE_OWNERSHIP_ROOT"].strip())
+            .expanduser()
+            .resolve(strict=False),
             channel=os.getenv("PKM_ENVIRONMENT", "dev"),
         )
 
