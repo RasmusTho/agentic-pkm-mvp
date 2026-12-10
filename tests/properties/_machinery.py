@@ -914,6 +914,11 @@ WRITE_NOTE_RELATIVE_SITE_CLASSIFICATION: dict[tuple[str, str, int], str] = {
         "the caller also issues/validates the existing GOV token and records the "
         "actual mutation outcome (#6560)."
     ),
+    ("app/meeting_context/note_proposal.py", "apply_meeting_note", 1): (
+        "guarded_by_caller: apply_meeting_note asserts guard.assert_writes_allowed("
+        "MEETING_NOTE_APPLY_ACTION) before rendering or resolving the target, and "
+        "passes the same guard/action to the port's own guard (#6757)."
+    ),
     ("app/ops/native_web_fixture.py", "bootstrap_fixture", 1): (
         "guarded_by_port: bootstrap_fixture writes the synthetic primary source "
         "through write_note_relative without a caller-side WriteGuard assertion; "
@@ -974,6 +979,10 @@ WRITE_NOTE_RELATIVE_INTENT_CLASSIFICATION: dict[tuple[str, str, int], str] = {
     ),
     ("app/services/commitment_persistence.py", "persist_commitment", 2): (
         "create_once: first persistence is first-writer-wins; existing targets use the separate CAS site."
+    ),
+    ("app/meeting_context/note_proposal.py", "apply_meeting_note", 1): (
+        "create_once: an accepted meeting note never replaces an existing target; "
+        "a replay or clash is reported instead (#6757)."
     ),
     ("app/mcp/vault_tools.py", "append_note", 1): (
         "append_only: next-available note allocation preserves every earlier MCP artifact."

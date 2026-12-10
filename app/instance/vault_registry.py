@@ -3766,16 +3766,6 @@ class AppLocalSettingsStore:
             markdown_store = MarkdownSettingsStore()
         self.markdown_store = markdown_store
 
-    def load_if_present(self) -> AppLocalSettings | None:
-        """Read-only load for status readers: ``None`` instead of creating the file.
-
-        :meth:`load` creates and saves a fresh settings file when none exists;
-        a diagnostic must not, so an absent file reads as "no selection".
-        """
-        if self._active_registry_runtime() is None and not self.path.exists():
-            return None
-        return self.load()
-
     def load(self) -> AppLocalSettings:
         runtime = self._active_registry_runtime()
         if runtime is not None:
@@ -3860,6 +3850,16 @@ class AppLocalSettingsStore:
             actor="system",
             file=self.path,
         )
+
+    def load_if_present(self) -> AppLocalSettings | None:
+        """Read-only load for status readers: ``None`` instead of creating the file.
+
+        :meth:`load` creates and saves a fresh settings file when none exists;
+        a diagnostic must not, so an absent file reads as "no selection".
+        """
+        if self._active_registry_runtime() is None and not self.path.exists():
+            return None
+        return self.load()
 
     def upsert_known_vault(self, item: KnownVaultRef, *, make_active: bool = True) -> AppLocalSettings:
         runtime = self._active_registry_runtime()
