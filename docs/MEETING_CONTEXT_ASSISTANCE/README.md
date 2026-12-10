@@ -5,7 +5,7 @@ Owner: Product / architecture; Agent/Orchestration owns feature composition, wit
 Temporal class: strategic
 Review cadence: event-driven
 Source of truth: mixed
-Last reviewed: 2026-09-27
+Last reviewed: 2026-12-10
 Last verified against: docs/HUMAN-FLOWS.md, docs/HUMAN_FLOW_TO_RUNTIME_MAP.md, docs/plans/SCENARIO_ACCEPTANCE_MATRIX.md, docs/MODULAR_ARCHITECTURE.md, docs/SYSTEM_BREAKDOWN_STRUCTURE.md, docs/CAPABILITY_CONTRACT_MODEL.md, docs/INTEGRATION_FABRIC_CONTRACT.md, docs/CONCEPTS/CONTEXT_BUNDLE_CONTRACT.md, docs/CONCEPTS/ARTIFACT_RETENTION_POLICY_CONTRACT.md, docs/INTERACTION_SURFACES_AND_AUTHORITY/README.md
 
 # Meeting Context Assistance
@@ -50,8 +50,13 @@ other participants.
    meeting description. It resolves attendee and project references against the existing vault.
    Ambiguous or unsupported identity matches remain unresolved; the system does not state a guess
    as fact.
-2. **Start and control capture.** The user explicitly starts the session. The active capture state
-   and input sources remain visible, and the user can pause or stop. The configured participant
+2. **Start and control capture.** The user starts the session from the Companion shell, or on the
+   user's own Mac with the window or a hotkey. On the Mac a Teams meeting can also start it, and stop
+   it when the meeting ends: the user's standing choice in a setting they can turn off (owner decision
+   2026-12-09, #6772). The Mac records its microphone and system audio and sends them to the user's
+   own hub. The active capture state stays visible, on the Mac as a small floating pill, and the user
+   can pause or stop at any time; a stop is never followed by an automatic restart while the call
+   still uses the microphone. The configured participant
    notice and provider-disclosure rules are shown before the first capture on a device and
    acknowledged once per device (owner decision 2026-12-09, #6772); a changed notice text is shown
    again. Title and agenda are optional and editable during and after the meeting.
@@ -84,7 +89,8 @@ other participants.
   independent authority.
 - The live experience is quiet and non-interruptive. It does not speak or inject content into the
   meeting. Only relevant, high-confidence cards appear without a direct question.
-- Capture has an explicit user start, visible active state, and pause/stop controls. Participant
+- Capture has an explicit user start or the user's own Teams auto-start setting, visible active
+  state, and pause/stop controls. Participant
   notice and any configured remote-provider disclosure are prerequisites to starting capture: the
   device must hold an acknowledgement of the current notice text.
 - In-meeting cards and answers are read-only. The post-meeting note is a proposal. Neither an agent
@@ -247,6 +253,7 @@ Implementation tasks (one task file per slice in this directory):
 - #6770 host controls (`app/meeting_context/capture_controller.py`): the shell's meeting capture card shows the owner-approved notice first. Start (`POST /api/companion/meeting-capture/start`, a sealed Companion route) needs the user's explicit start, the acknowledged notice hash and the typed title/agenda (D7). It is refused unless the selected vault is the configured meeting vault. One worker thread runs admission, local ASR and card refresh, so pause and stop close the microphone at once (KD-00A90743F170). Pause, resume and stop (`app/api/routes/meeting_capture.py`) write nothing to any vault and sit outside the pre-05C seal, so no selection or registry refusal can keep a microphone on. Stop closes the ledger session. `POST /api/companion/meeting-capture/finalize` (sealed) then writes the transcript only inside a GOV-token, context-bound window derived from the request's compatibility write context for the meeting's own binding. Otherwise it writes nothing and stays available. The shell runs finalize right after stop. Chat shows the capture state read-only (`GET /api/canvas/sessions/{id}/meeting-capture`); control stays on the shell in v1. ffmpeg stderr is drained for the whole capture (KD-3AC6E8E1E061).
 - #6774 one-time notice and optional metadata (`app/meeting_context/notice_acknowledgement.py`): owner decision 2026-12-09 (#6772, Wispr Flow-style capture) supersedes #6699 D3 and D7. A device acknowledges the notice once, as an append-only grant in the Heimdal consent ledger (scope `meeting_notice:<device_id>`) bound to the notice hash; a changed text needs a new acknowledgement. Every start still runs the S2 gate and writes its per-meeting consent receipt, using the device's recorded hash when the command carries none. Devices acknowledge through `POST /api/heimdal/meeting/device/acknowledge` and read the notice and their acknowledgement through `GET /api/heimdal/meeting/device/notice`; the shell's first start records the acknowledgement for its own device. Title and agenda are optional (an untitled meeting is named `Möte <date time>`) and editable with `POST /api/companion/meeting-capture/metadata` during and after the meeting; the edited title becomes the note proposal's default title.
 - #6773 device-driven meetings (`app/meeting_context/device_audio.py`, routes under `/api/heimdal/meeting/device`, LAN/loopback/tailnet only): a capture device such as the owner's Mac (feature #6772) starts a live-assisted meeting with `POST /device/start` (`source` `manual` or `teams`; refused until the device has acknowledged the current notice), posts numbered 16 kHz mono 16-bit WAV segments of at most 20 s to `POST /device/{id}/audio?device_id=&seq=`, and pauses, resumes or stops it. Each segment is captured in its own request and acknowledged only once the capture took it; a repeated `seq` is acknowledged as a duplicate, skipped numbers are reported as gaps, and a skipped number posted later is refused (`segment_gap_closed`). Skipped numbers, and any after the last one taken up to the `last_seq` the device sends with stop, become missing segments in the finalized transcript, so a meeting with lost audio is never saved as complete. "Accepted" means handed to the live session, not yet durable, so the device keeps its audio until the meeting is finalized. Audio posted while paused or stopped is refused (409), so the device keeps it. The meeting runs through the same gate, runner, cards and controls as a shell meeting, needs the configured meeting vault to be the hub's selected vault, and `POST /device/{id}/stop` finalizes the transcript in a GOV-token, context-bound window; without that authority nothing is written and finalize stays available on the shell.
+- #6772 Mac meeting capture (Bifrost app `HeimdalMacObserver`): the device client of the #6773 routes. The listener (RasmusTho/bifrost#90) mixes the microphone and system audio into WAV segments, sends them in order from a durable outbox, closes capture at once on pause and stop even when the hub is unreachable, and keeps sent audio until the hub reports a finalized transcript. A floating pill and the hotkey ⌃⌥M control it (RasmusTho/bifrost#91). Teams auto-start (RasmusTho/bifrost#92, macOS 14.2 or later) watches the Teams app by default, reading only process audio state and window titles. Teams in a web browser is a separate setting, off by default, because another call in the same browser can be mistaken for Teams and recorded. The hub address comes from the environment variable `HEIMDAL_MEETING_HUB_URL` and must be a private IP address or a `.local`/`.internal` name; redirects are refused. Merged in source, not yet accepted: the owner's real Teams meeting against DEV remains.
 
 Retention reclaim (deletion) is not filed. The external prerequisite `SHARED_RETENTION_POLICY_PROFILE`
 (R0) is tracked by #6713 (children #6714-#6718; see `docs/SHARED_RETENTION_POLICY_PROFILE/README.md`)
