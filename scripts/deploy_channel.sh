@@ -1004,11 +1004,13 @@ ensure_prod_instance_state_volume() {
     pkm-prod_instance-state >/dev/null
 }
 
+# /api/health and the UI take several seconds on a loaded VM; each probe must outlast a
+# correct slow answer, while health_timeout still bounds the whole wait.
 wait_json_ok() {
   local url="$1" deadline body
   deadline=$((SECONDS + health_timeout))
   while [ "${SECONDS}" -lt "${deadline}" ]; do
-    if body="$(curl -fsS --max-time 3 "${url}" 2>/dev/null)"; then
+    if body="$(curl -fsS --max-time 10 "${url}" 2>/dev/null)"; then
       if "${PYTHON}" -c 'import json,sys; data=json.load(sys.stdin); sys.exit(0 if isinstance(data, dict) and data.get("ok") is True else 1)' <<<"${body}"; then
         return 0
       fi
@@ -1022,7 +1024,7 @@ wait_http_success() {
   local url="$1" deadline
   deadline=$((SECONDS + health_timeout))
   while [ "${SECONDS}" -lt "${deadline}" ]; do
-    if curl -fsS --max-time 3 "${url}" >/dev/null 2>&1; then
+    if curl -fsS --max-time 10 "${url}" >/dev/null 2>&1; then
       return 0
     fi
     sleep 2
@@ -1034,7 +1036,7 @@ wait_json_required_ok() {
   local url="$1" deadline body
   deadline=$((SECONDS + health_timeout))
   while [ "${SECONDS}" -lt "${deadline}" ]; do
-    if body="$(curl -fsS --max-time 3 "${url}" 2>/dev/null)"; then
+    if body="$(curl -fsS --max-time 10 "${url}" 2>/dev/null)"; then
       if "${PYTHON}" -c 'import json,sys; data=json.load(sys.stdin); sys.exit(0 if isinstance(data, dict) and data.get("required_ok") is True else 1)' <<<"${body}"; then
         return 0
       fi
@@ -1048,7 +1050,7 @@ wait_json_embedding_rebuild_transition() {
   local url="$1" deadline body
   deadline=$((SECONDS + health_timeout))
   while [ "${SECONDS}" -lt "${deadline}" ]; do
-    if body="$(curl -fsS --max-time 3 "${url}" 2>/dev/null)"; then
+    if body="$(curl -fsS --max-time 10 "${url}" 2>/dev/null)"; then
       if "${PYTHON}" -c '
 import json
 import sys
@@ -1097,7 +1099,7 @@ wait_product_readiness_usable() {
   local url="$1" deadline body
   deadline=$((SECONDS + health_timeout))
   while [ "${SECONDS}" -lt "${deadline}" ]; do
-    if body="$(curl -fsS --max-time 3 "${url}" 2>/dev/null)"; then
+    if body="$(curl -fsS --max-time 10 "${url}" 2>/dev/null)"; then
       if "${PYTHON}" -c '
 import json
 import sys
@@ -1125,7 +1127,7 @@ sys.exit(0 if (
 
 readiness_http_503() {
   local url="$1" status
-  status="$(curl -sS --max-time 3 -o /dev/null -w '%{http_code}' "${url}" 2>/dev/null)" || return 1
+  status="$(curl -sS --max-time 10 -o /dev/null -w '%{http_code}' "${url}" 2>/dev/null)" || return 1
   [ "${status}" = "503" ]
 }
 
@@ -1159,7 +1161,7 @@ text_activation_gate() {
   wait_json_ok "http://127.0.0.1:${api_port}/healthz" || return 1
   wait_json_ok "http://127.0.0.1:${ui_port}/healthz" || return 1
   local observation
-  observation="$(curl -fsS --max-time 5 "http://127.0.0.1:${api_port}/api/health")" || return $?
+  observation="$(curl -fsS --max-time 10 "http://127.0.0.1:${api_port}/api/health")" || return $?
   "${PYTHON}" -c 'import json,sys; p=json.load(sys.stdin); assert p.get("activation_scope") == "text-capture" and p.get("full_channel_qualified") is False' <<<"${observation}"
 }
 
@@ -2020,13 +2022,13 @@ print(line)
 
 version_gate() {
   local version_json health_json version_sha health_sha rc=0
-  version_json="$(curl -fsS --max-time 5 "http://127.0.0.1:${api_port}/version")" || rc=$?
+  version_json="$(curl -fsS --max-time 10 "http://127.0.0.1:${api_port}/version")" || rc=$?
   if [ "${rc}" -ne 0 ]; then
     echo "version gate: /version fetch failed (status ${rc})" >&2
     return "${rc}"
   fi
   rc=0
-  health_json="$(curl -fsS --max-time 5 "http://127.0.0.1:${api_port}/api/health")" || rc=$?
+  health_json="$(curl -fsS --max-time 10 "http://127.0.0.1:${api_port}/api/health")" || rc=$?
   if [ "${rc}" -ne 0 ]; then
     echo "version gate: /api/health fetch failed (status ${rc})" >&2
     return "${rc}"
