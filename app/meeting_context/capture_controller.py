@@ -7,6 +7,9 @@ The controller owns at most one live desktop meeting per process. It joins the S
 - **Start** runs the S2 gate through the capture adapter: explicit start plus the acknowledged
   notice hash. A device acknowledges the notice once (#6774, ``notice_acknowledgement``); later
   starts use that acknowledgement, so a start needs no form. A refused gate opens nothing.
+- **Device-driven meetings** (#6773): a capture device (the owner's Mac, feature #6772) starts a
+  meeting with its own ``DeviceAudioInput`` and posts numbered WAV segments through
+  ``push_audio``; everything after the input (gate, runner, cards, stop, finalize) is shared.
 - **Metadata** (#6774) is optional: an untitled meeting gets a dated default title, and title and
   agenda can be edited while the meeting runs and after it stops.
 - **Processing off the capture lock** (KD-00A90743F170): the capture adapter calls its sink and
@@ -51,6 +54,7 @@ from app.heimdal.desktop_audio_capture import (
     FfmpegAudioInput,
 )
 from app.meeting_context.desktop_session import DesktopMeetingSession, MeetingMetadata
+from app.meeting_context.device_audio import DeviceAudioInput, DeviceSegmentRejected
 from app.meeting_context.notice_acknowledgement import (
     NoticeAcknowledgementMismatch,
     current_notice_acknowledgement,
@@ -148,17 +152,37 @@ class QueuedSessionSink:
     def __call__(self, chunk: CapturedAudio) -> None:
         self._queue.put(("chunk", chunk))
 
+    def gap(self, slots: int) -> None:
+        """Device audio is missing before the next chunk; ``0`` withdraws a pending gap."""
+        self._queue.put(("gap", slots))
+
+    def trailing_gap(self, slots: int) -> None:
+        """Device audio is missing at the end of the meeting; spent before the stop closes it."""
+        self._queue.put(("trailing_gap", slots))
+
     def on_capture_state(self, change: CaptureStateChange) -> None:
         self._queue.put(("state", change))
 
     def _work(self) -> None:
+        pending_gap = 0  # applied just before the next chunk, so a withdrawn gap spends nothing
         while True:
             item = self._queue.get()
             try:
                 if item is None:
                     return
                 kind, value = item
-                if kind == "chunk":
+                if kind == "gap":
+                    pending_gap = int(value)
+                elif kind == "trailing_gap":
+                    self._session.mark_gap(int(value))
+                elif kind == "chunk":
+                    if pending_gap:
+                        slots, pending_gap = pending_gap, 0
+                        try:
+                            self._session.mark_gap(slots)
+                        except Exception as exc:  # noqa: BLE001 - the slots are spent; the chunk still counts
+                            self.last_error = f"{type(exc).__name__}: {exc}"[:300]
+                            logger.warning("desktop meeting gap flush failed", exc_info=True)
                     self._session(value)
                 else:
                     self._session.on_capture_state(value)
@@ -185,6 +209,9 @@ class _Meeting:
     sink: QueuedSessionSink
     vault_root: Path
     vault_binding_id: str
+    device_id: str = ""
+    source: str = "desktop"
+    audio_input: AudioInput | None = None
     pump: threading.Thread | None = None
     # Guards ``pump``: the reader thread decides to exit and clears it under this lock, so a
     # resume either sees the live reader or starts a new one, never neither.
@@ -234,6 +261,13 @@ class MeetingCaptureController:
             "agenda": meeting.session.metadata.agenda,
             "state": capture.state.value,
             "input_source": capture.input_source,
+            "device_id": meeting.device_id,
+            "source": meeting.source,
+            "device_gaps": (
+                list(meeting.audio_input.gaps)
+                if isinstance(meeting.audio_input, DeviceAudioInput)
+                else []
+            ),
             "changed_at": capture.changed_at.isoformat(),
             "error": capture.error,
             "processing_error": meeting.sink.last_error,
@@ -271,6 +305,8 @@ class MeetingCaptureController:
         vault_root: Path,
         vault_binding_id: str,
         trace_id: str = "",
+        device_input: DeviceAudioInput | None = None,
+        source: str = "desktop",
     ) -> dict[str, Any]:
         """Start a meeting behind the S2 gate. ``CaptureStartRefused`` propagates unchanged.
 
@@ -284,7 +320,7 @@ class MeetingCaptureController:
                     "meeting_already_active", "Stop the current meeting before starting another."
                 )
             session_id = str(uuid.uuid4())
-            device_id = self._device_id()
+            device_id = device_input.device_id if device_input is not None else self._device_id()
             if acknowledged_notice_sha256:
                 # Record the acknowledgement before anything opens, so a ledger failure leaves no
                 # microphone running. A stale or altered hash is not recorded; the gate refuses it.
@@ -311,7 +347,9 @@ class MeetingCaptureController:
                 ),
                 trace_id=trace_id,
             )
-            audio_input = self._input_factory()
+            audio_input: AudioInput = (
+                device_input if device_input is not None else self._input_factory()
+            )
             sink = QueuedSessionSink(session)
             capture = DesktopAudioCapture(audio_input, sink=sink, vault_root=vault_root)
             capture.subscribe(sink.on_capture_state)
@@ -335,10 +373,73 @@ class MeetingCaptureController:
                 sink=sink,
                 vault_root=vault_root,
                 vault_binding_id=vault_binding_id,
+                device_id=device_id,
+                source=source,
+                audio_input=audio_input,
             )
             self._meeting = meeting
             self._start_pump(meeting)
             return self.status()
+
+    def push_audio(
+        self, *, device_id: str, session_id: str, seq: int, pcm: bytes
+    ) -> dict[str, Any]:
+        """Capture one device segment in this request. Never waits on the controller lock, so a
+        device keeps getting answers while a stop drains ASR."""
+        meeting = self.device_meeting(device_id=device_id, session_id=session_id)
+        audio_input = meeting.audio_input
+        if not isinstance(audio_input, DeviceAudioInput):
+            raise MeetingCaptureControlError(
+                "meeting_not_device_driven", "This meeting does not take device audio."
+            )
+        try:
+            outcome = audio_input.deliver(
+                seq, pcm, lambda: meeting.capture.pump(max_chunks=1), on_gap=meeting.sink.gap
+            )
+        except DeviceSegmentRejected as exc:
+            raise MeetingCaptureControlError(exc.code, str(exc)) from exc
+        return {"seq": seq, "outcome": outcome, "gaps": list(audio_input.gaps)}
+
+    def device_meeting(self, *, device_id: str, session_id: str) -> _Meeting:
+        """The current meeting when it belongs to this device and session."""
+        meeting = self._meeting
+        if (
+            meeting is None
+            or meeting.session.session_id != session_id
+            or meeting.device_id != device_id
+        ):
+            raise MeetingCaptureControlError(
+                "meeting_not_active", "This device has no such meeting running."
+            )
+        return meeting
+
+    def device_command(
+        self, *, device_id: str, session_id: str, command: str, last_seq: int | None = None
+    ) -> dict[str, Any]:
+        """Pause, resume or stop the device's own meeting; checked and run under one lock.
+
+        On stop, ``last_seq`` is the device's last segment number: segments after the last one
+        taken are recorded as missing before the session closes, never read as complete.
+        """
+        if command not in ("pause", "resume", "stop"):
+            raise ValueError(command)
+        with self._lock:
+            meeting = self.device_meeting(device_id=device_id, session_id=session_id)
+            audio_input = meeting.audio_input
+            if (
+                command == "stop"
+                and last_seq
+                and isinstance(audio_input, DeviceAudioInput)
+                and not meeting.closed
+                and meeting.capture.status().state
+                in (CaptureState.RECORDING, CaptureState.PAUSED, CaptureState.FAILED)
+            ):  # the session worker still runs, so the missing slots are spent before close
+                try:
+                    audio_input.close_out(last_seq, meeting.sink.trailing_gap)
+                except DeviceSegmentRejected as exc:
+                    raise MeetingCaptureControlError(exc.code, str(exc)) from exc
+            result: dict[str, Any] = getattr(self, command)()
+            return result
 
     def update_metadata(self, *, title: str, agenda: str) -> dict[str, Any]:
         """Edit the current meeting's title and agenda, during or after the meeting.
@@ -449,8 +550,8 @@ class MeetingCaptureController:
             raise MeetingCaptureControlError("capture_control_refused", str(exc)) from exc
 
     def _start_pump(self, meeting: _Meeting) -> None:
-        if not self._run_pump:
-            return
+        if not self._run_pump or isinstance(meeting.audio_input, DeviceAudioInput):
+            return  # a device meeting is pumped by each posted segment
         with meeting.pump_lock:
             if meeting.pump is not None:
                 return  # the live reader keeps reading after a resume
@@ -480,7 +581,9 @@ class MeetingCaptureController:
         """Deliver captured chunks inline (hosts without a pump thread, and tests)."""
         with self._lock:
             meeting = self._meeting
-        return 0 if meeting is None else meeting.capture.pump(max_chunks=max_chunks)
+        if meeting is None or isinstance(meeting.audio_input, DeviceAudioInput):
+            return 0  # a device meeting is pumped only by its posted segments
+        return meeting.capture.pump(max_chunks=max_chunks)
 
     def wait_idle(self) -> None:
         """Wait until everything captured so far has been processed (inline hosts and tests)."""
