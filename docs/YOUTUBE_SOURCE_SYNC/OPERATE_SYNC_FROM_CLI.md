@@ -28,12 +28,15 @@ stored, so an arbitrary secret pasted into a free-text title cannot be detected.
 The `youtube-sync status [--json]` command is implemented as a read-only, secret-free view of
 the one YSS-09 projection that `/api/status` also reads (`read_youtube_sync_status` in
 `app/knowledge_acquisition/sync_observability.py`, #6605). That projection opens every store
-read-only (no schema DDL, no OAuth state migration) and classifies the persisted vault without
-selecting it. A store that cannot be read is reported as `sources_unavailable`,
-`queue_unavailable`, `auth_unavailable`, `quota_unavailable` or `dead_letters_unavailable`, never
-as empty. The command prints a fixed key set (status, reason codes, auth status, source, queue and
-quota summaries, last tick/success); reason codes outside the known set print as
-`unknown_reason`. It exits 0 when connected, or when deliberately paused with nothing else wrong,
+read-only (no schema DDL, no OAuth state migration, no registry repair) and classifies
+the persisted vault without selecting it. Input that cannot be read is reported as
+`settings_unavailable`, `sources_unavailable`, `queue_unavailable`, `auth_unavailable`,
+`ambiguous_bindings`, `quota_unavailable`, `runner_state_unavailable` or
+`dead_letters_unavailable`, and unreadable counts are null, never zero. An account counts as
+connected only when its stored token decrypts. The command prints a fixed key set (status, reason
+codes, auth status, source, queue and quota summaries, last tick/success); reason codes outside
+the known set print as `unknown_reason`, and store logging stays off stderr. It exits 0 when
+connected, or when the settings were read and deliberately pause sync with nothing else wrong,
 and 1 otherwise.
 The remaining command family remains pending; the separate backfill hold remains open.
 

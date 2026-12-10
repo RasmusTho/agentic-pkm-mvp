@@ -247,11 +247,15 @@ def _count_outbox_lines(
 _DEAD_LETTER_EVENT = "outbox.event.dead_lettered"
 
 
-def _dead_letter_stats_db(resolution: StoreBackendResolution | None = None) -> dict[str, Any] | None:
+def _dead_letter_stats_db(
+    resolution: StoreBackendResolution | None = None, *, read_only: bool = False
+) -> dict[str, Any] | None:
     """Dead-letter/backlog stats via the DB outbox when the resolved backend is pg.
 
     None on any error. ``resolution`` lets callers reuse a single resolved
     backend across one `evaluate()` pass (see `_count_outbox_lines_db`).
+    ``read_only`` reads through ``conn_ro``, which never runs the opt-in
+    schema-autocreate DDL.
     """
     resolution = resolution or _resolve_store_backend_for_health()
     if resolution.backend != "pg":
@@ -259,6 +263,11 @@ def _dead_letter_stats_db(resolution: StoreBackendResolution | None = None) -> d
     try:
         from app.services.outbox import dead_letter_stats
 
+        if read_only:
+            from app.db.db import conn_ro
+
+            with conn_ro() as conn:
+                return dead_letter_stats(conn)
         return dead_letter_stats()
     except Exception:
         # Intentional swallow: fall back to the JSONL-tail stats, but log the
@@ -311,7 +320,9 @@ def _dead_letter_status(stats: dict[str, Any], thresholds: HealthThresholds) -> 
     return "pass"
 
 
-def dead_letter_snapshot(*, thresholds: HealthThresholds | None = None) -> dict[str, Any]:
+def dead_letter_snapshot(
+    *, thresholds: HealthThresholds | None = None, read_only: bool = False
+) -> dict[str, Any]:
     """Read-only dead-letter signal for non-contract health surfaces (CLI check).
 
     Reflects the exact fields and thresholds `HealthContract.evaluate()` puts in
@@ -325,7 +336,11 @@ def dead_letter_snapshot(*, thresholds: HealthThresholds | None = None) -> dict[
         except VaultRootMisconfiguredError:
             vault_root = None
         thresholds = load_health_settings(vault_root=vault_root).settings.thresholds
-    stats = _dead_letter_stats_db()
+    resolution = _resolve_store_backend_for_health()
+    if read_only:
+        stats = _dead_letter_stats_db(resolution, read_only=True)
+    else:
+        stats = _dead_letter_stats_db(resolution)
     source = "db_outbox"
     if stats is None:
         stats = _dead_letter_stats_from_records(_read_tail_records())
@@ -335,6 +350,7 @@ def dead_letter_snapshot(*, thresholds: HealthThresholds | None = None) -> dict[
         "oldest_undelivered_age_seconds": stats["oldest_undelivered_age_seconds"],
         "dead_letter_status": _dead_letter_status(stats, thresholds),
         "source": source,
+        "backend": resolution.backend,
         "thresholds": {
             "dead_lettered_warn": thresholds.dead_lettered_warn,
             "oldest_undelivered_age_warn_s": thresholds.oldest_undelivered_age_warn_s,

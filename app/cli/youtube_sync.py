@@ -10,17 +10,21 @@ authority of its own and never syncs, retries, calls a provider or writes.
 Output is secret-free by construction (INV-YSS-5): only the keys below are
 projected, each value is type-checked, and every reason code outside the known
 set is reported as ``unknown_reason``, never echoed. Binding ids, token-store
-posture and raw error detail are never emitted.
+posture and raw error detail are never emitted. The read runs with logging
+off, because the stores below it log connection errors (DSN text, paths) to
+stderr; their failures are reported here as reason codes instead.
 
-Exit status: 0 when the projection is ``connected``, or deliberately paused
-with nothing else wrong (the same rule as the ``health`` doctor check); 1 for
-anything else, including degraded or unavailable data.
+Exit status: 0 when the projection is ``connected``, or when the settings were
+read and deliberately pause sync with nothing else wrong (the same rule as the
+``health`` doctor check); 1 for anything else, including unavailable data.
 """
 
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
+import logging
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from datetime import datetime
 from typing import Any
 
@@ -38,7 +42,10 @@ KNOWN_REASON_CODES: frozenset[str] = KNOWN_LAST_ERROR_REASON_CODES | frozenset(
         "runner_offline",
         "dead_letters_present",
         "status_unavailable",
+        "ambiguous_bindings",
         "auth_unavailable",
+        "settings_unavailable",
+        "runner_state_unavailable",
         "sources_unavailable",
         "queue_unavailable",
         "quota_unavailable",
@@ -47,6 +54,13 @@ KNOWN_REASON_CODES: frozenset[str] = KNOWN_LAST_ERROR_REASON_CODES | frozenset(
 )
 
 UNKNOWN_REASON = "unknown_reason"
+
+KNOWN_HINTS: frozenset[str] = frozenset(
+    {
+        "youtube-auth connect",
+        "Provision YOUTUBE_TOKEN_STORE_KEY per the YouTube OAuth runbook",
+    }
+)
 
 
 def _reason(value: Any) -> str | None:
@@ -67,10 +81,10 @@ def _timestamp(value: Any) -> str | None:
     if not isinstance(value, str) or not value.strip():
         return None
     try:
-        datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+        # Re-rendered, never echoed: the parser accepts any separator character.
+        return datetime.fromisoformat(value.strip().replace("Z", "+00:00")).isoformat()
     except ValueError:
         return None
-    return value.strip()
 
 
 def _section(payload: Mapping[str, Any], key: str) -> Mapping[str, Any]:
@@ -79,12 +93,8 @@ def _section(payload: Mapping[str, Any], key: str) -> Mapping[str, Any]:
 
 
 def _command_hint(value: Any) -> str | None:
-    # Hints are fixed strings in the projection; only those shapes are shown.
-    if isinstance(value, str) and (
-        value.startswith("youtube-") or value.startswith("Provision YOUTUBE_TOKEN_STORE_KEY")
-    ):
-        return value
-    return None
+    # Only hints an operator can act on today; `youtube-sync run` is not delivered.
+    return value if isinstance(value, str) and value in KNOWN_HINTS else None
 
 
 def project_status(payload: Mapping[str, Any]) -> dict[str, Any]:
@@ -185,6 +195,16 @@ def _format(view: Mapping[str, Any]) -> str:
     return "\n".join(lines)
 
 
+@contextmanager
+def _logging_off() -> Iterator[None]:
+    previous = logging.root.manager.disable
+    logging.disable(logging.CRITICAL)
+    try:
+        yield
+    finally:
+        logging.disable(previous)
+
+
 @click.group(name="youtube-sync", help="Inspect YouTube source sync.")
 def youtube_sync() -> None:
     ...
@@ -195,7 +215,8 @@ def youtube_sync() -> None:
 def status(as_json: bool) -> None:
     from app.knowledge_acquisition.sync_observability import read_youtube_sync_status
 
-    view = project_status(read_youtube_sync_status())
+    with _logging_off():
+        view = project_status(read_youtube_sync_status())
     click.echo(json.dumps(view, sort_keys=True) if as_json else _format(view))
     if not is_success(view):
         raise SystemExit(1)

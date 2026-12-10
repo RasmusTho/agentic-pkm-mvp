@@ -148,14 +148,17 @@ class MemorySyncStateStore:
 class PostgresSyncStateStore:
     """Durable store. The lease is enforced by the row, not by the caller."""
 
-    def __init__(self) -> None:
-        self._assert_schema()
+    def __init__(self, *, read_only: bool = False) -> None:
+        # ``read_only`` readers use ``conn_ro``: ``conn_rw`` runs the opt-in
+        # ``STORE_SCHEMA_AUTOCREATE`` DDL on a process's first connection.
+        self._read_only = read_only
+        self._assert_schema(read_only=read_only)
 
     @staticmethod
-    def _assert_schema() -> None:
-        from app.db.db import conn_rw
+    def _assert_schema(*, read_only: bool = False) -> None:
+        from app.db.db import conn_ro, conn_rw
 
-        with conn_rw() as conn, conn.cursor() as cur:
+        with (conn_ro() if read_only else conn_rw()) as conn, conn.cursor() as cur:
             cur.execute(
                 "SELECT to_regclass(%s) AS present", (f"public.{TABLE_NAME}",)
             )
@@ -260,9 +263,9 @@ class PostgresSyncStateStore:
             )
 
     def get(self, key: str) -> dict[str, Any] | None:
-        from app.db.db import conn_rw
+        from app.db.db import conn_ro, conn_rw
 
-        with conn_rw() as conn, conn.cursor() as cur:
+        with (conn_ro() if self._read_only else conn_rw()) as conn, conn.cursor() as cur:
             cur.execute(f"SELECT value FROM {TABLE_NAME} WHERE key = %s", (key,))
             row = cur.fetchone()
         if not row:
@@ -288,9 +291,9 @@ class PostgresSyncStateStore:
             )
 
 
-def for_runtime() -> PostgresSyncStateStore:
+def for_runtime(*, read_only: bool = False) -> PostgresSyncStateStore:
     """The production store. Never silently volatile: the lease depends on it."""
-    return PostgresSyncStateStore()
+    return PostgresSyncStateStore(read_only=read_only)
 
 
 __all__ = [

@@ -23,6 +23,9 @@ class _TokenStore:
     def has_record(self, binding_id):
         return binding_id == "binding-1"
 
+    def get(self, binding_id):
+        return SimpleNamespace(provider_channel_id="channel-1")
+
 
 class _AccountStore:
     def list_all(self):
@@ -35,8 +38,19 @@ class _Quota:
 
 
 class _HealthyAccountStore:
+    binding = SimpleNamespace(
+        account_binding_id="binding-1",
+        state="connected",
+        reason_code=None,
+        provider_channel_id="channel-1",
+        scopes=(),
+    )
+
     def list_all(self):
-        return (SimpleNamespace(account_binding_id="binding-1", state="connected", reason_code=None),)
+        return (self.binding,)
+
+    def get(self, binding_id):
+        return self.binding
 
 
 class _HealthyQuota:
@@ -232,11 +246,16 @@ def test_resolve_active_vault_context_classifies_last_active_without_selecting(
 
 def test_accepted_gates_use_the_selected_vault_context(
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
 ) -> None:
+    import app.events.outbox as outbox
     import app.knowledge_acquisition.sync_observability as observed
     from app.vault.settings_service import SettingsService
 
-    context = object()
+    context = SimpleNamespace(status="selected", active_vault_id="v", local_instance_id="l")
+    receipts = tmp_path / "outbox.jsonl"
+    receipts.touch()
+    monkeypatch.setattr(outbox, "default_outbox_path", lambda: receipts)
 
     def accepted(_service, received_context):
         assert received_context is context
@@ -249,6 +268,7 @@ def test_accepted_gates_use_the_selected_vault_context(
 
     gates = observed._accepted_gates(context)
 
+    assert gates is not None
     assert gates["youtubeSync.enabled"] is True
     assert gates["youtubeSync.runnerEnabled"] is True
 
