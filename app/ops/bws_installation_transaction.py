@@ -51,6 +51,14 @@ _OWNER_GID = 0
 _CONTROL_DIRECTORY = Path("/opt/yggdrasil/bws-control")
 _LAUNCHER = Path("/usr/local/libexec/yggdrasil-bws-deploy")
 _CONTRACT = Path("config/secrets/host_secret_contract.json")
+# Kept local, like the limits above, so a bounded read never imports another
+# module. A parity test binds it to the lower installer's copy.
+_DEPLOY_TOOLING_MODES = {
+    "docker-compose.yaml": 0o644,
+    "docker-compose.dev.yml": 0o644,
+    "docker-compose.test.yml": 0o644,
+    "scripts/deploy_channel.sh": 0o755,
+}
 _CANDIDATE_CLEAN_PATHS = ("app", "scripts", "docker-compose.yaml", "docker-compose.dev.yml",
                           "docker-compose.test.yml", _CONTRACT.as_posix())
 _BACKUP_DIRECTORY = Path("/var/lib/yggdrasil/bws-deploy-convergence")
@@ -1067,7 +1075,6 @@ def _open_absolute_directory(path: Path, opened: list[int]) -> int:
 
 
 def _read_relative(root_fd: int, relative: str) -> tuple[bytes, int]:
-    from app.ops.bws_control_installation import _DEPLOY_TOOLING_MODES
     parts = PurePosixPath(relative).parts
     if (not parts or any(part in {"", ".", ".."} for part in parts)
             or not (relative.startswith("app/") or relative.startswith("scripts/")
@@ -1626,7 +1633,7 @@ def candidate_manifest(
     backup_root: Any, git_show: Any, git_source_files: Any = None, git_file_mode: Any = None,
 ) -> tuple[tuple[Any, ...], dict[tuple[str, str], bytes], dict[str, Any]]:
     """Build an exact candidate delta from an old disk snapshot and Git tree."""
-    from app.ops.bws_control_installation import _DEPLOY_TOOLING_MODES, Change
+    from app.ops.bws_control_installation import Change
     from app.ops.bws_installation_lifecycle import _LifecycleCloseUncertain
     from app.ops.host_secret_contract import load_host_secret_contract_bytes
 

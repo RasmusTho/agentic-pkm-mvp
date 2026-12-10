@@ -1630,6 +1630,7 @@ def test_source_manifest_budget_preserves_provenance_and_file_guards(
     assert transaction._MAX_SOURCE_BYTES == control_module._MAX_SOURCE_FILE_BYTES
     assert transaction._MAX_TOTAL_SOURCE_BYTES == control_module._MAX_TOTAL_SOURCE_BYTES
     assert transaction._MAX_SOURCE_MANIFEST_CHANGES == control_module._MAX_SOURCE_MANIFEST_CHANGES
+    assert transaction._DEPLOY_TOOLING_MODES == control_module._DEPLOY_TOOLING_MODES
     case = _full_source_manifest_case(monkeypatch, secure_tmp_path, channel="test")
     changes, payloads, _proof = case.ports.source_manifest(
         case.profile, case.config, case.request, case.roots, case.backup,
