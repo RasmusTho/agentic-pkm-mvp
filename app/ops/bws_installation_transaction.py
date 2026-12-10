@@ -1554,10 +1554,16 @@ def loaded_source_profile(
 
     # These fixed modules are used by later transaction phases through local
     # imports. Load their exact source before taking the sys.modules snapshot.
+    # The installing caller reaches the deploy journal's lazy imports during its
+    # preflight, while a freshly started supervisor has not read the journal yet;
+    # a module missing here refuses every caller-provenance check.
     for module_name in (
+        "app.config.activation_scope",
         "app.ops.bws_control_installation",
         "app.ops.bws_installation_admission",
+        "app.ops.karakeep_deploy",
         "app.ops.native_source_admission",
+        "app.ops.native_source_bootstrap",
         "app.ops.native_journaling_acceptance",
         "app.ops.pg_acceptance",
         "app.ops.postgres_deploy",
