@@ -1,0 +1,88 @@
+# TARS Platform Runbook
+
+State: Active runbook for keeping the TARS host, its guests and the DEV→TEST chain stable. Dated observations are from 2026-12-10 and are not a live status.
+Doc role: Runbook (operational platform)
+Authority: Operating procedure and root-cause record. It grants no approval to deploy, reboot or delete. Deployment policy stays in `docs/deployment/DEPLOYMENT_AND_ENVIRONMENTS.md`; observed inventory stays in `yggdrasil-infra/CURRENT_STATUS.md`.
+Owner: Yggdrasil Platform and Operations System
+Temporal class: operational
+Review cadence: after every platform incident, and when an Issue linked below closes
+Source of truth: live reads of the named component
+Last reviewed: 2026-12-10
+
+## System-level root cause (2026-12-10)
+
+Between 2026-12-03 and 2026-12-10 the DEV→TEST chain stopped repeatedly. Each stop had its own trigger and was fixed on its own. Four shared weaknesses turned those triggers into long outages:
+
+| Weakness | What it caused | Owner |
+| --- | --- | --- |
+| **Failures do not return to a working state.** A refused supervisor upgrade restores the files but leaves the supervisor stopped. A rebooted guest does not start its channel. | Repeated manual repair of DEV; DEV down after the reboot | #6784 (boot), #6785 (upgrade) |
+| **Monitoring does not tell the truth.** A monitor that is already red hides new failures; a full storage pool and a crashed kernel raised no alert. | PROD backups failed for 40 days unseen; storage filled and paused every guest; a kernel crash went unseen for hours | #6786 (backups), #6736 (storage), #6787 (kernel) |
+| **Shared assumptions change without checking who depends on them.** The Mac's network address changed, but the SSH key is accepted only from listed addresses. | PROD backups and the UI links stopped on 2026-11-01 | repaired 2026-12-10; rule in [Network access](#network-access) |
+| **The live host is the first real test.** No test performs a supervisor upgrade against a freshly started process. | Three upgrade defects (#6755, #6778, #6782) were found one at a time on DEV | #6785 |
+
+Not established: why the DEV kernel crashed. TARS reported no disk, memory or I/O errors.
+
+## Order of repair
+
+1. #6784, boot recovery. Until it is proven on TEST, do not promote PROD to a source that includes `docker-compose.bws.yml`: PROD would stop starting by itself after a reboot.
+2. #6785 and #6786.
+3. #6736.
+4. #6787, only after #6784: automatic reboots are unsafe before the channels can start by themselves.
+
+## Triage: a channel or the chain has stopped
+
+Check from the bottom up. A fault low in the list explains everything above it.
+
+| Step | Check | Healthy |
+| --- | --- | --- |
+| 1. Storage | On TARS: `lvs pve/data` | Data below 80 % |
+| 2. Guests | On TARS: `qm status <id> --verbose` | `qmpstatus: running`. `io-error` means the pool is full, not that the guest lacks memory |
+| 3. Guest kernel | In the guest: `journalctl -k -p err` | No `BUG`, `oops` or hung task. If present, reboot; restarting Docker does not help |
+| 4. Channel | `docker ps -a` and the `yggdrasil-bws-deploy@<channel>` unit | Services healthy, supervisor active |
+| 5. Chain | Controller log on the control Mac | Latest candidate progressing |
+
+`candidate_not_superseded` and `native_absence_evidence_refused` in the controller log mean that the previous DEV operation has no final outcome yet. Find out what that operation is waiting for; do not pause the controller or replay the operation.
+
+## After a reboot
+
+Current behavior, until #6784 is delivered:
+
+- **DEV and TEST** do not start their application or database: the BWS overlay sets `restart: 'no'` and the database password file under `/run` is gone. The next ordinary deploy recreates both. Do not create the password file by hand.
+- **TEST** is also not set to start with the host (`onboot: 0`).
+- **PROD** still has `restart: unless-stopped`.
+
+## Storage
+
+All guests share one thin pool. If it fills, **every** guest pauses, PROD included. Keep no unreferenced images after a deploy and no snapshots after the change they protected is verified. Policy and alerting: #6736.
+
+## Network access
+
+The channel SSH key is accepted only from listed source addresses. Reach every guest through its alias (`ygg-dev`, `ygg-test`, `ygg-prod`), which uses the tailnet. Do not hardcode local-network addresses: the control Mac's address is assigned and can change.
+
+When an alias changes, check every consumer: the nightly PROD backup, the UI tunnels and the deploy controller. `Permission denied (publickey)` from a script that used to work usually means that it is using a local-network route.
+
+The UI tunnels store their route when installed. After an alias change, disable and reinstall them with `yggdrasil-infra/client/ui-tunnel.py`.
+
+## Backups
+
+The nightly PROD database dump is the only backup observed. TARS has no VM backup job. The job and its watcher are described in `docs/OPERATIONS.md :: Prod backup watcher (stale or failed nightly dump)`.
+
+After an outage, confirm that the status file says `OK` and that the newest dump lists its tables with `pg_restore -l`. A listing shows that the file is readable, not that a restore works; that proof belongs to #6786.
+
+## Alerts
+
+| Condition | Alerted today |
+| --- | --- |
+| PROD unhealthy | Yes, by the host probe on PROD |
+| PROD backup stale or failed | Partly; a new failure is hidden while another stands (#6786) |
+| Storage pool filling | No (#6736) |
+| Guest kernel crash or overdue reboot | No (#6787) |
+| DEV→TEST chain stopped | GitHub Issue #6238 only |
+
+## After every incident
+
+Fixing the trigger is not enough to close an incident. Also answer, in the incident's Issue:
+
+1. Which shared weakness above let it become an outage? Add a row if it is a new one.
+2. What should have alerted, and did it?
+3. What else depends on the thing that changed?
