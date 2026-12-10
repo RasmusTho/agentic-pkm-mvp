@@ -839,10 +839,19 @@ def finalize_session(
 
     writer_window = _serialize_desktop_finalization(session_id) if desktop else nullcontext()
     with writer_window as connection:
-        return _publish_finalization(
+        result = _publish_finalization(
             session_id, trace_id, resolved_binding_id, vault_root,
             desktop=desktop, connection=connection,
         )
+    # Background and exception-isolated: assess-and-mark only (#6791). It runs after the writer
+    # window, so the receipt is committed and no finalization lock is held.
+    try:
+        from app.retention.meeting_trigger import schedule_meeting_retention
+
+        schedule_meeting_retention(session_id, result["receipt"])
+    except Exception:  # noqa: BLE001 - the receipt is durable; retention never unmakes it.
+        logger.warning("meeting retention was not scheduled", exc_info=True)
+    return result
 
 
 def _publish_finalization(

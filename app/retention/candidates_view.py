@@ -10,10 +10,10 @@ rows; it offers no Keep, Hold, write or delete operation, and it shows no artifa
 the rationale. Held, Keep-postponed, stale and otherwise non-candidate versions are absent because
 the ledger's derived candidate status already excludes them.
 
-The ledger location is not wired by default. The configured ledger is opened through
+The ledger location is :func:`configured_ledger_path` (#6791). The ledger is opened through
 :func:`app.retention.meeting_artifacts.meeting_retention_ledger` (#6711), so a meeting artifact of
-a session that is not yet finalized never appears as a candidate here. Until a location is
-configured through :data:`RETENTION_LEDGER_PATH_ENV`, the view reports
+a session that is not yet finalized never appears as a candidate here. Without a location (no
+:data:`RETENTION_LEDGER_PATH_ENV` and no instance registry) the view reports
 ``not_configured`` instead of an empty list. A corrupt ledger raises
 :class:`~app.retention.candidates.RetentionLedgerCorruptError`; callers show it as unreadable,
 never as "no candidates".
@@ -73,23 +73,34 @@ class RetentionCandidatesView(_Frozen):
     state: Literal["ok", "not_configured"]
     read_only: Literal[True] = True
     candidates: tuple[RetentionCandidateRow, ...] = ()
+    #: Artifact versions the local assessor could not judge yet. They are never candidates.
+    unassessed: int = 0
     evaluated_at: datetime | None = None
 
 
 def configured_ledger_path() -> Path | None:
-    """The configured ledger path, or ``None`` when no location is configured."""
+    """The ledger path: the explicit one, else the durable instance state, else ``None``.
+
+    The default sits beside the instance vault registry, on the volume that survives a redeploy.
+    """
     raw = os.environ.get(RETENTION_LEDGER_PATH_ENV, "").strip()
-    return Path(raw) if raw else None
+    if raw:
+        return Path(raw)
+    registry = os.environ.get("INSTANCE_VAULT_REGISTRY_PATH", "").strip()
+    return Path(registry).parent / "retention" / "ledger.jsonl" if registry else None
 
 
 def build_retention_candidates_view(ledger: RetentionLedger | None) -> RetentionCandidatesView:
     """Project the ledger's current candidates into read-only rows; ``None`` means not configured."""
     if ledger is None:
         return RetentionCandidatesView(state="not_configured")
-    statuses = ledger.candidates()
-    rows = tuple(_row(ledger, status) for status in statuses)
+    statuses = ledger.statuses()
+    rows = tuple(_row(status) for status in statuses if status.is_candidate)
+    unassessed = sum(status.reason == "outcome_not_assessed" for status in statuses)
     evaluated_at = statuses[0].evaluated_at if statuses else None
-    return RetentionCandidatesView(state="ok", candidates=rows, evaluated_at=evaluated_at)
+    return RetentionCandidatesView(
+        state="ok", candidates=rows, unassessed=unassessed, evaluated_at=evaluated_at
+    )
 
 
 def read_configured_retention_candidates_view() -> RetentionCandidatesView:
@@ -100,15 +111,7 @@ def read_configured_retention_candidates_view() -> RetentionCandidatesView:
     )
 
 
-def _row(ledger: RetentionLedger, status: CandidateStatus) -> RetentionCandidateRow:
-    # The same "latest" the ledger derived the status from: latest assessment time, then append order.
-    assessments = ledger.assessments_for(status.artifact_ref)
-    latest = max(
-        enumerate(assessments),
-        key=lambda pair: (pair[1].assessment.assessed_at, pair[0]),
-        default=(None, None),
-    )[1]
-    evidence_ids = latest.assessment.evidence_ids if latest is not None else ()
+def _row(status: CandidateStatus) -> RetentionCandidateRow:
     return RetentionCandidateRow(
         artifact_id=status.artifact_ref.artifact_id,
         version=status.artifact_ref.version,
@@ -116,7 +119,7 @@ def _row(ledger: RetentionLedger, status: CandidateStatus) -> RetentionCandidate
         band=status.band,
         confidence=status.confidence,
         rationale=status.rationale,
-        evidence_ids=tuple(evidence_ids),
+        evidence_ids=status.evidence_ids,
         profile_version=status.profile_version,
         assessed_at=status.assessed_at,
     )
