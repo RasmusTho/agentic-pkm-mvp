@@ -993,6 +993,8 @@ def test_loaded_profile_is_operation_bound_and_redacted(monkeypatch, tmp_path):
                         SimpleNamespace(**vars(_loaded_module(bws_control)), Change=Change))
     monkeypatch.setitem(sys.modules, "app.ops.native_source_admission", _loaded_module(native_admission))
     monkeypatch.setitem(sys.modules, "app.ops.native_journaling_acceptance", _loaded_module(native_journaling))
+    # The real module imports names from the stubbed postgres_deploy_linux above.
+    monkeypatch.setitem(sys.modules, "app.ops.karakeep_deploy", SimpleNamespace())
     config = SimpleNamespace(channel="dev", root=app_root)
     operation_id = str(uuid.uuid4())
     loaded_preloads = []
@@ -4231,3 +4233,44 @@ def test_receipt_refuses_prepare_refusal_outside_refused_before_stop():
         transaction._receipt(request, status="refused_before_stop", old_generation="a" * 64,
                              new_generation="b" * 64, backup_manifest=None,
                              prepare_refusal="raw exception text")
+
+
+def test_idle_supervisor_profile_loads_every_lazy_journal_module():
+    """The caller reads the deploy journal before its profile request; an idle supervisor has not.
+
+    Caller provenance refuses any caller module the supervisor lacks, so the
+    profile must load every module the journal classes import lazily.
+    """
+    script = (
+        "import ast, sys\n"
+        "from types import SimpleNamespace\n"
+        "from app.ops import bws_installation_transaction as transaction\n"
+        "from app.ops import postgres_deploy_linux\n"
+        "from app.ops import postgres_deploy\n"
+        "sys.pycache_prefix = transaction._SOURCE_PYCACHE_PREFIX\n"
+        "sys.dont_write_bytecode = True\n"
+        "class Loaded(Exception): pass\n"
+        "def stop(*args, **kwargs): raise Loaded\n"
+        "transaction._source_modules = stop\n"
+        "try:\n"
+        "    transaction.loaded_source_profile(SimpleNamespace(channel='dev', root='/nonexistent'),\n"
+        "        operation_id='00000000-0000-4000-8000-000000000000', candidate_sha='a' * 40,\n"
+        "        image_digest='sha256:' + 'b' * 64)\n"
+        "except Loaded: pass\n"
+        "else: raise SystemExit('profile did not reach the module snapshot')\n"
+        "loaded = set(sys.modules)\n"
+        "tree = ast.parse(open(postgres_deploy.__file__).read())\n"
+        "wanted = {node.module for owner in tree.body if isinstance(owner, ast.ClassDef)\n"
+        "          and owner.name in {'DeployPlan', 'DeployReceipt', 'DeployJournal'}\n"
+        "          for node in ast.walk(owner) if isinstance(node, ast.ImportFrom)\n"
+        "          and node.module.split('.')[0] in {'app', 'scripts'}}\n"
+        "assert 'app.config.activation_scope' in wanted\n"
+        "print(sorted(wanted - loaded))\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script], cwd=Path(__file__).resolve().parents[2],
+        env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[2])},
+        capture_output=True, text=True, check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "[]"

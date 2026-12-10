@@ -181,6 +181,25 @@ def _read_proc_entry(process: int, name: str, limit: int) -> bytes:
             os.close(descriptor)
 
 
+def _proc_stat_identity(raw: bytes) -> tuple[bytes, bytes]:
+    """Return the run-invariant ``pid (comm)`` prefix and start time of one procfs stat read.
+
+    The remaining stat fields (state, CPU times, fault counters) change whenever the
+    process runs, so comparing raw bytes refuses any live, busy caller.
+    """
+    closing = raw.rfind(b")")
+    fields = raw[closing + 2:].split()
+    if closing < 0 or len(fields) <= 19 or not fields[19].isdigit():
+        raise RuntimeError("bws_preimport_reservation_refused")
+    return raw[:closing + 1], fields[19]
+
+
+def _proc_status_identity(raw: bytes) -> tuple[bytes, ...]:
+    """Return the run-invariant identity lines of one procfs status read."""
+    return tuple(line for line in raw.splitlines()
+                 if line.startswith((b"Tgid:\t", b"Pid:\t", b"Uid:\t", b"Gid:\t")))
+
+
 def _stat_identity(info: os.stat_result) -> tuple[int, ...]:
     return (info.st_dev, info.st_ino, info.st_uid, info.st_gid, info.st_mode,
             info.st_size, info.st_mtime_ns, info.st_ctime_ns)
@@ -315,8 +334,9 @@ def _require_live_installation_caller(caller: dict[str, object], channel: str) -
         second_executable = os.stat("exe", dir_fd=process)
         named = os.stat(str(caller["pid"]), dir_fd=proc_root, follow_symlinks=False)
         if ((initial.st_dev, initial.st_ino) != (named.st_dev, named.st_ino)
-                or first_stat != second_stat or first_command != second_command
-                or first_status != second_status
+                or _proc_stat_identity(first_stat) != _proc_stat_identity(second_stat)
+                or first_command != second_command
+                or _proc_status_identity(first_status) != _proc_status_identity(second_status)
                 or _stat_identity(first_executable) != _stat_identity(second_executable)
                 or not first_command.endswith(b"\0")):
             raise RuntimeError("bws_preimport_reservation_refused")

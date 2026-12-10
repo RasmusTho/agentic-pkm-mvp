@@ -1,12 +1,13 @@
-"""Desktop meeting capture controls on the Companion shell (#6770).
+"""Desktop meeting capture controls on the Companion shell (#6770, #6774).
 
 The runtime owns capture (``/api/companion/meeting-capture`` and its start/pause/resume/stop
-commands, ``app.meeting_context.capture_controller``). This card shows the owner-approved
-participant notice before anything starts, and Start stays disabled until the user ticks that the
-participants were informed; the acknowledgement sent is the hash of the exact notice shown. The
-user types the meeting's title and agenda (D7). While a meeting runs the card shows its state and
-input source with only the controls the runtime offers, and links the meeting sidecar. All text is
-set with textContent.
+commands, ``app.meeting_context.capture_controller``). Until this device has acknowledged the
+owner-approved participant notice, the card shows it and Start stays disabled until the user ticks
+that the participants are informed; the acknowledgement sent is the hash of the exact notice shown,
+and the runtime records it for the device. After that, Start is one click (#6774). Title and agenda
+are optional and can be edited while the meeting runs and after it stops. While a meeting runs the
+card shows its state and input source with only the controls the runtime offers, and links the
+meeting sidecar. All text is set with textContent.
 """
 
 from __future__ import annotations
@@ -15,7 +16,7 @@ import re
 
 MEETING_CAPTURE_ENDPOINT = "/api/companion/meeting-capture"
 MEETING_CAPTURE_CONTROL_PATH_PATTERN = re.compile(
-    r"^/api/companion/meeting-capture/(?:start|pause|resume|stop|finalize)$"
+    r"^/api/companion/meeting-capture/(?:start|pause|resume|stop|finalize|metadata)$"
 )
 #: How often the card re-reads the capture state while it is open.
 MEETING_CAPTURE_REFRESH_MS = 3000
@@ -30,23 +31,34 @@ def meeting_capture_controls_markup() -> str:
           <div id="meeting-capture-body" hidden>
             <p class="meeting-capture-state" data-testid="meeting-capture-state" aria-live="polite"></p>
             <form class="meeting-capture-start" data-testid="meeting-capture-start">
-              <label for="meeting-capture-language">Notice language</label>
-              <select id="meeting-capture-language" data-testid="meeting-capture-language">
-                <option value="sv">Svenska</option>
-                <option value="en">English</option>
-              </select>
-              <blockquote class="meeting-capture-notice" data-testid="meeting-capture-notice"></blockquote>
-              <label class="meeting-capture-ack">
-                <input type="checkbox" data-testid="meeting-capture-acknowledge">
-                I have shown this notice to the participants.
-              </label>
-              <label for="meeting-capture-title">Title</label>
+              <div class="meeting-capture-notice-block" data-testid="meeting-capture-notice-block">
+                <label for="meeting-capture-language">Notice language</label>
+                <select id="meeting-capture-language" data-testid="meeting-capture-language">
+                  <option value="sv">Svenska</option>
+                  <option value="en">English</option>
+                </select>
+                <blockquote class="meeting-capture-notice" data-testid="meeting-capture-notice"></blockquote>
+                <label class="meeting-capture-ack">
+                  <input type="checkbox" data-testid="meeting-capture-acknowledge">
+                  I inform the participants of this notice. Asked once on this device.
+                </label>
+              </div>
+              <label for="meeting-capture-title">Title (optional)</label>
               <input id="meeting-capture-title" type="text" maxlength="200" autocomplete="off"
                 data-testid="meeting-capture-title">
-              <label for="meeting-capture-agenda">Agenda</label>
+              <label for="meeting-capture-agenda">Agenda (optional)</label>
               <textarea id="meeting-capture-agenda" rows="3" maxlength="2000"
                 data-testid="meeting-capture-agenda"></textarea>
               <button type="submit" data-testid="meeting-capture-start-submit" disabled>Start meeting</button>
+            </form>
+            <form class="meeting-capture-details" data-testid="meeting-capture-details" hidden>
+              <label for="meeting-capture-edit-title">Title</label>
+              <input id="meeting-capture-edit-title" type="text" maxlength="200" autocomplete="off"
+                data-testid="meeting-capture-edit-title">
+              <label for="meeting-capture-edit-agenda">Agenda</label>
+              <textarea id="meeting-capture-edit-agenda" rows="2" maxlength="2000"
+                data-testid="meeting-capture-edit-agenda"></textarea>
+              <button type="submit" data-testid="meeting-capture-details-save">Save details</button>
             </form>
             <div class="meeting-capture-controls" data-testid="meeting-capture-controls">
               <button type="button" data-command="pause" hidden>Pause</button>
@@ -65,8 +77,8 @@ def meeting_capture_controls_style() -> str:
     .meeting-capture-card { font-size: var(--text-sm); }
     .meeting-capture-open { background: none; border: 0; color: var(--fg-2); cursor: pointer; font: inherit; padding: 0; }
     .meeting-capture-card [hidden] { display: none !important; }
-    .meeting-capture-start { display: grid; gap: 4px; margin: 6px 0; }
-    .meeting-capture-start label { color: var(--fg-2); }
+    .meeting-capture-start, .meeting-capture-details, .meeting-capture-notice-block { display: grid; gap: 4px; margin: 6px 0; }
+    .meeting-capture-start label, .meeting-capture-details label { color: var(--fg-2); }
     .meeting-capture-notice { border-left: 2px solid var(--border); margin: 4px 0; padding-left: 8px; }
     .meeting-capture-controls { display: flex; gap: 6px; margin: 6px 0; }
     .meeting-capture-state { color: var(--fg-2); }
@@ -91,6 +103,13 @@ def meeting_capture_controls_script() -> str:
     var agenda = root.querySelector('[data-testid="meeting-capture-agenda"]');
     var submit = root.querySelector('[data-testid="meeting-capture-start-submit"]');
     var sidecar = root.querySelector('[data-testid="meeting-capture-sidecar"]');
+    var noticeBlock = root.querySelector('[data-testid="meeting-capture-notice-block"]');
+    var details = root.querySelector('[data-testid="meeting-capture-details"]');
+    var editTitle = root.querySelector('[data-testid="meeting-capture-edit-title"]');
+    var editAgenda = root.querySelector('[data-testid="meeting-capture-edit-agenda"]');
+    var acknowledged = false;
+    var shownMeeting = null;
+    var shownNoticeSha = null;  // the hash of the text on screen; only this is ever acknowledged
     var buttons = root.querySelectorAll('[data-command]');
     var notices = {{}};
     var timer = null;
@@ -101,13 +120,14 @@ def meeting_capture_controls_script() -> str:
       if (tone) {{ state.setAttribute('data-tone', tone); }} else {{ state.removeAttribute('data-tone'); }}
     }}
     function resetAcknowledgement() {{
-      // Each meeting needs its own confirmation that the participants were informed.
+      // Until this device has acknowledged the notice, each start needs the tick again.
       ack.checked = false;
-      submit.disabled = true;
+      submit.disabled = !acknowledged;
     }}
     function showNotice() {{
       var shown = notices[language.value];
       notice.textContent = shown ? shown.text : '';
+      shownNoticeSha = shown ? shown.sha256 : null;
       resetAcknowledgement();
     }}
     function describe(capture) {{
@@ -127,6 +147,15 @@ def meeting_capture_controls_script() -> str:
       var startOffered = controls.indexOf('start') >= 0;
       if (startOffered && form.hidden) {{ resetAcknowledgement(); }}  // a new meeting's form
       form.hidden = !startOffered;
+      noticeBlock.hidden = acknowledged;
+      submit.disabled = !(acknowledged || ack.checked);
+      details.hidden = !capture.meeting_id;
+      if (capture.meeting_id && capture.meeting_id !== shownMeeting) {{
+        // Fill the details once per meeting so a refresh never overwrites the user's typing.
+        shownMeeting = capture.meeting_id;
+        editTitle.value = capture.title || '';
+        editAgenda.value = capture.agenda || '';
+      }}
       buttons.forEach(function(button) {{
         button.hidden = controls.indexOf(button.getAttribute('data-command')) < 0;
         button.disabled = busy;
@@ -152,9 +181,11 @@ def meeting_capture_controls_script() -> str:
         if (!response.ok) {{ return refusal(response); }}
         return response.json();
       }}).then(function(body) {{
-        var first = !Object.keys(notices).length;
         notices = body.notice.texts || {{}};
-        if (first) {{ showNotice(); }}
+        acknowledged = !!body.notice_acknowledgement;
+        var current = notices[language.value];
+        // First load, or the notice text changed: show the new text and ask again.
+        if (!current || current.sha256 !== shownNoticeSha) {{ showNotice(); }}
         render(body.capture);
       }}).catch(function(error) {{ setState(error.message, 'danger'); }});
     }}
@@ -171,6 +202,7 @@ def meeting_capture_controls_script() -> str:
         busy = false;
         render(body.capture);
         // Stopping never writes; saving the transcript is the separate governed step.
+        if (name === 'start') {{ title.value = ''; agenda.value = ''; return load(); }}
         if (name === 'stop' && (body.capture.controls || []).indexOf('finalize') >= 0) {{
           return command('finalize');
         }}
@@ -184,16 +216,20 @@ def meeting_capture_controls_script() -> str:
     ack.addEventListener('change', function() {{ submit.disabled = !ack.checked; }});
     form.addEventListener('submit', function(event) {{
       event.preventDefault();
-      var shown = notices[language.value];
-      if (!ack.checked || !shown) {{ return; }}
-      var acknowledged = shown.sha256;
-      resetAcknowledgement();  // spent on this start, whether it succeeds or not
-      command('start', {{
-        explicit_user_start: true,
-        notice_language: language.value,
-        acknowledged_notice_sha256: acknowledged,
-        title: title.value,
-        agenda: agenda.value
+      var payload = {{explicit_user_start: true, title: title.value, agenda: agenda.value}};
+      if (!acknowledged) {{
+        if (!ack.checked || !shownNoticeSha) {{ return; }}
+        payload.notice_language = language.value;
+        payload.acknowledged_notice_sha256 = shownNoticeSha;
+        resetAcknowledgement();  // spent on this start, whether it succeeds or not
+      }}
+      command('start', payload);
+    }});
+    details.addEventListener('submit', function(event) {{
+      event.preventDefault();
+      command('metadata', {{title: editTitle.value, agenda: editAgenda.value}}).then(function() {{
+        shownMeeting = null;  // show what the runtime kept (a cleared title gets its default)
+        return load();
       }});
     }});
     buttons.forEach(function(button) {{

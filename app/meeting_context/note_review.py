@@ -87,6 +87,13 @@ def _proposal_payload(proposal: MeetingNoteProposal) -> dict[str, Any]:
     }
 
 
+def _capture_title(meeting_id: str) -> str | None:
+    """The meeting's current (possibly edited) title while its host still holds it (#6774)."""
+    from app.meeting_context.capture_controller import MEETING_CAPTURE
+
+    return MEETING_CAPTURE.meeting_title(meeting_id)
+
+
 def create_note_proposal(
     meeting_id: str,
     request: NoteProposalRequest,
@@ -97,7 +104,7 @@ def create_note_proposal(
     proposal = propose_meeting_note(
         meeting_id,
         [(item.section, item.text, [(item.first_seq, item.last_seq)]) for item in request.items],
-        title=request.title or None,
+        title=request.title or _capture_title(meeting_id),
         vault_root=vault_root if vault_root is not None else _vault_root(),
     )
     (store if store is not None else NOTE_PROPOSAL_STORE).put(proposal)
