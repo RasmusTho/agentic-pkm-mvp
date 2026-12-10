@@ -877,17 +877,15 @@ def test_candidate_create_once_real_same_target_race(
             write_guard=guard,
         )
 
+    contents = ("contender one", "contender two")
     with oracle.observe():
         with ThreadPoolExecutor(max_workers=2) as executor:
-            futures = [
-                executor.submit(contender, "contender one"),
-                executor.submit(contender, "contender two"),
-            ]
-            results = [future.result(timeout=10) for future in futures]
+            futures = {content: executor.submit(contender, content) for content in contents}
+            results = {content: future.result(timeout=10) for content, future in futures.items()}
 
-    assert sorted(results) == ["already_exists", "written"]
-    winner = (parent / "race.md").read_text(encoding="utf-8")
-    assert winner in {"contender one", "contender two"}
+    assert sorted(results.values()) == ["already_exists", "written"]
+    (reported_winner,) = [content for content, result in results.items() if result == "written"]
+    assert (parent / "race.md").read_text(encoding="utf-8") == reported_winner
     assert list(parent.glob(".candidate-stage-*")) == []
     _assert_exact_fd_ownership(oracle.opened, oracle.close_attempts, oracle.duplicates)
     assert oracle.active == {}
