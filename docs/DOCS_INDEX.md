@@ -1032,6 +1032,7 @@ These directories are docs-only specification authority for v6.0 capability boun
 | Path | Scope | Review status | Last reviewed | Notes |
 | --- | --- | --- | --- | --- |
 | docs/runbooks/RUNBOOK_AGENTOPS_INCIDENT_TRIAGE.md | Runbook: agentops incident triage | Aligned (forward line v5.x) | 2026-03-31 | Canonical incident workflow for watcher, panel runtime, and CLI-first orchestrator surfaces; trace/heartbeat/outbox/audit interpretation, no planned A2A behavior implied. |
+| docs/runbooks/RUNBOOK_TARS_PLATFORM.md | Runbook: TARS platform stability | Active runbook | 2026-12-10 | System-level root cause, bottom-up triage, reboot, storage, network access, backup and alert procedures for the TARS host and the DEV→TEST chain. |
 | docs/runbooks/RUNBOOK_GITHUB_API_EXHAUSTION.md | Runbook: GitHub API exhaustion | Active runbook | 2026-07-01 | Diagnosis and recovery when the system approaches/reaches the GitHub API rate limit. Source: `docs/audits/GITHUB_API_EXHAUSTION_2026-06-29.md :: GHAPI-H3`. |
 | docs/runbooks/RUNBOOK_GO_LIVE.md | Runbook: go-live checklist | Aligned (forward line v5.x) | 2026-03-30 | Go-live preflight for registry watcher + DB outbox + Ollama embeddings defaults, with watcher enablement checks and CI corroboration guidance. |
 | docs/runbooks/PROD_GO_LIVE_ACCEPTANCE.md | Runbook: prod go-live acceptance | Aligned (forward line v5.x) | 2026-05-15 | 13-phase operator acceptance procedure (preflight through rollback-first failure handling). Machine-readable receipt template at docs/runbooks/prod_acceptance_receipt.example.json. |
