@@ -222,8 +222,8 @@ def test_resolve_active_vault_context_classifies_last_active_without_selecting(
             self.app_local_store = Store()
             self.validated = []
 
-        def validate_vault(self, path, *, heal_identity=True):
-            self.validated.append((str(path), heal_identity))
+        def validate_vault(self, path, *, heal_identity=True, require_persisted_identity=False):
+            self.validated.append((str(path), heal_identity, require_persisted_identity))
             return classified
 
         def load_last_active(self):
@@ -235,7 +235,7 @@ def test_resolve_active_vault_context_classifies_last_active_without_selecting(
     monkeypatch.setattr(vault_manager, "get_vault_manager", lambda: manager)
 
     assert observed.resolve_active_vault_context() is classified
-    assert manager.validated == [("/vaults/main", False)]
+    assert manager.validated == [("/vaults/main", False, True)]
     assert manager.context.status == "none"
 
     bound = SimpleNamespace(status="selected")

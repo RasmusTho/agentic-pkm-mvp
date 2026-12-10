@@ -16,6 +16,7 @@ from click.testing import CliRunner
 
 import app.knowledge_acquisition.sync_observability as observed
 from app.cli import cli
+from app.knowledge_acquisition.sync_observability import resolve_active_vault_context
 from app.knowledge_acquisition.youtube_token_store import StoredToken, YouTubeTokenStore
 
 pytestmark = pytest.mark.not_pg
@@ -105,7 +106,8 @@ def healthy(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(quota_module.YouTubeQuotaStore, "for_runtime", lambda *a, **k: parts["quota"])
     monkeypatch.setattr(state_module, "for_runtime", lambda *, read_only: parts["state"] if read_only else None)
     monkeypatch.setattr(observed, "_health_contract_projection", lambda: parts["dead_letters"])
-    monkeypatch.setattr(observed, "resolve_active_vault_context", lambda: None)
+    parts["resolve_context"] = lambda: None
+    monkeypatch.setattr(observed, "resolve_active_vault_context", lambda: parts["resolve_context"]())
     real_gates = observed._accepted_gates
     monkeypatch.setattr(
         observed,
@@ -228,6 +230,62 @@ def test_unreadable_settings_never_look_like_a_deliberate_pause(
     code, view = _status()
     assert code == 1
     assert "settings_unavailable" in view["reason_codes"]
+
+
+@pytest.mark.parametrize(
+    ("filename", "identity_key"),
+    [("vault.md", "vaultId"), ("local.md", "localInstanceId")],
+)
+def test_missing_persisted_vault_identity_is_unavailable(
+    healthy, monkeypatch: pytest.MonkeyPatch, tmp_path, filename: str, identity_key: str
+) -> None:
+    import app.events.outbox as outbox
+    import app.vault.manager as manager_module
+    from app.instance.vault_registry import AppLocalSettingsStore, KnownVaultRef
+
+    vault = tmp_path / "vault"
+    settings = vault / "settings"
+    settings.mkdir(parents=True)
+    for name in manager_module.REQUIRED_SETTINGS_FILES:
+        (settings / name).touch()
+    for name, kind, key in [
+        ("vault.md", "vault", "vaultId"),
+        ("local.md", "local", "localInstanceId"),
+    ]:
+        (settings / name).write_text(
+            f"---\nschema: design-handoff.{kind}.v1\n{key}: {kind}-1\n---\n",
+            encoding="utf-8",
+        )
+    store = AppLocalSettingsStore(path=tmp_path / "app-local.md")
+    store.upsert_known_vault(KnownVaultRef(ref="fixture", path=str(vault)))
+    manager = manager_module.VaultManager(app_local_store=store)
+    monkeypatch.setattr(manager_module, "get_vault_manager", lambda: manager)
+    receipts = tmp_path / "outbox.jsonl"
+    receipts.touch()
+    monkeypatch.setattr(outbox, "default_outbox_path", lambda: receipts)
+    healthy["real_gates"] = True
+    healthy["resolve_context"] = resolve_active_vault_context
+
+    code, view = _status()
+    assert (code, view["status"], view["reason_codes"]) == (0, "paused", ["paused"])
+
+    damaged = settings / filename
+    damaged.write_text(
+        "".join(
+            line
+            for line in damaged.read_text(encoding="utf-8").splitlines(keepends=True)
+            if not line.startswith(f"{identity_key}:")
+        ),
+        encoding="utf-8",
+    )
+    before = {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()}
+
+    code, view = _status()
+
+    assert code == 1
+    assert "settings_unavailable" in view["reason_codes"]
+    assert {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()} == before
+    assert manager.context.status == "none"
 
 
 def test_pause_is_success_only_when_nothing_else_is_wrong(healthy, monkeypatch: pytest.MonkeyPatch) -> None:

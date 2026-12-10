@@ -73,7 +73,9 @@ def resolve_active_vault_context() -> Any:
         item = settings.known_vaults.get(ref) if ref else None
         if item is None:
             return None
-        return manager.validate_vault(Path(item.path), heal_identity=False)
+        return manager.validate_vault(
+            Path(item.path), heal_identity=False, require_persisted_identity=True
+        )
     except Exception:
         return None
 
