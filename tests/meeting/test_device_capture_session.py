@@ -34,7 +34,7 @@ from tests.meeting.test_meeting_journey import SCRIPT
 
 pytestmark = pytest.mark.not_pg
 
-MAC = "rasmus-mac"
+MAC = "owner-mac"
 LOOPBACK = ("127.0.0.1", 50000)
 
 
