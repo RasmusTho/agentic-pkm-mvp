@@ -318,6 +318,48 @@ def test_pin_write_propagates_file_write_failures_inside_conditional_call(
     assert not list(tmp_path.glob("channel.env.tmp.*"))
 
 
+def test_health_probes_outlast_a_slow_but_correct_answer(tmp_path: Path) -> None:
+    """DEV's /api/health takes 3.4-5.8 s; a probe that gives up sooner can never pass."""
+    import http.server
+    import threading
+    import time
+
+    class SlowHealth(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            time.sleep(4)
+            body = b'{"ok": true, "required_ok": true}'
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            try:
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+        def log_message(self, *_args: object) -> None:
+            pass
+
+    text = SCRIPT.read_text(encoding="utf-8")
+    names = ("wait_json_ok", "wait_http_success", "wait_json_required_ok")
+    functions = "\n".join(
+        f"{name}() {{" + text.split(f"\n{name}() {{", 1)[1].split("\n}\n", 1)[0] + "\n}"
+        for name in names
+    )
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), SlowHealth)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        url = f"http://127.0.0.1:{server.server_port}/api/health"
+        for name in names:
+            result = subprocess.run(
+                ["bash", "-c", f'PYTHON=python3\nhealth_timeout=6\n{functions}\n{name} "$1"', "_", url],
+                check=False, timeout=30,
+            )
+            assert result.returncode == 0, name
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
 def test_health_gate_requires_liveness_readiness_and_functional_health() -> None:
     text = SCRIPT.read_text(encoding="utf-8")
     health_gate = text.split("health_gate() {", 1)[1].split("\n}\n", 1)[0]
@@ -330,7 +372,7 @@ def test_health_gate_requires_liveness_readiness_and_functional_health() -> None
     assert 'wait_http_success "http://127.0.0.1:${api_port}/readyz"' in health_gate
     assert 'wait_json_required_ok "http://127.0.0.1:${api_port}/api/health"' in health_gate
     assert 'wait_json_ok "http://127.0.0.1:${ui_port}/healthz"' in health_gate
-    assert 'curl -fsS --max-time 3 "${url}"' in readiness_wait
+    assert 'curl -fsS --max-time 10 "${url}"' in readiness_wait
     assert 'data.get("required_ok") is True' in functional_health_wait
     assert "isinstance(data, dict)" in text
     assert 'run_postmutation_gate "health gate failed"' in text

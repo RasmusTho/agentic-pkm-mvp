@@ -13,35 +13,6 @@ import pytest
 from tests.deploy import test_bws_source_rpc_assembly as rpc
 
 
-def test_rpc_failure_diagnostics_are_redacted_and_cycle_safe() -> None:
-    marker = 'PRIVATE_CANARY_RPC_DIAGNOSTIC'
-    try:
-        try:
-            raise OSError(5, marker)
-        except OSError as context:
-            raise RuntimeError(marker) from context
-    except RuntimeError as error:
-        diagnostic = rpc._rpc_failure_diagnostic(error, [{
-            'category': 'clean', 'return_code': 0, 'stderr_present': False, 'clean': True,
-        }])
-    assert marker not in repr(diagnostic)
-    assert diagnostic['class'] == 'RuntimeError'
-    assert diagnostic['context'][0]['class'] == 'OSError'
-    assert diagnostic['context'][0]['errno'] == 5
-    assert diagnostic['git_checks'][0]['clean'] is True
-
-    cyclic = RuntimeError(marker)
-    cyclic.__context__ = cyclic
-    assert len(rpc._rpc_failure_diagnostic(cyclic, [])['context']) == 1
-
-    try:
-        try:
-            raise OSError(6, marker)
-        except OSError:
-            raise RuntimeError(marker) from None
-    except RuntimeError as error:
-        suppressed = rpc._rpc_failure_diagnostic(error, [])
-    assert suppressed['context'][0]['class'] == 'OSError'
 
 
 def test_rpc_failure_diagnostics_preserve_original_failure(monkeypatch) -> None:

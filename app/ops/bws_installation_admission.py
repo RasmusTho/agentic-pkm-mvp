@@ -38,7 +38,8 @@ _OWNER_GID = 0
 _FIXED_LAUNCHER = Path("/usr/local/libexec/yggdrasil-bws-deploy")
 _FIXED_RUNTIME = Path("/opt/yggdrasil/bws-deploy-runtime/bin/python3")
 _GLOBAL_LOCK = "source-installation-global.lock"
-_CANDIDATE_CLEAN_PATHS = ("app", "scripts", "config/secrets/host_secret_contract.json")
+_CANDIDATE_CLEAN_PATHS = ("app", "scripts", "docker-compose.yaml", "docker-compose.dev.yml",
+                          "docker-compose.test.yml", "config/secrets/host_secret_contract.json")
 _VERIFIED_CANDIDATE_ENTRYPOINT = "_yggdrasil_bws_verified_candidate_entrypoint"
 _PROC = Path("/proc")
 _START_CONSUMPTION_TIMEOUT_SECONDS = 30.0
