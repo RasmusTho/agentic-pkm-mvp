@@ -250,8 +250,10 @@ The complete preserved file/ancestor/mount vector is disjoint from application, 
 launcher, backup and all staging/restoration effect parents, remains bound through
 same-handle compensation, and never authorizes configuration/control writes. Changed
 selection, content, lookup/mount edges or named effective settings refuse or retain
-phase-appropriate uncertainty. Legacy OLD still remains `compensated_stopped` without
-independent loaded-source restart proof. This proves named effective invariants under
+phase-appropriate uncertainty. After complete compensation the installer restarts OLD and ends
+`compensated_restored`, with the channel lock released, only when the old launcher supports the
+one-use start permit and consumed it, and the on-disk state equals the pre-stop state both before
+and after that start. Otherwise OLD remains `compensated_stopped` with its owner evidence. This proves named effective invariants under
 the existing trusted root/systemd and externally admitted window; it does not prove
 historical loaded-unit bytes. `NeedDaemonReload=false` is supplementary, and BWS caller
 reservation does not exclude arbitrary root writers or external manager reloads.

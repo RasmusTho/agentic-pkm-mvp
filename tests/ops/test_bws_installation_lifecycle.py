@@ -283,10 +283,13 @@ def test_compensation_starts_only_the_restored_old_launcher_generation(monkeypat
     service.require_old_kernel(launcher_content=_payload)
     tokens = iter(("a" * 64, "b" * 64, "b" * 64))
     monkeypatch.setattr(lifecycle, "_pid_token", lambda *_args: next(tokens))
-    monkeypatch.setattr(service, "_stopped", lambda: None)
+    stopped_proofs = []
+    monkeypatch.setattr(service, "_stopped", lambda *, restored=False: stopped_proofs.append(restored))
     service.stop_old()
     monkeypatch.setattr(lifecycle, "_public_launcher_bytes", lambda: b"old launcher")
     service.start_restored_old()
+    # The second proof must accept the restored launcher, not the candidate's.
+    assert stopped_proofs == [False, True]
     service.require_restored_old_kernel()
     service.require_same_restored_old_kernel()
 

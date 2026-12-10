@@ -1605,8 +1605,8 @@ class FixedBwsService:
         if self._process_token(self.old_pid) != self.old_token:
             _refuse()
 
-    def _stopped(self) -> None:
-        if self._config() != self.contract or self._state(False) != 0:
+    def _stopped(self, *, restored: bool = False) -> None:
+        if self._config(restored=restored) != self.contract or self._state(False) != 0:
             _refuse()
         if self._get('Service', 'Result', 's') != 'success':
             _refuse()
@@ -1716,7 +1716,11 @@ class FixedBwsService:
 
     def start_restored_old(self) -> None:
         """Start the exact old source only after the caller proved same-handle restore."""
-        self.require_stopped()
+        # The restored launcher is no longer the candidate that the ordinary
+        # stopped phases require, so re-prove the stop against the old one.
+        if self.phase not in {'stopped_checked', 'new_stopped_checked'}:
+            _refuse()
+        self._stopped(restored=True)
         if self._launcher_bytes() != self.launcher_before:
             _refuse()
         self.phase = 'restore_start_requested'
