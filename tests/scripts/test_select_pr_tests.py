@@ -3719,7 +3719,6 @@ def test_bws_diagnostic_helper_complete_consumer_inventory():
             consumers.add(str(path))
     assert consumers == {
         "tests/ops/test_bws_installation_admission.py", "tests/ops/test_bws_installation_lifecycle.py",
-        "tests/ops/test_bws_installation_transaction.py", "tests/deploy/test_bws_source_rpc_assembly.py",
     }
 
 

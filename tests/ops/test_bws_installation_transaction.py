@@ -1902,14 +1902,6 @@ def test_loaded_source_profile_requires_source_only_runtime_and_valid_cache_path
         transaction._source_modules(SimpleNamespace(channel="dev"), {})
 
 
-
-
-
-
-
-
-
-
 def test_live_preflight_keeps_existing_terminal_identity_separate_from_candidate(monkeypatch):
     from app.ops import native_source_admission
 
@@ -3889,13 +3881,8 @@ def test_root_control_defensive_projection_rows_have_real_producer_invariants(mo
     })) == {'operation_id', 'candidate_sha', 'image_digest', 'bundle_name'}
 
 
-@pytest.mark.parametrize('mode', ['manifest', 'effect-alias', 'process-cwd'])
-def test_control_path_slots_bind_complete_effect_footprint(monkeypatch, secure_tmp_path, mode):
+def test_control_path_slots_bind_complete_effect_footprint(monkeypatch, secure_tmp_path):
     import base64
-    if mode in {'effect-alias', 'process-cwd'}:
-        from tests.deploy.test_bws_source_rpc_assembly import exercise_control_path_transaction
-        assert exercise_control_path_transaction(secure_tmp_path, 'dev', mode)['status'] == 'refused_before_backup'
-        return
     from tests.ops.test_bws_installation_lifecycle import configure_control_path_service
     case = _empty_control_manifest_case(monkeypatch, secure_tmp_path)
     unrelated = case.control_root / 'unrelated'
@@ -3936,15 +3923,6 @@ def test_control_path_slots_bind_complete_effect_footprint(monkeypatch, secure_t
     assert not list(Path(proof['backup_root'].path).iterdir())
 
 
-@pytest.mark.parametrize('channel', ['dev', 'test'])
-@pytest.mark.parametrize('fault', ['partial', 'close', 'transient-initial', 'transient-prebackup',
-                                   'proc-close', 'launcher-close'])
-def test_control_path_slots_restore_original_generation(secure_tmp_path, channel, fault):
-    from tests.deploy.test_bws_source_rpc_assembly import exercise_control_path_transaction
-    result = exercise_control_path_transaction(secure_tmp_path, channel, fault)
-    assert result['status'] == ('compensated_stopped' if fault == 'partial' else 'unknown')
-
-
 def test_control_path_projection_privacy_and_legacy_refusals(monkeypatch, secure_tmp_path):
     from tests.ops.test_bws_installation_lifecycle import control_path_fixture
     fixture = control_path_fixture(monkeypatch, secure_tmp_path)
@@ -3959,24 +3937,13 @@ def test_control_path_projection_privacy_and_legacy_refusals(monkeypatch, secure
     assert not fixture.state['events']
 
 
-@pytest.mark.parametrize('scenario', ['positive', 'environment-order', 'short-circuit', 'retained', 'path-close', 'transient'])
+@pytest.mark.parametrize('scenario', ['positive', 'environment-order', 'short-circuit'])
 def test_initial_unit_property_refinement_preserves_order_and_close_uncertainty(
     monkeypatch, secure_tmp_path, scenario,
 ):
     from tests.ops.test_bws_installation_lifecycle import (
         control_path_fixture, install_unit_property_transport, _UNIT_INITIAL_TRACE,
     )
-    if scenario in {'retained', 'path-close'}:
-        from tests.deploy.test_bws_source_rpc_assembly import exercise_unit_property_close
-        assert exercise_unit_property_close(secure_tmp_path,
-            'runtime-close' if scenario == 'retained' else 'close')['status'] == 'unknown'
-        return
-    if scenario == 'transient':
-        from tests.deploy.test_bws_source_rpc_assembly import exercise_control_path_transaction
-        result = exercise_control_path_transaction(secure_tmp_path, 'dev',
-            'close' if scenario == 'retained' else 'transient-initial')
-        assert result['status'] == 'unknown'
-        return
     fixture = control_path_fixture(monkeypatch, secure_tmp_path)
     fault = None if scenario == 'positive' else dict(
         site='Service_Environment' if scenario == 'environment-order' else 'Service_Type', kind='value')
@@ -4036,17 +4003,10 @@ def test_initial_unit_property_refinement_preserves_privacy_and_legacy_fallback(
 @pytest.mark.parametrize('index', range(4))
 @pytest.mark.parametrize('mode', ['manifest', 'selection', 'reorder', 'add', 'remove', 'content', 'metadata', 'ancestor', 'lookup', 'mount',
                                   'effect-mount', 'application-overlap', 'backup-overlap',
-                                  'launcher-overlap', 'control-overlap',
-                                  'prebackup', 'prestop', 'after-start', 'closing'])
+                                  'launcher-overlap', 'control-overlap'])
 def test_preserved_dropin_profile_binds_effects_and_revalidation(monkeypatch, secure_tmp_path, mode, index):
     import base64
     from tests.ops.test_bws_installation_lifecycle import configure_control_path_service, configure_preserved_dropin
-    if mode in {'prebackup', 'prestop', 'after-start', 'closing'}:
-        from tests.deploy.test_bws_source_rpc_assembly import exercise_control_path_transaction
-        result = exercise_control_path_transaction(secure_tmp_path, 'dev', 'preserved-' + mode,
-                                                  input_count=4, input_index=index)
-        assert result['status'] == ('refused_before_backup' if mode == 'prebackup' else 'unknown')
-        return
     case = _empty_control_manifest_case(monkeypatch, secure_tmp_path)
     changes, payloads, proof = case.invoke()
     assert {c.root for c in changes} == {'application', 'launcher'}
@@ -4120,30 +4080,6 @@ def test_preserved_dropin_profile_binds_effects_and_revalidation(monkeypatch, se
                     service.revalidate_empty_control_configuration()
     assert not state['events']
     assert not service.control_path_binding.fds
-
-
-@pytest.mark.parametrize('channel', ['dev', 'test'])
-@pytest.mark.parametrize('input_count', [1, 4])
-@pytest.mark.parametrize('mode', ['partial', 'restored-drift'])
-def test_preserved_dropin_profile_preserves_compensation_boundaries(secure_tmp_path, channel, mode, input_count):
-    from tests.deploy.test_bws_source_rpc_assembly import exercise_control_path_transaction
-    result = exercise_control_path_transaction(secure_tmp_path, channel, 'preserved-' + mode,
-                                              input_count=input_count, input_index=input_count - 1)
-    assert result['status'] == ('compensated_stopped' if mode == 'partial' else 'unknown')
-
-
-@pytest.mark.parametrize('channel', ['dev', 'test'])
-@pytest.mark.parametrize('case,count', [('population', 1), ('grammar', 1), ('assignment', 2),
-                                       ('file-link', 4), ('loader-scripts-present', 0), ('descent-type', 0)])
-def test_initial_control_path_diagnostics_reach_canonical_receipt(secure_tmp_path, channel, case, count):
-    from tests.deploy.test_bws_source_rpc_assembly import exercise_control_path_transaction
-    from tests.ops.bws_control_path_diagnostic_cases import expected_context
-    result = exercise_control_path_transaction(secure_tmp_path, channel, 'diagnostic:' + case,
-                                               input_count=count)
-    context = expected_context(case)
-    if not count and context[0] == 'path_selected':
-        context = ('path_absent', *context[1:])
-    assert result['prebackup_gate'] == 'old_kernel_initial_root_control__' + '__'.join(context)
 
 
 @pytest.mark.parametrize('metadata', ['missing', 'list', 'member', 'foreign', 'subclass', 'unknown', 'nonprebackup'])

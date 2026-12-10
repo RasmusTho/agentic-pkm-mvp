@@ -142,13 +142,13 @@ def test_operator_recovery_refuses_drift_or_unknown(recovery, mutation):
         comment['body'] = json.dumps(body)
         proof['ack_digest'] = hashlib.sha256(comment['body'].encode()).hexdigest()
     if mutation in ('no_body_hash', 'invalid_body_hash'):
-        for comment, digest in zip(data['comments'], ('pending_digest', 'ack_digest')):
+        for comment, digest_key in zip(data['comments'], ('pending_digest', 'ack_digest')):
             body = json.loads(comment['body'])
             publication = body['operator_reconciliation.v1']['publication']
             if mutation == 'no_body_hash': publication.pop('body_sha256')
             else: publication['body_sha256'] = 'not-a-sha'
             comment['body'] = json.dumps(body)
-            proof[digest] = hashlib.sha256(comment['body'].encode()).hexdigest()
+            proof[digest_key] = hashlib.sha256(comment['body'].encode()).hexdigest()
     with pytest.raises(cycle.CycleError):
         cycle._operator_lineage(**data)
 
