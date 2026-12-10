@@ -346,9 +346,6 @@ if "--collect-only" in args:
         raise SystemExit(2)
     target = next(arg for arg in args if arg.startswith("tests/deploy/"))
     if target.endswith("test_bws_source_rpc_assembly.py"):
-        if os.environ.get("MODE") == "empty-rpc-collection":
-            print("no tests collected in 0.01s")
-            raise SystemExit(5)
         print("\n".join(target + f"::test_source_{index}" for index in range(8)))
         raise SystemExit(0)
     for node in [
@@ -370,10 +367,6 @@ assert args[args.index("-m", 2) + 1] == (
     "and not browser_runtime and not human_uat and not uat_integrated_runtime"
 )
 assert args[2] == ("-vv" if any("::" in target for target in targets) else "-q")
-if (os.environ.get("MODE") == "empty-rpc-collection"
-        and targets == ["tests/deploy/test_bws_source_rpc_assembly.py"]):
-    print("no tests ran in 0.01s")
-    raise SystemExit(5)
 active = Path("active")
 active.mkdir(exist_ok=True)
 token = active / str(os.getpid())
@@ -571,14 +564,6 @@ def test_full_suite_prioritizes_long_parallel_groups_without_changing_inventory(
     assert json.loads((tmp_path / "state.json").read_text())["max_active"] <= 4
     assert executed[-3:] == ["tests/ops/nested/test_host_child.py", "tests/ops/test_host.py",
                              "tests/invariants/test_vault_multiwriter.py"]
-
-
-def test_full_suite_accepts_empty_rpc_assembly_module(tmp_path: Path) -> None:
-    result, _files, _job = _run_full_suite_workflow(
-        tmp_path, source_rpc=True, mode="empty-rpc-collection",
-    )
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert "Source RPC collection selected no tests" in result.stderr
 
 
 def test_required_rpc_assembly_shards_preserve_exact_coverage(tmp_path: Path) -> None:

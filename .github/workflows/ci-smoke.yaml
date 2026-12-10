@@ -1007,7 +1007,7 @@ jobs:
                 --output-dir "$source_rpc_dir" --max-workers 4
               source_rpc_ready=1
             elif (( collection_status == 5 )) && \
-              grep -Eq 'no tests ran|no tests collected|[0-9]+ deselected' "$collection_log"; then
+              grep -Eq 'no tests ran|[0-9]+ deselected' "$collection_log"; then
               echo "Source RPC collection selected no tests; retaining file-level deselection handling." >&2
             else
               echo "Source RPC node collection failed ($collection_status): $source_rpc_module" >&2

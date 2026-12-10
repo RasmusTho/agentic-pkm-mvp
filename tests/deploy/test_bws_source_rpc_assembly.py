@@ -210,3 +210,34 @@ def _rpc_observed_git_run(state: dict[str, object], original_run, expected_root:
         state, category, result, expected_root=expected_root, expected_revision=expected_revision,
     )
     return result
+
+
+def test_rpc_failure_diagnostics_are_redacted_and_cycle_safe() -> None:
+    marker = 'PRIVATE_CANARY_RPC_DIAGNOSTIC'
+    try:
+        try:
+            raise OSError(5, marker)
+        except OSError as context:
+            raise RuntimeError(marker) from context
+    except RuntimeError as error:
+        diagnostic = _rpc_failure_diagnostic(error, [{
+            'category': 'clean', 'return_code': 0, 'stderr_present': False, 'clean': True,
+        }])
+    assert marker not in repr(diagnostic)
+    assert diagnostic['class'] == 'RuntimeError'
+    assert diagnostic['context'][0]['class'] == 'OSError'
+    assert diagnostic['context'][0]['errno'] == 5
+    assert diagnostic['git_checks'][0]['clean'] is True
+
+    cyclic = RuntimeError(marker)
+    cyclic.__context__ = cyclic
+    assert len(_rpc_failure_diagnostic(cyclic, [])['context']) == 1
+
+    try:
+        try:
+            raise OSError(6, marker)
+        except OSError:
+            raise RuntimeError(marker) from None
+    except RuntimeError as error:
+        suppressed = _rpc_failure_diagnostic(error, [])
+    assert suppressed['context'][0]['class'] == 'OSError'
