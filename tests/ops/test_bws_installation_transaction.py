@@ -993,6 +993,8 @@ def test_loaded_profile_is_operation_bound_and_redacted(monkeypatch, tmp_path):
                         SimpleNamespace(**vars(_loaded_module(bws_control)), Change=Change))
     monkeypatch.setitem(sys.modules, "app.ops.native_source_admission", _loaded_module(native_admission))
     monkeypatch.setitem(sys.modules, "app.ops.native_journaling_acceptance", _loaded_module(native_journaling))
+    # The real module imports names from the stubbed postgres_deploy_linux above.
+    monkeypatch.setitem(sys.modules, "app.ops.karakeep_deploy", SimpleNamespace())
     config = SimpleNamespace(channel="dev", root=app_root)
     operation_id = str(uuid.uuid4())
     loaded_preloads = []
