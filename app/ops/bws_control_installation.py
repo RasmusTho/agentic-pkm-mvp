@@ -18,6 +18,7 @@ import stat
 import sys
 import threading
 from dataclasses import dataclass, field
+from types import MappingProxyType
 from typing import Mapping, NoReturn, cast
 from uuid import uuid4
 import weakref
@@ -143,6 +144,13 @@ _MAX_SOURCE_FILES = 4096
 _MAX_SOURCE_FILE_BYTES = 8 * 1024 * 1024
 _MAX_TOTAL_SOURCE_BYTES = 64 * 1024 * 1024
 _MAX_SOURCE_MANIFEST_CHANGES = 2 * _MAX_SOURCE_FILES + 2
+# Non-Python deploy tooling the supervisor runs from the application root.
+_DEPLOY_TOOLING_MODES: Mapping[str, int] = MappingProxyType({
+    "docker-compose.yaml": 0o644,
+    "docker-compose.dev.yml": 0o644,
+    "docker-compose.test.yml": 0o644,
+    "scripts/deploy_channel.sh": 0o755,
+})
 # Reserve a conservative sum of transient descriptors in the fixed source
 # lifecycle: one retained runtime FD, all seven parent-side descriptors that
 # subprocess.Popen may hold while starting a DEV/TEST service command with
@@ -216,7 +224,13 @@ def _validate_manifest(roots: Mapping[str, Root], changes: tuple[Change, ...],
         )
         if change.root == "application" and change.path == "config/secrets/host_secret_contract.json":
             allowed = True
+        tooling_mode = (_DEPLOY_TOOLING_MODES.get(change.path)
+                        if change.root == "application" else None)
+        if tooling_mode is not None:
+            # These files only ever replace an existing, backed-up original.
+            allowed = change.before_sha256 is not None
         mode_ok = (
+            change.mode == tooling_mode if tooling_mode is not None else
             change.mode == 0o755 if change.root == "launcher" else
             change.mode in {0o644, 0o755} if source_path else
             change.mode == 0o644

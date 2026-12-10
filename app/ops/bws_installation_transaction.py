@@ -51,7 +51,8 @@ _OWNER_GID = 0
 _CONTROL_DIRECTORY = Path("/opt/yggdrasil/bws-control")
 _LAUNCHER = Path("/usr/local/libexec/yggdrasil-bws-deploy")
 _CONTRACT = Path("config/secrets/host_secret_contract.json")
-_CANDIDATE_CLEAN_PATHS = ("app", "scripts", _CONTRACT.as_posix())
+_CANDIDATE_CLEAN_PATHS = ("app", "scripts", "docker-compose.yaml", "docker-compose.dev.yml",
+                          "docker-compose.test.yml", _CONTRACT.as_posix())
 _BACKUP_DIRECTORY = Path("/var/lib/yggdrasil/bws-deploy-convergence")
 _STARTUP_RELEASE_CALLABLE = "<fixed-bws-startup-release>"
 # Closed static contexts; no native values participate in these combinations.
@@ -1066,10 +1067,11 @@ def _open_absolute_directory(path: Path, opened: list[int]) -> int:
 
 
 def _read_relative(root_fd: int, relative: str) -> tuple[bytes, int]:
+    from app.ops.bws_control_installation import _DEPLOY_TOOLING_MODES
     parts = PurePosixPath(relative).parts
     if (not parts or any(part in {"", ".", ".."} for part in parts)
             or not (relative.startswith("app/") or relative.startswith("scripts/")
-                    or relative == _CONTRACT.as_posix())):
+                    or relative == _CONTRACT.as_posix() or relative in _DEPLOY_TOOLING_MODES)):
         _refuse()
     opened: list[int] = []
     try:
@@ -1084,7 +1086,8 @@ def _read_relative(root_fd: int, relative: str) -> tuple[bytes, int]:
         mode = stat.S_IMODE(before.st_mode)
         if (not stat.S_ISREG(before.st_mode) or before.st_uid != _OWNER_UID or before.st_gid != _OWNER_GID
                 or not (_supported_source_mode(relative, mode)
-                        or (relative == _CONTRACT.as_posix() and mode in {0o600, 0o644}))
+                        or (relative == _CONTRACT.as_posix() and mode in {0o600, 0o644})
+                        or _DEPLOY_TOOLING_MODES.get(relative) == mode)
                 or before.st_nlink != 1
                 or (before.st_size <= 0 and relative == _CONTRACT.as_posix())
                 or before.st_size > _MAX_SOURCE_BYTES
@@ -1623,7 +1626,7 @@ def candidate_manifest(
     backup_root: Any, git_show: Any, git_source_files: Any = None, git_file_mode: Any = None,
 ) -> tuple[tuple[Any, ...], dict[tuple[str, str], bytes], dict[str, Any]]:
     """Build an exact candidate delta from an old disk snapshot and Git tree."""
-    from app.ops.bws_control_installation import Change
+    from app.ops.bws_control_installation import _DEPLOY_TOOLING_MODES, Change
     from app.ops.bws_installation_lifecycle import _LifecycleCloseUncertain
     from app.ops.host_secret_contract import load_host_secret_contract_bytes
 
@@ -1812,6 +1815,23 @@ def candidate_manifest(
         payloads[contract_key] = candidate_contract
         changes.append(Change("application", _CONTRACT.as_posix(), _sha(old_contract), old_contract_mode,
                               _sha(candidate_contract), 0o644))
+
+        # The supervisor also runs these non-Python files from the application
+        # root. Left behind, an old Compose file or deploy script would keep
+        # driving every later deployment with the previous revision's rules.
+        for tooling_path in ("docker-compose.yaml", f"docker-compose.{profile['channel']}.yml",
+                             "scripts/deploy_channel.sh"):
+            old_tooling, tooling_mode = _read_relative(app_fd, tooling_path)
+            candidate_tooling = git_show(revision, tooling_path)
+            if (type(candidate_tooling) is not bytes or not candidate_tooling
+                    or b"\x00" in candidate_tooling
+                    or git_file_mode(revision, tooling_path) != _DEPLOY_TOOLING_MODES[tooling_path]):
+                _refuse()
+            if old_tooling != candidate_tooling:
+                payloads[("application", tooling_path)] = candidate_tooling
+                changes.append(Change("application", tooling_path, _sha(old_tooling), tooling_mode,
+                                      _sha(candidate_tooling), tooling_mode))
+                total_delta_bytes += len(candidate_tooling)
 
         from app.ops.bws_installation_lifecycle import _public_launcher_bytes
         old_launcher = _public_launcher_bytes()

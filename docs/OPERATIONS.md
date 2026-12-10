@@ -123,7 +123,8 @@ clean candidate checkout. It binds a fresh operation reservation, the complete c
 census, source roots, unit configuration, and old/new generations; it records old on-disk state but
 does not infer which source bytes a legacy service loaded. The fixed candidate launcher is installed
 first, the exact old process is stopped and verified, and only then are remaining source and JSON
-files replaced through the same prepared handle. Success requires final exact-generation checks and
+files, plus `docker-compose.yaml`, the channel's `docker-compose.<channel>.yml` and
+`scripts/deploy_channel.sh`, replaced through the same prepared handle. Success requires final exact-generation checks and
 a redacted terminal receipt. If installation fails after stop and the old runtime cannot be
 qualified, the transaction leaves the service stopped and its owner unresolved. It never adopts or
 replays an earlier operation, retries an unknown outcome, or routes to PROD. This repository support
