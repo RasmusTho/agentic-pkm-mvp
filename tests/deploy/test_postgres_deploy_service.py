@@ -995,3 +995,59 @@ if expected_state == 'missing':
             import fcntl
             fcntl.flock(lock_fd, fcntl.LOCK_UN)
             os.close(lock_fd)
+
+
+def test_proc_identity_projections_ignore_run_time_counters():
+    first = b"4242 (python3 x) S 1 4242 4242 0 -1 4194560 900 0 0 0 11 3 0 0 20 0 1 0 987654 1000 200\n"
+    busy = b"4242 (python3 x) R 1 4242 4242 0 -1 4194560 950 0 0 0 19 5 0 0 20 0 2 0 987654 1100 210\n"
+    restarted = b"4242 (python3 x) S 1 4242 4242 0 -1 4194560 900 0 0 0 11 3 0 0 20 0 1 0 987655 1000 200\n"
+    assert service._proc_stat_identity(first) == service._proc_stat_identity(busy) == (b"4242 (python3 x)", b"987654")
+    assert service._proc_stat_identity(first) != service._proc_stat_identity(restarted)
+    status = b"Name:\tpython3\nState:\tS (sleeping)\nTgid:\t4242\nPid:\t4242\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nVmRSS:\t100 kB\nvoluntary_ctxt_switches:\t5\n"
+    running = status.replace(b"S (sleeping)", b"R (running)").replace(b"100 kB", b"180 kB").replace(b":\t5\n", b":\t9\n")
+    other_user = status.replace(b"Uid:\t0\t0", b"Uid:\t0\t1000")
+    assert service._proc_status_identity(status) == service._proc_status_identity(running)
+    assert service._proc_status_identity(status) != service._proc_status_identity(other_user)
+    with pytest.raises(RuntimeError):
+        service._proc_stat_identity(b"garbage")
+
+
+@pytest.mark.skipif(not Path("/proc/self/stat").exists(), reason="procfs only")
+def test_live_installation_caller_accepts_a_busy_caller(tmp_path, monkeypatch):
+    """A caller that is running while the new supervisor verifies it must not be refused."""
+    import subprocess
+
+    script = tmp_path / "launcher.py"
+    script.write_text("import sys\nwhile True:\n    sum(range(10000))\n")
+    child = subprocess.Popen([sys.executable, str(script), "rpc", "dev"])
+    try:
+        executable = os.stat(f"/proc/{child.pid}/exe")
+        if executable.st_uid != os.geteuid() or executable.st_mode & 0o022:
+            pytest.skip("interpreter ownership does not model the fixed runtime")
+        monkeypatch.setattr(service, "_FIXED_RUNTIME", Path(sys.executable))
+        monkeypatch.setattr(service, "_FIXED_LAUNCHER", script)
+        monkeypatch.setattr(service, "_OWNER_UID", os.geteuid())
+        monkeypatch.setattr(service, "_OWNER_GID", executable.st_gid)
+        command = (b"\0".join(os.fsencode(item) for item in (sys.executable, str(script), "rpc", "dev"))
+                   + b"\0")
+        deadline = __import__("time").monotonic() + 5
+        while Path(f"/proc/{child.pid}/cmdline").read_bytes() != command:
+            assert __import__("time").monotonic() < deadline
+        stat_raw = Path(f"/proc/{child.pid}/stat").read_bytes()
+        status_raw = Path(f"/proc/{child.pid}/status").read_text()
+        gid = int(next(line for line in status_raw.splitlines() if line.startswith("Gid:")).split()[2])
+        if gid != executable.st_gid:
+            pytest.skip("process gid differs from interpreter gid")
+        caller = {
+            "pid": child.pid, "uid": os.geteuid(), "gid": gid,
+            "start_time": int(stat_raw[stat_raw.rfind(b")") + 2:].split()[19]),
+            "argv_sha256": hashlib.sha256(command).hexdigest(),
+            "executable_sha256": hashlib.sha256(json.dumps(
+                service._stat_identity(executable), separators=(",", ":")).encode("ascii")).hexdigest(),
+            "launcher_sha256": "0" * 64,
+        }
+        for _ in range(200):
+            service._require_live_installation_caller(caller, "dev")
+    finally:
+        child.kill()
+        child.wait()

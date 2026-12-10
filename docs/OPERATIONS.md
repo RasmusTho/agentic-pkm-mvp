@@ -187,6 +187,9 @@ its created identity; otherwise it reports that directory as `refused`. An exist
 missing directory still refuses.
 The installer keeps only read-only descriptors on staged and published files, so the replaced
 launcher stays executable for the old unit's `ExecStopPost` during the stop.
+Caller identity checks read procfs twice and compare only the run-invariant identity (`pid (comm)`,
+start time, Tgid/Pid/Uid/Gid lines, argv and executable); CPU-time, fault, state and context-switch
+counters may change while the installing caller is running.
 
 OLD-kernel refusals retain the coarse `old_kernel_qualification` fallback. Supported
 new refusals use `old_kernel_initial_<family>` for service setup, retained-runtime
