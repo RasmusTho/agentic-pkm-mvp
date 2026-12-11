@@ -202,10 +202,12 @@ of this section.
 
 Implementation notes (R0-3; bindings, not new meaning):
 
-- The local model seam is the loopback-only Ollama adapter (`app/model_access/ollama_http.py`),
-  bound from the Ollama host variables and `RETENTION_ASSESSOR_MODEL`. A missing model, a
-  non-loopback endpoint (including a container-network hostname) or the OpenAI-compatible base URL
-  all yield `unavailable`; nothing is dialled outside the host.
+- The local model seam is the Ollama adapter (`app/model_access/ollama_http.py`), bound from the
+  Ollama host variables and `RETENTION_ASSESSOR_MODEL`. It dials loopback, or a hostname the
+  operator declares host-local in `RETENTION_ASSESSOR_HOST_LOCAL_HOSTS` (exact names; the DEV
+  overlay declares its own Compose `ollama` service, #6807). A missing model, any other endpoint
+  (including an undeclared container-network hostname) or the OpenAI-compatible base URL all yield
+  `unavailable`; nothing is dialled outside the host.
 - Evidence signals are the profile's evidence-factor keys plus the metadata signal `artifact_age`
   (time since creation). Evidence for a factor disabled in the profile is not passed to the model.
   An evidence bundle of only size/storage or age evidence, or a below-High judgment that cites only

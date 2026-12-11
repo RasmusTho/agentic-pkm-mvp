@@ -86,6 +86,11 @@ services:
       # -lane act, not a side effect of making enablement possible. The read is
       # read-only and persists nothing; the token it needs arrives separately on
       # the api consumer's host-secret env layer (see docker-compose.yaml :: api).
+      # The retention assessor (#6807) may reach this host's own Compose `ollama`
+      # service; the operator declares it host-local, like HEIMDAL_SCREEN_VISION
+      # (HEIM-12). A small model fits the CPU-only DEV host; pulled once there.
+      RETENTION_ASSESSOR_HOST_LOCAL_HOSTS: ollama
+      RETENTION_ASSESSOR_MODEL: qwen2.5:3b
       COCKPIT_GITHUB_REPO: RasmusTho/agentic-pkm-mvp
       # Deliberately no VAULT_ROOT / VAULT_ROOT_DEV keys here (#3875, follow-up
       # to #3659/#3666 review thread PRRT_kwDOQEip6s6RRnQ2). Compose's service
@@ -128,6 +133,11 @@ services:
       MODEL_ACCESS_CODEX_VLAN_CA_BUNDLE: ${MODEL_ACCESS_CODEX_VLAN_CA_BUNDLE:-}
       MODEL_ACCESS_CODEX_VLAN_CLIENT_CERT: ${MODEL_ACCESS_CODEX_VLAN_CLIENT_CERT:-}
       MODEL_ACCESS_CODEX_VLAN_CLIENT_KEY: ${MODEL_ACCESS_CODEX_VLAN_CLIENT_KEY:-}
+      # The retention assessor (#6807) may reach this host's own Compose `ollama`
+      # service; the operator declares it host-local, like HEIMDAL_SCREEN_VISION
+      # (HEIM-12). A small model fits the CPU-only DEV host; pulled once there.
+      RETENTION_ASSESSOR_HOST_LOCAL_HOSTS: ollama
+      RETENTION_ASSESSOR_MODEL: qwen2.5:3b
       # See the `api` service comment above: no VAULT_ROOT / VAULT_ROOT_DEV
       # keys here so the governed env_file chain supplies the binding.
     volumes:
