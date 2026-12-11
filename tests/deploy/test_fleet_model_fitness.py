@@ -6,6 +6,7 @@ from typing import Any
 
 import pytest
 
+from app.release_channels import fleet_model_fitness
 from app.release_channels.fleet_model_fitness import (
     FleetModelInspectionError,
     check_fleet_model_fitness,
@@ -347,3 +348,29 @@ def test_gateway_app_bind_mount_is_rejected(tmp_path: Path) -> None:
     assert "mixed pinned/checkout fleet" in joined
     assert "companion-ui" in joined
     assert "/app" in joined
+
+
+def test_live_probe_outlasts_a_slow_but_correct_answer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A correct health answer took up to 6.1 s on DEV."""
+    limits: list[float] = []
+
+    class _Response:
+        def __enter__(self) -> "_Response":
+            return self
+
+        def __exit__(self, *_: object) -> None:
+            return None
+
+        def read(self) -> bytes:
+            return b'{"ok": true}'
+
+    def _urlopen(url: str, *, timeout: float) -> _Response:
+        limits.append(timeout)
+        return _Response()
+
+    monkeypatch.setattr(fleet_model_fitness.urllib.request, "urlopen", _urlopen)
+
+    assert fleet_model_fitness._default_http_get_json("http://127.0.0.1/x") == {"ok": True}
+    assert limits and limits[0] >= 10

@@ -98,3 +98,13 @@ def test_gpt56_registry_has_unique_complete_descriptors() -> None:
         assert pricing.retrieved_on == date(2026, 9, 28)
         assert pricing.source_urls == [f"https://developers.openai.com/api/docs/models/gpt-5.6-{tier}"]
     assert models["openai.chat.gpt_5_6_luna"].selection_group == "luna"
+
+
+def test_model_files_use_the_fast_safe_yaml_parser() -> None:
+    import yaml
+
+    from app.components.settings import models_loader
+
+    if not yaml.__with_libyaml__:
+        pytest.skip("PyYAML built without libyaml")
+    assert models_loader._SAFE_LOADER is yaml.CSafeLoader

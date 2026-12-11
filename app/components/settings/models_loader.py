@@ -55,8 +55,13 @@ class ModelDescriptor(BaseModel):
     pricing: Optional[ModelPricing] = None
 
 
+# Health checks reload every descriptor many times per request, and the pure
+# Python parser made that take seconds. Both loaders accept the same safe YAML.
+_SAFE_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+
+
 def _read_yaml(path: Path) -> Dict[str, Any]:
-    payload = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    payload = yaml.load(path.read_text(encoding="utf-8"), Loader=_SAFE_LOADER) or {}
     if not isinstance(payload, dict):
         return {}
     return payload
