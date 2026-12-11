@@ -38,6 +38,7 @@ from app.config.database import (
     host_database_fields,
 )
 from app.ops.bws_secret_reader import BwsReaderConfig, BwsSecretReader
+from app.ops import channel_boot
 from app.ops.bws_source_image_cache import SourceImageCapacityUnavailable
 from app.ops.host_secret_contract import (
     DATABASE_CONSUMERS,
@@ -4433,7 +4434,10 @@ class SupervisedOperation:
             self.effects.preflight(self.plan)
         self.ready.set()
         self.activation.wait()
-        worker.run(self.operation_id, self.plan)
+        receipt = worker.run(self.operation_id, self.plan)
+        channel_boot.install_boot_unit_after_commit(
+            receipt, self.plan.channel, _command, _emit_native_diagnostic,
+        )
 
     def _run(self) -> None:
         try:
@@ -4478,6 +4482,32 @@ class DeploymentSupervisor:
         self.operation: SupervisedOperation | None = None
         self.mutex = threading.Lock()
         self.karakeep: Any = None
+        self.boot: channel_boot.ChannelBoot | None = None
+
+    def _channel_boot(self, data: dict[str, Any]) -> dict[str, Any]:
+        """Start the committed deployment after a reboot, through this one owner."""
+        if (set(data) != {'action', 'operation_id'} or type(data['operation_id']) is not str
+                or self.config.channel not in channel_boot.CHANNELS
+                or str(UUID(data['operation_id'])) != data['operation_id']):
+            raise PostgresDeployError()
+        operation_id = data['operation_id']
+        with self.mutex:
+            if self.boot is None or self.boot.operation_id != operation_id:
+                if ((self.boot is not None and not self.boot.finished.is_set())
+                        or (self.operation is not None and not self.operation.finished.is_set())):
+                    raise PostgresDeployError()
+                self._require_current_config()
+                from app.ops.bws_installation_admission import shared_caller_reservation
+
+                self.boot = channel_boot.ChannelBoot(
+                    channel_boot.ChannelBootEffects(
+                        self.config, PasswordSource(self.config), _command, _emit_native_diagnostic,
+                    ),
+                    operation_id, lambda: shared_caller_reservation(self.config.channel),
+                )
+                self.boot.thread.start()
+            selected = self.boot
+        return selected.result()
 
     def _require_current_config(self) -> None:
         current = LinuxConfig.load(self.config.channel)
@@ -4929,6 +4959,12 @@ class DeploymentSupervisor:
         return {'result': result, 'recovery': 'test-instance-state-released'}
 
     def request(self, data: dict[str, Any]) -> dict[str, Any]:
+        if data.get('action') == 'channel-boot':
+            return self._channel_boot(data)
+        boot = getattr(self, 'boot', None)
+        if boot is not None and not boot.finished.is_set():
+            # Boot recovery owns the channel until it ends.
+            raise PostgresDeployError()
         if data.get('action') == 'source-installation-profile':
             profile_fields = {'action', 'operation_id', 'candidate_sha', 'image_digest', '_peer_credentials'}
             if (frozenset(data) not in {frozenset(profile_fields),
@@ -6138,7 +6174,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('action', choices=(
         'serve', 'rpc', 'guard', 'cleanup', 'token-push', 'token-push-worker',
         'token-push-status', 'token-push-inspect', 'qualify-web', 'qualify-journaling', 'qualify-heavy',
-        'karakeep-boot',
+        'karakeep-boot', 'channel-boot',
         'karakeep-acquire', 'karakeep-project',
     ))
     parser.add_argument('channel', choices=('dev', 'test', 'prod'))
@@ -6161,6 +6197,9 @@ def main(argv: list[str] | None = None) -> int:
             from app.ops.karakeep_runtime import remote
 
             return remote(args.action, args.channel)
+        if args.action == 'channel-boot':
+            channel_boot.boot(args.channel, rpc)
+            return 0
         if args.action == 'karakeep-boot':
             from app.ops.karakeep_deploy import boot
 

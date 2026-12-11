@@ -976,6 +976,7 @@ def run() -> int:
             'token-push-worker': 5,
             'token-push': 6,
             'karakeep-boot': 3,
+            'channel-boot': 3,
             'karakeep-acquire': 3,
             'karakeep-project': 3,
             'qualify-heavy': 4,

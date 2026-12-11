@@ -45,9 +45,9 @@ Check from the bottom up. A fault low in the list explains everything above it.
 
 ## After a reboot
 
-Current behavior, until #6784 is delivered:
-
-- **DEV and TEST** do not start their application or database: the BWS overlay sets `restart: 'no'` and the database password file under `/run` is gone. The next ordinary deploy recreates both. Do not create the password file by hand.
+- **DEV and TEST** start their last committed deployment through `yggdrasil-channel-boot-<channel>.service`. It asks the deploy supervisor to restore the database password under `/run` and start the existing containers. It never pulls, migrates or selects an image. The first committed deploy from a source that contains it installs the unit; until then the next ordinary deploy must start the channel.
+- The start is **refused, with an alert**, when the deploy journal is pending, the last deployment failed, or the containers do not run a committed image. A held channel lock or an unhealthy service is retried for 15 minutes first. Read the reason with `journalctl -t yggdrasil-channel-boot`; resolve the deployment, not the symptom. Do not create the password file by hand.
+- A real reboot of DEV and then TEST has **not** yet proven this (#6784). Do not promote PROD to a source with the BWS overlay before TEST has.
 - **TEST** is also not set to start with the host (`onboot: 0`).
 - **PROD** still has `restart: unless-stopped`.
 
