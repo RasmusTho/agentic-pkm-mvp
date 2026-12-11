@@ -48,6 +48,10 @@ LOCAL_PROVIDER = "ollama-local"
 
 #: Environment variable naming the local model the assessor uses. Unset means unavailable.
 ASSESSOR_MODEL_ENV = "RETENTION_ASSESSOR_MODEL"
+#: Exact hostnames the operator declares host-local for the assessor's Ollama endpoint, such as a
+#: Compose service on this host's own network (#6807). Comma-separated. Unset means loopback
+#: only; this never widens silently, like ``HEIMDAL_SCREEN_VISION_HOST_LOCAL_HOSTS``.
+ASSESSOR_HOST_LOCAL_HOSTS_ENV = "RETENTION_ASSESSOR_HOST_LOCAL_HOSTS"
 
 #: Metadata signal for time since creation. The contract allows it as evidence but never as a
 #: deletion clock; it is not a profile evidence factor and cannot be switched off.
@@ -194,7 +198,8 @@ def local_model_from_env() -> LocalModelBinding | None:
     """Bind the loopback-only Ollama adapter from the environment, or ``None`` if unavailable.
 
     Reads only the Ollama-specific host variables (never the OpenAI-compatible fallback) and
-    ``RETENTION_ASSESSOR_MODEL``. The adapter refuses any non-loopback origin, so a remote or
+    ``RETENTION_ASSESSOR_MODEL``. The adapter refuses any origin that is neither loopback nor a
+    hostname declared in ``RETENTION_ASSESSOR_HOST_LOCAL_HOSTS``, so an undeclared remote or
     container-network endpoint yields ``None`` (outcome ``unavailable``), never a remote call.
     """
     import os
@@ -203,8 +208,15 @@ def local_model_from_env() -> LocalModelBinding | None:
     base_url = resolve_ollama_base_url(strip_v1=True, include_openai_fallback=False)
     if not model or not base_url:
         return None
+    declared = frozenset(
+        item.strip().lower()
+        for item in os.getenv(ASSESSOR_HOST_LOCAL_HOSTS_ENV, "").split(",")
+        if item.strip()
+    )
     try:
-        adapter = OllamaHttpAdapter(base_url=base_url, max_output_bytes=64_000)
+        adapter = OllamaHttpAdapter(
+            base_url=base_url, max_output_bytes=64_000, host_local_hosts=declared
+        )
     except ValueError:
         return None
     return LocalModelBinding(client=adapter, model=model)

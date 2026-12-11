@@ -410,3 +410,54 @@ def test_post_inference_size_or_age_only_keeps_provenance() -> None:
     empty = assess_artifact(_request(), local_model=_binding(_judgment()))
     assert empty.reason == "no_evidence"
     assert empty.provenance.provider is None and empty.provenance.model is None
+
+
+def test_declared_host_local_ollama_host(monkeypatch: pytest.MonkeyPatch) -> None:
+    for key in ("OLLAMA_URL", "OLLAMA_HOST", "OPENAI_BASE_URL"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("RETENTION_ASSESSOR_MODEL", "qwen2.5:3b")
+    monkeypatch.setenv("OLLAMA_BASE_URL", "http://ollama:11434")
+
+    # Undeclared, the Compose hostname is refused.
+    monkeypatch.delenv("RETENTION_ASSESSOR_HOST_LOCAL_HOSTS", raising=False)
+    assert local_model_from_env() is None
+
+    # Declared exactly, it is accepted; other names, credentials and paths still are not.
+    monkeypatch.setenv("RETENTION_ASSESSOR_HOST_LOCAL_HOSTS", " Ollama ,")
+    binding = local_model_from_env()
+    assert binding is not None and binding.model == "qwen2.5:3b"
+    for refused in (
+        "http://ollama.example.com:11434",
+        "https://ollama:11434",
+        "http://user:pw@ollama:11434",
+        "http://ollama:11434/proxy",
+    ):
+        monkeypatch.setenv("OLLAMA_BASE_URL", refused)
+        assert local_model_from_env() is None, refused
+
+    # Other adapter callers keep the loopback-only default.
+    with pytest.raises(ValueError):
+        OllamaHttpAdapter(base_url="http://ollama:11434")
+
+
+def test_dev_overlay_binds_assessor() -> None:
+    import yaml
+
+    class Loader(yaml.SafeLoader):
+        pass
+
+    # Compose merge tags (`!override`, `!reset`): only the plain value matters here.
+    def _plain(loader: yaml.SafeLoader, _suffix: str, node: yaml.Node) -> object:
+        if isinstance(node, yaml.SequenceNode):
+            return loader.construct_sequence(node)
+        if isinstance(node, yaml.MappingNode):
+            return loader.construct_mapping(node)
+        return loader.construct_scalar(node)  # type: ignore[arg-type]
+
+    Loader.add_multi_constructor("!", _plain)
+    text = (Path(__file__).resolve().parents[2] / "docker-compose.dev.yml").read_text()
+    overlay = yaml.load(text, Loader=Loader)  # noqa: S506 - SafeLoader subclass
+    for service in ("api", "worker"):
+        env = overlay["services"][service]["environment"]
+        assert env["RETENTION_ASSESSOR_HOST_LOCAL_HOSTS"] == "ollama"
+        assert env["RETENTION_ASSESSOR_MODEL"]
