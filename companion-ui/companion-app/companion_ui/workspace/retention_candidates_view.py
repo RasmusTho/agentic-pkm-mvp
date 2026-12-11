@@ -90,7 +90,8 @@ def retention_candidates_script() -> str:
         setState('Retention assessment is not configured.');
         return;
       }}
-      if (!items.length) {{ table.hidden = true; setState('No retention candidates.'); return; }}
+      var pending = payload.unassessed ? ' ' + payload.unassessed + ' not assessed yet.' : '';
+      if (!items.length) {{ table.hidden = true; setState('No retention candidates.' + pending); return; }}
       items.forEach(function(item) {{
         var row = document.createElement('tr');
         row.appendChild(cell('artifact_class', item.artifact_class));
@@ -102,7 +103,7 @@ def retention_candidates_script() -> str:
         rows.appendChild(row);
       }});
       table.hidden = false;
-      setState(items.length + (items.length === 1 ? ' candidate.' : ' candidates.'));
+      setState(items.length + (items.length === 1 ? ' candidate.' : ' candidates.') + pending);
     }}
     function load() {{
       setState('Loading candidates…');

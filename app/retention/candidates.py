@@ -119,6 +119,8 @@ class CandidateStatus(_Strict):
     band: str | None
     confidence: float | None
     rationale: str | None
+    #: Evidence ids of the same assessment the other fields come from.
+    evidence_ids: tuple[str, ...] = ()
     evaluated_at: datetime
 
 
@@ -260,6 +262,10 @@ class RetentionLedger:
 
     def candidates(self) -> list[CandidateStatus]:
         """Every artifact version currently holding candidate status. Read-only."""
+        return [status for status in self.statuses() if status.is_candidate]
+
+    def statuses(self) -> list[CandidateStatus]:
+        """The status of every assessed artifact version, from one ledger snapshot. Read-only."""
         entries = self.entries()
         now = _utc(self._clock())
         refs: dict[tuple[str, str], ArtifactRef] = {}
@@ -267,8 +273,7 @@ class RetentionLedger:
             if isinstance(entry, AssessmentEntry):
                 ref = entry.artifact_ref
                 refs.setdefault((ref.artifact_id, ref.version), ref)
-        statuses = (self._status(ref, entries, now) for ref in refs.values())
-        return [status for status in statuses if status.is_candidate]
+        return [self._status(ref, entries, now) for ref in refs.values()]
 
     # -- derivation -----------------------------------------------------------------------------
 
@@ -308,6 +313,7 @@ class RetentionLedger:
                 band=record.band if record is not None else None,
                 confidence=record.confidence if record is not None else None,
                 rationale=record.rationale if record is not None else None,
+                evidence_ids=record.evidence_ids if record is not None else (),
                 evaluated_at=now,
             )
 

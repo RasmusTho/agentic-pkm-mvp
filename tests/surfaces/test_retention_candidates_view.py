@@ -192,11 +192,13 @@ def test_view_is_read_only(monkeypatch: pytest.MonkeyPatch) -> None:
 
     # Unconfigured is reported as such, not as an empty list; the view is always read-only.
     monkeypatch.delenv(RETENTION_LEDGER_PATH_ENV, raising=False)
+    monkeypatch.delenv("INSTANCE_VAULT_REGISTRY_PATH", raising=False)
     payload = companion_routes.read_companion_retention_candidates()
     assert payload == {
         "state": "not_configured",
         "read_only": True,
         "candidates": [],
+        "unassessed": 0,
         "evaluated_at": None,
     }
     assert build_retention_candidates_view(None).read_only is True
@@ -218,3 +220,42 @@ def test_held_and_stale_not_listed(ledger: RetentionLedger, clock: _Clock) -> No
     # Once the fresh assessment ages past the profile limit it leaves the list too.
     clock.now = T0 + max_age + timedelta(days=1)
     assert build_retention_candidates_view(ledger).candidates == ()
+
+
+def test_evidence_ids_from_status_snapshot(
+    ledger: RetentionLedger, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ledger.record_assessment(_assess("meeting-audio-42"), artifact_class=AUDIO_CLASS)
+    unavailable = assess_artifact(
+        AssessmentRequest(
+            artifact_ref={"artifact_id": "unassessed", "version": "v1"},
+            artifact_class=AUDIO_CLASS,
+            evidence_bundle=(
+                EvidenceItem(
+                    evidence_id="e", signal="uniqueness_and_recoverability", value="unique"
+                ),
+            ),
+            profile_version=1,
+            trace_id="trace-2",
+        ),
+        local_model=LocalModelBinding(client=_FakeLocalModel({}), model="m"),
+        clock=lambda: T0,
+    )
+    assert unavailable.outcome == "unavailable"
+    ledger.record_assessment(unavailable, artifact_class=AUDIO_CLASS)
+
+    # A single ledger read supplies both the status and its evidence ids.
+    snapshot = ledger.entries()
+    reads: list[int] = []
+
+    def read_once() -> list[Any]:
+        reads.append(1)
+        return snapshot
+
+    monkeypatch.setattr(ledger, "entries", read_once)
+    view = build_retention_candidates_view(ledger)
+
+    assert len(reads) == 1
+    assert [row.evidence_ids for row in view.candidates] == [("ev-transcript", "ev-access")]
+    assert view.unassessed == 1
+    assert "payload.unassessed" in _controller(_shell_html())
