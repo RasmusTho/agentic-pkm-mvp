@@ -21,6 +21,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 import re
+import socket
 import stat
 import sys
 from typing import Any, NoReturn, cast
@@ -2486,6 +2487,72 @@ def _restore_from_handle(
     return "compensated_stopped", None
 
 
+def _require_supervisor_socket(channel: str) -> None:
+    """Prove that the fixed supervisor socket accepts a connection, without a request."""
+    if channel not in {"dev", "test"}:
+        _refuse()
+    path = f"/run/yggdrasil/bws-deploy/{channel}.sock"
+    deadline = time.monotonic() + _PROFILE_READINESS_TIMEOUT_SECONDS
+    while True:
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+                connection.settimeout(5)
+                connection.connect(path)
+            return
+        except OSError as exc:
+            remaining = deadline - time.monotonic()
+            if exc.errno not in {errno.ENOENT, errno.ECONNREFUSED} or remaining <= 0:
+                raise
+            time.sleep(min(_PROFILE_READINESS_POLL_SECONDS, remaining))
+
+
+# A launcher that predates the one-use start permit cannot prove that it was
+# admitted under this operation's reservation, so it must stay stopped.
+_RESTORED_START_MARKERS = (b"bws-source-installation-start.v1", b"restored-old")
+
+
+def _restart_restored_old(
+    *, admission: Any, service: Any, old_generation: str, old_state: dict[str, object],
+    config: Any, request: dict[str, str], ports: Any,
+) -> str:
+    """Start the restored supervisor when its exact pre-stop bytes are proved on disk.
+
+    The disk state is compared immediately before and after the start, so the new
+    process can only have loaded the bytes the qualified old one was installed from.
+    Any doubt ends stopped (``compensated_stopped``) or raises; it never serves.
+    """
+    launcher = getattr(service, "launcher_before", None)
+    if (type(launcher) is not bytes
+            or any(marker not in launcher for marker in _RESTORED_START_MARKERS)):
+        return "compensated_stopped"
+    try:
+        if ports.old_state(config, request) != old_state:
+            return "compensated_stopped"
+    except Exception:
+        # Nothing was started, so the proven stop still stands.
+        return "compensated_stopped"
+    try:
+        admission.authorize_service_start("restored-old", old_generation)
+        service.start_restored_old()
+        admission.confirm_service_start_consumed("restored-old", old_generation)
+        service.require_restored_old_kernel()
+        # The permit is consumed before imports; only a bound socket serves.
+        ports.require_supervisor_socket(config.channel)
+        if ports.old_state(config, request) != old_state:
+            _refuse()
+        service.require_same_restored_old_kernel()
+    except Exception:
+        admission.revoke_service_start()
+        if service.phase == "restore_start_requested":
+            service.stop_unproved_restored_start()
+        elif service.phase == "old_kernel_restored":
+            service.stop_restored_old()
+        if service.phase not in {"stopped_checked", "new_stopped_checked", "restored_stopped_checked"}:
+            raise
+        return "compensated_stopped"
+    return "compensated_restored"
+
+
 class _NativePorts:
     """Fixed production bindings for this one DEV/TEST source-installation path."""
 
@@ -2577,6 +2644,9 @@ class _NativePorts:
     def cleanup_callers(self, channel: str) -> None:
         from app.ops.bws_installation_lifecycle import require_no_cleanup_callers
         require_no_cleanup_callers(channel, caller_pid=os.getpid())
+
+    def require_supervisor_socket(self, channel: str) -> None:
+        _require_supervisor_socket(channel)
 
     def old_state(self, config: Any, request: dict[str, str]) -> dict[str, object]:
         return _old_disk_state(config, request)
@@ -3084,6 +3154,14 @@ def _execute_source_installation(channel: str, raw_request: object, ports: Any) 
                                     del restored_token
                                     phase = outcome
                                     handle = None
+                                    if outcome == "compensated_stopped":
+                                        # Until the restart is proved, a failure is unknown.
+                                        phase = "unknown"
+                                        phase = _restart_restored_old(
+                                            admission=admission, service=service,
+                                            old_generation=old_generation, old_state=old_state,
+                                            config=config, request=request, ports=ports,
+                                        )
                                     restored = outcome in {"compensated_stopped", "unknown"}
                                 except Exception as restore_exc:
                                     if isinstance(restore_exc, _HandleCloseUncertain):
@@ -3128,7 +3206,18 @@ def _execute_source_installation(channel: str, raw_request: object, ports: Any) 
                                 pass
                             phase = "unknown"
                             _refuse()
-                    if phase == "new_kernel_closed":
+                    if phase == "compensated_restored":
+                        # Recheck after every handle and the runtime closed. A
+                        # refusal here makes recovery stop this exact process.
+                        if _require_writer_snapshot(ports.preflight(effects, request), request) != baseline:
+                            _refuse()
+                        service.require_same_restored_old_kernel()
+                        terminal_safe = True
+                        receipt = _receipt(
+                            request, status="compensated_restored", old_generation=old_generation,
+                            new_generation=proposed_generation, backup_manifest=backup_manifest,
+                        )
+                    elif phase == "new_kernel_closed":
                         try:
                             service.require_same_new_kernel()
                         except Exception:
