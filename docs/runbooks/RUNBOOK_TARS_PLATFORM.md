@@ -7,7 +7,7 @@ Owner: Yggdrasil Platform and Operations System
 Temporal class: operational
 Review cadence: after every platform incident, and when an Issue linked below closes
 Source of truth: live reads of the named component
-Last reviewed: 2026-12-10
+Last reviewed: 2026-12-11
 
 ## System-level root cause (2026-12-10)
 
@@ -50,6 +50,13 @@ Check from the bottom up. A fault low in the list explains everything above it.
 - A real reboot of DEV and then TEST has **not** yet proven this (#6784). Do not promote PROD to a source with the BWS overlay before TEST has.
 - **TEST** is also not set to start with the host (`onboot: 0`).
 - **PROD** still has `restart: unless-stopped`.
+- If the last deployment failed, or the installed supervisor has no channel boot, the channel stays down until a **new** main candidate is deployed; the controller does not replay a failed one. Before a planned reboot, check that such a candidate is ready.
+
+## Guest capacity
+
+TARS has 12 cores. On 2026-12-11 the owner approved raising DEV (VM 100) from 2 to 4 cores, the same as PROD; TEST (VM 104) has 2. The reason: the database tests that follow a DEV deploy did not pass on 2 cores. A rerun hit the 120-second limit per test, and the timed-out test passes when it gets more time. The log of the deploy's own run is not kept, so lack of CPU is the likely cause, not a proven one.
+
+A change of cores takes effect only after a full stop and start of the guest, not after a reboot from inside it.
 
 ## Storage
 
