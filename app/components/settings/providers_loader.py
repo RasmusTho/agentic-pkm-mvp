@@ -411,8 +411,13 @@ def assert_provider_projection(census: ProviderCensus, site: str, actual: set[st
     )
 
 
+# Same safe schema through libyaml when available. The resolver re-reads the
+# census on every use, and the pure-Python parser costs ~0.3 s per read.
+_SAFE_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+
+
 def _read_yaml(path: Path) -> dict[str, object]:
-    payload = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    payload = yaml.load(path.read_text(encoding="utf-8"), Loader=_SAFE_LOADER) or {}  # noqa: S506 - safe loader
     if not isinstance(payload, dict):
         raise ValueError(f"Provider census at {path} must be a mapping")
     return payload
