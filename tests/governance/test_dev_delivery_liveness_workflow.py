@@ -211,6 +211,12 @@ class _GitHubTransport:
                 data = {"sha": SHA}
             elif "/compare/" in path:
                 data = {"status": self.compare}
+            elif "/workflows/postmerge-deploy-suite.yml/runs?" in path:
+                # The sharded Actions deploy suite for the same SHA (#6815).
+                data = {"workflow_runs": [{**self.run, "id": 900, "path": controller.DEPLOY_SUITE_WORKFLOW}]}
+            elif path.endswith("/actions/runs/900/attempts/1/jobs?per_page=100"):
+                data = {"jobs": [{"name": controller.DEPLOY_SUITE_JOB, "run_id": 900, "head_sha": SHA,
+                                  "status": "completed", "conclusion": "success"}]}
             elif "/workflows/" in path:
                 data = {"workflow_runs": [self.run]}
             elif path.endswith("actions/runs/123"):
