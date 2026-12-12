@@ -35,6 +35,7 @@ CONTAINER_COMPOSE = '/usr/local/lib/docker/cli-plugins/docker-compose'
 # as CI, and a root-only branch can never pass or fail by accident (#6815).
 TEST_UID = 65534
 TEST_USER = f'{TEST_UID}:{TEST_UID}'
+BYTECODE_CACHE = '/tmp/pycache'
 
 
 def _command(argv: list[str], *, timeout: int = 60) -> bytes:
@@ -184,8 +185,11 @@ class HeavyAcceptanceRunner:
         manifest.chmod(0o444)
         _hand_over(work, TEST_UID)
         labels = [argument for key, value in self.labels.items() for argument in ('--label', key + '=' + value)]
+        # The image ships no bytecode, so every Python child the deploy tests
+        # start would recompile stdlib and dependencies (about 5x slower on
+        # DEV). Cache bytecode on the disposable tmpfs; the root stays read-only.
         environment = {'PATH': '/usr/local/bin:/usr/bin:/bin', 'PYTHONPATH': '/work', 'HOME': '/tmp',
-                       'PYTHONDONTWRITEBYTECODE': '1', 'PYTHONUNBUFFERED': '1', 'LANG': 'C.UTF-8'}
+                       'PYTHONPYCACHEPREFIX': BYTECODE_CACHE, 'PYTHONUNBUFFERED': '1', 'LANG': 'C.UTF-8'}
         container = self._docker(
             'create', '--name', self.name + '-tests', *labels,
             '--log-driver', 'json-file', '--log-opt', 'max-size=50m', '--log-opt', 'max-file=3',

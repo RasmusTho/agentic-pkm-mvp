@@ -1126,6 +1126,9 @@ Heavy qualification is split between two places (#6815, owner decision 2026-12-1
   checkout owned by that user. It has an exec-capable `/tmp` tmpfs, so scripts written under
   `tmp_path` run as they do in CI. It uses `--timeout-method=signal`, so a test that exceeds 120 s
   fails on its own instead of ending its partition and discarding that partition's evidence.
+  The image ships no bytecode, so the container sets `PYTHONPYCACHEPREFIX=/tmp/pycache`. Without
+  it, each Python child started by the deploy-script tests recompiled the standard library and the
+  dependencies, which measured about 5x slower on DEV.
 
 The controller's heavy step (`scripts/postmerge_dev_test.py :: qualify_candidate`) first requires
 the `Deploy suite verdict` job of the single push run for the candidate's exact SHA. A failed run

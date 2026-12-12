@@ -1157,6 +1157,9 @@ def test_runner_container_is_unprivileged_with_exec_tmp(tmp_path, monkeypatch):
     assert tmpfs[0] == "/tmp" and "exec" in tmpfs[1].split(",")
     assert "noexec" not in tmpfs[1].split(",")
     assert [(work.name, uid) for work, uid in fake.handed_over] == [("work", 65534)]
+    # Bytecode is cached on the tmpfs instead of recompiled by every child.
+    env = {item.split("=", 1)[0]: item.split("=", 1)[1] for item in create if "=" in item and item.split("=", 1)[0].isupper()}
+    assert env["PYTHONPYCACHEPREFIX"] == "/tmp/pycache" and "PYTHONDONTWRITEBYTECODE" not in env
 
 
 def test_hand_over_changes_owner_without_following_links(tmp_path, monkeypatch):
