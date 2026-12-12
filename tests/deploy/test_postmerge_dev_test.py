@@ -3732,7 +3732,29 @@ def test_heavy_qualification_requires_actions_deploy_suite(states, expected, hos
         assert driver._validate_heavy(result) == result
 
 
-def test_poll_default_qualification_needs_the_deploy_suite():
-    # The production default composes the Actions suite with the host heavy.
-    source = Path(driver.__file__).read_text()
-    assert 'run=heavy or qualify_candidate' in source
+@pytest.mark.parametrize('suite_state,expected_calls', [
+    ('passed', ['dev', 'host', 'test']),
+    ('failed', ['dev']),
+])
+def test_poll_default_qualification_needs_the_deploy_suite(tmp_path, monkeypatch, suite_state, expected_calls):
+    # No injected heavy: the production default must consult the Actions suite.
+    candidate = driver.Candidate(SHA, DIGEST, 123, 1, 456)
+    calls = []
+    tmp_path.chmod(0o700)
+    monkeypatch.setattr(driver, 'deploy_suite_state', lambda received: suite_state)
+    monkeypatch.setattr(driver, 'native_heavy', lambda received: calls.append('host') or dict(HEAVY_PASSED))
+
+    def deploy(channel, received):
+        calls.append(channel)
+        return _native_receipt(channel, received)
+
+    options = {'build': lambda: candidate.run_id, 'load': lambda _: candidate,
+               'current_main': lambda: SHA, 'deploy': deploy,
+               'signal': lambda c, o: None, 'alert': lambda evidence: None}
+    assert driver.poll(tmp_path, **options) == 0
+    driver.poll(tmp_path, **options)
+    assert calls == expected_calls
+    stored = json.loads((tmp_path / 'postmerge-dev-test.json').read_text())
+    if suite_state == 'failed':
+        assert stored['heavy']['result'] == 'refused'
+        assert stored['heavy']['reason'] == 'deploy_suite_failed'

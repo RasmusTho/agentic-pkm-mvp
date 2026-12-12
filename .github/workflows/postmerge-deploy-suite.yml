@@ -106,6 +106,8 @@ jobs:
           python scripts/postmerge_deploy_suite.py run --marker "$(cat deploy-suite-plan/marker)" \
             --targets "deploy-suite-plan/shard-$SHARD.targets" \
             --result "deploy-suite-result/shard-$SHARD/result.json" || echo "shard exit $?"
+          # A shard that produced no result is red here too, not only in the verdict.
+          test -s "deploy-suite-result/shard-$SHARD/result.json"
 
       - uses: actions/upload-artifact@v4
         if: always()
