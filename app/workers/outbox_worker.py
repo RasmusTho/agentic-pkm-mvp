@@ -244,6 +244,32 @@ def _resolve_max_dispatch_attempts() -> int:
     return value if value >= 1 else _MAX_DISPATCH_ATTEMPTS
 
 
+# Idle backoff (#6811): a tick that handles no outbox row doubles the next sleep,
+# up to this cap; the first tick that handles a row resets it to ``interval``. An
+# idle worker therefore wakes about once per cap instead of five times a second,
+# and a new row waits at most the cap before it is polled.
+_DEFAULT_IDLE_MAX_SLEEP_SECONDS = 2.0
+
+
+def _resolve_idle_max_sleep_seconds(interval: float) -> float:
+    raw = os.getenv("WORKER_IDLE_MAX_SLEEP_SECONDS")
+    try:
+        value = float(raw) if raw is not None else _DEFAULT_IDLE_MAX_SLEEP_SECONDS
+    except ValueError:
+        value = _DEFAULT_IDLE_MAX_SLEEP_SECONDS
+    if value != value or value <= 0:  # NaN or non-positive
+        value = _DEFAULT_IDLE_MAX_SLEEP_SECONDS
+    return max(value, interval)
+
+
+def _idle_backoff_sleep(interval: float, idle_ticks: int, idle_max_sleep: float) -> float:
+    """Sleep before the next tick: ``interval`` doubled per consecutive idle tick, capped."""
+
+    if interval <= 0 or idle_ticks <= 0:
+        return interval
+    return min(interval * (2 ** min(idle_ticks, 32)), idle_max_sleep)
+
+
 def _iter_exception_chain(exc: BaseException) -> Iterator[BaseException]:
     seen: set[int] = set()
     current: BaseException | None = exc
@@ -2608,10 +2634,13 @@ def run(
 
     processed_by_event: dict[str, int] = {}
     last_processed: dict[str, float] = {}
+    idle_max_sleep = _resolve_idle_max_sleep_seconds(interval)
+    idle_ticks = 0
 
     logger.info(
-        "worker starting interval=%s heartbeat_interval=%s heartbeat_path=%s outbox_path=%s",
+        "worker starting interval=%s idle_max_sleep=%s heartbeat_interval=%s heartbeat_path=%s outbox_path=%s",
         interval,
+        idle_max_sleep,
         heartbeat_interval,
         heartbeat_path,
         outbox_path,
@@ -2661,7 +2690,8 @@ def run(
                 last_heartbeat = now
             if stop_after_ticks is not None and ticks_total >= stop_after_ticks:
                 break
-            time.sleep(interval)
+            idle_ticks = 0 if many_tick.processed else idle_ticks + 1
+            time.sleep(_idle_backoff_sleep(interval, idle_ticks, idle_max_sleep))
             continue
         tick_vault_root = _resolve_optional_vault_root(None)
         no_vault_idle = tick_vault_root is None
@@ -2673,6 +2703,7 @@ def run(
             # a non-transient error that would poison-count and dead-letter the
             # row instead of leaving it queued until a vault is selected.
             logger.debug("worker tick idled: no vault selected")
+        handled_row = False
         try:
             from app.instance.background_supervisor import (
                 BackgroundBindingIdle,
@@ -2713,6 +2744,9 @@ def run(
                 else count_deferred_outbox_rows(required_binding_stamp=binding_stamp)
             )
             if message:
+                # Reset here too: dedup/dead-letter paths ``continue`` past the sleep.
+                handled_row = True
+                idle_ticks = 0
                 processed_total += 1
                 WORKER_PROCESSED.inc()
                 topic = message.get("topic")
@@ -2891,7 +2925,8 @@ def run(
         if stop_after_ticks is not None and ticks_total >= stop_after_ticks:
             break
 
-        time.sleep(interval)
+        idle_ticks = 0 if handled_row else idle_ticks + 1
+        time.sleep(_idle_backoff_sleep(interval, idle_ticks, idle_max_sleep))
 
 
 class _EventDedup:

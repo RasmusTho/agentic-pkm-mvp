@@ -897,6 +897,7 @@ Watcher auto-exec enablement rule:
 - `PANEL_PROACTIVE_ASSIST=0|1` controls proactive panel creation.
 - `WATCHER_STOP_FILE` pauses scanning when present.
 - `WATCHER_MAX_SCANNED_FILES_PER_TICK`, `WATCHER_MAX_BYTES_READ_PER_TICK`, and `WATCHER_MAX_ELAPSED_MS_PER_TICK` bound each registry tick. A boundary reports `catch-up` and resumes from the durable deterministic cursor on the next tick; do not raise these limits merely to fit a large vault into one tick.
+- `WATCHER_TICK_SLEEP_SECONDS` (default `0.2`) is the sleep between active ticks. Idle backoff (#6811): each cycle with no change, emit, error or bad tick doubles the next sleep up to `WATCHER_IDLE_MAX_SLEEP_SECONDS` (default `10`, never below the tick sleep), and the first cycle that detects a change returns to the tick sleep. An idle vault is therefore rescanned at most one bounded tick per cap instead of continuously; an edit made while idle is detected after at most one capped sleep per remaining tick of the scan generation. The outbox worker does the same: each tick that handles no row doubles its 0.2 s poll interval up to `WORKER_IDLE_MAX_SLEEP_SECONDS` (default `2`), and a handled row resets it. Both caps stay far below the 60 s heartbeat staleness thresholds.
 - Registry checkpoint JSON stays bounded to cursor/counter metadata. Per-file observations are stored in an adjacent SQLite sidecar under `WATCHER_STATE_DIR`; deletion reconciliation and stale observation pruning run only after a clean full scan generation drains.
 
 ### Watcher caveats
