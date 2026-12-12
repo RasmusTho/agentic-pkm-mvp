@@ -48,6 +48,11 @@ HEAVY_TARGET = "tests/deploy"
 ACTIONS_DEPLOY_SUITE = (
     "tests/deploy/test_deploy_channel_script.py",
     "tests/deploy/test_postmerge_dev_test.py",
+    # Built-in sub-second to 10 s budgets that a loaded 4-core DEV cannot
+    # meet with four partitions; they run on the exact SHA in Actions instead.
+    "tests/deploy/test_ssh_deploy_transport.py",
+    "tests/deploy/test_postmerge_heavy_acceptance.py",
+    "tests/deploy/test_postgres_deploy_authority_metadata.py",
 )
 # A timed-out test fails alone; the thread method would end the whole
 # partition process and discard every other node's evidence.

@@ -1115,6 +1115,10 @@ Heavy qualification is split between two places (#6815, owner decision 2026-12-1
 
 - **Actions, sharded:** `tests/deploy/test_deploy_channel_script.py` and
   `tests/deploy/test_postmerge_dev_test.py` are host-independent script and controller suites.
+  `test_ssh_deploy_transport.py`, `test_postmerge_heavy_acceptance.py` and
+  `test_postgres_deploy_authority_metadata.py` join them (owner decision 2026-12-13): their
+  built-in budgets (0.15 s to 10 s) failed on the loaded 4-core DEV guest with four partitions
+  but pass on Actions. The budgets were not raised.
   `.github/workflows/postmerge-deploy-suite.yml` runs them on every push to `main` for that exact
   SHA. It collects once, runs six fixed shards with the same marker and the same 120 s per-test
   watchdog, and finishes with a `Deploy suite verdict` job (`scripts/postmerge_deploy_suite.py`).

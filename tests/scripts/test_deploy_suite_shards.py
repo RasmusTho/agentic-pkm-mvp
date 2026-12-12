@@ -11,13 +11,14 @@ from app.ops.heavy_acceptance import ACTIONS_DEPLOY_SUITE
 from scripts import postmerge_deploy_suite as suite
 
 ROOT = Path(__file__).resolve().parents[2]
-SCRIPT, CONTROLLER = ACTIONS_DEPLOY_SUITE
+SCRIPT, CONTROLLER, *OTHERS = ACTIONS_DEPLOY_SUITE
 
 
 def _nodes(count=20):
     nodes = list(suite.SHARED_CHECKOUT_NODES)
     nodes += [f"{SCRIPT}::test_case[{index}]" for index in range(count)]
     nodes += [f"{CONTROLLER}::test_controller_{index}" for index in range(count // 2)]
+    nodes += [f"{path}::test_other" for path in OTHERS]
     return tuple(nodes)
 
 
