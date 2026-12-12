@@ -882,5 +882,19 @@ def main(argv: list[str] | None = None) -> int:
         return 78
 
 
+def _is_worker(argv: list[str]) -> bool:
+    return "--worker-targets-file" in argv or "--worker-result-file" in argv
+
+
 if __name__ == "__main__":
-    raise SystemExit(main())
+    status = main()
+    if _is_worker(sys.argv[1:]):
+        # The signal timeout fails one test but cannot end a thread that test
+        # started; a blocked non-daemon thread would then hold interpreter
+        # shutdown until the shared deadline. The result file is written (or
+        # the refusal printed), so end the worker now. Leaked descendant
+        # processes stay in this worker's group for the parent's cleanup.
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(status)
+    raise SystemExit(status)

@@ -1311,3 +1311,29 @@ def test_launcher_admits_qualify_heavy(monkeypatch):
         monkeypatch.setattr(launcher.sys, "argv", ["yggdrasil-bws-deploy", *argv])
         assert launcher.run() == 78  # the config read is refused in this sandbox either way
         assert bool(opened) is admitted, argv
+
+
+def test_worker_exits_after_its_result_despite_a_lingering_thread(tmp_path):
+    """A timed-out test may leave a non-daemon thread; the worker must still end."""
+    work = _partition_tree(tmp_path, file_count=1)
+    (work / "tests" / "deploy" / "test_lingering.py").write_text(
+        "import threading\n"
+        "def test_leaves_thread():\n"
+        "    threading.Thread(target=threading.Event().wait).start()\n"
+    )
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(json.dumps({**_expected(), "marker": SELECTOR_MARKER}))
+    targets = tmp_path / "targets"
+    targets.write_text("tests/deploy/test_lingering.py\n")
+    result = tmp_path / "worker.json"
+    started = time.monotonic()
+    completed = subprocess.run(
+        [sys.executable, "-m", "app.ops.heavy_acceptance", "--manifest", str(manifest),
+         "--worker-targets-file", str(targets), "--worker-result-file", str(result)],
+        cwd=work, env={**os.environ, "PYTHONPATH": str(ROOT)},
+        capture_output=True, text=True, timeout=120,
+    )
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    assert time.monotonic() - started < 100
+    payload = json.loads(result.read_text())
+    assert payload["passed_nodes"] == ["tests/deploy/test_lingering.py::test_leaves_thread"]
