@@ -31,7 +31,7 @@ from types import SimpleNamespace
 from typing import Any
 from uuid import UUID
 
-PROFILE_VERSION = "postmerge-heavy.v1"
+PROFILE_VERSION = "postmerge-heavy.v2"
 TEST_TIMEOUT = 120
 PROFILE_DEADLINE = 3600
 RESULT_PREFIX = "YGGDRASIL_HEAVY_ACCEPTANCE="
@@ -43,6 +43,15 @@ MAX_NODEID = 200
 MAX_WORKERS = 4
 PROCESS_GROUP_GRACE_SECONDS = 0.25
 HEAVY_TARGET = "tests/deploy"
+# Host-independent script and controller suites run as the sharded Actions
+# deploy suite bound to the same SHA (#6815); the host gate runs the rest.
+ACTIONS_DEPLOY_SUITE = (
+    "tests/deploy/test_deploy_channel_script.py",
+    "tests/deploy/test_postmerge_dev_test.py",
+)
+# A timed-out test fails alone; the thread method would end the whole
+# partition process and discard every other node's evidence.
+TIMEOUT_METHOD = "signal"
 VERDICTS = ("passed", "failed", "refused")
 COUNT_KEYS = ("selected", "passed", "failed", "skipped", "docker_skipped")
 
@@ -157,7 +166,7 @@ def pytest_arguments(
         "-p",
         "timeout",
         "--timeout=" + str(TEST_TIMEOUT),
-        "--timeout-method=thread",
+        "--timeout-method=" + TIMEOUT_METHOD,
         "-o",
         "cache_dir=" + cache_dir,
     ]
@@ -182,7 +191,7 @@ class HeavyResults:
         self.nodes = {item.nodeid for item in session.items}
         self.watchdog = (
             session.config.getoption("timeout") == TEST_TIMEOUT
-            and session.config.getoption("timeout_method") == "thread"
+            and session.config.getoption("timeout_method") == TIMEOUT_METHOD
         )
 
     def pytest_runtest_logreport(self, report: Any) -> None:
@@ -384,7 +393,7 @@ def _collect_nodes(root: Path, marker: str, target: str, deadline: float) -> tup
     if len(set(nodes)) != len(nodes):
         raise HeavyAcceptanceError("heavy_collection_duplicate")
     _remaining(deadline)
-    return nodes
+    return host_nodes(nodes) if target == HEAVY_TARGET else nodes
 
 
 def _load_partition_tools(root: Path) -> Any:
@@ -426,6 +435,24 @@ def _load_partition_tools(root: Path) -> Any:
             sys.modules[spec.name] = cached_partition_module
 
 
+def host_files(files: tuple[str, ...]) -> tuple[str, ...]:
+    """Remove exactly the Actions deploy suite; any other file stays on the host."""
+
+    remaining = tuple(path for path in files if path not in ACTIONS_DEPLOY_SUITE)
+    if not remaining:
+        raise HeavyAcceptanceError("heavy_selection_empty")
+    return remaining
+
+
+def host_nodes(nodes: tuple[str, ...]) -> tuple[str, ...]:
+    """The host selection: every collected node outside the Actions suite."""
+
+    remaining = tuple(node for node in nodes if node.split("::", 1)[0] not in ACTIONS_DEPLOY_SUITE)
+    if not remaining:
+        raise HeavyAcceptanceError("heavy_selection_empty")
+    return remaining
+
+
 def _partition_targets(
     root: Path,
     marker: str,
@@ -449,18 +476,20 @@ def _partition_targets(
         )
 
     tools._collect_parallel_nodes = bounded_collect
+    if targets != (HEAVY_TARGET,):
+        raise HeavyAcceptanceError("heavy_selection_unexpected")
     previous_cwd = Path.cwd()
     try:
         os.chdir(root)
         try:
+            expected_files = host_files(tuple(tools._deploy_test_files(HEAVY_TARGET)))
             partitions = tuple(
                 tools._expand_and_balance_parallel(
-                    tuple((target,) for target in targets),
+                    tuple((target,) for target in expected_files),
                     jobs=MAX_WORKERS,
-                    expected_targets=targets,
+                    expected_targets=expected_files,
                 )
             )
-            expected_files = tuple(tools._deploy_test_files(HEAVY_TARGET))
         finally:
             os.chdir(previous_cwd)
     except (OSError, RuntimeError, ValueError, StopIteration) as exc:

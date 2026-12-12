@@ -31,6 +31,10 @@ COMPOSE_PLUGIN_PATHS = (
 )
 CONTAINER_DOCKER = '/usr/local/bin/docker'
 CONTAINER_COMPOSE = '/usr/local/lib/docker/cli-plugins/docker-compose'
+# The image's unprivileged `nobody`: tests take the same non-root code paths
+# as CI, and a root-only branch can never pass or fail by accident (#6815).
+TEST_UID = 65534
+TEST_USER = f'{TEST_UID}:{TEST_UID}'
 
 
 def _command(argv: list[str], *, timeout: int = 60) -> bytes:
@@ -49,6 +53,14 @@ def _command(argv: list[str], *, timeout: int = 60) -> bytes:
     if result.returncode and argv[:3] != ['docker', 'start', '--attach']:
         raise HeavyAcceptanceError('heavy_command_failed')
     return result.stdout
+
+
+def _hand_over(work: Path, uid: int) -> None:
+    """Give the disposable checkout to the test user without following links."""
+    for directory, names, files in os.walk(work):
+        os.lchown(directory, uid, uid)
+        for name in (*names, *files):
+            os.lchown(os.path.join(directory, name), uid, uid)
 
 
 def host_docker_cli() -> tuple[Path, Path]:
@@ -169,6 +181,8 @@ class HeavyAcceptanceRunner:
         work, tree = self._work_tree()
         manifest = self.directory / 'heavy-manifest.json'
         manifest.write_text(json.dumps({**self.identity, 'resource_tree': tree}, sort_keys=True))
+        manifest.chmod(0o444)
+        _hand_over(work, TEST_UID)
         labels = [argument for key, value in self.labels.items() for argument in ('--label', key + '=' + value)]
         environment = {'PATH': '/usr/local/bin:/usr/bin:/bin', 'PYTHONPATH': '/work', 'HOME': '/tmp',
                        'PYTHONDONTWRITEBYTECODE': '1', 'PYTHONUNBUFFERED': '1', 'LANG': 'C.UTF-8'}
@@ -178,8 +192,8 @@ class HeavyAcceptanceRunner:
             *(self.memory_limit.docker_args() if self.memory_limit is not None else []),
             '--init',
             '--network', 'none', '--read-only', '--cap-drop', 'ALL',
-            '--security-opt', 'no-new-privileges', '--pids-limit', '4096', '--no-healthcheck', '--user', '0:0', '--workdir', '/work',
-            '--tmpfs', '/tmp:rw,nosuid,nodev,size=2g',
+            '--security-opt', 'no-new-privileges', '--pids-limit', '4096', '--no-healthcheck', '--user', TEST_USER, '--workdir', '/work',
+            '--tmpfs', '/tmp:rw,exec,nosuid,nodev,size=2g',
             '--mount', f'type=bind,src={work},dst=/work',
             '--mount', f'type=bind,src={manifest},dst=/heavy-manifest.json,readonly',
             '--mount', f'type=bind,src={docker},dst={CONTAINER_DOCKER},readonly',

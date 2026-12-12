@@ -851,6 +851,8 @@ effort improved before adopting further changes.
 
 Owner decision (verbal, 2026-10-16, recorded in #6154): heavy test sets do not run on the PR path. They run after merge on the ygg verification VM (option B, #6158), with the repository controller now qualifying `dev` before test promotion (#6227); a GitHub-hosted run remains only as the missing-verdict fallback.
 
+Since #6815 (owner decision 2026-12-12), `tests/deploy/test_deploy_channel_script.py` and `tests/deploy/test_postmerge_dev_test.py` run as the sharded `postmerge-deploy-suite.yml` Actions suite for each `main` SHA, and the host heavy profile runs the rest of `tests/deploy`. The controller admits TEST only when both pass; see `docs/deployment/DEPLOYMENT_AND_ENVIRONMENTS.md`.
+
 The PG acceptance source read of `app/config/database.py` is a deploy retention trigger: changes
 to this shared runtime source keep both full-suite selection and deploy coverage on the PR path.
 
