@@ -1119,6 +1119,9 @@ Heavy qualification is split between two places (#6815, owner decision 2026-12-1
   `test_postgres_deploy_authority_metadata.py` join them (owner decision 2026-12-13): their
   built-in budgets (0.15 s to 10 s) failed on the loaded 4-core DEV guest with four partitions
   but pass on Actions. The budgets were not raised.
+  `test_postgres_deploy_principal_cutover.py` (its boundary runs the real deploy shell under a
+  30 s limit) and `test_deploy_channel.py` (one case calls `make`, which the candidate image does
+  not ship) join them too (owner decision 2026-12-13). No limit, image content or skip rule changed.
   `.github/workflows/postmerge-deploy-suite.yml` runs them on every push to `main` for that exact
   SHA. It collects once, runs six fixed shards with the same marker and the same 120 s per-test
   watchdog, and finishes with a `Deploy suite verdict` job (`scripts/postmerge_deploy_suite.py`).

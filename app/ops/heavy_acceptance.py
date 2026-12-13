@@ -53,6 +53,10 @@ ACTIONS_DEPLOY_SUITE = (
     "tests/deploy/test_ssh_deploy_transport.py",
     "tests/deploy/test_postmerge_heavy_acceptance.py",
     "tests/deploy/test_postgres_deploy_authority_metadata.py",
+    # The cutover boundary runs the real deploy shell under a 30 s limit, and
+    # one channel case calls `make`, which the candidate image does not ship.
+    "tests/deploy/test_postgres_deploy_principal_cutover.py",
+    "tests/deploy/test_deploy_channel.py",
 )
 # A timed-out test fails alone; the thread method would end the whole
 # partition process and discard every other node's evidence.
