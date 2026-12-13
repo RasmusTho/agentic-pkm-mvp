@@ -20,6 +20,7 @@ import pytest
 import yaml
 
 from app.ops.postgres_deploy import DeployJournal, DeployPlan, PostgresDeployError
+from app.ops.heavy_acceptance import PROFILE_VERSION as HEAVY_PROFILE
 from app.ops.pg_acceptance import MINIMUM_SELECTED, identity
 from scripts import postmerge_dev_test as driver
 from scripts import postmerge_channel_bug as channel_bug
@@ -34,12 +35,17 @@ HEAVY_PASSED = {'result': 'passed', 'failures': [], 'selected': 500, 'passed': 4
                 'skipped': 10, 'docker_skipped': 0}
 
 
+# The autouse fixture below replaces the live GitHub read; keep the real one.
+_REAL_DEPLOY_SUITE_STATE = driver.deploy_suite_state
+
+
 @pytest.fixture(autouse=True)
 def _no_live_heavy_transport(monkeypatch):
     # A committed DEV candidate triggers the heavy step on the next tick; keep
     # tests off the real SSH launcher and GitHub dispatch.
     sent = []
     monkeypatch.setattr(driver, 'native_heavy', lambda candidate: dict(HEAVY_PASSED))
+    monkeypatch.setattr(driver, 'deploy_suite_state', lambda candidate: 'passed')
     monkeypatch.setattr(driver, 'dispatch_verdict', lambda candidate, heavy: sent.append((candidate, heavy)))
     monkeypatch.setattr(driver, 'dispatch_channel_verdict', lambda evidence: None)
     return sent
@@ -476,7 +482,8 @@ def test_pre_mutation_refusal_preserves_current_main_candidate_for_retry(tmp_pat
 
 
 @pytest.mark.parametrize('field,value', [
-    ('operation_id', str(uuid4())),
+    # A fixed foreign operation keeps the parametrized node ID stable.
+    ('operation_id', '6a1b0d6e-8f0c-4b1e-9d1a-3c5e7f9b2d40'),
     ('candidate_sha', 'c' * 40),
     ('native_request_absent', False),
     ('native_lock_absent', False),
@@ -1088,7 +1095,7 @@ def test_heavy_verdict_dispatch_payload_is_bounded(monkeypatch):
 
     def ssh(argv, **kwargs):
         calls.append((argv, kwargs))
-        receipt = {'profile_version': 'postmerge-heavy.v1', 'result': 'passed', 'source_sha': SHA,
+        receipt = {'profile_version': HEAVY_PROFILE, 'result': 'passed', 'source_sha': SHA,
                    'image_digest': DIGEST, 'channel': 'dev', 'operation_id': candidate.operation_id('dev'),
                    'targets': ['tests/deploy'], 'report_hash': '0' * 64, **{k: v for k, v in HEAVY_PASSED.items()
                                                                           if k != 'result'}}
@@ -1103,7 +1110,7 @@ def test_heavy_verdict_dispatch_payload_is_bounded(monkeypatch):
     assert 'GH_TOKEN' not in kwargs['env']
     # A foreign or malformed receipt is a refused verdict, never a pass.
     monkeypatch.setattr(driver.subprocess, 'run', lambda argv, **kw: SimpleNamespace(
-        returncode=0, stdout=json.dumps({'profile_version': 'postmerge-heavy.v1', 'result': 'passed',
+        returncode=0, stdout=json.dumps({'profile_version': HEAVY_PROFILE, 'result': 'passed',
                                          'source_sha': 'c' * 40}), stderr=''))
     assert driver.native_heavy(candidate)['result'] == 'refused'
 
@@ -1117,7 +1124,7 @@ def test_heavy_verdict_dispatch_payload_is_bounded(monkeypatch):
 def test_native_heavy_forwards_only_exact_fixed_memory_advisory(monkeypatch, capsys, stderr, forward):
     monkeypatch.undo()  # Restore the real entrypoint before replacing its SSH transport.
     candidate = driver.Candidate(SHA, DIGEST, 123, 1, 456)
-    receipt = {'profile_version': 'postmerge-heavy.v1', 'result': 'passed', 'source_sha': SHA,
+    receipt = {'profile_version': HEAVY_PROFILE, 'result': 'passed', 'source_sha': SHA,
                'image_digest': DIGEST, 'channel': 'dev', 'operation_id': candidate.operation_id('dev'),
                'targets': ['tests/deploy'], 'report_hash': '0' * 64,
                **{key: value for key, value in HEAVY_PASSED.items() if key != 'result'}}
@@ -3642,3 +3649,112 @@ def test_ref_authority_requires_current_heavy_dev_verdict(tmp_path, ref_github):
     later = github.add(replace(first, sha='c' * 40, run_id=124, artifact_id=457))
     assert _poll_ref_channel(tmp_path, later) == 0
     assert github.refs == {'dev': later.sha, 'test': later.sha}
+
+
+def _suite_reader(run_overrides=None, job_overrides=None, *, runs=None):
+    run = {'id': 77, 'run_attempt': 2, 'head_sha': SHA, 'path': driver.DEPLOY_SUITE_WORKFLOW,
+           'event': 'push', 'head_branch': 'main', 'status': 'completed', 'conclusion': 'success',
+           'repository': {'full_name': driver.REPOSITORY}, 'head_repository': {'full_name': driver.REPOSITORY},
+           **(run_overrides or {})}
+    job = {'name': driver.DEPLOY_SUITE_JOB, 'run_id': 77, 'head_sha': SHA, 'status': 'completed',
+           'conclusion': 'success', **(job_overrides or {})}
+    reads = []
+
+    def read(path):
+        reads.append(path)
+        if '/actions/workflows/postmerge-deploy-suite.yml/runs?' in path:
+            assert f'head_sha={SHA}' in path and 'event=push' in path and 'branch=main' in path
+            return json.dumps({'workflow_runs': [run] if runs is None else runs}).encode()
+        assert path.endswith('/actions/runs/77/attempts/2/jobs?per_page=100')
+        return json.dumps({'jobs': [job]}).encode()
+    return read, reads
+
+
+@pytest.mark.parametrize('run_overrides,job_overrides,expected', [
+    ({}, {}, 'passed'),
+    ({'status': 'in_progress', 'conclusion': None}, {}, 'pending'),
+    ({'conclusion': 'failure'}, {}, 'failed'),
+    ({}, {'conclusion': 'failure'}, 'failed'),
+    ({}, {'name': 'Deploy suite shard 0'}, 'failed'),
+    ({}, {'head_sha': 'c' * 40}, 'failed'),
+    ({'path': '.github/workflows/other.yml'}, {}, 'missing'),
+    ({'head_sha': 'c' * 40}, {}, 'missing'),
+    ({'event': 'workflow_dispatch'}, {}, 'missing'),
+    ({'head_repository': {'full_name': 'fork/agentic-pkm-mvp'}}, {}, 'missing'),
+], ids=['passed', 'pending', 'run-failed', 'verdict-failed', 'verdict-absent', 'verdict-foreign-sha',
+        'foreign-workflow', 'foreign-sha', 'dispatch-event', 'fork'])
+def test_deploy_suite_state_binds_the_exact_sha_and_verdict_job(run_overrides, job_overrides, expected):
+    read, _ = _suite_reader(run_overrides, job_overrides)
+    candidate = driver.Candidate(SHA, DIGEST, 123, 1, 456)
+    assert _REAL_DEPLOY_SUITE_STATE(candidate, read=read) == expected
+
+
+def test_deploy_suite_state_refuses_ambiguous_runs():
+    run = {'id': 77, 'run_attempt': 1, 'head_sha': SHA, 'path': driver.DEPLOY_SUITE_WORKFLOW,
+           'event': 'push', 'head_branch': 'main', 'status': 'completed', 'conclusion': 'success',
+           'repository': {'full_name': driver.REPOSITORY}, 'head_repository': {'full_name': driver.REPOSITORY}}
+    read, _ = _suite_reader(runs=[run, {**run, 'id': 78}])
+    assert _REAL_DEPLOY_SUITE_STATE(driver.Candidate(SHA, DIGEST, 123, 1, 456), read=read) == 'failed'
+
+
+@pytest.mark.parametrize('states,expected,host_runs', [
+    (['passed'], dict(HEAVY_PASSED), 1),
+    (['failed'], {'result': 'refused', 'reason': 'deploy_suite_failed'}, 0),
+    (['pending', 'pending', 'passed'], dict(HEAVY_PASSED), 1),
+    (['missing', 'failed'], {'result': 'refused', 'reason': 'deploy_suite_failed'}, 0),
+    (['pending'] * 10, {'result': 'refused', 'reason': 'deploy_suite_pending'}, 0),
+    (['missing'] * 10, {'result': 'refused', 'reason': 'deploy_suite_missing'}, 0),
+    ([RuntimeError('github')] * 10, {'result': 'refused', 'reason': 'deploy_suite_unreadable'}, 0),
+], ids=['passed', 'failed', 'pending-then-passed', 'missing-then-failed', 'never-finishes', 'never-starts',
+        'unreadable'])
+def test_heavy_qualification_requires_actions_deploy_suite(states, expected, host_runs):
+    candidate = driver.Candidate(SHA, DIGEST, 123, 1, 456)
+    remaining = list(states)
+    hosts = []
+    now = [0.0]
+
+    def suite(_):
+        state = remaining.pop(0)
+        if isinstance(state, Exception):
+            raise state
+        return state
+
+    def sleep(seconds):
+        now[0] += seconds
+
+    result = driver.qualify_candidate(
+        candidate, suite=suite, host=lambda c: hosts.append(c) or dict(HEAVY_PASSED),
+        sleep=sleep, clock=lambda: now[0], wait=5 * driver.DEPLOY_SUITE_POLL_SECONDS)
+    assert result == expected
+    # The host run happens only after a passing suite, never before or instead.
+    assert len(hosts) == host_runs
+    if result['result'] == 'refused':
+        assert driver._validate_heavy(result) == result
+
+
+@pytest.mark.parametrize('suite_state,expected_calls', [
+    ('passed', ['dev', 'host', 'test']),
+    ('failed', ['dev']),
+])
+def test_poll_default_qualification_needs_the_deploy_suite(tmp_path, monkeypatch, suite_state, expected_calls):
+    # No injected heavy: the production default must consult the Actions suite.
+    candidate = driver.Candidate(SHA, DIGEST, 123, 1, 456)
+    calls = []
+    tmp_path.chmod(0o700)
+    monkeypatch.setattr(driver, 'deploy_suite_state', lambda received: suite_state)
+    monkeypatch.setattr(driver, 'native_heavy', lambda received: calls.append('host') or dict(HEAVY_PASSED))
+
+    def deploy(channel, received):
+        calls.append(channel)
+        return _native_receipt(channel, received)
+
+    options = {'build': lambda: candidate.run_id, 'load': lambda _: candidate,
+               'current_main': lambda: SHA, 'deploy': deploy,
+               'signal': lambda c, o: None, 'alert': lambda evidence: None}
+    assert driver.poll(tmp_path, **options) == 0
+    driver.poll(tmp_path, **options)
+    assert calls == expected_calls
+    stored = json.loads((tmp_path / 'postmerge-dev-test.json').read_text())
+    if suite_state == 'failed':
+        assert stored['heavy']['result'] == 'refused'
+        assert stored['heavy']['reason'] == 'deploy_suite_failed'

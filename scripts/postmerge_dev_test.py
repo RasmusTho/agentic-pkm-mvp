@@ -37,6 +37,12 @@ REPOSITORY = 'RasmusTho/agentic-pkm-mvp'
 IMAGE_REPOSITORY = 'ghcr.io/rasmustho/pkm-app'
 BUILD_WORKFLOW = '.github/workflows/app-image-build.yml'
 BUILD_JOB = 'Build SHA-tagged app image'
+# Host-independent deploy suites run sharded in Actions for the exact SHA
+# (#6815); TEST admission needs this verdict job and the native host heavy.
+DEPLOY_SUITE_WORKFLOW = '.github/workflows/postmerge-deploy-suite.yml'
+DEPLOY_SUITE_JOB = 'Deploy suite verdict'
+DEPLOY_SUITE_WAIT_SECONDS = 3600
+DEPLOY_SUITE_POLL_SECONDS = 60
 _HEAVY_MEMORY_UNCONFIGURED = 'acceptance_memory_policy_unconfigured channel=dev isolation=inactive'
 
 
@@ -393,7 +399,7 @@ def poll(directory: Path, *, build: Callable[[], int] = latest_build,
         if checkpoint and checkpoint['phase'] == 'passed' and checkpoint['channel'] == 'dev':
             candidate = Candidate(**checkpoint['candidate'])
             if checkpoint.get('heavy', {}).get('dispatch') is None:
-                heavy_verdict(path, checkpoint, run=heavy or native_heavy, send=dispatch or dispatch_verdict)
+                heavy_verdict(path, checkpoint, run=heavy or qualify_candidate, send=dispatch or dispatch_verdict)
             report_terminal()
             if checkpoint['heavy']['result'] == 'passed':
                 return deliver(candidate, deploy=deploy or native_deploy, current_main=lambda: candidate.sha,
@@ -658,6 +664,62 @@ def _report_dev_failure(path: Path, checkpoint: dict[str, Any],
         _atomic_checkpoint(path, checkpoint)
     if checkpoint['heavy'].get('dispatch') is None:
         heavy_verdict(path, checkpoint, run=lambda _: checkpoint['heavy'], send=send)
+
+
+def deploy_suite_state(candidate: Candidate, *, read: Callable[[str], bytes] | None = None) -> str:
+    """Return passed, pending, missing or failed for the exact SHA's Actions suite."""
+    read = read or _github
+    runs = json.loads(read(
+        f'repos/{REPOSITORY}/actions/workflows/{DEPLOY_SUITE_WORKFLOW.rsplit("/", 1)[1]}/runs'
+        f'?head_sha={candidate.sha}&event=push&branch=main&per_page=20'))
+    entries = [run for run in runs.get('workflow_runs', [])
+               if run.get('head_sha') == candidate.sha and run.get('path') == DEPLOY_SUITE_WORKFLOW
+               and run.get('event') == 'push' and run.get('head_branch') == 'main'
+               and run.get('repository', {}).get('full_name') == REPOSITORY
+               and run.get('head_repository', {}).get('full_name') == REPOSITORY]
+    if not entries:
+        return 'missing'
+    if len(entries) != 1 or type(entries[0].get('id')) is not int or type(entries[0].get('run_attempt')) is not int:
+        return 'failed'
+    run = entries[0]
+    if run.get('status') != 'completed':
+        return 'pending'
+    if run.get('conclusion') != 'success':
+        return 'failed'
+    jobs = json.loads(read(
+        f'repos/{REPOSITORY}/actions/runs/{run["id"]}/attempts/{run["run_attempt"]}/jobs?per_page=100'))
+    verdicts = [job for job in jobs.get('jobs', []) if job.get('name') == DEPLOY_SUITE_JOB]
+    if (len(verdicts) == 1 and verdicts[0].get('run_id') == run['id']
+            and verdicts[0].get('head_sha') == candidate.sha
+            and verdicts[0].get('status') == 'completed' and verdicts[0].get('conclusion') == 'success'):
+        return 'passed'
+    return 'failed'
+
+
+def qualify_candidate(candidate: Candidate, *,
+                      suite: Callable[[Candidate], str] | None = None,
+                      host: Callable[[Candidate], dict[str, Any]] | None = None,
+                      sleep: Callable[[float], None] = time.sleep,
+                      clock: Callable[[], float] = time.monotonic,
+                      wait: float = DEPLOY_SUITE_WAIT_SECONDS) -> dict[str, Any]:
+    """TEST needs both verdicts: the Actions deploy suite first, then the host heavy.
+
+    A failed suite refuses without spending the host run. A missing, pending or
+    unreadable suite is awaited within a fixed bound, then refused; never green.
+    """
+    deadline = clock() + wait
+    while True:
+        try:
+            state = (suite or deploy_suite_state)(candidate)
+        except Exception:
+            state = 'unreadable'
+        if state == 'passed':
+            return (host or native_heavy)(candidate)
+        if state == 'failed':
+            return {'result': 'refused', 'reason': 'deploy_suite_failed'}
+        if clock() >= deadline:
+            return {'result': 'refused', 'reason': 'deploy_suite_' + state}
+        sleep(DEPLOY_SUITE_POLL_SECONDS)
 
 
 def native_heavy(candidate: Candidate) -> dict[str, Any]:

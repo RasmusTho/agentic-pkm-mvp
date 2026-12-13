@@ -21,6 +21,7 @@ from app.ops.heavy_acceptance_runner import HeavyAcceptanceRunner
 SHA = "a" * 40
 DIGEST = "sha256:" + "b" * 64
 OPERATION = str(uuid4())
+FOREIGN_OPERATION = "6a1b0d6e-8f0c-4b1e-9d1a-3c5e7f9b2d40"
 ROOT = Path(__file__).resolve().parents[2]
 SELECTOR_NAME = "select_pr_tests" + ".py"
 SELECTOR_MARKER = (
@@ -61,10 +62,13 @@ def _partition_tree(tmp_path, file_count=6):
     for helper in ("plan_full_suite_node_shards.py", "run_scoped_test_partitions.py"):
         shutil.copy2(ROOT / "scripts" / helper, work / "scripts" / helper)
     (work / "tox.ini").write_text("[pytest]\nmarkers =\n    pg: pg\n")
-    (work / "tests" / "deploy" / "test_deploy_channel_script.py").write_text(
+    (work / "tests" / "deploy" / "test_host_pair.py").write_text(
         "def test_rollback_dry_run_without_sha_parses_flag_and_skips_writes(): pass\n"
         "def test_rollback_with_explicit_sha_still_allows_flags(): pass\n"
     )
+    # The Actions deploy suite exists in the tree but never runs on the host.
+    for path in heavy.ACTIONS_DEPLOY_SUITE:
+        (work / path).write_text("def test_actions_only(): raise AssertionError('ran on host')\n")
     for index in range(file_count - 1):
         (work / "tests" / "deploy" / f"test_extra_{index}.py").write_text(
             f"def test_extra_{index}(): pass\n"
@@ -139,7 +143,7 @@ def test_heavy_profile_partitions_deploy_nodes_exactly_once_with_shared_groups(t
     assert (
         sum(
             any(
-                target.split("::", 1)[0] == "tests/deploy/test_deploy_channel_script.py"
+                target.split("::", 1)[0] == "tests/deploy/test_host_pair.py"
                 for target in partition
             )
             for partition in partitions
@@ -325,7 +329,7 @@ def test_heavy_profile_aggregates_pass_and_xfail_only_partitions(
     tmp_path, monkeypatch, reported_status
 ):
     work = _partition_tree(tmp_path, file_count=1)
-    (work / "tests" / "deploy" / "test_deploy_channel_script.py").unlink()
+    (work / "tests" / "deploy" / "test_host_pair.py").unlink()
     (work / "tests" / "deploy" / "test_pass_partition.py").write_text(
         "def test_pass(): pass\n"
     )
@@ -372,7 +376,7 @@ def test_heavy_profile_enforces_deadline_watchdog_and_owned_child_cleanup(
     tmp_path, monkeypatch, entrypoint
 ):
     work = _partition_tree(tmp_path, file_count=1)
-    (work / "tests" / "deploy" / "test_deploy_channel_script.py").unlink()
+    (work / "tests" / "deploy" / "test_host_pair.py").unlink()
     slow = (
         "import time\ntime.sleep(30)\ndef test_slow(): pass\n"
         if entrypoint == "collection"
@@ -419,7 +423,7 @@ def test_heavy_profile_cleans_exited_leader_and_descendant_when_peer_times_out(
     tmp_path, monkeypatch
 ):
     work = _partition_tree(tmp_path, file_count=1)
-    (work / "tests" / "deploy" / "test_deploy_channel_script.py").unlink()
+    (work / "tests" / "deploy" / "test_host_pair.py").unlink()
     descendant_pid = tmp_path / "descendant.pid"
     peer_started = tmp_path / "peer.pid"
     (work / "tests" / "deploy" / "test_exited.py").write_text(
@@ -497,7 +501,7 @@ def test_heavy_profile_cleans_descendant_after_nominal_success(
     tmp_path, monkeypatch, during_collection
 ):
     work = _partition_tree(tmp_path, file_count=1)
-    (work / "tests" / "deploy" / "test_deploy_channel_script.py").unlink()
+    (work / "tests" / "deploy" / "test_host_pair.py").unlink()
     descendant_pid = tmp_path / "nominal-descendant.pid"
     test_file = work / "tests" / "deploy" / "test_nominal.py"
     test_file.write_text(
@@ -553,7 +557,7 @@ def test_heavy_profile_cleans_descendant_after_nominal_success(
 
 def test_heavy_profile_cleans_all_owned_groups_after_cleanup_unknown(tmp_path, monkeypatch):
     work = _partition_tree(tmp_path, file_count=1)
-    (work / "tests" / "deploy" / "test_deploy_channel_script.py").unlink()
+    (work / "tests" / "deploy" / "test_host_pair.py").unlink()
     descendant_pid = tmp_path / "unknown-descendant.pid"
     (work / "tests" / "deploy" / "test_first_owned.py").write_text(
         _leaky_test_source(descendant_pid)
@@ -1100,6 +1104,11 @@ def _runner(tmp_path, monkeypatch, output, *, channel="test", memory_limit=None,
     for path in (docker, compose):
         path.write_text("")
     monkeypatch.setattr(runner_module, "host_docker_cli", lambda: (docker, compose))
+    # Only root may chown; record the hand-over instead of performing it.
+    fake.handed_over = []
+    monkeypatch.setattr(
+        runner_module, "_hand_over", lambda work, uid: fake.handed_over.append((work, uid))
+    )
     return HeavyAcceptanceRunner(
         tmp_path / "repo",
         journal,
@@ -1135,12 +1144,74 @@ def test_runner_isolates_candidate_and_cleans_owned_resources(tmp_path, monkeypa
     assert fake.container is None and not runner.directory.exists()
 
 
+def test_runner_container_is_unprivileged_with_exec_tmp(tmp_path, monkeypatch):
+    output = heavy.RESULT_PREFIX + json.dumps(_summary()) + "\n"
+    runner, fake = _runner(tmp_path, monkeypatch, output)
+    assert runner.verify()["result"] == "passed"
+    create = fake.created
+    # Non-root: tests take the same code paths as CI, never root-only branches.
+    assert create[create.index("--user") + 1] == "65534:65534" == runner_module.TEST_USER
+    assert "0:0" not in create
+    # Scripts written under tmp_path must be executable.
+    tmpfs = create[create.index("--tmpfs") + 1].split(":", 1)
+    assert tmpfs[0] == "/tmp" and "exec" in tmpfs[1].split(",")
+    assert "noexec" not in tmpfs[1].split(",")
+    assert [(work.name, uid) for work, uid in fake.handed_over] == [("work", 65534)]
+    # Bytecode is cached on the tmpfs instead of recompiled by every child.
+    env = {item.split("=", 1)[0]: item.split("=", 1)[1] for item in create if "=" in item and item.split("=", 1)[0].isupper()}
+    assert env["PYTHONPYCACHEPREFIX"] == "/tmp/pycache" and "PYTHONDONTWRITEBYTECODE" not in env
+
+
+def test_hand_over_changes_owner_without_following_links(tmp_path, monkeypatch):
+    work = tmp_path / "work"
+    (work / "pkg").mkdir(parents=True)
+    (work / "pkg" / "module.py").write_text("")
+    outside = tmp_path / "outside"
+    outside.write_text("")
+    (work / "link").symlink_to(outside)
+    calls = []
+    monkeypatch.setattr(runner_module.os, "lchown", lambda path, uid, gid: calls.append((str(path), uid, gid)))
+    runner_module._hand_over(work, 65534)
+    owned = {Path(path).relative_to(work).as_posix() for path, _, _ in calls}
+    assert owned == {".", "pkg", "pkg/module.py", "link"}
+    assert all(uid == gid == 65534 for _, uid, gid in calls)
+
+
+def test_worker_watchdog_fails_one_test_without_ending_the_partition():
+    arguments = heavy.pytest_arguments("not pg", ["tests/deploy"])
+    assert "--timeout=120" in arguments
+    # The signal method fails only the timed-out test; the thread method
+    # would end the worker and discard the partition's evidence.
+    assert "--timeout-method=signal" in arguments
+    assert "--timeout-method=thread" not in arguments
+
+
+def test_host_selection_excludes_actions_deploy_suite(tmp_path):
+    work = _partition_tree(tmp_path)
+    deadline = time.monotonic() + 60
+    nodes = heavy._collect_nodes(work, SELECTOR_MARKER, "tests/deploy", deadline)
+    assert nodes and not any(
+        node.split("::", 1)[0] in heavy.ACTIONS_DEPLOY_SUITE for node in nodes
+    )
+    partitions = heavy._partition_targets(work, SELECTOR_MARKER, ("tests/deploy",), nodes, deadline)
+    planned = [target for partition in partitions for target in partition]
+    assert not any(target.split("::", 1)[0] in heavy.ACTIONS_DEPLOY_SUITE for target in planned)
+    # Every other deploy file stays on the host exactly once.
+    files = sorted(path.relative_to(work).as_posix() for path in (work / "tests" / "deploy").glob("test_*.py"))
+    host = [path for path in files if path not in heavy.ACTIONS_DEPLOY_SUITE]
+    assert sorted({target.split("::", 1)[0] for target in planned}) == host
+    assert set(heavy.ACTIONS_DEPLOY_SUITE) <= set(files)
+    with pytest.raises(heavy.HeavyAcceptanceError, match="heavy_selection_empty"):
+        heavy.host_nodes(tuple(path + "::test_x" for path in heavy.ACTIONS_DEPLOY_SUITE))
+
+
 @pytest.mark.parametrize(
     "output",
     [
         "",
         heavy.RESULT_PREFIX + "refused\n",
-        heavy.RESULT_PREFIX + json.dumps(_summary(operation_id=str(uuid4()))) + "\n",
+        # A fixed foreign identity keeps the parametrized node ID stable.
+        heavy.RESULT_PREFIX + json.dumps(_summary(operation_id=FOREIGN_OPERATION)) + "\n",
     ],
 )
 def test_runner_refuses_missing_or_foreign_evidence(tmp_path, monkeypatch, output):
@@ -1240,3 +1311,29 @@ def test_launcher_admits_qualify_heavy(monkeypatch):
         monkeypatch.setattr(launcher.sys, "argv", ["yggdrasil-bws-deploy", *argv])
         assert launcher.run() == 78  # the config read is refused in this sandbox either way
         assert bool(opened) is admitted, argv
+
+
+def test_worker_exits_after_its_result_despite_a_lingering_thread(tmp_path):
+    """A timed-out test may leave a non-daemon thread; the worker must still end."""
+    work = _partition_tree(tmp_path, file_count=1)
+    (work / "tests" / "deploy" / "test_lingering.py").write_text(
+        "import threading\n"
+        "def test_leaves_thread():\n"
+        "    threading.Thread(target=threading.Event().wait).start()\n"
+    )
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(json.dumps({**_expected(), "marker": SELECTOR_MARKER}))
+    targets = tmp_path / "targets"
+    targets.write_text("tests/deploy/test_lingering.py\n")
+    result = tmp_path / "worker.json"
+    started = time.monotonic()
+    completed = subprocess.run(
+        [sys.executable, "-m", "app.ops.heavy_acceptance", "--manifest", str(manifest),
+         "--worker-targets-file", str(targets), "--worker-result-file", str(result)],
+        cwd=work, env={**os.environ, "PYTHONPATH": str(ROOT)},
+        capture_output=True, text=True, timeout=120,
+    )
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    assert time.monotonic() - started < 100
+    payload = json.loads(result.read_text())
+    assert payload["passed_nodes"] == ["tests/deploy/test_lingering.py::test_leaves_thread"]

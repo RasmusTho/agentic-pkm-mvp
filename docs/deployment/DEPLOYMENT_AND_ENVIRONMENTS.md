@@ -1110,6 +1110,42 @@ that exact candidate's test deployment. A red/refused result holds this candidat
 later admitted builds proceed to dev. A terminal dev deployment failure dispatches a persisted,
 one-time `refused` verdict with reason `dev_deploy_failed`.
 
+Heavy qualification is split between two places (#6815, owner decision 2026-12-12). The full
+`tests/deploy` set (about 1900 nodes) does not fit the 3600 s host profile on the DEV guest.
+
+- **Actions, sharded:** `tests/deploy/test_deploy_channel_script.py` and
+  `tests/deploy/test_postmerge_dev_test.py` are host-independent script and controller suites.
+  `test_ssh_deploy_transport.py`, `test_postmerge_heavy_acceptance.py` and
+  `test_postgres_deploy_authority_metadata.py` join them (owner decision 2026-12-13): their
+  built-in budgets (0.15 s to 10 s) failed on the loaded 4-core DEV guest with four partitions
+  but pass on Actions. The budgets were not raised.
+  `test_postgres_deploy_principal_cutover.py` (its boundary runs the real deploy shell under a
+  30 s limit) and `test_deploy_channel.py` (one case calls `make`, which the candidate image does
+  not ship) join them too (owner decision 2026-12-13). No limit, image content or skip rule changed.
+  `.github/workflows/postmerge-deploy-suite.yml` runs them on every push to `main` for that exact
+  SHA. It collects once, runs six fixed shards with the same marker and the same 120 s per-test
+  watchdog, and finishes with a `Deploy suite verdict` job (`scripts/postmerge_deploy_suite.py`).
+  That job passes only when every collected node ran exactly once in its planned shard, with no
+  failure and no docker-skip. The shards receive no deployment credentials.
+- **Host, `postmerge-heavy.v2`:** `qualify-heavy dev` runs the rest of `tests/deploy`
+  (`app.ops.heavy_acceptance.ACTIONS_DEPLOY_SUITE` is excluded, and every other file is covered
+  exactly once). The container runs as the image's unprivileged `nobody` user (65534) on a disposable
+  checkout owned by that user. It has an exec-capable `/tmp` tmpfs, so scripts written under
+  `tmp_path` run as they do in CI. It uses `--timeout-method=signal`, so a test that exceeds 120 s
+  fails on its own instead of ending its partition and discarding that partition's evidence.
+  The image ships no bytecode, so the container sets `PYTHONPYCACHEPREFIX=/tmp/pycache`. Without
+  it, each Python child started by the deploy-script tests recompiled the standard library and the
+  dependencies, which measured about 5x slower on DEV.
+
+The controller's heavy step (`scripts/postmerge_dev_test.py :: qualify_candidate`) first requires
+the `Deploy suite verdict` job of the single push run for the candidate's exact SHA. A failed run
+refuses at once (`deploy_suite_failed`). A missing, pending or unreadable run is polled for at most
+`DEPLOY_SUITE_WAIT_SECONDS` and then refused. Only after the suite passes does the host profile run.
+TEST therefore needs both results green, and either refusal holds the candidate without replay.
+The PG acceptance profile and its `SELECTION_HASH` are unchanged by this split (#6806, #6813).
+Activation needs both the DEV deploy root and the Mac controller tooling at a SHA that contains the
+split, because the controller accepts only the host receipt for `PROFILE_VERSION`.
+
 The DEV/TEST native heavy and PG acceptance runners support an optional per-channel memory policy
 at `/etc/yggdrasil/bws-deploy/<channel>.acceptance-memory.json`. A missing file preserves existing
 execution and emits `acceptance_memory_policy_unconfigured ... isolation=inactive`; no numeric
