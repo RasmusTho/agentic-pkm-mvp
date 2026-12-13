@@ -1689,19 +1689,28 @@ command so it can only ever list dumps:
 command="$HOME/bin/prod-backup-list.sh",no-port-forwarding,no-agent-forwarding,no-X11-forwarding,no-pty ssh-ed25519 AAAA... prod-backup-list
 ```
 
-Until that is done the watcher sends **one** alert saying it cannot see the dump volume
-and naming the fix, then suppresses. The status-file checks keep working meanwhile, so a
-failed or non-firing backup is still caught. Verify the hop with:
+Until that is done the watcher alerts that it cannot see the dump volume and names the
+fix. The status-file checks keep working meanwhile: a failed or non-firing backup changes
+the failure set and alerts again, and the standing alert repeats daily. Verify the hop with:
 
 ```bash
 ssh -F /dev/null -i ~/.ssh/id_ed25519_prod_backup_list -o IdentitiesOnly=yes -o BatchMode=yes localhost
 # → one "<epoch-mtime> <path>" line per dump, or MISSING / DENIED / EMPTY
 ```
 
-**Transition / recovery guarantee:** identical to the prod probe — one alert on entering
-a bad state, suppressed while it persists, one recovery signal on the first healthy run,
-then re-armed for a later distinct failure. A failed push does *not* record the state, so
-a channel outage retries on the next run instead of swallowing the alert. The state
+**Transition / recovery guarantee:** one alert on entering a bad state, one recovery
+signal on the first healthy run, then re-armed for a later distinct failure. While the bad
+state persists the watcher stays quiet except in two cases:
+
+- **The failure set changes** without an intervening recovery — a new failure appears or
+  one clears. Failures are compared with numbers masked, so a growing age (`40.1h old` →
+  `41.1h old`) is the same failure. This closes the #6786 gap: a standing "cannot see the
+  dump volume" alert suppressed 40 days of `FAIL` lines as duplicates.
+- **A standing failure is repeated** once `PROD_BACKUP_PROBE_REMIND_HOURS` (default `24`)
+  have passed since the last *delivered* alert.
+
+A failed push does *not* record the state, so a channel outage retries on the next run
+instead of swallowing the alert or resetting the reminder clock. The state
 marker (`PROD_BACKUP_PROBE_STATE_FILE`, default
 `/tmp/yggdrasil-prod-backup-probe.state`) is rebuildable; delete it to re-arm manually.
 
