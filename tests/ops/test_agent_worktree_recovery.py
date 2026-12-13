@@ -41,6 +41,8 @@ def retained(tmp_path: Path, monkeypatch):
         if key.startswith("GIT_CONFIG_"):
             monkeypatch.delenv(key)
     monkeypatch.setattr(agent_worktree, "_recovery_snapshot_identity", lambda *_: "fixture-snapshot")
+    monkeypatch.setattr(agent_worktree, "_recovery_system_configs",
+                        lambda *_: (home / "xcode-gitconfig", home / "system-gitconfig"))
     repo = tmp_path / "repo"
     repo.mkdir()
     _git(repo, "init", "--initial-branch=main")
@@ -69,7 +71,7 @@ def _report(retained, **overrides):
     return agent_worktree.recovery_report(repo, **arguments)
 
 
-def _cli(retained, *, snapshot_root=None, attest_fixture=True, audit_candidate_writes=False):
+def _cli(retained, *, snapshot_root=None, attest_fixture=True, audit_candidate_writes=False, global_args=()):
     repo, worktree, registration, head = retained
     script = str(SOURCE / "scripts/agent_worktree.py")
     command = [sys.executable, "-B", script]
@@ -81,8 +83,13 @@ import sys
 from pathlib import Path
 sys.path.insert(0, sys.argv.pop(1))
 audit_root = sys.argv.pop(1)
+config_home = Path(sys.argv.pop(1))
 from scripts import agent_worktree
 agent_worktree._recovery_snapshot_identity = lambda *_: "fixture-snapshot"
+agent_worktree._recovery_system_configs = lambda *_: (config_home / "xcode-gitconfig", config_home / "system-gitconfig")
+def reject_live_resolution(_path):
+    raise AssertionError("recovery attempted live path canonicalization")
+agent_worktree._canonical = reject_live_resolution
 if audit_root:
     def reject_candidate_writes(event, values):
         if event == "open" and values[2] & (os.O_WRONLY | os.O_RDWR | os.O_CREAT):
@@ -91,9 +98,9 @@ if audit_root:
                 raise AssertionError("attempted write in the original worktree")
     sys.addaudithook(reject_candidate_writes)
 raise SystemExit(agent_worktree.main())
-""", str(SOURCE), str(worktree) if audit_candidate_writes else ""]
+""", str(SOURCE), str(worktree) if audit_candidate_writes else "", str(repo.parent / "home")]
     return subprocess.run(
-        [*command, "--cwd", str(repo),
+        [*command, "--cwd", str(repo), *global_args,
          "recovery-report", "--worktree", str(worktree), "--owner", OWNER, "--branch", BRANCH,
          "--generation", registration["generation"], "--expected-head", head,
          "--snapshot-root", str(snapshot_root or _fixture_mount(repo))],
@@ -286,6 +293,82 @@ def test_recovery_cli_refuses_invalid_candidate_object_types(retained, invalid):
     assert "Git object is missing or has the wrong type" in json.loads(result.stdout)["error"]
 
 
+def test_recovery_bounds_commit_before_materializing_metadata(retained, tmp_path, monkeypatch):
+    repo, worktree, registration, _head = retained
+    message = tmp_path / "commit-message"
+    message.write_text("x" * 32768)
+    _git(worktree, "commit", "--allow-empty", "-F", str(message))
+    head = _git(worktree, "rev-parse", "HEAD")
+    monkeypatch.setattr(agent_worktree, "RECOVERY_MAX_GIT_BYTES", 8192)
+    original_git = agent_worktree._recovery_git
+
+    def metadata_only(path, *args, **kwargs):
+        assert args != ("cat-file", "--batch"), "oversized commit was materialized"
+        return original_git(path, *args, **kwargs)
+
+    monkeypatch.setattr(agent_worktree, "_recovery_git", metadata_only)
+    with pytest.raises(agent_worktree.WorktreeLifecycleError, match="commit or tree exceeds"):
+        _report((repo, worktree, registration, head))
+
+
+def test_recovery_bounds_packed_delta_bases_before_materialization():
+    target, base, loose = "a" * 40, "b" * 40, "0" * 40
+
+    def metadata_only(*args, input_data):
+        assert args[1].startswith("--batch-check")
+        if input_data == (target + "\n").encode():
+            return f"{target} tree 12 {base}\n".encode()
+        assert input_data == (base + "\n").encode()
+        return f"{base} tree 1024 {loose}\n".encode()
+
+    with pytest.raises(agent_worktree.WorktreeLifecycleError, match="commit or tree exceeds"):
+        agent_worktree._recovery_object_sizes(metadata_only, {target}, b"tree", 512)
+
+
+def test_recovery_bounds_repeated_logical_delta_bases():
+    first, second = "a" * 40, "b" * 40
+
+    def metadata_only(*_args, input_data):
+        if input_data == (first + "\n").encode():
+            return f"{first} tree 24 {second}\n".encode()
+        assert input_data == (second + "\n").encode()
+        return f"{second} tree 32 {first}\n".encode()
+
+    assert agent_worktree._recovery_object_sizes(metadata_only, {first}, b"tree", 128) == (
+        {first: 24}, 72,
+    )
+
+
+def test_recovery_cli_observes_packed_candidate_metadata(retained):
+    repo, _worktree, _registration, head = retained
+    _git(repo, "repack", "-ad")
+    assert list((repo / ".git/objects/pack").glob("*.pack"))
+    result = _cli(retained)
+    assert result.returncode == 0, result.stdout + result.stderr
+    candidate = json.loads(result.stdout)["candidate"]
+    assert candidate["head"] == head
+    assert candidate["clean"]
+
+
+@pytest.mark.parametrize("stage_mode, physical_mode, is_dirty", [(0o755, 0o655, True), (0o644, 0o654, False)])
+def test_recovery_matches_git_owner_execute_mode(retained, stage_mode, physical_mode, is_dirty):
+    repo, worktree, registration, _head = retained
+    data = worktree / "directory/data"
+    data.parent.mkdir()
+    data.write_bytes(b"fixture")
+    data.chmod(stage_mode)
+    _git(repo, "config", "core.filemode", "true")
+    _git(worktree, "add", "directory")
+    _git(worktree, "commit", "-m", "Build nested tree fixture")
+    head = _git(worktree, "rev-parse", "HEAD")
+    data.chmod(physical_mode)
+    assert bool(_git(worktree, "status", "--porcelain", "--", "directory/data")) is is_dirty
+    candidate = _report((repo, worktree, registration, head))["candidate"]
+    assert candidate["clean"] is not is_dirty
+    if is_dirty:
+        assert candidate["files"][0]["mode"] == physical_mode
+
+
 @pytest.mark.parametrize("flag", ["--assume-unchanged", "--skip-worktree"])
 def test_recovery_cli_refuses_hidden_index_changes(retained, flag):
     _repo, worktree, _registration, _head = retained
@@ -399,11 +482,16 @@ def test_recovery_parses_each_ignore_file_like_git(retained, tmp_path, monkeypat
     assert all(entry["path"] != "private-bom" for entry in _report(retained)["candidate"]["files"])
 
 
-def test_recovery_does_not_activate_stale_worktree_config_from_global_config(retained, tmp_path, monkeypatch):
+@pytest.mark.parametrize("source", ["global", "unversioned-repository"])
+def test_recovery_does_not_activate_stale_worktree_config(retained, tmp_path, monkeypatch, source):
     repo, worktree, _registration, _head = retained
     global_rules = tmp_path / "ignore-global"
     global_rules.write_text("private-global\n")
-    _git(repo, "config", "--global", "extensions.worktreeConfig", "true")
+    if source == "global":
+        _git(repo, "config", "--global", "extensions.worktreeConfig", "true")
+    else:
+        _git(repo, "config", "extensions.worktreeConfig", "true")
+        _git(repo, "config", "--unset", "core.repositoryformatversion")
     _git(repo, "config", "--global", "core.excludesfile", str(global_rules))
     harmless_rules = tmp_path / "ignore-empty"
     harmless_rules.write_text("")
@@ -420,6 +508,43 @@ def test_recovery_does_not_activate_stale_worktree_config_from_global_config(ret
 
     monkeypatch.setattr(agent_worktree.os, "open", reject_private_read)
     assert _report(retained)["candidate"]["files"] == []
+
+
+def test_recovery_refuses_parent_path_in_relative_excludes_before_reading(retained, tmp_path, monkeypatch):
+    repo, worktree, _registration, _head = retained
+    ancestor = tmp_path / "external"
+    nested = ancestor / "more/nested"
+    nested.mkdir(parents=True)
+    (ancestor / "rules").write_text("private-relative\n")
+    (tmp_path / "rules").write_text("")
+    (worktree / "control-link").symlink_to(nested)
+    _git(repo, "config", "core.excludesfile", "control-link/../../rules")
+    (worktree / "private-relative").write_text("fixture private data")
+    assert _git(worktree, "check-ignore", "private-relative") == "private-relative"
+
+    original_open = os.open
+
+    def reject_private_read(path, *args, **kwargs):
+        assert os.fspath(path) != "private-relative"
+        return original_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(agent_worktree.os, "open", reject_private_read)
+    with pytest.raises(agent_worktree.WorktreeLifecycleError, match="absolute configured"):
+        _report(retained)
+
+
+def test_recovery_expands_own_home_excludes_like_git(retained):
+    repo, worktree, _registration, _head = retained
+    rules = Path(os.environ["HOME"]) / "rules"
+    rules.write_text("private-home\n")
+    (worktree / "private-home").write_text("fixture private data")
+    _git(repo, "config", "core.excludesfile", "~//rules")
+    assert _git(worktree, "check-ignore", "private-home") == "private-home"
+    assert _report(retained)["candidate"]["files"] == []
+
+    _git(repo, "config", "core.excludesfile", f"{rules}/.")
+    with pytest.raises(agent_worktree.WorktreeLifecycleError, match="unsupported path components"):
+        _report(retained)
 
 
 @pytest.mark.parametrize("case", ["untracked-policy", "nested-policy", "case-policy", "policy-symlink",
@@ -610,6 +735,14 @@ def test_recovery_cli_refuses_unverified_snapshot_before_inventory(retained):
     assert "verified read-only APFS snapshot" in json.loads(result.stdout)["error"]
 
 
+@pytest.mark.parametrize("option", ["--registry-file", "--lease-file"])
+def test_recovery_cli_refuses_other_state_paths_without_live_resolution(retained, option):
+    repo, _worktree, _registration, _head = retained
+    result = _cli(retained, global_args=(option, str(repo / "external-state")))
+    assert result.returncode == 1
+    assert "uses only the existing repository registry" in json.loads(result.stdout)["error"]
+
+
 @pytest.mark.parametrize("source", ["git-directory", "global-excludes"])
 def test_recovery_refuses_physical_candidate_aliases_for_control_files(retained, monkeypatch, source):
     repo, worktree, _registration, _head = retained
@@ -676,12 +809,6 @@ def test_recovery_reads_only_the_attested_snapshot_tree(retained, tmp_path, monk
         destination = snapshot / path.relative_to("/")
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copytree(path, destination)
-    system_config = subprocess.check_output(
-        ["/usr/bin/git", "config", "--system", "--edit"],
-        env={"PATH": os.defpath, "GIT_CONFIG_NOSYSTEM": "1", "GIT_EDITOR": "printf '%s\\n'"},
-        text=True,
-    ).rstrip("\n")
-    (snapshot / Path(system_config).parent.relative_to("/")).mkdir(parents=True, exist_ok=True)
     (worktree / "selected-file").write_bytes(b"different live file")
     (repo / ".git/info/exclude").write_text("selected-file\n")
     (worktree / ".gitignore").write_text("selected-file\n")
@@ -768,20 +895,45 @@ def test_recovery_cli_does_not_emit_git_traces(retained, monkeypatch, tmp_path):
     assert not trap.exists()
 
 
-def test_git_system_path_probe_does_not_open_or_edit_config(tmp_path):
-    config = tmp_path / "system-config"
-    ignored = tmp_path / "ignored-fifo"
-    os.mkfifo(ignored)
-    contents = f"[include]\n path = {ignored}\n".encode()
-    config.write_bytes(contents)
-    env = {"PATH": os.defpath, "HOME": str(tmp_path), "LC_ALL": "C",
-           "GIT_CONFIG_SYSTEM": str(config), "GIT_CONFIG_NOSYSTEM": "1",
-           "GIT_CONFIG_GLOBAL": os.devnull, "GIT_EDITOR": "printf '%s\\n'"}
-    result = subprocess.run(["git", "config", "--system", "--edit"], cwd=tmp_path,
-                            env=env, capture_output=True, timeout=5)
-    assert result.returncode == 0, result.stderr
-    assert result.stdout == os.fsencode(config) + b"\n"
-    assert config.read_bytes() == contents
+def test_recovery_uses_lexical_apple_system_config_paths(tmp_path, monkeypatch):
+    prefix = tmp_path / "toolchain/usr"
+    monkeypatch.setattr(agent_worktree.sys, "platform", "darwin")
+
+    def exec_path_only(_worktree, *args, **_kwargs):
+        assert args == ("--exec-path",)
+        return os.fsencode(prefix / "libexec/git-core") + b"\n"
+
+    monkeypatch.setattr(agent_worktree, "_recovery_git", exec_path_only)
+    assert agent_worktree._recovery_system_configs(tmp_path, tmp_path, 0) == (
+        prefix / "share/git-core/gitconfig", Path("/private/etc/gitconfig"),
+    )
+
+
+def test_recovery_replays_snapshot_platform_configs_and_disables_live_git_system_config(
+    retained, tmp_path, monkeypatch,
+):
+    _repo, worktree, _registration, _head = retained
+    home = Path(os.environ["HOME"])
+    xcode_policy = tmp_path / "xcode-rules"
+    xcode_policy.write_text("xcode-hidden\n")
+    (home / "xcode-gitconfig").write_text(f"[core]\nexcludesFile = {xcode_policy}\n")
+    (worktree / "xcode-hidden").write_text("fixture private data")
+    (worktree / "system-hidden").write_text("fixture private data")
+    original_popen = subprocess.Popen
+
+    def no_live_system_config(*args, **kwargs):
+        assert kwargs["env"]["GIT_CONFIG_NOSYSTEM"] == "1"
+        return original_popen(*args, **kwargs)
+
+    monkeypatch.setattr(agent_worktree.subprocess, "Popen", no_live_system_config)
+    observed = _report(retained)["candidate"]["files"]
+    assert [entry["path"] for entry in observed] == ["system-hidden"]
+
+    system_policy = tmp_path / "system-rules"
+    system_policy.write_text("system-hidden\n")
+    (home / "system-gitconfig").write_text(f"[core]\nexcludesFile = {system_policy}\n")
+    observed = _report(retained)["candidate"]["files"]
+    assert [entry["path"] for entry in observed] == ["xcode-hidden"]
 
 
 def test_recovery_never_executes_git_from_candidate_path(retained, tmp_path, monkeypatch):
@@ -834,8 +986,10 @@ def test_recovery_never_asks_git_to_read_blobs_before_refusal(retained, monkeypa
     original = agent_worktree._recovery_git
 
     def metadata_only(path, *args, **kwargs):
-        assert args[0] in {"config", "ls-files", "ls-tree"} or (
-            args[:2] == ("cat-file", "--batch-check=%(objectname) %(objecttype)")
+        assert args[0] in {"config", "ls-files"} or (
+            args[0] == "cat-file" and args[1] in {
+                "--batch-check=%(objectname) %(objecttype) %(objectsize) %(deltabase)", "--batch",
+            }
         ), "Git must not compare or read candidate blob contents"
         return original(path, *args, **kwargs)
 
