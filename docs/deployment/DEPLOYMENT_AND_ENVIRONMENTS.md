@@ -784,7 +784,7 @@ retains the existing host-controller and VM channel locks, supervised worker, re
 health/readiness/version, fleet and browser UI gates. Before `committed`, the native worker enters
 `verifying` and runs `app.ops.pg_acceptance` with the retained acceptance selection transferred
 from the GitHub PG job. Required selector absence, skip/xfail, assertion failure, unavailable
-dependency, per-test 120-second timeout or the finite 60-minute native aggregate deadline prevents acceptance.
+dependency, per-test 120-second timeout or the finite 90-minute native aggregate deadline prevents acceptance.
 The aggregate budget is owned by the shared profile and included in its selection hash; there is
 no per-host override. A trusted Docker attach timeout emits only the fixed
 `profile_deadline_exceeded` native journal signal before owned cleanup, without raw command,
@@ -858,7 +858,10 @@ an image binding before pull, and a pull-completion companion only after a verif
 Recovery can close a source installation before backup when its exact intent and absence of a
 channel owner are proved, while retaining the image evidence. A `source_pull_unresolved` refusal
 describes the source installation only: it does not prove that the Docker pull has terminated or
-permit its possible capacity budget to be removed from admission accounting. Inventory must preserve orphan intents and all retained companions
+permit its possible capacity budget to be removed from admission accounting. An already cached
+(non-pull) installation publishes no image intent; when its owner has no receipt, no image
+companion at all and no channel owner, recovery closes it before backup as
+`source_transaction_unrecorded`. Any image companion without an intent stays unresolved. Inventory must preserve orphan intents and all retained companions
 even after the source owner becomes terminal. A missing or malformed companion cannot establish
 a negative outcome. The new pull is closed by default until the capacity guard is delivered;
 an already cached verified candidate remains usable. Do not retire the existing operational
@@ -967,6 +970,23 @@ application Python files stay baked in the admitted image and are checked agains
 The existing app-image producer supplies Git and pytest-timeout. Image revision, admitted digest,
 container image ID and resource tree must agree before a pass is accepted.
 
+The native PG, web, and journaling resource producers export the same immutable public resource
+closure, including `docker-compose.yaml`, `docker-compose.scalar-rollback.yml`,
+`ops/scalar-rollback/nginx.conf`, the executable `scripts/scalar_rollback_native.sh`, and the
+three executable native principal-fence producers `scripts/deploy_channel.sh`,
+`scripts/export_runtime_env.sh`, and `scripts/start_full_system.sh`. Each asset is copied from the
+candidate Git tree, mounted at its canonical `/app` path read-only, and included in the
+source-bound manifest; missing or changed bytes refuse the profile. The MVR-06D older-runtime floor
+proof uses the byte-exact fixture at
+`tests/fixtures/mvr06c_vault_registry.py`, pinned to commit
+`6da6e2342ef362319e7810abd1c9370cb2ebe89d`, 179307 bytes, and SHA256
+`05f1c222efca81a39a36e30c4099c3c0120524344aa978585612a5c970ea238a`; it does not invoke Git,
+history, or network access. This closes required inputs only: the all-pass selector inventory,
+120-second per-test watchdog and complete all-pass envelope remain unchanged. The shared native PG
+attach limit is a provisional finite 5400-second (90-minute) calibration, bound in the existing
+selection hash; setup and cleanup remain separately bounded and any measured DEV/TEST capacity
+evidence must distinguish this calibration from observed complete-channel acceptance.
+
 The existing native receipt binds profile version/selection hash, result, source SHA, image digest,
 channel, operation ID, resource tree, image ID and report hash. Cleanup inspects exact resource IDs
 and matching ownership labels; interrupted verification is reconciled under the same native lock
@@ -975,6 +995,15 @@ cannot establish PG acceptance. An unclean or indeterminate attempt remains unkn
 candidate does not veto a later candidate. Actual both-channel equivalent coverage and owned
 cleanup are verified on #5675; that evidence establishes the GitHub PG coverage handoff. Permanent
 controller activation is recorded separately and does not alter production promotion authority.
+
+Retained automatic terminal history from the preceding 3600-second profile is a closed,
+read-only compatibility case. Native journal, fresh-prepare fallback, archive/supersession, and
+source-preflight readers may qualify only the exact original request/receipt pair, preserving its
+canonical payload, profile hash, fingerprint, and bytes; a complete committed envelope is
+historical evidence only, while failed or aborted history supplies no acceptance. Incoming plans,
+new workers and receipts, current success/reuse, and transport joins remain strict to the current
+5400-second profile. Missing, nonterminal, unknown, foreign, replayed, or tampered history is
+refused, with no old pending replay or general legacy-policy registry.
 
 Automatic requests bind `image_digest`, `automatic=true` and the fixed verification profile into
 the existing native journal.
@@ -1413,6 +1442,14 @@ its separate `COMPANION_ASK_TIMEOUT_SECONDS` budget (default `120.0` seconds).
 Production keeps the base environment setting until an operator authorizes a
 configuration change through the deployment gate; its distinct production
 entrypoint retains its existing client default and does not consume this selector.
+
+The outer Compose `/healthz` probe is a separate liveness budget from those inner
+runtime, capture, and ASK client budgets. The base and PROD effective healthcheck
+remain at a 2-second urllib request deadline and 3-second Docker timeout; DEV and
+TEST overlays use a finite 5-second urllib deadline and 7-second Docker timeout to
+admit normal deep-readiness latency without weakening the active `/healthz` →
+`/api/health` readiness producer or changing production authority. These committed
+defaults describe configuration only; they do not claim a live installation.
 
 Channel qualification must inspect the effective gateway environment and prove
 the intended running image/SHA, a real note body, and a capture's matching runtime
@@ -2799,6 +2836,23 @@ repository change does not install or restart the VM supervisor. A live call req
 source-installation path to load this implementation first; if its exact writer and authority
 preconditions are unavailable, leave the operation pending rather than bypassing that gate.
 
+The normal HOST SSH calls (`prepare`, `activate`, `join`, `reconcile-failed`,
+`reconcile-unknown`, and `prove-absence`) each allow at most 65,536 request bytes, including
+the JSON newline, and 65,536 stdout bytes across the complete exchange. These match the
+existing guest request-line and normal RPC response limits; stderr is independently counted
+and discarded with the same 65,536-byte ceiling. Oversized requests refuse before launch.
+A monotonic 60-second deadline covers local child setup, nonblocking input writing, output
+draining and child exit, allowing 25 seconds beyond the guest's existing 35-second normal RPC
+timeout (its supervised worker wait is 25 seconds). Activity cannot extend this deadline.
+Local cleanup closes invocation-owned pipes/selector and kills/reaps only that SSH child,
+with a separate 5-second budget: the exchange and cleanup budget is 65 seconds. Setup, IO,
+timeout, overflow or incomplete cleanup fails closed with value-free diagnostics and no
+automatic resend or new operation ID. Local exit or cleanup does not prove remote ALL-close,
+remote terminality, or that an old sender/worker cannot act later. The original HOST operation
+stays pending until the existing exact native evidence permits reconciliation; valid exit-78
+unknown-fence predicates remain typed refusals. Source delivery does not establish installed
+caller qualification or live DEV/TEST acceptance, which remains with #6170.
+
 The root-owned `config/systemd/yggdrasil-bws-deploy@.service` and installed
 `scripts/postgres_deploy_service.py` launcher supervise VM work independently of SSH. Operator setup
 runs `sudo scripts/install_bws_deploy_runtime.sh` from the checkout. That idempotent command
@@ -2912,6 +2966,86 @@ rollback leaves the deployment pending for compatible-image recovery. The Postgr
 wrapper preserves upstream initialization but scrubs both password environment variables from
 `pg_ctl` and the final server exec. Repository evidence uses fake values/adapters and static Compose
 rendering. It does not establish installation, runtime operation, or live qualification.
+
+## Remote MCP profile operation
+
+ADR-0070 admits one separately enabled remote MCP profile (Claude custom connector over
+OAuth, published with Tailscale Funnel). It is **off by default**: no compose file in the
+repository defines a remote service, and turning Funnel on for any channel needs the owner's
+go-ahead at that time (ADR-0070 §6). This section is the operator procedure once that go-ahead
+exists; it never authorizes exposure by itself. Placeholders in `<angle brackets>` stand for
+host-local values that stay out of the repository (host, tailnet and public DNS names, ports,
+binding ids).
+
+**Packaging.** The app image carries the MCP SDK and `mimer-mcp-sidecar` (pinned by
+`mimer-mcp-sidecar/requirements.txt`), so all remote processes run from the channel's own
+pinned image. `python -m app.remote_mcp.compose_overlay` renders them from the *running* API
+container (`docker inspect`), because the ingress must run with exactly the API's image, user,
+environment, mounts and network, and the deploy wrapper assembles those from transient inputs.
+The result is one self-contained compose file in the API's compose project:
+
+| Service | Process | Listener | Mounts from `<state-dir>` |
+| --- | --- | --- | --- |
+| `remote-ingress` | instance-state preflight, then `app.api.remote_ingress` | Unix socket `run/ingress.sock` only | `grant/` (ro), `run/` |
+| `remote-mcp` | `app.remote_mcp.entrypoint` | host loopback `<public-port>` (Funnel backend) | `oauth/`, `grant/` (ro), `credential/` (ro), `run/` |
+| `remote-consent` | `app.remote_mcp.oauth_http --surface tailnet` | host loopback `<consent-port>` (Serve backend) | `oauth/`, `grant/` (ro) |
+| `remote-admin` (profile `remote-admin`, one-off) | `python -m <owner CLI>` | none (`network_mode: none`, no log driver) | `grant/`, `credential/`, `oauth/` |
+
+`remote-mcp`, `remote-consent` and `remote-admin` drop all capabilities, set
+`no-new-privileges` and run with a read-only root filesystem. The renderer refuses a relative
+state directory, privileged ports, a container that is not the running `api` service of a compose
+project, an API without an explicit non-root numeric user, an image not pinned by digest, a
+missing `PKM_ENVIRONMENT`, host or no networking, or an unsupported mount type. `<state-dir>` is
+one absolute host directory, mode 0700, with the subdirectories `grant/`, `credential/`, `oauth/`
+and `run/` (each 0700), all owned by the API container's numeric user: the grant and credential
+readers refuse a file that is not owned by the process user with mode 0600. A missing directory
+fails closed. Docker host networking is assumed to be a Linux host's own network namespace.
+
+**The rendered file holds secrets.** It carries the API's environment, including its host-secret
+layer, so the renderer reads the inspect output from stdin only and writes the file owner-only
+(0600) to `--out`, never to stdout. Do not write the inspect output to a file.
+
+**Every deploy removes the remote services.** `scripts/deploy_channel.sh` removes
+`remote-ingress`, `remote-mcp`, `remote-consent` and any `remote-admin` container of the channel
+project before it drains the writers for a migration or a native source bootstrap, and before it
+recreates the channel services, so the ingress never writes on an old image past a migration,
+fence or rollback. After a deploy, render again (step 1) and start again (step 5).
+
+**Enable (DEV/TEST qualification, after the owner go-ahead).** Run on the channel host, with the
+release tree of the running image for the renderer:
+
+1. Render from the running API: `docker inspect <project>-api-1 | python3 -m app.remote_mcp.compose_overlay --state-dir <state-dir> --public-port <public-port> --consent-port <consent-port> --out <state-dir>/remote-overlay.json`.
+   `<remote>` below means `docker compose -p <project> -f <state-dir>/remote-overlay.json`; it
+   needs none of the channel's compose files.
+2. Grant (the authoritative kill switch, one vault binding, finite days), credential straight to
+   its file: `<remote> run --rm remote-admin app.remote_mcp.grant issue --path /app/remote-mcp/grant/remote-grant.json --vault-binding-id <binding-id> --tool mimer.health --tool mimer.capture --days <n> --credential-out /app/remote-mcp/credential/remote-credential`.
+3. OAuth client: `<remote> run --rm remote-admin app.remote_mcp.oauth provision --config /app/remote-mcp/oauth/oauth.json --handover-out /app/remote-mcp/oauth/handover --issuer https://<public-name> --resource https://<public-name>/mcp --authorization-origin https://<public-name>:8443 --owner-login <owner-tailnet-login> --store-path /app/remote-mcp/oauth/oauth.sqlite3 --grant-path /app/remote-mcp/grant/remote-grant.json`.
+   The owner moves the client id and secret from `handover` into the Claude connector and the
+   operator deletes the file before step 5.
+4. Bind the remote subject to the role record: `docker exec <project>-api-1 python -m app.instance.runtime principal-add-subject --subject remote_mcp_grant --registry-path <registry-path>` (re-running principal bootstrap afterwards stays idempotent).
+5. Start, ingress first: `<remote> up -d remote-ingress`, then
+   `<remote> up -d remote-mcp remote-consent` once `run/ingress.sock` exists.
+6. Map Tailscale on that host. First confirm `tailscale serve status` shows no existing handler:
+   Funnel is per port, so any other handler on 443 would become public. Serve (tailnet only):
+   `tailscale serve --bg --https=8443 http://127.0.0.1:<consent-port>`. Funnel (public) maps only
+   the MCP path, both discovery documents and the token endpoint:
+   `tailscale funnel --bg --set-path=<path> http://127.0.0.1:<public-port><path>` for each of `/mcp`,
+   `/.well-known/oauth-protected-resource`, `/.well-known/oauth-authorization-server` and
+   `/oauth/token`. No other mapping, no inbound firewall rule. The host must not be one where
+   `scripts/builderops/configure_tailnet_tls.sh` removes active Funnel.
+7. Check: the discovery documents answer through Funnel; `/mcp` without a token answers 401;
+   `/`, an arbitrary path and `/oauth/authorize` are not reachable through Funnel.
+
+**Kill and rollback.** In order of authority. The grant revoke needs only the image and the
+grant directory, so it works even if the rendered file is gone:
+`docker run --rm --network none --log-driver none --cap-drop ALL --read-only -u <api-uid:gid> -v <state-dir>/grant:/app/remote-mcp/grant <api-image> python -m app.remote_mcp.grant revoke --path /app/remote-mcp/grant/remote-grant.json`
+(the next request fails; needs no provider cooperation). Then
+`<remote> run --rm remote-admin app.remote_mcp.oauth revoke-tokens --config /app/remote-mcp/oauth/oauth.json`;
+`tailscale funnel --https=443 off` and `tailscale serve --https=8443 off`;
+`<remote> rm -sf remote-mcp remote-consent remote-ingress` (or any channel deploy, which removes
+them); `docker exec <project>-api-1 python -m app.instance.runtime principal-revoke-subject --subject remote_mcp_grant --registry-path <registry-path>`.
+Local v1 use, vault content and receipts are unaffected. An image older than #6691 reads the role
+record without the remote subject, so an image rollback needs no extra step.
 
 ## Promotion workflow binding
 
@@ -3105,6 +3239,12 @@ python -m app.instance.runtime principal-add-role \
 # Governed posture change; the only way to drop a bound subject. Refuses to drop the last one.
 python -m app.instance.runtime principal-revoke-subject \
   --registry-path "$REG" --subject trusted_companion_proxy
+
+# ADR-0070 remote MCP: bind the remote subject before the remote ingress can act for the role.
+# Revoking it (principal-revoke-subject --subject remote_mcp_grant) refuses the next remote
+# request; revoking the host grant remains the authoritative kill.
+python -m app.instance.runtime principal-add-subject \
+  --registry-path "$REG" --subject remote_mcp_grant
 
 # Roll-forward lineage. The export carries the PRIOR IMAGE's configured credential (read from
 # its environment inside the stopped window), not the role record's own fingerprint. The

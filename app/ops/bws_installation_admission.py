@@ -38,7 +38,8 @@ _OWNER_GID = 0
 _FIXED_LAUNCHER = Path("/usr/local/libexec/yggdrasil-bws-deploy")
 _FIXED_RUNTIME = Path("/opt/yggdrasil/bws-deploy-runtime/bin/python3")
 _GLOBAL_LOCK = "source-installation-global.lock"
-_CANDIDATE_CLEAN_PATHS = ("app", "scripts", "config/secrets/host_secret_contract.json")
+_CANDIDATE_CLEAN_PATHS = ("app", "scripts", "docker-compose.yaml", "docker-compose.dev.yml",
+                          "docker-compose.test.yml", "config/secrets/host_secret_contract.json")
 _VERIFIED_CANDIDATE_ENTRYPOINT = "_yggdrasil_bws_verified_candidate_entrypoint"
 _PROC = Path("/proc")
 _START_CONSUMPTION_TIMEOUT_SECONDS = 30.0
@@ -249,6 +250,7 @@ _PREBACKUP_REFUSAL_GATES = frozenset({
     "source_pull_unresolved",
     "source_pull_complete_before_backup",
     "source_pull_not_started",
+    "source_transaction_unrecorded",
     "authority_cutover",
     "candidate_verification",
     "old_disk_state",
@@ -336,10 +338,29 @@ def _validate_image_store(store: object) -> None:
         _refuse()
 
 
+# Finite InstallationRefused reasons that `prepare` may raise before any service
+# stop. A refused_before_stop receipt carries one of them (or `unclassified`) as
+# `prepare_refusal`; no path, value or exception text enters the receipt.
+_PREPARE_REFUSAL_REASONS = frozenset({
+    "ancestor_drift", "backup_refused", "before_mismatch", "bundle_exists", "bundle_name_refused",
+    "descriptor_capacity_admission_refused", "descriptor_capacity_ineligible",
+    "descriptor_capacity_insufficient", "descriptor_capacity_unknown", "directory_refused",
+    "file_alias_refused", "file_drift", "file_missing", "file_refused", "filesystem_refused",
+    "installation_descriptor_refused", "manifest_refused", "path_refused", "root_alias_refused",
+    "root_refused", "short_write", "temporary_drift", "unclassified",
+})
+
+
 def _receipt_generations(
     status: object, old: object, new: object, backup: object, *,
     prebackup_gate_present: bool = False, prebackup_gate: object = None,
+    prepare_refusal_present: bool = False, prepare_refusal: object = None,
 ) -> bool:
+    if prepare_refusal_present and (
+        status != "refused_before_stop" or type(prepare_refusal) is not str
+        or prepare_refusal not in _PREPARE_REFUSAL_REASONS
+    ):
+        return False
     if prebackup_gate_present and (
         status != "refused_before_backup" or type(prebackup_gate) is not str
         or prebackup_gate not in _PREBACKUP_REFUSAL_GATES
@@ -509,6 +530,19 @@ def _read_proc_entry(directory_fd: int, name: str, limit: int) -> bytes:
                 _refuse()
 
 
+def _proc_stat_identity(raw: bytes) -> tuple[bytes, bytes]:
+    """Return the run-invariant ``pid (comm)`` prefix and start time of one procfs stat read.
+
+    State, CPU times and fault counters change whenever the process runs, so a raw
+    byte comparison refuses any live, busy process.
+    """
+    closing = raw.rfind(b")")
+    fields = raw[closing + 2:].split()
+    if closing < 0 or len(fields) <= 19 or not fields[19].isdigit():
+        _refuse()
+    return raw[:closing + 1], fields[19]
+
+
 def _proc_identity(pid: int) -> dict[str, object]:
     """Read a stable PID/start-time/argv/executable identity from procfs."""
     if type(pid) is not int or not 0 < pid < 2**31:
@@ -527,7 +561,8 @@ def _proc_identity(pid: int) -> dict[str, object]:
         second_executable = os.stat("exe", dir_fd=process)
         named = os.stat(str(pid), dir_fd=proc_root, follow_symlinks=False)
         if ((initial.st_dev, initial.st_ino) != (named.st_dev, named.st_ino)
-                or first_stat != second_stat or first_command != second_command
+                or _proc_stat_identity(first_stat) != _proc_stat_identity(second_stat)
+                or first_command != second_command
                 or _stat_identity(first_executable) != _stat_identity(second_executable)
                 or not first_command or not first_command.endswith(b"\0")):
             _refuse()
@@ -898,14 +933,18 @@ def _terminal_receipt(owner: dict[str, object]) -> dict[str, object]:
             "old_generation_sha256", "new_generation_sha256", "backup_manifest_sha256", "status",
         }
         gate_present = type(receipt) is dict and "prebackup_gate" in receipt
+        refusal_present = type(receipt) is dict and "prepare_refusal" in receipt
         if (type(receipt) is not dict or any(receipt.get(key) != value for key, value in expected.items())
                 or receipt.get("status") not in _RECEIPT_STATUSES
                 or not _receipt_generations(receipt.get("status"), receipt.get("old_generation_sha256"),
                                             receipt.get("new_generation_sha256"),
                                             receipt.get("backup_manifest_sha256"),
                                             prebackup_gate_present=gate_present,
-                                            prebackup_gate=receipt.get("prebackup_gate"))
-                or set(receipt) not in (receipt_fields, receipt_fields | {"prebackup_gate"})):
+                                            prebackup_gate=receipt.get("prebackup_gate"),
+                                            prepare_refusal_present=refusal_present,
+                                            prepare_refusal=receipt.get("prepare_refusal"))
+                or set(receipt) not in (receipt_fields, receipt_fields | {"prebackup_gate"},
+                                        receipt_fields | {"prepare_refusal"})):
             _refuse()
         return receipt
     except Exception:
@@ -1110,14 +1149,25 @@ def _read_image_companion(parent: int, name: str) -> bytes | None:
             os.close(descriptor)
 
 
-def _source_pull_recovery_gate(parent: int, owner: dict[str, object]) -> tuple[str, bytes, bytes | None, bytes | None]:
-    """Validate this owner's immutable image binding and optional completion."""
+def _source_pull_recovery_gate(
+    parent: int, owner: dict[str, object],
+) -> tuple[str, bytes | None, bytes | None, bytes | None]:
+    """Validate this owner's immutable image binding and optional completion.
+
+    A pull-mode owner always publishes its image intent before the owner marker,
+    so an owner with no image companion at all is a cached-image (non-pull)
+    installation whose transaction never recorded a receipt.  Any partial
+    companion set without the intent stays unresolved.
+    """
     from app.ops.pg_acceptance import IMAGE_REPOSITORY
 
     prefix = f"bws-source-installation-{owner['operation_id']}"
     intent_raw = _read_image_companion(parent, prefix + ".image-intent.json")
     if intent_raw is None:
-        _refuse()
+        if (_read_image_companion(parent, prefix + ".image-binding.json") is not None
+                or _read_image_companion(parent, prefix + ".image-pull-finished.json") is not None):
+            _refuse()
+        return "source_transaction_unrecorded", None, None, None
     try:
         intent = json.loads(intent_raw, object_pairs_hook=_unique)
         if (type(intent) is not dict
@@ -1797,7 +1847,9 @@ class InstallationAdmission:
             "old_generation_sha256", "new_generation_sha256", "backup_manifest_sha256", "status",
         }
         gate_present = type(receipt) is dict and "prebackup_gate" in receipt
-        if (type(receipt) is not dict or set(receipt) not in (fields, fields | {"prebackup_gate"})
+        refusal_present = type(receipt) is dict and "prepare_refusal" in receipt
+        if (type(receipt) is not dict
+                or set(receipt) not in (fields, fields | {"prebackup_gate"}, fields | {"prepare_refusal"})
                 or receipt["schema"] != _RECEIPT_SCHEMA
                 or receipt["operation_id"] != self.operation_id
                 or receipt["channel"] != self.channel
@@ -1808,7 +1860,9 @@ class InstallationAdmission:
                                             receipt["new_generation_sha256"],
                                             receipt["backup_manifest_sha256"],
                                             prebackup_gate_present=gate_present,
-                                            prebackup_gate=receipt.get("prebackup_gate"))):
+                                            prebackup_gate=receipt.get("prebackup_gate"),
+                                            prepare_refusal_present=refusal_present,
+                                            prepare_refusal=receipt.get("prepare_refusal"))):
             _refuse()
         return dict(receipt)
 

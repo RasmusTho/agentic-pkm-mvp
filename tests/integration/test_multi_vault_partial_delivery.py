@@ -78,6 +78,11 @@ NOT_VAULT_BOUND_MUTATIONS: dict[str, str] = {
     "app.api.routes.signboard": "the BuilderOps signboard, not a product vault",
     "app.api.routes.devui": "devUI overview synthesis over BuilderOps records",
     "app.api.routes.source_understanding": "pure P0 packet computation; persists nothing",
+    "app.api.routes.meeting_capture": (
+        "desktop meeting microphone pause/resume/stop, ledger close and in-memory title/agenda "
+        "edits; the consent receipt (start) and the transcript (finalize) are sealed Companion "
+        "routes"
+    ),
 }
 
 # Exact unsealed routes, by route rather than module so a new sibling route

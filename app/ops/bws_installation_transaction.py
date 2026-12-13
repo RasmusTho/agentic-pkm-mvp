@@ -21,6 +21,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 import re
+import socket
 import stat
 import sys
 from typing import Any, NoReturn, cast
@@ -51,7 +52,16 @@ _OWNER_GID = 0
 _CONTROL_DIRECTORY = Path("/opt/yggdrasil/bws-control")
 _LAUNCHER = Path("/usr/local/libexec/yggdrasil-bws-deploy")
 _CONTRACT = Path("config/secrets/host_secret_contract.json")
-_CANDIDATE_CLEAN_PATHS = ("app", "scripts", _CONTRACT.as_posix())
+# Kept local, like the limits above, so a bounded read never imports another
+# module. A parity test binds it to the lower installer's copy.
+_DEPLOY_TOOLING_MODES = {
+    "docker-compose.yaml": 0o644,
+    "docker-compose.dev.yml": 0o644,
+    "docker-compose.test.yml": 0o644,
+    "scripts/deploy_channel.sh": 0o755,
+}
+_CANDIDATE_CLEAN_PATHS = ("app", "scripts", "docker-compose.yaml", "docker-compose.dev.yml",
+                          "docker-compose.test.yml", _CONTRACT.as_posix())
 _BACKUP_DIRECTORY = Path("/var/lib/yggdrasil/bws-deploy-convergence")
 _STARTUP_RELEASE_CALLABLE = "<fixed-bws-startup-release>"
 # Closed static contexts; no native values participate in these combinations.
@@ -252,6 +262,7 @@ _PREBACKUP_REFUSAL_GATES = frozenset({
     "source_pull_unresolved",
     "source_pull_complete_before_backup",
     "source_pull_not_started",
+    "source_transaction_unrecorded",
     "authority_cutover",
     "candidate_verification",
     "old_disk_state",
@@ -285,6 +296,17 @@ _PREBACKUP_REFUSAL_GATES |= frozenset(
     gate + '__provenance_unavailable' for gate in _PREBACKUP_REFUSAL_GATES
     if gate.startswith('old_kernel_initial_')
 )
+# Finite InstallationRefused reasons that `prepare` may raise before any service
+# stop. A refused_before_stop receipt carries one of them (or `unclassified`) as
+# `prepare_refusal`; no path, value or exception text enters the receipt.
+_PREPARE_REFUSAL_REASONS = frozenset({
+    "ancestor_drift", "backup_refused", "before_mismatch", "bundle_exists", "bundle_name_refused",
+    "descriptor_capacity_admission_refused", "descriptor_capacity_ineligible",
+    "descriptor_capacity_insufficient", "descriptor_capacity_unknown", "directory_refused",
+    "file_alias_refused", "file_drift", "file_missing", "file_refused", "filesystem_refused",
+    "installation_descriptor_refused", "manifest_refused", "path_refused", "root_alias_refused",
+    "root_refused", "short_write", "temporary_drift", "unclassified",
+})
 _LOCAL_SOURCE_REFERENCE = re.compile(
     rb"(?<![A-Za-z0-9_])c?(?:app|scripts|llm_contract|mimer_runtime|companion_ui)"
     rb"(?:(?:\.[A-Za-z_][A-Za-z_0-9]*)|(?:/[A-Za-z_][A-Za-z_0-9]*))*(?![A-Za-z0-9_])",
@@ -1057,7 +1079,7 @@ def _read_relative(root_fd: int, relative: str) -> tuple[bytes, int]:
     parts = PurePosixPath(relative).parts
     if (not parts or any(part in {"", ".", ".."} for part in parts)
             or not (relative.startswith("app/") or relative.startswith("scripts/")
-                    or relative == _CONTRACT.as_posix())):
+                    or relative == _CONTRACT.as_posix() or relative in _DEPLOY_TOOLING_MODES)):
         _refuse()
     opened: list[int] = []
     try:
@@ -1072,7 +1094,8 @@ def _read_relative(root_fd: int, relative: str) -> tuple[bytes, int]:
         mode = stat.S_IMODE(before.st_mode)
         if (not stat.S_ISREG(before.st_mode) or before.st_uid != _OWNER_UID or before.st_gid != _OWNER_GID
                 or not (_supported_source_mode(relative, mode)
-                        or (relative == _CONTRACT.as_posix() and mode in {0o600, 0o644}))
+                        or (relative == _CONTRACT.as_posix() and mode in {0o600, 0o644})
+                        or _DEPLOY_TOOLING_MODES.get(relative) == mode)
                 or before.st_nlink != 1
                 or (before.st_size <= 0 and relative == _CONTRACT.as_posix())
                 or before.st_size > _MAX_SOURCE_BYTES
@@ -1542,10 +1565,16 @@ def loaded_source_profile(
 
     # These fixed modules are used by later transaction phases through local
     # imports. Load their exact source before taking the sys.modules snapshot.
+    # The installing caller reaches the deploy journal's lazy imports during its
+    # preflight, while a freshly started supervisor has not read the journal yet;
+    # a module missing here refuses every caller-provenance check.
     for module_name in (
+        "app.config.activation_scope",
         "app.ops.bws_control_installation",
         "app.ops.bws_installation_admission",
+        "app.ops.karakeep_deploy",
         "app.ops.native_source_admission",
+        "app.ops.native_source_bootstrap",
         "app.ops.native_journaling_acceptance",
         "app.ops.pg_acceptance",
         "app.ops.postgres_deploy",
@@ -1794,6 +1823,23 @@ def candidate_manifest(
         payloads[contract_key] = candidate_contract
         changes.append(Change("application", _CONTRACT.as_posix(), _sha(old_contract), old_contract_mode,
                               _sha(candidate_contract), 0o644))
+
+        # The supervisor also runs these non-Python files from the application
+        # root. Left behind, an old Compose file or deploy script would keep
+        # driving every later deployment with the previous revision's rules.
+        for tooling_path in ("docker-compose.yaml", f"docker-compose.{profile['channel']}.yml",
+                             "scripts/deploy_channel.sh"):
+            old_tooling, tooling_mode = _read_relative(app_fd, tooling_path)
+            candidate_tooling = git_show(revision, tooling_path)
+            if (type(candidate_tooling) is not bytes or not candidate_tooling
+                    or b"\x00" in candidate_tooling
+                    or git_file_mode(revision, tooling_path) != _DEPLOY_TOOLING_MODES[tooling_path]):
+                _refuse()
+            if old_tooling != candidate_tooling:
+                payloads[("application", tooling_path)] = candidate_tooling
+                changes.append(Change("application", tooling_path, _sha(old_tooling), tooling_mode,
+                                      _sha(candidate_tooling), tooling_mode))
+                total_delta_bytes += len(candidate_tooling)
 
         from app.ops.bws_installation_lifecycle import _public_launcher_bytes
         old_launcher = _public_launcher_bytes()
@@ -2055,11 +2101,28 @@ def _current_writer_snapshot(effects: Any, request: dict[str, str]) -> _WriterSn
                 or type(request.get("image_digest")) is not str):
             _refuse()
         require_terminal_deployment(effects)
-        receipt = effects.config.journal.read()
+        try:
+            receipt = effects.config.journal.read(historical=True)
+        except TypeError as error:
+            # Keep the narrow pre-existing in-process test-double protocol
+            # usable; the real DeployJournal always supports qualification.
+            if 'historical' not in str(error):
+                raise
+            receipt = effects.config.journal.read()
         if (receipt is None or receipt.terminal_result not in {"committed", "aborted", "failed"}):
             _refuse()
-        plan = effects.config.journal.bound_plan(receipt.operation_id)
-        receipt.require_profile(plan)
+        try:
+            plan = effects.config.journal.bound_plan(receipt.operation_id, historical=True)
+        except TypeError as error:
+            if 'historical' not in str(error):
+                raise
+            plan = effects.config.journal.bound_plan(receipt.operation_id)
+        try:
+            receipt.require_profile(plan, historical=True)
+        except TypeError as error:
+            if 'historical' not in str(error):
+                raise
+            receipt.require_profile(plan)
         selected = plan.authority_cutover
         if (type(plan.revision) is not str
                 or re.fullmatch(r"[0-9a-f]{40}", plan.revision) is None
@@ -2306,11 +2369,16 @@ def _receipt(
     request: dict[str, str], *, status: str, old_generation: str | None,
     new_generation: str | None, backup_manifest: str | None,
     prebackup_gate: str | None = None,
+    prepare_refusal: str | None = None,
 ) -> dict[str, object]:
     if status == "refused_before_backup":
         if type(prebackup_gate) is not str or prebackup_gate not in _PREBACKUP_REFUSAL_GATES:
             _refuse()
     elif prebackup_gate is not None:
+        _refuse()
+    if prepare_refusal is not None and (
+            status != "refused_before_stop" or type(prepare_refusal) is not str
+            or prepare_refusal not in _PREPARE_REFUSAL_REASONS):
         _refuse()
     receipt: dict[str, object] = {
         "schema": "agentic-pkm.bws-source-installation-receipt.v1",
@@ -2325,6 +2393,8 @@ def _receipt(
     }
     if status == "refused_before_backup":
         receipt["prebackup_gate"] = prebackup_gate
+    if prepare_refusal is not None:
+        receipt["prepare_refusal"] = prepare_refusal
     return receipt
 
 
@@ -2415,6 +2485,72 @@ def _restore_from_handle(
     except Exception as exc:
         raise _HandleCloseUncertain("installation handle close failed") from exc
     return "compensated_stopped", None
+
+
+def _require_supervisor_socket(channel: str) -> None:
+    """Prove that the fixed supervisor socket accepts a connection, without a request."""
+    if channel not in {"dev", "test"}:
+        _refuse()
+    path = f"/run/yggdrasil/bws-deploy/{channel}.sock"
+    deadline = time.monotonic() + _PROFILE_READINESS_TIMEOUT_SECONDS
+    while True:
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+                connection.settimeout(5)
+                connection.connect(path)
+            return
+        except OSError as exc:
+            remaining = deadline - time.monotonic()
+            if exc.errno not in {errno.ENOENT, errno.ECONNREFUSED} or remaining <= 0:
+                raise
+            time.sleep(min(_PROFILE_READINESS_POLL_SECONDS, remaining))
+
+
+# A launcher that predates the one-use start permit cannot prove that it was
+# admitted under this operation's reservation, so it must stay stopped.
+_RESTORED_START_MARKERS = (b"bws-source-installation-start.v1", b"restored-old")
+
+
+def _restart_restored_old(
+    *, admission: Any, service: Any, old_generation: str, old_state: dict[str, object],
+    config: Any, request: dict[str, str], ports: Any,
+) -> str:
+    """Start the restored supervisor when its exact pre-stop bytes are proved on disk.
+
+    The disk state is compared immediately before and after the start, so the new
+    process can only have loaded the bytes the qualified old one was installed from.
+    Any doubt ends stopped (``compensated_stopped``) or raises; it never serves.
+    """
+    launcher = getattr(service, "launcher_before", None)
+    if (type(launcher) is not bytes
+            or any(marker not in launcher for marker in _RESTORED_START_MARKERS)):
+        return "compensated_stopped"
+    try:
+        if ports.old_state(config, request) != old_state:
+            return "compensated_stopped"
+    except Exception:
+        # Nothing was started, so the proven stop still stands.
+        return "compensated_stopped"
+    try:
+        admission.authorize_service_start("restored-old", old_generation)
+        service.start_restored_old()
+        admission.confirm_service_start_consumed("restored-old", old_generation)
+        service.require_restored_old_kernel()
+        # The permit is consumed before imports; only a bound socket serves.
+        ports.require_supervisor_socket(config.channel)
+        if ports.old_state(config, request) != old_state:
+            _refuse()
+        service.require_same_restored_old_kernel()
+    except Exception:
+        admission.revoke_service_start()
+        if service.phase == "restore_start_requested":
+            service.stop_unproved_restored_start()
+        elif service.phase == "old_kernel_restored":
+            service.stop_restored_old()
+        if service.phase not in {"stopped_checked", "new_stopped_checked", "restored_stopped_checked"}:
+            raise
+        return "compensated_stopped"
+    return "compensated_restored"
 
 
 class _NativePorts:
@@ -2508,6 +2644,9 @@ class _NativePorts:
     def cleanup_callers(self, channel: str) -> None:
         from app.ops.bws_installation_lifecycle import require_no_cleanup_callers
         require_no_cleanup_callers(channel, caller_pid=os.getpid())
+
+    def require_supervisor_socket(self, channel: str) -> None:
+        _require_supervisor_socket(channel)
 
     def old_state(self, config: Any, request: dict[str, str]) -> dict[str, object]:
         return _old_disk_state(config, request)
@@ -2676,6 +2815,7 @@ def _execute_source_installation(channel: str, raw_request: object, ports: Any) 
     backup_manifest: str | None = None
     old_qualification_stage = "initial"
     prebackup_gate = "channel_lock_entry"
+    prepare_refusal: str | None = None
 
     with ports.admission(channel, request) as admission:
         prepare_source_image = getattr(ports, "prepare_source_image", None)
@@ -2812,7 +2952,8 @@ def _execute_source_installation(channel: str, raw_request: object, ports: Any) 
                     and (service is None or not service.runtime_context_started
                          or service.runtime_close_completed)):
                 receipt = _receipt(request, status="refused_before_stop", old_generation=old_generation,
-                                   new_generation=proposed_generation, backup_manifest=backup_manifest)
+                                   new_generation=proposed_generation, backup_manifest=backup_manifest,
+                                   prepare_refusal=prepare_refusal)
                 terminal_safe = lock_owned
             elif (phase in {"stopped", "new_kernel", "new_stopped", "new_kernel_closed",
                             "restored_old_closed", "unknown", "compensated_stopped"}
@@ -2933,6 +3074,14 @@ def _execute_source_installation(channel: str, raw_request: object, ports: Any) 
                         except Exception as exc:
                             handle = getattr(exc, "installation", None)
                             backup_manifest = _backup_manifest_sha(handle) if handle is not None else None
+                            if phase == "qualified":
+                                from app.ops.bws_control_installation import InstallationRefused
+                                reason = getattr(exc, "reason", None)
+                                prepare_refusal = (
+                                    reason if isinstance(exc, InstallationRefused)
+                                    and type(reason) is str and reason in _PREPARE_REFUSAL_REASONS
+                                    else "unclassified"
+                                )
                             raise
                         phase = "prepared"
                         backup_manifest = _backup_manifest_sha(handle)
@@ -3005,6 +3154,14 @@ def _execute_source_installation(channel: str, raw_request: object, ports: Any) 
                                     del restored_token
                                     phase = outcome
                                     handle = None
+                                    if outcome == "compensated_stopped":
+                                        # Until the restart is proved, a failure is unknown.
+                                        phase = "unknown"
+                                        phase = _restart_restored_old(
+                                            admission=admission, service=service,
+                                            old_generation=old_generation, old_state=old_state,
+                                            config=config, request=request, ports=ports,
+                                        )
                                     restored = outcome in {"compensated_stopped", "unknown"}
                                 except Exception as restore_exc:
                                     if isinstance(restore_exc, _HandleCloseUncertain):
@@ -3049,7 +3206,18 @@ def _execute_source_installation(channel: str, raw_request: object, ports: Any) 
                                 pass
                             phase = "unknown"
                             _refuse()
-                    if phase == "new_kernel_closed":
+                    if phase == "compensated_restored":
+                        # Recheck after every handle and the runtime closed. A
+                        # refusal here makes recovery stop this exact process.
+                        if _require_writer_snapshot(ports.preflight(effects, request), request) != baseline:
+                            _refuse()
+                        service.require_same_restored_old_kernel()
+                        terminal_safe = True
+                        receipt = _receipt(
+                            request, status="compensated_restored", old_generation=old_generation,
+                            new_generation=proposed_generation, backup_manifest=backup_manifest,
+                        )
+                    elif phase == "new_kernel_closed":
                         try:
                             service.require_same_new_kernel()
                         except Exception:
@@ -3074,6 +3242,7 @@ def _execute_source_installation(channel: str, raw_request: object, ports: Any) 
                         receipt = _receipt(
                             request, status=status, old_generation=old_generation,
                             new_generation=proposed_generation, backup_manifest=backup_manifest,
+                            prepare_refusal=prepare_refusal,
                         )
                     elif phase == "unknown":
                         status = "unknown"

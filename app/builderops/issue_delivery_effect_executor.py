@@ -102,15 +102,20 @@ def _verify_executing_authority_code(approval: Mapping[str, Any], root: Path | N
             raise refuse("has an invalid approved object identity")
         key = (kind, oid)
         if key not in objects:
-            result = subprocess.run(
-                ["git", "--no-replace-objects", "-C", str(root), "cat-file", kind, oid],
-                capture_output=True, check=False,
-            )
-            data = result.stdout
+            assert reader.stdin is not None and reader.stdout is not None
+            try:
+                os.write(reader.stdin.fileno(), oid.encode("ascii") + b"\n")
+                found = reader.stdout.readline().split()
+                if len(found) != 3 or found[:2] != [oid.encode("ascii"), kind.encode("ascii")]:
+                    raise refuse("object is absent or has an unapproved type")
+                data = reader.stdout.read(int(found[2]))
+                terminator = reader.stdout.read(1)
+            except OSError as exc:
+                raise refuse("object store is unavailable") from exc
             # The existing approval format pins SHA-1 Git OIDs. Authenticate
             # Git's exact type/length/NUL header as well as the raw payload.
             header = f"{kind} {len(data)}".encode("ascii") + b"\0"
-            if result.returncode or hashlib.sha1(header + data).hexdigest() != oid:
+            if terminator != b"\n" or hashlib.sha1(header + data).hexdigest() != oid:
                 raise refuse("object bytes do not match approved immutable identity")
             objects[key] = data
         return objects[key]
@@ -133,37 +138,43 @@ def _verify_executing_authority_code(approval: Mapping[str, Any], root: Path | N
             trees[oid] = entries
         return trees[oid]
 
-    commit = read_object("commit", str(revision))
-    tree_header = commit.split(b"\n", 1)[0]
-    if not tree_header.startswith(b"tree "):
-        raise refuse("approved commit has no directory tree")
-    try:
-        root_tree = tree_header[5:].decode("ascii")
-    except UnicodeDecodeError as exc:
-        raise refuse("approved commit tree identity is malformed") from exc
-    executing_root = Path(__file__).absolute().parents[2]
-    source_bytes: dict[str, bytes] = {}
-    dependencies = FRESH_EXECUTION_DEPENDENCIES | ({"app/builderops/claude_issue_delivery.py"} if version == "fca-issue-delivery.v4" else set())
-    for name in sorted(dependencies):
-        oid = root_tree
-        parts = name.split("/")
-        for index, part in enumerate(parts):
-            entry = read_tree(oid).get(part.encode("utf-8"))
-            expected_mode = b"100644" if index == len(parts) - 1 else b"40000"
-            if entry is None or entry[0] != expected_mode:
-                raise refuse("is absent or non-regular in approved immutable source")
-            oid = entry[1]
-        data = read_object("blob", oid)
-        expected = hashlib.sha256(data).digest()
-        for base in (root, executing_root):
-            path = base / name
-            try:
-                regular = path.is_file() and not any(parent.is_symlink() for parent in (path, *path.parents))
-                if not regular or hashlib.sha256(path.read_bytes()).digest() != expected:
-                    raise refuse("differs from approved immutable source")
-            except OSError as exc:
-                raise refuse("is unavailable") from exc
-        source_bytes[name] = data
+    # One object reader serves the whole invocation instead of one Git process
+    # per object; every object is still authenticated against its approved OID.
+    with subprocess.Popen(
+        ["git", "--no-replace-objects", "-C", str(root), "cat-file", "--batch"],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+    ) as reader:
+        commit = read_object("commit", str(revision))
+        tree_header = commit.split(b"\n", 1)[0]
+        if not tree_header.startswith(b"tree "):
+            raise refuse("approved commit has no directory tree")
+        try:
+            root_tree = tree_header[5:].decode("ascii")
+        except UnicodeDecodeError as exc:
+            raise refuse("approved commit tree identity is malformed") from exc
+        executing_root = Path(__file__).absolute().parents[2]
+        source_bytes: dict[str, bytes] = {}
+        dependencies = FRESH_EXECUTION_DEPENDENCIES | ({"app/builderops/claude_issue_delivery.py"} if version == "fca-issue-delivery.v4" else set())
+        for name in sorted(dependencies):
+            oid = root_tree
+            parts = name.split("/")
+            for index, part in enumerate(parts):
+                entry = read_tree(oid).get(part.encode("utf-8"))
+                expected_mode = b"100644" if index == len(parts) - 1 else b"40000"
+                if entry is None or entry[0] != expected_mode:
+                    raise refuse("is absent or non-regular in approved immutable source")
+                oid = entry[1]
+            data = read_object("blob", oid)
+            expected = hashlib.sha256(data).digest()
+            for base in (root, executing_root):
+                path = base / name
+                try:
+                    regular = path.is_file() and not any(parent.is_symlink() for parent in (path, *path.parents))
+                    if not regular or hashlib.sha256(path.read_bytes()).digest() != expected:
+                        raise refuse("differs from approved immutable source")
+                except OSError as exc:
+                    raise refuse("is unavailable") from exc
+            source_bytes[name] = data
     return source_bytes
 
 CONTRACT = "builderops.issue-delivery-effect.v1"

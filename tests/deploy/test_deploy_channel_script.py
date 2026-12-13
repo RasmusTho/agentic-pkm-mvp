@@ -318,6 +318,48 @@ def test_pin_write_propagates_file_write_failures_inside_conditional_call(
     assert not list(tmp_path.glob("channel.env.tmp.*"))
 
 
+def test_health_probes_outlast_a_slow_but_correct_answer(tmp_path: Path) -> None:
+    """DEV's /api/health takes 3.4-5.8 s; a probe that gives up sooner can never pass."""
+    import http.server
+    import threading
+    import time
+
+    class SlowHealth(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            time.sleep(4)
+            body = b'{"ok": true, "required_ok": true}'
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            try:
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+        def log_message(self, *_args: object) -> None:
+            pass
+
+    text = SCRIPT.read_text(encoding="utf-8")
+    names = ("wait_json_ok", "wait_http_success", "wait_json_required_ok")
+    functions = "\n".join(
+        f"{name}() {{" + text.split(f"\n{name}() {{", 1)[1].split("\n}\n", 1)[0] + "\n}"
+        for name in names
+    )
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), SlowHealth)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        url = f"http://127.0.0.1:{server.server_port}/api/health"
+        for name in names:
+            result = subprocess.run(
+                ["bash", "-c", f'PYTHON=python3\nhealth_timeout=6\n{functions}\n{name} "$1"', "_", url],
+                check=False, timeout=30,
+            )
+            assert result.returncode == 0, name
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
 def test_health_gate_requires_liveness_readiness_and_functional_health() -> None:
     text = SCRIPT.read_text(encoding="utf-8")
     health_gate = text.split("health_gate() {", 1)[1].split("\n}\n", 1)[0]
@@ -330,7 +372,7 @@ def test_health_gate_requires_liveness_readiness_and_functional_health() -> None
     assert 'wait_http_success "http://127.0.0.1:${api_port}/readyz"' in health_gate
     assert 'wait_json_required_ok "http://127.0.0.1:${api_port}/api/health"' in health_gate
     assert 'wait_json_ok "http://127.0.0.1:${ui_port}/healthz"' in health_gate
-    assert 'curl -fsS --max-time 3 "${url}"' in readiness_wait
+    assert 'curl -fsS --max-time 10 "${url}"' in readiness_wait
     assert 'data.get("required_ok") is True' in functional_health_wait
     assert "isinstance(data, dict)" in text
     assert 'run_postmutation_gate "health gate failed"' in text
@@ -1684,6 +1726,74 @@ def test_api_service_receives_raw_store_key() -> None:
         text=True,
     )
     assert run.stdout == "/tmp/api-layer.env|scrubbed", run.stderr
+
+
+def test_youtube_secret_probe_distinguishes_absent_complete_and_provider_failure(tmp_path: Path) -> None:
+    """A missing group may skip Compose; provider failure must stop before it."""
+    security = tmp_path / "security"
+    security.write_text(
+        "#!/bin/sh\n"
+        "case \"${FAKE_KEYCHAIN_MODE:-absent}\" in\n"
+        "  absent) exit 44 ;;\n"
+        "  provider) exit 50 ;;\n"
+        "  partial) case \"$*\" in *oauth-client-id*) printf 'client-id\\n'; exit 0;; esac; exit 44 ;;\n"
+        "  complete) printf 'opaque\\n'; exit 0 ;;\n"
+        "esac\n",
+        encoding="utf-8",
+    )
+    security.chmod(0o700)
+    lib_path = str(REPO_ROOT / "scripts/lib/deploy_channel_compose.sh")
+    probe = 'source "$1"; _deploy_channel_youtube_secret_bootstrap_available dev "$2"'
+
+    def run(mode: str) -> subprocess.CompletedProcess[str]:
+        env = dict(os.environ)
+        env["PATH"] = str(tmp_path) + ":" + env.get("PATH", "")
+        env["FAKE_KEYCHAIN_MODE"] = mode
+        return subprocess.run(
+            ["bash", "-c", probe, "_", lib_path, str(REPO_ROOT)],
+            cwd=REPO_ROOT,
+            env=env,
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+
+    assert run("absent").returncode == 1
+    assert run("partial").returncode == 0
+    assert run("complete").returncode == 0
+    provider = run("provider")
+    assert provider.returncode == 2
+    assert "refusing to guess" in provider.stderr
+
+    interpreter = subprocess.run(
+        ["bash", "-c", probe, "_", lib_path, str(REPO_ROOT)],
+        cwd=REPO_ROOT,
+        env={**os.environ, "PYTHON": "false"},
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert interpreter.returncode == 2
+
+    prod_pin = tmp_path / "prod.env"
+    prod_pin.write_text(
+        "export YOUTUBE_RUNTIME_ENV_FILE_API=\n"
+        "YOUTUBE_RUNTIME_ENV_FILE_API=/dev/null\n"
+        "YOUTUBE_RUNTIME_ENV_FILE_API=/tmp/foreign.env\n",
+        encoding="utf-8",
+    )
+    reject = subprocess.run(
+        [
+            "bash", "-c",
+            'source "$1"; _deploy_channel_reject_prod_youtube_aliases "$2"',
+            "_", lib_path, str(prod_pin),
+        ],
+        cwd=REPO_ROOT,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert reject.returncode == 78
 
 
 def test_capture_watch_secret_gate_fires_for_every_channel() -> None:
@@ -3081,7 +3191,7 @@ def test_missing_active_raw_key_stops_supervisor_before_activation(
 
     from app.ops import postgres_deploy_linux as linux
     from app.ops.bws_secret_reader import BwsItemAbsent
-    from app.ops.host_secret_contract import DATABASE_CONSUMERS
+    from app.ops.host_secret_contract import DATABASE_CONSUMERS, youtube_runtime_consumers
     from app.ops.postgres_deploy import DeployJournal, DeployPlan, PostgresDeployError
 
     root = tmp_path / 'repo'
@@ -3105,7 +3215,7 @@ def test_missing_active_raw_key_stops_supervisor_before_activation(
     )
     plan = DeployPlan(
         'test', 'a' * 40, tuple(DATABASE_CONSUMERS.values()),
-        (*DATABASE_CONSUMERS, 'heimdal-api-ingress'),
+        (*DATABASE_CONSUMERS, 'heimdal-api-ingress', *youtube_runtime_consumers('test')),
     )
     monkeypatch.setattr(
         linux, 'database_input_files', lambda _config: [root / 'pin', root / 'runtime']
@@ -3135,7 +3245,7 @@ def test_missing_active_raw_key_stops_supervisor_before_activation(
     operation_id = str(uuid4())
     request = {
         'action': 'prepare', 'operation_id': operation_id,
-        'plan': plan.__dict__, 'bootstrap': False,
+        'plan': plan.payload(), 'bootstrap': False,
     }
 
     if quiescent:
@@ -3632,7 +3742,7 @@ def test_vm_selector_failure_records_abort_and_releases_channel_lock(
     supervisor = linux.DeploymentSupervisor(config)
 
     result = supervisor.request({
-        'action': 'prepare', 'operation_id': identifier, 'plan': plan.__dict__, 'bootstrap': False,
+        'action': 'prepare', 'operation_id': identifier, 'plan': plan.payload(), 'bootstrap': False,
     })
     assert supervisor.operation is not None
     assert supervisor.operation.finished.wait(5)
@@ -3672,7 +3782,7 @@ def test_supervisor_rejects_changed_root_config_before_admission(tmp_path, monke
     with pytest.raises(PostgresDeployError):
         supervisor.request({
             'action': 'prepare', 'operation_id': str(uuid4()),
-            'plan': plan.__dict__, 'bootstrap': False,
+            'plan': plan.payload(), 'bootstrap': False,
         })
 
     assert supervisor.operation is None
@@ -3770,7 +3880,7 @@ def test_deploy_ssh_loss_joins_same_supervised_operation_until_quiescent(
     tmp_path, monkeypatch, admitted_bws_caller
 ):
     from contextlib import contextmanager
-    from dataclasses import asdict, replace
+    from dataclasses import replace
     from types import SimpleNamespace
     import threading
     from app.ops import postgres_deploy_linux as linux
@@ -3797,7 +3907,7 @@ def test_deploy_ssh_loss_joins_same_supervised_operation_until_quiescent(
     monkeypatch.setattr(linux.LinuxConfig, 'load', lambda _channel: effects.config)
     monkeypatch.setattr(linux, 'LinuxEffects', lambda cfg: effects)
     supervisor = linux.DeploymentSupervisor(effects.config)
-    request = {'action': 'prepare', 'operation_id': identifier, 'plan': asdict(plan), 'bootstrap': False}
+    request = {'action': 'prepare', 'operation_id': identifier, 'plan': plan.payload(), 'bootstrap': False}
     assert supervisor.request(request)['ready']
     operation = supervisor.operation
     # Simulate the transport's caller disappearing while its supervised work runs.
@@ -3806,7 +3916,7 @@ def test_deploy_ssh_loss_joins_same_supervised_operation_until_quiescent(
     assert supervisor.request(request)['pending']
     assert supervisor.operation is operation
     with pytest.raises(PostgresDeployError):
-        supervisor.request({**request, 'plan': asdict(replace(plan, revision='b' * 40))})
+        supervisor.request({**request, 'plan': replace(plan, revision='b' * 40).payload()})
     release.set()
     receipt = supervisor.request({**request, 'action': 'join'})['receipt']
     assert receipt['terminal_result'] == 'committed'
@@ -3814,7 +3924,7 @@ def test_deploy_ssh_loss_joins_same_supervised_operation_until_quiescent(
     # A daemon restart may serve the old receipt only for its exact bound inputs.
     restarted = linux.DeploymentSupervisor(effects.config)
     assert restarted.request({**request, 'action': 'join'})['receipt'] == receipt
-    for changed in ({'bootstrap': True}, {'plan': asdict(replace(plan, revision='c' * 40))}):
+    for changed in ({'bootstrap': True}, {'plan': replace(plan, revision='c' * 40).payload()}):
         with pytest.raises(PostgresDeployError):
             restarted.request({**request, **changed, 'action': 'join'})
     assert 'fake-postgres-canary' not in (journal.directory / 'test.request.json').read_text()
@@ -4315,7 +4425,9 @@ def test_source_identity_absence_proof_refuses_partial_ambiguous_or_mismatched_s
     directory.mkdir()
     terminal = SimpleNamespace(operation_id=str(uuid4()), terminal_result="failed")
     config = SimpleNamespace(
-        channel="dev", journal=SimpleNamespace(directory=directory, read=lambda: terminal),
+        channel="dev", journal=SimpleNamespace(
+            directory=directory, read=lambda *args, **kwargs: terminal,
+        ),
     )
     effects = object.__new__(linux.LinuxEffects)
     effects.config = config
@@ -4458,7 +4570,7 @@ def test_test_recovery_reset_is_candidate_and_operation_bound(monkeypatch, tmp_p
     from uuid import uuid4
 
     from app.ops import postgres_deploy_host as host
-    from app.ops.host_secret_contract import DATABASE_CONSUMERS
+    from app.ops.host_secret_contract import DATABASE_CONSUMERS, youtube_runtime_consumers
     from app.ops.postgres_deploy import (
         AuthorityCutover, DeployPlan, DeployReceipt, PostgresDeployError, TestRecoveryRequest,
     )
@@ -4467,7 +4579,8 @@ def test_test_recovery_reset_is_candidate_and_operation_bound(monkeypatch, tmp_p
     digest = 'sha256:' + '1' * 64
     plan = DeployPlan(
         'test', 'a' * 40, tuple(DATABASE_CONSUMERS.values()),
-        (*DATABASE_CONSUMERS, 'heimdal-api-ingress'), False, digest, True,
+        (*DATABASE_CONSUMERS, 'heimdal-api-ingress', *youtube_runtime_consumers('test')),
+        False, digest, True,
     )
     authority = AuthorityCutover('test-binding', '/srv/ygg/test-vault', '/srv/ygg/test-state')
     controller = SimpleNamespace(directory=tmp_path)
@@ -4537,14 +4650,15 @@ def test_missing_instance_state_recovery_reconstructs_dormant_registry_and_start
     from uuid import uuid4
 
     from app.ops import postgres_deploy_host as host
-    from app.ops.host_secret_contract import DATABASE_CONSUMERS
+    from app.ops.host_secret_contract import DATABASE_CONSUMERS, youtube_runtime_consumers
     from app.ops.postgres_deploy import AuthorityCutover, DeployPlan, TestRecoveryRequest
 
     failed_operation_id = str(uuid4())
     digest = 'sha256:' + 'a' * 64
     plan = DeployPlan(
         'test', 'b' * 40, tuple(DATABASE_CONSUMERS.values()),
-        (*DATABASE_CONSUMERS, 'heimdal-api-ingress'), False, digest, True,
+        (*DATABASE_CONSUMERS, 'heimdal-api-ingress', *youtube_runtime_consumers('test')),
+        False, digest, True,
     )
     authority = AuthorityCutover('test-binding', '/srv/ygg/test-vault', '/srv/ygg/test-state')
     controller = SimpleNamespace(directory=tmp_path)
@@ -4733,14 +4847,15 @@ def test_missing_instance_state_recovery_is_crash_idempotent(monkeypatch, tmp_pa
     from uuid import uuid4
 
     from app.ops import postgres_deploy_host as host
-    from app.ops.host_secret_contract import DATABASE_CONSUMERS
+    from app.ops.host_secret_contract import DATABASE_CONSUMERS, youtube_runtime_consumers
     from app.ops.postgres_deploy import AuthorityCutover, DeployPlan, TestRecoveryRequest
 
     operation_id = str(uuid4())
     digest = 'sha256:' + 'd' * 64
     plan = DeployPlan(
         'test', 'e' * 40, tuple(DATABASE_CONSUMERS.values()),
-        (*DATABASE_CONSUMERS, 'heimdal-api-ingress'), False, digest, True,
+        (*DATABASE_CONSUMERS, 'heimdal-api-ingress', *youtube_runtime_consumers('test')),
+        False, digest, True,
     )
     authority = AuthorityCutover('test-binding', '/srv/ygg/test-vault', '/srv/ygg/test-state')
     controller = SimpleNamespace(directory=tmp_path)
@@ -4842,7 +4957,7 @@ def test_test_recovery_accepts_exact_failed_cutover_plan_with_automatic_successo
     from uuid import uuid4
 
     from app.ops import postgres_deploy_linux as linux
-    from app.ops.host_secret_contract import DATABASE_CONSUMERS
+    from app.ops.host_secret_contract import DATABASE_CONSUMERS, youtube_runtime_consumers
     from app.ops.postgres_deploy import (
         AuthorityCutover, DeployPlan, DeployReceipt, PostgresDeployError, TestRecoveryRequest,
     )
@@ -4850,7 +4965,7 @@ def test_test_recovery_accepts_exact_failed_cutover_plan_with_automatic_successo
     operation_id = str(uuid4())
     successor = DeployPlan(
         'test', 'f' * 40, tuple(DATABASE_CONSUMERS.values()),
-        (*DATABASE_CONSUMERS, 'heimdal-api-ingress'), False,
+        (*DATABASE_CONSUMERS, 'heimdal-api-ingress', *youtube_runtime_consumers('test')), False,
         'sha256:' + 'f' * 64, True,
     )
     authority = AuthorityCutover('test-binding', '/srv/ygg/test-vault', '/srv/ygg/test-state')
@@ -5009,7 +5124,7 @@ def test_recover_test_source_rejects_plan_mismatch_before_host_marker(monkeypatc
 
 def test_test_recovery_reset_retry_survives_host_crash_before_fresh_deploy(monkeypatch, tmp_path):
     from app.ops import postgres_deploy_host as host
-    from app.ops.host_secret_contract import DATABASE_CONSUMERS
+    from app.ops.host_secret_contract import DATABASE_CONSUMERS, youtube_runtime_consumers
     from app.ops.host_secret_controller import HostSecretController
     from app.ops.postgres_deploy import (
         AuthorityCutover, DeployPlan, DeployReceipt,
@@ -5024,7 +5139,8 @@ def test_test_recovery_reset_retry_survives_host_crash_before_fresh_deploy(monke
     digest = 'sha256:' + '4' * 64
     plan = DeployPlan(
         'test', 'c' * 40, tuple(DATABASE_CONSUMERS.values()),
-        (*DATABASE_CONSUMERS, 'heimdal-api-ingress'), False, digest, True,
+        (*DATABASE_CONSUMERS, 'heimdal-api-ingress', *youtube_runtime_consumers('test')),
+        False, digest, True,
     )
     authority = AuthorityCutover('test-binding', '/srv/ygg/test-vault', '/srv/ygg/test-state')
     request = TestRecoveryRequest(failed_operation_id, plan, authority)
@@ -5081,6 +5197,68 @@ def test_test_recovery_reset_retry_survives_host_crash_before_fresh_deploy(monke
     assert recovered == [request]
     assert deploy_attempts == [fresh_operation_id, fresh_operation_id]
     assert deployed == [fresh_operation_id]
+
+
+def test_test_recovery_ready_legacy_marker_uses_current_consumer_profile(monkeypatch, tmp_path):
+    """A reset checkpoint does not authorize an unadmitted legacy successor."""
+    from app.ops import postgres_deploy_host as host
+    from app.ops.host_secret_contract import DATABASE_CONSUMERS, youtube_runtime_consumers
+    from app.ops.host_secret_controller import HostSecretController, TerminalEvidence
+    from app.ops.postgres_deploy import AuthorityCutover, DeployPlan, DeployReceipt, TestRecoveryRequest
+    from uuid import uuid4
+
+    controller = HostSecretController(tmp_path / 'controller')
+    failed_operation_id = str(uuid4())
+    with controller.deploy_operation('test', allow_bootstrap=False) as (operation, resumed):
+        assert resumed is False
+        failed_operation_id = operation.operation_id
+        operation.prepare_mutation()
+        operation.finish(TerminalEvidence(
+            failed_operation_id, 'deploy', 'test', 'failed', 'remote-terminal',
+        ))
+    digest = 'sha256:' + '5' * 64
+    old_plan = DeployPlan(
+        'test', 'd' * 40, tuple(DATABASE_CONSUMERS.values()),
+        (*DATABASE_CONSUMERS, 'heimdal-api-ingress'), False, digest, True,
+    )
+    current_plan = DeployPlan(
+        'test', old_plan.revision, old_plan.services,
+        (*old_plan.consumers, *youtube_runtime_consumers('test')),
+        old_plan.ack_forward_only, old_plan.image_digest, old_plan.automatic,
+    )
+    authority = AuthorityCutover('test-binding', '/srv/ygg/test-vault', '/srv/ygg/test-state')
+    old_request = TestRecoveryRequest(failed_operation_id, old_plan, authority)
+    host._write_test_recovery_marker(
+        controller, old_request, 'ready', str(uuid4()),
+    )
+    selected: list[DeployPlan] = []
+
+    class Remote:
+        def __init__(self, hostname):
+            assert hostname == 'ygg-test'
+
+    def deploy(_admin, _remote, plan, *, qualified, allow_bootstrap, operation_id):
+        selected.append(plan)
+        qualified()
+        assert allow_bootstrap is False
+        return DeployReceipt(operation_id, 'test', 'deploy', 'committed', 'committed')
+
+    monkeypatch.setattr(host, 'HostSecretController', lambda: controller)
+    monkeypatch.setattr(host, 'SshDeployRemote', Remote)
+    monkeypatch.setattr(host, '_configured_deploy_admin', lambda _plan, _controller: object())
+    monkeypatch.setattr(host, 'require_qualification', lambda _controller: None)
+    monkeypatch.setattr(host, 'deploy_from_host', deploy)
+    args = [
+        'test', current_plan.revision, '--automatic', '--image-digest', digest,
+        '--existing-secrets-only', '--recover-test-source',
+        '--failed-operation-id', failed_operation_id,
+        '--authority-cutover-binding', authority.binding_id,
+        '--authority-cutover-root', authority.root,
+        '--authority-cutover-ownership-root', authority.ownership_root,
+    ]
+
+    assert host.main(args) == 0
+    assert selected == [current_plan]
 
 
 def test_test_recovery_reset_refuses_boundary_drift_without_mutation(monkeypatch, tmp_path):
@@ -5348,7 +5526,6 @@ def test_test_recovery_reset_refuses_external_database_before_mutation(tmp_path)
 
 def test_source_projection_refusal_retains_authenticated_recoverable_state(tmp_path, monkeypatch):
     import threading
-    from dataclasses import asdict
     from types import SimpleNamespace
     from uuid import uuid4
 
@@ -5375,7 +5552,7 @@ def test_source_projection_refusal_retains_authenticated_recoverable_state(tmp_p
     )
     request = {
         'action': 'reconcile-failed', 'operation_id': operation_id,
-        'plan': asdict(plan), 'bootstrap': False,
+        'plan': plan.payload(), 'bootstrap': False,
     }
     with pytest.raises(PostgresDeployError):
         supervisor.request(request)
@@ -5385,7 +5562,7 @@ def test_source_projection_refusal_retains_authenticated_recoverable_state(tmp_p
 
 
 def test_bws_supervisor_binds_forward_only_ack_and_refuses_changed_retry(tmp_path, monkeypatch):
-    from dataclasses import asdict, replace
+    from dataclasses import replace
     import json
     from types import SimpleNamespace
     from uuid import uuid4
@@ -5406,11 +5583,11 @@ def test_bws_supervisor_binds_forward_only_ack_and_refuses_changed_retry(tmp_pat
     supervisor = DeploymentSupervisor(SimpleNamespace(channel='test', journal=journal))
     transmitted = []
 
-    def ssh(_argv, **kwargs):
-        transmitted.append(json.loads(kwargs['input']))
-        return SimpleNamespace(returncode=0, stdout='{"pending": true}')
+    def ssh(_argv, request):
+        transmitted.append(json.loads(request))
+        return 0, b'{"pending": true}'
 
-    monkeypatch.setattr(linux.subprocess, 'run', ssh)
+    monkeypatch.setattr(linux, '_normal_ssh_exchange', ssh)
     remote = SshDeployRemote('ygg-test')
     remote._request('join', operation_id, plan)
     request = transmitted[-1]
@@ -5423,11 +5600,11 @@ def test_bws_supervisor_binds_forward_only_ack_and_refuses_changed_retry(tmp_pat
     with pytest.raises(PostgresDeployError):
         supervisor.request(transmitted[-1])
 
-    malformed = asdict(plan)
+    malformed = plan.payload()
     malformed['ack_forward_only'] = 1
     with pytest.raises(PostgresDeployError):
         supervisor.request({**request, 'plan': malformed})
-    unknown = {**asdict(plan), 'unbound_authority': True}
+    unknown = {**plan.payload(), 'unbound_authority': True}
     with pytest.raises(PostgresDeployError):
         supervisor.request({**request, 'plan': unknown})
 
@@ -5486,7 +5663,6 @@ def test_bws_activation_uses_only_request_bound_forward_only_ack(tmp_path, monke
 
 
 def test_supervisor_loss_never_replays_nonterminal_worker(tmp_path):
-    from dataclasses import asdict
     from types import SimpleNamespace
     from app.ops.postgres_deploy_linux import DeploymentSupervisor
     from app.ops.postgres_deploy import PostgresDeployError
@@ -5496,7 +5672,7 @@ def test_supervisor_loss_never_replays_nonterminal_worker(tmp_path):
     supervisor = DeploymentSupervisor(SimpleNamespace(channel='test', journal=journal))
     for action in ('prepare', 'activate', 'join'):
         with pytest.raises(PostgresDeployError):
-            supervisor.request({'action': action, 'operation_id': identifier, 'plan': asdict(plan), 'bootstrap': False})
+            supervisor.request({'action': action, 'operation_id': identifier, 'plan': plan.payload(), 'bootstrap': False})
     assert supervisor.operation is None
     assert journal.read().terminal_result is None
 
@@ -5656,7 +5832,6 @@ def test_linux_quiescence_waits_for_one_shot_compose_services(monkeypatch, servi
 
 
 def test_failed_bws_activation_reconciles_only_after_worker_and_channel_quiescence(tmp_path, monkeypatch):
-    from dataclasses import asdict
     import json
     from types import SimpleNamespace
     from app.ops import postgres_deploy_linux as linux
@@ -5690,7 +5865,7 @@ def test_failed_bws_activation_reconciles_only_after_worker_and_channel_quiescen
 
     request = {
         'action': 'reconcile-failed', 'operation_id': operation_id,
-        'plan': asdict(plan), 'bootstrap': False,
+        'plan': plan.payload(), 'bootstrap': False,
     }
     def source_absent(argv, **kwargs):
         assert argv == ['docker', 'ps', '--all', '--filter',
@@ -6003,6 +6178,7 @@ def test_deploy_journal_retains_late_source_failure_on_failed_terminal(tmp_path)
 
 def _unknown_deploy_supervisor(
     tmp_path, monkeypatch, *, latest_mismatch=False, predecessor_terminal=False, lock=True,
+    consumers=None, services=None,
 ):
     from types import SimpleNamespace
     from uuid import uuid4
@@ -6014,7 +6190,10 @@ def _unknown_deploy_supervisor(
     deploy_dir.mkdir(parents=True)
     journal = DeployJournal(tmp_path / 'journal', 'test')
     operation_id = str(uuid4())
-    plan = DeployPlan('test', 'a' * 40, ('db',), ('postgres-db',))
+    plan = DeployPlan(
+        'test', 'a' * 40, tuple(services or ('db',)),
+        tuple(consumers or ('postgres-db',)),
+    )
     if predecessor_terminal:
         prior_id = str(uuid4())
         prior_plan = DeployPlan('test', 'b' * 40, ('db',), ('postgres-db',))
@@ -6184,6 +6363,39 @@ def test_reconciled_unknown_deploy_is_idempotent_and_cannot_replay(tmp_path, mon
             supervisor.request({**request, 'action': action})
     with pytest.raises(PostgresDeployError):
         journal.bind_request(operation_id, plan, False, create=True)
+
+
+def test_unknown_reconciliation_accepts_legacy_tombstone_without_retained_request(
+    tmp_path, monkeypatch,
+):
+    from app.ops.host_secret_contract import DATABASE_CONSUMERS, youtube_runtime_consumers
+    from app.ops.postgres_deploy import DeployPlan
+
+    journal, legacy_plan, operation_id, supervisor, _lock_dir = _unknown_deploy_supervisor(
+        tmp_path, monkeypatch,
+        consumers=(*DATABASE_CONSUMERS, 'heimdal-api-ingress'),
+        services=tuple(DATABASE_CONSUMERS.values()),
+    )
+    exact = {
+        'action': 'reconcile-unknown', 'operation_id': operation_id,
+        'plan': legacy_plan.payload(), 'bootstrap': False,
+    }
+    assert supervisor.request(exact)['outcome'] == 'unknown'
+    (journal.directory / f'{operation_id}.request.json').unlink(missing_ok=True)
+    current_plan = DeployPlan(
+        legacy_plan.channel,
+        legacy_plan.revision,
+        legacy_plan.services,
+        tuple(sorted(set(legacy_plan.consumers) | set(youtube_runtime_consumers('test')))),
+    )
+
+    result = supervisor.request({
+        'action': 'reconcile-unknown', 'operation_id': operation_id,
+        'plan': current_plan.payload(), 'bootstrap': False,
+    })
+
+    assert result['outcome'] == 'unknown'
+    assert result['historical_plan'] == legacy_plan.payload()
 
 
 def test_unknown_fenced_latest_allows_fresh_id_without_terminalizing_old_id(tmp_path, monkeypatch):
@@ -6529,7 +6741,7 @@ def test_unknown_fence_retry_preserves_a_later_operation_lock(tmp_path, monkeypa
     'running-instance-state-init', 'changed-request', 'different-operation', 'malformed-journal',
 ])
 def test_failed_bws_activation_reconciliation_preserves_ambiguous_state(tmp_path, monkeypatch, blocker):
-    from dataclasses import asdict, replace
+    from dataclasses import replace
     import fcntl
     import json
     import os
@@ -6586,7 +6798,7 @@ def test_failed_bws_activation_reconciliation_preserves_ambiguous_state(tmp_path
     request = {
         'action': 'reconcile-failed',
         'operation_id': str(uuid4()) if blocker == 'different-operation' else operation_id,
-        'plan': asdict(request_plan), 'bootstrap': False,
+        'plan': request_plan.payload(), 'bootstrap': False,
     }
     held_fd = None
     if blocker == 'held-lock':
@@ -6679,7 +6891,7 @@ def test_host_reconciles_unknown_deploy_only_after_exact_native_fence(
     import json
     from app.ops import postgres_deploy_host as host
     from app.ops.host_secret_controller import HostSecretController
-    from app.ops.host_secret_contract import DATABASE_CONSUMERS
+    from app.ops.host_secret_contract import DATABASE_CONSUMERS, youtube_runtime_consumers
     from app.ops.postgres_deploy import DeployJournal, DeployPlan
 
     controller = HostSecretController(tmp_path / 'controller')
@@ -6689,7 +6901,7 @@ def test_host_reconciles_unknown_deploy_only_after_exact_native_fence(
         operation.prepare_mutation()
     expected_plan = DeployPlan(
         channel, 'a' * 40, tuple(DATABASE_CONSUMERS.values()),
-        (*DATABASE_CONSUMERS, 'heimdal-api-ingress'),
+        (*DATABASE_CONSUMERS, 'heimdal-api-ingress', *youtube_runtime_consumers(channel)),
     )
     remote_calls = []
 
@@ -6876,7 +7088,6 @@ def test_host_unknown_reconciliation_refuses_adjacent_operation_modes_before_nat
 
 def test_ssh_reconcile_unknown_requires_exact_fence_response(monkeypatch):
     import json
-    from types import SimpleNamespace
     from uuid import uuid4
     from app.ops import postgres_deploy_linux as linux
     from app.ops.postgres_deploy import DeployJournal, DeployPlan, PostgresDeployError
@@ -6899,11 +7110,11 @@ def test_ssh_reconcile_unknown_requires_exact_fence_response(monkeypatch):
     }
     calls = []
 
-    def ssh(argv, **kwargs):
-        calls.append((argv, json.loads(kwargs['input'])))
-        return SimpleNamespace(returncode=0, stdout=json.dumps(expected))
+    def ssh(argv, request):
+        calls.append((argv, json.loads(request)))
+        return 0, json.dumps(expected).encode()
 
-    monkeypatch.setattr(linux.subprocess, 'run', ssh)
+    monkeypatch.setattr(linux, '_normal_ssh_exchange', ssh)
     remote = linux.SshDeployRemote('ygg-test')
     assert remote.reconcile_unknown(operation_id, plan) == expected
     assert calls[0][1] == {
@@ -6911,22 +7122,22 @@ def test_ssh_reconcile_unknown_requires_exact_fence_response(monkeypatch):
         'plan': json.loads(json.dumps(plan.payload())), 'bootstrap': False,
     }
 
-    monkeypatch.setattr(linux.subprocess, 'run', lambda *_args, **_kwargs: SimpleNamespace(
-        returncode=0, stdout=json.dumps({**expected, 'native_replay_fence_durable': False}),
+    monkeypatch.setattr(linux, '_normal_ssh_exchange', lambda *_args: (
+        0, json.dumps({**expected, 'native_replay_fence_durable': False}).encode(),
     ))
     with pytest.raises(PostgresDeployError) as invalid_receipt:
         remote.reconcile_unknown(operation_id, plan)
     assert invalid_receipt.value.missing_predicate == 'durable_replay_fence_is_written'
 
-    monkeypatch.setattr(linux.subprocess, 'run', lambda *_args, **_kwargs: SimpleNamespace(
-        returncode=0, stdout=json.dumps({'refused': True, 'missing_predicate': 'worker_is_quiescent'}),
+    monkeypatch.setattr(linux, '_normal_ssh_exchange', lambda *_args: (
+        0, json.dumps({'refused': True, 'missing_predicate': 'worker_is_quiescent'}).encode(),
     ))
     with pytest.raises(linux.UnknownDeployFenceRefused) as refusal:
         remote.reconcile_unknown(operation_id, plan)
     assert refusal.value.missing_predicate == 'worker_is_quiescent'
 
-    monkeypatch.setattr(linux.subprocess, 'run', lambda *_args, **_kwargs: SimpleNamespace(
-        returncode=0, stdout=json.dumps({'refused': True}),
+    monkeypatch.setattr(linux, '_normal_ssh_exchange', lambda *_args: (
+        0, json.dumps({'refused': True}).encode(),
     ))
     with pytest.raises(linux.UnknownDeployFenceRefused) as unsupported:
         remote.reconcile_unknown(operation_id, plan)
@@ -6936,7 +7147,6 @@ def test_ssh_reconcile_unknown_requires_exact_fence_response(monkeypatch):
 def test_ssh_reconcile_unknown_preserves_native_main_refusal(tmp_path, monkeypatch):
     import io
     from contextlib import redirect_stderr, redirect_stdout
-    from types import SimpleNamespace
     from uuid import uuid4
     from app.ops import postgres_deploy_linux as linux
     from app.ops.postgres_deploy import DeployPlan
@@ -6949,19 +7159,19 @@ def test_ssh_reconcile_unknown_preserves_native_main_refusal(tmp_path, monkeypat
         assert request['action'] == 'reconcile-unknown'
         raise linux.UnknownDeployFenceRefused('worker_is_quiescent')
 
-    def ssh(_argv, *, input, **_kwargs):
+    def ssh(_argv, request):
         stdout, stderr = io.StringIO(), io.StringIO()
         original_stdin = linux.sys.stdin
         try:
-            linux.sys.stdin = io.StringIO(input)
+            linux.sys.stdin = io.StringIO(request.decode('utf-8'))
             with redirect_stdout(stdout), redirect_stderr(stderr):
                 returncode = linux.main(['rpc', 'test'])
         finally:
             linux.sys.stdin = original_stdin
-        return SimpleNamespace(returncode=returncode, stdout=stdout.getvalue(), stderr=stderr.getvalue())
+        return returncode, stdout.getvalue().encode('utf-8')
 
     monkeypatch.setattr(linux, 'rpc', refused)
-    monkeypatch.setattr(linux.subprocess, 'run', ssh)
+    monkeypatch.setattr(linux, '_normal_ssh_exchange', ssh)
     with pytest.raises(linux.UnknownDeployFenceRefused) as refusal:
         linux.SshDeployRemote('ygg-test').reconcile_unknown(operation_id, plan)
     assert refusal.value.missing_predicate == 'worker_is_quiescent'
@@ -6969,7 +7179,6 @@ def test_ssh_reconcile_unknown_preserves_native_main_refusal(tmp_path, monkeypat
 
 def test_ssh_reconcile_failed_sends_exact_same_id_and_existing_secrets_mode(monkeypatch):
     import json
-    from types import SimpleNamespace
     from uuid import uuid4
     from app.ops import postgres_deploy_linux as linux
     from app.ops.postgres_deploy import DeployPlan
@@ -6984,11 +7193,11 @@ def test_ssh_reconcile_failed_sends_exact_same_id_and_existing_secrets_mode(monk
     }
     calls = []
 
-    def ssh(argv, **kwargs):
-        calls.append((argv, json.loads(kwargs['input'])))
-        return SimpleNamespace(returncode=0, stdout=json.dumps(response))
+    def ssh(argv, request):
+        calls.append((argv, json.loads(request)))
+        return 0, json.dumps(response).encode()
 
-    monkeypatch.setattr(linux.subprocess, 'run', ssh)
+    monkeypatch.setattr(linux, '_normal_ssh_exchange', ssh)
     receipt = linux.SshDeployRemote('ygg-test').reconcile_failed(operation_id, plan)
 
     assert receipt.operation_id == operation_id
@@ -7518,6 +7727,66 @@ def test_deploy_does_not_create_plaintext_postgres_env_file(tmp_path, monkeypatc
     effects.activate(plan)
     assert len(calls) == 1
     assert list(source.iterdir()) == []
+
+
+def _stale_handle_activation(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from app.ops import postgres_deploy_linux as linux
+    from app.ops.host_secret_contract import DATABASE_CONSUMERS
+    from app.ops.postgres_deploy import DeployPlan
+    _, journal, _, identifier = _bws_worker(tmp_path, _BwsVmEffects())
+    for stage in ('prepared', 'preflighted', 'materialized', 'activating'):
+        journal.write(identifier, stage)
+    source = tmp_path / 'tmpfs'
+    source.mkdir()
+    cfg = SimpleNamespace(channel='test', journal=journal, source_directory=source, root=tmp_path)
+    effects = linux.LinuxEffects(cfg)
+    effects.lock_fd = 123
+    effects.source = SimpleNamespace(verify=lambda: None)
+    effects.environment = lambda: {'HOST_SECRET_PROVIDER': 'bws'}
+    effects.consumer_values = {'heimdal-api-ingress': {}, 'heimdal-capture-watch': {}, 'heimdal-raw-migrate': {}}
+    effects.active_consumers = (*DATABASE_CONSUMERS, 'heimdal-api-ingress',
+                                'heimdal-capture-watch', 'heimdal-raw-migrate')
+    plan = DeployPlan('test', 'a' * 40, tuple(DATABASE_CONSUMERS.values()), tuple(DATABASE_CONSUMERS))
+    calls = []
+    monkeypatch.setattr(linux, '_command', lambda argv, **kwargs: calls.append(argv) or '')
+    diagnostics = []
+    monkeypatch.setattr(linux, '_emit_native_diagnostic', diagnostics.append)
+    return linux, effects, plan, source, calls, diagnostics
+
+
+def test_activation_retires_stale_consumer_handle_from_killed_operation(tmp_path, monkeypatch):
+    linux, effects, plan, source, calls, diagnostics = _stale_handle_activation(tmp_path, monkeypatch)
+    stale = source / 'heimdal-api-ingress.env'
+    stale.write_text('STALE=1\n')
+    stale.chmod(0o600)
+    password = source / 'password'
+    password.write_text('kept')
+    effects.activate(plan)
+    assert len(calls) == 1
+    assert sorted(path.name for path in source.iterdir()) == ['password']
+    assert b'stale consumer handle retired before activation' in b''.join(diagnostics)
+    assert all(b'STALE' not in entry for entry in diagnostics)
+
+
+@pytest.mark.parametrize('kind', ['symlink', 'directory', 'hardlink'])
+def test_activation_refuses_unexpected_consumer_handle_shape(tmp_path, monkeypatch, kind):
+    from app.ops.postgres_deploy import PostgresDeployError
+    linux, effects, plan, source, calls, _ = _stale_handle_activation(tmp_path, monkeypatch)
+    stale = source / 'heimdal-api-ingress.env'
+    target = tmp_path / 'outside'
+    target.write_text('outside')
+    if kind == 'symlink':
+        stale.symlink_to(target)
+    elif kind == 'directory':
+        stale.mkdir()
+    else:
+        os.link(target, stale)
+    with pytest.raises(PostgresDeployError):
+        effects.activate(plan)
+    assert calls == []
+    assert target.read_text() == 'outside'
+    assert stale.exists() or stale.is_symlink()
 
 
 def test_bws_candidate_and_rollback_images_require_file_resolver_protocol(tmp_path, monkeypatch):
@@ -10352,7 +10621,6 @@ def test_native_source_cleanup_requires_current_parent_guard(tmp_path: Path) -> 
     "identity_changed", "inconsistent_state", "duplicate_id",
 ])
 def test_native_source_api_oneoff_blocks_same_id_reconciliation(tmp_path: Path, monkeypatch, capsys, fault: str) -> None:
-    from dataclasses import asdict
     from types import SimpleNamespace
     from uuid import uuid4
     from app.ops import postgres_deploy_linux as linux
@@ -10411,7 +10679,7 @@ def test_native_source_api_oneoff_blocks_same_id_reconciliation(tmp_path: Path, 
         return f"{identity} {state} {running} {paused} {restarting} {pid}"
     monkeypatch.setattr(linux, "_command", command)
     supervisor = linux.DeploymentSupervisor(config)
-    request = {"action":"reconcile-failed", "operation_id":operation, "plan":asdict(plan), "bootstrap":False}
+    request = {"action":"reconcile-failed", "operation_id":operation, "plan":plan.payload(), "bootstrap":False}
     prior = (journal.directory / "test.json").read_bytes()
     with pytest.raises(PostgresDeployError):
         supervisor.request(request)
@@ -10432,7 +10700,6 @@ def test_native_source_api_oneoff_blocks_same_id_reconciliation(tmp_path: Path, 
 
 @pytest.mark.parametrize("state", ["exited", "dead"])
 def test_native_source_completed_oneoff_allows_same_id_reconciliation(tmp_path: Path, monkeypatch, state: str) -> None:
-    from dataclasses import asdict
     from types import SimpleNamespace
     from uuid import uuid4
     from app.ops import postgres_deploy_linux as linux
@@ -10466,7 +10733,7 @@ def test_native_source_completed_oneoff_allows_same_id_reconciliation(tmp_path: 
         return f"{container_id} {state} false false false 0"
     monkeypatch.setattr(linux, "_command", command)
     supervisor = linux.DeploymentSupervisor(config)
-    request = {"action":"reconcile-failed", "operation_id":operation, "plan":asdict(plan), "bootstrap":False}
+    request = {"action":"reconcile-failed", "operation_id":operation, "plan":plan.payload(), "bootstrap":False}
     receipt = supervisor.request(request)
     assert receipt["receipt"]["terminal_result"] == "failed"
     assert not lock.exists()
@@ -10890,7 +11157,6 @@ def _source_terminal_docker(monkeypatch, journal, operation, revision, status, o
     (98, False, 'source_worker_failed'),
     *[(status, False, 'source_worker_failed') for status in (114, 115, 116, 117, 118, 119, 255)]])
 def test_native_source_terminal_reason_survives_cleanup_and_same_id_reconciliation(tmp_path, monkeypatch, interrupted_before_observation, already_failed, worker_status, oom, reason):
-    from dataclasses import asdict
     from app.ops import postgres_deploy_linux as linux
     from app.ops.native_source_bootstrap import SOURCE_PROJECTION_FAILURE_CODES
     from app.ops.postgres_deploy import PostgresDeployError
@@ -10910,7 +11176,7 @@ def test_native_source_terminal_reason_survives_cleanup_and_same_id_reconciliati
     monkeypatch.setattr(linux.LinuxEffects, 'activate', lambda *args: pytest.fail('must not replay'))
     monkeypatch.setattr(linux, '_command', lambda argv, **kwargs: docker(argv, **kwargs).stdout)
     supervisor = linux.DeploymentSupervisor(config)
-    request = {'action': 'reconcile-failed', 'operation_id': operation, 'plan': asdict(plan), 'bootstrap': False}
+    request = {'action': 'reconcile-failed', 'operation_id': operation, 'plan': plan.payload(), 'bootstrap': False}
     result = supervisor.request(request)
     assert result['receipt']['source_failure'] == reason
     assert removed == [reason] and not lock.exists()
@@ -10927,7 +11193,6 @@ def test_native_source_terminal_reason_survives_cleanup_and_same_id_reconciliati
     'legacy_retained_history_refused', 'legacy_relation_retention_refused',
 ])
 def test_native_legacy_admission_subreason_survives_terminal_reconciliation(tmp_path, monkeypatch, reason):
-    from dataclasses import asdict
     from click.testing import CliRunner
     from app.cli import cli, index_rebuild
     from app.ops import native_source_bootstrap as native, postgres_deploy_linux as linux
@@ -10981,7 +11246,7 @@ def test_native_legacy_admission_subreason_survives_terminal_reconciliation(tmp_
     monkeypatch.setattr(linux.LinuxEffects, 'activate', lambda *args: pytest.fail('must not replay'))
     monkeypatch.setattr(linux, '_command', lambda argv, **kwargs: docker(argv, **kwargs).stdout)
     supervisor = linux.DeploymentSupervisor(config)
-    request = {'action': 'reconcile-failed', 'operation_id': operation, 'plan': asdict(plan), 'bootstrap': False}
+    request = {'action': 'reconcile-failed', 'operation_id': operation, 'plan': plan.payload(), 'bootstrap': False}
     result = supervisor.request(request)
     assert result['receipt']['source_failure'] == reason
     assert supervisor.request({**request, 'action': 'join'}) == result
@@ -10998,7 +11263,6 @@ def test_native_legacy_identity_subreason_survives_terminal_reconciliation(tmp_p
 
 
 def test_native_source_same_id_reply_keeps_locked_snapshot_after_admission_retirement(tmp_path, monkeypatch):
-    from dataclasses import asdict
     from app.ops import postgres_deploy_linux as linux
     journal, operation, plan = _source_terminal_journal(tmp_path, monkeypatch)
     journal.record_source_failure(operation, plan.revision, 'source_worker_failed')
@@ -11017,7 +11281,7 @@ def test_native_source_same_id_reply_keeps_locked_snapshot_after_admission_retir
         journal.write(replacement, 'prepared')
     monkeypatch.setattr(linux.LinuxEffects, 'retire_reconciled_channel_lock', staticmethod(replace_after_retirement))
     result = linux.DeploymentSupervisor(config).request({
-        'action': 'reconcile-failed', 'operation_id': operation, 'plan': asdict(plan), 'bootstrap': False,
+        'action': 'reconcile-failed', 'operation_id': operation, 'plan': plan.payload(), 'bootstrap': False,
     })
     assert result['receipt']['operation_id'] == operation
     assert result['receipt']['source_failure'] == 'source_worker_failed'
@@ -11220,7 +11484,6 @@ sys.modules['app.components.llm.fabric'] = module
 
 @pytest.mark.parametrize('status,reason', _EMBEDDING_PROBE_STATUSES + [(42, 'embedding_probe_failed')])
 def test_native_embedding_probe_subreason_survives_terminal_reconciliation(tmp_path, monkeypatch, status, reason):
-    from dataclasses import asdict
     from app.ops import postgres_deploy_linux as linux
     root, env, _prior, sha, _previous = _native_source_harness_with_prior_deployment(tmp_path)
     journal, operation, plan = _source_terminal_journal(tmp_path / 'journal-test', monkeypatch)
@@ -11242,7 +11505,7 @@ def test_native_embedding_probe_subreason_survives_terminal_reconciliation(tmp_p
     monkeypatch.setattr(linux.LinuxEffects, 'activate', lambda *args: pytest.fail('must not replay'))
     supervisor = linux.DeploymentSupervisor(config)
     result = supervisor.request({'action': 'join', 'operation_id': operation,
-                                 'plan': asdict(plan), 'bootstrap': False})
+                                 'plan': plan.payload(), 'bootstrap': False})
     assert result['receipt']['source_failure'] == reason
 
 

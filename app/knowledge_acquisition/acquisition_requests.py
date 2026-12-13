@@ -712,10 +712,15 @@ def _row_to_request(row: tuple[Any, ...]) -> AcquisitionRequest:
 
 
 class _PgAcquisitionRequestsBackend:
-    def __init__(self) -> None:
+    def __init__(self, *, read_only: bool = False) -> None:
+        # ``read_only`` asserts the migration-owned schema and never runs the
+        # opt-in ``STORE_SCHEMA_AUTOCREATE`` DDL (status/diagnostic readers).
         conn = _pg_connect()
         try:
-            _bootstrap_pg(conn)
+            if read_only:
+                _assert_pg_schema(conn)
+            else:
+                _bootstrap_pg(conn)
         finally:
             conn.close()
 
@@ -1003,9 +1008,11 @@ class AcquisitionRequests:
         self._max_attempts = max_attempts
 
     @classmethod
-    def for_runtime(cls, *, max_attempts: int = DEFAULT_MAX_ATTEMPTS) -> "AcquisitionRequests":
+    def for_runtime(
+        cls, *, max_attempts: int = DEFAULT_MAX_ATTEMPTS, read_only: bool = False
+    ) -> "AcquisitionRequests":
         if _resolve_backend() == "pg":
-            return cls(_PgAcquisitionRequestsBackend(), max_attempts=max_attempts)
+            return cls(_PgAcquisitionRequestsBackend(read_only=read_only), max_attempts=max_attempts)
         return cls(_MEMORY_REQUESTS, max_attempts=max_attempts)
 
     # -- enqueue ---------------------------------------------------------------

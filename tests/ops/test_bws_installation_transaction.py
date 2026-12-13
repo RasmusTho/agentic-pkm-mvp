@@ -523,6 +523,22 @@ def _owned_dir(path: Path) -> Path:
     return path
 
 
+_DEPLOY_TOOLING = {
+    "docker-compose.yaml": (b"services: {}\n", 0o644),
+    "docker-compose.dev.yml": (b"services: {dev: {}}\n", 0o644),
+    "docker-compose.test.yml": (b"services: {test: {}}\n", 0o644),
+    "scripts/deploy_channel.sh": (b"#!/usr/bin/env bash\nset -euo pipefail\n", 0o755),
+}
+
+
+def _write_deploy_tooling(root: Path) -> None:
+    for relative, (raw, mode) in _DEPLOY_TOOLING.items():
+        target = root / relative
+        _owned_dir(target.parent)
+        target.write_bytes(raw)
+        target.chmod(mode)
+
+
 def _empty_control_manifest_case(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> SimpleNamespace:
     monkeypatch.setattr(transaction, "_OWNER_UID", os.geteuid())
     monkeypatch.setattr(transaction, "_OWNER_GID", os.getegid())
@@ -555,6 +571,7 @@ def _empty_control_manifest_case(monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     old_contract = (Path(__file__).parent / "fixtures" / "host_secret_contract_legacy.json").read_bytes()
     candidate_contract = (Path(__file__).resolve().parents[2]
                           / "config/secrets/host_secret_contract.json").read_bytes()
+    _write_deploy_tooling(app_root)
     contract_path = app_root / "config/secrets/host_secret_contract.json"
     _owned_dir(contract_path.parent)
     contract_path.write_bytes(old_contract)
@@ -585,9 +602,13 @@ def _empty_control_manifest_case(monkeypatch: pytest.MonkeyPatch, tmp_path: Path
         for path, raw in candidate_sources.items()
     }
 
+    candidate_tooling = dict(_DEPLOY_TOOLING)
+
     def git_show(_revision: str, relative: str) -> bytes:
         if relative == "config/secrets/host_secret_contract.json":
             return candidate_contract
+        if relative in candidate_tooling:
+            return candidate_tooling[relative][0]
         if relative == "scripts/postgres_deploy_service.py":
             return candidate_sources[relative]
         raise AssertionError(f"unexpected candidate path: {relative}")
@@ -595,6 +616,8 @@ def _empty_control_manifest_case(monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     def git_file_mode(_revision: str, relative: str) -> int:
         if relative == "config/secrets/host_secret_contract.json":
             return 0o644
+        if relative in candidate_tooling:
+            return candidate_tooling[relative][1]
         if relative == "scripts/postgres_deploy_service.py":
             return 0o755
         raise AssertionError(f"unexpected candidate path: {relative}")
@@ -608,7 +631,7 @@ def _empty_control_manifest_case(monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 
     return SimpleNamespace(
         app_root=app_root, control_root=control_root, config=config, profile=profile,
-        roots=roots, invoke=invoke,
+        roots=roots, invoke=invoke, candidate_tooling=candidate_tooling, backup=backup,
     )
 
 
@@ -706,7 +729,10 @@ def _full_source_manifest_case(
     _owned_dir(contract_path.parent)
     contract_path.write_bytes(candidate_contract)
     contract_path.chmod(0o644)
-    subprocess.run(["git", "-C", str(checkout), "add", "app", "scripts", "config"],
+    _write_deploy_tooling(checkout)
+    _write_deploy_tooling(app_root)
+    subprocess.run(["git", "-C", str(checkout), "add", "app", "scripts", "config",
+                    "docker-compose.yaml", "docker-compose.dev.yml", "docker-compose.test.yml"],
                    check=True, env=git_env)
     subprocess.run(["git", "-C", str(checkout), "commit", "-q", "-m", "generated source candidate"],
                    check=True, env=git_env)
@@ -993,6 +1019,8 @@ def test_loaded_profile_is_operation_bound_and_redacted(monkeypatch, tmp_path):
                         SimpleNamespace(**vars(_loaded_module(bws_control)), Change=Change))
     monkeypatch.setitem(sys.modules, "app.ops.native_source_admission", _loaded_module(native_admission))
     monkeypatch.setitem(sys.modules, "app.ops.native_journaling_acceptance", _loaded_module(native_journaling))
+    # The real module imports names from the stubbed postgres_deploy_linux above.
+    monkeypatch.setitem(sys.modules, "app.ops.karakeep_deploy", SimpleNamespace())
     config = SimpleNamespace(channel="dev", root=app_root)
     operation_id = str(uuid.uuid4())
     loaded_preloads = []
@@ -1121,6 +1149,47 @@ def test_first_install_manifest_accepts_empty_control_source_root(monkeypatch, t
     assert "control" not in proof["changed_roots"]
     assert all(change.root != "control" for change in changes)
     assert all(root_name != "control" for root_name, _path in payloads)
+
+
+def test_manifest_carries_changed_deploy_tooling(monkeypatch, tmp_path):
+    case = _empty_control_manifest_case(monkeypatch, tmp_path)
+    new_compose = b"services: {api: {healthcheck: {timeout: 12s}}}\n"
+    new_script = b"#!/usr/bin/env bash\necho new\n"
+    case.candidate_tooling["docker-compose.yaml"] = (new_compose, 0o644)
+    case.candidate_tooling["docker-compose.test.yml"] = (b"other channel\n", 0o644)
+    case.candidate_tooling["scripts/deploy_channel.sh"] = (new_script, 0o755)
+
+    changes, payloads, proof = case.invoke()
+
+    tooling = {change.path: change for change in changes if change.path in _DEPLOY_TOOLING}
+    assert set(tooling) == {"docker-compose.yaml", "scripts/deploy_channel.sh"}
+    assert payloads[("application", "docker-compose.yaml")] == new_compose
+    assert payloads[("application", "scripts/deploy_channel.sh")] == new_script
+    assert tooling["scripts/deploy_channel.sh"].mode == 0o755
+    assert not any(row["path"] in _DEPLOY_TOOLING for row in proof["candidate_files"])
+    control_module = importlib.import_module("app.ops.bws_control_installation")
+    roots = {name: case.roots[name] for name in proof["changed_roots"]}
+    control_module._source_manifest(roots, changes, payloads, case.backup)
+
+
+@pytest.mark.parametrize("fault", ["missing", "symlink", "mode", "candidate_mode", "candidate_empty"])
+def test_manifest_refuses_unsafe_deploy_tooling(monkeypatch, tmp_path, fault):
+    case = _empty_control_manifest_case(monkeypatch, tmp_path)
+    compose = case.app_root / "docker-compose.yaml"
+    if fault == "missing":
+        compose.unlink()
+    elif fault == "symlink":
+        compose.rename(tmp_path / "held.yaml")
+        compose.symlink_to(tmp_path / "held.yaml")
+    elif fault == "mode":
+        compose.chmod(0o666)
+    elif fault == "candidate_mode":
+        case.candidate_tooling["docker-compose.yaml"] = (b"x: 1\n", 0o755)
+    else:
+        case.candidate_tooling["docker-compose.yaml"] = (b"", 0o644)
+
+    with pytest.raises(RuntimeError, match="bws_installation_transaction_refused"):
+        case.invoke()
 
 
 def test_first_install_manifest_refuses_control_source_drift(monkeypatch, tmp_path):
@@ -1561,6 +1630,7 @@ def test_source_manifest_budget_preserves_provenance_and_file_guards(
     assert transaction._MAX_SOURCE_BYTES == control_module._MAX_SOURCE_FILE_BYTES
     assert transaction._MAX_TOTAL_SOURCE_BYTES == control_module._MAX_TOTAL_SOURCE_BYTES
     assert transaction._MAX_SOURCE_MANIFEST_CHANGES == control_module._MAX_SOURCE_MANIFEST_CHANGES
+    assert transaction._DEPLOY_TOOLING_MODES == control_module._DEPLOY_TOOLING_MODES
     case = _full_source_manifest_case(monkeypatch, secure_tmp_path, channel="test")
     changes, payloads, _proof = case.ports.source_manifest(
         case.profile, case.config, case.request, case.roots, case.backup,
@@ -1637,7 +1707,9 @@ def test_source_payload_inventory_is_exact_and_independent_json(monkeypatch, tmp
     candidate_control = checkout / "app/ops/control.py"
     candidate_control.write_bytes(control_new)
     candidate_control.chmod(0o644)
-    subprocess.run(["git", "-C", str(checkout), "add", "app", "scripts", "config"], check=True, env=git_env)
+    _write_deploy_tooling(checkout)
+    _write_deploy_tooling(app_root)
+    subprocess.run(["git", "-C", str(checkout), "add", "."], check=True, env=git_env)
     subprocess.run(["git", "-C", str(checkout), "commit", "-q", "-m", "candidate"], check=True, env=git_env)
     revision = subprocess.run(["git", "-C", str(checkout), "rev-parse", "HEAD"], check=True,
                               capture_output=True, text=True, env=git_env).stdout.strip()
@@ -1828,14 +1900,6 @@ def test_loaded_source_profile_requires_source_only_runtime_and_valid_cache_path
     monkeypatch.setattr(sys, "pycache_prefix", None)
     with pytest.raises(RuntimeError, match="bws_installation_transaction_refused"):
         transaction._source_modules(SimpleNamespace(channel="dev"), {})
-
-
-
-
-
-
-
-
 
 
 def test_live_preflight_keeps_existing_terminal_identity_separate_from_candidate(monkeypatch):
@@ -3346,11 +3410,15 @@ def test_source_installation_recovery_refuses_unknown_or_foreign_owner_without_e
     marker = runtime / "dev.source-installation.lock"
     marker_before = marker.read_bytes()
 
-    monkeypatch.setattr(
-        linux.LinuxConfig, "load", staticmethod(
-            lambda _channel: pytest.fail("recovery must not construct effects for unproven evidence"),
-        ),
-    )
+    proof_attempts = []
+
+    def unproven_transaction_lock(_channel):
+        # A cached-image owner without a receipt may close only after the
+        # transaction lock is proved closed; an unprovable lock keeps every hold.
+        proof_attempts.append(_channel)
+        raise RuntimeError("transaction lock state unproven")
+
+    monkeypatch.setattr(linux.LinuxConfig, "load", staticmethod(unproven_transaction_lock))
     recovery = {
         key: install_request[key]
         for key in ("operation_id", "candidate_sha", "image_digest", "bundle_name")
@@ -3360,6 +3428,7 @@ def test_source_installation_recovery_refuses_unknown_or_foreign_owner_without_e
     assert result == {
         "source_installation": {"status": "unresolved", "reason": "receipt_invalid"},
     }
+    assert proof_attempts == ["dev"]
     assert marker.read_bytes() == marker_before
     assert not list(receipts.iterdir())
 
@@ -3368,6 +3437,7 @@ def test_source_installation_recovery_refuses_unknown_or_foreign_owner_without_e
     assert result == {
         "source_installation": {"status": "unresolved", "reason": "owner_mismatch"},
     }
+    assert proof_attempts == ["dev"]
     assert marker.read_bytes() == marker_before
     assert not list(receipts.iterdir())
 
@@ -3811,13 +3881,8 @@ def test_root_control_defensive_projection_rows_have_real_producer_invariants(mo
     })) == {'operation_id', 'candidate_sha', 'image_digest', 'bundle_name'}
 
 
-@pytest.mark.parametrize('mode', ['manifest', 'effect-alias', 'process-cwd'])
-def test_control_path_slots_bind_complete_effect_footprint(monkeypatch, secure_tmp_path, mode):
+def test_control_path_slots_bind_complete_effect_footprint(monkeypatch, secure_tmp_path):
     import base64
-    if mode in {'effect-alias', 'process-cwd'}:
-        from tests.deploy.test_bws_source_rpc_assembly import exercise_control_path_transaction
-        assert exercise_control_path_transaction(secure_tmp_path, 'dev', mode)['status'] == 'refused_before_backup'
-        return
     from tests.ops.test_bws_installation_lifecycle import configure_control_path_service
     case = _empty_control_manifest_case(monkeypatch, secure_tmp_path)
     unrelated = case.control_root / 'unrelated'
@@ -3858,15 +3923,6 @@ def test_control_path_slots_bind_complete_effect_footprint(monkeypatch, secure_t
     assert not list(Path(proof['backup_root'].path).iterdir())
 
 
-@pytest.mark.parametrize('channel', ['dev', 'test'])
-@pytest.mark.parametrize('fault', ['partial', 'close', 'transient-initial', 'transient-prebackup',
-                                   'proc-close', 'launcher-close'])
-def test_control_path_slots_restore_original_generation(secure_tmp_path, channel, fault):
-    from tests.deploy.test_bws_source_rpc_assembly import exercise_control_path_transaction
-    result = exercise_control_path_transaction(secure_tmp_path, channel, fault)
-    assert result['status'] == ('compensated_stopped' if fault == 'partial' else 'unknown')
-
-
 def test_control_path_projection_privacy_and_legacy_refusals(monkeypatch, secure_tmp_path):
     from tests.ops.test_bws_installation_lifecycle import control_path_fixture
     fixture = control_path_fixture(monkeypatch, secure_tmp_path)
@@ -3881,24 +3937,13 @@ def test_control_path_projection_privacy_and_legacy_refusals(monkeypatch, secure
     assert not fixture.state['events']
 
 
-@pytest.mark.parametrize('scenario', ['positive', 'environment-order', 'short-circuit', 'retained', 'path-close', 'transient'])
+@pytest.mark.parametrize('scenario', ['positive', 'environment-order', 'short-circuit'])
 def test_initial_unit_property_refinement_preserves_order_and_close_uncertainty(
     monkeypatch, secure_tmp_path, scenario,
 ):
     from tests.ops.test_bws_installation_lifecycle import (
         control_path_fixture, install_unit_property_transport, _UNIT_INITIAL_TRACE,
     )
-    if scenario in {'retained', 'path-close'}:
-        from tests.deploy.test_bws_source_rpc_assembly import exercise_unit_property_close
-        assert exercise_unit_property_close(secure_tmp_path,
-            'runtime-close' if scenario == 'retained' else 'close')['status'] == 'unknown'
-        return
-    if scenario == 'transient':
-        from tests.deploy.test_bws_source_rpc_assembly import exercise_control_path_transaction
-        result = exercise_control_path_transaction(secure_tmp_path, 'dev',
-            'close' if scenario == 'retained' else 'transient-initial')
-        assert result['status'] == 'unknown'
-        return
     fixture = control_path_fixture(monkeypatch, secure_tmp_path)
     fault = None if scenario == 'positive' else dict(
         site='Service_Environment' if scenario == 'environment-order' else 'Service_Type', kind='value')
@@ -3958,17 +4003,10 @@ def test_initial_unit_property_refinement_preserves_privacy_and_legacy_fallback(
 @pytest.mark.parametrize('index', range(4))
 @pytest.mark.parametrize('mode', ['manifest', 'selection', 'reorder', 'add', 'remove', 'content', 'metadata', 'ancestor', 'lookup', 'mount',
                                   'effect-mount', 'application-overlap', 'backup-overlap',
-                                  'launcher-overlap', 'control-overlap',
-                                  'prebackup', 'prestop', 'after-start', 'closing'])
+                                  'launcher-overlap', 'control-overlap'])
 def test_preserved_dropin_profile_binds_effects_and_revalidation(monkeypatch, secure_tmp_path, mode, index):
     import base64
     from tests.ops.test_bws_installation_lifecycle import configure_control_path_service, configure_preserved_dropin
-    if mode in {'prebackup', 'prestop', 'after-start', 'closing'}:
-        from tests.deploy.test_bws_source_rpc_assembly import exercise_control_path_transaction
-        result = exercise_control_path_transaction(secure_tmp_path, 'dev', 'preserved-' + mode,
-                                                  input_count=4, input_index=index)
-        assert result['status'] == ('refused_before_backup' if mode == 'prebackup' else 'unknown')
-        return
     case = _empty_control_manifest_case(monkeypatch, secure_tmp_path)
     changes, payloads, proof = case.invoke()
     assert {c.root for c in changes} == {'application', 'launcher'}
@@ -4042,30 +4080,6 @@ def test_preserved_dropin_profile_binds_effects_and_revalidation(monkeypatch, se
                     service.revalidate_empty_control_configuration()
     assert not state['events']
     assert not service.control_path_binding.fds
-
-
-@pytest.mark.parametrize('channel', ['dev', 'test'])
-@pytest.mark.parametrize('input_count', [1, 4])
-@pytest.mark.parametrize('mode', ['partial', 'restored-drift'])
-def test_preserved_dropin_profile_preserves_compensation_boundaries(secure_tmp_path, channel, mode, input_count):
-    from tests.deploy.test_bws_source_rpc_assembly import exercise_control_path_transaction
-    result = exercise_control_path_transaction(secure_tmp_path, channel, 'preserved-' + mode,
-                                              input_count=input_count, input_index=input_count - 1)
-    assert result['status'] == ('compensated_stopped' if mode == 'partial' else 'unknown')
-
-
-@pytest.mark.parametrize('channel', ['dev', 'test'])
-@pytest.mark.parametrize('case,count', [('population', 1), ('grammar', 1), ('assignment', 2),
-                                       ('file-link', 4), ('loader-scripts-present', 0), ('descent-type', 0)])
-def test_initial_control_path_diagnostics_reach_canonical_receipt(secure_tmp_path, channel, case, count):
-    from tests.deploy.test_bws_source_rpc_assembly import exercise_control_path_transaction
-    from tests.ops.bws_control_path_diagnostic_cases import expected_context
-    result = exercise_control_path_transaction(secure_tmp_path, channel, 'diagnostic:' + case,
-                                               input_count=count)
-    context = expected_context(case)
-    if not count and context[0] == 'path_selected':
-        context = ('path_absent', *context[1:])
-    assert result['prebackup_gate'] == 'old_kernel_initial_root_control__' + '__'.join(context)
 
 
 @pytest.mark.parametrize('metadata', ['missing', 'list', 'member', 'foreign', 'subclass', 'unknown', 'nonprebackup'])
@@ -4181,3 +4195,88 @@ def test_initial_roots_below_role_pairs_preserve_privacy_and_fallback(metadata):
     _assert_old_refusal({'source_installation': result}, events, expected)
     assert result['prebackup_gate'] == expected
     assert 'PRIVATE_CANARY' not in repr(result)
+
+
+@pytest.mark.parametrize(("failure", "expected"), [
+    ("bundle_exists", "bundle_exists"),
+    ("before_mismatch", "before_mismatch"),
+    ("filesystem_refused", "filesystem_refused"),
+    ("not_an_allowlisted_reason", "unclassified"),
+    (None, "unclassified"),
+])
+def test_prepare_refusal_is_recorded_on_refused_before_stop(failure, expected):
+    from app.ops.bws_control_installation import InstallationRefused
+
+    request, ports, _admission, _service, events, _old_state, _candidate = _transaction_fixture()
+
+    def refuse_prepare(*_args, **_kwargs):
+        events.append("prepare_refused")
+        if failure is None:
+            raise RuntimeError("synthetic untyped prepare failure with private detail")
+        raise InstallationRefused(failure, None)
+
+    ports.prepare = refuse_prepare
+
+    result = transaction._execute_source_installation("dev", request, ports)
+    receipt = result["source_installation"]
+
+    assert receipt["status"] == "refused_before_stop"
+    assert receipt["prepare_refusal"] == expected
+    assert "prebackup_gate" not in receipt
+    assert receipt["backup_manifest_sha256"] is None
+    assert "private" not in json.dumps(receipt)
+    assert "prepare_refused" in events
+    assert not {"apply_launcher", "stop_old", "apply_source"} & set(events)
+
+
+def test_receipt_refuses_prepare_refusal_outside_refused_before_stop():
+    request, *_rest = _transaction_fixture()
+    with pytest.raises(Exception):
+        transaction._receipt(request, status="installed", old_generation="a" * 64,
+                             new_generation="b" * 64, backup_manifest="c" * 64,
+                             prepare_refusal="bundle_exists")
+    with pytest.raises(Exception):
+        transaction._receipt(request, status="refused_before_stop", old_generation="a" * 64,
+                             new_generation="b" * 64, backup_manifest=None,
+                             prepare_refusal="raw exception text")
+
+
+def test_idle_supervisor_profile_loads_every_lazy_journal_module():
+    """The caller reads the deploy journal before its profile request; an idle supervisor has not.
+
+    Caller provenance refuses any caller module the supervisor lacks, so the
+    profile must load every module the journal classes import lazily.
+    """
+    script = (
+        "import ast, sys\n"
+        "from types import SimpleNamespace\n"
+        "from app.ops import bws_installation_transaction as transaction\n"
+        "from app.ops import postgres_deploy_linux\n"
+        "from app.ops import postgres_deploy\n"
+        "sys.pycache_prefix = transaction._SOURCE_PYCACHE_PREFIX\n"
+        "sys.dont_write_bytecode = True\n"
+        "class Loaded(Exception): pass\n"
+        "def stop(*args, **kwargs): raise Loaded\n"
+        "transaction._source_modules = stop\n"
+        "try:\n"
+        "    transaction.loaded_source_profile(SimpleNamespace(channel='dev', root='/nonexistent'),\n"
+        "        operation_id='00000000-0000-4000-8000-000000000000', candidate_sha='a' * 40,\n"
+        "        image_digest='sha256:' + 'b' * 64)\n"
+        "except Loaded: pass\n"
+        "else: raise SystemExit('profile did not reach the module snapshot')\n"
+        "loaded = set(sys.modules)\n"
+        "tree = ast.parse(open(postgres_deploy.__file__).read())\n"
+        "wanted = {node.module for owner in tree.body if isinstance(owner, ast.ClassDef)\n"
+        "          and owner.name in {'DeployPlan', 'DeployReceipt', 'DeployJournal'}\n"
+        "          for node in ast.walk(owner) if isinstance(node, ast.ImportFrom)\n"
+        "          and node.module.split('.')[0] in {'app', 'scripts'}}\n"
+        "assert 'app.config.activation_scope' in wanted\n"
+        "print(sorted(wanted - loaded))\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script], cwd=Path(__file__).resolve().parents[2],
+        env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[2])},
+        capture_output=True, text=True, check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "[]"

@@ -26,6 +26,15 @@ RUN pip install --no-cache-dir -r requirements.txt
 # so the Python 3.12 default image can carry the same TTS manifest everywhere.
 RUN pip install --no-cache-dir -r requirements-tts.txt
 
+# ADR-0070 remote MCP profile (#6692): the remote entrypoint imports the MCP SDK and the
+# in-repo v1 semantic layer lazily, so core Mimer never depends on them, but the three remote
+# processes must run from this same immutable image. The sidecar's own lock pins the SDK.
+COPY mimer-mcp-sidecar/ ./mimer-mcp-sidecar/
+# Same two steps as CI: the pinned lock first, then the package itself without resolving more.
+RUN pip install --no-cache-dir --requirement mimer-mcp-sidecar/requirements.txt \
+  && pip install --no-cache-dir --no-deps ./mimer-mcp-sidecar \
+  && rm -rf ./mimer-mcp-sidecar
+
 
 FROM mirror.gcr.io/library/python:3.12-slim@sha256:c3d81d25b3154142b0b42eb1e61300024426268edeb5b5a26dd7ddf64d9daf28 AS runtime
 
@@ -122,6 +131,9 @@ COPY alembic.ini ./
 COPY scripts/start_api.sh scripts/run_migrations.sh \
      scripts/prepare_instance_state_permissions.sh \
      scripts/__init__.py scripts/yaml_roundtrip.py scripts/compose_env.py \
+     scripts/agent_worktree.py scripts/codex_session_relations.py \
+     scripts/git_hygiene.py scripts/openhands_native_libraries.py \
+     scripts/review_before_ci_gate.py scripts/workflow_review_risk.py \
      scripts/validate_issue_readiness.py scripts/validate_source_anchors.py \
      scripts/pr_body_generator.py \
      scripts/postmerge_channel_bug.py scripts/postmerge_dev_test.py \
@@ -163,7 +175,7 @@ EXPOSE 8000
 # healthcheck consumes (config/runtime.defaults.env sets it to
 # http://127.0.0.1:8000/readyz); the fallback keeps bare `docker run` covered.
 # Compose services define their own healthcheck: blocks, which override this.
-HEALTHCHECK --interval=30s --timeout=3s --start-period=15s --retries=3 \
-  CMD python -c "import os, urllib.request; urllib.request.urlopen(os.environ.get('API_HEALTHCHECK_URL') or 'http://127.0.0.1:8000/readyz', timeout=2)" || exit 1
+HEALTHCHECK --interval=30s --timeout=12s --start-period=15s --retries=3 \
+  CMD python -c "import os, urllib.request; urllib.request.urlopen(os.environ.get('API_HEALTHCHECK_URL') or 'http://127.0.0.1:8000/readyz', timeout=10)" || exit 1
 
 CMD ["/app/scripts/start_api.sh"]

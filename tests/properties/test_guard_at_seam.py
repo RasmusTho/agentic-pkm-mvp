@@ -207,8 +207,10 @@ def test_vault_multiwriter_relative_intent_census_is_closed() -> None:
         ("app/heimdal/capture_note.py", "write_capture_note", 1),
         ("app/heimdal/settings_notes.py", "_write_settings_note", 1),
         ("app/services/commitment_persistence.py", "persist_commitment", 2),
+        ("app/meeting_context/note_proposal.py", "apply_meeting_note", 1),
         ("app/mcp/vault_tools.py", "append_note", 1),
         ("app/ops/native_journaling_acceptance.py", "bootstrap", 1),
+        ("app/ops/native_operations_fixture.py", "prepare_fixture", 1),
         ("app/ops/native_web_fixture.py", "bootstrap_fixture", 1),
         ("app/ops/native_web_fixture.py", "bootstrap_fixture", 2),
         ("app/ops/native_web_fixture.py", "bootstrap_fixture", 3),
@@ -398,7 +400,7 @@ def test_every_candidate_create_once_seam_has_port_coverage() -> None:
         ("app/expansion/create.py", "run_create_pass"),
         # Meeting finalization (CDLM-08, #4388): create-once Sources-zone
         # artifacts written atomically through the same O_EXCL primitive.
-        ("app/heimdal/meeting_finalization.py", "finalize_session"),
+        ("app/heimdal/meeting_finalization.py", "_publish_finalization"),
         # Time-spend projection (#4609): no-clobber creation of an absent
         # weekly projection target through the same O_EXCL primitive, so a
         # human note created in the check/write window blocks the projection

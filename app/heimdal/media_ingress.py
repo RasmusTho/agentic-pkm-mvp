@@ -44,10 +44,13 @@ uploads, auth keys, and public ingress (owner-reserved).
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 import os
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -210,6 +213,49 @@ def _lease_receipt_or_erased(
     return receipt, lease
 
 
+_DESKTOP_CAPTURE_PREFIX = "desktop-meeting:"
+
+
+def desktop_segment_capture_id(device_id: str, session_id: str, session_seq: int) -> str:
+    """Derive the stable desktop transfer identity for one session slot."""
+    identity = json.dumps([device_id, session_id, session_seq], separators=(",", ":"))
+    return _DESKTOP_CAPTURE_PREFIX + hashlib.sha256(identity.encode()).hexdigest()
+
+
+def _validate_capture_source(
+    capture_id: str, desktop: bool, device_id: str,
+    session_id: str | None, session_seq: int | None,
+) -> None:
+    if desktop:
+        if (
+            not session_id
+            or session_id != session_id.strip()
+            or device_id != device_id.strip()
+            or type(session_seq) is not int
+            or capture_id != desktop_segment_capture_id(device_id, session_id, session_seq)
+        ):
+            raise meeting_ledger.MeetingSessionAdmissionError(
+                "desktop transfer identity must match its canonical device, session and slot"
+            )
+    elif capture_id.strip().startswith(_DESKTOP_CAPTURE_PREFIX):
+        raise meeting_ledger.MeetingSessionAdmissionError("desktop transfer identity is reserved")
+
+
+def _check_meeting_receipt_source(
+    receipt: MediaReceipt, *, desktop: bool, device_id: str,
+    session_id: str | None, session_seq: int | None,
+) -> None:
+    receipt_is_desktop = receipt.payload.get("ingress_source") == meeting_ledger.SOURCE_DESKTOP
+    if desktop != receipt_is_desktop or (desktop and (
+        receipt.payload.get("device_id") != device_id
+        or receipt.payload.get("session_id") != session_id
+        or receipt.payload.get("session_seq") != session_seq
+    )):
+        raise meeting_ledger.MeetingSessionAdmissionError(
+            "capture identity is already acknowledged for a different ingress or segment"
+        )
+
+
 def resolve_media_kind_max_bytes(kind: str) -> int:
     """Resolve the configured byte cap for ``kind``.
 
@@ -252,15 +298,22 @@ def _resolve_outbox_path() -> Path:
 
 
 def _emit_admission_event(
-    payload: Dict[str, Any], *, trace_id: str, receipt_id: str, content_sha256: str
+    payload: Dict[str, Any],
+    *,
+    trace_id: str,
+    receipt_id: str,
+    content_sha256: str,
+    conn: Any = None,
 ) -> bool:
-    """Commit the admission event; return True once at least one sink persisted it.
+    """Write the admission event and report whether an event sink accepted it.
 
     Same sink discipline as the governed text capture
     (`app/api/routes/capture.py::_emit_capture_event`): the JSONL audit log is
     the required local accountability sink and the DB outbox mirror is used when
     a pg backend is configured. The DB write is keyed by a *derived* idempotency
     key, so a retry after a partial failure produces one row, not two.
+
+    Desktop Postgres admission writes to the outbox in the receipt transaction.
 
     The sinks are reached through module attributes
     (`outbox_service.append_jsonl_outbox_event`) rather than direct imports so
@@ -274,14 +327,15 @@ def _emit_admission_event(
         trace_id=trace_id,
     )
     emitted = False
-    try:
-        emitted = outbox_service.append_jsonl_outbox_event(
-            _resolve_outbox_path(), evt, default_source=_EVENT_SOURCE
-        )
-    except Exception as exc:
-        logger.warning(
-            "media admission event jsonl write failed trace_id=%s err=%s", trace_id, exc
-        )
+    if conn is None:
+        try:
+            emitted = outbox_service.append_jsonl_outbox_event(
+                _resolve_outbox_path(), evt, default_source=_EVENT_SOURCE
+            )
+        except Exception as exc:
+            logger.warning(
+                "media admission event jsonl write failed trace_id=%s err=%s", trace_id, exc
+            )
 
     # Ask the outbox policy whether a self-owned write will actually connect,
     # instead of re-deriving that from STORE_BACKEND/DATABASE_URL here (#4214
@@ -289,12 +343,13 @@ def _emit_admission_event(
     # and since the memory-mode skip branch landed a skipped write returns
     # normally — which would make the `emitted = True` below report success for
     # an event no sink took, exactly the class #4214 exists to close.
-    if not outbox_service.self_owned_write_would_skip():
+    if conn is not None or not outbox_service.self_owned_write_would_skip():
         outbox_evt = outbox_service.coerce_outbox_event(evt, default_source=_EVENT_SOURCE)
         if outbox_evt is not None:
             try:
                 outbox_service.write_outbox_event(
                     outbox_evt,
+                    conn=conn,
                     idempotency_key=outbox_service.derive_idempotency_key(
                         outbox_evt.event, receipt_id, content_sha256
                     ),
@@ -330,17 +385,17 @@ def record_media_admission(
     event_payload: Dict[str, Any],
     receipt_payload: Optional[Dict[str, Any]] = None,
 ) -> tuple[MediaReceipt, bool]:
-    """Commit the admission event, then persist the receipt.
+    """Write the admission event before writing the immutable receipt.
 
     Returns ``(receipt, newly_acknowledged)``. ``newly_acknowledged=False`` means
     this identity was already acknowledged, which is what lets the caller report
     ``idempotent_replay`` truthfully even when the acknowledgement was made by a
     concurrent request rather than by an earlier one this caller saw.
 
-    This is the shared acknowledgement seam for both lanes, and the ordering
-    inside it is the contract: the receipt is written **after** the event is
-    committed, never before, because the receipt is the acknowledgement. A
-    caller must only reach this function once the raw write is durable.
+    The raw write must already be durable. The receipt is the acknowledgement,
+    so a visible receipt always has a committed event. Desktop Postgres writes
+    both rows in the session-locked transaction; the other lanes commit the
+    event first.
 
     An identity that is already acknowledged short-circuits here: it returns the
     existing receipt and emits **no** second event. The guard lives in this
@@ -349,8 +404,8 @@ def record_media_admission(
     without it, one file would emit an unbounded number of admission events while
     holding a single receipt, and CDLM-02/CDLM-06 would double-count it.
 
-    Two concurrent admissions of the same identity can still both pass that
-    unlocked read. The derived primary key makes the second receipt insert a
+    Concurrent admissions outside the desktop session lock can both pass the
+    first lookup. The derived primary key makes the second receipt insert a
     no-op returning the first row, so the acknowledgement stays single; the DB
     outbox likewise dedupes on a derived idempotency key. Only the JSONL audit
     log can record the attempt twice, and an audit line is a trace, not an
@@ -360,44 +415,68 @@ def record_media_admission(
     event, or :class:`media_receipts.MediaReceiptPersistenceError` when the
     receipt itself could not be persisted. In both cases nothing is acknowledged.
     """
-    already_acknowledged = media_receipts.get_media_receipt(capture_id, content_sha256)
-    if already_acknowledged is not None:
-        # The response lease is issued by the concrete producer after any
-        # ledger/replay repair, immediately before it returns success.
-        return already_acknowledged, False
+    metadata = dict(receipt_payload or {})
+    desktop = metadata.get("ingress_source") == meeting_ledger.SOURCE_DESKTOP
+    if desktop or capture_id.strip().startswith(_DESKTOP_CAPTURE_PREFIX):
+        if not desktop or lane != LANE_MEDIA_INGRESS or kind != "audio":
+            raise meeting_ledger.MeetingSessionAdmissionError("desktop transfer identity is reserved")
+        _validate_capture_source(
+            capture_id, True, metadata["device_id"], metadata["session_id"], metadata["session_seq"]
+        )
+        if any(event_payload.get(field) != metadata[field] for field in (
+            "device_id", "session_id", "session_seq", "ingress_source"
+        )):
+            raise meeting_ledger.MeetingSessionAdmissionError("desktop event and receipt binding disagree")
 
-    receipt_id = media_receipts.derive_receipt_id(capture_id, content_sha256)
-    if not _emit_admission_event(
-        event_payload,
-        trace_id=trace_id,
-        receipt_id=receipt_id,
-        content_sha256=content_sha256,
-    ):
-        raise MediaAdmissionEventPersistenceError(
-            f"admission event {MEDIA_ADMITTED_EVENT!r} was not persisted to any outbox sink "
-            f"for capture_id={capture_id!r}; no receipt was written."
+    window = (
+        meeting_ledger._desktop_receipt_window(
+            session_id=metadata["session_id"], device_id=metadata["device_id"],
+            session_seq=metadata["session_seq"],
         )
-    try:
-        receipt, created = media_receipts.append_media_receipt(
-            capture_id=capture_id,
-            content_sha256=content_sha256,
-            raw_ref=raw_ref,
-            kind=kind,
-            lane=lane,
+        if desktop
+        else nullcontext()
+    )
+    with window as conn:
+        already_acknowledged = media_receipts.get_media_receipt(capture_id, content_sha256)
+        if already_acknowledged is not None:
+            # The response lease is issued by the concrete producer after any
+            # ledger/replay repair, immediately before it returns success.
+            return already_acknowledged, False
+
+        receipt_id = media_receipts.derive_receipt_id(capture_id, content_sha256)
+        if not _emit_admission_event(
+            event_payload,
             trace_id=trace_id,
-            payload=dict(receipt_payload or {}),
-        )
-    except media_receipts.MediaReceiptPersistenceError:
-        raise
-    except Exception as exc:
-        # Any storage failure here must surface as a *named* not-acknowledged
-        # state rather than an unnamed error: the caller was about to tell a
-        # client its capture was accepted.
-        raise media_receipts.MediaReceiptPersistenceError(
-            f"receipt for capture_id={capture_id!r} could not be persisted: {exc}. "
-            "Nothing was acknowledged."
-        ) from exc
-    return receipt, created
+            receipt_id=receipt_id,
+            content_sha256=content_sha256,
+            conn=conn,
+        ):
+            raise MediaAdmissionEventPersistenceError(
+                f"admission event {MEDIA_ADMITTED_EVENT!r} was not persisted to any outbox sink "
+                f"for capture_id={capture_id!r}; no receipt was written."
+            )
+        try:
+            receipt, created = media_receipts.append_media_receipt(
+                capture_id=capture_id,
+                content_sha256=content_sha256,
+                raw_ref=raw_ref,
+                kind=kind,
+                lane=lane,
+                trace_id=trace_id,
+                payload=metadata,
+                conn=conn,
+            )
+        except media_receipts.MediaReceiptPersistenceError:
+            raise
+        except Exception as exc:
+            # Any storage failure here must surface as a *named* not-acknowledged
+            # state rather than an unnamed error: the caller was about to tell a
+            # client its capture was accepted.
+            raise media_receipts.MediaReceiptPersistenceError(
+                f"receipt for capture_id={capture_id!r} could not be persisted: {exc}. "
+                "Nothing was acknowledged."
+            ) from exc
+        return receipt, created
 
 
 def admit_media_bytes(
@@ -415,6 +494,8 @@ def admit_media_bytes(
     trace_id: str,
     key: Optional[bytes] = None,
     scope: Optional[str] = None,
+    ingress_source: str = meeting_ledger.SOURCE_CROSS_DEVICE,
+    desktop_duration_ms: int | None = None,
 ) -> MediaAdmission:
     """Admit one media original and return its durable-acceptance receipt.
 
@@ -452,10 +533,34 @@ def admit_media_bytes(
             f"({computed!r}); nothing was admitted."
         )
 
+    desktop = ingress_source == meeting_ledger.SOURCE_DESKTOP
+    if ingress_source not in (meeting_ledger.SOURCE_CROSS_DEVICE, meeting_ledger.SOURCE_DESKTOP):
+        raise meeting_ledger.MeetingSessionAdmissionError("unknown meeting ingress source")
+    if desktop and (
+        kind != "audio"
+        or session_id is None
+        or session_seq is None
+        or type(desktop_duration_ms) is not int
+        or not 0 < desktop_duration_ms < 20_000
+    ):
+        raise meeting_ledger.MeetingSessionAdmissionError(
+            "desktop segments require session audio shorter than the 20-second card budget"
+        )
+    _validate_capture_source(capture_id, desktop, device_id, session_id, session_seq)
+    if session_id is not None and session_seq is not None:
+        meeting_ledger.validate_segment_ingress(
+            session_id=session_id, session_seq=session_seq, ingress_source=ingress_source,
+            device_id=device_id,
+        )
+
     # INV-CDLM-3: a resend after a lost response re-admits nothing. Checked
     # before consent/encryption/write so a replay costs one lookup.
     existing = media_receipts.get_media_receipt(capture_id, content_sha256)
     if existing is not None:
+        _check_meeting_receipt_source(
+            existing, desktop=desktop, device_id=device_id,
+            session_id=session_id, session_seq=session_seq,
+        )
         existing, response_lease = _lease_receipt_or_erased(existing)
         # The replay must still reach the ledger (CDLM-02): if a prior attempt
         # acknowledged the capture but crashed before the ledger row landed, the
@@ -468,6 +573,9 @@ def admit_media_bytes(
             trace_id=trace_id,
             media_bytes=media_bytes,
             kind=kind,
+            ingress_source=ingress_source,
+            device_id=device_id,
+            response_lease=response_lease,
         )
         return MediaAdmission(
             receipt=existing,
@@ -501,6 +609,9 @@ def admit_media_bytes(
         lineage["session_seq"] = session_seq
     if sidecar_extra:
         lineage["sidecar_extra"] = dict(sidecar_extra)
+    if desktop:
+        lineage["ingress_source"] = ingress_source
+        lineage["duration_ms"] = desktop_duration_ms
 
     encryption_key = key if key is not None else raw_store.resolve_raw_store_key()
     ciphertext, nonce = raw_store.encrypt_raw_bytes(media_bytes, key=encryption_key)
@@ -539,7 +650,7 @@ def admit_media_bytes(
     # Both the event and the receipt carry the same lineage keys the raw record
     # got, minus the None-valued optional session fields, so neither the audit
     # log nor the receipt row records a field the client never sent.
-    admission_metadata = {
+    admission_metadata: Dict[str, Any] = {
         key_name: value
         for key_name, value in (
             ("device_id", device_id),
@@ -550,6 +661,9 @@ def admit_media_bytes(
         )
         if value is not None
     }
+    if desktop:
+        admission_metadata["ingress_source"] = ingress_source
+        admission_metadata["duration_ms"] = desktop_duration_ms
     receipt, newly_acknowledged = record_media_admission(
         capture_id=capture_id,
         content_sha256=content_sha256,
@@ -568,6 +682,10 @@ def admit_media_bytes(
         },
         receipt_payload=admission_metadata,
     )
+    _check_meeting_receipt_source(
+        receipt, desktop=desktop, device_id=device_id,
+        session_id=session_id, session_seq=session_seq,
+    )
     receipt, response_lease = _lease_receipt_or_erased(receipt)
     _ledger_session_segment(
         session_id=session_id,
@@ -576,6 +694,9 @@ def admit_media_bytes(
         trace_id=trace_id,
         media_bytes=media_bytes,
         kind=kind,
+        ingress_source=ingress_source,
+        device_id=device_id,
+        response_lease=response_lease,
     )
     # A concurrent request may have acknowledged this identity between the
     # short-circuit above and the seam's own guard; report that truthfully rather
@@ -595,6 +716,9 @@ def _ledger_session_segment(
     trace_id: str,
     media_bytes: Optional[bytes] = None,
     kind: str = "",
+    ingress_source: str = meeting_ledger.SOURCE_CROSS_DEVICE,
+    device_id: str = "",
+    response_lease: raw_liveness.RawResponseLease,
 ) -> None:
     """Ledger one admission's `(session_id, session_seq)` (CDLM-02 hook).
 
@@ -613,14 +737,21 @@ def _ledger_session_segment(
     """
     if session_id is None or session_seq is None:
         return
-    segment_outcome = meeting_ledger.record_segment_admission(
-        session_id=session_id,
-        session_seq=session_seq,
-        receipt_id=receipt.receipt_id,
-        content_sha256=receipt.content_sha256,
-        raw_ref=receipt.raw_ref,
-        trace_id=trace_id,
-    )
+    with meeting_ledger._desktop_admission(receipt.receipt_id, response_lease):
+        segment_outcome = meeting_ledger.record_segment_admission(
+            session_id=session_id,
+            session_seq=session_seq,
+            receipt_id=receipt.receipt_id,
+            content_sha256=receipt.content_sha256,
+            raw_ref=receipt.raw_ref,
+            trace_id=trace_id,
+            ingress_source=ingress_source,
+            device_id=device_id,
+        )
+    # Desktop capture's local ASR and orchestration are separate slices. The
+    # CDLM route may use a configured provider and must not run for desktop.
+    if ingress_source == meeting_ledger.SOURCE_DESKTOP:
+        return
     # CDLM-06: the recorded (or replayed) segment triggers per-segment ASR
     # derivation and analysis re-derivation. Runs on both branches so a resend
     # completes a derivation an earlier crash left unfinished; an
@@ -673,6 +804,8 @@ def record_watched_folder_admission(
     content_sha256 = record.content_identity
     raw_ref = raw_ref_for(record)
     sidecar_capture_id = media_receipts.canonical_capture_id(capture_id)
+    if sidecar_capture_id.startswith(_DESKTOP_CAPTURE_PREFIX):
+        sidecar_capture_id = ""
     resolved_capture_id = sidecar_capture_id or content_sha256
     receipt, newly_acknowledged = record_media_admission(
         capture_id=resolved_capture_id,

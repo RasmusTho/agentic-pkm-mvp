@@ -126,6 +126,34 @@ from companion_ui.workspace.episode_debrief_review import (
     episode_debrief_review_script,
     episode_debrief_review_style,
 )
+from companion_ui.workspace.meeting_capture_controls_view import (
+    MEETING_CAPTURE_CONTROL_PATH_PATTERN,
+    MEETING_CAPTURE_ENDPOINT,
+    meeting_capture_controls_markup,
+    meeting_capture_controls_script,
+    meeting_capture_controls_style,
+)
+from companion_ui.workspace.meeting_note_review_view import (
+    MEETING_NOTE_ACCEPT_PATH_PATTERN,
+    MEETING_NOTE_DRAFT_PATH_PATTERN,
+    MEETING_NOTE_PROPOSAL_PATH_PATTERN,
+    meeting_note_review_markup,
+    meeting_note_review_script,
+    meeting_note_review_style,
+)
+from companion_ui.workspace.meeting_sidecar_view import (
+    MEETING_SIDECAR_PATH_PATTERN,
+    MEETING_SIDECAR_QUESTION_PATH_PATTERN,
+    meeting_sidecar_markup,
+    meeting_sidecar_script,
+    meeting_sidecar_style,
+)
+from companion_ui.workspace.retention_candidates_view import (
+    RETENTION_CANDIDATES_ENDPOINT,
+    retention_candidates_markup,
+    retention_candidates_script,
+    retention_candidates_style,
+)
 from companion_ui.workspace.standing_question_review import (
     standing_question_review_script,
 )
@@ -3565,6 +3593,14 @@ def _render_note_section(fields: dict) -> tuple[str, str, str]:
     )
     # DEBRIEF-03: client-loaded from the runtime projection; never SSR-invented.
     episode_debrief_review_html = episode_debrief_review_markup()
+    # R0-5 (#6718): read-only candidate list, client-loaded; declares no action.
+    retention_candidates_html = retention_candidates_markup()
+    # #6770: explicit desktop meeting start behind the notice, then pause/resume/stop.
+    meeting_capture_html = meeting_capture_controls_markup()
+    # MCA-S8 (#6708): private, read-only meeting sidecar, client-loaded; declares no action.
+    meeting_sidecar_html = meeting_sidecar_markup()
+    # #6764: post-meeting note review; writes only on the user's explicit Save note.
+    meeting_note_review_html = meeting_note_review_markup()
     act_mode_html = _render_act_mode(
         proposals=fields.get("panel_proposals") or [],
         response=fields.get("panel_last_response") or {},
@@ -3764,6 +3800,10 @@ def _render_note_section(fields: dict) -> tuple[str, str, str]:
         {reflection_offer_html}
         {calibration_revisit_html}
         {episode_debrief_review_html}
+        {retention_candidates_html}
+        {meeting_capture_html}
+        {meeting_sidecar_html}
+        {meeting_note_review_html}
         {canvas_lane_html}
         {active_note_body_update_html}
         {suggestion_flow_html}
@@ -11695,6 +11735,12 @@ def render_index_html(
     episode_debrief_review_script_html = (
         episode_debrief_review_script() if fields is not None else ""
     )
+    retention_candidates_script_html = (
+        retention_candidates_script() if fields is not None else ""
+    )
+    meeting_capture_script_html = meeting_capture_controls_script() if fields is not None else ""
+    meeting_sidecar_script_html = meeting_sidecar_script() if fields is not None else ""
+    meeting_note_review_script_html = meeting_note_review_script() if fields is not None else ""
     # CUIDR-04 (#2447): the relocated runtime/diagnostic telemetry block lives
     # inside the operator drawer (the operator layer). _render_note_section
     # builds it where its derived inputs are in scope and hands it back so the
@@ -13909,6 +13955,10 @@ def render_index_html(
       color: var(--fg-2);
     }}
 {episode_debrief_review_style()}
+{retention_candidates_style()}
+{meeting_capture_controls_style()}
+{meeting_sidecar_style()}
+{meeting_note_review_style()}
     /* ---- CAL-03 decision calibration revisit card ---- */
     .calibration-revisit-card {{
       display: flex;
@@ -15990,6 +16040,10 @@ def render_index_html(
   {standing_question_review_script()}
   {calibration_revisit_script_html}
   {episode_debrief_review_script_html}
+  {retention_candidates_script_html}
+  {meeting_capture_script_html}
+  {meeting_sidecar_script_html}
+  {meeting_note_review_script_html}
   {receipts_history_script()}
   {operations_client_script()}
   {operations_workspace_script()}
@@ -17492,6 +17546,7 @@ def make_handler(
                 "/api/companion/orientation",
                 "/api/companion/briefing/today",
                 EPISODE_DEBRIEFS_ENDPOINT,
+                RETENTION_CANDIDATES_ENDPOINT,
                 "/api/companion/workspace",
                 "/api/companion/vault/notes",
                 "/api/companion/vault/notes/scoped",
@@ -17511,6 +17566,9 @@ def make_handler(
             re.compile(r"^/api/operations/batches/[A-Za-z0-9_.:-]{1,200}$"),
             re.compile(r"^/api/standing-questions/sq-[0-9a-f-]+$"),
             re.compile(r"^/api/companion/tts/audio/[a-f0-9]{64}\.wav$"),
+            MEETING_SIDECAR_PATH_PATTERN,
+            MEETING_NOTE_DRAFT_PATH_PATTERN,
+            re.compile("^" + re.escape(MEETING_CAPTURE_ENDPOINT) + "$"),
         )
 
         @classmethod
@@ -17602,6 +17660,13 @@ def make_handler(
             re.compile(r"^/api/companion/calibration/revisits/[^/]+/(?:decision|dismiss)$"),
             # DEBRIEF-03 accept/dismiss disposition (dismiss archives, never deletes).
             re.compile(r"^/api/companion/episode-debriefs/debrief-[0-9a-f]{64}/review$"),
+            # MCA #6763: the user's direct meeting question (answer is read-only).
+            MEETING_SIDECAR_QUESTION_PATH_PATTERN,
+            # #6764: build a verified note proposal, and accept a stored proposal by id.
+            MEETING_NOTE_PROPOSAL_PATH_PATTERN,
+            MEETING_NOTE_ACCEPT_PATH_PATTERN,
+            # #6770: desktop meeting start/pause/resume/stop (start is gated by the notice).
+            MEETING_CAPTURE_CONTROL_PATH_PATTERN,
         )
 
         def _post_path_allowed(self, path: str) -> bool:

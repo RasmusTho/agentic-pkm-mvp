@@ -1071,3 +1071,44 @@ release_fixture
     assert not rt._deployment_fence_path(host, 'test').exists()
     assert set(runtime.ledger.require_existing().leases) == {'retained'}
     assert str(root) not in result.stdout
+
+
+def test_deployment_begin_uncontended_admission_is_unchanged(tmp_path, monkeypatch, capsys):
+    """#6733: without contention, deployment-begin installs its lease exactly as before."""
+    import fcntl
+    import threading
+
+    base = tmp_path.resolve()
+    state, host = base / 'state', base / 'host'
+    for root in (state, host):
+        root.mkdir(mode=0o700)
+    command = ['deployment-begin', '--channel', 'test', '--instance-state-root', str(state),
+        '--host-global-root', str(host), '--legacy-path', str(base / 'absent.md'),
+        '--controller-pid', str(os.getpid()), '--controller-start-token', 'linux:' + '0' * 64]
+
+    assert rt.main(command) == 0
+    begun = json.loads(capsys.readouterr().out)
+    assert begun.get('outcome') != 'refused'
+    lease = rt._read_deployment_lease(host)
+    assert lease['controller'] == {'pid': os.getpid(), 'start_token': 'linux:' + '0' * 64}
+
+    # A holder that releases before the bound is waited for, not refused.
+    second_state, second_host = base / 'state2', base / 'host2'
+    for root in (second_state, second_host):
+        root.mkdir(mode=0o700)
+    monkeypatch.setattr(rt, 'DEPLOYMENT_BEGIN_ADMISSION_TIMEOUT_S', 10.0)
+    holder = os.open(second_host / 'deployment-admission.lock', os.O_RDWR | os.O_CREAT, 0o600)
+    fcntl.flock(holder, fcntl.LOCK_EX)
+
+    def release() -> None:
+        fcntl.flock(holder, fcntl.LOCK_UN)
+        os.close(holder)
+
+    timer = threading.Timer(0.5, release)
+    timer.start()
+    try:
+        assert rt.main([part.replace(str(state), str(second_state)).replace(str(host), str(second_host))
+            for part in command]) == 0
+    finally:
+        timer.join()
+    assert rt._read_deployment_lease(second_host)['controller']['pid'] == os.getpid()

@@ -53,7 +53,11 @@ from app.instance.context_selection import (
     ReselectionRequiredError,
     SelectionPrincipalMismatchError,
 )
-from app.instance.local_operator_principal import PrincipalPreflightError
+from app.instance.local_operator_principal import (
+    ADDABLE_SUBJECTS,
+    PrincipalPreflightError,
+    PrincipalSubjectUnboundError,
+)
 from app.instance.vault_dimensions import (
     REASON_DIMENSION_UNKNOWN,
     REASON_MEMBER_UNAUTHORIZED,
@@ -220,6 +224,8 @@ def _context(record: ContextSelectionRecord) -> SelectionContext:
 #: over the wire: distinguishing them would make the endpoint a bearer-existence oracle.
 #: The internal exception types stay distinct so a future audit log can tell them apart.
 _RESELECTION_REQUIRED_DETAIL = "reselection_required: selection is not resolvable for this caller"
+#: An addable subject (remote MCP) that the role record does not bind yet.
+REMOTE_SUBJECT_UNBOUND_DETAIL = "remote_subject_unbound: bind the subject with principal-add-subject"
 
 
 def _selection_failure(exc: Exception) -> HTTPException:
@@ -233,6 +239,10 @@ def _selection_failure(exc: Exception) -> HTTPException:
         return HTTPException(status_code=401, detail=_RESELECTION_REQUIRED_DETAIL)
     if isinstance(exc, SelectionIntentError):
         return HTTPException(status_code=400, detail=str(exc))
+    if isinstance(exc, PrincipalSubjectUnboundError) and exc.subject in ADDABLE_SUBJECTS:
+        # Not an authentication problem: re-authenticating cannot help, so a 401 would make a
+        # remote client loop on OAuth. The operator binds the subject (ADR-0070, #6684).
+        return HTTPException(status_code=403, detail=REMOTE_SUBJECT_UNBOUND_DETAIL)
     if isinstance(exc, PrincipalPreflightError):
         return HTTPException(status_code=401, detail="reselection_required")
     if isinstance(exc, DimensionResolutionError):

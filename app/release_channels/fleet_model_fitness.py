@@ -124,7 +124,9 @@ def _default_docker_runner(args: list[str]) -> str:
 
 def _default_http_get_json(url: str) -> dict[str, Any]:
     try:
-        with urllib.request.urlopen(url, timeout=5) as response:
+        # The health endpoints answer correctly but slowly on a loaded two-core
+        # host; match the per-request limit of scripts/deploy_channel.sh.
+        with urllib.request.urlopen(url, timeout=10) as response:
             payload = response.read().decode("utf-8")
     except (OSError, urllib.error.URLError) as exc:
         raise FleetModelInspectionError(f"GET {url} failed: {exc}") from exc

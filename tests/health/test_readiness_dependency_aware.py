@@ -245,3 +245,35 @@ def test_healthz_still_liveness_only(monkeypatch: pytest.MonkeyPatch) -> None:
     resp = client.get("/healthz")
     assert resp.status_code == 200
     assert resp.json() == {"ok": True}
+
+
+# /readyz evaluates product-store readiness and PG content-hash staleness and
+# measured 1.5-5.2 s on the DEV corpus (#6170). A probe budget below that marks
+# a working API unhealthy and aborts `compose up` for dependants.
+_MIN_READYZ_PROBE_SECONDS = 10
+
+
+def _duration_seconds(value: str) -> float:
+    match = re.fullmatch(r"(\d+(?:\.\d+)?)s", value.strip())
+    assert match, f"unsupported healthcheck duration {value!r}"
+    return float(match.group(1))
+
+
+def test_api_healthcheck_budget_covers_readyz_evaluation() -> None:
+    """The api healthcheck tolerates a multi-second /readyz without flapping unhealthy."""
+    import yaml
+
+    compose = yaml.safe_load((REPO_ROOT / "docker-compose.yaml").read_text(encoding="utf-8"))
+    check = compose["services"]["api"]["healthcheck"]
+    probe = " ".join(check["test"])
+    client = re.findall(r"urlopen\(os\.environ\['API_HEALTHCHECK_URL'\], timeout=(\d+(?:\.\d+)?)\)", probe)
+    assert client, "api healthcheck must probe API_HEALTHCHECK_URL with an explicit client timeout"
+    assert float(client[0]) >= _MIN_READYZ_PROBE_SECONDS
+    assert _duration_seconds(check["timeout"]) > float(client[0])
+
+    dockerfile = (REPO_ROOT / "Dockerfile").read_text(encoding="utf-8")
+    docker_timeout = re.search(r"HEALTHCHECK [^\n]*--timeout=(\d+)s", dockerfile)
+    image_client = re.search(r"/readyz', timeout=(\d+(?:\.\d+)?)\)", dockerfile)
+    assert docker_timeout and image_client
+    assert float(image_client.group(1)) >= _MIN_READYZ_PROBE_SECONDS
+    assert float(docker_timeout.group(1)) > float(image_client.group(1))

@@ -404,12 +404,18 @@ HEAVY_PR_DEFERRED_TARGETS: dict[str, tuple[str, ...]] = {
         # it imports by path -- census-enforced by
         # tests/scripts/test_select_pr_tests.py, plus the deploy-channel
         # directories it exercises.
+        "scripts/__init__.py",
+        "scripts/plan_full_suite_node_shards.py",
+        "scripts/run_scoped_test_partitions.py",
         "scripts/lib/",
         "ops/",
         "config/deploy/",
         "app/release_channels/",
         "tests/helpers/runtime_start_harness.py",
         "tests/runtime/test_start_full_system_version_marker.py",
+        # Source-RPC fixture census tests construct ignored worktrees and read
+        # this repository ignore policy directly.
+        ".gitignore",
         ".dockerignore",
         ".github/workflows/app-image-build.yml",
         ".github/workflows/ci-smoke.yaml",
@@ -485,6 +491,7 @@ HEAVY_PR_DEFERRED_TARGETS: dict[str, tuple[str, ...]] = {
         "scripts/prod_deploy_retry_preflight.py",
         "scripts/prod_devui_gateway_preflight.py",
         "scripts/run_migrations.sh",
+        "scripts/scalar_rollback_native.sh",
         "scripts/start_api.sh",
         "scripts/start_full_system.sh",
     ),
@@ -688,6 +695,11 @@ SUBSYSTEMS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
             # CI's fail-closed unowned-runtime path (#3368).
             "app/mimer_mcp/",
             "mimer-mcp-sidecar/",
+            # ADR-0070 remote HTTP v1 profile: host grant and its ingress proofs.
+            "app/remote_mcp/",
+            "app/api/remote_ingress.py",
+            "tests/remote_mcp/",
+            "tests/mcp/test_remote_mimer_client.py",
             "tests/mcp/test_mimer_server.py",
             "tests/mcp/test_mimer_sidecar_semantic_parity.py",
             "tests/mcp/test_mimer_server_transport.py",
@@ -706,6 +718,8 @@ SUBSYSTEMS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
             "tests/architecture/test_mimer_mcp_server_boundaries.py",
             "tests/architecture/test_mimer_mcp_sidecar_isolation.py",
             "tests/architecture/test_requirements_consistency.py",
+            "tests/remote_mcp",
+            "tests/mcp/test_remote_mimer_client.py",
             "tests/api/test_ask_contract.py",
             "tests/api/test_capture_inbox_api.py",
             "tests/api/test_search_canonical_substrate.py",
@@ -722,6 +736,9 @@ SUBSYSTEMS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
             # into app/api/app.py, and its x-trace-id propagation regression
             # lives in tests/api (test_ask_contract).
             "app/middleware/",
+            # Request authentication subjects (loopback, proxy, API key, ADR-0070
+            # remote grant) are API admission surface exercised from tests/api.
+            "app/auth.py",
             # Static assets are mounted and served by app/api/app.py; page
             # handlers (/signboard, /cockpit) are API surface, asserted from
             # tests/api (test_signboard_api reads signboard.html/.js), so a
@@ -942,9 +959,11 @@ SUBSYSTEMS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
         "operations",
         (
             "app/operations/",
+            "app/cli/ops.py",
             "app/api/native_operations_acceptance.py",
             "app/ops/operations_acceptance.py",
             "app/ops/native_operations_acceptance_runner.py",
+            "app/ops/native_operations_fixture.py",
             "app/ops/native_channel_probe.py",
             "tests/operations/",
             "tests/architecture/test_autonomous_operations_boundaries.py",
@@ -1268,6 +1287,11 @@ SUBSYSTEMS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
             # cli-shaped owner. Without it the file fell through the SUBSYSTEMS
             # loop into `unowned` (exit 2) on PR #5614.
             "app/cli/youtube_inbox_dev.py",
+            # The non-production YouTube auth CLI shares the same acquisition
+            # and token-boundary contracts, so keep its focused acceptance
+            # test on this subsystem's PR lane instead of failing closed as
+            # an unowned CLI module.
+            "app/cli/youtube_auth.py",
             "docs/HEIMDAL/",
             "docs/KARAKEEP_MIMER_ACQUISITION/",
             "docs/KNOWLEDGE_ACQUISITION/",
@@ -1276,11 +1300,13 @@ SUBSYSTEMS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
             "tests/heimdal/",
             "tests/knowledge_acquisition/",
             "tests/cli/test_youtube_inbox_dev_cli.py",
+            "tests/cli/test_youtube_auth_connect_cli.py",
         ),
         (
             "tests/heimdal",
             "tests/knowledge_acquisition",
             "tests/cli/test_youtube_inbox_dev_cli.py",
+            "tests/cli/test_youtube_auth_connect_cli.py",
         ),
     ),
     (
@@ -1385,6 +1411,32 @@ SUBSYSTEMS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
         ("tests/integration/test_multi_vault_picker_context.py",),
     ),
     (
+        # Shared retention policy profile loader and its versioned config (#6714).
+        "retention",
+        ("app/retention/", "config/retention/", "tests/retention/"),
+        ("tests/retention",),
+    ),
+    (
+        # Read-only meeting-context capability (#6701), meeting bundle profile (#6706), capture
+        # start gate (#6702) and desktop audio capture adapter (#6705).
+        "meeting_context",
+        (
+            "app/meeting_context/",
+            "app/governance/meeting_capture_gate.py",
+            "app/heimdal/desktop_capture_start.py",
+            "app/heimdal/desktop_audio_capture.py",
+            "app/receipts/meeting_consent_receipts.py",
+            "tests/capabilities/",
+            "tests/context/",
+        ),
+        (
+            "tests/capabilities",
+            "tests/context",
+            "tests/governance/test_meeting_capture_start_gate.py",
+            "tests/integration/test_desktop_audio_capture.py",
+        ),
+    ),
+    (
         "ops",
         ("app/ops/", "tests/ops/"),
         ("tests/ops",),
@@ -1478,9 +1530,10 @@ SUBSYSTEMS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
 EXACT_SUBSYSTEM_FILES: dict[str, frozenset[str]] = {
     "governance": CI_CONTRACT_PATHS,
     # Native request admission and API assembly share this finite scope helper.
-    # Own only this file; unknown sibling config modules still fail closed.
+    # Unknown sibling config modules still fail closed. The two exact image
+    # build inputs also retain deployment proof and normal runtime checks.
     "companion_ui": frozenset({"app/config/activation_scope.py"}),
-    "ops_deploy": frozenset({"app/config/activation_scope.py"}),
+    "ops_deploy": frozenset({"app/config/activation_scope.py", "Dockerfile", ".dockerignore"}),
     # The companion/source predicate is shared by watcher traversal, queued
     # workers and Alpha ingestion. A helper-only edit must execute all three
     # existing source-boundary owners without claiming sibling services.

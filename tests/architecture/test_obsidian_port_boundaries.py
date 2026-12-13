@@ -424,7 +424,7 @@ def test_create_once_stays_behind_knowledge_service_boundary() -> None:
         # Meeting finalization (CDLM-08, #4388): create-once Sources-zone
         # artifacts written atomically through the same O_EXCL primitive,
         # WriteGuard-gated with its own action string.
-        ("app/heimdal/meeting_finalization.py", "finalize_session"),
+        ("app/heimdal/meeting_finalization.py", "_publish_finalization"),
         # Time-spend projection (#4609): no-clobber creation of an absent
         # weekly projection target through the same O_EXCL primitive at the
         # write_ops boundary, WriteGuard-gated with its own action string, so

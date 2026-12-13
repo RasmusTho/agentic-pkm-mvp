@@ -193,22 +193,56 @@ candidate. No runtime release, activation or child completion is claimed. Automa
 controlled quota handoff, disconnect-safe operation and whole-epic acceptance remain unfinished.
 The source repair retains pre-origin, continuous-registration and predecessor chronology, preserves
 ownership on cross-branch path reuse, and adds bounded merge and sandbox-verification recovery. It
-still needs current-head CI and the parent's guarded delivery; see the #6619 snapshot above for
-dated review evidence.
+also checks CI before running a fresh sandbox Verify in an advancement that can merge, with
+cooperative test-environment updates serialized by the cycle lock. This is source-candidate
+behavior; independent current-head review, CI and the parent's guarded delivery remain required.
+See the #6619 snapshot above for dated review evidence.
+Last reviewed (#6618 Verify source): 2026-11-14 UTC. Last verified against:
+`app/builderops/openhands_pr_cycle.py` and the focused Python 3.12 cycle tests with synthetic
+external-effect ports; no running-controller or activation result is implied.
+
+Scoped continuation (2026-11-16): parent-authenticated readback records #6619 closed via
+PR #6628 (`e3755db237a4da2435c614be730142bccfa1226b`) and non-closing PR #6639 merged
+(`af0a49adf4a6af86cfa77e7aad97c4bfafd453c4`) with independent review and current-head CI
+success. The subsequent source candidate `ab0a8ab33ee8b44ee99f902af7d0d85b998f37dc` supports
+explicitly admitted, authenticated empty-closing candidate Verify and full evidence, retaining
+governor binding and legacy `None`/real-closing contract requirements. The workflow linked above
+remains normative; the earlier dated evidence is historical.
+
+Last reviewed (#6618 non-closing source only): 2026-11-16 UTC. Last verified against: that
+candidate's 18 unique focused author tests, with real local Git/pytest and synthetic external
+GitHub/engine ports. Fresh independent review of the completed candidate, full pinned `mypy app`,
+publication/current-head CI and actual admitted automatic delivery, recovery, disconnect and
+activation qualification remain pending. #6618, #6615 and #6620 remain open. The frozen
+controller/image are unchanged; this source evidence establishes no live-runtime or unattended
+acceptance.
+
+Last reviewed (#6618 routine-progression source only): 2026-11-16 UTC, based on merged #6655
+`d6bdcf1c55c320274a43e0256f7aafdf0ed0779b`. The bounded successor corrects stopped-reviewer startup
+and controller handling of ordinary informational review limits through the existing lifecycle and
+per-item gate. The [epic workspace workflow](development/DEV_WORKFLOW.md#persistent-epic-workspace-on-tars-experimental)
+owns the retained launch references, evidence requirements and refusal boundaries. Local regressions
+use real Git, authority readers, persistence, lifecycle and pytest with simulated external ports;
+they do not establish live stopped-start, disconnect or activation acceptance. Independent candidate
+review, full types, current-head CI and guarded delivery remain with the parent workflow. #6618,
+#6615 and #6620 remain open; the hosting controller and image are unchanged.
 
 **Scoped legacy Builder recovery repository candidate (2026-11-15).** Issue #6637 adds an
 operator-led path for the two recorded stopped OpenHands runs #6601 and #6597, preserving their
 predecessor claims and existing PR identities while admitting a verified successor. This is a
-bounded repository capability; it does not establish that either real transfer has occurred,
-qualify the whole #6600 factory, activate a service, or cover dirty candidates. The supported
+bounded repository capability. Coordinated native successors transferred #6601 and #6597 with
+separate authenticated acknowledgments ([#6601](https://github.com/RasmusTho/agentic-pkm-mvp/issues/6601#issuecomment-6900957351),
+[#6597](https://github.com/RasmusTho/agentic-pkm-mvp/issues/6597#issuecomment-6901207434));
+their existing PRs #6602 and #6603 subsequently merged. These observations do not qualify the
+whole #6600 factory, activate a service, or cover dirty candidates. The supported
 host, evidence and limits are in [Multi-Agent Workspace Guardrails](development/DEV_WORKFLOW.md#multi-agent-workspace-guardrails).
-The follow-up candidate refreshes Issue authority before the claim and successor authority after
+The follow-up source merged in #6645 refreshes Issue authority before the claim and successor authority after
 lineage reads; its GitHub and dispatcher checks are not an atomic cross-system transaction.
 It also refuses the native proof's workspace overlaps before claiming. A source-backed protected
 controller boundary for the recorded host remains unverified.
 Last reviewed: 2026-11-15 UTC. Last verified against: `app/builderops/legacy_owner_recovery.py`,
-`app/builderops/legacy_run_fence.py`, and the focused synthetic recovery tests; real transfers and
-live environment acceptance remain unverified.
+`app/builderops/legacy_run_fence.py`, the focused synthetic recovery tests, and the two authenticated
+transfer acknowledgments and merged PRs; live environment acceptance remains unverified.
 
 The August 22 baseline formerly here and the dated October 5 observations above are historical.
 Do not infer an Ollama-only Mac, an absent TEST host or unknown current API identity from those
@@ -542,7 +576,12 @@ promote public internet readiness.
   `HEIMDAL_RAW_STORE_KEY` posture above (provisioning delivered, key material an operator Keychain
   step) bounds live use of the admission-fed segment path the same way it bounds CDLM-01. Contract detail is owned by `docs/EVENTS.md` and
   `docs/CROSS_DEVICE_CAPTURE_AND_LIVE_MEETING/TRACK_MEETING_SESSIONS_AND_SEGMENT_GAPS.md`.
-- Live meeting projections are shipped (CDLM-06, #4386): every admitted meeting segment derives ASR
+- The shared meeting ledger supports local desktop admission (#6704). Desktop audio uses the
+  governed admission receipt and keeps gaps in the same session through pause, resume and recovery.
+  The local capture controller and streaming ASR are separate slices. The
+  [session ledger contract](CROSS_DEVICE_CAPTURE_AND_LIVE_MEETING/TRACK_MEETING_SESSIONS_AND_SEGMENT_GAPS.md#local-desktop-meeting-ingress)
+  owns the desktop boundary.
+- Live meeting projections are shipped (CDLM-06, #4386): every admitted cross-device meeting segment derives ASR
   exactly once per content hash through the shared engine seam (`app.media.transcribe.run_asr`),
   durably, so replays and hub restarts re-derive nothing; a failed derivation is per-segment
   needs-attention state, isolated from other segments, retried on resend, and never an admission
@@ -622,10 +661,16 @@ promote public internet readiness.
   [deployment mechanics](deployment/DEPLOYMENT_AND_ENVIRONMENTS.md#ci-deployment-automation-posture)
   and [testing](TESTING.md). Last reviewed (this boundary): 2026-10-11. Last verified against:
   merged PR #5951 and the actual same-candidate native receipt on #5675.
-- Native isolated PG verification uses a shared finite 60-minute aggregate watchdog, bound in
-  the profile hash, while retaining the 120-second per-test watchdog and complete selection (#5950).
-  Attach expiry produces only a fixed native failure signal before owned cleanup. Equivalent
-  both-stage coverage is verified by the dated receipt above; permanent unit activation is separate.
+- Native isolated PG verification uses a shared finite 90-minute (5400-second) aggregate attach
+  watchdog, bound in the profile hash, while retaining the 120-second per-test watchdog and
+  complete selection (#5950). This is a provisional calibration for the corrected profile, not
+  observed capacity: setup/cleanup measurements and complete DEV then TEST acceptance remain
+  required before treating it as qualified. Attach expiry produces only a fixed native failure
+  signal before owned cleanup. Equivalent both-stage coverage is verified by the dated receipt
+  above; permanent unit activation is separate. Retained automatic terminal records from the
+  preceding 3600-second profile remain readable only as exact, lossless request/receipt pairs;
+  new admission, workers, and receipts require the current 5400-second profile, and failed or
+  aborted history never supplies acceptance evidence.
 - Classification evaluation is offline by default. The opt-in live golden-set runner binds an
   exact registered model/transport and reports dataset coverage, mutation-side gate, captured
   usage and dated cost provenance. Unsupported billing or incomplete evidence cannot produce

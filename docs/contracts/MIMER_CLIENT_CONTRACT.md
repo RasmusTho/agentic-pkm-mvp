@@ -60,6 +60,64 @@ shipped only in the separate `mimer-mcp-sidecar` distribution, not in `app/` or 
 dependency surface. Streamable HTTP over tailnet/LAN plus per-device authentication are deferred,
 separately gated follow-ons and must not be enabled implicitly.
 
+### Remote HTTP v1 profile (ADR-0070)
+
+ADR-0070 (accepted 2026-11-28) admits one further, separately enabled profile for a Claude custom
+connector. It does not change the stdio sidecar above.
+
+- **Entrypoint:** a separate process serving Streamable HTTP MCP on a loopback-bound listener, reusing
+  the v1 semantic tool layer. Tailscale Funnel on port 443 is the only public path (MCP path, OAuth
+  metadata, token endpoint); the authorization and consent endpoints are tailnet-only through
+  Tailscale Serve and admit only the owner's Tailscale identity.
+- **Authentication:** OAuth 2.1 with one pre-registered client, PKCE, exact redirect, audience-bound
+  short-lived tokens. A token is transport admission only.
+- **Authority:** the entrypoint reaches the runtime only through a separate ingress with loopback
+  trust off, as a distinct remote subject, calling only the context-bound routes with a context the
+  runtime derives from one host-side grant (one vault binding, granted tools, expiry). Revoking that
+  grant is the authoritative kill.
+- **Operations:** a subset of the five v1 tools; default health and capture, retrieval once remote
+  reads qualify, `ask` not granted.
+- **Remote reads:** only Markdown notes owned by the bound vault; no nested vault, hidden or system
+  content, and no absolute host path; search results, including titles, are filtered the same way.
+- **Writes:** no adapter retry; writes stay disabled unless qualification shows that
+  disconnect-after-write and restart cause no second append. Remote-mode logs carry operation,
+  outcome and trace identifier only.
+- Enabling it needs, in order: merged and verified implementation; the owner's Claude connector
+  confirmed on the tablet; qualified DEV/TEST acceptance with the real client; and a separate
+  production authorization. Turning Funnel on, issuing credentials and production each need the
+  owner's go-ahead at that time.
+- Normative detail is ADR-0070 §§1–6; where this summary is silent, the ADR governs.
+- **Implementation state (#6668, source only):** health and capture are implemented and not
+  enabled. The pieces are:
+  - **Runtime ingress:** `app/api/remote_ingress.py`, with the host grant in `app/remote_mcp/grant.py`.
+  - **OAuth server:** `app/remote_mcp/oauth.py` and `oauth_http.py`. The public surface serves
+    metadata and the token endpoint. The tailnet surface serves authorize and consent, gated on owner
+    identity, Host and Origin.
+  - **Entrypoint:** `app/remote_mcp/entrypoint.py`. It puts a bearer gate in front of a stateless
+    Streamable HTTP endpoint that uses the SDK's DNS-rebinding protection. It reaches the runtime only
+    through the ingress Unix socket and refuses any TCP API address.
+  - **Owner tooling:** owner CLIs issue and revoke the grant and provision the client, writing secrets
+    to owner-only files.
+  - **Role record binding (#6684, #6691):** the remote subject is bound with
+    `principal-add-subject --subject remote_mcp_grant` and stored in the record's own
+    `added_subjects` key, outside the posture `subjects` list. A valid grant whose subject is not
+    bound is refused with `403 remote_subject_unbound` (not `401`), so a client does not loop on
+    re-authentication; the operator binds the subject. An image older than #6691 reads the record
+    without the remote subject (remote fails closed, local use unchanged); if such an image writes the
+    record, re-bind after rolling forward.
+
+  Retrieval and `read_note` are not implemented for remote use. Nothing is provisioned, deployed or
+  exposed. DEV/TEST qualification (#6669) still has to show that Serve preserves `Host`, that the
+  Unix-socket backends work, that a real browser can submit consent, and that Claude completes the
+  flow. Review findings deferred from this work are in Known Defects #4172.
+
+The v1 `tools/list` response declares advisory MCP annotations: `mimer.retrieve`, `mimer.read_note`,
+and `mimer.health` are `readOnlyHint: true`; `mimer.ask` (the runtime may append recall and synthesis
+receipts) and `mimer.capture` are `readOnlyHint: false`, `destructiveHint: false`, and
+`idempotentHint: false`; all five are `openWorldHint: false`. Annotations are client hints that may
+change a client's confirmation prompts. They grant no authority, admit no client or transport, and
+replace no runtime gate.
+
 ### Accepted MCP v2 authority profile
 
 [ADR-0069](../adr/ADR-0069-mcp-v2-authority-profile.md) records the owner-approved v2 design and
@@ -126,12 +184,13 @@ How each transport stays inside the envelope:
 
 Base URL: the Mimer runtime API (`app/api/app.py`). All routes below exist on `main` today. Trace correlation: send `x-trace-id` on every call; the runtime's TraceIdMiddleware propagates it into spans, receipts, and events.
 
-**v1 auth posture (owner ruling):** LAN/loopback-only. The client-facing routes below carry no auth dependency today; `X-API-Key` machinery exists (`app/auth.py`) but is applied to only three routes in `companion.py`. A client under this contract MUST refuse to operate against a Mimer host that is not loopback, LAN, or tailnet (`docs/SECURITY_TRUST_BOUNDARIES.md`). Per-agent identity/keys is the named first hardening slice (§9 F2), not a v1 blocker.
+**v1 auth posture (owner ruling):** LAN/loopback-only. The client-facing routes below carry no auth dependency today; `X-API-Key` machinery exists (`app/auth.py`) but is applied to only three routes in `companion.py`. A client under this contract MUST refuse to operate against a Mimer host that is not loopback, LAN, or tailnet (`docs/SECURITY_TRUST_BOUNDARIES.md`). The one exception is the ADR-0070 remote HTTP entrypoint (§2), reached only through its Funnel address with OAuth. Per-agent identity/keys is the named first hardening slice (§9 F2), not a v1 blocker.
 
 For the accepted MCP v1 adapter, C1 means the stdio process inherits its local user session and
 calls the existing loopback API; it does not open a network listener and adds no new auth. This does
 not authorize a networked MCP endpoint. Any later Streamable HTTP transport requires a separate
-B2 + C2 decision and per-device authentication before listener startup.
+B2 + C2 decision and per-device authentication before listener startup; ADR-0070 is that decision
+for its remote entrypoint only (§2).
 
 | Operation | Method + path | Purpose | Provenance/trace | Governance |
 | --- | --- | --- | --- | --- |
@@ -152,6 +211,8 @@ B2 + C2 decision and per-device authentication before listener startup.
 ### 4.1 `POST /api/companion/capture` (the governed write)
 
 Implementation: `app/api/routes/capture.py`. Request body is exactly `{"text": "<non-empty string>"}` — the schema is `extra="forbid"`, so any additional field (including a provenance or due-date field) is rejected with 422. The write is an append-only timestamped bullet (`- [<utc-iso>] <text>`) to the vault inbox note (`<inbox_dir_rel>/inbox.md` by convention).
+
+Captured text is inert intake: before composition, every Obsidian comment delimiter (`%%`), AI panel section heading (`## AI-instruktion`, `## AI-åtgärder`, `## AI-logg` and deeper levels), and checkbox marker (`- [ ]`, `- [x]`) in the text receives a Markdown backslash escape. The visible text is preserved, but captured content can never form an AI panel, a checked action, or a human confirmation for panel automation. Text without these constructs is stored unchanged.
 
 Governed chain, in order: WriteGuard gate (`companion.capture.append`) → GovernedWriteAdapter issues a DecisionToken (write class `vault_capture_append`) → deterministic append via `app.knowledge.write_ops.append_note_relative` returning a runtime `WriteReceipt` → AuthorityReceipt recorded → `capture.inbox.appended` outbox event (JSONL audit log + DB outbox mirror) persisted **before** success is acknowledged.
 
@@ -523,7 +584,7 @@ Answers per `docs/INTEGRATION_FABRIC_CONTRACT.md` §Contract fields.
 Named follow-on work; each routes through `feature-breakdown`/`docs-to-issue`, none blocks v1 clients operating under the postures above:
 
 - **F1 — Capture provenance field + per-agent actor.** The capture schema is `{text}` with `extra="forbid"`; the actor is hardcoded `companion.capture`, so a Claude-app capture and a Bifrost capture are indistinguishable in DecisionToken/AuthorityReceipt/event. Add an optional provenance object to the schema and thread it through the governed chain.
-- **F2 — Auth coverage + per-agent/per-device identity (first hardening slice).** Apply the existing `X-API-Key` machinery to the client-facing routes and introduce per-client identity/keys; serves both families (and Bifrost B1's remote posture). It is not a blocker for ADR-0061's stdio-only MCP v1 because no listener exists, but it is a mandatory precondition for any separately approved Streamable HTTP MCP transport.
+- **F2 — Auth coverage + per-agent/per-device identity (first hardening slice).** Apply the existing `X-API-Key` machinery to the client-facing routes and introduce per-client identity/keys; serves both families (and Bifrost B1's remote posture). It is not a blocker for ADR-0061's stdio-only MCP v1 because no listener exists, but it is a mandatory precondition for any separately approved Streamable HTTP MCP transport. For the ADR-0070 remote entrypoint only, the separate runtime ingress with loopback trust off and its remote-subject credential satisfies this precondition; F2 stays open for every other client.
 - **F3 — uuid-resolving note fetch or enriched search payload.** Close the §4.2 uuid→path gap at the API instead of by client-side filesystem enrichment.
 - **F4 — API versioning + published OpenAPI for the client surface.** The hub API is unversioned and `api/openapi.yaml` documents 2 of 23+ route modules (audit §3; the surface is still growing); a client-publishable contract needs both.
 - **F5 — Client-visible idempotency key on the *text* capture endpoint.** Still open for `POST /api/companion/capture`: no client-supplied key exists there, so a client must verify-by-read after `not_acknowledged`/timeout instead of retrying (§6 W5). **Delivered for the media lane** by #4384 / PR #4400: `POST /api/heimdal/capture/media` takes `(capture_id, content_sha256)` as its client-minted identity and answers a resend with the same `receipt_id` (§4.4), so that lane retries safely and needs no verify-by-read.

@@ -73,9 +73,14 @@ coverage. Unknown sibling config paths remain unowned and refuse; no config
 prefix or text-only runtime exception is introduced. The regression is
 `tests/scripts/test_select_pr_tests.py::test_activation_scope_helper_selects_api_and_native_deploy_coverage`.
 
-The fixed operations-acceptance API producer and three exact `app/ops/` producer/guard/probe
-modules also select the operations suite. This keeps their official SDK, admission, refusal,
-receipt and assembled TEST/DEV checks attached to later source changes. The blocking browser
+The exact `Dockerfile` and `.dockerignore` build inputs select deployment proof and
+retain runtime checks. Similarly named sibling files remain unowned. Workflow
+filters must still schedule the checks for these exact paths.
+
+The fixed operations-acceptance API producer, exact `app/ops/` producer/guard/probe/preparer
+modules and `app/cli/ops.py` operator entrypoint also select the operations suite. This keeps
+their official SDK, preparation, admission, refusal, receipt and assembled TEST/DEV checks attached
+to later source changes. The blocking browser
 workflow installs the complete Product requirements and the separate sidecar distribution, then executes the exact served-operations and
 composed human/agent recovery targets with a two-case, zero-skip JUnit check. This source proof
 does not qualify a deployed channel; `docs/TESTING.md :: Automated Technical Acceptance` owns that
@@ -201,6 +206,10 @@ Subsystem labels and deferred targets remain unchanged. The full RPC file stays 
 inventory with its per-case temporary roots and disposable resource-limited subprocess; all seven
 existing serial suites still follow successful parallel work and node-evidence validation.
 Unknown production paths and shared-fixture cochanges retain normal routing.
+
+Its fixture source census uses Git's cached plus non-ignored worktree set, so ignored ambient
+Python files cannot pollute a synthetic candidate; staged/non-ignored files and invalid tracked
+inputs remain subject to the unchanged candidate validator.
 
 The exact synthetic diagnostic helper retains all four whole admission/lifecycle/transaction/RPC
 consumer modules. Selector-repair cochanges retain their complete governance and CI coverage.
@@ -427,7 +436,11 @@ effort improved before adopting further changes.
   seed copies and require failure for missing/malformed metric input, failed gates and missing
   thresholds. This synthetic-input evidence establishes no live provider-quality acceptance or
   unrelated full-suite result; outside the enrolled test, Product Model Access still fails closed.
-- The full and scoped non-PG unit steps retain finite outer ceilings of 120 minutes each. The scoped step's
+- The full shared and scoped non-PG unit steps retain finite outer ceilings of 180 and 120 minutes,
+  respectively. The full lane's 180-minute envelope is a finite calibration allowance after two
+  current-head runs reached the former 120-minute ceiling with all parallel shards complete and
+  only partial serial coverage; it does not prove the full serial duration or promise a speedup.
+  The scoped step's
   former 35-minute ceiling cut off #6091 / PR #6092 at 91% without a reported assertion failure
   ([job 116083429844](https://github.com/RasmusTho/agentic-pkm-mvp/actions/runs/38631158811/job/116083429844));
   its six selected subsystem groups run serially. Additional outer margin does not prove completion
@@ -482,8 +495,9 @@ effort improved before adopting further changes.
   deploy modules. Its inventory and process isolation remain unchanged. Actual
   full-suite CI timing is still required to demonstrate that the scheduling change gives margin.
   Because reordering can move the last finishing work item rather than leave enough serial-phase
-  time, the full-suite ceiling is temporarily 120 minutes; the default 120-second individual-test watchdog,
-  complete-coverage accounting and serial boundary remain in place. This is additional execution
+  time, the full-suite ceiling is now a finite 180-minute calibration envelope; the default
+  120-second individual-test watchdog, complete-coverage accounting and serial boundary remain in
+  place. The phase receipt binds that envelope to the workflow timeout. This is additional execution
   margin, not proof of completion or a speedup; current-head full-suite CI remains required.
   The four cases of `test_all_operation_families_share_owner_native_semantics` have a finite
   300-second test-local watchdog: they exercise a long cross-surface operation corpus, and one
@@ -592,6 +606,7 @@ effort improved before adopting further changes.
 - The import-boundary contract runs once on the PR path in `.github/workflows/import-linter.yaml`; CI Smoke retains the same blocking command for non-PR pushes/tags and owns the remaining contract-validation checks.
 - The hot-path and direct-repair invariants are covered by `tests/architecture/test_pr_hot_path_governance.py`, selected through the Unit tests (not pg) lane for governance changes rather than run as a second CI Smoke step.
 - PR unit CI uses `scripts/select_pr_tests.py` to map changed files to subsystem-scoped pytest targets. Changes to `.github/workflows/ci-smoke.yaml` select the governance workflow and selector contract tests instead of recursively requiring the whole product suite merely to validate the test runner itself. Co-changed deploy-source paths still select the complete bounded `ops_deploy` partitions. Other shared test/runtime configuration, migrations, dependencies, and shared fixtures run the deterministic broad suite; the `Unit tests (not pg)` job runs each collectible deploy test module, other top-level test directory, or root-level test module as a serial process with bounded parallelism, then runs host/process-global and exact-FD-count compatibility tests after those processes exit. This keeps the shared runtime bounded without asking xdist workers to share process-global or host-wide assumptions. E2E coverage is deferred to post-merge and nightly validation. This document is `scripts/select_pr_tests.py`'s `docs/development/` contract for the `scripts/docs_guard_logic.py :: GOVERNANCE_TEMPORAL_ENFORCEMENT` temporal-owner-doc exemption, and the check enforces that pairing specifically: update this doc, not `docs/STATUS.md`/`docs/ROADMAP.md`/etc., when the selection script's behavior changes.
+- The non-production YouTube auth CLI (`app/cli/youtube_auth.py`) is owned by `heimdal_mimer`; its focused connect tests remain on the knowledge-acquisition/YouTube acceptance lane rather than falling through the fail-closed unowned-path result.
 - The `reasoning_expansion` selector owns `tests/uat/test_expansion_connect_create_accept_test_channel.py` and the companion UAT runbook; these paths select `tests/reasoning`, `tests/expansion`, and `tests/invariants` plus the runner's direct contract test. The runner's technical and synthetic TEST phases remain explicitly opt-in and never become live-channel proof merely by appearing in PR selection.
 - Pinned controller startup changes (`scripts/postmerge_controller.py`, #6225) select the deploy
   suite and the liveness workflow contract tests. The deploy-fixture census retains source-trigger
@@ -847,6 +862,8 @@ already-selected coverage, not an independent source-only subsystem owner.
 - `scripts/select_pr_tests.py :: HEAVY_PR_DEFERRED_TARGETS` filters heavy targets already selected by subsystem ownership or the full-suite route. It keeps a selected heavy target only when the PR changes a listed input, or a non-test file inside the target (a `conftest.py` or helper). Otherwise the selector drops it and reports it as `deferred_targets` (stdout and `GITHUB_OUTPUT`). The full-suite lane skips the deferred shard and logs `SHARD DEFERRED`. A changed test module inside a deferred directory still runs as its own changed-file target.
 - The only entry today is `tests/deploy`. Its retention triggers cover repo files it reads directly: deploy scripts and `scripts/lib/**`, compose files, requirements files, `Dockerfile`, `ops/**`, `config/deploy/**`, release-channel code (`app/release_channels/**`), and the `app/` modules it loads by path. These include copied fixture inputs, so the inventory is not an independent dependency-owner map. It took ~1497 s of PR #6134's 2287 s unit step and timed out PR #6152, because `ops_deploy` owns all of `scripts/`. A census test keeps the trigger set covering every existing repo file that `tests/deploy` references (#6155 review). The rolling channel-bug workflow (`.github/workflows/postmerge-channel-bug.yml`) and receiver (`scripts/postmerge_channel_bug.py`) are direct deploy-test inputs; the workflow also has exact `ops_deploy` ownership so a workflow-only edit selects that coverage alongside governance checks. Add a target only with a timing receipt.
 - VM execution: after the private host controller (`scripts/postmerge_dev_test.py`) commits a candidate's native `dev` deployment, it runs `qualify-heavy dev <operation-id>` through the existing `yggdrasil-bws-deploy` launcher on `ygg-dev`, whose action allowlist admits `qualify-heavy` (#6205). This is repository support from #6227; live host activation remains #6170 and release qualification remains #3347. `app/ops/heavy_acceptance_runner.py` runs `app/ops/heavy_acceptance.py` (profile `postmerge-heavy.v1`) in the admitted image against a scratch depth-1 Git checkout of the exact candidate SHA (as `actions/checkout` provides): network none, read-only root, dropped capabilities, and the host Docker CLI and compose plugin mounted read-only without a socket. It resolves the targets with `select_pr_tests.py`'s own `HEAVY_PR_DEFERRED_TARGETS`, the PR marker expression and the 120-second thread watchdog. An empty selection, a failure, an error, or a docker-gated skip is not a pass. The controller promotes that exact candidate to `test` only after a passing heavy verdict. A failed/refused verdict holds that candidate without replay; later admitted builds still proceed to `dev`. No heavy result gates or reverts a merge to `main`, and `postmerge-pg.v1` is unchanged. The controller runs the profile synchronously, so the next candidate's deployment waits for it, bounded by the profile's 60-minute deadline.
+- The heavy runner creates its disposable test container with Docker's explicit `--init` reaper, inspects the created container before `docker start`, and refuses unless `HostConfig.Init` is exactly `True`. The parent `app.ops.heavy_acceptance` entrypoint also refuses a direct PID1 context before collection or child admission; these are fail-closed launcher preconditions, not a claim that the historical native refusal was caused by PID1 or that native capacity is qualified.
+- Native heavy partitioning: `app/ops/heavy_acceptance.py` collects the complete `tests/deploy` node inventory from the exact candidate tree, reuses the qualified source-root planner/partition model, and runs at most four owned child processes. Shared-checkout and existing source-RPC groupings remain intact; every selected node must appear exactly once in the aggregate. Each child keeps the real 120-second thread watchdog, and one 3600-second envelope covers collection, child execution, aggregation, owned-group cleanup, and the final verdict. Worker results preserve the v1 counters/classification/report hash by replaying minimal observed phase evidence, with separate exact completion evidence checked through the candidate planner's `verify_node_results` oracle; missing, duplicate, unexpected, failed, incomplete, collection-error, watchdog, deadline, leaked-child, or docker-gated results fail closed. Collection and every worker are admitted only after a final remaining-budget check. Every owned process group is cleaned and proven absent, including a collector or worker whose leader has already exited; a cleaned leak or unknown cleanup remains non-green, and a slow cleanup cannot turn an expired envelope green. The baked module remains importable without a checkout; source helpers are resolved only from the exact candidate tree during execution. CI partition timings are comparison evidence, not a native VM speed, memory, or capacity qualification.
 - An optional root-owned per-channel policy can bound the heavy container and both PG acceptance
   containers' RAM and combined RAM/swap. The runners verify configured limits and terminal OOM/
   exit state; an absent policy keeps current execution and emits an explicit inactive advisory.

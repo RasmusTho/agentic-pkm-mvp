@@ -320,10 +320,15 @@ def _row_to_quota(row: tuple[Any, ...]) -> _QuotaRow:
 
 
 class _PgQuotaBackend:
-    def __init__(self) -> None:
+    def __init__(self, *, read_only: bool = False) -> None:
+        # ``read_only`` asserts the migration-owned schema and never runs the
+        # opt-in autocreate DDL (status/diagnostic readers).
         conn = _pg_connect()
         try:
-            _bootstrap_pg(conn)
+            if read_only:
+                _assert_pg_schema(conn)
+            else:
+                _bootstrap_pg(conn)
         finally:
             conn.close()
 
@@ -391,10 +396,15 @@ class YouTubeQuotaStore:
         self._clock = clock or (lambda: datetime.now(timezone.utc))
 
     @classmethod
-    def for_runtime(cls, *, clock: Callable[[], datetime] | None = None) -> YouTubeQuotaStore:
+    def for_runtime(
+        cls,
+        *,
+        clock: Callable[[], datetime] | None = None,
+        read_only: bool = False,
+    ) -> YouTubeQuotaStore:
         backend: _QuotaBackend
         if _resolve_backend() == "pg":
-            backend = _PgQuotaBackend()
+            backend = _PgQuotaBackend(read_only=read_only)
         else:
             backend = _MEMORY_QUOTA
         return cls(backend, clock=clock)

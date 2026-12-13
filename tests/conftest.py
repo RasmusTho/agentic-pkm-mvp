@@ -390,6 +390,22 @@ def _reset_retrieval_tuning_cache():
 
 
 @pytest.fixture(autouse=True)
+def _uncached_default_health_diagnostics(monkeypatch: pytest.MonkeyPatch):
+    """Evaluate DEFAULT_CONTRACT diagnostics live in tests (#6737).
+
+    Production serves product readiness and the index doctor from a short cache;
+    tests monkeypatch those seams between /readyz calls and must see each change.
+    """
+
+    from app.health_contract import DEFAULT_CONTRACT
+
+    DEFAULT_CONTRACT.diagnostic_cache.clear()
+    monkeypatch.setattr(DEFAULT_CONTRACT.diagnostic_cache, "ttl_seconds", 0.0)
+    yield
+    DEFAULT_CONTRACT.diagnostic_cache.clear()
+
+
+@pytest.fixture(autouse=True)
 def _reset_decisions_schema_assertion_memo():
     """Keep schema-mutating tests fail-loud across process-global preflight memoization."""
 

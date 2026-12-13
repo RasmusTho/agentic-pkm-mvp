@@ -9,7 +9,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from datetime import timezone, datetime, timedelta
 from pathlib import Path
-from threading import Lock
+from threading import Lock, Thread
 from typing import Any
 
 from app.config.environment import active_environment
@@ -25,6 +25,75 @@ logger = logging.getLogger(__name__)
 # Health checks must never load the full outbox into memory; it can grow to hundreds of MB.
 # Bound tail reads to this many bytes — enough to capture recent activity for all checks.
 _HEALTH_TAIL_BYTES = 8 * 1024 * 1024  # 8 MB
+
+
+# /readyz runs every container healthcheck interval and on guarded writes. The
+# product-store verifier and the index doctor scan the whole corpus (seconds on a
+# grown vault) while their verdicts change slowly, so the default contract serves
+# them from a short stale-while-revalidate cache. The DB ping, outbox age and
+# state machine stay live on every evaluation.
+DIAGNOSTIC_CACHE_SECONDS = 30.0
+# A cached verdict older than this is never served; the caller recomputes inline.
+_DIAGNOSTIC_MAX_STALE_FACTOR = 4.0
+
+
+@dataclass
+class _DiagnosticEntry:
+    value: Any
+    computed_at: float
+    refreshing: bool = False
+
+
+class _DiagnosticCache:
+    """Single-flight stale-while-revalidate cache for slow, slow-changing diagnostics."""
+
+    def __init__(self, ttl_seconds: float, *, monotonic_fn: Callable[[], float] = time.monotonic):
+        self.ttl_seconds = ttl_seconds
+        self._monotonic = monotonic_fn
+        self._lock = Lock()
+        self._entries: dict[Any, _DiagnosticEntry] = {}
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+
+    def get(self, key: Any, compute: Callable[[], Any]) -> Any:
+        if self.ttl_seconds <= 0:
+            return compute()
+        now = self._monotonic()
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is not None:
+                age = now - entry.computed_at
+                if age < self.ttl_seconds:
+                    return entry.value
+                if age < self.ttl_seconds * _DIAGNOSTIC_MAX_STALE_FACTOR:
+                    if not entry.refreshing:
+                        entry.refreshing = True
+                        Thread(
+                            target=self._refresh, args=(key, compute),
+                            name="health-diagnostic-refresh", daemon=True,
+                        ).start()
+                    return entry.value
+        value = compute()
+        self._store(key, value)
+        return value
+
+    def _refresh(self, key: Any, compute: Callable[[], Any]) -> None:
+        try:
+            value = compute()
+        except Exception:
+            logger.warning("Background health diagnostic refresh failed", exc_info=True)
+            with self._lock:
+                entry = self._entries.get(key)
+                if entry is not None:
+                    entry.refreshing = False
+            return
+        self._store(key, value)
+
+    def _store(self, key: Any, value: Any) -> None:
+        with self._lock:
+            self._entries[key] = _DiagnosticEntry(value=value, computed_at=self._monotonic())
 
 
 def _watcher_observation_snapshot() -> dict[str, Any]:
@@ -178,11 +247,15 @@ def _count_outbox_lines(
 _DEAD_LETTER_EVENT = "outbox.event.dead_lettered"
 
 
-def _dead_letter_stats_db(resolution: StoreBackendResolution | None = None) -> dict[str, Any] | None:
+def _dead_letter_stats_db(
+    resolution: StoreBackendResolution | None = None, *, read_only: bool = False
+) -> dict[str, Any] | None:
     """Dead-letter/backlog stats via the DB outbox when the resolved backend is pg.
 
     None on any error. ``resolution`` lets callers reuse a single resolved
     backend across one `evaluate()` pass (see `_count_outbox_lines_db`).
+    ``read_only`` reads through ``conn_ro``, which never runs the opt-in
+    schema-autocreate DDL.
     """
     resolution = resolution or _resolve_store_backend_for_health()
     if resolution.backend != "pg":
@@ -190,6 +263,11 @@ def _dead_letter_stats_db(resolution: StoreBackendResolution | None = None) -> d
     try:
         from app.services.outbox import dead_letter_stats
 
+        if read_only:
+            from app.db.db import conn_ro
+
+            with conn_ro() as conn:
+                return dead_letter_stats(conn)
         return dead_letter_stats()
     except Exception:
         # Intentional swallow: fall back to the JSONL-tail stats, but log the
@@ -242,7 +320,9 @@ def _dead_letter_status(stats: dict[str, Any], thresholds: HealthThresholds) -> 
     return "pass"
 
 
-def dead_letter_snapshot(*, thresholds: HealthThresholds | None = None) -> dict[str, Any]:
+def dead_letter_snapshot(
+    *, thresholds: HealthThresholds | None = None, read_only: bool = False
+) -> dict[str, Any]:
     """Read-only dead-letter signal for non-contract health surfaces (CLI check).
 
     Reflects the exact fields and thresholds `HealthContract.evaluate()` puts in
@@ -256,7 +336,11 @@ def dead_letter_snapshot(*, thresholds: HealthThresholds | None = None) -> dict[
         except VaultRootMisconfiguredError:
             vault_root = None
         thresholds = load_health_settings(vault_root=vault_root).settings.thresholds
-    stats = _dead_letter_stats_db()
+    resolution = _resolve_store_backend_for_health()
+    if read_only:
+        stats = _dead_letter_stats_db(resolution, read_only=True)
+    else:
+        stats = _dead_letter_stats_db(resolution)
     source = "db_outbox"
     if stats is None:
         stats = _dead_letter_stats_from_records(_read_tail_records())
@@ -266,6 +350,7 @@ def dead_letter_snapshot(*, thresholds: HealthThresholds | None = None) -> dict[
         "oldest_undelivered_age_seconds": stats["oldest_undelivered_age_seconds"],
         "dead_letter_status": _dead_letter_status(stats, thresholds),
         "source": source,
+        "backend": resolution.backend,
         "thresholds": {
             "dead_lettered_warn": thresholds.dead_lettered_warn,
             "oldest_undelivered_age_warn_s": thresholds.oldest_undelivered_age_warn_s,
@@ -465,6 +550,8 @@ class HealthContract:
         vault_root_fn: Callable[[], Path | None] | None = None,
         db_ping_fn: Callable[..., tuple[bool, str]] | None = None,
         product_readiness_fn: Callable[[Path | None, Iterable[Any]], Any] | None = None,
+        diagnostic_cache_seconds: float = 0.0,
+        monotonic_fn: Callable[[], float] | None = None,
     ):
         self.state_machine = state_machine or HealthStateMachine()
         self.now_fn = now_fn or (lambda: datetime.now(timezone.utc))  # noqa: UP017
@@ -476,6 +563,9 @@ class HealthContract:
         # connect_timeout so the health probe never hangs.
         self.db_ping_fn = db_ping_fn or ping_postgres
         self.product_readiness_fn = product_readiness_fn
+        self.diagnostic_cache = _DiagnosticCache(
+            diagnostic_cache_seconds, monotonic_fn=monotonic_fn or time.monotonic,
+        )
         self._dependency_incident_lock = Lock()
         self._dependency_incident_reported = False
         self._dependency_incident_sequence = 0
@@ -543,7 +633,10 @@ class HealthContract:
         # (e.g. schema missing) — still surfaced loudly, never folded into
         # "genuinely empty".
         object_count, store_count_error = self._count_objects()
-        product_readiness = self._product_readiness(vault_root, resolution)
+        product_readiness = self.diagnostic_cache.get(
+            ("product_readiness", str(vault_root), resolution.backend),
+            lambda: self._product_readiness(vault_root, resolution),
+        )
         latest_ts = self._latest_timestamp(records)
         age = self._compute_age(latest_ts, now) if records is not None else None
         state, reason, since_ts, transitioned, transition_history, sample_applied = (
@@ -569,7 +662,7 @@ class HealthContract:
         # a readiness 503 into a 500. The ping above already guards the known
         # DB-down case; this catches a flaky/partial DB that fails mid-diagnostic.
         try:
-            index_result = diagnose_index()
+            index_result = self.diagnostic_cache.get(("index",), lambda: diagnose_index())
         except Exception as exc:
             # Intentional swallow: the failure is surfaced as an index issue in
             # the snapshot below — logged too, with the full traceback (#3894).
@@ -1127,7 +1220,9 @@ class HealthContract:
 
 
 GLOBAL_STATE_MACHINE = HealthStateMachine()
-DEFAULT_CONTRACT = HealthContract(state_machine=GLOBAL_STATE_MACHINE)
+DEFAULT_CONTRACT = HealthContract(
+    state_machine=GLOBAL_STATE_MACHINE, diagnostic_cache_seconds=DIAGNOSTIC_CACHE_SECONDS,
+)
 
 
 def reset_state_machine() -> None:

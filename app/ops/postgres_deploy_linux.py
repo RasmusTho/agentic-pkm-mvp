@@ -18,6 +18,7 @@ import os
 from pathlib import Path
 import pwd
 import re
+import selectors
 import signal
 import socket
 import socketserver
@@ -26,7 +27,8 @@ import subprocess
 import sys
 import tempfile
 import threading
-from typing import Any, Callable, Iterator, cast
+import time
+from typing import Any, BinaryIO, Callable, Iterator, NoReturn, cast
 from uuid import UUID, uuid4
 from urllib.parse import urlencode, quote
 
@@ -36,8 +38,13 @@ from app.config.database import (
     host_database_fields,
 )
 from app.ops.bws_secret_reader import BwsReaderConfig, BwsSecretReader
+from app.ops import channel_boot
 from app.ops.bws_source_image_cache import SourceImageCapacityUnavailable
-from app.ops.host_secret_contract import DATABASE_CONSUMERS
+from app.ops.host_secret_contract import (
+    DATABASE_CONSUMERS,
+    is_legacy_youtube_consumer_upgrade,
+    youtube_runtime_consumers,
+)
 from app.ops.host_secret_controller import PreserveJournalBodyError
 from app.ops.native_web_acceptance import NativeWebRefusal, WEB_PROFILE
 from app.ops.postgres_deploy import (
@@ -207,6 +214,29 @@ def _emit_deploy_failure(stage: str, reason: str = 'command_failed') -> None:
         f'MESSAGE=native deployment failure: stage={stage} class={reason}\n'
     ).encode('ascii')
     _emit_native_diagnostic(payload)
+
+
+def _retire_stale_consumer_handle(path: Path) -> None:
+    """Remove a per-operation env handle left by an activation that never reached cleanup.
+
+    Handles exist only between creation and the activation's ``finally`` unlink.
+    The caller holds the exclusive channel lock, so no live activation can own
+    one. A supervisor stopped mid-activation skips that ``finally`` and its
+    ``ExecStopPost`` cleanup removes only the password file; without this, every
+    later activation fails on ``O_EXCL`` before any deploy stage is recorded.
+    Only a plain, single-link, root-owned file is retired; anything else refuses.
+    """
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_nlink != 1:
+        raise PostgresDeployError()
+    path.unlink()
+    _emit_native_diagnostic(
+        b'PRIORITY=4\nSYSLOG_IDENTIFIER=yggdrasil-bws-deploy\n'
+        b'MESSAGE=stale consumer handle retired before activation\n'
+    )
 
 
 def _emit_pg_deadline() -> None:
@@ -510,7 +540,11 @@ def inherited_worker_guard(channel: str, compose_command: str | None = None) -> 
         checkpoint['name'] = 'selected_bws_consumer_scope'
         # Recheck the same selected scope before every Compose call, including
         # calls made by the preserved migration/pin/rollback machinery.
-        consumers = [*DATABASE_CONSUMERS, 'heimdal-api-ingress']
+        # Recheck the exact consumer set authenticated by the bound request.
+        # Historical terminal plans predating YouTube remain readable and
+        # supersedable; they must not be silently upgraded or made to resolve
+        # a new secret group during readback.
+        consumers = list(bound_plan.consumers)
         if expected_capture == '1':
             consumers.append('heimdal-capture-watch')
         if expected_migration == '1':
@@ -1025,7 +1059,86 @@ def _runtime_user_ownership_state_dir(runtime_uid: int, xdg_state_home: str | No
     return home / '.local' / 'state' / 'agentic-pkm' / 'instance-ownership'
 
 
-_BASE_DEPLOY_CONSUMERS = frozenset((*DATABASE_CONSUMERS, 'heimdal-api-ingress'))
+def _base_deploy_consumers(channel: str) -> frozenset[str]:
+    del channel
+    return frozenset((*DATABASE_CONSUMERS, 'heimdal-api-ingress'))
+
+
+def _full_deploy_consumers(channel: str) -> frozenset[str]:
+    return _base_deploy_consumers(channel) | set(youtube_runtime_consumers(channel))
+
+
+def _compatible_retained_plan(
+    retained: tuple[dict[str, Any], object] | None,
+    requested: DeployPlan,
+    bootstrap: bool,
+) -> DeployPlan | None:
+    """Return an authenticated pre-YouTube plan for read-only recovery."""
+    if retained is None or not isinstance(retained[1], DeployPlan):
+        return None
+    historical = retained[1]
+    if historical == requested:
+        return None
+    if retained[0].get('bootstrap') is not bootstrap:
+        return None
+    # A retained legacy profile is read-only evidence. It can never be
+    # adopted as the current requested plan for reconciliation or cleanup;
+    # doing so would turn an old terminal ID into a new acceptance path.
+    if historical.verification_profile is not None:
+        return None
+    if (not is_legacy_youtube_consumer_upgrade(
+            requested.channel, historical.consumers, requested.consumers
+        )
+        or any(
+            getattr(historical, field) != getattr(requested, field)
+            for field in (
+                'channel', 'revision', 'services', 'ack_forward_only', 'image_digest',
+                'automatic', 'authority_cutover', 'promotion_plan',
+                'principal_cutover', 'activation_scope',
+            )
+        )):
+        return None
+    return historical
+
+
+def _compose_env_value(value: str) -> str:
+    """Validate the bounded unquoted env-file grammar used by Compose."""
+    if (
+        not isinstance(value, str)
+        or not value
+        or value != value.strip()
+        or len(value) > 512
+        or any(
+            not char.isprintable()
+            or char.isspace()
+            or char in {'\x00', '\r', '\n', "'", '"', '\\', '$', '#', '`'}
+            for char in value
+        )
+    ):
+        raise PostgresDeployError()
+    return value
+
+
+def _is_authenticated_historical_terminal_plan(
+    effects: "LinuxEffects", plan: DeployPlan,
+) -> bool:
+    """Return true only for an exact retained terminal pre-YouTube request."""
+    operation_id = effects.operation_id
+    if not operation_id:
+        return False
+    try:
+        request = effects.config.journal.operation_request(operation_id)
+        receipt = effects.config.journal.operation_receipt(operation_id)
+    except Exception:
+        return False
+    return bool(
+        receipt is not None
+        and receipt.terminal_result in {"committed", "aborted", "failed"}
+        and request is not None
+        and isinstance(request[1], DeployPlan)
+        and request[1] == plan
+        and set(plan.consumers) == _base_deploy_consumers(plan.channel)
+    )
 
 
 def require_existing_authority_binding(data: dict[str, Any]) -> None:
@@ -1368,6 +1481,11 @@ class LinuxEffects:
                 credential_free_database_fields(env[key])
         if any(env.get(key) for key in ('POSTGRES_PASSWORD', 'PGPASSWORD', 'PGPASSFILE', 'PGSERVICE', 'PGSERVICEFILE')):
             raise PostgresDeployError()
+        for key in (
+            'YOUTUBE_RUNTIME_ENV_FILE_API',
+            'YOUTUBE_RUNTIME_ENV_FILE_WATCHER',
+        ):
+            env.pop(key, None)
         # The systemd supervisor has HOME=/root, but the host-global ledger is
         # owned and traversed by the configured non-root Compose identity. Keep
         # the same default path as a deploy run by that identity; an explicit
@@ -1521,8 +1639,23 @@ class LinuxEffects:
 
     def validate_plan(self, plan: DeployPlan) -> None:
         plan.validate()
+        consumer_set = set(plan.consumers)
+        allowed_consumer_sets = {_full_deploy_consumers(plan.channel)}
+        strict_admission = bool(self.operation_id) and not (
+            plan.authority_cutover is not None or plan.principal_cutover
+        )
+        if plan.channel == 'prod' or plan.authority_cutover is not None or plan.principal_cutover:
+            # Cutover/recovery helpers are authenticated existing-authority
+            # paths and do not acquire a new YouTube runtime group. A regular
+            # non-production request must always carry the complete parity set.
+            allowed_consumer_sets.add(_base_deploy_consumers(plan.channel))
+        elif _is_authenticated_historical_terminal_plan(self, plan) or not strict_admission:
+            allowed_consumer_sets.add(_base_deploy_consumers(plan.channel))
+        legacy_shape = consumer_set == _base_deploy_consumers(plan.channel)
         if (set(plan.services) != set(DATABASE_CONSUMERS.values())
-            or set(plan.consumers) != _BASE_DEPLOY_CONSUMERS):
+            or consumer_set not in allowed_consumer_sets
+            or (strict_admission and plan.channel != 'prod' and legacy_shape
+                and not _is_authenticated_historical_terminal_plan(self, plan))):
             raise PostgresDeployError()
         validate_database_inputs(os.environ, database_input_files(self.config))
         if plan.automatic:
@@ -2118,7 +2251,7 @@ class LinuxEffects:
         except (ValueError, TypeError, AttributeError):
             raise PostgresDeployError() from None
         binding = _source_absence_binding(source_request)
-        current = self.config.journal.read()
+        current = self.config.journal.read(historical=True)
         if (
             current is None
             or current.operation_id == operation_id
@@ -2300,7 +2433,7 @@ class LinuxEffects:
             self.config.channel,
             revision,
             tuple(DATABASE_CONSUMERS.values()),
-            tuple(_BASE_DEPLOY_CONSUMERS),
+            tuple(_base_deploy_consumers(self.config.channel)),
             image_digest=image_digest,
             authority_cutover=selected,
         )
@@ -2876,6 +3009,9 @@ class LinuxEffects:
         capture = _capture_watch_configured(self.config)
         migration = (_raw_representation_migration_pending(self.config, plan.revision, automatic=True)
                      if plan.automatic else _raw_representation_migration_pending(self.config, plan.revision))
+        # New host plans carry the dedicated YouTube consumers explicitly.
+        # Historical terminal plans remain readable and selectable without
+        # rewriting their consumer list or replaying their effects.
         selected = list(plan.consumers)
         if capture:
             selected.append('heimdal-capture-watch')
@@ -3034,6 +3170,14 @@ class LinuxEffects:
         handles = {'heimdal-api-ingress': 'HOST_SECRET_RUNTIME_ENV_FILE_API',
                    'heimdal-capture-watch': 'HOST_SECRET_RUNTIME_ENV_FILE',
                    'heimdal-raw-migrate': 'BWS_MIGRATE_SECRET_ENV_FILE'}
+        if (
+            plan.channel in {'dev', 'test'}
+            and set(youtube_runtime_consumers(plan.channel)) <= set(self.active_consumers)
+        ):
+            handles.update({
+                'youtube-runtime-api': 'YOUTUBE_RUNTIME_ENV_FILE_API',
+                'youtube-runtime-watcher': 'YOUTUBE_RUNTIME_ENV_FILE_WATCHER',
+            })
         try:
             for consumer, handle in handles.items():
                 values = self.consumer_values.get(consumer)
@@ -3041,12 +3185,20 @@ class LinuxEffects:
                     if consumer in self.active_consumers:
                         raise PostgresDeployError()
                     values = {}
+                if consumer.startswith('youtube-runtime-'):
+                    values = {
+                        secret: value for secret, value in values.items()
+                        if secret.startswith('youtube.')
+                    }
                 path = self.config.source_directory / (consumer + '.env')
+                _retire_stale_consumer_handle(path)
                 descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
                 paths.append(path)
                 with os.fdopen(descriptor, 'w') as stream:
                     for secret, value in values.items():
-                        stream.write(contract.binding_for(secret) + '=' + value + '\n')
+                        binding = contract.binding_for(secret)
+                        rendered = _compose_env_value(value) if consumer.startswith('youtube-runtime-') else value
+                        stream.write(binding + '=' + rendered + '\n')
                     stream.flush()
                     os.fsync(stream.fileno())
                 env[handle] = str(path)
@@ -4240,7 +4392,10 @@ class SupervisedOperation:
         self.thread = threading.Thread(target=self._run, daemon=False)
 
     def _run_locked(self) -> None:
-        previous = self.effects.config.journal.read()
+        # A fresh operation may supersede one exact retained terminal from the
+        # prior finite profile. Qualification is read-only here; the worker's
+        # newly prepared/current receipt remains strictly validated below.
+        previous = self.effects.config.journal.read(historical=True)
         if previous and previous.terminal_result is None and (
             previous.operation_id == self.operation_id
             or not self.effects.config.journal.can_admit_request_after_current(
@@ -4268,7 +4423,7 @@ class SupervisedOperation:
             from app.ops.host_secret_bootstrap import _resolve_bws_consumer_values
             from app.ops.host_secret_contract import load_host_secret_contract
             for consumer in selected_plan.consumers:
-                if consumer not in DATABASE_CONSUMERS:
+                if consumer not in DATABASE_CONSUMERS or consumer in youtube_runtime_consumers(self.plan.channel):
                     self.effects.consumer_values[consumer] = _resolve_bws_consumer_values(
                         self.plan.channel, consumer, load_host_secret_contract(), reader
                     )
@@ -4279,7 +4434,10 @@ class SupervisedOperation:
             self.effects.preflight(self.plan)
         self.ready.set()
         self.activation.wait()
-        worker.run(self.operation_id, self.plan)
+        receipt = worker.run(self.operation_id, self.plan)
+        channel_boot.install_boot_unit_after_commit(
+            receipt, self.plan.channel, _command, _emit_native_diagnostic,
+        )
 
     def _run(self) -> None:
         try:
@@ -4324,6 +4482,32 @@ class DeploymentSupervisor:
         self.operation: SupervisedOperation | None = None
         self.mutex = threading.Lock()
         self.karakeep: Any = None
+        self.boot: channel_boot.ChannelBoot | None = None
+
+    def _channel_boot(self, data: dict[str, Any]) -> dict[str, Any]:
+        """Start the committed deployment after a reboot, through this one owner."""
+        if (set(data) != {'action', 'operation_id'} or type(data['operation_id']) is not str
+                or self.config.channel not in channel_boot.CHANNELS
+                or str(UUID(data['operation_id'])) != data['operation_id']):
+            raise PostgresDeployError()
+        operation_id = data['operation_id']
+        with self.mutex:
+            if self.boot is None or self.boot.operation_id != operation_id:
+                if ((self.boot is not None and not self.boot.finished.is_set())
+                        or (self.operation is not None and not self.operation.finished.is_set())):
+                    raise PostgresDeployError()
+                self._require_current_config()
+                from app.ops.bws_installation_admission import shared_caller_reservation
+
+                self.boot = channel_boot.ChannelBoot(
+                    channel_boot.ChannelBootEffects(
+                        self.config, PasswordSource(self.config), _command, _emit_native_diagnostic,
+                    ),
+                    operation_id, lambda: shared_caller_reservation(self.config.channel),
+                )
+                self.boot.thread.start()
+            selected = self.boot
+        return selected.result()
 
     def _require_current_config(self) -> None:
         current = LinuxConfig.load(self.config.channel)
@@ -4332,21 +4516,42 @@ class DeploymentSupervisor:
 
     def _reconcile_failed(self, operation_id: str, plan: DeployPlan, bootstrap: bool) -> dict[str, Any]:
         self._require_current_config()
-        current = self.config.journal.read()
+        current = self.config.journal.read(historical=True)
         previous = self.config.journal.operation_receipt(operation_id)
         if previous is None and current is not None and current.operation_id == operation_id:
             previous = current
         if previous is None:
             raise PostgresDeployError()
-        self.config.journal.bind_request(operation_id, plan, bootstrap)
-        previous.require_profile(plan)
+        # A host upgrade may ask to read back a retained terminal operation
+        # using the current non-production consumer profile. Preserve the
+        # journal-bound historical plan and fingerprint exactly; this branch is
+        # read-only and must never bind, clean up, or replay an old operation.
+        retained = self.config.journal.operation_request(operation_id)
+        historical_plan = _compatible_retained_plan(retained, plan, bootstrap)
+        if historical_plan is not None and previous.terminal_result in {'committed', 'aborted'}:
+            previous.require_profile(historical_plan, historical=True)
+            return {
+                'receipt': previous.payload(),
+                'historical_plan': historical_plan.payload(),
+            }
+        if historical_plan is not None:
+            previous.require_profile(historical_plan, historical=True)
+            # Keep the old request immutable, but use its authenticated plan
+            # for all non-terminal recovery and failed-operation cleanup.
+            plan = historical_plan
+        else:
+            self.config.journal.bind_request(operation_id, plan, bootstrap)
+            previous.require_profile(plan)
         if previous.terminal_result is not None:
             if current is None or current.operation_id != operation_id:
                 # A superseded terminal is historical evidence. Returning it
                 # must not inspect, retire, or otherwise affect the current
                 # operation's shared channel lock or journal slots.
-                return {'receipt': previous.payload()}
-            current_request = self.config.journal.current_request()
+                response = {'receipt': previous.payload()}
+                if historical_plan is not None:
+                    response['historical_plan'] = historical_plan.payload()
+                return response
+            current_request = self.config.journal.current_request(historical=True)
             if current_request is None:
                 raise PostgresDeployError()
             bound, current_plan = current_request
@@ -4354,7 +4559,10 @@ class DeploymentSupervisor:
                 # Request publication precedes the successor's prepared
                 # receipt. A crash in that window still makes this terminal
                 # historical, so do not inspect the successor's lock.
-                return {'receipt': previous.payload()}
+                response = {'receipt': previous.payload()}
+                if historical_plan is not None:
+                    response['historical_plan'] = historical_plan.payload()
+                return response
             if (not isinstance(current_plan, DeployPlan) or current_plan != plan
                 or bound['bootstrap'] != bootstrap):
                 raise PostgresDeployError()
@@ -4369,7 +4577,10 @@ class DeploymentSupervisor:
                 try:
                     os.stat(lock_path, follow_symlinks=False)
                 except FileNotFoundError:
-                    return {'receipt': previous.payload()}
+                    response = {'receipt': previous.payload()}
+                    if historical_plan is not None:
+                        response['historical_plan'] = historical_plan.payload()
+                    return response
                 effects = LinuxEffects(self.config)
                 with effects.failed_reconciliation_lock() as lock:
                     if plan.automatic:
@@ -4383,7 +4594,10 @@ class DeploymentSupervisor:
                         raise PostgresDeployError()
                     previous = recovered
                     effects.retire_reconciled_channel_lock(lock)
-            return {'receipt': previous.payload()}
+            response = {'receipt': previous.payload()}
+            if historical_plan is not None:
+                response['historical_plan'] = historical_plan.payload()
+            return response
         if plan.authority_cutover is not None or plan.principal_cutover:
             # Quiescent services cannot establish the outcome of authority cutover.
             # Preserve the request, journal and admission lock for operator recovery.
@@ -4408,7 +4622,10 @@ class DeploymentSupervisor:
 
     def _reconcile_unknown(self, operation_id: str, plan: DeployPlan, bootstrap: bool) -> dict[str, Any]:
         """Fence one unknown ordinary deploy ID without changing channel history."""
-        def refuse(predicate: str) -> None:
+        requested_plan = plan
+        historical_plan: DeployPlan | None = None
+
+        def refuse(predicate: str) -> NoReturn:
             raise UnknownDeployFenceRefused(predicate)
 
         try:
@@ -4421,12 +4638,12 @@ class DeploymentSupervisor:
             refuse('request_scope_is_allowed')
 
         def response(tombstone: dict[str, Any]) -> dict[str, Any]:
-            return {
+            result = {
                 'contract': 'native-unknown-deploy-fence.v1',
                 'operation_id': operation_id,
-                'channel': plan.channel,
-                'candidate_sha': plan.revision,
-                'image_digest': plan.image_digest or '',
+                'channel': requested_plan.channel,
+                'candidate_sha': requested_plan.revision,
+                'image_digest': requested_plan.image_digest or '',
                 'plan_sha256': tombstone['plan_sha256'],
                 'outcome': 'unknown',
                 'native_worker_quiescent_at_fence': True,
@@ -4435,12 +4652,39 @@ class DeploymentSupervisor:
                 'native_owned_one_offs_quiescent_at_fence': True,
                 'native_replay_fence_durable': True,
             }
+            if historical_plan is not None:
+                result['historical_plan'] = historical_plan.payload()
+            return result
+
+        try:
+            request = self.config.journal.operation_request(operation_id)
+        except Exception:
+            refuse('original_plan_matches_retained_request')
+        if request is not None and request[0]['bootstrap'] is not False:
+            refuse('original_plan_matches_retained_request')
+        if request is not None and request[1] != plan:
+            historical_plan = _compatible_retained_plan(request, plan, bootstrap)
+            if historical_plan is None:
+                refuse('original_plan_matches_retained_request')
+            plan = historical_plan
 
         try:
             existing = self.config.journal.unknown_tombstone(operation_id)
         except Exception:
             refuse('unknown_tombstone_is_valid')
         if existing is not None:
+            if existing['plan_sha256'] != self.config.journal.plan_fingerprint(plan):
+                try:
+                    tombstone_plan = DeployPlan.from_payload(existing['plan'])
+                except Exception:
+                    refuse('unknown_tombstone_matches_supplied_plan')
+                historical = _compatible_retained_plan(
+                    ({'bootstrap': False}, tombstone_plan), requested_plan, bootstrap,
+                )
+                if historical is None:
+                    refuse('unknown_tombstone_matches_supplied_plan')
+                historical_plan = tombstone_plan
+                plan = tombstone_plan
             if existing['plan_sha256'] != self.config.journal.plan_fingerprint(plan):
                 refuse('unknown_tombstone_matches_supplied_plan')
             identity = existing['proof']['channel_lock_identity']
@@ -4495,14 +4739,6 @@ class DeploymentSupervisor:
             raise
         except Exception:
             refuse('operation_has_no_terminal_receipt')
-        try:
-            request = self.config.journal.operation_request(operation_id)
-        except Exception:
-            refuse('original_plan_matches_retained_request')
-        if request is not None and (
-            request[1] != plan or request[0]['bootstrap'] is not False
-        ):
-            refuse('original_plan_matches_retained_request')
         operation = self.operation
         if operation is not None:
             if not operation.finished.is_set():
@@ -4539,10 +4775,12 @@ class DeploymentSupervisor:
                     request = self.config.journal.operation_request(operation_id)
                 except Exception:
                     refuse('original_plan_matches_retained_request')
-                if request is not None and (
-                    request[1] != plan or request[0]['bootstrap'] is not False
-                ):
+                if request is not None and request[0]['bootstrap'] is not False:
                     refuse('original_plan_matches_retained_request')
+                if request is not None and request[1] != plan:
+                    historical_plan = _compatible_retained_plan(request, requested_plan, bootstrap)
+                    if historical_plan is None or historical_plan != plan:
+                        refuse('original_plan_matches_retained_request')
                 lock_info = os.fstat(lock[2])
                 lock_identity = (lock_info.st_dev, lock_info.st_ino, lock_info.st_ctime_ns)
                 try:
@@ -4721,6 +4959,12 @@ class DeploymentSupervisor:
         return {'result': result, 'recovery': 'test-instance-state-released'}
 
     def request(self, data: dict[str, Any]) -> dict[str, Any]:
+        if data.get('action') == 'channel-boot':
+            return self._channel_boot(data)
+        boot = getattr(self, 'boot', None)
+        if boot is not None and not boot.finished.is_set():
+            # Boot recovery owns the channel until it ends.
+            raise PostgresDeployError()
         if data.get('action') == 'source-installation-profile':
             profile_fields = {'action', 'operation_id', 'candidate_sha', 'image_digest', '_peer_credentials'}
             if (frozenset(data) not in {frozenset(profile_fields),
@@ -4993,7 +5237,7 @@ class DeploymentSupervisor:
                 if terminal.terminal_result == 'failed':
                     return self._reconcile_failed(operation_id, plan, data['bootstrap'])
                 return {'receipt': terminal.payload()}
-            previous = self.config.journal.read()
+            previous = self.config.journal.read(historical=True)
             retained_request = self.config.journal.operation_request(operation_id)
             if (retained_request is not None
                 and (previous is None or previous.operation_id != operation_id)):
@@ -5124,6 +5368,43 @@ def serve(config: LinuxConfig) -> None:
         os.close(singleton)
 
 
+_SOURCE_INSTALLATION_RPC_ACTIONS = frozenset({'source-installation', 'source-installation-reconcile'})
+_FAILURE_LOCATION_FRAMES = 8
+_FAILURE_LOCATION_CHAIN = 4
+
+
+def _value_free_failure_location(exc: BaseException) -> str:
+    """Name where a source-installation RPC failed without any exception text or value.
+
+    Only exception class names and repository-relative ``module.function:line``
+    frames are emitted, across the suppressed context chain, so a lost receipt
+    can still be traced to the refusing code without exposing paths or secrets.
+    """
+    import traceback
+
+    parts: list[str] = []
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen and len(parts) < _FAILURE_LOCATION_CHAIN:
+        seen.add(id(current))
+        frames = []
+        for frame in traceback.extract_tb(current.__traceback__):
+            normalized = frame.filename.replace('\\', '/')
+            for package in ('/app/', '/scripts/'):
+                index = normalized.rfind(package)
+                if index >= 0:
+                    module = normalized[index + 1:].removesuffix('.py').replace('/', '.')
+                    if re.fullmatch(r'[A-Za-z0-9_.]+', module) and re.fullmatch(r'[A-Za-z0-9_<>]+', frame.name):
+                        frames.append(f'{module}.{frame.name}:{frame.lineno}')
+                    break
+        name = type(current).__name__
+        if re.fullmatch(r'[A-Za-z0-9_]+', name) is None:
+            name = 'Exception'
+        parts.append(f"{name}@{'>'.join(frames[-_FAILURE_LOCATION_FRAMES:]) or 'unknown'}")
+        current = current.__cause__ or current.__context__
+    return 'source installation failure location: ' + ' <- '.join(parts)
+
+
 def rpc(channel: str, request: dict[str, Any]) -> dict[str, Any]:
     if channel not in {'dev', 'test', 'prod'} or os.geteuid() != 0:
         raise PostgresDeployError()
@@ -5184,6 +5465,120 @@ def _rpc_via_supervisor(channel: str, request: dict[str, Any]) -> dict[str, Any]
     return result
 
 
+# The normal guest handler accepts 64 KiB lines and its RPC read times out at
+# 35 seconds (the supervised worker wait is 25 seconds). Leave 25 seconds for
+# SSH/setup/draining, without letting activity reset the whole-exchange deadline.
+_NORMAL_SSH_WIRE_BYTES = 65536
+_NORMAL_SSH_STDERR_BYTES = 65536
+_NORMAL_SSH_EXCHANGE_SECONDS = 60.0
+_NORMAL_SSH_CLEANUP_SECONDS = 5.0
+
+
+def _normal_ssh_exchange(argv: list[str], request: bytes) -> tuple[int, bytes]:
+    """Bound one local child; its exit/cleanup says nothing about remote effects."""
+    if len(request) > _NORMAL_SSH_WIRE_BYTES:
+        raise PostgresDeployError()
+    deadline = time.monotonic() + _NORMAL_SSH_EXCHANGE_SECONDS
+    process = None
+    selector = None
+    failed = False
+    try:
+        # Unbuffered binary pipes make close non-flushing, including after a
+        # partially written request. Never use communicate, even for cleanup.
+        process = subprocess.Popen(
+            argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            bufsize=0,
+        )
+        selector = selectors.DefaultSelector()
+        for stream, event in (
+            (process.stdin, selectors.EVENT_WRITE),
+            (process.stdout, selectors.EVENT_READ),
+            (process.stderr, selectors.EVENT_READ),
+        ):
+            if stream is None:
+                raise PostgresDeployError()
+            os.set_blocking(stream.fileno(), False)
+            selector.register(stream, event)
+        sent = 0
+        stdout = bytearray()
+        stderr_bytes = 0
+        while selector.get_map():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise PostgresDeployError()
+            for key, _event in selector.select(remaining):
+                if time.monotonic() >= deadline:
+                    raise PostgresDeployError()
+                pipe = cast(BinaryIO, key.fileobj)
+                if pipe is process.stdin:
+                    try:
+                        written = os.write(pipe.fileno(), request[sent:sent + 4096])
+                    except BlockingIOError:
+                        continue
+                    if written <= 0:
+                        raise PostgresDeployError()
+                    sent += written
+                    if sent == len(request):
+                        selector.unregister(pipe)
+                        pipe.close()
+                else:
+                    is_stdout = pipe is process.stdout
+                    limit = _NORMAL_SSH_WIRE_BYTES if is_stdout else _NORMAL_SSH_STDERR_BYTES
+                    retained = len(stdout) if is_stdout else stderr_bytes
+                    try:
+                        chunk = os.read(pipe.fileno(), min(4096, limit - retained + 1))
+                    except BlockingIOError:
+                        continue
+                    if not chunk:
+                        selector.unregister(pipe)
+                        pipe.close()
+                    elif retained + len(chunk) > limit:
+                        raise PostgresDeployError()
+                    elif is_stdout:
+                        stdout.extend(chunk)
+                    else:
+                        # Stderr has no protocol meaning; count and discard it.
+                        stderr_bytes += len(chunk)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise PostgresDeployError()
+        returncode = process.wait(timeout=remaining)
+        if time.monotonic() >= deadline:
+            raise PostgresDeployError()
+        return returncode, bytes(stdout)
+    except BaseException:
+        failed = True
+        raise
+    finally:
+        cleanup_failed = False
+        cleanup_deadline = time.monotonic() + _NORMAL_SSH_CLEANUP_SECONDS
+        if selector is not None:
+            try:
+                selector.close()
+            except Exception:
+                cleanup_failed = True
+        if process is not None:
+            for stream in (process.stdin, process.stdout, process.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except Exception:
+                        cleanup_failed = True
+            try:
+                if process.poll() is None:
+                    process.kill()
+            except Exception:
+                cleanup_failed = True
+            try:
+                process.wait(timeout=max(0.0, cleanup_deadline - time.monotonic()))
+            except Exception:
+                cleanup_failed = True
+        # Preserve an in-flight failure if cleanup also fails. Even a valid
+        # response cannot succeed when owned local cleanup is unproven.
+        if cleanup_failed and not failed:
+            raise PostgresDeployError() from None
+
+
 class SshDeployRemote:
     def __init__(self, host: str) -> None:
         # Host alias only: no options, shell syntax, or user-supplied command.
@@ -5193,15 +5588,22 @@ class SshDeployRemote:
         self.bootstrap = False
 
     def _request(self, action: str, operation_id: str, plan: DeployPlan) -> dict[str, Any]:
-        request = {'action': action, 'operation_id': operation_id, 'plan': plan.payload(), 'bootstrap': self.bootstrap}
-        result = subprocess.run(['ssh', '-o', 'BatchMode=yes', '--', self.host,
-            'sudo', '-n', '/usr/local/libexec/yggdrasil-bws-deploy', 'rpc', plan.channel],
-            input=json.dumps(request) + '\n', text=True, capture_output=True, check=False)
-        if result.returncode:
+        try:
+            request = {'action': action, 'operation_id': operation_id, 'plan': plan.payload(), 'bootstrap': self.bootstrap}
+            returncode, stdout = _normal_ssh_exchange(
+                ['ssh', '-o', 'BatchMode=yes', '--', self.host,
+                 'sudo', '-n', '/usr/local/libexec/yggdrasil-bws-deploy', 'rpc', plan.channel],
+                (json.dumps(request) + '\n').encode('utf-8'),
+            )
+        except Exception:
             if action == 'reconcile-unknown':
-                if result.returncode == 78:
+                raise UnknownDeployFenceRefused('native_rpc_returns_fence_evidence') from None
+            raise PostgresDeployError() from None
+        if returncode:
+            if action == 'reconcile-unknown':
+                if returncode == 78:
                     try:
-                        refused = json.loads(result.stdout)
+                        refused = json.loads(stdout.decode('utf-8'))
                     except Exception:
                         refused = None
                     if (isinstance(refused, dict) and set(refused) == {'refused', 'missing_predicate'}
@@ -5212,7 +5614,7 @@ class SshDeployRemote:
                 raise UnknownDeployFenceRefused('native_rpc_returns_fence_evidence')
             raise PostgresDeployError()
         try:
-            response = json.loads(result.stdout)
+            response = json.loads(stdout.decode('utf-8'))
         except Exception:
             if action == 'reconcile-unknown':
                 raise UnknownDeployFenceRefused('native_rpc_returns_fence_evidence') from None
@@ -5659,7 +6061,13 @@ class SshDeployRemote:
         response = self._request('reconcile-failed', operation_id, plan)
         receipt = DeployReceipt(**response['receipt'])
         receipt.validate()
-        receipt.require_profile(plan)
+        profile = plan
+        historical_payload = response.get('historical_plan')
+        if historical_payload is not None:
+            profile = DeployPlan.from_payload(historical_payload)
+            if profile.channel not in {'dev', 'test'} or set(profile.consumers) != _base_deploy_consumers(profile.channel):
+                raise PostgresDeployError()
+        receipt.require_profile(profile)
         if (receipt.operation_id != operation_id or receipt.channel != plan.channel
             or receipt.terminal_result not in {'committed', 'aborted', 'failed'}):
             raise PostgresDeployError()
@@ -5669,13 +6077,35 @@ class SshDeployRemote:
         """Read back a durable ID-specific UNKNOWN fence, never a deploy result."""
         self.bootstrap = False
         response = self._request('reconcile-unknown', operation_id, plan)
+        profile = plan
+        historical_payload = response.get('historical_plan')
+        if historical_payload is not None:
+            try:
+                profile = DeployPlan.from_payload(historical_payload)
+            except Exception:
+                raise UnknownDeployFenceRefused('durable_replay_fence_is_written') from None
+            if (
+                profile.channel not in {'dev', 'test'}
+                or not is_legacy_youtube_consumer_upgrade(
+                    plan.channel, profile.consumers, plan.consumers
+                )
+                or any(
+                    getattr(profile, field) != getattr(plan, field)
+                    for field in (
+                        'channel', 'revision', 'services', 'ack_forward_only', 'image_digest',
+                        'automatic', 'authority_cutover', 'promotion_plan',
+                        'principal_cutover', 'activation_scope',
+                    )
+                )
+            ):
+                raise UnknownDeployFenceRefused('durable_replay_fence_is_written')
         expected: dict[str, Any] = {
             'contract': 'native-unknown-deploy-fence.v1',
             'operation_id': operation_id,
             'channel': plan.channel,
             'candidate_sha': plan.revision,
             'image_digest': plan.image_digest or '',
-            'plan_sha256': DeployJournal.plan_fingerprint(plan),
+            'plan_sha256': DeployJournal.plan_fingerprint(profile),
             'outcome': 'unknown',
             'native_worker_quiescent_at_fence': True,
             'native_thread_absent_at_fence': True,
@@ -5683,6 +6113,9 @@ class SshDeployRemote:
             'native_owned_one_offs_quiescent_at_fence': True,
             'native_replay_fence_durable': True,
         }
+        if historical_payload is not None:
+            # The RPC is JSON-framed, so tuple fields are lists on readback.
+            expected['historical_plan'] = json.loads(json.dumps(profile.payload()))
         if response != expected:
             raise UnknownDeployFenceRefused('durable_replay_fence_is_written')
         return expected
@@ -5741,7 +6174,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('action', choices=(
         'serve', 'rpc', 'guard', 'cleanup', 'token-push', 'token-push-worker',
         'token-push-status', 'token-push-inspect', 'qualify-web', 'qualify-journaling', 'qualify-heavy',
-        'karakeep-boot',
+        'karakeep-boot', 'channel-boot',
         'karakeep-acquire', 'karakeep-project',
     ))
     parser.add_argument('channel', choices=('dev', 'test', 'prod'))
@@ -5764,6 +6197,9 @@ def main(argv: list[str] | None = None) -> int:
             from app.ops.karakeep_runtime import remote
 
             return remote(args.action, args.channel)
+        if args.action == 'channel-boot':
+            channel_boot.boot(args.channel, rpc)
+            return 0
         if args.action == 'karakeep-boot':
             from app.ops.karakeep_deploy import boot
 
@@ -5880,13 +6316,16 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({'profile_version': WEB_PROFILE, 'result': 'refused', 'reason': exc.reason,
                           'cleanup': 'not_started'}, sort_keys=True))
         return 78
-    except Exception:
+    except Exception as exc:
         if args.action == 'qualify-journaling':
             from app.ops.native_journaling_acceptance import PROFILE
             print(json.dumps({'profile_version': PROFILE, 'result': 'unknown' if journaling_started else 'refused',
                               'reason': 'native_journaling_boundary_unavailable',
                               'cleanup': 'unknown' if journaling_started else 'not_started'}, sort_keys=True))
             return 78
+        if (args.action == 'rpc' and isinstance(rpc_request, dict)
+                and rpc_request.get('action') in _SOURCE_INSTALLATION_RPC_ACTIONS):
+            print(_value_free_failure_location(exc), file=sys.stderr)
         print('database deployment refused; operation remains pending', file=sys.stderr)
         return 78
     finally:

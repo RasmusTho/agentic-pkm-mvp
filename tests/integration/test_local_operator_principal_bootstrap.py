@@ -452,3 +452,87 @@ def test_fresh_channel_bootstrap_and_fixtures_use_the_same_producer(tmp_path) ->
     assert refused["_exit_code"] == 1
     assert "floor" in refused["error"]
     assert not Path(principal_record_path(fresh_runtime)).exists()
+
+
+def _loopback_store(tmp_path: Path) -> LocalOperatorPrincipalStore:
+    store = LocalOperatorPrincipalStore(tmp_path / "local-operator-principal.json")
+    store.bootstrap(
+        credential=None,
+        subjects=["trusted_loopback"],
+        migration_provenance=PROVENANCE_ZERO_KEY_LOOPBACK,
+        floor_guard=lambda: True,
+        _capability=STORAGE_MUTATION_CAPABILITY,
+    )
+    return store
+
+
+def test_unbound_addable_subject_points_to_add_subject(tmp_path) -> None:
+    from app.instance.local_operator_principal import PrincipalSubjectUnboundError
+
+    record = _loopback_store(tmp_path).require()
+    with pytest.raises(PrincipalSubjectUnboundError) as excinfo:
+        record.principal_for("remote_mcp_grant")
+    assert excinfo.value.subject == "remote_mcp_grant"
+    assert "principal-add-subject" in excinfo.value.provisioning_action
+    assert "bootstrap" not in excinfo.value.provisioning_action
+    # A posture subject still points to bootstrap.
+    with pytest.raises(PrincipalSubjectUnboundError) as posture:
+        record.principal_for("api_key_credential")
+    assert "bootstrap" in posture.value.provisioning_action
+
+
+def test_bootstrap_is_idempotent_after_add_subject(tmp_path) -> None:
+    store = _loopback_store(tmp_path)
+    added = store.add_subject("remote_mcp_grant", _capability=STORAGE_MUTATION_CAPABILITY)
+    again = store.bootstrap(
+        credential=None,
+        subjects=["trusted_loopback"],
+        migration_provenance=PROVENANCE_ZERO_KEY_LOOPBACK,
+        floor_guard=lambda: True,
+        _capability=STORAGE_MUTATION_CAPABILITY,
+    )
+    assert again.revision == added.revision
+    assert again.local_operator_role_id == added.local_operator_role_id
+    assert "remote_mcp_grant" in again.subjects
+    # A different posture is still refused rather than silently rewritten.
+    with pytest.raises(PrincipalPreflightError):
+        store.bootstrap(
+            credential=None,
+            subjects=["trusted_loopback", "trusted_companion_proxy"],
+            migration_provenance=PROVENANCE_ZERO_KEY_LOOPBACK,
+            floor_guard=lambda: True,
+            _capability=STORAGE_MUTATION_CAPABILITY,
+        )
+
+
+def test_record_with_remote_subject_rollback_route(tmp_path) -> None:
+    """Rollback to an image older than #6684 keeps working (KD-36D7EC0CF8A7).
+
+    The posture list never carries the addition, so an older parser (which rejects unknown
+    subjects in ``subjects`` and ignores unknown keys) reads a valid record without the
+    remote subject: remote access fails closed, local access is unaffected.
+    """
+
+    from app.instance.local_operator_principal import ADDABLE_SUBJECTS, _parse_record
+
+    store = _loopback_store(tmp_path)
+    store.add_subject("remote_mcp_grant", _capability=STORAGE_MUTATION_CAPABILITY)
+    payload = json.loads(store.path.read_text())
+    assert payload["subjects"] == ["trusted_loopback"]
+    assert payload["added_subjects"] == ["remote_mcp_grant"]
+    assert not set(payload["subjects"]) & set(ADDABLE_SUBJECTS)
+    # What an older image sees: the record without the key it does not know.
+    older_view = {key: value for key, value in payload.items() if key != "added_subjects"}
+    assert _parse_record(older_view).subjects == ("trusted_loopback",)
+    # A record written by #6684 itself (addition inside ``subjects``) still parses, and the
+    # next write moves the addition to its own key.
+    legacy = {**older_view, "subjects": ["remote_mcp_grant", "trusted_loopback"]}
+    assert set(_parse_record(legacy).subjects) == {"trusted_loopback", "remote_mcp_grant"}
+    store.path.write_text(json.dumps(legacy))
+    os.chmod(store.path, 0o600)
+    store.revoke_subject("remote_mcp_grant", _capability=STORAGE_MUTATION_CAPABILITY)
+    store.add_subject("remote_mcp_grant", _capability=STORAGE_MUTATION_CAPABILITY)
+    assert json.loads(store.path.read_text())["subjects"] == ["trusted_loopback"]
+    # An unknown addition is refused, not silently dropped.
+    with pytest.raises(PrincipalPreflightError):
+        _parse_record({**payload, "added_subjects": ["trusted_companion_proxy"]})

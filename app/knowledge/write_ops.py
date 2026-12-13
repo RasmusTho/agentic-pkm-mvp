@@ -693,6 +693,7 @@ def create_candidate_note_once(
     vault_root: Path | str,
     action: str,
     write_guard: "WriteGuard | None" = None,
+    bound_write_class: str | None = None,
 ) -> CandidateCreateResult:
     """Create one candidate atomically, preserving any existing target.
 
@@ -702,11 +703,17 @@ def create_candidate_note_once(
     """
 
     from app.write_guard import DEFAULT_WRITE_GUARD
+    from app.instance.context_bound_write import require_effect_locator
 
     parts = _candidate_relative_parts(note_rel_path)
     resolved_root = Path(vault_root).expanduser().resolve()
     guard = write_guard or DEFAULT_WRITE_GUARD
     guard.assert_writes_allowed(action)
+    if bound_write_class is not None:
+        require_effect_locator(
+            resolved_root, note_rel_path, required=True,
+            action=action, write_class=bound_write_class,
+        )
     # ``bytes`` lets a derived binary attachment (e.g. a retained source frame) reuse the
     # same first-write-wins, no-follow descriptor walk; text is encoded as UTF-8.
     payload = content if isinstance(content, bytes) else content.encode("utf-8")
@@ -764,6 +771,11 @@ def create_candidate_note_once(
         stage_fd = None
         os.close(owned_stage_fd)
 
+        if bound_write_class is not None:
+            require_effect_locator(
+                resolved_root, note_rel_path, required=True,
+                action=action, write_class=bound_write_class,
+            )
         try:
             _atomic_rename_noreplace_at(
                 current_dir_fd,
@@ -779,6 +791,27 @@ def create_candidate_note_once(
             stage_owned = False
             os.fsync(current_dir_fd)
             _require_regular_candidate_target(current_dir_fd, parts[-1])
+            if bound_write_class is not None:
+                # The producer's deterministic locator is a replay target.
+                # Existing content must match before it can earn a receipt.
+                existing_fd = os.open(
+                    parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                    dir_fd=current_dir_fd,
+                )
+                try:
+                    existing_info = os.fstat(existing_fd)
+                    matches = stat.S_ISREG(existing_info.st_mode) and existing_info.st_size == len(payload)
+                    checked = 0
+                    while matches and checked < len(payload):
+                        chunk = os.read(existing_fd, min(65536, len(payload) - checked))
+                        matches = bool(chunk) and chunk == payload[checked:checked + len(chunk)]
+                        checked += len(chunk)
+                    if not matches or os.read(existing_fd, 1):
+                        raise FileExistsError(
+                            "existing artifact differs from the authorized replay", note_rel_path
+                        )
+                finally:
+                    os.close(existing_fd)
             return "already_exists"
 
         stage_owned = False

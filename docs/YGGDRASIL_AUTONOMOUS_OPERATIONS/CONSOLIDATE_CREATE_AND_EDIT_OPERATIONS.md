@@ -68,7 +68,8 @@ Successful capture/create/body source writes retain their GOV accountability and
 from source. This is exposed repair work, not a claim that a new repair consumer is installed.
 Unknown effects and incomplete receipts require reconciliation and are never retried by these
 handlers. The kernel's durable request reservation/replay remains the operation recovery boundary;
-it does not replace AuthorityReceipt or extend #4659's append guarantee across processes.
+it does not replace AuthorityReceipt and adds no cross-process append guarantee. #4659 shipped only a
+single-writer in-place append primitive, which promises none either.
 
 The existing user-present Canvas body-edit policy (#4932) and MCP v1 capture protocol are unchanged.
 This child does not establish shipped cross-surface capability acceptance; parent #5329 retains it.
@@ -104,7 +105,7 @@ Additional owner-boundary proof:
 ## Out of Scope
 
 - Raw filesystem writes, arbitrary schema creation, move/rename, batch execution, or migration of the registered writer families already delivered under #3570. The finite Panel source/CAS/receipt consolidation is included in AUTOOPS-04.
-- Replacing #4659's append transaction mechanism or adding a competing journal, cross-process append guarantee, authenticated runtime installation, deployment, or promotion.
+- Replacing #4659's single-writer append primitive (`atomic_append_reconcile_relative`) or adding a competing journal, cross-process append guarantee, authenticated runtime installation, deployment, or promotion.
 
 ## Restart / Durability Posture
 

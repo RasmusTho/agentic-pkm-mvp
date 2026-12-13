@@ -43,13 +43,16 @@ class OllamaHttpCatalogModel:
     local_modified_at: datetime | None
 
 
-def _require_loopback_base_url(base_url: str) -> str:
+def _require_loopback_base_url(
+    base_url: str, *, host_local_hosts: frozenset[str] = frozenset()
+) -> str:
+    """The chat URL for a loopback origin, or for a hostname the operator declared host-local."""
     try:
         parsed = urlsplit(base_url)
         host = parsed.hostname
         if host is None:
             raise ValueError("unsupported Ollama endpoint")
-        loopback = host == "localhost"
+        loopback = host == "localhost" or host in host_local_hosts
         if not loopback:
             loopback = ipaddress.ip_address(host).is_loopback
         if (
@@ -94,10 +97,11 @@ class OllamaHttpAdapter:
         timeout_seconds: float = 120.0,
         max_output_bytes: int = 512_000,
         transport: httpx.BaseTransport | None = None,
+        host_local_hosts: frozenset[str] = frozenset(),
     ) -> None:
         if timeout_seconds <= 0 or max_output_bytes <= 0:
             raise ValueError("Ollama adapter bounds must be positive")
-        self._url = _require_loopback_base_url(base_url)
+        self._url = _require_loopback_base_url(base_url, host_local_hosts=host_local_hosts)
         self._api_root = self._url.removesuffix("/api/chat")
         self._max_output_bytes = max_output_bytes
         # Cold inference may need a long window; metadata must not occupy the

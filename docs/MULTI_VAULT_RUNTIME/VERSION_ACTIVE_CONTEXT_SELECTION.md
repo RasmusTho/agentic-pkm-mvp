@@ -82,7 +82,9 @@ generation unknown. A process-global mutable manager cannot safely represent con
   regardless of whether an API key is also configured. Both subjects are server-derived; proxy,
   forwarding, or client headers cannot claim them. Provisioning or rotating API-key auth binds the
   credential fingerprint to the same role without disabling the already-supported loopback/proxy
-  subjects; only an explicit governed posture change may revoke one atomically.
+  subjects; only an explicit governed posture change may revoke one atomically. The ADR-0070
+  remote subject `remote_mcp_grant` is never bound by bootstrap: only the governed
+  `principal-add-subject` command binds it, and `principal-revoke-subject` drops it.
   Multiple ambiguous credentials, any other zero-credential non-loopback posture, unsafe
   ownership, missing durable storage, or a partial record fails preflight with an explicit
   provisioning action. A governed credential rotation preserves the role ID, while an explicitly

@@ -4,6 +4,7 @@ import json
 import os
 import stat
 import uuid
+from pathlib import Path
 
 import pytest
 
@@ -619,3 +620,48 @@ def test_initial_roots_below_role_pair_receipts_match_finite_contract(monkeypatc
     recovery['action'] = 'source-installation-reconcile'
     assert admission.reconcile_installation_operation('dev', recovery) == {'source_installation': legacy}
     assert receipt_path.read_bytes() == retained_bytes
+
+
+def test_refused_before_stop_receipt_accepts_only_allowlisted_prepare_refusal(monkeypatch, tmp_path):
+    _patch_directories(monkeypatch, tmp_path)
+    assert admission._PREPARE_REFUSAL_REASONS == transaction._PREPARE_REFUSAL_REASONS
+    request = _request()
+    legacy = _receipt(request, status="refused_before_stop")
+    legacy["backup_manifest_sha256"] = None
+
+    with admission.installation_admission(**request) as lease:
+        assert lease._validate_receipt(legacy) == legacy
+        for reason in sorted(admission._PREPARE_REFUSAL_REASONS):
+            specific = {**legacy, "prepare_refusal": reason}
+            assert lease._validate_receipt(specific) == specific
+            for status in ("installed", "refused_before_backup", "compensated_stopped", "unknown"):
+                with pytest.raises(admission.InstallationAdmissionRefused):
+                    lease._validate_receipt({**_receipt(request, status=status), "prepare_refusal": reason})
+        with pytest.raises(admission.InstallationAdmissionRefused):
+            lease._validate_receipt({**legacy, "prepare_refusal": "private exception text"})
+        with pytest.raises(admission.InstallationAdmissionRefused):
+            lease._validate_receipt({**legacy, "prepare_refusal": "bundle_exists",
+                                     "prebackup_gate": "caller_census"})
+        lease.complete({**legacy, "prepare_refusal": "bundle_exists"})
+
+
+@pytest.mark.skipif(not Path("/proc/self/stat").exists(), reason="procfs only")
+def test_proc_identity_is_stable_for_a_busy_process():
+    """A running process changes its stat counters between reads; its identity must not."""
+    import subprocess
+    import sys
+
+    child = subprocess.Popen([sys.executable, "-c", "while True:\n    sum(range(10000))\n"])
+    try:
+        identities = {json.dumps(admission._proc_identity(child.pid), sort_keys=True) for _ in range(200)}
+        assert len(identities) == 1
+    finally:
+        child.kill()
+        child.wait()
+
+
+def test_proc_stat_identity_binds_comm_and_start_time_only():
+    first = b"7 (rpc) S 1 7 7 0 -1 0 10 0 0 0 1 1 0 0 20 0 1 0 5555 1 1\n"
+    busy = b"7 (rpc) R 1 7 7 0 -1 0 99 0 0 0 9 4 0 0 20 0 3 0 5555 9 9\n"
+    assert admission._proc_stat_identity(first) == admission._proc_stat_identity(busy)
+    assert admission._proc_stat_identity(first) != admission._proc_stat_identity(first.replace(b"5555", b"5556"))

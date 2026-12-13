@@ -16,6 +16,21 @@ from scripts.select_pr_tests import select_tests
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
+def test_operations_preparation_entrypoints_select_real_operations_proof() -> None:
+    for path in ("app/cli/ops.py", "app/ops/native_operations_fixture.py"):
+        selection = select_tests([path])
+
+        assert selection.full_suite is False
+        assert selection.unowned_paths == ()
+        assert "operations" in selection.subsystems
+        assert "tests/operations" in selection.targets
+        assert "tests/architecture/test_autonomous_operations_boundaries.py" in selection.targets
+
+    # Keep the runtime fail-closed boundary for an undeclared CLI sibling.
+    unknown = "app/cli/unowned_operations.py"
+    assert select_tests([unknown]).unowned_paths == (unknown,)
+
+
 @pytest.mark.parametrize("path", ("scripts/await_pr_checks.sh", "scripts/ci_stall_classifier.py"))
 def test_read_only_ci_wait_helpers_select_covering_governance_contracts(path: str) -> None:
     selection = select_tests([
@@ -78,6 +93,33 @@ def test_activation_scope_helper_selects_api_and_native_deploy_coverage() -> Non
     assert {"tests/api", "tests/deploy"} <= set(selection.targets)
     for sibling in ("app/config/activation_scope_extra.py", "app/config/activation_scope.py.backup"):
         assert select_tests([sibling]).unowned_paths == (sibling,)
+
+
+@pytest.mark.parametrize("path", ("Dockerfile", ".dockerignore"))
+def test_image_build_inputs_select_deploy_coverage(path: str, tmp_path: Path) -> None:
+    selection = select_tests([path])
+
+    assert selection.unowned_paths == ()
+    assert selection.subsystems == ("ops_deploy",)
+    assert "tests/deploy" in selection.targets
+    assert "tests/deploy" not in selection.deferred_targets
+    assert selector.requires_runtime_checks([path]) is True
+
+    output = tmp_path / "output"
+    result = subprocess.run(
+        [sys.executable, "scripts/select_pr_tests.py", "--changed-file", path,
+         "--github-output", str(output)],
+        cwd=REPO_ROOT, capture_output=True, text=True, check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    fields = dict(line.split("=", 1) for line in output.read_text().splitlines())
+    assert fields["runtime_checks"] == "true"
+    assert "tests/deploy" in fields["pytest_args"].split()
+
+
+@pytest.mark.parametrize("path", ("Dockerfile.backup", ".dockerignore.backup"))
+def test_image_build_owner_does_not_include_siblings(path: str) -> None:
+    assert select_tests([path]).unowned_paths == (path,)
 
 
 def test_companion_note_helper_selects_source_boundary_coverage() -> None:
@@ -202,6 +244,8 @@ def test_mimer_mcp_adapter_selects_semantic_and_existing_http_contract_tests() -
         "tests/architecture/test_mimer_mcp_server_boundaries.py",
         "tests/architecture/test_mimer_mcp_sidecar_isolation.py",
         "tests/architecture/test_requirements_consistency.py",
+        "tests/remote_mcp",
+        "tests/mcp/test_remote_mimer_client.py",
         "tests/api/test_ask_contract.py",
         "tests/api/test_capture_inbox_api.py",
         "tests/api/test_search_canonical_substrate.py",
@@ -209,6 +253,13 @@ def test_mimer_mcp_adapter_selects_semantic_and_existing_http_contract_tests() -
         "tests/api/test_health_contract_api.py",
     }
     assert "tests/api" not in selection.targets
+
+
+def test_remote_runtime_ingress_selects_its_remote_mcp_proofs() -> None:
+    selection = select_tests(["app/api/remote_ingress.py"])
+
+    assert "mimer_mcp" in selection.subsystems
+    assert "tests/remote_mcp" in selection.targets
 
 
 @pytest.mark.parametrize(
@@ -863,6 +914,17 @@ def test_heimdal_mimer_contract_change_selects_its_owned_tests() -> None:
     assert selection.subsystems == ("heimdal", "heimdal_mimer")
     assert "tests/heimdal" in selection.targets
     assert "tests/knowledge_acquisition" in selection.targets
+
+
+def test_youtube_auth_cli_change_has_a_ci_owner() -> None:
+    """The non-production YouTube auth CLI must not fail CI selection as unowned."""
+    selection = select_tests(["app/cli/youtube_auth.py"])
+
+    assert selection.full_suite is False
+    assert selection.subsystems == ("heimdal_mimer",)
+    assert selection.unowned_paths == ()
+    assert "tests/knowledge_acquisition" in selection.targets
+    assert "tests/cli/test_youtube_auth_connect_cli.py" in selection.targets
 
 
 def test_watcher_change_defers_e2e_files_to_post_merge() -> None:
@@ -3111,6 +3173,7 @@ def test_deploy_heavy_triggers_cover_scripts_referenced_by_deploy_tests() -> Non
     import re
 
     triggers = selector.HEAVY_PR_DEFERRED_TARGETS["tests/deploy"]
+    assert ".gitignore" in triggers
     literal = re.compile(r"[\"']([A-Za-z0-9_./][A-Za-z0-9_./@+=,-]*)[\"']")
     joined = re.compile(r'"([A-Za-z0-9_.@+=,-]+)"\s*/\s*"([A-Za-z0-9_.@+=,-]+)"')
     single = re.compile(r'/\s*"([A-Za-z0-9_.@+=,-]+)"')
@@ -3656,7 +3719,6 @@ def test_bws_diagnostic_helper_complete_consumer_inventory():
             consumers.add(str(path))
     assert consumers == {
         "tests/ops/test_bws_installation_admission.py", "tests/ops/test_bws_installation_lifecycle.py",
-        "tests/ops/test_bws_installation_transaction.py", "tests/deploy/test_bws_source_rpc_assembly.py",
     }
 
 
@@ -3862,3 +3924,59 @@ def test_bws_cli_baseline_evidence(evidence, tmp_path, monkeypatch):
     if evidence not in {'existing', 'moving-refs', 'unknown-diff'}:
         assert 'tests/ops' in fields['pytest_args'].split()
         assert 'tests/deploy' in fields['pytest_args'].split()
+
+
+def test_retention_policy_profile_has_ci_owner() -> None:
+    selection = select_tests(
+        [
+            "app/retention/policy_profile.py",
+            "config/retention/policy_profile.v1.yaml",
+            "tests/retention/test_policy_profile.py",
+        ]
+    )
+
+    assert selection.full_suite is False
+    assert selection.subsystems == ("retention",)
+    assert selection.unowned_paths == ()
+    assert "tests/retention" in selection.targets
+
+
+def test_meeting_context_capability_has_ci_owner() -> None:
+    selection = select_tests(
+        [
+            "app/meeting_context/resolve_context.py",
+            "tests/capabilities/test_resolve_meeting_context.py",
+            "tests/context/test_meeting_bundle_authority.py",
+        ]
+    )
+
+    assert selection.full_suite is False
+    assert selection.subsystems == ("meeting_context",)
+    assert selection.unowned_paths == ()
+    assert "tests/capabilities" in selection.targets
+    assert "tests/context" in selection.targets
+
+
+def test_meeting_capture_gate_has_ci_owner() -> None:
+    selection = select_tests(["app/governance/meeting_capture_gate.py"])
+
+    assert selection.full_suite is False
+    assert selection.unowned_paths == ()
+    assert "tests/governance/test_meeting_capture_start_gate.py" in selection.targets
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "app/heimdal/desktop_audio_capture.py",
+        "app/heimdal/desktop_capture_start.py",
+        "app/receipts/meeting_consent_receipts.py",
+    ],
+)
+def test_desktop_capture_paths_select_capture_tests(path: str) -> None:
+    selection = select_tests([path])
+
+    assert selection.full_suite is False
+    assert selection.unowned_paths == ()
+    assert "tests/integration/test_desktop_audio_capture.py" in selection.targets
+    assert "tests/governance/test_meeting_capture_start_gate.py" in selection.targets

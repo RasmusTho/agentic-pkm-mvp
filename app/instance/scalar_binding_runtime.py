@@ -101,7 +101,10 @@ def _authorize_binding(
     ).load()
     if principal_record is None or not principal_record.subjects:
         raise RegistryError("binding runtime requires a governed local operator subject")
-    principal = principal_record.principal_for(sorted(principal_record.subjects)[0])
+    # Label local binding effects with a posture subject, never with a governed addition
+    # such as ``remote_mcp_grant`` that happens to sort first (attribution only).
+    label_subject = sorted(principal_record.posture_subjects or principal_record.subjects)[0]
+    principal = principal_record.principal_for(label_subject)
     authorizer = RegistryBindingAuthorizer(
         {
             known_id: _binding_revision(snapshot, known_id)

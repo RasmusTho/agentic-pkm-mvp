@@ -71,6 +71,22 @@ restart leaves the required scenario blocked. Temporary fixture proof and delive
 establish deployed acceptance; the qualified same-candidate TEST/short DEV outcome and post-acceptance
 owner-doc/State promotion remain on #5340/#5329.
 
+Explicit source preparation uses the registered `python -m app.ops.native_operations_acceptance_runner
+prepare-fixture test|dev ORIGINAL_NATIVE_OPERATION_UUID --binding-id ...
+--principal-id ... --instance-id ... --confirm-synthetic-setup` command on the qualified native
+host. The [testing procedure](TESTING.md#automated-technical-acceptance) gives its exact commands,
+existing initialized synthetic-binding/operator authority and archive prerequisites. TEST first
+uses `--stage-raw` to insert its encrypted seed through the ordinary RAW owner under existing
+matching consent. Its original receipt records actual ingestion and the eligibility/retention
+handoff; fresh RAW is not archive-ready until the owner's real greater-than-seven-day age gate
+passes. The command without that flag then prepares the finite source/briefing/profile/restore
+composition. The original native operation, actual immutable candidate and existing principal/binding
+authority must remain qualified through that wait; successor candidates never inherit the staging
+receipt. This requirement does not authorize stopping the post-merge controller. The runtime owner
+and #5340 retain any unresolved qualification window. No initialization, principal/consent/key provisioning, timestamp change or implicit
+setup occurs in the qualifier. Partial/UNKNOWN setup retains original receipts and refuses replay;
+source merge alone leaves installation and live acceptance with the parent/runtime owner.
+
 ### Native source-persistence failure receipts
 
 Supervised DEV/TEST source persistence records only fixed, content-free failure stages for worker
@@ -107,7 +123,8 @@ clean candidate checkout. It binds a fresh operation reservation, the complete c
 census, source roots, unit configuration, and old/new generations; it records old on-disk state but
 does not infer which source bytes a legacy service loaded. The fixed candidate launcher is installed
 first, the exact old process is stopped and verified, and only then are remaining source and JSON
-files replaced through the same prepared handle. Success requires final exact-generation checks and
+files, plus `docker-compose.yaml`, the channel's `docker-compose.<channel>.yml` and
+`scripts/deploy_channel.sh`, replaced through the same prepared handle. Success requires final exact-generation checks and
 a redacted terminal receipt. If installation fails after stop and the old runtime cannot be
 qualified, the transaction leaves the service stopped and its owner unresolved. It never adopts or
 replays an earlier operation, retries an unknown outcome, or routes to PROD. This repository support
@@ -140,11 +157,42 @@ combinations in the table below. The diagnostic contains no exception
 text or operation input; it identifies the producer gate for that caught refusal. The
 `authority_cutover` value names a real current-writer predicate after the bound plan is read, but
 does not establish that it caused any previously observed refusal. Legacy receipts without this
-field remain valid. Descriptor-specific gates separate unknown metadata, qualified inadequate
+field remain valid. Same-operation reconciliation of a cached-image source owner that lost its
+transaction before any receipt records `source_transaction_unrecorded`. That reconcile may be
+launched from the exact owner candidate checkout or from a clean descendant of it, so a recovery
+fix that ships later can close an older owner; source installation itself stays exact-candidate
+only. A source-installation RPC
+that fails without a receipt also writes one stderr line, `source installation failure location:`,
+naming only exception class names and repository `module.function:line` frames across the
+suppressed context chain, never exception text, paths or values. Descriptor-specific gates separate unknown metadata, qualified inadequate
 capacity, ineligible process context and failed resource admission without numeric values; the
 legacy `descriptor_capacity` gate and Source19's inner predicate remain unclassified. The
 `refused_before_backup` status and null generation and backup fields retain
 their existing meanings.
+
+A `refused_before_stop` receipt whose prepare step refused also carries `prepare_refusal`: the
+finite `InstallationRefused` reason from preparing the backup and target handle (`ancestor_drift`,
+`backup_refused`, `before_mismatch`, `bundle_exists`, `bundle_name_refused`, the four
+`descriptor_capacity_*` values, `directory_refused`, `file_alias_refused`, `file_drift`,
+`file_missing`, `file_refused`, `filesystem_refused`, `installation_descriptor_refused`,
+`manifest_refused`, `path_refused`, `root_alias_refused`, `root_refused`, `short_write`,
+`temporary_drift`), or `unclassified` for any other failure. It never appears on another status,
+contains no path, value or exception text, and no stop or apply has run. Receipts without it
+remain valid.
+
+A candidate may add files below directories the installed generation lacks (a new package).
+Preparation never creates those directories; apply creates each one once, root-owned with mode
+`0755`, immediately before its first file, and refuses if anything already occupies that name.
+Compensation removes created directories deepest first, only while each is still empty and keeps
+its created identity; otherwise it reports that directory as `refused`. An existing target below a
+missing directory still refuses.
+The installer keeps only read-only descriptors on staged and published files, so the replaced
+launcher stays executable for the old unit's `ExecStopPost` during the stop.
+Caller identity checks read procfs twice and compare only the run-invariant identity (`pid (comm)`,
+start time, Tgid/Pid/Uid/Gid lines, argv and executable); CPU-time, fault, state and context-switch
+counters may change while the installing caller is running.
+Before answering the installation profile, the new supervisor loads every module that the installing
+caller imports lazily while reading the deploy journal; a caller module it has not loaded refuses.
 
 OLD-kernel refusals retain the coarse `old_kernel_qualification` fallback. Supported
 new refusals use `old_kernel_initial_<family>` for service setup, retained-runtime
@@ -202,8 +250,10 @@ The complete preserved file/ancestor/mount vector is disjoint from application, 
 launcher, backup and all staging/restoration effect parents, remains bound through
 same-handle compensation, and never authorizes configuration/control writes. Changed
 selection, content, lookup/mount edges or named effective settings refuse or retain
-phase-appropriate uncertainty. Legacy OLD still remains `compensated_stopped` without
-independent loaded-source restart proof. This proves named effective invariants under
+phase-appropriate uncertainty. After complete compensation the installer restarts OLD and ends
+`compensated_restored`, with the channel lock released, only when the old launcher supports the
+one-use start permit and consumed it, its socket accepts a connection, and the on-disk state equals the pre-stop state both before
+and after that start. Otherwise OLD remains `compensated_stopped` with its owner evidence. This proves named effective invariants under
 the existing trusted root/systemd and externally admitted window; it does not prove
 historical loaded-unit bytes. `NeedDaemonReload=false` is supplementary, and BWS caller
 reservation does not exclude arbitrary root writers or external manager reloads.
@@ -1163,6 +1213,11 @@ the [runtime receipt](https://github.com/RasmusTho/agentic-pkm-mvp/issues/6347#i
   qualification or current runtime health.
 
 ### BuilderOps Issue-delivery repository support
+
+The [local OpenHands Canvas launcher instructions](development/BUILDER_SYSTEM_PROCESS_MAP.md#current-active-builder-carrier)
+describe repository-local support for an existing agent-server. This does not establish factory
+qualification or production activation. Repository-only review (local Canvas entry only):
+2026-11-08, Issue #6601 and `scripts/openhands_canvas.py`; unrelated review dates are unchanged.
 
 Issue #5586 adds repository-side `fca-issue-delivery.v2` support for the bounded Bifrost
 consumer, with an independently pinned trusted hub workflow, separate hub tracking Issue,

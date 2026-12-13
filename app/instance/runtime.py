@@ -105,9 +105,28 @@ def _producer_transition_locked(layout: InstanceStateLayout) -> Iterator[None]:
             fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
+#: Bound on the deployment-begin admission wait (#6733). Most holders (scalar admission, quiescence
+#: proof, release) hold the lock for seconds; background authority cutover and similar in-deploy
+#: steps can take minutes. An unbounded wait once left a DEV deploy pending for about 25 h.
+#: Contention past this bound refuses instead, and the ordinary deploy failure path runs.
+DEPLOYMENT_BEGIN_ADMISSION_TIMEOUT_S = 600.0
+_DEPLOYMENT_ADMISSION_POLL_S = 0.25
+
+
+class DeploymentAdmissionBusyError(InstanceStatePreflightError):
+    """The deployment admission lock stayed held past the bounded wait; nothing was installed."""
+
+
 @contextmanager
-def _deployment_admission_locked(host_global_root: Path) -> Iterator[None]:
-    """Serialize deployment-begin with scalar rollback admission."""
+def _deployment_admission_locked(
+    host_global_root: Path, *, timeout_s: float | None = None
+) -> Iterator[None]:
+    """Serialize deployment-begin with scalar rollback admission.
+
+    ``timeout_s=None`` waits as long as the holder keeps the lock. With a bound, the exclusive lock
+    is polled until the deadline and contention raises :class:`DeploymentAdmissionBusyError`
+    before anything runs under the lock; the caller never proceeds without it (#6733).
+    """
 
     lock_path = Path(host_global_root) / "deployment-admission.lock"
     descriptor = os.open(
@@ -117,7 +136,21 @@ def _deployment_admission_locked(host_global_root: Path) -> Iterator[None]:
     )
     os.fchmod(descriptor, 0o600)
     with os.fdopen(descriptor, "a+b", closefd=True) as handle:
-        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        if timeout_s is None:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        else:
+            deadline = time.monotonic() + max(0.0, timeout_s)
+            while True:
+                try:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise DeploymentAdmissionBusyError(
+                            "deployment admission is busy"
+                        ) from None
+                    time.sleep(min(_DEPLOYMENT_ADMISSION_POLL_S, remaining))
         try:
             yield
         finally:
@@ -2888,7 +2921,9 @@ def _begin_instance_state_deployment(
     # Owner-authorized source-only #5937 integration: refuse a pending TEST
     # reservation before ordinary setup or takeover can erase its safety state.
     from app.instance.legacy_owner_recovery import require_native_begin_context
-    with _deployment_admission_locked(host_global_root):
+    with _deployment_admission_locked(
+        host_global_root, timeout_s=DEPLOYMENT_BEGIN_ADMISSION_TIMEOUT_S
+    ):
         _require_completed_dormant_ownership_preparation(host_global_root)
         if native_execution_context is not None:
             from app.instance.legacy_owner_recovery import require_test_native_context
@@ -2918,7 +2953,9 @@ def _begin_instance_state_deployment(
         "pid": controller_pid,
         "start_token": controller_start_token,
     }
-    with _deployment_admission_locked(ownership_root):
+    with _deployment_admission_locked(
+        ownership_root, timeout_s=DEPLOYMENT_BEGIN_ADMISSION_TIMEOUT_S
+    ):
         _require_completed_dormant_ownership_preparation(ownership_root)
         if native_execution_context is not None:
             require_test_native_context(native_execution_context)
@@ -5169,6 +5206,37 @@ def open_local_operator_principal_store(registry_path: Path) -> LocalOperatorPri
     return LocalOperatorPrincipalStore(local_operator_principal_path(registry_path))
 
 
+def declare_operations_acceptance_fixture(*, registry_path: Path, binding_id: str,
+                                         operation_id: str) -> int:
+    """Record finite fixture metadata inside an existing admitted operator window.
+
+    This declaration issues no identity, consent, binding or write authority.
+    The explicit native preparer owns its intent and partial-effect receipts.
+    """
+    from app.instance._storage_boundary import _STORAGE_MUTATION_CAPABILITY
+    from app.instance.scalar_binding_runtime import current_binding_effect_runtime, validate_frozen_binding_runtime
+    from uuid import UUID
+    profile = "native-operations-acceptance.v1"
+
+    if str(UUID(operation_id)) != operation_id:
+        raise RegistryError("invalid original fixture operation")
+    runtime = current_binding_effect_runtime()
+    if (runtime is None or runtime.vault_binding_id != binding_id
+        or runtime.registry_store.path != registry_path):
+        raise RegistryError("fixture declaration requires its admitted binding window")
+    validate_frozen_binding_runtime(runtime)
+    registry = runtime.registry_store
+    snapshot = registry.load()
+    registration = snapshot.registrations[binding_id]
+    if (registration.extensions.get("status") != "initialized"
+        or any(profile in row.extensions for row in snapshot.registrations.values())):
+        raise RegistryError("fixture declaration already exists or binding is uninitialized")
+    updated = registry.update_registration(replace(registration,
+        extensions={**registration.extensions, profile: {"operation_id": operation_id}}),
+        expected_revision=snapshot.revision, _capability=_STORAGE_MUTATION_CAPABILITY)
+    return updated.revision
+
+
 def local_operator_storage_capability() -> object:
     """Hand the sealed storage-mutation capability to MVR-03's durable writers."""
 
@@ -5696,6 +5764,7 @@ PRINCIPAL_COMMANDS = (
     "principal-bootstrap",
     "principal-rotate-credential",
     "principal-add-role",
+    "principal-add-subject",
     "principal-revoke-subject",
     "principal-export-auth-state",
     "principal-roll-forward",
@@ -6180,6 +6249,12 @@ def _principal_command(args: argparse.Namespace) -> int:
                 "exported_fork_revision": record.revision,
                 "exported_credential_bound": configured is not None,
             }
+        elif args.command == "principal-add-subject":
+            record = store.add_subject(
+                args.subject,  # type: ignore[arg-type]
+                _capability=local_operator_storage_capability(),
+            )
+            extra = {"added_subject": args.subject}
         elif args.command == "principal-revoke-subject":
             record = store.revoke_subject(
                 args.subject,  # type: ignore[arg-type]
@@ -6592,9 +6667,12 @@ def _main(argv: list[str] | None = None) -> int:
                     "trusted_loopback",
                     "trusted_companion_proxy",
                     "api_key_credential",
+                    "remote_mcp_grant",
                 ),
                 required=True,
             )
+        if name == "principal-add-subject":
+            command.add_argument("--subject", choices=("remote_mcp_grant",), required=True)
         if name == "principal-export-auth-state":
             command.add_argument("--credential-stdin", action="store_true")
         if name == "principal-bootstrap":
@@ -6886,6 +6964,11 @@ def _main(argv: list[str] | None = None) -> int:
                 host_global_root=args.host_global_root, legacy_path=args.legacy_path,
                 controller_pid=args.controller_pid, controller_start_token=args.controller_start_token,
                 native_execution_context=native_context)
+        except DeploymentAdmissionBusyError:
+            # Value-free refusal: no paths, holder identity or lock details (#6733).
+            print(json.dumps({"channel": args.channel, "outcome": "refused",
+                "prepared": False, "reason": "deployment_admission_busy"}, sort_keys=True))
+            return 1
         except (OSError, RuntimeError, ValueError):
             if native_context is None:
                 raise

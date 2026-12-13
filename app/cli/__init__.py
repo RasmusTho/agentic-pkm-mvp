@@ -25,6 +25,7 @@ from app.cli.watcher import vault_watcher_run, vault_watcher_daemon, watcher_gro
 from app.cli.heimdal import heimdal_group
 from app.cli.episodes import episodes_group
 from app.cli.episode_debrief import episode_debrief_group
+from app.cli.retention import retention_group
 from app.cli.index_rebuild import index as index_cli
 from app.cli.llm_doctor import llm as llm_cli
 from app.cli import index_doctor  # noqa: F401 -- register index doctor command
@@ -43,6 +44,7 @@ from app.cli.journaling import journaling_group
 from app.cli.youtube_inbox_dev import youtube_inbox_dev
 from app.cli.youtube_auth import youtube_auth
 from app.cli.youtube_sources import youtube_sources
+from app.cli.youtube_sync import youtube_sync
 
 
 from app.config.paths import resolve_system_settings_path
@@ -334,6 +336,7 @@ cli.add_command(calibration_cli, name="calibration")
 cli.add_command(youtube_inbox_dev)
 cli.add_command(youtube_auth)
 cli.add_command(youtube_sources)
+cli.add_command(youtube_sync)
 
 # ---------------------------------------------------------------------------
 # Canvas CLI group
@@ -2084,6 +2087,7 @@ cli.add_command(vault_watcher_daemon)
 cli.add_command(heimdal_group, name="heimdal")
 cli.add_command(episodes_group, name="episodes")
 cli.add_command(episode_debrief_group, name="episode-debrief")
+cli.add_command(retention_group, name="retention")
 cli.add_command(briefing_group, name="briefing")
 cli.add_command(journaling_group, name="journaling")
 

@@ -629,12 +629,19 @@ class VaultManager:
             snapshot.authority,
         )
 
-    def validate_vault(self, vault_path: Path, *, heal_identity: bool = True) -> VaultContext:
+    def validate_vault(
+        self,
+        vault_path: Path,
+        *,
+        heal_identity: bool = True,
+        require_persisted_identity: bool = False,
+    ) -> VaultContext:
         """Classify ``vault_path`` into a :class:`VaultContext`.
 
         ``heal_identity=False`` is the write-free read classification used by
         per-request scoped reads (MVR-05B2): a missing identity id is reported
         as a runtime id and never written back, whatever the machine role.
+        Receipt-bound readers can require persisted ids to reject this fallback.
         """
         # Lazy import: see the constructor's comment on the write_guard cycle.
         from app.write_guard import WritesBlockedError
@@ -687,6 +694,17 @@ class VaultManager:
                 active_vault_path=str(expanded),
                 settings_path=str(settings_dir),
                 validation_error="settings/local.md has an incompatible schema",
+            )
+
+        if require_persisted_identity and not (
+            _required_str(vault_doc.frontmatter.get("vaultId"), fallback="")
+            and _required_str(local_doc.frontmatter.get("localInstanceId"), fallback="")
+        ):
+            return VaultContext(
+                status="invalid",
+                active_vault_path=str(expanded),
+                settings_path=str(settings_dir),
+                validation_error="missing persisted vault identity",
             )
 
         role = _machine_role(local_doc.frontmatter.get("machineRole"))
