@@ -84,31 +84,29 @@ python3 -B scripts/agent_worktree.py --cwd <trusted-checkout> recovery-report \
 Supply the original absolute repository and worktree paths and the expected selectors for the
 snapshot. The command opens the supplied mount root and requires macOS to identify it as a
 read-only APFS snapshot before reading the registry or any Git inputs. Unsupported platforms,
-mounted subdirectories, ordinary read-only volumes and writable worktrees refuse. The command
-does not create or mount a snapshot. All paths are resolved relative to the verified snapshot root.
-The original absolute path layout must be represented on one volume, including the repository,
-worktree, registry, Git objects and effective Git config and ignore files. Symlinks and filesystem
-crossings refuse. The output binds the snapshot identity, registry and candidate without reporting
-file contents.
+mounted subdirectories, ordinary read-only volumes and writable worktrees refuse. Each input path
+is resolved relative to the verified snapshot root. Capture the original absolute path layout on
+one volume, including the repository, worktree, registry, Git objects, and Git's configuration and
+ignore files. The directories for system config, home config and relocated XDG config must be
+represented. An explicitly configured excludes file must be present. Symlinks, filesystem crossings
+and aliases of the candidate worktree used as control input refuse. The output binds the snapshot
+identity, registry and candidate and reports paths, metadata and digests.
 
-The raw walk includes tracked and non-ignored untracked files. Git uses disposable metadata and a
-bounded copy of the snapshot index. Global, repository and tracked root ignore rules are bounded
-and applied in Git order. The tracked root policy is checked before reading it and counts towards
-the candidate budget. The command verifies path spellings, types and declared sizes before reading
-other candidate files, with at most 8192 paths and 128 MiB per observation. Tracked bytes are
-compared without Git normalization or content filters.
+The raw walk includes tracked and non-ignored untracked files. The platform Git executable uses
+disposable metadata in the system temporary directory and a bounded copy of the snapshot index.
+Global, repository and tracked root ignore files retain their per-file Git parsing and precedence.
+The tracked root policy is checked before reading it and counts towards the candidate budget.
+The command verifies path spellings, object types and declared sizes before reading other candidate
+files, with at most 8192 paths and 128 MiB per observation. Tracked bytes are compared directly.
 
 Nested or untracked ignore policies, nested repositories, Git config includes, alternate object
 stores, split or sparse indexes, intent-to-add, assume-unchanged and skip-worktree are unsupported.
 Directory discovery reads metadata only. Candidate paths that differ from their discovered
 spellings refuse before content is read.
 
-The report describes the snapshot at capture time. It does not describe subsequent live worktree
-changes and does not provide a
-preservation backup, authenticated handoff, ownership recovery, writer fence or proof of process,
-child or remote-operation closure. Those states remain unknown until separately proved. Do not
-renew/reclaim an expired owner, resume a prohibited model or replace an owner because this report
-passes. The existing transfer sequence below remains binding.
+The report describes the snapshot at capture time. Preservation backups, authenticated handoffs,
+ownership recovery and proof of process, child or remote-operation closure require separate
+evidence. The existing transfer sequence below governs renewal, reclaim and replacement.
 
 Before another session replaces an Issue's lifecycle owner, authenticate the live claim and the
 latest durable `lifecycle_handoff_receipt.v1` from the Issue or PR. The receipt must name the current
