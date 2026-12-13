@@ -510,6 +510,25 @@ def test_recovery_does_not_activate_stale_worktree_config(retained, tmp_path, mo
     assert _report(retained)["candidate"]["files"] == []
 
 
+@pytest.mark.parametrize("setting,value", [
+    ("core.worktree", "/outside-registered-worktree"),
+    ("core.bare", "true"),
+    ("extensions.objectformat", "sha1"),
+])
+def test_recovery_refuses_unsupported_effective_setup(retained, setting, value):
+    repo, worktree, _registration, _head = retained
+    if setting.startswith("core."):
+        _git(repo, "config", "extensions.worktreeConfig", "true")
+        _git(worktree, "config", "--worktree", setting, value)
+    else:
+        _git(repo, "config", setting, value)
+    result = _cli(retained)
+    assert result.returncode == 1
+    assert ("redirected or bare" if setting.startswith("core.") else "needs version 1") in (
+        json.loads(result.stdout)["error"]
+    )
+
+
 def test_recovery_refuses_parent_path_in_relative_excludes_before_reading(retained, tmp_path, monkeypatch):
     repo, worktree, _registration, _head = retained
     ancestor = tmp_path / "external"

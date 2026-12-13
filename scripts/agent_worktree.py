@@ -627,7 +627,7 @@ def _recovery_config(worktree: Path, gitdir: Path, common: Path,
     """Read relevant configuration from bounded snapshots without following includes."""
     if any(key.startswith("GIT_CONFIG_") for key in os.environ):
         raise WorktreeLifecycleError("recovery Git configuration overrides are unsupported")
-    keys = (r"^(core\.(excludesfile|ignorecase|precomposeunicode|repositoryformatversion)"
+    keys = (r"^(core\.(excludesfile|ignorecase|precomposeunicode|repositoryformatversion|worktree|bare)"
             r"|extensions\..*|include\..*|includeif\..*)$")
     settings: dict[str, str] = {}
 
@@ -666,6 +666,7 @@ def _recovery_config(worktree: Path, gitdir: Path, common: Path,
     sources = [*system_configs, xdg / "git" / "config", home / ".gitconfig", repository_config]
     enabled = "false"
     repository_format = "sha1"
+    local_settings: dict[str, str] = {}
     total = 0
     for source in sources:
         if source.is_relative_to(worktree):
@@ -678,6 +679,7 @@ def _recovery_config(worktree: Path, gitdir: Path, common: Path,
             parsed = parse(raw)
             settings.update(parsed)
             if source == repository_config:
+                local_settings.update(parsed)
                 # Repository format extensions are defined by the common
                 # repository config, independently of global precedence.
                 version = parsed.get("core.repositoryformatversion")
@@ -687,6 +689,8 @@ def _recovery_config(worktree: Path, gitdir: Path, common: Path,
                     enabled = parsed.get("extensions.worktreeconfig", "false").lower()
                     if version == "1":
                         repository_format = parsed.get("extensions.objectformat", "sha1").lower()
+                    elif "extensions.objectformat" in parsed:
+                        raise WorktreeLifecycleError("recovery Git repository object format needs version 1")
                     supported = {"extensions.worktreeconfig", "extensions.objectformat"}
                     if any(key.startswith("extensions.") and key not in supported for key in parsed):
                         raise WorktreeLifecycleError("recovery Git repository format extension is unsupported")
@@ -701,7 +705,12 @@ def _recovery_config(worktree: Path, gitdir: Path, common: Path,
         if raw is not None:
             if total + len(raw) > RECOVERY_MAX_GIT_BYTES:
                 raise WorktreeLifecycleError("recovery Git configuration exceeds its byte bound")
-            settings.update(parse(raw))
+            parsed = parse(raw)
+            settings.update(parsed)
+            local_settings.update(parsed)
+    if ("core.worktree" in local_settings
+            or local_settings.get("core.bare", "false").lower() not in {"false", "no", "off", "0"}):
+        raise WorktreeLifecycleError("recovery redirected or bare Git worktree configuration is unsupported")
     return settings
 
 

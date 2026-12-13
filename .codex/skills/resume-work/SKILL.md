@@ -104,8 +104,9 @@ The tracked root policy is checked before reading it and counts towards the cand
 The command verifies path spellings, object types and declared sizes before reading other candidate
 files, with at most 8192 paths and 128 MiB per observation. Tracked bytes are compared directly.
 
-Nested or untracked ignore policies, nested repositories, Git config includes, alternate object
-stores, split or sparse indexes, intent-to-add, assume-unchanged and skip-worktree are unsupported.
+Nested or untracked ignore policies, nested repositories, redirected or bare worktrees, Git config
+includes, alternate object stores, split or sparse indexes, intent-to-add, assume-unchanged and
+skip-worktree are unsupported.
 Directory discovery reads metadata only. Candidate paths that differ from their discovered
 spellings refuse before content is read.
 
