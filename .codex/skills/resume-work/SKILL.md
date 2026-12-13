@@ -72,6 +72,48 @@ Then read the two context hints, if they exist:
 - The linked Issue/PR, only if the branch maps to one and the network is up
   (`gh pr view`, `gh issue view`). Never block recovery on network.
 
+For a legacy local agent, the existing lifecycle CLI can produce an observational candidate report:
+
+```bash
+python3 -B scripts/agent_worktree.py --cwd <trusted-checkout> recovery-report \
+  --worktree <exact-absolute-path> --owner <recorded-session> --branch <recorded-branch> \
+  --generation <recorded-generation> --expected-head <observed-full-HEAD> \
+  --snapshot-root <already-mounted-APFS-snapshot-root>
+```
+
+Supply the original absolute repository and worktree paths and the expected selectors for the
+snapshot. The command opens the supplied mount root and requires macOS to identify it as a
+read-only APFS snapshot before reading the registry or any Git inputs. Unsupported platforms,
+mounted subdirectories, ordinary read-only volumes and writable worktrees refuse. Each input path
+is resolved relative to the verified snapshot root. Capture the original absolute path layout on
+one volume, including the repository, worktree, registry, Git objects, and Git's configuration and
+ignore files. Include the platform-selected Apple toolchain's shared configuration directory,
+`/private/etc`, the home directory and any relocated XDG configuration directory. An explicitly
+configured excludes file must have an absolute path within the snapshot and be present.
+The linked worktree's Git directory must use an absolute path. Symlinks, ambiguous parent
+components, filesystem crossings and aliases of the candidate worktree used as control input
+refuse. The output binds the snapshot identity, registry and candidate and reports paths, metadata
+and digests.
+
+The raw walk includes tracked and non-ignored untracked files. The installed Apple developer
+toolchain runs Git against disposable metadata in the system temporary directory and a bounded
+copy of the snapshot index. The observer bounds committed Git metadata separately, including
+packed delta bases, and verifies the object IDs of materialized commits and trees.
+Global, repository and tracked root ignore files retain their per-file Git parsing and precedence.
+The tracked root policy is checked before reading it and counts towards the candidate budget.
+The command verifies path spellings, object types and declared sizes before reading other candidate
+files, with at most 8192 paths and 128 MiB per observation. Tracked bytes are compared directly.
+
+Nested or untracked ignore policies, nested repositories, redirected or bare worktrees, Git config
+includes, alternate object stores, split or sparse indexes, intent-to-add, assume-unchanged and
+skip-worktree are unsupported.
+Directory discovery reads metadata only. Candidate paths that differ from their discovered
+spellings refuse before content is read.
+
+The report describes the snapshot at capture time. Preservation backups, authenticated handoffs,
+ownership recovery and proof of process, child or remote-operation closure require separate
+evidence. The existing transfer sequence below governs renewal, reclaim and replacement.
+
 Before another session replaces an Issue's lifecycle owner, authenticate the live claim and the
 latest durable `lifecycle_handoff_receipt.v1` from the Issue or PR. The receipt must name the current
 lifecycle owner and session, the sole writable worktree, branch and base, the unpublished candidate
