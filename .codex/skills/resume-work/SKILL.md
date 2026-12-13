@@ -77,28 +77,34 @@ For a legacy local agent, the existing lifecycle CLI can produce an observationa
 ```bash
 python3 -B scripts/agent_worktree.py --cwd <trusted-checkout> recovery-report \
   --worktree <exact-absolute-path> --owner <recorded-session> --branch <recorded-branch> \
-  --generation <recorded-generation> --expected-head <observed-full-HEAD>
+  --generation <recorded-generation> --expected-head <observed-full-HEAD> \
+  --snapshot-root <already-mounted-APFS-snapshot-root>
 ```
 
-Supply the expected selectors from the current bounded inventory; do not adopt changed values to
-make a refused report pass. The command reads the existing repository registry without updating it,
-compares two raw-byte candidate observations and the complete registry readbacks, and outputs
-hashes and selected metadata, not file contents. The raw walk includes every tracked file and
-non-ignored untracked file, not only Git's status-dirty paths. Git runs against disposable isolated
-metadata and an unlinked snapshot of the index; it does not reopen the source index or live ignore
-files. Global, repository and tracked root ignore rules are bounded and applied in Git order, and
-Git status and content conversion filters are not used. The tracked root policy must be read to
-select paths: its own type and size, and the tracked-file budget, are checked first; its bytes count
-towards the candidate budget. All selected paths and declared sizes are checked before any other
-candidate file is read, with at most 8192 paths and 128 MiB per observation (one extra returned byte
-detects unexpected growth). Tracked bytes are compared without Git normalization.
-Nested or untracked `.gitignore` files, nested repositories, Git config includes, alternate object
-stores, split/sparse indexes, intent-to-add, assume-unchanged and skip-worktree are unsupported and
-refuse; these checks do not clear or modify the original state. Directory metadata discovery is
-bounded and does not open ignored file contents. Oversized, unsafe or differing readbacks also
-refuse rather than truncate.
-This is not an atomic snapshot, and Git's candidate inventory is not a census of filesystem
-objects or writers. It is not a
+Supply the original absolute repository and worktree paths and the expected selectors for the
+snapshot. The command opens the supplied mount root and requires macOS to identify it as a
+read-only APFS snapshot before reading the registry or any Git inputs. Unsupported platforms,
+mounted subdirectories, ordinary read-only volumes and writable worktrees refuse. The command
+does not create or mount a snapshot. All paths are resolved relative to the verified snapshot root.
+The original absolute path layout must be represented on one volume, including the repository,
+worktree, registry, Git objects and effective Git config and ignore files. Symlinks and filesystem
+crossings refuse. The output binds the snapshot identity, registry and candidate without reporting
+file contents.
+
+The raw walk includes tracked and non-ignored untracked files. Git uses disposable metadata and a
+bounded copy of the snapshot index. Global, repository and tracked root ignore rules are bounded
+and applied in Git order. The tracked root policy is checked before reading it and counts towards
+the candidate budget. The command verifies path spellings, types and declared sizes before reading
+other candidate files, with at most 8192 paths and 128 MiB per observation. Tracked bytes are
+compared without Git normalization or content filters.
+
+Nested or untracked ignore policies, nested repositories, Git config includes, alternate object
+stores, split or sparse indexes, intent-to-add, assume-unchanged and skip-worktree are unsupported.
+Directory discovery reads metadata only. Candidate paths that differ from their discovered
+spellings refuse before content is read.
+
+The report describes the snapshot at capture time. It does not describe subsequent live worktree
+changes and does not provide a
 preservation backup, authenticated handoff, ownership recovery, writer fence or proof of process,
 child or remote-operation closure. Those states remain unknown until separately proved. Do not
 renew/reclaim an expired owner, resume a prohibited model or replace an owner because this report

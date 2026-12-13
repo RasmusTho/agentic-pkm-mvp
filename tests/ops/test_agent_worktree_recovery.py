@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import hashlib
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -24,8 +25,25 @@ def _git(cwd: Path, *args: str) -> str:
     ).stdout.strip()
 
 
+def _fixture_mount(repo: Path) -> Path:
+    if sys.platform == "darwin" and os.stat(repo).st_dev != os.stat("/").st_dev:
+        return Path("/System/Volumes/Data")
+    return Path("/")
+
+
 @pytest.fixture
-def retained(tmp_path: Path):
+def retained(tmp_path: Path, monkeypatch):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(home / ".config"))
+    for key in list(os.environ):
+        if key.startswith("GIT_CONFIG_"):
+            monkeypatch.delenv(key)
+    monkeypatch.setattr(agent_worktree, "_recovery_snapshot_identity", lambda *_: "fixture-snapshot")
+    if sys.platform != "darwin":
+        monkeypatch.setattr(agent_worktree, "_recovery_object_alias",
+                            lambda fd: Path(os.readlink(f"/proc/self/fd/{fd}")))
     repo = tmp_path / "repo"
     repo.mkdir()
     _git(repo, "init", "--initial-branch=main")
@@ -48,17 +66,34 @@ def retained(tmp_path: Path):
 def _report(retained, **overrides):
     repo, worktree, registration, head = retained
     arguments = {"worktree": worktree, "owner": OWNER, "branch": BRANCH,
-                 "generation": registration["generation"], "expected_head": head}
+                 "generation": registration["generation"], "expected_head": head,
+                 "snapshot_root": _fixture_mount(repo)}
     arguments.update(overrides)
     return agent_worktree.recovery_report(repo, **arguments)
 
 
-def _cli(retained):
+def _cli(retained, *, snapshot_root=None, attest_fixture=True):
     repo, worktree, registration, head = retained
+    script = str(SOURCE / "scripts/agent_worktree.py")
+    command = [sys.executable, "-B", script]
+    if attest_fixture:
+        # Substitute the kernel mount attestation only in this test process.
+        command = [sys.executable, "-B", "-c", """
+import os
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv.pop(1))
+from scripts import agent_worktree
+agent_worktree._recovery_snapshot_identity = lambda *_: "fixture-snapshot"
+if sys.platform != "darwin":
+    agent_worktree._recovery_object_alias = lambda fd: Path(os.readlink(f"/proc/self/fd/{fd}"))
+raise SystemExit(agent_worktree.main())
+""", str(SOURCE)]
     return subprocess.run(
-        [sys.executable, "-B", str(SOURCE / "scripts/agent_worktree.py"), "--cwd", str(repo),
+        [*command, "--cwd", str(repo),
          "recovery-report", "--worktree", str(worktree), "--owner", OWNER, "--branch", BRANCH,
-         "--generation", registration["generation"], "--expected-head", head],
+         "--generation", registration["generation"], "--expected-head", head,
+         "--snapshot-root", str(snapshot_root or _fixture_mount(repo))],
         cwd=repo, capture_output=True, text=True, timeout=30,
     )
 
@@ -124,7 +159,7 @@ def test_recovery_cli_binds_candidate_without_writes(retained, dirty):
 
 
 @pytest.mark.parametrize("change", ["owner", "branch", "generation", "head", "bytes", "registry",
-                                  "registry-envelope", "foreign-registry"])
+                                  "registry-envelope", "foreign-registry", "policy-metadata"])
 def test_recovery_report_refuses_drift(retained, monkeypatch, change):
     repo, worktree, registration, _head = retained
     if change in {"owner", "branch", "generation", "head"}:
@@ -144,6 +179,10 @@ def test_recovery_report_refuses_drift(retained, monkeypatch, change):
         if calls == 1:
             if change == "bytes":
                 (worktree / "base.txt").write_text("other candidate\n")
+            elif change == "policy-metadata":
+                policy = repo / ".git/info/exclude"
+                info = policy.stat()
+                os.utime(policy, ns=(info.st_atime_ns, info.st_mtime_ns - 1_000_000_000))
             else:
                 registry = agent_worktree._default_registry_path(repo)
                 payload = json.loads(registry.read_text())
@@ -310,7 +349,8 @@ def test_recovery_uses_snapshotted_ignore_precedence_without_reading_ignored_fil
 
 @pytest.mark.parametrize("case", ["untracked-policy", "nested-policy", "case-policy", "policy-symlink",
                                   "global-policy-symlink", "policy-hardlink", "oversized-root-policy",
-                                  "oversized-global-policy", "config-include", "split-index", "alternates"])
+                                  "oversized-global-policy", "missing-configured-policy", "config-include",
+                                  "split-index", "alternates", "object-symlink"])
 def test_recovery_refuses_unsafe_policy_and_index_inputs(retained, tmp_path, monkeypatch, case):
     repo, worktree, _registration, _head = retained
     monkeypatch.setenv("PYTHONPATH", os.pathsep.join(sys.path))
@@ -339,11 +379,15 @@ def test_recovery_refuses_unsafe_policy_and_index_inputs(retained, tmp_path, mon
         policy = tmp_path / "global-ignore"
         policy.write_bytes(b"x" * (agent_worktree.RECOVERY_MAX_GIT_BYTES + 1))
         _git(repo, "config", "core.excludesfile", str(policy))
+    elif case == "missing-configured-policy":
+        _git(repo, "config", "core.excludesfile", str(tmp_path / "uncaptured-ignore"))
     elif case == "config-include":
         os.mkfifo(worktree / "ignored-private")
         _git(repo, "config", "include.path", str(worktree / "ignored-private"))
     elif case == "split-index":
         _git(worktree, "update-index", "--split-index")
+    elif case == "object-symlink":
+        (repo / ".git/objects/ff").symlink_to(worktree)
     else:
         (repo / ".git/objects/info/alternates").write_text(str(worktree / "ignored-private") + "\n")
     result = _cli(retained)
@@ -423,6 +467,132 @@ def test_recovery_refuses_repository_exclude_change_before_candidate_open(retain
     monkeypatch.setattr(agent_worktree.os, "open", catch_open)
     with pytest.raises(agent_worktree.WorktreeLifecycleError, match="policy changed"):
         _report(retained)
+
+
+def test_recovery_refuses_new_nested_policy_before_candidate_open(retained, monkeypatch):
+    _repo, worktree, _registration, _head = retained
+    directory = worktree / "selected-dir"
+    directory.mkdir()
+    (directory / "local-secret").write_text("must never be opened while ignored")
+    nested_policy = directory / ".gitignore"
+    original_scan = agent_worktree._recovery_scan_policy_files
+    scans = 0
+    def change_after_scan(*args):
+        nonlocal scans
+        result = original_scan(*args)
+        scans += 1
+        if scans == 2:
+            nested_policy.write_text("local-secret\n")
+        return result
+    monkeypatch.setattr(agent_worktree, "_recovery_scan_policy_files", change_after_scan)
+    original_open = os.open
+    def catch_open(path, *args, **kwargs):
+        if os.fspath(path) == "local-secret":
+            nested_policy.unlink()
+            raise AssertionError("content was opened after a new nested ignore policy")
+        return original_open(path, *args, **kwargs)
+    monkeypatch.setattr(agent_worktree.os, "open", catch_open)
+    with pytest.raises(agent_worktree.WorktreeLifecycleError, match="policy changed"):
+        _report(retained)
+
+
+@pytest.mark.parametrize(
+    ("on_disk", "indexed_name", "ignorecase"),
+    [("selectedalias", "SelectedAlias", "false"), ("åliasselected", "Åliasselected", "true")],
+)
+def test_recovery_refuses_index_alias_of_ignored_file_before_open(
+    retained, tmp_path, monkeypatch, on_disk, indexed_name, ignorecase
+):
+    repo, worktree, _registration, _head = retained
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    _git(repo, "config", "core.ignorecase", ignorecase)
+    (worktree / ".gitignore").write_text(f"ignored-private\n{on_disk}\n")
+    actual = worktree / on_disk
+    actual.write_bytes(b"synthetic ignored material")
+    alias = worktree / indexed_name
+    if not alias.exists() or not os.path.samefile(actual, alias):
+        pytest.skip("filesystem does not equate these names")
+    oid = _git(worktree, "hash-object", "-w", on_disk)
+    _git(worktree, "update-index", "--add", "--cacheinfo", f"100644,{oid},{indexed_name}")
+    ignored = subprocess.run(["git", "check-ignore", "-q", "--", on_disk], cwd=worktree, check=False)
+    assert ignored.returncode == 0
+    original_open = os.open
+    def refuse_alias_open(path, *args, **kwargs):
+        if os.fspath(path) == indexed_name:
+            raise AssertionError("ignored inode opened through an index alias")
+        return original_open(path, *args, **kwargs)
+    monkeypatch.setattr(agent_worktree.os, "open", refuse_alias_open)
+    with pytest.raises(agent_worktree.WorktreeLifecycleError, match="candidate path spelling"):
+        _report(retained)
+
+
+def test_recovery_cli_refuses_unverified_snapshot_before_inventory(retained):
+    repo, _worktree, _registration, _head = retained
+    agent_worktree._default_registry_path(repo).unlink()
+    result = _cli(retained, snapshot_root=repo, attest_fixture=False)
+    assert result.returncode == 1
+    assert "verified read-only APFS snapshot" in json.loads(result.stdout)["error"]
+
+
+@pytest.mark.parametrize("flags, filesystem, accepted", [
+    (0x00000001, b"apfs", False),
+    (0x40000000, b"apfs", False),
+    (0x40000001, b"other", False),
+    (0x40000001, b"apfs", True),
+])
+def test_recovery_attests_both_snapshot_and_read_only_kernel_flags(monkeypatch, flags, filesystem, accepted):
+    class Statfs:
+        def __call__(self, _fd, output):
+            info = output._obj
+            info.flags = flags
+            info.filesystem = filesystem
+            info.mountpoint = b"/snapshot"
+            info.source = b"fixture-source"
+            return 0
+
+    class Library:
+        fstatfs = Statfs()
+
+    monkeypatch.setattr(agent_worktree.sys, "platform", "darwin")
+    monkeypatch.setattr(agent_worktree.ctypes, "CDLL", lambda *_args, **_kwargs: Library())
+    if accepted:
+        assert len(agent_worktree._recovery_snapshot_identity(0, Path("/snapshot"))) == 64
+        with pytest.raises(agent_worktree.WorktreeLifecycleError, match="mount root"):
+            agent_worktree._recovery_snapshot_identity(0, Path("/snapshot/subdirectory"))
+    else:
+        with pytest.raises(agent_worktree.WorktreeLifecycleError, match="mount root"):
+            agent_worktree._recovery_snapshot_identity(0, Path("/snapshot"))
+
+
+def test_recovery_reads_only_the_attested_snapshot_tree(retained, tmp_path, monkeypatch):
+    repo, worktree, _registration, _head = retained
+    (worktree / "ignored-private").write_bytes(b"fixture excluded by the snapshot")
+    (worktree / "selected-file").write_bytes(b"fixture captured by the snapshot")
+    snapshot = tmp_path / "captured"
+    snapshot.mkdir()
+    for path in (repo, worktree, Path(os.environ["HOME"])):
+        destination = snapshot / path.relative_to("/")
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(path, destination)
+    (worktree / "selected-file").write_bytes(b"different live file")
+    (repo / ".git/info/exclude").write_text("selected-file\n")
+    (worktree / ".gitignore").write_text("selected-file\n")
+
+    original_open = os.open
+
+    def observe_open(path, *args, **kwargs):
+        assert os.fspath(path) != "ignored-private"
+        return original_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(agent_worktree.os, "open", observe_open)
+    report = _report(retained, snapshot_root=snapshot)
+    candidates = {entry["path"]: entry for entry in report["candidate"]["files"]}
+    assert "ignored-private" not in candidates
+    assert candidates["selected-file"]["sha256"] == hashlib.sha256(
+        b"fixture captured by the snapshot"
+    ).hexdigest()
+    assert report["snapshot_sha256"] == "fixture-snapshot"
 
 
 def test_recovery_refuses_replaced_worktree_without_traversing_target(retained, tmp_path, monkeypatch):
