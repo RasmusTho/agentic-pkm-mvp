@@ -80,6 +80,11 @@ DEFAULT_SCOPE_GLOB = "*.md,**/*.md"
 DEFAULT_REGISTRY_CONFIG_PATH = Path("configs/watchers.yaml")
 
 MIN_TICK_SLEEP_SECONDS = 0.05
+# Idle backoff (#6811): every tick rescans the vault incrementally, so a fixed short
+# sleep keeps an idle watcher busy forever. A cycle that sees no change doubles the
+# next sleep up to this cap; the first cycle with a change, emit or bad tick resets
+# it to ``tick_sleep_seconds``. Detection is unchanged; only idle cadence slows.
+DEFAULT_IDLE_MAX_TICK_SLEEP_SECONDS = 10.0
 BRIEFING_TICK_INTERVAL_SECONDS = 15 * 60
 # YSS-06 (#3921). The sub-tick fires often; per-source due-times decide the
 # actual polls, so this is a ceiling on scheduler wake-ups, not a poll rate.
@@ -713,6 +718,7 @@ class RegistryConfig:
     # Dedicated telemetry sink for watcher.run events — separate from
     # outbox_path (index-outbox.jsonl) so per-tick writes do not bloat it.
     watcher_run_log: Path = field(default_factory=lambda: Path("tmp/watcher_run.jsonl"))
+    idle_max_sleep_seconds: float = DEFAULT_IDLE_MAX_TICK_SLEEP_SECONDS
 
     @classmethod
     def from_env(cls, specs: list[WatcherSpec], config_path: Path, *, read_only: bool = False) -> "RegistryConfig":
@@ -817,6 +823,13 @@ class RegistryConfig:
             parser=_parse_float_factory(fallback=2.0),
             logger=logger,
         )
+        idle_max_sleep_raw = resolve_dev_lab_env_typed(
+            "WATCHER_IDLE_MAX_SLEEP_SECONDS",
+            default=str(DEFAULT_IDLE_MAX_TICK_SLEEP_SECONDS),
+            parser=_parse_float_factory(fallback=DEFAULT_IDLE_MAX_TICK_SLEEP_SECONDS),
+            logger=logger,
+        )
+        idle_max_sleep_seconds = max(idle_max_sleep_raw, tick_sleep_seconds)
 
         for spec in specs:
             spec.scope_glob = scope_glob
@@ -843,6 +856,7 @@ class RegistryConfig:
             bad_tick_backoff_seconds=bad_tick_backoff_seconds,
             specs=specs,
             watcher_run_log=watcher_run_log,
+            idle_max_sleep_seconds=idle_max_sleep_seconds,
         )
 
 
@@ -3188,6 +3202,39 @@ def run_registry_once(
     return summaries
 
 
+def _summary_count(summary: Mapping[str, object], key: str) -> int:
+    value = summary.get(key)
+    if isinstance(value, bool):
+        return int(value)
+    if isinstance(value, (int, float)):
+        return int(value)
+    return 0
+
+
+def _cycle_was_idle(summaries: Mapping[str, Mapping[str, object]]) -> bool:
+    """True when no watcher saw a change, emitted, erred or had a bad tick (#6811)."""
+
+    for summary in summaries.values():
+        if (
+            _summary_count(summary, "changed_in_tick")
+            or _summary_count(summary, "emitted_in_tick")
+            or _summary_count(summary, "errors_in_tick")
+            or summary.get("bad_tick")
+        ):
+            return False
+    return True
+
+
+def _idle_backoff_sleep(cfg: RegistryConfig, idle_cycles: int) -> float:
+    """``tick_sleep_seconds`` doubled per consecutive idle cycle, capped (#6811)."""
+
+    base = cfg.tick_sleep_seconds
+    if idle_cycles <= 0:
+        return base
+    cap = max(cfg.idle_max_sleep_seconds, base)
+    return min(base * (2 ** min(idle_cycles, 32)), cap)
+
+
 @_single_registry_writer
 def run_registry_forever(
     config_path: Path,
@@ -3203,16 +3250,23 @@ def run_registry_forever(
         memory = _ManyBindingWatcherState()
         tick_limit = max_ticks if max_ticks is not None and max_ticks > 0 else None
         tick = 0
+        idle_cycles = 0
         while True:
             now = time.time()
-            _run_many_binding_watcher_cycle(
+            binding_summaries = _run_many_binding_watcher_cycle(
                 cfg, many, memory, now=now, process_panel_notes_inline=False
             )
             _write_many_binding_heartbeat(cfg, memory, now=now)
             tick += 1
             if tick_limit is not None and tick >= tick_limit:
                 return
-            time.sleep(cfg.tick_sleep_seconds)
+            cycle_idle = all(
+                _cycle_was_idle(watchers)
+                for item in binding_summaries.values()
+                if isinstance(watchers := item.get("watchers"), dict)
+            )
+            idle_cycles = idle_cycles + 1 if cycle_idle else 0
+            time.sleep(_idle_backoff_sleep(cfg, idle_cycles))
     reconciler = DormantSettingsRebindReconciler.from_config(cfg)
     idle_without_binding = False
     with _compatibility_watcher_window(reconciler):
@@ -3276,6 +3330,7 @@ def run_registry_forever(
     sync_cadence = SyncTickCadence()
 
     tick = 0
+    idle_cycles = 0
     while True:
         now = time.time()
         summaries = _run_registry_cycle(
@@ -3322,8 +3377,9 @@ def run_registry_forever(
         tick += 1
         if tick_limit is not None and tick >= tick_limit:
             break
+        idle_cycles = idle_cycles + 1 if _cycle_was_idle(summaries) else 0
         dynamic_sleep = max((state.dynamic_sleep_seconds or 0.0) for state in states.values())
-        sleep_seconds = max(cfg.tick_sleep_seconds, dynamic_sleep)
+        sleep_seconds = max(_idle_backoff_sleep(cfg, idle_cycles), dynamic_sleep)
         time.sleep(sleep_seconds)
 
 
