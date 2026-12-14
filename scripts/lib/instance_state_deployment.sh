@@ -413,23 +413,14 @@ _test_dormant_native_compose() {
 }
 
 # Bounded failure reasons (#6823): the supervised deploy keeps no raw stderr, so the
-# producer names the step it was in. Only these fixed codes ever leave this
-# function; scripts/deploy_channel.sh turns the first one into the allowlisted
-# YGGDRASIL_DEPLOY_FAILURE_REASON marker.
+# producer names the step it is in. When it returns non-zero,
+# INSTANCE_STATE_DEPLOYMENT_STEP is the failing step; only these fixed codes are
+# ever assigned, and scripts/deploy_channel.sh turns the value into the
+# allowlisted YGGDRASIL_DEPLOY_FAILURE_REASON marker. Set inline (no wrapper) so
+# the caller's errexit semantics inside the producer stay exactly as before.
 INSTANCE_STATE_DEPLOYMENT_STEP=""
-INSTANCE_STATE_DEPLOYMENT_FAILED_STEP=""
 prepare_instance_state_deployment() {
-  local rc=0
   INSTANCE_STATE_DEPLOYMENT_STEP=configuration
-  INSTANCE_STATE_DEPLOYMENT_FAILED_STEP=""
-  _prepare_instance_state_deployment_steps "$@" || rc=$?
-  if [ "${rc}" -ne 0 ]; then
-    INSTANCE_STATE_DEPLOYMENT_FAILED_STEP="${INSTANCE_STATE_DEPLOYMENT_STEP}"
-  fi
-  return "${rc}"
-}
-
-_prepare_instance_state_deployment_steps() {
   local compose_function="$1"
   local channel="$2"
   local channel_env_file="${3:-}"
@@ -1118,4 +1109,5 @@ PY
   if [ "${inventory_rc}" -ne 0 ]; then
     return "${inventory_rc}"
   fi
+  INSTANCE_STATE_DEPLOYMENT_STEP=""
 }

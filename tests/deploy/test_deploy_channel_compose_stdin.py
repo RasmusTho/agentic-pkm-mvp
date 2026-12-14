@@ -188,7 +188,7 @@ def _fake_compose_harness(tmp_path: Path, extra_env: dict[str, str]) -> tuple[su
         "}\n"
         "prepare_instance_state_deployment fake_compose prod\n"
         "rc=$?\n"
-        "printf 'failed-step=%s\\n' \"${INSTANCE_STATE_DEPLOYMENT_FAILED_STEP}\" >&2\n"
+        "printf 'failed-step=%s\\n' \"${INSTANCE_STATE_DEPLOYMENT_STEP}\" >&2\n"
         "exit \"$rc\"\n",
     )
 

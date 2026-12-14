@@ -2473,7 +2473,7 @@ if [ "${action}" = "deploy" ]; then
   run_postmutation_gate "instance-state deployment preparation failed" \
     prepare_instance_state_deployment compose "${channel}" "${pin_file}" || instance_prepare_rc=$?
   if [ "${instance_prepare_rc}" -ne 0 ]; then
-    deploy_failure_reason "${INSTANCE_STATE_DEPLOYMENT_FAILED_STEP:-}"
+    deploy_failure_reason "${INSTANCE_STATE_DEPLOYMENT_STEP:-}"
     exit "${instance_prepare_rc}"
   fi
 fi
