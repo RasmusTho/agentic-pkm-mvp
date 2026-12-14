@@ -412,7 +412,24 @@ _test_dormant_native_compose() {
   _test_dormant_native_python -m app.instance.runtime "${native_args[@]}" ${begin_context_args[@]+"${begin_context_args[@]}"} >/dev/null
 }
 
+# Bounded failure reasons (#6823): the supervised deploy keeps no raw stderr, so the
+# producer names the step it was in. Only these fixed codes ever leave this
+# function; scripts/deploy_channel.sh turns the first one into the allowlisted
+# YGGDRASIL_DEPLOY_FAILURE_REASON marker.
+INSTANCE_STATE_DEPLOYMENT_STEP=""
+INSTANCE_STATE_DEPLOYMENT_FAILED_STEP=""
 prepare_instance_state_deployment() {
+  local rc=0
+  INSTANCE_STATE_DEPLOYMENT_STEP=configuration
+  INSTANCE_STATE_DEPLOYMENT_FAILED_STEP=""
+  _prepare_instance_state_deployment_steps "$@" || rc=$?
+  if [ "${rc}" -ne 0 ]; then
+    INSTANCE_STATE_DEPLOYMENT_FAILED_STEP="${INSTANCE_STATE_DEPLOYMENT_STEP}"
+  fi
+  return "${rc}"
+}
+
+_prepare_instance_state_deployment_steps() {
   local compose_function="$1"
   local channel="$2"
   local channel_env_file="${3:-}"
@@ -547,6 +564,7 @@ prepare_instance_state_deployment() {
   # stopped-service config source before the init producer, host lease, channel
   # fence, writer stop, or any other deployment mutation. The stopped-window
   # validation below must reproduce this exact private baseline.
+  INSTANCE_STATE_DEPLOYMENT_STEP=owner_inventory
   owner_inventory_host_path="$(mktemp "${TMPDIR:-/tmp}/agentic-pkm-owners.XXXXXX")"
   inventory_rc=$?
   if [ "${inventory_rc}" -ne 0 ]; then
@@ -584,6 +602,7 @@ PY
   # The one-shot remains the sole mount-permission producer. It creates no
   # registry or ledger authority; it only makes both mounted roots private for
   # the same uid/gid used by every runtime consumer and the commands below.
+  INSTANCE_STATE_DEPLOYMENT_STEP=instance_state_init
   LOCAL_UID="${runtime_uid}" LOCAL_GID="${runtime_gid}" \
     "${compose_function}" run --rm --no-deps -T instance-state-init
   inventory_rc=$?
@@ -592,6 +611,7 @@ PY
     return "${inventory_rc}"
   fi
 
+  INSTANCE_STATE_DEPLOYMENT_STEP=controller_identity
   # Resolve the OS start identity before claiming the durable host-global lease.
   controller_start_token="$("${inventory_python}" "${inventory_helper}" controller-token --pid "${controller_pid}")"
   inventory_rc=$?
@@ -606,6 +626,7 @@ PY
     return "${inventory_rc}"
   fi
 
+  INSTANCE_STATE_DEPLOYMENT_STEP=deployment_begin
   # The fence is durable host-global state. If any later step fails it remains
   # installed and every upgraded consumer preflight refuses to restart.
   "${compose_function}" run --rm --no-deps -T --user "${runtime_user}" instance-state-init \
@@ -623,6 +644,7 @@ PY
     return "${inventory_rc}"
   fi
 
+  INSTANCE_STATE_DEPLOYMENT_STEP=fence_config
   mvr05_effective_compose_path="$(mktemp "${TMPDIR:-/tmp}/mvr05-effective-compose.XXXXXX")"
   inventory_rc=$?
   if [ "${inventory_rc}" -ne 0 ]; then
@@ -670,6 +692,7 @@ PY
       "${controller_pid}" "${controller_start_token}"
     return "${inventory_rc}"
   fi
+  INSTANCE_STATE_DEPLOYMENT_STEP=fence_plan
   mvr05_fence_plan_host_path="${INSTANCE_OWNERSHIP_HOST_STATE_DIR}/mvr05-fence-plan-${controller_pid}.json"
   mvr05_fence_plan_source_path="$(mktemp "${TMPDIR:-/tmp}/agentic-pkm-fence-plan.XXXXXX")"
   inventory_rc=$?
@@ -705,6 +728,7 @@ PY
     [ "${inventory_rc}" -ne 0 ] && return "${inventory_rc}"
     return 1
   fi
+  INSTANCE_STATE_DEPLOYMENT_STEP=writer_stop
   read -r -a mvr05_stop_service_args <<< "${mvr05_stop_services}"
   "${compose_function}" stop "${mvr05_stop_service_args[@]}"
   inventory_rc=$?
@@ -717,6 +741,7 @@ PY
     return "${inventory_rc}"
   fi
 
+  INSTANCE_STATE_DEPLOYMENT_STEP=db_session_fence
   # The service-name fence is paired with a database-side assertion: no old
   # image, host process, or unclassified client may retain a live PostgreSQL
   # session when the irreversible floor is recorded. Require two consecutive
@@ -743,6 +768,7 @@ PY
     return "${inventory_rc}"
   fi
 
+  INSTANCE_STATE_DEPLOYMENT_STEP=writer_inventory
   # One foreground helper owns both structured Docker and native OS probes.
   # It writes no proof candidate unless two complete snapshots are identical
   # and empty; there is no shell pipeline for the helper to observe as a writer.
@@ -760,6 +786,7 @@ PY
       "${controller_pid}" "${controller_start_token}"
     return "${inventory_rc}"
   fi
+  INSTANCE_STATE_DEPLOYMENT_STEP=quiescence_delivery
   _instance_state_deployment_deliver_private_inventory \
     "${inventory_host_path}" "${quiescence_inventory_host_target_path}" \
     "${runtime_uid}" "${runtime_gid}"
@@ -773,6 +800,7 @@ PY
     return "${inventory_rc}"
   fi
 
+  INSTANCE_STATE_DEPLOYMENT_STEP=deployment_prove
   "${compose_function}" run --rm --no-deps -T --user "${runtime_user}" instance-state-init \
     python -m app.instance.runtime deployment-prove \
       --channel "${channel}" \
@@ -787,6 +815,7 @@ PY
     return "${inventory_rc}"
   fi
 
+  INSTANCE_STATE_DEPLOYMENT_STEP=owner_inventory_recheck
   # Re-read every owner/config producer after all writers are stopped and the
   # lease-bound quiescence proof is durable. Any missing or changed source
   # aborts while the durable fence remains installed; only an exact match may
@@ -816,6 +845,7 @@ PY
       "${controller_pid}" "${controller_start_token}"
     return "${inventory_rc}"
   fi
+  INSTANCE_STATE_DEPLOYMENT_STEP=owner_proof_binding
   if [ "${preparation_mode}" = test-dormant-ownership ]; then
     owner_inventory_sha256="$("${inventory_python}" - "${owner_inventory_host_target_path}" <<'PY'
 import hashlib
@@ -843,6 +873,7 @@ PY
   # failure receipt: Compose itself can return the same code. Only a private,
   # HMAC-authenticated receipt bound to this attempt and proved lease may release
   # the stopped window. Missing/stale/invalid receipts and signals preserve it.
+  INSTANCE_STATE_DEPLOYMENT_STEP=principal_cutover
   if [ "${MVR03_PRINCIPAL_CUTOVER:-0}" = "1" ]; then
     principal_attempt_id="$(python3 -c 'import uuid; print(uuid.uuid4().hex)')"
     inventory_rc=$?
@@ -896,6 +927,7 @@ PY
   # An explicit scalar fork is imported only while the host-global lease,
   # restart fence, stopped-writer proof, and drained-owner receipt are live.
   # Ordinary deployments never infer a scalar fork.
+  INSTANCE_STATE_DEPLOYMENT_STEP=scalar_roll_forward
   if [ -n "${MVR01C_ROLL_FORWARD_LEGACY_PATH:-}" ]; then
     if [ "${MVR01C_ROLL_FORWARD_LEGACY_PATH}" != "/app/scalar-rollback/app-local.md" ]; then
       echo "MVR-01C roll-forward source must be the governed scalar volume" >&2
@@ -925,6 +957,7 @@ PY
   # deploying the capable image. Keep the deployment lease, restart fence,
   # stopped-writer proof, and drained-owner receipt live through the one atomic
   # authority commit; only deployment-finish may clear that stopped window.
+  INSTANCE_STATE_DEPLOYMENT_STEP=authority_cutover
   if [ -n "${MVR01C_ROLLBACK_VAULT_BINDING_ID:-}" ] || [ -n "${MVR01C_ROLLBACK_VAULT_ROOT:-}" ]; then
     if [ -z "${MVR01C_ROLLBACK_VAULT_BINDING_ID:-}" ] || [ -z "${MVR01C_ROLLBACK_VAULT_ROOT:-}" ]; then
       echo "MVR-01C cutover requires both rollback binding and root" >&2
@@ -962,6 +995,7 @@ PY
   # the first binding-keyed migration or restarted runtime write.
   # MVR-01C may bind the owner receipt to the same proof, so hash only after
   # every stopped-window consumer that can replace those receipt bytes.
+  INSTANCE_STATE_DEPLOYMENT_STEP=floor_record
   if owner_inventory_sha256="$(
     "${PYTHON:-python3}" - "${owner_inventory_host_target_path}" <<'PY'
 import hashlib
@@ -1008,6 +1042,7 @@ PY
   # immediately before the installer may commit the floor. A crash or an
   # ambiguous installer failure preserves pending; a proven earlier failure
   # never creates compatibility evidence for a floor that could not exist.
+  INSTANCE_STATE_DEPLOYMENT_STEP=settings_rebind_floor
   _write_settings_rebind_floor_receipt "${channel}" pending
   inventory_rc=$?
   if [ "${inventory_rc}" -ne 0 ]; then
@@ -1043,6 +1078,7 @@ PY
   # command compensates its own pre-intent failures, but this wrapper cannot
   # tell a compensated failure from an ambiguous one, so every failure keeps
   # the window stopped for an operator rerun or explicit deployment-release.
+  INSTANCE_STATE_DEPLOYMENT_STEP=background_cutover
   if [ "${MVR06_BACKGROUND_CUTOVER:-0}" = "1" ]; then
     "${compose_function}" run --rm --no-deps -T --user "${runtime_user}" instance-state-init \
       python -m app.instance.runtime background-authority-cutover \
@@ -1074,6 +1110,7 @@ PY
     fi
   fi
 
+  INSTANCE_STATE_DEPLOYMENT_STEP=deployment_finish
   "${compose_function}" run --rm --no-deps -T --user "${runtime_user}" instance-state-init \
     python -m app.instance.runtime deployment-finish \
       "${finish_args[@]}"

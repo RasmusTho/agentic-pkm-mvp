@@ -286,8 +286,32 @@ def test_grant_cli_writes_credential_to_owner_only_file_and_revokes(tmp_path, ca
     assert load_grant(grant_path).active is False
 
 
+def test_overlay_drops_key_only_environment():
+    inspected = _inspect()
+    inspected[0]["Config"]["Env"].append("DECLARED_BUT_UNSET")
+    environment = _render(inspected)["services"]["remote-ingress"]["environment"]
+    assert "DECLARED_BUT_UNSET" not in environment
+    assert environment["PKM_ENVIRONMENT"] == "dev"
+    for malformed in ("", "=value"):
+        broken = _inspect()
+        broken[0]["Config"]["Env"].append(malformed)
+        with pytest.raises(OverlayError, match="malformed container environment"):
+            _render(broken)
+
+
 def test_channel_deploy_retires_remote_services_first():
     script = (REPO / "scripts" / "deploy_channel.sh").read_text(encoding="utf-8")
+    # #6823: the writer census in the instance-state fence counts the remote processes, so
+    # they are captured before any mutation, retired before the fence and restored (only
+    # where they were running) before the receipt.
+    capture = script.index("capture_remote_mcp_services || exit $?")
+    assert capture < script.index("DEPLOY_FAILURE_STAGE=pin_write")
+    prepare = script.index("DEPLOY_FAILURE_STAGE=instance_prepare")
+    fence = script.index("prepare_instance_state_deployment compose", prepare)
+    assert prepare < script.index("retire_remote_mcp_services || exit $?", prepare) < fence
+    restore = script.index('run_postmutation_gate "remote MCP restore failed" restore_remote_mcp_services')
+    assert script.index("DEPLOY_FAILURE_STAGE=remote_mcp_restore") < restore
+    assert restore < script.index("DEPLOY_FAILURE_STAGE=receipt")
     body = script[script.index("recreate_channel_services() {") :]
     body = body[: body.index("\n}\n")]
     first = body.index("retire_remote_mcp_services || return $?")

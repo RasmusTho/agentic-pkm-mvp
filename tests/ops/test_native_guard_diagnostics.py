@@ -65,8 +65,44 @@ def test_supervised_native_source_reason_is_redacted_and_allowlisted(
         linux._command(["private-child"], deploy_diagnostics=True)
     assert emitted == [(
         "PRIORITY=3\nSYSLOG_IDENTIFIER=yggdrasil-bws-deploy\n"
-        f"MESSAGE=native deployment failure: stage=source_projection class={expected}\n"
+        f"MESSAGE=native deployment failure: stage=source_projection class={expected} status=81\n"
     ).encode("ascii")]
+
+
+@pytest.mark.parametrize("stage,markers,expected", [
+    ("instance_prepare", ["writer_inventory"], "writer_inventory"),
+    ("instance_prepare", ["remote_mcp_retire_failed"], "remote_mcp_retire_failed"),
+    ("remote_mcp_restore", ["remote_mcp_restore_failed"], "remote_mcp_restore_failed"),
+    # A source-projection reason is not a step reason, and the reverse.
+    ("instance_prepare", ["vector_projection_failed"], "command_failed"),
+    ("source_projection", ["writer_inventory"], "command_failed"),
+    ("instance_prepare", ["writer_inventory secret-canary"], "command_failed"),
+    ("instance_prepare", ["writer_inventory", "fence_plan"], "command_failed"),
+    ("instance_prepare", [], "command_failed"),
+    ("committed", ["writer_inventory"], "command_failed"),
+])
+def test_supervised_deploy_step_reason_is_allowlisted(
+    monkeypatch: pytest.MonkeyPatch, stage: str, markers: list[str], expected: str,
+) -> None:
+    from app.ops import postgres_deploy_linux as linux
+    from app.ops.postgres_deploy import PostgresDeployError
+
+    stderr = "\n".join([
+        "secret-canary /private/vault",
+        f"YGGDRASIL_DEPLOY_FAILURE_STAGE={stage}",
+        *(f"YGGDRASIL_DEPLOY_FAILURE_REASON={marker}" for marker in markers),
+    ])
+    emitted: list[bytes] = []
+    monkeypatch.setattr(linux, "_emit_native_diagnostic", emitted.append)
+    monkeypatch.setattr(linux.subprocess, "run", lambda *args, **kwargs: subprocess.CompletedProcess(args, 75, "secret-canary", stderr))
+    with pytest.raises(PostgresDeployError):
+        linux._command(["private-child"], deploy_diagnostics=True)
+    journal_stage = stage if stage in linux._DEPLOY_FAILURE_STAGES else "unknown"
+    assert emitted == [(
+        "PRIORITY=3\nSYSLOG_IDENTIFIER=yggdrasil-bws-deploy\n"
+        f"MESSAGE=native deployment failure: stage={journal_stage} class={expected} status=75\n"
+    ).encode("ascii")]
+    assert b"secret-canary" not in emitted[0]
 
 
 def _run_guard_child(socket_path: Path) -> subprocess.CompletedProcess[str]:

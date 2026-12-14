@@ -12,9 +12,19 @@ CURRENT_PIN_SNAPSHOT_FILE=""
 CURRENT_PIN_SNAPSHOT_TAKEN=0
 CURRENT_PIN_SNAPSHOT_EXISTED=0
 CURRENT_PIN_SNAPSHOT_PRESERVE=0
+# One bounded reason for the failing step (#6823). source_projection prints its own
+# reason marker (native_source_failure); every other stage reports this one, if set.
+DEPLOY_FAILURE_REASON=""
+REMOTE_MCP_PLAN_FILE=""
+deploy_failure_reason() {
+  [ -n "${DEPLOY_FAILURE_REASON}" ] || DEPLOY_FAILURE_REASON="${1:-}"
+}
 deploy_channel_failure_diagnostic() {
   if [ "${1}" -ne 0 ] && [ "${BASH_SUBSHELL}" -eq 0 ]; then
     printf 'YGGDRASIL_DEPLOY_FAILURE_STAGE=%s\n' "${DEPLOY_FAILURE_STAGE}" >&2
+    if [ -n "${DEPLOY_FAILURE_REASON}" ] && [ "${DEPLOY_FAILURE_STAGE}" != source_projection ]; then
+      printf 'YGGDRASIL_DEPLOY_FAILURE_REASON=%s\n' "${DEPLOY_FAILURE_REASON}" >&2
+    fi
   fi
 }
 deploy_channel_exit() {
@@ -26,6 +36,9 @@ deploy_channel_exit() {
   if [ -n "${CURRENT_PIN_SNAPSHOT_FILE:-}" ] && \
       [ "${CURRENT_PIN_SNAPSHOT_PRESERVE:-0}" != "1" ]; then
     rm -f -- "${CURRENT_PIN_SNAPSHOT_FILE}" >/dev/null 2>&1 || true
+  fi
+  if [ -n "${REMOTE_MCP_PLAN_FILE:-}" ] && [ "${BASH_SUBSHELL}" -eq 0 ]; then
+    rm -f -- "${REMOTE_MCP_PLAN_FILE}" >/dev/null 2>&1 || true
   fi
   deploy_channel_failure_diagnostic "${status}"
 }
@@ -1191,11 +1204,61 @@ retire_scalar_rollback_services() {
   done
 }
 
+capture_remote_mcp_services() {
+  # #6823: record which remote services are running before the deploy removes them, so the
+  # deploy can start exactly those again on the new API. A channel where none runs gets an
+  # empty plan, and the restore does nothing there.
+  local service container_ids rc=0 running=0
+  [ -z "${REMOTE_MCP_PLAN_FILE}" ] || return 0
+  for service in remote-ingress remote-mcp remote-consent; do
+    container_ids="$(
+      docker ps -q \
+        --filter "label=com.docker.compose.project=${compose_project}" \
+        --filter "label=com.docker.compose.service=${service}" \
+        --filter "status=running"
+    )" || rc=$?
+    if [ "${rc}" -ne 0 ]; then
+      echo "remote MCP capture: ${service} lookup failed" >&2
+      deploy_failure_reason remote_mcp_capture_failed
+      return "${rc}"
+    fi
+    [ -z "${container_ids}" ] || running=1
+  done
+  [ "${running}" = 1 ] || return 0
+  REMOTE_MCP_PLAN_FILE="$(mktemp "${TMPDIR:-/tmp}/remote-mcp-plan.XXXXXX")" || {
+    rc=$?
+    deploy_failure_reason remote_mcp_capture_failed
+    return "${rc}"
+  }
+  PYTHONPATH="${ROOT}${PYTHONPATH:+:${PYTHONPATH}}" "${PYTHON}" -m app.remote_mcp.redeploy \
+    capture --project "${compose_project}" --out "${REMOTE_MCP_PLAN_FILE}" >/dev/null || {
+    rc=$?
+    echo "remote MCP capture failed; nothing was stopped" >&2
+    deploy_failure_reason remote_mcp_capture_failed
+    return "${rc}"
+  }
+}
+
+restore_remote_mcp_services() {
+  # Start again exactly the remote services capture_remote_mcp_services saw running,
+  # re-rendered from the running API. No plan means none was running: nothing to do.
+  local rc=0
+  [ -n "${REMOTE_MCP_PLAN_FILE}" ] && [ -s "${REMOTE_MCP_PLAN_FILE}" ] || return 0
+  PYTHONPATH="${ROOT}${PYTHONPATH:+:${PYTHONPATH}}" "${PYTHON}" -m app.remote_mcp.redeploy \
+    restore --plan "${REMOTE_MCP_PLAN_FILE}" >/dev/null || rc=$?
+  if [ "${rc}" -ne 0 ]; then
+    echo "remote MCP restore failed (status ${rc})" >&2
+    deploy_failure_reason remote_mcp_restore_failed
+  fi
+  return "${rc}"
+}
+
 retire_remote_mcp_services() {
   # ADR-0070 remote MCP (#6692): the opt-in remote services are not part of the managed stack,
   # but the ingress writes captures with the API's authority. Every deploy, rollback or restart
-  # removes them first, so none keeps running on an old image past a migration or fence; the
-  # operator re-renders and restarts them afterwards (DEPLOYMENT_AND_ENVIRONMENTS.md).
+  # removes them first, so none keeps running on an old image past a migration or fence. A
+  # deploy that captured them (capture_remote_mcp_services) starts the same ones again on the
+  # new API before its receipt (#6823); otherwise the operator re-renders and restarts them.
   local service container_ids cid rc=0
   for service in remote-mcp remote-consent remote-ingress remote-admin; do
     container_ids="$(
@@ -1205,11 +1268,16 @@ retire_remote_mcp_services() {
     )" || rc=$?
     if [ "${rc}" -ne 0 ]; then
       echo "remote MCP retirement: ${service} lookup failed" >&2
+      deploy_failure_reason remote_mcp_retire_failed
       return "${rc}"
     fi
     while IFS= read -r cid; do
       [ -n "${cid}" ] || continue
-      docker rm -f "${cid}" >/dev/null || return $?
+      docker rm -f "${cid}" >/dev/null || {
+        rc=$?
+        deploy_failure_reason remote_mcp_retire_failed
+        return "${rc}"
+      }
     done <<<"${container_ids}"
   done
 }
@@ -1513,6 +1581,9 @@ rollback_failed_startup() {
     else
       if ! rollback_runtime_complete_gate; then
         echo "rollback runtime incomplete for previous pin ${current_sha}; retaining pending operation" >&2
+      elif ! (restore_remote_mcp_services); then
+        # Subshell: the original failure keeps its own reason.
+        echo "remote MCP services were not restored after rollback to ${current_sha}" >&2
       fi
     fi
   else
@@ -2302,6 +2373,9 @@ ensure_prod_instance_state_volume
 DEPLOY_EMBEDDING_REBUILD_REQUIRED_ACK="${ack_embedding_rebuild_required}"
 export DEPLOY_EMBEDDING_REBUILD_REQUIRED_ACK
 
+# Before the first mutation: which remote MCP services run now (#6823).
+capture_remote_mcp_services || exit $?
+
 DEPLOY_FAILURE_STAGE=pin_write
 if [ "${action}" = "deploy" ] && [ "${HOST_SECRET_PROVIDER:-}" = bws ]; then
   snapshot_previous_pin_before_deploy || exit $?
@@ -2371,8 +2445,16 @@ if [ "${scalar_rollback}" != "1" ] && [ "${action}" = "deploy" ]; then
 fi
 if [ "${action}" = "deploy" ]; then
   DEPLOY_FAILURE_STAGE=instance_prepare
+  # The writer census below counts every host app process, so the remote services stop
+  # with the other writers before the fence (#6823).
+  run_postmutation_gate "remote MCP retirement failed" retire_remote_mcp_services || exit $?
+  instance_prepare_rc=0
   run_postmutation_gate "instance-state deployment preparation failed" \
-    prepare_instance_state_deployment compose "${channel}" "${pin_file}" || exit $?
+    prepare_instance_state_deployment compose "${channel}" "${pin_file}" || instance_prepare_rc=$?
+  if [ "${instance_prepare_rc}" -ne 0 ]; then
+    deploy_failure_reason "${INSTANCE_STATE_DEPLOYMENT_FAILED_STEP:-}"
+    exit "${instance_prepare_rc}"
+  fi
 fi
 DEPLOY_FAILURE_STAGE=migration_apply
 run_postmutation_gate "migration execution failed" apply_changed_migrations || exit $?
@@ -2412,5 +2494,7 @@ else
   run_postmutation_gate "required capture-watch gate failed" \
     capture_watch_gate || exit $?
 fi
+DEPLOY_FAILURE_STAGE=remote_mcp_restore
+run_postmutation_gate "remote MCP restore failed" restore_remote_mcp_services || exit $?
 DEPLOY_FAILURE_STAGE=receipt
 run_postmutation_gate "deploy receipt creation failed" record_receipt || exit $?

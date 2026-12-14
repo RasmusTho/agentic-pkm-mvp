@@ -109,8 +109,12 @@ def _api_container(inspected: object) -> Mapping[str, Any]:
 def _environment(config: Mapping[str, Any]) -> dict[str, str]:
     environment: dict[str, str] = {}
     for item in config.get("Env") or []:
-        if not isinstance(item, str) or "=" not in item:
+        if not isinstance(item, str) or not item or item.startswith("="):
             raise OverlayError("malformed container environment")
+        if "=" not in item:
+            # Docker lists a variable that was declared but unset as a bare key. It is unset
+            # in the API container, so it stays unset here (#6669, #6823).
+            continue
         key, value = item.split("=", 1)
         environment[key] = value.replace("$", "$$")  # literal values, never interpolated
     return environment
@@ -304,6 +308,11 @@ def write_private(path: Path, overlay: Mapping[str, Any]) -> None:
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".remote-overlay-")
     try:
+        if os.geteuid() == 0:
+            # A root deploy re-renders on the operator's behalf (#6823): keep the file owned
+            # like its state directory, so the operator's own compose commands still read it.
+            parent = os.stat(path.parent)
+            os.fchown(fd, parent.st_uid, parent.st_gid)
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             # ensure_ascii=False: compose's parser rejects \\u escapes in some paths.
             json.dump(overlay, handle, indent=2, ensure_ascii=False)

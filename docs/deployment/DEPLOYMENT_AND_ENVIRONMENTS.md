@@ -2905,9 +2905,15 @@ or running live smoke. Only after every check passes does setup install the root
 `/usr/local/libexec/yggdrasil-bws-deploy` with the matching interpreter path. The service and RPC
 launcher use that interpreter; it is one shared runtime for the host's dev, test, and prod channels.
 The canonical service keeps `StandardOutput=null` and `StandardError=null` so raw SDK and child
-streams never become journal entries. A failed deploy child's finite allowlisted stage and
-`command_failed` class are sent directly to `/run/systemd/journal/socket` as one nonblocking native
-datagram containing only `MESSAGE`, fixed `PRIORITY`, and fixed `SYSLOG_IDENTIFIER`. The journal
+streams never become journal entries. A failed deploy child's finite allowlisted stage, its
+class and its numeric exit status (`stage=<stage> class=<class> status=<n>`) are sent directly to
+`/run/systemd/journal/socket` as one nonblocking native
+datagram containing only `MESSAGE`, fixed `PRIORITY`, and fixed `SYSLOG_IDENTIFIER`. The class is
+one allowlisted code, else `command_failed` (#6823): `source_projection` has its own reasons, and
+every other stage accepts the step names of `prepare_instance_state_deployment` (for example
+`writer_inventory` when the host-wide writer census is not empty, or `fence_plan`, `writer_stop`,
+`deployment_prove`) and `remote_mcp_capture_failed`, `remote_mcp_retire_failed` and
+`remote_mcp_restore_failed`. A missing, duplicated or unknown marker is `command_failed`. The journal
 derives its trusted unit metadata; callers supply no trusted fields, raw output, arguments,
 environment, endpoints, paths, or secret values. Socket absence, refusal, or saturation remains
 best-effort diagnostic loss and never changes the original refusal, pending operation, lock, or
@@ -3041,11 +3047,22 @@ fails closed. Docker host networking is assumed to be a Linux host's own network
 layer, so the renderer reads the inspect output from stdin only and writes the file owner-only
 (0600) to `--out`, never to stdout. Do not write the inspect output to a file.
 
-**Every deploy removes the remote services.** `scripts/deploy_channel.sh` removes
-`remote-ingress`, `remote-mcp`, `remote-consent` and any `remote-admin` container of the channel
-project before it drains the writers for a migration or a native source bootstrap, and before it
-recreates the channel services, so the ingress never writes on an old image past a migration,
-fence or rollback. After a deploy, render again (step 1) and start again (step 5).
+**Every deploy stops the remote services and restores the ones that were running.**
+`scripts/deploy_channel.sh` removes `remote-ingress`, `remote-mcp`, `remote-consent` and any
+`remote-admin` container of the channel project before the instance-state writer fence, before it
+drains the writers for a migration or a native source bootstrap, and before it recreates the
+channel services, so the ingress never writes on an old image past a migration, fence or rollback.
+The fence's host-wide writer census counts their `python -m app.*` processes, so a deploy with them
+still running would fail at `instance_prepare` (#6823). Before its first mutation the deploy records
+which of the three services are running, with the overlay path, state directory and ports read
+from the existing rendered overlay (`python -m app.remote_mcp.redeploy capture`). In the
+`remote_mcp_restore` stage, after the last gate and before the receipt, it renders the overlay again
+from the new running API and starts exactly those services, ingress first
+(`python -m app.remote_mcp.redeploy restore`). A successful automatic rollback does the same on the
+restored API. A channel where none was running is left alone: the deploy never enables the profile
+and changes no grant, OAuth, credential, identity, Funnel or Serve state. A restore failure fails the
+deploy like any other gate. Exited remote containers are removed, not kept. When a deploy
+fails and keeps its target without a rollback, the services stay removed: use steps 1 and 5.
 
 **Enable (DEV/TEST qualification, after the owner go-ahead).** Run on the channel host, with the
 release tree of the running image for the renderer:

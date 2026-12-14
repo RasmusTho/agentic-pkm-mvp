@@ -127,6 +127,7 @@ def _install_writer_inventory_fixture(
         "      exit 2 ;;\n"
         "    *' controller-token '*) printf 'linux:%064d\\n' 0; exit 0 ;;\n"
         "    *' prove-quiescent '*)\n"
+        '      if [ "${FAIL_PROVE_QUIESCENT:-0}" = 1 ]; then exit 73; fi\n'
         '      while [ "$#" -gt 0 ]; do\n'
         '        if [ "$1" = --output ]; then '
         f"printf '{quiescence_inventory_content}' > \"$2\"; exit 0; fi\n"
@@ -185,7 +186,10 @@ def _fake_compose_harness(tmp_path: Path, extra_env: dict[str, str]) -> tuple[su
         "  if [[ \" $* \" == *' settings-rebind-install-dormant '* ]] && [ \"${FAIL_SETTINGS_REBIND_INSTALL:-0}\" = 1 ]; then return 74; fi\n"
         "  return 0\n"
         "}\n"
-        "prepare_instance_state_deployment fake_compose prod\n",
+        "prepare_instance_state_deployment fake_compose prod\n"
+        "rc=$?\n"
+        "printf 'failed-step=%s\\n' \"${INSTANCE_STATE_DEPLOYMENT_FAILED_STEP}\" >&2\n"
+        "exit \"$rc\"\n",
     )
 
     result = subprocess.run(
@@ -218,6 +222,21 @@ def test_producer_delivers_quiescence_inventory_with_content(tmp_path: Path) -> 
     content = delivered.read_text(encoding="utf-8")
     assert content.strip() != ""
     assert "quiescence" in content
+
+
+def test_producer_failure_names_the_failing_step(tmp_path: Path) -> None:
+    """#6823: a live writer census fails with a bounded step name, not only a status."""
+
+    result, ownership_root = _fake_compose_harness(tmp_path, {"FAIL_PROVE_QUIESCENT": "1"})
+    assert result.returncode == 73
+    assert "failed-step=writer_inventory" in result.stderr
+    assert not (ownership_root / "deployment-quiescence-inventory.json").exists()
+
+    ok_root = tmp_path / "ok"
+    ok_root.mkdir()
+    result, _ = _fake_compose_harness(ok_root, {})
+    assert result.returncode == 0, result.stderr
+    assert "failed-step=\n" in result.stderr
 
 
 def test_producer_delivers_owner_inventory_with_content(tmp_path: Path) -> None:
