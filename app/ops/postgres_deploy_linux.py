@@ -234,6 +234,21 @@ def _emit_deploy_failure(stage: str, reason: str = 'command_failed') -> None:
     _emit_native_diagnostic(payload)
 
 
+_DEPLOY_NOTICES = frozenset({'remote_mcp_restore_failed'})
+
+
+def _emit_deploy_notice(stderr: str) -> None:
+    """Journal one fixed notice of a committed deploy (#6823); never captured text."""
+    prefix = 'YGGDRASIL_DEPLOY_NOTICE='
+    markers = [line.removeprefix(prefix) for line in (stderr or '').splitlines() if prefix in line]
+    if len(markers) != 1 or markers[0] not in _DEPLOY_NOTICES:
+        return
+    _emit_native_diagnostic((
+        'PRIORITY=4\nSYSLOG_IDENTIFIER=yggdrasil-bws-deploy\n'
+        f'MESSAGE=native deployment notice: class={markers[0]}\n'
+    ).encode('ascii'))
+
+
 def _retire_stale_consumer_handle(path: Path) -> None:
     """Remove a per-operation env handle left by an activation that never reached cleanup.
 
@@ -330,6 +345,8 @@ def _command(argv: list[str], *, cwd: Path | None = None, env: dict[str, str] | 
                                 check=False, timeout=timeout, input=input_text)
     except subprocess.TimeoutExpired:
         raise PostgresDeployError() from None
+    if deploy_diagnostics and result.returncode == 0:
+        _emit_deploy_notice(result.stderr)
     if result.returncode:
         if helper_image_pull:
             raise PostgresDeployError(image_pull_failure=_helper_image_pull_failure(result.stdout, result.stderr))

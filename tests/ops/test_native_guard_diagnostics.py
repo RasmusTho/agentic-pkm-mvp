@@ -292,3 +292,26 @@ def test_guard_checkpoint_diagnostic_is_finite_and_nonblocking(sink: str) -> Non
                 filler.close()
             if receiver is not None:
                 receiver.close()
+
+
+@pytest.mark.parametrize("stderr,expected", [
+    ("YGGDRASIL_DEPLOY_NOTICE=remote_mcp_restore_failed", [b"remote_mcp_restore_failed"]),
+    ("YGGDRASIL_DEPLOY_NOTICE=remote_mcp_restore_failed secret-canary", []),
+    ("YGGDRASIL_DEPLOY_NOTICE=writer_inventory", []),
+    ("YGGDRASIL_DEPLOY_NOTICE=remote_mcp_restore_failed\nYGGDRASIL_DEPLOY_NOTICE=remote_mcp_restore_failed", []),
+    ("", []),
+])
+def test_committed_deploy_notice_is_allowlisted(
+    monkeypatch: pytest.MonkeyPatch, stderr: str, expected: list[bytes],
+) -> None:
+    from app.ops import postgres_deploy_linux as linux
+
+    emitted: list[bytes] = []
+    monkeypatch.setattr(linux, "_emit_native_diagnostic", emitted.append)
+    monkeypatch.setattr(linux.subprocess, "run", lambda *args, **kwargs: subprocess.CompletedProcess(
+        args, 0, "ok", "secret-canary\n" + stderr))
+    assert linux._command(["private-child"], deploy_diagnostics=True) == "ok"
+    assert emitted == [(
+        "PRIORITY=4\nSYSLOG_IDENTIFIER=yggdrasil-bws-deploy\n"
+        "MESSAGE=native deployment notice: class=" + code.decode() + "\n"
+    ).encode("ascii") for code in expected]

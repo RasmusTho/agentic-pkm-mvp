@@ -15,7 +15,11 @@ CURRENT_PIN_SNAPSHOT_PRESERVE=0
 # One bounded reason for the failing step (#6823). source_projection prints its own
 # reason marker (native_source_failure); every other stage reports this one, if set.
 DEPLOY_FAILURE_REASON=""
+# A committed deploy whose remote MCP restore failed still commits: it reports this
+# one fixed notice instead of a failure, and its receipt says so (#6823).
+DEPLOY_NOTICE=""
 REMOTE_MCP_PLAN_FILE=""
+REMOTE_MCP_RESTORE_RESULT=""
 deploy_failure_reason() {
   [ -n "${DEPLOY_FAILURE_REASON}" ] || DEPLOY_FAILURE_REASON="${1:-}"
 }
@@ -25,6 +29,8 @@ deploy_channel_failure_diagnostic() {
     if [ -n "${DEPLOY_FAILURE_REASON}" ] && [ "${DEPLOY_FAILURE_STAGE}" != source_projection ]; then
       printf 'YGGDRASIL_DEPLOY_FAILURE_REASON=%s\n' "${DEPLOY_FAILURE_REASON}" >&2
     fi
+  elif [ "${1}" -eq 0 ] && [ "${BASH_SUBSHELL}" -eq 0 ] && [ -n "${DEPLOY_NOTICE}" ]; then
+    printf 'YGGDRASIL_DEPLOY_NOTICE=%s\n' "${DEPLOY_NOTICE}" >&2
   fi
 }
 deploy_channel_exit() {
@@ -1248,9 +1254,21 @@ restore_remote_mcp_services() {
     restore --plan "${REMOTE_MCP_PLAN_FILE}" >/dev/null || rc=$?
   if [ "${rc}" -ne 0 ]; then
     echo "remote MCP restore failed (status ${rc})" >&2
-    deploy_failure_reason remote_mcp_restore_failed
+    REMOTE_MCP_RESTORE_RESULT=failed
+  else
+    REMOTE_MCP_RESTORE_RESULT=restored
   fi
   return "${rc}"
+}
+
+restore_remote_mcp_services_after_deploy() {
+  # The app deploy is good at this point: a failed remote restore must not roll it back
+  # (that would stall the channel over an opt-in surface). It is recorded instead, as a
+  # fixed notice in the journal and remote_mcp_restore=failed in the receipt.
+  if ! restore_remote_mcp_services; then
+    DEPLOY_NOTICE=remote_mcp_restore_failed
+  fi
+  return 0
 }
 
 retire_remote_mcp_services() {
@@ -2173,6 +2191,9 @@ payload = {
         os.environ.get("DEPLOY_EMBEDDING_REBUILD_REQUIRED_ACK", "0") == "1"
     ),
 }
+# Only where remote MCP was running before the deploy (#6823): restored or failed.
+if "${REMOTE_MCP_RESTORE_RESULT}" in ("restored", "failed"):
+    payload["remote_mcp_restore"] = "${REMOTE_MCP_RESTORE_RESULT}"
 scope = "${activation_scope}"
 if scope != "full":
     payload.update(activation_scope=scope, full_channel_qualified=False)
@@ -2495,6 +2516,6 @@ else
     capture_watch_gate || exit $?
 fi
 DEPLOY_FAILURE_STAGE=remote_mcp_restore
-run_postmutation_gate "remote MCP restore failed" restore_remote_mcp_services || exit $?
+restore_remote_mcp_services_after_deploy
 DEPLOY_FAILURE_STAGE=receipt
 run_postmutation_gate "deploy receipt creation failed" record_receipt || exit $?

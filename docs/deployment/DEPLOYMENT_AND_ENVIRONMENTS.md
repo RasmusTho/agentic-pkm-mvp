@@ -3060,8 +3060,10 @@ from the existing rendered overlay (`python -m app.remote_mcp.redeploy capture`)
 from the new running API and starts exactly those services, ingress first
 (`python -m app.remote_mcp.redeploy restore`). A successful automatic rollback does the same on the
 restored API. A channel where none was running is left alone: the deploy never enables the profile
-and changes no grant, OAuth, credential, identity, Funnel or Serve state. A restore failure fails the
-deploy like any other gate. Exited remote containers are removed, not kept. When a deploy
+and changes no grant, OAuth, credential, identity, Funnel or Serve state. A restore failure does not roll
+back the app deploy: the deploy commits, journals the fixed notice
+`native deployment notice: class=remote_mcp_restore_failed`, and its receipt records
+`remote_mcp_restore: failed` (`restored` on success; absent where none was running). Exited remote containers are removed, not kept. When a deploy
 fails and keeps its target without a rollback, the services stay removed: use steps 1 and 5.
 
 **Enable (DEV/TEST qualification, after the owner go-ahead).** Run on the channel host, with the

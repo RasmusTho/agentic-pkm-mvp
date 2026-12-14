@@ -309,9 +309,15 @@ def test_channel_deploy_retires_remote_services_first():
     prepare = script.index("DEPLOY_FAILURE_STAGE=instance_prepare")
     fence = script.index("prepare_instance_state_deployment compose", prepare)
     assert prepare < script.index("retire_remote_mcp_services || exit $?", prepare) < fence
-    restore = script.index('run_postmutation_gate "remote MCP restore failed" restore_remote_mcp_services')
-    assert script.index("DEPLOY_FAILURE_STAGE=remote_mcp_restore") < restore
+    stage = script.index("DEPLOY_FAILURE_STAGE=remote_mcp_restore")
+    restore = script.index("\nrestore_remote_mcp_services_after_deploy\n", stage)
     assert restore < script.index("DEPLOY_FAILURE_STAGE=receipt")
+    # A failed restore never rolls the good app deploy back: it is a recorded notice.
+    helper = script[script.index("restore_remote_mcp_services_after_deploy() {"):]
+    helper = helper[: helper.index("\n}\n")]
+    assert "DEPLOY_NOTICE=remote_mcp_restore_failed" in helper and "return 0" in helper
+    assert "run_postmutation_gate" not in script[stage:restore + 60]
+    assert 'payload["remote_mcp_restore"]' in script
     body = script[script.index("recreate_channel_services() {") :]
     body = body[: body.index("\n}\n")]
     first = body.index("retire_remote_mcp_services || return $?")
