@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 from typing import Any
@@ -142,6 +143,8 @@ NIGHTLY_SELECTORS = (
     'tests/integration/test_single_vault_compatibility.py',
 )
 MINIMUM_SELECTED = len(SELECTORS)
+# Advisory per-node durations (#6808); outside the receipt, envelope and SELECTION_HASH.
+DURATION_PREFIX = 'YGGDRASIL_PG_DURATION='
 LEGACY_PROFILE_VERSION = 'postmerge-pg.v1'
 LEGACY_PROFILE_DEADLINE = 3600
 LEGACY_TEST_TIMEOUT = 120
@@ -338,11 +341,22 @@ def verify_resources(manifest: dict[str, Any], *, root: Path = Path('/app')) -> 
         raise PgAcceptanceError()
 
 
-def run_pytest(*, nightly: bool = False) -> dict[str, Any]:
+def run_pytest(*, nightly: bool = False, durations_fd: int | None = None) -> dict[str, Any]:
     import pytest
     selectors = NIGHTLY_SELECTORS if nightly else SELECTORS
     plugin = RequiredResults(selectors=selectors)
-    summary = plugin.summary(int(pytest.main(pytest_arguments(nightly=nightly), plugins=[plugin])))
+    plugins: list[Any] = [plugin]
+    if durations_fd is not None:
+        # Imported only after verify_resources has checked the baked modules.
+        from app.ops.acceptance_durations import DurationRecorder, emit_sample
+        emit_sample(durations_fd, DURATION_PREFIX, 'start')
+        plugins.append(DurationRecorder(durations_fd, DURATION_PREFIX))
+    try:
+        exit_status = int(pytest.main(pytest_arguments(nightly=nightly), plugins=plugins))
+    finally:
+        if durations_fd is not None:
+            emit_sample(durations_fd, DURATION_PREFIX, 'end')
+    summary = plugin.summary(exit_status)
     if nightly:
         summary.update(required_selectors=list(selectors), passed_nodeids=sorted(plugin.passed))
     return summary
@@ -369,8 +383,14 @@ def main(argv: list[str] | None = None) -> int:
             Path('/scratch/vault').mkdir(parents=True, exist_ok=True)
             # Candidate execution has no host network: only its disposable PG
             # server is reachable in the shared network-none namespace.
-            summary = {**expected, **run_pytest(), 'result': 'passed',
-                       'resource_tree': manifest['resource_tree'], 'app_image_id': manifest['app_image_id']}
+            # A copy of stdout that pytest's capture cannot redirect carries
+            # the streamed duration lines, so they survive an attach deadline.
+            durations_fd = os.dup(1)
+            try:
+                summary = {**expected, **run_pytest(durations_fd=durations_fd), 'result': 'passed',
+                           'resource_tree': manifest['resource_tree'], 'app_image_id': manifest['app_image_id']}
+            finally:
+                os.close(durations_fd)
             verify_resources(manifest)
             require_pass(summary, manifest['source_sha'], manifest['image_digest'],
                          manifest['channel'], manifest['operation_id'])

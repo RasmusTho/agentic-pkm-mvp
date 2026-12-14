@@ -1146,6 +1146,21 @@ The PG acceptance profile and its `SELECTION_HASH` are unchanged by this split (
 Activation needs both the DEV deploy root and the Mac controller tooling at a SHA that contains the
 split, because the controller accepts only the host receipt for `PROFILE_VERSION`.
 
+Both native runners keep an advisory duration report per run (#6808). Inside the candidate
+container, a plugin streams one line per finished node with its setup, call and teardown seconds,
+plus the container's CPU count and the host load average at the start and end. Every heavy partition
+writes to the same stream. The trusted runner assembles those lines into one bounded JSON file
+(`acceptance-durations.v1`, at most 5000 nodes, mode `0600`). It writes the file next to the
+removable acceptance tree in the channel's deploy journal directory:
+`pg-acceptance/ygg-pg-<channel>-<operation-id>-<hash12>.durations.json` and
+`heavy-acceptance/ygg-heavy-<channel>-<operation-id>.durations.json`. The report is kept on a
+pass, a failure and an attach deadline. After a deadline it holds the nodes that finished and
+`complete: false`. It holds only node IDs, numbers and the fixed outcome `passed`, `failed` or
+`deadline`. It has no DSN, password, argv or raw output. It is not part of the receipt, the
+envelope or `SELECTION_HASH`, and a missing or unwritable report never changes the verdict.
+It is the measurement input for the planned budget check (#6812) and sharding (#6813). The
+runner does not prune it.
+
 The DEV/TEST native heavy and PG acceptance runners support an optional per-channel memory policy
 at `/etc/yggdrasil/bws-deploy/<channel>.acceptance-memory.json`. A missing file preserves existing
 execution and emits `acceptance_memory_policy_unconfigured ... isolation=inactive`; no numeric

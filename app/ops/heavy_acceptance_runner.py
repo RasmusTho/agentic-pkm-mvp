@@ -18,9 +18,10 @@ import stat
 import subprocess
 from typing import Any
 
+from app.ops.acceptance_durations import assemble_and_retain
 from app.ops.acceptance_memory import MemoryLimit
 from app.ops.heavy_acceptance import (
-    PROFILE_DEADLINE, RESULT_PREFIX, HeavyAcceptanceError, classify, identity,
+    DURATION_PREFIX, PROFILE_DEADLINE, RESULT_PREFIX, HeavyAcceptanceError, classify, identity,
 )
 from app.ops.pg_acceptance import IMAGE_REPOSITORY
 
@@ -38,18 +39,27 @@ TEST_USER = f'{TEST_UID}:{TEST_UID}'
 BYTECODE_CACHE = '/tmp/pycache'
 
 
-def _command(argv: list[str], *, timeout: int = 60) -> bytes:
+OUTPUT_LIMIT = 128 * 1024 * 1024
+
+
+def _command(argv: list[str], *, timeout: int = 60, output: list[bytes] | None = None) -> bytes:
     # No HOME, credential helper, Docker context override or Git overlay.
+    # `output` also receives the partial stdout of a timed-out command, for the
+    # trusted runner's advisory duration report only.
     environment = {'PATH': '/usr/local/bin:/usr/bin:/bin', 'LANG': 'C.UTF-8',
                    'GIT_CONFIG_NOSYSTEM': '1', 'GIT_CONFIG_GLOBAL': os.devnull,
                    'GIT_TERMINAL_PROMPT': '0', 'GIT_NO_REPLACE_OBJECTS': '1'}
     try:
         result = subprocess.run(argv, env=environment, capture_output=True, check=False, timeout=timeout)
-    except subprocess.TimeoutExpired:
+    except subprocess.TimeoutExpired as expired:
+        if output is not None and isinstance(expired.stdout, bytes):
+            output.append(expired.stdout[:OUTPUT_LIMIT])
         raise HeavyAcceptanceError('heavy_deadline_exceeded') from None
     except Exception:
         raise HeavyAcceptanceError('heavy_command_failed') from None
-    if len(result.stdout) > 128 * 1024 * 1024:
+    if output is not None and isinstance(result.stdout, bytes):
+        output.append(result.stdout[:OUTPUT_LIMIT])
+    if len(result.stdout) > OUTPUT_LIMIT:
         raise HeavyAcceptanceError('heavy_output_too_large')
     if result.returncode and argv[:3] != ['docker', 'start', '--attach']:
         raise HeavyAcceptanceError('heavy_command_failed')
@@ -83,8 +93,13 @@ class HeavyAcceptanceRunner:
         self.directory = self.parent / self.name
         self.image = IMAGE_REPOSITORY + ':' + sha + '@' + digest
         self.labels = {'io.yggdrasil.heavy.' + key: value for key, value in self.identity.items()}
+        # Advisory, outside the removable tree and never part of the verdict.
+        self.duration_report = self.parent / (self.name + '.durations.json')
+        self._attach_output: list[bytes] = []
 
     def _docker(self, *arguments: str, timeout: int = 60) -> bytes:
+        if arguments[:2] == ('start', '--attach'):
+            return _command(['docker', *arguments], timeout=timeout, output=self._attach_output)
         return _command(['docker', *arguments], timeout=timeout)
 
     def _git(self, *arguments: str) -> bytes:
@@ -217,15 +232,31 @@ class HeavyAcceptanceRunner:
             or any(m.get('Type') not in {'bind', 'tmpfs'} for m in row.get('Mounts', []))
             or any(str(m.get('Source', '')).endswith('docker.sock') for m in row.get('Mounts', []))):
             raise HeavyAcceptanceError('heavy_container_unqualified')
-        output = self._docker('start', '--attach', container, timeout=PROFILE_DEADLINE).decode(errors='replace')
-        finished = self._owned()
-        state = (finished or {}).get('State', {})
-        if (finished is None or finished['Id'] != container or not isinstance(state, dict)
-            or (self.memory_limit is not None and not self.memory_limit.applied(finished.get('HostConfig')))
-            or state.get('OOMKilled') is not False or type(state.get('ExitCode')) is not int
-            or state.get('ExitCode') != 0 or state.get('Running') is not False):
-            raise HeavyAcceptanceError('heavy_memory_or_process_failed')
-        rows = [line for line in output.splitlines() if line.startswith(RESULT_PREFIX)]
-        if len(rows) != 1 or rows[0] == RESULT_PREFIX + 'refused':
-            raise HeavyAcceptanceError('heavy_evidence_refused')
-        return classify(json.loads(rows[0][len(RESULT_PREFIX):]), self.identity)
+        self._attach_output = []
+        outcome = 'failed'
+        try:
+            try:
+                output = self._docker('start', '--attach', container,
+                                      timeout=PROFILE_DEADLINE).decode(errors='replace')
+            except HeavyAcceptanceError as exc:
+                if exc.reason == 'heavy_deadline_exceeded':
+                    outcome = 'deadline'
+                raise
+            finished = self._owned()
+            state = (finished or {}).get('State', {})
+            if (finished is None or finished['Id'] != container or not isinstance(state, dict)
+                or (self.memory_limit is not None and not self.memory_limit.applied(finished.get('HostConfig')))
+                or state.get('OOMKilled') is not False or type(state.get('ExitCode')) is not int
+                or state.get('ExitCode') != 0 or state.get('Running') is not False):
+                raise HeavyAcceptanceError('heavy_memory_or_process_failed')
+            rows = [line for line in output.splitlines() if line.startswith(RESULT_PREFIX)]
+            if len(rows) != 1 or rows[0] == RESULT_PREFIX + 'refused':
+                raise HeavyAcceptanceError('heavy_evidence_refused')
+            verdict = classify(json.loads(rows[0][len(RESULT_PREFIX):]), self.identity)
+            outcome = 'passed' if verdict['result'] == 'passed' else 'failed'
+            return verdict
+        finally:
+            # One report over every partition's streamed lines. Advisory and
+            # never raising, so it cannot change the verdict.
+            assemble_and_retain(self.duration_report, b''.join(self._attach_output), DURATION_PREFIX,
+                                identity=self.identity, outcome=outcome)

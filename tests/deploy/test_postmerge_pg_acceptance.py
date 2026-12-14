@@ -1290,3 +1290,152 @@ def test_legacy_terminal_profile_history_refuses_invalid_or_replayed_pairs(tmp_p
     retained_request['bootstrap'] = True
     (bootstrap.directory / f'{bootstrap_id}.request.json').write_text(json.dumps(retained_request))
     expect_refusal(bootstrap, lambda: bootstrap.operation_request(bootstrap_id))
+
+
+# --- Advisory duration report (#6808) -------------------------------------------------------
+
+from app.ops import acceptance_durations as durations  # noqa: E402
+
+PINNED_SELECTION_HASH = '9c68f479110b818be957f5a6808fe70549b6d6eab9fc20569eb79b7d70362718'
+
+
+def _streamed_pg_durations(tmp_path):
+    """Real in-container producer: run_pytest streams per-node lines to a stdout copy."""
+    tree = tmp_path / 'producer'
+    tree.mkdir()
+    (tree / 'test_required.py').write_text(
+        'import pytest, time\n'
+        '@pytest.fixture\n'
+        'def slow_setup():\n'
+        '    time.sleep(0.05)\n'
+        '    yield\n'
+        '@pytest.mark.pg\n'
+        'def test_first(slow_setup):\n'
+        '    assert True\n'
+        '@pytest.mark.pg\n'
+        'def test_second():\n'
+        '    assert True\n')
+    source = ("import os; from app.ops import pg_acceptance as p; p.SELECTORS=('test_required.py',); "
+              "p.MINIMUM_SELECTED=1; fd=os.dup(1); p.run_pytest(durations_fd=fd)")
+    result = subprocess.run([sys.executable, '-c', source], cwd=tree,
+                            env={**os.environ, 'PYTHONPATH': str(ROOT)}, capture_output=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+    return result.stdout
+
+
+def _duration_attach(tmp_path, monkeypatch, case, streamed):
+    """Drive the real runner and its real `_command`; only the daemon is fake."""
+    runner, boundary, sha, operation_id = _runner(tmp_path, monkeypatch)
+    monkeypatch.delattr(runner, '_docker')  # production _docker, including its output capture
+    real_command = runner_module._command
+    actual_run = subprocess.run
+
+    def command(argv, *, timeout=60, output=None):
+        if argv[0] == 'docker' and argv[1:3] != ['start', '--attach']:
+            return boundary.command(*argv[1:], timeout=timeout)
+        return real_command(argv, timeout=timeout, output=output)
+
+    def run(argv, **options):
+        if argv[:3] != ['docker', 'start', '--attach']:
+            return actual_run(argv, **options)
+        if case == 'deadline':
+            # The attach ends mid-run: no end sample and no result line.
+            partial = b'\n'.join(line for line in streamed.splitlines()
+                                 if b'"kind":"end"' not in line)
+            raise subprocess.TimeoutExpired(argv, options['timeout'], output=partial,
+                                            stderr=b'private-error-canary')
+        if case == 'fail':
+            return subprocess.CompletedProcess(argv, 78, stdout=streamed + b'YGGDRASIL_PG_ACCEPTANCE=refused\n',
+                                               stderr=b'')
+        envelope = boundary.command(*argv[1:], timeout=options['timeout'])
+        return subprocess.CompletedProcess(argv, 0, stdout=streamed + b'\n' + envelope + b'\n', stderr=b'')
+
+    monkeypatch.setattr(runner_module, '_command', command)
+    monkeypatch.setattr(runner_module.subprocess, 'run', run)
+    return runner, boundary, sha, operation_id
+
+
+def test_duration_report_is_retained_on_pass_fail_and_deadline(tmp_path, monkeypatch):
+    streamed = _streamed_pg_durations(tmp_path)
+    expected_nodes = ['test_required.py::test_first', 'test_required.py::test_second']
+    for case, raised, outcome in (('pass', None, 'passed'),
+                                  ('fail', profile.PgAcceptanceError, 'failed'),
+                                  ('deadline', profile.PgAcceptanceDeadlineExceeded, 'deadline')):
+        case_path = tmp_path / case
+        case_path.mkdir()
+        runner, boundary, sha, operation_id = _duration_attach(case_path, monkeypatch, case, streamed)
+        if raised is None:
+            profile.require_pass(runner.verify(), sha, DIGEST, 'dev', operation_id)
+        else:
+            with pytest.raises(raised):
+                runner.verify()
+        # The owned containers and the resource tree are gone; the report stays.
+        assert not boundary.containers and not runner.directory.exists() and not runner.marker.exists()
+        assert runner.duration_report.parent == runner.directory.parent
+        assert runner.duration_report.stat().st_mode & 0o777 == 0o600
+        report = json.loads(runner.duration_report.read_text())
+        assert report['schema'] == durations.SCHEMA and report['outcome'] == outcome, case
+        assert report['operation_id'] == operation_id and report['channel'] == 'dev'
+        assert report['complete'] is (case != 'deadline')
+        assert isinstance(report['cpu_count'], int) and report['cpu_count'] > 0
+        assert [row['node'] for row in report['nodes']] == expected_nodes
+        first = report['nodes'][0]
+        assert all(isinstance(first[phase], float) for phase in durations.PHASES)
+        assert first['setup'] >= 0.05  # setup is measured apart from call
+        assert report['rejected_lines'] == 0
+
+
+def test_duration_report_is_bounded_and_secret_free(tmp_path, monkeypatch):
+    prefix = profile.DURATION_PREFIX
+    canaries = ('postgresql://app:dsn-password-canary@127.0.0.1:5432/app_test',
+                'scratch-password-canary', 'argv-canary', 'raw-output-canary')
+    many = ''.join(prefix + json.dumps({'kind': 'node', 'node': f'tests/a.py::test_{index}',
+                                        'setup': 0.001, 'call': 0.5, 'teardown': None}) + '\n'
+                   for index in range(durations.MAX_NODES + 50))
+    streamed = (
+        'DB_DSN=' + canaries[0] + '\n' + 'raw-output-canary FAILED\n'
+        + prefix + json.dumps({'kind': 'start', 'cpu_count': 2, 'load': [1.0, 0.5, 0.25]}) + '\n'
+        + prefix + json.dumps({'kind': 'node', 'node': 'x::y', 'setup': 1, 'call': 1, 'teardown': 1,
+                               'argv': ['python', canaries[2]]}) + '\n'
+        + prefix + json.dumps({'kind': 'node', 'node': 'bad\x01node', 'setup': 1, 'call': 1,
+                               'teardown': 1}) + '\n'
+        + prefix + json.dumps({'kind': 'node', 'node': 'x::z', 'setup': float('nan'), 'call': 1,
+                               'teardown': 1}) + '\n'
+        + prefix + '{"kind": "node", "node": "' + canaries[1] + '"\n'
+        + many
+        + prefix + json.dumps({'kind': 'end', 'cpu_count': 2, 'load': [2.0, 1.0, 0.5]}) + '\n'
+    ).encode()
+    runner, boundary, sha, operation_id = _duration_attach(tmp_path, monkeypatch, 'pass', streamed)
+    result = runner.verify()
+    # The receipt envelope and the selection identity are unchanged by the report.
+    assert set(result) == set(profile.identity(sha, DIGEST, 'dev', operation_id)) | {
+        'result', 'selected', 'passed', 'resource_tree', 'app_image_id', 'report_hash'}
+    assert profile.SELECTION_HASH == result['selection_hash'] == PINNED_SELECTION_HASH
+    assert profile.pytest_arguments()[:3] == ['-vv', '--durations=20', '-m']
+    text = runner.duration_report.read_text()
+    assert not any(canary in text for canary in canaries)
+    assert 'POSTGRES_PASSWORD' not in text and 'DB_DSN' not in text
+    report = json.loads(text)
+    assert set(report) == {'schema', 'profile_version', 'source_sha', 'channel', 'operation_id',
+                           'outcome', 'complete', 'cpu_count', 'load_start', 'load_end',
+                           'node_count', 'phase_totals', 'nodes', 'rejected_lines'}
+    assert report['node_count'] == len(report['nodes']) == durations.MAX_NODES
+    assert all(set(row) == {'node', *durations.PHASES} for row in report['nodes'])
+    assert report['rejected_lines'] == 4 + 50
+    assert report['load_start'] == [1.0, 0.5, 0.25] and report['load_end'] == [2.0, 1.0, 0.5]
+    assert len(text.encode()) <= durations.MAX_REPORT_BYTES
+
+
+def test_duration_report_failure_never_changes_the_verdict(tmp_path, monkeypatch):
+    streamed = _streamed_pg_durations(tmp_path)
+    (tmp_path / 'pass').mkdir()
+    runner, boundary, sha, operation_id = _duration_attach(tmp_path / 'pass', monkeypatch, 'pass', streamed)
+    runner.directory.parent.mkdir(mode=0o700, parents=True)
+    runner.duration_report.mkdir()  # unwritable target: a directory in the way
+    profile.require_pass(runner.verify(), sha, DIGEST, 'dev', operation_id)
+    (tmp_path / 'fail').mkdir()
+    runner, boundary, sha, operation_id = _duration_attach(tmp_path / 'fail', monkeypatch, 'fail', streamed)
+    monkeypatch.setattr(durations, 'retain', lambda _path, _report: pytest.fail('must not be reached'))
+    monkeypatch.setattr(durations, 'assemble', lambda *_a, **_k: 1 / 0)
+    with pytest.raises(profile.PgAcceptanceError):
+        runner.verify()
