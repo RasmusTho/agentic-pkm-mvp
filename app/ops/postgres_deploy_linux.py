@@ -217,7 +217,7 @@ def record_source_terminal(channel: str, name: str, status: int) -> int:
     return SOURCE_PROJECTION_FAILURE_CODES[reason] if reason else 0
 
 
-def _emit_deploy_failure(stage: str, reason: str = 'command_failed', status: int | None = None) -> None:
+def _emit_deploy_failure(stage: str, reason: str = 'command_failed') -> None:
     # The service deliberately nulls both raw streams. Only these fixed fields
     # reach the existing native journal; no captured text or caller metadata does.
     if stage not in _DEPLOY_FAILURE_STAGES:
@@ -227,11 +227,9 @@ def _emit_deploy_failure(stage: str, reason: str = 'command_failed', status: int
             reason = 'command_failed'
     elif stage == 'unknown' or reason not in _DEPLOY_STEP_FAILURE_REASONS:
         reason = 'command_failed'
-    # The child's numeric exit status is finite and value-free (#6823).
-    suffix = f' status={status}' if type(status) is int and 0 <= status <= 255 else ''
     payload = (
         'PRIORITY=3\nSYSLOG_IDENTIFIER=yggdrasil-bws-deploy\n'
-        f'MESSAGE=native deployment failure: stage={stage} class={reason}{suffix}\n'
+        f'MESSAGE=native deployment failure: stage={stage} class={reason}\n'
     ).encode('ascii')
     _emit_native_diagnostic(payload)
 
@@ -338,7 +336,7 @@ def _command(argv: list[str], *, cwd: Path | None = None, env: dict[str, str] | 
         if deploy_diagnostics:
             stage = _deploy_failure_stage(result.stderr)
             reason = _deploy_failure_reason(result.stderr, stage)
-            _emit_deploy_failure(stage, reason, result.returncode)
+            _emit_deploy_failure(stage, reason)
             from app.ops.native_source_bootstrap import SOURCE_PROJECTION_FAILURE_REASONS
             if retain_source_failure is not None and reason in SOURCE_PROJECTION_FAILURE_REASONS:
                 retain_source_failure(reason)

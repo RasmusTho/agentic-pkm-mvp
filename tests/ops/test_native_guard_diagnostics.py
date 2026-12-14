@@ -65,7 +65,7 @@ def test_supervised_native_source_reason_is_redacted_and_allowlisted(
         linux._command(["private-child"], deploy_diagnostics=True)
     assert emitted == [(
         "PRIORITY=3\nSYSLOG_IDENTIFIER=yggdrasil-bws-deploy\n"
-        f"MESSAGE=native deployment failure: stage=source_projection class={expected} status=81\n"
+        f"MESSAGE=native deployment failure: stage=source_projection class={expected}\n"
     ).encode("ascii")]
 
 
@@ -100,7 +100,7 @@ def test_supervised_deploy_step_reason_is_allowlisted(
     journal_stage = stage if stage in linux._DEPLOY_FAILURE_STAGES else "unknown"
     assert emitted == [(
         "PRIORITY=3\nSYSLOG_IDENTIFIER=yggdrasil-bws-deploy\n"
-        f"MESSAGE=native deployment failure: stage={journal_stage} class={expected} status=75\n"
+        f"MESSAGE=native deployment failure: stage={journal_stage} class={expected}\n"
     ).encode("ascii")]
     assert b"secret-canary" not in emitted[0]
 

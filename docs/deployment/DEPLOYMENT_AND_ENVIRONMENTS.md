@@ -2905,8 +2905,8 @@ or running live smoke. Only after every check passes does setup install the root
 `/usr/local/libexec/yggdrasil-bws-deploy` with the matching interpreter path. The service and RPC
 launcher use that interpreter; it is one shared runtime for the host's dev, test, and prod channels.
 The canonical service keeps `StandardOutput=null` and `StandardError=null` so raw SDK and child
-streams never become journal entries. A failed deploy child's finite allowlisted stage, its
-class and its numeric exit status (`stage=<stage> class=<class> status=<n>`) are sent directly to
+streams never become journal entries. A failed deploy child's finite allowlisted stage and
+class (`stage=<stage> class=<class>`) are sent directly to
 `/run/systemd/journal/socket` as one nonblocking native
 datagram containing only `MESSAGE`, fixed `PRIORITY`, and fixed `SYSLOG_IDENTIFIER`. The class is
 one allowlisted code, else `command_failed` (#6823): `source_projection` has its own reasons, and
