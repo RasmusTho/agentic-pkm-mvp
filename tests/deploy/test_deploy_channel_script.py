@@ -10400,7 +10400,8 @@ def test_native_source_rebuild_failure_preserves_recovery_fences(tmp_path: Path,
         docker = tmp_path / "bin/docker"
         docker.write_text(docker.read_text(encoding="utf-8").replace(
             'case "$*" in\n',
-            '''if [ "${1:-}" = ps ]; then
+            '''if [ "${1:-}" = ps ] && [[ "$*" != *"service=remote-"* ]]; then
+  # The remote MCP lookups (#6823) filter by service: none runs in this channel.
   printf '%s\\n' 0123456789ab
   exit 0
 fi

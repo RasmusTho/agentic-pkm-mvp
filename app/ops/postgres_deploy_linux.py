@@ -80,7 +80,18 @@ _DEPLOY_FAILURE_STAGES = frozenset({
     'migration_ack', 'runtime_prepare', 'pin_write', 'image_pull',
     'scalar_retirement', 'instance_prepare', 'migration_apply', 'source_projection', 'service_recreate',
     'scalar_runtime', 'embedding_configuration', 'health', 'version',
-    'fleet_fitness', 'ui_smoke', 'capture_watch', 'receipt',
+    'fleet_fitness', 'ui_smoke', 'capture_watch', 'remote_mcp_restore', 'receipt',
+})
+# Bounded step reasons for every stage other than source_projection (#6823). The
+# instance-state producer names its own step (scripts/lib/instance_state_deployment.sh);
+# the remote MCP fence/restore names its own failure. Anything else is command_failed.
+_DEPLOY_STEP_FAILURE_REASONS = frozenset({
+    'configuration', 'owner_inventory', 'instance_state_init', 'controller_identity',
+    'deployment_begin', 'fence_config', 'fence_plan', 'writer_stop', 'db_session_fence',
+    'writer_inventory', 'quiescence_delivery', 'deployment_prove', 'owner_inventory_recheck',
+    'owner_proof_binding', 'principal_cutover', 'scalar_roll_forward', 'authority_cutover',
+    'floor_record', 'settings_rebind_floor', 'background_cutover', 'deployment_finish',
+    'remote_mcp_capture_failed', 'remote_mcp_retire_failed', 'remote_mcp_restore_failed',
 })
 
 
@@ -162,7 +173,11 @@ def _emit_native_diagnostic(payload: bytes) -> None:
 def _deploy_failure_reason(stderr: str, stage: str) -> str:
     prefix = 'YGGDRASIL_DEPLOY_FAILURE_REASON='
     markers = [line.removeprefix(prefix) for line in stderr.splitlines() if prefix in line]
-    if stage == 'source_projection' and len(markers) == 1 and markers[0] in _SOURCE_PROJECTION_FAILURE_REASONS:
+    if len(markers) != 1:
+        return 'command_failed'
+    if stage == 'source_projection':
+        return markers[0] if markers[0] in _SOURCE_PROJECTION_FAILURE_REASONS else 'command_failed'
+    if stage in _DEPLOY_FAILURE_STAGES and markers[0] in _DEPLOY_STEP_FAILURE_REASONS:
         return markers[0]
     return 'command_failed'
 
@@ -207,13 +222,31 @@ def _emit_deploy_failure(stage: str, reason: str = 'command_failed') -> None:
     # reach the existing native journal; no captured text or caller metadata does.
     if stage not in _DEPLOY_FAILURE_STAGES:
         stage = 'unknown'
-    if stage != 'source_projection' or reason not in _SOURCE_PROJECTION_FAILURE_REASONS:
+    if stage == 'source_projection':
+        if reason not in _SOURCE_PROJECTION_FAILURE_REASONS:
+            reason = 'command_failed'
+    elif stage == 'unknown' or reason not in _DEPLOY_STEP_FAILURE_REASONS:
         reason = 'command_failed'
     payload = (
         'PRIORITY=3\nSYSLOG_IDENTIFIER=yggdrasil-bws-deploy\n'
         f'MESSAGE=native deployment failure: stage={stage} class={reason}\n'
     ).encode('ascii')
     _emit_native_diagnostic(payload)
+
+
+_DEPLOY_NOTICES = frozenset({'remote_mcp_restore_failed'})
+
+
+def _emit_deploy_notice(stderr: str) -> None:
+    """Journal one fixed notice of a committed deploy (#6823); never captured text."""
+    prefix = 'YGGDRASIL_DEPLOY_NOTICE='
+    markers = [line.removeprefix(prefix) for line in (stderr or '').splitlines() if prefix in line]
+    if len(markers) != 1 or markers[0] not in _DEPLOY_NOTICES:
+        return
+    _emit_native_diagnostic((
+        'PRIORITY=4\nSYSLOG_IDENTIFIER=yggdrasil-bws-deploy\n'
+        f'MESSAGE=native deployment notice: class={markers[0]}\n'
+    ).encode('ascii'))
 
 
 def _retire_stale_consumer_handle(path: Path) -> None:
@@ -312,6 +345,8 @@ def _command(argv: list[str], *, cwd: Path | None = None, env: dict[str, str] | 
                                 check=False, timeout=timeout, input=input_text)
     except subprocess.TimeoutExpired:
         raise PostgresDeployError() from None
+    if deploy_diagnostics and result.returncode == 0:
+        _emit_deploy_notice(result.stderr)
     if result.returncode:
         if helper_image_pull:
             raise PostgresDeployError(image_pull_failure=_helper_image_pull_failure(result.stdout, result.stderr))
