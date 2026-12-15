@@ -346,6 +346,7 @@ def _command(argv: list[str], *, cwd: Path | None = None, env: dict[str, str] | 
              pass_fds: tuple[int, ...] = (), deploy_diagnostics: bool = False,
              timeout: int | None = None,
              retain_source_failure: Callable[[str], None] | None = None,
+             retain_deploy_failure: Callable[[str, str], None] | None = None,
              input_text: str | None = None, helper_image_pull: bool = False) -> str:
     try:
         result = subprocess.run(argv, cwd=cwd, env=env, pass_fds=pass_fds, capture_output=True,
@@ -362,6 +363,13 @@ def _command(argv: list[str], *, cwd: Path | None = None, env: dict[str, str] | 
             stage = _deploy_failure_stage(result.stderr)
             reason = _deploy_failure_reason(result.stderr, stage)
             _emit_deploy_failure(stage, reason)
+            if retain_deploy_failure is not None:
+                try:
+                    retain_deploy_failure(stage, reason)
+                except Exception:
+                    # Advisory for this deploy. Without it, a later boot start
+                    # treats the stage as unproven and stays down (#6784).
+                    pass
             from app.ops.native_source_bootstrap import SOURCE_PROJECTION_FAILURE_REASONS
             if retain_source_failure is not None and reason in SOURCE_PROJECTION_FAILURE_REASONS:
                 retain_source_failure(reason)
@@ -3261,7 +3269,9 @@ class LinuxEffects:
             _command(argv, cwd=self.config.root, env=env, pass_fds=(self.lock_fd,),
                      deploy_diagnostics=True,
                      retain_source_failure=lambda reason: self.config.journal.record_source_failure(
-                         receipt.operation_id, plan.revision, reason))
+                         receipt.operation_id, plan.revision, reason),
+                     retain_deploy_failure=lambda stage, step: self.config.journal.record_deploy_failure(
+                         receipt.operation_id, stage, step))
         finally:
             for path in paths:
                 path.unlink()
