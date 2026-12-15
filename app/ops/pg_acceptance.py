@@ -145,6 +145,8 @@ NIGHTLY_SELECTORS = (
 MINIMUM_SELECTED = len(SELECTORS)
 # Advisory per-node durations (#6808); outside the receipt, envelope and SELECTION_HASH.
 DURATION_PREFIX = 'YGGDRASIL_PG_DURATION='
+# Advisory failing-test lines (#6829); outside the same three.
+FAILURE_PREFIX = 'YGGDRASIL_PG_FAILURE='
 LEGACY_PROFILE_VERSION = 'postmerge-pg.v1'
 LEGACY_PROFILE_DEADLINE = 3600
 LEGACY_TEST_TIMEOUT = 120
@@ -349,8 +351,10 @@ def run_pytest(*, nightly: bool = False, durations_fd: int | None = None) -> dic
     if durations_fd is not None:
         # Imported only after verify_resources has checked the baked modules.
         from app.ops.acceptance_durations import DurationRecorder, emit_sample
+        from app.ops.acceptance_failures import FailureRecorder
         emit_sample(durations_fd, DURATION_PREFIX, 'start')
         plugins.append(DurationRecorder(durations_fd, DURATION_PREFIX))
+        plugins.append(FailureRecorder(durations_fd, FAILURE_PREFIX))
     try:
         exit_status = int(pytest.main(pytest_arguments(nightly=nightly), plugins=plugins))
     finally:

@@ -1161,6 +1161,17 @@ envelope or `SELECTION_HASH`, and a missing or unwritable report never changes t
 It is the measurement input for the planned budget check (#6812) and sharding (#6813). The
 runner does not prune it.
 
+When the PG acceptance does not pass after its tests started, the runner also keeps a failure
+report (`acceptance-failures.v1`, #6829) with the same name and `.failures.json`. It names at most
+20 failing tests, each with the phase, a class and the exception type name. The classes are
+`assertion`, `error`, `skipped`, `xfail` and `collection`. A test that started and never finished
+comes first, with the class that ended the run: `timeout` (the per-test limit, which ends the whole
+run), `process_killed`, `profile_deadline` or `process_ended`. The same facts are written to the
+deploy journal (`journalctl -t yggdrasil-bws-deploy`). The report has no assertion text or captured
+output, and an unusual parameter value is replaced with `[param]`. No report means that the run
+failed before its tests started. It is advisory like the duration report. It takes effect only when
+both the installed supervisor and the candidate image contain it.
+
 The DEV/TEST native heavy and PG acceptance runners support an optional per-channel memory policy
 at `/etc/yggdrasil/bws-deploy/<channel>.acceptance-memory.json`. A missing file preserves existing
 execution and emits `acceptance_memory_policy_unconfigured ... isolation=inactive`; no numeric

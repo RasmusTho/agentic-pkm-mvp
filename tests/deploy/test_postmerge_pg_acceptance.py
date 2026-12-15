@@ -1439,3 +1439,164 @@ def test_duration_report_failure_never_changes_the_verdict(tmp_path, monkeypatch
     monkeypatch.setattr(durations, 'assemble', lambda *_a, **_k: 1 / 0)
     with pytest.raises(profile.PgAcceptanceError):
         runner.verify()
+
+
+# --- Advisory failure report (#6829) --------------------------------------------------------
+
+from app.ops import acceptance_failures as failures  # noqa: E402
+
+
+def _streamed_pg_failures(tmp_path, body, *, timeout=None, expected=1):
+    """Real in-container producer, including the real pytest-timeout process exit."""
+    tree = tmp_path / 'failure-producer'
+    (tree / 'tests').mkdir(parents=True)
+    (tree / 'tests/test_required.py').write_text('import os, pytest, time\npytestmark = pytest.mark.pg\n' + body)
+    source = ("import os; from app.ops import pg_acceptance as p; p.SELECTORS=('tests/test_required.py',); "
+              "p.MINIMUM_SELECTED=1; "
+              + (f"p.TEST_TIMEOUT={timeout}; " if timeout else '')
+              + "fd=os.dup(1); p.run_pytest(durations_fd=fd)")
+    result = subprocess.run([sys.executable, '-c', source], cwd=tree,
+                            env={**os.environ, 'PYTHONPATH': str(ROOT)}, capture_output=True)
+    assert result.returncode == expected, result.stdout + result.stderr
+    return result.stdout
+
+
+def _failed_run(tmp_path, monkeypatch, streamed, *, case='fail', state=None):
+    runner, boundary, _sha, operation_id = _duration_attach(tmp_path, monkeypatch, case, streamed)
+    signals = []
+    runner.failure_signal = signals.append
+    inspect = runner._inspect
+
+    def inspected(identifier):
+        row = inspect(identifier)
+        if state is not None and row['Name'].endswith('-tests'):
+            row['State'] = state
+        return row
+
+    monkeypatch.setattr(runner, '_inspect', inspected)
+    with pytest.raises(profile.PgAcceptanceError):
+        runner.verify()
+    assert not boundary.containers and not runner.directory.exists()
+    assert runner.failure_report.stat().st_mode & 0o777 == 0o600
+    report = json.loads(runner.failure_report.read_text())
+    assert signals == [report] and report['operation_id'] == operation_id
+    return report
+
+
+def test_failure_report_names_failed_nodes_and_classes(tmp_path, monkeypatch):
+    streamed = _streamed_pg_failures(tmp_path, '''
+@pytest.fixture
+def broken():
+    raise LookupError('private-value-canary')
+def test_good():
+    pass
+def test_wrong():
+    assert 'private-value-canary' == 'other'
+def test_error():
+    raise ValueError('private-value-canary')
+def test_setup(broken):
+    pass
+def test_skipped():
+    pytest.skip('private-value-canary')
+@pytest.mark.xfail(strict=True)
+def test_unexpected_pass():
+    pass
+@pytest.mark.parametrize('value', ['postgresql://app:private-value-canary@host/db'])
+def test_parameter(value):
+    assert not value
+''')
+    report = _failed_run(tmp_path, monkeypatch, streamed)
+    name = 'tests/test_required.py::'
+    assert [(row['node'], row['phase'], row['class'], row['exception']) for row in report['failures']] == [
+        (name + 'test_wrong', 'call', 'assertion', 'AssertionError'),
+        (name + 'test_error', 'call', 'error', 'ValueError'),
+        (name + 'test_setup', 'setup', 'error', 'LookupError'),
+        (name + 'test_skipped', 'call', 'skipped', None),
+        (name + 'test_unexpected_pass', 'call', 'xfail', None),
+        (name + 'test_parameter[param]', 'call', 'assertion', 'AssertionError'),
+    ]
+    assert report['failure_count'] == 6 and report['started_nodes'] == report['finished_nodes'] == 7
+    assert report['outcome'] == 'failed' and report['rejected_lines'] == 0
+    assert 'canary' not in json.dumps(report)
+    collected = _streamed_pg_failures(tmp_path / 'collect', "raise RuntimeError('private-value-canary')\n")
+    (tmp_path / 'collect-run').mkdir()
+    report = _failed_run(tmp_path / 'collect-run', monkeypatch, collected)
+    assert [(row['node'], row['class'], row['exception']) for row in report['failures']] == [
+        ('tests/test_required.py', 'collection', 'RuntimeError')]
+
+
+def test_failure_report_names_the_test_that_never_finished(tmp_path, monkeypatch):
+    stuck = 'tests/test_required.py::test_stuck'
+    timed_out = _streamed_pg_failures(tmp_path / 'timeout', '''
+def test_good():
+    pass
+def test_stuck():
+    time.sleep(30)
+def test_never_reached():
+    pass
+''', timeout=1)
+    killed = _streamed_pg_failures(tmp_path / 'killed', '''
+def test_stuck():
+    os.kill(os.getpid(), 9)
+''', expected=-9)
+    exited = _streamed_pg_failures(tmp_path / 'exited', '''
+def test_stuck():
+    os._exit(3)
+''', expected=3)
+    for name, streamed, case, code, expected in (
+            ('a', timed_out, 'fail', 1, 'timeout'), ('b', killed, 'fail', 137, 'process_killed'),
+            ('c', exited, 'fail', 3, 'process_ended'), ('d', exited, 'deadline', 0, 'profile_deadline')):
+        path = tmp_path / name
+        path.mkdir()
+        with monkeypatch.context() as patch:
+            report = _failed_run(path, patch, streamed, case=case,
+                                 state={'OOMKilled': False, 'ExitCode': code, 'Running': False})
+        assert report['failures'] == [{'node': stuck, 'phase': None, 'class': expected, 'exception': None}]
+        assert report['exit_code'] == code and report['started_nodes'] == report['finished_nodes'] + 1
+        assert failures.journal_messages(report) == [
+            f'native PG acceptance failure: node={stuck} phase=running class={expected} exception=none']
+
+
+def test_failure_report_is_bounded_and_secret_free(tmp_path, monkeypatch):
+    prefix = profile.FAILURE_PREFIX
+    good = {'kind': 'failure', 'node': 'tests/a.py::test_x', 'phase': 'call', 'class': 'error', 'exception': 'ValueError'}
+    forged = [
+        {**good, 'node': '/srv/host-canary/a.py::test_x'}, {**good, 'node': 'tests/../host-canary.py::test_x'},
+        {**good, 'node': 'tests/a.py::test_x\nMESSAGE=canary'}, {**good, 'node': 'tests/' + 'a' * 400 + '.py'},
+        {**good, 'class': 'canary'}, {**good, 'phase': ['canary']}, {**good, 'exception': 'canary text'},
+        {**good, 'text': 'canary'}, {'kind': 'started', 'node': 'tests/a.py::test[postgresql://canary]'}, ['canary'],
+    ]
+    rows = forged + [{**good, 'node': f'tests/a.py::test_{index}'} for index in range(50)]
+    streamed = ('canary raw output\n' + prefix + '{"canary\n'
+                + ''.join(prefix + json.dumps(row) + '\n' for row in rows)).encode()
+    report = _failed_run(tmp_path, monkeypatch, streamed)
+    assert report['rejected_lines'] == len(forged) + 1
+    assert report['failure_count'] == 50 and len(report['failures']) == failures.MAX_FAILURES
+    assert 'canary' not in json.dumps(report)
+    sent = []
+    monkeypatch.setattr(linux, '_emit_native_diagnostic', sent.append)
+    linux._emit_pg_failures(report)
+    assert len(sent) == failures.MAX_FAILURES and all(line.count(b'\n') == 3 for line in sent)
+    assert sent[0].endswith(b'MESSAGE=native PG acceptance failure: node=tests/a.py::test_0 '
+                            b'phase=call class=error exception=ValueError\n')
+    assert profile.SELECTION_HASH == PINNED_SELECTION_HASH
+
+
+def test_failure_report_never_changes_the_verdict(tmp_path, monkeypatch):
+    streamed = _streamed_pg_durations(tmp_path)
+    (tmp_path / 'pass').mkdir()
+    with monkeypatch.context() as patch:
+        runner, _boundary, sha, operation_id = _duration_attach(tmp_path / 'pass', patch, 'pass', streamed)
+        profile.require_pass(runner.verify(), sha, DIGEST, 'dev', operation_id)
+        assert runner.duration_report.exists() and not runner.failure_report.exists()
+    for name, target in (('assemble', failures), ('signal', None)):
+        (tmp_path / name).mkdir()
+        with monkeypatch.context() as patch:
+            runner, boundary, _sha, _operation = _duration_attach(tmp_path / name, patch, 'fail', streamed)
+            if target is not None:
+                patch.setattr(target, 'assemble', lambda *_a, **_k: 1 / 0)
+            else:
+                runner.failure_signal = lambda _report: 1 / 0
+            with pytest.raises(profile.PgAcceptanceError):
+                runner.verify()
+            assert not boundary.containers and runner.duration_report.exists()
