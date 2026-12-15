@@ -35,6 +35,8 @@ PROFILE_VERSION = "postmerge-heavy.v2"
 TEST_TIMEOUT = 120
 PROFILE_DEADLINE = 3600
 RESULT_PREFIX = "YGGDRASIL_HEAVY_ACCEPTANCE="
+# Advisory per-node durations (#6808); never part of the verdict or the receipt.
+DURATION_PREFIX = "YGGDRASIL_HEAVY_DURATION="
 # A docker-gated test that skips on the VM would be silent coverage loss
 # against the GitHub-hosted run, which always has the docker CLI.
 DOCKER_SKIP_REASON = "docker executable not found"
@@ -530,7 +532,10 @@ def _partition_targets(
 
 
 def _worker_summary(
-    manifest: dict[str, Any], targets: list[str], result_path: Path
+    manifest: dict[str, Any],
+    targets: list[str],
+    result_path: Path,
+    durations_fd: int | None = None,
 ) -> dict[str, Any]:
     expected = identity(
         manifest["source_sha"],
@@ -541,13 +546,18 @@ def _worker_summary(
     import pytest
 
     plugin = HeavyResults()
+    plugins: list[Any] = [plugin]
+    if durations_fd is not None:
+        from app.ops.acceptance_durations import DurationRecorder
+
+        plugins.append(DurationRecorder(durations_fd, DURATION_PREFIX))
     marker = manifest.get("marker")
     if not isinstance(marker, str) or not marker:
         raise HeavyAcceptanceError("heavy_selector_unavailable")
     exit_status = int(
         pytest.main(
             pytest_arguments(marker, targets, cache_dir=str(result_path.parent / "cache")),
-            plugins=[plugin],
+            plugins=plugins,
         )
     )
     try:
@@ -691,8 +701,13 @@ def _run_partitions(
     targets: tuple[str, ...],
     expected_nodes: tuple[str, ...],
     deadline: float,
+    durations_fd: int | None = None,
 ) -> dict[str, Any]:
-    """Run owned child processes under one shared deadline and strict aggregation."""
+    """Run owned child processes under one shared deadline and strict aggregation.
+
+    With `durations_fd`, every worker streams its per-node duration lines to that
+    shared descriptor, so the trusted runner can aggregate all partitions.
+    """
 
     _remaining(deadline)
     partitions = _partition_targets(root, marker, targets, expected_nodes, deadline)
@@ -733,6 +748,8 @@ def _run_partitions(
                 "--worker-result-file",
                 str(result_path),
             ]
+            if durations_fd is not None:
+                command += ["--worker-durations-fd", str(durations_fd)]
             with log_path.open("w", encoding="utf-8") as log:
                 # File preparation and log opening may consume the envelope.
                 _remaining(deadline)
@@ -744,6 +761,7 @@ def _run_partitions(
                     text=True,
                     env=environment,
                     start_new_session=True,
+                    pass_fds=() if durations_fd is None else (durations_fd,),
                 )
                 # Own the group before the context manager can close the log.
                 processes.append((process, result_path, expected_partition_nodes))
@@ -847,7 +865,9 @@ def _require_reaping_parent() -> None:
         raise HeavyAcceptanceError("heavy_pid1_unqualified")
 
 
-def run(manifest: dict[str, Any], *, root: Path | None = None) -> dict[str, Any]:
+def run(
+    manifest: dict[str, Any], *, root: Path | None = None, durations_fd: int | None = None
+) -> dict[str, Any]:
     root = Path.cwd() if root is None else root  # The container's workdir is the exact tree.
     _require_reaping_parent()
     selector = _load_selector(root)
@@ -857,7 +877,9 @@ def run(manifest: dict[str, Any], *, root: Path | None = None) -> dict[str, Any]
     marker = selector.PR_MARKER_EXPRESSION
     deadline = time.monotonic() + PROFILE_DEADLINE
     expected_nodes = _collect_nodes(root, marker, HEAVY_TARGET, deadline)
-    return _run_partitions(manifest, root, marker, targets, expected_nodes, deadline)
+    return _run_partitions(
+        manifest, root, marker, targets, expected_nodes, deadline, durations_fd=durations_fd
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -865,6 +887,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--manifest", type=Path, required=True)
     parser.add_argument("--worker-targets-file", type=Path)
     parser.add_argument("--worker-result-file", type=Path)
+    parser.add_argument("--worker-durations-fd", type=int)
     args = parser.parse_args(argv)
     try:
         manifest = json.loads(args.manifest.read_text())
@@ -876,9 +899,11 @@ def main(argv: list[str] | None = None) -> int:
                 for line in args.worker_targets_file.read_text().splitlines()
                 if line.strip()
             ]
-            _worker_summary(manifest, targets, args.worker_result_file)
+            _worker_summary(
+                manifest, targets, args.worker_result_file, args.worker_durations_fd
+            )
             return 0
-        summary = run(manifest)
+        summary = _run_with_durations(manifest)
         print(RESULT_PREFIX + json.dumps(summary, sort_keys=True))
         return 0
     except HeavyAcceptanceError as exc:
@@ -889,6 +914,22 @@ def main(argv: list[str] | None = None) -> int:
         print("heavy acceptance refused: " + type(exc).__name__, file=sys.stderr)
         print(RESULT_PREFIX + "refused")
         return 78
+
+
+def _run_with_durations(manifest: dict[str, Any]) -> dict[str, Any]:
+    """Stream the advisory duration lines to a stdout copy that the workers inherit."""
+    from app.ops.acceptance_durations import emit_sample
+
+    sys.stdout.flush()
+    durations_fd = os.dup(1)
+    try:
+        emit_sample(durations_fd, DURATION_PREFIX, "start")
+        try:
+            return run(manifest, durations_fd=durations_fd)
+        finally:
+            emit_sample(durations_fd, DURATION_PREFIX, "end")
+    finally:
+        os.close(durations_fd)
 
 
 def _is_worker(argv: list[str]) -> bool:

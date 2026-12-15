@@ -20,9 +20,10 @@ import tarfile
 import time
 from typing import Any, Callable
 
+from app.ops.acceptance_durations import assemble_and_retain
 from app.ops.acceptance_memory import AcceptanceMemoryPolicy
 from app.ops.pg_acceptance import (
-    IMAGE_REPOSITORY, POSTGRES_IMAGE, PROFILE_DEADLINE, SELECTORS, SELECTION_HASH,
+    DURATION_PREFIX, IMAGE_REPOSITORY, POSTGRES_IMAGE, PROFILE_DEADLINE, SELECTORS, SELECTION_HASH,
     PgAcceptanceDeadlineExceeded, PgAcceptanceError, identity, require_pass,
 )
 
@@ -38,18 +39,27 @@ RESOURCE_PATHS = (
 BAKED_PACKAGES = ('app', 'mimer_runtime', 'llm_contract', 'companion-ui/companion-app')
 
 
-def _command(argv: list[str], *, timeout: int = 60) -> bytes:
+OUTPUT_LIMIT = 128 * 1024 * 1024
+
+
+def _command(argv: list[str], *, timeout: int = 60, output: list[bytes] | None = None) -> bytes:
     # No HOME, credential helper, Docker context/socket override, private env,
     # caller Python path, or Git overlay is inherited by tooling subprocesses.
+    # `output` receives stdout on every path, including a failed exit and a
+    # timeout, for the trusted runner's advisory duration report only.
     environment = {'PATH': '/usr/local/bin:/usr/bin:/bin', 'LANG': 'C.UTF-8',
                    'GIT_CONFIG_NOSYSTEM': '1', 'GIT_CONFIG_GLOBAL': os.devnull,
                    'GIT_TERMINAL_PROMPT': '0', 'GIT_NO_REPLACE_OBJECTS': '1'}
     try:
         result = subprocess.run(argv, env=environment, capture_output=True, check=False, timeout=timeout)
-        if result.returncode or len(result.stdout) > 128 * 1024 * 1024:
+        if output is not None and isinstance(result.stdout, bytes):
+            output.append(result.stdout[:OUTPUT_LIMIT])
+        if result.returncode or len(result.stdout) > OUTPUT_LIMIT:
             raise PgAcceptanceError()
         return result.stdout
-    except subprocess.TimeoutExpired:
+    except subprocess.TimeoutExpired as expired:
+        if output is not None and isinstance(expired.stdout, bytes):
+            output.append(expired.stdout[:OUTPUT_LIMIT])
         if argv[:3] == ['docker', 'start', '--attach']:
             raise PgAcceptanceDeadlineExceeded() from None
         raise PgAcceptanceError() from None
@@ -71,9 +81,19 @@ class PgAcceptanceRunner:
         self.preparing = self.directory.with_name(self.name + '.owner.preparing')
         self.image = IMAGE_REPOSITORY + ':' + sha + '@' + digest
         self.labels = {'io.yggdrasil.pg.' + key: value for key, value in self.identity.items()}
+        # Advisory, outside the removable tree and never part of the receipt.
+        self.duration_report = self.directory.with_name(self.name + '.durations.json')
+        self._attach_output: list[bytes] = []
 
     def _docker(self, *arguments: str, timeout: int = 60) -> bytes:
+        if arguments[:2] == ('start', '--attach'):
+            return _command(['docker', *arguments], timeout=timeout, output=self._attach_output)
         return _command(['docker', *arguments], timeout=timeout)
+
+    def _retain_durations(self, output: bytes | None, outcome: str) -> None:
+        raw = output if output is not None else b''.join(self._attach_output)
+        assemble_and_retain(self.duration_report, raw, DURATION_PREFIX,
+                            identity=self.identity, outcome=outcome)
 
     def _git(self, *arguments: str) -> bytes:
         return _command(['git', '-c', 'safe.directory=' + str(self.repository),
@@ -337,38 +357,49 @@ class PgAcceptanceRunner:
                 or any(mount.get('RW') is not False for mount in observed_mounts if mount.get('Type') == 'bind')
                 or any(mount.get('Type') not in {'bind', 'tmpfs'} for mount in observed_mounts)):
                 raise PgAcceptanceError()
+            self._attach_output = []
+            attached: bytes | None = None
+            outcome = 'failed'
             try:
-                output = self._docker('start', '--attach', container, timeout=PROFILE_DEADLINE).decode()
-            except PgAcceptanceDeadlineExceeded:
-                # Observe the actual attach timeout before cleanup can replace
-                # it. Diagnostics are advisory and contain no transport values.
-                if self.deadline_signal is not None:
-                    try:
-                        self.deadline_signal()
-                    except Exception:
-                        pass
-                raise
-            test_row = self._inspect(container)
-            db_row = self._inspect(database)
-            test_state = test_row.get('State', {})
-            db_state = db_row.get('State', {})
-            if (not isinstance(test_state, dict) or not isinstance(db_state, dict)
-                or (self.memory_policy is not None and (
-                    not self.memory_policy.pg_tests.applied(test_row.get('HostConfig'))
-                    or not self.memory_policy.pg_db.applied(db_row.get('HostConfig'))))
-                or test_state.get('OOMKilled') is not False or type(test_state.get('ExitCode')) is not int
-                or test_state.get('ExitCode') != 0 or test_state.get('Running') is not False
-                or db_state.get('OOMKilled') is not False or db_state.get('Running') is not True):
-                logging.getLogger(__name__).error('acceptance_memory_or_process_failed profile=pg')
-                raise PgAcceptanceError()
-            rows = [line for line in output.splitlines() if line.startswith('YGGDRASIL_PG_ACCEPTANCE=')]
-            if len(rows) != 1:
-                raise PgAcceptanceError()
-            result = json.loads(rows[0].split('=', 1)[1])
-            require_pass(result, self.identity['source_sha'], self.identity['image_digest'],
-                         self.identity['channel'], self.identity['operation_id'])
-            if result['resource_tree'] != manifest['resource_tree'] or result['app_image_id'] != image['Id']:
-                raise PgAcceptanceError()
-            return result
+                try:
+                    attached = self._docker('start', '--attach', container, timeout=PROFILE_DEADLINE)
+                except PgAcceptanceDeadlineExceeded:
+                    outcome = 'deadline'
+                    # Observe the actual attach timeout before cleanup can replace
+                    # it. Diagnostics are advisory and contain no transport values.
+                    if self.deadline_signal is not None:
+                        try:
+                            self.deadline_signal()
+                        except Exception:
+                            pass
+                    raise
+                output = attached.decode()
+                test_row = self._inspect(container)
+                db_row = self._inspect(database)
+                test_state = test_row.get('State', {})
+                db_state = db_row.get('State', {})
+                if (not isinstance(test_state, dict) or not isinstance(db_state, dict)
+                    or (self.memory_policy is not None and (
+                        not self.memory_policy.pg_tests.applied(test_row.get('HostConfig'))
+                        or not self.memory_policy.pg_db.applied(db_row.get('HostConfig'))))
+                    or test_state.get('OOMKilled') is not False or type(test_state.get('ExitCode')) is not int
+                    or test_state.get('ExitCode') != 0 or test_state.get('Running') is not False
+                    or db_state.get('OOMKilled') is not False or db_state.get('Running') is not True):
+                    logging.getLogger(__name__).error('acceptance_memory_or_process_failed profile=pg')
+                    raise PgAcceptanceError()
+                rows = [line for line in output.splitlines() if line.startswith('YGGDRASIL_PG_ACCEPTANCE=')]
+                if len(rows) != 1:
+                    raise PgAcceptanceError()
+                result = json.loads(rows[0].split('=', 1)[1])
+                require_pass(result, self.identity['source_sha'], self.identity['image_digest'],
+                             self.identity['channel'], self.identity['operation_id'])
+                if result['resource_tree'] != manifest['resource_tree'] or result['app_image_id'] != image['Id']:
+                    raise PgAcceptanceError()
+                outcome = 'passed'
+                return result
+            finally:
+                # Advisory and never raising: it cannot turn a pass into a
+                # fail or a fail into a pass.
+                self._retain_durations(attached, outcome)
         finally:
             self.cleanup()

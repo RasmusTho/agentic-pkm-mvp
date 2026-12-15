@@ -992,8 +992,9 @@ class _FakeDocker:
         self.limit_mismatch = False
         self.finished = False
         self.init_value = init_value
+        self.attach_deadline = False
 
-    def __call__(self, argv, *, timeout=60):
+    def __call__(self, argv, *, timeout=60, output=None):
         self.calls.append(argv)
         if argv[0] == "git":
             command, where = argv[5:], Path(argv[4])
@@ -1078,6 +1079,10 @@ class _FakeDocker:
             ).encode()
         if command[:2] == ["start", "--attach"]:
             self.finished = True
+            if output is not None:
+                output.append(self.output.encode())
+            if self.attach_deadline:
+                raise heavy.HeavyAcceptanceError("heavy_deadline_exceeded")
             return self.output.encode()
         if command[:1] == ["rm"]:
             self.container = None
@@ -1337,3 +1342,67 @@ def test_worker_exits_after_its_result_despite_a_lingering_thread(tmp_path):
     assert time.monotonic() - started < 100
     payload = json.loads(result.read_text())
     assert payload["passed_nodes"] == ["tests/deploy/test_lingering.py::test_leaves_thread"]
+
+
+# --- Advisory duration report (#6808) -------------------------------------------------------
+
+from app.ops import acceptance_durations as durations  # noqa: E402
+
+
+def test_duration_report_aggregates_partitions(tmp_path, monkeypatch):
+    work = _partition_tree(tmp_path)
+    deadline = time.monotonic() + 60
+    nodes = heavy._collect_nodes(work, SELECTOR_MARKER, "tests/deploy", deadline)
+    partitions = heavy._partition_targets(work, SELECTOR_MARKER, ("tests/deploy",), nodes, deadline)
+    assert len(partitions) > 1
+    # The real in-container parent: its workers stream to the inherited stdout copy.
+    manifest = tmp_path / "heavy-manifest.json"
+    manifest.write_text(json.dumps(_expected()))
+    produced = subprocess.run(
+        [sys.executable, "-m", "app.ops.heavy_acceptance", "--manifest", str(manifest)],
+        cwd=work, env={**os.environ, "PYTHONPATH": str(ROOT)}, capture_output=True, text=True,
+        timeout=120,
+    )
+    assert produced.returncode == 0, produced.stdout + produced.stderr
+    streamed = produced.stdout
+    assert streamed.count(heavy.RESULT_PREFIX) == 1
+    (tmp_path / "runner").mkdir()
+    runner, fake = _runner(tmp_path / "runner", monkeypatch, "pytest noise\n" + streamed)
+    verdict = runner.verify()
+    assert verdict["result"] == "passed" and verdict["selected"] == len(nodes)
+    assert fake.container is None and not runner.directory.exists()
+    report = json.loads(runner.duration_report.read_text())
+    assert runner.duration_report.parent == runner.parent
+    assert report["schema"] == durations.SCHEMA and report["outcome"] == "passed"
+    assert report["profile_version"] == heavy.PROFILE_VERSION and report["complete"] is True
+    assert isinstance(report["cpu_count"], int) and report["cpu_count"] > 0
+    # One report over every partition: each selected node exactly once.
+    assert [row["node"] for row in report["nodes"]] == sorted(nodes)
+    assert report["node_count"] == len(nodes) and report["rejected_lines"] == 0
+    assert all(isinstance(row[phase], float) for row in report["nodes"] for phase in durations.PHASES)
+
+    # An attach deadline still keeps the partial report; a refused run keeps it too.
+    lines = [line for line in streamed.splitlines() if not line.startswith(heavy.RESULT_PREFIX)]
+    for case, output_case, outcome in (
+        ("deadline", "\n".join(line for line in lines if '"kind":"end"' not in line), "deadline"),
+        ("failed", "\n".join(lines) + "\n" + heavy.RESULT_PREFIX + "refused\n", "failed"),
+    ):
+        (tmp_path / case).mkdir()
+        runner, fake = _runner(tmp_path / case, monkeypatch, output_case)
+        fake.attach_deadline = case == "deadline"
+        with pytest.raises(heavy.HeavyAcceptanceError):
+            runner.verify()
+        report = json.loads(runner.duration_report.read_text())
+        assert report["outcome"] == outcome and report["node_count"] == len(nodes)
+        assert report["complete"] is (case != "deadline")
+
+
+def test_heavy_command_hands_partial_output_to_the_duration_sink(monkeypatch):
+    def run(argv, **options):
+        raise subprocess.TimeoutExpired(argv, options["timeout"], output=b"partial", stderr=b"private")
+
+    monkeypatch.setattr(runner_module.subprocess, "run", run)
+    sink: list[bytes] = []
+    with pytest.raises(heavy.HeavyAcceptanceError, match="heavy_deadline_exceeded") as refused:
+        runner_module._command(["docker", "start", "--attach", "x"], timeout=1, output=sink)
+    assert sink == [b"partial"] and refused.value.__cause__ is None
