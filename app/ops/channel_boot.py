@@ -125,6 +125,10 @@ def _last_committed(journal: Any) -> list[str]:
     for finished, operation_id, result in attempts:
         if result == 'failed' and finished >= committed[0]:
             _require_ended_before_migration(journal.deploy_failure(operation_id))
+    # An attempt fenced as unknown has a tombstone and no receipt. Where it ended
+    # is not known, so only a later commit makes it harmless.
+    if any(path.stat().st_mtime_ns >= committed[0] for path in journal.directory.glob('*.unknown.json')):
+        raise ChannelBootRefused('failed_deployment_stage_unproven')
     return [committed[1]]
 
 

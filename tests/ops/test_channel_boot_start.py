@@ -197,6 +197,47 @@ def test_a_failure_older_than_the_commit_does_not_block(tmp_path):
     assert _boot(effects) == {'status': 'started'}
 
 
+def test_an_unknown_deployment_after_the_commit_blocks_until_the_next_commit(tmp_path):
+    """The real journal keeps a fenced deployment as a tombstone, without a receipt."""
+    from app.ops.postgres_deploy import DeployJournal
+
+    directory = tmp_path / 'journal'
+    directory.mkdir(mode=0o700)
+    journal = DeployJournal(directory, 'dev')
+    clock = iter(range(1, 1000))
+
+    def age():
+        # Only the order matters; keep it independent of the clock resolution.
+        for path in sorted(directory.iterdir(), key=lambda path: path.stat().st_mtime_ns):
+            if path.name not in aged:
+                aged.add(path.name)
+                stamp = next(clock)
+                os.utime(path, (stamp, stamp))
+
+    aged = set()
+
+    def deploy(revision, *stages):
+        operation_id, plan = str(uuid4()), DeployPlan('dev', revision, ('db', 'api'), ('postgres-db', 'postgres-api'))
+        journal.bind_request(operation_id, plan, False, create=True)
+        for stage in ('prepared', 'preflighted', *stages):
+            journal.write(operation_id, stage)
+        age()
+        return operation_id, plan
+
+    deploy(REVISION, 'materialized', 'activating', 'committed')
+    unknown, plan = deploy(OTHER, 'materialized', 'activating')
+    journal.fence_unknown(unknown, plan, channel_lock_identity=(1, 2, 3))
+    age()
+    deploy('c' * 40, 'aborted')
+    with pytest.raises(channel_boot.ChannelBootRefused) as refused:
+        channel_boot.committed_plans(journal)
+    assert refused.value.reason == 'failed_deployment_stage_unproven'
+
+    deploy('d' * 40, 'materialized', 'activating', 'committed')
+    deploy('e' * 40, 'aborted')
+    assert [plan.revision for plan in channel_boot.committed_plans(journal)] == ['d' * 40]
+
+
 def test_mixed_images_refuse_after_a_harmless_failure(tmp_path):
     effects = _failed_after_commit(tmp_path, ('preflight', 'command_failed'))
     next(row for row in effects.rows if row['service'] == 'worker')['image'] = f'ghcr.io/x/pkm-app:{OTHER}'
