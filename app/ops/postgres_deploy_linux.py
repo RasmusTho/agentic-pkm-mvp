@@ -279,6 +279,14 @@ def _emit_pg_deadline() -> None:
     )
 
 
+def _emit_pg_failures(report: dict[str, Any]) -> None:
+    """Journal the bounded facts of one failed PG acceptance (#6829); never captured text."""
+    from app.ops.acceptance_failures import journal_messages
+    for message in journal_messages(report):
+        _emit_native_diagnostic(
+            b'PRIORITY=3\nSYSLOG_IDENTIFIER=yggdrasil-bws-deploy\nMESSAGE=' + message.encode('ascii') + b'\n')
+
+
 def _guard_failure_checkpoint(value: object) -> str:
     if isinstance(value, str) and value in _GUARD_FAILURE_CHECKPOINTS:
         return value
@@ -3272,7 +3280,8 @@ class LinuxEffects:
         return PgAcceptanceRunner(self.config.root, self.config.journal.directory,
                                   sha=plan.revision, digest=plan.image_digest,
                                   channel=plan.channel, operation_id=operation_id,
-                                  deadline_signal=_emit_pg_deadline, memory_policy=memory_policy)
+                                  deadline_signal=_emit_pg_deadline, memory_policy=memory_policy,
+                                  failure_signal=_emit_pg_failures)
 
     def verify(self, operation_id: str, plan: DeployPlan) -> dict[str, Any]:
         receipt = self.config.journal.read()

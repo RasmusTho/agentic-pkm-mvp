@@ -21,9 +21,10 @@ import time
 from typing import Any, Callable
 
 from app.ops.acceptance_durations import assemble_and_retain
+from app.ops import acceptance_failures
 from app.ops.acceptance_memory import AcceptanceMemoryPolicy
 from app.ops.pg_acceptance import (
-    DURATION_PREFIX, IMAGE_REPOSITORY, POSTGRES_IMAGE, PROFILE_DEADLINE, SELECTORS, SELECTION_HASH,
+    DURATION_PREFIX, FAILURE_PREFIX, IMAGE_REPOSITORY, POSTGRES_IMAGE, PROFILE_DEADLINE, SELECTORS, SELECTION_HASH,
     PgAcceptanceDeadlineExceeded, PgAcceptanceError, identity, require_pass,
 )
 
@@ -70,11 +71,13 @@ def _command(argv: list[str], *, timeout: int = 60, output: list[bytes] | None =
 class PgAcceptanceRunner:
     def __init__(self, repository: Path, journal_directory: Path, *, sha: str, digest: str,
                  channel: str, operation_id: str, deadline_signal: Callable[[], None] | None = None,
-                 memory_policy: AcceptanceMemoryPolicy | None = None) -> None:
+                 memory_policy: AcceptanceMemoryPolicy | None = None,
+                 failure_signal: Callable[[dict[str, Any]], None] | None = None) -> None:
         self.identity = identity(sha, digest, channel, operation_id)
         self.memory_policy = memory_policy
         self.repository = repository
         self.deadline_signal = deadline_signal
+        self.failure_signal = failure_signal
         self.name = 'ygg-pg-' + channel + '-' + operation_id + '-' + SELECTION_HASH[:12]
         self.directory = journal_directory / 'pg-acceptance' / self.name
         self.marker = self.directory.with_name(self.name + '.owner.json')
@@ -83,6 +86,7 @@ class PgAcceptanceRunner:
         self.labels = {'io.yggdrasil.pg.' + key: value for key, value in self.identity.items()}
         # Advisory, outside the removable tree and never part of the receipt.
         self.duration_report = self.directory.with_name(self.name + '.durations.json')
+        self.failure_report = self.directory.with_name(self.name + '.failures.json')
         self._attach_output: list[bytes] = []
 
     def _docker(self, *arguments: str, timeout: int = 60) -> bytes:
@@ -94,6 +98,22 @@ class PgAcceptanceRunner:
         raw = output if output is not None else b''.join(self._attach_output)
         assemble_and_retain(self.duration_report, raw, DURATION_PREFIX,
                             identity=self.identity, outcome=outcome)
+
+    def _retain_failures(self, output: bytes | None, outcome: str, container: str) -> None:
+        # Advisory and never raising, like the duration report (#6829).
+        raw = output if output is not None else b''.join(self._attach_output)
+        try:
+            state = self._inspect(container).get('State')
+        except Exception:
+            state = None
+        report = acceptance_failures.assemble_and_retain(
+            self.failure_report, raw, FAILURE_PREFIX, identity=self.identity, outcome=outcome,
+            state=state if isinstance(state, dict) else None)
+        if report is not None and self.failure_signal is not None:
+            try:
+                self.failure_signal(report)
+            except Exception:
+                pass
 
     def _git(self, *arguments: str) -> bytes:
         return _command(['git', '-c', 'safe.directory=' + str(self.repository),
@@ -397,6 +417,9 @@ class PgAcceptanceRunner:
                     raise PgAcceptanceError()
                 outcome = 'passed'
                 return result
+            except Exception:
+                self._retain_failures(attached, outcome, container)
+                raise
             finally:
                 # Advisory and never raising: it cannot turn a pass into a
                 # fail or a fail into a pass.
