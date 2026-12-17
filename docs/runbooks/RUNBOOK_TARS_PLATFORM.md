@@ -7,7 +7,7 @@ Owner: Yggdrasil Platform and Operations System
 Temporal class: operational
 Review cadence: after every platform incident, and when an Issue linked below closes
 Source of truth: live reads of the named component
-Last reviewed: 2026-12-11
+Last reviewed: 2026-12-17
 
 ## System-level root cause (2026-12-10)
 
@@ -15,7 +15,7 @@ Between 2026-12-03 and 2026-12-10 the DEV→TEST chain stopped repeatedly. Each 
 
 | Weakness | What it caused | Owner |
 | --- | --- | --- |
-| **Failures do not return to a working state.** A refused supervisor upgrade restores the files but leaves the supervisor stopped. A rebooted guest does not start its channel. | Repeated manual repair of DEV; DEV down after the reboot | #6784 (boot), #6785 (upgrade) |
+| **Failures do not return to a working state.** A refused supervisor upgrade restores the files but leaves the supervisor stopped. A rebooted guest did not start its channel (repaired on DEV and TEST 2026-12-17). | Repeated manual repair of DEV; DEV down after the reboot | #6784 (boot), #6785 (upgrade) |
 | **Monitoring does not tell the truth.** A monitor that is already red hides new failures; a full storage pool and a crashed kernel raised no alert. | PROD backups failed for 40 days unseen; storage filled and paused every guest; a kernel crash went unseen for hours | #6786 (backups), #6736 (storage), #6787 (kernel) |
 | **Shared assumptions change without checking who depends on them.** The Mac's network address changed, but the SSH key is accepted only from listed addresses. | PROD backups and the UI links stopped on 2026-11-01 | repaired 2026-12-10; rule in [Network access](#network-access) |
 | **The live host is the first real test.** No test performs a supervisor upgrade against a freshly started process. | Three upgrade defects (#6755, #6778, #6782) were found one at a time on DEV | #6785 |
@@ -24,7 +24,7 @@ Not established: why the DEV kernel crashed. TARS reported no disk, memory or I/
 
 ## Order of repair
 
-1. #6784, boot recovery. Until it is proven on TEST, do not promote PROD to a source that includes `docker-compose.bws.yml`: PROD would stop starting by itself after a reboot.
+1. #6784, boot recovery: proven on DEV and TEST 2026-12-17. The boot start covers only those two channels. Until PROD has a proven boot start of its own, do not promote PROD to a source that includes `docker-compose.bws.yml`: PROD would stop starting by itself after a reboot.
 2. #6785 and #6786.
 3. #6736.
 4. #6787, only after #6784: automatic reboots are unsafe before the channels can start by themselves.
@@ -47,9 +47,10 @@ Check from the bottom up. A fault low in the list explains everything above it.
 
 - **DEV and TEST** start their last committed deployment through `yggdrasil-channel-boot-<channel>.service`. It asks the deploy supervisor to restore the database password under `/run` and start the existing containers. It never pulls, migrates or selects an image. The first committed deploy from a source that contains it installs the unit; until then the next ordinary deploy must start the channel.
 - The start is **refused, with an alert**, when the deploy journal is pending, or the containers do not all run the image of the last committed deployment. After a failed deployment the last committed one is started only if every failure since then is proven to have ended before migration; otherwise the reason is `failed_deployment_reached_migration` or `failed_deployment_stage_unproven`. Failures recorded before this rule existed have no stage, so they count as unproven. So does a deployment with an unknown outcome, until a later one is committed. A held channel lock, an unhealthy service or an unexpected error is retried for 15 minutes first. An unexpected error names its phase: `reservation_failed`, `journal_failed`, `census_failed`, `secret_read_failed`, `password_write_failed`, `container_start_failed` or `health_failed`. Read the reason with `journalctl -t yggdrasil-channel-boot`; resolve the deployment, not the symptom. Do not create the password file by hand.
-- The first real reboot of DEV (2026-12-14) did **not** start the channel: its last deployment had failed, and the reservation hid that reason as `start_failed`. A real reboot of DEV and then TEST has **not** yet proven this (#6784). Do not promote PROD to a source with the BWS overlay before TEST has.
+- The first real reboot of DEV (2026-12-14) did **not** start the channel: its last deployment had failed, and the reservation hid that reason as `start_failed`. After the repair, real reboots on 2026-12-17 of DEV and then TEST proved the start: every service was healthy within 41 and 60 seconds, in the same containers and with no deploy (#6784). The refusal and its alert are proven only by tests, not by a real reboot.
 - **TEST** is also not set to start with the host (`onboot: 0`).
-- **PROD** still has `restart: unless-stopped`.
+- **DEV remote MCP** does not start at boot. Restore it by hand: a deploy only carries over remote services that are already running.
+- **PROD** still has `restart: unless-stopped` and no boot unit. A source with the BWS overlay sets `restart: 'no'`, so promoting it would leave PROD down after a reboot. Do not do that before PROD has a proven boot start.
 - If the boot start is refused, or the installed supervisor has no channel boot, the channel stays down until a **new** main candidate is deployed; the controller does not replay a failed one. Before a planned reboot, check that such a candidate is ready.
 
 ## Guest capacity
