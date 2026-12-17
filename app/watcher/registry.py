@@ -2542,17 +2542,18 @@ def _run_spec_tick(
         "continuation_reason": state.continuation_reason,
         "observation_identity": state.observation_identity,
     }
-    changed_entries, scanned_paths = _collect_changed_entries(
-        cfg,
-        spec,
-        state,
-        summary,
-        scan_roots=scan_roots,
-        states=active_states,
-        handled_settings_sources=handled_settings_sources,
-        settings_source_reload_results=settings_source_reload_results,
-        observation_only=observation_only,
-    )
+    with state.reading_observations():
+        changed_entries, scanned_paths = _collect_changed_entries(
+            cfg,
+            spec,
+            state,
+            summary,
+            scan_roots=scan_roots,
+            states=active_states,
+            handled_settings_sources=handled_settings_sources,
+            settings_source_reload_results=settings_source_reload_results,
+            observation_only=observation_only,
+        )
     if (state.scan_generation_had_error and not state.scan_in_progress
         and state.throttle_priority is not None
         and state.throttle_priority_generation != state.scan_generation):

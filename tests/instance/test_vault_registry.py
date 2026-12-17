@@ -139,3 +139,43 @@ def test_persisted_registry_rejects_canonical_and_physical_identity_collisions(t
     monkeypatch.setattr(registry_module, "resolve_filesystem_root_identity", same_inode)
     with pytest.raises(RegistryError, match="no unambiguous last-good snapshot"):
         physical_store.load()
+
+
+def test_unchanged_registry_text_is_parsed_once(tmp_path, monkeypatch) -> None:
+    """Idle worker and watcher ticks reread an unchanged registry constantly (#6811)."""
+
+    store = VaultRegistryStore(tmp_path / "instance-state" / "vault-registry.md")
+
+    def _registration(binding: str) -> VaultRegistration:
+        return VaultRegistration(
+            vault_binding_id=binding,
+            ref=f"path:/vault/{binding}",
+            path=f"/vault/{binding}",
+            vault_id=f"logical-{binding}",
+            local_instance_id=f"clone-{binding}",
+        )
+
+    store.register(_registration("binding-a"), _capability=STORAGE_MUTATION_CAPABILITY)
+    parses: list[str] = []
+    original = registry_module.yaml.safe_load
+
+    def _counting(block: str) -> object:
+        parses.append(block)
+        return original(block)
+
+    registry_module._parse_frontmatter_block.cache_clear()
+    monkeypatch.setattr(registry_module.yaml, "safe_load", _counting)
+
+    first = store.load()
+    assert store.load() == first
+    assert len(parses) == 1
+
+    # A caller that changes its parsed mapping must not change the next reader's.
+    document = registry_module._read_document(store.path)
+    document.frontmatter.clear()
+    assert store.load() == first
+
+    # Another process writes the file: the next load sees the new text.
+    store.register(_registration("binding-b"), _capability=STORAGE_MUTATION_CAPABILITY)
+    assert set(store.load().registrations) == {"binding-a", "binding-b"}
+    assert len(parses) == 2
