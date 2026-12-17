@@ -1245,6 +1245,31 @@ class DeployJournal:
             self._retain_source_failure_receipt(previous, receipt)
         self._persist(receipt)
 
+    def record_deploy_failure(self, operation_id: str, stage: str, step: str) -> None:
+        """Retain the fixed stage and class of one failed activation (#6784).
+
+        This is a file of its own: an older supervisor refuses a receipt with an
+        unknown field, and a compensated source install may restore one.
+        """
+        if any(type(value) is not str or re.fullmatch(r'[a-z_]{1,64}', value) is None
+               for value in (stage, step)):
+            raise PostgresDeployError()
+        self._store_exact_json(
+            self._operation_name(operation_id, 'deploy-failure'),
+            {'operation_id': operation_id, 'channel': self.channel, 'stage': stage, 'class': step},
+            limit=1024,
+        )
+
+    def deploy_failure(self, operation_id: str) -> tuple[str, str] | None:
+        stored = self._read_json(self._operation_name(operation_id, 'deploy-failure'), limit=1024)
+        if stored is None:
+            return None
+        if (set(stored) != {'operation_id', 'channel', 'stage', 'class'}
+                or stored['operation_id'] != operation_id or stored['channel'] != self.channel
+                or type(stored['stage']) is not str or type(stored['class']) is not str):
+            raise PostgresDeployError()
+        return stored['stage'], stored['class']
+
     def _retain_source_failure_receipt(
         self, previous: DeployReceipt, updated: DeployReceipt,
     ) -> None:

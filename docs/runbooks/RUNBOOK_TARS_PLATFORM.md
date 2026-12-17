@@ -46,11 +46,11 @@ Check from the bottom up. A fault low in the list explains everything above it.
 ## After a reboot
 
 - **DEV and TEST** start their last committed deployment through `yggdrasil-channel-boot-<channel>.service`. It asks the deploy supervisor to restore the database password under `/run` and start the existing containers. It never pulls, migrates or selects an image. The first committed deploy from a source that contains it installs the unit; until then the next ordinary deploy must start the channel.
-- The start is **refused, with an alert**, when the deploy journal is pending, the last deployment failed, or the containers do not run a committed image. A held channel lock or an unhealthy service is retried for 15 minutes first. Read the reason with `journalctl -t yggdrasil-channel-boot`; resolve the deployment, not the symptom. Do not create the password file by hand.
-- A real reboot of DEV and then TEST has **not** yet proven this (#6784). Do not promote PROD to a source with the BWS overlay before TEST has.
+- The start is **refused, with an alert**, when the deploy journal is pending, or the containers do not all run the image of the last committed deployment. After a failed deployment the last committed one is started only if every failure since then is proven to have ended before migration; otherwise the reason is `failed_deployment_reached_migration` or `failed_deployment_stage_unproven`. Failures recorded before this rule existed have no stage, so they count as unproven. So does a deployment with an unknown outcome, until a later one is committed. A held channel lock, an unhealthy service or an unexpected error is retried for 15 minutes first. An unexpected error names its phase: `reservation_failed`, `journal_failed`, `census_failed`, `secret_read_failed`, `password_write_failed`, `container_start_failed` or `health_failed`. Read the reason with `journalctl -t yggdrasil-channel-boot`; resolve the deployment, not the symptom. Do not create the password file by hand.
+- The first real reboot of DEV (2026-12-14) did **not** start the channel: its last deployment had failed, and the reservation hid that reason as `start_failed`. A real reboot of DEV and then TEST has **not** yet proven this (#6784). Do not promote PROD to a source with the BWS overlay before TEST has.
 - **TEST** is also not set to start with the host (`onboot: 0`).
 - **PROD** still has `restart: unless-stopped`.
-- If the last deployment failed, or the installed supervisor has no channel boot, the channel stays down until a **new** main candidate is deployed; the controller does not replay a failed one. Before a planned reboot, check that such a candidate is ready.
+- If the boot start is refused, or the installed supervisor has no channel boot, the channel stays down until a **new** main candidate is deployed; the controller does not replay a failed one. Before a planned reboot, check that such a candidate is ready.
 
 ## Guest capacity
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import nullcontext
+import os
 from types import SimpleNamespace
 import threading
 from uuid import uuid4
@@ -30,11 +31,15 @@ class _Journal:
         self.directory, self.terminal = directory, terminal
         self.operation_id = str(uuid4())
         self.plans = {self.operation_id: _plan()}
-        self.retained = {}
-        for revision, result in retained:
+        self.retained, self.failures = {}, {}
+        # Oldest first, each with a distinct completion time.
+        for age, (revision, result, *failure) in enumerate(retained):
             operation_id = str(uuid4())
             self.plans[operation_id], self.retained[operation_id] = _plan(revision), result
-            (directory / f'{operation_id}.receipt.json').write_text('{}')
+            self.failures[operation_id] = failure[0] if failure else None
+            path = directory / f'{operation_id}.receipt.json'
+            path.write_text('{}')
+            os.utime(path, (1000 + age, 1000 + age))
 
     def read(self, *, historical=False):
         assert historical
@@ -44,6 +49,9 @@ class _Journal:
 
     def operation_receipt(self, operation_id):
         return SimpleNamespace(terminal_result=self.retained[operation_id])
+
+    def deploy_failure(self, operation_id):
+        return self.failures.get(operation_id)
 
     def operation_request(self, operation_id):
         return ({}, self.plans[operation_id])
@@ -69,7 +77,10 @@ class _Effects:
     def containers(self):
         return [dict(row) for row in self.rows]
 
-    def materialize_password(self):
+    def read_password(self):
+        return 'synthetic'
+
+    def write_password(self, _password):
         self.events.append('password')
 
     def start(self, container_id):
@@ -82,14 +93,14 @@ class _Effects:
         self.events.append('alert ' + reason)
 
 
-def _boot(effects):
+def _boot(effects, reservation=nullcontext):
     clock = [0.0]
 
     def sleep(seconds):
         clock[0] += seconds
 
     operation = channel_boot.ChannelBoot(
-        effects, str(uuid4()), nullcontext, monotonic=lambda: clock[0], sleep=sleep,
+        effects, str(uuid4()), reservation, monotonic=lambda: clock[0], sleep=sleep,
     )
     operation.run()
     return operation.result()['channel_boot']
@@ -113,7 +124,7 @@ def test_already_running_channel_is_left_untouched(tmp_path):
 
 
 @pytest.mark.parametrize(('terminal', 'reason'), [
-    (None, 'deployment_pending'), ('failed', 'deployment_not_committed'), ('absent', 'no_deployment'),
+    (None, 'deployment_pending'), ('failed', 'failed_deployment_stage_unproven'), ('absent', 'no_deployment'),
     ('aborted', 'deployment_not_committed'),
 ])
 def test_pending_journal_refuses_boot_start(tmp_path, terminal, reason):
@@ -136,6 +147,183 @@ def test_aborted_attempt_never_starts_an_uncommitted_image(tmp_path, retained):
 
     assert _boot(effects)['status'] == 'refused'
     assert not any(event.startswith('start') for event in effects.events)
+
+
+def _failed_after_commit(tmp_path, failure, *, earlier=(), **options):
+    effects = _Effects(tmp_path, 'failed', retained=((REVISION, 'committed'), *earlier), **options)
+    journal = effects.journal()
+    journal.failures[journal.operation_id] = failure
+    return effects
+
+
+@pytest.mark.parametrize('failure', [
+    ('preflight', 'command_failed'), ('image_pull', 'command_failed'),
+    ('instance_prepare', 'writer_inventory'),
+])
+def test_failure_before_migration_starts_the_last_committed_deployment(tmp_path, failure):
+    assert _boot(_failed_after_commit(tmp_path, failure)) == {'status': 'started'}
+
+
+@pytest.mark.parametrize(('failure', 'reason'), [
+    (None, 'failed_deployment_stage_unproven'),
+    (('unknown', 'command_failed'), 'failed_deployment_stage_unproven'),
+    # The wrapper uses this stage both before and after the migration.
+    (('source_projection', 'source_worker_failed'), 'failed_deployment_stage_unproven'),
+    (('instance_prepare', 'command_failed'), 'failed_deployment_stage_unproven'),
+    (('instance_prepare', 'principal_cutover'), 'failed_deployment_stage_unproven'),
+    (('migration_apply', 'command_failed'), 'failed_deployment_reached_migration'),
+    (('health', 'command_failed'), 'failed_deployment_reached_migration'),
+])
+def test_failure_not_proven_before_migration_stays_down(tmp_path, failure, reason):
+    effects = _failed_after_commit(tmp_path, failure)
+
+    assert _boot(effects) == {'status': 'refused', 'reason': reason}
+    assert effects.events == ['alert ' + reason]
+
+
+@pytest.mark.parametrize('terminal', ['failed', 'aborted'])
+def test_an_earlier_failure_after_the_commit_also_blocks(tmp_path, terminal):
+    effects = _Effects(tmp_path, terminal, retained=(
+        (REVISION, 'committed'), (OTHER, 'failed', ('migration_apply', 'command_failed'))))
+    journal = effects.journal()
+    journal.failures[journal.operation_id] = ('preflight', 'command_failed')
+
+    assert _boot(effects) == {'status': 'refused', 'reason': 'failed_deployment_reached_migration'}
+
+
+def test_a_failure_older_than_the_commit_does_not_block(tmp_path):
+    effects = _Effects(tmp_path, 'aborted', retained=((OTHER, 'failed'), (REVISION, 'committed')))
+
+    assert _boot(effects) == {'status': 'started'}
+
+
+def test_an_unknown_deployment_after_the_commit_blocks_until_the_next_commit(tmp_path):
+    """The real journal keeps a fenced deployment as a tombstone, without a receipt."""
+    from app.ops.postgres_deploy import DeployJournal
+
+    directory = tmp_path / 'journal'
+    directory.mkdir(mode=0o700)
+    journal = DeployJournal(directory, 'dev')
+    clock = iter(range(1, 1000))
+
+    def age():
+        # Only the order matters; keep it independent of the clock resolution.
+        for path in sorted(directory.iterdir(), key=lambda path: path.stat().st_mtime_ns):
+            if path.name not in aged:
+                aged.add(path.name)
+                stamp = next(clock)
+                os.utime(path, (stamp, stamp))
+
+    aged = set()
+
+    def deploy(revision, *stages):
+        operation_id, plan = str(uuid4()), DeployPlan('dev', revision, ('db', 'api'), ('postgres-db', 'postgres-api'))
+        journal.bind_request(operation_id, plan, False, create=True)
+        for stage in ('prepared', 'preflighted', *stages):
+            journal.write(operation_id, stage)
+        age()
+        return operation_id, plan
+
+    deploy(REVISION, 'materialized', 'activating', 'committed')
+    unknown, plan = deploy(OTHER, 'materialized', 'activating')
+    journal.fence_unknown(unknown, plan, channel_lock_identity=(1, 2, 3))
+    age()
+    deploy('c' * 40, 'aborted')
+    with pytest.raises(channel_boot.ChannelBootRefused) as refused:
+        channel_boot.committed_plans(journal)
+    assert refused.value.reason == 'failed_deployment_stage_unproven'
+
+    deploy('d' * 40, 'materialized', 'activating', 'committed')
+    deploy('e' * 40, 'aborted')
+    assert [plan.revision for plan in channel_boot.committed_plans(journal)] == ['d' * 40]
+
+
+def test_mixed_images_refuse_after_a_harmless_failure(tmp_path):
+    effects = _failed_after_commit(tmp_path, ('preflight', 'command_failed'))
+    next(row for row in effects.rows if row['service'] == 'worker')['image'] = f'ghcr.io/x/pkm-app:{OTHER}'
+
+    assert _boot(effects) == {'status': 'refused', 'reason': 'container_image_not_committed'}
+
+
+@pytest.fixture
+def real_reservation(tmp_path, monkeypatch):
+    """The admission context the supervisor uses, on private test state."""
+    from app.ops import bws_installation_admission as admission
+
+    directory = tmp_path.resolve() / 'convergence'
+    directory.mkdir(mode=0o700)
+    monkeypatch.setattr(admission, '_RUNTIME_DIRECTORY', directory)
+    monkeypatch.setattr(admission, '_RECEIPT_DIRECTORY', directory)
+    monkeypatch.setattr(admission, '_OWNER_UID', os.geteuid())
+    monkeypatch.setattr(admission, '_OWNER_GID', directory.stat().st_gid)
+
+    def open_directory(path):
+        # Only the root-owned ancestor walk is replaced; the context is real.
+        descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        return descriptor, os.fstat(descriptor)
+
+    monkeypatch.setattr(admission, '_open_directory', open_directory)
+    return lambda: admission.shared_caller_reservation('dev')
+
+
+def test_refusal_keeps_its_reason_through_the_real_reservation(tmp_path, real_reservation):
+    effects = _Effects(tmp_path, None)
+    attempts = []
+    journal = effects.journal
+    effects.journal = lambda: attempts.append(1) or journal()
+
+    assert _boot(effects, real_reservation) == {'status': 'refused', 'reason': 'deployment_pending'}
+    # A refusal ends the boot at once instead of retrying for 15 minutes.
+    assert len(attempts) == 1
+
+
+def test_unavailable_reason_survives_the_real_reservation(tmp_path, real_reservation):
+    assert _boot(_Effects(tmp_path, lock=True), real_reservation)['reason'] == 'channel_lock_held'
+
+
+def test_committed_channel_starts_through_the_real_reservation(tmp_path, real_reservation):
+    assert _boot(_Effects(tmp_path), real_reservation) == {'status': 'started'}
+
+
+@pytest.mark.parametrize(('effect', 'reason'), [
+    ('journal', 'journal_failed'), ('containers', 'census_failed'),
+    ('read_password', 'secret_read_failed'), ('write_password', 'password_write_failed'),
+    ('start', 'container_start_failed'),
+])
+def test_unexpected_error_names_its_phase(tmp_path, real_reservation, effect, reason):
+    effects = _Effects(tmp_path)
+
+    def broken(*_args):
+        raise RuntimeError('secret-canary')
+
+    setattr(effects, effect, broken)
+    assert _boot(effects, real_reservation) == {'status': 'refused', 'reason': reason}
+
+
+def test_refused_reservation_names_its_phase(tmp_path):
+    def refused():
+        raise RuntimeError('synthetic')
+
+    assert _boot(_Effects(tmp_path), refused) == {'status': 'refused', 'reason': 'reservation_failed'}
+
+
+def test_failed_deploy_retains_its_fixed_stage(tmp_path, monkeypatch):
+    from app.ops.postgres_deploy import DeployJournal
+
+    directory = tmp_path / 'journal'
+    directory.mkdir(mode=0o700)
+    journal, operation_id = DeployJournal(directory, 'dev'), str(uuid4())
+    monkeypatch.setattr(linux, '_emit_native_diagnostic', lambda _payload: None)
+    monkeypatch.setattr(linux.subprocess, 'run', lambda *_a, **_k: SimpleNamespace(
+        returncode=1, stdout='', stderr='secret-canary\nYGGDRASIL_DEPLOY_FAILURE_STAGE=image_pull\n'))
+
+    with pytest.raises(PostgresDeployError):
+        linux._command(['x'], deploy_diagnostics=True, retain_deploy_failure=(
+            lambda stage, step: journal.record_deploy_failure(operation_id, stage, step)))
+
+    assert journal.deploy_failure(operation_id) == ('image_pull', 'command_failed')
+    assert journal.deploy_failure(str(uuid4())) is None
+    assert 'secret-canary' not in ''.join(path.read_text() for path in directory.iterdir())
 
 
 def test_container_of_another_revision_refuses(tmp_path):

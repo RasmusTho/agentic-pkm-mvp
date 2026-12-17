@@ -14,9 +14,10 @@ import sys
 import tempfile
 import threading
 import time
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 from urllib.parse import urlsplit
 import urllib.request
+from contextlib import contextmanager
 from uuid import UUID, uuid4
 
 from app.ops.host_secret_bootstrap import _resolve_bws_consumer_values
@@ -36,6 +37,24 @@ _POLL_SECONDS = 2.0
 _JOIN_SECONDS = 25.0
 _CLIENT_DEADLINE_SECONDS = 1500.0
 _UNIT_DIRECTORY = Path('/etc/systemd/system')
+# A failed deployment leaves the previous one startable only when it provably
+# ended before it could change durable state. `source_projection` is absent: the
+# deploy wrapper uses that name both before and after the migration.
+_STAGES_BEFORE_MIGRATION = frozenset({
+    'preflight', 'runtime_identity', 'model_access', 'migration_inventory', 'migration_ack',
+    'runtime_prepare', 'pin_write', 'image_pull', 'scalar_retirement',
+})
+# `instance_prepare` ends with authority cutovers, so only its earlier steps count.
+_INSTANCE_STEPS_BEFORE_CUTOVER = frozenset({
+    'configuration', 'owner_inventory', 'instance_state_init', 'controller_identity',
+    'deployment_begin', 'fence_config', 'fence_plan', 'writer_stop', 'db_session_fence',
+    'writer_inventory', 'quiescence_delivery', 'deployment_prove', 'owner_inventory_recheck',
+    'remote_mcp_retire_failed',
+})
+_STAGES_FROM_MIGRATION = frozenset({
+    'migration_apply', 'service_recreate', 'scalar_runtime', 'embedding_configuration', 'health',
+    'version', 'fleet_fitness', 'ui_smoke', 'capture_watch', 'remote_mcp_restore', 'receipt',
+})
 _INSPECT_FORMAT = (
     '{"id":{{json .Id}},"image":{{json .Config.Image}},'
     '"service":{{json (index .Config.Labels "com.docker.compose.service")}},'
@@ -61,11 +80,63 @@ class ChannelBootUnavailable(PostgresDeployError):
         self.reason = reason
 
 
-def committed_plans(journal: Any) -> list[DeployPlan]:
-    """Return the deployments whose containers may be started.
+@contextmanager
+def _phase(name: str) -> Iterator[None]:
+    """Give an unexpected error the fixed name of the phase it ended."""
+    try:
+        yield
+    except (ChannelBootRefused, ChannelBootUnavailable):
+        raise
+    except Exception:
+        raise ChannelBootUnavailable(name + '_failed') from None
 
-    An aborted attempt ended before its effects, so the deployment it did not
-    replace still stands; any retained committed plan is then a candidate.
+
+def _require_ended_before_migration(failure: tuple[str, str] | None) -> None:
+    stage, step = failure if failure is not None else ('unknown', 'unknown')
+    if stage in _STAGES_BEFORE_MIGRATION or (
+            stage == 'instance_prepare' and step in _INSTANCE_STEPS_BEFORE_CUTOVER):
+        return
+    if stage in _STAGES_FROM_MIGRATION:
+        raise ChannelBootRefused('failed_deployment_reached_migration')
+    raise ChannelBootRefused('failed_deployment_stage_unproven')
+
+
+def _last_committed(journal: Any) -> list[str]:
+    """Return the last committed deployment if every later failure was harmless.
+
+    A later failure also counts when it is not the newest attempt: an earlier one
+    may have migrated the database that these containers would use.
+    """
+    attempts = []
+    for path in journal.directory.glob('*.receipt.json'):
+        operation_id = path.name.removesuffix('.receipt.json')
+        try:
+            if str(UUID(operation_id)) != operation_id:
+                continue
+        except ValueError:
+            continue
+        retained = journal.operation_receipt(operation_id)
+        request = journal.operation_request(operation_id)
+        if retained is not None and request is not None and isinstance(request[1], DeployPlan):
+            attempts.append((path.stat().st_mtime_ns, operation_id, retained.terminal_result))
+    committed = max((item for item in attempts if item[2] == 'committed'), default=None)
+    if committed is None:
+        raise ChannelBootRefused('deployment_not_committed')
+    for finished, operation_id, result in attempts:
+        if result == 'failed' and finished >= committed[0]:
+            _require_ended_before_migration(journal.deploy_failure(operation_id))
+    # An attempt fenced as unknown has a tombstone and no receipt. Where it ended
+    # is not known, so only a later commit makes it harmless.
+    if any(path.stat().st_mtime_ns >= committed[0] for path in journal.directory.glob('*.unknown.json')):
+        raise ChannelBootRefused('failed_deployment_stage_unproven')
+    return [committed[1]]
+
+
+def committed_plans(journal: Any) -> list[DeployPlan]:
+    """Return the deployment whose containers may be started.
+
+    An aborted attempt ended before its effects. A failed one may have migrated
+    the database, so it must be proven to have ended before that.
     """
     receipt = journal.read(historical=True)
     if receipt is None:
@@ -74,18 +145,10 @@ def committed_plans(journal: Any) -> list[DeployPlan]:
         raise ChannelBootRefused('deployment_pending')
     if receipt.terminal_result == 'committed':
         operation_ids = [receipt.operation_id]
-    elif receipt.terminal_result == 'aborted':
-        operation_ids = []
-        for path in sorted(journal.directory.glob('*.receipt.json')):
-            operation_id = path.name.removesuffix('.receipt.json')
-            try:
-                if str(UUID(operation_id)) != operation_id:
-                    continue
-            except ValueError:
-                continue
-            retained = journal.operation_receipt(operation_id)
-            if retained is not None and retained.terminal_result == 'committed':
-                operation_ids.append(operation_id)
+    elif receipt.terminal_result in {'aborted', 'failed'}:
+        if receipt.terminal_result == 'failed':
+            _require_ended_before_migration(journal.deploy_failure(receipt.operation_id))
+        operation_ids = _last_committed(journal)
     else:
         raise ChannelBootRefused('deployment_not_committed')
     plans = []
@@ -133,11 +196,13 @@ class ChannelBootEffects:
                              _INSPECT_FORMAT, *listed], timeout=30)
         return [row for row in map(json.loads, rows.splitlines()) if row['oneoff'] != 'True']
 
-    def materialize_password(self) -> None:
-        values = _resolve_bws_consumer_values(
+    def read_password(self) -> str:
+        return _resolve_bws_consumer_values(
             self.config.channel, 'postgres-db', load_host_secret_contract(), self.config.reader(),
-        )
-        self.source.materialize(values['postgres.password'])
+        )['postgres.password']
+
+    def write_password(self, password: str) -> None:
+        self.source.materialize(password)
 
     def start(self, container_id: str) -> None:
         self.command(['docker', 'start', container_id], timeout=120)
@@ -218,14 +283,23 @@ def start_committed(effects: Any, *, monotonic: Callable[[], float] = time.monot
     """One idempotent attempt to bring the committed deployment back."""
     if effects.lock_present():
         raise ChannelBootUnavailable('channel_lock_held')
-    selected = _select(effects.containers(), committed_plans(effects.journal()))
-    effects.materialize_password()
+    with _phase('journal'):
+        plans = committed_plans(effects.journal())
+    with _phase('census'):
+        selected = _select(effects.containers(), plans)
+    with _phase('secret_read'):
+        password = effects.read_password()
+    with _phase('password_write'):
+        effects.write_password(password)
+    del password
     for group in (('db',), tuple(name for name in selected if name != 'db')):
         for name in group:
             if selected[name]['state'] != 'running':
-                effects.start(selected[name]['id'])
-        _await_healthy(effects, {selected[name]['id'] for name in group if name in REQUIRED_SERVICES},
-                       monotonic, sleep)
+                with _phase('container_start'):
+                    effects.start(selected[name]['id'])
+        with _phase('health'):
+            _await_healthy(effects, {selected[name]['id'] for name in group if name in REQUIRED_SERVICES},
+                           monotonic, sleep)
 
 
 class ChannelBoot:
@@ -240,13 +314,28 @@ class ChannelBoot:
         self.reason: str | None = None
         self.thread = threading.Thread(target=self.run, daemon=True)
 
+    def _attempt(self) -> None:
+        """Run one attempt without letting the reservation rename its outcome.
+
+        The admission context replaces every exception that crosses it with its
+        own value-free refusal. The outcome is therefore carried out by hand.
+        """
+        outcome: Exception | None = None
+        with _phase('reservation'):
+            with self.reservation():
+                try:
+                    start_committed(self.effects, monotonic=self._monotonic, sleep=self._sleep)
+                except Exception as exc:
+                    outcome = exc
+        if outcome is not None:
+            raise outcome
+
     def run(self) -> None:
         try:
             deadline = self._monotonic() + _ATTEMPT_DEADLINE_SECONDS
             while True:
                 try:
-                    with self.reservation():
-                        start_committed(self.effects, monotonic=self._monotonic, sleep=self._sleep)
+                    self._attempt()
                     self.reason = None
                     return
                 except ChannelBootRefused as exc:
