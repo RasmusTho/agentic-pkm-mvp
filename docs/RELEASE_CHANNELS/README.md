@@ -340,6 +340,11 @@ Source adoption supersedes ADR-0040 §1–§2. It does not move an existing ref,
 install tooling, produce a functional receipt or claim a physical cutover. Fresh live readback and
 the operator gates below remain necessary for any actual promotion.
 
+On 2026-12-17 (#6836) the `stable` line of 2026-06-14 (`e2892b18f`, the v6.1 Wave 1 promotion and its
+rollback) was merged into `main` with a merge commit. The merge changed no file; it made that `stable`
+commit an ancestor of `main`, which candidate admission requires. `stable` itself did not move. Such a
+reconciliation must be merged with a merge commit, because a squash or rebase drops the ancestry.
+
 **Reproducibility invariant.** A checkout must remain reconstructible from committed Git state,
 with a clean working tree. `prod_ref_fitness.py` retains that read-only guard, now defaulting to
 `stable`. This checkout fitness result does not qualify generated M or replace pinned C/D evidence:
