@@ -143,16 +143,15 @@ class RegistryObservationStore:
             reader, self._reader = self._reader, None
             reader.close()
 
-    def _read_one(self, sql: str, parameters: tuple[str, ...] = ()) -> Any:
-        if self._reader is not None:
-            return self._reader.execute(sql, parameters).fetchone()
-        with self._connect() as connection:
-            return connection.execute(sql, parameters).fetchone()
+    def _read_connection(self) -> sqlite3.Connection:
+        return self._reader if self._reader is not None else self._connect()
 
     def get(self, rel_path: str) -> dict[str, Any] | None:
-        row = self._read_one(
-            "SELECT entry_json FROM file_observations WHERE path = ?", (rel_path,)
-        )
+        with self._read_connection() as connection:
+            row = connection.execute(
+                "SELECT entry_json FROM file_observations WHERE path = ?",
+                (rel_path,),
+            ).fetchone()
         if row is None:
             return None
         try:
@@ -167,7 +166,10 @@ class RegistryObservationStore:
         return {str(row[0]) for row in rows}
 
     def active_identity(self) -> str | None:
-        row = self._read_one("SELECT value FROM observation_metadata WHERE key = 'identity'")
+        with self._read_connection() as connection:
+            row = connection.execute(
+                "SELECT value FROM observation_metadata WHERE key = 'identity'"
+            ).fetchone()
         if row is None or not row[0]:
             return None
         return str(row[0])
