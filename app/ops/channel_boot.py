@@ -1,4 +1,4 @@
-"""Start the last committed DEV/TEST deployment after a guest reboot (#6784).
+"""Start the last committed deployment after a guest reboot (#6784).
 
 This is not a deploy path. It never pulls, migrates, recreates a container or
 selects an image. It restores the tmpfs database password and starts the
@@ -24,7 +24,8 @@ from app.ops.host_secret_bootstrap import _resolve_bws_consumer_values
 from app.ops.host_secret_contract import load_host_secret_contract
 from app.ops.postgres_deploy import DeployPlan, PostgresDeployError
 
-CHANNELS = frozenset({'dev', 'test'})
+# PROD gets the unit with its first committed deploy from a source that has it.
+CHANNELS = frozenset({'dev', 'test', 'prod'})
 REQUIRED_SERVICES = ('db', 'api', 'worker', 'watcher')
 # Started when the committed deployment created them; never required.
 OPTIONAL_SERVICES = ('heimdal-capture-watch', 'companion-ui', 'ollama')
