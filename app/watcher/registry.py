@@ -1516,6 +1516,22 @@ def _begin_or_resume_scan(
     state.continuation_reason = None
 
 
+# Entry names, entry paths and the (device, inode) identity of a validated directory.
+DirectoryCache = dict[str, tuple[list[str], list[Path], tuple[int, int]]]
+
+
+def _directory_identity(directory: Path) -> tuple[int, int] | None:
+    """(device, inode) of a real directory; ``None`` for a symlink, non-directory or error."""
+
+    try:
+        status = directory.lstat()
+    except OSError:
+        return None
+    if not stat_module.S_ISDIR(status.st_mode):
+        return None
+    return status.st_dev, status.st_ino
+
+
 def _next_incremental_markdown(
     *,
     vault_root: Path,
@@ -1524,7 +1540,7 @@ def _next_incremental_markdown(
     state: WatcherState,
     summary: dict[str, object],
     deadline: float,
-    directory_cache: dict[str, tuple[list[str], list[Path]]],
+    directory_cache: DirectoryCache,
     configured_system_dir: Path | str | None = None,
 ) -> tuple[tuple[Path, float, Path] | None, bool]:
     """Advance the durable DFS cursor and return one eligible markdown file.
@@ -1532,6 +1548,11 @@ def _next_incremental_markdown(
     ``bool`` is true only when every configured root drained. Cursor progress is
     recorded before descending/yielding, so a restart resumes after the last
     directory entry rather than replaying the root prefix.
+
+    A directory is validated (companion, containment, nested-vault boundary) when
+    it enters ``directory_cache``. Later entries of the same directory recheck only
+    its identity, so an idle scan does not re-resolve the path chain per file
+    (#6811). A replaced directory has another identity and is validated again.
     """
 
     try:
@@ -1560,51 +1581,54 @@ def _next_incremental_markdown(
 
         frame = state.scan_stack[-1]
         directory = selected_real / frame["dir"]
-        # A retained pre-fix DFS checkpoint may resume inside companions.
-        # Advance that cursor without publishing its shared source UUID.
-        if is_companion_path(directory, selected_real, configured_system_dir=system_dir):
-            state.scan_stack.pop()
-            if not state.scan_stack:
-                state.scan_root_index += 1
-            continue
-        try:
-            resolved_directory = directory.resolve()
-            resolved_directory.relative_to(selected_real)
-            directory_stat = directory.lstat()
-        except (OSError, ValueError):
-            _record_scan_error(state)
-            state.scan_stack.pop()
-            continue
-        if stat_module.S_ISLNK(directory_stat.st_mode) or not stat_module.S_ISDIR(directory_stat.st_mode):
-            _record_scan_error(state)
-            state.scan_stack.pop()
-            continue
-        # The selected root is itself expected to carry this marker. Only a
-        # marker strictly below it is a nested-vault boundary; treating the
-        # root marker as nested would recreate the root frame forever in every
-        # production vault.
-        if resolved_directory != selected_real:
-            enclosing = nearest_enclosing_vault_root(
-                resolved_directory, search_root=selected_real
-            )
-            if enclosing is None:
+        cached = directory_cache.get(frame["dir"])
+        if cached is not None and _directory_identity(directory) != cached[2]:
+            directory_cache.pop(frame["dir"], None)
+            cached = None
+        if cached is None:
+            # A retained pre-fix DFS checkpoint may resume inside companions.
+            # Advance that cursor without publishing its shared source UUID.
+            if is_companion_path(directory, selected_real, configured_system_dir=system_dir):
+                state.scan_stack.pop()
+                if not state.scan_stack:
+                    state.scan_root_index += 1
+                continue
+            try:
+                resolved_directory = directory.resolve()
+                resolved_directory.relative_to(selected_real)
+            except (OSError, ValueError):
                 _record_scan_error(state)
                 state.scan_stack.pop()
                 continue
-            if enclosing != selected_real:
+            identity = _directory_identity(directory)
+            if identity is None:
+                _record_scan_error(state)
                 state.scan_stack.pop()
                 continue
-        cached = directory_cache.get(frame["dir"])
-        if cached is None:
+            # The selected root is itself expected to carry this marker. Only a
+            # marker strictly below it is a nested-vault boundary; treating the
+            # root marker as nested would recreate the root frame forever in every
+            # production vault.
+            if resolved_directory != selected_real:
+                enclosing = nearest_enclosing_vault_root(
+                    resolved_directory, search_root=selected_real
+                )
+                if enclosing is None:
+                    _record_scan_error(state)
+                    state.scan_stack.pop()
+                    continue
+                if enclosing != selected_real:
+                    state.scan_stack.pop()
+                    continue
             try:
                 entries = sorted(directory.iterdir(), key=lambda path: path.name)
             except OSError:
                 _record_scan_error(state)
                 state.scan_stack.pop()
                 continue
-            cached = ([entry.name for entry in entries], entries)
+            cached = ([entry.name for entry in entries], entries, identity)
             directory_cache[frame["dir"]] = cached
-        names, entries = cached
+        names, entries, _identity = cached
         candidate_index = bisect_right(names, frame.get("after", ""))
         if candidate_index >= len(entries):
             state.scan_stack.pop()
@@ -1653,16 +1677,20 @@ def _next_incremental_markdown(
             continue
         if is_conflict_artifact(candidate.name):
             continue
-        if is_companion_path(candidate, selected_real, configured_system_dir=system_dir):
+        # A regular file belongs to its validated directory, which is neither a
+        # companion directory nor outside the vault. Only a symlink can lead there.
+        if candidate_is_symlink and is_companion_path(
+            candidate, selected_real, configured_system_dir=system_dir
+        ):
             continue
         try:
             rel = candidate.relative_to(selected_real)
-            if candidate.is_symlink():
+            if candidate_is_symlink:
                 real = candidate.resolve()
                 real.relative_to(selected_real)
                 if nearest_enclosing_vault_root(real, search_root=selected_real) != selected_real:
                     continue
-            mtime = candidate.stat().st_mtime
+            mtime = candidate_stat.st_mtime
         except (OSError, ValueError):
             _record_scan_error(state)
             continue
@@ -1690,7 +1718,7 @@ def source_backed_registry_inventory(cfg: RegistryConfig) -> frozenset[Path]:
         state = WatcherState()
         roots = _normalized_scan_roots(root, registry_scan_roots(root, spec.scope_glob), state=state)
         _begin_or_resume_scan(state, vault_root=root, scan_roots=roots, scope_glob=spec.scope_glob)
-        cache: dict[str, tuple[list[str], list[Path]]] = {}
+        cache: DirectoryCache = {}
         while True:
             entry, complete = _next_incremental_markdown(
                 vault_root=root, scan_roots=roots, scope_glob=spec.scope_glob,
@@ -1729,7 +1757,7 @@ def source_backed_registry_observations(
         _begin_or_resume_scan(
             state, vault_root=root, scan_roots=roots, scope_glob=spec.scope_glob,
         )
-        cache: dict[str, tuple[list[str], list[Path]]] = {}
+        cache: DirectoryCache = {}
         while True:
             entry, complete = _next_incremental_markdown(
                 vault_root=root,
@@ -1835,7 +1863,7 @@ def _collect_changed_entries(
         preserve_generation_error=preflight_generation_error,
     )
     deadline = time.monotonic() + (cfg.max_elapsed_ms_per_tick / 1000.0)
-    directory_cache: dict[str, tuple[list[str], list[Path]]] = {}
+    directory_cache: DirectoryCache = {}
     # Bound configuration to this vault/tick, including resumed generations.
     # Refresh after a successful source reload; never cache it process-wide.
     system_dir = resolve_vault_system_dir_rel_or_default(cfg.vault_path)

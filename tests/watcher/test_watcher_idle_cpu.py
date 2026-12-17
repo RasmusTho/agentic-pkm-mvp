@@ -132,3 +132,90 @@ def test_many_binding_watcher_backs_off_while_idle(
     registry.run_registry_forever(config_path, max_ticks=7)
 
     assert sleeps == [2.0, 4.0, 8.0, 8.0, 1.0, 2.0]
+
+
+def _drain_scan(vault: Path, cache: registry.DirectoryCache, on_file: Any = None) -> set[str]:
+    state = registry.WatcherState()
+    roots = registry._normalized_scan_roots(vault, [vault], state=state)
+    registry._begin_or_resume_scan(state, vault_root=vault, scan_roots=roots, scope_glob="**/*.md")
+    seen: set[str] = set()
+    while True:
+        entry, complete = registry._next_incremental_markdown(
+            vault_root=vault,
+            scan_roots=roots,
+            scope_glob="**/*.md",
+            state=state,
+            summary={},
+            deadline=float("inf"),
+            directory_cache=cache,
+        )
+        if entry is not None:
+            seen.add(entry[0].as_posix())
+            if on_file is not None:
+                on_file(entry[0])
+        if complete:
+            return seen
+
+
+def test_idle_scan_resolves_directories_not_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    vault = (tmp_path / "vault").resolve()
+    initialize_test_vault(vault)
+    notes = vault / "notes"
+    notes.mkdir(parents=True, exist_ok=True)
+    for index in range(50):
+        (notes / f"n{index:02}.md").write_text("body\n", encoding="utf-8")
+    companions = vault / "_system" / "companions"
+    companions.mkdir(parents=True, exist_ok=True)
+    (companions / "c.md").write_text("companion\n", encoding="utf-8")
+    nested = vault / "nested"
+    (nested / "settings").mkdir(parents=True)
+    (nested / "settings" / "vault.md").write_text("marker\n", encoding="utf-8")
+    (nested / "inner.md").write_text("nested\n", encoding="utf-8")
+    outside = tmp_path / "outside.md"
+    outside.write_text("outside\n", encoding="utf-8")
+    (notes / "to-companion.md").symlink_to(companions / "c.md")
+    (notes / "to-nested.md").symlink_to(nested / "inner.md")
+    (notes / "to-outside.md").symlink_to(outside)
+    (notes / "to-note.md").symlink_to(notes / "n00.md")
+
+    checked: list[Path] = []
+    real_check = registry.is_companion_path
+
+    def _count(path: Path, *args: Any, **kwargs: Any) -> bool:
+        checked.append(path)
+        return real_check(path, *args, **kwargs)
+
+    monkeypatch.setattr(registry, "is_companion_path", _count)
+    cache: registry.DirectoryCache = {}
+
+    seen = {path for path in _drain_scan(vault, cache) if path.startswith(("notes/", "nested/", "_system/"))}
+
+    # Same boundary as before: only the symlink to an ordinary note is followed.
+    assert seen == {f"notes/n{index:02}.md" for index in range(50)} | {"notes/to-note.md"}
+    # The path chain is resolved per directory and per symlink, never per regular file.
+    assert not [path for path in checked if path.name.startswith("n") and path.suffix == ".md"]
+    assert checked.count(notes) == 1
+
+
+def test_directory_replaced_during_scan_is_validated_again(tmp_path: Path) -> None:
+    vault = (tmp_path / "vault").resolve()
+    initialize_test_vault(vault)
+    notes = vault / "notes"
+    notes.mkdir(parents=True, exist_ok=True)
+    for name in ("a.md", "b.md"):
+        (notes / name).write_text("body\n", encoding="utf-8")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "b.md").write_text("outside\n", encoding="utf-8")
+
+    def _swap(rel: Path) -> None:
+        if rel.as_posix() == "notes/a.md":
+            notes.rename(tmp_path / "moved")
+            notes.symlink_to(outside, target_is_directory=True)
+
+    seen = _drain_scan(vault, {}, on_file=_swap)
+
+    assert "notes/a.md" in seen
+    assert "notes/b.md" not in seen
