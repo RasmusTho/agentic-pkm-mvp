@@ -50,7 +50,7 @@ from app.ops.native_web_acceptance import NativeWebRefusal, WEB_PROFILE
 from app.ops.postgres_deploy import (
     AuthorityCutover, DeployJournal, DeployPlan, DeployReceipt, DeployWorker, PostgresDeployError,
     TestRecoveryRequest,
-    password_authenticate, vm_selected_values,
+    open_replaced_file, password_authenticate, vm_selected_values,
 )
 
 _ONE_SHOT_COMPOSE_SERVICES = frozenset({'instance-state-init', 'migrate'})
@@ -608,9 +608,8 @@ def inherited_worker_guard(channel: str, compose_command: str | None = None) -> 
 
 
 def _private_json(path: Path) -> dict[str, Any]:
-    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    descriptor, info = open_replaced_file(path)
     with os.fdopen(descriptor, 'r') as stream:
-        info = os.fstat(stream.fileno())
         if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0
             or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1 or info.st_size > 65536):
             raise PostgresDeployError()
@@ -692,9 +691,8 @@ def _atomic_private_json(path: Path, payload: dict[str, Any]) -> None:
 
 def _private_recovery_json(path: Path, runtime_uid: int) -> dict[str, Any]:
     """Read a recovery checkpoint across the root-to-runtime ownership handoff."""
-    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    descriptor, info = open_replaced_file(path)
     with os.fdopen(descriptor, 'r') as stream:
-        info = os.fstat(stream.fileno())
         if (not stat.S_ISREG(info.st_mode) or info.st_uid not in {0, runtime_uid}
             or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1 or info.st_size > 65536):
             raise PostgresDeployError()
