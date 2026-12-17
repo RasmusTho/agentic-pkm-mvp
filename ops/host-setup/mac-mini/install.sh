@@ -55,6 +55,8 @@ mkdir -p "$HOME/bin"
 install -m 0755 "$HERE/prod_backup_list.sh" "$HOME/bin/prod-backup-list.sh"
 install -m 0644 "$HERE/notification_channels.py" "$HOME/bin/notification_channels.py"
 install -m 0755 "$HERE/prod_backup_probe.py" "$HOME/bin/prod-backup-probe.py"
+# Called by the host-only ~/bin/prod-pgdump.sh after each good dump (#6786).
+install -m 0755 "$HERE/prod_vault_backup.sh" "$HOME/bin/prod-vault-backup.sh"
 
 BACKUP_PROBE_PLIST="$HOME/Library/LaunchAgents/com.yggdrasil.prod-backup-probe.plist"
 BACKUP_LIST_KEY="$HOME/.ssh/id_ed25519_prod_backup_list"

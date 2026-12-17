@@ -73,16 +73,30 @@ The UI tunnels store their route when installed. After an alias change, disable 
 
 ## Backups
 
-The nightly PROD database dump is the only backup observed. TARS has no VM backup job. The job and its watcher are described in `docs/OPERATIONS.md :: Prod backup watcher (stale or failed nightly dump)`.
+TARS has no VM backup job. The nightly job on the control Mac (`local.prod-pgdump`, 03:30 local time) copies PROD to the external disk `/Volumes/T7`. Each night it first dumps the database, then copies the vault and the instance state. If either step fails, the night's status is `FAIL`, and the backup watcher alerts. The job and its watcher are described in `docs/OPERATIONS.md :: Prod backup watcher (stale or failed nightly dump)`.
 
-After an outage, confirm that the status file says `OK` and that the newest dump lists its tables with `pg_restore -l`. A listing shows that the file is readable, not that a restore works; that proof belongs to #6786.
+Inventory of PROD data (2026-12-17):
+
+| Data on PROD | Size | Covered by | Can it be rebuilt? |
+| --- | --- | --- | --- |
+| Vault `Midgard` (`/srv/ygg-prod/vault`) | 117 files, 3.5 MB | Nightly archive in `T7/prod-vault-backups`, checked against a SHA-256 manifest from PROD; newest 14 kept | No. This is the user's own data. |
+| Database (`pkm-prod-db-1`) | 44 rows | Nightly dump in `T7/prod-db-backups`; newest 14 kept | Partly. Rows are derived or operational, but restore from the dump. |
+| Instance state (volume `pkm-prod_instance-state`) | 6 files (vault registry) | Same nightly archive as the vault, under `instance-state/` | Yes, by a new deploy, but the archive saves the step. |
+| Application checkout and venv (`/srv/ygg-prod/app`, `/srv/ygg-prod/venv`) | — | Not copied | Yes, from git and a deploy. |
+| Deployment state and credentials (`/srv/ygg-prod/state`, `/srv/ygg-prod/credentials`) | about 50 small files | Not copied | Assumed to be re-issued by a deploy; not tested. They hold secrets and should not sit on an unencrypted external disk. |
+
+Limits: there is one copy, on one unencrypted disk beside the control Mac. It is not off-site. A fire or theft that takes the Mac takes the backups too.
+
+Restore proof: on 2026-12-16 a nightly dump was restored into a throwaway database with every table and the live schema revision (#6786). To restore the vault, extract an archive and check it with `shasum -a 256 -c` against the manifest beside it.
+
+After an outage, confirm that the status file says `OK` and that the newest dump lists its tables with `pg_restore -l`.
 
 ## Alerts
 
 | Condition | Alerted today |
 | --- | --- |
 | PROD unhealthy | Yes, by the host probe on PROD |
-| PROD backup stale or failed | Partly; a new failure is hidden while another stands (#6786) |
+| PROD backup stale or failed, database or vault | Yes, by the backup watcher on the control Mac; a standing failure repeats daily |
 | Storage pool filling | No (#6736) |
 | Guest kernel crash or overdue reboot | No (#6787) |
 | DEV→TEST chain stopped | GitHub Issue #6238 only |
