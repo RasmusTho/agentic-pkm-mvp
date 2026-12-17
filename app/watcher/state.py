@@ -4,11 +4,12 @@ import json
 import os
 import sqlite3
 import tempfile
+from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
-from collections.abc import Iterable, Mapping
-from typing import Any
+from collections.abc import Iterable, Iterator, Mapping
+from typing import Any, ContextManager
 
 _MIN_VALID_TS = 1_000_000_000
 
@@ -99,6 +100,7 @@ class RegistryObservationStore:
 
     def __init__(self, path: Path) -> None:
         self.path = path
+        self._reader: sqlite3.Connection | None = None
         path.parent.mkdir(parents=True, exist_ok=True)
         with sqlite3.connect(self.path, timeout=5.0) as connection:
             connection.execute("PRAGMA journal_mode=WAL")
@@ -124,12 +126,33 @@ class RegistryObservationStore:
     def _connect(self) -> sqlite3.Connection:
         return sqlite3.connect(self.path, timeout=5.0)
 
-    def get(self, rel_path: str) -> dict[str, Any] | None:
+    @contextmanager
+    def reading(self) -> Iterator[None]:
+        """Share one connection between the per-file reads of a scan pass (#6811).
+
+        Each read is its own statement, so it still sees every committed change.
+        """
+
+        if self._reader is not None:
+            yield
+            return
+        self._reader = self._connect()
+        try:
+            yield
+        finally:
+            reader, self._reader = self._reader, None
+            reader.close()
+
+    def _read_one(self, sql: str, parameters: tuple[str, ...] = ()) -> Any:
+        if self._reader is not None:
+            return self._reader.execute(sql, parameters).fetchone()
         with self._connect() as connection:
-            row = connection.execute(
-                "SELECT entry_json FROM file_observations WHERE path = ?",
-                (rel_path,),
-            ).fetchone()
+            return connection.execute(sql, parameters).fetchone()
+
+    def get(self, rel_path: str) -> dict[str, Any] | None:
+        row = self._read_one(
+            "SELECT entry_json FROM file_observations WHERE path = ?", (rel_path,)
+        )
         if row is None:
             return None
         try:
@@ -144,10 +167,7 @@ class RegistryObservationStore:
         return {str(row[0]) for row in rows}
 
     def active_identity(self) -> str | None:
-        with self._connect() as connection:
-            row = connection.execute(
-                "SELECT value FROM observation_metadata WHERE key = 'identity'"
-            ).fetchone()
+        row = self._read_one("SELECT value FROM observation_metadata WHERE key = 'identity'")
         if row is None or not row[0]:
             return None
         return str(row[0])
@@ -588,6 +608,13 @@ class WatcherState:
     def clear_throttle_priority(self) -> None:
         self.throttle_priority = None
         self.throttle_priority_generation = None
+
+    def reading_observations(self) -> ContextManager[None]:
+        """Scope for many ``file_entry`` reads; see ``RegistryObservationStore.reading``."""
+
+        if self._observation_store is None:
+            return nullcontext()
+        return self._observation_store.reading()
 
     def file_entry(self, rel_path: str) -> dict[str, Any] | None:
         if self._observation_store is not None:

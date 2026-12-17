@@ -12,6 +12,7 @@ import tempfile
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
+from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Iterable, Iterator, Mapping, Protocol, cast
 from uuid import uuid4
@@ -3548,6 +3549,18 @@ def _transfer_lineage_from_frontmatter(raw: object) -> TransferLineage:
     )
 
 
+@lru_cache(maxsize=4)
+def _parse_frontmatter_block(block: str) -> Any:
+    """Parse one frontmatter text; callers must copy the shared result.
+
+    Every idle worker and watcher tick rereads the registry several times, and parsing
+    the same text dominated their idle CPU (#6811). The file is still read and validated
+    on every load: only an identical text reuses a parse, and errors are never cached.
+    """
+
+    return yaml.safe_load(block)
+
+
 def _split_rendered(text: str, path: Path) -> tuple[dict[str, Any], str]:
     lines = text.splitlines()
     in_conflict = False
@@ -3566,7 +3579,7 @@ def _split_rendered(text: str, path: Path) -> tuple[dict[str, Any], str]:
     if len(parts) < 3:
         raise RegistryParseError(f"registry frontmatter is malformed: {path}")
     try:
-        data = yaml.safe_load(parts[1]) or {}
+        data = copy.deepcopy(_parse_frontmatter_block(parts[1])) or {}
     except yaml.YAMLError as exc:
         raise RegistryParseError(f"registry YAML is invalid: {path}") from exc
     if not isinstance(data, dict):

@@ -17,6 +17,7 @@ from typing import Any
 import pytest
 
 import app.watcher.registry as registry
+from app.watcher.state import RegistryObservationStore
 from tests.helpers.vault_settings import initialize_test_vault
 
 pytestmark = pytest.mark.not_pg
@@ -219,3 +220,30 @@ def test_directory_replaced_during_scan_is_validated_again(tmp_path: Path) -> No
 
     assert "notes/a.md" in seen
     assert "notes/b.md" not in seen
+
+
+def test_scan_reads_observations_through_one_connection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = RegistryObservationStore(tmp_path / "observations.sqlite3")
+    store.initialize_identity("vault-a")
+    store.put("a.md", {"hash": "old"}, generation=1)
+    state = registry.WatcherState(_observation_store=store, observation_identity="vault-a")
+    opened: list[int] = []
+    original = store._connect
+
+    def _counting() -> Any:
+        opened.append(1)
+        return original()
+
+    monkeypatch.setattr(store, "_connect", _counting)
+    with state.reading_observations():
+        for _ in range(20):
+            assert state.file_entry("a.md") == {"hash": "old"}
+        assert len(opened) == 1
+        # A commit from another connection is visible to the open scan pass.
+        RegistryObservationStore(store.path).put("a.md", {"hash": "new"}, generation=2)
+        assert state.file_entry("a.md") == {"hash": "new"}
+        RegistryObservationStore(store.path).apply({}, (), active_identity="vault-b")
+        assert state.file_entry("a.md") is None
+    assert store._reader is None
