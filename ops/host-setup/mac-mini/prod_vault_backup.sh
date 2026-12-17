@@ -23,8 +23,8 @@ DEST="${PROD_VAULT_BACKUP_DIR:-$MOUNT/prod-vault-backups}"
 KEEP="${PROD_VAULT_BACKUP_KEEP:-14}"
 REMOTE_HOST="${PROD_VAULT_BACKUP_HOST:-ygg-prod}"
 REMOTE_KEY="${PROD_VAULT_BACKUP_KEY:-$HOME/.ssh/id_ed25519_ygg_channels}"
-VAULT_ROOT="/srv/ygg-prod/vault"
-VAULT_NAME="Midgard"
+PROD_ROOT="/srv/ygg-prod"
+VAULT_DIR="vault"
 STATE_VOLUME="pkm-prod_instance-state"
 
 now() { date -u +%FT%TZ; }
@@ -46,7 +46,7 @@ remote() {
 }
 
 # One remote shell resolves the volume path and writes the manifest, so both
-# halves describe the same paths. Archive member names: Midgard/..., and
+# halves describe the same paths. Archive member names: vault/..., and
 # instance-state/... for the volume contents.
 # read -d '' rather than a command substitution: bash 3.2 misparses case inside one.
 IFS= read -r -d '' REMOTE_SCRIPT <<EOF || true
@@ -54,12 +54,12 @@ set -euo pipefail
 S=\$(sudo docker volume inspect $STATE_VOLUME --format '{{.Mountpoint}}')
 case "\$1" in
   manifest)
-    cd $VAULT_ROOT && sudo find $VAULT_NAME -type f -print0 | sort -z | sudo xargs -0 sha256sum
+    cd $PROD_ROOT && sudo find $VAULT_DIR -type f -print0 | sort -z | sudo xargs -0 sha256sum
     sudo sh -c 'cd "\$0" && find . -type f -print0 | sort -z | xargs -0 sha256sum' "\$S" \\
       | sed 's#  \./#  instance-state/#'
     ;;
   archive)
-    sudo tar -czf - -C $VAULT_ROOT $VAULT_NAME -C "\$S" --transform 's#^\./#instance-state/#' .
+    sudo tar -czf - -C $PROD_ROOT $VAULT_DIR -C "\$S" --transform 's#^\./#instance-state/#' .
     ;;
 esac
 EOF
@@ -74,8 +74,8 @@ tar -xzf "$OUT.partial" -C "$WORK" || fail "archive does not extract" 6
 (cd "$WORK" && shasum -a 256 -c --quiet "$SUM.partial") >&2 \
   || fail "archive does not match the PROD manifest" 6
 FILES=$(wc -l <"$SUM.partial" | tr -d ' ')
-VAULT_FILES=$(grep -c "  $VAULT_NAME/" "$SUM.partial" || true)
-[ "${VAULT_FILES:-0}" -gt 0 ] || fail "manifest lists no $VAULT_NAME files" 6
+VAULT_FILES=$(grep -c "  $VAULT_DIR/" "$SUM.partial" || true)
+[ "${VAULT_FILES:-0}" -gt 0 ] || fail "manifest lists no vault files" 6
 
 mv "$SUM.partial" "$SUM"
 mv "$OUT.partial" "$OUT"

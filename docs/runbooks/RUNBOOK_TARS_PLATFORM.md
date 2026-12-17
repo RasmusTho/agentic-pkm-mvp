@@ -79,7 +79,7 @@ Inventory of PROD data (2026-12-17):
 
 | Data on PROD | Size | Covered by | Can it be rebuilt? |
 | --- | --- | --- | --- |
-| Vault `Midgard` (`/srv/ygg-prod/vault`) | 117 files, 3.5 MB | Nightly archive in `T7/prod-vault-backups`, checked against a SHA-256 manifest from PROD; newest 14 kept | No. This is the user's own data. |
+| Vault (`/srv/ygg-prod/vault`) | 117 files, 3.5 MB | Nightly archive in `T7/prod-vault-backups`, checked against a SHA-256 manifest from PROD; newest 14 kept | No. This is the user's own data. |
 | Database (`pkm-prod-db-1`) | 44 rows | Nightly dump in `T7/prod-db-backups`; newest 14 kept | Partly. Rows are derived or operational, but restore from the dump. |
 | Instance state (volume `pkm-prod_instance-state`) | 6 files (vault registry) | Same nightly archive as the vault, under `instance-state/` | Yes, by a new deploy, but the archive saves the step. |
 | Application checkout and venv (`/srv/ygg-prod/app`, `/srv/ygg-prod/venv`) | — | Not copied | Yes, from git and a deploy. |
