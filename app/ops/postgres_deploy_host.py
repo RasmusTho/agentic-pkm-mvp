@@ -25,7 +25,7 @@ from app.ops.host_secret_controller import (
 )
 from app.ops.postgres_deploy import (
     AuthorityCutover, DeployPlan, DeployReceipt, PostgresDeployError, TestRecoveryRequest,
-    deploy_from_host, host_deploy_image_binding,
+    deploy_from_host, host_deploy_image_binding, open_replaced_file,
 )
 from app.ops.postgres_deploy_linux import (
     SshDeployRemote, UnknownDeployFenceRefused, source_identity_request_fingerprint,
@@ -279,11 +279,10 @@ def _read_test_recovery_marker(controller: HostSecretController,
                                request: TestRecoveryRequest) -> dict[str, Any] | None:
     path = _test_recovery_marker_path(controller, request)
     try:
-        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        descriptor, info = open_replaced_file(path)
     except FileNotFoundError:
         return None
     with os.fdopen(descriptor, 'r', encoding='utf-8') as source:
-        info = os.fstat(source.fileno())
         if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
                 or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1
                 or info.st_size > 65536):

@@ -473,6 +473,31 @@ class DeployReceipt:
         return TerminalEvidence(self.operation_id, self.kind, self.channel, self.terminal_result, 'remote-terminal')
 
 
+# A writer fsyncs before each rename, so one read meets at most a few of them.
+REPLACED_FILE_OPEN_ATTEMPTS = 5
+
+
+def open_replaced_file(path: str | Path, *, dir_fd: int | None = None) -> tuple[int, os.stat_result]:
+    """Open a file that its writers replace atomically, with the status to check.
+
+    A rename between ``open`` and ``fstat`` leaves the reader with the unlinked
+    previous version. That is a normal overlap, so open the name again; the
+    unlinked content is never returned. The caller still checks type, owner,
+    mode, size and link count on the returned status.
+    """
+    for _attempt in range(REPLACED_FILE_OPEN_ATTEMPTS):
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+        try:
+            info = os.fstat(descriptor)
+        except BaseException:
+            os.close(descriptor)
+            raise
+        if info.st_nlink != 0:
+            return descriptor, info
+        os.close(descriptor)
+    raise PostgresDeployError()
+
+
 class DeployJournal:
     """One owner-only atomic, fsynced channel journal outside Git and tmpfs."""
     def __init__(self, directory: Path, channel: str) -> None:
@@ -505,11 +530,10 @@ class DeployJournal:
             return None
         with self._directory() as directory:
             try:
-                descriptor = os.open(self.channel + '.json', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+                descriptor, info = open_replaced_file(self.channel + '.json', dir_fd=directory)
             except FileNotFoundError:
                 return None
             with os.fdopen(descriptor, 'r') as source:
-                info = os.fstat(source.fileno())
                 if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
                     or stat.S_IMODE(info.st_mode) != 0o600 or info.st_size > 4096 or info.st_nlink != 1):
                     raise PostgresDeployError()
@@ -559,11 +583,10 @@ class DeployJournal:
             return None
         with self._directory() as directory:
             try:
-                descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+                descriptor, info = open_replaced_file(name, dir_fd=directory)
             except FileNotFoundError:
                 return None
             with os.fdopen(descriptor, 'r') as source:
-                info = os.fstat(source.fileno())
                 if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
                     or stat.S_IMODE(info.st_mode) != 0o600 or info.st_size > limit or info.st_nlink != 1):
                     raise PostgresDeployError()
@@ -1080,12 +1103,11 @@ class DeployJournal:
         with self._directory() as directory:
             name = self.channel + '.request.json'
             try:
-                descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+                descriptor, info = open_replaced_file(name, dir_fd=directory)
             except FileNotFoundError:
                 prior = None
             else:
                 with os.fdopen(descriptor, 'r') as source:
-                    info = os.fstat(source.fileno())
                     if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
                         or stat.S_IMODE(info.st_mode) != 0o600 or info.st_size > 8192 or info.st_nlink != 1):
                         raise PostgresDeployError()
@@ -1145,10 +1167,8 @@ class DeployJournal:
 
     def _bound_request(self, operation_id: str | None) -> dict[str, Any]:
         with self._directory() as directory:
-            descriptor = os.open(self.channel + '.request.json', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
-                                 dir_fd=directory)
+            descriptor, info = open_replaced_file(self.channel + '.request.json', dir_fd=directory)
             with os.fdopen(descriptor, 'r') as source:
-                info = os.fstat(source.fileno())
                 if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
                     or stat.S_IMODE(info.st_mode) != 0o600 or info.st_size > 8192 or info.st_nlink != 1):
                     raise PostgresDeployError()
