@@ -145,12 +145,15 @@ def _watcher_observation_snapshot() -> dict[str, Any]:
         state = "healthy-idle"
     else:
         state = "degraded"
-    return {
+    observation = {
         "state": state,
         "healthy": state != "degraded",
         "pending": state == "catch-up",
         "watchers": raw.get("watchers") if isinstance(raw.get("watchers"), dict) else {},
     }
+    if raw.get("paused"):
+        observation["reason"] = str(raw.get("stop_reason") or "watcher paused by its stop file")
+    return observation
 
 
 @dataclass(frozen=True)

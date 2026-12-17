@@ -56,8 +56,12 @@ from app.vault.manager import VaultManager, nearest_enclosing_vault_root
 from app.vault.manager import iter_vault_markdown_files
 from app.vault.paths import resolve_vault_system_dir_rel_or_default
 from app.vault.layout import load_layout
-from app.watcher.events import emit_watcher_run_event
-from app.watcher.heartbeat import resolve_heartbeat_path, write_registry_heartbeat
+from app.watcher.events import append_tick_record, emit_watcher_run_event
+from app.watcher.heartbeat import (
+    read_stop_reason,
+    resolve_heartbeat_path,
+    write_registry_heartbeat,
+)
 from app.watcher.scope import derive_scope_roots, matches_scope
 from app.watcher.settings_delta import (
     SETTINGS_SOURCE_DIR_NAME,
@@ -287,10 +291,7 @@ def write_tick_diagnostics(
         "stop_reason": summary.get("stop_reason"),
     }
     try:
-        tick_log_path.parent.mkdir(parents=True, exist_ok=True)
-        with tick_log_path.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps(payload, ensure_ascii=False))
-            handle.write("\n")
+        append_tick_record(tick_log_path, payload)
     except Exception:
         return
 
@@ -3033,6 +3034,7 @@ def _write_many_binding_heartbeat(
         outbox_path=cfg.outbox_path,
         config_path=cfg.config_path,
         paused=cfg.stop_file.exists(),
+        stop_reason=read_stop_reason(cfg.stop_file),
         enqueue_failures_total=sum(state.enqueue_failures_total for state in states.values()),
         now=now,
     )
@@ -3225,6 +3227,7 @@ def run_registry_once(
         vault_path=cfg.vault_path,
         config_path=cfg.config_path,
         paused=cfg.stop_file.exists(),
+        stop_reason=read_stop_reason(cfg.stop_file),
         enqueue_failures_total=enqueue_failures_total,
         now=now,
     )
@@ -3380,6 +3383,7 @@ def run_registry_forever(
             vault_path=cfg.vault_path,
             config_path=cfg.config_path,
             paused=cfg.stop_file.exists(),
+            stop_reason=read_stop_reason(cfg.stop_file),
             enqueue_failures_total=enqueue_failures_total,
             now=now,
         )

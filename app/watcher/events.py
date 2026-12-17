@@ -15,6 +15,14 @@ from app.version import SOT_FORWARD
 # Overridable via WATCHER_RUN_LOG_MAX_BYTES env variable.
 _WATCHER_RUN_LOG_MAX_BYTES_DEFAULT = 10 * 1024 * 1024  # 10 MB
 
+# Fixed max size (bytes) of the per-tick diagnostics log before rotation (#6832).
+TICK_LOG_MAX_BYTES = 10 * 1024 * 1024  # 10 MB
+
+
+def rotated_log_path(path: Path) -> Path:
+    """Return where the one previous file of a rotated watcher log is kept."""
+    return path.with_suffix(path.suffix + ".1")
+
 
 def _watcher_run_log_max_bytes() -> int:
     raw = os.getenv("WATCHER_RUN_LOG_MAX_BYTES", "").strip()
@@ -30,10 +38,21 @@ def _rotate_if_needed(path: Path, max_bytes: int) -> None:
     """Rotate path -> path.1 when path exceeds max_bytes. Keeps one backup."""
     try:
         if path.exists() and path.stat().st_size >= max_bytes:
-            backup = path.with_suffix(path.suffix + ".1")
-            path.replace(backup)
+            path.replace(rotated_log_path(path))
     except OSError:
         pass
+
+
+def append_tick_record(path: Path, payload: Mapping[str, Any]) -> None:
+    """Append one tick diagnostics record, keeping the log and one previous file bounded."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _rotate_if_needed(path, TICK_LOG_MAX_BYTES)
+    # Rotation is best effort: renaming can be refused where appending is not
+    # (another uid's file in a sticky directory). Start the log over then, so a
+    # failed rotation never turns back into unlimited growth.
+    over_limit = path.exists() and path.stat().st_size >= TICK_LOG_MAX_BYTES
+    with path.open("w" if over_limit else "a", encoding="utf-8") as handle:
+        handle.write(json.dumps(payload, ensure_ascii=False) + "\n")
 
 
 def _now_iso() -> str:
@@ -162,6 +181,8 @@ __all__ = [
     "WatcherEventSource",
     "WatcherRunPayload",
     "WatcherRunEvent",
+    "append_tick_record",
+    "rotated_log_path",
     "build_watcher_run_event",
     "emit_watcher_run_event",
 ]

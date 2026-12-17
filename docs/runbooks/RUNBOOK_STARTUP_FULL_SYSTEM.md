@@ -146,7 +146,7 @@ diagnostic files first:
 
 ```bash
 find tmp -maxdepth 1 -type f \
-  \( -name 'flightrecorder-*.log' -o -name 'watcher_tick-*.jsonl' \) \
+  \( -name 'flightrecorder-*.log' -o -name 'watcher_tick-*.jsonl*' \) \
   -delete
 df -h .
 ```

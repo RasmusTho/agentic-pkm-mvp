@@ -21,6 +21,7 @@ DEFAULT_HEARTBEAT_PATH = load_watcher_settings().paths.watcher_heartbeat
 # restrictive perms from a prior write context (see `_write_payload` self-heal
 # below) — it prevents the *next* fresh write from recreating the same trap.
 _HEARTBEAT_FILE_MODE = 0o666
+_STOP_REASON_MAX_CHARS = 500
 
 
 def resolve_heartbeat_path(env_get: Callable[[str], str | None] | None = None) -> Path:
@@ -109,6 +110,19 @@ def _write_payload(path: Path, payload: dict[str, object]) -> None:
         )
 
 
+def read_stop_reason(stop_file: Path) -> str | None:
+    """Return why the watcher is paused, from the first line of its stop file.
+
+    The kill switch records its reason there. An empty or unreadable file still
+    pauses the watcher, so a missing reason is ``None`` and never an error.
+    """
+    try:
+        with stop_file.open("r", encoding="utf-8", errors="replace") as handle:
+            return handle.readline(_STOP_REASON_MAX_CHARS).strip() or None
+    except OSError:
+        return None
+
+
 def write_heartbeat(
     *,
     path: Path,
@@ -118,6 +132,7 @@ def write_heartbeat(
     ticks_total: int,
     errors_total: int,
     paused: bool,
+    stop_reason: str | None = None,
     now: float | None = None,
 ) -> None:
     timestamp = now if now is not None else time.time()
@@ -131,6 +146,8 @@ def write_heartbeat(
         "ticks_total": ticks_total,
         "errors_total": errors_total,
     }
+    if stop_reason is not None:
+        payload["stop_reason"] = stop_reason
     _write_payload(path, payload)
 
 
@@ -166,6 +183,7 @@ def write_registry_heartbeat(
     vault_path: Path | None = None,
     config_path: Path | None = None,
     paused: bool | None = None,
+    stop_reason: str | None = None,
     enqueue_failures_total: int | None = None,
     now: float | None = None,
 ) -> None:
@@ -184,6 +202,8 @@ def write_registry_heartbeat(
         payload["config_path"] = str(config_path)
     if paused is not None:
         payload["paused"] = paused
+    if stop_reason is not None:
+        payload["stop_reason"] = stop_reason
     if enqueue_failures_total is not None:
         payload["enqueue_failures_total"] = enqueue_failures_total
     _write_payload(path, payload)
@@ -191,6 +211,7 @@ def write_registry_heartbeat(
 
 __all__ = [
     "DEFAULT_HEARTBEAT_PATH",
+    "read_stop_reason",
     "resolve_heartbeat_path",
     "write_heartbeat",
     "write_runtime_heartbeat",

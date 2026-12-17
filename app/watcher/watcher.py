@@ -2,7 +2,6 @@ from __future__ import annotations
 
 from app.watcher.scope import derive_scope_roots, matches_scope
 import hashlib
-import json
 import logging
 import time
 from collections.abc import Iterable
@@ -12,7 +11,8 @@ from uuid import uuid4
 
 from app.settings.ingestion import ingest_settings
 from app.watcher.config import WatcherConfig
-from app.watcher.heartbeat import write_heartbeat
+from app.watcher.events import append_tick_record
+from app.watcher.heartbeat import read_stop_reason, write_heartbeat
 from app.watcher.relevance_tick import relevance_tick_enabled, run_relevance_tick
 from app.watcher.settings_delta import (
     handle_settings_detected_delta,
@@ -146,10 +146,7 @@ def _log_tick_diagnostics(
         "stop_reason": summary.get("stop_reason"),
     }
     try:
-        cfg.tick_log_path.parent.mkdir(parents=True, exist_ok=True)
-        with cfg.tick_log_path.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps(payload, ensure_ascii=False))
-            handle.write("\n")
+        append_tick_record(cfg.tick_log_path, payload)
     except Exception:
         return
 
@@ -567,6 +564,7 @@ def _write_heartbeat(cfg: WatcherConfig, state: WatcherState, *, now: float) -> 
         ticks_total=state.ticks_run,
         errors_total=state.errors,
         paused=paused,
+        stop_reason=read_stop_reason(cfg.stop_file),
         now=now,
     )
 

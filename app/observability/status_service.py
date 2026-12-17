@@ -52,6 +52,7 @@ from app.settings.watcher_settings import invalid_allowed_actions, load_watcher_
 from app.settings.panel_actions import get_panel_actions_diagnostics
 from app.stores import get_object_store
 from app.version import SOT_FORWARD, get_sot_version, get_sot_metadata
+from app.watcher.events import rotated_log_path
 
 logger = logging.getLogger(__name__)
 
@@ -609,6 +610,17 @@ def _read_last_json_record(path: Path) -> dict | None:
     return last
 
 
+def _last_tick_record(path: Path) -> dict | None:
+    """Last tick record; the previous file answers between a rotation and the next append."""
+    try:
+        rotated_away = path.stat().st_size == 0
+    except FileNotFoundError:
+        rotated_away = True
+    except OSError:
+        rotated_away = False
+    return _read_last_json_record(rotated_log_path(path) if rotated_away else path)
+
+
 def _last_watcher_run_record(path: Path) -> dict | None:
     last: dict | None = None
     for payload in _iter_tail_records(path) or []:
@@ -809,7 +821,7 @@ def _get_watcher_automation_status(
 
     if write_guard is None:
         write_guard = _get_write_guard_status()
-    tick_record = _read_last_json_record(watcher_settings.paths.watcher_tick_log)
+    tick_record = _last_tick_record(watcher_settings.paths.watcher_tick_log)
     # Read watcher.run records from the dedicated telemetry log (watcher_run_log),
     # NOT panel_event_log / index-outbox. Per-tick writes were routed there from #2253.
     watcher_run_record = _last_watcher_run_record(watcher_settings.paths.watcher_run_log)

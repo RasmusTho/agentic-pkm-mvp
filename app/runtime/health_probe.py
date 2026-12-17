@@ -97,6 +97,7 @@ def _heartbeat_status(
     )
     if watcher_degraded:
         ok = False
+    stop_reason = raw.get("stop_reason") if watcher_degraded and paused_value else None
     observation_status = (
         reported_status
         if name == "watcher" and reported_status in {"healthy-idle", "catch-up", "degraded"}
@@ -108,6 +109,7 @@ def _heartbeat_status(
             f"{name} blocked by pending binding-incompatible outbox rows"
             if binding_blocked
             else f"{name} degraded (reported={reported_status or 'unknown'}, paused={paused_value})"
+            + (f": {stop_reason}" if stop_reason else "")
             if watcher_degraded
             else f"{name} running (fresh {freshness:.1f}s, paused={paused_value})"
             if ok
@@ -130,6 +132,8 @@ def _heartbeat_status(
             else "stale"
         ),
     }
+    if stop_reason:
+        payload["stop_reason"] = stop_reason
     for key in (
         "pid", "scope_glob", "ticks_total", "errors_total", "vault_path", "outbox_path",
         "processed_total", "enqueue_failures_total",
