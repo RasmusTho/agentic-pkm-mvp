@@ -1157,6 +1157,17 @@ def _suggested_actions(checks: dict[str, dict[str, Any]], runtime: dict[str, dic
             }
         )
 
+    if watcher_runtime.get("status") == "degraded" and watcher_runtime.get("paused"):
+        actions.append(
+            {
+                "id": "watcher_paused",
+                "severity": "required",
+                "message": "Watcher is paused and processes no vault changes: "
+                + str(watcher_runtime.get("stop_reason") or "stop file present"),
+                "command_hint": "Resolve the stop reason, then remove WATCHER_STOP_FILE to resume",
+            }
+        )
+
     worker_runtime = runtime.get("worker", {})
     worker_status = str(worker_runtime.get("status") or "").lower()
     if worker_status in {"missing", "stale", "invalid", "malformed", "future"}:

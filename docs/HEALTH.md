@@ -421,7 +421,8 @@ UI, the whole upstream) is down. The worker/watcher **container** probe is *not*
 heartbeat freshness (plus watcher observation state), so it can still read healthy during a
 post-startup DB drop (see its row). `HealthContract.evaluate()` also exposes the same distinction as
 `watcher_observation.state` (`healthy-idle` | `catch-up` | `degraded`) with `pending` and `healthy`
-booleans; this does not turn watcher catch-up into an outbox/readiness failure. The
+booleans; this does not turn watcher catch-up into an outbox/readiness failure. A paused watcher also
+carries the stop reason in `watcher_observation.reason`. The
 intentional always-green exceptions are `/healthz` (liveness, never dependency-aware) and
 `/agent/health` (residual, documented above). Active-LLM reachability is **not** a Fas 0 readiness
 gate (deferred to #2621) — an LLM outage is surfaced through the operator's "Minne" group, not `/readyz`.

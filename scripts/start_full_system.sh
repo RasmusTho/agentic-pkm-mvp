@@ -399,7 +399,7 @@ check_startup_disk_space() {
     write_startup_status 0 "$reason" >/dev/null 2>&1 || true
     echo "ERROR: $reason" >&2
     echo "Safe cleanup candidates before retrying startup:" >&2
-    echo "  find tmp -maxdepth 1 -type f \\( -name 'flightrecorder-*.log' -o -name 'watcher_tick-*.jsonl' \\) -delete" >&2
+    echo "  find tmp -maxdepth 1 -type f \\( -name 'flightrecorder-*.log' -o -name 'watcher_tick-*.jsonl*' \\) -delete" >&2
     echo "Do not delete live undated runtime files such as tmp/runtime.env, tmp/index-outbox.jsonl, or tmp/watcher_tick.jsonl as a routine startup cleanup." >&2
     exit 3
   fi
