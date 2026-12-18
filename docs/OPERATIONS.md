@@ -1654,6 +1654,13 @@ reported in one alert:
 | Status verdict | last line of `BACKUP_STATUS_FILE` (`~/Library/Logs/prod-pgdump.status`) reports `OK`, not `FAIL` | — |
 | Status freshness | that line's own ISO-8601 timestamp | `BACKUP_STATUS_MAX_AGE_HOURS=30` — a job that did not fire |
 
+**The vault rides on the same job (#6786).** After a good dump, `prod-pgdump.sh` runs
+`~/bin/prod-vault-backup.sh` (`ops/host-setup/mac-mini/prod_vault_backup.sh`). It archives the
+PROD vault and the `pkm-prod_instance-state` volume to `/Volumes/T7/prod-vault-backups`, checks
+every file against a SHA-256 manifest taken on PROD, and keeps the newest 14. If it fails, the
+status line becomes `FAIL vault_backup_failed`, so this watcher alerts without a key or job of
+its own. The hook is the last block of the host-only `~/bin/prod-pgdump.sh`.
+
 **Unverifiable is never healthy.** A missing or unmounted `/Volumes/T7`, an unreadable
 directory, an empty status file, or a garbled status line all alert. The watcher never
 reports green on a signal it could not read.
