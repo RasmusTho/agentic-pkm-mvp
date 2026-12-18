@@ -1,4 +1,4 @@
-"""Helper for the Mimer Obsidian vault (historically called 'PKM-Alpha') in the Yggdrasil system."""
+"""Helper for the Mimer Obsidian vault (historically called 'PKM-Alpha')."""
 # Reasoning entrypoint: app/agents/pipeline.py:ingest_and_chunk() → _run_reasoning_if_enabled()
 # Reviewer entrypoint: app/agents/reviewer/agent.py:run(...) (graph wrapper in app/agents/reviewer/graph.py:invoke)
 # pkm-alpha path: app/ingest/config.DEFAULT_VAULT_ROOT (local repo mirror under vault/)
@@ -10,9 +10,9 @@ from pathlib import Path
 from typing import Dict
 from uuid import UUID
 
-import app.store.object_store as legacy_store
+import app.objects as legacy_store
 from app.ingest.vault_root import _ingest_file
-from app.obs.log import with_trace_id
+from app.observability.log import with_trace_id
 from app.stores import get_object_store, reset_store_backends
 from app.vault.layout import load_layout
 from app.vault.paths import get_vault_inbox_dir_rel

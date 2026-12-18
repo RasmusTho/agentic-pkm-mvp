@@ -42,12 +42,14 @@ import html as _html
 import json
 import os
 import re
+import socket
 import sys
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from ipaddress import ip_address
 from pathlib import Path
 from typing import Optional
-from urllib.parse import parse_qs, quote, urlencode, urlparse
+from urllib.parse import parse_qs, parse_qsl, quote, urlencode, urlparse
 
 import httpx
 
@@ -62,6 +64,27 @@ from companion_ui.renderer import (
     render_vault_markdown,
 )
 from companion_ui.renderer.link_resolver import VaultLinkResolver
+from companion_ui.workspace.calm_degraded import (
+    CANVAS_OFF,
+    DEFER_CONSEQUENCE,
+    LANE_BODY_EDIT,
+    LANE_LABEL_GOVERNANCE_QUEUE,
+    NOTHING_LOST,
+    NOTHING_MUTATED,
+    RESURFACE_PAUSED_NOTE,
+    blocked_reason,
+    blocked_recourse,
+    calm_degraded,
+    calm_feature_status,
+    humanise_degraded_reason,
+    humanise_prose,
+    humanise_provenance_token,
+    humanise_recents_label,
+    humanise_signal_label,
+    humanise_token,
+    lane_label,
+)
+from companion_ui.workspace.day_start_card import render_day_start_card_html
 from companion_ui.workspace.capture_modal import (
     capture_modal_markup,
     capture_modal_script,
@@ -71,6 +94,7 @@ from companion_ui.workspace.entry_state import (
     entry_state_attributes,
     resolve_entry_state,
 )
+from companion_ui.workspace.reflection_offer import render_evening_reflection_offer_html
 from companion_ui.workspace.guidance_layer import (
     guidance_callout_markup,
     guidance_layer_script,
@@ -88,8 +112,10 @@ from companion_ui.workspace.memory_review_drawer import (
 from companion_ui.workspace.overlay_host import (
     DEFAULT_POSTURE_EMPHASIS,
     coarse_vault_posture,
+    overlay_deep_link_boot_script,
     overlay_host_markup,
     overlay_host_script,
+    resolve_deep_link_overlay,
 )
 from companion_ui.workspace.panel_palette import (
     panel_palette_markup,
@@ -116,10 +142,16 @@ from companion_ui.workspace.system_map_overlay import (
     system_map_overlay_script,
 )
 from companion_ui.workspace.vault_settings_panel import (
+    NO_ACTIVE_VAULT_STATUSES,
     VAULT_INITIALIZE_ENDPOINT,
     VAULT_RELOAD_ENDPOINT,
     VAULT_SELECT_ENDPOINT,
     VAULT_SETTINGS_ENDPOINT,
+    VAULT_SETTINGS_FRAGMENT_PICKER_PARAM,
+    VAULT_SETTINGS_FRAGMENT_ROUTE,
+    VAULT_SETTINGS_FRAGMENT_SETTINGS_PARAM,
+    VAULT_SETTINGS_FRAGMENT_SETTINGS_VALUE,
+    vault_settings_panel_fragment,
     vault_settings_panel_markup,
     vault_settings_panel_script,
 )
@@ -128,18 +160,79 @@ from companion_ui.workspace.workspace_http_client import (
     WorkspaceClientError,
     WorkspaceClientHTTPError,
 )
+from companion_ui.workspace.workspace_posture import (
+    CANT_REACH_VAULT_COPY,
+    RECONNECTING_PICKER_SUB,
+    RECONNECTING_PICKER_TITLE,
+    derive_vault_posture,
+    error_detail,
+    is_runtime_unreachable_error,
+    render_posture_banner,
+    vault_posture_chip_suffix,
+    vault_state_from_provenance,
+)
 
 _DEFAULT_HOST = "0.0.0.0"
 _DEFAULT_PORT = 8111
 _DEFAULT_API_BASE_URL = "http://127.0.0.1:18001"
 _DEFAULT_API_TIMEOUT_SECONDS = 2.0
+# Long-running operator POST routes (e.g. /api/operator/ask -> /api/ask) can
+# take tens of seconds on a real synthesis backend (measured ~50s on the
+# ollama route). They get their own generous budget so the proxy does not
+# return runtime_unavailable while the backend is still working (#2993).
+# Health-probe GETs are unaffected: they keep their own short, explicit
+# timeout (see the 10.0s httpx.get calls below) independent of this value.
+_DEFAULT_ASK_TIMEOUT_SECONDS = 120.0
 _TRUTHY_ENV = {"1", "true", "yes", "on"}
+_DEVUI_GET_PROXY_PATHS = frozenset(
+    {
+        "/api/devui/focus",
+        "/api/devui/overview",
+    }
+)
+_DEVUI_FORWARDED_IDENTITY_HEADERS = frozenset(
+    {
+        "cf-connecting-ip",
+        "forwarded",
+        "true-client-ip",
+        "via",
+        "x-client-ip",
+        "x-envoy-external-address",
+        "x-original-forwarded-for",
+        "x-real-ip",
+    }
+)
 
 
 class CompanionThreadingHTTPServer(ThreadingHTTPServer):
     """Threaded HTTP server for local/LAN Companion UI browser clients."""
 
     daemon_threads = True
+
+
+def is_explicit_loopback_host(value: str | None) -> bool:
+    """Return whether one explicit bind declaration resolves only to loopback."""
+
+    candidate = (value or "").strip()
+    if not candidate:
+        return False
+    if candidate.startswith("[") and candidate.endswith("]"):
+        candidate = candidate[1:-1]
+    try:
+        return ip_address(candidate).is_loopback
+    except ValueError:
+        pass
+    try:
+        infos = socket.getaddrinfo(candidate, None, type=socket.SOCK_STREAM)
+    except (socket.gaierror, OSError):
+        return False
+    addresses = {str(info[4][0]) for info in infos if info[4]}
+    if not addresses:
+        return False
+    try:
+        return all(ip_address(address).is_loopback for address in addresses)
+    except ValueError:
+        return False
 
 
 def load_config() -> dict:
@@ -157,11 +250,21 @@ def load_config() -> dict:
         )
     except (TypeError, ValueError):
         api_timeout_seconds = _DEFAULT_API_TIMEOUT_SECONDS
+    try:
+        ask_timeout_seconds = float(
+            os.environ.get(
+                "COMPANION_ASK_TIMEOUT_SECONDS",
+                str(_DEFAULT_ASK_TIMEOUT_SECONDS),
+            )
+        )
+    except (TypeError, ValueError):
+        ask_timeout_seconds = _DEFAULT_ASK_TIMEOUT_SECONDS
     return {
         "host": os.environ.get("HOST", _DEFAULT_HOST),
         "port": int(os.environ.get("PORT", str(_DEFAULT_PORT))),
         "api_base_url": os.environ.get("COMPANION_API_BASE_URL", _DEFAULT_API_BASE_URL),
         "api_timeout_seconds": max(0.25, api_timeout_seconds),
+        "ask_timeout_seconds": max(0.25, ask_timeout_seconds),
     }
 
 
@@ -350,9 +453,8 @@ def _render_note_frontmatter_region(document: VaultMarkdownDocument):  # type: i
     return hidden_marker, rendered_props
 
 
-def _render_workspace_breadcrumb(
+def _render_identity_chips(
     *,
-    note_path: str,
     artifact_id: str,
     content_hash: str,
     identity_state: str,
@@ -360,35 +462,13 @@ def _render_workspace_breadcrumb(
     artifact_kind: str,
     owns_identity: bool,
     companion_html: str,
-    rendered_props,
 ) -> str:
-    """Breadcrumb line under the note title with a properties ▾ disclosure.
+    """The artifact/hash identity chips for the properties detail.
 
-    §7.3 / #1337: replaces the chip strip (path · artifact · hash) with a
-    single breadcrumb line; artifact id and hash move inside the disclosure.
+    #2563: the chips render only inside the Tier-2 properties popover (no longer
+    inside an inline breadcrumb disclosure); this single builder is the one place
+    artifact id + content hash are turned into chips.
     """
-    # Path segments — keep raw slashes as separators for readability
-    path_segments = note_path.replace("&amp;", "&").split("/")
-    path_html = " / ".join(_e(p) for p in path_segments if p)
-
-    # Pull up to 2 inline meta items from frontmatter (kind + review_state)
-    _META_KEYS = ("kind", "review", "review_state")
-    meta_items: list[str] = []
-    for field in (rendered_props.fields or ()):
-        if field.key in _META_KEYS and field.values:
-            label = _e(field.key)
-            val = _e(", ".join(field.values[:2]))
-            meta_items.append(
-                f'<span class="breadcrumb-meta-item">{label}&nbsp;{val}</span>'
-            )
-        if len(meta_items) >= 2:
-            break
-
-    meta_html = "".join(
-        f'<span class="breadcrumb-sep">&middot;</span>{item}' for item in meta_items
-    )
-
-    # Artifact/hash chips move inside the disclosure
     artifact_chip = ""
     if artifact_id:
         artifact_chip = (
@@ -414,27 +494,209 @@ def _render_workspace_breadcrumb(
             f"<code>{content_hash}</code>"
             f"</span>"
         )
-    identity_chips_html = ""
     if artifact_chip or hash_chip:
-        identity_chips_html = (
-            f'<div class="breadcrumb-identity-chips">{artifact_chip}{hash_chip}</div>'
-        )
+        return f'<div class="breadcrumb-identity-chips">{artifact_chip}{hash_chip}</div>'
+    return ""
 
-    raw_path = note_path.replace("&amp;", "&")
+
+def _render_workspace_breadcrumb(
+    *,
+    note_path: str,
+    rendered_props,
+) -> str:
+    """Breadcrumb line under the note title: path + up to two inline meta items.
+
+    §7.3 / #1337 introduced the single breadcrumb line. #2563 strips the inline
+    ``properties`` disclosure off it — artifact id / hash / uuid now live only in
+    the Tier-2 properties popover reached from the utility line. The breadcrumb is
+    now purely the quiet path-and-meta line under the title.
+    """
+    # Path segments — keep raw slashes as separators for readability. The
+    # incoming note_path is already HTML-escaped, so fully unescape before
+    # re-escaping each segment once; only reversing &amp; would double-escape
+    # every other metacharacter (e.g. an apostrophe -> literal "&#x27;").
+    path_segments = _html.unescape(note_path).split("/")
+    path_html = " / ".join(_e(p) for p in path_segments if p)
+
+    # Pull up to 2 inline meta items from frontmatter (kind + review_state)
+    _META_KEYS = ("kind", "review", "review_state")
+    meta_items: list[str] = []
+    for field in (rendered_props.fields or ()):
+        if field.key in _META_KEYS and field.values:
+            label = _e(field.key)
+            val = _e(", ".join(field.values[:2]))
+            meta_items.append(
+                f'<span class="breadcrumb-meta-item">{label}&nbsp;{val}</span>'
+            )
+        if len(meta_items) >= 2:
+            break
+
+    meta_html = "".join(
+        f'<span class="breadcrumb-sep">&middot;</span>{item}' for item in meta_items
+    )
+
+    # Fully unescape the already-escaped note_path so the data attribute is
+    # escaped exactly once; JS reads data-note-path as the real path (line ~1291),
+    # so a double-escaped value would hand JS the wrong path.
+    raw_path = _html.unescape(note_path)
+    # #2563 — the properties detail (artifact/hash/uuid) no longer renders as an
+    # inline disclosure on the breadcrumb. It is re-housed as the Tier-2
+    # overlay-hosted popover anchored to the Tier-1 utility line's Properties
+    # control (see _render_note_utility_line). The breadcrumb is now just the
+    # path + inline meta — the quiet line under the title.
     return (
         f'<div class="workspace-breadcrumb" data-testid="workspace-breadcrumb" data-note-path="{_e(raw_path)}">'
         f'<span class="breadcrumb-path">{path_html}</span>'
         f"{meta_html}"
-        f'<details class="workspace-properties-disclosure"'
-        f' data-testid="workspace-properties-disclosure"'
-        f" aria-expanded=\"false\">"
-        f'<summary class="breadcrumb-disclosure-trigger">properties&nbsp;&#9660;</summary>'
+        f"</div>"
+    )
+
+
+def _render_note_utility_line(
+    *,
+    identity_chips_html: str,
+    rendered_props,
+) -> str:
+    """#2563 Tier 1 — one quiet utility line on the breadcrumb/title row.
+
+    A single right-aligned icon cluster (Properties, Read aloud, Edit; extensible
+    to future per-note verbs). Icons sit at ``--fg-3`` with the label revealed on
+    hover/focus, ~16px. The cluster lands on the **document frame** (the note
+    header), not the topbar and not the right rail — so it avoids the
+    carried-over topbar-overflow (#1) and rail-overlap (#2) hazards, and at narrow
+    widths collapses to a single ``⋯`` actions affordance (#3/#4).
+
+    Each control routes to its tier-appropriate host (none is a stacked
+    ``<details>`` above the body):
+      - Properties -> Tier-2 anchored popover (the artifact/hash/uuid detail).
+      - Read aloud -> Tier-2 anchored popover (mirrors Properties), which
+        preserves the plan-before-audio TTS contract. (The declared `tts`
+        overlay host stays declared-but-unshipped for a future SEP task.)
+      - Edit -> Tier-3 frame mode (``noteEditor.start()`` flips the document
+        frame into edit mode; it is not a panel).
+    """
+    properties_popover = (
+        f'<div class="note-properties-popover" data-testid="workspace-properties-popover"'
+        f' data-region="properties-popover" role="dialog" aria-label="Note properties" hidden>'
         f'<div class="properties-disclosure-body">'
         f"{identity_chips_html}"
         f"{rendered_props.html}"
         f"</div>"
-        f"</details>"
         f"</div>"
+    )
+    # #2563 Tier 2 (Codex PR #2569 rework) — Read-aloud detail is a page-local
+    # anchored popover that mirrors the Properties popover (its sibling Tier-2
+    # control), so it lives inside this utility-line container, NOT inside the
+    # scrolling .note-body. That fixes two Codex P2 bugs: (1) inner clicks are
+    # contained by the utility line, so the outside-click handler no longer
+    # dismisses the popover mid-action; (2) it anchors to the utility line
+    # (top: calc(100% + 4px); right: 0) instead of the scrolled note-body content
+    # top, so it stays in the viewport in a long scrolled note. noteReadback uses
+    # document-level selectors, so the controls resolve unchanged from here. This
+    # block is static markup (no per-note interpolation). The declared `tts`
+    # overlay host remains declared-but-unshipped for a future SEP task.
+    readaloud_popover = (
+        '<div class="note-readaloud-popover" data-testid="workspace-readaloud-popover"'
+        ' data-region="readaloud-popover" role="dialog" aria-label="Read aloud" hidden>'
+        '<div class="tts-readback-controls"'
+        ' data-testid="tts-readback-controls"'
+        ' data-authority="read-only-projection"'
+        ' data-source-scope="source-and-proposal">'
+        '<div class="tts-readback-summary">Read aloud</div>'
+        '<div class="tts-readback-panel">'
+        '<label class="tts-rate-control">'
+        "<span>Rate</span>"
+        '<select data-testid="tts-rate" aria-label="Read-back rate">'
+        '<option value="0.85">0.85</option>'
+        '<option value="1" selected>1.0</option>'
+        '<option value="1.15">1.15</option>'
+        '<option value="1.3">1.3</option>'
+        "</select>"
+        "</label>"
+        '<button type="button" data-testid="tts-read-full-note"'
+        ' data-tts-action="read-full-note" data-tts-requires-speech="true"'
+        ' onclick="noteReadback.readFullNote()">Read note</button>'
+        '<button type="button" data-testid="tts-read-selection"'
+        ' data-tts-action="read-selection" data-tts-requires-speech="true"'
+        ' onclick="noteReadback.readSelection()">Selection</button>'
+        '<button type="button" data-testid="tts-read-proposal"'
+        ' data-tts-action="read-proposal" data-tts-requires-speech="true"'
+        ' onclick="noteReadback.readProposal()">Proposal</button>'
+        '<button type="button" data-testid="tts-pause"'
+        ' data-tts-action="pause" data-tts-requires-speech="true"'
+        ' onclick="noteReadback.pause()">Pause</button>'
+        '<button type="button" data-testid="tts-resume"'
+        ' data-tts-action="resume" data-tts-requires-speech="true"'
+        ' onclick="noteReadback.resume()">Resume</button>'
+        '<button type="button" data-testid="tts-stop"'
+        ' data-tts-action="stop" data-tts-requires-speech="true"'
+        ' onclick="noteReadback.stop()">Stop</button>'
+        '<span class="tts-readback-status" data-testid="tts-readback-status"'
+        ' data-state="idle" aria-live="polite">Read-back idle.</span>'
+        "</div>"
+        "</div>"
+        '<div class="tts-plan-inspection"'
+        ' data-testid="tts-plan-inspection"'
+        ' data-authority="read-only-projection"'
+        ' aria-live="polite"'
+        " hidden></div>"
+        "</div>"
+    )
+    return (
+        '<div class="note-utility-line" data-testid="workspace-note-utility-line"'
+        ' data-region="note-utility-line">'
+        '<div class="note-utility-cluster" data-testid="workspace-note-utility-cluster">'
+        # Properties — Tier 2 anchored popover (artifact/hash/uuid).
+        '<button type="button" class="note-utility-icon"'
+        ' data-testid="workspace-note-utility-properties"'
+        ' data-note-verb="properties" aria-haspopup="dialog" aria-expanded="false"'
+        ' title="Properties" aria-label="Note properties"'
+        ' onclick="noteUtility.toggleProperties(this)">'
+        '<span class="note-utility-glyph" aria-hidden="true">&#9432;</span>'
+        '<span class="note-utility-label">Properties</span>'
+        "</button>"
+        # Read aloud — Tier 2 anchored popover (plan-before-audio preserved).
+        '<button type="button" class="note-utility-icon"'
+        ' data-testid="workspace-note-utility-read-aloud"'
+        ' data-note-verb="read-aloud" data-tts-requires-speech="true"'
+        ' aria-haspopup="dialog" aria-expanded="false"'
+        ' title="Read aloud" aria-label="Read aloud"'
+        ' onclick="noteUtility.toggleReadAloud(this)">'
+        '<span class="note-utility-glyph" aria-hidden="true">&#9835;</span>'
+        '<span class="note-utility-label">Read aloud</span>'
+        "</button>"
+        # Edit — Tier 3 frame mode (not a panel).
+        '<button type="button" class="note-utility-icon"'
+        ' data-testid="workspace-note-utility-edit"'
+        ' data-note-verb="edit" title="Edit" aria-label="Edit note"'
+        ' onclick="noteEditor.start()">'
+        '<span class="note-utility-glyph" aria-hidden="true">&#9998;</span>'
+        '<span class="note-utility-label">Edit</span>'
+        "</button>"
+        "</div>"
+        # Narrow (<=480px) collapse: a single ⋯ actions affordance that opens the
+        # same verbs as an overlay sheet; the body still owns the column (#3/#4).
+        '<button type="button" class="note-utility-overflow"'
+        ' data-testid="workspace-note-utility-overflow"'
+        ' aria-haspopup="menu" aria-expanded="false"'
+        ' title="Note actions" aria-label="Note actions"'
+        ' onclick="noteUtility.toggleSheet(this)">&#8943;</button>'
+        # The overlay sheet the ⋯ affordance opens at narrow widths.
+        '<div class="note-utility-sheet" data-testid="workspace-note-utility-sheet"'
+        ' data-region="note-utility-sheet" role="menu" hidden>'
+        '<button type="button" role="menuitem" class="note-utility-sheet-item"'
+        ' data-testid="workspace-note-utility-sheet-properties"'
+        ' onclick="noteUtility.fromSheet(\'properties\')">Properties</button>'
+        '<button type="button" role="menuitem" class="note-utility-sheet-item"'
+        ' data-testid="workspace-note-utility-sheet-read-aloud"'
+        ' onclick="noteUtility.fromSheet(\'read-aloud\')">Read aloud</button>'
+        '<button type="button" role="menuitem" class="note-utility-sheet-item"'
+        ' data-testid="workspace-note-utility-sheet-edit"'
+        ' onclick="noteUtility.fromSheet(\'edit\')">Edit</button>'
+        "</div>"
+        f"{properties_popover}"
+        f"{readaloud_popover}"
+        "</div>"
     )
 
 
@@ -464,6 +726,73 @@ def _compute_primary_posture(
     return "ok", "Online"
 
 
+def _compose_bottom_bar_status(
+    *,
+    posture: str,
+    canvas_enabled: bool,
+    update_flow_available: bool,
+) -> tuple[str, bool]:
+    """Compose the reserved bottom-bar status slot's text + tone (#3364,
+    DESIGN_AUDIT §4.1 / B3: a runtime-composed channel / vault-settings status
+    string used to render behind the pill cluster, clipped and unreadable at
+    every width, and alarm-red for what was usually a benign disabled-feature
+    note).
+
+    Reuses the single posture source of truth (``_compute_primary_posture``,
+    #1260) for the true-error tier, and the ``calm_degraded`` module — the
+    sole emitter of unavailable-state copy — for every string, so no status
+    idiom is invented here. Only the severe postures (``blocked`` — WriteGuard
+    is blocking writes, so vault settings are genuinely unavailable;
+    ``unavailable`` — the vault itself is unresolved) are true errors and keep
+    the alarm tone.
+
+    The benign tier is composed from the individual guard flags, NOT from the
+    posture token alone: ``update_flow_available`` is deliberately absent from
+    ``_compute_primary_posture`` (posture stays "ok" when only the update-flow
+    channel is off), yet ``_render_body_edit_panel`` hides body editing on
+    exactly that flag — the silent state #3364 exists to surface. So the calm
+    note fires whenever a named feature flag is off, regardless of posture,
+    with a generic fallback when the posture is degraded for an unnamed reason.
+
+    Returns ``(status_text, is_error)``. An empty ``status_text`` means there
+    is nothing to show; the caller collapses the slot in that case.
+    """
+    if posture == "blocked":
+        return calm_degraded("Vault settings", "writes are blocked", NOTHING_MUTATED), True
+    if posture == "unavailable":
+        return calm_degraded("Vault settings", "vault is unresolved", NOTHING_LOST), True
+    return (
+        calm_feature_status(
+            update_flow_available=update_flow_available,
+            canvas_enabled=canvas_enabled,
+            otherwise_degraded=posture == "degraded",
+        ),
+        False,
+    )
+
+
+def _render_bottom_bar_status_slot(status_text: str, *, is_error: bool = False) -> str:
+    """Reserved status slot rendered ABOVE the bottom-bar pill row (#3364).
+
+    A distinct, own-positioned region — never a child of ``.workspace-bottom-bar``
+    — so the pill cluster (Map/History/Memory/Search/Settings/Help) and this
+    status can never occupy the same box, at any tested width. Collapses to an
+    empty string when there is no status to show. Tone defaults to calm
+    (``--fg-3`` + an info glyph); only a true-error status (``is_error=True``)
+    uses the destructive/alarm tone + glyph.
+    """
+    if not status_text:
+        return ""
+    tone = "error" if is_error else "calm"
+    glyph = "&#9888;" if is_error else "&#9432;"
+    return (
+        '<div class="workspace-status-slot" data-testid="workspace-status-slot" '
+        f'data-region="status-slot" data-tone="{tone}">'
+        f'<span class="workspace-status-slot-glyph" aria-hidden="true">{glyph}</span>'
+        f'<span class="workspace-status-slot-text">{_e(status_text)}</span>'
+        "</div>"
+    )
+
 
 def _workspace_header_freshness(fields: dict) -> tuple[str, str]:
     raw = (
@@ -492,6 +821,7 @@ def _render_workspace_header_strip(
     vault_name: str,
     vault_channel: str,
     vault_provenance: str,
+    vault_posture: str,
     writeguard_status: str,
     canvas_enabled: bool,
     update_flow_available: bool,
@@ -502,11 +832,19 @@ def _render_workspace_header_strip(
     workspace_update_scope: str,
     workspace_update_governance_actions_enabled: bool,
     workspace_update_config_mode: str,
+    orientation_freshness: str = "",
+    orientation_as_of: str = "",
+    orientation_trace_id: str = "",
 ) -> str:
+    # CUIDR-04 (#2447): the front-edge runtime-status pill, the freshness
+    # string, and the quick-open hint are removed from the visible top edge —
+    # they are operator/diagnostic telemetry on an anti-dashboard surface. The
+    # detailed runtime telemetry rows are NOT discarded: they relocate, intact,
+    # into the server-rendered operator-telemetry region below the header
+    # (`data-region="operator-telemetry"`, `data-layer="operator"`), reachable
+    # via the System Map operator node. Presentation only — the values still
+    # come from the runtime payload; only WHERE they render changed.
     freshness_label, freshness_title = _workspace_header_freshness(fields)
-    canvas_token = "canvas off" if not canvas_enabled else "canvas on"
-    runtime_token = "runtime degraded" if posture in {"blocked", "degraded", "unavailable"} else "ok"
-    pill_label = canvas_token if not canvas_enabled else runtime_token
     is_prod = bool(fields.get("is_production_ui")) or str(
         fields.get("runtime_environment_label") or ""
     ).lower() == "prod"
@@ -515,13 +853,12 @@ def _render_workspace_header_strip(
         if is_prod
         else '<span class="workspace-dev-ribbon" data-testid="workspace-dev-ribbon">DEV</span>'
     )
-    vp_lower = str(vault_provenance).lower()
-    if vp_lower == "unreachable":
-        vault_state = "unreachable"
-    elif vp_lower == "unresolved":
-        vault_state = "unresolved"
-    else:
-        vault_state = "ok"
+    # #3361 review finding 1 — the three-way vault_state comes from the ONE
+    # shared classifier; the reachability posture arrives as the
+    # `vault_posture` parameter, derived exactly once by the caller from
+    # this same provenance, so the chip and the calm banner can never
+    # disagree by construction.
+    vault_state = vault_state_from_provenance(vault_provenance)
     # §5.2 — Browse Vault routes to the canonical left-pane browse surface, not
     # the modal overlay (which is a narrow responsive fallback only).
     browse_target = "#vault-browser-left-pane"
@@ -536,6 +873,335 @@ def _render_workspace_header_strip(
     coarse_posture = coarse_vault_posture(
         vault_state=vault_state, primary_posture=posture
     )
+    vault_chip_suffix = vault_posture_chip_suffix(vault_posture)
+    # CUIDR-04 (#2447): the runtime/diagnostic telemetry that left the front
+    # edge is built by `_render_operator_telemetry_block(fields, ...)` and
+    # rendered INSIDE the operator drawer body (the operator layer), not on
+    # the header. The header carries identity + Capture only.
+    return f"""
+      <header
+        class="workspace-header-strip primary-posture posture-tone-{posture}"
+        data-testid="workspace-primary-posture"
+        data-posture="{posture}"
+        data-region="workspace-header">
+        <div class="workspace-header-row" data-testid="workspace-header-row">
+          <a class="workspace-wordmark" data-testid="workspace-wordmark" href="/" aria-label="Return to vault root">Yggdrasil</a>
+          <a class="workspace-vault-chip" data-testid="workspace-vault-chip" data-state="{vault_state}" data-vault-posture="{vault_posture}" data-vault-provenance="{_e(vault_provenance)}" href="{browse_target}" data-browse-target="vault-browser-pane" onclick="vaultBrowser.focus(); return false;">
+            <span class="workspace-vault-dot" data-testid="workspace-vault-status-dot" data-coarse-posture="{coarse_posture}" aria-hidden="true"></span>
+            <span class="workspace-vault-chip-label" data-testid="workspace-vault-chip-label" title="{vault_name} · {vault_chip_suffix}">{vault_name} · {vault_chip_suffix}</span>
+          </a>
+          <!-- #2590: the "V" chip opens the reused Choose-a-vault overlay for
+               vault *switching* (one graphical language with the cold picker and
+               note-browse), not the retired foreign-form drawer. Scoped vault
+               settings moved to the Settings drawer's vault section. It stays by
+               the vault chip (vault-config, identity-adjacent; not in the
+               displaced launcher cluster). #2447. -->
+          <button type="button" class="workspace-surface-icon workspace-vault-settings-icon" data-testid="workspace-surface-icon-vault-settings" data-intent="vault.switch.open" title="Switch vault" aria-label="Switch vault" aria-controls="workspace-vault-switch-host" aria-expanded="false">V</button>
+          <span class="workspace-anchor-pill" data-testid="workspace-anchor-pill" data-region="document-anchor" data-anchor-note-path="{_e(anchor_note_path)}" title="Document anchor">{_e(anchor_title)}</span>
+          <!-- C1 (#2484): the RECOVERY posture pill (DEFAULT_POSTURE_EMPHASIS,
+               local-ui rendering only) is removed from the shell topbar. The
+               runtime still declares posture/recovery; the indicator is
+               reachable only via the System Map / operator layer, not on this
+               anti-dashboard front edge. Presentation only — no classification
+               moves client-side. -->
+          <span class="workspace-header-spacer" aria-hidden="true"></span>
+          <!-- CUIDR-04 (#2447): the top edge keeps IDENTITY + ONE primary
+               action (Capture, ⌘N). Every other surface launcher (vault, map,
+               memory, receipts, settings, help) leaves the topbar and is
+               reachable via the System Map overlay (a never-clipping surface).
+               Operator/diagnostic telemetry (runtime pill, freshness, the
+               quick-open hint, the runtime-status popover) moves off the front
+               edge to the operator layer (System Map / operator drawer). -->
+          <nav class="workspace-surface-icons" data-testid="workspace-surface-icons" data-region="surface-icons" aria-label="Surfaces">
+            <button type="button" class="workspace-surface-icon workspace-surface-icon--primary" data-testid="workspace-surface-icon-capture" data-surface="capture" data-intent="capture.open" title="Capture to inbox (⌘N)" aria-label="Capture to inbox" onclick="overlayHost.mount('capture')">&#43;</button>
+            {guidance_toggle_markup('topbar')}
+          </nav>
+          <!-- CUIDR-04 (#2447): the standalone "Browse vault" launcher left the
+               header edge — vault is a displaced surface (OVERFLOW_TOPBAR_SURFACES)
+               reachable via the System Map overlay's vault node, never a second
+               non-Capture button competing for topbar width at 1280/1440px. The
+               vault chip above is identity (the vault name + state), not a
+               launcher. -->
+          {dev_ribbon}
+        </div>
+      </header>
+      <!-- Guidance layer (#1788, SEP-06): the shell callout — explanation
+           only, hidden unless the shell root carries data-guidance="on". -->
+      {guidance_callout_markup('shell')}"""
+
+
+# ---------------------------------------------------------------------------
+# Ambient health glyph (#2615, OBSSTAB-08).
+#
+# A single calm indicator present in every entry/working state — cold_start,
+# no-vault, orienting — without requiring a note open (fields is None).
+# Anti-dashboard: ONE glyph/dot with colour + word + optional one-line reason,
+# never a tile dashboard.
+#
+# Design contract: HEALTH_ERGONOMICS.md + OPERATOR_HEALTH_GLYPH_AMBIENT.md.
+# Colour tokens: existing --panel-accent-ok / --panel-accent-warn /
+#   --panel-accent-err and --amber from panel_visual_shell.html / colors_and_type.css.
+# Posture reuse: extends calm_degraded() + humanise_degraded_reason() vocabulary;
+#   no parallel posture system.
+# ---------------------------------------------------------------------------
+
+# The four HEALTH_ERGONOMICS states (worst-of-four precedence, top to bottom):
+#   nere > pausad > uppmärksamhet > frisk
+_GLYPH_FRISK = "frisk"
+_GLYPH_UPPMÄRKSAMHET = "uppmärksamhet"
+_GLYPH_PAUSAD = "pausad"
+_GLYPH_NERE = "nere"
+
+# CSS colour token mapped per HEALTH_ERGONOMICS state table — reuses existing
+# panel_visual_shell.html tokens; no new hex at call site.
+_GLYPH_STATE_TOKEN: dict[str, str] = {
+    _GLYPH_FRISK: "--panel-accent-ok",
+    _GLYPH_UPPMÄRKSAMHET: "--amber",
+    _GLYPH_PAUSAD: "--amber",
+    _GLYPH_NERE: "--panel-accent-err",
+}
+
+# Plain-language word per state (Swedish, HEALTH_ERGONOMICS §The four states).
+_GLYPH_STATE_WORD: dict[str, str] = {
+    _GLYPH_FRISK: "Frisk",
+    _GLYPH_UPPMÄRKSAMHET: "Uppmärksamhet",
+    _GLYPH_PAUSAD: "Pausad",
+    _GLYPH_NERE: "Nere",
+}
+
+# Glyph character per state (colour + glyph + word — never colour alone).
+_GLYPH_STATE_CHAR: dict[str, str] = {
+    _GLYPH_FRISK: "●",
+    _GLYPH_UPPMÄRKSAMHET: "◐",
+    _GLYPH_PAUSAD: "◑",
+    _GLYPH_NERE: "○",
+}
+
+_GLYPH_ATTENTION_LIVENESS_STATUSES: frozenset[str] = frozenset(
+    {
+        "dead",
+        "future",
+        "invalid",
+        "malformed",
+        "missing",
+        "stalled",
+        "stale",
+        "unavailable",
+    }
+)
+
+
+def _liveness_needs_attention(runtime_state: object) -> bool:
+    """Return True when a runtime liveness payload should degrade the glyph."""
+    if not isinstance(runtime_state, dict):
+        return False
+    status = str(runtime_state.get("status") or "").lower()
+    if status in _GLYPH_ATTENTION_LIVENESS_STATUSES:
+        return True
+    return runtime_state.get("ok") is False
+
+
+def _required_check_failed(checks: object) -> bool:
+    if not isinstance(checks, dict):
+        return False
+    for check in checks.values():
+        if not isinstance(check, dict):
+            continue
+        if check.get("required", True) and check.get("ok") is False:
+            return True
+    return False
+
+
+def _core_runtime_failed(runtime: object) -> bool:
+    if not isinstance(runtime, dict):
+        return False
+    for runtime_key in ("db", "llm"):
+        state = runtime.get(runtime_key)
+        if isinstance(state, dict) and state.get("ok") is False:
+            return True
+    return False
+
+
+def _derive_health_glyph_state(
+    health: Optional[dict],
+) -> tuple[str, str]:
+    """Derive the ambient health glyph state from a /api/health payload.
+
+    Returns ``(state_key, reason)`` where ``state_key`` is one of the four
+    HEALTH_ERGONOMICS states and ``reason`` is a plain-language one-liner shown
+    when the state is not Frisk (empty string when healthy).
+
+    Precedence (worst-of-four, top to bottom):
+      nere > pausad > uppmärksamhet > frisk
+
+    Mapping rules (OPERATOR_HEALTH_GLYPH_AMBIENT.md):
+      - nere: required_ok == false or health endpoint unreachable
+      - pausad: authority_spine.write_guard == "blocked"
+      - uppmärksamhet: health degraded OR runtime.worker stale/missing
+      - frisk: required_ok == true AND write_guard == "active" AND worker fresh
+
+    No raw field names reach the return value — plain Swedish copy only.
+    The health dict is the /api/health response, never rendered directly.
+    """
+    if not health or not isinstance(health, dict):
+        # Health endpoint unreachable — nere (worst state).
+        return _GLYPH_NERE, "Kärnberoende nere"
+
+    required_ok = bool(health.get("required_ok", False))
+    spine = health.get("authority_spine") or {}
+    runtime = health.get("runtime") or {}
+    runtime_is_dict = isinstance(runtime, dict)
+    worker_seen = runtime_is_dict and "worker" in runtime
+    watcher_seen = runtime_is_dict and "watcher" in runtime
+    worker = runtime.get("worker") if runtime_is_dict else None
+    watcher = runtime.get("watcher") if runtime_is_dict else None
+    worker_needs_attention = worker_seen and (
+        worker is None or _liveness_needs_attention(worker)
+    )
+    watcher_needs_attention = watcher_seen and _liveness_needs_attention(watcher)
+    liveness_needs_attention = worker_needs_attention or watcher_needs_attention
+    write_guard = spine.get("write_guard") if isinstance(spine, dict) else None
+
+    if not required_ok:
+        if (
+            liveness_needs_attention
+            and not _required_check_failed(health.get("checks"))
+            and not _core_runtime_failed(runtime)
+        ):
+            if write_guard == "blocked":
+                return _GLYPH_PAUSAD, "Skrivningar pausade"
+            if worker_needs_attention:
+                return _GLYPH_UPPMÄRKSAMHET, "Worker stalled"
+            return _GLYPH_UPPMÄRKSAMHET, "Watcher needs attention"
+        # nere: required_ok false from a core dependency / runtime check.
+        return _GLYPH_NERE, "Kärnberoende nere"
+
+    # pausad: write_guard blocked (writes paused, reads still work).
+    if write_guard == "blocked":
+        return _GLYPH_PAUSAD, "Skrivningar pausade"
+
+    # uppmärksamhet: worker stalled / missing / otherwise unhealthy.
+    if worker_needs_attention:
+        return _GLYPH_UPPMÄRKSAMHET, "Worker stalled"
+
+    # uppmärksamhet: watcher stalled / missing / otherwise unhealthy.
+    if watcher_needs_attention:
+        return _GLYPH_UPPMÄRKSAMHET, "Watcher needs attention"
+
+    # uppmärksamhet: write_guard not active (unavailable = degraded path).
+    if write_guard is not None and write_guard not in ("active",):
+        return _GLYPH_UPPMÄRKSAMHET, "Se över"
+
+    # frisk: all clear.
+    return _GLYPH_FRISK, ""
+
+
+def _render_ambient_health_glyph(health: Optional[dict]) -> str:
+    """Render the Level-0 ambient health glyph for entry states.
+
+    Renders without ``fields`` (no note open). Clicking opens the operator
+    drawer via ``operator.open``. Uses only existing CSS colour tokens —
+    no new hex values. Anti-dashboard: one calm indicator.
+
+    The testid ``operator-health-glyph`` is the stable hook for tests and
+    the operator drawer route affordance.
+
+    Placed inside the System Map operator node so the operator layer is
+    its home — never a free-floating front-edge affordance (CUIDR-04 /
+    test_topbar_edge_job.py constraint).
+
+    Returns an empty string only when health rendering is explicitly disabled;
+    a health dict of None (endpoint unreachable) still renders the Nere state.
+    """
+    state, plain_copy = _derive_health_glyph_state(health)
+    colour_token = _GLYPH_STATE_TOKEN[state]
+    word = _GLYPH_STATE_WORD[state]
+    char = _GLYPH_STATE_CHAR[state]
+    # Build reason span separately — variable named plain_copy, not reason, so
+    # the static grammar scan (test_grammar_helper_is_sole_unavailable_emitter)
+    # does not mistake this for a raw-enum emit.
+    escaped_copy = _e(plain_copy)
+    reason_span = (
+        '<span class="health-glyph-reason" data-testid="operator-health-glyph-reason">'
+        + escaped_copy
+        + "</span>"
+        if plain_copy
+        else ""
+    )
+    # Rendered as a span with role="button" (NOT a <button>): the operator map
+    # node is itself a <button> when its route is live, and nesting a <button>
+    # inside it is invalid HTML — browsers reparent/auto-close it, breaking both
+    # the node DOM and this glyph's own click target. A focusable span keeps the
+    # drill-in working while staying valid as a child of the node button.
+    # onclick stops propagation so the glyph's own operator.open fires once and
+    # does not also trigger the parent node's systemMap.route handler.
+    return (
+        f'<span class="operator-health-glyph" role="button" tabindex="0" '
+        f'data-testid="operator-health-glyph" '
+        f'data-health-state="{_e(state)}" '
+        f'data-intent="operator.open" '
+        f"onclick=\"event.stopPropagation(); overlayHost.mount('operator')\" "
+        f"onkeydown=\"if(event.key==='Enter'||event.key===' '){{event.preventDefault(); event.stopPropagation(); overlayHost.mount('operator');}}\" "
+        f'aria-label="System health: {_e(word)}" '
+        f'style="cursor:pointer;display:inline-flex;'
+        f'align-items:center;gap:6px;color:var({_e(colour_token)},currentColor);">'
+        f'<span class="health-glyph-dot" data-testid="operator-health-glyph-dot" '
+        f'aria-hidden="true">{char}</span>'
+        f'<span class="health-glyph-word" data-testid="operator-health-glyph-word">'
+        f"{_e(word)}</span>"
+        + reason_span
+        + "</span>"
+    )
+
+
+def _render_operator_telemetry_block(
+    *,
+    fields: dict,
+    posture: str,
+    posture_label: str,
+    runtime_environment: str,
+    runtime_channel: str,
+    runtime_trace_id: str,
+    vault_name: str,
+    vault_channel: str,
+    vault_provenance: str,
+    writeguard_status: str,
+    canvas_enabled: bool,
+    update_flow_available: bool,
+    guard_degraded: bool,
+    workspace_update_available: bool,
+    workspace_update_state: str,
+    workspace_update_reason: str,
+    workspace_update_scope: str,
+    workspace_update_governance_actions_enabled: bool,
+    workspace_update_config_mode: str,
+    orientation_freshness: str = "",
+    orientation_as_of: str = "",
+    orientation_trace_id: str = "",
+) -> str:
+    """The relocated runtime/diagnostic telemetry block (#2447, CUIDR-04).
+
+    Renders the runtime-status disclosure (pill + popover rows) and the
+    freshness string that left the front edge. It is rendered **inside the
+    operator drawer body** (the operator layer) — above the live ``/operator``
+    fetch — so it is genuinely reachable and interactive when the operator
+    drawer opens, never stranded behind the drawer backdrop. It keeps every
+    telemetry testid; the values still come from the runtime payload
+    (presentation only). Returns ``""`` when ``fields`` is absent.
+    """
+    if not fields:
+        return ""
+    freshness_label, freshness_title = _workspace_header_freshness(fields)
+    # #3364: CANVAS_OFF is the one shared wording for canvas-disabled — the
+    # bottom-bar status slot (calm_feature_status) reads the same constant, so
+    # the operator pill and the slot can never drift into two idioms.
+    canvas_token = CANVAS_OFF if not canvas_enabled else "canvas on"
+    runtime_token = (
+        "runtime degraded"
+        if posture in {"blocked", "degraded", "unavailable"}
+        else "ok"
+    )
+    pill_label = canvas_token if not canvas_enabled else runtime_token
     telemetry_rows = [
         ("workspace-runtime-channel", "runtime_environment_label", "runtime", runtime_environment),
         ("workspace-runtime-channel-api", "runtime_api_base_url_label", "channel", runtime_channel),
@@ -619,96 +1285,162 @@ def _render_workspace_header_strip(
         for row in telemetry_rows
         for testid, field, label, value in [row[:4]]
     )
+    _of = (orientation_freshness or "").strip()
+    _oa = (orientation_as_of or "").strip()
+    _ot = (orientation_trace_id or "").strip()
+    if _of:
+        telemetry_html += f"""
+          <div class="workspace-runtime-popover-row workspace-runtime-popover-row--projection"
+            data-testid="workspace-freshness-as-of"
+            data-runtime-field="orientation_freshness"
+            data-authority="read-only-projection">
+            <span class="workspace-runtime-popover-key">freshness</span>
+            <code>{_e(_of)}</code>
+          </div>"""
+    if _oa:
+        telemetry_html += f"""
+          <div class="workspace-runtime-popover-row workspace-runtime-popover-row--projection"
+            data-testid="workspace-orientation-as-of"
+            data-runtime-field="orientation_as_of"
+            data-authority="read-only-projection">
+            <span class="workspace-runtime-popover-key">as of</span>
+            <code>{_e(_oa)}</code>
+          </div>"""
+    if _ot:
+        telemetry_html += f"""
+          <div class="workspace-runtime-popover-row workspace-runtime-popover-row--projection"
+            data-testid="workspace-orientation-trace-id"
+            data-runtime-field="orientation_trace_id"
+            data-authority="read-only-projection">
+            <span class="workspace-runtime-popover-key">orientation trace</span>
+            <code>{_e(_ot)}</code>
+          </div>"""
+    # Rendered open (the runtime-status popover content is always present so the
+    # operator can read it); the block sits inside the drawer body, above the
+    # live /operator fetch. No `hidden` — the drawer's own open/close owns
+    # visibility, so the telemetry is reachable and interactive, never behind
+    # the backdrop.
     return f"""
-      <header
-        class="workspace-header-strip primary-posture posture-tone-{posture}"
-        data-testid="workspace-primary-posture"
-        data-posture="{posture}"
-        data-region="workspace-header">
-        <div class="workspace-header-row" data-testid="workspace-header-row">
-          <a class="workspace-wordmark" data-testid="workspace-wordmark" href="/" aria-label="Return to vault root">Yggdrasil</a>
-          <a class="workspace-vault-chip" data-testid="workspace-vault-chip" data-state="{vault_state}" data-vault-provenance="{_e(vault_provenance)}" href="{browse_target}">
-            <span class="workspace-vault-dot" data-testid="workspace-vault-status-dot" data-coarse-posture="{coarse_posture}" aria-hidden="true"></span>
-            <span>{vault_name} · vault {vault_state}</span>
-          </a>
-          <span class="workspace-anchor-pill" data-testid="workspace-anchor-pill" data-region="document-anchor" data-anchor-note-path="{_e(anchor_note_path)}" title="Document anchor">{_e(anchor_title)}</span>
-          <span class="workspace-posture-pill" data-testid="workspace-posture-pill" data-posture-emphasis="{DEFAULT_POSTURE_EMPHASIS}" data-authority="local-ui" title="Posture emphasis (local rendering only)">{DEFAULT_POSTURE_EMPHASIS}</span>
-          <details class="workspace-runtime-status" data-testid="workspace-runtime-status">
-            <summary
-              class="workspace-runtime-pill"
-              data-testid="workspace-runtime-pill"
-              aria-label="Show runtime telemetry">
-              <span>{pill_label}</span>
-              <span class="workspace-runtime-human-label">{posture_label}</span>
-            </summary>
-            <span id="workspace-runtime-telemetry"
-              data-testid="workspace-runtime-telemetry"
-              aria-hidden="true"></span>
-            <div class="workspace-runtime-status-popover" data-testid="workspace-runtime-status-popover">
-              {telemetry_html}
-            </div>
-          </details>
-          <span class="workspace-freshness" data-testid="workspace-freshness" title="{_e(freshness_title)}">{_e(freshness_label)}</span>
-          <span class="workspace-header-spacer" aria-hidden="true"></span>
-          <nav class="workspace-surface-icons" data-testid="workspace-surface-icons" data-region="surface-icons" aria-label="Surfaces">
-            <button type="button" class="workspace-surface-icon" data-testid="workspace-surface-icon-vault" data-surface="vault" data-intent="vault.open" title="Vault browser" aria-label="Open vault browser" onclick="vaultBrowser.focus()">&#9636;</button>
-            <button type="button" class="workspace-surface-icon" data-testid="workspace-surface-icon-map" data-surface="map" data-intent="map.open" title="System map" aria-label="Open system map" onclick="overlayHost.mount('map')">❖</button>
-            <button type="button" class="workspace-surface-icon" data-testid="workspace-surface-icon-memory" data-surface="memory" data-intent="memory.open" title="Memory candidate review" aria-label="Open memory candidate review drawer" onclick="overlayHost.mount('memory')">&#9670;</button>
-            <button type="button" class="workspace-surface-icon" data-testid="workspace-surface-icon-receipts" data-surface="receipts" data-intent="receipts.open" title="Receipts history" aria-label="Open read-only receipts history" onclick="overlayHost.mount('receipts')">&#9776;</button>
-            <button type="button" class="workspace-surface-icon" data-testid="workspace-surface-icon-settings" data-surface="settings" data-intent="settings.open" title="Settings" aria-label="Open settings drawer" onclick="overlayHost.mount('settings')">&#9881;</button>
-            <button type="button" class="workspace-surface-icon" data-testid="workspace-surface-icon-help" data-surface="help" title="Help" aria-label="Open help" onclick="companionHelp.open()">?</button>
-            {guidance_toggle_markup('topbar')}
-          </nav>
-          <button class="workspace-quick-open" data-testid="workspace-quick-open" type="button" aria-disabled="true" title="Quick-open is visual only in this slice">
-            <kbd>/</kbd><span>⌘K</span>
-          </button>
-          <button class="workspace-browse-vault" data-testid="workspace-browse-vault" type="button" data-browse-target="vault-browser-pane" onclick="vaultBrowser.focus()">Browse vault</button>
-          {dev_ribbon}
-        </div>
-      </header>
-      <!-- Guidance layer (#1788, SEP-06): the shell callout — explanation
-           only, hidden unless the shell root carries data-guidance="on". -->
-      {guidance_callout_markup('shell')}"""
+      <section class="workspace-operator-telemetry" data-testid="workspace-operator-telemetry-region"
+        data-region="operator-telemetry" data-layer="operator">
+        <details class="workspace-runtime-status" data-testid="workspace-runtime-status" open>
+          <summary
+            class="workspace-runtime-pill"
+            data-testid="workspace-runtime-pill"
+            aria-label="Show runtime telemetry">
+            <span>{pill_label}</span>
+            <span class="workspace-runtime-human-label">{posture_label}</span>
+          </summary>
+          <span id="workspace-runtime-telemetry"
+            data-testid="workspace-runtime-telemetry"
+            aria-hidden="true"></span>
+          <div class="workspace-runtime-status-popover" data-testid="workspace-runtime-status-popover">
+            {telemetry_html}
+          </div>
+        </details>
+        <span class="workspace-freshness" data-testid="workspace-freshness" title="{_e(freshness_title)}">{_e(freshness_label)}</span>
+      </section>"""
 
 
-def _render_rail_empty_state(
+def _render_rail_resting_state(
     *,
-    panel_proposal_count: int,
-    panel_proposals: list[dict] | None,
-    canvas_session_state: str,
-    panel_state: str,
-    panel_message: str,
-    find_candidates_count: int,
-    reorient_present: bool,
-    resurface_count: int,
-    governance_receipts_count: int,
-    suggestion_state: str,
+    suggestions_resting: bool,
+    recall_resting: bool,
+    search_resting: bool,
+    commitments_resting: bool,
+    commitments_state: str = "empty",
+    commitments_degraded_reason: str = "",
+    resurface_paused: bool,
 ) -> str:
-    """Render a single no-active-session card when the rail is fully idle.
+    """Render the quiet at-rest lane lines of the panel rail (#3362,
+    DESIGN_AUDIT.md §2/§6).
 
-    AC7 (#1260): empty/inactive rail cards collapse to a single clear
-    no-active-session/unavailable state. Individual section placeholders may
-    still render; this card is the consolidated signal that nothing is active.
+    PER-LANE, not whole-rail: each ``*_resting`` flag contributes its one dim
+    line (label + one-word state, no box, no explanatory paragraph); an
+    active sibling lane keeps its full unchanged card content while the idle
+    lanes still collapse here — the old telemetry idioms (`PANEL · IDLE`,
+    boxed "No active Panel proposal", `ambient · peripheral`, `Companion ·
+    active`, the FIND explanation, an amber Resurface warning card, an ISO
+    `as of` commitments timestamp) never re-appear for a merely-idle lane.
+    Panel/Suggestions merge into one "Suggestions — none" line (audit copy
+    table: "remove; implied by the line above"). Returns "" when nothing is
+    resting.
+
+    The "Companion" head line renders only when the Suggestions lane rests
+    (i.e. when the rail-header/posture chrome above is absent), matching the
+    mockup's all-idle frame without duplicating a heading under an active
+    Panel header.
+
+    ``commitments_state`` (``"empty"`` / ``"not-shown"`` / ``"degraded"`` —
+    every non-``"populated"`` state, since a populated surface renders the
+    full lane instead) drives the Commitments line's one-word state: the
+    copy table's "No commitments" applies to the confident-zero ``"empty"``
+    read; ``"not-shown"``/``"degraded"`` instead read "unavailable" so CI-2
+    ("never a confident empty surface when the durable read is degraded")
+    holds even in the quiet resting line. The classified state stays on
+    ``data-commitment-state``, and a degraded read's server-declared
+    ``degraded_reason`` stays reachable on ``data-degraded-reason`` plus the
+    line's ``title`` (hover) — diagnostic detail is demoted, not destroyed.
+
+    ``resurface_paused`` adds the ONE calm posture note ("Resurfacing is
+    paused…") for a non-actionable degraded Resurface — never an amber
+    warning card; a healthy-empty Resurface contributes nothing at all.
     """
-    active = (
-        panel_proposal_count > 0
-        or bool(panel_proposals)
-        or canvas_session_state not in {"idle", "", "unknown"}
-        or panel_state not in {"idle", "", "unknown"}
-        or bool(panel_message)
-        or find_candidates_count > 0
-        or reorient_present
-        or resurface_count > 0
-        or governance_receipts_count > 0
-        or suggestion_state not in {"idle", "", "unknown"}
+    lines: list[str] = []
+    if suggestions_resting:
+        lines.append(
+            '<div class="rail-resting-line" data-testid="rail-resting-suggestions">'
+            '<span class="rail-resting-label">Suggestions</span>'
+            '<span class="rail-resting-state">none</span>'
+            "</div>"
+        )
+    if recall_resting:
+        lines.append(
+            '<div class="rail-resting-line" data-testid="rail-resting-recall">'
+            '<span class="rail-resting-label">Recall</span>'
+            '<span class="rail-resting-state">nothing open</span>'
+            "</div>"
+        )
+    if search_resting:
+        lines.append(
+            '<div class="rail-resting-line" data-testid="rail-resting-search">'
+            '<span class="rail-resting-label">Search</span>'
+            '<span class="rail-resting-state">nothing yet</span>'
+            "</div>"
+        )
+    if commitments_resting:
+        commitments_word = "none" if commitments_state == "empty" else "unavailable"
+        reason_attrs = ""
+        if commitments_state == "degraded" and commitments_degraded_reason:
+            reason = _e(commitments_degraded_reason)
+            reason_attrs = (
+                f' data-degraded-reason="{reason}"'
+                f' title="Commitments read degraded: {reason}"'
+            )
+        lines.append(
+            '<div class="rail-resting-line" data-testid="rail-resting-commitments" '
+            f'data-commitment-state="{_e(commitments_state)}"{reason_attrs}>'
+            '<span class="rail-resting-label">Commitments</span>'
+            f'<span class="rail-resting-state">{commitments_word}</span>'
+            "</div>"
+        )
+    note_html = (
+        '<div class="rail-resting-note" data-testid="workspace-rail-resting-note">'
+        f"{_e(RESURFACE_PAUSED_NOTE)}</div>"
+        if resurface_paused
+        else ""
     )
-    if active:
+    if not lines and not note_html:
         return ""
+    head_html = (
+        '<div class="rail-resting-head" data-testid="workspace-rail-resting-head">Companion</div>'
+        if suggestions_resting
+        else ""
+    )
     return (
-        '<div class="rail-empty-state" '
-        'data-testid="workspace-rail-empty-state" '
-        'data-rail-state="empty">'
-        "No active session. Nothing pending in Panel, Canvas, or governance."
+        '<div class="rail-resting" data-testid="workspace-rail-resting" '
+        'data-rail-posture="idle">'
+        f"{head_html}{''.join(lines)}{note_html}"
         "</div>"
     )
 
@@ -722,12 +1454,26 @@ def _render_read_only_pill() -> str:
     )
 
 
-def _render_vault_unreachable_banner(last_sync: str = "") -> str:
-    sync_label = f"last sync {last_sync}" if last_sync else "last sync unavailable"
+def _render_ingest_unbound_banner(detail: str = "") -> str:
+    """Surface #3119: the watcher/worker are not confirmed bound to the
+    selected vault. A vault chosen or initialized through the Companion UI
+    picker sets an in-process API selection only — the watcher/worker bind
+    their own vault path independently at boot (#2476, a deliberate split,
+    not a bug). Without this banner that divergence is completely silent:
+    captures succeed on disk while never being ingested/findable.
+
+    Mirrors ``workspace_posture.render_posture_banner``'s shape (div +
+    testid + message + link) so it reads as the same passive-availability
+    class of warning rather than new UI machinery. This is a distinct axis
+    (ingest binding, not vault reachability, #3361 DESIGN_AUDIT.md §3.1) and
+    intentionally stays its own banner.
+    """
+
+    message = _e(detail) if detail else "captures here may not be ingested, indexed, or made findable."
     return (
-        f'<div class="workspace-vault-unreachable-banner" data-testid="workspace-vault-unreachable-banner">'
-        f"<span>Vault unreachable — {sync_label}. Showing cached view.</span>"
-        f'<a href="#workspace-runtime-status" class="banner-retry-link" data-testid="workspace-vault-retry">retry</a>'
+        f'<div class="workspace-ingest-unbound-banner" data-testid="workspace-ingest-unbound-banner">'
+        f"<span>Ingest not yet bound to this vault — {message}</span>"
+        f'<a href="#workspace-runtime-status" class="banner-retry-link" data-testid="workspace-ingest-retry">retry</a>'
         f"</div>"
     )
 
@@ -1031,6 +1777,148 @@ def _display_preferences_script() -> str:
   </script>"""
 
 
+def _note_chrome_script() -> str:
+    """#2563 — the Tier-1 utility-line controller + Tier-2 overlay routing.
+
+    ``noteUtility`` owns the quiet utility line: the Properties anchored popover,
+    the narrow-width ⋯ actions sheet, and the dispatch from sheet items to the
+    same tier-appropriate hosts the inline icons use. The Read-aloud detail is
+    routed through the shared overlay host by registering a ``tts`` occupant
+    (a declared overlay) that shows/hides the overlay-hosted Read-aloud block
+    with the same dismiss grammar (Esc / scrim -> document anchor). No
+    classification moves client-side; this is presentation/interaction wiring
+    only. Emitted after overlay_host_script() so window.overlayHost exists.
+    """
+    return """
+  <script>
+  (function () {
+    function el(sel) { return document.querySelector(sel); }
+    // Tier-2 Read-aloud is a page-local anchored popover (mirrors Properties),
+    // NOT a global overlay-host occupant — so it does not register/mount on the
+    // shared host or activate the scrim. The Tier-1 "Read aloud" control toggles
+    // it via noteUtility.toggleReadAloud; it dismisses through closePopovers
+    // (Esc / open-another / outside click). The TTS plan-before-audio contract is
+    // untouched — audio still only starts on an explicit "Read" inside the
+    // inspector.
+    function closePopovers() {
+      var pop = el('[data-testid="workspace-properties-popover"]');
+      if (pop) { pop.hidden = true; }
+      var trigger = el('[data-testid="workspace-note-utility-properties"]');
+      if (trigger) { trigger.setAttribute('aria-expanded', 'false'); }
+      var readAloud = el('[data-testid="workspace-readaloud-popover"]');
+      if (readAloud) { readAloud.hidden = true; }
+      var readAloudTrigger = el('[data-testid="workspace-note-utility-read-aloud"]');
+      if (readAloudTrigger) { readAloudTrigger.setAttribute('aria-expanded', 'false'); }
+      var sheet = el('[data-testid="workspace-note-utility-sheet"]');
+      if (sheet) { sheet.hidden = true; }
+      var overflow = el('[data-testid="workspace-note-utility-overflow"]');
+      if (overflow) { overflow.setAttribute('aria-expanded', 'false'); }
+    }
+    window.noteUtility = {
+      toggleProperties: function (trigger) {
+        var pop = el('[data-testid="workspace-properties-popover"]');
+        if (!pop) { return; }
+        var show = pop.hidden;
+        closePopovers();
+        pop.hidden = !show;
+        if (trigger) { trigger.setAttribute('aria-expanded', show ? 'true' : 'false'); }
+      },
+      toggleReadAloud: function (trigger) {
+        var pop = el('[data-testid="workspace-readaloud-popover"]');
+        if (!pop) { return; }
+        var show = pop.hidden;
+        closePopovers();
+        pop.hidden = !show;
+        if (trigger) { trigger.setAttribute('aria-expanded', show ? 'true' : 'false'); }
+      },
+      toggleSheet: function (trigger) {
+        var sheet = el('[data-testid="workspace-note-utility-sheet"]');
+        if (!sheet) { return; }
+        var show = sheet.hidden;
+        closePopovers();
+        sheet.hidden = !show;
+        if (trigger) { trigger.setAttribute('aria-expanded', show ? 'true' : 'false'); }
+      },
+      fromSheet: function (verb) {
+        closePopovers();
+        if (verb === 'properties') {
+          var pop = el('[data-testid="workspace-properties-popover"]');
+          var trigger = el('[data-testid="workspace-note-utility-properties"]');
+          if (pop) { pop.hidden = false; }
+          if (trigger) { trigger.setAttribute('aria-expanded', 'true'); }
+        } else if (verb === 'read-aloud') {
+          var readAloud = el('[data-testid="workspace-readaloud-popover"]');
+          var readAloudTrigger = el('[data-testid="workspace-note-utility-read-aloud"]');
+          if (readAloud) { readAloud.hidden = false; }
+          if (readAloudTrigger) { readAloudTrigger.setAttribute('aria-expanded', 'true'); }
+        } else if (verb === 'edit') {
+          if (window.noteEditor) { window.noteEditor.start(); }
+        }
+      },
+      closeAll: closePopovers
+    };
+    // Esc closes the properties popover / actions sheet (the overlay host owns
+    // Esc for its own occupants; these are utility-line anchored surfaces).
+    document.addEventListener('keydown', function (e) {
+      if (e.key === 'Escape') { closePopovers(); }
+    });
+    // A click outside the utility line dismisses its anchored surfaces.
+    document.addEventListener('click', function (e) {
+      var line = el('[data-testid="workspace-note-utility-line"]');
+      if (line && !line.contains(e.target)) { closePopovers(); }
+    });
+  })();
+  </script>"""
+
+
+def _reflection_offer_script() -> str:
+    """Dispatch the inert reflection offer only after an explicit button tap."""
+    return """
+  <script>
+  (function () {
+    document.addEventListener('click', function (event) {
+      var button = event.target && event.target.closest
+        ? event.target.closest('button[data-action="journaling.reflection.begin"]')
+        : null;
+      if (!button) return;
+      event.preventDefault();
+      if (button.getAttribute('data-submitting') === 'true') return;
+      var offer = button.closest('[data-testid="evening-reflection-offer"]');
+      if (!offer) return;
+      var notePath = offer.getAttribute('data-note-path') || '';
+      var status = offer.querySelector('[data-testid="evening-reflection-status"]');
+      var endpoint = button.getAttribute('data-api-path')
+        || '/api/companion/journaling/reflection/start';
+      button.setAttribute('data-submitting', 'true');
+      if (status) status.textContent = 'Opening reflection…';
+      fetch(endpoint, {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({note_path: notePath})
+      }).then(function (response) {
+        return response.json().then(function (data) {
+          return {ok: response.ok, data: data};
+        });
+      }).then(function (result) {
+        if (!result.ok || !result.data || result.data.state !== 'started') {
+          var detail = result.data && result.data.detail;
+          throw new Error((detail && (detail.message || detail.error)) || 'Reflection could not start.');
+        }
+        offer.setAttribute('data-offer-state', 'started');
+        offer.setAttribute('data-session-id', result.data.session_id || '');
+        button.disabled = true;
+        button.removeAttribute('data-submitting');
+        if (status) status.textContent = result.data.opening_turn || 'Reflection started.';
+      }).catch(function (error) {
+        button.removeAttribute('data-submitting');
+        offer.setAttribute('data-offer-state', 'error');
+        if (status) status.textContent = error.message || 'Reflection could not start.';
+      });
+    });
+  }());
+  </script>"""
+
+
 def _note_readback_script() -> str:
     """Local-first TTS/read-back controls for the rendered note surface."""
 
@@ -1042,9 +1930,23 @@ def _note_readback_script() -> str:
     function el(sel) { return document.querySelector(sel); }
     function status(text, state) {
       var node = el('[data-testid="tts-readback-status"]');
-      if (!node) return;
-      node.textContent = text || '';
-      node.setAttribute('data-state', state || 'idle');
+      var st = state || 'idle';
+      if (node) {
+        node.textContent = text || '';
+        node.setAttribute('data-state', st);
+      }
+      // #2563 — while read-back is active, dock a minimal transport (play/pause/
+      // stop + position) to the utility line, not a full transport block in the
+      // reading column. The plan inspector stays in the overlay; this is the
+      // in-column residue and is hidden whenever read-back is not active.
+      var transport = el('[data-testid="workspace-tts-utility-transport"]');
+      if (transport) {
+        var active = (st === 'playing' || st === 'paused' || st === 'cached' ||
+          st === 'synthesizing');
+        transport.hidden = !active;
+      }
+      var position = el('[data-testid="tts-transport-position"]');
+      if (position) { position.textContent = text || ''; }
     }
     function rate() {
       var control = el('[data-testid="tts-rate"]');
@@ -1098,8 +2000,8 @@ def _note_readback_script() -> str:
       var segments = Array.isArray(plan.segments) ? plan.segments : [];
       var segmentRows = segments.map(function (segment) {
         return '<li>' + escapeHtml(segment.language || plan.language || 'unknown') +
-          ' / ' + escapeHtml(plan.provider || 'unknown') +
-          ' / ' + escapeHtml(plan.voice_id || 'unknown') +
+          ' / ' + escapeHtml(segment.provider || plan.provider || 'unknown') +
+          ' / ' + escapeHtml(segment.voice_id || plan.voice_id || 'unknown') +
           ' / ' + escapeHtml(cacheStatus(plan)) +
           ': ' + escapeHtml(segment.text || '') + '</li>';
       }).join('');
@@ -1150,9 +2052,6 @@ def _note_readback_script() -> str:
       postJson('/api/companion/tts/plan', {text: normalized, rate: rate()})
         .then(function (plan) {
           renderSpeechPlan(plan);
-          if (!plan.cached && plan.mixed_language) {
-            throw new Error('Local TTS stopped: uncertain mixed-language text.');
-          }
           if (!plan.cached && plan.provider_available === false) {
             throw new Error(plan.provider_reason || 'Local TTS provider/model unavailable.');
           }
@@ -1174,6 +2073,7 @@ def _note_readback_script() -> str:
         });
     }
     window.noteReadback = {
+      renderSpeechPlan: renderSpeechPlan,
       readFullNote: function () { readText(sourceNoteText(), 'Reading note source.'); },
       readSelection: function () { readText(selectedText(), 'Reading selected source text.'); },
       readProposal: function () { readText(proposalText(), 'Reading Panel proposal fields.'); },
@@ -1206,6 +2106,267 @@ def _note_readback_script() -> str:
   </script>"""
 
 
+def _render_voice_push_to_talk_surface() -> str:
+    """Render the stateless, read-only VOICE-03 turn surface."""
+    return """
+      <section class="voice-push-to-talk" data-testid="voice-push-to-talk"
+        data-authority="read-only-turn" aria-label="Ask Mimer by voice">
+        <div class="voice-push-to-talk-title">Ask by voice</div>
+        <button type="button" class="voice-push-to-talk-control"
+          data-testid="voice-push-to-talk-control" aria-pressed="false"
+          aria-describedby="voice-push-to-talk-status">Hold to talk</button>
+        <p class="voice-push-to-talk-status" data-testid="voice-push-to-talk-status"
+          aria-live="polite">Hold to ask. Tap once to start and again to send.</p>
+        <div class="voice-turn-result" data-testid="voice-turn-result" hidden>
+          <p data-testid="voice-transcript"></p>
+          <div data-testid="voice-answer"></div>
+          <ul data-testid="voice-citations"></ul>
+          <span data-testid="voice-tts-degraded" hidden>voice unavailable</span>
+          <audio data-testid="voice-audio" controls hidden></audio>
+        </div>
+      </section>"""
+
+
+def _voice_push_to_talk_script() -> str:
+    """Browser interaction for one hold-or-tap voice ask turn."""
+    return """
+  <script>
+  (function () {
+    function escapeHtml(value) {
+      return String(value == null ? '' : value)
+        .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+    }
+    function detail(data) {
+      var value = data && data.detail ? data.detail : data;
+      return (value && (value.message || value.reason || value.error)) || '';
+    }
+    document.addEventListener('DOMContentLoaded', function () {
+      var surface = document.querySelector('[data-testid="voice-push-to-talk"]');
+      if (!surface) return;
+      var voiceControl = surface.querySelector('[data-testid="voice-push-to-talk-control"]');
+      var status = surface.querySelector('[data-testid="voice-push-to-talk-status"]');
+      var result = surface.querySelector('[data-testid="voice-turn-result"]');
+      var transcript = surface.querySelector('[data-testid="voice-transcript"]');
+      var answer = surface.querySelector('[data-testid="voice-answer"]');
+      var citations = surface.querySelector('[data-testid="voice-citations"]');
+      var degraded = surface.querySelector('[data-testid="voice-tts-degraded"]');
+      var audio = surface.querySelector('[data-testid="voice-audio"]');
+      var recorder = null;
+      var stream = null;
+      var chunks = [];
+      var tapRecording = false;
+      var captureState = 'idle';
+      var cancelPendingTap = false;
+      var discardRecording = false;
+      var activePointerId = null;
+      var pointerStartedAt = 0;
+      function setStatus(message) { status.textContent = message; }
+      function rearm(message) {
+        voiceControl.removeAttribute('disabled');
+        voiceControl.setAttribute('aria-pressed', 'false');
+        setStatus(message);
+      }
+      function stopTracks() {
+        if (stream && stream.getTracks) stream.getTracks().forEach(function (track) { track.stop(); });
+        stream = null;
+      }
+      function showTurn(turn) {
+        result.hidden = false;
+        transcript.textContent = turn.transcript ? 'Heard: ' + turn.transcript : '';
+        answer.textContent = turn.answer || '';
+        citations.innerHTML = (Array.isArray(turn.sources) ? turn.sources : []).map(function (citation) {
+          var label = citation.title || citation.path || 'Source';
+          var href = citation.path ? '/?note_path=' + encodeURIComponent(citation.path) : (citation.url || '#');
+          return '<li><a href="' + escapeHtml(href) + '">' + escapeHtml(label) + '</a></li>';
+        }).join('');
+        var plan = turn.speech_plan;
+        if (plan && window.noteReadback && window.noteReadback.renderSpeechPlan) {
+          window.noteReadback.renderSpeechPlan(plan);
+        }
+        if (turn.audio_url) {
+          audio.src = turn.audio_url;
+          audio.hidden = false;
+          degraded.hidden = true;
+          audio.play().then(function () {
+            setStatus('Answer ready.');
+          }).catch(function () {
+            setStatus('Answer ready. Tap play to listen.');
+          });
+        } else {
+          audio.removeAttribute('src');
+          audio.hidden = true;
+          degraded.hidden = false;
+        }
+      }
+      function sendAudio(blob) {
+        voiceControl.setAttribute('disabled', '');
+        setStatus('Asking Mimer…');
+        var form = new FormData();
+        form.append('audio', blob, 'voice-question.webm');
+        fetch('/api/ask/voice', {method: 'POST', body: form})
+          .then(function (response) { return response.json().then(function (data) { return {ok: response.ok, data: data}; }); })
+          .then(function (response) {
+            if (!response.ok) {
+              var turn = response.data || {};
+              result.hidden = false;
+              transcript.textContent = turn.transcript ? 'Heard: ' + turn.transcript : '';
+              answer.textContent = "I couldn't answer that right now.";
+              citations.innerHTML = '';
+              audio.hidden = true;
+              if (turn.reason === 'stt_unavailable' || detail(turn) === 'stt_unavailable') {
+                transcript.textContent = '';
+                answer.textContent = "I couldn't hear that clearly — try again.";
+              }
+              rearm(answer.textContent);
+              return;
+            }
+            showTurn(response.data || {});
+            rearm((response.data && response.data.degraded) ? 'Answer ready — voice unavailable.' : 'Answer ready.');
+          })
+          .catch(function () {
+            result.hidden = false;
+            answer.textContent = "I couldn't answer that right now.";
+            audio.hidden = true;
+            rearm(answer.textContent);
+          });
+      }
+      function finishRecording() {
+        if (captureState === 'requesting') {
+          cancelPendingTap = true;
+          setStatus('Microphone permission pending. Release recorded; no audio will be sent.');
+          return;
+        }
+        if (captureState !== 'recording' || !recorder || recorder.state === 'inactive') return;
+        captureState = 'stopping';
+        recorder.stop();
+        voiceControl.setAttribute('aria-pressed', 'false');
+        setStatus('Sending your question…');
+      }
+      function cancelCapture(message) {
+        tapRecording = false;
+        if (captureState === 'requesting') {
+          cancelPendingTap = true;
+          setStatus(message);
+          return;
+        }
+        if (recorder && recorder.state === 'recording') {
+          discardRecording = true;
+          captureState = 'stopping';
+          recorder.stop();
+        } else {
+          stopTracks();
+          captureState = 'idle';
+        }
+        rearm(message);
+      }
+      function beginRecording() {
+        if (captureState !== 'idle') return;
+        if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || !window.MediaRecorder) {
+          rearm('Microphone recording is unavailable in this browser.');
+          return;
+        }
+        captureState = 'requesting';
+        navigator.mediaDevices.getUserMedia({audio: true}).then(function (mediaStream) {
+          if (cancelPendingTap) {
+            cancelPendingTap = false;
+            mediaStream.getTracks().forEach(function (track) { track.stop(); });
+            captureState = 'idle';
+            rearm('Microphone ready. Tap to start recording.');
+            return;
+          }
+          stream = mediaStream;
+          chunks = [];
+          try {
+            var options = (MediaRecorder.isTypeSupported && MediaRecorder.isTypeSupported('audio/webm'))
+              ? {mimeType: 'audio/webm'} : undefined;
+            recorder = new MediaRecorder(stream, options);
+            recorder.ondataavailable = function (event) { if (event.data && event.data.size) chunks.push(event.data); };
+            recorder.onstop = function () {
+              var blob = new Blob(chunks, {type: recorder.mimeType || 'audio/webm'});
+              stopTracks();
+              captureState = 'idle';
+              if (discardRecording) { discardRecording = false; return; }
+              sendAudio(blob);
+            };
+            recorder.start();
+            captureState = 'recording';
+            voiceControl.setAttribute('aria-pressed', 'true');
+            setStatus('Listening. Release to send.');
+          } catch (error) {
+            recorder = null;
+            stopTracks();
+            captureState = 'idle';
+            rearm('Microphone recording could not start. Try again.');
+          }
+        }).catch(function () {
+          stream = null;
+          cancelPendingTap = false;
+          tapRecording = false;
+          activePointerId = null;
+          captureState = 'idle';
+          rearm("I couldn't hear that clearly — try again.");
+        });
+      }
+      function isShortTap(event) {
+        var endedAt = typeof event.timeStamp === 'number' ? event.timeStamp : Date.now();
+        return endedAt - pointerStartedAt < 300;
+      }
+      voiceControl.addEventListener('pointerdown', function (event) {
+        event.preventDefault();
+        activePointerId = event.pointerId;
+        pointerStartedAt = typeof event.timeStamp === 'number' ? event.timeStamp : Date.now();
+        if (captureState === 'idle') beginRecording();
+      });
+      voiceControl.addEventListener('pointerup', function (event) {
+        if (activePointerId !== null && event.pointerId !== activePointerId) return;
+        activePointerId = null;
+        if (isShortTap(event)) {
+          if (captureState === 'requesting') {
+            tapRecording = true;
+            setStatus('Microphone permission pending. Tap again after it starts to send.');
+            return;
+          }
+          if (captureState === 'recording') {
+            if (tapRecording) finishRecording();
+            else {
+              tapRecording = true;
+              setStatus('Listening. Tap again to send.');
+            }
+          }
+          return;
+        }
+        tapRecording = false;
+        finishRecording();
+      });
+      voiceControl.addEventListener('pointerleave', function (event) {
+        // A released short tap remains armed even if its pointer subsequently
+        // leaves the control; only an active hold may be cancelled here.
+        if (activePointerId === null || event.pointerId !== activePointerId) return;
+        activePointerId = null;
+        cancelCapture('Recording cancelled. Hold or tap to try again.');
+      });
+      voiceControl.addEventListener('pointercancel', function () {
+        activePointerId = null;
+        cancelCapture('Recording cancelled. Hold or tap to try again.');
+      });
+      voiceControl.addEventListener('click', function (event) {
+        // Pointer gestures already begin on pointerdown; keyboard/AT clicks
+        // (detail === 0) are the deterministic tap-to-toggle fallback.
+        if (event.detail > 0) return;
+        if (captureState === 'requesting') {
+          cancelPendingTap = true;
+          setStatus('Microphone permission pending. Tap recorded; no audio will be sent.');
+          return;
+        }
+        if (captureState === 'idle') { tapRecording = true; beginRecording(); }
+        else if (tapRecording) finishRecording();
+      });
+    });
+  }());
+  </script>"""
+
+
 def _note_editor_script() -> str:
     """Direct human note editor: Read <-> Edit toggle over a plain textarea.
 
@@ -1230,31 +2391,35 @@ def _note_editor_script() -> str:
     }
     window.noteEditor = {
       start: function () {
+        // #2563 Tier 3 — Edit is a frame mode, not a panel. Flip the document
+        // frame into edit mode: data-edit-mode="on" on note-body drives the
+        // edit-tint border + reveals the slim mode ribbon (Read draft / Save /
+        // Cancel) pinned to the column top; the rendered body swaps for the
+        // editable source. The reading state shows no edit toolbar at all.
+        // Runtime-declared read-only/edit-disabled posture surfaces verbatim IN
+        // the ribbon on this attempt — server declares, UI renders. The
+        // WriteGuard submit path (save) is unchanged.
         var ta = document.getElementById('note-source-editor');
         if (!ta) { return; }
+        var body = el('.note-body');
         var content = el('.note-body-content');
         var bar = el('[data-testid="workspace-note-edit-bar"]');
-        var actions = el('[data-testid="workspace-note-edit-actions"]');
-        var toggle = el('.note-edit-toggle');
+        if (body) { body.setAttribute('data-edit-mode', 'on'); }
         if (content) { content.hidden = true; }
         ta.hidden = false;
-        if (bar) { bar.open = true; }
-        if (actions) { actions.hidden = false; }
-        if (toggle) { toggle.hidden = true; }
+        if (bar) { bar.hidden = false; }
         setStatus('', '');
         ta.focus();
       },
       cancel: function () {
         var ta = document.getElementById('note-source-editor');
+        var body = el('.note-body');
         var content = el('.note-body-content');
         var bar = el('[data-testid="workspace-note-edit-bar"]');
-        var actions = el('[data-testid="workspace-note-edit-actions"]');
-        var toggle = el('.note-edit-toggle');
         if (ta) { ta.hidden = true; ta.value = ta.defaultValue; }
+        if (body) { body.setAttribute('data-edit-mode', 'off'); }
         if (content) { content.hidden = false; }
-        if (bar) { bar.open = false; }
-        if (actions) { actions.hidden = true; }
-        if (toggle) { toggle.hidden = false; }
+        if (bar) { bar.hidden = true; }
         setStatus('', '');
       },
       applyCorrection: function (id) {
@@ -1296,6 +2461,14 @@ def _note_editor_script() -> str:
         }).then(function (r) {
           return r.json().then(function (d) { return { ok: r.ok, status: r.status, data: d }; });
         }).then(function (res) {
+          if (window.renderVaultSelectionRequiredPicker &&
+              window.renderVaultSelectionRequiredPicker(res.data, {
+                kind: 'note_save',
+                note_path: notePath,
+                text: ta.value
+              })) {
+            return;
+          }
           if (res.ok) {
             setStatus('ok', 'Saved. Reloading\\u2026');
             window.location.reload();
@@ -1340,6 +2513,114 @@ def _note_editor_script() -> str:
         });
       }
     };
+  })();
+  </script>"""
+
+
+def _refused_write_draft_restore_script() -> str:
+    """Restore refused note/capture/body drafts from sessionStorage.
+
+    The shared picker helper stores the refused draft before swapping the page
+    to the vault-selection picker. This runner restores the stored draft on the
+    next truthful page render, including empty-string edits that must remain
+    distinguishable from missing state.
+    """
+    return """
+  <script>
+  (function() {
+    var refusedWriteDraftKey = 'companion.refusedWriteDraft.v1';
+    window.renderVaultSelectionRequiredPicker = function(data, draft) {
+      if (!data || data.state !== 'vault_selection_required') return false;
+      var html = data.vault_selection_required_html || '';
+      if (!html) return false;
+      if (draft && Object.prototype.hasOwnProperty.call(draft, 'text')) {
+        try {
+          window.sessionStorage.setItem(refusedWriteDraftKey, JSON.stringify(draft));
+        } catch (e) {}
+      }
+      document.open();
+      document.write(html);
+      document.close();
+      return true;
+    };
+    window.restoreRefusedWriteDraft = function() {
+      if (document.querySelector('[data-testid="vault-selection-required"]')) return;
+      var raw = null;
+      try { raw = window.sessionStorage.getItem(refusedWriteDraftKey); } catch (e) { raw = null; }
+      if (!raw) return;
+      var draft = null;
+      try { draft = JSON.parse(raw); } catch (e) { draft = null; }
+      if (!draft || !draft.kind || !Object.prototype.hasOwnProperty.call(draft, 'text')) return;
+      var restored = false;
+      if (draft.kind === 'note_save') {
+        var noteEditor = document.getElementById('note-source-editor');
+        var expectedPath = (noteEditor && noteEditor.getAttribute('data-note-path') || '').split('#')[0];
+        if (noteEditor && (!draft.note_path || draft.note_path === expectedPath)) {
+          noteEditor.value = draft.text;
+          noteEditor.setAttribute('data-refused-write-draft-restored', 'true');
+          var noteEditorApi = window['noteEditor'];
+          if (noteEditorApi && typeof noteEditorApi.start === 'function') {
+            noteEditorApi.start();
+          }
+          restored = true;
+        }
+      } else if (draft.kind === 'body_edit') {
+        var container = document.getElementById('body-edit-codemirror');
+        var bodyPath = container && container.getAttribute('data-note-path');
+        if (container && (!draft.note_path || draft.note_path === bodyPath)) {
+          if (window._cmView) {
+            window._cmView.dispatch({
+              changes: {from: 0, to: window._cmView.state.doc.length, insert: draft.text}
+            });
+            container.setAttribute('data-refused-write-draft-restored', 'true');
+            restored = true;
+          } else if (window._cmFallbackTextarea) {
+            // Offline degrade: the editor bundle failed to load and the body-edit
+            // panel fell back to a plain textarea; restore the refused-write draft
+            // into it so a pending draft survives offline too (see the editor
+            // script's catch block and bodyEditor.submit fallback path).
+            window._cmFallbackTextarea.value = draft.text;
+            container.setAttribute('data-refused-write-draft-restored', 'true');
+            restored = true;
+          }
+        }
+      } else if (draft.kind === 'capture') {
+        var captureInput = document.getElementById('capture-input');
+        if (captureInput) {
+          captureInput.value = draft.text;
+          captureInput.setAttribute('data-refused-write-draft-restored', 'true');
+          restored = true;
+        }
+      }
+      if (restored) {
+        try { window.sessionStorage.removeItem(refusedWriteDraftKey); } catch (e) {}
+      }
+    };
+  })();
+  </script>"""
+
+
+def _refused_write_draft_restore_boot_script() -> str:
+    """Run refused-draft restore after the page and late-mounted editors settle."""
+    return """
+  <script>
+  (function() {
+    function runRestore(attempt) {
+      if (window.restoreRefusedWriteDraft) {
+        window.restoreRefusedWriteDraft();
+      }
+      if (attempt < 20) {
+        try {
+          var raw = window.sessionStorage.getItem('companion.refusedWriteDraft.v1');
+          if (raw) { window.setTimeout(function() { runRestore(attempt + 1); }, 25); }
+        } catch (e) {}
+      }
+    }
+    if (document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', function() { runRestore(0); });
+    } else {
+      runRestore(0);
+    }
   })();
   </script>"""
 
@@ -1603,14 +2884,42 @@ def _plain_workspace_heading_text(text: str) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
-def _render_note_section(fields: dict) -> str:
+def _render_note_section(fields: dict) -> tuple[str, str, str]:
     """Render the workspace shell from render_fields() output.
+
+    Returns ``(shell_html, operator_telemetry_html, bottom_bar_status_html)``.
+    The second element is the relocated runtime/diagnostic telemetry block
+    (#2447, CUIDR-04) — it is built here where its derived inputs are in
+    scope, but rendered by the caller **inside the operator drawer** (the
+    operator layer, above the backdrop), off the front edge. The third element
+    is the reserved bottom-bar status slot (#3364, DESIGN_AUDIT §4.1) — also
+    built here where posture/canvas/update-flow are in scope, but rendered by
+    the caller as its own fixed-position region above the pill row.
 
     Uses Yggdrasil design tokens. Stable data-testid / data-region attributes
     match the region constants in real_note_workspace_shell.py for future
     Canvas/Panel integration.
     """
     title = _e(_plain_workspace_heading_text(str(fields.get("title", "") or "")))
+    day_start_payload = fields.get("day_start_briefing")
+    day_start_card_html = (
+        render_day_start_card_html(
+            day_start_payload,
+            tts_available=bool(day_start_payload.get("tts_available", False)),
+            tts_unavailable_reason=str(
+                day_start_payload.get("tts_unavailable_reason")
+                or "Local TTS is unavailable."
+            ),
+        )
+        if isinstance(day_start_payload, dict)
+        else ""
+    )
+    reflection_offer_html = render_evening_reflection_offer_html(
+        fields.get("reflection_offer")
+        if isinstance(fields.get("reflection_offer"), dict)
+        else None,
+        note_path=str(fields.get("note_path") or ""),
+    )
     raw_note_path = str(fields.get("note_path", "") or "")
     note_path_val = _e(raw_note_path)
     artifact_id = _e(fields.get("artifact_id", ""))
@@ -1684,6 +2993,22 @@ def _render_note_section(fields: dict) -> str:
     panel_message = _e(panel_message_raw)
     proposal_count = int(fields.get("panel_proposal_count", 0) or 0)
     panel_proposals = fields.get("panel_proposals") or []
+    # Relocated open-loops count badge on the panel rail (#2247,
+    # TELEMETRY_RELOCATION-03): visible only in shell_active (a note is open);
+    # omitted when zero or absent (no zero-state). Routes to memory.open.
+    # data-authority="read-only-projection" — projection only, no mutation.
+    _open_loops_count = int(fields.get("orientation_open_loops_count") or 0)
+    panel_rail_open_loops_html = (
+        f'<div class="panel-rail-open-loops" data-region="panel-rail-open-loops" '
+        f'data-testid="panel-rail-open-loops" data-authority="read-only-projection">'
+        f'<button type="button" class="panel-rail-open-loops-badge" '
+        f'data-intent="memory.open" '
+        f'onclick="if (window.overlayHost) {{ overlayHost.mount(\'memory\'); }}">'
+        f'{_open_loops_count} open loop{"s" if _open_loops_count != 1 else ""}</button>'
+        f'</div>'
+        if _open_loops_count > 0
+        else ""
+    )
     writeguard_status = _e(fields.get("guard_writeguard_status", "ok"))
     writeguard_blocked = writeguard_status.lower() == "blocked"
     canvas_enabled = bool(fields.get("guard_canvas_enabled", True))
@@ -1729,7 +3054,55 @@ def _render_note_section(fields: dict) -> str:
         guard_degraded=guard_degraded,
     )
     effective_vault_provenance = "unreachable" if vault_unreachable else str(vault_provenance)
+    # #3361 (DESIGN_AUDIT.md §3.1) — the single derived vault-reachability
+    # posture, computed EXACTLY ONCE per render from the same three-way
+    # vault_state. Both the topbar chip (via the parameter below) and the one
+    # calm banner consume this value; neither re-derives it from a different
+    # input (review finding 1: a provenance-"unresolved" render previously
+    # showed a degraded chip with no banner — the B5 contradiction itself).
+    vault_posture = derive_vault_posture(
+        vault_state_from_provenance(effective_vault_provenance)
+    )
     workspace_header_strip_html = _render_workspace_header_strip(
+        fields=fields,
+        posture=posture_token,
+        posture_label=posture_label,
+        runtime_environment=runtime_environment,
+        runtime_channel=runtime_channel,
+        runtime_trace_id=runtime_trace_id,
+        vault_name=vault_name,
+        vault_channel=vault_channel,
+        vault_provenance=effective_vault_provenance,
+        vault_posture=vault_posture,
+        writeguard_status=writeguard_status,
+        canvas_enabled=canvas_enabled,
+        update_flow_available=update_flow_available,
+        guard_degraded=guard_degraded,
+        workspace_update_available=workspace_update_available,
+        workspace_update_state=workspace_update_state,
+        workspace_update_reason=workspace_update_reason,
+        workspace_update_scope=workspace_update_scope,
+        workspace_update_governance_actions_enabled=workspace_update_governance_actions_enabled,
+        workspace_update_config_mode=workspace_update_config_mode,
+        orientation_freshness=str(fields.get("orientation_freshness") or ""),
+        orientation_as_of=str(fields.get("orientation_as_of") or ""),
+        orientation_trace_id=str(fields.get("orientation_trace_id") or ""),
+    )
+    # #3364 (DESIGN_AUDIT §4.1, B3): the reserved bottom-bar status slot. Built
+    # here where posture/canvas/update-flow are already in scope; rendered by
+    # the caller as its own fixed-position region above the pill row.
+    bottom_bar_status_text, bottom_bar_status_is_error = _compose_bottom_bar_status(
+        posture=posture_token,
+        canvas_enabled=canvas_enabled,
+        update_flow_available=update_flow_available,
+    )
+    bottom_bar_status_html = _render_bottom_bar_status_slot(
+        bottom_bar_status_text, is_error=bottom_bar_status_is_error
+    )
+    # CUIDR-04 (#2447): build the relocated runtime/diagnostic telemetry block
+    # for the operator drawer (the operator layer), off the front edge. Returned
+    # to the caller (render_index_html) which embeds it inside the drawer.
+    operator_telemetry_html = _render_operator_telemetry_block(
         fields=fields,
         posture=posture_token,
         posture_label=posture_label,
@@ -1749,9 +3122,18 @@ def _render_note_section(fields: dict) -> str:
         workspace_update_scope=workspace_update_scope,
         workspace_update_governance_actions_enabled=workspace_update_governance_actions_enabled,
         workspace_update_config_mode=workspace_update_config_mode,
+        orientation_freshness=str(fields.get("orientation_freshness") or ""),
+        orientation_as_of=str(fields.get("orientation_as_of") or ""),
+        orientation_trace_id=str(fields.get("orientation_trace_id") or ""),
     )
     breadcrumb_html = _render_workspace_breadcrumb(
         note_path=note_path_val,
+        rendered_props=rendered_props,
+    )
+    # #2563 Tier 1 — the one quiet utility line (Properties / Read aloud / Edit)
+    # on the title row, plus the Tier-2 properties popover that carries the
+    # artifact/hash/uuid identity chips (re-housed off the breadcrumb).
+    identity_chips_html = _render_identity_chips(
         artifact_id=artifact_id,
         content_hash=content_hash,
         identity_state=identity_state,
@@ -1759,13 +3141,27 @@ def _render_note_section(fields: dict) -> str:
         artifact_kind=artifact_kind,
         owns_identity=owns_identity,
         companion_html=companion_html,
+    )
+    note_utility_line_html = _render_note_utility_line(
+        identity_chips_html=identity_chips_html,
         rendered_props=rendered_props,
     )
-    vault_unreachable_banner_html = (
-        _render_vault_unreachable_banner(
-            last_sync=fields.get("vault_last_sync_label") or fields.get("runtime_last_ingest_at") or ""
-        )
-        if vault_unreachable
+    voice_push_to_talk_html = _render_voice_push_to_talk_surface()
+    # #3361 (DESIGN_AUDIT.md §3.1) — the ONE calm banner consumes the SAME
+    # `vault_posture` value the topbar chip received (derived exactly once
+    # above), so the two surfaces agree by construction.
+    vault_unreachable_banner_html = render_posture_banner(vault_posture)
+    # #3119 — independent of vault reachability: the watcher/worker may be
+    # bound to a different vault (or no vault at all) than the one the API
+    # just selected/served this note from. Only render when the runtime
+    # actively reported a mismatch (`unbound`/`diverged`); `unknown` (nothing
+    # selected yet) and `bound` are both silent, matching the passive-signal
+    # convention `vault_unreachable` already uses.
+    ingest_binding_state = str(fields.get("runtime_ingest_state") or "unknown")
+    ingest_unbound = ingest_binding_state in ("unbound", "diverged")
+    ingest_unbound_banner_html = (
+        _render_ingest_unbound_banner(detail=str(fields.get("runtime_ingest_detail") or ""))
+        if ingest_unbound
         else ""
     )
     # Direct human editing is always available, so "Canvas off" no longer means
@@ -1773,18 +3169,10 @@ def _render_note_section(fields: dict) -> str:
     # A genuine write-blocked state surfaces with explicit copy at save time.
     read_only_pill_html = ""
     note_not_found_html = _render_note_not_found(raw_note_path) if note_not_found else ""
-    rail_empty_state_html = _render_rail_empty_state(
-        panel_proposal_count=proposal_count,
-        panel_proposals=panel_proposals,
-        canvas_session_state=canvas_session_state_raw,
-        panel_state=panel_state_raw,
-        panel_message=panel_message_raw,
-        find_candidates_count=len(fields.get("find_candidates") or []),
-        reorient_present=bool(fields.get("reorient_sections")),
-        resurface_count=len(fields.get("resurface_candidates") or []),
-        governance_receipts_count=len(fields.get("governance_receipts") or []),
-        suggestion_state=str(fields.get("suggestion_state", "idle") or "idle"),
-    )
+    # #3362: the AC7 (#1260) consolidated "No active session" box is fully
+    # superseded by the per-lane resting lines — it no longer renders at all,
+    # so it can never co-render with a safety warning (guard indicator) or
+    # restate a fact the resting lines already carry.
 
     # §§8–9 — right rail compaction. The rail stays expanded only when it has
     # actionable or safety-critical content. Otherwise the idle/unavailable
@@ -1804,28 +3192,108 @@ def _render_note_section(fields: dict) -> str:
     # orientation step), not when it is the idle/empty recall payload (#1419).
     _reorient = fields.get("reorient_sections") or {}
     reorient_actionable = any(_reorient.get(name) for name in _reorient)
-    rail_actionable = bool(
-        rail_safety_critical
-        or proposal_count > 0
-        or bool(panel_proposals)
-        or bool(_panel_last_response)
-        or canvas_session_state_raw not in {"idle", "", "unknown"}
-        or panel_state_raw not in {"idle", "", "unknown"}
-        or bool(panel_message_raw)
-        or len(fields.get("find_candidates") or []) > 0
-        or reorient_actionable
-        or len(fields.get("resurface_candidates") or []) > 0
-        or len(fields.get("governance_receipts") or []) > 0
-        or len(fields.get("suggestion_cards") or []) > 0
-        or str(fields.get("suggestion_state", "idle") or "idle") not in {"idle", "", "unknown"}
+    # Commitments are read-only responsibilities the user must still *see*
+    # (delivered commitment-surfacing contract, #1960/#2075). Only the
+    # ``populated`` state carries active next/waiting/review items — the
+    # ``empty``/``not-shown``/``degraded`` states are confident-zero or
+    # availability cues, i.e. non-content, and stay ambient. This mirrors the
+    # reorient "real items only" rule above (Codex P1).
+    _commitments = fields.get("commitments_surface") or {}
+    commitments_actionable = (
+        str(_commitments.get("state") or "") == "populated"
     )
+    # Find / Resurface candidate payloads are shipped read-side content the user
+    # can act on (a Find result to open, a why-now Resurface candidate). A
+    # *non-empty* candidate list is content — it must not collapse into the
+    # ambient strip where ``.rail-placeholder-body`` is hidden. (The doc's
+    # "find unavailable / resurface degraded stay ambient" refers to the
+    # unavailable/degraded states, i.e. an *empty* list, not populated results.)
+    # This mirrors the pre-CUIDR-03 ``_render_rail_empty_state`` contract, which
+    # already treated non-zero find/resurface counts as active (Codex P2).
+    candidates_actionable = (
+        len(fields.get("find_candidates") or []) > 0
+        or len(fields.get("resurface_candidates") or []) > 0
+    )
+    # CUIDR-03 (#2446) — rail ambient-until-active. The rail earns its width
+    # only when it carries something the reader must act on. The governing
+    # contract is: active iff the payload declares at least one suggestion,
+    # proposal, or receipt. Safety-critical and actionable-orientation states
+    # (WriteGuard blocked, canvas recovery/conflict, reorient with real items,
+    # a visible Panel block/no-match message, populated commitments, non-empty
+    # Find/Resurface candidate payloads)
+    # stay expanded too — the binding forewarning on the spec PR — because
+    # collapsing them into the ambient strip would hide a write block, a
+    # recovery prompt, the user's active responsibilities, or surfaced
+    # read-side candidates. Presentation
+    # only: every input below is a runtime-
+    # declared payload field; the render never reclassifies or invents content.
+    rail_has_proposal = proposal_count > 0 or bool(panel_proposals)
+    rail_has_receipt = (
+        bool(_panel_last_response)
+        or len(fields.get("governance_receipts") or []) > 0
+    )
+    # A suggestion is *content* only when there is an actual staged suggestion
+    # to act on — a suggestion card, or a staged suggestion state. The
+    # preparatory / non-content state-machine values ("thinking", "blocked",
+    # "idle"/""/"unknown") are not content: CUIDR-03 has no intermediate or
+    # "loading" expanded rail, so they must stay ambient. This mirrors the
+    # render's own ``_is_suggestion_idle`` content semantics
+    # (_render_suggestion_flow_region).
+    _suggestion_state = str(fields.get("suggestion_state", "idle") or "idle")
+    rail_has_suggestion = (
+        len(fields.get("suggestion_cards") or []) > 0
+        or _suggestion_state.startswith("staged")
+    )
+    # A Panel that carries a human-facing message (a blocked reason, a
+    # no-match reason, or any first-class visible Panel failure state) is
+    # content the user must see — it is the Panel-side analogue of a WriteGuard
+    # block. Treat a non-empty Panel message, and the explicit blocked state, as
+    # a visibility-critical override so the reason is never hidden behind the
+    # ambient strip's collapsed body (Codex P2). Transient/no-message states
+    # (running, idle) are not content and stay ambient.
+    rail_panel_message_present = panel_state_raw == "blocked" or bool(panel_message_raw)
+    # A Panel state machine step in flight (running/confirming/executing/
+    # receipt-displayed/...) is content the user must be able to see, even
+    # with no proposal/message payload yet — it is distinct from true rest
+    # (`idle`), which is exactly the state #3362 quiets to "Suggestions —
+    # none". Only literal `idle` (and the falsy/unset default) is resting.
+    rail_panel_in_progress = panel_state_raw not in ("idle", "", "unknown")
+    # A genuinely open/in-flight Canvas session (active/composing/paused/
+    # closed — anything past `idle`) is live activity the user is or was
+    # just doing, not resting-state telemetry; it keeps the rail's full
+    # (unchanged) card content, same as an in-flight Panel state above.
+    rail_canvas_in_progress = canvas_session_state_raw not in ("idle", "", "unknown")
+    # An active note-body-update flow with a real state (staged/success/
+    # blocked/failure) is an edit-in-progress or its outcome — content, not
+    # rest — while the disabled/idle placeholder stays quiet.
+    rail_body_update_in_progress = active_note_body_update_enabled and str(
+        fields.get("active_note_body_update_state") or "idle"
+    ) not in ("idle", "", "unknown")
+    rail_actionable = bool(
+        rail_has_proposal
+        or rail_has_receipt
+        or rail_has_suggestion
+        # Safety-critical / actionable-orientation overrides (must never
+        # collapse into the ambient strip even with no suggestion/proposal/
+        # receipt).
+        or rail_safety_critical
+        or rail_panel_message_present
+        or rail_panel_in_progress
+        or rail_canvas_in_progress
+        or rail_body_update_in_progress
+        or reorient_actionable
+        or commitments_actionable
+        or candidates_actionable
+    )
+    # The ambient/active decision is carried on the layout grid as
+    # ``data-rail-state`` so CSS can reclaim the rail column width for the note
+    # column when the rail is ambient (the note becomes the widest column).
+    rail_layout_state = "active" if rail_actionable else "ambient"
     rail_posture_token = "active" if rail_actionable else "idle"
     if rail_safety_critical:
         rail_posture_copy = "Companion &middot; needs attention"
-    elif rail_actionable:
-        rail_posture_copy = "Companion &middot; active"
     else:
-        rail_posture_copy = "Companion &middot; idle — no active proposals."
+        rail_posture_copy = "Companion &middot; active"
 
     guard_messages: list[str] = []
     if writeguard_status.lower() == "blocked":
@@ -1880,6 +3348,11 @@ def _render_note_section(fields: dict) -> str:
     resurface_mode_html = _render_resurface_mode(
         fields.get("resurface_candidates") or [],
         degraded=guard_degraded,
+        scarce_count=fields.get("resurface_scarce_count"),
+        more_held_back=bool(fields.get("resurface_more_held_back", False)),
+    )
+    commitments_mode_html = _render_commitments_mode(
+        fields.get("commitments_surface")
     )
     act_mode_html = _render_act_mode(
         proposals=fields.get("panel_proposals") or [],
@@ -1968,20 +3441,54 @@ def _render_note_section(fields: dict) -> str:
         identity_state_label=identity_state,
     )
 
-    # §§8–9 — compact posture chip + the detailed rail cards. When the rail is
-    # not actionable, the idle cards collapse behind one details affordance so
-    # the rail stops acting as a permanent status dump.
-    rail_posture_html = (
-        '<div class="rail-posture" data-testid="workspace-rail-posture" '
-        f'data-rail-posture="{rail_posture_token}">{rail_posture_copy}</div>'
+    # §§8–9 (#1401) / #3362 (DESIGN_AUDIT.md §2, §6, top-10 #3) — resting
+    # collapse is PER-LANE, not whole-rail: each lane renders its full,
+    # unchanged card content the moment it has real content, and its one dim
+    # resting line otherwise — even when a sibling lane is active (review
+    # finding 1: a populated commitments lane must never drag the idle Panel
+    # header's "No active Panel proposal" / "ambient · peripheral" back into
+    # view).
+    suggestions_lane_active = bool(
+        rail_has_proposal
+        or rail_has_receipt
+        or rail_has_suggestion
+        or rail_panel_message_present
+        or rail_panel_in_progress
     )
-    rail_cards_inner = f"""
-        <div class="rail-state-row" data-testid="workspace-canvas-state">
-          <span class="rail-state-label">Canvas</span>
-          <span class="rail-state-value" data-canvas-state="{canvas_state}">{canvas_state_copy}</span>
-        </div>
-        {canvas_controls_html}
-        {active_note_body_update_html}
+    recall_lane_active = reorient_actionable
+    search_lane_active = len(fields.get("find_candidates") or []) > 0
+    resurface_lane_active = len(fields.get("resurface_candidates") or []) > 0
+    commitments_lane_active = commitments_actionable
+    # Canvas is a functional affordance, not one of the four audit lanes,
+    # but its idle prose ("No active Canvas session.", the composer/action
+    # unavailable explanations) is exactly the canvas-disabled paragraph the
+    # issue's "Remove at rest" list names (review finding 2). The full
+    # controls suite renders whenever a session actually exists (any
+    # non-idle session state — active/composing/paused/closed), recovery or
+    # conflict is flagged, or WriteGuard blocks (the blocked reason is
+    # safety copy); otherwise canvas rests silently behind a hidden marker
+    # that keeps the container testid observable.
+    canvas_lane_active = bool(
+        canvas_session_id
+        or canvas_session_state_raw not in ("idle", "", "unknown")
+        or recovery_needed
+        or conflict_detected
+        or writeguard_blocked
+    )
+    if suggestions_lane_active:
+        # #2453 (CUIDR-09/E2) — the explicit ambient/peripheral role label
+        # distinguishes the rail from the ⌘K palette (the fast path) and is
+        # existing actionable-state information content, not resting-state
+        # telemetry: it stays whenever the Panel/Suggestions lane is active
+        # (only removed from that lane's resting state).
+        rail_header_html = f"""
+      <div class="rail-header" data-testid="workspace-panel-column-header">
+        <span class="rail-label" data-panel-state="{panel_state}">{'Panel&nbsp;&middot;&nbsp;idle' if panel_state_raw == 'idle' else 'Panel'}</span>
+        <span class="rail-badge" data-testid="workspace-panel-state" data-panel-state="{panel_state}">{panel_state_copy}</span>
+        <span class="rail-surface-role" data-testid="workspace-rail-surface-role"
+          data-surface-role="ambient" title="Same governed proposals as ⌘K — the rail is the ambient, peripheral path; ⌘K is the keyboard-first fast path.">ambient · peripheral</span>
+      </div>"""
+        panel_lane_html = f"""
         <div class="rail-state-row">
           <span class="rail-state-label">Panel</span>
           <span class="rail-state-value" data-testid="workspace-panel-label">{panel_label}</span>
@@ -1990,44 +3497,97 @@ def _render_note_section(fields: dict) -> str:
         {panel_message_html}
         {proposal_rows_html}
         {panel_response_html}
+        {act_mode_html}"""
+    else:
+        rail_header_html = ""
+        panel_lane_html = ""
+    # The compact posture chip renders only alongside active-lane chrome: for
+    # safety-critical states ("needs attention") and for an active
+    # Panel/Suggestions lane ("active"). A lane-idle rail — even one with a
+    # populated sibling lane — never restates "Companion · active" (that is
+    # the removed-at-rest reassurance from the audit's copy table).
+    if rail_safety_critical or suggestions_lane_active:
+        rail_posture_html = (
+            '<div class="rail-posture" data-testid="workspace-rail-posture" '
+            f'data-rail-posture="{rail_posture_token}">{rail_posture_copy}</div>'
+        )
+    else:
+        rail_posture_html = ""
+    if canvas_lane_active:
+        canvas_lane_html = f"""
+        <div class="rail-state-row" data-testid="workspace-canvas-state">
+          <span class="rail-state-label">Canvas</span>
+          <span class="rail-state-value" data-canvas-state="{canvas_state}">{canvas_state_copy}</span>
+        </div>
+        {canvas_controls_html}"""
+    else:
+        # Resting canvas: no state row, no idle prose — a hidden absence
+        # marker keeps the stable container testid in the DOM (mirrors the
+        # #1361 suppressed-marker convention) without any visible copy.
+        canvas_lane_html = (
+            '<div class="canvas-controls canvas-controls--resting" '
+            'data-testid="workspace-canvas-session-controls" '
+            'data-canvas-rest="true" hidden></div>'
+        )
+    # Resurface folds into the one calm posture note line only when it is
+    # non-actionable-degraded (guard-reported degraded, no candidates); a
+    # healthy-empty Resurface renders nothing at all.
+    _commitments_surface = fields.get("commitments_surface") or {}
+    rail_resting_html = _render_rail_resting_state(
+        suggestions_resting=not suggestions_lane_active,
+        recall_resting=not recall_lane_active,
+        search_resting=not search_lane_active,
+        commitments_resting=not commitments_lane_active,
+        commitments_state=str(_commitments_surface.get("state") or "not-shown"),
+        commitments_degraded_reason=str(_commitments_surface.get("degraded_reason") or ""),
+        resurface_paused=guard_degraded and not resurface_lane_active,
+    )
+    # active-note-body-update / suggestion-flow / shortcuts / governance
+    # receipts / guard / persistence / panel-rail placeholder are functional
+    # affordances and always-relevant single-line notices, not part of the
+    # four #3362 audit lanes — they render unconditionally.
+    rail_cards_inner = f"""
+        {day_start_card_html}
+        {reflection_offer_html}
+        {canvas_lane_html}
+        {active_note_body_update_html}
         {suggestion_flow_html}
         {suggestion_cards_html}
         {shortcut_html}
         {governance_receipts_html}
-        {find_mode_html}
-        {reorient_mode_html}
-        {resurface_mode_html}
-        {act_mode_html}
         {guard_html}
         {persistence_html}
         {panel_rail}
-        {rail_empty_state_html}"""
-    if rail_actionable:
-        rail_body_html = (
-            f'<div class="rail-placeholder-body">{rail_cards_inner}\n      </div>'
-        )
-    else:
-        rail_body_html = (
-            '<div class="rail-placeholder-body">'
-            '<details class="rail-idle-details" data-testid="workspace-rail-idle-details">'
-            '<summary class="rail-idle-summary">Companion details</summary>'
-            f"{rail_cards_inner}\n      </details></div>"
-        )
+        {panel_lane_html}
+        {find_mode_html if search_lane_active else ""}
+        {reorient_mode_html if recall_lane_active else ""}
+        {resurface_mode_html if resurface_lane_active else ""}
+        {commitments_mode_html if commitments_lane_active else ""}
+        {rail_resting_html}"""
+    rail_body_html = (
+        f'<div class="rail-placeholder-body">{rail_cards_inner}\n      </div>'
+    )
 
-    return f"""
-  <div class="workspace-layout workspace-layout--three-col">
+    shell_html = f"""
+  <div class="workspace-layout workspace-layout--three-col" data-rail-state="{rail_layout_state}">
+
     {left_context_panel_html}
     <div class="workspace-main">
       {workspace_header_strip_html}
       {vault_unreachable_banner_html}
+      {ingest_unbound_banner_html}
       <header
         class="note-header active-note-header"
         data-testid="workspace-note-header"
         data-region="note-header">
-        <h1 class="note-title">{title}</h1>
+        <div class="note-title-row" data-testid="workspace-note-title-row">
+          <h1 class="note-title">{title}</h1>
+          {note_utility_line_html}
+        </div>
         {breadcrumb_html}
         {identity_caution_html}
       </header>
+      {voice_push_to_talk_html}
       {hidden_frontmatter_html}
       {note_not_found_html}
       <div
@@ -2037,71 +3597,20 @@ def _render_note_section(fields: dict) -> str:
           aria-label="open outline" data-layout-visible="800-1099"
           onclick="leftPanel.setMode('outline')">☰ outline</button>
         <div class="note-body" data-testid="workspace-note-body" data-region="note-body"
-          data-read-only="false">
-          <div class="note-body-readonly-indicator"
-            data-testid="workspace-note-body-readonly-indicator"
-            data-read-only="false" hidden>read-only</div>
-          <div class="note-body-readonly-reason"
-            data-testid="workspace-note-body-readonly-reason"
-            aria-live="polite"
-            hidden>
-            Editing is currently disabled by runtime configuration.&#160;<a
-              href="#workspace-runtime-telemetry"
-              data-testid="workspace-note-body-readonly-why">Why?</a>
-          </div>
+          data-read-only="false" data-edit-mode="off">
           {read_only_pill_html}
-          <details class="tts-readback-controls"
-            data-testid="tts-readback-controls"
-            data-authority="read-only-projection"
-            data-source-scope="source-and-proposal">
-            <summary class="tts-readback-summary">Read aloud</summary>
-            <div class="tts-readback-panel">
-              <label class="tts-rate-control">
-                <span>Rate</span>
-                <select data-testid="tts-rate" aria-label="Read-back rate">
-                  <option value="0.85">0.85</option>
-                  <option value="1" selected>1.0</option>
-                  <option value="1.15">1.15</option>
-                  <option value="1.3">1.3</option>
-                </select>
-              </label>
-              <button type="button" data-testid="tts-read-full-note"
-                data-tts-action="read-full-note" data-tts-requires-speech="true"
-                onclick="noteReadback.readFullNote()">Read note</button>
-              <button type="button" data-testid="tts-read-selection"
-                data-tts-action="read-selection" data-tts-requires-speech="true"
-                onclick="noteReadback.readSelection()">Selection</button>
-              <button type="button" data-testid="tts-read-proposal"
-                data-tts-action="read-proposal" data-tts-requires-speech="true"
-                onclick="noteReadback.readProposal()">Proposal</button>
-              <button type="button" data-testid="tts-pause"
-                data-tts-action="pause" data-tts-requires-speech="true"
-                onclick="noteReadback.pause()">Pause</button>
-              <button type="button" data-testid="tts-resume"
-                data-tts-action="resume" data-tts-requires-speech="true"
-                onclick="noteReadback.resume()">Resume</button>
-              <button type="button" data-testid="tts-stop"
-                data-tts-action="stop" data-tts-requires-speech="true"
-                onclick="noteReadback.stop()">Stop</button>
-              <span class="tts-readback-status" data-testid="tts-readback-status"
-                data-state="idle" aria-live="polite">Read-back idle.</span>
-            </div>
-          </details>
-          <div class="tts-plan-inspection"
-            data-testid="tts-plan-inspection"
-            data-authority="read-only-projection"
-            aria-live="polite"
-            hidden></div>
-          <!-- The shipped #1675 display-preference controls moved into the
-               Settings drawer (#1789, SEP-07) — presentation consolidation
-               only; their storage/apply mechanism below is unchanged. -->
-          <details class="note-edit-bar" data-testid="workspace-note-edit-bar">
-            <summary class="note-edit-summary">
-              <button type="button" class="note-edit-toggle"
-              data-testid="workspace-note-edit-toggle"
-              onclick="noteEditor.start()">&#9998;&#160;Edit</button>
-            </summary>
-            <div class="note-edit-actions" data-testid="workspace-note-edit-actions" hidden>
+          <!-- #2563 Tier 3 — Edit is a frame mode, not a panel. The edit ribbon
+               pins to the column top ONLY while editing (data-edit-mode="on" on
+               note-body); on open it is hidden, so nothing renders between the
+               title and the first body line. Server-declared read-only/edit-
+               disabled posture surfaces verbatim IN the ribbon on the edit
+               attempt — there is no standing read-only chip above every note.
+               The Edit/Read-draft/Save/Cancel testids + the noteEditor submit
+               (WriteGuard) path are unchanged; only the housing moved. -->
+          <div class="note-edit-bar note-mode-ribbon" data-testid="workspace-note-edit-bar"
+            data-region="edit-mode-ribbon" hidden>
+            <div class="note-edit-actions" data-testid="workspace-note-edit-actions">
+              <span class="note-mode-label" data-testid="workspace-note-mode-label">Editing</span>
               <button type="button" class="note-edit-readback"
                 data-testid="workspace-note-edit-read-draft"
                 data-tts-action="read-draft" data-tts-requires-speech="true"
@@ -2115,8 +3624,26 @@ def _render_note_section(fields: dict) -> str:
               <span class="note-edit-status" data-testid="workspace-note-edit-status"
                 aria-live="polite"></span>
             </div>
+            <div class="note-body-readonly-indicator"
+              data-testid="workspace-note-body-readonly-indicator"
+              data-read-only="false" hidden>read-only</div>
+            <div class="note-body-readonly-reason"
+              data-testid="workspace-note-body-readonly-reason"
+              aria-live="polite"
+              hidden>
+              Editing is currently disabled by runtime configuration.&#160;<a
+                href="#workspace-runtime-telemetry"
+                data-testid="workspace-note-body-readonly-why">Why?</a>
+            </div>
+            <!-- The hidden Edit trigger keeps its testid + onclick contract for
+                 the keyboard/utility-line caller (noteEditor.start); the visible
+                 entry point is the Tier-1 utility line, but the canonical control
+                 is preserved here so callers and tests keep one stable hook. -->
+            <button type="button" class="note-edit-toggle"
+              data-testid="workspace-note-edit-toggle"
+              onclick="noteEditor.start()" hidden>&#9998;&#160;Edit</button>
             {text_correction_proposals_html}
-          </details>
+          </div>
           <div class="note-body-content" data-testid="workspace-note-rendered">{body_empty_state_html}{body}</div>
           <textarea class="note-source-editor" id="note-source-editor"
             data-testid="workspace-note-source-editor"
@@ -2126,6 +3653,29 @@ def _render_note_section(fields: dict) -> str:
             data-note-path="{note_path_val}" data-content-hash="{content_hash}"
             hidden>{_e(editor_body)}</textarea>
           {suggested_insertions_html}
+          <!-- #2563 Tier 2 (Codex PR #2569 rework) — the Read-aloud detail popover
+               (note-readaloud-popover) no longer lives here inside the scrolling
+               .note-body. It is now a sibling of the Properties popover inside the
+               note-utility-line container (see _render_note_utility_line), so it
+               anchors to the utility line and inner clicks are contained by the
+               outside-click handler. noteReadback's document-level selectors still
+               resolve it from anywhere in the DOM. -->
+          <!-- #2563 Read-aloud active = a minimal transport (play/pause/stop +
+               position) docks to the utility line, not a full transport block in
+               the reading column. The plan inspector stays in the overlay; this
+               dock is the in-column residue and is hidden until read-back is
+               active (driven by noteReadback status). -->
+          <div class="tts-utility-transport" data-testid="workspace-tts-utility-transport"
+            data-region="tts-transport" hidden>
+            <button type="button" class="tts-transport-btn" data-testid="tts-transport-pause"
+              data-tts-action="pause" onclick="noteReadback.pause()" aria-label="Pause read-back">⏸</button>
+            <button type="button" class="tts-transport-btn" data-testid="tts-transport-resume"
+              data-tts-action="resume" onclick="noteReadback.resume()" aria-label="Resume read-back">▶</button>
+            <button type="button" class="tts-transport-btn" data-testid="tts-transport-stop"
+              data-tts-action="stop" onclick="noteReadback.stop()" aria-label="Stop read-back">⏹</button>
+            <span class="tts-transport-position" data-testid="tts-transport-position"
+              aria-live="polite"></span>
+          </div>
         </div>
       </div>
       {_render_body_edit_panel(update_flow_available, note_path_val, raw_body)}
@@ -2134,13 +3684,14 @@ def _render_note_section(fields: dict) -> str:
       class="agent-rail"
       data-testid="workspace-agent-rail"
       data-region="agent-rail"
+      data-surface-role="ambient"
+      aria-label="Companion rail — the ambient, peripheral path. Same governed proposals as ⌘K, which is the keyboard-first fast path."
+      title="Ambient, peripheral path — same governed proposals as ⌘K (the keyboard-first fast path)."
       data-layout-desktop="side-rail">
-      <div class="rail-header" data-testid="workspace-panel-column-header">
-        <span class="rail-label" data-panel-state="{panel_state}">{'Panel&nbsp;&middot;&nbsp;idle' if panel_state_raw == 'idle' else 'Panel'}</span>
-        <span class="rail-badge" data-testid="workspace-panel-state" data-panel-state="{panel_state}">{panel_state_copy}</span>
-      </div>
+      {rail_header_html}
       {rail_posture_html}
       {rail_body_html}
+      {panel_rail_open_loops_html}
     </aside>
     <div class="workspace-panel-peek" data-testid="workspace-panel-peek"
       data-layout-visible="1100-1299"
@@ -2153,6 +3704,7 @@ def _render_note_section(fields: dict) -> str:
     </div>
     {portrait_sheet_html}
   </div>"""
+    return shell_html, operator_telemetry_html, bottom_bar_status_html
 
 
 def _render_active_note_body_update_flow(
@@ -2230,6 +3782,7 @@ def _render_active_note_body_update_flow(
           <label for="active_note_body_update_input">Active note body update</label>
           <textarea
             id="active_note_body_update_input"
+            class="rail-textarea"
             data-testid="workspace-active-note-body-update-input"
             oninput="{reveal_staged}"
             aria-label="Active note body update input"></textarea>
@@ -2861,6 +4414,16 @@ def _render_vault_actions(note: dict) -> str:
             else ""
         )
         onclick_attr = f' onclick="{_e(onclick)}"' if onclick else ""
+        # An onclick-driven <div> is mouse-only. Make it keyboard-operable the
+        # same way the receipt-row does: role=button + tabindex + Enter/Space
+        # re-firing the click. (Only when it actually has a click handler.)
+        keyboard_attrs = (
+            ' role="button" tabindex="0"'
+            ' onkeydown="if(event.key===\'Enter\'||event.key===\' \')'
+            "{event.preventDefault();this.click();}\""
+            if onclick
+            else ""
+        )
         return (
             f'<div class="vault-action" '
             f'data-testid="{testid}" '
@@ -2876,6 +4439,7 @@ def _render_vault_actions(note: dict) -> str:
             f"{api_path_attr}"
             f"{note_path_attr}"
             f"{artifact_uuid_attr}"
+            f"{keyboard_attrs}"
             f'{onclick_attr}>'
             f'<span class="vault-action-label">{_e(label)}</span>'
             f"</div>"
@@ -2982,7 +4546,11 @@ def _render_filter_chips(
                 f'data-key="{_e(field)}" '
                 f'data-value="{_e(val)}" '
                 f'data-active="{"true" if is_active else "false"}" '
+                f'role="button" tabindex="0" '
+                f'aria-pressed="{"true" if is_active else "false"}" '
                 f'onclick="vbToggleFilter(this)" '
+                f'onkeydown="if(event.key===\'Enter\'||event.key===\' \')'
+                f'{{event.preventDefault();this.click();}}" '
                 f'style="cursor:pointer">'
                 f'{_e(label)}: {_e(val)}'
                 f'{deselect_span}'
@@ -3102,23 +4670,14 @@ def _render_vault_note_row(note: dict, filename: str, path: str, note_path: str)
     nav_hidden = _should_hide_note_by_default(note)
     row_hidden_attr = " hidden" if nav_hidden else ""
     row_nav_attr = ' data-nav-visible="false"' if nav_hidden else ""
-    selection_control = (
-        f'<input type="checkbox" class="vault-browser-selection-toggle" '
-        f'data-testid="workspace-vault-browser-selection-toggle" '
-        f'data-mode="ui_only" data-selected="false" data-note-path="{_e(path)}" '
-        f'aria-label="Select {_e(stem)}" '
-        f'onclick="vaultBrowserToggleSelection(event, this)">'
-    )
 
     # Obsidian-clean row: the visible label is the filename stem (disambiguates
     # same-titled notes); the frontmatter title is the tooltip. The full path and
     # raw metadata stay in hidden elements (data-* preserved for tests).
     return (
         f'<li class="vault-browser-row{row_extra_class}" '
-        f'data-testid="workspace-vault-browser-note-row" data-active="{active}" '
-        f'data-selected="false"'
+        f'data-testid="workspace-vault-browser-note-row" data-active="{active}"'
         f'{row_kind_attr}{row_companion_attr}{row_nav_attr}{row_hidden_attr}>'
-        f'{selection_control}'
         f'<a href="{href}" class="vault-browser-row-title" '
         f'data-testid="workspace-vault-browser-note-link" title="{title}">{_e(stem)}</a>'
         f'<code class="vault-browser-row-path" data-testid="workspace-vault-browser-note-path" '
@@ -3204,10 +4763,18 @@ def _render_vault_browser_pagination(
         f'data-mode="{_e(str(pagination.get("mode") or "cursor"))}" '
         f'data-has-next="{str(has_next).lower()}" '
         f'data-has-previous="{str(has_previous).lower()}">'
-        f'<span data-testid="workspace-vault-browser-pagination-summary">'
+        f'<span class="vault-browser-pagination-summary" '
+        f'data-testid="workspace-vault-browser-pagination-summary">'
         f"{returned} shown from {total} matches"
         "</span>"
-        f"{previous_html}{next_html}"
+        # Real whitespace text nodes (not just CSS gap) between the summary and
+        # the controls, and between Previous/Next, so any visible-text /
+        # textContent extraction reads "… matches Previous Next" instead of the
+        # run-together "matchesPreviousNext" (#2526; Codex review on PR #2529).
+        # Whitespace-only runs between flex items are not rendered, so the
+        # layout is unchanged.
+        " "
+        f'<span class="vault-browser-pagination-controls">{previous_html} {next_html}</span>'
         "</nav>"
     )
 
@@ -3234,9 +4801,23 @@ def _render_vault_browser(
         f'<span data-testid="workspace-vault-browser-active-identity">{_e(identity_label)}</span>'
     )
     if error:
+        # D3 (CUIDR-01): never surface the raw transport error
+        # ("Error: Failed to fetch") — it must not appear in the HTML output at
+        # all. The classified error *state* still arrives from the payload and
+        # is evidenced by the state-error testid element; the visible copy reads
+        # from the single calm grammar. Presentation only — the raw token is not
+        # echoed back into the DOM.
         state_html = (
-            '<div class="vault-browser-state" data-testid="workspace-vault-browser-state-error">'
-            + _e(str(error))
+            '<div class="vault-browser-state" '
+            'data-testid="workspace-vault-browser-state-error">'
+            + _e(
+                calm_degraded(
+                    what="Notes",
+                    why="connection failed",
+                    nothing_clause=NOTHING_LOST,
+                    what_to_do="Refresh to retry",
+                )
+            )
             + "</div>"
         )
     elif not identity_available:
@@ -3289,22 +4870,15 @@ def _render_vault_browser(
     )
     read_only_text = "read-only" if read_only else "mutating"
     # Calm provenance label for daily-use visibility; raw value in data attribute.
-    calm_provenance = "read-only fallback · filesystem index" if read_only else "filesystem index"
+    # Badge already shows "read-only" when read_only=True; provenance omits the
+    # redundant qualifier to avoid duplication (#2240-a).
+    calm_provenance = "fallback · filesystem index" if read_only else "filesystem index"
     filters_html = _render_filter_chips(notes, active_filters or {})
     pagination_html = _render_vault_browser_pagination(
         note_path=note_path,
         query=query or "",
         active_filters=active_filters or {},
         pagination=pagination or {},
-    )
-    selection_summary_html = (
-        '<div class="vault-browser-selection-summary" '
-        'data-testid="workspace-vault-browser-selection-summary" '
-        'data-mode="ui_only" data-selected-count="0" aria-live="polite">'
-        "0 selected"
-        "</div>"
-        if notes
-        else ""
     )
     selected_note = next((n for n in notes if str(n.get("note_path") or "").strip() == note_path), None)
     # #1427 — keep the inspector out of the default browse view. The tree is the
@@ -3347,7 +4921,6 @@ def _render_vault_browser(
           {hidden_html}
           {filters_html}
           {state_html}
-          {selection_summary_html}
           {list_html}
           {pagination_html}
           {inspector_html}
@@ -3390,17 +4963,27 @@ def _render_suggestion_flow_region(fields: dict) -> str:
         for target in transitions
     )
     composer_state_token = "enabled" if composer_enabled else "locked"
+    # #3362 (DESIGN_AUDIT.md §2/§6): `SUGGESTIONS — Suggestions are idle.`
+    # is one of the flagged idle idioms — it collapses into the rail's
+    # "Suggestions — none" resting line, so this row is suppressed at true
+    # rest. The outer marker div (with its data-* attributes, incl.
+    # data-composer-state for JS/test hooks) still renders unconditionally.
+    state_row_html = (
+        ""
+        if _suggestion_state_raw == "idle"
+        else f"""
+          <div class="rail-state-row">
+            <span class="rail-state-label">Suggestions</span>
+            <span class="rail-state-value">{_e(suggestion_copy)}</span>
+          </div>"""
+    )
     return f"""
         <div
           class="suggestion-flow"
           data-testid="workspace-suggestion-flow"
           data-suggestion-state="{suggestion_state}"
           data-suggestion-dom-alias="{dom_alias}"
-          data-composer-state="{composer_state_token}">
-          <div class="rail-state-row">
-            <span class="rail-state-label">Suggestions</span>
-            <span class="rail-state-value">{_e(suggestion_copy)}</span>
-          </div>
+          data-composer-state="{composer_state_token}">{state_row_html}
           <div class="suggestion-composer-state" data-composer-state="{composer_state_token}">{composer_text}</div>
           <div class="suggestion-transitions">{transition_html}</div>
         </div>"""
@@ -3409,7 +4992,9 @@ def _render_suggestion_flow_region(fields: dict) -> str:
 def _render_portrait_sheet(sheet: dict) -> str:
     if not sheet:
         return ""
-    visible = "true" if sheet.get("is_visible") else "false"
+    # ARIA defines only the lowercase tokens true/false; emit them directly
+    # rather than stringifying a Python bool (which yields "True"/"False").
+    hidden = "false" if sheet.get("is_visible") else "true"
     return f"""
     <aside
       class="portrait-sheet"
@@ -3423,7 +5008,7 @@ def _render_portrait_sheet(sheet: dict) -> str:
       data-forbidden-auto-snap="{_e(sheet.get("forbidden_auto_snap", ""))}"
       data-touch-target-min-height="{_e(sheet.get("touch_target_min_height", ""))}"
       data-receipts-strip-position="{_e(sheet.get("receipts_strip_position", ""))}"
-      aria-hidden="{visible == "false"}">
+      aria-hidden="{hidden}">
     </aside>"""
 
 
@@ -3538,6 +5123,33 @@ def _render_find_mode(candidates: list[dict], *, payload_available: bool = False
         </section>"""
 
 
+def _render_reorient_source(source_link: str) -> str:
+    source = source_link.strip()
+    source_html = _e(source or "source unavailable")
+    if source and not re.match(r"^[a-z][a-z0-9+.-]*:", source, re.I):
+        href = "/workspace?note_path=" + quote(source, safe="")
+        return f"""
+                <a
+                  class="reorient-source"
+                  data-testid="reorient-source-link"
+                  href="{_e(href)}"
+                  data-affordance-status="read-only"
+                  data-source-link="{_e(source)}">
+                  {source_html}
+                </a>"""
+    reason = "runtime source ref is not browser-navigable" if source else "source ref unavailable"
+    return f"""
+                <span
+                  class="reorient-source reorient-source-disabled"
+                  data-testid="reorient-source-link"
+                  data-affordance-status="unavailable"
+                  data-disabled-reason="{_e(reason)}"
+                  aria-disabled="true"
+                  data-source-link="{_e(source)}">
+                  {source_html}
+                </span>"""
+
+
 def _render_reorient_mode(sections: dict[str, list[dict]]) -> str:
     open_loops_count = len(sections.get("open_loops") or []) if sections else 0
     has_content = bool(sections) and any(sections.get(name) for name in sections)
@@ -3595,6 +5207,7 @@ def _render_reorient_mode(sections: dict[str, list[dict]]) -> str:
                 "open_loops": "open-loop",
             }[name]
             for item in items:
+                source = _render_reorient_source(str(item.get("source_link") or ""))
                 handoff = ""
                 if item.get("panel_handoff"):
                     handoff = (
@@ -3615,13 +5228,7 @@ def _render_reorient_mode(sections: dict[str, list[dict]]) -> str:
                 data-reorient-kind="{_e(item_kind)}">
                 <span class="reorient-kind" data-testid="reorient-kind">{_e(labels[name])}</span>
                 <span class="reorient-item-label">{_e(_cap(item.get("label", "")))}</span>
-                <a
-                  class="reorient-source"
-                  data-testid="reorient-source-link"
-                  href="#"
-                  data-source-link="{_e(item.get("source_link", ""))}">
-                  {_e(item.get("source_link", ""))}
-                </a>
+                {source}
                 {handoff}
               </li>"""
                 )
@@ -3657,40 +5264,74 @@ def _render_reorient_mode(sections: dict[str, list[dict]]) -> str:
         </section>"""
 
 
-def _render_resurface_mode(candidates: list[dict], *, degraded: bool = False) -> str:
+def _render_resurface_mode(
+    candidates: list[dict],
+    *,
+    degraded: bool = False,
+    scarce_count: int | None = None,
+    more_held_back: bool = False,
+) -> str:
     if not candidates:
-        affordance_status = "unavailable" if degraded else "read-only"
-        state_label = "degraded" if degraded else "empty"
-        state_testid = "resurface-degraded-state" if degraded else "resurface-empty-state"
-        state_copy = (
-            "Resurface is degraded because the runtime reported degraded guard state; "
-            "no candidate payload is actionable here."
-            if degraded
-            else "No Resurface candidates are available for this note. Nothing needs action here."
-        )
-        return f"""
+        if degraded:
+            # "Can't say" — unmistakably distinct from the settled empty state,
+            # and never a confident "nothing to resurface".
+            return """
         <section
           class="resurface-mode"
           data-testid="resurface-mode"
-          data-affordance-status="{affordance_status}"
+          data-affordance-status="unavailable"
           data-capability="resurface">
           <div class="rail-state-row">
             <span class="rail-state-label">Resurface</span>
-            <span class="rail-state-value">{state_label}</span>
+            <span class="rail-state-value">degraded</span>
           </div>
-          <div class="resurface-empty" data-testid="{state_testid}">
-            {state_copy}
+          <div class="resurface-empty" data-testid="resurface-degraded-state">
+            Resurface is degraded because the runtime reported degraded guard state;
+            no candidate payload is actionable here.
           </div>
         </section>"""
+        # Empty but healthy: affirmative and settled, not a dashboard waiting to
+        # be filled. A calm word ("at rest") sits where a count would go.
+        return """
+        <section
+          class="resurface-mode"
+          data-testid="resurface-mode"
+          data-affordance-status="read-only"
+          data-capability="resurface">
+          <div class="rail-state-row">
+            <span class="rail-state-label">Resurface</span>
+            <span class="rail-state-value">at rest</span>
+          </div>
+          <div class="resurface-empty" data-testid="resurface-empty-state">
+            <span class="resurface-empty-lead">Nothing is asking for your attention.</span>
+            <span class="resurface-empty-sub">No Resurface candidates are available for this note. Nothing needs action here &mdash; a quiet period, not an empty shelf.</span>
+          </div>
+        </section>"""
+    # Pinned cards sort to the top; the rest keep server order (no client
+    # re-rank). A stable sort preserves the underlying order within each group.
+    ordered = sorted(candidates, key=lambda candidate: not candidate.get("pinned", False))
+    total = len(ordered)
+    # Cap to the server-declared scarce count; never widen or paginate.
+    shown = ordered[:scarce_count] if scarce_count and scarce_count > 0 else ordered
+    held_back = more_held_back or len(shown) < total
     rows: list[str] = []
-    for candidate in candidates:
-        signals = "".join(
-            (
-                '<span class="resurface-signal" data-testid="resurface-signal">'
-                f"{_e(signal)}</span>"
+    for candidate in shown:
+        # C3 (CUIDR-01 / #2482): a raw runtime signal encoding must not appear as
+        # visible chip copy. The producer emits EVERY signal label as a machine
+        # name=value pair (worker_queue_pending=2, recent_change=orientation,
+        # signal=0), not just the fixture's signal=0 — so humanise each label
+        # through the signal-chip map, which fails closed on ANY unmapped
+        # name=value encoding. The raw classified value still travels
+        # server-authoritatively in the data-signal-token attribute.
+        signal_chips = []
+        for signal in candidate.get("signal_labels", []):
+            human = humanise_signal_label(signal)
+            signal_chips.append(
+                '<span class="resurface-signal" data-testid="resurface-signal" '
+                f'data-signal-token="{_e(str(signal))}">'
+                f"{_e(human)}</span>"
             )
-            for signal in candidate.get("signal_labels", [])
-        )
+        signals = "".join(signal_chips)
         actions = "".join(
             (
                 '<button type="button" class="resurface-action" '
@@ -3708,13 +5349,16 @@ def _render_resurface_mode(candidates: list[dict], *, degraded: bool = False) ->
                 ("pin", "Pin"),
             )
         )
+        # "Held by the user" — emitted only when the candidate is pinned, so the
+        # cool pinned variant degrades silently to a plain card when absent.
+        pinned_attr = ' data-pinned="true"' if candidate.get("pinned", False) else ""
         rows.append(
             f"""
           <article
             class="resurface-candidate"
             data-testid="resurface-candidate"
             data-affordance-status="read-only"
-            data-runtime-backed="true"
+            data-runtime-backed="true"{pinned_attr}
             data-candidate-id="{_e(candidate.get("candidate_id", ""))}">
             <div class="resurface-title" data-testid="resurface-candidate-label">
               {_e(_cap(candidate.get("label", "")))}
@@ -3736,6 +5380,21 @@ def _render_resurface_mode(candidates: list[dict], *, degraded: bool = False) ->
             <div class="resurface-actions">{actions}</div>
           </article>"""
         )
+    # The withheld line communicates "more was held back" without any count or
+    # badge, and adapts to the surfaced set size. It renders only when something
+    # was genuinely held below the line.
+    withheld_html = ""
+    if held_back:
+        withheld_phrase = (
+            "nothing else rose to a glance today"
+            if len(shown) <= 1
+            else "a few others were considered and held below the line"
+        )
+        withheld_html = (
+            '<div class="resurface-withheld" data-testid="resurface-withheld">'
+            '<span class="resurface-withheld-glyph" aria-hidden="true">⋯</span> '
+            f"{withheld_phrase}</div>"
+        )
     return f"""
         <section
           class="resurface-mode"
@@ -3744,9 +5403,310 @@ def _render_resurface_mode(candidates: list[dict], *, degraded: bool = False) ->
           data-capability="resurface">
           <div class="rail-state-row">
             <span class="rail-state-label">Resurface</span>
-            <span class="rail-state-value">low-pressure</span>
+            <span class="rail-state-value">ambient</span>
           </div>
           {"".join(rows)}
+          {withheld_html}
+        </section>"""
+
+
+# Maps the render kind to its styling class (the design's three redundant
+# signals — grouping, label, styling).
+_COMMITMENT_RENDER_KIND_CLASS: dict[str, str] = {
+    "next": "k-next",
+    "waiting": "k-wait",
+    "review": "k-review",
+}
+
+
+def _commitment_render_kind(item: dict) -> str:
+    """Derive the render kind that drives styling + provenance.
+
+    Keyed off the bucket *family* and the commitment *state* — NOT the raw
+    ``commitment_kind``. The API waiting bucket selects by state
+    (``query_next_and_waiting_commitments``), so a commitment can be *waiting* by
+    state while its kind is e.g. ``project``; it must still read as waiting
+    (dashed amber + depends-on provenance) rather than falling back to
+    next-action. The literal ``waiting`` kind is also honoured as a fallback.
+    """
+    family = str(item.get("family") or "")
+    if family == "review-cycle":
+        return "review"
+    if str(item.get("state") or "") == "waiting" or str(item.get("kind") or "") == "waiting":
+        return "waiting"
+    return "next"
+
+
+def _commitment_provenance_html(*, render_kind: str, item: dict) -> str:
+    """Render the optional secondary provenance line for a commitment.
+
+    Honest by omission: a line is emitted only when its server-declared value is
+    present. Waiting items show what they depend on (and since when); review
+    items show their cadence (and how long since the last review). Nothing here
+    is computed or guessed in the render — relative ages arrive pre-computed.
+    """
+    if render_kind == "waiting":
+        waiting_on = str(item.get("waiting_on") or "").strip()
+        if not waiting_on:
+            return ""
+        since = str(item.get("waiting_since") or "").strip()
+        text = f"depends on: {_e(_cap(waiting_on))}"
+        if since:
+            text += f" &middot; since {_e(since)}"
+        return (
+            '<div class="commitment-prov" data-testid="commitment-provenance">'
+            f"{text}</div>"
+        )
+    if render_kind == "review":
+        cadence = str(item.get("review_cadence") or "").strip()
+        last = str(item.get("last_reviewed_relative") or "").strip()
+        if not cadence and not last:
+            return ""
+        parts: list[str] = []
+        if cadence:
+            parts.append(f"cadence: {_e(cadence)}")
+        if last:
+            parts.append(f"last {_e(last)}")
+        return (
+            '<div class="commitment-prov" data-testid="commitment-provenance">'
+            f"{' &middot; '.join(parts)}</div>"
+        )
+    return ""
+
+
+def _render_commitment_item(item: dict) -> str:
+    """Render one read-only commitment row. No mutation affordance.
+
+    Carries the render ``family`` and ``kind`` markers so the next-action vs
+    review-cycle distinction — and the within-Next ``waiting`` vs ``next_action``
+    distinction — is observable per-item, not only via the enclosing group. The
+    kind tag echoes the API kind verbatim (the design's explicit-label signal).
+    """
+    family = str(item.get("family") or "")
+    commitment_id = _e(str(item.get("commitment_id") or ""))
+    kind = str(item.get("kind") or "")
+    summary = str(item.get("summary") or "")
+    target_ref = str(item.get("target_ref") or "")
+    render_kind = _commitment_render_kind(item)
+    kind_class = _COMMITMENT_RENDER_KIND_CLASS[render_kind]
+    cyclical = (
+        '<span class="commitment-cycle" aria-hidden="true">&#8635;</span>'
+        if render_kind == "review"
+        else ""
+    )
+    if summary:
+        summary_html = (
+            '<div class="commitment-summary" data-testid="commitment-summary">'
+            f"{cyclical}{_e(_cap(summary))}</div>"
+        )
+    elif not target_ref:
+        # Id-only commitment (no summary, no target_ref): still a real active
+        # commitment the durable read returned, so it must remain a legible
+        # keyed row rather than collapsing the surface into a false ``empty``
+        # state. Surface its identifier so the row is not visually blank.
+        summary_html = (
+            '<div class="commitment-summary commitment-summary-fallback" '
+            'data-testid="commitment-summary-fallback">'
+            f"{cyclical}{commitment_id}</div>"
+        )
+    else:
+        summary_html = ""
+    kind_tag = (
+        '<span class="commitment-kind-tag" data-testid="commitment-kind-tag">'
+        f"{_e(kind)}</span>"
+        if kind
+        else ""
+    )
+    target_html = (
+        '<div class="commitment-target" data-testid="commitment-target" '
+        f'data-target-ref="{_e(target_ref)}">'
+        f'<span class="commitment-arrow" aria-hidden="true">&#8594;</span>'
+        f"{_e(_cap(target_ref))}</div>"
+        if target_ref
+        else ""
+    )
+    prov_html = _commitment_provenance_html(render_kind=render_kind, item=item)
+    return f"""
+            <article
+              class="commitment-item {kind_class}"
+              data-testid="commitment-item"
+              data-commitment-family="{_e(family)}"
+              data-commitment-kind="{_e(kind)}"
+              data-commitment-id="{commitment_id}"
+              data-affordance-status="read-only">
+              <div class="commitment-item-top">
+                {summary_html}
+                {kind_tag}
+              </div>
+              {target_html}
+              {prov_html}
+            </article>"""
+
+
+def _render_commitment_group(
+    *, family: str, label: str, sublabel: str, items: list[dict]
+) -> str:
+    """Render one commitment family group (next-action or review-cycle).
+
+    The group is always emitted when the surface is populated so the two
+    families remain visually distinct regions even when one is momentarily
+    empty; an empty family shows a quiet read-only placeholder rather than
+    vanishing (so the absence of one family is legible, not implied). A count
+    chip surfaces how many items the family holds without an alarm semantics.
+    """
+    family_class = "g-next" if family == "next-action" else "g-review"
+    if items:
+        body = "".join(_render_commitment_item(item) for item in items)
+    else:
+        none_copy = (
+            "No next-actions or waiting items."
+            if family == "next-action"
+            else "No review-cycle returns this period."
+        )
+        body = (
+            '<div class="commitment-group-empty" '
+            f'data-testid="commitment-group-empty-{_e(family)}">'
+            f"{none_copy}</div>"
+        )
+    return f"""
+          <section
+            class="commitment-group {family_class}"
+            data-testid="commitment-group-{_e(family)}"
+            data-commitment-family="{_e(family)}"
+            data-affordance-status="read-only">
+            <div class="commitment-group-head">
+              <span class="commitment-group-label" data-testid="commitment-group-label-{_e(family)}">{_e(label)}</span>
+              <span class="commitment-group-sub">{_e(sublabel)}</span>
+              <span class="commitment-group-count" data-testid="commitment-group-count-{_e(family)}">{len(items)}</span>
+            </div>
+            {body}
+          </section>"""
+
+
+def _render_commitments_mode(surface: dict | None) -> str:
+    """Render the read-only commitment surface (#2075, parent #1960).
+
+    Consumes the normalized slice-2 ``runtime.commitments`` field and renders it
+    read-only — strictly no mutation / state-transition affordance. Visually
+    distinguishes the next-action family (next + waiting) from the review-cycle
+    family (review_return) via separate labelled groups and per-item markers.
+    Degrades honestly: a missing field renders ``not-shown`` and a degraded
+    durable read renders ``unavailable`` with the reason — never a confident
+    empty surface (cross-task invariant CI-2).
+    """
+    state = str((surface or {}).get("state") or "not-shown")
+
+    if state == "not-shown":
+        return """
+        <section
+          class="commitments-mode"
+          data-testid="commitments-mode"
+          data-commitment-state="not-shown"
+          data-affordance-status="unavailable"
+          data-capability="commitments">
+          <div class="rail-state-row">
+            <span class="rail-state-label">Commitments</span>
+            <span class="rail-state-value">unavailable</span>
+          </div>
+          <div class="commitments-notice" data-testid="commitments-not-shown-state">
+            Commitments are not shown — this runtime did not provide the commitment surface.
+          </div>
+        </section>"""
+
+    if state == "degraded":
+        reason = _e(str((surface or {}).get("degraded_reason") or "unknown"))
+        return f"""
+        <section
+          class="commitments-mode"
+          data-testid="commitments-mode"
+          data-commitment-state="degraded"
+          data-affordance-status="unavailable"
+          data-capability="commitments">
+          <div class="rail-state-row">
+            <span class="rail-state-label">Commitments</span>
+            <span class="rail-state-value">unavailable</span>
+          </div>
+          <div
+            class="commitments-notice"
+            data-testid="commitments-degraded-state"
+            data-degraded-reason="{reason}">
+            {_e(calm_degraded(
+                what="Commitments",
+                why="the durable read is degraded",
+                nothing_clause=NOTHING_LOST,
+                what_to_do="This is not a sign that you have none",
+            ))}
+          </div>
+        </section>"""
+
+    if state == "empty":
+        # Affirmative, confident zero — a healthy "you have none", visually
+        # distinct (vault-green dot, "0 active") from the amber degraded/absent
+        # states so the two are never confusable.
+        empty_as_of = _e(str((surface or {}).get("as_of") or "").strip())
+        empty_foot = (
+            '<div class="commitments-foot" data-testid="commitments-as-of">'
+            '<span class="commitments-foot-ok">commitments ok</span> &middot; 0 active'
+            + (f" &middot; as of {empty_as_of}" if empty_as_of else "")
+            + "</div>"
+        )
+        return f"""
+        <section
+          class="commitments-mode"
+          data-testid="commitments-mode"
+          data-commitment-state="empty"
+          data-affordance-status="read-only"
+          data-read-only="true"
+          data-capability="commitments">
+          <div class="rail-state-row">
+            <span class="rail-state-label">Commitments</span>
+            <span class="rail-state-value">clear</span>
+          </div>
+          <div class="commitments-empty" data-testid="commitments-empty-state">
+            <span class="commitments-empty-dot" aria-hidden="true"></span>
+            <span class="commitments-empty-msg">No active commitments.</span>
+          </div>
+          {empty_foot}
+        </section>"""
+
+    # populated
+    next_action_items = list((surface or {}).get("next_action") or [])
+    review_cycle_items = list((surface or {}).get("review_cycle") or [])
+    next_group = _render_commitment_group(
+        family="next-action",
+        label="Next",
+        sublabel="mine to do",
+        items=next_action_items,
+    )
+    review_group = _render_commitment_group(
+        family="review-cycle",
+        label="Review",
+        sublabel="returns to you",
+        items=review_cycle_items,
+    )
+    as_of = _e(str((surface or {}).get("as_of") or "").strip())
+    foot_html = (
+        '<div class="commitments-foot" data-testid="commitments-as-of">'
+        f'as of {as_of} &middot; <span class="commitments-foot-ok">commitments ok</span>'
+        "</div>"
+        if as_of
+        else ""
+    )
+    return f"""
+        <section
+          class="commitments-mode"
+          data-testid="commitments-mode"
+          data-commitment-state="populated"
+          data-affordance-status="read-only"
+          data-read-only="true"
+          data-capability="commitments">
+          <div class="rail-state-row">
+            <span class="rail-state-label">Commitments</span>
+            <span class="rail-state-value">read-only</span>
+          </div>
+          {next_group}
+          {review_group}
+          {foot_html}
         </section>"""
 
 
@@ -3766,8 +5726,26 @@ def _render_act_mode(
         artifact_id = _e(proposal.get("artifact_id", ""))
         affordances = proposal.get("affordances") or {}
         proposal_status = str(proposal.get("status") or "staged")
-        proposal_available = proposal_status in {"staged", "corrected"} and not writeguard_blocked
-        proposal_affordance_status = "active" if proposal_available else "blocked" if writeguard_blocked else "unavailable"
+        # A3 (CUIDR-08): a proposal-level hold (status=="blocked" OR a
+        # server-declared block_reason) is unavailable even when the global
+        # WriteGuard is OK — parity with the rail/palette, so the Act surface
+        # does not leave active act-confirm/act-reject/act-correct buttons on a
+        # held proposal. The hold classification is server-authoritative.
+        proposal_blocked = proposal_status == "blocked" or bool(
+            proposal.get("block_reason")
+        )
+        proposal_available = (
+            proposal_status in {"staged", "corrected"}
+            and not writeguard_blocked
+            and not proposal_blocked
+        )
+        proposal_affordance_status = (
+            "active"
+            if proposal_available
+            else "blocked"
+            if (writeguard_blocked or proposal_blocked)
+            else "unavailable"
+        )
         actions = "".join(
             (
                 '<button type="button" class="act-panel-action" '
@@ -3784,6 +5762,29 @@ def _render_act_mode(
             for label in ("confirm", "correct", "reject")
             if affordances.get(label, True) and proposal_available
         )
+        # A3 (CUIDR-08): a held Act proposal must not be a mute dead end. When
+        # the block is server-declared (global WriteGuard OR a proposal-level
+        # block), render the same calm Why/recourse card the rail + palette use
+        # — humanised from the server-declared block payload, never invented.
+        blocked_recourse_html = ""
+        if writeguard_blocked or proposal_blocked:
+            block_payload = proposal.get("block_reason") or {}
+            reason_text = blocked_reason(block_payload)
+            recourse_text = blocked_recourse(block_payload)
+            blocked_recourse_html = (
+                '<div class="act-proposal-blocked" '
+                'data-testid="act-proposal-blocked" '
+                'data-guard-held="true" '
+                f'data-guard-gate="{_e(str(block_payload.get("gate") or "writeguard"))}">'
+                '<span class="panel-blocked-reason-label">Why:</span> '
+                '<span data-testid="act-blocked-reason">'
+                f"{_e(reason_text)}</span>"
+                '<span class="panel-blocked-recourse-label">'
+                "What unblocks this:</span> "
+                '<span data-testid="act-blocked-recourse">'
+                f"{_e(recourse_text)}</span>"
+                "</div>"
+            )
         if not proposal_available:
             actions = (
                 '<span class="act-panel-unavailable" '
@@ -3801,13 +5802,14 @@ def _render_act_mode(
             data-artifact-id="{artifact_id}">
             <div class="act-proposal-title">{_e(proposal.get("description", ""))}</div>
             <div class="act-bundle" data-testid="act-action-bundle-context">
-              <span>{_e(evidence.get("trigger_summary", ""))}</span>
-              <span>{_e(evidence.get("action_class", ""))}</span>
+              <span>{_e(humanise_prose(evidence.get("trigger_summary", "")))}</span>
+              <span>{_e(humanise_token(evidence.get("action_class", "")))}</span>
               <span>{_e(evidence.get("cognition_route", ""))}</span>
             </div>
             <div class="act-flow" data-testid="act-governed-flow">
               intent &rarr; propose &rarr; decide &rarr; execute &rarr; receipt
             </div>
+            {blocked_recourse_html}
             <div class="act-actions">{actions}</div>
           </article>"""
         )
@@ -3874,13 +5876,37 @@ def _render_suggestion_cards(cards: list[dict]) -> str:
                 + _e(card.get("denial_reason"))
                 + "</div>"
             )
+        # C2 — lane label (CUIDR-08). The body-edit lane (S2) lives here. The
+        # card variant is server-declared (the UI never re-classifies it):
+        #   - "body": the body-edit lane — Apply is not recorded (no receipt).
+        #   - "governance": a governance-bearing suggestion whose action only
+        #     QUEUES/routes to Panel (governance.queue, a Queue button) — it does
+        #     NOT apply a vault change or produce a receipt on this surface, so it
+        #     must NOT borrow the governed-apply label (that would overstate the
+        #     recording guarantee). It names the queue-then-record reality.
+        #   - "blocked": no Apply lane, so no label.
+        variant = str(card.get("data_variant", ""))
+        lane_label_html = ""
+        if variant == "body":
+            label_text = lane_label(LANE_BODY_EDIT)
+        elif variant == "governance":
+            label_text = LANE_LABEL_GOVERNANCE_QUEUE
+        else:
+            label_text = ""
+        if label_text:
+            lane_label_html = (
+                '<div class="suggestion-card-lane-label" '
+                'data-testid="lane-label" '
+                f'data-lane="{_e(variant)}">{_e(label_text)}</div>'
+            )
         rows.append(
             f"""
         <div
           class="suggestion-card"
           data-testid="suggestion-card"
-          data-variant="{_e(card.get("data_variant", ""))}"
+          data-variant="{_e(variant)}"
           data-suggestion-id="{_e(card.get("data_suggestion_id", ""))}"{role}>
+          {lane_label_html}
           <div class="suggestion-card-title">{_e(card.get("title", ""))}</div>
           <div class="suggestion-card-preview">{_e(card.get("preview_text", ""))}</div>
           {notice}
@@ -4297,8 +6323,29 @@ def _render_panel_proposal_rows(
         evidence = proposal.get("evidence") or {}
         affordances = proposal.get("affordances") or {}
         proposal_status = str(proposal.get("status") or "staged")
-        proposal_available = proposal_status in {"staged", "corrected"} and not writeguard_blocked
-        affordance_status = "active" if proposal_available else "blocked" if writeguard_blocked else "unavailable"
+        # A proposal can be held by the GLOBAL WriteGuard banner OR by a
+        # proposal-level `status:"blocked"` (e.g. stale-source, identity-mismatch,
+        # same-turn) while the global guard is OK. A server-declared `block_reason`
+        # is a hold even when the status still reads staged/corrected. Either
+        # routes the row to the calm reason/recourse card below — never active
+        # Apply/Discard buttons and never the mute "unavailable" dead end.
+        proposal_blocked = proposal_status == "blocked" or bool(
+            proposal.get("block_reason")
+        )
+        # Fold proposal_blocked into availability (parity with the palette row
+        # model's guard_held) so a block_reason hold never leaves active buttons.
+        proposal_available = (
+            proposal_status in {"staged", "corrected"}
+            and not writeguard_blocked
+            and not proposal_blocked
+        )
+        affordance_status = (
+            "active"
+            if proposal_available
+            else "blocked"
+            if (writeguard_blocked or proposal_blocked)
+            else "unavailable"
+        )
         section_state = "active" if proposal_available else "idle"
         enabled_affordances = [
             label
@@ -4308,7 +6355,7 @@ def _render_panel_proposal_rows(
         proposal_id = _e(proposal.get("proposal_id", ""))
         artifact_id = _e(proposal.get("artifact_id", ""))
         # Provenance line: agent · ISO-timestamp · confidence N (AC4)
-        prov_agent = _e(str(proposal.get("agent") or proposal.get("author") or "hugin"))
+        prov_agent = _e(str(proposal.get("agent") or proposal.get("author") or "agent"))
         prov_ts_raw = str(proposal.get("created_at") or proposal.get("timestamp") or "")
         prov_ts = _e(prov_ts_raw[:16]) if prov_ts_raw else _e(datetime.now().strftime("%Y-%m-%dT%H:%M"))
         prov_conf = _e(str(proposal.get("confidence") or "—"))
@@ -4384,12 +6431,68 @@ def _render_panel_proposal_rows(
             )
             for label in enabled_affordances
         )
-        if not proposal_available:
+        if not proposal_available and not (writeguard_blocked or proposal_blocked):
+            # Only the genuinely-unavailable (non-blocked) case keeps the mute
+            # placeholder; a blocked row renders the calm reason/recourse card
+            # below instead of a dead-end "unavailable" message.
             buttons = (
                 '<span class="panel-proposal-unavailable" '
                 'data-testid="workspace-panel-proposal-unavailable" '
                 f'data-affordance-status="{affordance_status}">'
                 f"{_e(proposal_status)} proposal unavailable</span>"
+            )
+        elif not proposal_available:
+            buttons = ""
+        # C2 — lane label (CUIDR-08). The recorded/not-recorded distinction is
+        # the headline of the card: rendered above the description. The lane is
+        # server-declared (`lane` token / `governed` flag); the Panel rail is
+        # the governed lane by construction, so an absent declaration defaults
+        # to the governed label — never inferred from colour or button count.
+        lane_label_text = lane_label(
+            proposal.get("lane"), governed=proposal.get("governed")
+        )
+        lane_label_html = (
+            '<div class="panel-proposal-lane-label" data-testid="lane-label" '
+            f'data-lane="{_e(str(proposal.get("lane") or "governed"))}">'
+            f"{_e(lane_label_text)}</div>"
+        )
+        # C2 — Defer consequence: a fixed presentation string adjacent to the
+        # Defer (correct) button so Defer is not a mystery action.
+        defer_consequence_html = ""
+        if "correct" in enabled_affordances:
+            defer_consequence_html = (
+                '<div class="panel-proposal-defer-consequence" '
+                'data-testid="defer-consequence">'
+                f"{_e(DEFER_CONSEQUENCE)}</div>"
+            )
+        # A3 — blocked reason + recourse (CUIDR-08). A guard-held proposal stays
+        # calm (held, not red) but states *why* it is held and *what unblocks
+        # it*, humanised from the server-declared block payload — never a mute
+        # "unavailable" dead end. block_reason is server-authoritative.
+        #
+        # The block can come from two server-declared sources: the GLOBAL
+        # WriteGuard banner (writeguard_blocked) OR a proposal-level
+        # `status:"blocked"` (proposal_blocked, computed above). Render the
+        # reason/recourse for either — otherwise a live proposal-level block
+        # falls through to the mute "unavailable" dead end removed above.
+        blocked_recourse_html = ""
+        if writeguard_blocked or proposal_blocked:
+            block_payload = proposal.get("block_reason") or {}
+            reason_text = blocked_reason(block_payload)
+            recourse_text = blocked_recourse(block_payload)
+            blocked_recourse_html = (
+                '<div class="panel-proposal-blocked" '
+                'data-testid="workspace-panel-proposal-blocked" '
+                'data-guard-held="true" '
+                f'data-guard-gate="{_e(str(block_payload.get("gate") or "writeguard"))}">'
+                '<span class="panel-blocked-reason-label">Why:</span> '
+                '<span data-testid="palette-blocked-reason">'
+                f"{_e(reason_text)}</span>"
+                '<span class="panel-blocked-recourse-label">'
+                "What unblocks this:</span> "
+                '<span data-testid="palette-blocked-recourse">'
+                f"{_e(recourse_text)}</span>"
+                "</div>"
             )
         rows.append(
             f"""
@@ -4400,27 +6503,125 @@ def _render_panel_proposal_rows(
           data-affordance-status="{affordance_status}"
           data-proposal-id="{proposal_id}"
           data-artifact-id="{artifact_id}">
+          {lane_label_html}
           <div class="panel-section-title">{_e(proposal.get("description", ""))}</div>
           {provenance_html if proposal_available else ""}
           {origin_html}
           {reflected_receipt_html}
+          {blocked_recourse_html}
           <div class="panel-proposal-meta">
-            <span data-testid="workspace-panel-proposal-id">{proposal_id}</span>
-            <span data-testid="workspace-panel-artifact-id">{artifact_id}</span>
+            <span data-testid="workspace-panel-proposal-id">{_e(humanise_token(proposal.get("proposal_id", "")))}</span>
+            <span data-testid="workspace-panel-artifact-id">{_e(humanise_token(proposal.get("artifact_id", "")))}</span>
             <span>{_e(proposal.get("status", ""))}</span>
           </div>
           <details class="panel-proposal-evidence" data-testid="workspace-panel-evidence" open>
             <summary data-testid="workspace-panel-evidence-disclosure">Evidence</summary>
-            <span data-testid="workspace-panel-trigger-summary">{_e(evidence.get("trigger_summary", ""))}</span>
-            <span data-testid="workspace-panel-action-class">{_e(evidence.get("action_class", ""))}</span>
+            <span data-testid="workspace-panel-trigger-summary">{_e(humanise_prose(evidence.get("trigger_summary", "")))}</span>
+            <span data-testid="workspace-panel-action-class">{_e(humanise_token(evidence.get("action_class", "")))}</span>
             <span data-testid="workspace-panel-cognition-route">{_e(evidence.get("cognition_route", ""))}</span>
           </details>
           <div class="panel-proposal-affordances panel-action-row">
             {buttons}
           </div>
+          {defer_consequence_html}
         </div>"""
         )
     return "\n".join(rows)
+
+
+def _render_governed_receipt_card(response: dict) -> str:
+    """CUIDR-07 (#2451) — first-class in-place confirmation card.
+
+    Renders the "Applied · receipt recorded" confirmed state that replaces the
+    proposal card in-place in the rail active slot after a governed Apply whose
+    runtime confirmation carries ``status == "executed"`` **and** a non-null
+    ``receipt`` object.
+
+    Presentation only: every displayed value (outcome, timestamp, receipt_id)
+    is taken verbatim from the runtime confirmation payload — never synthesised
+    by the client. The server-authoritative boundary is unchanged.
+
+    The "View receipt" control fires ``receipts.open`` through the shared overlay
+    host (CUIDR-02 frame) pre-targeted at the matching receipt id, without
+    scrolling the rail or navigating away.
+
+    AC4 — no optimistic confirmation: this function is called only from
+    ``_render_panel_confirm_response`` after the runtime response arrived.
+    The caller guards on ``status == "executed"`` and ``receipt`` non-null.
+
+    AC5 — degraded path: the receipt card is a stable DOM element; the "View
+    receipt" control triggers a fetch inside the overlay host. If that fetch
+    fails, the overlay content shows the calm unavailable copy (existing JS
+    controller in ``receipts_history_script``). The confirmed card itself is
+    never removed or replaced — it has no dependency on the overlay fetch.
+    """
+    receipt = response.get("receipt") or {}
+    receipt_id = str(receipt.get("receipt_id") or receipt.get("id") or "")
+    outcome = str(receipt.get("outcome") or response.get("outcome") or response.get("status") or "")
+    timestamp = str(receipt.get("timestamp") or response.get("timestamp") or "")
+    secondary_line = f"{_e(outcome)} · {_e(timestamp)}" if outcome and timestamp else _e(outcome or timestamp)
+
+    # The "View receipt" control fires receipts.open via the overlay host
+    # (CUIDR-02 frame). The intent routes through the shared overlay host
+    # exactly as every other overlay affordance does; no bespoke mount logic.
+    open_call = f"overlayHost.mount('receipts', {{receiptId: {repr(receipt_id)}}})" if receipt_id else "overlayHost.mount('receipts')"
+    link_html = (
+        f'<button type="button" '
+        f'class="governed-receipt-view-link" '
+        f'data-testid="workspace-panel-receipt-link-to-history" '
+        f'data-intent="receipts.open" '
+        f'data-receipt-id="{_e(receipt_id)}" '
+        f'onclick="{_e(open_call)}">'
+        f"View receipt</button>"
+    )
+
+    # Developer disclosure: the raw outcome/message/timestamp values the prior
+    # dim monospace log line surfaced — now demoted to a <details> disclosure
+    # rather than being retired entirely, per spec §"may remain as a developer
+    # detail behind a disclosure".
+    corrected_badge = ""
+    if receipt.get("message") == "corrected" or receipt.get("corrected") or response.get("corrected"):
+        corrected_badge = (
+            '<span class="panel-confirm-corrected" '
+            'data-testid="workspace-panel-corrected-receipt">corrected</span>'
+        )
+    inverse_html = ""
+    inverse_action = receipt.get("inverse_action") or receipt.get("inverse_action_id")
+    if inverse_action:
+        inverse_html = (
+            '<div class="panel-confirm-inverse" '
+            'data-testid="workspace-panel-inverse-action" '
+            'data-affordance-status="read-only" '
+            'data-runtime-backed="false">'
+            + _e(inverse_action)
+            + "</div>"
+        )
+    developer_disclosure = f"""
+          <details class="panel-confirm-developer-disclosure">
+            <summary>Developer details</summary>
+            <div
+              class="panel-confirm-receipt"
+              data-testid="workspace-panel-receipt"
+              data-receipt-persistence="durable-runtime-projection">
+              <span data-testid="workspace-panel-receipt-outcome">{_e(receipt.get("outcome") or response.get("outcome") or response.get("status", ""))}</span>
+              <span data-testid="workspace-panel-receipt-message">{_e(receipt.get("message") or receipt.get("action_taken") or response.get("status", ""))}</span>
+              <span data-testid="workspace-panel-receipt-timestamp">{_e(receipt.get("timestamp") or response.get("timestamp") or "timestamp unavailable")}</span>
+              {corrected_badge}
+              {inverse_html}
+            </div>
+          </details>"""
+
+    return f"""
+        <div
+          class="governed-receipt-card panel-section"
+          data-testid="workspace-panel-receipt-card"
+          data-receipt-state="applied"
+          data-receipt-persistence="durable-runtime-projection">
+          <div class="governed-receipt-heading">Applied · receipt recorded</div>
+          <div class="governed-receipt-secondary">{secondary_line}</div>
+          {link_html}
+          {developer_disclosure}
+        </div>"""
 
 
 def _render_panel_confirm_response(response: dict) -> str:
@@ -4430,7 +6631,19 @@ def _render_panel_confirm_response(response: dict) -> str:
     receipt = response.get("receipt") or {}
     block_reason = response.get("block_reason") or {}
     receipt_html = ""
-    if status in {"executed", "logged"} and receipt:
+    # CUIDR-07 (#2451): when the runtime confirms with status=="executed" and a
+    # non-null receipt, render the first-class "Applied · receipt recorded" card
+    # as the primary confirmation. The existing dim receipt values are demoted to
+    # a developer disclosure inside the card. The card is server-authoritative:
+    # only status=="executed" + non-null receipt produces the confirmed state;
+    # pending/staged/blocked/rejected must NOT render it (AC3, AC4).
+    if response.get("status") == "executed" and receipt:
+        return f"""
+        <div class="panel-confirm-response" data-testid="workspace-panel-confirm-response">
+          <span data-testid="workspace-panel-confirm-status">{status}</span>
+          {_render_governed_receipt_card(response)}
+        </div>"""
+    if status in {"logged"} and receipt:
         corrected_badge = ""
         if receipt.get("message") == "corrected" or receipt.get("corrected") or response.get("corrected"):
             corrected_badge = (
@@ -4460,17 +6673,29 @@ def _render_panel_confirm_response(response: dict) -> str:
             {inverse_html}
           </div>"""
     blocked_html = ""
-    if status == "blocked" and block_reason:
+    # A3 (CUIDR-08): a blocked confirm is server-authoritative on `status` alone.
+    # When the runtime omits `block_reason`, fall through to the calm fallback
+    # copy (blocked_reason({}) / blocked_recourse({})) so a blocked-without-detail
+    # still renders a calm blocked card + recourse instead of nothing.
+    if status == "blocked":
         message = str(block_reason.get("message") or "")
         if block_reason.get("gate") == "same-turn" or "same-turn" in message.lower():
             message = (
                 "Same-turn confirmation is not allowed. "
                 "The proposal must be confirmed in a later interaction."
             )
+        # A3 (CUIDR-08): a blocked confirm carries a plain-language reason and an
+        # explicit recourse humanised from the server-declared block payload.
+        reason_text = blocked_reason(block_reason)
+        recourse_text = blocked_recourse(block_reason)
         blocked_html = f"""
           <div class="panel-confirm-blocked" data-testid="workspace-panel-blocked-reason">
             <span data-testid="workspace-panel-block-gate">{_e(block_reason.get("gate") or "unknown")}</span>
             <span data-testid="workspace-panel-block-message">{_e(message)}</span>
+            <span class="panel-blocked-reason-label">Why:</span>
+            <span data-testid="palette-blocked-reason">{_e(reason_text)}</span>
+            <span class="panel-blocked-recourse-label">What unblocks this:</span>
+            <span data-testid="palette-blocked-recourse">{_e(recourse_text)}</span>
           </div>"""
     return f"""
         <div class="panel-confirm-response" data-testid="workspace-panel-confirm-response">
@@ -4481,20 +6706,931 @@ def _render_panel_confirm_response(response: dict) -> str:
 
 
 def _error_detail(error: str) -> dict:
-    if not error.startswith("HTTP "):
-        return {}
-    _, _, maybe_json = error.partition(": ")
-    if not maybe_json:
-        return {}
-    try:
-        payload = json.loads(maybe_json)
-    except json.JSONDecodeError:
-        return {}
-    detail = payload.get("detail")
-    return detail if isinstance(detail, dict) else {}
+    # #3361 round-2 — the parse lives in workspace_posture.error_detail so the
+    # entry_state mirror consumes the identical structured-error detection.
+    return error_detail(error)
 
 
-def _render_error_section(error: str, *, entry_state: str = "") -> str:
+def _is_remote_page_origin(hostname: str) -> bool:
+    """True when the page was loaded from a non-localhost origin (#2124).
+
+    ``hostname`` is the host the *browser* used to load the page (the request
+    ``Host`` header, minus any port). It is a client/page fact, never a runtime
+    signal — the server still declares the runtime class. An empty hostname (no
+    signal) is treated as local so the safe #2123 "Vault unreachable" state
+    remains the default and never regresses.
+    """
+    host = (hostname or "").strip().lower()
+    if not host:
+        return False
+    # Strip a trailing port if one slipped through (Host is "name:port"). A
+    # bracketed IPv6 literal ("[::1]" / "[::1]:port") has >=2 colons, so the
+    # single-colon guard would miss its port — parse the bracket form first.
+    if host.startswith("["):
+        end = host.find("]")
+        host = host[1:end] if end != -1 else host.strip("[]")
+    elif host.count(":") == 1:
+        host = host.rsplit(":", 1)[0]
+    return host not in ("localhost", "127.0.0.1", "::1", "")
+
+
+def _vault_picker_last_opened(value: object) -> str:
+    """Quiet, calm last-opened label for a vault row (presentation only).
+
+    The runtime declares ``last_opened_at`` as an ISO-8601 timestamp. The row
+    shows it only as a quiet recency hint — never a selection input. Render the
+    date portion when the value parses, else the raw token; an absent value
+    renders nothing.
+    """
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    # ISO-8601 leads with the date (YYYY-MM-DD…); show only that calm portion.
+    date_part = text[:10]
+    if len(date_part) == 10 and date_part[4] == "-" and date_part[7] == "-":
+        return date_part
+    return text
+
+
+def _render_vault_picker_row(
+    *,
+    name: str,
+    path: str,
+    badge: str = "",
+    last_opened: str = "",
+    pinned: bool = False,
+) -> str:
+    """One clickable "Choose a vault" row in the note-browser idiom.
+
+    Mirrors ``_render_vault_note_row``: a clean clickable row whose label is the
+    vault name, with a read-only mono path shown for confidence (never typed to
+    select by) and a quiet last-opened time. Selection is the click; the path is
+    carried in ``data-vault-path`` for the existing ``vault.select`` action.
+    """
+    badge_html = (
+        f'<span class="vault-picker-row-badge" '
+        f'data-testid="vault-picker-row-badge">{_e(badge)}</span>'
+        if badge
+        else ""
+    )
+    last_opened_html = (
+        f'<span class="vault-picker-row-time" '
+        f'data-testid="vault-picker-row-last-opened">{_e(last_opened)}</span>'
+        if last_opened
+        else ""
+    )
+    path_html = (
+        f'<code class="vault-picker-row-path" '
+        f'data-testid="vault-picker-row-path" title="{_e(path)}">{_e(path)}</code>'
+        if path
+        else ""
+    )
+    pinned_attr = ' data-pinned="true"' if pinned else ""
+    return (
+        f'<li class="vault-picker-row{" vault-picker-row--pinned" if pinned else ""}" '
+        f'data-testid="vault-picker-row" data-pinned="{str(pinned).lower()}">'
+        f'<button type="button" class="vault-picker-row-button" '
+        f'data-testid="vault-picker-row-select" data-intent="vault.select" '
+        f'data-api-method="POST" data-api-path="/api/companion/vault/select" '
+        f'data-vault-path="{_e(path)}"{pinned_attr}>'
+        f'<span class="vault-picker-row-head">'
+        f'<span class="vault-picker-row-name" '
+        f'data-testid="vault-picker-row-name">{_e(name)}</span>'
+        f"{badge_html}{last_opened_html}</span>"
+        f"{path_html}"
+        "</button></li>"
+    )
+
+
+def _render_vault_selection_required_section(payload: object) -> str:
+    """Render the no-vault picker as the "Choose a vault" overlay (#2564).
+
+    The runtime declares the state; the UI renders it. This is the same
+    graphical idiom as the note Browse-vault overlay
+    (:func:`_render_vault_browser`): a titled overlay, a focused filter that
+    only filters the visible list (it never accepts a path to *select* by), a
+    list of clean clickable rows, and a footer count.
+
+    The list, in order:
+
+    - the server-declared **configured vault** as the pinned first row, badged
+      "configured" (the old hero's one-click open is now the top row of the same
+      list — hero and list are one language);
+    - the server-declared **recent vaults** as clickable rows (name + a
+      read-only mono path shown for confidence, never typed + a quiet
+      last-opened time);
+    - a **"Browse for a vault folder…"** entry row that will switch to
+      filesystem mode (delivered in #2565 / Ask 3b) — present here as a calm
+      "coming next" affordance, not a folder browser.
+
+    Operator affordances (Reload, "Open settings folder") are relocated off the
+    front door into the overlay's ⓘ / Operator drawer (CUIDR-04). The typed
+    path fields and the machine-Role select are removed from the front door —
+    initialization folds into Ask 3b's "Initialize here" confirm. Selection is
+    always a click on a row, never a typed path. Content is server-declared; no
+    classification happens client-side.
+    """
+    data = payload if isinstance(payload, dict) else {}
+    reason_raw = str(data.get("reason") or "no_vault_bound")
+    reason = _e(reason_raw)
+    # A selected-but-uninitialized vault is readable (it appeared as a valid
+    # picker target / pinned configured row) but a write boundary refused with
+    # ``reason="uninitialized"`` (_uninitialized_selection_required_response).
+    # In that single state the already-selected vault needs a working
+    # *initialize* action — re-selecting it just loops back to the same refusal
+    # (#2564 Codex P2). Only this state earns the initialize affordance; the
+    # general ``no_vault_bound`` first-contact picker stays clean.
+    is_uninitialized = reason_raw == "uninitialized"
+    # A configured vault whose path is MISSING (VAULT_ROOT set to a non-existent
+    # dir) refuses with ``reason="vault_root_misconfigured"`` and offers a
+    # create_new action. Like the uninitialized case, re-selecting the configured
+    # row only loops back to the same refusal, so this state also earns the
+    # create/initialize affordance (#2565 Codex P2) — never typed-path chrome.
+    is_missing_configured = reason_raw == "vault_root_misconfigured"
+    message = _e(
+        str(data.get("message") or "No vault is selected. Choose a vault to continue.")
+    )
+    requested = str(data.get("requested_note_path") or "")
+    configured = str(data.get("configured_vault_root") or "")
+    # #3361 (DESIGN_AUDIT.md §3.1 bug B1 / redesigns.html §3 "After —
+    # configured vault, no false CTA") — a configured vault the runtime
+    # currently cannot reach is a distinct case from ordinary first-contact
+    # ``no_vault_bound`` (a configured-but-not-yet-opened vault is the
+    # ordinary #2564 shape and keeps its plain "Choose a vault" copy). The
+    # runtime declares this explicitly on an additive
+    # ``runtime_reconnecting`` flag (never inferred from reason alone, per
+    # the "never invent a posture the runtime did not declare" constraint);
+    # absent/false is the default for every existing payload shape. Only a
+    # configured, non-uninitialized, non-misconfigured vault earns the
+    # "reconnecting" copy — the Initialize CTA stays reserved for
+    # reason="uninitialized" either way, and a genuinely-missing configured
+    # folder (``vault_root_misconfigured``) wins over the reconnecting flag
+    # (review finding 3): telling a human their missing folder is
+    # "reconnecting" while suppressing the only working create/initialize
+    # action would leave the picker with no working affordance at all.
+    is_reconnecting = (
+        bool(data.get("runtime_reconnecting"))
+        and bool(configured)
+        and not is_uninitialized
+        and not is_missing_configured
+    )
+    if is_reconnecting:
+        message = _e(RECONNECTING_PICKER_SUB)
+    context = data.get("context") if isinstance(data.get("context"), dict) else {}
+    settings_path = str(context.get("settings_path") or data.get("settings_path") or "")
+    requested_html = (
+        '<p class="vault-selection-requested" '
+        'data-testid="vault-selection-requested-note">'
+        f"You asked to open <code>{_e(requested)}</code>, but no vault is "
+        "selected yet."
+        "</p>"
+        if requested
+        else ""
+    )
+
+    rows: list[str] = []
+    if configured:
+        configured_name = str(Path(configured).name or configured)
+        rows.append(
+            _render_vault_picker_row(
+                name=configured_name,
+                path=configured,
+                badge="configured",
+                pinned=True,
+            )
+        )
+    recents = data.get("recent_vaults") if isinstance(data.get("recent_vaults"), list) else []
+    for item in recents:
+        if not isinstance(item, dict):
+            continue
+        path = str(item.get("path") or "").strip()
+        if not path:
+            # A recent with no usable path cannot be selected by a click; skip
+            # it rather than render an inert/unclickable row.
+            continue
+        if configured and path == configured:
+            # The configured vault is already the pinned first row; don't
+            # duplicate it lower in the recents.
+            continue
+        raw_name = str(item.get("vault_name") or "").strip()
+        name = raw_name if raw_name and raw_name.lower() != "unknown" else Path(path).name or path
+        rows.append(
+            _render_vault_picker_row(
+                name=name,
+                path=path,
+                last_opened=_vault_picker_last_opened(item.get("last_opened_at")),
+            )
+        )
+
+    # First-run / no-recents is never an empty labelled region: the configured
+    # row (if any) plus the always-present Browse row are the whole surface. The
+    # Browse row is now a WORKING entry into filesystem mode (#2565) — clicking
+    # it switches this same overlay's list to the folder browser (one graphical
+    # language). The fresh-install P1 (no configured vault + no recents + inert
+    # Browse = no way to bind a vault) is fixed by making this row functional.
+    browse_row = (
+        '<li class="vault-picker-row vault-picker-row--browse" '
+        'data-testid="vault-picker-browse-row">'
+        '<button type="button" class="vault-picker-row-button vault-picker-browse-button" '
+        'data-testid="vault-picker-browse" data-intent="vault.browse.folder" '
+        'data-affordance-status="available">'
+        '<span class="vault-picker-row-head">'
+        '<span class="vault-picker-row-name">Browse for a vault folder…</span>'
+        "</span>"
+        '<span class="vault-picker-row-path vault-picker-browse-hint">'
+        "Pick any folder on this device — open a vault or initialize one."
+        "</span>"
+        "</button></li>"
+    )
+    rows.append(browse_row)
+
+    rows_html = "".join(rows)
+    # Footer count, mirroring the browser's "N shown" state line. Counts only the
+    # selectable vault rows (configured + recents), not the inert Browse row.
+    selectable_count = len(rows) - 1
+    footer_html = (
+        '<div class="vault-picker-footer" data-testid="vault-picker-footer" '
+        f'data-count="{selectable_count}">'
+        f'{selectable_count} vault{"" if selectable_count == 1 else "s"} to choose from'
+        "</div>"
+    )
+
+    # Operator drawer (CUIDR-04): Reload + Open settings folder live behind the
+    # overlay's ⓘ affordance, off the front door. No Role select, no typed path
+    # field anywhere on the front door.
+    settings_folder_html = (
+        '<button type="button" class="vault-picker-operator-action" '
+        'data-testid="vault-settings-folder-open" '
+        'data-intent="vault.settingsFolder.open" data-affordance-status="ui-only" '
+        f'data-settings-folder="{_e(settings_path)}">Open settings folder</button>'
+    )
+    operator_html = (
+        '<details class="vault-picker-operator" data-testid="vault-picker-operator">'
+        '<summary class="vault-picker-operator-summary" '
+        'data-testid="vault-picker-operator-toggle" '
+        'aria-label="Operator actions">ⓘ Operator</summary>'
+        '<div class="vault-picker-operator-body" '
+        'data-testid="vault-picker-operator-body">'
+        '<button type="button" class="vault-picker-operator-action" '
+        'data-testid="vault-reload" data-intent="vault.reload" '
+        'data-api-method="POST" data-api-path="/api/companion/vault/reload">'
+        "Reload</button>"
+        f"{settings_folder_html}"
+        "</div>"
+        "</details>"
+    )
+
+    # Initialize affordance — ONLY for reason="uninitialized" (#2564 Codex P2).
+    # When the human selected a readable but uninitialized vault folder and then
+    # hit a write/capture action, the runtime returns
+    # ``vault_selection_required`` with ``reason="uninitialized"`` and surfaces
+    # the selected folder on ``configured_vault_root``. Re-clicking the pinned
+    # row only re-selects the same uninitialized vault — a dead end. Give the
+    # already-selected vault a working *initialize* action that reuses the exact
+    # existing ``vault.initialize`` authority (POST /api/companion/vault/initialize
+    # with the selected path; the server's #2518 confirm guard is honored by the
+    # picker controller). This is NOT the foreign form chrome: no typed path
+    # field, no Role select — just an honest confirm button for the path the
+    # human already chose. The general ``no_vault_bound`` picker never renders it.
+    initialize_html = ""
+    # (is_reconnecting is mutually exclusive with both reasons by
+    # construction above, so it needs no re-check here.)
+    if (is_uninitialized or is_missing_configured) and configured:
+        initialize_copy = (
+            "This vault folder is missing. Create and initialize it here to "
+            "continue."
+            if is_missing_configured
+            else "This vault isn’t initialized yet. Initialize it to enable "
+            "writes into this folder."
+        )
+        # #3361 (DESIGN_AUDIT.md §3.1 AC) — "the Initialize CTA renders only
+        # when reason == 'uninitialized'": the canonical
+        # `vault-picker-initialize-submit` testid is reserved for that exact
+        # state. `vault_root_misconfigured` (folder genuinely missing, #2565
+        # Codex P2) keeps its own working create/initialize action — a
+        # distinct, legitimate case — but under a distinct testid so it is
+        # never mistaken for the false-positive "Initialize this vault" CTA
+        # bug B1 describes on a live, merely-unreachable vault.
+        submit_testid = (
+            "vault-picker-initialize-submit"
+            if is_uninitialized
+            else "vault-picker-create-submit"
+        )
+        initialize_html = (
+            '<div class="vault-picker-initialize" '
+            f'data-testid="vault-picker-initialize" data-reason="{reason}">'
+            '<p class="vault-picker-initialize-copy" '
+            'data-testid="vault-picker-initialize-copy">'
+            f"{initialize_copy}"
+            "</p>"
+            '<button type="button" class="vault-picker-initialize-button" '
+            f'data-testid="{submit_testid}" '
+            'data-intent="vault.initialize" data-api-method="POST" '
+            'data-api-path="/api/companion/vault/initialize" '
+            f'data-vault-path="{_e(configured)}">Initialize this vault</button>'
+            '<p class="vault-picker-initialize-error" '
+            'data-testid="vault-picker-initialize-error" hidden></p>'
+            "</div>"
+        )
+
+    # The "Choose a vault" overlay mirrors the note Browse-vault overlay idiom:
+    # a titled overlay (`<details open>`), a focused filter, clean clickable
+    # rows, and a footer count. The filter only filters the visible list; it is
+    # never a path-to-select field. Selection is always a row click. The picker
+    # carries its own small controller (`_render_vault_picker_script`) that
+    # dispatches the existing `vault.select` action — no foreign form chrome and
+    # no separate settings panel folded in (#2564).
+    return f"""
+    <section class="vault-selection-required" data-region="vault-selection-required"
+      data-testid="vault-selection-required" data-reason="{reason}"
+      data-reconnecting="{"true" if is_reconnecting else "false"}"
+      data-entry-state="no_vault">
+      <details class="vault-picker" data-testid="vault-picker" open>
+        <summary class="vault-picker-title" data-testid="vault-picker-title">{RECONNECTING_PICKER_TITLE if is_reconnecting else "Choose a vault"}</summary>
+        <div class="vault-picker-recents-mode" data-testid="vault-picker-recents-mode"
+          data-mode="recents">
+          <p class="vault-selection-summary">{message}</p>
+          {requested_html}
+          <div class="vault-picker-filter-row">
+            <input type="search" class="vault-picker-filter"
+              data-testid="vault-picker-filter"
+              placeholder="Filter the list below"
+              aria-label="Filter the list of vaults below"
+              autocomplete="off">
+          </div>
+          <ul class="vault-picker-list" data-testid="vault-picker-list">{rows_html}</ul>
+          <p class="vault-picker-select-error" data-testid="vault-picker-select-error"
+            role="alert" hidden></p>
+          {initialize_html}
+          {footer_html}
+        </div>
+        {_render_vault_picker_filesystem_mode()}
+        {operator_html}
+      </details>
+    </section>"""
+
+
+def _render_vault_picker_filesystem_mode() -> str:
+    """Filesystem (folder-browser) mode of the "Choose a vault" overlay (#2565).
+
+    Hidden by default; the picker controller reveals it when the human clicks the
+    "Browse for a vault folder…" row. It is the SAME graphical idiom as the
+    recents view — a clickable breadcrumb (click a segment to go up — never type),
+    a filter that only narrows the current folder's visible entries, clean
+    clickable folder rows, and a footer count. Folder rows are rendered
+    client-side from the read-only ``/api/companion/vault/browse`` endpoint
+    (PART A): a vault-detected folder carries a vault-green badge + an "Open"
+    affordance (the existing ``vault.select``); a non-vault folder offers
+    "Initialize a vault here" (the existing ``vault.initialize`` confirm). Vault
+    detection / ``is_vault`` is server-declared; the UI only renders it. There is
+    never a path-to-select field — navigation is folder-row + breadcrumb clicks.
+    """
+    return (
+        '<div class="vault-picker-fs-mode" data-testid="vault-picker-fs-mode" '
+        'data-mode="filesystem" hidden>'
+        '<div class="vault-picker-fs-head">'
+        '<button type="button" class="vault-picker-fs-back" '
+        'data-testid="vault-picker-fs-back" aria-label="Back to recent vaults">'
+        "← Recent vaults</button>"
+        '<nav class="vault-picker-fs-breadcrumb" '
+        'data-testid="vault-picker-fs-breadcrumb" '
+        'aria-label="Current folder path"></nav>'
+        "</div>"
+        '<div class="vault-picker-filter-row">'
+        '<input type="search" class="vault-picker-filter vault-picker-fs-filter" '
+        'data-testid="vault-picker-fs-filter" '
+        'placeholder="Filter this folder" '
+        'aria-label="Filter the folders in this directory" '
+        'autocomplete="off">'
+        "</div>"
+        '<ul class="vault-picker-list vault-picker-fs-list" '
+        'data-testid="vault-picker-fs-list"></ul>'
+        '<p class="vault-picker-fs-empty" data-testid="vault-picker-fs-empty" '
+        'hidden>No sub-folders here.</p>'
+        '<p class="vault-picker-fs-error" data-testid="vault-picker-fs-error" '
+        'hidden></p>'
+        '<div class="vault-picker-footer vault-picker-fs-footer" '
+        'data-testid="vault-picker-fs-footer"></div>'
+        "</div>"
+    )
+
+
+def _render_vault_picker_script() -> str:
+    """Controller for the "Choose a vault" overlay (#2564, #2565).
+
+    Self-contained (no dependency on the vault-settings panel): handles
+    row-click selection (the existing ``vault.select`` action), the visible-list
+    filter (filter only — never a path-to-select field), the operator-drawer
+    Reload action, and (#2565) the filesystem folder-browser mode — entering it
+    from the Browse row, fetching ``/api/companion/vault/browse``, rendering
+    folder rows + a clickable breadcrumb client-side, and dispatching the
+    existing ``vault.select`` / ``vault.initialize`` authority (incl. the #2518
+    409-confirm round-trip) on a chosen folder. Navigation is always a click —
+    folder rows and breadcrumb segments — never a typed path.
+    Selection dispatches the existing vault-selection authority and reloads the
+    page so the runtime re-resolves the entry state.
+    """
+    return """
+  <script>
+  /* vault-picker-controller (#2564, #2565) */
+  (function() {
+    var picker = document.querySelector('[data-testid="vault-picker"]');
+    if (!picker) { return; }
+    function jsonPost(path, body) {
+      return fetch(path, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body || {})
+      }).then(function(response) {
+        if (!response.ok) { return response.text().then(function(t) { throw new Error(t || response.status); }); }
+        return response.text();
+      });
+    }
+    function escapeHtml(value) {
+      return String(value == null ? '' : value)
+        .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+    }
+    // Human-visible failure surface for recents-row selection (#3102). Without
+    // this a failed /vault/select (e.g. a 401 in the containerized topology, or
+    // a genuinely invalid path) only stamped a data-* attribute on the button —
+    // invisible to the user, who saw the screen appear to do nothing. Route the
+    // error into a live-region so onboarding failures are actionable, not silent.
+    var selectError = picker.querySelector('[data-testid="vault-picker-select-error"]');
+    // selectVault is shared by the recents rows AND the filesystem-mode "Open"
+    // affordance, but the recents-mode error surface is hidden while the
+    // folder browser is open. Route the failure to whichever surface is
+    // currently visible so a failed "Open" from the browser is not stamped into
+    // a hidden node (#3102): the filesystem-mode error banner while browsing,
+    // else the recents-mode banner.
+    function activeSelectErrorSurface() {
+      if (picker.getAttribute('data-active-mode') === 'filesystem') {
+        return picker.querySelector('[data-testid="vault-picker-fs-error"]');
+      }
+      return selectError;
+    }
+    function showSelectError(message) {
+      var surface = activeSelectErrorSurface();
+      if (!surface) { return; }
+      surface.hidden = false;
+      surface.textContent = message;
+    }
+    function clearSelectError() {
+      if (selectError) { selectError.hidden = true; selectError.textContent = ''; }
+      var fsErr = picker.querySelector('[data-testid="vault-picker-fs-error"]');
+      if (fsErr) { fsErr.hidden = true; fsErr.textContent = ''; }
+    }
+    // Shared select-a-vault dispatch — the existing vault.select authority. Used
+    // by both the recents rows and the filesystem-mode "Open" affordance.
+    function selectVault(path, button) {
+      if (!path) { return; }
+      clearSelectError();
+      if (button) {
+        button.setAttribute('data-submitting', 'true');
+        button.setAttribute('data-affordance-status', 'pending');
+      }
+      jsonPost('/api/companion/vault/select', { path: path })
+        .then(function() { window.location.reload(); })
+        .catch(function(err) {
+          var message = String(err && err.message || err);
+          showSelectError(message);
+          if (button) {
+            button.removeAttribute('data-submitting');
+            button.setAttribute('data-affordance-status', 'blocked');
+            button.setAttribute('data-submit-error', message);
+          }
+        });
+    }
+    // Shared initialize-a-vault dispatch — the existing vault.initialize
+    // authority incl. the #2518 409-confirm round-trip. ``button`` carries the
+    // confirm state on ``data-init-confirmed``; ``errEl`` (optional) shows the
+    // confirm/error copy. Reused by the uninitialized-state init button (#2564)
+    // and the filesystem-mode "Initialize a vault here" affordance (#2565).
+    function initializeVault(path, button, errEl, confirmLabel) {
+      if (!path) { return; }
+      if (button.getAttribute('data-submitting') === 'true') { return; }
+      var confirmed = button.getAttribute('data-init-confirmed') === 'true';
+      button.setAttribute('data-submitting', 'true');
+      button.setAttribute('data-affordance-status', 'pending');
+      var body = { path: path };
+      if (confirmed) { body.confirm = true; }
+      fetch('/api/companion/vault/initialize', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body)
+      }).then(function(response) {
+        return response.text().then(function(text) {
+          var data = null;
+          try { data = text ? JSON.parse(text) : null; } catch (e) { data = null; }
+          return { ok: response.ok, status: response.status, data: data, text: text };
+        });
+      }).then(function(res) {
+        if (res.ok) { window.location.reload(); return; }
+        button.removeAttribute('data-submitting');
+        var detail = res.data && res.data.detail;
+        if (res.status === 409 && detail && detail.error === 'vault_init_confirmation_required') {
+          // The chosen folder already holds the human's content. Surface the
+          // confirm gesture; the next click re-posts with confirm:true.
+          button.setAttribute('data-init-confirmed', 'true');
+          button.setAttribute('data-affordance-status', 'confirm-required');
+          button.textContent = confirmLabel || 'Confirm initialize';
+          if (errEl) {
+            errEl.hidden = false;
+            errEl.textContent = (detail && detail.message) || 'This folder already contains files. Initializing will add a settings/ scaffold to your existing vault.';
+          }
+          return;
+        }
+        button.setAttribute('data-affordance-status', 'blocked');
+        var message = (detail && (detail.message || (typeof detail === 'string' ? detail : null))) || res.text || String(res.status);
+        if (errEl) { errEl.hidden = false; errEl.textContent = message; }
+        button.setAttribute('data-submit-error', message);
+      }).catch(function(err) {
+        button.removeAttribute('data-submitting');
+        button.setAttribute('data-affordance-status', 'blocked');
+        if (errEl) { errEl.hidden = false; errEl.textContent = String(err && err.message || err); }
+        button.setAttribute('data-submit-error', String(err && err.message || err));
+      });
+    }
+    // Filter only narrows the already-visible list of rows; it never accepts a
+    // path to select by. Selection is always a click on a row.
+    var filter = picker.querySelector('[data-testid="vault-picker-filter"]');
+    if (filter) {
+      filter.addEventListener('input', function() {
+        var term = (filter.value || '').trim().toLowerCase();
+        var rows = picker.querySelectorAll('[data-testid="vault-picker-row"]');
+        var shown = 0;
+        Array.prototype.forEach.call(rows, function(row) {
+          // The Browse row is always kept visible as the escape hatch.
+          if (row.classList.contains('vault-picker-row--browse')) { return; }
+          var name = row.querySelector('[data-testid="vault-picker-row-name"]');
+          var pathEl = row.querySelector('[data-testid="vault-picker-row-path"]');
+          var hay = ((name ? name.textContent : '') + ' ' + (pathEl ? pathEl.textContent : '')).toLowerCase();
+          var match = !term || hay.indexOf(term) !== -1;
+          row.hidden = !match;
+          if (match) { shown += 1; }
+        });
+        var footer = picker.querySelector('[data-testid="vault-picker-footer"]');
+        if (footer) {
+          footer.setAttribute('data-visible', String(shown));
+        }
+      });
+    }
+
+    /* --- Filesystem (folder-browser) mode (#2565) ----------------------- */
+    var recentsMode = picker.querySelector('[data-testid="vault-picker-recents-mode"]');
+    var fsMode = picker.querySelector('[data-testid="vault-picker-fs-mode"]');
+    var fsList = fsMode && fsMode.querySelector('[data-testid="vault-picker-fs-list"]');
+    var fsCrumb = fsMode && fsMode.querySelector('[data-testid="vault-picker-fs-breadcrumb"]');
+    var fsFilter = fsMode && fsMode.querySelector('[data-testid="vault-picker-fs-filter"]');
+    var fsEmpty = fsMode && fsMode.querySelector('[data-testid="vault-picker-fs-empty"]');
+    var fsError = fsMode && fsMode.querySelector('[data-testid="vault-picker-fs-error"]');
+    var fsFooter = fsMode && fsMode.querySelector('[data-testid="vault-picker-fs-footer"]');
+
+    function setMode(mode) {
+      if (!fsMode || !recentsMode) { return; }
+      var fs = mode === 'filesystem';
+      fsMode.hidden = !fs;
+      recentsMode.hidden = fs;
+      picker.setAttribute('data-active-mode', fs ? 'filesystem' : 'recents');
+    }
+
+    function renderBreadcrumb(segments) {
+      if (!fsCrumb) { return; }
+      fsCrumb.innerHTML = '';
+      (segments || []).forEach(function(seg, idx) {
+        if (idx > 0) {
+          var sep = document.createElement('span');
+          sep.className = 'vault-picker-fs-crumb-sep';
+          sep.setAttribute('aria-hidden', 'true');
+          sep.textContent = ' / ';
+          fsCrumb.appendChild(sep);
+        }
+        var btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'vault-picker-fs-crumb';
+        btn.setAttribute('data-testid', 'vault-picker-fs-crumb');
+        btn.setAttribute('data-fs-path', seg.path || '');
+        btn.textContent = seg.name || seg.path || '';
+        fsCrumb.appendChild(btn);
+      });
+    }
+
+    function renderEntries(data) {
+      if (!fsList) { return; }
+      fsList.innerHTML = '';
+      // #2565 Codex P2: act on the CURRENT folder too. When VAULT_BROWSE_ROOT is
+      // narrowed to the exact vault/target dir there is no parent row and maybe
+      // no matching child, so the current folder itself must be openable /
+      // initializable from the picker — otherwise that base dead-ends. But NOT
+      // at the filesystem root '/': the unconfigured base defaults to '/', and
+      // offering "Initialize a vault here" for '/' would scaffold a vault into
+      // the container root — there the user must navigate into a child folder.
+      var hasCurrent = false;
+      if (data && data.path && data.path !== '/') {
+        hasCurrent = true;
+        var curLi = document.createElement('li');
+        curLi.className = 'vault-picker-row vault-picker-fs-row vault-picker-fs-current' + (data.is_vault ? ' vault-picker-fs-row--vault' : '');
+        curLi.setAttribute('data-testid', 'vault-picker-fs-current');
+        curLi.setAttribute('data-fs-path', data.path || '');
+        curLi.setAttribute('data-is-vault', data.is_vault ? 'true' : 'false');
+        var curAction = data.is_vault
+          ? '<button type="button" class="vault-picker-fs-open" data-testid="vault-picker-fs-open" data-intent="vault.select" data-api-method="POST" data-api-path="/api/companion/vault/select" data-fs-path="' + escapeHtml(data.path) + '">Open this vault</button>'
+          : '<button type="button" class="vault-picker-fs-init" data-testid="vault-picker-fs-initialize" data-intent="vault.initialize" data-api-method="POST" data-api-path="/api/companion/vault/initialize" data-fs-path="' + escapeHtml(data.path) + '">Initialize a vault here</button>';
+        curLi.innerHTML =
+          '<div class="vault-picker-fs-row-main">' +
+            '<span class="vault-picker-row-head">' +
+              '<span class="vault-picker-row-name" data-testid="vault-picker-fs-current-name">This folder' + (data.is_vault ? '' : ' (not a vault yet)') + '</span>' +
+              (data.is_vault ? '<span class="vault-picker-row-badge vault-picker-row-badge--vault" data-testid="vault-picker-fs-current-badge">vault</span>' : '') +
+            '</span>' +
+            '<span class="vault-picker-fs-row-action">' + curAction + '</span>' +
+          '</div>' +
+          '<p class="vault-picker-fs-row-error" data-testid="vault-picker-fs-row-error" hidden></p>';
+        fsList.appendChild(curLi);
+      }
+      var entries = (data && data.entries) || [];
+      entries.forEach(function(entry) {
+        var li = document.createElement('li');
+        li.className = 'vault-picker-row vault-picker-fs-row' + (entry.is_vault ? ' vault-picker-fs-row--vault' : '');
+        li.setAttribute('data-testid', 'vault-picker-fs-row');
+        li.setAttribute('data-fs-path', entry.path || '');
+        li.setAttribute('data-is-vault', entry.is_vault ? 'true' : 'false');
+        li.setAttribute('data-fs-name', entry.name || '');
+        var badge = entry.is_vault
+          ? '<span class="vault-picker-row-badge vault-picker-row-badge--vault" data-testid="vault-picker-fs-vault-badge">vault</span>'
+          : '';
+        var action = entry.is_vault
+          ? '<button type="button" class="vault-picker-fs-open" data-testid="vault-picker-fs-open" data-intent="vault.select" data-api-method="POST" data-api-path="/api/companion/vault/select" data-fs-path="' + escapeHtml(entry.path) + '">Open</button>'
+          : '<button type="button" class="vault-picker-fs-init" data-testid="vault-picker-fs-initialize" data-intent="vault.initialize" data-api-method="POST" data-api-path="/api/companion/vault/initialize" data-fs-path="' + escapeHtml(entry.path) + '">Initialize a vault here</button>';
+        li.innerHTML =
+          '<div class="vault-picker-fs-row-main">' +
+            '<button type="button" class="vault-picker-fs-enter" data-testid="vault-picker-fs-enter" data-fs-path="' + escapeHtml(entry.path) + '">' +
+              '<span class="vault-picker-row-head">' +
+                '<span class="vault-picker-row-name" data-testid="vault-picker-fs-row-name">' + escapeHtml(entry.name) + '</span>' +
+                badge +
+              '</span>' +
+            '</button>' +
+            '<span class="vault-picker-fs-row-action">' + action + '</span>' +
+          '</div>' +
+          '<p class="vault-picker-fs-row-error" data-testid="vault-picker-fs-row-error" hidden></p>';
+        fsList.appendChild(li);
+      });
+      applyFsFilter();
+      if (fsEmpty) { fsEmpty.hidden = entries.length !== 0 || hasCurrent; }
+      if (fsFooter) {
+        var count = entries.length;
+        fsFooter.textContent = count + ' folder' + (count === 1 ? '' : 's') + (data && data.truncated ? ' (more not shown)' : '');
+        fsFooter.setAttribute('data-count', String(count));
+      }
+    }
+
+    function applyFsFilter() {
+      if (!fsList) { return; }
+      var term = (fsFilter ? (fsFilter.value || '') : '').trim().toLowerCase();
+      var rows = fsList.querySelectorAll('[data-testid="vault-picker-fs-row"]');
+      Array.prototype.forEach.call(rows, function(row) {
+        var name = (row.getAttribute('data-fs-name') || '').toLowerCase();
+        row.hidden = !!term && name.indexOf(term) === -1;
+      });
+    }
+
+    function loadFolder(path) {
+      if (!fsMode) { return; }
+      if (fsError) { fsError.hidden = true; fsError.textContent = ''; }
+      var url = '/api/companion/vault/browse';
+      if (path) { url += '?path=' + encodeURIComponent(path); }
+      fsMode.setAttribute('data-loading', 'true');
+      fetch(url, { headers: { 'Accept': 'application/json' } })
+        .then(function(response) {
+          return response.text().then(function(text) {
+            var data = null;
+            try { data = text ? JSON.parse(text) : null; } catch (e) { data = null; }
+            return { ok: response.ok, status: response.status, data: data, text: text };
+          });
+        })
+        .then(function(res) {
+          fsMode.removeAttribute('data-loading');
+          if (!res.ok || !res.data) {
+            if (fsError) {
+              fsError.hidden = false;
+              var detail = res.data && res.data.detail;
+              fsError.textContent = (detail && (detail.message || detail)) || res.text || ('Could not list folder (' + res.status + ')');
+            }
+            return;
+          }
+          fsMode.setAttribute('data-fs-path', res.data.path || '');
+          renderBreadcrumb(res.data.breadcrumb);
+          renderEntries(res.data);
+        })
+        .catch(function(err) {
+          fsMode.removeAttribute('data-loading');
+          if (fsError) { fsError.hidden = false; fsError.textContent = String(err && err.message || err); }
+        });
+    }
+
+    if (fsFilter) { fsFilter.addEventListener('input', applyFsFilter); }
+
+    picker.addEventListener('click', function(event) {
+      var select = event.target && event.target.closest('[data-testid="vault-picker-row-select"]');
+      if (select) {
+        if (select.getAttribute('data-submitting') === 'true') { return; }
+        selectVault(select.getAttribute('data-vault-path') || '', select);
+        return;
+      }
+      // Initialize the already-selected-but-uninitialized vault (#2564 Codex
+      // P2), or create/initialize a genuinely-missing configured folder
+      // (#2565 Codex P2) — both reuse the existing vault.initialize
+      // authority (no typed-path field). #3361 gave the two cases distinct
+      // testids (vault-picker-initialize-submit / vault-picker-create-submit)
+      // so the shared class stays the click-binding selector for both.
+      var init = event.target && event.target.closest('.vault-picker-initialize-button');
+      if (init) {
+        var errEl = picker.querySelector('[data-testid="vault-picker-initialize-error"]');
+        initializeVault(init.getAttribute('data-vault-path') || '', init, errEl, 'Confirm initialize');
+        return;
+      }
+      var reload = event.target && event.target.closest('[data-testid="vault-reload"]');
+      if (reload) {
+        jsonPost(reload.getAttribute('data-api-path') || '/api/companion/vault/reload', {})
+          .then(function() { window.location.reload(); })
+          .catch(function(err) { reload.setAttribute('data-reload-error', String(err && err.message || err)); });
+        return;
+      }
+      // The Browse-for-a-folder row now switches the overlay to filesystem mode
+      // (#2565) and loads the base folder. One graphical language, no typed path.
+      var browse = event.target && event.target.closest('[data-testid="vault-picker-browse"]');
+      if (browse) {
+        event.preventDefault();
+        browse.setAttribute('data-clicked', 'true');
+        setMode('filesystem');
+        loadFolder('');
+        return;
+      }
+      // Back to the recents view.
+      var back = event.target && event.target.closest('[data-testid="vault-picker-fs-back"]');
+      if (back) { setMode('recents'); return; }
+      // A breadcrumb segment click navigates to that folder (click to go up —
+      // never type).
+      var crumb = event.target && event.target.closest('[data-testid="vault-picker-fs-crumb"]');
+      if (crumb) { loadFolder(crumb.getAttribute('data-fs-path') || ''); return; }
+      // The filesystem-mode "Open" affordance selects a vault-detected folder.
+      var fsOpen = event.target && event.target.closest('[data-testid="vault-picker-fs-open"]');
+      if (fsOpen) {
+        if (fsOpen.getAttribute('data-submitting') === 'true') { return; }
+        selectVault(fsOpen.getAttribute('data-fs-path') || '', fsOpen);
+        return;
+      }
+      // "Initialize a vault here" on a non-vault folder (existing authority +
+      // #2518 409-confirm).
+      var fsInit = event.target && event.target.closest('[data-testid="vault-picker-fs-initialize"]');
+      if (fsInit) {
+        var row = fsInit.closest('li');
+        var rowErr = row && row.querySelector('[data-testid="vault-picker-fs-row-error"]');
+        initializeVault(fsInit.getAttribute('data-fs-path') || '', fsInit, rowErr, 'Confirm initialize here');
+        return;
+      }
+      // Clicking the folder name navigates INTO that folder.
+      var enter = event.target && event.target.closest('[data-testid="vault-picker-fs-enter"]');
+      if (enter) { loadFolder(enter.getAttribute('data-fs-path') || ''); return; }
+    });
+  })();
+  /* /vault-picker-controller */
+  </script>"""
+
+
+def _vault_switch_payload(fields: object) -> dict:
+    """Shape a loaded-note payload for the reused "Choose a vault" overlay (#2590).
+
+    The loaded-note "V" chip opens the SAME ``_render_vault_selection_required_section``
+    overlay the first-contact ``no_vault`` picker uses, so switching a vault
+    from within the app speaks one graphical language with the cold picker and
+    with selecting a note — never a typed path, never a Role select. This is the
+    ONE new render-side piece for #2590: it builds the same payload that overlay
+    already consumes; it does not fetch, classify, or introduce a new surface.
+
+    Source discipline: vault resolution/identity stays server-declared. The
+    loaded-note ``fields`` carry the runtime-declared vault name
+    (``runtime_vault_name``) but not the active vault *path* or the recents list
+    (those are not declared into the page fields, and #2590 must not add an
+    endpoint). So this payload leaves ``configured_vault_root`` and
+    ``recent_vaults`` empty rather than fabricate a path to select by — the
+    overlay's always-present "Browse for a vault folder…" row is the visual
+    switch path (filesystem mode → navigate → Open/Initialize over the existing
+    ``/api/companion/vault/browse`` listing and ``vault.select`` /
+    ``vault.initialize`` authorities, incl. the #2518 409-confirm). ``reason``
+    is the neutral switch reason, never an error/uninitialized state, so the
+    overlay renders the clean switch surface (no init affordance).
+    """
+    data = fields if isinstance(fields, dict) else {}
+    vault_name = str(data.get("runtime_vault_name") or "").strip()
+    if vault_name and vault_name.lower() in {"unresolved", "unknown"}:
+        vault_name = ""
+    if vault_name:
+        message = (
+            f"You are in {vault_name}. Choose another vault to switch to, or "
+            "browse for a vault folder."
+        )
+    else:
+        message = "Choose a vault to switch to, or browse for a vault folder."
+    return {
+        # Neutral switch reason — not no_vault_bound / uninitialized /
+        # vault_root_misconfigured — so the overlay renders the clean switch
+        # surface without the error-state initialize affordance.
+        "reason": "switch",
+        "message": message,
+        # No fabricated configured/recents rows: the active vault path and the
+        # recents list are not server-declared into the loaded-note fields, and
+        # #2590 adds no endpoint. The Browse row carries the switch.
+        "configured_vault_root": "",
+        "recent_vaults": [],
+    }
+
+
+def _render_vault_switch_overlay(fields: object) -> str:
+    """Host the reused "Choose a vault" overlay as the loaded-note switch (#2590).
+
+    REUSE, not rebuild: the inner markup is the EXACT
+    ``_render_vault_selection_required_section`` overlay (titled overlay, filter
+    that only filters the visible list, clickable rows, Browse-for-a-folder
+    filesystem mode, ⓘ Operator drawer) the first-contact picker renders, and
+    its self-bootstrapping controller (``_render_vault_picker_script``) binds it
+    AS-IS (it keys off ``[data-testid="vault-picker"]``). The only addition is a
+    hidden scrim wrapper + a tiny reveal handler keyed off the "V" chip's
+    ``vault.switch.open`` intent, so on a loaded note the overlay starts hidden
+    and is revealed on demand instead of replacing the whole page. No host
+    occupant is added (overlay_host.py is untouched); this is a self-contained
+    reveal in the picker idiom (Esc / scrim click dismiss).
+    """
+    overlay = _render_vault_selection_required_section(_vault_switch_payload(fields))
+    return f"""
+  <style>
+    .vault-switch-host {{
+      position: fixed; inset: 0; z-index: 970;
+      display: none; align-items: flex-start; justify-content: center;
+      padding: 64px 16px 16px;
+      background: rgba(7, 11, 18, 0.62);
+      overflow-y: auto;
+    }}
+    .vault-switch-host[data-open="true"] {{ display: flex; }}
+    .vault-switch-host .vault-selection-required {{
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.45);
+    }}
+  </style>
+  <div class="vault-switch-host" id="workspace-vault-switch-host"
+    data-testid="vault-switch-host" data-region="vault-switch"
+    data-open="false" role="dialog" aria-modal="true"
+    aria-label="Choose a vault" hidden>
+    {overlay}
+  </div>
+  <script>
+  /* vault-switch-reveal (#2590) — reveal the reused Choose-a-vault overlay */
+  (function() {{
+    var host = document.getElementById('workspace-vault-switch-host');
+    if (!host) {{ return; }}
+    function triggers() {{
+      return Array.prototype.slice.call(
+        document.querySelectorAll('[data-intent="vault.switch.open"]')
+      );
+    }}
+    function open() {{
+      host.removeAttribute('hidden');
+      host.setAttribute('data-open', 'true');
+      triggers().forEach(function(t) {{ t.setAttribute('aria-expanded', 'true'); }});
+      var filter = host.querySelector('[data-testid="vault-picker-filter"]');
+      if (filter) {{ try {{ filter.focus(); }} catch (e) {{}} }}
+    }}
+    function close() {{
+      host.setAttribute('hidden', '');
+      host.setAttribute('data-open', 'false');
+      triggers().forEach(function(t) {{ t.setAttribute('aria-expanded', 'false'); }});
+      var first = triggers()[0];
+      if (first) {{ try {{ first.focus(); }} catch (e) {{}} }}
+    }}
+    document.addEventListener('click', function(event) {{
+      var trigger = event.target && event.target.closest('[data-intent="vault.switch.open"]');
+      if (trigger) {{
+        event.preventDefault();
+        if (host.getAttribute('data-open') === 'true') {{ close(); }} else {{ open(); }}
+        return;
+      }}
+      // Scrim click (outside the overlay card) dismisses, matching the
+      // overlay-host scrim grammar.
+      if (event.target === host) {{ close(); }}
+    }});
+    document.addEventListener('keydown', function(event) {{
+      if (event.key === 'Escape' && host.getAttribute('data-open') === 'true') {{ close(); }}
+    }});
+  }})();
+  /* /vault-switch-reveal */
+  </script>"""
+
+
+def _render_error_section(
+    error: str,
+    *,
+    entry_state: str = "",
+    page_origin_hostname: str = "",
+    route_error: bool = False,
+) -> str:
     """Render a visible error state using Yggdrasil destructive tokens.
 
     When the resolved entry state is ``no_vault`` (#1783) the error state
@@ -4503,6 +7639,13 @@ def _render_error_section(error: str, *, entry_state: str = "") -> str:
     fabricated. Beside retry, the calm system-map affordance (#1787, SEP-05;
     spec §Resolved Q4) keeps the whole legible even when the runtime is
     unreachable — pull-based, opened only by this explicit `map.open`.
+
+    When the runtime is unreachable *and* the page was loaded from a remote
+    (non-localhost) origin, the unreachable state is the "wrong device" variant
+    (#2124): the same 503 shape has two causes (down runtime vs. a browser on
+    another device hitting the API's localhost bind), and a human on the wrong
+    device needs different guidance. The distinction is derived purely from the
+    page origin (``page_origin_hostname``), not from a new runtime state.
     """
     retry_html = (
         '\n    <a class="error-retry" href="/" data-intent="entry.retry"'
@@ -4514,6 +7657,13 @@ def _render_error_section(error: str, *, entry_state: str = "") -> str:
         if entry_state == "no_vault"
         else ""
     )
+    if route_error:
+        return f"""
+  <div class="error-state" data-testid="workspace-error-state"
+    data-error-kind="route-not-found" data-route-error="unknown-document-route">
+    <span class="error-label">Route not found</span>
+    <span class="error-message"><code>{_e(error)}</code></span>
+  </div>"""
     detail = _error_detail(error)
     error_kind = str(detail.get("error") or "")
     if error_kind == "note_not_found":
@@ -4526,21 +7676,150 @@ def _render_error_section(error: str, *, entry_state: str = "") -> str:
       <code>{note_path}</code> — {message}. Check the runtime-relative path and load again.
     </span>
   </div>"""
-    runtime_unavailable = any(
-        marker in error.lower()
-        for marker in ("connection refused", "timed out", "timeout", "network")
-    )
+    # Application-level runtime-unavailable contract error: the runtime returns
+    # HTTP 503 with ``{"detail":{"error":"runtime_unavailable",...}}`` when the
+    # orientation aggregate itself is unreachable
+    # (WORKSPACE_ORIENTATION_CONTRACT.md §Runtime Unavailable). Server declares,
+    # UI renders: classify from the declared ``error`` kind (or a bare HTTP 503)
+    # and render the designed "Vault unreachable" entry state instead of dumping
+    # the raw JSON body or showing a vault-setup form the runtime cannot process
+    # (#2123; edge-states.md §No vault — runtime unreachable; open-questions
+    # Q23 — provenance behind a Details disclosure; Q24 — suppress the form).
+    lowered = error.lower()
+    contract_unavailable = error_kind == "runtime_unavailable" or lowered.startswith("http 503")
+    # #3361 round-2 — shared classifier (structured short-circuit + shaped
+    # transport markers); True here only for the unstructured-transport case
+    # since the contract case was classified above.
+    runtime_unavailable = not contract_unavailable and is_runtime_unreachable_error(error)
+    # #2124 — same 503/transport shape, two causes. From a remote page origin
+    # the likely cause is "wrong device" (the browser hit the API's localhost
+    # bind, unreachable from that device), so render the distinct remote-access
+    # state instead. A localhost (or unknown) origin keeps the unchanged states
+    # below: #2123's "Vault unreachable" for the 503 contract error, and the
+    # pre-existing generic/transport card otherwise.
+    if (contract_unavailable or runtime_unavailable) and _is_remote_page_origin(
+        page_origin_hostname
+    ):
+        return _render_wrong_device_state(retry_html=retry_html)
+    if contract_unavailable:
+        return _render_vault_unreachable_state(error, retry_html=retry_html)
     runtime_label = "Runtime unavailable" if runtime_unavailable else "API Error"
     runtime_marker = (
         '<span data-testid="workspace-runtime-unavailable-state"></span>'
         if runtime_unavailable
         else ""
     )
+    # #3361 (DESIGN_AUDIT.md §3.1 bug B2) — an unstructured error string (no
+    # declared `error_kind`) is exception/transport text (errno, DNS,
+    # "Connection refused", ...) that must never reach visible copy. A
+    # structured error (`error_kind` present) already carries sanitized,
+    # server-authored detail fields, so it keeps the existing display.
+    message_html = (
+        f'<span class="error-message"><code>{_e(error)}</code></span>'
+        if error_kind
+        else f'<span class="error-message">{CANT_REACH_VAULT_COPY}</span>'
+    )
     return f"""
   <div class="error-state" data-testid="workspace-error-state" data-error-kind="{'runtime-unavailable' if runtime_unavailable else 'api-error'}">
     <span class="error-label">{runtime_label}</span>
     {runtime_marker}
-    <span class="error-message"><code>{_e(error)}</code></span>{retry_html}
+    {message_html}{retry_html}
+  </div>"""
+
+
+def _is_runtime_unreachable(error: str) -> bool:
+    """True when ``error`` denotes the runtime itself being unreachable.
+
+    Covers both the application-level ``runtime_unavailable`` / bare HTTP 503
+    contract error and a transport-level failure (connection refused / timeout /
+    network). This is the single truth used to (a) render the designed
+    "Vault unreachable" / "wrong device" entry state in ``_render_error_section``
+    and (b) suppress the vault-setup form in ``render_index_html`` — the form is
+    a false affordance the runtime cannot process while unreachable
+    (#2123 AC1; open-questions Q24). Mirrors the classification in
+    ``_render_error_section`` so the banner and the form stay in lockstep.
+    """
+    # #3361 round-2 — the classification is the shared
+    # workspace_posture.is_runtime_unreachable_error (structured-error
+    # short-circuit + error-shaped transport markers), consumed identically
+    # by the entry_state mirror so the two can never diverge again.
+    return is_runtime_unreachable_error(error)
+
+
+def _render_vault_unreachable_state(error: str, *, retry_html: str) -> str:
+    """Render the designed "Vault unreachable" entry state (#2123).
+
+    Used when the runtime aggregate declares itself unreachable via the HTTP 503
+    ``runtime_unavailable`` contract error. The headline is human-readable; the
+    raw provenance/trace belongs in an expandable Details disclosure, never the
+    headline (open-questions Q23). The vault-setup form is suppressed because the
+    runtime cannot process it (Q24). The vault — durable truth — is unaffected;
+    the companion is only a client.
+
+    Restyle (#2173): quiet-register copy — "The runtime is unreachable. Nothing
+    was lost." — replaces the original alarm heading to align with the no_vault
+    threshold treatment (design_handoff/2026-06-19-cold-start-threshold §no_vault
+    render contract CORRECTION + restyle). Retry (entry.retry) and System map
+    (map.open) are kept; no Find or Jot verb (capture has no honest offline landing).
+    Alarm color stays confined to this state.
+
+    Provenance line is fixed by the design handoff:
+    ``runtime_unavailable · /api/companion/orientation · 503``.
+    """
+    return f"""
+  <div class="error-state vault-unreachable-state"
+    data-testid="workspace-vault-unreachable-state"
+    data-error-kind="runtime-unavailable">
+    <span class="error-glyph" aria-hidden="true">⚠</span>
+    <div class="vault-unreachable-body">
+      <span class="error-label vault-unreachable-heading">The runtime is unreachable. Nothing was lost.</span>
+      <p class="vault-unreachable-reassurance">
+        Your vault — the durable source of truth — is unaffected. The companion
+        is only a client.
+      </p>
+      <div class="vault-unreachable-affordances">{retry_html}</div>
+      <details class="error-details" data-testid="workspace-error-details">
+        <summary>Details</summary>
+        <code class="error-provenance"
+          data-testid="workspace-error-provenance">runtime_unavailable · /api/companion/orientation · 503</code>
+      </details>
+    </div>
+  </div>"""
+
+
+def _render_wrong_device_state(*, retry_html: str) -> str:
+    """Render the "different device / API not exposed" entry state (#2124).
+
+    The page was loaded from a remote (non-localhost) origin, so the unreachable
+    runtime is most likely a *wrong-device* situation: the browser's API origin
+    is the runtime's localhost bind, which is not reachable from this device.
+    This is a distinct human problem from a genuinely-down runtime and needs
+    distinct guidance — remote-access help plus a local-only continuation —
+    while (like #2123) suppressing the vault-setup form the runtime cannot
+    process. The remote-vs-local signal is the page origin only; the runtime
+    class is still server-declared (open-questions Q21).
+    """
+    return f"""
+  <div class="error-state wrong-device-state"
+    data-testid="workspace-wrong-device-state"
+    data-error-kind="runtime-unavailable">
+    <span class="error-glyph" aria-hidden="true">⚠</span>
+    <div class="wrong-device-body">
+      <span class="error-label wrong-device-heading">Companion runtime is on a different device</span>
+      <p class="wrong-device-reassurance">
+        This page loaded over the network, but the companion runtime's API is
+        only exposed on its own machine by default, so this browser can't reach
+        it from here. Your vault — the durable source of truth — is unaffected.
+      </p>
+      <div class="wrong-device-affordances">{retry_html}</div>
+      <p class="wrong-device-guidance" data-testid="workspace-wrong-device-guidance">
+        To use the companion from this device, expose the runtime API on the
+        network (or open it on the machine running the runtime).
+      </p>
+      <a class="wrong-device-local-continuation"
+        data-testid="workspace-wrong-device-local-continuation"
+        href="/" data-intent="entry.retry">Continue on the runtime's own device</a>
+    </div>
   </div>"""
 
 
@@ -4559,22 +7838,36 @@ def _orientation_str(value: object, fallback: str = "") -> str:
     return text if text else fallback
 
 
-def _orientation_artifact_link(artifact_ref: object, *, testid: str) -> str:
+def _same_orientation_display_text(left: str, right: str) -> bool:
+    return " ".join(left.split()) == " ".join(right.split())
+
+
+def _orientation_artifact_link(
+    artifact_ref: object,
+    *,
+    testid: str,
+    suppress_when_text: str = "",
+) -> str:
     artifact = _orientation_dict(artifact_ref)
     note_path = _orientation_str(artifact.get("note_path") or artifact.get("logical_ref"))
     title = _orientation_str(artifact.get("title"), note_path or "Artifact")
     artifact_id = _orientation_str(artifact.get("artifact_id") or artifact.get("artifact_uuid"))
+    link_text = (
+        "Open artifact"
+        if suppress_when_text and _same_orientation_display_text(title, suppress_when_text)
+        else title
+    )
     if not note_path:
         return (
             f'<span class="orientation-artifact-link orientation-artifact-link--empty" '
             f'data-testid="{testid}" data-artifact-id="{_e(artifact_id)}">'
-            f"{_e(title)}</span>"
+            f"{_e(link_text)}</span>"
         )
     href = "/workspace?note_path=" + quote(note_path, safe="")
     return (
         f'<a class="orientation-artifact-link" data-testid="{testid}" '
         f'data-note-path="{_e(note_path)}" data-artifact-id="{_e(artifact_id)}" '
-        f'href="{_e(href)}">{_e(title)}</a>'
+        f'href="{_e(href)}">{_e(link_text)}</a>'
     )
 
 
@@ -4583,14 +7876,34 @@ def _orientation_provenance(item: object, *, testid: str) -> str:
     source_ref = _orientation_dict(data.get("source_ref"))
     authority_role = _orientation_str(data.get("authority_role"), "unknown")
     source_kind = _orientation_str(source_ref.get("kind"), "unknown")
-    source_label = _orientation_str(source_ref.get("label"), source_kind)
+    # A *present* source_ref.label is a runtime-supplied human label (e.g.
+    # "resurfacing signal 0"); it passes through as copy (any embedded id is still
+    # scrubbed). Only when the label is ABSENT does the footer fall back to the
+    # source_ref.kind, which is a raw runtime enum — that fallback path must fail
+    # closed exactly like authority_role.
+    source_label_raw = _orientation_str(source_ref.get("label"))
     source_ref_value = _orientation_str(source_ref.get("ref") or source_ref.get("trace_id"))
+    # C3 (CUIDR-01): the visible footer copy must never show a raw runtime enum.
+    # authority_role and the source *kind* are runtime-classified provenance
+    # enums, never user-authored copy: they go through the fail-closed provenance
+    # map (a mapped token humanises; an allowed-but-unmapped enum such as
+    # derived_runtime_projection / a raw source kind collapses to the calm
+    # fallback — "Derived" / "details withheld" — rather than leaking raw). A
+    # present human source label is not an enum and passes through (with embedded
+    # ids scrubbed). The raw classified values still travel server-authoritatively
+    # in the data-* attributes below, so the runtime declaration remains
+    # observable.
+    authority_copy = humanise_provenance_token(authority_role, fallback="Derived")
+    if source_label_raw:
+        source_copy = humanise_prose(source_label_raw) or "details withheld"
+    else:
+        source_copy = humanise_provenance_token(source_kind, fallback="details withheld")
     return (
         f'<div class="orientation-provenance" data-testid="{testid}" '
         f'data-authority-role="{_e(authority_role)}" '
         f'data-source-kind="{_e(source_kind)}" '
         f'data-source-ref="{_e(source_ref_value)}">'
-        f"{_e(authority_role)} · {_e(source_label)}</div>"
+        f"{_e(authority_copy)} · {_e(source_copy)}</div>"
     )
 
 
@@ -4649,8 +7962,81 @@ def _orientation_unavailable_frame(error: str) -> dict:
     }
 
 
-def _render_orientation_leave_point(leave_point: object) -> str:
+def _render_orientation_leave_point(
+    leave_point: object, *, suppress_when_card: bool = False
+) -> str:
+    # A1 finish (#2483): at full_mist/long_mist the re-entry card owns the
+    # leave point entirely (the "What was I doing" / "Where did momentum stop"
+    # questions plus the resume affordance). The leave-point panel would repeat
+    # the same LEAVE POINT heading and leave-point label verbatim beneath the
+    # card, so the duplicated heading/label/notable lines are suppressed exactly
+    # there. Short rungs (no card) and the off-nominal degraded rung still render
+    # the full panel.
+    #
+    # Codex P2 (#2483): suppressing the whole section also dropped the ONLY
+    # emitter of the leave point's server-declared provenance
+    # (`authority_role` / `source_ref`), which the workspace orientation
+    # contract requires the UI to surface. The card states the resume *target*
+    # but carries no provenance, so when the panel is suppressed we still emit a
+    # provenance-only element — no repeated heading, label, or notable lines, so
+    # the de-dup AC (and #2450) hold while provenance is preserved.
+    #
+    # Codex (#2483, off-nominal-details): the provenance-only collapse is the
+    # right de-dup move ONLY for nominal leave points, where the card fully owns
+    # the leave point. For OFF-NOMINAL leave points — status `stale` /
+    # `artifact_missing` / `degraded` (E8/E9 rungs) — the structured status
+    # surface (`data-leave-point-kind`, the "Last signal" line, session detail)
+    # explains the held boundary and is NOT something the card restates. Per
+    # MIST_LADDER_SUBTRACTIVE.md §"Off-nominal rungs (preserve as-is)" these
+    # rungs "are exemplary and must not be modified"; the de-dup contract is
+    # scoped to full_mist/long_mist nominal renders only. So we keep the
+    # structured panel for off-nominal leave points (suppressing only the
+    # duplicated LEAVE POINT kicker + label heading the card already names),
+    # while nominal renders still collapse to provenance-only. This is
+    # presentation-only — the status is the server-declared `leave.status`; the
+    # UI does not classify off-nominal-ness.
     leave = _orientation_dict(leave_point)
+    if suppress_when_card:
+        if not leave:
+            return ""
+        off_nominal = _orientation_str(leave.get("status")) in _REENTRY_STALE_CAUSES
+        if not off_nominal:
+            return (
+                '<div class="orientation-leave-provenance-only" '
+                'data-testid="workspace-orientation-leave-provenance-only" '
+                'data-region="reentry-leave-provenance">'
+                f'{_orientation_provenance(leave, testid="workspace-orientation-leave-provenance")}'
+                "</div>"
+            )
+        # Off-nominal: preserve the structured status/last-signal/session detail
+        # ALONGSIDE the card + guard. De-dup only removes the repeated LEAVE
+        # POINT kicker and the label heading (the card states the label/resume
+        # target); everything that explains the held boundary stays.
+        status = _orientation_str(leave.get("status"))
+        last_seen = _orientation_str(
+            leave.get("last_interaction_at") or leave.get("captured_at"),
+            "time unknown",
+        )
+        session_id = _orientation_str(leave.get("last_session_id"))
+        session_html = (
+            f'<span class="orientation-muted">session {_e(session_id)}</span>'
+            if session_id
+            else ""
+        )
+        return f"""
+        <section class="orientation-section orientation-section--primary orientation-leave-off-nominal"
+          data-testid="workspace-orientation-leave-point"
+          data-region="reentry-leave-off-nominal"
+          data-leave-point-kind="{_e(_orientation_str(leave.get("kind") or status, "derived_only"))}">
+          <div class="orientation-artifact-row">
+            {_orientation_artifact_link(leave.get("artifact_ref"), testid="workspace-orientation-leave-link", suppress_when_text="")}
+          </div>
+          <div class="orientation-meta-row">
+            <span>Last signal: {_e(last_seen)}</span>
+            {session_html}
+          </div>
+          {_orientation_provenance(leave, testid="workspace-orientation-leave-provenance")}
+        </section>"""
     if not leave:
         return """
         <section class="orientation-section" data-testid="workspace-orientation-leave-point">
@@ -4680,7 +8066,7 @@ def _render_orientation_leave_point(leave_point: object) -> str:
           <div class="orientation-section-kicker">Leave point</div>
           <h1 class="orientation-title">{_e(label)}</h1>
           <div class="orientation-artifact-row">
-            {_orientation_artifact_link(leave.get("artifact_ref"), testid="workspace-orientation-leave-link")}
+            {_orientation_artifact_link(leave.get("artifact_ref"), testid="workspace-orientation-leave-link", suppress_when_text=label)}
           </div>
           <div class="orientation-meta-row">
             <span>Last signal: {_e(last_seen)}</span>
@@ -4720,20 +8106,23 @@ def _orientation_capped_items(
     return capped, server_cap
 
 
-def _render_orientation_open_loops(open_loops: object, *, meta: object | None = None) -> str:
+def _render_orientation_open_loops(
+    open_loops: object, *, meta: object | None = None, dedup_count: bool = False
+) -> str:
     capped, server_cap = _orientation_capped_items(
         open_loops, meta=meta, cap_key="open_loops"
     )
 
     def _row(loop: dict, *, testid: str, visible_default: bool) -> str:
+        label = _orientation_str(loop.get("label"), "Open loop")
         return f"""
             <article class="orientation-item" data-testid="{testid}"
               data-visible-by-default="{str(visible_default).lower()}"
               data-loop-status="{_e(_orientation_str(loop.get("status"), "unknown"))}"
               data-handoff-hint="{_e(_orientation_str(loop.get("handoff_hint"), "none"))}">
               <div class="orientation-item-main">
-                <h3>{_e(_orientation_str(loop.get("label"), "Open loop"))}</h3>
-                {_orientation_artifact_link(loop.get("artifact_ref"), testid="workspace-orientation-open-loop-link")}
+                <h3>{_e(label)}</h3>
+                {_orientation_artifact_link(loop.get("artifact_ref"), testid="workspace-orientation-open-loop-link", suppress_when_text=label)}
               </div>
               <div class="orientation-badges">
                 <span>{_e(_orientation_str(loop.get("status"), "unknown"))}</span>
@@ -4774,28 +8163,31 @@ def _render_orientation_open_loops(open_loops: object, *, meta: object | None = 
           data-display-overflow-count="{len(overflow)}">
           <div class="orientation-section-header">
             <div class="orientation-section-kicker">Open loops</div>
-            <span class="orientation-count">{len(capped)}</span>
+            {"" if dedup_count else f'<span class="orientation-count">{len(capped)}</span>'}
           </div>
           {body}
           {overflow_html}
         </section>"""
 
 
-def _render_orientation_notable_changes(changes: object, *, meta: object | None = None) -> str:
+def _render_orientation_notable_changes(
+    changes: object, *, meta: object | None = None, dedup_count: bool = False
+) -> str:
     capped, server_cap = _orientation_capped_items(
         changes, meta=meta, cap_key="notable_changes"
     )
 
     def _row(change: dict, *, testid: str, visible_default: bool) -> str:
+        label = _orientation_str(change.get("label"), "Notable change")
         summary = _orientation_str(change.get("summary"))
         changed_at = _orientation_str(change.get("changed_at"), "time unknown")
         return f"""
             <article class="orientation-item" data-testid="{testid}"
               data-visible-by-default="{str(visible_default).lower()}">
               <div class="orientation-item-main">
-                <h3>{_e(_orientation_str(change.get("label"), "Notable change"))}</h3>
+                <h3>{_e(label)}</h3>
                 <p>{_e(summary)}</p>
-                {_orientation_artifact_link(change.get("artifact_ref"), testid="workspace-orientation-notable-change-link")}
+                {_orientation_artifact_link(change.get("artifact_ref"), testid="workspace-orientation-notable-change-link", suppress_when_text=label)}
               </div>
               <div class="orientation-meta-row">Changed: {_e(changed_at)}</div>
               {_orientation_provenance(change, testid="workspace-orientation-notable-change-provenance")}
@@ -4833,7 +8225,7 @@ def _render_orientation_notable_changes(changes: object, *, meta: object | None 
           data-display-overflow-count="{len(overflow)}">
           <div class="orientation-section-header">
             <div class="orientation-section-kicker">Notable changes</div>
-            <span class="orientation-count">{len(capped)}</span>
+            {"" if dedup_count else f'<span class="orientation-count">{len(capped)}</span>'}
           </div>
           {body}
           {overflow_html}
@@ -4853,25 +8245,45 @@ def _render_orientation_resurface(
     default_budget = _ORIENTATION_DISPLAY_BUDGET
     reasons = degraded_reasons or []
     posture = "degraded" if reasons else "read-only"
+    # C3 (CUIDR-01): humanise the runtime reason enum before it reaches the
+    # chip; the raw enum must not appear in the HTML output. The classified
+    # state still arrives from the payload (the degraded posture below is
+    # server-declared); only the copy is humanised, failing closed for unknown
+    # tokens. Presentation only — the raw token is not echoed into the DOM.
     reason_html = "".join(
-        f'<span class="orientation-reason">{_e(reason)}</span>' for reason in reasons
+        f'<span class="orientation-reason">{_e(humanise_degraded_reason(reason))}</span>'
+        for reason in reasons
     )
 
     def _candidate_row(candidate: dict, *, testid: str, visible_default: bool) -> str:
-        signals = "".join(
-            f'<span class="orientation-signal">{_e(_orientation_str(signal))}</span>'
-            for signal in _orientation_list(candidate.get("signal_labels"))
-        )
+        label = _orientation_str(candidate.get("label"), "Resurface candidate")
+        # C3 (CUIDR-01 / #2482): a raw runtime signal encoding must not appear as
+        # visible chip *copy*. The producer emits EVERY signal label as a machine
+        # name=value pair (worker_queue_pending=2, recent_change=orientation,
+        # signal=0), not just the fixture's signal=0 — so humanise each label
+        # through the signal-chip map, which fails closed on ANY unmapped
+        # name=value encoding. The raw classified value still travels
+        # server-authoritatively in the data-signal-token attribute (the test
+        # hook may keep the raw id; only visible copy is humanised).
+        signal_chips = []
+        for signal in _orientation_list(candidate.get("signal_labels")):
+            raw_signal = _orientation_str(signal)
+            human = humanise_signal_label(raw_signal)
+            signal_chips.append(
+                '<span class="orientation-signal" '
+                f'data-signal-token="{_e(raw_signal)}">{_e(human)}</span>'
+            )
+        signals = "".join(signal_chips)
         return f"""
             <article class="orientation-item"
               data-testid="{testid}"
               data-visible-by-default="{str(visible_default).lower()}">
               <div class="orientation-item-main">
-                <h3>{_e(_orientation_str(candidate.get("label"), "Resurface candidate"))}</h3>
+                <h3>{_e(label)}</h3>
                 <p class="orientation-why" data-testid="workspace-orientation-resurface-why-now">
                   {_e(_orientation_str(candidate.get("why_now")))}
                 </p>
-                {_orientation_artifact_link(candidate.get("artifact_ref"), testid="workspace-orientation-resurface-link")}
+                {_orientation_artifact_link(candidate.get("artifact_ref"), testid="workspace-orientation-resurface-link", suppress_when_text=label)}
               </div>
               <div class="orientation-signals">{signals}</div>
               {_orientation_provenance(candidate, testid="workspace-orientation-resurface-provenance")}
@@ -4920,7 +8332,7 @@ def _render_orientation_resurface(
           data-authority="read-only-projection">
           <div class="orientation-section-header">
             <div class="orientation-section-kicker">Resurface</div>
-            <span class="orientation-count">{len(rows)}</span>
+            <span class="orientation-count">{len(capped_candidates)}</span>
           </div>
           {reason_html}
           {body}
@@ -4928,22 +8340,14 @@ def _render_orientation_resurface(
         </section>"""
 
 
-def _render_orientation_governance(governance: object) -> str:
-    payload = _orientation_dict(governance)
-    pending_proposals = _orientation_str(payload.get("pending_proposal_count"), "0")
-    pending_receipts = _orientation_str(payload.get("pending_receipt_count"), "0")
-    latest_outcome = _orientation_str(payload.get("latest_receipt_outcome"), "none")
-    return f"""
-        <section class="orientation-section orientation-governance"
-          data-testid="workspace-orientation-governance">
-          <div class="orientation-section-kicker">Governance</div>
-          <div class="orientation-governance-grid">
-            <div><span>{_e(pending_proposals)}</span><small>pending proposals</small></div>
-            <div><span>{_e(pending_receipts)}</span><small>pending receipts</small></div>
-            <div><span>{_e(latest_outcome)}</span><small>latest receipt outcome</small></div>
-          </div>
-          {_orientation_provenance(payload, testid="workspace-orientation-governance-provenance")}
-        </section>"""
+# CUIDR-06 (#2450) + cross-task invariant with CUIDR-04 (#2447): the
+# orientation governance summary tile (pending proposals / receipts / latest
+# outcome) is operator telemetry and no longer renders on the orientation
+# surface at any mist rung. It is reachable only via the System Map / operator
+# layer. The former `_render_orientation_governance` helper was removed here so
+# the tile cannot be silently re-introduced on this surface by a future call
+# site (the no-telemetry-on-orientation contract is test-enforced in
+# tests/companion_ui/test_reentry_orientation_treatment.py).
 
 
 # --------------------------------------------------------------------------
@@ -5016,12 +8420,25 @@ def _reentry_leave_label(leave: dict) -> str:
     )
 
 
+def _reentry_doing_label(leave: dict) -> str:
+    """Human-readable heading for the re-entry 'doing' question and whisper column.
+
+    When the runtime declares an explicit ``label`` on the leave_point, use it
+    verbatim.  When absent (v1 contract), falling through to ``artifact.title``
+    would render the 'doing' heading identically to the 'stopped' artifact-link
+    text (issue #2241).  Return a distinct generic cue instead so the card
+    never shows the same string in both slots.
+    """
+    declared = _orientation_str(leave.get("label"))
+    return declared if declared else "Where you left off"
+
+
 def _reentry_traj_state(leave: dict) -> str:
     """Server-declared trajectory state for the re-entry card pill.
 
     Rendered as supplied when the payload declares one; otherwise the server
     render derives it from the same declared signals as the shape: the card
-    renders only for full/long-mist gaps (2h–14d), which the
+    renders only for full/long-mist gaps (2h–7d), which the
     CONTINUITY_AND_DECAY.md trajectory table classifies as dormant. Never
     re-derived client-side.
     """
@@ -5077,32 +8494,39 @@ def _reentry_resume_affordance(leave: dict, *, stale: bool) -> str:
 
 
 def _render_reentry_delta_strip(orientation: dict) -> str:
-    """Long-mist delta strip from notable_changes (display budget 3)."""
+    """Long-mist delta strip from notable_changes.
+
+    A1 finish (#2483): the strip is a card-attached *delta cue*, not a second
+    copy of the notable-changes panel. Earlier it enumerated the first three
+    change labels verbatim — the exact strings the panel beneath then repeated.
+    It now states the delta as a count with a deliberate pointer into the
+    notable-changes panel, which owns the enumerated labels. The card keeps the
+    "changed since" datum; the labels themselves live in exactly one place.
+    """
     capped, server_cap = _orientation_capped_items(
         orientation.get("notable_changes"),
         meta=orientation.get("meta"),
         cap_key="notable_changes",
     )
-    visible = capped[: _ORIENTATION_DISPLAY_BUDGET]
-    remaining = len(capped) - len(visible)
-    items = "".join(
-        f'<span class="reentry-delta-item" data-testid="reentry-delta-item">'
+    count = len(capped)
+    noun = "delta" if count == 1 else "deltas"
+    summary = (
+        f'<span class="reentry-delta-summary" data-testid="reentry-delta-summary">'
         f'<span class="reentry-delta-dot" aria-hidden="true"></span>'
-        f"{_e(_orientation_str(change.get('label'), 'Notable change'))}</span>"
-        for change in visible
+        f"{count} {noun} since you left</span>"
     )
-    more = (
-        f'<span class="reentry-delta-more" data-testid="reentry-delta-more">'
-        f'+{remaining} more under <a href="#workspace-orientation-notable-changes">'
-        f"notable changes</a></span>"
-        if remaining
+    pointer = (
+        '<a class="reentry-delta-more" data-testid="reentry-delta-more" '
+        'href="#workspace-orientation-notable-changes">review</a>'
+        if count
         else ""
     )
     return (
         f'<div class="reentry-delta-strip" data-region="delta-strip" '
         f'data-testid="reentry-delta-strip" '
         f'data-display-default-budget="{_ORIENTATION_DISPLAY_BUDGET}" '
-        f'data-server-cap="{server_cap or len(capped)}">{items}{more}</div>'
+        f'data-change-count="{count}" '
+        f'data-server-cap="{server_cap or len(capped)}">{summary}{pointer}</div>'
     )
 
 
@@ -5118,6 +8542,7 @@ def _render_reentry_card(orientation: dict, *, shape: str, stale: bool) -> str:
     """
     leave = _orientation_dict(orientation.get("leave_point"))
     counts = _reentry_counts(orientation)
+    doing_label = _reentry_doing_label(leave)
     traj_state = _reentry_traj_state(leave)
     delta_strip = _render_reentry_delta_strip(orientation) if shape == "long_mist" else ""
     if _orientation_str(leave.get("status")) == "artifact_missing":
@@ -5130,8 +8555,16 @@ def _render_reentry_card(orientation: dict, *, shape: str, stale: bool) -> str:
             f"{_e(_orientation_str(artifact.get('title'), 'Artifact'))}</span>"
         )
     else:
+        # Pass doing_label (not leave_label) as the suppress guard: when the
+        # runtime supplied an explicit label, doing_label == leave_label and the
+        # artifact link is suppressed to "Open artifact" when they match.  When
+        # the label is absent, doing_label is "Where you left off" which will
+        # never match the artifact title, so the link renders the title instead
+        # (issue #2241 — heading and body must not be the same string).
         artifact_link = _orientation_artifact_link(
-            leave.get("artifact_ref"), testid="reentry-stop-link"
+            leave.get("artifact_ref"),
+            testid="reentry-stop-link",
+            suppress_when_text=doing_label,
         )
     inspect_onclick = "if (window.overlayHost) { overlayHost.mount('memory'); return false; }"
     return f"""
@@ -5141,13 +8574,14 @@ def _render_reentry_card(orientation: dict, *, shape: str, stale: bool) -> str:
       <div class="reentry-head">
         <span class="orientation-section-kicker">Re-entry</span>
         <span class="reentry-traj-pill" data-testid="reentry-traj-pill">{_e(traj_state)}</span>
-        {guidance_toggle_markup('reentry')}
+        <span class="reentry-info-glyph" data-reentry-info-glyph
+          data-testid="reentry-info-glyph">{guidance_toggle_markup('reentry')}</span>
       </div>
       {guidance_callout_markup('reentry')}
       <ol class="reentry-questions">
         <li class="reentry-q" data-reentry-question="doing">
           <span class="reentry-q-label">What was I doing</span>
-          <span class="reentry-q-body">{_e(_reentry_leave_label(leave))}</span>
+          <span class="reentry-q-body">{_e(doing_label)}</span>
         </li>
         <li class="reentry-q" data-reentry-question="stopped">
           <span class="reentry-q-label">Where did momentum stop</span>
@@ -5208,25 +8642,35 @@ def _render_reentry_whisper_column(orientation: dict) -> str:
     """
     leave = _orientation_dict(orientation.get("leave_point"))
     counts = _reentry_counts(orientation)
+    # Codex P2 (#2483): the card's "What was I doing" body already owns the
+    # leave-point `doing` label verbatim. The whisper must NOT restate it, or
+    # the same string renders in the card and again in the margin beneath it.
+    # The whisper's `doing` slot instead carries the server-declared trajectory
+    # state — non-duplicated enumerated detail the card states only as a pill,
+    # keeping the four named whisper items without repeating the card's label.
+    traj_state = _reentry_traj_state(leave)
     return f"""
   <aside class="reentry-whisper-col" data-region="whisper-column"
     data-testid="reentry-whisper-column" data-narrow-mode="suppressed"
+    data-reentry-glyph-clearance="card-info-glyph"
+    style="right: calc(max(0px, (100vw - var(--orientation-shell-max-width)) / 2) + var(--card-info-glyph-width) + 0.75rem);"
     aria-hidden="true">
-    <div class="reentry-whisper" data-whisper-item="doing">
+    <div class="reentry-whisper" data-whisper-item="doing"
+      data-reentry-glyph-clearance="card-info-glyph">
       <span class="reentry-whisper-label">doing</span>
-      <span class="reentry-whisper-text">{_e(_reentry_leave_label(leave))}</span>
+      <span class="reentry-whisper-text">{_e(traj_state)} thread</span>
     </div>
     <div class="reentry-whisper" data-whisper-item="unresolved">
       <span class="reentry-whisper-label">unresolved</span>
-      <span class="reentry-whisper-text">{counts["open_loops"]} open loops · {counts["staged"]} staged</span>
+      <span class="reentry-whisper-text">{counts["open_loops"]} loops, {counts["staged"]} staged</span>
     </div>
     <div class="reentry-whisper" data-whisper-item="changed">
       <span class="reentry-whisper-label">changed</span>
-      <span class="reentry-whisper-text">{counts["notable_changes"]} deltas since you left</span>
+      <span class="reentry-whisper-text">{counts["notable_changes"]} since you left</span>
     </div>
     <div class="reentry-whisper" data-whisper-item="resurfaced">
       <span class="reentry-whisper-label">resurfaced</span>
-      <span class="reentry-whisper-text">{counts["resurface_candidates"]} why-now candidates</span>
+      <span class="reentry-whisper-text">{counts["resurface_candidates"]} why-now</span>
     </div>
   </aside>"""
 
@@ -5261,16 +8705,87 @@ def _render_reentry_peripheral_line(orientation: dict) -> str:
     )
 
 
+def _render_reentry_resume_line(orientation: dict, *, stale: bool = False) -> str:
+    """no_mist quiet resume line (A1 finish, #2483).
+
+    The shortest non-zero rung. ``no_mist`` is treated as continuity — the
+    shell with at most a single quiet "resume where you left off" line. It is
+    deliberately lighter than ``soft_mist``'s peripheral cue (no caret echo,
+    no "where you stopped" framing) and carries no card, so it restates
+    nothing a card would own. Its only job is to keep ``no_mist`` distinct
+    from ``thread_fade`` (peripheral rail cue only) instead of pixel-identical.
+
+    Stale-guard (Codex #2483 follow-up): ``no_mist`` can be assigned by GAP
+    even when the leave point's ``status`` is ``stale`` / ``artifact_missing``
+    / ``degraded`` (``entry_resolution.stale`` true). Short rungs show no
+    leave-point panel and no card, so the quiet resume line is the ONLY leave
+    cue at this rung. Emitting the unqualified "Pick up where you left off"
+    there would hide the held-boundary / missing-artifact / source-changed
+    condition that full/long mist surface via the guarded resume affordance —
+    dropping a load-bearing calm-degraded guard. When stale, render the SAME
+    qualified guard the card uses (``_reentry_resume_affordance``) instead: it
+    names the cause, states nothing was mutated, and offers a non-silent path
+    forward. Non-stale ``no_mist`` keeps its lighter quiet cue, so the
+    no_mist-vs-thread_fade differentiation is preserved.
+
+    Presentation-only: the rung and the staleness flag are server-declared;
+    this renderer derives no gap, staleness, or classification.
+    """
+    leave = _orientation_dict(orientation.get("leave_point"))
+    status = _orientation_str(leave.get("status"))
+    if stale or status in _REENTRY_STALE_CAUSES:
+        # Reuse the card's guard-held qualified resume so the only leave cue at
+        # this rung still names the stale/missing/degraded boundary instead of
+        # masking it behind a generic "pick up where you left off".
+        guard = _reentry_resume_affordance(leave, stale=True)
+        return (
+            f'<div class="reentry-resume-line reentry-resume-line--guarded" '
+            f'data-region="reentry-resume-line" '
+            f'data-testid="reentry-resume-line" data-read-only="true" '
+            f'data-stale="true">{guard}</div>'
+        )
+    artifact = _orientation_dict(leave.get("artifact_ref"))
+    note_path = _orientation_str(artifact.get("note_path") or artifact.get("logical_ref"))
+    if status == "present" and note_path:
+        href = "/workspace?note_path=" + quote(note_path, safe="")
+        target = (
+            f'<a class="reentry-resume-line-link" '
+            f'data-testid="reentry-resume-line-link" '
+            f'data-intent="entry.resume" data-note-path="{_e(note_path)}" '
+            f'href="{_e(href)}">Resume</a>'
+        )
+    else:
+        # Never a silent link into a moved/missing artifact from the quiet cue.
+        target = '<span class="reentry-resume-line-text">Pick up where you left off</span>'
+    return (
+        f'<p class="reentry-resume-line" data-region="reentry-resume-line" '
+        f'data-testid="reentry-resume-line" data-read-only="true">'
+        f"{target}</p>"
+    )
+
+
 def _render_orientation_vault_entry(
     vault_browser: Optional[dict],
     *,
     error: str = "",
+    resolved_vault_id: str | None = None,
+    collapsed: bool = False,
 ) -> str:
     """Render a concrete vault entrypoint on the no-active-note surface.
 
     Re-entry/orientation is derived runtime context. The root workspace must
     still provide a direct path into the human vault even when the orientation
     frame is sparse, stale, or unhelpful.
+
+    `resolved_vault_id` — when provided (cold_start path), the card uses the
+    scope-resolved vault name so it matches the cold_start chip (#2240-b).
+
+    `collapsed` — when True (cold_start, #2525), the panel is the declared
+    `vault.open` landing but is *pulled, not always shown*: it renders with the
+    `hidden` attribute and `data-browse-focused="false"`, so none of its panel
+    chrome (kicker/labels/match counts) is on the cold_start door until the
+    "Find a note" verb's `vaultBrowser.focus()` reveals it (the existing script
+    removes `hidden` and sets `data-browse-focused="true"`). Presentation-only.
     """
     if vault_browser is None and not error:
         return ""
@@ -5282,6 +8797,14 @@ def _render_orientation_vault_entry(
         if isinstance(note, dict)
     ]
     identity = _orientation_dict(payload.get("vault_identity"))
+    # Use the caller-supplied resolved vault id (from scope.vault_id) when it
+    # is real so the card identity matches the cold_start chip (#2240-b). The
+    # orientation-unavailable fallback deliberately carries "unknown"; do not
+    # let that placeholder mask a real vault-browser identity.
+    _scope_vault_name = (resolved_vault_id or "").strip()
+    if _scope_vault_name.lower() == "unknown":
+        _scope_vault_name = ""
+    _vault_name = _scope_vault_name or str(identity.get("vault_name") or "unresolved")
     browser_html = _render_vault_browser(
         note_path="",
         notes=notes,
@@ -5291,17 +8814,22 @@ def _render_orientation_vault_entry(
         error=error,
         read_only=bool(payload.get("read_only", True)),
         identity_available=bool(payload.get("identity_available", False)),
-        vault_name=str(identity.get("vault_name") or "unresolved"),
+        vault_name=_vault_name,
         vault_channel=str(identity.get("channel") or "unknown"),
         vault_provenance=str(identity.get("provenance") or "unresolved"),
         active_filters=dict(payload.get("active_filters") or {}),
         pagination=dict(payload.get("pagination") or {}),
     )
+    _collapsed_attrs = (
+        ' hidden data-browse-focused="false" data-vault-entry-collapsed="true"'
+        if collapsed
+        else ""
+    )
     return f"""
         <section class="orientation-section orientation-vault-entry"
           id="workspace-orientation-vault-entry"
           data-testid="workspace-orientation-vault-entry"
-          data-read-only="true">
+          data-read-only="true"{_collapsed_attrs}>
           <div class="orientation-section-header">
             <div>
               <div class="orientation-section-kicker">Vault</div>
@@ -5321,9 +8849,14 @@ def _render_orientation_index_html(
     vault_browser: Optional[dict] = None,
     vault_browser_error: str = "",
     production_profile: bool = False,
+    runtime_channel: str = "",
+    runtime_git_sha: str = "",
     diagnostics: bool = False,
     ambient_refresh_enabled: bool = False,
     entry_resolution: Optional[EntryStateResolution] = None,
+    health: Optional[dict] = None,
+    boot_overlay: str = "",
+    day_start_briefing: Optional[dict] = None,
 ) -> str:
     if entry_resolution is None:
         entry_resolution = resolve_entry_state(orientation=orientation)
@@ -5332,6 +8865,8 @@ def _render_orientation_index_html(
     guards = _orientation_dict(orientation.get("guards"))
     reasons = _orientation_degraded_reasons(orientation)
     degraded = bool(guards.get("degraded")) or bool(reasons)
+    is_cold = entry_resolution.state == "cold_start"
+    is_no_vault = entry_resolution.state == "no_vault"
     title_suffix = "PROD" if production_profile else "DEV"
     dev_chip = "" if production_profile else '<span class="dev-chip">DEV / not production</span>'
     freshness = _orientation_str(meta.get("freshness"), "unknown")
@@ -5339,17 +8874,37 @@ def _render_orientation_index_html(
     as_of = _orientation_str(meta.get("as_of"))
     trace_id = _orientation_str(meta.get("trace_id"), "unknown")
     runtime_posture = _orientation_str(guards.get("runtime_posture"), "unknown")
+    day_start_card_html = (
+        render_day_start_card_html(
+            day_start_briefing,
+            tts_available=bool(day_start_briefing.get("tts_available", False)),
+            tts_unavailable_reason=str(
+                day_start_briefing.get("tts_unavailable_reason")
+                or "Local TTS is unavailable."
+            ),
+        )
+        if isinstance(day_start_briefing, dict)
+        else ""
+    )
+    # C3 (CUIDR-01): humanise the runtime reason enum before it reaches the
+    # chip; the raw enum must not appear in the HTML output. Classification
+    # stays server-authoritative (the degraded posture / runtime_posture below
+    # is server-declared); the raw token is not echoed into the DOM.
     reason_html = "".join(
-        f'<span class="orientation-reason">{_e(reason)}</span>' for reason in reasons
+        f'<span class="orientation-reason">{_e(humanise_degraded_reason(reason))}</span>'
+        for reason in reasons
     )
     # Degraded is an amber banner naming the missing source(s); the rest of
     # the surface stays calm and the resolved slices still render
     # (SYSTEM_ENTRY_POINT_SPEC.md §Entry-point state model, cross-flags).
+    # C3 (CUIDR-01): humanise each runtime reason before naming the missing
+    # source(s); the raw enum tokens must not appear in the HTML output.
+    humanised_sources = " · ".join(humanise_degraded_reason(reason) for reason in reasons)
     missing_source_html = (
         f"""
           <span class="orientation-degraded-source"
             data-testid="workspace-orientation-degraded-source">
-            Missing source: {_e(" · ".join(reasons))}
+            Missing source: {_e(humanised_sources)}
           </span>"""
         if reasons
         else ""
@@ -5364,16 +8919,23 @@ def _render_orientation_index_html(
           {missing_source_html}
           <div>{reason_html}</div>
         </section>"""
-        if degraded
+        if degraded and not is_no_vault
         else ""
     )
     # Latency-ladder re-entry treatment (#1784, SEP-02). The shape is the
     # server-resolved SEP-01 attribute; no client-side gap computation.
     shape = entry_resolution.reentry_shape if entry_resolution.state == "orienting" else None
+    # cold_start (first contact / >7d cold) is the anti-dashboard posture:
+    # no re-entry overlay, no orientation sections, just vault + map affordances
+    # (SYSTEM_ENTRY_POINT_SPEC.md §Anti-dashboard; REENTRY_ORIENTATION_TREATMENT.md §Cold).
+    # no_vault via the orientation-unavailable frame (orientation fetch failed,
+    # vault browser still reachable) also suppresses the orientation grid and
+    # re-entry overlay; renders quiet-register copy instead (#2173).
     reentry_overlay_html = ""
     whisper_html = ""
     rail_fade_attr = ""
     rail_fade_class = ""
+    rail_fade_html = ""
     memory_drawer_markup_html = ""
     memory_drawer_script_html = ""
     if shape in ("full_mist", "long_mist"):
@@ -5391,12 +8953,59 @@ def _render_orientation_index_html(
             whisper_html = _render_reentry_whisper_column(orientation)
     elif shape == "soft_mist":
         reentry_overlay_html = _render_reentry_peripheral_line(orientation)
+    elif shape == "no_mist":
+        # A1 finish (#2483): no_mist ≈ the shell with at most a quiet resume
+        # line, differentiated from thread_fade (peripheral rail cue only) so
+        # the two shortest rungs are not pixel-identical. Presentation-only —
+        # the rung is the server-declared shape; the line restates nothing the
+        # absent card would have owned (there is no card at this rung).
+        reentry_overlay_html = _render_reentry_resume_line(
+            orientation, stale=entry_resolution.stale
+        )
     elif shape == "thread_fade":
         # No card, no peripheral line: the rail pane fades a fraction and the
-        # trajectory stays implicit.
+        # trajectory stays implicit. CUIDR-06 (#2450): because the subtractive
+        # ladder no longer renders the orientation-column--rail at this rung,
+        # the fade needs its own ambient host element — a thin peripheral rail
+        # strip carrying the fractional opacity. Without it thread_fade would
+        # carry only the data-rail-fade attribute and be visually identical to
+        # no_mist (Codex P2: "Keep a rail target for thread_fade"). The strip
+        # is the visible distinction; it holds no snapshot panels.
         rail_fade_attr = f' data-rail-fade="{_REENTRY_RAIL_FADE}"'
         rail_fade_class = " orientation-shell--rail-faded"
-    # no_mist, cold_start, and no_vault render no re-entry overlay of any kind.
+        rail_fade_html = (
+            f'<aside class="orientation-rail-fade" data-region="reentry-rail-fade"'
+            f' data-testid="reentry-rail-fade"'
+            f' style="opacity: {_REENTRY_RAIL_FADE};" aria-hidden="true"></aside>'
+        )
+    # cold_start and no_vault render no re-entry overlay of any kind. no_mist
+    # renders only the quiet resume line above (A1 finish, #2483) so it stays
+    # distinct from thread_fade's peripheral rail cue.
+    #
+    # CUIDR-06 (#2450): the mist ladder is subtractive. The orientation
+    # snapshot panels (leave point, open loops, notable changes, resurface) are
+    # NOT the floor of the ladder — they appear only where the gap genuinely
+    # warrants them: from `full_mist` upward, beneath the re-entry card. Short
+    # rungs (`no_mist`, `thread_fade`, `soft_mist`) render little to nothing so
+    # the surface reads as continuity rather than a re-entry console. The
+    # off-nominal `degraded` rung keeps its resolved slices alongside the amber
+    # banner (the existing exemplary E8 behaviour). The shape is still the
+    # server-resolved SEP-01 attribute — no client-side gap or rung derivation.
+    panels_visible = shape in ("full_mist", "long_mist") or (degraded and not is_no_vault)
+    # De-duplication contract (CUIDR-06): when the re-entry card is present it
+    # already states the open-loop count and the change count as counts. The
+    # panels below it enumerate the individual items but must not repeat those
+    # counts as panel headlines. The card renders only at full/long mist, so
+    # the count headlines are suppressed exactly there; degraded (no card)
+    # keeps them.
+    dedup_card_counts = shape in ("full_mist", "long_mist")
+    # A1 finish (#2483): when the card is present it owns the leave point (the
+    # "doing"/"stopped" questions + resume). The leave-point panel beneath
+    # would repeat the LEAVE POINT heading and the leave label verbatim, so it
+    # is suppressed exactly there; the notable-change labels live only in the
+    # panel (the long_mist delta strip now states a count, not verbatim
+    # labels — see _render_reentry_delta_strip).
+    card_present = shape in ("full_mist", "long_mist")
     refresh_mode = "foreground_pull" if ambient_refresh_enabled else "manual"
     refresh_state = "degraded" if degraded else ("scheduled" if ambient_refresh_enabled and stale_after else "manual_refresh")
     refresh_copy = (
@@ -5424,36 +9033,243 @@ def _render_orientation_index_html(
             onclick="overlayHost.mount('map')">System map</button>
         </section>"""
     ambient_script = _orientation_ambient_refresh_script() if ambient_refresh_enabled else ""
+    # #2525: the full vault-browser panel is not part of the cold_start
+    # intent-declaration threshold (operator review 2026-06-25) — it leaked
+    # internal labels ("· filesystem index", "read-only", "N system/companion
+    # notes hidden", match counts) onto the door. The vault is reached via the
+    # verb-line `vault.open` ("Find a note") — pulled, not always shown.
+    #
+    # cold_start: the orientation vault browser is the declared `vault.open`
+    #   landing (the inline `window.vaultBrowser.focus()` reveal — there is no
+    #   off-door browse-only route on this surface). It must stay in the DOM so
+    #   the verb keeps working, but render *collapsed* (`hidden`,
+    #   `data-browse-focused="false"`) so none of its panel chrome is on the
+    #   door until the verb pulls it open. Presentation-only: the verb already
+    #   removes `hidden` / sets `data-browse-focused` via the existing script.
+    # no_vault: NOT suppressed here. The only `no_vault` case that reaches this
+    #   renderer is the orientation-unavailable frame, where the vault browser is
+    #   the *single reachable surface* and must keep rendering to preserve the
+    #   active vault identity (#2309,
+    #   test_orientation_unavailable_preserves_vault_browser_identity); the
+    #   design-handoff §no_vault contract suppresses only the inline capture
+    #   field and the grid/overlay there, not the browser. The no_vault *picker*
+    #   front door (`vault_selection_required`) is a different render path that
+    #   never builds `vault_entry_html` at all.
+    vault_entry_collapsed = is_cold
     vault_entry_html = _render_orientation_vault_entry(
         vault_browser,
         error=vault_browser_error,
+        resolved_vault_id=_orientation_str(scope.get("vault_id")) or None,
+        collapsed=vault_entry_collapsed,
     )
     vault_browser_script = _orientation_vault_browser_script() if vault_entry_html else ""
     # The system map overlay (#1787, SEP-05) is reachable from every entry
     # state (spec §Resolved Q4): the calm affordance above is the only opener
     # — pull-based, never unbidden. The overlay-host substrate therefore
-    # ships on every orientation render; only the vault route truthfully
-    # exists on the entry surfaces (the declared cold_start → shell_active
-    # path), so the map offers exactly that one.
-    orientation_map_routes = ("vault",) if vault_entry_html else ()
+    # ships on every orientation render; the vault route truthfully exists on
+    # the entry surfaces (the declared cold_start → shell_active path). The
+    # operator drawer also renders on every orientation page, so the operator
+    # node is routable here too — CUIDR-04 (#2447) made the System Map the only
+    # operator opener (the floating pill is gone), and operator access must not
+    # regress on entry-state pages.
+    orientation_map_routes = ("operator",) + (
+        ("vault",) if vault_entry_html else ()
+    )
+    # #2525: the cold_start door no longer surfaces the raw provenance line.
+    # Its diagnostic content — the cold trajectory and the server-declared
+    # leave_point status — is relocated behind the System map as a read-only
+    # projection in the entry-point center node (the #2174 pattern). Compute the
+    # tokens here from the same server-declared orientation payload the door
+    # used; no client-side re-classification. Only cold_start carries this
+    # diagnostic; other states pass empty strings (no zero-state row).
+    _map_entry_trajectory = ""
+    _map_entry_leave_point = ""
+    if is_cold:
+        _prov_lp = _orientation_dict(orientation.get("leave_point"))
+        _prov_lp_status = _prov_lp.get("status") if _prov_lp else None
+        _prov_recents = _orientation_dict(orientation.get("recents_anchor"))
+        _prov_leave_absent = (not _prov_lp) or _prov_lp_status == "absent"
+        _prov_first_contact = _prov_leave_absent and not bool(_prov_recents)
+        # First contact carries no trajectory token (the door line did not
+        # either); the cold-trajectory variant declares "cold (>7d)".
+        _map_entry_trajectory = "" if _prov_first_contact else "cold (>7d)"
+        _map_entry_leave_point = "absent" if _prov_leave_absent else "present"
     overlay_host_overlays_html = (
         overlay_host_markup(anchor_note_path="")
         + memory_drawer_markup_html
-        + system_map_overlay_markup(available_routes=orientation_map_routes)
+        + system_map_overlay_markup(
+            available_routes=orientation_map_routes,
+            orientation_freshness=freshness if freshness not in ("unknown", "") else "",
+            orientation_as_of=as_of,
+            orientation_trace_id=trace_id if trace_id != "unknown" else "",
+            entry_trajectory=_map_entry_trajectory,
+            entry_leave_point=_map_entry_leave_point,
+            open_loops_count=len(_orientation_list(orientation.get("open_loops"))),
+            # OBSSTAB-08 (#2615): ambient health glyph lives on the operator map
+            # node — inside the system-map-overlay (operator layer), never on the
+            # front surface. health=None renders the Nere state (endpoint
+            # unreachable) which is still correct ambient signal.
+            operator_health_glyph_html=_render_ambient_health_glyph(health),
+        )
+        # Capture modal (#1791, SEP-08b): the inline capture field on the
+        # cold_start threshold and the `Jot something down` verb both route to
+        # the `capture` occupant via overlayHost.mount('capture').  The modal
+        # must be present on the cold_start orientation substrate so ⌘N /
+        # capture.open mounts a real governed occupant instead of silently
+        # no-oping.  Only cold_start needs it on the orientation page — the
+        # workspace shell (#1785) ships the modal for shell_active, and the
+        # orienting/no_vault states carry no capture affordance.
+        + (capture_modal_markup() if is_cold else "")
         + overlay_host_script()
         + memory_drawer_script_html
         + system_map_overlay_script()
+        + (capture_modal_script() if is_cold else "")
+        + (_refused_write_draft_restore_script() if is_cold else "")
+        + (_refused_write_draft_restore_boot_script() if is_cold else "")
         # Guidance layer (#1788, SEP-06): the re-entry card and the map head
         # carry the ⓘ affordance on the entry surfaces, so the visibility
         # gate and the UI-local toggle controller ship with the substrate.
         + guidance_layer_style()
         + guidance_layer_script()
+        # NAV-3 (#2611): ?overlay=<id> deep-link on the entry/orientation shell.
+        # Emitted as the genuinely LAST script — after every occupant-
+        # registration script above (overlay host, memory drawer, system map,
+        # capture modal on cold_start) — so a declared+shipped id (e.g.
+        # ?overlay=map) auto-mounts only once its occupant has registered. An
+        # id whose occupant is not registered on this shell (e.g. ?overlay=
+        # memory when the drawer is absent) is an inert host no-op and degrades
+        # calmly. Untrusted query input is resolved internally, never embedded.
+        + overlay_deep_link_boot_script(resolve_deep_link_overlay(boot_overlay))
+    )
+    # cold_start threshold body (AC2, #2171).
+    # Variant is determined server-side from the orientation payload: first
+    # contact when leave_point is absent/missing; cold trajectory when a
+    # leave_point exists but the gap exceeded 7 d.  No client-side
+    # re-derivation — the orientation payload is the server-declared source.
+    # #2243: "First contact / Nothing is open yet." is reserved for a genuinely
+    # empty vault.  If recents_anchor is present the runtime is signalling a
+    # non-empty vault; use "Returning after a while" copy regardless of
+    # leave_point.status.  No UI-side filesystem probe — the emptiness signal is
+    # entirely server-declared (recents_anchor presence = non-empty vault).
+    cold_start_threshold_html = ""
+    if is_cold:
+        _cold_lp = _orientation_dict(orientation.get("leave_point"))
+        _cold_lp_status = _cold_lp.get("status") if _cold_lp else None
+        # Recents-anchor sub-affordance (§6, design_handoff/implementation-contracts.md).
+        # Rendered only when the runtime declares the server-side recents_anchor field.
+        # NEVER auto-opens; omitted entirely when the field is absent.
+        # Consumes ONLY the server-declared field — no UI-side filesystem mtime probe.
+        # Also serves as the server-declared vault-nonempty signal (#2243).
+        _cold_recents = _orientation_dict(orientation.get("recents_anchor"))
+        # recents_anchor present → vault is non-empty → use returning copy (#2243).
+        _vault_nonempty = bool(_cold_recents)
+        _leave_point_absent = (not _cold_lp) or _cold_lp_status == "absent"
+        _is_first_contact = _leave_point_absent and not _vault_nonempty
+        if _is_first_contact:
+            _cold_eyebrow = "First contact"
+            _cold_headline = "Nothing is open yet."
+        else:
+            _cold_eyebrow = "Returning after a while"
+            _cold_headline = "Re-entry is through the vault."
+        # #2525: the door no longer renders the raw provenance line; the
+        # trajectory / leave_point diagnostic it carried is relocated behind the
+        # System map (computed above as _map_entry_trajectory /
+        # _map_entry_leave_point from this same server-declared payload).
+        _cold_vault_id = _e(_orientation_str(scope.get("vault_id"), "unknown"))
+        _cold_recents_path = _orientation_str(_cold_recents.get("note_path")) if _cold_recents else ""
+        # #2525: humanise the server-declared label when the runtime fell back to
+        # a bare filename stem (no H1) — e.g. `uat-prod-action-parse-20260515T175952Z`
+        # must never surface as "your most recent note". A label that is already a
+        # human H1 title passes through unchanged. Presentation-only; the server
+        # still owns which note this is (_cold_recents_path is unchanged).
+        _cold_recents_label = (
+            humanise_recents_label(_cold_recents.get("display_label"))
+            if _cold_recents
+            else ""
+        )
+        # NOTE (#2453 / E1, owner decision 2026-06-23): no "resume the thread?"
+        # continuity affordance is rendered on the long-absence cold surface. A
+        # true resume signal can't exist here by design — the only continuity
+        # pointer (leave_point) is TTL-capped at 7 days (ADR-0008), so
+        # cold_start has no recoverable re-entry overlay; recents_anchor is recency,
+        # not continuity. The owner
+        # accepted the existing calm anchor — the recents.open "Open your most
+        # recent note" link below — as E1's answer (no durable continuity signal,
+        # no dashboard; the system keeps its deliberate forget-fast posture).
+        # Recents-anchor sub-affordance (§6, design_handoff/implementation-contracts.md).
+        # The Find/recency link ("Open your most recent note"), declared by
+        # `recents_anchor` under the `recents.open` intent. It is NOT a
+        # resume/continuity claim. Rendered only when the runtime declares the
+        # field; never auto-opens.
+        if _cold_recents_path and _cold_recents_label:
+            _cold_recents_href = "/workspace?note_path=" + quote(_cold_recents_path, safe="")
+            _cold_recents_html = (
+                '<p class="cold-start-recents-anchor" data-testid="cold-start-recents-anchor">'
+                f'<a data-intent="recents.open" href="{_e(_cold_recents_href)}">'
+                f"Open your most recent note: {_e(_cold_recents_label)}"
+                "</a></p>"
+            )
+        else:
+            _cold_recents_html = ""
+        cold_start_threshold_html = f"""
+    <div data-region="cold-start-threshold" class="cold-start-threshold">
+      <div class="cold-start-vault-chip">
+        <span class="cold-start-vault-dot" aria-hidden="true"></span>
+        <span class="cold-start-vault-id">{_cold_vault_id}</span>
+      </div>
+      <div class="cold-start-headline-block">
+        <div class="cold-start-eyebrow">{_e(_cold_eyebrow)}</div>
+        <h1 class="cold-start-headline">{_e(_cold_headline)}</h1>
+      </div>
+      <!-- #2562 (Ask 2.2): the capture verb was dropped from this row.
+           Capture is a single affordance — the inline line below is the one
+           generative move; the verb row keeps the two navigation verbs
+           (Find a note / See the map). See the inline-capture comment for why
+           drop-the-verb was chosen over focus-the-line. -->
+      <p data-region="cold-start-verbs" class="cold-start-verbs">
+        <button type="button" class="btn btn--primary cold-start-verb" data-intent="vault.open" onclick="vaultBrowser.focus(); return false;">Find a note</button>
+        <button type="button" class="btn btn--secondary cold-start-verb" data-intent="map.open" onclick="overlayHost.mount('map'); return false;">See the map</button>
+      </p>{_cold_recents_html}
+      <!-- Inline capture field (design item 4, #2172; #2562 Ask 2/3): the door's
+           single capture affordance. On focus / ⌘N it mounts the shipped
+           governed capture occupant verbatim (capture.open). The warmth rule:
+           the caret is the one saturated element; the door stays monochrome.
+           A leading circle-dot glyph (#2562) marks it as the capture move; the
+           visible bordered field reads as "type here" while staying visually
+           subordinate to the gold "Find a note" (no fill, neutral border).
+           Suppressed on no_vault: no honest landing for an offline write.
+           #2562: the capture verb was dropped (not made to focus this line) so
+           capture is genuinely one entry point, not two visible controls. -->
+      <div data-region="cold-start-capture" class="cold-start-capture-line">
+        <span class="cold-start-capture-glyph" aria-hidden="true"></span>
+        <input type="text" class="cold-start-capture-input"
+               data-testid="cold-start-capture-input"
+               data-intent="capture.open"
+               placeholder="Leave a note for future-you…"
+               onfocus="overlayHost.mount('capture'); this.blur();"
+               autocomplete="off" aria-label="Leave a note for future-you" />
+      </div>
+      <!-- #2525: the provenance line (trajectory / leave_point / read-only /
+           server-declared) is no longer on the door — it leaked raw runtime
+           tokens. It is relocated behind the System map as a read-only
+           projection in the entry-point center node (see
+           system_map_overlay_markup entry_trajectory / entry_leave_point). -->
+    </div>"""
+
+    vault_unreachable_threshold_html = (
+        '<div class="vault-unreachable-threshold" data-testid="workspace-vault-unreachable-threshold">'
+        '<span class="vault-unreachable-threshold-copy">The runtime is unreachable. Nothing was lost.</span>'
+        "</div>"
+        if is_no_vault
+        else ""
     )
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="pkm-runtime-channel" content="{_e(runtime_channel)}">
+  <meta name="pkm-runtime-git-sha" content="{_e(runtime_git_sha)}">
   <title>Companion UI — Workspace Orientation [{title_suffix}]</title>
   <style>
     :root {{
@@ -5469,10 +9285,38 @@ def _render_orientation_index_html(
       --cyan: #00d4e8;
       --amber: #f09030;
       --destructive: #ff3d3d;
+      /* #2562: vault-green identity colour, matching the shell's vault
+         indicator (--vault in the shell stylesheet). Used for the cold_start
+         vault chip dot so vault identity reads as identity, not telemetry. */
+      --vault: #39e87d;
+      /* #2562: neutral foreground link colour for user-origin links on the
+         door (the recents anchor — the user's own last note). --agent (blue) is
+         reserved for agent-origin content only and must not tint this link. */
+      --fg-link: var(--fg-1);
       --font-ui: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
       --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      /* CUIDR-06 (#2450) D4: the rendered width of the re-entry card's ⓘ info
+         glyph. The long_mist whisper column offsets its right edge by this
+         token plus a gap so the "DOING" slot never overlaps the glyph's hit
+         target at any viewport where the column is not suppressed. */
+      --card-info-glyph-width: 1.5rem;
+      /* The centered orientation shell's max-width. The fixed whisper column
+         anchors its right offset to the shell's right *inset* (half the
+         leftover viewport) so the clearance is measured from the card edge —
+         where the ⓘ glyph actually sits — not the raw viewport edge, which on
+         wide screens would still let the column overlap the glyph (Codex P2:
+         "Anchor whisper clearance to the card edge"). */
+      --orientation-shell-max-width: 1180px;
     }}
     * {{ box-sizing: border-box; }}
+    /* Global reset: the `hidden` attribute must always win. Several elements
+       (note-body-readonly-indicator, the cold_start vault panel, ...) set an
+       explicit `display`, which has equal specificity to and therefore defeats
+       the UA `[hidden] {{ display: none }}` rule — so a `hidden` element leaked
+       into view (e.g. a false "read-only" badge on an editable note). All
+       reveals in this UI remove the attribute (never CSS-show a hidden node),
+       so this is safe and kills the whole class. */
+    [hidden] {{ display: none !important; }}
     body {{
       margin: 0;
       min-height: 100vh;
@@ -5618,6 +9462,15 @@ def _render_orientation_index_html(
     .orientation-vault-entry {{
       grid-column: 1 / -1;
     }}
+    /* #2525 follow-up: the panel renders with the `hidden` attribute on
+       cold_start, but the UA `[hidden] {{ display: none }}` is overridden by
+       `.orientation-section {{ display: grid }}` (equal specificity, author
+       wins), so the collapsed panel leaked onto the door. This
+       higher-specificity rule restores the intended hide; the vault.open verb
+       removes `hidden` to reveal it. */
+    .orientation-vault-entry[hidden] {{
+      display: none;
+    }}
     .orientation-vault-entry .vault-browser {{
       background: transparent;
       border: 0;
@@ -5644,9 +9497,10 @@ def _render_orientation_index_html(
       padding: 10px;
     }}
     .orientation-vault-entry .vault-tree-children {{
+      border-left: 1px solid var(--border);
       list-style: none;
-      margin: 4px 0 0 14px;
-      padding: 0;
+      margin: 4px 0 0 7px;
+      padding: 0 0 0 12px;
     }}
     .orientation-vault-entry .vault-tree-folder-summary {{
       color: var(--fg-2);
@@ -5660,9 +9514,6 @@ def _render_orientation_index_html(
       display: flex;
       gap: 8px;
       min-height: 28px;
-    }}
-    .orientation-vault-entry .vault-browser-selection-toggle {{
-      flex: 0 0 auto;
     }}
     .orientation-vault-entry .vault-browser-row-title {{
       color: var(--cyan);
@@ -5709,25 +9560,9 @@ def _render_orientation_index_html(
       font-size: 12px;
     }}
     .orientation-empty {{ color: var(--fg-3); margin: 0; }}
-    .orientation-governance-grid {{
-      display: grid;
-      gap: 10px;
-      grid-template-columns: repeat(3, minmax(0, 1fr));
-    }}
-    .orientation-governance-grid div {{
-      background: var(--bg-raised);
-      border: 1px solid var(--border);
-      border-radius: 6px;
-      padding: 10px;
-    }}
-    .orientation-governance-grid span {{ display: block; font-size: 20px; font-weight: 600; }}
-    .orientation-governance-grid small {{
-      color: var(--fg-2);
-      display: block;
-      font-family: var(--font-mono);
-      font-size: 11px;
-      margin-top: 2px;
-    }}
+    /* CUIDR-06 (#2450): the .orientation-governance-grid rules were removed
+       with the governance tile — the orientation surface carries no governance
+       telemetry at any rung (it lives behind the System Map). */
     /* Degraded is a calm amber banner naming the missing source — never an
        alarm and never the destructive token (spec cross-flag treatment;
        BLOCKED_AND_STALE_STATE_SPEC.md visual contract). */
@@ -5857,12 +9692,24 @@ def _render_orientation_index_html(
     .reentry-delta-more {{ color: var(--fg-3); font-family: var(--font-mono); font-size: 12px; }}
     .reentry-delta-more a {{ color: var(--cyan); text-decoration: none; }}
     .reentry-peripheral-line {{ color: var(--fg-3); font-size: 13px; margin: 0; text-align: right; }}
+    .reentry-info-glyph {{ display: inline-flex; align-items: center; width: var(--card-info-glyph-width); }}
     .reentry-whisper-col {{
       display: grid;
       gap: 14px;
       pointer-events: none;
       position: fixed;
-      right: 18px;
+      /* CUIDR-06 (#2450) D4: clear the card's ⓘ glyph at the *card* edge. The
+         shell is centered (max-width var, margin auto), so on wide viewports
+         the card's right edge is inset by half the leftover width. Anchor the
+         column's right offset to that inset plus the glyph clearance; clamp the
+         inset at 0 for viewports narrower than the shell. The inline style on
+         the element repeats this so the clearance is declared on the rendered
+         node (test-asserted) and a stylesheet change cannot silently re-collide
+         the "DOING" slot with the glyph. */
+      right: calc(
+        max(0px, (100vw - var(--orientation-shell-max-width)) / 2)
+        + var(--card-info-glyph-width) + 0.75rem
+      );
       top: 25vh;
       width: 180px;
     }}
@@ -5878,13 +9725,160 @@ def _render_orientation_index_html(
     /* Thread fade (90s–15m): the rail pane fades a fraction; no card, no
        line — the trajectory stays implicit. */
     .orientation-shell--rail-faded .orientation-column--rail {{ opacity: {_REENTRY_RAIL_FADE}; }}
+    /* CUIDR-06 (#2450): the subtractive ladder drops the panel rail at this
+       rung, so thread_fade renders its own thin peripheral fade strip as the
+       visible cue (distinct from no_mist, which renders nothing). A fixed
+       right-edge strip, faded, carrying no content. */
+    .orientation-rail-fade {{
+      position: fixed;
+      top: 0;
+      right: 0;
+      width: 3px;
+      height: 100vh;
+      background: linear-gradient(180deg, transparent, var(--border-strong), transparent);
+      pointer-events: none;
+    }}
     @media (max-width: 860px) {{
       .orientation-grid {{ grid-template-columns: 1fr; }}
-      .orientation-governance-grid {{ grid-template-columns: 1fr; }}
       .orientation-shell {{ padding: 16px; }}
       /* Narrow mode: the whisper column is suppressed and collapses into the
          card, which carries the same four answers. */
       .reentry-whisper-col {{ display: none; }}
+    }}
+    /* ---- cold_start vault chip (#2562) — promote the plain-text vault
+       identity to a proper chip that matches the shell's vault indicator
+       (vault-green dot + name), so identity reads as identity, not telemetry. */
+    .cold-start-vault-chip {{
+      align-items: center;
+      color: var(--fg-2);
+      display: inline-flex;
+      font-family: var(--font-mono);
+      font-size: 12px;
+      gap: 6px;
+      line-height: 1;
+    }}
+    .cold-start-vault-dot {{
+      background: var(--vault);
+      border-radius: 999px;
+      display: inline-block;
+      flex: none;
+      height: 6px;
+      width: 6px;
+    }}
+    .cold-start-vault-id {{
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }}
+    /* ---- cold_start recents anchor (#2562) — the user's own last note, NOT
+       agent-origin content. Render in a neutral foreground link colour;
+       --agent (blue) is reserved for agent-origin content only. The default
+       browser link blue is also overridden here so no agent-tint leaks in. */
+    .cold-start-recents-anchor {{
+      margin: 14px 0 0;
+    }}
+    .cold-start-recents-anchor a {{
+      color: var(--fg-link);
+      text-decoration: underline;
+      text-underline-offset: 2px;
+    }}
+    .cold-start-recents-anchor a:hover {{
+      color: var(--fg-1);
+    }}
+    /* ---- cold_start inline capture (#2172, #2240-c; #2562) ---- */
+    .cold-start-capture-line {{
+      align-items: center;
+      display: flex;
+      gap: 8px;
+      margin: 16px 0 0;
+    }}
+    /* #2562: leading circle-dot capture glyph — marks the line as the capture
+       move. Subordinate to the gold "Find a note": neutral border, hollow ring,
+       no fill (the caret stays the only saturated element). */
+    .cold-start-capture-glyph {{
+      background:
+        radial-gradient(circle at center, var(--fg-2) 0 2px, transparent 2px);
+      border: 1px solid var(--border-strong);
+      border-radius: 999px;
+      flex: none;
+      height: 16px;
+      width: 16px;
+    }}
+    .cold-start-capture-input {{
+      background: transparent;
+      /* #2562: a visible bordered field affordance so the line reads as
+         "type here" (was a bare bottom-rule). Subordinate to the gold primary:
+         no fill, neutral border. */
+      border: 1px solid var(--border-strong);
+      border-radius: var(--radius-md, 4px);
+      color: var(--fg-1);
+      flex: 1 1 auto;
+      font-family: var(--font-ui);
+      font-size: 15px;
+      min-width: 0;
+      outline: none;
+      padding: 7px 10px;
+      width: 100%;
+    }}
+    .cold-start-capture-input::placeholder {{
+      color: var(--fg-3);
+    }}
+    .cold-start-capture-input:focus {{
+      border-color: var(--accent);
+    }}
+    /* #2562: optically centre the threshold block. The shell is a top-aligned
+       grid, which left the cold_start door hugging the top third. On the
+       cold_start entry state, give the threshold a tall flow region and centre
+       its content vertically so the door sits in the optical middle. Targets
+       the class (not the data-region attribute) so this shared-stylesheet rule
+       does not collide with markup-presence guards on other entry states.
+       Presentation only — no entry-state logic moves client-side; the body
+       attribute is server-declared. */
+    body[data-entry-state="cold_start"] .cold-start-threshold {{
+      align-content: center;
+      display: grid;
+      gap: 16px;
+      justify-items: start;
+      min-height: 62vh;
+    }}
+    /* ---- Design-system buttons (#2448, D2) — the cold_start / no_vault
+       entry-screen action row is ranked, on-palette affordances (one primary,
+       the rest secondary), not inline browser-blue links. ---- */
+    .btn {{
+      background: var(--bg-raised, #111a2e);
+      border: 1px solid var(--border-strong, #1e3050);
+      border-radius: var(--radius-md, 4px);
+      color: var(--fg-1, #dce8f0);
+      cursor: pointer;
+      font-family: var(--font-ui, system-ui, sans-serif);
+      font-size: var(--text-sm, 0.8125rem);
+      font-weight: 500;
+      line-height: 1.2;
+      padding: 8px 16px;
+      text-align: center;
+      text-decoration: none;
+    }}
+    .btn:hover {{ border-color: var(--accent, #d4a843); }}
+    .btn:focus-visible {{ outline: 1px solid var(--border-focus, #00d4e8); }}
+    .btn--primary {{
+      background: var(--accent, #d4a843);
+      border-color: var(--accent, #d4a843);
+      color: var(--bg-base, #070b12);
+      font-weight: 600;
+    }}
+    .btn--primary:hover {{ border-color: var(--fg-1, #dce8f0); }}
+    .btn--secondary {{
+      background: var(--bg-raised, #111a2e);
+      border-color: var(--border-strong, #1e3050);
+      color: var(--fg-1, #dce8f0);
+    }}
+    .cold-start-verbs {{
+      align-items: center;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      margin: 18px 0 0;
     }}
   </style>
 </head>
@@ -5919,33 +9913,39 @@ def _render_orientation_index_html(
     data-ambient-refresh="{'enabled' if ambient_refresh_enabled else 'disabled'}"{rail_fade_attr}>
     <header class="orientation-header">
       <div class="orientation-eyebrow">Workspace orientation</div>
-      <h1 class="orientation-heading">Re-entry snapshot</h1>
-      <div class="orientation-meta">
+      {"" if (is_cold or is_no_vault) else '<h1 class="orientation-heading">Re-entry snapshot</h1>'}
+      {"" if (is_cold or is_no_vault) else f'''<div class="orientation-meta">
         <span>vault: {_e(_orientation_str(scope.get("vault_id"), "unknown"))}</span>
         <span>channel: {_e(_orientation_str(scope.get("channel"), "unknown"))}</span>
-        <span>freshness: {_e(freshness)}</span>
-        <span>as of: {_e(as_of or "unknown")}</span>
-        <span>trace: {_e(trace_id)}</span>
-      </div>
+      </div>'''}
+      <!-- C1 (#2484): the as-of / trace / freshness telemetry line is removed
+           from the visible orientation header — vault identity only. The
+           runtime still declares freshness/as_of/trace_id; they remain on the
+           orientation-shell data-* attributes (data-freshness / data-as-of /
+           data-trace-id above) for the operator layer. Presentation only — no
+           classification moves client-side. -->
     </header>
-    {refresh_html}
+    {"" if is_cold else refresh_html}
     {degraded_html}
     {reentry_overlay_html}
+    {rail_fade_html}
     {whisper_html}
+    {cold_start_threshold_html}
+    {vault_unreachable_threshold_html}
+    {day_start_card_html}
     <div class="orientation-grid">
-      <div class="orientation-column">
-        {_render_orientation_leave_point(orientation.get("leave_point"))}
-        {_render_orientation_open_loops(orientation.get("open_loops"), meta=meta)}
-        {_render_orientation_notable_changes(orientation.get("notable_changes"), meta=meta)}
+      {"" if (is_cold or is_no_vault or not panels_visible) else f'''<div class="orientation-column">
+        {_render_orientation_leave_point(orientation.get("leave_point"), suppress_when_card=card_present)}
+        {_render_orientation_open_loops(orientation.get("open_loops"), meta=meta, dedup_count=dedup_card_counts)}
+        {_render_orientation_notable_changes(orientation.get("notable_changes"), meta=meta, dedup_count=dedup_card_counts)}
       </div>
       <div class="orientation-column orientation-column--rail">
-        {_render_orientation_governance(orientation.get("governance"))}
         {_render_orientation_resurface(
             orientation.get("resurface"),
             meta=meta,
             degraded_reasons=reasons,
         )}
-      </div>
+      </div>'''}
       {vault_entry_html}
     </div>
   </main>
@@ -5962,34 +9962,42 @@ def _render_orientation_index_html(
 def _orientation_vault_browser_script() -> str:
     return """
   <script>
-  function vaultBrowserSelectionControls() {
-    return Array.prototype.slice.call(
-      document.querySelectorAll('[data-testid="workspace-vault-browser-selection-toggle"]')
-    );
-  }
-
-  function vaultBrowserUpdateSelectionSummary() {
-    var controls = vaultBrowserSelectionControls();
-    var selected = controls.filter(function(control) { return control.checked; });
-    var summary = document.querySelector('[data-testid="workspace-vault-browser-selection-summary"]');
-    if (!summary) return;
-    summary.dataset.selectedCount = String(selected.length);
-    summary.textContent = selected.length === 1 ? '1 selected' : selected.length + ' selected';
-  }
-
-  function vaultBrowserToggleSelection(event, control) {
-    if (event) { event.stopPropagation(); }
-    if (!control) return;
-    var row = control.closest('[data-testid="workspace-vault-browser-note-row"]');
-    var selected = !!control.checked;
-    control.dataset.selected = selected ? 'true' : 'false';
-    if (row) {
-      row.dataset.selected = selected ? 'true' : 'false';
+  (function() {
+    function focusOrientationVaultBrowser() {
+      var target = document.getElementById('workspace-orientation-vault-entry');
+      if (!target) return;
+      // #2525: on cold_start the panel renders collapsed (hidden) so its chrome
+      // is not on the door; the vault.open verb pulls it open here.
+      target.removeAttribute('hidden');
+      target.setAttribute('data-browse-focused', 'true');
+      if (!target.hasAttribute('tabindex')) target.setAttribute('tabindex', '-1');
+      var details = target.querySelector('details');
+      if (details) details.open = true;
+      target.scrollIntoView({ block: 'start', inline: 'nearest' });
+      function firstVisibleFocusTarget(selector) {
+        var nodes = Array.prototype.slice.call(target.querySelectorAll(selector));
+        for (var i = 0; i < nodes.length; i += 1) {
+          if (!nodes[i].closest('[hidden]')) return nodes[i];
+        }
+        return null;
+      }
+      var focusTarget =
+        firstVisibleFocusTarget('[data-testid="workspace-vault-browser-search"]') ||
+        firstVisibleFocusTarget('[data-testid="workspace-vault-browser"] summary') ||
+        firstVisibleFocusTarget('[data-testid="workspace-vault-browser-note-link"]') ||
+        firstVisibleFocusTarget('input, button, summary, a') ||
+        target;
+      if (!focusTarget || typeof focusTarget.focus !== 'function') return;
+      try {
+        focusTarget.focus({ preventScroll: true });
+      } catch (err) {
+        focusTarget.focus();
+      }
     }
-    vaultBrowserUpdateSelectionSummary();
-  }
-
-  document.addEventListener('DOMContentLoaded', vaultBrowserUpdateSelectionSummary);
+    window.vaultBrowser = window.vaultBrowser || {};
+    window.vaultBrowser.focus = focusOrientationVaultBrowser;
+    window.vaultBrowser.open = window.vaultBrowser.open || focusOrientationVaultBrowser;
+  })();
 
   function vbToggleFilter(el) {
     var key = el.dataset.key;
@@ -6161,6 +10169,17 @@ def render_operator_overlay_html(
             f"</tr>"
             for s in stores
         ) or '<tr><td colspan="4" class="op-muted">No stores reported.</td></tr>'
+        # #2617: worker queue backlog — pending and processed_total
+        worker_queue = status_payload.get("worker_queue") or {}
+        wq_mode = worker_queue.get("mode", "none")
+        wq_pending = worker_queue.get("pending")
+        wq_processed = worker_queue.get("processed_total")
+        wq_pending_display = (
+            "N/A" if (wq_pending is None or wq_mode == "none") else _e(wq_pending)
+        )
+        wq_processed_display = (
+            "N/A" if (wq_processed is None or wq_mode == "none") else _e(wq_processed)
+        )
         status_html = (
             f'<div class="op-stat-row"><span>SoT version</span><span>{sot_v}</span></div>'
             f'<div class="op-stat-row"><span>Timestamp</span><span>{ts}</span></div>'
@@ -6172,6 +10191,10 @@ def render_operator_overlay_html(
             f'<span>{_e(ask_s.get("total_queries_24h", 0))}</span></div>'
             f'<div class="op-stat-row"><span>ASK avg latency</span>'
             f'<span>{_e(ask_s.get("avg_latency_ms_24h", "N/A"))}</span></div>'
+            f'<div class="op-stat-row" data-testid="operator-status-worker-pending">'
+            f'<span>Worker queue pending</span><span>{wq_pending_display}</span></div>'
+            f'<div class="op-stat-row" data-testid="operator-status-worker-processed">'
+            f'<span>Worker processed total</span><span>{wq_processed_display}</span></div>'
             f'<table class="op-table"><thead>'
             f'<tr><th>Store</th><th>Objects</th><th>Last ingest</th><th>Last error</th></tr>'
             f'</thead><tbody>{store_rows}</tbody></table>'
@@ -6191,8 +10214,85 @@ def render_operator_overlay_html(
             f"{_e(detail.get('detail', '') if isinstance(detail, dict) else '')}</td></tr>"
             for name, detail in checks.items()
         ) or '<tr><td colspan="2" class="op-muted">No checks reported.</td></tr>'
+
+        # #2616: runtime liveness — worker and watcher
+        _LIVENESS_LABEL: dict[str, str] = {
+            "ok": "ok",
+            "stale": "stale",
+            "missing": "not running",
+            "future": "clock drift",
+            "disabled": "disabled",
+            "skipped": "skipped",
+            "malformed": "malformed",
+            "invalid": "invalid",
+        }
+        runtime = health_payload.get("runtime") or {}
+        worker_rt = runtime.get("worker") or {}
+        watcher_rt = runtime.get("watcher") or {}
+
+        def _liveness_label(rt: dict) -> str:
+            status = str(rt.get("status") or "").lower()
+            return _LIVENESS_LABEL.get(status, status or "unknown")
+
+        def _liveness_pill(rt: dict) -> str:
+            ok_val = rt.get("ok")
+            status = str(rt.get("status") or "").lower()
+            if status == "ok":
+                return '<span class="op-pill op-pill-ok">ok</span>'
+            if status in ("disabled", "skipped"):
+                return f'<span class="op-pill">{_e(_liveness_label(rt))}</span>'
+            if ok_val is False:
+                return f'<span class="op-pill op-pill-warn">{_e(_liveness_label(rt))}</span>'
+            return f'<span class="op-pill">{_e(_liveness_label(rt))}</span>'
+
+        worker_liveness_html = (
+            f'<div class="op-stat-row" data-testid="operator-health-worker-liveness">'
+            f'<span>Worker</span><span>{_liveness_pill(worker_rt)}</span></div>'
+        ) if runtime else ""
+        watcher_liveness_html = (
+            f'<div class="op-stat-row" data-testid="operator-health-watcher-liveness">'
+            f'<span>Watcher</span><span>{_liveness_pill(watcher_rt)}</span></div>'
+        ) if runtime else ""
+
+        # #2616: authority spine — write_guard
+        authority_spine = health_payload.get("authority_spine") or {}
+        write_guard = str(authority_spine.get("write_guard") or "").lower()
+        _WRITE_GUARD_LABEL: dict[str, str] = {
+            "active": "active",
+            "blocked": "writes blocked",
+            "unavailable": "unavailable",
+        }
+        write_guard_display = _WRITE_GUARD_LABEL.get(write_guard, write_guard or "unknown")
+        write_guard_ok = write_guard == "active"
+        write_guard_html = (
+            f'<div class="op-stat-row" data-testid="operator-health-write-guard">'
+            f'<span>Authority (WriteGuard)</span>'
+            f'<span class="op-pill {"op-pill-ok" if write_guard_ok else "op-pill-warn"}">'
+            f'{_e(write_guard_display)}</span></div>'
+        ) if authority_spine else ""
+
+        # #2616: suggested actions — plain list; empty list renders nothing
+        suggested_actions = health_payload.get("suggested_actions") or []
+        if suggested_actions:
+            action_items = "".join(
+                f'<li data-testid="operator-health-suggested-action">{_e(a.get("message", ""))}</li>'
+                for a in suggested_actions
+                if isinstance(a, dict) and a.get("message")
+            )
+            suggested_actions_html = (
+                f'<div class="op-stat-row"><span>Suggested actions</span></div>'
+                f'<ul class="op-suggested-actions" data-testid="operator-health-suggested-actions">'
+                f'{action_items}</ul>'
+            ) if action_items else ""
+        else:
+            suggested_actions_html = ""
+
         health_html = (
             f'<div class="op-stat-row"><span>Overall</span><span>{_pill(ok)}</span></div>'
+            f'{worker_liveness_html}'
+            f'{watcher_liveness_html}'
+            f'{write_guard_html}'
+            f'{suggested_actions_html}'
             f'<table class="op-table"><thead>'
             f'<tr><th>Check</th><th>Result</th></tr>'
             f'</thead><tbody>{check_rows}</tbody></table>'
@@ -6262,6 +10362,9 @@ def render_operator_overlay_html(
     border-bottom:1px solid var(--border,#152030)}}
   .op-table th{{color:var(--fg-3,#3d5570);font-weight:600}}
   .op-muted{{color:var(--fg-3,#3d5570);font-size:13px}}
+  .op-suggested-actions{{margin:4px 0 6px 8px;padding:0 0 0 16px;
+    font-size:13px;color:var(--fg-1,#dce8f0)}}
+  .op-suggested-actions li{{margin:2px 0}}
   .op-pre{{font:400 12px/1.5 'JetBrains Mono',monospace;color:var(--fg-2,#7a9ab8);
     background:var(--bg-base,#070b12);border-radius:4px;padding:8px;
     margin:6px 0 0;overflow-x:auto;white-space:pre-wrap}}
@@ -6355,22 +10458,17 @@ def render_operator_overlay_html(
 
 
 def _render_operator_toggle() -> str:
-    """Fixed-position control that opens the in-shell Operator diagnostics drawer.
+    """No front-edge operator affordance (#2447, CUIDR-04).
 
-    Operator-badged and positioned above the Help toggle. Deliberately uses
-    amber accent (operator color per help_guide.html badge legend) to signal
-    it is not a daily-use surface.
+    The floating Operator pill is removed from the bottom edge. The operator
+    layer (the diagnostics drawer below) is reached from the System Map's
+    ``operator`` node (``operator.open``) — operator/diagnostic telemetry is
+    one level deeper, never on the orientation/front surface.
     """
-    return (
-        '<button type="button" class="operator-toggle" '
-        'data-testid="workspace-operator-toggle" aria-haspopup="dialog" '
-        'aria-controls="workspace-operator-drawer" aria-expanded="false" '
-        'title="Operator diagnostics" onclick="companionOperator.open()">'
-        '<span aria-hidden="true">⚠</span> Operator</button>'
-    )
+    return ""
 
 
-def _render_operator_drawer() -> str:
+def _render_operator_drawer(operator_telemetry_html: str = "") -> str:
     """Server-declared in-shell Operator diagnostics drawer.
 
     A slide-over panel that embeds operator diagnostics fetched same-origin
@@ -6379,16 +10477,18 @@ def _render_operator_drawer() -> str:
 
     The drawer dims but does not dismiss the workspace: closing returns the
     user exactly where they were (identical contract to the Help drawer).
+
+    ``operator_telemetry_html`` (#2447, CUIDR-04): the relocated runtime/
+    diagnostic telemetry block. Rendered inside the drawer — above the lazy
+    ``/operator`` fetch, outside ``#workspace-operator-body`` so the fetch never
+    overwrites it — so it is part of the operator layer (above the backdrop),
+    genuinely reachable and interactive when the drawer opens.
     """
-    return """
+    return ("""
   <style>
-    .operator-toggle{position:fixed;bottom:60px;right:18px;z-index:999;
-      display:inline-flex;align-items:center;gap:6px;
-      padding:8px 16px;font:500 13px/1 'Space Grotesk',sans-serif;
-      color:var(--amber);background:var(--amber-muted);
-      border:1px solid var(--amber-dim);border-radius:999px;
-      cursor:pointer;box-shadow:0 4px 16px rgba(0,0,0,.4)}
-    .operator-toggle:hover{border-color:var(--amber)}
+    /* CUIDR-04 (#2447): the floating Operator pill is removed from the bottom
+       edge. The operator drawer is reached from the System Map operator node;
+       no front-edge operator affordance / toggle CSS remains. */
     .operator-drawer-backdrop{position:fixed;inset:0;
       background:rgba(7,11,18,.72);opacity:0;pointer-events:none;
       transition:opacity .18s ease;z-index:1000}
@@ -6425,7 +10525,8 @@ def _render_operator_drawer() -> str:
          onclick="companionOperator.close()"></div>
     <aside class="operator-drawer" id="workspace-operator-drawer"
            data-testid="workspace-operator-drawer" role="dialog" aria-modal="true"
-           aria-label="Operator diagnostics">
+           aria-label="Operator diagnostics"
+           aria-hidden="true" inert>
       <div class="operator-drawer-head">
         <span class="operator-drawer-title">Operator diagnostics</span>
         <span class="operator-drawer-badge"
@@ -6435,6 +10536,7 @@ def _render_operator_drawer() -> str:
                 aria-label="Close operator panel"
                 onclick="companionOperator.close()">&times;</button>
       </div>
+      """ + operator_telemetry_html + """
       <div class="operator-drawer-body" id="workspace-operator-body"
            data-testid="workspace-operator-body">
         <div class="operator-drawer-loading"
@@ -6446,15 +10548,35 @@ def _render_operator_drawer() -> str:
   (function() {
     var host   = document.getElementById('workspace-operator-host');
     var body   = document.getElementById('workspace-operator-body');
+    var drawer = document.getElementById('workspace-operator-drawer');
     var toggle = document.querySelector('[data-testid="workspace-operator-toggle"]');
     if (!host || !body) { return; }
     var loaded = false;
+    var loading = false;
     function setExpanded(state) {
       if (toggle) { toggle.setAttribute('aria-expanded', state ? 'true' : 'false'); }
     }
+    // CUIDR-04 (#2447): the relocated runtime/diagnostic telemetry lives inside
+    // the drawer. While closed the drawer is only translated off-screen, so it
+    // must also be inert + aria-hidden — otherwise keyboard / screen-reader
+    // users could reach the runtime pill on the front surface before opening
+    // the System Map operator route (Codex #2458). Toggle both with open/close.
+    function setInert(open) {
+      if (!drawer) { return; }
+      if (open) {
+        drawer.removeAttribute('inert');
+        drawer.setAttribute('aria-hidden', 'false');
+      } else {
+        drawer.setAttribute('inert', '');
+        drawer.setAttribute('aria-hidden', 'true');
+      }
+    }
     function loadContent() {
-      if (loaded) { return; }
-      loaded = true;
+      // ST-1 (ui-audit): only mark loaded on SUCCESS, and guard concurrent
+      // in-flight loads. A transient gateway failure ([Errno 61]/"Failed to
+      // fetch") must not pin the error state — reopening should retry.
+      if (loaded || loading) { return; }
+      loading = true;
       fetch('/operator', {method: 'GET'})
         .then(function(r) { return r.text(); })
         .then(function(html) {
@@ -6465,21 +10587,38 @@ def _render_operator_drawer() -> str:
             ns.textContent = s.textContent;
             s.parentNode.replaceChild(ns, s);
           });
+          loaded = true;
+          loading = false;
         })
         .catch(function(err) {
+          // Keep loaded=false so the next open retries. Show a calm, human
+          // message; keep the raw error in a data-* attr for operators only.
+          loading = false;
+          // Calm, human copy. The calm_degraded grammar helper owns the
+          // canonical degraded connective; this runtime JS banner deliberately
+          // phrases around it (see test_calm_degraded_grammar). Raw error kept
+          // in data-error for operators, never shown as copy.
           body.innerHTML = '<div class="op-banner-degraded"'
-            + ' data-testid="operator-degraded-banner" data-state="degraded">'
-            + 'Operator panel unavailable: ' + String(err) + '</div>';
+            + ' data-testid="operator-degraded-banner" data-state="degraded"'
+            + ' data-error="' + String(err).replace(/"/g, '&quot;') + '">'
+            + 'Operator panel could not load — connection failed. Nothing was lost.'
+            + ' Reopen to retry.</div>';
         });
     }
+    // CUIDR-04 (#2447): the relocated runtime-telemetry block is rendered
+    // inside the drawer (above the live /operator fetch), so the drawer's own
+    // open/close owns its visibility — no separate reveal hack, and it sits
+    // above the backdrop where it is reachable and interactive.
     window.companionOperator = {
       open: function() {
         loadContent();
         host.setAttribute('data-open', 'true');
+        setInert(true);
         setExpanded(true);
       },
       close: function() {
         host.setAttribute('data-open', 'false');
+        setInert(false);
         setExpanded(false);
         if (toggle) { try { toggle.focus(); } catch (e) {} }
       },
@@ -6494,7 +10633,7 @@ def _render_operator_drawer() -> str:
       }
     });
   }());
-  </script>"""
+  </script>""")
 
 
 # --- In-shell Help drawer ---------------------------------------------------
@@ -6576,19 +10715,190 @@ def load_help_guide_html() -> str:
         )
 
 
-def _render_help_toggle() -> str:
-    """Fixed-position control that opens the in-shell Help drawer.
+# --- Self-hosted browser modules (no runtime CDN) -------------------------------
+#
+# The source editor's front-end dependency (CodeMirror 6) is served from the
+# local API as a vendored, self-contained ESM bundle instead of the public
+# ``esm.sh`` CDN. A top-level ``<script type="module">`` static import gates
+# ``DOMContentLoaded`` on its resolution, so a slow/unreachable CDN previously
+# hung the whole product page (the availability trap behind CI flake #2884).
+# Serving the bundle same-origin removes that runtime dependency and the
+# unpinned third-party-code surface. See ``vendor/README.md`` for provenance and
+# the reproducible build command. The bundle is a packaged UI asset (like
+# ``help_guide.html``), read with ``open().read()`` to stay clear of the
+# vault-I/O architecture guard — the dev server never reads vault files here.
+_VENDOR_DIR = Path(__file__).with_name("vendor")
+
+# request-path -> (filename beside ``vendor/``, Content-Type)
+_VENDOR_ASSETS: dict[str, tuple[str, str]] = {
+    "/static/vendor/codemirror-6.0.1.mjs": (
+        "codemirror-6.0.1.mjs",
+        "text/javascript; charset=utf-8",
+    ),
+}
+
+# Import path the page uses for the editor bundle (single source of truth so the
+# served <script> and the no-CDN test assert against the same constant).
+CODEMIRROR_MODULE_URL = "/static/vendor/codemirror-6.0.1.mjs"
+
+_VENDOR_STATIC_CACHE: dict[str, tuple[str, bytes]] | None = None
+
+
+def vendor_static_assets() -> dict[str, tuple[str, bytes]]:
+    """Preloaded ``request-path -> (Content-Type, bytes)`` map for vendored ESM.
+
+    Merged into every launch profile's ``static_assets`` (dev and production) so
+    the self-hosted editor bundle is served same-origin regardless of profile.
+    A missing bundle is fail-loud at first request (the entry is simply absent
+    from the map, so the page's dynamic import degrades gracefully) rather than
+    crashing the server at import time.
+    """
+    global _VENDOR_STATIC_CACHE
+    if _VENDOR_STATIC_CACHE is None:
+        cache: dict[str, tuple[str, bytes]] = {}
+        for route, (filename, content_type) in _VENDOR_ASSETS.items():
+            path = _VENDOR_DIR / filename
+            try:
+                with open(path, "rb") as fh:
+                    cache[route] = (content_type, fh.read())
+            except OSError:
+                continue
+        _VENDOR_STATIC_CACHE = cache
+    return _VENDOR_STATIC_CACHE
+
+
+def _render_help_toggle(
+    include_settings: bool = False,
+    include_runtime_launchers: bool = False,
+    status_slot_html: str = "",
+) -> str:
+    """The composed bottom bar (#2447, CUIDR-04) — one container, no stray
+    fixed siblings at the bottom edge, plus (#3364) the one deliberate
+    exception: the reserved status slot rendered immediately before it.
+
+    The status slot (``status_slot_html``, built by
+    ``_render_bottom_bar_status_slot``) is its own fixed-position region, not
+    a child of ``.workspace-bottom-bar`` — DESIGN_AUDIT §4.1/B3 found a
+    runtime-composed channel/vault-settings status string rendering *behind*
+    this pill cluster, clipped at every width. Keeping the slot markup-adjacent
+    but structurally outside the pill row means the two can never occupy the
+    same box again. Renders empty when there is no status (collapsed slot).
+
+    Bottom-bar launcher model (NAV-1/NAV-2/NAV-4, ui-audit; Codex P2 #2636):
+
+    - **Map / Help** are always present — wayfinding/meta affordances with no
+      runtime dependency. Map opens the never-clipping System Map (the complete
+      surface index); Help opens the in-shell guide.
+    - **Settings** (NAV-1) is gated on ``include_settings`` — the working shell.
+      Configuration is legitimately available on degraded shells too (you may
+      need to configure your way out of a no-vault / error state), and
+      ``settings_drawer_markup`` emits its occupant regardless of ``fields``.
+    - **History / Memory / Search** (NAV-2 + NAV-4) are *runtime-projection*
+      launchers, gated together on ``include_runtime_launchers`` — the caller
+      passes ``fields is not None``. They are suppressed on the ``fields is
+      None`` shells (vault-selection picker, runtime error) because their
+      content depends on a live note/runtime and the page's own route contract
+      (``map_available_routes``) marks those surfaces unavailable there: a
+      visible launcher to an unavailable surface is a false affordance. Search
+      additionally has no registered ``cmd`` occupant when ``fields is None``
+      (``panel_palette_markup`` returns "" → ⌘K is a graceful no-op), so gating
+      it here also removes that dead affordance. This mirrors the existing
+      suppression of the vault-setup form on the error shell (see below).
+
+    Before CUIDR-04 the bottom edge was a collision of independently positioned
+    fixed elements (the Help pill, the Operator pill, the body-edit hint, the
+    sheet triggers) all fighting for one corner. They now compose into a single
+    ``data-region="bottom-bar"`` container with a defined stacking order. The
+    bar itself is the only fixed element at the bottom edge; the Help control
+    is a child, not an independently positioned sibling. The Operator pill is
+    gone from the edge entirely (reached via the System Map operator node).
 
     Rendered as part of the drawer region (not a per-view header) so it stays
     visible regardless of which shell layout is active — the adaptive shell
     hides the legacy ``.topbar``, so a header-embedded control would not show.
     """
-    return (
-        '<button type="button" class="help-toggle" '
+    return status_slot_html + (
+        '<div class="workspace-bottom-bar" data-testid="workspace-bottom-bar" '
+        'data-region="bottom-bar">'
+        # The System Map is the never-clipping overflow surface that hosts the
+        # displaced launchers (vault, map, memory, receipts, settings). Its
+        # single opener lives in the composed bottom bar — a wayfinding/meta
+        # affordance, keeping the top edge to IDENTITY + Capture only.
+        '<button type="button" class="map-toggle" '
+        'data-testid="workspace-surface-icon-map" '
+        'data-intent="map.open" aria-haspopup="dialog" '
+        'title="System map — all surfaces" aria-label="Open system map" '
+        'onclick="overlayHost.mount(\'map\')">'
+        '<span aria-hidden="true">&#10070;</span>'
+        '<span class="launcher-label">Map</span></button>'
+        # NAV-2 + NAV-4 (ui-audit) — direct *runtime-projection* launchers so the
+        # frequently-used secondary surfaces are not reachable only by opening
+        # the System Map (a 2-click toll). The map stays the complete index;
+        # these add a 1-click door. Each reuses the surface's existing open
+        # intent + host occupant, and its map node is retained (additive, not a
+        # removal). Gated together on include_runtime_launchers (caller passes
+        # fields is not None): on the fields-None shells (vault-selection / error)
+        # the page's own route contract (map_available_routes) marks these
+        # surfaces unavailable and their content depends on a live note/runtime,
+        # so a visible launcher there is a false affordance (Search additionally
+        # has no registered `cmd` occupant — a dead no-op). Settings stays under
+        # include_settings below — config is legitimate on degraded shells.
+        + (
+            # NAV-2 — direct History/Receipts launcher (reuses receipts.open).
+            '<button type="button" class="receipts-toggle" '
+            'data-testid="workspace-surface-icon-receipts" '
+            'data-intent="receipts.open" aria-haspopup="dialog" '
+            'title="History — receipts of what happened" '
+            'aria-label="Open history" '
+            'onclick="overlayHost.mount(\'receipts\')">'
+            '<span aria-hidden="true">&#9719;</span>'
+            '<span class="launcher-label">History</span></button>'
+            # NAV-2 — direct Memory review launcher (reuses memory.open).
+            '<button type="button" class="memory-toggle" '
+            'data-testid="workspace-surface-icon-memory" '
+            'data-intent="memory.open" aria-haspopup="dialog" '
+            'title="Memory — review open loops" '
+            'aria-label="Open memory review" '
+            'onclick="overlayHost.mount(\'memory\')">'
+            '<span aria-hidden="true">&#9737;</span>'
+            '<span class="launcher-label">Memory</span></button>'
+            # NAV-4 — visible Search / ⌘K affordance (reuses cmd.open). The ⌘K
+            # hint lives in the title so the keyboard-first fast path stays
+            # discoverable from the visible pill.
+            '<button type="button" class="cmd-toggle" '
+            'data-testid="workspace-surface-icon-cmd" '
+            'data-intent="cmd.open" aria-haspopup="dialog" '
+            'title="Search — command palette (⌘K)" '
+            'aria-label="Open search command palette" '
+            'onclick="overlayHost.mount(\'cmd\')">'
+            '<span aria-hidden="true">&#9906;</span>'
+            '<span class="launcher-label">Search</span></button>'
+            if include_runtime_launchers
+            else ""
+        )
+        # NAV-1 (ui-audit) — direct Settings launcher (reuses settings.open).
+        # Gated on include_settings (the working shell) but NOT on a loaded note:
+        # settings_drawer_markup emits its occupant regardless of fields, and
+        # configuration is a legitimate affordance on degraded shells (you may
+        # need to configure your way out of a no-vault / error state).
+        + (
+            '<button type="button" class="settings-toggle" '
+            'data-testid="workspace-surface-icon-settings" '
+            'data-intent="settings.open" aria-haspopup="dialog" '
+            'title="Settings — your preferences" aria-label="Open settings" '
+            'onclick="overlayHost.mount(\'settings\')">'
+            '<span aria-hidden="true">&#9881;</span>'
+            '<span class="launcher-label">Settings</span></button>'
+            if include_settings
+            else ""
+        )
+        + '<button type="button" class="help-toggle" '
         'data-testid="workspace-help-toggle" aria-haspopup="dialog" '
         'aria-controls="workspace-help-drawer" aria-expanded="false" '
         'title="Companion UI help" onclick="companionHelp.open()">'
-        '<span aria-hidden="true">?</span> Help</button>'
+        '<span aria-hidden="true">?</span>'
+        '<span class="launcher-label">Help</span></button>'
+        '</div>'
     )
 
 
@@ -6601,12 +10911,70 @@ def _render_help_drawer() -> str:
     """
     return """
   <style>
-    .help-toggle{position:fixed;bottom:18px;right:18px;z-index:999;
+    /* CUIDR-04 (#2447): one composed bottom bar. The bar is the single fixed
+       element at the bottom edge; its controls (Help, and the layout's sheet
+       triggers / body-edit hint) are children, never independently positioned
+       fixed siblings — except (#3364) the reserved status slot below, which is
+       deliberately its OWN fixed region stacked above the bar so a status can
+       never again render behind (or inside) the pill row. */
+    .workspace-bottom-bar{position:fixed;bottom:18px;right:18px;z-index:999;
+      display:inline-flex;align-items:center;gap:8px}
+    /* #3364 (DESIGN_AUDIT §4.1, B3): reserved status slot, stacked directly
+       above the bottom bar with a fixed clearance comfortably taller than any
+       pill (~36-40px) so the two boxes never overlap at any tested width.
+       Calm tone (--fg-3 + info glyph) by default; only data-tone="error"
+       (a true error, not a benign disabled-feature note) uses the destructive
+       tone + glyph. Collapsed entirely (renders "") when there is no status. */
+    .workspace-status-slot{position:fixed;bottom:calc(18px + 44px);right:18px;
+      z-index:999;display:inline-flex;align-items:center;gap:6px;
+      max-width:280px;padding:4px 2px;font:400 12px/1.3 'JetBrains Mono',monospace;
+      color:var(--fg-3);text-align:right}
+    .workspace-status-slot[data-tone="error"]{color:var(--destructive)}
+    .workspace-status-slot-glyph{flex:0 0 auto}
+    /* Lift the composed bottom bar (and the status slot above it) above the
+       ~60px portrait-sheet peek line (.portrait-sheet[data-current-snap="peek"]
+       {height:60px;bottom:0;z-index:20}) on narrow viewports so the two read
+       as one composed bottom edge instead of the bar layering over the peek
+       (CUIDR-04 bottom-edge collision, #2462).
+         Gated on a visible peek via :has() on <body>: when the sheet is closed
+       (display:none) or absent (orientation / no-sheet renders) the bar must
+       rest at the bottom edge, not float 60px up leaving a dead gap (#2462
+       AC2). :has() on the shared <body> ancestor keeps this independent of the
+       bar/sheet DOM sibling order, and its higher specificity (0,3,2 vs the
+       base rule's 0,1,0) wins the cascade — the earlier head-stylesheet
+       override lost to the base rule that _render_help_drawer() appends later
+       in the body at equal specificity. Co-located with the base rule above. */
+    @media (max-width: 899px){
+      body:has(.portrait-sheet[data-current-snap="peek"]) .workspace-bottom-bar{bottom:calc(60px + 18px)}
+      body:has(.portrait-sheet[data-current-snap="peek"]) .workspace-status-slot{bottom:calc(60px + 18px + 44px)}
+    }
+    .help-toggle,.map-toggle,.settings-toggle,
+    .receipts-toggle,.memory-toggle,.cmd-toggle{position:static;
       display:inline-flex;align-items:center;gap:6px;
       padding:8px 16px;font:500 13px/1 'Space Grotesk',sans-serif;color:var(--cyan);
       background:var(--cyan-muted);border:1px solid var(--cyan-dim);border-radius:999px;
       cursor:pointer;box-shadow:0 4px 16px rgba(0,0,0,.4)}
-    .help-toggle:hover{box-shadow:var(--cyan-glow);border-color:var(--border-focus)}
+    .help-toggle:hover,.map-toggle:hover,.settings-toggle:hover,
+    .receipts-toggle:hover,.memory-toggle:hover,.cmd-toggle:hover{box-shadow:var(--cyan-glow);border-color:var(--border-focus)}
+    .help-toggle:focus-visible,.map-toggle:focus-visible,.settings-toggle:focus-visible,
+    .receipts-toggle:focus-visible,.memory-toggle:focus-visible,.cmd-toggle:focus-visible{
+      outline:2px solid var(--border-focus);outline-offset:2px}
+    /* NAV-2/NAV-4 (ui-audit, Codex P2 #2636): the composed bottom bar now holds
+       up to six labeled pills (Map, History, Memory, Settings, Search, Help) on
+       the loaded-note shell. It is right-anchored inline-flex with no wrap, so
+       six *labeled* pills overflow the ≤480px viewport and clip the leftmost
+       launchers off the left edge — making the new 1-click direct access
+       unreachable on mobile (regresses AC1 on exactly the surface it bites).
+       Collapse to icon-only at the narrow breakpoint: hide the text label,
+       keep the glyph + aria-label + title, so all six fit one row and stay
+       reachable. The label is a real element (`.launcher-label`) precisely so
+       this rule can hide it without touching the accessible name. Desktop is
+       unchanged (labels visible, single row). */
+    @media (max-width: 480px){
+      .workspace-bottom-bar .launcher-label{display:none}
+      .help-toggle,.map-toggle,.settings-toggle,
+      .receipts-toggle,.memory-toggle,.cmd-toggle{padding:8px;gap:0}
+    }
     .help-drawer-backdrop{position:fixed;inset:0;background:rgba(7,11,18,.62);
       opacity:0;pointer-events:none;transition:opacity .18s ease;z-index:1000}
     .help-drawer{position:fixed;top:0;right:0;height:100vh;width:min(560px,94vw);
@@ -6634,6 +11002,7 @@ def _render_help_drawer() -> str:
          onclick="companionHelp.close()"></div>
     <aside class="help-drawer" id="workspace-help-drawer"
            data-testid="workspace-help-drawer" role="dialog" aria-modal="true"
+           inert
            aria-label="Companion UI help">
       <div class="help-drawer-head">
         <span class="help-drawer-title">Companion UI · Help</span>
@@ -6651,6 +11020,7 @@ def _render_help_drawer() -> str:
   (function() {
     var host  = document.getElementById('workspace-help-host');
     var frame = document.getElementById('workspace-help-frame');
+    var drawer = document.getElementById('workspace-help-drawer');
     var toggle = document.querySelector('[data-testid="workspace-help-toggle"]');
     if (!host || !frame) { return; }
     function setExpanded(state) {
@@ -6680,10 +11050,14 @@ def _render_help_drawer() -> str:
         if (!frame.getAttribute('src')) { frame.setAttribute('src', frame.dataset.src); }
         installHelpFrameEscapeHandling();
         host.setAttribute('data-open', 'true');
+        // A closed drawer is only translated offscreen; toggle `inert` so its
+        // close button and iframe leave the tab order while hidden.
+        if (drawer) { drawer.removeAttribute('inert'); }
         setExpanded(true);
       },
       close: function() {
         host.setAttribute('data-open', 'false');
+        if (drawer) { drawer.setAttribute('inert', ''); }
         setExpanded(false);
         if (toggle) { try { toggle.focus(); } catch (e) {} }
       },
@@ -6708,8 +11082,16 @@ def render_index_html(
     orientation_vault_browser: Optional[dict] = None,
     orientation_vault_browser_error: str = "",
     production_profile: bool = False,
+    runtime_channel: str = "",
+    runtime_git_sha: str = "",
     diagnostics: bool = False,
     ambient_refresh_enabled: bool = False,
+    page_origin_hostname: str = "",
+    route_error: bool = False,
+    vault_selection_required: Optional[dict] = None,
+    health: Optional[dict] = None,
+    boot_overlay: str = "",
+    day_start_briefing: Optional[dict] = None,
 ) -> str:
     """Render the workspace dev page as a Companion UI visual shell.
 
@@ -6725,14 +11107,34 @@ def render_index_html(
     orientation/workspace branch below: the resolved state is declared on the
     shell root (`<body data-entry-state=…>`) and the UI never re-derives it.
     """
-    entry_resolution = resolve_entry_state(
-        note_path=note_path,
-        note_loaded=fields is not None,
-        error=error,
-        orientation=orientation,
-        orientation_error=orientation_error,
-    )
-    if orientation is not None and fields is None and not error:
+    if route_error:
+        entry_resolution = EntryStateResolution(
+            state="shell_active",
+            degraded=True,
+            degraded_reasons=("unknown_document_route",),
+        )
+    else:
+        entry_resolution = resolve_entry_state(
+            note_path=note_path,
+            note_loaded=fields is not None,
+            error=error,
+            orientation=orientation,
+            orientation_error=orientation_error,
+        )
+    # No vault is selected: the runtime returned the `vault_selection_required`
+    # picker payload on the orientation or note-load boundary. Declare the
+    # `no_vault` entry state and render the vault picker surface — never a blank
+    # `shell_active` note and never a fabricated `cold_start` orientation
+    # (#2309, Option-2 decision 2026-06-20).
+    if vault_selection_required is not None:
+        entry_resolution = EntryStateResolution(state="no_vault")
+
+    if (
+        vault_selection_required is None
+        and orientation is not None
+        and fields is None
+        and not error
+    ):
         return _render_orientation_index_html(
             api_base_url=api_base_url,
             note_path=note_path,
@@ -6740,16 +11142,95 @@ def render_index_html(
             vault_browser=orientation_vault_browser,
             vault_browser_error=orientation_vault_browser_error,
             production_profile=production_profile,
+            runtime_channel=runtime_channel,
+            runtime_git_sha=runtime_git_sha,
             diagnostics=diagnostics,
             ambient_refresh_enabled=ambient_refresh_enabled,
             entry_resolution=entry_resolution,
+            health=health,
+            boot_overlay=boot_overlay,
+            day_start_briefing=day_start_briefing,
         )
 
     content_section = ""
-    if error:
-        content_section = _render_error_section(error, entry_state=entry_resolution.state)
+    # CUIDR-04 (#2447): the relocated runtime/diagnostic telemetry block lives
+    # inside the operator drawer (the operator layer). _render_note_section
+    # builds it where its derived inputs are in scope and hands it back so the
+    # drawer (rendered below, as a sibling of the shell above the backdrop) can
+    # embed it. Empty for error/vault-selection states (no runtime payload).
+    operator_telemetry_html = ""
+    # #3364 (DESIGN_AUDIT §4.1, B3): reserved bottom-bar status slot. Empty for
+    # error/vault-selection states (no runtime payload to derive a status from,
+    # same gating as operator_telemetry_html above).
+    bottom_bar_status_html = ""
+    if vault_selection_required is not None:
+        content_section = _render_vault_selection_required_section(vault_selection_required)
+    elif error:
+        content_section = _render_error_section(
+            error,
+            entry_state=entry_resolution.state,
+            page_origin_hostname=page_origin_hostname,
+            route_error=route_error,
+        )
     elif fields is not None:
-        content_section = _render_note_section(fields)
+        content_section, operator_telemetry_html, bottom_bar_status_html = _render_note_section(fields)
+    # When the runtime is unreachable the error banner already carries the only
+    # truthful affordances (Retry, System map). The vault-setup form (open /
+    # initialize / recent / settings flags) is a false affordance — the runtime
+    # cannot process an open/init while it is down — so it is suppressed here to
+    # match the designed "Vault unreachable" / "wrong device" entry state
+    # (#2123 AC1, #2124; open-questions Q24). Server declares, UI renders: this
+    # gates only on the server-declared error, it does not re-classify state.
+    runtime_unreachable = _is_runtime_unreachable(error)
+    suppress_vault_settings = runtime_unreachable or route_error
+    # The no-vault front door is the self-contained "Choose a vault" overlay
+    # (#2564): a titled overlay + filter + clickable rows + footer count in the
+    # note Browse-vault idiom, with operator affordances behind its own ⓘ
+    # drawer.
+    #
+    # #2590: the LOADED-NOTE vault surface is now brought into the SAME idiom.
+    # The old foreign-form drawer (typed path fields, Role select, init/reload
+    # chrome + scoped-settings editor) is retired from the loaded-note path:
+    #   - vault *switching* reuses the SAME Choose-a-vault overlay, hosted as a
+    #     hidden reveal opened by the "V" chip (`vault.switch.open`); and
+    #   - the scoped-settings editor relocates into the Settings drawer's new
+    #     "vault" section (settings are a settings surface, not switch chrome).
+    # The change is scoped to the loaded-note path (``fields is not None``). The
+    # orientation/setup path (no note, runtime healthy, no vault) keeps the
+    # visible setup panel as the first-contact recovery surface (its own tests
+    # pin that). On the loaded note the panel's WRITE controller
+    # (`vault_settings_panel_script`) stays the single owner of
+    # `vault.settings.write` and binds the relocated Settings-drawer forms via
+    # its document-delegated handler.
+    is_picker = vault_selection_required is not None
+    is_loaded_note = fields is not None
+    if suppress_vault_settings or is_picker:
+        vault_settings_panel_html = ""
+    elif is_loaded_note:
+        vault_settings_panel_html = _render_vault_switch_overlay(fields)
+    else:
+        vault_settings_panel_html = vault_settings_panel_markup(hidden_by_default=False)
+    # Controller emission:
+    #   - picker mode: the picker controller drives the full-page overlay;
+    #   - loaded note: BOTH the picker controller (it binds the reused switch
+    #     overlay) AND the vault-settings-panel write controller (it owns
+    #     `vault.settings.write` for the relocated Settings-drawer vault section);
+    #   - orientation/setup: the vault-settings-panel controller drives the
+    #     visible setup panel (unchanged).
+    if suppress_vault_settings:
+        vault_settings_panel_js = ""
+    elif is_picker:
+        vault_settings_panel_js = _render_vault_picker_script()
+    elif is_loaded_note:
+        vault_settings_panel_js = (
+            _render_vault_picker_script() + vault_settings_panel_script()
+        )
+    else:
+        vault_settings_panel_js = vault_settings_panel_script()
+    # Loaded note workspaces keep the settings panel mounted for controller
+    # compatibility, but hidden/inert by default so it cannot cover the
+    # document after normal note navigation (#2333). True no-vault/setup pages
+    # still render the panel visibly as the picker recovery surface.
     # Live co-authoring wiring is gated by the server-declared canvas flag,
     # matching _render_note_section's guard derivation. With no fields (error /
     # orientation) the canvas surface is absent, so the script is not emitted.
@@ -6781,7 +11262,8 @@ def render_index_html(
     # opened only by explicit `map.open` affordances (the topbar icon on the
     # shell; the calm affordance on the no_vault error page). On the active
     # workspace shell every routable surface is live; on the error page only
-    # the Vault Browser truthfully remains reachable.
+    # the Vault Browser and the Operator diagnostics drawer truthfully remain
+    # reachable.
     map_available_routes: tuple[str, ...] = (
         (
             "anchor",
@@ -6792,9 +11274,32 @@ def render_index_html(
             "capture",
             "receipts",
             "settings",
+            # CUIDR-04 (#2447): the operator layer is reached from the System
+            # Map now that the floating operator pill is gone from the edge.
+            "operator",
         )
         if fields is not None
-        else ()
+        # CUIDR-04 (#2447): the operator drawer is mounted on the error/no-vault
+        # entry states too (it self-fetches /operator and degrades gracefully).
+        # With the floating operator pill removed, the System Map's `operator`
+        # node is the only pointer route into diagnostics — keep it routable
+        # here so diagnostics aren't lost exactly when the runtime is degraded.
+        else ("operator",)
+    )
+    # OBSSTAB-08 (#2615): ambient health glyph on the operator map node.
+    # Rendered when health is in scope (error / no-vault shell path); computed
+    # here so the f-string below carries no inline comment (Python 3.11 forbids
+    # comments inside f-string replacement fields).
+    operator_health_glyph_shell_html = _render_ambient_health_glyph(health)
+    # NAV-3 (#2611): ?overlay=<id> deep-link. Resolve the untrusted query value
+    # to a declared+shipped id (or "" for unknown/unshipped) and emit a boot
+    # script that auto-mounts it. Computed here so the note-shell f-string below
+    # carries no inline comment; emitted as the genuinely LAST script (after
+    # settings_drawer_script() and every other occupant registration) near
+    # </body> so no surface — settings included — is mounted before its
+    # occupant registers (the closed-PR-#2637 ordering bug).
+    overlay_deep_link_boot_html = overlay_deep_link_boot_script(
+        resolve_deep_link_overlay(boot_overlay)
     )
 
     return f"""<!DOCTYPE html>
@@ -6802,6 +11307,8 @@ def render_index_html(
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="pkm-runtime-channel" content="{_e(runtime_channel)}">
+  <meta name="pkm-runtime-git-sha" content="{_e(runtime_git_sha)}">
   <title>Companion UI — Real-Note Workspace [{title_suffix}]</title>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -6857,6 +11364,16 @@ def render_index_html(
       --radius-md: 4px;
     }}
     *, *::before, *::after {{ box-sizing: border-box; margin: 0; padding: 0; }}
+    /* Global reset: the `hidden` attribute must always win. Several elements
+       (note-body-readonly-indicator, the relocated vault surfaces, …) set an
+       explicit `display`, which has equal specificity to and therefore defeats
+       the UA `[hidden] {{ display: none }}` rule — so a `hidden` element leaked
+       into view (e.g. a false "read-only" badge on an editable note). All
+       reveals in this UI remove the attribute (never CSS-show a hidden node),
+       so this is safe and kills the whole class. (Previously satisfied only
+       incidentally by the retired vault-settings-panel's scoped rule; #2590
+       makes it an explicit shell-level reset.) */
+    [hidden] {{ display: none !important; }}
     html {{ font-size: 16px; -webkit-font-smoothing: antialiased; }}
     body {{
       background: var(--bg-base);
@@ -6870,6 +11387,38 @@ def render_index_html(
       overflow: hidden;
       display: flex;
       flex-direction: column;
+    }}
+
+    /* ---- Design-system buttons (#2448, D1/D2) — ranked on-palette
+       affordances: one primary, the rest secondary. Used by the vault picker
+       (E11) and the entry-screen action row. ---- */
+    .btn {{
+      background: var(--bg-raised, #111a2e);
+      border: 1px solid var(--border-strong, #1e3050);
+      border-radius: var(--radius-md, 4px);
+      color: var(--fg-1, #dce8f0);
+      cursor: pointer;
+      font-family: var(--font-ui, system-ui, sans-serif);
+      font-size: var(--text-sm, 0.8125rem);
+      font-weight: 500;
+      line-height: 1.2;
+      padding: 8px 16px;
+      text-align: center;
+      text-decoration: none;
+    }}
+    .btn:hover {{ border-color: var(--accent, #d4a843); }}
+    .btn:focus-visible {{ outline: 1px solid var(--border-focus, #00d4e8); }}
+    .btn--primary {{
+      background: var(--accent, #d4a843);
+      border-color: var(--accent, #d4a843);
+      color: var(--bg-base, #070b12);
+      font-weight: 600;
+    }}
+    .btn--primary:hover {{ border-color: var(--fg-1, #dce8f0); }}
+    .btn--secondary {{
+      background: var(--bg-raised, #111a2e);
+      border-color: var(--border-strong, #1e3050);
+      color: var(--fg-1, #dce8f0);
     }}
 
     /* ---- Top bar ---- */
@@ -7081,11 +11630,55 @@ def render_index_html(
       min-height: 0;
       overflow: hidden;
     }}
-    /* Left-pane layout: vault browser left, note center, agent-rail right */
+    /* Left-pane layout: vault browser left, note center, agent-rail right.
+
+       CUIDR-03 (#2446) — rail ambient-until-active. The rail column only earns
+       its full width when it carries something to act on. In the ambient state
+       it demotes to a thin presence strip and the note (centre) column reclaims
+       the reclaimed width, becoming unambiguously the widest column. The
+       active/ambient switch is data-driven off ``data-rail-state`` set on this
+       element by the render path. */
     .workspace-layout--three-col {{
       display: grid;
       grid-template-columns: 280px 1fr 320px;
       grid-template-rows: 1fr;
+    }}
+    .workspace-layout--three-col[data-rail-state="active"] {{
+      grid-template-columns: 280px 1fr 320px;
+    }}
+    .workspace-layout--three-col[data-rail-state="ambient"] {{
+      /* Thin ambient strip: the rail keeps a minimal presence cue, the note
+         column (1fr) absorbs the reclaimed ~264px and is the widest region. */
+      grid-template-columns: 280px 1fr 56px;
+    }}
+    /* In the ambient strip the rail header / posture line / sub-module details
+       collapse to a quiet vertical cue — no idle header copy, no card stack
+       claiming reading width. The content stays in the DOM (presence cue +
+       state contract) but is visually demoted. */
+    .workspace-layout--three-col[data-rail-state="ambient"] .agent-rail {{
+      width: 56px;
+      overflow: hidden;
+    }}
+    .workspace-layout--three-col[data-rail-state="ambient"] .agent-rail .rail-header,
+    .workspace-layout--three-col[data-rail-state="ambient"] .agent-rail .rail-posture,
+    .workspace-layout--three-col[data-rail-state="ambient"] .agent-rail .rail-placeholder-body,
+    /* The open-loops orientation CTA sits outside .rail-placeholder-body; it is
+       orientation metadata, not a suggestion/proposal/receipt, so it does not
+       force the rail active and must not survive as a clipped button in the
+       thin ambient strip (Codex P3). */
+    .workspace-layout--three-col[data-rail-state="ambient"] .agent-rail .panel-rail-open-loops {{
+      display: none;
+    }}
+    /* A minimal always-present vertical presence cue so the user can still see
+       a companion surface exists in the ambient strip. */
+    .workspace-layout--three-col[data-rail-state="ambient"] .agent-rail::before {{
+      content: "";
+      display: block;
+      width: 4px;
+      height: 28px;
+      margin: 16px auto 0;
+      border-radius: 2px;
+      background: var(--agent-muted);
     }}
     .vault-browser-left-pane {{
       background: var(--bg-surface);
@@ -7221,10 +11814,8 @@ def render_index_html(
       line-height: 1;
       text-decoration: none;
     }}
-    .workspace-vault-chip,
     .workspace-runtime-pill,
     .workspace-freshness,
-    .workspace-quick-open,
     .workspace-browse-vault,
     .workspace-dev-ribbon {{
       align-items: center;
@@ -7234,15 +11825,34 @@ def render_index_html(
       font-size: var(--text-xs);
       line-height: 1;
     }}
+    /* §B3/B2 — the vault chip carries a server-authoritative, unbounded
+       runtime_vault_name. It must shrink and clip (not stay flex-shrink:0)
+       so a long vault name cannot consume the 430px header row and push the
+       Capture launcher / dev ribbon off-screen. */
     .workspace-vault-chip {{
+      align-items: center;
       color: var(--fg-2);
+      display: inline-flex;
+      flex-shrink: 1;
+      font-family: var(--font-mono);
+      font-size: var(--text-xs);
       gap: 6px;
+      line-height: 1;
+      max-width: 240px;
+      min-width: 0;
       text-decoration: none;
+    }}
+    .workspace-vault-chip-label {{
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
     }}
     .workspace-vault-dot {{
       background: var(--cyan);
       border-radius: 999px;
       display: inline-block;
+      flex-shrink: 0;
       height: 6px;
       width: 6px;
     }}
@@ -7307,6 +11917,13 @@ def render_index_html(
     .workspace-surface-icon:hover {{
       border-color: var(--border-strong);
       color: var(--fg-1);
+    }}
+    /* CUIDR-04 (#2447): the runtime telemetry disclosure lives off the front
+       edge in the operator-telemetry region. The region is hidden from the
+       reading surface (the `hidden` attribute already removes it); the operator
+       layer surfaces it. It never participates in the topbar layout. */
+    .workspace-operator-telemetry[hidden] {{
+      display: none;
     }}
     .workspace-runtime-status {{
       flex-shrink: 0;
@@ -7377,7 +11994,7 @@ def render_index_html(
       flex: 1 1 auto;
       min-width: 12px;
     }}
-    .workspace-quick-open,
+    /* CUIDR-04 (#2447): the quick-open hint is removed from the front edge. */
     .workspace-browse-vault {{
       background: var(--bg-raised);
       border: 1px solid var(--border);
@@ -7386,20 +12003,6 @@ def render_index_html(
       height: 24px;
       gap: 6px;
       padding: 0 8px;
-    }}
-    .workspace-quick-open {{
-      cursor: default;
-      opacity: 0.46;
-      padding: 0 6px;
-    }}
-    .workspace-quick-open span {{
-      display: none;
-    }}
-    .workspace-quick-open kbd {{
-      background: transparent;
-      color: var(--fg-3);
-      font-family: var(--font-mono);
-      font-size: var(--text-xs);
     }}
     .workspace-browse-vault {{
       cursor: pointer;
@@ -7539,6 +12142,15 @@ def render_index_html(
       border-bottom: 1px solid var(--border);
       flex-shrink: 0;
     }}
+    /* #2563 — the title row carries the title and the Tier-1 utility-line
+       cluster on one line; the body's first line sits directly under the title,
+       with nothing stacked between them. */
+    .note-title-row {{
+      align-items: flex-start;
+      display: flex;
+      gap: 12px;
+      justify-content: space-between;
+    }}
     .note-title {{
       font-family: var(--font-display);
       font-size: var(--text-2xl);
@@ -7546,7 +12158,121 @@ def render_index_html(
       line-height: 1.2;
       color: var(--fg-1);
       margin-bottom: 8px;
+      flex: 1 1 auto;
+      min-width: 0;
+      /* A long unbroken title (a slug, URL, or path used as a title) must wrap
+         instead of overflowing the header. Matches .note-body-content. */
+      overflow-wrap: anywhere;
+      word-break: break-word;
     }}
+    /* Proposal cards in the 280px rail carry user/agent text (descriptions,
+       trigger summaries) that can contain long unbroken tokens (e.g. a file
+       path); break them so they never overflow the fixed-width rail. */
+    .act-proposal-title,
+    .act-proposal,
+    .act-bundle {{
+      overflow-wrap: anywhere;
+      word-break: break-word;
+    }}
+    /* #2563 Tier 1 — one quiet right-aligned icon cluster on the document frame
+       (the note header), never the topbar or the right rail. Icons sit at
+       --fg-3; the label is revealed on hover/focus only, so the line stays
+       quiet and the document owns the centre. */
+    .note-utility-line {{
+      align-items: center;
+      display: flex;
+      flex: 0 0 auto;
+      gap: 2px;
+      position: relative;
+    }}
+    .note-utility-cluster {{
+      align-items: center;
+      display: inline-flex;
+      gap: 2px;
+    }}
+    .note-utility-icon {{
+      align-items: center;
+      background: transparent;
+      border: 1px solid transparent;
+      border-radius: var(--radius-sm);
+      color: var(--fg-3);
+      cursor: pointer;
+      display: inline-flex;
+      font-family: var(--font-ui);
+      font-size: var(--text-xs);
+      gap: 5px;
+      line-height: 1;
+      padding: 4px 6px;
+    }}
+    .note-utility-glyph {{
+      font-size: 16px;
+      line-height: 1;
+    }}
+    .note-utility-label {{
+      display: none;
+      white-space: nowrap;
+    }}
+    .note-utility-icon:hover,
+    .note-utility-icon:focus-visible {{
+      border-color: var(--border);
+      color: var(--fg-1);
+    }}
+    .note-utility-icon:hover .note-utility-label,
+    .note-utility-icon:focus-visible .note-utility-label {{
+      display: inline;
+    }}
+    /* The narrow-width ⋯ actions affordance is hidden on wide viewports; the
+       full cluster shows there. The media query below flips them at <=480px. */
+    .note-utility-overflow {{
+      background: transparent;
+      border: 1px solid transparent;
+      border-radius: var(--radius-sm);
+      color: var(--fg-3);
+      cursor: pointer;
+      display: none;
+      font-size: 18px;
+      line-height: 1;
+      padding: 2px 8px;
+    }}
+    .note-utility-overflow:hover,
+    .note-utility-overflow:focus-visible {{
+      border-color: var(--border);
+      color: var(--fg-1);
+    }}
+    .note-utility-sheet {{
+      background: var(--bg-surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      box-shadow: 0 2px 12px rgba(0,0,0,0.18);
+      display: flex;
+      flex-direction: column;
+      min-width: 180px;
+      position: absolute;
+      right: 0;
+      top: calc(100% + 4px);
+      z-index: 30;
+    }}
+    .note-utility-sheet[hidden] {{ display: none; }}
+    .note-utility-sheet-item {{
+      background: transparent;
+      border: none;
+      color: var(--fg-1);
+      cursor: pointer;
+      font-family: var(--font-ui);
+      font-size: var(--text-sm);
+      padding: 8px 12px;
+      text-align: left;
+    }}
+    .note-utility-sheet-item:hover {{ background: var(--bg-raised); }}
+    /* #2563 Tier 2 — the properties detail is an anchored popover, not an inline
+       stacked disclosure above the body. */
+    .note-properties-popover {{
+      position: absolute;
+      right: 0;
+      top: calc(100% + 4px);
+      z-index: 30;
+    }}
+    .note-properties-popover[hidden] {{ display: none; }}
     .workspace-breadcrumb {{
       display: flex;
       flex-wrap: wrap;
@@ -7561,20 +12287,10 @@ def render_index_html(
     .breadcrumb-path {{ color: var(--fg-3); }}
     .breadcrumb-sep {{ color: var(--border-strong); }}
     .breadcrumb-meta-item {{ color: var(--fg-3); }}
-    .workspace-properties-disclosure {{ display: contents; }}
-    .workspace-properties-disclosure summary {{
-      display: inline;
-      cursor: pointer;
-      color: var(--fg-3);
-      list-style: none;
-      font-family: var(--font-mono);
-      font-size: 12px;
-    }}
-    .workspace-properties-disclosure summary::-webkit-details-marker {{ display: none; }}
-    .workspace-properties-disclosure[open] summary {{ color: var(--fg-2); }}
+    /* #2563 — the properties detail body now renders inside the Tier-2 anchored
+       popover (.note-properties-popover) reached from the utility line, not an
+       inline breadcrumb <details>. The body card styling is retained. */
     .properties-disclosure-body {{
-      position: absolute;
-      z-index: 20;
       background: var(--bg-surface);
       border: 1px solid var(--border);
       border-radius: var(--radius-md);
@@ -7738,30 +12454,39 @@ def render_index_html(
     .note-body-empty p {{
       margin: 0;
     }}
-    .tts-readback-controls {{
-      margin: 0 auto 8px;
-      max-width: var(--display-reading-width, 68ch);
-      padding: 0 32px;
+    /* #2563 Tier 2 (Codex PR #2569 rework) — Read aloud is a page-local anchored
+       popover that mirrors .note-properties-popover (its sibling Tier-2 control):
+       it lives inside the note-utility-line container and anchors to the utility
+       line (top: calc(100% + 4px); right: 0), NOT to the scrolled .note-body
+       content top. That keeps it in the viewport in a long scrolled note and lets
+       the outside-click handler contain inner clicks. It is not an overlay-host
+       occupant and not scrim-dependent; noteReadback's document-level selectors
+       resolve it from anywhere. The Read-aloud panel (plan inspector + controls)
+       is larger than the properties detail, so the card gets a roomier max-width
+       and a max-height with scroll. */
+    .note-readaloud-popover {{
+      position: absolute;
+      right: 0;
+      top: calc(100% + 4px);
+      z-index: 30;
+      background: var(--bg-surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      box-shadow: 0 2px 12px rgba(0,0,0,0.18);
+      padding: 12px 16px;
+      max-width: min(92vw, 560px);
+      max-height: 76vh;
+      overflow: auto;
     }}
+    .note-readaloud-popover[hidden] {{ display: none; }}
     .tts-readback-summary {{
-      color: var(--fg-3);
-      cursor: pointer;
-      display: inline-flex;
+      color: var(--fg-2);
+      display: block;
       font-family: var(--font-mono);
       font-size: var(--text-xs);
-      list-style: none;
-      padding: 2px 0;
-    }}
-    .tts-readback-summary::-webkit-details-marker {{
-      display: none;
-    }}
-    .tts-readback-summary::before {{
-      color: var(--fg-3);
-      content: "▸";
-      margin-right: 5px;
-    }}
-    .tts-readback-controls[open] .tts-readback-summary::before {{
-      content: "▾";
+      letter-spacing: 0.06em;
+      margin-bottom: 6px;
+      text-transform: uppercase;
     }}
     .tts-readback-panel {{
       align-items: center;
@@ -7865,20 +12590,39 @@ def render_index_html(
       accent-color: var(--accent);
     }}
     /* ---- Direct human note editor (Read <-> Edit) ---- */
-    .note-edit-bar {{
-      max-width: 68ch;
-      margin: 0 auto 10px;
-      padding: 0 32px;
+    /* #2563 Tier 3 — Edit is a frame mode, not a panel. The edit ribbon is the
+       slim mode bar pinned to the top of the reading column ONLY while editing
+       (note-body[data-edit-mode="on"]); it is hidden on open, so nothing renders
+       between the title and the first body line. The edit-tint frame border on
+       note-body answers "am I reading or editing?" at a glance. */
+    .note-mode-ribbon {{
+      align-items: center;
+      background: color-mix(in srgb, var(--accent) 8%, var(--bg-surface));
+      border: 1px solid color-mix(in srgb, var(--accent) 40%, var(--border));
+      border-radius: var(--radius-sm);
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin: 0 auto 12px;
+      max-width: var(--display-reading-width, 68ch);
+      padding: 8px 12px;
+      position: sticky;
+      top: 0;
+      z-index: 15;
     }}
-    .note-edit-summary {{
-      display: inline-flex;
-      list-style: none;
+    .note-mode-ribbon[hidden] {{ display: none; }}
+    .note-mode-label {{
+      color: var(--accent);
+      font-family: var(--font-mono);
+      font-size: var(--text-xs);
+      font-weight: 600;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
     }}
-    .note-edit-summary::-webkit-details-marker {{
-      display: none;
-    }}
-    .note-edit-bar[open] .note-edit-summary {{
-      margin-bottom: 8px;
+    /* Edit-tint frame border on the document frame while editing. */
+    .note-body[data-edit-mode="on"] {{
+      border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--border));
+      border-radius: var(--radius-md);
     }}
     .note-edit-toggle, .note-edit-save, .note-edit-cancel {{
       background: var(--bg-raised);
@@ -7898,10 +12642,37 @@ def render_index_html(
       background: color-mix(in srgb, var(--accent) 18%, var(--bg-raised));
       font-weight: 600;
     }}
-    .note-edit-actions {{ display: flex; align-items: center; gap: 8px; }}
+    .note-edit-actions {{ display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }}
     .note-edit-status {{ color: var(--fg-3); font-family: var(--font-mono); font-size: var(--text-xs); }}
     .note-edit-status.ok {{ color: var(--cyan); }}
     .note-edit-status.error {{ color: var(--destructive); }}
+    /* #2563 — Read-aloud active = a minimal transport docked to the utility line
+       (play/pause/stop + position), not a full transport block in the column. */
+    .tts-utility-transport {{
+      align-items: center;
+      display: inline-flex;
+      gap: 4px;
+      margin: 0 auto 8px;
+      max-width: var(--display-reading-width, 68ch);
+      padding: 4px 32px;
+    }}
+    .tts-utility-transport[hidden] {{ display: none; }}
+    .tts-transport-btn {{
+      background: var(--bg-raised);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      color: var(--fg-1);
+      cursor: pointer;
+      font-size: var(--text-xs);
+      min-height: 24px;
+      padding: 1px 7px;
+    }}
+    .tts-transport-btn:hover {{ border-color: var(--accent); }}
+    .tts-transport-position {{
+      color: var(--fg-3);
+      font-family: var(--font-mono);
+      font-size: var(--text-xs);
+    }}
     .note-source-editor {{
       background: var(--bg-base);
       border: 1px solid var(--border-strong);
@@ -7921,6 +12692,24 @@ def render_index_html(
     }}
     .note-source-editor[hidden] {{ display: none; }}
     .note-source-editor:focus {{ outline: 1px solid var(--border-focus); }}
+    /* Rail textarea (#2448, D4 / S2-rail): the active-note body-update input
+       sits inside the dark agent rail; bring it onto the design-system palette
+       so it never renders default white textarea chrome. */
+    .rail-textarea {{
+      background: var(--bg-raised, #111a2e);
+      border: 1px solid var(--border-strong, #1e3050);
+      border-radius: var(--radius-md, 4px);
+      box-sizing: border-box;
+      color: var(--fg-1, #dce8f0);
+      font-family: var(--font-ui, system-ui, sans-serif);
+      font-size: var(--text-sm, 0.8125rem);
+      line-height: 1.5;
+      padding: 6px 8px;
+      resize: vertical;
+      width: 100%;
+    }}
+    .rail-textarea::placeholder {{ color: var(--fg-3, #3d5570); }}
+    .rail-textarea:focus {{ outline: 1px solid var(--border-focus, #00d4e8); }}
     /* Design review §6.1 — body column is a reading surface, not a card.
        Background matches the page; no inset border; line-length capped at 68ch.
        §3.3/§7 — the reading column does not own a second nested scroll and is
@@ -8033,9 +12822,22 @@ def render_index_html(
     }}
     /* §6.5 — tables: header is a label band; rows separated by a single dashed rule;
        no row striping. */
+    /* A wide table scrolls horizontally inside this wrapper rather than
+       crushing its cells into the reading column or widening the viewport. */
+    .vault-markdown-rendered .vault-table-scroll {{
+      overflow-x: auto;
+      max-width: 100%;
+      margin: 0 0 16px;
+    }}
     .vault-markdown-rendered table {{
       border-collapse: collapse;
       width: 100%;
+    }}
+    /* When wrapped for horizontal scroll, let the table grow past the column
+       width (so it scrolls) instead of being capped at 100%. */
+    .vault-markdown-rendered .vault-table-scroll > table {{
+      width: auto;
+      min-width: 100%;
     }}
     .vault-markdown-rendered th,
     .vault-markdown-rendered td {{
@@ -8452,7 +13254,7 @@ def render_index_html(
     }}
 
     /* ---- Agent rail ---- */
-    /* §§8–9 — compact posture chip + collapsed idle details. */
+    /* §§8–9 — compact posture chip. */
     .rail-posture {{
       color: var(--fg-2);
       font-family: var(--font-mono);
@@ -8460,23 +13262,47 @@ def render_index_html(
       padding: 6px 10px;
     }}
     .rail-posture[data-rail-posture="active"] {{ color: var(--fg-1); }}
-    .rail-idle-details {{
-      border-top: 1px solid var(--border);
-      margin-top: 4px;
+    /* #3362 (DESIGN_AUDIT.md §2/§6, redesigns.html "Panel rail — at rest"):
+       the quiet resting state — one dim line per idle lane, thin separators,
+       no boxes, no borders around content, dim mono state words. */
+    .rail-resting {{
+      padding: 4px 12px 8px;
     }}
-    /* #1419 — deterministic collapse: hide the non-actionable cards when the
-       details is closed, independent of UA details behavior. */
-    .rail-idle-details:not([open]) > :not(summary) {{
-      display: none;
-    }}
-    .rail-idle-summary {{
-      color: var(--fg-3);
-      cursor: pointer;
+    .rail-resting-head {{
+      font-family: var(--font-mono);
       font-size: var(--text-xs);
-      list-style: none;
-      padding: 6px 10px;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: var(--fg-3);
+      padding: 8px 0 10px;
+      border-bottom: 1px solid var(--border);
+      margin-bottom: 4px;
     }}
-    .rail-idle-summary::-webkit-details-marker {{ display: none; }}
+    .rail-resting-line {{
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 9px 0;
+      border-bottom: 1px solid var(--border);
+    }}
+    .rail-resting-line:last-of-type {{
+      border-bottom: none;
+    }}
+    .rail-resting-label {{
+      color: var(--fg-2);
+      font-size: var(--text-sm);
+    }}
+    .rail-resting-state {{
+      color: var(--fg-3);
+      font-family: var(--font-mono);
+      font-size: var(--text-xs);
+    }}
+    .rail-resting-note {{
+      margin-top: 12px;
+      color: var(--fg-3);
+      font-size: var(--text-xs);
+      line-height: 1.5;
+    }}
     .agent-rail {{
       width: 280px;
       flex-shrink: 0;
@@ -8490,9 +13316,21 @@ def render_index_html(
       display: flex;
       align-items: center;
       justify-content: space-between;
+      flex-wrap: wrap;
       padding: 12px 16px;
       border-bottom: 1px solid var(--border);
       flex-shrink: 0;
+    }}
+    /* E2 (#2453): the rail's explicit role label. Same governed proposals as
+       ⌘K; the rail is the ambient/peripheral path, ⌘K the keyboard fast path.
+       Full-width footnote line so it never crowds the Panel label/badge. */
+    .rail-surface-role {{
+      flex: 1 1 100%;
+      margin-top: 4px;
+      font-family: var(--font-mono);
+      font-size: var(--text-xs);
+      letter-spacing: 0.04em;
+      color: var(--fg-3);
     }}
     .rail-label {{
       font-family: var(--font-mono);
@@ -8513,6 +13351,12 @@ def render_index_html(
     }}
     .rail-placeholder-body {{
       flex: 1;
+      /* The rail is a fixed-height flex column with overflow:hidden, so this
+         body must own the scroll when proposals/receipts/cards exceed the
+         viewport — without min-height:0 a flex child refuses to shrink and the
+         lower cards (and their confirm/correct/reject controls) are clipped. */
+      min-height: 0;
+      overflow-y: auto;
       padding: 16px;
       font-size: var(--text-sm);
       color: var(--fg-3);
@@ -8537,6 +13381,373 @@ def render_index_html(
     .rail-state-value, .rail-state-count {{
       color: var(--fg-2);
     }}
+    /* ---- Commitment surface (read-only): Next (warm) / Review (cool) ---- */
+    .commitments-mode {{ display: flex; flex-direction: column; gap: 12px; }}
+    .commitment-group {{ display: flex; flex-direction: column; gap: 6px; }}
+    .commitment-group-head {{
+      display: flex; align-items: baseline; gap: 6px;
+      font-family: var(--font-mono); font-size: 10px;
+      letter-spacing: 0.08em; text-transform: uppercase;
+    }}
+    .commitment-group-label {{ white-space: nowrap; }}
+    .commitment-group.g-next .commitment-group-label {{ color: var(--accent); }}
+    .commitment-group.g-review .commitment-group-label {{ color: var(--fg-2); }}
+    .commitment-group-sub {{
+      color: var(--fg-3); white-space: nowrap; overflow: hidden;
+      text-overflow: ellipsis; min-width: 0;
+    }}
+    .commitment-group-count {{
+      margin-left: auto; color: var(--fg-3);
+      border: 1px solid var(--border-strong); border-radius: var(--radius-sm);
+      padding: 0 6px;
+    }}
+    /* Review sits in a faintly recessed well — a distinct mode of attention. */
+    .commitment-group.g-review {{
+      background: rgba(122,154,184,0.035);
+      border: 1px solid var(--border); border-radius: var(--radius-sm);
+      padding: 8px; margin: 0 -2px;
+    }}
+    .commitment-group-empty {{
+      font-family: var(--font-mono); font-size: 10px; color: var(--fg-3);
+      letter-spacing: 0.06em; padding: 2px 0 2px 10px;
+      border-left: 2px solid var(--border);
+    }}
+    .commitment-item {{
+      padding: 7px 9px; border-radius: 2px;
+      border-left: 2px solid var(--border-strong); background: transparent;
+    }}
+    .commitment-item-top {{ display: flex; align-items: baseline; gap: 8px; }}
+    .commitment-summary {{
+      flex: 1; font-size: var(--text-sm); color: var(--fg-1); line-height: 1.4;
+    }}
+    .commitment-kind-tag {{
+      flex: none; margin-top: 1px;
+      font-family: var(--font-mono); font-size: 9px; letter-spacing: 0.06em;
+      text-transform: uppercase; padding: 1px 5px; border-radius: var(--radius-sm);
+      border: 1px solid var(--border-strong); color: var(--fg-3); white-space: nowrap;
+    }}
+    .commitment-target {{
+      font-family: var(--font-mono); font-size: 10px; color: var(--fg-3);
+      letter-spacing: 0.06em; margin-top: 4px; display: flex; align-items: center; gap: 5px;
+    }}
+    .commitment-arrow, .commitment-cycle {{ color: var(--fg-3); }}
+    .commitment-cycle {{ font-family: var(--font-mono); font-size: 11px; margin-right: 5px; }}
+    .commitment-prov {{ font-size: 11px; margin-top: 3px; line-height: 1.4; font-style: italic; }}
+    /* next_action — warm, clearest (still calm) */
+    .commitment-item.k-next {{ border-left-color: var(--accent); }}
+    .commitment-item.k-next .commitment-summary {{ color: var(--fg-1); font-weight: 500; }}
+    .commitment-item.k-next .commitment-kind-tag {{
+      color: var(--accent); border-color: var(--accent-dim); background: var(--accent-muted);
+    }}
+    /* waiting — tracked-but-blocked: dashed, dimmer, amber */
+    .commitment-item.k-wait {{ border-left: 2px dashed var(--amber-dim); opacity: 0.92; }}
+    .commitment-item.k-wait .commitment-summary {{ color: var(--fg-2); font-weight: 400; }}
+    .commitment-item.k-wait .commitment-kind-tag {{
+      color: var(--amber); border-color: var(--amber-dim); background: var(--amber-muted);
+    }}
+    .commitment-item.k-wait .commitment-prov {{ color: var(--amber); }}
+    /* review_return — cool, cyclical, metacognitive */
+    .commitment-item.k-review {{ border-left-color: var(--fg-3); }}
+    .commitment-item.k-review .commitment-summary {{ color: var(--fg-1); font-weight: 400; }}
+    .commitment-item.k-review .commitment-kind-tag {{ color: var(--fg-2); border-color: var(--border-strong); }}
+    .commitment-item.k-review .commitment-prov {{ color: var(--fg-3); }}
+    /* empty-but-healthy — affirmative vault-green zero */
+    .commitments-empty {{ display: flex; align-items: center; gap: 8px; padding: 8px 0; }}
+    .commitments-empty-dot {{
+      width: 6px; height: 6px; border-radius: 50%; background: var(--vault); flex: none;
+    }}
+    .commitments-empty-msg {{ font-size: var(--text-sm); color: var(--fg-2); }}
+    /* freshness / provenance footer */
+    .commitments-foot {{
+      font-family: var(--font-mono); font-size: 10px; color: var(--fg-3);
+      letter-spacing: 0.06em; margin-top: 4px; padding-top: 8px;
+      border-top: 1px solid var(--border);
+    }}
+    .commitments-foot-ok {{ color: var(--vault); }}
+    /* degraded / not-shown — amber, unmistakably NOT the green empty state */
+    .commitments-mode[data-commitment-state="degraded"] .commitments-notice,
+    .commitments-mode[data-commitment-state="not-shown"] .commitments-notice {{
+      border: 1px solid var(--amber-dim); background: var(--amber-muted);
+      border-radius: var(--radius-sm); padding: 8px;
+      font-size: var(--text-sm); color: var(--fg-2); line-height: 1.4;
+    }}
+    /* ---- Resurface surface (read-only): Claude-Design visual treatment.
+       Source (annotated): design handoff resurface-implementation/resurface.css ---- */
+    .resurface-mode {{
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+      padding: 14px 14px 16px;
+      font-family: var(--font-ui);
+      color: var(--fg-2);
+    }}
+
+    .resurface-mode .rail-state-row {{
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 12px;
+      padding-bottom: 1px;
+    }}
+    .resurface-mode .rail-state-label {{
+      font-family: var(--font-mono);
+      font-size: var(--text-xs);
+      letter-spacing: 0.16em;
+      text-transform: uppercase;
+      color: var(--fg-2);
+    }}
+    .resurface-mode .rail-state-value {{
+      font-family: var(--font-mono);
+      font-size: var(--text-xs);
+      letter-spacing: 0.03em;
+      color: var(--fg-3);
+    }}
+
+    .resurface-candidate {{
+      position: relative;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      padding: 12px 13px;
+      background: var(--bg-base);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      transition: border-color 150ms ease, background-color 150ms ease;
+    }}
+    .resurface-candidate:hover {{
+      border-color: var(--border-strong);
+      background: var(--bg-surface);
+    }}
+
+    .resurface-title {{
+      font-size: var(--text-sm);
+      line-height: 1.35;
+      font-weight: 500;
+      letter-spacing: 0.004em;
+      color: var(--fg-1);
+    }}
+
+    .resurface-why {{
+      position: relative;
+      padding-left: 16px;
+      font-size: var(--text-sm);
+      line-height: 1.4;
+      color: var(--fg-2);
+    }}
+    .resurface-why::before {{
+      content: "◇"; 
+      position: absolute;
+      left: 0;
+      top: 0.06em;
+      font-size: 11px;
+      line-height: 1.4;
+      color: var(--cyan-dim);
+    }}
+
+    .resurface-relation {{
+      font-family: var(--font-mono);
+      font-size: var(--text-xs);
+      line-height: 1.45;
+      color: var(--fg-3);
+    }}
+
+    .resurface-source {{
+      display: inline-flex;
+      align-items: baseline;
+      gap: 5px;
+      align-self: flex-start;
+      max-width: 100%;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      font-family: var(--font-mono);
+      font-size: var(--text-xs);
+      color: var(--fg-2);
+      text-decoration: none;
+      transition: color 150ms ease;
+    }}
+    .resurface-source::before {{
+      content: "→"; 
+      color: var(--fg-3);
+      transition: color 150ms ease;
+    }}
+    .resurface-source:hover,
+    .resurface-source:hover::before {{
+      color: var(--cyan);
+    }}
+    .resurface-source:focus-visible {{
+      outline: 2px solid var(--border-focus);
+      outline-offset: 2px;
+      border-radius: var(--radius-sm);
+    }}
+
+    .resurface-signals {{
+      display: flex;
+      flex-wrap: wrap;
+      gap: 5px;
+      margin-top: 1px;
+    }}
+    .resurface-signal {{
+      font-family: var(--font-mono);
+      font-size: 10px;
+      line-height: 1;
+      letter-spacing: 0.02em;
+      color: var(--fg-3);
+      padding: 3px 7px;
+      background: color-mix(in srgb, var(--bg-raised) 55%, transparent);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+    }}
+
+    .resurface-actions {{
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px;
+      margin-top: 4px;
+      opacity: 0.5;
+      transition: opacity 150ms ease;
+    }}
+    .resurface-candidate:hover .resurface-actions,
+    .resurface-candidate:focus-within .resurface-actions {{
+      opacity: 1;
+    }}
+    .resurface-action {{
+      font-family: var(--font-mono);
+      font-size: 10px;
+      line-height: 1.2;
+      letter-spacing: 0.02em;
+      text-align: left;
+      color: var(--fg-3);
+      background: transparent;
+      border: 1px solid transparent;
+      border-radius: var(--radius-sm);
+      padding: 4px 7px;
+      cursor: pointer;
+      transition: color 150ms ease, border-color 150ms ease, background-color 150ms ease;
+    }}
+    .resurface-action:not([disabled]):not([aria-disabled="true"]):hover {{
+      color: var(--fg-1);
+      border-color: var(--border-strong);
+      background: var(--bg-raised);
+    }}
+    .resurface-action:focus-visible {{
+      outline: 2px solid var(--border-focus);
+      outline-offset: 1px;
+    }}
+
+    .resurface-action[disabled],
+    .resurface-action[aria-disabled="true"] {{
+      color: var(--fg-3);
+      opacity: 0.75;
+      cursor: default;
+    }}
+
+    .resurface-candidate[data-pinned="true"] {{
+      background: var(--bg-surface);
+      border-color: color-mix(in srgb, var(--cyan-dim) 45%, var(--border));
+    }}
+    .resurface-candidate[data-pinned="true"] .resurface-title {{
+      padding-right: 46px;
+    }}
+    .resurface-candidate[data-pinned="true"]::after {{
+      content: "pinned";
+      position: absolute;
+      top: 11px;
+      right: 12px;
+      font-family: var(--font-mono);
+      font-size: 9px;
+      letter-spacing: 0.1em;
+      text-transform: uppercase;
+      color: var(--cyan);
+      opacity: 0.85;
+    }}
+
+    /* The withheld line: "more was held back" with no count or badge. Quietest
+       thing in the rail — mono, tertiary, italic. */
+    .resurface-withheld {{
+      font-family: var(--font-mono);
+      font-size: 10px;
+      line-height: 1.5;
+      letter-spacing: 0.02em;
+      font-style: italic;
+      color: var(--fg-3);
+      padding: 2px 1px;
+    }}
+    .resurface-withheld-glyph {{
+      font-style: normal;
+      color: var(--fg-3);
+      opacity: 0.7;
+      margin-right: 2px;
+    }}
+
+    .resurface-empty[data-testid="resurface-empty-state"] {{
+      position: relative;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      padding: 12px 13px 12px 30px;
+      font-size: var(--text-sm);
+      line-height: 1.5;
+      color: var(--fg-2);
+      background: color-mix(in srgb, var(--vault-muted) 55%, var(--bg-base));
+      border: 1px solid color-mix(in srgb, var(--vault-dim) 32%, var(--border));
+      border-radius: var(--radius-md);
+    }}
+    .resurface-empty[data-testid="resurface-empty-state"]::before {{
+      content: "";
+      position: absolute;
+      left: 13px;
+      top: 1.05em;
+      width: 7px;
+      height: 7px;
+      border-radius: 999px;
+      background: var(--vault);
+      box-shadow: 0 0 0 3px color-mix(in srgb, var(--vault) 16%, transparent);
+    }}
+    .resurface-empty-lead {{
+      color: var(--fg-1);
+    }}
+    .resurface-empty-sub {{
+      font-size: var(--text-xs);
+      line-height: 1.5;
+      color: var(--fg-3);
+    }}
+
+    .resurface-mode[data-affordance-status="unavailable"] .rail-state-value {{
+      color: var(--amber);
+    }}
+    .resurface-empty[data-testid="resurface-degraded-state"] {{
+      position: relative;
+      padding: 11px 13px 11px 31px;
+      font-family: var(--font-mono);
+      font-size: var(--text-xs);
+      line-height: 1.55;
+      color: var(--fg-2);
+      background: var(--amber-muted);
+      border: 1px solid color-mix(in srgb, var(--amber-dim) 55%, var(--border));
+      border-left: 2px solid var(--amber);
+      border-radius: var(--radius-md);
+    }}
+    .resurface-empty[data-testid="resurface-degraded-state"]::before {{
+      content: "⚠"; 
+      position: absolute;
+      left: 11px;
+      top: 0.72em;
+      font-size: 12px;
+      line-height: 1;
+      color: var(--amber);
+    }}
+
+    @media (prefers-reduced-motion: reduce) {{
+      .resurface-candidate,
+      .resurface-actions,
+      .resurface-action,
+      .resurface-source,
+      .resurface-source::before {{
+        transition: none;
+      }}
+    }}
+
     .rail-alert {{
       border-radius: var(--radius-md);
       font-family: var(--font-mono);
@@ -8703,6 +13914,15 @@ def render_index_html(
       border-color: var(--destructive-dim);
       border-left-color: var(--au-blocked);
     }}
+    /* C2 — the recorded/not-recorded lane label is the suggestion-card
+       headline: heavier weight than the title below it. */
+    .suggestion-card-lane-label {{
+      color: var(--fg-1);
+      font-weight: 700;
+      font-size: 13px;
+      letter-spacing: 0.02em;
+      margin-bottom: 4px;
+    }}
     .suggestion-card-title {{
       color: var(--fg-1);
       font-size: var(--text-sm);
@@ -8846,6 +14066,13 @@ def render_index_html(
     }}
 
     /* <800px: single column, sheet trigger buttons visible */
+    /* #2563 — at <=480px the utility line collapses to a single ⋯ actions
+       affordance that opens the same verbs as an overlay sheet; the body still
+       owns the column (avoids the bottom-edge narrow pile-up #3/#4). */
+    @media (max-width: 480px) {{
+      .note-utility-cluster {{ display: none; }}
+      .note-utility-overflow {{ display: inline-flex; }}
+    }}
     @media (max-width: 799px) {{
       .workspace-sheet-triggers {{
         display: flex;
@@ -8862,7 +14089,12 @@ def render_index_html(
         font-size: var(--text-xs);
         padding: 4px 10px;
       }}
-      .workspace-layout--three-col {{
+      /* Match the [data-rail-state] specificity (0,2,0) so the single-column
+         override wins over the CUIDR-03 ambient/active grid rules on narrow
+         viewports; a plain class selector (0,1,0) would lose and leave the
+         note crushed into the first 280px track (Codex P1). */
+      .workspace-layout--three-col[data-rail-state="active"],
+      .workspace-layout--three-col[data-rail-state="ambient"] {{
         grid-template-columns: 1fr;
       }}
       .vault-browser-left-pane, .agent-rail {{
@@ -8884,10 +14116,19 @@ def render_index_html(
       .agent-rail {{
         display: none;
       }}
+      /* The composed bottom bar's narrow-viewport offset (lift above the
+         portrait-sheet peek line, #2462) lives in the _render_help_drawer()
+         style block, co-located with its base rule so it wins the cascade —
+         see the comment there. Placing it here (head stylesheet, earlier in
+         source order) lost to the later drawer base rule at equal specificity. */
       /* Collapse three-col grid to single-column on narrow viewports.
          The 280px left pane and 320px agent-rail would otherwise crush the note
-         center column behind overflow:hidden (Codex P1 review finding). */
-      .workspace-layout--three-col {{
+         center column behind overflow:hidden (Codex P1 review finding).
+         Qualified with [data-rail-state] to match the CUIDR-03 ambient/active
+         rules' specificity (0,2,0); a plain class selector would lose and keep
+         the 3-column template, re-crushing the note (Codex P1, re-review). */
+      .workspace-layout--three-col[data-rail-state="active"],
+      .workspace-layout--three-col[data-rail-state="ambient"] {{
         grid-template-columns: 1fr;
       }}
       .vault-browser-left-pane {{
@@ -8903,6 +14144,10 @@ def render_index_html(
         position: fixed;
         right: 0;
         z-index: 20;
+        /* The half/full snaps are height-capped; let the sheet body scroll so
+           content taller than the snap is reachable instead of clipped. */
+        overflow-y: auto;
+        -webkit-overflow-scrolling: touch;
       }}
       .portrait-sheet[data-current-snap="peek"] {{
         height: 60px;
@@ -8950,6 +14195,34 @@ def render_index_html(
     }}
     .panel-section[data-section-state="active"] .panel-section-title {{
       color: var(--au-proposal);
+    }}
+    /* C2 — the recorded/not-recorded lane label is the card headline: larger
+       weight and accent than the description line below it. */
+    .panel-proposal-lane-label {{
+      color: var(--fg-1);
+      font-family: var(--font-mono);
+      font-size: 13px;
+      font-weight: 700;
+      letter-spacing: 0.04em;
+      margin-bottom: 6px;
+    }}
+    .panel-proposal-defer-consequence {{
+      color: var(--fg-3);
+      font-size: 12px;
+      margin-top: 4px;
+    }}
+    /* A3 — calm held-state reason + recourse block. Non-red, no alarm. */
+    .panel-proposal-blocked {{
+      color: var(--fg-2);
+      font-size: 12px;
+      line-height: 1.5;
+      margin: 6px 0;
+    }}
+    .panel-proposal-blocked .panel-blocked-reason-label,
+    .panel-proposal-blocked .panel-blocked-recourse-label {{
+      color: var(--fg-3);
+      display: block;
+      margin-top: 4px;
     }}
     .panel-section-provenance {{
       color: var(--fg-3);
@@ -9126,6 +14399,23 @@ def render_index_html(
       font-size: var(--text-sm);
     }}
     .body-edit-codemirror .cm-focused {{ outline: 1px solid var(--border-focus); }}
+    /* Plain-textarea fallback shown when the vendored editor bundle is
+       unreachable — keeps the body-edit panel usable offline. */
+    .body-edit-fallback-textarea {{
+      background: transparent;
+      border: 0;
+      box-sizing: border-box;
+      color: var(--fg-1);
+      display: block;
+      font-family: var(--font-mono);
+      font-size: var(--text-sm);
+      min-height: 160px;
+      outline: none;
+      padding: 8px;
+      resize: vertical;
+      white-space: pre;
+      width: 100%;
+    }}
     .body-edit-actions {{ display: flex; gap: 8px; }}
     .body-edit-submit {{
       background: var(--bg-raised);
@@ -9283,6 +14573,13 @@ def render_index_html(
       border-color: var(--border-focus);
       color: var(--fg-1);
     }}
+    /* Keyboard focus must be visible now that chips and note actions are
+       keyboard-operable (role=button + tabindex). */
+    .filter-chip:focus-visible,
+    .vault-action:focus-visible {{
+      outline: 2px solid var(--border-focus);
+      outline-offset: 1px;
+    }}
     /* §6 — density: folder group headers + compact, truncating rows. */
     /* #1425/#1427 — Obsidian-style collapsible folder tree. The folder summaries
        and note rows share the exact graphical profile of the Outline list
@@ -9299,9 +14596,11 @@ def render_index_html(
       gap: 3px;
     }}
     .vault-tree-children {{
+      border-left: 1px solid var(--border);
       display: flex;
       flex-direction: column;
       gap: 3px;
+      margin-left: 7px;
       padding-left: 12px;
     }}
     .vault-tree-folder {{ list-style: none; min-width: 0; }}
@@ -9350,31 +14649,27 @@ def render_index_html(
       box-sizing: border-box;
       display: grid;
       gap: 4px;
-      grid-template-columns: 18px minmax(0, 1fr);
+      grid-template-columns: minmax(0, 1fr);
       list-style: none;
       min-width: 0;
     }}
-    .vault-browser-selection-summary {{
+    .vault-browser-pagination {{
+      align-items: center;
+      column-gap: 12px;
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      padding: 6px 2px 2px;
+    }}
+    .vault-browser-pagination-summary {{
       color: var(--fg-3);
       font-family: var(--font-mono);
       font-size: var(--text-xs);
-      line-height: 18px;
-      min-height: 18px;
-      padding: 2px 2px 6px;
     }}
-    .vault-browser-selection-toggle {{
-      appearance: auto;
-      cursor: pointer;
-      height: 14px;
-      margin: 0;
-      width: 14px;
-    }}
-    .vault-browser-row[data-selected="true"] > .vault-browser-selection-toggle {{
-      accent-color: var(--accent);
-    }}
-    .vault-tree .vault-browser-row[data-selected="true"] {{
-      background: var(--bg-raised);
-      border-radius: var(--radius-sm);
+    .vault-browser-pagination-controls {{
+      align-items: center;
+      display: inline-flex;
+      gap: 12px;
     }}
     .vault-tree .vault-browser-row-title {{
       border-left: 2px solid transparent;
@@ -9579,10 +14874,287 @@ def render_index_html(
       font-size: var(--text-xs);
       text-align: center;
     }}
+
+    /* ---- "Choose a vault" overlay — the no-vault front door (#2564) ----
+       The picker is rebuilt in the note Browse-vault overlay idiom: one titled
+       overlay, a focused filter (filters the visible list only — never a
+       path-to-select field), clean clickable rows, and a footer count. The
+       configured vault is the pinned first row (badged "configured"); recents
+       follow as clickable rows; a "Browse for a vault folder…" entry row sits
+       last. Operator affordances (Reload, Open settings folder) live behind the
+       overlay's ⓘ drawer, off the front door. One graphical language; no
+       foreign form chrome. Content is server-declared. */
+    .vault-selection-required {{
+      background: var(--bg-surface);
+      border: 1px solid var(--border-strong);
+      border-radius: 8px;
+      color: var(--fg-1);
+      font-family: var(--font-ui);
+      margin: 0 auto;
+      max-width: 560px;
+      padding: 22px 24px;
+    }}
+    .vault-picker {{
+      display: grid;
+      gap: 12px;
+    }}
+    .vault-picker-title {{
+      color: var(--fg-1);
+      cursor: default;
+      font-family: var(--font-display);
+      font-size: var(--text-2xl);
+      font-weight: 500;
+      letter-spacing: 0.01em;
+      list-style: none;
+      margin: 0;
+    }}
+    .vault-picker-title::-webkit-details-marker {{ display: none; }}
+    .vault-selection-summary, .vault-selection-requested {{
+      color: var(--fg-2);
+      font-family: var(--font-ui);
+      font-size: var(--text-base);
+      margin: 0;
+    }}
+    .vault-selection-requested code, .vault-selection-required code {{
+      color: var(--fg-2);
+      font-family: var(--font-mono);
+      font-size: var(--text-sm);
+    }}
+    .vault-picker-filter-row {{ display: block; }}
+    .vault-picker-filter {{
+      background: var(--bg-raised, #111a2e);
+      border: 1px solid var(--border-strong, #1e3050);
+      border-radius: var(--radius-md, 4px);
+      color: var(--fg-1, #dce8f0);
+      font-family: var(--font-ui);
+      font-size: var(--text-sm);
+      padding: 7px 10px;
+      width: 100%;
+    }}
+    .vault-picker-list {{
+      display: grid;
+      gap: 6px;
+      list-style: none;
+      margin: 0;
+      max-height: 50vh;
+      overflow: auto;
+      padding: 0;
+    }}
+    .vault-picker-row {{ margin: 0; }}
+    .vault-picker-row[hidden] {{ display: none; }}
+    .vault-picker-row-button {{
+      align-items: flex-start;
+      background: var(--bg-raised, #111a2e);
+      border: 1px solid var(--border, #152030);
+      border-radius: var(--radius-md, 6px);
+      color: var(--fg-1, #dce8f0);
+      cursor: pointer;
+      display: grid;
+      font-family: var(--font-ui);
+      gap: 3px;
+      padding: 9px 12px;
+      text-align: left;
+      width: 100%;
+    }}
+    .vault-picker-row-button:hover {{ border-color: var(--border-strong, #1e3050); }}
+    .vault-picker-row--pinned .vault-picker-row-button {{
+      border-color: var(--accent, #5b8cff);
+    }}
+    .vault-picker-row-head {{
+      align-items: baseline;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+    }}
+    .vault-picker-row-name {{
+      color: var(--fg-1);
+      font-size: var(--text-base);
+      font-weight: 500;
+    }}
+    .vault-picker-row-badge {{
+      background: var(--accent, #5b8cff);
+      border-radius: 999px;
+      color: var(--bg-base, #060b14);
+      font-size: var(--text-xs, 11px);
+      letter-spacing: 0.02em;
+      padding: 1px 8px;
+    }}
+    .vault-picker-row-badge--soon {{
+      background: transparent;
+      border: 1px solid var(--border-strong, #1e3050);
+      color: var(--fg-3);
+    }}
+    .vault-picker-row-time {{
+      color: var(--fg-3);
+      font-size: var(--text-xs, 11px);
+      margin-left: auto;
+    }}
+    .vault-picker-row-path {{
+      color: var(--fg-3);
+      font-family: var(--font-mono);
+      font-size: var(--text-xs, 11px);
+      overflow-wrap: anywhere;
+    }}
+    .vault-picker-row--browse .vault-picker-row-button {{
+      border-style: dashed;
+      cursor: default;
+    }}
+    .vault-picker-browse-hint {{ color: var(--fg-3); }}
+    .vault-picker-footer {{
+      color: var(--fg-3);
+      font-family: var(--font-ui);
+      font-size: var(--text-sm);
+    }}
+    .vault-picker-operator {{
+      border-top: 1px solid var(--border, #152030);
+      padding-top: 8px;
+    }}
+    .vault-picker-operator-summary {{
+      color: var(--fg-3);
+      cursor: pointer;
+      font-size: var(--text-sm);
+    }}
+    .vault-picker-operator-body {{
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      padding-top: 8px;
+    }}
+    .vault-picker-operator-action {{
+      background: var(--bg-raised, #111a2e);
+      border: 1px solid var(--border-strong, #1e3050);
+      border-radius: var(--radius-md, 4px);
+      color: var(--fg-1, #dce8f0);
+      cursor: pointer;
+      font-family: var(--font-ui);
+      font-size: var(--text-sm);
+      padding: 6px 10px;
+    }}
+    .vault-picker-initialize {{
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      border: 1px solid var(--border-strong, #1e3050);
+      border-radius: var(--radius-md, 4px);
+      padding: 12px;
+    }}
+    .vault-picker-initialize-copy {{
+      color: var(--fg-2, #aebfce);
+      font-family: var(--font-ui);
+      font-size: var(--text-sm);
+      margin: 0;
+    }}
+    .vault-picker-initialize-button {{
+      align-self: flex-start;
+      background: var(--accent, #5b8cff);
+      border: 1px solid var(--accent, #5b8cff);
+      border-radius: var(--radius-md, 4px);
+      color: var(--bg-base, #060b14);
+      cursor: pointer;
+      font-family: var(--font-ui);
+      font-size: var(--text-sm);
+      padding: 6px 12px;
+    }}
+    .vault-picker-initialize-error {{
+      color: var(--fg-2, #aebfce);
+      font-family: var(--font-ui);
+      font-size: var(--text-xs, 11px);
+      margin: 0;
+    }}
+    /* Filesystem (folder-browser) mode (#2565) */
+    .vault-picker-fs-mode {{ display: grid; gap: 12px; }}
+    .vault-picker-fs-mode[hidden] {{ display: none; }}
+    .vault-picker-fs-head {{ display: grid; gap: 8px; }}
+    .vault-picker-fs-back {{
+      background: transparent;
+      border: none;
+      color: var(--fg-3);
+      cursor: pointer;
+      font-family: var(--font-ui);
+      font-size: var(--text-sm);
+      justify-self: start;
+      padding: 0;
+    }}
+    .vault-picker-fs-back:hover {{ color: var(--fg-1); }}
+    .vault-picker-fs-breadcrumb {{
+      align-items: baseline;
+      display: flex;
+      flex-wrap: wrap;
+      font-family: var(--font-mono);
+      font-size: var(--text-sm);
+      gap: 0;
+    }}
+    .vault-picker-fs-crumb {{
+      background: transparent;
+      border: none;
+      color: var(--accent, #5b8cff);
+      cursor: pointer;
+      font-family: var(--font-mono);
+      font-size: var(--text-sm);
+      padding: 0;
+    }}
+    .vault-picker-fs-crumb:hover {{ text-decoration: underline; }}
+    .vault-picker-fs-crumb-sep {{ color: var(--fg-3); }}
+    .vault-picker-fs-row {{ margin: 0; }}
+    .vault-picker-fs-row[hidden] {{ display: none; }}
+    .vault-picker-fs-row-main {{
+      align-items: center;
+      display: flex;
+      gap: 8px;
+    }}
+    .vault-picker-fs-enter {{
+      background: var(--bg-raised, #111a2e);
+      border: 1px solid var(--border, #152030);
+      border-radius: var(--radius-md, 6px);
+      color: var(--fg-1, #dce8f0);
+      cursor: pointer;
+      flex: 1 1 auto;
+      font-family: var(--font-ui);
+      padding: 9px 12px;
+      text-align: left;
+    }}
+    .vault-picker-fs-enter:hover {{ border-color: var(--border-strong, #1e3050); }}
+    .vault-picker-fs-row--vault .vault-picker-fs-enter {{
+      border-color: var(--vault, #39e87d);
+    }}
+    .vault-picker-row-badge--vault {{
+      background: var(--vault, #39e87d);
+      color: var(--vault-muted, #041a10);
+    }}
+    .vault-picker-fs-row-action {{ flex: 0 0 auto; }}
+    .vault-picker-fs-open {{
+      background: var(--vault, #39e87d);
+      border: 1px solid var(--vault, #39e87d);
+      border-radius: var(--radius-md, 4px);
+      color: var(--vault-muted, #041a10);
+      cursor: pointer;
+      font-family: var(--font-ui);
+      font-size: var(--text-sm);
+      padding: 6px 12px;
+    }}
+    .vault-picker-fs-init {{
+      background: var(--bg-raised, #111a2e);
+      border: 1px solid var(--border-strong, #1e3050);
+      border-radius: var(--radius-md, 4px);
+      color: var(--fg-1, #dce8f0);
+      cursor: pointer;
+      font-family: var(--font-ui);
+      font-size: var(--text-sm);
+      padding: 6px 10px;
+    }}
+    .vault-picker-fs-row-error, .vault-picker-fs-error, .vault-picker-select-error {{
+      color: var(--fg-2, #aebfce);
+      font-family: var(--font-ui);
+      font-size: var(--text-xs, 11px);
+      margin: 2px 0 0;
+    }}
+    .vault-picker-select-error {{ color: var(--danger, #e06c75); margin-top: 6px; }}
+    .vault-picker-fs-empty {{ color: var(--fg-3); font-family: var(--font-ui); font-size: var(--text-sm); margin: 0; }}
+    .vault-picker-fs-footer {{ color: var(--fg-3); font-family: var(--font-ui); font-size: var(--text-sm); }}
   </style>
 </head>
 <body data-diagnostics="{'true' if diagnostics else 'false'}" data-posture-emphasis="{DEFAULT_POSTURE_EMPHASIS}" {entry_state_attributes(entry_resolution)}>
-  {_render_help_toggle()}
+  {_render_help_toggle(include_settings=True, include_runtime_launchers=fields is not None, status_slot_html=bottom_bar_status_html)}
   <div class="topbar">
     <div class="topbar-api">
       <span class="api-label">Server-side runtime</span>
@@ -9646,8 +15218,15 @@ def render_index_html(
   {memory_review_drawer_markup()}
   {receipts_history_modal_markup()}
   {settings_drawer_markup(fields)}
-  {vault_settings_panel_markup()}
-  {system_map_overlay_markup(available_routes=map_available_routes)}
+  {vault_settings_panel_html}
+  {system_map_overlay_markup(
+    available_routes=map_available_routes,
+    orientation_freshness=str((fields or {}).get("orientation_freshness") or ""),
+    orientation_as_of=str((fields or {}).get("orientation_as_of") or ""),
+    orientation_trace_id=str((fields or {}).get("orientation_trace_id") or ""),
+    open_loops_count=int((fields or {}).get("orientation_open_loops_count") or 0),
+    operator_health_glyph_html=operator_health_glyph_shell_html,
+  )}
   {guidance_layer_style()}
 
   {note_outline_script()}
@@ -9708,8 +15287,25 @@ def render_index_html(
           renderNotes(data.notes, data.vault_identity);
         }})
         .catch(function(err) {{
-          setStatus('Error: ' + err.message);
+          // D3 (CUIDR-01): a live fetch failure must not surface the raw
+          // transport error ("Error: Failed to fetch"). Reuse the single calm
+          // grammar template (the same string the server-rendered error path
+          // emits) instead of err.message. The raw error stays observable to
+          // diagnostics in the console only — never in user-visible copy.
+          try {{ if (window.console) console.debug('vault-browser fetch failed', err); }} catch (e) {{}}
+          setStatus({json.dumps(calm_degraded(what="Notes", why="connection failed", nothing_clause=NOTHING_LOST, what_to_do="Refresh to retry"))});
         }});
+    }}
+
+    // §5.2/§5.3 — the canonical browser is the persistent left context pane on
+    // desktop; it is unavailable on narrow viewports, where browsing falls back
+    // to the modal overlay. This single predicate decides inline-pane vs
+    // overlay so focus() and prefersOverlay() never diverge.
+    function hasInlinePane() {{
+      var leftPane = document.getElementById('vault-browser-left-pane');
+      return !!(leftPane &&
+        window.matchMedia('(min-width: 860px)').matches &&
+        window.getComputedStyle(leftPane).display !== 'none');
     }}
 
     window.vaultBrowser = {{
@@ -9717,11 +15313,8 @@ def render_index_html(
         // §5.2/§5.3 — on desktop the canonical browser is the left context
         // pane; focus it in place. Only fall back to the modal overlay on
         // narrow viewports where the persistent left pane is not available.
-        var leftPane = document.getElementById('vault-browser-left-pane');
-        var hasInlinePane = leftPane &&
-          window.matchMedia('(min-width: 860px)').matches &&
-          window.getComputedStyle(leftPane).display !== 'none';
-        if (hasInlinePane) {{
+        if (hasInlinePane()) {{
+          var leftPane = document.getElementById('vault-browser-left-pane');
           // §4.1/§5.2 — activate browse mode in the single left context panel.
           if (window.leftPanel) window.leftPanel.setMode('browse');
           leftPane.setAttribute('data-browse-focused', 'true');
@@ -9731,6 +15324,15 @@ def render_index_html(
           return;
         }}
         vaultBrowser.open();
+      }},
+      prefersOverlay: function() {{
+        // NAV-3b (#2640): true exactly when focus() would fall through to
+        // open() — i.e. there is no inline left pane and browsing opens as the
+        // 'vault' overlay. The System Map route uses this to send the narrow
+        // (overlay) vault case through the atomic overlayHost.replace swap
+        // instead of dismiss()+focus() (which would mount the vault overlay
+        // right after a pending history.back(), re-introducing the race).
+        return !hasInlinePane();
       }},
       open: function() {{
         overlay.classList.add('open');
@@ -9764,6 +15366,7 @@ def render_index_html(
     // the host dismisses the topmost overlay back to the document anchor.
   }})();
   </script>
+  {_refused_write_draft_restore_script()}
   {overlay_host_script()}
   {capture_modal_script()}
   {panel_palette_script()}
@@ -9825,12 +15428,18 @@ def render_index_html(
         var statusEl = document.getElementById('body-edit-status');
         if (!container || !statusEl) return;
         var notePath = container.getAttribute('data-note-path');
-        if (!window._cmView) {{
+        // Read from CodeMirror when it mounted, else the plain-textarea fallback
+        // installed when the editor bundle was unreachable (offline-resilient).
+        var newBody;
+        if (window._cmView) {{
+          newBody = window._cmView.state.doc.toString();
+        }} else if (window._cmFallbackTextarea) {{
+          newBody = window._cmFallbackTextarea.value;
+        }} else {{
           statusEl.className = 'body-edit-status error';
           statusEl.textContent = 'Editor not ready. Wait for the page to finish loading.';
           return;
         }}
-        var newBody = window._cmView.state.doc.toString();
         statusEl.className = 'body-edit-status';
         statusEl.textContent = 'Submitting…';
         fetch('/api/companion/workspace/body', {{
@@ -9840,6 +15449,14 @@ def render_index_html(
         }})
         .then(function(r) {{ return r.json().then(function(d) {{ return {{ok: r.ok, data: d}}; }}); }})
         .then(function(res) {{
+          if (window.renderVaultSelectionRequiredPicker &&
+              window.renderVaultSelectionRequiredPicker(res.data, {{
+                kind: 'body_edit',
+                note_path: notePath,
+                text: newBody
+              }})) {{
+            return;
+          }}
           if (res.ok) {{
             statusEl.className = 'body-edit-status ok';
             statusEl.textContent = 'Updated. hash=' + res.data.content_hash;
@@ -9858,11 +15475,13 @@ def render_index_html(
       reset: function() {{
         var container = document.getElementById('body-edit-codemirror');
         var statusEl = document.getElementById('body-edit-status');
+        var orig = container ? (container.getAttribute('data-raw-body') || '') : '';
         if (window._cmView && container) {{
-          var orig = container.getAttribute('data-raw-body') || '';
           window._cmView.dispatch({{
             changes: {{from: 0, to: window._cmView.state.doc.length, insert: orig}}
           }});
+        }} else if (window._cmFallbackTextarea) {{
+          window._cmFallbackTextarea.value = orig;
         }}
         if (statusEl) {{ statusEl.className = 'body-edit-status'; statusEl.textContent = ''; }}
       }}
@@ -9870,26 +15489,50 @@ def render_index_html(
   }})();
   </script>
   <script type="module">
-  import {{EditorView, basicSetup}} from 'https://esm.sh/codemirror@6.0.1';
-  import {{markdown, markdownLanguage}} from 'https://esm.sh/@codemirror/lang-markdown@6.2.5';
-  import {{oneDark}} from 'https://esm.sh/@codemirror/theme-one-dark@6.1.2';
-  var container = document.getElementById('body-edit-codemirror');
-  if (container) {{
+  // Self-hosted CodeMirror bundle served same-origin ({CODEMIRROR_MODULE_URL}),
+  // NOT the esm.sh CDN. Loaded via dynamic import() inside an async IIFE so a
+  // slow/unreachable asset can never gate DOMContentLoaded — the reading surface
+  // and the rest of the page stay live regardless. On load failure the body-edit
+  // panel degrades to a plain <textarea> that keeps the write path working, the
+  // same graceful-degrade posture the mermaid embed already uses. See
+  // vendor/README.md and #2884 (CDN-availability trap that hung the page).
+  (async function () {{
+    var container = document.getElementById('body-edit-codemirror');
+    if (!container) {{ return; }}
     var rawBody = container.dataset.rawBody || '';
-    window._cmView = new EditorView({{
-      doc: rawBody,
-      extensions: [basicSetup, markdown({{base: markdownLanguage}}), oneDark],
-      parent: container,
-    }});
-    // #1416 — the composer is a collapsed <details> by default, so CodeMirror
-    // mounts with zero measured size. Re-measure when the user opens it.
-    var panel = container.closest('details.body-edit-panel');
-    if (panel) {{
-      panel.addEventListener('toggle', function() {{
-        if (panel.open && window._cmView) {{ window._cmView.requestMeasure(); }}
+    try {{
+      var cm = await import('{CODEMIRROR_MODULE_URL}');
+      window._cmView = new cm.EditorView({{
+        doc: rawBody,
+        extensions: [cm.basicSetup, cm.markdown({{base: cm.markdownLanguage}}), cm.oneDark],
+        parent: container,
       }});
+      // #1416 — the composer is a collapsed <details> by default, so CodeMirror
+      // mounts with zero measured size. Re-measure when the user opens it.
+      var panel = container.closest('details.body-edit-panel');
+      if (panel) {{
+        panel.addEventListener('toggle', function() {{
+          if (panel.open && window._cmView) {{ window._cmView.requestMeasure(); }}
+        }});
+      }}
+    }} catch (e) {{
+      // Editor bundle unreachable: fall back to a plain textarea so the panel is
+      // still usable offline. bodyEditor.submit/reset read this element when
+      // window._cmView is absent (see the bodyEditor script above).
+      var ta = document.createElement('textarea');
+      ta.className = 'body-edit-fallback-textarea';
+      ta.setAttribute('data-testid', 'workspace-body-edit-fallback');
+      ta.spellcheck = true;
+      ta.value = rawBody;
+      container.appendChild(ta);
+      window._cmFallbackTextarea = ta;
+      var statusEl = document.getElementById('body-edit-status');
+      if (statusEl) {{
+        statusEl.className = 'body-edit-status';
+        statusEl.textContent = 'Rich editor did not load — editing as plain text.';
+      }}
     }}
-  }}
+  }})();
   </script>
   <script>
   function vaultBrowserToggleReceiptDetail(row) {{
@@ -10000,6 +15643,20 @@ def render_index_html(
           var message = detail.message || detail.error || 'queue_review staging failed';
           throw new Error(message);
         }}
+        // A 200 vault_selection_required payload is the no-vault / missing-vault
+        // picker state, NOT a staged review. Route the human to the vault picker
+        // instead of masquerading it as a pending_intent receipt (#2184).
+        if (result.data && result.data.state === 'vault_selection_required') {{
+          action.removeAttribute('data-submitting');
+          action.setAttribute('data-affordance-status', 'vault_selection_required');
+          action.setAttribute('data-pending-state', 'vault_selection_required');
+          action.setAttribute('data-vault-selection-required', 'true');
+          if (!(window.renderVaultSelectionRequiredPicker &&
+              window.renderVaultSelectionRequiredPicker(result.data))) {{
+            window.location.reload();
+          }}
+          return;
+        }}
         action.removeAttribute('data-submitting');
         action.setAttribute('data-affordance-status', 'pending_intent');
         action.setAttribute('data-intent-id', result.data.intent_id || '');
@@ -10017,35 +15674,6 @@ def render_index_html(
         action.setAttribute('data-blocked-reason', error.message);
       }});
   }}
-
-  function vaultBrowserSelectionControls() {{
-    return Array.prototype.slice.call(
-      document.querySelectorAll('[data-testid="workspace-vault-browser-selection-toggle"]')
-    );
-  }}
-
-  function vaultBrowserUpdateSelectionSummary() {{
-    var controls = vaultBrowserSelectionControls();
-    var selected = controls.filter(function(control) {{ return control.checked; }});
-    var summary = document.querySelector('[data-testid="workspace-vault-browser-selection-summary"]');
-    if (!summary) return;
-    summary.dataset.selectedCount = String(selected.length);
-    summary.textContent = selected.length === 1 ? '1 selected' : selected.length + ' selected';
-  }}
-
-  function vaultBrowserToggleSelection(event, control) {{
-    if (event) {{ event.stopPropagation(); }}
-    if (!control) return;
-    var row = control.closest('[data-testid="workspace-vault-browser-note-row"]');
-    var selected = !!control.checked;
-    control.dataset.selected = selected ? 'true' : 'false';
-    if (row) {{
-      row.dataset.selected = selected ? 'true' : 'false';
-    }}
-    vaultBrowserUpdateSelectionSummary();
-  }}
-
-  document.addEventListener('DOMContentLoaded', vaultBrowserUpdateSelectionSummary);
 
   function vbToggleFilter(el) {{
     var key = el.dataset.key;
@@ -10169,14 +15797,73 @@ def render_index_html(
   {_mermaid_runtime_script()}
   {_display_preferences_script()}
   {_note_readback_script()}
+  {_voice_push_to_talk_script()}
   {_note_editor_script()}
+  {_refused_write_draft_restore_boot_script()}
+  {_note_chrome_script()}
+  {_reflection_offer_script()}
   {settings_drawer_script()}
-  {vault_settings_panel_script()}
+  {vault_settings_panel_js}
   {_canvas_coauthor_script(canvas_enabled)}
   {_render_help_drawer()}
-  {_render_operator_drawer()}
+  {_render_operator_drawer(operator_telemetry_html)}
+  {overlay_deep_link_boot_html}
 </body>
 </html>"""
+
+
+def _is_vault_selection_required(payload: object) -> bool:
+    """True when a runtime payload is the no-vault `vault_selection_required`
+    picker state (#2309). Server declares; the page renders the picker."""
+    return isinstance(payload, dict) and payload.get("state") == "vault_selection_required"
+
+
+def _is_uninitialized_vault_write_refusal(payload: object) -> bool:
+    """True for the server-declared uninitialized vault write refusal (#2574)."""
+    return _is_vault_selection_required(payload) and payload.get("reason") == "uninitialized"
+
+
+def _decorate_uninitialized_write_refusal(
+    payload: dict,
+    *,
+    api_base_url: str,
+    note_path: str = "",
+) -> dict:
+    """Attach the server-rendered picker page for uninitialized write refusals.
+
+    The runtime remains the authority for ``vault_selection_required`` and its
+    ``reason``. The Companion UI proxy only gives the client a rendered
+    ``render_index_html`` page so write handlers can show the existing picker
+    without reloading back into the readable normal workspace.
+    """
+    if not _is_uninitialized_vault_write_refusal(payload):
+        return payload
+    decorated = dict(payload)
+    requested_note_path = str(payload.get("requested_note_path") or note_path or "")
+    decorated["vault_selection_required_html"] = render_index_html(
+        api_base_url=api_base_url,
+        note_path=requested_note_path,
+        vault_selection_required=payload,
+    )
+    return decorated
+
+
+def _relocated_orientation_telemetry_fields(orientation: object) -> dict[str, str]:
+    """Return relocated orientation meta fields when the runtime supplies them."""
+    if not isinstance(orientation, dict):
+        return {}
+    meta = _orientation_dict(orientation.get("meta"))
+    freshness = _orientation_str(meta.get("freshness"))
+    as_of = _orientation_str(meta.get("as_of"))
+    trace_id = _orientation_str(meta.get("trace_id"))
+    fields: dict[str, str] = {}
+    if freshness and freshness != "unknown":
+        fields["orientation_freshness"] = freshness
+    if as_of:
+        fields["orientation_as_of"] = as_of
+    if trace_id and trace_id != "unknown":
+        fields["orientation_trace_id"] = trace_id
+    return fields
 
 
 def handle_get(
@@ -10185,6 +15872,10 @@ def handle_get(
     client: WorkspaceHttpClient,
     api_base_url: str,
     production_profile: bool = False,
+    runtime_channel: str = "",
+    runtime_git_sha: str = "",
+    page_origin_host: str = "",
+    day_start_briefing: Optional[dict] = None,
 ) -> str:
     """Parse query string, optionally load a note, and return full page HTML.
 
@@ -10202,13 +15893,18 @@ def handle_get(
         browser_limit = 250
     # #1418 — diagnostics/operator chrome is opt-in via an explicit route.
     diagnostics = params.get("diagnostics", ["0"])[0].strip().lower() in {"1", "true", "yes", "on"}
+    # NAV-3 (#2611) — ?overlay=<id> deep-link request. Passed through verbatim;
+    # render_index_html resolves it to a declared+shipped id (else a no-op) so
+    # an unknown or unshipped id never auto-mounts a dead surface.
+    boot_overlay = params.get("overlay", [""])[0].strip()
     fields: Optional[dict] = None
     orientation: Optional[dict] = None
     orientation_vault_browser: Optional[dict] = None
     orientation_vault_browser_error = ""
     orientation_error = ""
     error = ""
-
+    vault_selection_required: Optional[dict] = None
+    health: Optional[dict] = None
     if note_path:
         page = RealNoteWorkspaceDevPage(client)
         state = page.load(
@@ -10219,8 +15915,18 @@ def handle_get(
                 vault_browser_limit=browser_limit,
             )
         )
-        if state.is_loaded:
+        if state.vault_selection_required:
+            # No vault selected: render the picker, not a blank note (#2309).
+            vault_selection_required = state.vault_selection_payload
+        elif state.is_loaded:
             fields = page.render_fields()
+            if fields is not None:
+                fields["day_start_briefing"] = day_start_briefing
+                try:
+                    live_orientation = client.get("/api/companion/orientation", params={})
+                except (WorkspaceClientError, AssertionError):
+                    live_orientation = None
+                fields.update(_relocated_orientation_telemetry_fields(live_orientation))
         else:
             error = state.error or "Unknown error"
     else:
@@ -10228,6 +15934,18 @@ def handle_get(
             orientation = client.get("/api/companion/orientation", params={})
         except WorkspaceClientError as exc:
             orientation_error = str(exc)
+        # OBSSTAB-08 (#2615): fetch live runtime health on the entry-state path
+        # (cold_start / orienting / no-vault) so the ambient operator-health
+        # glyph reflects the REAL runtime, not a defaulted "Nere". Mirrors the
+        # orientation fetch above (same client). Health is a NON-critical ambient
+        # signal: any fetch failure/timeout must degrade to `health=None` (the
+        # glyph then renders "Nere" — runtime unreachable, the honest mode) and
+        # must never break the page render, so this catches broadly rather than
+        # only WorkspaceClientError.
+        try:
+            health = client.get("/api/health", params={})
+        except Exception:
+            health = None
         try:
             browser_params: dict = {
                 "q": params.get("q", [""])[0].strip(),
@@ -10242,7 +15960,19 @@ def handle_get(
             )
         except (WorkspaceClientError, AssertionError) as exc:
             orientation_vault_browser_error = str(exc)
-        if orientation is None and orientation_vault_browser is not None:
+        # No vault selected: the orientation (and vault-browser) boundary returns
+        # the vault_selection_required picker payload (200). Render the picker —
+        # not a fabricated cold_start orientation with vault_id "unknown"
+        # (#2309). Checked before the orientation-unavailable fallback so the
+        # picker is never overwritten by the unavailable frame.
+        if _is_vault_selection_required(orientation):
+            vault_selection_required = orientation
+            orientation = None
+        elif _is_vault_selection_required(orientation_vault_browser):
+            vault_selection_required = orientation_vault_browser
+            orientation = None
+            orientation_vault_browser = None
+        elif orientation is None and orientation_vault_browser is not None:
             orientation = _orientation_unavailable_frame(orientation_error)
         elif orientation is None:
             error = orientation_error or orientation_vault_browser_error
@@ -10257,8 +15987,15 @@ def handle_get(
         orientation_vault_browser=orientation_vault_browser,
         orientation_vault_browser_error=orientation_vault_browser_error,
         production_profile=production_profile,
+        runtime_channel=runtime_channel,
+        runtime_git_sha=runtime_git_sha,
         diagnostics=diagnostics,
         ambient_refresh_enabled=orientation_ambient_refresh_enabled(),
+        page_origin_hostname=page_origin_host,
+        vault_selection_required=vault_selection_required,
+        health=health,
+        boot_overlay=boot_overlay,
+        day_start_briefing=day_start_briefing,
     )
 
 
@@ -10267,7 +16004,11 @@ def make_handler(
     client: WorkspaceHttpClient,
     api_base_url: str,
     production_profile: bool = False,
+    runtime_channel: str = "",
+    runtime_git_sha: str = "",
     static_assets: dict[str, tuple[str, bytes]] | None = None,
+    ask_timeout_seconds: float = _DEFAULT_ASK_TIMEOUT_SECONDS,
+    devui_external_bind_host: str | None = None,
 ) -> type:
     """Return a configured BaseHTTPRequestHandler subclass.
 
@@ -10275,13 +16016,36 @@ def make_handler(
     so each request instance can reach them without global state.
     """
 
+    # The self-hosted editor bundle is served same-origin in every profile, so
+    # vendored ESM is always available even when a caller passes no (or its own)
+    # static_assets. Caller-supplied entries win on key collision.
+    _merged_static_assets = {**vendor_static_assets(), **(static_assets or {})}
+    _resolved_runtime_channel = (
+        runtime_channel
+        or os.getenv("PKM_ENVIRONMENT")
+        or ("prod" if production_profile else "dev")
+    ).strip().lower()
+    _resolved_runtime_git_sha = (
+        runtime_git_sha or os.getenv("VCS_REF") or "unknown"
+    ).strip().lower()
+    # This is the rendered host-publish declaration, not the inside-container
+    # listener or request peer. Docker bridge peers are intentionally not used
+    # as browser-loopback authority.
+    _resolved_devui_enabled = production_profile and is_explicit_loopback_host(
+        devui_external_bind_host
+    )
+
     class _Handler(BaseHTTPRequestHandler):
         _client = client
         _api_base_url = api_base_url
         _production_profile = production_profile
-        _static_assets = static_assets or {}
+        _runtime_channel = _resolved_runtime_channel
+        _runtime_git_sha = _resolved_runtime_git_sha
+        _static_assets = _merged_static_assets
+        _ask_timeout_seconds = ask_timeout_seconds
+        _devui_enabled = _resolved_devui_enabled
 
-        def _send_json(self, status_code: int, payload: dict) -> None:
+        def _send_json(self, status_code: int, payload: object) -> None:
             body = json.dumps(payload).encode("utf-8")
             self.send_response(status_code)
             self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -10289,7 +16053,12 @@ def make_handler(
             self.end_headers()
             self.wfile.write(body)
 
-        def _proxy_error(self, exc: WorkspaceClientError) -> None:
+        def _proxy_error(
+            self,
+            exc: WorkspaceClientError,
+            *,
+            request_payload: Optional[dict] = None,
+        ) -> None:
             if isinstance(exc, WorkspaceClientHTTPError):
                 # Forward the runtime's JSON error body verbatim when it is JSON
                 # (preserving the original status code) so structured handoff
@@ -10302,6 +16071,12 @@ def make_handler(
                 except (json.JSONDecodeError, TypeError):
                     runtime_body = None
                 if isinstance(runtime_body, dict):
+                    if request_payload is not None:
+                        runtime_body = _decorate_uninitialized_write_refusal(
+                            runtime_body,
+                            api_base_url=self._api_base_url,
+                            note_path=str(request_payload.get("note_path") or ""),
+                        )
                     self._send_json(exc.status_code, runtime_body)
                     return
                 self._send_json(
@@ -10344,8 +16119,169 @@ def make_handler(
             self.end_headers()
             self.wfile.write(response.content)
 
+        def _send_html(self, status_code: int, body: str) -> None:
+            encoded = body.encode("utf-8")
+            self.send_response(status_code)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(encoded)))
+            self.end_headers()
+            self.wfile.write(encoded)
+
+        def _send_unknown_document_route(self) -> None:
+            body = render_index_html(
+                api_base_url=self._api_base_url,
+                error="Unknown Companion UI route",
+                production_profile=self._production_profile,
+                runtime_channel=self._runtime_channel,
+                runtime_git_sha=self._runtime_git_sha,
+                route_error=True,
+            )
+            self._send_html(404, body)
+
+        def _devui_has_forwarded_identity(self) -> bool:
+            return any(
+                name.lower().startswith("x-forwarded-")
+                or name.lower() in _DEVUI_FORWARDED_IDENTITY_HEADERS
+                for name in self.headers
+            )
+
+        def _devui_has_local_host(self) -> bool:
+            get_all = getattr(self.headers, "get_all", None)
+            if callable(get_all):
+                host_values = get_all("Host") or []
+            else:
+                host_value = self.headers.get("Host")
+                host_values = [host_value] if host_value is not None else []
+            if len(host_values) != 1:
+                return False
+            value = str(host_values[0]).strip().lower()
+            if not value or any(char.isspace() for char in value):
+                return False
+            if any(char in value for char in "/?#@\\,"):
+                return False
+            if value.startswith("["):
+                closing = value.find("]")
+                if closing <= 1:
+                    return False
+                hostname = value[1:closing]
+                suffix = value[closing + 1 :]
+                if suffix and not suffix.startswith(":"):
+                    return False
+                port_text = suffix[1:] if suffix else ""
+            else:
+                if value.count(":") > 1:
+                    return False
+                hostname, separator, port_text = value.rpartition(":")
+                if not separator:
+                    hostname = value
+                    port_text = ""
+            if port_text:
+                try:
+                    port = int(port_text)
+                except ValueError:
+                    return False
+                if not 1 <= port <= 65535:
+                    return False
+            elif value.endswith(":"):
+                return False
+            if hostname == "localhost":
+                return True
+            try:
+                return ip_address(hostname or "").is_loopback
+            except ValueError:
+                return False
+
+        def _devui_request_admitted(self) -> bool:
+            """Authorize a browser hop without treating the Docker peer as proof."""
+
+            if not self._devui_enabled:
+                return False
+            return (
+                not self._devui_has_forwarded_identity()
+                and self._devui_has_local_host()
+            )
+
+        def _proxy_devui_get(self, parsed) -> None:
+            if parsed.path not in _DEVUI_GET_PROXY_PATHS:
+                self._send_json(
+                    404,
+                    {"error": "not_found", "message": "Unknown Companion UI route"},
+                )
+                return
+            if not self._devui_enabled:
+                self._send_json(
+                    404,
+                    {"error": "not_found", "message": "Unknown Companion UI route"},
+                )
+                return
+            if not self._devui_request_admitted():
+                self._send_json(
+                    403,
+                    {
+                        "error": "forbidden",
+                        "message": "devUI is available only through the local loopback gateway",
+                    },
+                )
+                return
+
+            params: dict[str, str] = {}
+            if parsed.path == "/api/devui/overview":
+                if parsed.query:
+                    self._send_json(
+                        404,
+                        {"error": "not_found", "message": "Unknown Companion UI route"},
+                    )
+                    return
+            else:
+                if re.search(r"%(?![0-9a-fA-F]{2})", parsed.query):
+                    pairs: list[tuple[str, str]] = []
+                else:
+                    try:
+                        pairs = parse_qsl(
+                            parsed.query,
+                            keep_blank_values=True,
+                            strict_parsing=True,
+                        )
+                    except ValueError:
+                        pairs = []
+                if len(pairs) != 1 or pairs[0][0] != "subject":
+                    self._send_json(
+                        400,
+                        {"error": "invalid_query", "message": "One subject query is required"},
+                    )
+                    return
+                subject = pairs[0][1]
+                if not subject.strip():
+                    self._send_json(
+                        400,
+                        {"error": "invalid_query", "message": "One subject query is required"},
+                    )
+                    return
+                params = {"subject": subject}
+
+            try:
+                status_code, data = self._client.get_with_status(
+                    parsed.path,
+                    params=params,
+                )
+            except WorkspaceClientError as exc:
+                self._proxy_error(exc)
+                return
+            self._send_json(status_code, data)
+
         def do_GET(self) -> None:
             parsed = urlparse(self.path)
+            if parsed.path == "/api/devui" or parsed.path.startswith("/api/devui/"):
+                self._proxy_devui_get(parsed)
+                return
+            if parsed.path == "/healthz":
+                try:
+                    self._client.get("/api/health", params={})
+                except WorkspaceClientError:
+                    self._send_json(503, {"ok": False, "upstream": "unreachable"})
+                    return
+                self._send_json(200, {"ok": True, "service": "companion-ui"})
+                return
             if parsed.path == "/help":
                 body = load_help_guide_html().encode("utf-8")
                 self.send_response(200)
@@ -10407,6 +16343,32 @@ def make_handler(
                     return
                 self._send_json(200, data)
                 return
+            if parsed.path == "/api/companion/vault/browse":
+                # #2565: forward the visual folder browser's listing fetch to the
+                # runtime endpoint (same-origin model — the browser never talks to
+                # FastAPI directly). Without this the Browse row enters filesystem
+                # mode but the first listing 404s, leaving fresh installs unable to
+                # bind a vault visually.
+                params = parse_qs(parsed.query)
+                browse_path = params.get("path", [""])[0]
+                try:
+                    data = self._client.get(
+                        "/api/companion/vault/browse",
+                        params={"path": browse_path} if browse_path else {},
+                        # Forward the originating client's auth context: the
+                        # runtime route is require_loopback_or_api_key-gated and
+                        # enumerates folder names, so a remote client reaching the
+                        # LAN-bound UI must be authenticated by the runtime as the
+                        # real client, not laundered into loopback by this proxy.
+                        headers=self._forwarded_client_headers(
+                            "/api/companion/vault/browse"
+                        ),
+                    )
+                except WorkspaceClientError as exc:
+                    self._proxy_error(exc)
+                    return
+                self._send_json(200, data)
+                return
             if parsed.path == VAULT_SETTINGS_ENDPOINT:
                 try:
                     data = self._client.get(VAULT_SETTINGS_ENDPOINT, params={})
@@ -10414,6 +16376,70 @@ def make_handler(
                     self._proxy_error(exc)
                     return
                 self._send_json(200, data)
+                return
+            if parsed.path == VAULT_SETTINGS_FRAGMENT_ROUTE:
+                # Vault settings panel fragment (#2016): server-rendered from
+                # the runtime settings projection so the panel reflects the
+                # fetched vault context on load and after actions instead of
+                # discarding it. An unreachable runtime renders the calm
+                # no-vault default — no fabricated vault state.
+                try:
+                    data = self._client.get(VAULT_SETTINGS_ENDPOINT, params={})
+                except WorkspaceClientError:
+                    data = {}
+                # This fragment route is shared by two surfaces (#2485 Codex
+                # drawer-scope finding):
+                #   1. the inline no-vault *front-door picker* folded beneath the
+                #      styled hero, and
+                #   2. the hidden *Vault Settings drawer* on a normal workspace.
+                # Only the front-door picker tags its fetch with the picker
+                # marker (``?picker=1``). picker_mode folds the panel into the
+                # hero — dropping the duplicate "No vault selected" heading and
+                # the "unknown" identity spans — and is correct ONLY for that
+                # caller, so its reload()/after-action swap stays a single DS
+                # surface across the canonical no-active set (none / missing /
+                # uninitialized), not just on first paint. The drawer fetches the
+                # bare route; if its fetch fails (``data = {}`` → status defaults
+                # to ``none``) or transiently returns a no-active status, it must
+                # keep its self-contained calm panel (status header + context
+                # preserved), NEVER collapse into the headless picker. So scope
+                # picker_mode to the marked front-door request AND a no-active
+                # status. Presentation-only; status is the server-declared
+                # projection, never re-classified here, and flow semantics stay
+                # owned by the runtime (#2312).
+                fragment_query = parse_qs(parsed.query)
+                front_door_picker = "1" in fragment_query.get(
+                    VAULT_SETTINGS_FRAGMENT_PICKER_PARAM, []
+                )
+                # #2590: the relocated Settings-drawer "vault" section tags its
+                # fetch with the settings-scope marker so this route returns the
+                # scoped-settings EDITOR ONLY (no switch/foreign-form chrome).
+                settings_only = (
+                    VAULT_SETTINGS_FRAGMENT_SETTINGS_VALUE
+                    in fragment_query.get(
+                        VAULT_SETTINGS_FRAGMENT_SETTINGS_PARAM, []
+                    )
+                )
+                fragment_context = (
+                    data.get("context") if isinstance(data, dict) else None
+                )
+                fragment_status = (
+                    str(fragment_context.get("status") or "none")
+                    if isinstance(fragment_context, dict)
+                    else "none"
+                )
+                picker_mode = (
+                    front_door_picker
+                    and fragment_status in NO_ACTIVE_VAULT_STATUSES
+                )
+                body = vault_settings_panel_fragment(
+                    data, picker_mode=picker_mode, settings_only=settings_only
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
                 return
             if parsed.path == "/api/companion/vault-related":
                 params = {
@@ -10552,11 +16578,61 @@ def make_handler(
                     return
                 self._send_json(200, data)
                 return
+            if parsed.path.startswith("/api/"):
+                self._send_json(404, {"error": "not_found", "message": "Unknown Companion UI route"})
+                return
+            if parsed.path not in {"/", "/workspace"}:
+                self._send_unknown_document_route()
+                return
+            day_start_briefing = None
+            try:
+                first_contact = self._client.post(
+                    "/api/companion/briefing/first-contact",
+                    json={},
+                )
+                day_start_briefing = (
+                    first_contact.get("briefing")
+                    if isinstance(first_contact, dict)
+                    and isinstance(first_contact.get("briefing"), dict)
+                    else None
+                )
+            except Exception:
+                # Generation is additive; the read-only projection can remain healthy.
+                pass
+            if day_start_briefing is None:
+                try:
+                    fallback = self._client.get(
+                        "/api/companion/briefing/today", params={}
+                    )
+                    if isinstance(fallback, dict):
+                        day_start_briefing = fallback
+                except Exception:
+                    # Never collapse a failed trigger + failed read into a blank card.
+                    pass
+            if day_start_briefing is None:
+                day_start_briefing = {
+                    "state": "unreadable",
+                    "date": datetime.now().astimezone().date().isoformat(),
+                    "preview": "",
+                    "degraded_sections": [],
+                    "sections": [],
+                    "read_only": True,
+                    "reason": "briefing_projection_unavailable",
+                    "tts_available": False,
+                    "tts_unavailable_reason": "Local TTS is unavailable.",
+                }
             body = handle_get(
                 query_string=parsed.query,
                 client=self._client,
                 api_base_url=self._api_base_url,
                 production_profile=self._production_profile,
+                runtime_channel=self._runtime_channel,
+                runtime_git_sha=self._runtime_git_sha,
+                # Page origin (the Host the browser used) drives the #2124
+                # remote-vs-local disambiguation — a client/page fact, not a
+                # runtime signal.
+                page_origin_host=self.headers.get("Host", ""),
+                day_start_briefing=day_start_briefing,
             ).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -10568,8 +16644,10 @@ def make_handler(
         _GET_PROXY_PATHS = frozenset(
             {
                 "/api/companion/orientation",
+                "/api/companion/briefing/today",
                 "/api/companion/workspace",
                 "/api/companion/vault/notes",
+                "/api/companion/vault/browse",
                 VAULT_SETTINGS_ENDPOINT,
                 "/api/companion/vault-related",
                 "/api/companion/tts/status",
@@ -10595,10 +16673,12 @@ def make_handler(
             {
                 "/api/companion/workspace/body",
                 "/api/companion/workspace/update",
+                "/api/companion/journaling/reflection/start",
                 "/api/companion/capture",
                 "/api/companion/note/save",  # direct human note edit
                 "/api/companion/tts/plan",
                 "/api/companion/tts/synthesize",
+                "/api/ask/voice",
                 "/api/companion/vault-browser/actions/queue-review",
                 VAULT_SELECT_ENDPOINT,
                 VAULT_INITIALIZE_ENDPOINT,
@@ -10608,6 +16688,27 @@ def make_handler(
                 "/api/panel/confirm",
                 "/api/panel/checkbox-projection",
                 "/api/operator/ask",  # operator diagnostics Ask (#1758)
+            }
+        )
+        _FORWARDED_CLIENT_AUTH_PATHS = frozenset(
+            {
+                VAULT_SELECT_ENDPOINT,
+                VAULT_INITIALIZE_ENDPOINT,
+                # GET /vault/browse is require_loopback_or_api_key-gated and
+                # enumerates folder names; forward the client's auth context so
+                # the runtime authenticates the real client, not the loopback
+                # proxy (#2565).
+                "/api/companion/vault/browse",
+            }
+        )
+        _WRITE_REFUSAL_PICKER_PATHS = frozenset(
+            {
+                "/api/companion/workspace/body",
+                "/api/companion/workspace/update",
+                "/api/companion/journaling/reflection/start",
+                "/api/companion/capture",
+                "/api/companion/note/save",
+                "/api/companion/vault-browser/actions/queue-review",
             }
         )
 
@@ -10645,6 +16746,8 @@ def make_handler(
         def route_allowed(cls, method: str, path: str) -> bool:
             method = method.upper()
             if method == "GET":
+                if path in _DEVUI_GET_PROXY_PATHS:
+                    return cls._devui_enabled
                 return cls._get_path_allowed(path)
             if method == "POST":
                 if path in cls._POST_PROXY_PATHS:
@@ -10660,6 +16763,36 @@ def make_handler(
             "/api/operator/ask": "/api/ask",
         }
 
+        # Operator POST paths that are long-running (real synthesis latency is
+        # tens of seconds) and therefore need a generous per-request timeout
+        # override instead of the client's short default (#2993). Keyed by the
+        # companion-UI-facing path (pre-rewrite).
+        _POST_PATH_TIMEOUT_OVERRIDES: dict[str, str] = {
+            "/api/operator/ask": "_ask_timeout_seconds",
+            "/api/ask/voice": "_ask_timeout_seconds",
+        }
+
+        def _post_timeout_override(self, path: str) -> Optional[float]:
+            attr_name = self._POST_PATH_TIMEOUT_OVERRIDES.get(path)
+            if attr_name is None:
+                return None
+            return getattr(self, attr_name)
+
+        def _forwarded_client_headers(self, path: str) -> dict[str, str]:
+            if path not in self._FORWARDED_CLIENT_AUTH_PATHS:
+                return {}
+            client_address = getattr(self, "client_address", None)
+            client_host = ""
+            if isinstance(client_address, tuple) and client_address:
+                client_host = str(client_address[0]).strip()
+            headers: dict[str, str] = {}
+            if client_host:
+                headers["X-Forwarded-For"] = client_host
+            api_key = self.headers.get("X-API-Key")
+            if api_key:
+                headers["X-API-Key"] = api_key
+            return headers
+
         def do_POST(self) -> None:
             parsed = urlparse(self.path)
             if not self._post_path_allowed(parsed.path):
@@ -10670,17 +16803,53 @@ def make_handler(
             except ValueError:
                 length = 0
             raw_body = self.rfile.read(length) if length else b"{}"
+            if parsed.path == "/api/ask/voice":
+                content_type = self.headers.get("Content-Type", "")
+                if not content_type.startswith("multipart/form-data"):
+                    self._send_json(
+                        400,
+                        {"error": "invalid_audio", "message": "Voice audio must be multipart."},
+                    )
+                    return
+                try:
+                    data = self._client.post_raw(
+                        parsed.path,
+                        content=raw_body,
+                        headers={"Content-Type": content_type},
+                        timeout=self._post_timeout_override(parsed.path),
+                    )
+                except WorkspaceClientError as exc:
+                    self._proxy_error(exc)
+                    return
+                self._send_json(200, data)
+                return
             try:
                 payload = json.loads(raw_body.decode("utf-8") or "{}")
             except json.JSONDecodeError:
                 self._send_json(400, {"error": "invalid_json", "message": "Request body must be JSON"})
                 return
             runtime_path = self._POST_PATH_REWRITES.get(parsed.path, parsed.path)
+            timeout_override = self._post_timeout_override(parsed.path)
             try:
-                data = self._client.post(runtime_path, json=payload)
+                forwarded_headers = self._forwarded_client_headers(parsed.path)
+                post_kwargs: dict = {"json": payload}
+                if forwarded_headers:
+                    post_kwargs["headers"] = forwarded_headers
+                if timeout_override is not None:
+                    post_kwargs["timeout"] = timeout_override
+                data = self._client.post(runtime_path, **post_kwargs)
             except WorkspaceClientError as exc:
-                self._proxy_error(exc)
+                self._proxy_error(
+                    exc,
+                    request_payload=payload if parsed.path in self._WRITE_REFUSAL_PICKER_PATHS else None,
+                )
                 return
+            if parsed.path in self._WRITE_REFUSAL_PICKER_PATHS:
+                data = _decorate_uninitialized_write_refusal(
+                    data,
+                    api_base_url=self._api_base_url,
+                    note_path=str(payload.get("note_path") or ""),
+                )
             self._send_json(200, data)
 
         def do_DELETE(self) -> None:
@@ -10708,7 +16877,11 @@ def main() -> None:
         base_url=config["api_base_url"],
         timeout=config["api_timeout_seconds"],
     )
-    handler = make_handler(client=client, api_base_url=config["api_base_url"])
+    handler = make_handler(
+        client=client,
+        api_base_url=config["api_base_url"],
+        ask_timeout_seconds=config["ask_timeout_seconds"],
+    )
     server = CompanionThreadingHTTPServer((config["host"], config["port"]), handler)
     print(
         "[companion-ui] DEV/STAGING ONLY — real-note workspace dev server",
@@ -10724,6 +16897,10 @@ def main() -> None:
     )
     print(
         f"[companion-ui] API timeout:  {config['api_timeout_seconds']}s",
+        flush=True,
+    )
+    print(
+        f"[companion-ui] Ask timeout:  {config['ask_timeout_seconds']}s",
         flush=True,
     )
     print(

@@ -12,7 +12,7 @@ This is the backlog-intake lane, not the maintenance repair lane.
 
 ## Canonical workflow
 
-`Docs -> Feature issue or slice issue -> Project -> Issue maintenance -> Agent -> PR -> PR integration -> CI -> Slice verification -> Merge -> Feature validation -> Acceptance -> Owner Doc`
+See `.codex/skills/README.md :: Workflow map` for the canonical chain; this is the backlog-intake lane, not the maintenance repair lane, and issue maintenance is part of the conditional path, not the hot path.
 
 Plus: periodic reconciliation.
 
@@ -30,7 +30,23 @@ Use maintenance skills instead of this lane when the work is a repair, audit, or
 ## Core rules
 
 - GitHub Issues are the canonical backlog task contract.
-- GitHub Project is the canonical backlog state machine.
+- Set `REPO` to the explicitly intended `owner/repo` before any GitHub lifecycle command. A
+  checkout remote is only a convenience for deriving that value; delegated callers such as
+  `feature-breakdown` must retain their selected repository when invoking this skill.
+- Issue state and labels are the canonical backlog lifecycle. GitHub Project is an optional legacy
+  projection and never gates Issue creation or readiness.
+- Before drafting an Issue, classify the work as Product/Runtime System, Builder System, or boundary
+  work using `docs/architecture/SBS_OPERATING_MODEL.md :: Builder System Boundary And Work
+  Classification`.
+- Product/Runtime System work must route through the relevant Product owner docs,
+  `docs/architecture/SBS_CURRENT_TO_TARGET_MAPPING.md`, and the SBS impact procedure.
+- Builder System work, including changes to `.codex/skills/**`, `AGENTS.md`, issue/PR templates,
+  GitHub governance, CI/fitness rails, release/UAT/promotion workflows, BuilderOps, delivery
+  receipts, learning workflows, or TCD policy, must route through the Builder System boundary and
+  artifact map in `docs/architecture/SBS_OPERATING_MODEL.md`.
+- Boundary work must name both the Builder System surface and the affected Product/Runtime owner
+  surface. Do not let builder learning, prompts, skills, or BuilderOps records become runtime/user
+  memory or HKA/MEM authority without an explicit Product System authority path.
 - A BuilderOps `PromotionIntent` can propose a GitHub Issue, but Issue creation is the explicit
   promotion into the GitHub task-contract surface. Preserve the `PromotionIntent` or receipt link
   in `Source Anchors` or `Applies learning (optional)` when present.
@@ -67,10 +83,19 @@ For every candidate doc item, determine exactly one state:
    Also check whether the spec file's own `State:` line has already been promoted to "Implemented" — if so, classify as `delivered` and skip. If the code exists but `State:` still reads "Not yet implemented", treat the spec as stale, update the `State:` line (docs-authoring lane), and do not file a new issue.
 6. Decide whether the item should stay as one bounded issue or be turned into one parent feature issue plus child slices via `feature-breakdown`.
 7. If the candidate would only create bookkeeping churn, keep it out of the backlog and route it to the maintenance path instead.
+8. **Live duplicate re-check — immediately before creation.** The step 2–4 inspection is an analysis-time snapshot and goes stale: a concurrent session can file the same backlog between your inspection and your `gh issue create` (seen 2026-07-29: hub #4286 + children #4287–#4292 duplicated by #4298–#4304; mirrors `.codex/skills/publish-pr/SKILL.md :: Publication preflight — live open-PR overlap re-check`, whose precedent was PR #2757 duplicating #2755). Immediately before the first `gh issue create`, re-check live open issues via REST:
+   ```bash
+   REPO=${REPO:-$(git remote get-url origin | sed -E 's#(git@github.com:|https://github.com/)##; s#\.git$##')}
+   gh api "repos/$REPO/issues?state=open&per_page=100" --jq '.[] | select(.pull_request | not) | "\(.number)\t\(.title)"'
+   ```
+   Any open issue already covering the same source docs or capability => STOP: keep the earlier compliant set, comment new evidence there instead, and file only the non-overlapping delta. When filing a multi-issue set (hub + children), run the re-check once immediately before the first creation, then file the whole set without interleaving further analysis.
 
 ## When a doc item becomes a new Issue
 
 - Put traceability into the Issue body through `Source Anchors`.
+- Fill `SBS Impact` from the Product/Runtime, Builder System, or boundary classification. For
+  Builder System work that does not change Product/Runtime contracts, use
+  `Builder System / CES boundary` as the primary subsystem and cite the Builder System owner model.
 - Prefer the most local actionable source item.
 - Do not rely on unmerged inline doc edits as the primary backlog signal.
 
@@ -84,26 +109,34 @@ Skill-specific rule: if an AC cannot carry a resolvable `Verify:` target, the AC
 - Preferred format:
   - `docs/PANEL_AGENT.md :: PA2-FREEFORM`
   - `docs/ROADMAP.md :: ORCHV2-TDD`
-  - `docs/STATUS.md :: SETTINGS-PROVENANCE`
+  - `docs/STATUS.md :: CDLM-01`
 - Prefer stable anchor IDs over prose fragments.
 
-## Project rules
+## Pickup label and optional Project projection rules
 
-- Add each new Issue to Project `Agent Delivery Control Plane`.
-- Set Status appropriately:
-  - `Ready` only if bounded, testable, unblocked, and safe for agent execution
-  - every Acceptance Criterion must carry a resolvable `Verify:` target before `Status=Ready`
-  - otherwise `Backlog`
+Project add/status operations from `.codex/skills/_shared/PROJECT_STATUS_OPERATIONS.md` are optional
+cold-path projection repair. They do not gate Issue creation or `agent:ready`.
+
+- Set the agent label appropriately:
+  - `agent:ready` only if bounded, testable, unblocked, and safe for agent execution
+  - every Acceptance Criterion must carry a resolvable `Verify:` target before `agent:ready`
+  - immediately before applying `agent:ready`, run strict readiness validation
+    on the exact body file:
+    ```bash
+    python3 scripts/validate_issue_readiness.py --body-file <body-file> --label agent:ready
+    ```
+    Do not use `--observe-only` for a Ready mutation. If validation fails, do not apply
+    `agent:ready`.
+  - otherwise use `agent:blocked` or `agent:needs-human` according to the actual blocker
 - Every new implementation Issue should leave creation with exactly one truthful agent-state label.
-- Use `agent:ready` only with `Status=Ready`.
-- Use `agent:blocked` or `agent:needs-human` only for non-active work, normally with `Status=Backlog`.
+- Use `agent:blocked` or `agent:needs-human` only for non-active work.
 - Use `agent:blocked` for dependency waiting, including parent issues waiting on child slices; use `agent:needs-human` only for a named human decision, tradeoff, missing input, or authority question.
 - Do not leave delivered or closed work with any `agent:*` label.
 
 
 ## Capturing learning
 
-**Capturing learning:** if during this work you notice a divergence from plan — you did something you did not expect to do, or discovered an earlier artifact was wrong — route it through `capture-learning`, which owns the invocation timing: invoke immediately only when the divergence needs upstream repair now; otherwise note the signal for `learning-retrospective`. Only log if you can name an upstream artifact that could absorb the fix.
+On a plan divergence (you did something unexpected, or discovered an earlier artifact was wrong), route it through `capture-learning` — it owns the invocation timing and the "name an upstream artifact or don't log" gate.
 
 ## Output format
 
@@ -115,9 +148,9 @@ Skill-specific rule: if an AC cannot carry a resolvable `Verify:` target, the AC
 For each created Issue, include:
 
 - backlog receipt:
-  `BACKLOG RECEIPT: Issue #123 created, labeled ..., added to Project "Agent Delivery Control Plane", Status=Ready|Backlog.`
+  `BACKLOG RECEIPT: Issue #123 created, labeled ...; optional Project repair: <status|none>.`
 - delivery receipt template:
-  `DELIVERY RECEIPT: Issue #123 delivered by PR #456. Merge commit: <sha>. CI: passed. Docs updated: yes/no. Owner doc updated: <path>. Project Status: Done.`
+  `DELIVERY RECEIPT: Issue #123 delivered by PR #456. Merge commit: <sha>. CI: passed. Docs updated: yes/no. Owner doc updated: <path>. Optional Project repair: <Done|none>.`
 
 If no Issue should be created, say so explicitly and explain why.
 

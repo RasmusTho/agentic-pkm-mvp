@@ -42,7 +42,11 @@ from urllib.parse import quote
 
 from companion_ui.workspace.guidance_layer import (
     guidance_callout_markup,
-    guidance_toggle_markup,
+    guidance_toggle_markup,  # noqa: F401
+)
+from companion_ui.workspace.overlay_frame import (
+    overlay_frame_header,
+    overlay_frame_root_attrs,
 )
 
 # The normative callout (SYSTEM_ENTRY_POINT_SPEC.md; ADR-0009). The runtime
@@ -316,7 +320,13 @@ def materialized_memory_surface(memory: dict) -> str:
 
 
 def recall_provenance_surface(recall: dict) -> str:
-    """Render recall provenance and authority posture from a recall receipt."""
+    """Render recall provenance and authority posture from a recall receipt.
+
+    Recall authority is the runtime's declaration, never the UI's. Missing
+    ``may_answer``/``may_propose`` flags default to *closed* (``false``): the
+    UI never invents affirmative recall authority for a degraded or older
+    payload that did not declare it (issue #2016 constraint; ADR-0009).
+    """
 
     authority_limits = [str(limit) for limit in recall.get("authority_limits") or []]
     limits = "".join(
@@ -327,8 +337,8 @@ def recall_provenance_surface(recall: dict) -> str:
     receipt_ref = recall.get("receipt_reference") or recall.get("receipt_id") or ""
     return f"""
     <section class="memory-recall-provenance" data-testid="memory-recall-provenance"
-      data-may-answer="{'true' if recall.get("may_answer", True) else 'false'}"
-      data-may-propose="{'true' if recall.get("may_propose", True) else 'false'}"
+      data-may-answer="{'true' if recall.get("may_answer") else 'false'}"
+      data-may-propose="{'true' if recall.get("may_propose") else 'false'}"
       data-may-write="{may_write}">
       <p class="memory-recall-why-now" data-testid="memory-recall-why-now">
         {_e(recall.get("why_now") or "")}</p>
@@ -377,12 +387,28 @@ def memory_review_queue_fragment(payload: dict) -> str:
             "No candidates are waiting for review.</p>"
         )
     noun = "candidate" if pending_count == 1 else "candidates"
+    # When the runtime payload also declares materialized (already-promoted)
+    # memories and/or a recall-provenance receipt, the served fragment renders
+    # those surfaces alongside the pending queue. Both are pure projections of
+    # runtime-declared data; the UI classifies nothing and invents nothing.
+    materialized = [
+        m for m in (data.get("materialized_memories") or []) if isinstance(m, dict)
+    ]
+    materialized_html = "".join(
+        materialized_memory_surface(memory) for memory in materialized
+    )
+    recall = data.get("recall")
+    recall_html = (
+        recall_provenance_surface(recall) if isinstance(recall, dict) else ""
+    )
     return f"""
     <div class="memory-review-fragment" data-testid="memory-review-fragment"
       data-source="agent_memory.review_queue" data-pending-count="{pending_count}">
       <p class="memory-review-pending-count" data-testid="memory-review-pending-count">
         {pending_count} pending {noun} awaiting explicit review.</p>
       {body}
+      {materialized_html}
+      {recall_html}
     </div>"""
 
 
@@ -411,8 +437,23 @@ def memory_review_drawer_markup() -> str:
     close → document anchor) is enforced in one place. Styles are scoped in
     the block below so the drawer is self-contained on both the workspace
     shell and the orientation surface.
+
+    Header furniture is emitted by :func:`overlay_frame.overlay_frame_header`
+    (CUIDR-02, #2445) in the canonical order: title · status-pill · ⓘ · close.
     """
     decided = " ".join(GOVERNED_DECIDED_STATUSES)
+    _frame_root = overlay_frame_root_attrs(
+        overlay_id="memory", position="right-drawer"
+    )
+    _frame_header = overlay_frame_header(
+        overlay_id="memory",
+        title="Memory",
+        # status-pill: the provenance authority designation (spec §Header
+        # furniture slots — "authority or read-only designation").
+        status_pill="unreviewed is not authority",
+        status_pill_testid="memory-frame-status-pill",
+        guidance_surface="memory",
+    )
     return f"""
   <!-- Memory candidate review drawer (#1793, SEP-09b) — the only admissible
        place where candidate -> memory promotion is decided. Governed
@@ -521,19 +562,11 @@ def memory_review_drawer_markup() -> str:
     data-overlay-id="memory" data-drawer-side="right" data-open="false"
     data-authority="proposal" data-decided-statuses="{decided}"
     data-reviewed-by="{_e(MEMORY_REVIEW_REVIEWER)}"
+    {_frame_root}
     role="dialog" aria-modal="false" aria-hidden="true"
+    inert
     aria-label="Memory candidate review">
-    <header class="memory-review-head">
-      <div>
-        <span class="memory-review-kicker">Memory review</span>
-        <h2 class="memory-review-title">Pending candidates</h2>
-      </div>
-      {guidance_toggle_markup('memory')}
-      <button type="button" class="memory-review-close"
-        data-testid="memory-review-close" data-intent="overlay.dismiss"
-        aria-label="Close and return to the document"
-        onclick="overlayHost.dismiss()">&times;</button>
-    </header>
+    {_frame_header}
     {guidance_callout_markup('memory')}
     <p class="memory-review-callout" data-testid="memory-review-callout"
       data-tone="advisory">{MEMORY_REVIEW_CALLOUT}</p>
@@ -567,6 +600,10 @@ def memory_review_drawer_script() -> str:
     function setOpen(open) {{
       drawer.setAttribute('data-open', open ? 'true' : 'false');
       drawer.setAttribute('aria-hidden', open ? 'false' : 'true');
+      // A closed drawer is only translated offscreen; toggle `inert` so its
+      // controls leave the tab order and the a11y tree while hidden.
+      if (open) {{ drawer.removeAttribute('inert'); }}
+      else {{ drawer.setAttribute('inert', ''); }}
     }}
     function load() {{
       queueEl.setAttribute('data-loaded', 'false');

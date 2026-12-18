@@ -1,8 +1,13 @@
-import os
 import json
-from uuid import uuid4
+import os
+from uuid import UUID, uuid4
 
 import psycopg
+
+from app.db.db import COMPATIBILITY_BINDING_ID
+from app.db.decisions_schema import assert_decisions_schema
+
+from .pg import PgObjectStore
 
 
 def _dsn() -> str:
@@ -12,54 +17,21 @@ def _dsn() -> str:
     return url.replace("+psycopg", "")
 
 
-def _ensure_decisions(conn) -> None:
-    with conn.cursor() as cur:
-        cur.execute("create extension if not exists pgcrypto")
-        cur.execute(
-            """
-            CREATE TABLE IF NOT EXISTS decisions (
-                id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-                object_id uuid NOT NULL REFERENCES objects(id) ON DELETE CASCADE,
-                agent text,
-                kind text,
-                key text NOT NULL,
-                value jsonb NOT NULL,
-                created_at timestamptz NOT NULL DEFAULT now()
-            )
-            """
-        )
-        cur.execute("ALTER TABLE decisions ADD COLUMN IF NOT EXISTS agent text")
-        cur.execute("ALTER TABLE decisions ADD COLUMN IF NOT EXISTS kind text")
-        cur.execute("ALTER TABLE decisions ADD COLUMN IF NOT EXISTS created_at timestamptz NOT NULL DEFAULT now()")
-
-
 class PgObjects:
     def upsert(self, *, id: str | None = None, kind: str, payload: dict, source_ref: str | None = None, path: str | None = None):
-        conn = psycopg.connect(_dsn())
-        try:
-            with conn:
-                with conn.cursor() as cur:
-                    str_id = id or str(uuid4())
-                    effective_source_ref = source_ref or path
-                    cur.execute(
-                        "INSERT INTO objects (id, uuid, kind, payload, created_at, updated_at) "
-                        "VALUES (%s,%s,%s,%s::jsonb, now(), now()) "
-                        "ON CONFLICT (id) DO UPDATE SET "
-                        "uuid=EXCLUDED.uuid, kind=EXCLUDED.kind, payload=EXCLUDED.payload, updated_at=now()",
-                        (str_id, str_id, kind, json.dumps(payload)),
-                    )
-                    cur.execute(
-                        "INSERT INTO store_objects (object_id, kind, source_ref, payload, created_at, updated_at) "
-                        "VALUES (%s,%s,%s,%s::jsonb, now(), now()) "
-                        "ON CONFLICT (object_id) DO UPDATE SET "
-                        "kind=EXCLUDED.kind, source_ref=EXCLUDED.source_ref, payload=EXCLUDED.payload, updated_at=now() "
-                        "RETURNING object_id",
-                        (str_id, kind, effective_source_ref, json.dumps(payload)),
-                    )
-                    row = cur.fetchone()
-            return {"id": (row[0] if isinstance(row, (list, tuple)) else row.get("id"))}
-        finally:
-            conn.close()
+        # PgObjects is a temporary compatibility adapter for the vault-root
+        # ingest path.  Delegate to the canonical writer so its assert-only
+        # migration preflight and migration hint remain the single contract.
+        str_id = id or str(uuid4())
+        canonical_store = PgObjectStore()
+
+        canonical_store.put(
+            object_id=UUID(str_id),
+            kind=kind,
+            source_ref=source_ref or path,
+            payload=payload,
+        )
+        return {"id": str_id}
 
 
 class PgDecisions:
@@ -67,13 +39,22 @@ class PgDecisions:
         conn = psycopg.connect(_dsn())
         try:
             with conn:
-                _ensure_decisions(conn)
+                assert_decisions_schema(conn)
                 with conn.cursor() as cur:
                     cur.execute(
-                        "INSERT INTO decisions (id, object_id, agent, kind, key, value, created_at) "
-                        "VALUES (%s,%s,%s,%s,%s,%s::jsonb, now()) "
+                        "INSERT INTO decisions ("
+                        "id, vault_binding_id, object_id, agent, kind, key, value, created_at) "
+                        "VALUES (%s,%s,%s,%s,%s,%s,%s::jsonb, now()) "
                         "RETURNING id",
-                        (str(uuid4()), object_id, agent, kind, key, json.dumps(value)),
+                        (
+                            str(uuid4()),
+                            COMPATIBILITY_BINDING_ID,
+                            object_id,
+                            agent,
+                            kind,
+                            key,
+                            json.dumps(value),
+                        ),
                     )
                     row = cur.fetchone()
             return {"id": (row[0] if isinstance(row, (list, tuple)) else row.get("id"))}

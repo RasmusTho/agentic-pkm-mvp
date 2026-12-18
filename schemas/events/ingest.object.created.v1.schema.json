@@ -1,0 +1,24 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://yggdrasil.local/schemas/events/ingest.object.created.v1.schema.json",
+  "title": "ingest.object.created payload (v1)",
+  "description": "Payload of the ingest.object.created outbox event. vault_sync emits canonical lifecycle identity in uuid/object_id and retained frontmatter continuity in vault_uuid; other producers retain their documented shapes. Consumer app/services/indexer.py reads fields defensively. The schema remains open for producer-specific extras.",
+  "type": "object",
+  "additionalProperties": true,
+  "properties": {
+    "uuid": { "type": ["string", "null"], "description": "Canonical lifecycle object id for vault_sync events." },
+    "object_id": { "type": ["string", "null"], "description": "Canonical store_objects identity." },
+    "vault_uuid": { "type": ["string", "null"], "description": "Retained frontmatter continuity identity when available." },
+    "kind": { "type": ["string", "null"] },
+    "title": { "type": ["string", "null"] },
+    "review_state": { "type": ["string", "null"] },
+    "maturity": { "type": ["string", "null"] },
+    "content": { "type": ["string", "null"] },
+    "path": { "type": ["string", "null"] },
+    "source_ref": { "type": ["string", "null"] },
+    "origin": { "type": ["string", "null"] },
+    "trust": { "type": ["string", "null"] },
+    "trace_id": { "type": ["string", "null"] },
+    "payload": { "type": ["object", "null"] }
+  }
+}

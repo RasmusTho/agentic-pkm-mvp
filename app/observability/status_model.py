@@ -180,6 +180,28 @@ class IntegratedRuntimeCapabilityStatus(BaseModel):
     reasons: list[str] = Field(default_factory=list)
 
 
+class HeimdalIngressStatus(BaseModel):
+    """Startup-preflight availability of the governed ingress lanes (#4422, #4492).
+
+    Carries availability only — never key material. ``lanes`` maps
+    media_ingress/screen_capture to "available" or "unavailable".
+    ``raw_liveness_schema_available`` is the migration-owned raw-state
+    authority precondition for both lanes; ``media_consent_grant_available``
+    is the media lane's additional standing-grant precondition. ``detail`` is
+    a comma-joined list of named detail classes, because more than one
+    precondition can fail at once.
+    """
+
+    raw_store_key_available: bool
+    raw_liveness_schema_available: bool
+    # Required, mirroring `IngressPreflightResult`: a defaulted `True` would let
+    # an omitted precondition render as available on the status surface.
+    media_consent_grant_available: bool
+    lanes: Dict[str, str] = Field(default_factory=dict)
+    detail: str = ""
+    checked_at: Optional[datetime] = None
+
+
 class SystemStatus(BaseModel):
     timestamp: datetime
     environment: str
@@ -208,9 +230,11 @@ class SystemStatus(BaseModel):
     context_dimensions: Optional[ContextDimensionsStatus] = None
     v6_0_seams: Optional[Dict[str, str]] = None
     integrated_runtime_v1: Optional[Dict[str, IntegratedRuntimeCapabilityStatus]] = None
+    heimdal_ingress: Optional[HeimdalIngressStatus] = None
 
 
 __all__ = [
+    "HeimdalIngressStatus",
     "IngestionPlaneStatus",
     "StoreStatus",
     "IngestionStatus",

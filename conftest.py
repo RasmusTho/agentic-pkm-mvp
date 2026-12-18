@@ -1,6 +1,16 @@
 from __future__ import annotations
 
+import sys
+from pathlib import Path
+
 import pytest
+
+# Test collection from a fresh source worktree is the pytest consumer class that
+# has no editable-install prerequisite. Keep this one root-level fallback;
+# package consumers use the pyproject.toml editable-install declaration.
+_COMPANION_APP_ROOT = Path(__file__).resolve().parent / "companion-ui" / "companion-app"
+if str(_COMPANION_APP_ROOT) not in sys.path:
+    sys.path.insert(0, str(_COMPANION_APP_ROOT))
 
 
 def pytest_configure(config) -> None:
@@ -34,7 +44,9 @@ def pytest_configure(config) -> None:
 
 
 @pytest.fixture(autouse=True)
-def _sanitize_external_env(monkeypatch: pytest.MonkeyPatch) -> None:
+def _sanitize_external_env(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """
     Ensure tests are hermetic and do not accidentally read from a user's real vault
     (e.g. iCloud-backed VAULT_ROOT), which can block filesystem opens and hang the suite.
@@ -46,12 +58,21 @@ def _sanitize_external_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("PANEL_ACTION_WIRING_PATH", raising=False)
 
     # Deterministic defaults.
+    monkeypatch.delenv("LLM_FORCE_PROVIDER", raising=False)
+    monkeypatch.delenv("LLM_FORCE_MODEL", raising=False)
+    monkeypatch.delenv("LLM_PROVIDER_ENFORCE", raising=False)
     monkeypatch.setenv("LLM_PROVIDER", "mock")
     monkeypatch.setenv("LLM_CHAT_MODEL", "mock-chat")
     monkeypatch.setenv("LLM_EMBED_MODEL", "mock-embed")
 
-    monkeypatch.setenv("STORE_BACKEND", "memory")
-    monkeypatch.delenv("DATABASE_URL", raising=False)
+    # pg-marked tests must see the environment-provided DATABASE_URL (CI
+    # service container, local scratch DB); stripping it here made every pg
+    # test in CI skip or fail (#2818). There is no fallback to strip through
+    # any more — the pg lane is explicit-or-nothing (#4573). Same guard pattern
+    # as tests/conftest.py::force_memory_store_for_non_pg.
+    if request.node.get_closest_marker("pg") is None:
+        monkeypatch.setenv("STORE_BACKEND", "memory")
+        monkeypatch.delenv("DATABASE_URL", raising=False)
 
     # Eval tests remain opt-in.
     monkeypatch.setenv("EVAL_LLM_MODE", "skip")

@@ -28,7 +28,8 @@ from app.relevance.schema import (
     SurfacedRef,
     UrgencyBand,
 )
-from app.vault.paths import get_vault_system_dir_rel
+from app.vault.manager import iter_vault_markdown_files
+from app.vault.paths import resolve_vault_system_dir_rel_or_default
 
 EVALUATOR_ID = "relevance-evaluator@deterministic-fallback"
 PRODUCED_BY = "relevance-evaluator-contract/v0:deterministic-fallback"
@@ -44,6 +45,10 @@ class _VaultNote:
     frontmatter: dict
     body: str
     open_tasks: int
+    # ERE-06 (#3181): the note's own frontmatter `episode_ref` binding, read straight off
+    # frontmatter (this evaluator is vault-native/no-DB by design, CRE-03) -- 'unbound' when
+    # absent, matching the honest capture-time default (semantic-dimensions.md).
+    episode_ref: object = "unbound"
 
 
 class DeterministicRelevanceEvaluator:
@@ -61,7 +66,11 @@ class DeterministicRelevanceEvaluator:
         self.daily_dir = daily_dir
         self._now = now or datetime.now(timezone.utc)
         self.today = today or self._now.date()
-        self._system_dir = get_vault_system_dir_rel(self.vault_root)
+        # Degrade gracefully: a vault created by ``initialize_vault`` may carry
+        # only ``settings/*.md`` (no layout note / system-settings.yaml), so the
+        # strict resolver would raise and the default-on CRE tick would fail to
+        # materialize anything. Fall back to the packaged default system folder.
+        self._system_dir = resolve_vault_system_dir_rel_or_default(self.vault_root)
 
     def evaluate(self) -> list[Moment]:
         """Read vault-native inputs and return candidate moments (may be empty)."""
@@ -73,6 +82,11 @@ class DeterministicRelevanceEvaluator:
 
         surfaced: list[SurfacedRef] = []
         inputs: list[str] = []
+        # ERE-06 (#3181), AC5: the basis artifacts this Moment would be grounded on -- every note
+        # that actually contributed a surfaced ref. Suppression checks this set, not `notes` (a
+        # note read from the vault but never surfaced never enters the "is this Moment stale"
+        # question at all).
+        basis_notes: list[_VaultNote] = []
 
         if daily is not None:
             surfaced.append(
@@ -83,6 +97,7 @@ class DeterministicRelevanceEvaluator:
                 )
             )
             inputs.append(daily.rel_path)
+            basis_notes.append(daily)
 
         band: UrgencyBand = "routine"
         basis_parts: list[str] = []
@@ -100,6 +115,7 @@ class DeterministicRelevanceEvaluator:
                 band = "pressing"
                 basis_parts.append(f"commitment within {due_in}d")
                 inputs.append(note.rel_path)
+                basis_notes.append(note)
             elif note.open_tasks:
                 surfaced.append(
                     SurfacedRef(
@@ -112,8 +128,17 @@ class DeterministicRelevanceEvaluator:
                     band = "timely"
                 basis_parts.append(f"{note.open_tasks} open loop(s) in {note.rel_path}")
                 inputs.append(note.rel_path)
+                basis_notes.append(note)
 
         if not surfaced:
+            return []
+
+        if self._all_basis_notes_closed_only(basis_notes):
+            # AC5: every basis artifact binds ONLY to closed episode(s) -- suppressed
+            # (open-loop-pressure drop, ADR-0058). A note with no binding (unbound/pending) is
+            # never "closed-only" (structurally immune, ADR-0058 Edge case 1), so this only fires
+            # when EVERY basis note carries a real, fully-closed binding; a mixed basis (any open
+            # or unbound note) always survives.
             return []
 
         need_basis = (
@@ -158,6 +183,38 @@ class DeterministicRelevanceEvaluator:
         )
         return [moment]
 
+    # -- ERE-06 (#3181) closure suppression, AC5 -----------------------------
+
+    def _all_basis_notes_closed_only(self, basis_notes: list[_VaultNote]) -> bool:
+        """Whether EVERY basis note's episode binding resolves to closed-only.
+
+        Vault-native (no DB, matching this evaluator's own no-external-source contract):
+        resolves each candidate episode id straight off the Episode notes' own frontmatter via
+        :func:`app.episodes.closure_decay.read_closed_episode_ids_from_vault`. A note with no
+        episode binding at all (``unbound``/``pending``/malformed) is never counted as
+        closed-only, so it alone keeps a Moment alive -- suppression requires unanimous
+        closed-only agreement across every basis note.
+        """
+        if not basis_notes:
+            return False
+
+        from app.episodes.closure_decay import read_closed_episode_ids_from_vault, resolve_episode_ids
+
+        per_note_ids = [resolve_episode_ids(note.episode_ref) for note in basis_notes]
+        all_ids = {episode_id for ids in per_note_ids for episode_id in ids}
+        if not all_ids:
+            return False
+        closed_ids = read_closed_episode_ids_from_vault(all_ids, vault_root=self.vault_root)
+        if not closed_ids:
+            return False
+
+        for ids in per_note_ids:
+            if not ids or any(episode_id not in closed_ids for episode_id in ids):
+                # This note is unbound, or binds to at least one non-closed/unresolved episode --
+                # not closed-only, so it single-handedly keeps the Moment alive.
+                return False
+        return True
+
     # -- vault-native reading (no external source) --------------------------
 
     def _read_daily_note(self) -> _VaultNote | None:
@@ -170,7 +227,7 @@ class DeterministicRelevanceEvaluator:
     def _read_vault_notes(self) -> list[_VaultNote]:
         notes: list[_VaultNote] = []
         skip_prefixes = (f"{self._system_dir}/", f"{self.daily_dir}/")
-        for path in sorted(self.vault_root.rglob("*.md")):
+        for path in iter_vault_markdown_files(self.vault_root):
             rel = path.relative_to(self.vault_root).as_posix()
             if rel.startswith(skip_prefixes) or rel == f"{self.daily_dir}":
                 continue
@@ -188,6 +245,7 @@ class DeterministicRelevanceEvaluator:
             frontmatter=frontmatter,
             body=body,
             open_tasks=len(_OPEN_TASK_RE.findall(body)),
+            episode_ref=frontmatter.get("episode_ref", "unbound"),
         )
 
     def _commitment_days_until(self, frontmatter: dict) -> int | None:
@@ -249,6 +307,10 @@ def _split_frontmatter(text: str) -> tuple[dict, str]:
 
 
 def _coerce_date(raw: object) -> date | None:
+    # ``datetime`` subclasses ``date``; normalize to a pure ``date`` so the
+    # caller's ``due - self.today`` does not raise ``datetime - date``.
+    if isinstance(raw, datetime):
+        return raw.date()
     if isinstance(raw, date):
         return raw
     if isinstance(raw, str):

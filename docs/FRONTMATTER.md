@@ -34,6 +34,23 @@ Frontmatter may contain multiple layers of metadata, each with distinct ownershi
 - Derived / overlay fields: system-computed overlays (e.g., zone, recency, salience) that should remain system-owned.
 
 Not all semantics must be explicit in YAML. Core-6 fields may be implicit or derived when unambiguous.
+For indexed/retrieved units, the runtime projection must carry the metadata needed by retrieval
+consumers even when the source note's YAML remains intentionally small:
+
+- stable identity: persisted as the indexed unit's `object_id` and mirrored as payload
+  `artifact_id` / `stable_id` for consumers that only see payloads
+- locator/path: persisted as `source_ref` and mirrored as payload `path` / `source_ref`
+- language: payload `language`; use `und` when no detector or explicit frontmatter value is
+  available
+- provenance/source role: `kind`, payload `origin`, and payload `source_role`
+- trust/review posture: payload `trust` and canonical payload `review_state`
+- embedding identity: the vector row's provider/model/dim/normalize stamp and the payload
+  `embedding_identity` copy used by retrieved-unit consumers
+
+This projection references the ownership rules below; it does not authorize broadening source-note
+frontmatter writes. In particular, `uuid` remains lineage metadata. A uuid-less source note must
+still render and index by deriving runtime identity from companion/fingerprint/path continuity; a
+missing source-note `uuid` is not a render or retrieval precondition.
 
 Normalization note:
 - `review_state` is the review/mutation-posture axis.
@@ -74,6 +91,54 @@ System-written fields must be:
 - Easy to distinguish from human prose/meaning.
 - Backed by receipts (what wrote it, why, and under what intent).
 - Safe to ignore without losing meaning.
+
+### Machine-synthesis provenance keys
+
+`docs/MIMER_CAPABILITY_HARDENING/EXPANSION_CONNECT_AND_CREATE.md` §2.3/§2.4 (owner decision E2)
+proposes four system-owned frontmatter keys for Create's staged synthesis drafts and — once EXP-4
+(#2997) ships governed acceptance — the notes those drafts become. Proposed here per repo convention
+(bundled with the EXP-3 implementation PR, not deferred); the keys apply narrowly to
+machine-synthesized artifacts, not to ordinary human-authored notes:
+
+- `derived_by` — the generation mechanism, e.g. `synthesis` (Create's cross-note reasoning) or
+  `conversation` (Conversational Journaling's transcript-grounded ghost-writing pass). Marks
+  the note as machine-derived so it stays visibly distinguishable from human prose (mirrors
+  `app.knowledge_compilation.proposal_builders._MACHINE_DERIVATIONS`'s existing use of the same
+  vocabulary for non-frontmatter provenance signals).
+- `authority_state` — `proposal` while staged (EXP-3's draft-write path only ever writes this value);
+  advanced to `accepted` by EXP-4's governed acceptance (`app/expansion/accept.py`) once a human checks
+  the in-draft acceptance checkbox. Acceptance stops at `accepted` (human-owned knowledge); it never
+  sets a real-world-evidence role — trust is not silently upgraded (spec §2.3, owner decision E4
+  defaulting conservative).
+- `sources` — the list of cited source `uuid`s (or `path:`-fallback identities) the draft's SourceRefs
+  resolve against. Advisory lineage metadata, not a processing precondition, consistent with `uuid`'s
+  own advisory posture elsewhere in this doc. Preserved verbatim through acceptance — provenance
+  survives permanently, never pruned when a draft becomes canonical (EXP-4).
+- `accepted_by` — written by EXP-4 (#2997) as `human` only once a human acceptance receipt promotes a
+  draft to canonical. EXP-3's draft-write path never writes this key — a staged, unaccepted draft has
+  no `accepted_by`. The accepted note also gains `accepted_at`, `acceptance_receipt_id`, and
+  `decision_token_ref` (the governed-write DecisionToken → AuthorityReceipt pair, per
+  `schemas/authority-transition.schema.json`), and keeps `derived_by: synthesis` permanently.
+
+Of these, `derived_by`, `authority_state` (=`proposal`), and `sources` are written by EXP-3's staging
+write path (`app/expansion/create.py`); `authority_state` (=`accepted`), `accepted_by`, `accepted_at`,
+`acceptance_receipt_id`, and `decision_token_ref` are written by EXP-4's acceptance path
+(`app/expansion/accept.py`) — the only path from a staged draft to a canonical note.
+
+Conversational Journaling's JRNL-03 staging path (`app/journaling/draft.py`) uses the same proposal
+posture without extending Create's closed output-kind enum: it writes `derived_by: conversation`,
+`authority_state: proposal`, and a `sources` list containing the reflection-session id plus every
+day-context provenance reference folded into the draft. These fields do not make the draft human
+knowledge or authorize promotion. JRNL-04's separate acceptance path (`app/journaling/review.py`)
+owns the only move to `authority_state: accepted`: it reads the checked in-note Panel action as the
+human decision, preserves `derived_by`/`sources`, and stamps `accepted_by: human`, `accepted_at`,
+`acceptance_receipt_id`, and `decision_token_ref`. A checked action remains a durable pending intent
+when WriteGuard blocks materialization; a later healthy retry needs no second approval. Accepted
+primary entries are never replaced, while independently accepted addenda append under their own
+receipt marker. JRNL-03 also writes `activation_receipt_id` plus an
+`activation_receipts` list of content-free gate records into the same atomically replaced proposal;
+the current id and retained earlier same-day ids therefore remain resolvable after restart without a
+separate receipt write that could diverge from the draft.
 
 For active writing-surface notes, frontmatter should remain a bounded human-facing surface.
 It should not become the only durable home for:

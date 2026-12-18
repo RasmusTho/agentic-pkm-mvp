@@ -45,6 +45,7 @@ from companion_ui.workspace.memory_review_drawer import (
     memory_review_drawer_markup,
     memory_review_queue_fragment,
     memory_review_unavailable_fragment,
+    recall_provenance_surface,
 )
 from companion_ui.workspace.overlay_host import (
     SHIPPED_OVERLAY_OCCUPANTS,
@@ -469,16 +470,26 @@ def test_drawer_renders_candidates_and_governed_review_outcomes() -> None:
     # reachable from the topbar, and the controller routes decisions through
     # the #1792 endpoints (same-origin proxy).
     assert "memory" in SHIPPED_OVERLAY_OCCUPANTS
-    assert "memory" in SHIPPED_TOPBAR_SURFACES
+    # CUIDR-04 (#2447): the memory launcher is displaced off the topbar (which
+    # now keeps IDENTITY + Capture only). It is reachable via the System Map
+    # overlay's memory node (memory.open), a never-clipping surface — and, since
+    # NAV-2 (ui-audit), via a direct launcher in the composed bottom bar.
+    assert "memory" not in SHIPPED_TOPBAR_SURFACES
     html = _render_workspace()
     drawer = _drawer(html)
     assert MEMORY_REVIEW_CALLOUT in drawer
-    icon = re.search(
-        r'<button[^>]*data-testid="workspace-surface-icon-memory"[^>]*>', html
+    topbar = re.search(
+        r'<header[^>]*data-region="workspace-header".*?</header>', html, re.S
     )
-    assert icon, "topbar must render the memory surface icon"
-    assert 'data-intent="memory.open"' in icon.group(0)
-    assert "overlayHost.mount('memory')" in icon.group(0)
+    assert topbar, "topbar (data-region=workspace-header) must render"
+    assert 'data-testid="workspace-surface-icon-memory"' not in topbar.group(0), (
+        "the memory launcher must not sit on the topbar"
+    )
+    map_node = re.search(
+        r'<button[^>]*data-surface-id="memory"[^>]*>', html
+    )
+    assert map_node, "memory must be reachable via the System Map overlay node"
+    assert 'data-intent="memory.open"' in map_node.group(0)
     assert "register('memory'" in _drawer_script(html)
     script = _drawer_script(html)
     assert MEMORY_REVIEW_FRAGMENT_ROUTE in script
@@ -660,7 +671,9 @@ def test_reachable_from_reentry_and_dismisses_to_anchor() -> None:
     # Workspace shell: dismissal routes through the host back to the anchor.
     workspace = _render_workspace()
     drawer = _drawer(workspace)
-    close = re.search(r'<button[^>]*data-testid="memory-review-close"[^>]*>', drawer)
+    # CUIDR-02: close button is now emitted by the shared overlay-frame header;
+    # testid is overlay-frame-close (was memory-review-close pre-CUIDR-02).
+    close = re.search(r'<button[^>]*data-testid="overlay-frame-close"[^>]*>', drawer)
     assert close, "the drawer must offer an explicit dismiss-to-anchor control"
     assert 'data-intent="overlay.dismiss"' in close.group(0)
     assert "overlayHost.dismiss()" in close.group(0)
@@ -678,6 +691,34 @@ def test_reachable_from_reentry_and_dismisses_to_anchor() -> None:
         assert forbidden not in script, f"drawer must not call {forbidden}"
     # One Esc owner: the host, not the drawer.
     assert "Escape" not in script
+
+
+def test_missing_authority_flags_default_closed() -> None:
+    """Missing recall authority flags default to closed in the drawer
+    projection (#2016 AC2): the UI never invents affirmative recall authority
+    for a degraded or older payload that did not declare it."""
+    # A payload that declares neither flag must render both closed.
+    surface = recall_provenance_surface({"why_now": "recalled for this turn"})
+    assert 'data-may-answer="false"' in surface
+    assert 'data-may-propose="false"' in surface
+
+    # An explicit falsey value stays closed.
+    closed = recall_provenance_surface({"may_answer": False, "may_propose": False})
+    assert 'data-may-answer="false"' in closed
+    assert 'data-may-propose="false"' in closed
+
+    # The runtime can still declare affirmative authority — it is honored
+    # exactly as supplied, never re-derived.
+    open_recall = recall_provenance_surface(
+        {"may_answer": True, "may_propose": True}
+    )
+    assert 'data-may-answer="true"' in open_recall
+    assert 'data-may-propose="true"' in open_recall
+
+    # Mixed: only the declared-true flag opens.
+    mixed = recall_provenance_surface({"may_answer": True})
+    assert 'data-may-answer="true"' in mixed
+    assert 'data-may-propose="false"' in mixed
 
 
 def test_unresolved_link_declares_memory_intent_when_queue_empty() -> None:

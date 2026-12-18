@@ -10,7 +10,7 @@ orientation/workspace renderer branch in ``serve_dev_page.py``
 - ``data-entry-state`` declared on the shell root (``<body>``) in every render
   path; ``data-reentry-shape`` only when ``orienting``; ``degraded`` / ``stale``
   as cross-flag attributes, never separate states;
-- ``cold_start`` (first contact and >14d cold trajectories) and ``no_vault``
+- ``cold_start`` (first contact and >7d cold trajectories) and ``no_vault``
   render no re-entry overlay of any kind;
 - input combinations outside the enumerated transitions resolve to the nearest
   declared state and are surfaced as degraded reasons, never as implicit states.
@@ -319,7 +319,7 @@ def test_boot_is_client_transient_pre_resolution_state() -> None:
 
 
 # ---------------------------------------------------------------------------
-# AC: leave_point.status absent / >14d cold → cold_start, no re-entry overlay
+# AC: leave_point.status absent / >7d cold → cold_start, no re-entry overlay
 # ---------------------------------------------------------------------------
 
 
@@ -328,7 +328,7 @@ def test_cold_start_shows_no_reentry_overlay() -> None:
     absent = _render(orientation=_orientation_payload(leave_status="absent"))
     # No leave point at all (null) is the same first-contact posture.
     null_leave = _render(orientation=_orientation_payload(leave_status=None))
-    # Cold trajectory: leave point present but the gap exceeds 14 days.
+    # Cold trajectory: leave point present but the gap exceeds 7 days.
     cold_gap = _render(
         orientation=_orientation_payload(leave_status="present", gap=timedelta(days=20))
     )
@@ -339,6 +339,66 @@ def test_cold_start_shows_no_reentry_overlay() -> None:
         assert _reentry_shape(page) is None
         assert 'data-region="reentry-card"' not in page
         assert "data-traj-state" not in page
+
+
+# ---------------------------------------------------------------------------
+# AC: cold_start suppresses all dashboard/orientation sections (#2225)
+# ---------------------------------------------------------------------------
+
+_COLD_DASHBOARD_MARKERS = (
+    # Anti-dashboard posture: these sections must not appear on cold_start.
+    # SYSTEM_ENTRY_POINT_SPEC.md §Anti-dashboard; REENTRY_ORIENTATION_TREATMENT.md §Cold.
+    'data-testid="workspace-orientation-leave-point"',
+    'data-testid="workspace-orientation-open-loops"',
+    'data-testid="workspace-orientation-notable-changes"',
+    'data-testid="workspace-orientation-governance"',
+    'data-testid="workspace-orientation-resurface"',
+    "Re-entry snapshot",
+)
+
+
+def test_cold_start_shows_no_dashboard_sections() -> None:
+    pages = [
+        _render(orientation=_orientation_payload(leave_status="absent")),
+        _render(orientation=_orientation_payload(leave_status=None)),
+        _render(orientation=_orientation_payload(leave_status="present", gap=timedelta(days=20))),
+    ]
+    for page in pages:
+        assert _entry_state(page) == "cold_start"
+        for marker in _COLD_DASHBOARD_MARKERS:
+            assert marker not in page, f"cold_start must not render: {marker!r}"
+
+
+def test_cold_start_shows_vault_and_map_affordances() -> None:
+    page = _render(orientation=_orientation_payload(leave_status="absent"))
+    assert _entry_state(page) == "cold_start"
+    # The map is reachable from the verb-line "See the map" (map.open).
+    assert 'data-intent="map.open"' in page
+    # #2525: the ambient-refresh / System-map bar is no longer on the cold_start
+    # door — on cold_start the vault is already resolved, so the manual-refresh
+    # affordance is an orienting/shell leak and the standalone System-map button
+    # duplicates the verb-line opener. The bar still renders in no_vault
+    # (entry.retry) and orienting (ambient refresh).
+    assert 'data-testid="workspace-orientation-ambient-refresh"' not in page
+
+
+def test_orienting_still_renders_dashboard_sections() -> None:
+    page = _render(
+        orientation=_orientation_payload(leave_status="present", gap=timedelta(hours=5))
+    )
+    assert _entry_state(page) == "orienting"
+    # A1 finish (#2483): at full_mist the re-entry card owns the leave point,
+    # so the leave-point panel is suppressed beneath it (de-dup). The card
+    # carries the leave-point datum instead.
+    assert 'data-region="reentry-card"' in page
+    assert 'data-testid="workspace-orientation-leave-point"' not in page
+    # CUIDR-06 (#2450): orientation panels appear at full_mist+ (5h = full_mist),
+    # but the governance/telemetry tile is removed from the orientation surface
+    # at every rung — it belongs behind the System Map (CUIDR-04 cross-task
+    # invariant). The open-loops panel stands in as the still-present section.
+    assert 'data-testid="workspace-orientation-open-loops"' in page
+    assert 'data-testid="workspace-orientation-governance"' not in page
+    assert "Re-entry snapshot" in page
 
 
 # ---------------------------------------------------------------------------
@@ -498,3 +558,88 @@ def test_rendered_entry_states_never_leave_the_enum() -> None:
     ]
     for page in pages:
         assert _entry_state(page) in ENTRY_STATES
+
+
+# ---------------------------------------------------------------------------
+# AC: both no_vault paths render quiet-threshold copy with no grid/capture
+# ---------------------------------------------------------------------------
+
+
+def test_no_vault_paths_render_quiet_threshold_without_grid_or_capture() -> None:
+    """Both no_vault render paths use quiet-register copy and suppress grid/capture.
+
+    Primary path: orientation=None + error set → _render_error_section →
+      _render_vault_unreachable_state.
+    Second path: _orientation_unavailable_frame (orientation_error set, vault
+      browser reachable) → _render_orientation_index_html with state=no_vault.
+
+    Both must:
+    - declare entry state no_vault
+    - render the quiet-register copy ("The runtime is unreachable. Nothing was lost.")
+    - carry NO Find verb (data-intent="vault.open") or Jot verb (data-intent="capture.open")
+    - carry NO inline capture field (data-region="cold-start-threshold")
+    - carry NO re-entry overlay (data-region="reentry-card")
+    - carry NO orientation grid sections (leave-point, open-loops, governance etc.)
+    """
+    # --- Primary path: error without orientation → _render_vault_unreachable_state ---
+    primary = _render(error='HTTP 503: {"detail": {"error": "runtime_unavailable"}}')
+    assert _entry_state(primary) == "no_vault"
+    assert "The runtime is unreachable. Nothing was lost." in primary
+    # No Find or Jot verbs.
+    assert 'data-intent="vault.open"' not in primary
+    assert 'data-intent="capture.open"' not in primary
+    # No capture field, no re-entry overlay.
+    assert 'data-region="cold-start-threshold"' not in primary
+    assert 'data-region="reentry-card"' not in primary
+    # No orientation grid sections.
+    assert 'data-testid="workspace-orientation-leave-point"' not in primary
+    assert 'data-testid="workspace-orientation-open-loops"' not in primary
+    assert 'data-testid="workspace-orientation-governance"' not in primary
+
+    # --- Second path: orientation_unavailable_frame via handle_get ---
+    # orientation fetch fails but vault browser succeeds → _orientation_unavailable_frame
+    # is used; render_index_html gets orientation=<frame> + orientation_error set.
+    second = handle_get(
+        query_string="",
+        client=_FakeClient(orientation_error=WorkspaceClientHTTPError(503, _RUNTIME_503_BODY)),  # type: ignore[arg-type]
+        api_base_url="http://127.0.0.1:18001",
+    )
+    assert _entry_state(second) == "no_vault"
+    assert "The runtime is unreachable. Nothing was lost." in second
+    # No inline capture field or Jot verb (capture has no honest offline landing).
+    assert 'data-intent="capture.open"' not in second
+    # No inline capture field region (cold-start threshold).
+    assert 'data-region="cold-start-threshold"' not in second
+    # No re-entry overlay.
+    assert 'data-region="reentry-card"' not in second
+    # No orientation grid sections (leave-point, open-loops, governance).
+    assert 'data-testid="workspace-orientation-leave-point"' not in second
+    assert 'data-testid="workspace-orientation-open-loops"' not in second
+    assert 'data-testid="workspace-orientation-governance"' not in second
+
+
+# ---------------------------------------------------------------------------
+# AC: primary no_vault path keeps Retry + System map with inert map nodes
+# ---------------------------------------------------------------------------
+
+
+def test_runtime_unavailable_keeps_retry_and_inert_map_affordance() -> None:
+    """Primary no_vault path keeps Retry (entry.retry) + System map (map.open).
+
+    The map overlay is rendered with inert map nodes (available_routes=())
+    so no vault route is offered on the error surface.
+    """
+    # Primary path: runtime unavailable → _render_vault_unreachable_state.
+    html = _render(error='HTTP 503: {"detail": {"error": "runtime_unavailable"}}')
+    assert _entry_state(html) == "no_vault"
+    # Retry affordance with the declared intent.
+    assert 'data-intent="entry.retry"' in html
+    assert 'data-testid="workspace-entry-retry"' in html
+    # System map affordance.
+    assert 'data-intent="map.open"' in html
+    assert 'data-testid="workspace-entry-map-affordance"' in html
+    # Map overlay is present (so the map.open affordance has a target).
+    assert 'data-testid="system-map-overlay"' in html
+    # Inert map nodes: vault node must not be a live routable button on the
+    # error surface — available_routes=() means all map nodes render inert.
+    assert 'data-surface-id="vault" data-mode="live" data-status="shipped" data-routable="true"' not in html

@@ -9,6 +9,9 @@ __pycache__/
 *.pyc
 .env
 .env.*.local
+# Operator-owned Karakeep managed-service config (KMA-02); the .example template
+# stays tracked. Never commit the filled-in secrets/endpoint file.
+config/karakeep.env
 env/
 .venv*
 .idea/
@@ -32,6 +35,7 @@ scripts/codex_verify.sh
 scripts/export_objects.py
 scripts/ingest_real.sh
 !requirements-smoke.txt
+!requirements-tts.txt
 .pytest_cache/
 .hypothesis/
 tmp/index-outbox.jsonl
@@ -42,16 +46,50 @@ tmp/index-outbox.jsonl
 /tmp/
 *.jsonl
 tmp/index.jsonl
-runtime/settings/
-runtime/builderops/
-runtime/dispatcher/
-runtime/orientation/
-runtime/panel/
+# Runtime artifact dirs. Anchored to each known project root that produces them
+# rather than a broad **/runtime/<sub>/ glob: an un-anchored glob would also match
+# the tracked source/test trees app/runtime/ and tests/runtime/ and silently hide
+# any future file added under e.g. tests/runtime/panel/ or app/runtime/settings/.
+# Repo root:
+# No trailing slash on runtime/settings: the compiler publishes it as a SYMLINK
+# to the winning .settings.staged-* dir, and git treats a symlink as a file, so a
+# directory-only pattern ("/runtime/settings/") does not match it and leaves
+# `?? runtime/settings` in git status. The leading / keeps it anchored.
+/runtime/settings
+/runtime/builderops/
+/runtime/dispatcher/
+/runtime/orientation/
+/runtime/panel/
+/runtime/agent_memory/
+/runtime/eval/
+/runtime/relevance/
+/runtime/activation/
+# Settings-compiler swap artifacts written as dot-prefixed *siblings* of
+# runtime/settings/ (app/settings/compiler.py): .settings.lock, .settings.next,
+# .settings.previous, and .settings.staged-* temp dirs. The /runtime/settings/
+# entry above does not cover these, and a leftover runtime/.settings.lock is
+# exactly what dirtied `git status --porcelain` on the #3891/#3892 branch.
+/runtime/.settings.*
+# companion-ui/companion-app (companion_ui tests run from this cwd and write
+# runtime/panel/panel_confirmation.sqlite3 etc. relative to it):
+/companion-ui/companion-app/runtime/settings
+/companion-ui/companion-app/runtime/builderops/
+/companion-ui/companion-app/runtime/dispatcher/
+/companion-ui/companion-app/runtime/orientation/
+/companion-ui/companion-app/runtime/panel/
+/companion-ui/companion-app/runtime/agent_memory/
+/companion-ui/companion-app/runtime/.settings.*
+# Promotion-plan receipts are local ops artifacts, not repo truth (#2081).
+# Scoped to ops/promotions/ and ops/test-promotions/ only — tracked ops/** siblings (benchmarks, observability, quality) stay tracked.
+ops/promotions/
+ops/test-promotions/
 verification_report.md
 
 # Local hygiene artifacts
+.codex-tmp/
 Archive/Trash/
 tmp-dev/
+tmp-test/
 vault-test/
 vaults/
 tests/__init__.py
@@ -62,3 +100,6 @@ tests/retrieval/__init__.py
 vault/Test fil1.md
 vault/Workbench/Test fil 2.md
 vault/System/companions/
+
+# Dev DB snapshot dumps (dev-ergonomics / forensic; not for DR)
+.db-snapshots/

@@ -62,6 +62,15 @@ The command writes only the generated projection files in the requested output d
 not migrate `docs/learning-log.md`, `docs/DOCS_INDEX.md`, or `docs/ROADMAP.md`, and it does not
 publish projections automatically in CI.
 
+When the target output directory already contains generated BuilderOps projections with records, the
+generator fails before writing if the selected store would shrink those projections. This catches
+automation worktrees that accidentally point at an empty or incomplete local BuilderOps DB. Select
+the intended store with `BUILDEROPS_DB_PATH`, `BUILDEROPS_STATE_DIR`, or `--db-path`, and prefer
+`scripts/builderops_cli.sh builderops generate-projections --output-dir docs/generated/builderops`
+from the repo root or worktree so the supported virtualenv and store selection are used. Generated
+projection files remain non-authoritative views over BuilderOps Vault records; do not hand-edit them
+to repair a failed regeneration.
+
 ## Default Output Names
 
 | Projection type | BuilderOps object type | Filename |
@@ -84,6 +93,13 @@ owner, active issues, blockers, last movement, next decision, and shipped refs w
 present. This projection is the repo-readable execution movement view after #1508; it does not
 replace `docs/ROADMAP.md` as the strategic sequencing authority.
 
+## Lifecycle Filtering
+
+Queue-style projections are active review surfaces, so they omit terminal `discarded` and
+`superseded` records from the rendered queue output. The `learning-summary` projection stays
+retrospective and keeps historical LearningSignal records visible, including terminal ones with
+their receipt refs, so review and learning can see what happened after the fact.
+
 ## Authority Boundary
 
 Generated projections are non-authoritative exports from BuilderOps Vault. A human or agent may use
@@ -92,6 +108,28 @@ them for reading, review, and planning, but durable operational state remains in
 Editing a generated projection by hand does not update BuilderOps Vault and must not be treated as
 an authority transfer. Repo docs, ADRs, skills, GitHub Issues, PRs, and product/runtime truth still
 change only through their explicit owner workflows and promotion gates.
+
+## Non-Authoritative and Non-Reproducible
+
+Checked-in BuilderOps projections under `docs/generated/builderops/` are **non-authoritative
+repo-readable views** over a machine-local, mutable SQLite store
+(`~/.local/state/builderops/builderops.sqlite3` by default). They are **not reproducible** across
+devices or over time.
+
+Consequences:
+
+- A regen diff (records appearing or disappearing between regeneration runs) is **expected, not data
+  loss**. The backing store may not contain the same records on a different machine or at a different
+  time. Separate worktrees on one host share the default store; explicit overrides can still select
+  a different store deliberately.
+- Checked-in projection records are not a durable authority surface. Records that were once visible
+  in a checked-in projection may be absent in the current local store; this is the designed behaviour
+  of a non-persistent view over an ephemeral backing store.
+- Only promotion through a real authority path (GitHub Issue, PR, ADR, or owner doc) makes material
+  durable. A projection record that has not been promoted through such a path carries no durability
+  guarantee.
+- Do not treat a regen diff as a signal to recover or supersede projection records. Do not
+  hand-edit generated projection files to restore records that are absent from the local store.
 
 ## Out Of Scope
 

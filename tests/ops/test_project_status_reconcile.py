@@ -1,11 +1,17 @@
+from datetime import datetime, timezone
+import json
 from pathlib import Path
 import subprocess
+import sys
 
 import pytest
+import yaml
 
 from scripts import project_status
 from scripts import reconcile_project_status
 from scripts.reconcile_project_status import (
+    ProjectItemListDeferred,
+    desired_issue_status,
     desired_pr_status,
     get_pr,
     list_project_items,
@@ -13,6 +19,10 @@ from scripts.reconcile_project_status import (
     reconcile_issue,
     reconcile_pr,
 )
+
+FIXTURE_DIR = Path("tests/fixtures/issue_readiness")
+VALID_READY_BODY = (FIXTURE_DIR / "valid_ready_candidate.md").read_text(encoding="utf-8")
+INVALID_READY_BODY = (FIXTURE_DIR / "missing_constraints.md").read_text(encoding="utf-8")
 
 
 def test_desired_pr_status_open_non_draft_pr_is_review() -> None:
@@ -51,6 +61,41 @@ def test_desired_pr_status_explicit_status_wins() -> None:
         desired_pr_status({"state": "CLOSED", "mergedAt": None}, "Review")
         == "Review"
     )
+
+
+def test_desired_status_closed_action_projects_done() -> None:
+    # A `closed` pull_request event is terminal for both merged and
+    # unmerged-closed PRs; the card must reach Done regardless of draft state.
+    assert project_status.desired_status("closed", None) == "Done"
+    assert project_status.desired_status("closed", True) == "Done"
+    assert project_status.desired_status("closed", False) == "Done"
+
+
+def test_desired_issue_status_requires_ready_candidate_body() -> None:
+    valid_issue = {
+        "number": 3212,
+        "state": "OPEN",
+        "labels": [{"name": "agent:ready"}],
+        "body": VALID_READY_BODY,
+    }
+    invalid_issue = {
+        "number": 3213,
+        "state": "OPEN",
+        "labels": [{"name": "agent:ready"}],
+        "body": INVALID_READY_BODY,
+    }
+
+    assert desired_issue_status(valid_issue) == "Ready"
+    assert desired_issue_status(invalid_issue) == "Backlog"
+
+
+def test_pr_stage_change_workflow_subscribes_to_closed_event() -> None:
+    # Merge/close must be event-driven so terminal projection does not depend on
+    # the best-effort hourly reconcile scan.
+    workflow = Path(".github/workflows/project-pr-stage-change.yml").read_text(
+        encoding="utf-8"
+    )
+    assert "closed" in workflow, "stage-change workflow must subscribe to closed PRs"
 
 
 def test_get_pr_fetches_draft_state(monkeypatch) -> None:
@@ -116,31 +161,18 @@ def test_list_project_items_fetches_beyond_initial_limit(monkeypatch) -> None:
         {"id": f"item-{index}", "content": {"type": "Issue", "number": index}}
         for index in range(200)
     ]
-    full_items = [
-        *first_page_items,
-        {"id": "item-201", "content": {"type": "Issue", "number": 201}},
-    ]
 
     def fake_run_gh(*args: str) -> str:
         commands.append(args)
-        limit = args[args.index("--limit") + 1]
-        if limit == "200":
-            return reconcile_project_status.json.dumps(
-                {"items": first_page_items, "totalCount": 201}
-            )
-        if limit == "201":
-            return reconcile_project_status.json.dumps(
-                {"items": full_items, "totalCount": 201}
-            )
-        raise AssertionError(f"unexpected limit: {limit}")
+        return reconcile_project_status.json.dumps(
+            {"items": first_page_items, "totalCount": 201}
+        )
 
     monkeypatch.setattr(reconcile_project_status, "run_gh", fake_run_gh)
 
-    assert list_project_items("RasmusTho", 1) == full_items
-    assert [command[command.index("--limit") + 1] for command in commands] == [
-        "200",
-        "201",
-    ]
+    with pytest.raises(ProjectItemListDeferred):
+        list_project_items("RasmusTho", 1)
+    assert [command[command.index("--limit") + 1] for command in commands] == ["200"]
 
 
 def test_reconcile_issue_does_not_add_item_found_after_initial_limit(
@@ -186,6 +218,7 @@ def test_reconcile_issue_does_not_add_item_found_after_initial_limit(
             "state": "OPEN",
             "labels": [{"name": "agent:ready"}],
             "url": "https://github.com/RasmusTho/agentic-pkm-mvp/issues/495",
+            "body": VALID_READY_BODY,
         },
     )
     monkeypatch.setattr(
@@ -201,7 +234,7 @@ def test_reconcile_issue_does_not_add_item_found_after_initial_limit(
 
     assert reconcile_issue(args, "RasmusTho", {"number": 1}, "field", {"Ready": "opt"}) == 0
     assert add_calls == []
-    assert "issue #495: already Ready" in capsys.readouterr().out
+    assert "skip issue #495: project item-list returned a partial board snapshot" in capsys.readouterr().out
 
 
 def test_reconcile_pr_does_not_add_item_found_after_initial_limit(
@@ -269,7 +302,7 @@ def test_reconcile_pr_does_not_add_item_found_after_initial_limit(
         == 0
     )
     assert add_calls == []
-    assert "pr #501: already Review" in capsys.readouterr().out
+    assert "skip pr #501: project item-list returned a partial board snapshot" in capsys.readouterr().out
 
 
 def test_reconcile_issue_stops_when_project_listing_fails_before_mutation(
@@ -299,6 +332,7 @@ def test_reconcile_issue_stops_when_project_listing_fails_before_mutation(
             "state": "OPEN",
             "labels": [{"name": "agent:ready"}],
             "url": "https://github.com/RasmusTho/agentic-pkm-mvp/issues/495",
+            "body": VALID_READY_BODY,
         },
     )
     monkeypatch.setattr(
@@ -315,3 +349,666 @@ def test_reconcile_issue_stops_when_project_listing_fails_before_mutation(
     with pytest.raises(subprocess.CalledProcessError):
         reconcile_issue(args, "RasmusTho", {"number": 1}, "field", {"Ready": "opt"})
     assert add_calls == []
+
+
+def test_reconcile_issue_refuses_ready_for_invalid_agent_ready_body(
+    monkeypatch,
+    capsys,
+) -> None:
+    status_calls: list[tuple[object, ...]] = []
+
+    monkeypatch.setattr(
+        reconcile_project_status,
+        "get_issue",
+        lambda _repo, _number: {
+            "number": 495,
+            "state": "OPEN",
+            "labels": [{"name": "agent:ready"}],
+            "url": "https://github.com/RasmusTho/agentic-pkm-mvp/issues/495",
+            "body": INVALID_READY_BODY,
+        },
+    )
+    monkeypatch.setattr(
+        reconcile_project_status,
+        "list_project_items",
+        lambda *_args: [
+            {
+                "id": "item-invalid",
+                "content": {"type": "Issue", "number": 495},
+                "status": "Ready",
+            }
+        ],
+    )
+    monkeypatch.setattr(
+        reconcile_project_status,
+        "set_project_status",
+        lambda *args: status_calls.append(args),
+    )
+
+    args = reconcile_project_status.argparse.Namespace(
+        repo="RasmusTho/agentic-pkm-mvp",
+        issue=495,
+        dry_run=False,
+        status=None,
+    )
+
+    assert (
+        reconcile_issue(
+            args,
+            "RasmusTho",
+            {"id": "project-1", "number": 1, "title": "Agent Delivery Control Plane"},
+            "field",
+            {"Backlog": "backlog-id", "Ready": "ready-id"},
+        )
+        == 1
+    )
+    assert status_calls == [
+        ("RasmusTho", "project-1", "item-invalid", "field", "backlog-id", False)
+    ]
+    output = capsys.readouterr().out
+    assert "invalid issue #495" in output
+    assert "missing_required_sections" in output
+
+
+def test_reconcile_pr_soft_fails_on_transient_project_add_failure(
+    monkeypatch, capsys
+) -> None:
+    add_calls = []
+    edit_calls = []
+
+    def fake_run_gh(*args: str) -> str:
+        if args[:3] == ("project", "item-list", "1"):
+            return reconcile_project_status.json.dumps({"items": [], "totalCount": 0})
+        if args and args[0] == "project":
+            edit_calls.append(args)
+            return ""
+        raise AssertionError(f"unexpected gh command: {args}")
+
+    def transient_add_failure(*_args) -> None:
+        add_calls.append(_args)
+        raise subprocess.CalledProcessError(
+            returncode=1,
+            cmd=["gh", "project", "item-add"],
+            stderr="GraphQL: API rate limit exceeded",
+        )
+
+    monkeypatch.setattr(reconcile_project_status, "run_gh", fake_run_gh)
+    monkeypatch.setattr(
+        reconcile_project_status,
+        "add_item_to_project",
+        transient_add_failure,
+    )
+    monkeypatch.setattr(
+        reconcile_project_status,
+        "get_pr",
+        lambda _repo, _number: {
+            "number": 2140,
+            "state": "OPEN",
+            "isDraft": False,
+            "mergedAt": None,
+            "url": "https://github.com/RasmusTho/agentic-pkm-mvp/pull/2140",
+        },
+    )
+    monkeypatch.setattr(
+        reconcile_project_status,
+        "get_issue",
+        lambda _repo, _number: {
+            "number": 2144,
+            "state": "OPEN",
+            "labels": [{"name": "agent:ready"}],
+            "url": "https://github.com/RasmusTho/agentic-pkm-mvp/issues/2144",
+            "body": VALID_READY_BODY,
+        },
+    )
+
+    pr_args = reconcile_project_status.argparse.Namespace(
+        repo="RasmusTho/agentic-pkm-mvp",
+        pr=2140,
+        dry_run=False,
+        status=None,
+    )
+    issue_args = reconcile_project_status.argparse.Namespace(
+        repo="RasmusTho/agentic-pkm-mvp",
+        issue=2144,
+        dry_run=False,
+        status=None,
+    )
+
+    assert (
+        reconcile_pr(
+            pr_args,
+            "RasmusTho",
+            {"number": 1, "title": "Agent Delivery Control Plane"},
+            "field",
+            {"Review": "opt"},
+        )
+        == 0
+    )
+    assert (
+        reconcile_issue(
+            issue_args,
+            "RasmusTho",
+            {"number": 1, "title": "Agent Delivery Control Plane"},
+            "field",
+            {"Ready": "opt"},
+        )
+        == 0
+    )
+    assert len(add_calls) == 2
+    assert edit_calls == []
+    output = capsys.readouterr().out
+    assert 'soft-fail pr #2140: failed to add to project "Agent Delivery Control Plane"' in output
+    assert 'soft-fail issue #2144: failed to add to project "Agent Delivery Control Plane"' in output
+
+
+# --- GraphQL-budget incident remediation (GHAPI-C2 / GHAPI-H2 / GHAPI-H3) ---
+
+
+def test_scan_is_daily_and_rate_limit_gated(monkeypatch, capsys) -> None:
+    # The hourly full-board scan was the dominant GraphQL drain; cron must be daily.
+    workflow = Path(".github/workflows/project-status-reconcile.yml").read_text(
+        encoding="utf-8"
+    )
+    assert "cron: '17 * * * *'" not in workflow, "hourly project scan must be removed"
+    assert "cron: '17 7 * * *'" in workflow, "scan cron must be daily"
+
+    # And a low GraphQL budget must skip the scan BEFORE project discovery,
+    # which itself spends `gh project` GraphQL calls.
+    def fail_discover(*_args, **_kwargs):
+        raise AssertionError("must not discover the project when GraphQL budget is low")
+
+    monkeypatch.setattr(reconcile_project_status, "graphql_budget_remaining", lambda: 100)
+    monkeypatch.setattr(reconcile_project_status, "discover_project", fail_discover)
+    monkeypatch.setattr(
+        sys, "argv", ["reconcile", "--repo", "RasmusTho/agentic-pkm-mvp", "--scan"]
+    )
+    assert reconcile_project_status.main() == 0
+    out = capsys.readouterr().out
+    assert "skip project scan: GraphQL budget low" in out
+    assert "before project discovery" in out
+
+
+def test_scheduled_scan_restores_watermark_cache() -> None:
+    workflow = Path(".github/workflows/project-status-reconcile.yml").read_text(
+        encoding="utf-8"
+    )
+
+    assert "uses: actions/cache@v4" in workflow
+    assert (
+        "path: runtime/dispatcher/project_status_reconcile_scan_watermark.json"
+        in workflow
+    )
+    assert (
+        "key: project-status-reconcile-scan-watermark-${{ github.run_id }}"
+        in workflow
+    )
+    assert "project-status-reconcile-scan-watermark-" in workflow
+
+
+def test_manual_dispatch_scan_bypasses_watermark_cache() -> None:
+    # workflow_dispatch is the documented manual full-scan escape hatch for a
+    # GraphQL-budget incident (see the schedule comment). Restoring the
+    # watermark cache on dispatch too would make that path skip the same
+    # stale items an operator is dispatching to repair.
+    workflow_data = yaml.safe_load(
+        Path(".github/workflows/project-status-reconcile.yml").read_text(
+            encoding="utf-8"
+        )
+    )
+    steps = workflow_data["jobs"]["reconcile-scan"]["steps"]
+    cache_step = next(s for s in steps if s.get("uses", "").startswith("actions/cache"))
+    assert cache_step.get("if") == "github.event_name == 'schedule'", (
+        "watermark cache restore must be scheduled-run-only so workflow_dispatch "
+        f"performs a full scan; got if={cache_step.get('if')!r}"
+    )
+
+
+def test_project_board_workflows_share_serial_concurrency_group() -> None:
+    # All board reconcile/mutation workflows must serialize through one shared
+    # concurrency group so they cannot stampede the GraphQL pool concurrently.
+    for path in (
+        ".github/workflows/project-status-reconcile.yml",
+        ".github/workflows/project-pr-opened.yml",
+        ".github/workflows/project-pr-stage-change.yml",
+    ):
+        content = Path(path).read_text(encoding="utf-8")
+        assert (
+            "group: github-project-board-reconcile" in content
+        ), f"{path} must join the shared board concurrency group"
+        assert (
+            "cancel-in-progress: false" in content
+        ), f"{path} must queue board updates, not cancel them"
+        assert (
+            "queue: max" in content
+        ), f"{path} must keep pending board runs (queue: max); default queue: single drops them"
+
+
+def test_main_reaches_discovery_when_budget_healthy(monkeypatch) -> None:
+    # With healthy budget, main() proceeds to project discovery (which then
+    # short-circuits via the unavailable path here).
+    reached = {"discover": False}
+
+    def fake_discover(_owner, _name):
+        reached["discover"] = True
+        raise RuntimeError("stop after discovery")
+
+    monkeypatch.setattr(reconcile_project_status, "graphql_budget_remaining", lambda: 5000)
+    monkeypatch.setattr(reconcile_project_status, "discover_project", fake_discover)
+    monkeypatch.setattr(
+        sys, "argv", ["reconcile", "--repo", "RasmusTho/agentic-pkm-mvp", "--scan"]
+    )
+    assert reconcile_project_status.main() == 0
+    assert reached["discover"] is True
+
+
+def test_main_skips_event_before_discovery_when_budget_low(monkeypatch, capsys) -> None:
+    # Codex review fix: the budget guard must run BEFORE discover_project /
+    # get_status_field, or a burst of low-budget events still spends GraphQL on
+    # discovery before skipping.
+    def fail_discover(*_args, **_kwargs):
+        raise AssertionError("must not discover the project when GraphQL budget is low")
+
+    monkeypatch.setattr(reconcile_project_status, "graphql_budget_remaining", lambda: 100)
+    monkeypatch.setattr(reconcile_project_status, "discover_project", fail_discover)
+    monkeypatch.setattr(
+        sys, "argv", ["reconcile", "--repo", "RasmusTho/agentic-pkm-mvp", "--issue", "495"]
+    )
+    assert reconcile_project_status.main() == 0
+    out = capsys.readouterr().out
+    assert "skip issue #495: GraphQL budget low" in out
+    assert "before project discovery" in out
+
+
+def test_scan_item_list_fetches_updated_at_from_graphql(monkeypatch) -> None:
+    commands: list[tuple[str, ...]] = []
+
+    def fake_run_gh(*args: str) -> str:
+        commands.append(args)
+        return reconcile_project_status.json.dumps(
+            {
+                "data": {
+                    "user": {
+                        "projectV2": {
+                            "items": {
+                                "pageInfo": {
+                                    "hasNextPage": False,
+                                    "endCursor": None,
+                                },
+                                "nodes": [
+                                    {
+                                        "id": "item-1",
+                                        "content": {
+                                            "__typename": "Issue",
+                                            "number": 101,
+                                            "url": "https://github.com/RasmusTho/agentic-pkm-mvp/issues/101",
+                                            "updatedAt": "2026-06-30T12:00:00Z",
+                                        },
+                                        "fieldValues": {
+                                            "nodes": [
+                                                {
+                                                    "name": "Ready",
+                                                    "field": {"name": "Status"},
+                                                }
+                                            ]
+                                        },
+                                    }
+                                ],
+                            }
+                        }
+                    }
+                }
+            }
+        )
+
+    monkeypatch.setattr(reconcile_project_status, "run_gh", fake_run_gh)
+
+    assert reconcile_project_status.list_project_items_for_scan("RasmusTho", 1) == [
+        {
+            "id": "item-1",
+            "content": {
+                "type": "Issue",
+                "number": 101,
+                "url": "https://github.com/RasmusTho/agentic-pkm-mvp/issues/101",
+                "updatedAt": "2026-06-30T12:00:00Z",
+            },
+            "status": "Ready",
+        }
+    ]
+    assert commands[0][:2] == ("api", "graphql")
+
+
+def test_scan_item_list_fails_loud_without_updated_at(monkeypatch) -> None:
+    def fake_run_gh(*_args: str) -> str:
+        return reconcile_project_status.json.dumps(
+            {
+                "data": {
+                    "user": {
+                        "projectV2": {
+                            "items": {
+                                "pageInfo": {"hasNextPage": False, "endCursor": None},
+                                "nodes": [
+                                    {
+                                        "id": "item-1",
+                                        "content": {
+                                            "__typename": "PullRequest",
+                                            "number": 202,
+                                            "url": "https://github.com/RasmusTho/agentic-pkm-mvp/pull/202",
+                                        },
+                                        "fieldValues": {"nodes": []},
+                                    }
+                                ],
+                            }
+                        }
+                    }
+                }
+            }
+        )
+
+    monkeypatch.setattr(reconcile_project_status, "run_gh", fake_run_gh)
+
+    with pytest.raises(RuntimeError, match="missing Issue/PullRequest updatedAt"):
+        reconcile_project_status.list_project_items_for_scan("RasmusTho", 1)
+
+
+def test_scan_is_incremental_by_updated_at(monkeypatch, tmp_path) -> None:
+    watermark_path = tmp_path / "project_status_reconcile_scan_watermark.json"
+    monkeypatch.setattr(reconcile_project_status, "SCAN_WATERMARK_PATH", watermark_path)
+
+    items = [
+        {
+            "id": "item-old",
+            "content": {
+                "type": "Issue",
+                "number": 101,
+                "updatedAt": "2026-06-28T12:00:00Z",
+            },
+            "status": "Ready",
+        },
+        {
+            "id": "item-new",
+            "content": {
+                "type": "PullRequest",
+                "number": 202,
+                "updatedAt": "2026-06-30T13:00:00Z",
+            },
+            "status": "In Progress",
+        },
+    ]
+    issue_calls: list[int] = []
+    pr_calls: list[int] = []
+    status_calls: list[tuple[str, str, str, str, str, bool]] = []
+
+    def fake_get_issue(_repo: str, number: int) -> dict[str, object]:
+        issue_calls.append(number)
+        return {
+            "number": number,
+            "state": "OPEN",
+            "labels": [{"name": "agent:ready"}],
+            "url": f"https://github.com/RasmusTho/agentic-pkm-mvp/issues/{number}",
+            "body": VALID_READY_BODY,
+        }
+
+    def fake_get_pr(_repo: str, number: int) -> dict[str, object]:
+        pr_calls.append(number)
+        return {
+            "number": number,
+            "state": "OPEN",
+            "isDraft": False,
+            "mergedAt": None,
+            "url": f"https://github.com/RasmusTho/agentic-pkm-mvp/pull/{number}",
+        }
+
+    def fake_set_project_status(owner, project_id, item_id, field_id, option_id, dry_run):
+        status_calls.append((owner, project_id, item_id, field_id, option_id, dry_run))
+
+    monkeypatch.setattr(
+        reconcile_project_status,
+        "list_project_items_for_scan",
+        lambda _owner, _project_number: items,
+    )
+    monkeypatch.setattr(reconcile_project_status, "get_issue", fake_get_issue)
+    monkeypatch.setattr(reconcile_project_status, "get_pr", fake_get_pr)
+    monkeypatch.setattr(
+        reconcile_project_status, "set_project_status", fake_set_project_status
+    )
+    monkeypatch.setattr(
+        reconcile_project_status,
+        "_scan_started_at",
+        lambda: datetime(2026, 6, 30, 12, 30, tzinfo=timezone.utc),
+    )
+
+    args = reconcile_project_status.argparse.Namespace(
+        repo="RasmusTho/agentic-pkm-mvp",
+        dry_run=False,
+        status=None,
+    )
+    project = {"id": "project-1", "number": 1, "title": "Agent Delivery Control Plane"}
+    status_options = {"Ready": "ready-id", "Review": "review-id"}
+
+    watermark_path.write_text(
+        json.dumps({"last_scan_started_at": "2026-06-29T00:00:00Z"}),
+        encoding="utf-8",
+    )
+    assert (
+        reconcile_project_status.reconcile_scan(
+            args, "RasmusTho", project, "field-id", status_options
+        )
+        == 0
+    )
+    assert issue_calls == []
+    assert pr_calls == [202]
+    assert status_calls == [
+        ("RasmusTho", "project-1", "item-new", "field-id", "review-id", False)
+    ]
+    assert json.loads(watermark_path.read_text(encoding="utf-8")) == {
+        "last_scan_started_at": "2026-06-30T12:30:00Z"
+    }
+
+    issue_calls.clear()
+    pr_calls.clear()
+    status_calls.clear()
+    watermark_path.write_text("not-json", encoding="utf-8")
+    monkeypatch.setattr(
+        reconcile_project_status,
+        "_scan_started_at",
+        lambda: datetime(2026, 7, 1, 8, 45, tzinfo=timezone.utc),
+    )
+
+    assert (
+        reconcile_project_status.reconcile_scan(
+            args, "RasmusTho", project, "field-id", status_options
+        )
+        == 0
+    )
+    assert issue_calls == [101]
+    assert pr_calls == [202]
+    assert status_calls == [
+        ("RasmusTho", "project-1", "item-new", "field-id", "review-id", False)
+    ]
+    assert json.loads(watermark_path.read_text(encoding="utf-8")) == {
+        "last_scan_started_at": "2026-07-01T08:45:00Z"
+    }
+
+
+@pytest.mark.parametrize("current_status", ["Backlog", "Ready"])
+def test_scan_refuses_project_ready_for_invalid_agent_ready_issue(
+    monkeypatch,
+    tmp_path,
+    capsys,
+    current_status: str,
+) -> None:
+    watermark_path = tmp_path / "project_status_reconcile_scan_watermark.json"
+    monkeypatch.setattr(reconcile_project_status, "SCAN_WATERMARK_PATH", watermark_path)
+    item = {
+        "id": "item-invalid",
+        "content": {
+            "type": "Issue",
+            "number": 3213,
+            "updatedAt": "2026-07-01T12:00:00Z",
+        },
+        "status": current_status,
+    }
+    status_calls: list[tuple[object, ...]] = []
+
+    monkeypatch.setattr(
+        reconcile_project_status,
+        "list_project_items_for_scan",
+        lambda _owner, _project_number: [item],
+    )
+    monkeypatch.setattr(
+        reconcile_project_status,
+        "get_issue",
+        lambda _repo, _number: {
+            "number": 3213,
+            "state": "OPEN",
+            "labels": [{"name": "agent:ready"}],
+            "url": "https://github.com/RasmusTho/agentic-pkm-mvp/issues/3213",
+            "body": INVALID_READY_BODY,
+        },
+    )
+    monkeypatch.setattr(
+        reconcile_project_status,
+        "set_project_status",
+        lambda *args: status_calls.append(args),
+    )
+
+    args = reconcile_project_status.argparse.Namespace(
+        repo="RasmusTho/agentic-pkm-mvp",
+        dry_run=False,
+        status=None,
+    )
+    project = {"id": "project-1", "number": 1, "title": "Agent Delivery Control Plane"}
+
+    assert (
+        reconcile_project_status.reconcile_scan(
+            args,
+            "RasmusTho",
+            project,
+            "field-id",
+            {"Backlog": "backlog-id", "Ready": "ready-id"},
+        )
+        == 1
+    )
+    if current_status == "Ready":
+        assert status_calls == [
+            ("RasmusTho", "project-1", "item-invalid", "field-id", "backlog-id", False)
+        ]
+    else:
+        assert status_calls == []
+    assert not watermark_path.exists()
+    output = capsys.readouterr().out
+    assert "invalid issue #3213" in output
+    assert "missing_required_sections" in output
+    assert "scan failed: 1 invalid agent:ready issue(s)" in output
+
+
+def test_reconcile_skips_graphql_when_kill_switch_active(monkeypatch, capsys) -> None:
+    # AC1 (#2746 / GHAPI-C2): the shared GitHub-API kill switch must stop the
+    # reconcile BEFORE any `gh project` GraphQL is issued, with an explicit
+    # skip receipt (never a silent no-op).
+    def fail_discover(*_args, **_kwargs):
+        raise AssertionError("must not issue GraphQL when the kill switch is active")
+
+    monkeypatch.delenv("GITHUB_RATELIMIT_KILL_THRESHOLD", raising=False)
+    # remaining=100 is below the shared default threshold (200) -> switch active.
+    monkeypatch.setattr(reconcile_project_status, "graphql_budget_remaining", lambda: 100)
+    monkeypatch.setattr(reconcile_project_status, "discover_project", fail_discover)
+    monkeypatch.setattr(
+        sys, "argv", ["reconcile", "--repo", "RasmusTho/agentic-pkm-mvp", "--scan"]
+    )
+    assert reconcile_project_status.main() == 0
+    captured = capsys.readouterr()
+    assert "skip project scan" in captured.out
+    assert "kill switch active" in captured.out
+    receipts = [
+        json.loads(line)
+        for line in captured.err.splitlines()
+        if '"github.budget.skip"' in line
+    ]
+    assert len(receipts) == 1, "kill-switch skip must emit a structured receipt"
+    assert receipts[0]["kill_switch_active"] is True
+    assert receipts[0]["remaining"] == 100
+
+
+def test_budget_gate_uses_shared_kill_switch(monkeypatch, capsys) -> None:
+    # AC2 (#2746): the block decision comes from ONE source of truth —
+    # app.dispatcher.github_call_logger — at the production call site (main()).
+    # The shared threshold is raised ABOVE this script's own budget floors:
+    # remaining=700 passes both floors (500 scan / 250 optional), so the skip
+    # can only come from the shared kill switch, not duplicated local parsing.
+    def fail_discover(*_args, **_kwargs):
+        raise AssertionError("shared kill switch must gate before project discovery")
+
+    monkeypatch.setenv("GITHUB_RATELIMIT_KILL_THRESHOLD", "1000")
+    monkeypatch.setattr(reconcile_project_status, "graphql_budget_remaining", lambda: 700)
+    monkeypatch.setattr(reconcile_project_status, "discover_project", fail_discover)
+    monkeypatch.setattr(
+        sys, "argv", ["reconcile", "--repo", "RasmusTho/agentic-pkm-mvp", "--scan"]
+    )
+    assert reconcile_project_status.main() == 0
+    out = capsys.readouterr().out
+    assert "GitHub API kill switch active" in out
+
+    # No duplicated threshold/env parsing in the reconcile script itself.
+    source = Path("scripts/reconcile_project_status.py").read_text(encoding="utf-8")
+    assert "GITHUB_RATELIMIT_KILL_THRESHOLD" not in source, (
+        "kill-switch threshold must live only in app/dispatcher/github_call_logger.py"
+    )
+
+
+def test_run_gh_aborts_retry_when_reset_beyond_cap(monkeypatch) -> None:
+    slept: list[float] = []
+    monkeypatch.setattr(reconcile_project_status.time, "sleep", lambda s: slept.append(s))
+
+    def always_rate_limited(cmd, **_kwargs):
+        raise subprocess.CalledProcessError(
+            returncode=1, cmd=cmd, stderr="GraphQL: secondary rate limit"
+        )
+
+    monkeypatch.setattr(reconcile_project_status.subprocess, "run", always_rate_limited)
+    # Reset is far in the future -> wait exceeds the cap -> stop, never sleep.
+    monkeypatch.setattr(
+        reconcile_project_status,
+        "graphql_rate_limit",
+        lambda: (0, int(reconcile_project_status.time.time()) + 100_000),
+    )
+    with pytest.raises(subprocess.CalledProcessError):
+        reconcile_project_status.run_gh("project", "item-list", "1")
+    assert slept == [], "must not block the runner waiting on a far-off reset"
+
+
+def test_run_gh_waits_until_reset_within_cap_then_succeeds(monkeypatch) -> None:
+    slept: list[float] = []
+    monkeypatch.setattr(reconcile_project_status.time, "sleep", lambda s: slept.append(s))
+    calls = {"n": 0}
+
+    def rate_limited_then_ok(cmd, **_kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise subprocess.CalledProcessError(
+                returncode=1, cmd=cmd, stderr="API rate limit exceeded"
+            )
+        return subprocess.CompletedProcess(cmd, 0, stdout="ok\n", stderr="")
+
+    monkeypatch.setattr(reconcile_project_status.subprocess, "run", rate_limited_then_ok)
+    monkeypatch.setattr(
+        reconcile_project_status,
+        "graphql_rate_limit",
+        lambda: (0, int(reconcile_project_status.time.time()) + 5),
+    )
+    assert reconcile_project_status.run_gh("project", "item-list", "1") == "ok"
+    assert slept, "must wait until reset before retrying"
+    assert 1 <= slept[0] <= reconcile_project_status.GH_MAX_RATE_LIMIT_WAIT_SECONDS + 1
+
+
+def test_rate_limit_wait_prefers_retry_after_header(monkeypatch) -> None:
+    monkeypatch.setattr(
+        reconcile_project_status, "graphql_rate_limit", lambda: (0, 10**12)
+    )
+    exc = subprocess.CalledProcessError(
+        returncode=1,
+        cmd=["gh"],
+        stderr="You have exceeded a secondary rate limit. Retry-After: 7",
+    )
+    # Explicit Retry-After wins over the (far) reset epoch.
+    assert reconcile_project_status._rate_limit_wait_seconds(exc) == 7

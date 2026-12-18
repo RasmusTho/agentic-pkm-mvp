@@ -1,12 +1,25 @@
 from __future__ import annotations
 
+import logging
+import math
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, Mapping, NamedTuple, TypeAlias, cast
+from uuid import uuid4
 
-from app.vault.app_local import AppLocalSettingsStore
-from app.vault.manager import VaultContext
+from app.instance.vault_registry import AppLocalSettingsStore
+from app.receipts.settings_write import (
+    SettingsWriteReceipt,
+    emit_durable_settings_write_receipt_once,
+    emit_settings_write_receipt,
+    resolve_settings_receipt_acceptance_precondition,
+    resolve_settings_receipt_old_value,
+)
+from app.vault.manager import VaultContext, shared_settings_file_seed
 from app.vault.markdown_settings import MarkdownSettingsDocument, MarkdownSettingsError, MarkdownSettingsStore
+
+
+logger = logging.getLogger(__name__)
 
 
 SettingScope = Literal["built-in", "app-local", "vault-shared", "vault-local", "runtime"]
@@ -21,9 +34,35 @@ VAULT_SHARED_SETTING_FILES = (
     "workflow.md",
     "design-handoff.md",
     "companion-ui.md",
+    "youtube.md",
 )
 VAULT_LOCAL_SETTING_FILES = ("local.md",)
 VALID_SOURCE_SCOPES = {"app-local", "vault-shared", "vault-local"}
+
+# Runtime-gating settings: authority-bearing writes that reconfigure whether
+# the watcher/indexing runtime runs (registry.py:734, config.py:92), or
+# whether the YouTube Source Sync capability/runner is active
+# (docs/YOUTUBE_SOURCE_SYNC/SOURCE_SYNC_CONTRACT.md :: Settings model).
+# These must route through the governed write seam (WriteGuard + actor receipt).
+# See docs/COMPANION_UI_PRODUCT_SPEC.md :: Runtime control actions and
+# companion-ui/docs/UI_RUNTIME_BOUNDARIES.md :: Control-action register.
+RUNTIME_GATING_SETTINGS: frozenset[str] = frozenset(
+    {"enableVaultWatcher", "enableAutoIndexing", "youtubeSync.enabled", "youtubeSync.runnerEnabled"}
+)
+# Issue #3964 is the pre-consumption gate for YSS-06/YSS-10. Existing watcher
+# gates retain their established permissions path; this accepted-state
+# projection is intentionally limited to the two YouTube keys authorized by
+# that Issue rather than silently changing current watcher startup semantics.
+ACCEPTED_RUNTIME_GATING_SETTINGS: frozenset[str] = frozenset(
+    {"youtubeSync.enabled", "youtubeSync.runnerEnabled"}
+)
+
+_SETTINGS_WRITE_ACTION = "settings.runtime_gating.write"
+# Scaffolding a missing settings file is a vault-writing control action of its
+# own kind: it is WriteGuard-gated for every key (unlike ordinary non-gating
+# updates) and must not be conflated with runtime-gating writes in guard
+# errors, audits, or future per-action policy.
+_SETTINGS_SCAFFOLD_ACTION = "settings.scaffold.write"
 
 
 @dataclass(frozen=True)
@@ -41,6 +80,9 @@ class SettingDefinition:
     allowed_machine_roles: tuple[str, ...] = ()
     allowed_values: tuple[Any, ...] = ()
     aliases: tuple[str, ...] = ()
+    min_value: float | None = None
+    max_value: float | None = None
+    require_integer: bool = False
 
 
 @dataclass(frozen=True)
@@ -143,6 +185,66 @@ SETTING_DEFINITIONS: tuple[SettingDefinition, ...] = (
         "workflow.md",
         aliases=("statuses",),
     ),
+    SettingDefinition(
+        "journalingEveningNudgeEnabled",
+        "boolean",
+        False,
+        "Offer an evening reflection in Companion UI; never starts it automatically.",
+        "vault-shared",
+        "commit",
+        True,
+        True,
+        True,
+        "workflow.md",
+    ),
+    SettingDefinition(
+        "journalingEveningNudgeStartHour",
+        "number",
+        20,
+        "Local hour when the optional evening reflection offer begins.",
+        "vault-shared",
+        "commit",
+        True,
+        False,
+        True,
+        "workflow.md",
+    ),
+    SettingDefinition(
+        "journalingEveningNudgeEndHour",
+        "number",
+        22,
+        "Local hour when the optional evening reflection offer ends.",
+        "vault-shared",
+        "commit",
+        True,
+        False,
+        True,
+        "workflow.md",
+    ),
+    SettingDefinition(
+        "journalingReflectionIdleTimeoutSeconds",
+        "number",
+        900,
+        "Idle time before an open reflection conversation closes with its transcript intact.",
+        "vault-shared",
+        "commit",
+        True,
+        False,
+        True,
+        "workflow.md",
+    ),
+    SettingDefinition(
+        "journalingReflectionMaxOwnerTurns",
+        "number",
+        5,
+        "Safety cap on owner turns in one reflection conversation.",
+        "vault-shared",
+        "commit",
+        True,
+        False,
+        True,
+        "workflow.md",
+    ),
     SettingDefinition("autoCreateAssetFolders", "boolean", True, "Create asset folders automatically.", "vault-shared", "commit", True, True, True, "design-handoff.md"),
     SettingDefinition("preserveOriginalFileNames", "boolean", True, "Preserve original imported filenames.", "vault-shared", "commit", True, True, True, "design-handoff.md"),
     SettingDefinition("generateIndexOnChange", "boolean", True, "Generate index on change.", "vault-shared", "commit", True, True, True, "design-handoff.md"),
@@ -154,6 +256,148 @@ SETTING_DEFINITIONS: tuple[SettingDefinition, ...] = (
     SettingDefinition("allowWritesToVault", "boolean", True, "Allow local writes to vault project files.", "vault-local", "gitignore", True, True, True, "local.md"),
     SettingDefinition("allowSharedSettingsEdits", "boolean", True, "Allow editing shared settings from this clone.", "vault-local", "gitignore", True, True, True, "local.md"),
     SettingDefinition("allowLocalSettingsEdits", "boolean", True, "Allow editing local settings from this clone.", "vault-local", "gitignore", True, True, True, "local.md"),
+    # youtubeSync.* (YSS-01, #3916): docs/YOUTUBE_SOURCE_SYNC/SOURCE_SYNC_CONTRACT.md :: Settings model.
+    # Product default posture: visible, overridable. youtubeSync.enabled and
+    # youtubeSync.runnerEnabled are RUNTIME_GATING_SETTINGS (see above).
+    SettingDefinition(
+        "youtubeSync.enabled",
+        "boolean",
+        False,
+        "Master switch for YouTube source sync; flipped by completing setup.",
+        "vault-shared",
+        "commit",
+        True,
+        True,
+        True,
+        "youtube.md",
+    ),
+    SettingDefinition(
+        "youtubeSync.inboxPollSeconds",
+        "number",
+        180,
+        "Poll interval for the inbox playlist.",
+        "vault-shared",
+        "commit",
+        True,
+        True,
+        True,
+        "youtube.md",
+        min_value=60,
+        max_value=3600,
+        require_integer=True,
+    ),
+    SettingDefinition(
+        "youtubeSync.playlistPollSeconds",
+        "number",
+        3600,
+        "Poll interval for owned/liked/public playlists.",
+        "vault-shared",
+        "commit",
+        True,
+        True,
+        True,
+        "youtube.md",
+        min_value=300,
+        max_value=86400,
+        require_integer=True,
+    ),
+    SettingDefinition(
+        "youtubeSync.subscriptionsPollSeconds",
+        "number",
+        21600,
+        "Poll interval for subscription-feed RSS reconciliation (6h).",
+        "vault-shared",
+        "commit",
+        True,
+        True,
+        True,
+        "youtube.md",
+        min_value=3600,
+        max_value=86400,
+        require_integer=True,
+    ),
+    SettingDefinition(
+        "youtubeSync.reconcileIntervalDays",
+        "number",
+        7,
+        "Weekly gap-repair backfill interval, in days.",
+        "vault-shared",
+        "commit",
+        True,
+        True,
+        True,
+        "youtube.md",
+        min_value=1,
+        require_integer=True,
+    ),
+    SettingDefinition(
+        "youtubeSync.maxConcurrentAcquisitions",
+        "number",
+        2,
+        "Bounded fan-out for concurrent acquisitions.",
+        "vault-shared",
+        "commit",
+        True,
+        True,
+        True,
+        "youtube.md",
+        min_value=1,
+        require_integer=True,
+    ),
+    SettingDefinition(
+        "youtubeSync.subscriptionDefaultPolicy",
+        "enum",
+        "discover_only",
+        "Conservative default acquisition mode for newly discovered subscriptions.",
+        "vault-shared",
+        "commit",
+        True,
+        True,
+        True,
+        "youtube.md",
+        allowed_values=(
+            "discover_only",
+            "candidate_metadata_only",
+            "acquire_transcript",
+            "acquire_if_filter_matches",
+        ),
+    ),
+    SettingDefinition(
+        "youtubeSync.captionsEnabled",
+        "boolean",
+        True,
+        "Transcript (captions/ASR) acquisition on.",
+        "vault-shared",
+        "commit",
+        True,
+        True,
+        True,
+        "youtube.md",
+    ),
+    SettingDefinition(
+        "youtubeSync.mediaDownloadEnabled",
+        "boolean",
+        False,
+        "Full media (video/audio file) archival; engine-deferred, see SOURCE_SYNC_CONTRACT.md :: Media retention policy.",
+        "vault-shared",
+        "commit",
+        True,
+        True,
+        True,
+        "youtube.md",
+    ),
+    SettingDefinition(
+        "youtubeSync.runnerEnabled",
+        "boolean",
+        False,
+        "Which machine runs the sync loop; the DB lease remains the hard guard.",
+        "vault-local",
+        "gitignore",
+        True,
+        True,
+        True,
+        "local.md",
+    ),
     SettingDefinition("localExportPath", "path", None, "Machine-local export path.", "vault-local", "gitignore", True, True, True, "local.md"),
     SettingDefinition(
         "machineRole",
@@ -192,7 +436,121 @@ class SettingsService:
     def reload(self, context: VaultContext) -> SettingsResolution:
         return self.resolve(context)
 
-    def update_setting(self, context: VaultContext, key: str, value: Any) -> EffectiveSetting:
+    def resolve_accepted_runtime_gating(
+        self, context: VaultContext
+    ) -> dict[str, EffectiveSetting]:
+        """Return only runtime-gating values accepted by the governed seam.
+
+        The ordinary resolver intentionally remains an operator-facing view of
+        the Markdown inputs and their provenance.  Runtime consumers must use
+        this accessor instead: first-seen, denied, cross-file, or otherwise
+        unreceipted disk input therefore fails closed to the registered safe
+        default.  The existing durable settings-write receipt is the accepted
+        authority record; this adds no parallel store.
+        """
+        accepted: dict[str, EffectiveSetting] = {}
+        expected_files: dict[str, str] = {}
+        if context.status == "selected" and context.settings_path:
+            settings_path = Path(context.settings_path)
+            expected_files = {
+                definition.key: str(settings_path / definition.file)
+                for definition in self.registry.definitions
+                if definition.key in ACCEPTED_RUNTIME_GATING_SETTINGS and definition.file
+            }
+
+        for definition in self.registry.definitions:
+            if definition.key not in ACCEPTED_RUNTIME_GATING_SETTINGS:
+                continue
+            accepted[definition.key] = EffectiveSetting(
+                key=definition.key,
+                value=definition.default_value,
+                scope="built-in",
+                source="accepted-runtime-gating-default",
+            )
+
+        if (
+            not expected_files
+            or not context.active_vault_id
+            or not context.local_instance_id
+        ):
+            return accepted
+
+        # Deferred import avoids folding the read-only receipt projection into
+        # the settings compiler import graph.
+        from app.receipts.settings_receipts import (  # noqa: PLC0415
+            SettingsReceiptQuery,
+            query_settings_receipts,
+        )
+
+        receipt_result = query_settings_receipts(
+            SettingsReceiptQuery(
+                is_runtime_gating=True,
+                vault_id=context.active_vault_id,
+                local_instance_id=context.local_instance_id,
+            ),
+            require_operation_id=True,
+            durable_append_order=True,
+        )
+        if not receipt_result.source_available:
+            return accepted
+
+        for receipt in receipt_result.rows:
+            receipt_definition = self.registry.get(receipt.key)
+            if (
+                receipt_definition is None
+                or receipt_definition.key not in ACCEPTED_RUNTIME_GATING_SETTINGS
+                or receipt.vault_id != context.active_vault_id
+                or receipt.local_instance_id != context.local_instance_id
+                or Path(receipt.file or "").name != receipt_definition.file
+            ):
+                continue
+            value = (
+                receipt_definition.default_value
+                if receipt.new_value is None
+                else receipt.new_value
+            )
+            valid, _message = _validate_value(receipt_definition, value)
+            if not valid:
+                continue
+            accepted[receipt_definition.key] = EffectiveSetting(
+                key=receipt_definition.key,
+                value=value,
+                scope=receipt_definition.scope,
+                source="accepted-runtime-gating-receipt",
+                source_file=receipt.file,
+            )
+        return accepted
+
+    def update_setting(
+        self,
+        context: VaultContext,
+        key: str,
+        value: Any,
+        *,
+        surface: str = "api",
+        actor: str = "human",
+        persist: bool = True,
+    ) -> tuple[EffectiveSetting, SettingsWriteReceipt]:
+        """Write a single setting and return (effective_setting, receipt).
+
+        Runtime-gating settings (the keys in ``RUNTIME_GATING_SETTINGS``)
+        are authority-bearing and route through the governed write seam:
+        WriteGuard health-gate is asserted first, then an actor-tagged receipt
+        is emitted.  Non-runtime-gating settings follow the same path but are
+        not write-guarded — with one exception: when the target settings file
+        is missing and must be scaffolded from its initializer seed, the
+        scaffold itself is WriteGuard-gated (as ``settings.scaffold.write``)
+        regardless of the key, because creating a settings file is a
+        vault-writing control action (see ``_scaffold_missing_settings_file``).
+
+        ``persist=False`` keeps the governed receipt path but skips writing the
+        file back. The watcher uses that mode when a runtime-gating key is
+        removed from frontmatter and the receipt should still be emitted.
+
+        ``surface`` names the interaction origin (``'api'``, ``'cli'``,
+        ``'file'``, ``'mcp'``); ``actor`` is the stable actor identity
+        (``'human'`` for all UI/API/CLI/file origins).
+        """
         definition = self.registry.get(key)
         if definition is None:
             raise SettingsWriteError(f"unknown setting: {key}")
@@ -204,35 +562,146 @@ class SettingsService:
             raise SettingsWriteError("settings writes require a selected initialized vault")
         if not definition.file:
             raise SettingsWriteError(f"{key} has no Markdown settings file")
+        if key in ACCEPTED_RUNTIME_GATING_SETTINGS and (
+            not context.active_vault_id or not context.local_instance_id
+        ):
+            raise SettingsWriteError(
+                f"{key} acceptance requires vault and local-instance identity"
+            )
         valid, message = _validate_value(definition, value)
         if not valid:
             raise SettingsWriteError(message or f"invalid value for {key}")
 
+        is_runtime_gating = key in RUNTIME_GATING_SETTINGS
+
+        # Governed write seam: apply WriteGuard for runtime-gating settings.
+        # Import is deferred to avoid a circular dependency between vault and
+        # write_guard at module load time.
+        if is_runtime_gating:
+            from app.write_guard import DEFAULT_WRITE_GUARD, WritesBlockedError  # noqa: PLC0415
+
+            try:
+                DEFAULT_WRITE_GUARD.assert_writes_allowed(_SETTINGS_WRITE_ACTION)
+            except WritesBlockedError as exc:
+                raise SettingsWriteError(
+                    f"runtime-gating setting write blocked by health gate: {exc}"
+                ) from exc
+
         path = Path(context.settings_path) / definition.file
+        document: MarkdownSettingsDocument | None
         try:
             document = self.markdown_store.read(path)
         except FileNotFoundError as exc:
-            raise SettingsWriteError(f"settings file does not exist: {path}") from exc
+            # A watcher-observed owner-file deletion must still emit its
+            # governed accepted reset.  ``persist=False`` deliberately does
+            # not recreate a deleted file; it records the reset against the
+            # registered owner definition instead.
+            document = None if not persist else self._scaffold_missing_settings_file(
+                path, definition.file, key=key, cause=exc
+            )
         except (OSError, MarkdownSettingsError) as exc:
             raise SettingsWriteError(str(exc)) from exc
 
-        raw_scope = str(document.frontmatter.get("scope") or definition.scope).strip()
+        raw_scope = str(document.frontmatter.get("scope") or definition.scope).strip() if document else definition.scope
         if raw_scope not in VALID_SOURCE_SCOPES:
             raise SettingsWriteError(f"settings file declares unsupported scope: {raw_scope}")
         source_scope = cast(SettingScope, raw_scope)
         if not _source_can_set_definition(source_scope, definition):
             raise SettingsWriteError(f"{path.name} cannot set {key}")
 
-        frontmatter = dict(document.frontmatter)
+        frontmatter = dict(document.frontmatter) if document else {}
+        old_value = resolve_settings_receipt_old_value(frontmatter.get(key))
         frontmatter[key] = value
-        self.markdown_store.write_frontmatter(path, frontmatter, body=document.body)
-        return EffectiveSetting(
+        if persist:
+            assert document is not None
+            self.markdown_store.write_frontmatter(path, frontmatter, body=document.body)
+
+        effective = EffectiveSetting(
             key=key,
             value=value,
             scope=source_scope,
             source=str(path),
             source_file=str(path),
         )
+
+        # Emit actor-tagged receipt for all governed writes.
+        receipt_value = value if persist else None
+        receipt = SettingsWriteReceipt(
+            key=key,
+            value=receipt_value,
+            surface=surface,
+            actor=actor,
+            is_runtime_gating=is_runtime_gating,
+            file=definition.file,
+            old_value=old_value,
+            new_value=receipt_value,
+            operation_id=f"settings-write:{uuid4()}",
+            vault_id=context.active_vault_id,
+            local_instance_id=context.local_instance_id,
+        )
+        logger.info(
+            "settings.write surface=%s actor=%s key=%s runtime_gating=%s ts=%s",
+            receipt.surface,
+            receipt.actor,
+            receipt.key,
+            receipt.is_runtime_gating,
+            receipt.timestamp,
+        )
+        # Durability is additive: the in-memory receipt above remains the return-value
+        # contract; this also persists the same receipt as a durable outbox event so it
+        # survives process restart (#2787).
+        try:
+            if is_runtime_gating:
+                acceptance_precondition = (
+                    resolve_settings_receipt_acceptance_precondition()
+                )
+                if acceptance_precondition is None:
+                    emit_durable_settings_write_receipt_once(receipt)
+                else:
+                    emit_durable_settings_write_receipt_once(
+                        receipt,
+                        acceptance_precondition=acceptance_precondition,
+                    )
+            else:
+                emit_settings_write_receipt(receipt)
+        except Exception as exc:
+            raise SettingsWriteError(
+                f"runtime-gating setting receipt was not durably accepted: {key}"
+            ) from exc
+
+        return effective, receipt
+
+    def _scaffold_missing_settings_file(
+        self, path: Path, filename: str, *, key: str, cause: FileNotFoundError
+    ) -> MarkdownSettingsDocument:
+        """Seed a static shared settings file missing from an older vault.
+
+        Every static shared-settings scaffold is itself a vault-writing
+        control action. It therefore checks WriteGuard even when the requested
+        key is not normally runtime-gated; an existing non-gating settings file
+        still follows the ordinary non-gated update path. Files with vault- or
+        machine-specific seeds stay absent and fail loudly.
+        """
+        seed = shared_settings_file_seed(filename)
+        if seed is None:
+            raise SettingsWriteError(f"settings file does not exist: {path}") from cause
+        from app.write_guard import DEFAULT_WRITE_GUARD, WritesBlockedError  # noqa: PLC0415
+
+        try:
+            DEFAULT_WRITE_GUARD.assert_writes_allowed(_SETTINGS_SCAFFOLD_ACTION)
+        except WritesBlockedError as exc:
+            raise SettingsWriteError(f"settings scaffold blocked by health gate: {exc}") from exc
+        seed_frontmatter, seed_body = seed
+        try:
+            created = self.markdown_store.write_missing(path, seed_frontmatter, seed_body)
+            if not created:
+                # Another owner created the file after our failed read. Preserve
+                # that document and let the normal read/merge/write path apply
+                # the requested key; never replace it with the static seed.
+                logger.info("settings scaffold lost create race; preserving owner file name=%s", filename)
+            return self.markdown_store.read(path)
+        except (OSError, MarkdownSettingsError) as exc:
+            raise SettingsWriteError(str(exc)) from exc
 
     def resolve(self, context: VaultContext) -> SettingsResolution:
         values = {
@@ -247,7 +716,14 @@ class SettingsService:
         errors: list[SettingsValidationError] = []
 
         for source in self._source_documents(context, errors):
-            self._apply_source(values, errors, source.document.frontmatter, source.scope, str(source.path))
+            self._apply_source(
+                values,
+                errors,
+                source.document.frontmatter,
+                source.scope,
+                str(source.path),
+                source_filename=source.path.name,
+            )
 
         if context.status != "selected" and context.validation_error:
             errors.append(
@@ -310,7 +786,22 @@ class SettingsService:
                 )
             )
             return None
-        return _SourceDocument(path=path, scope=raw_scope, document=document)  # type: ignore[arg-type]
+        # Trust the source class (where the file was read from), not the file's
+        # self-declared scope. A forged ``scope: vault-shared`` in an app-local
+        # source must not let app-local content set project-scope keys. The
+        # declared scope may only confirm the known class, never widen it.
+        if raw_scope != fallback_scope:
+            errors.append(
+                SettingsValidationError(
+                    message=(
+                        f"settings file declares scope '{raw_scope}' but is a "
+                        f"{fallback_scope} source; declared scope is ignored"
+                    ),
+                    source_file=str(path),
+                    scope=fallback_scope,
+                )
+            )
+        return _SourceDocument(path=path, scope=fallback_scope, document=document)
 
     def _apply_source(
         self,
@@ -319,12 +810,44 @@ class SettingsService:
         source_values: Mapping[str, Any],
         source_scope: SettingScope,
         source_file: str,
+        *,
+        source_filename: str | None = None,
     ) -> None:
         for definition in self.registry.definitions:
             if not _source_can_set_definition(source_scope, definition):
                 continue
             found = _value_for_definition(source_values, definition)
             if not found[0]:
+                continue
+            # Bind each vault file-backed definition to its declared
+            # ``definition.file`` only within its own scope class: a vault-shared
+            # file must not override a vault-shared key owned by another shared
+            # file (e.g. companion-ui.md setting handoffFolder, owned by
+            # paths.md). Non-gating vault-local overrides of vault-shared values
+            # remain supported, but authority-bearing runtime gates are accepted
+            # only from their registered owner file so they cannot bypass the
+            # file-delta WriteGuard/receipt seam.
+            if (
+                source_filename is not None
+                and definition.file is not None
+                and (
+                    source_scope == definition.scope
+                    or definition.key in RUNTIME_GATING_SETTINGS
+                )
+                and definition.file != source_filename
+            ):
+                if definition.key in RUNTIME_GATING_SETTINGS:
+                    errors.append(
+                        SettingsValidationError(
+                            message=(
+                                f"runtime-gating setting {definition.key} is owned by "
+                                f"{definition.file} and cannot be set by {source_filename}"
+                            ),
+                            source_file=source_file,
+                            scope=source_scope,
+                            key=definition.key,
+                        )
+                    )
                 continue
             value = found[1]
             valid, message = _validate_value(definition, value)
@@ -380,9 +903,16 @@ def _validate_value(definition: SettingDefinition, value: Any) -> _ValidationRes
             return True, None
         return False, f"{definition.key} must be a boolean"
     if definition.type == "number":
-        if isinstance(value, int | float) and not isinstance(value, bool):
+        if isinstance(value, int | float) and not isinstance(value, bool) and math.isfinite(value):
+            if definition.require_integer and not isinstance(value, int):
+                return False, f"{definition.key} must be a finite integer"
+            if definition.min_value is not None and value < definition.min_value:
+                return False, f"{definition.key} must be >= {definition.min_value}"
+            if definition.max_value is not None and value > definition.max_value:
+                return False, f"{definition.key} must be <= {definition.max_value}"
             return True, None
-        return False, f"{definition.key} must be a number"
+        suffix = "finite integer" if definition.require_integer else "finite number"
+        return False, f"{definition.key} must be a {suffix}"
     if definition.type == "array":
         if isinstance(value, list):
             return True, None
@@ -403,6 +933,8 @@ def _validate_value(definition: SettingDefinition, value: Any) -> _ValidationRes
 
 __all__ = [
     "EffectiveSetting",
+    "ACCEPTED_RUNTIME_GATING_SETTINGS",
+    "RUNTIME_GATING_SETTINGS",
     "SETTING_DEFINITIONS",
     "SettingDefinition",
     "SettingsRegistry",
@@ -410,4 +942,5 @@ __all__ = [
     "SettingsService",
     "SettingsValidationError",
     "SettingsWriteError",
+    "SettingsWriteReceipt",
 ]

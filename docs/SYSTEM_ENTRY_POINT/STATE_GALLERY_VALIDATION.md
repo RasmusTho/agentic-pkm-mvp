@@ -21,7 +21,7 @@ Prove the composition as a whole: render every state the spec declares from fixt
 - Asserts, across the gallery:
   - every declared entry-point transition renders, and undeclared transitions are rejected;
   - no UI-derived posture/class/authority anywhere;
-  - cold (>14d), first contact, and `no_vault` show no re-entry overlay;
+  - cold (vault-bound cold trajectory; decided 7d boundary per ADR-0008, runtime resolver reconciled to 7d by #2513, closed) and `no_vault` (runtime-unreachable or no-vault-bound first-contact picker) show no re-entry overlay;
   - governed intents surface receipts; body edits do not (receipt asymmetry);
   - blocked/stale render as guard-held states;
   - the display budget caps visible items at or below server caps;
@@ -46,7 +46,7 @@ Each child proves its slice; nothing else proves the composition. The gallery ha
 - [ ] Every state declared in the spec's gallery renders from a fixture with its declared `data-entry-state` / regions present.
   Verify: `tests/companion_ui/test_entry_state_gallery.py::test_state_gallery_renders_all_declared_states`
 - [ ] Undeclared entry transitions are rejected across the fixture matrix.
-  Verify: `tests/companion_ui/test_entry_state_gallery.py::test_transition_rejection_across_fixtures`
+  Verify: `tests/companion_ui/test_entry_state_gallery.py::test_undeclared_transitions_rejected_across_fixtures`
 - [ ] Cold, first-contact, and no-vault fixtures contain no re-entry overlay region.
   Verify: `tests/companion_ui/test_entry_state_gallery.py::test_cold_and_no_vault_have_no_reentry_overlay`
 - [ ] Governed-vs-body-edit receipt asymmetry holds across the gallery.
@@ -60,8 +60,8 @@ Each child proves its slice; nothing else proves the composition. The gallery ha
 
 ## How to Verify (Pre-Merge)
 
-- `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 pytest -q tests/companion_ui/test_entry_state_gallery.py`
-- `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 pytest -q tests/companion_ui/` (full surface suite stays green)
+- `pytest -q tests/companion_ui/test_entry_state_gallery.py`
+- `pytest -q tests/companion_ui/` (full surface suite stays green)
 - `ruff check app tests`
 
 ## Out of Scope

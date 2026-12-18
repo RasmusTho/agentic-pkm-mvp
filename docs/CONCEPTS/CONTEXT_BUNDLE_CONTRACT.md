@@ -224,7 +224,7 @@ context_bundle:
       reason: direct evidence for the user question
       source_role: evidence
       trust_state: reviewed
-      review_state: confirmed
+      review_state: reviewed
       retrieval_score: 0.92
       provenance:
         origin: vault note
@@ -260,6 +260,12 @@ context_bundle:
 
 ## Bounded context admissibility posture
 
+> **Superseded for the admit-by predicate (#2023).** The **inbound admit-by predicate** — *what
+> context is eligible to enter a bundle's consuming use* — is now owned by
+> `docs/CONCEPTS/CONTEXT_ADMISSIBILITY_CONTRACT.md`. The posture below (the #1598 default) remains
+> valid as the *influence* posture for already-admitted bundle context and is consistent with the
+> tiers in that contract, but it is no longer the authoritative admissibility statement.
+
 Context Bundles are bridge artifacts, not authority escalation primitives.
 
 **`may_write=false` is the default and required posture for all bundles** unless a later
@@ -283,9 +289,9 @@ This posture is consistent with the admissibility default in
 `docs/CONCEPTS/AGENT_MEMORY_AND_KNOWLEDGE_CONTRACT.md`. It applies to all existing shipped bundle
 surfaces (retrieval, orientation, resurfacing, write-proposal linkage) until a follow-up governed
 contract explicitly widens it. `docs/AGENT-FLOWS.md` has explicitly declined that widening for
-Yggdrasil-mediated flows; `may_write=false` remains universal for bundles.
+Mimer-mediated flows; `may_write=false` remains universal for bundles.
 
-A bundle is not memory, and it is also the **mediated egress** vehicle: when Yggdrasil itself
+A bundle is not memory, and it is also the **mediated egress** vehicle: when Mimer itself
 provides context to an external agent through a controlled surface, the content travels as a
 scoped bundle with visible authority flags and exclusions, under the egress posture in
 `docs/AGENT-FLOWS.md` §12 (externally rendered exclusion records are scope-sanitized). Bundles do

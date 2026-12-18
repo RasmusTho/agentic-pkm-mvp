@@ -4,13 +4,65 @@ from pathlib import Path
 
 import pytest
 
+from app.vault.app_local import AppLocalSettingsStore
+from app.vault.manager import VaultManager
 from app.vault.paths import (
+    NoVaultSelectedError,
+    VaultPathResolutionError,
+    VaultPathResolver,
     get_vault_inbox_dir_rel,
     get_vault_runtime_dir_rel,
     get_vault_system_dir_rel,
+    resolve_vault_system_dir_rel_or_default,
 )
 
 pytestmark = pytest.mark.not_pg
+
+
+def test_vault_path_helpers_do_not_fallback_to_cwd_vault(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Vault path helpers must not synthesize Path("vault") for no-vault callers.
+
+    Slice 05B (#2384): with no vault selected (``VAULT_ROOT`` unset and no
+    explicit ``vault_root``) the shared resolver raises ``NoVaultSelectedError``
+    instead of silently resolving the CWD-relative ``./vault``. Nothing is read
+    from or created under the current working directory.
+    """
+    monkeypatch.delenv("VAULT_ROOT", raising=False)
+    monkeypatch.delenv("VAULT_ROOT_DEV", raising=False)
+    monkeypatch.delenv("VAULT_ROOT_TEST", raising=False)
+    monkeypatch.delenv("VAULT_INBOX_DIR_REL", raising=False)
+    monkeypatch.delenv("VAULT_SYSTEM_DIR_REL", raising=False)
+    monkeypatch.delenv("VAULT_RUNTIME_DIR_REL", raising=False)
+    monkeypatch.chdir(tmp_path)
+
+    with pytest.raises(NoVaultSelectedError):
+        get_vault_inbox_dir_rel(None)
+    with pytest.raises(NoVaultSelectedError):
+        get_vault_system_dir_rel(None)
+    with pytest.raises(NoVaultSelectedError):
+        get_vault_runtime_dir_rel(None)
+    with pytest.raises(NoVaultSelectedError):
+        resolve_vault_system_dir_rel_or_default(None)
+
+    assert not (tmp_path / "vault").exists()
+
+
+def test_vault_path_helpers_set_but_missing_stay_loud(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A set-but-missing VAULT_ROOT remains a loud misconfiguration, not no-vault."""
+    from app.config.paths import VaultRootMisconfiguredError
+
+    missing = tmp_path / "missing-vault"
+    monkeypatch.setenv("VAULT_ROOT", str(missing))
+    monkeypatch.delenv("VAULT_ROOT_DEV", raising=False)
+    monkeypatch.delenv("VAULT_ROOT_TEST", raising=False)
+    monkeypatch.delenv("VAULT_INBOX_DIR_REL", raising=False)
+
+    with pytest.raises(VaultRootMisconfiguredError):
+        get_vault_inbox_dir_rel(None)
 
 
 def _write_settings(
@@ -210,3 +262,89 @@ def test_paths_do_not_fallback_to_other_vault_settings(monkeypatch, tmp_path: Pa
         get_vault_runtime_dir_rel(target_vault)
     with pytest.raises(FileNotFoundError):
         get_vault_system_dir_rel(target_vault)
+
+
+def _write_layout_note(path: Path, *, system_folder: str, inbox_folder: str = "Inbox") -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        "---\n"
+        f"system_folder: {system_folder}\n"
+        f"inbox_folder: {inbox_folder}\n"
+        "desk_folder: Desk\n"
+        "---\n",
+        encoding="utf-8",
+    )
+
+
+def test_system_dir_default_only_handles_missing_layout(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.delenv("VAULT_SYSTEM_DIR_REL", raising=False)
+
+    assert resolve_vault_system_dir_rel_or_default(tmp_path) == "⚙️ System"
+
+
+def test_system_dir_default_does_not_mask_ambiguous_layout_errors(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.delenv("VAULT_SYSTEM_DIR_REL", raising=False)
+
+    _write_layout_note(tmp_path / "A" / "vault.layout.md", system_folder="A")
+    _write_layout_note(tmp_path / "B" / "vault.layout.md", system_folder="B")
+
+    with pytest.raises(ValueError, match="Multiple vault.layout.md"):
+        resolve_vault_system_dir_rel_or_default(tmp_path)
+
+
+def _init_vault_with_handoff(vault_root: Path, handoff: str) -> "VaultManager":
+    settings_dir = vault_root / "settings"
+    settings_dir.mkdir(parents=True, exist_ok=True)
+
+    def write(name: str, content: str) -> None:
+        (settings_dir / name).write_text(content, encoding="utf-8")
+
+    write(
+        "vault.md",
+        "---\nschema: design-handoff.vault.v1\nscope: vault-shared\nvaultId: v\nvaultName: X\n---\n",
+    )
+    write(
+        "paths.md",
+        "---\nscope: vault-shared\n"
+        f"handoffFolder: {handoff}\n"
+        "assetsFolder: Design Handoff/Assets\n"
+        "templatesFolder: Design Handoff/Templates\n"
+        "archiveFolder: Design Handoff/Archive\n---\n",
+    )
+    write("workflow.md", "---\nscope: vault-shared\n---\n")
+    write("design-handoff.md", "---\nscope: vault-shared\n---\n")
+    write("companion-ui.md", "---\nscope: vault-shared\n---\n")
+    write(
+        "local.md",
+        "---\nschema: design-handoff.local.v1\nscope: vault-local\nlocalInstanceId: l1\nmachineRole: primary\n---\n",
+    )
+    manager = VaultManager(app_local_store=AppLocalSettingsStore(path=vault_root.parent / "app-local.md"))
+    return manager
+
+
+def test_rejects_parent_traversal(tmp_path: Path) -> None:
+    """A vault-relative path with parent traversal that resolves outside the
+    selected vault must be rejected, not silently resolved to a sibling dir."""
+    vault_root = tmp_path / "vault"
+    manager = _init_vault_with_handoff(vault_root, "../OtherProject")
+    context = manager.select_vault(vault_root, remember=False)
+    assert context.status == "selected"
+
+    with pytest.raises(VaultPathResolutionError):
+        VaultPathResolver().resolve(context)
+
+
+def test_allows_legitimate_relative_paths(tmp_path: Path) -> None:
+    """Regression guard: ordinary vault-relative subpaths still resolve inside the vault."""
+    vault_root = tmp_path / "vault"
+    manager = _init_vault_with_handoff(vault_root, "Design Handoff")
+    context = manager.select_vault(vault_root, remember=False)
+
+    resolved = VaultPathResolver().resolve(context)
+    assert resolved.handoff_dir == (vault_root / "Design Handoff")

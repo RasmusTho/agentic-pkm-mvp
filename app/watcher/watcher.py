@@ -3,16 +3,31 @@ from __future__ import annotations
 from app.watcher.scope import derive_scope_roots, matches_scope
 import hashlib
 import json
+import logging
 import time
 from collections.abc import Iterable
 from datetime import timezone, datetime
 from pathlib import Path
 from uuid import uuid4
 
+from app.settings.ingestion import ingest_settings
 from app.watcher.config import WatcherConfig
 from app.watcher.heartbeat import write_heartbeat
 from app.watcher.relevance_tick import relevance_tick_enabled, run_relevance_tick
+from app.watcher.settings_delta import (
+    handle_settings_detected_delta,
+    handle_settings_source_delta,
+    is_settings_control_path,
+    is_runtime_gating_owner_path,
+    is_settings_source_path,
+    settings_delta_state_values,
+)
+from app.settings.locations import CANONICAL_SETTINGS_DIR_NAME, LEGACY_COMPILED_DIR
 from app.watcher.state import WatcherState
+from app.vault.manager import iter_vault_markdown_files
+from app.vault.paths import resolve_vault_system_dir_rel_or_default
+
+_WATCHER_LOG = logging.getLogger(__name__)
 
 
 def _now_iso_from_timestamp(value: float) -> str:
@@ -38,12 +53,16 @@ def _scan_markdown_many(
 ) -> Iterable[tuple[Path, float, Path]]:
     seen: set[Path] = set()
     for scan_root in scan_roots:
-        for path in sorted(scan_root.rglob("*.md")):
+        for path in iter_vault_markdown_files(
+            vault_root, subtree_root=scan_root, include_settings=True
+        ):
             try:
                 rel = path.relative_to(vault_root)
             except Exception:
                 continue
-            if rel in seen or not _matches_scope(rel, scope_glob):
+            if rel in seen or (
+                not _matches_scope(rel, scope_glob) and not is_settings_source_path(rel)
+            ):
                 continue
             try:
                 mtime = path.stat().st_mtime
@@ -262,6 +281,10 @@ def run_tick(
         raise FileNotFoundError(f"Vault path not found: {cfg.vault_path}")
 
     scan_roots = derive_scope_roots(cfg.vault_path, cfg.scope_glob)
+    for source_name in (CANONICAL_SETTINGS_DIR_NAME, LEGACY_COMPILED_DIR.name):
+        settings_sources_root = cfg.vault_path / source_name
+        if settings_sources_root.exists() and settings_sources_root.is_dir():
+            scan_roots = [*scan_roots, settings_sources_root]
     changed_entries: list[tuple[Path, float, str | None]] = []
     scanned_paths: list[str] = []
     for rel, mtime, path in _scan_markdown_many(cfg.vault_path, scan_roots, cfg.scope_glob):
@@ -270,7 +293,11 @@ def run_tick(
         scanned_paths.append(rel_str)
         last_mtime = state.last_mtime(rel_str)
         previous_hash = state.last_hash(rel_str)
-        if last_mtime is not None and last_mtime == mtime:
+        if (
+            last_mtime is not None
+            and last_mtime == mtime
+            and not is_runtime_gating_owner_path(rel)
+        ):
             state.update_file_state(rel_str, mtime=mtime, content_hash=previous_hash, seen_at=now)
             continue
         hashed = _hash_file(path)
@@ -284,17 +311,158 @@ def run_tick(
             continue
         changed_entries.append((rel, mtime, digest))
 
+    settings_source_processed = False
+    pending_runtime_gating_deletions: set[str] = set()
+    removed_runtime_gating_owner_files = sorted(
+        Path(path)
+        for path in state.files.keys() - set(scanned_paths)
+        if is_runtime_gating_owner_path(Path(path))
+    )
+    for rel_path in removed_runtime_gating_owner_files:
+        rel_str = str(rel_path)
+        settings_delta = handle_settings_detected_delta(
+            vault_root=cfg.vault_path,
+            rel_path=rel_path,
+            previous_values=state.last_settings_runtime_values(rel_str),
+            observed_missing=True,
+        )
+        if settings_delta.errors:
+            state.errors += len(settings_delta.errors)
+            summary["settings_write_errors_in_tick"] = int(summary.get("settings_write_errors_in_tick", 0)) + len(
+                settings_delta.errors
+            )
+        if settings_delta.receipts:
+            summary["settings_receipts_in_tick"] = int(summary.get("settings_receipts_in_tick", 0)) + len(
+                settings_delta.receipts
+            )
+        if settings_delta.errors or settings_delta.deferred:
+            retained_values = settings_delta_state_values(settings_delta)
+            if retained_values is not None:
+                state.update_file_state(
+                    rel_str,
+                    settings_runtime_values=retained_values,
+                )
+            pending_runtime_gating_deletions.add(rel_str)
+        else:
+            # Retire the vanished path only after every governed reset was
+            # durably receipted. Failed/partial resets stay pending for retry.
+            state.files.pop(rel_str, None)
+    if removed_runtime_gating_owner_files:
+        summary["runtime_gating_owner_file_deletions_in_tick"] = len(removed_runtime_gating_owner_files)
+
+    removed_settings_sources = sorted(
+        Path(path)
+        for path in state.files.keys() - set(scanned_paths)
+        if is_settings_source_path(Path(path))
+    )
+    if removed_settings_sources:
+        removed_delta = handle_settings_source_delta(
+            rel_path=removed_settings_sources[0],
+            vault_root=cfg.vault_path,
+        )
+        settings_source_processed = True
+        if removed_delta.reloaded:
+            summary["settings_source_reloads_in_tick"] = 1
+        if removed_delta.errors:
+            state.errors += len(removed_delta.errors)
+            summary["settings_source_errors_in_tick"] = len(removed_delta.errors)
+        summary["settings_source_deletions_in_tick"] = len(removed_settings_sources)
+
     summary["changed_in_tick"] = len(changed_entries)
     state.changed_detected += len(changed_entries)
     summary["changed_detected"] = state.changed_detected
 
     emitted_in_tick = 0
     rate_limited_in_tick = 0
-
     for rel, mtime, digest in changed_entries:
         rel_str = str(rel)
         last_seen = state.last_seen(rel_str)
-        state.update_file_state(rel_str, mtime=mtime, content_hash=digest, seen_at=now)
+        settings_delta = handle_settings_detected_delta(
+            vault_root=cfg.vault_path,
+            rel_path=rel,
+            previous_values=state.last_settings_runtime_values(rel_str),
+            observed_digest=digest,
+            observed_missing=False,
+        )
+        if settings_delta.errors:
+            state.errors += len(settings_delta.errors)
+            summary["settings_write_errors_in_tick"] = int(summary.get("settings_write_errors_in_tick", 0)) + len(
+                settings_delta.errors
+            )
+        if settings_delta.receipts:
+            summary["settings_receipts_in_tick"] = int(summary.get("settings_receipts_in_tick", 0)) + len(
+                settings_delta.receipts
+            )
+        if settings_delta.processed_digest is not None:
+            digest = settings_delta.processed_digest
+        if settings_delta.deferred:
+            # The gating delta could not be routed (vault not selected). Do
+            # not record the file as seen: it must re-process on a later tick
+            # once the vault validates, or the unrouted on-disk edit would
+            # silently become effective through resolution.
+            state.invalidate_file_observation(
+                rel_str,
+                settings_runtime_values=settings_delta_state_values(settings_delta),
+            )
+            continue
+        # A settings source edit re-ingests the effective bundle
+        # so the running services honor it within one tick (SETTINGS-01 / F1).
+        if is_settings_source_path(rel) and settings_source_processed:
+            state.update_file_state(
+                rel_str,
+                mtime=mtime,
+                content_hash=digest,
+                settings_runtime_values=settings_delta_state_values(settings_delta),
+                seen_at=now,
+            )
+            continue
+        source_delta = handle_settings_source_delta(
+            rel_path=rel,
+            vault_root=cfg.vault_path,
+        )
+        if source_delta.is_source:
+            settings_source_processed = True
+            if source_delta.reloaded:
+                summary["settings_source_reloads_in_tick"] = int(
+                    summary.get("settings_source_reloads_in_tick", 0)
+                ) + 1
+            if source_delta.errors:
+                state.errors += len(source_delta.errors)
+                summary["settings_source_errors_in_tick"] = int(
+                    summary.get("settings_source_errors_in_tick", 0)
+                ) + len(source_delta.errors)
+            # Settings source markdown is runtime control input, not ordinary
+            # vault content. Keep its watcher state but never emit it for panel
+            # or ingest consumers.
+            state.update_file_state(
+                rel_str,
+                mtime=mtime,
+                content_hash=digest,
+                settings_runtime_values=settings_delta_state_values(settings_delta),
+                seen_at=now,
+            )
+            continue
+        if is_settings_control_path(
+            rel,
+            configured_system_dir=resolve_vault_system_dir_rel_or_default(
+                cfg.vault_path
+            ),
+        ):
+            state.update_file_state(
+                rel_str,
+                mtime=mtime,
+                content_hash=digest,
+                settings_runtime_values=settings_delta_state_values(settings_delta),
+                seen_at=now,
+            )
+            continue
+        state.update_file_state(
+            rel_str,
+            mtime=mtime,
+            content_hash=digest,
+            settings_runtime_values=settings_delta_state_values(settings_delta),
+            seen_at=now,
+        )
         if last_seen is not None and (now - last_seen) * 1000 < cfg.debounce_ms:
             continue
         if state.rate_window_count(now) >= cfg.rate_limit_per_min:
@@ -345,13 +513,19 @@ def run_tick(
     elapsed_ms = max(int((time.time() - tick_start) * 1000), 0)
     summary["tick_ms"] = elapsed_ms
     _apply_guardrails(cfg, state, summary)
-    state.prune_files(scanned_paths)
+    state.prune_files([*scanned_paths, *pending_runtime_gating_deletions])
 
     return _finalize_tick(cfg, state, summary, tick_start, scan_roots[0] if scan_roots else None)
 
 
 def run_forever(cfg: WatcherConfig, state: WatcherState | None = None) -> None:
     state = state or WatcherState.load(cfg.state_path)
+    # Resolve vault-authored settings at watcher startup (SETTINGS-01 / F1) so the
+    # watcher's own tiering/scope settings honor the vault instead of code defaults.
+    try:
+        ingest_settings(reason="watcher_startup")
+    except Exception as exc:  # pragma: no cover - defensive; ingest already degrades
+        _WATCHER_LOG.warning("Settings ingestion at watcher startup failed: %s", exc)
     while True:
         now = time.time()
         summary = run_tick(cfg, state, now=now)

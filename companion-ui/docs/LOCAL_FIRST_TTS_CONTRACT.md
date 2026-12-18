@@ -5,8 +5,8 @@ Owner: Companion UI / runtime integration
 Temporal class: operational
 Review cadence: event-driven
 Source of truth: code + local runtime setup
-Last reviewed: 2026-06-08
-Last verified against: `app/tts/**`, `tests/tts/test_tts_planning.py`, `tests/tts/test_tts_cache.py`, `tests/api/test_companion_tts_api.py`, `tests/companion_ui/test_tts_readback.py`
+Last reviewed: 2026-06-17
+Last verified against: `app/tts/**`, `tests/tts/test_tts_planning.py`, `tests/tts/test_tts_synthesis_mixed.py`, `tests/tts/test_tts_cache.py`, `tests/api/test_companion_tts_api.py`, `tests/companion_ui/test_tts_readback.py`
 
 # Local-First TTS Contract
 
@@ -35,6 +35,11 @@ audio URL without invoking a provider. If audio is not cached, it invokes a loca
 `TTS_ENABLED=true`, `TTS_LOCAL_ONLY=true`, local model files exist, and the provider command is
 available.
 
+For mixed-language notes the synthesize endpoint routes per sentence segment: each `segments[]`
+entry is synthesized with its own language's resolved voice and the per-segment WAVs are
+concatenated into one audio artifact (see Provider Selection). Single-language notes are unchanged —
+one voice, one provider call, and the same cache key as before.
+
 The audio route serves only cache-key-addressed WAV files from `TTS_CACHE_DIR`. It does not expose
 absolute filesystem paths.
 
@@ -56,6 +61,9 @@ TTS_LOCAL_ONLY=true
 TTS_MODEL_DIR=/Volumes/T7/CompanionData/tts/models
 TTS_CACHE_DIR=/Volumes/T7/CompanionData/tts/cache
 TTS_LOG_DIR=/Volumes/T7/CompanionData/tts/logs
+TTS_SV_VOICE=sv_SE-lisa-medium
+TTS_EN_US_VOICE=bf_isabella
+TTS_EN_GB_VOICE=bf_isabella
 TTS_CACHE_MAX_GB=2
 TTS_CACHE_EVICTION=lru
 TTS_MAX_CONCURRENT_JOBS=1
@@ -77,11 +85,65 @@ Model files and generated audio must not be stored in the repo. The external lay
   logs/
 ```
 
+### Containerized runtime (prod)
+
+When the runtime runs in a container (the Mac mini prod deployment), the external-SSD root is
+bind-mounted to a fixed container path and the `TTS_*_DIR` values above are the in-container paths:
+
+- Host: `${TTS_HOST_ROOT}` (e.g. `/Volumes/T7/CompanionData/tts`) is bind-mounted to `/data/tts`
+  (`docker-compose.yaml`, `api` service).
+- Container: `TTS_MODEL_DIR=/data/tts/models`, `TTS_CACHE_DIR=/data/tts/cache`,
+  `TTS_LOG_DIR=/data/tts/logs` (tracked, fixed for every channel).
+- Machine-local values (`TTS_HOST_ROOT`, `TTS_ENABLED`) originate in the channel's untracked local
+  environment (for prod, `.env.prod.local`) and are persisted together by
+  `scripts/export_runtime_env.sh` into a same-directory temporary file that atomically replaces the
+  generated runtime-env file selected by
+  `config/deploy/<channel>.env`. Pinned deploys consume only that governed runtime-env snapshot:
+  `scripts/deploy_channel.sh deploy <channel> <sha>` reads and parses one immutable file snapshot,
+  fail-closes unreadable or malformed snapshots, validates the exact lowercase boolean and,
+  when enabled, a readable/executable absolute directory outside the repo before any pin, migration,
+  or Compose mutation. It forwards the two selectors through the Compose process environment so
+  stale caller-shell values cannot win; it never sources or prints the runtime-env file and never
+  passes that file as Compose's CLI `--env-file`. The bind uses
+  `create_host_path: false`, so a validated external root that disappears before Compose fails
+  instead of being recreated; disabled/non-deploy consumers bind the tracked empty
+  `config/tts-disabled` fallback. Governed Compose child output is private and suppressed, except
+  validated container IDs needed internally; failures emit a fixed redacted status. Rollback
+  deliberately bypasses this deploy-only preflight and clears stale caller selectors so it always
+  uses the tracked disabled fallback. The ordinary
+  SHA-tagged app image bakes the `piper` command and importable `kokoro_onnx` dependency from one
+  shared manifest on both `linux/amd64` and `linux/arm64`; the main image workflow verifies Piper
+  CLI loading, Kokoro importability, application import, and health behavior on each platform. Its
+  `app-image-tts-engine-proof.v1` receipt is package-presence proof, not model-backed synthesis, and
+  records the exact probe scope plus each platform digest. Direct (non-container) hosts use the SSD
+  paths above directly.
+- Engine presence does not enable TTS. Models and generated audio remain on the external mount,
+  `TTS_ENABLED` remains false by default, and local-only/no-fallback policy remains unchanged.
+
+Provisioning runbook: `docs/runbooks/RUNBOOK_TTS_PROVISIONING.md`.
+
 ## Provider Selection
 
-- `sv-SE` uses Piper voice `sv_SE-nst-medium`.
-- `en-US` uses Kokoro voice `af_heart`.
-- `en-GB` uses Kokoro voice `bf_emma`.
+- `sv-SE` uses Piper voice `sv_SE-lisa-medium`.
+- `en-US` uses Kokoro voice `bf_isabella`.
+- `en-GB` uses Kokoro voice `bf_isabella`.
+
+Voice selection is per sentence segment (#2114). The plan detects language per sentence
+(`segment_by_language`) and resolves each segment's own voice; the plan's top-level `language` /
+`provider` / `voice_id` describe the overall-dominant voice, while each `segments[]` entry carries
+its own `language` / `provider` / `voice_id`. On synthesis, a mixed-language note is rendered by
+synthesizing each segment with its segment voice and concatenating the per-segment WAVs into one
+artifact. Because providers emit different sample rates (Piper 22050 Hz, Kokoro 24000 Hz),
+concatenation upsamples every segment to a single common rate (the maximum source rate) so playback
+is not corrupted. Granularity is the sentence segment only — embedded sub-sentence foreign terms
+stay in the host-sentence voice (no term/word-level switching). Single-language notes keep one voice
+and the same cache key; only mixed plans extend the cache key with the per-segment voice plan, so it
+stays stable for identical normalized multi-segment requests.
+
+Voices are configurable via `TTS_SV_VOICE`, `TTS_EN_US_VOICE`, and `TTS_EN_GB_VOICE` (defaults
+above, accepted in the 2026-06-17 operator dogfood, #1702). The runtime selects the configured voice
+independent of whether the model files are present locally; a missing model only flips provider
+availability to false, so CI does not require model files.
 
 Provider commands are local executables only:
 

@@ -12,11 +12,27 @@ Authority: Practical dependency matrix for current code paths and environments; 
 
 Overview of tools and libraries required in each environment.
 
+<!-- dependency source-of-truth -->
+## Dependency Source of Truth
+
+`pyproject.toml` is the canonical source of truth for all runtime dependencies (`[project].dependencies`).
+Lower-bound version constraints are declared there; upper-bound constraints are added only when breakage
+is known or expected (e.g. major-version API breaks).
+
+`requirements.txt` is a **pinned lockfile** — exact versions produced by `pip-compile` or equivalent —
+used for reproducible installs in CI and production. It is **not** the authoritative list of required
+packages; that list lives in `pyproject.toml`. Do not add new runtime dependencies only to
+`requirements.txt` without a matching entry in `[project].dependencies`.
+
+Optional / dev-only packages (testing, linting, type-checking, browser automation) live in
+`[project.optional-dependencies]` and are not pinned in `requirements.txt`.
+
 <!-- SECTION:DEPENDENCIES:BEGIN -->
 ## System dependencies
 | Component | Purpose | Installation hint |
 | --- | --- | --- |
 | Python ≥ 3.12 | Primary runtime for CLI/agents. | `pyenv install 3.12.6`, `python -m venv .venv`. |
+| Node.js | Dev/test execution of the CKM generated-HTML JavaScript regression. | `apt-get install nodejs`; `scripts/py312_smoke_test.sh` provisions it in the stock `python:3.12` smoke image. |
 | ffmpeg | Converts audio to 16 kHz wav (`app/media/transcribe.py`). | `brew install ffmpeg` / `apt-get install ffmpeg`. |
 | yt-dlp | Downloads YouTube/audio sources (`app/media/transcribe.py`). | `pip install -r requirements.txt`. |
 | faster-whisper | Local ASR. | Install via pip; GPU builds need a C++ toolchain. |
@@ -29,12 +45,22 @@ Overview of tools and libraries required in each environment.
 - `click` – CLI (`app/cli`).
 - `pytest`, `ruff`, `mypy` – development/test.
 
+## Browser runtime dependencies (Companion UI)
+
+Front-end modules the served Companion workspace page loads in the browser at
+runtime. These are **not** Python/pip dependencies; they load as ES modules.
+
+| Module | Source | Availability posture |
+| --- | --- | --- |
+| CodeMirror 6 (source editor) | **Self-hosted** — served same-origin from `/static/vendor/codemirror-6.0.1.mjs` (vendored bundle; see `companion-ui/companion-app/companion_ui/workspace/vendor/README.md`). | No runtime CDN dependency. Loaded via dynamic `import()`; degrades to a plain textarea if the asset is unreachable. |
+| Mermaid 10.9.1 (diagram rendering) | **CDN** — `https://esm.sh/mermaid@10.9.1`, loaded at runtime. | **Accepted, documented external dependency: the product assumes internet access.** Non-fatal — a dynamic `import()` in a `try/catch` that degrades to raw diagram source on failure, so a CDN outage only affects diagram rendering, never the page or editor. Deliberately not self-hosted (bundle ≈3.5 MB and risks diagram-type registration errors); revisit only if fully-offline operation becomes a requirement. Decision: #2897. |
+
 ## Configuration matrix
 | Environment | Env setup | Dependencies | Notes |
 | --- | --- | --- | --- |
 | Local dev | `LLM_PROVIDER=mock` (or `ollama`), `STORE_BACKEND=memory`, `INDEX_OUTBOX_PATH=./tmp/index-outbox.jsonl` | Python venv, yt-dlp, ffmpeg, optional Ollama. | Health CLI proves ffmpeg/yt-dlp/outbox readiness; JSONL is audit only. |
-| CI smoke (`.github/workflows/smoke.yml`) | `LLM_PROVIDER=mock`, `STORE_BACKEND=memory`, `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1` | Installs ffmpeg via apt, pip installs requirements. | No Ollama; health runs in mock mode. |
-| “Prod” workstation | `LLM_PROVIDER=ollama`, `OLLAMA_HOST`, `OLLAMA_MODEL`, `DATABASE_URL`, `STORE_BACKEND=pg`, `INDEX_OUTBOX_PATH` on persistent storage (e.g. `~/logs/index-outbox.jsonl`) | Same as local + Ollama daemon + Postgres when `STORE_BACKEND=pg`. | DB outbox is canonical in runtime; JSONL is audit-only. Add log rotation/backups for `INDEX_OUTBOX_PATH` (see `docs/OPERATIONS.md`). |
+| CI smoke (`.github/workflows/ci-smoke.yaml`) | `LLM_PROVIDER=mock`, `STORE_BACKEND=memory`, `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1` | Installs ffmpeg via apt, pip installs requirements. | No Ollama; health runs in mock mode. |
+| “Prod” workstation | `LLM_PROVIDER=ollama`, `OLLAMA_HOST`, `LLM_MODEL`, `DATABASE_URL`, `STORE_BACKEND=pg`, `INDEX_OUTBOX_PATH` on persistent storage (e.g. `~/logs/index-outbox.jsonl`) | Same as local + Ollama daemon + Postgres when `STORE_BACKEND=pg`. | DB outbox is canonical in runtime; JSONL is audit-only. Add log rotation/backups for `INDEX_OUTBOX_PATH` (see `docs/OPERATIONS.md`). |
 
 ## YouTube transcripts and anti-bot notes
 - yt-dlp may be rate limited (403/429). Health only checks imports—run `yt-dlp https://youtu.be/...` manually when debugging.

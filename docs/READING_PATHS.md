@@ -27,6 +27,53 @@ defines intent; later docs add detail.
 4. `docs/CONCEPTS/USER_NEEDS_MODEL.md` — canonical human needs.
 5. `docs/CONCEPTS/COGNITIVE_ONTOLOGY.md` — second-brain ontology.
 
+## Target architecture and SBS operationalization
+
+1. `docs/PROJECT_KERNEL.md` and `docs/COGNITIVE_PROSTHESIS_CHARTER.md` — north star and product thesis.
+2. `docs/SYSTEM_BREAKDOWN_STRUCTURE.md` — target SBS decomposition.
+3. `docs/architecture/SBS_OPERATIONALIZATION_PLAN.md` — adoption plan and source-of-truth matrix.
+4. `docs/architecture/SBS_OPERATING_MODEL.md` — how the SBS and Builder System boundary are used operationally (Product/Builder/boundary classification, Builder Learning/TCD governance, DoR/DoD, owner-doc writeback, review-gate fallback).
+5. `docs/architecture/SBS_ROADMAP.md` — initiative phases (0 architecture residency → 5 opportunistic physical separation).
+6. `docs/architecture/SBS_CURRENT_TO_TARGET_MAPPING.md` — current-to-target owner mapping.
+7. `docs/architecture/SBS_BOUNDARY_REGISTER.md` — boundary status.
+8. `docs/architecture/SBS_FITNESS_RULES.md` — target architecture fitness rules.
+
+## Current runtime architecture
+
+1. `docs/ARCHITECTURE.md` — current runtime owner doc.
+2. `docs/MODULAR_ARCHITECTURE.md` — current system-of-systems spine.
+3. `docs/STATUS.md` — current shipped/posture status.
+4. `docs/SYSTEM_BREAKDOWN_STRUCTURE.md` — target-state context only.
+
+## Major architecture changes
+
+1. `docs/architecture/SBS_OPERATING_MODEL.md` — classify the change as Product/Runtime System, Builder System, or boundary work, then check Builder Learning/TCD governance, Definition of Ready/Done, owner-doc writeback, and the review-gate fallback policy.
+2. `docs/architecture/SBS_OPERATIONALIZATION_PLAN.md` — phase and source-of-truth routing.
+3. Relevant contract stub in `docs/contracts/` — subsystem contract.
+4. `docs/architecture/SBS_BOUNDARY_REGISTER.md` — boundary maturity and enforcement status.
+5. `docs/architecture/SBS_TRANSITION_DEBT.md` — known deviations and containment.
+6. `docs/architecture/SBS_FITNESS_RULES.md` — fitness and failure-mode checks.
+7. Current runtime owner docs such as `docs/ARCHITECTURE.md`, `docs/STATUS.md`, and subsystem-specific docs.
+
+## Agents and Codex doing SBS work
+
+1. `docs/architecture/SBS_OPERATING_MODEL.md` — operational entry point: Product/Runtime System, Builder System, and boundary-work classification; Builder Learning/TCD governance; DoR/DoD; issue/PR lifecycle; owner-doc writeback; transition-debt and fitness lifecycles; review-gate fallback policy; source-of-truth matrix.
+2. `docs/architecture/SBS_OPERATIONALIZATION_PLAN.md` — task routing and phase plan.
+3. `docs/SYSTEM_BREAKDOWN_STRUCTURE.md` — target SBS source.
+4. `docs/architecture/SBS_CURRENT_TO_TARGET_MAPPING.md` — current-to-target owner mapping.
+5. Relevant contract stubs in `docs/contracts/`.
+6. `docs/architecture/SBS_FITNESS_RULES.md` — review/enforcement expectations.
+7. `docs/architecture/SBS_TRANSITION_DEBT.md` — debt and follow-up routing.
+
+## Builder System and repo-local workflows
+
+1. `AGENTS.md` — canonical builder-agent policy and TCD/parallel execution rules.
+2. `.codex/skills/README.md` — repo-local skill routing and BuilderOps routing checkpoints.
+3. `docs/architecture/SBS_OPERATING_MODEL.md` — Builder System boundary and authority model; classify work as Product/Runtime System, Builder System, or boundary work; route Builder Learning/TCD signals to governed destinations.
+4. `docs/development/AGENT_OPERATING_PROTOCOL.md` — pre-implementation task classification and stop conditions.
+5. `docs/development/DEV_WORKFLOW.md` — issue-first delivery loop, validation expectations, and acceptance verifiability.
+6. Relevant `.codex/skills/*/SKILL.md` — workflow-specific pickup, publication, verification, closure, or maintenance instructions.
+
 ## Changing human flows
 
 1. `docs/HUMAN-FLOWS.md` — owner doc.
@@ -42,6 +89,14 @@ defines intent; later docs add detail.
 3. `docs/COMPONENTS.md`, `docs/EVENTS.md`, `docs/CONCURRENCY.md`, `docs/OBSERVABILITY.md` — supporting reference.
 4. `docs/CONCEPTS/MIRROR_RECEIPT_DECISION.md` and `docs/CONCEPTS/ARTIFACT_PROJECTION_AND_SOURCE_CONTRACT.md` — mirror/projection invariants.
 5. `docs/HUMAN_FLOW_TO_RUNTIME_MAP.md` — verify which human flow the change affects.
+
+## Changing retrieval / embeddings
+
+1. `docs/RETRIEVAL.md` — owner doc for the live retrieval scoring and serving path (in-memory hybrid, weighted linear fusion, rerank-off).
+2. `docs/adr/ADR-0024-retrieval-topology.md` — ratified retrieval topology and the durable-spine direction; RRF/HyDE/low-trust-weights as future work.
+3. `docs/EMBEDDINGS.md` — normative embedding identity, the `Fallback rule`, and the `EMBED_DIM` guardrail.
+4. `docs/adr/ADR-0023-embedding-egress-gemini-fallback.md` — Ollama-primary + identity-preserving Gemini fallback posture (supersedes the no-generic-fallback invariant as a scoped exception).
+5. `docs/LLM_ROUTING.md` and `docs/LLM.md` — embedding routing/fabric contract and operational provider/setup, kept in sync with the embedding-identity change policy.
 
 ## Changing agent memory
 

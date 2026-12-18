@@ -141,9 +141,13 @@ def test_start_full_system_derives_watcher_scope_from_layout_inbox() -> None:
 def test_start_full_system_staggers_worker_before_watcher() -> None:
     script = Path("scripts/start_full_system.sh").read_text(encoding="utf-8")
     startup_block = script.split('reset_runtime_state="${RESET_RUNTIME_STATE:-1}"', 1)[1]
-    worker_start = startup_block.index("compose_up --build worker")
+    worker_start = startup_block.index(
+        'compose_up ${compose_up_build_args[@]+"${compose_up_build_args[@]}"} worker'
+    )
     worker_probe = startup_block.index("run_worker_probe")
-    watcher_start = startup_block.index("compose_up --build watcher")
+    watcher_start = startup_block.index(
+        'compose_up ${compose_up_build_args[@]+"${compose_up_build_args[@]}"} watcher'
+    )
     assert worker_start < worker_probe < watcher_start
 
 
@@ -225,6 +229,14 @@ def test_start_full_system_runs_runtime_verification_and_endpoint_probe() -> Non
     assert "bash scripts/verify_runtime_stack.sh" in script
     assert "make persist-runtime-repairs" in script
     assert 'API_BASE_URL="${API_BASE_URL:-http://127.0.0.1:18000}"' in script
+
+
+def test_start_full_system_preflights_explicit_embedding_provider_before_health() -> None:
+    script = Path("scripts/start_full_system.sh").read_text(encoding="utf-8")
+    start = script.index('settings_validate_json=$(run_docker_compose exec -T api python -m app.cli settings validate --json)')
+    preflight = script[start - 500 : start + 500]
+    assert 'if [ "$NO_VAULT_MODE" -ne 1 ]; then' in preflight
+    assert 'if [ "${VERIFY_ACTIVE:-0}" -eq 1 ] && [ "$auto_bootstrap" -eq 1 ]; then' not in preflight
 
 
 def test_runtime_scripts_default_test_project_to_tmp_test_runtime_env() -> None:

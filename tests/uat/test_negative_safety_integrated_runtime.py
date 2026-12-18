@@ -11,11 +11,15 @@ import pytest
 from fastapi.testclient import TestClient
 
 import app.api.routes.canvas as canvas_module
+import app.api.routes.companion as companion_module
 import app.api.routes.panel as panel_routes
+import app.api.routes.vault_resolution as vault_resolution_module
 import app.panel.checkbox_projection as projection_module
 import app.panel.confirmation as confirm_module
 from app.agents.panel.writeback import stable_action_id
 from app.api.app import app
+from app.vault.app_local import AppLocalSettingsStore
+from app.vault.manager import VaultManager
 from app.api.routes.artifacts import _content_hash
 from app.events.panel import (
     NoteRef,
@@ -37,6 +41,22 @@ pytestmark = [
         reason="opt-in integrated runtime UAT; set RUN_INTEGRATED_RUNTIME_UAT=1",
     ),
 ]
+
+
+def _select_initialized_test_vault(monkeypatch: pytest.MonkeyPatch, vault: Path) -> None:
+    """Select + initialize ``vault`` as the active vault (Option-2, #2309).
+
+    A configured ``VAULT_ROOT`` is no longer the active vault, so the integrated
+    runtime must select one or every boundary routes to the no-vault picker.
+    These negative-safety legs write, so the vault is initialized (status
+    ``selected``).
+    """
+    manager = VaultManager(
+        app_local_store=AppLocalSettingsStore(vault.parent / "app-local.md")
+    )
+    manager.initialize_vault(vault, vault_name="vault-test", remember=False)
+    monkeypatch.setattr(companion_module, "get_vault_manager", lambda: manager)
+    monkeypatch.setattr(vault_resolution_module, "get_vault_manager", lambda: manager)
 
 
 def _write_note(
@@ -197,6 +217,7 @@ def test_writeguard_blocked_confirm(
     )
     outbox = tmp_path / "index-outbox.jsonl"
     monkeypatch.setenv("VAULT_ROOT", str(vault))
+    _select_initialized_test_vault(monkeypatch, vault)
     monkeypatch.setenv("INDEX_OUTBOX_PATH", str(outbox))
     _stage_proposal(note)
     guard = MagicMock(spec=WriteGuard)
@@ -231,6 +252,7 @@ def test_content_hash_mismatch_rejected(
     note = _write_note(vault, "notes/save.md", uuid="save-uat", body="Original.\n")
     panel = _write_panel_note(vault)
     monkeypatch.setenv("VAULT_ROOT", str(vault))
+    _select_initialized_test_vault(monkeypatch, vault)
     before_note = note.read_text(encoding="utf-8")
     before_panel = panel.read_text(encoding="utf-8")
 
@@ -264,6 +286,7 @@ def test_provider_unavailable_fails_closed(
     outbox = tmp_path / "index-outbox.jsonl"
     note = _write_note(vault, "notes/provider.md", uuid="provider-uat", body="# Provider\nBody.\n")
     monkeypatch.setenv("VAULT_ROOT", str(vault))
+    _select_initialized_test_vault(monkeypatch, vault)
     monkeypatch.setenv("VAULT_INBOX_DIR_REL", "Inbox")
     monkeypatch.setenv("INDEX_OUTBOX_PATH", str(outbox))
     monkeypatch.setenv("CANVAS_ENABLED", "1")
@@ -313,8 +336,12 @@ def test_provider_unavailable_fails_closed(
     assert queue.status_code == 200, queue.text
     assert confirm.status_code == 200, confirm.text
     assert confirm.json()["status"] == "logged"
-    assert coauthor.status_code == 503, coauthor.text
-    assert "edit-capable LLM provider" in coauthor.json()["detail"]
+    # With no edit-capable provider the intent classification cannot validate:
+    # the coauthor surface fails closed on the explicit UNKNOWN landing surface
+    # (read-only + re-ask, KERNEL-07) and the note is never mutated.
+    assert coauthor.status_code == 200, coauthor.text
+    assert coauthor.json()["status"] == "unknown_intent_reask"
+    assert coauthor.json()["reask"] is True
     assert note.read_text(encoding="utf-8") == before_canvas
 
 
@@ -327,6 +354,7 @@ def test_missing_receipt_source_honest(
     note = _write_note(vault, "notes/no-source.md", uuid="receipt-source-uat")
     before = note.read_text(encoding="utf-8")
     monkeypatch.setenv("VAULT_ROOT", str(vault))
+    _select_initialized_test_vault(monkeypatch, vault)
     monkeypatch.setenv("INDEX_OUTBOX_PATH", str(tmp_path / "missing-outbox.jsonl"))
 
     resp = client.get("/api/companion/vault-browser")
@@ -370,7 +398,14 @@ def test_missing_vault_fails_loud(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     assert str(missing_vault) in combined
     assert missing_vault.exists() is False
     assert fallback_vault.exists() is before_fallback_exists
-    monkeypatch.setenv("VAULT_ROOT_TEST", str(tmp_path / "explicit-vault-test"))
+    # Positive leg: a properly-set, existing VAULT_ROOT_TEST resolves. The
+    # runtime now fails loud on a *missing* env-scoped vault root (the
+    # open-vault-on-missing-vault change), so the dir must exist for the success
+    # path — creating it here exercises the real resolution instead of the stale
+    # pre-fail-loud expectation that rotted this leg (issues #1999 / #1997 F1).
+    explicit_vault_test = tmp_path / "explicit-vault-test"
+    explicit_vault_test.mkdir()
+    monkeypatch.setenv("VAULT_ROOT_TEST", str(explicit_vault_test))
     from app.config.paths import resolve_vault_root
 
     assert resolve_vault_root(environment="test").name.endswith("-test")
@@ -389,6 +424,7 @@ def test_replay_and_foreign_intent_rejected(
         body="# Replay\n- [ ] send report\n",
     )
     monkeypatch.setenv("VAULT_ROOT", str(vault))
+    _select_initialized_test_vault(monkeypatch, vault)
     _stage_proposal(note)
     result = PanelRuntimeActionResult(
         id=stable_action_id("send report"),

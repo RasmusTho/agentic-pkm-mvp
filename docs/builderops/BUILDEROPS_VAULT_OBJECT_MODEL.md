@@ -1,12 +1,12 @@
-State: Initial schema contract for BuilderOps Vault object semantics. Store/CLI mechanics, including the #1502 local lease/idempotency/transition-receipt layer, #1507 docs-freshness capture fields, and #1508 roadmap-execution capture fields, are implemented separately in `docs/builderops/BUILDEROPS_VAULT_STORE.md`; generated projection mechanics are documented separately in `docs/builderops/BUILDEROPS_VAULT_PROJECTIONS.md`; this document remains the object semantics contract and does not define API, MCP, promotion gateway, migration, or product/runtime behavior.
+State: Initial schema contract for BuilderOps Vault object semantics. Store/CLI mechanics, including the #1502 local lease/idempotency/transition-receipt layer, #1507 docs-freshness capture fields, and #1508 roadmap-execution capture fields, are implemented separately in `docs/builderops/BUILDEROPS_VAULT_STORE.md`; generated projection mechanics are documented separately in `docs/builderops/BUILDEROPS_VAULT_PROJECTIONS.md`. ADR-0065 adds a gated target-state boundary for future content-free temporal-intention evidence; no record type or runtime behavior is implemented by that decision.
 Doc role: BuilderOps schema contract
 Authority: Defines the initial BuilderOps Vault object model for #1500, subordinate to ADR-0010 for authority and promotion boundaries.
 Owner: BuilderOps governance
 Temporal class: strategic
 Review cadence: event-driven
-Source of truth: ADR-0010 plus issue #1500 until a later BuilderOps implementation owner exists
-Last reviewed: 2026-06-01
-Last verified against: docs/adr/ADR-0010-builderops-vault-authority-boundary.md, issues #1498/#1499/#1500/#1495/#1507/#1508, PR #1510
+Source of truth: ADR-0010 plus issue #1500 for the initial model; ADR-0065 additionally owns the gated temporal-intention boundary until a later implementation contract is accepted
+Last reviewed: 2026-07-29
+Last verified against: docs/adr/ADR-0010-builderops-vault-authority-boundary.md, docs/adr/ADR-0062-builderops-ecosystem-wide-enabling-system.md, docs/adr/ADR-0065-builderops-temporal-intention-authority.md, issues #1498/#1499/#1500/#1495/#1507/#1508/#3793, PR #1510
 
 # BuilderOps Vault Object Model
 
@@ -211,6 +211,87 @@ authority-surface references.
 - `related_issue_refs`, `related_pr_refs`, `related_doc_refs`: convenience references for common repo and GitHub surfaces. These should duplicate, not replace, the authoritative `source_refs`.
 
 ## Object Types
+
+### Builder Vault working-artifact admission
+
+`BuilderVaultWorkingArtifact` is the bounded BuilderOps admission seam for Builder Vault research,
+agent drafts, design explorations, and intermediate products. It uses the existing validated
+BuilderOps envelope and store; it is not a second vault, source registry, authority-bearing mirror,
+or promotion executor.
+
+**Authority boundary:** every admitted record has `authority_standing: non_normative`. Its
+`location_context` is routing context only and cannot establish authority. It may use BuilderOps
+`raw` or `analytical` authority classes, but it never becomes Product/Runtime, PKM, repo, GitHub,
+or DevUI truth merely by storage, indexing, readback, display, lifecycle state, or recency.
+
+**Required classification:** `authority_standing`, `derivation_role`, `durability_posture`,
+`working_lifecycle_stage`, `promotion_posture`, and `location_context` are explicit. The
+classification uses the cross-plane overlay without collapsing its axes: derivation is
+`source|derived|projection|unknown`; durability is `durable|ephemeral|rebuildable|unknown`; the
+working stage is `capture|explore|synthesize|propose|promote|implement|verify|supersede_retire|unknown`;
+and promotion posture is `not_promoted|proposed|superseded|retired|unknown`. Unknowns are
+stored explicitly rather than inferred from a path, timestamp, Git state, model identity, or UI.
+
+**Required provenance:** the `provenance` object preserves source refs, derivation inputs and
+transformation, actor/process/time, source versions or watermarks, review/decision and promotion
+refs, supersession and receipt refs, and limitations. Known source refs use the existing `SourceRef`
+shape; unavailable evidence is represented as explicit `unknown`, never silently omitted.
+
+**Lifecycle and promotion:** `archived` (retirement), `discarded`, `superseded`, and a rejected
+promotion require `successor_refs` naming successor or outcome evidence. The existing source refs
+and transition receipt remain attached; the record is not deleted or rewritten. Any authority
+crossing is proposal-only through a separately created `PromotionIntent` and the existing promotion
+gateway. That gateway requires an explicit target, review decision, and receipt/result evidence; it
+does not directly mutate repo, GitHub, Product/Runtime, or PKM authority.
+
+The source working artifact cannot mark itself `promoted` through the generic store transition.
+Promotion is represented by the separately stored `PromotionIntent`, its gateway receipt, and the
+resulting target evidence; the controlled `BuilderOpsBoundary` and its
+`mcp.builderops.create_working_artifact` intake operation preserve this validation path.
+
+**Required fields:** common envelope fields, including `id`, `source_refs`, `created_by`, `summary`,
+`body`, and `receipt_refs`; `authority_standing: non_normative`; the five remaining classification
+fields; and `provenance` with every field in the minimum provenance envelope above.
+
+**Lifecycle states:** `draft`, `active`, `review_pending`, `accepted`, `promoted`, `archived`,
+`discarded`, and `superseded`.
+
+**Must not do:** infer or execute a promotion; create an Issue or PR; write a repo document; or
+mutate Product/Runtime or PKM authority.
+
+### Gated target-state boundary: temporal-intention lifecycle evidence
+
+ADR-0065 owns the future temporal-intention authority and lifecycle semantics. This contract reserves
+that capability boundary without claiming that a record type, API path, PostgreSQL mapping, or
+projection is implemented.
+
+The first implementation specification may register exactly one non-content-bearing record type. It
+must:
+
+- remain Builder System operational evidence and never become Product intention, commitment,
+  Moment, attention, memory, artifact, or UI authority;
+- admit only `done`, `ignore`, and `never_show_again` with the meanings and explicit reversal rules
+  in `ADR-0065 :: D3 — Closed disposition vocabulary and explicit reversals`;
+- reduce an allowed expiry or explicit reversal to the existing `active` lifecycle state with no
+  current disposition, while preserving the prior disposition in immutable receipt lineage; this
+  reducer outcome is not a fourth client-admissible disposition;
+- use one stable opaque identity, the existing mandatory BuilderOps authority envelope, one
+  idempotency identity, and append-only BuilderOpsReceipt lineage;
+- map explicitly to the ADR-0062 PostgreSQL authority envelope and transaction kernel;
+- use the existing outbox path for derived projection work and keep every projection read-only,
+  rebuildable, and non-authoritative; and
+- fail closed on free text, content, raw paths, raw identifiers of the underlying intention/source/
+  person/host/Product artifact, fingerprints, deterministic source derivatives, HMAC material, or
+  unknown fields.
+
+The production writer gate is the proved BCP-06 cutover in issue #3793. Local SQLite and injected
+adapters may be used only for tests or legacy migration owned elsewhere; they cannot admit
+production temporal-intention authority.
+
+Content-bearing evidence, identifier/fingerprint/HMAC work, retention or physical-erasure semantics,
+collectors, migration, cross-host behavior outside the authenticated API, and Product/cockpit
+projections remain separate future decisions or tasks. They are not extensions of the first record
+shape by default.
 
 ### AgentWorklog
 
@@ -631,6 +712,14 @@ receipt.
 
 **Lifecycle states:** `draft`, `review_pending`, `accepted`, `promoted`, `discarded`,
 `superseded`.
+
+**Target surface registry:** `target_authority_surface` must resolve (directly or through a
+supported alias) to the canonical promotion target registry shared by store creation and the
+promotion gateway (`app/builderops/models.py::PROMOTION_TARGET_SURFACES`): `github_issue`,
+`pr_branch_proposal`, `adr_doc_proposal`, `owner_doc_writeback_proposal`, `generated_projection`,
+`discard_receipt`. Creation fails before persistence for any other value. A legacy record persisted
+with an unsupported target can only reach `rejected` or `discarded` through a receipt-bearing
+terminal recovery transition; it is never promotable.
 
 **Source/reference fields:** Must include the BuilderOps source objects that would cross the
 boundary. Must include any target issue/doc/ADR/skill refs if known.

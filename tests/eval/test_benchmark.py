@@ -386,3 +386,82 @@ class TestErrorHandling:
         comparisons = suite.compare([result])
         assert len(comparisons) == 1
         assert comparisons[0].regression is False
+
+
+class TestRegressionGateFailsLoud:
+    """#2320: `app.eval.run`'s production call site must fail loud (non-zero
+    exit / regression=True) when a sliced golden-set metric drops below its
+    configured threshold, exercising the real CLI entrypoint, not just the
+    BenchmarkSuite.compare() guard in isolation."""
+
+    def test_regression_gate_fails_loud(self):
+        import copy
+
+        from app.eval import run as eval_run
+
+        thresholds = eval_run.load_thresholds()
+        # Force every bucket floor above 1.0 - an unreachable regression
+        # injection - and confirm the production entrypoint (build_scorecard,
+        # the same function app.eval.run.main() calls) reports the failure
+        # and would drive a non-zero process exit code.
+        impossible = copy.deepcopy(thresholds)
+        for bucket in ("aggregate", "per_language", "memory_recall"):
+            for metric in impossible.get(bucket, {}):
+                impossible[bucket][metric] = 1.5
+
+        scorecard = eval_run.build_scorecard(thresholds=impossible)
+
+        assert scorecard["regression"] is True
+        assert scorecard["failures"]
+        exit_code = 1 if scorecard["regression"] else 0
+        assert exit_code != 0
+
+        # A clean pass on real thresholds must not regress.
+        clean_scorecard = eval_run.build_scorecard(thresholds=thresholds)
+        assert clean_scorecard["regression"] is False
+
+    def test_clean_pass_is_hermetic_to_leaked_scope(self, monkeypatch):
+        """#3016: the deterministic gate must ignore an ambient ``ASK_DOMAIN_SCOPE``.
+
+        The golden judgments are authored against the full seed corpus with no
+        domain scoping. A leaked ``ASK_DOMAIN_SCOPE`` (another test in the
+        not-pg lane, or an operator shell) used to prefilter every doc out,
+        drop precision@k to 0.0, and flip the clean pass to a spurious
+        regression — the intermittent red on this lane. The evaluator now
+        neutralizes the scope, so the clean scorecard stays green regardless of
+        process env / test ordering.
+        """
+        from app.eval import run as eval_run
+
+        monkeypatch.setenv("ASK_DOMAIN_SCOPE", "work")
+        thresholds = eval_run.load_thresholds()
+        clean_scorecard = eval_run.build_scorecard(thresholds=thresholds)
+        assert clean_scorecard["regression"] is False, clean_scorecard["failures"]
+
+    def test_clean_pass_is_hermetic_to_durable_rebuild_state(self, monkeypatch):
+        """#3186: the deterministic gate must ignore prior durable-index warmup.
+
+        The golden eval runner seeds an in-process fixture corpus. If a prior
+        full-suite test warmed ``app.retrieval.hybrid`` from the durable index,
+        the serving path's generation revalidation could rebuild over that
+        fixture before the first query, dropping aggregate / memory_recall
+        metrics to 0.0 and flipping a clean pass to a false regression.
+        """
+        from app.eval import run as eval_run
+        from app.retrieval import hybrid as retrieval_hybrid
+
+        class EmptyVectorIndex:
+            def generation(self):
+                return "new-generation"
+
+            def all_rows(self):
+                return []
+
+        monkeypatch.setattr("app.stores.get_vector_index", lambda: EmptyVectorIndex())
+        monkeypatch.setattr(retrieval_hybrid, "_REBUILT_FROM_DURABLE_INDEX", True)
+        monkeypatch.setattr(retrieval_hybrid, "_REBUILD_GENERATION", "old-generation")
+        monkeypatch.setattr(retrieval_hybrid, "_LAST_GENERATION_CHECK_MONOTONIC", None)
+
+        thresholds = eval_run.load_thresholds()
+        clean_scorecard = eval_run.build_scorecard(thresholds=thresholds)
+        assert clean_scorecard["regression"] is False, clean_scorecard["failures"]

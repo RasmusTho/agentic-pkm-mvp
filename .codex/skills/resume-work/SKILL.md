@@ -1,0 +1,183 @@
+---
+name: resume-work
+description: "Resume interrupted dev/build work after a session breaks (quota, network, hung command, tool failure, context loss): resume a recorded orchestration run when one exists, otherwise reconstruct state from git; keep a lightweight handoff, continue when the state is clear, and escalate only on destructive or contract/SoT ambiguity. Dev-time only, not a runtime/product feature."
+---
+
+# Resume Work
+
+Dev-time recovery skill. It makes "continue", "resume", "pick up where we left off",
+"fortsätt", and "återta" mean something concrete when a previous Codex/Claude/ChatGPT
+session was cut off — by quota, network loss, a hung command, a tool failure, or lost
+chat context.
+
+This is a Builder System workflow about the *development flow*. It is not a product
+capability: no app code, no AgentState, no runtime events, no vault/DB/store, no new
+feature. The recovery substrate is the repository itself (git working tree, branch,
+commits, stashes), one small scratch note, and — when the work was driven by an
+orchestration engine — that engine's own resumable journal. Nothing that has to be
+running.
+
+Bias: **continue, don't ceremony.** Re-entry is a fast read of repo state, not a recovery
+ritual. Pull the owner in only when continuing could go the wrong way.
+
+## When to use
+
+- The user says continue / resume / pick up / fortsätt / återta / "what were we doing".
+- A fresh session lands in this repo with a dirty tree or an unmerged feature branch and
+  no clear in-conversation context.
+- You are about to do something long or risky and want the next session to be able to
+  pick up if you get cut off (see "Keep a lightweight handoff").
+
+## Four situations to tell apart
+
+1. **Normal continuation** — context and repo state are clear. Just keep working; no
+   recovery steps, no handoff ceremony.
+2. **Interrupted-work recovery** — context is thin but the repo shows in-progress work.
+   Resume the recorded orchestration run when one exists, otherwise reconstruct from git
+   (plus the handoff note), then continue.
+3. **Unsafe / destructive ambiguity** — recovery would need a delete, overwrite, force
+   action, reset, history rewrite, or anything hard to reverse, and the intent is
+   unclear. Escalate.
+4. **Contract / SoT-impacting ambiguity** — the in-progress work touches a contract,
+   owner doc, schema, API, or other source of truth and the intended direction is
+   unclear. Escalate.
+
+Most resumes are situation 1 or 2 and need no human attention.
+
+## First move: reconstruct state from the repo
+
+Git is the source of truth for what was happening. Read it before asking anything — all
+read-only:
+
+```bash
+# 1. Workspace state report — read-only and informational here: you are diagnosing, not
+#    gating a publish, so tolerate a dirty tree and never let a non-zero exit hard-stop the
+#    recipe. Surfaces dirty tree, in-progress git ops, branch/worktree drift, leases.
+scripts/agent_workspace_preflight.sh --allow-dirty \
+  --expected-branch "$(git branch --show-current)" \
+  --expected-worktree "$(git rev-parse --show-toplevel)" || true
+
+# 2. The diff and the recent trail
+git status
+git diff
+git diff --staged
+git log --oneline -12
+git stash list
+```
+
+Then read the two context hints, if they exist:
+
+- `.codex-tmp/HANDOFF.md` — intent, next step, decisions, last test result. A hint, not
+  gospel; the diff outranks it if they disagree.
+- The linked Issue/PR, only if the branch maps to one and the network is up
+  (`gh pr view`, `gh issue view`). Never block recovery on network.
+
+From that, classify into one of the four situations and act.
+
+### Rescue-stash contract gate
+
+Treat rescue-stash material as untrusted recovery input, not as a plan or an
+authority record. Before replaying, applying, or copying any rescue-stash
+change, fetch `origin/main` and compare the material with the current
+repository contracts and their focused tests. The authoritative dispatcher
+pickup rules remain `.codex/skills/issue-to-code/SKILL.md :: Dispatcher
+Integration`; recovery must use that current contract rather than promoting a
+stale local rescue plan into claim, takeover, label-mutation, or contract
+authority.
+
+If a fresh fetch is unavailable, continue ordinary read-only reconstruction,
+but do not replay rescue-stash material on the strength of a cached ref alone.
+If the rescue material no longer matches the current contract, do not apply it
+blindly. Reconstruct the needed bounded delta from current `origin/main`, or
+escalate through the normal contract/SoT ambiguity path when the intended
+delta cannot be determined safely. Before a rescue candidate is treated as
+rebase-ready, replay its exact stash hash in an isolated disposable worktree
+using a dry-run that does not apply or delete the stash. Record a conflict
+inventory from that replay: a replay-safe candidate has no conflicts and no
+deleted or stale paths, while any deleted, stale, or conflicting path keeps the
+candidate out of the rebase-ready state until its bounded delta is reconstructed
+from current `origin/main`. Never apply or delete a rescue stash merely to make
+recovery look complete.
+
+For an interrupted `type:bug` implementation from a larger bug set, resume only its original
+dedicated Codex task/session and worktree. Do not absorb another bug into that session; the serial
+default and any independent-wave exception remain governed by
+`AGENTS.md :: Transition-period bug-delivery policy`.
+
+## Orchestrated runs: resume the engine before rebuilding from git
+
+Git only sees what reached the working tree. When the interrupted work was driven by an
+orchestration engine — a Claude Code Workflow run, a background task, a subagent fleet —
+the engine's journal can hold finished-but-uncommitted results that no git reconstruction
+can recover. Check for a resumable run before rebuilding from the diff:
+
+- The handoff note's `Run:` field (or the session's workflow/task listings) names the run.
+- Claude Code Workflow runs resume losslessly with the recorded run id
+  (`Workflow({scriptPath, resumeFromRunId})`): completed agents replay from the journal
+  cache and only interrupted calls re-run. `journal.jsonl` in the run's transcript dir
+  records each agent's actual return value.
+- Background tasks keep writing to their recorded output file; read it before assuming
+  the work is lost.
+
+An interrupted fleet may have committed nothing and still be one resume away from done —
+a lossless engine resume beats redoing the work from the diff. Fall back to git when no
+resumable run exists or its journal is gone.
+
+## Decide: continue or escalate
+
+- **Continue on your own** when the state is clear (situation 1), or thin but safe to
+  rebuild (situation 2): state the reconstruction in one line, then proceed. A
+  reasonable, reversible reconstruction beats stalling on a question the repo can answer.
+- **Escalate** only for situations 3 and 4, or a genuine wrong-direction risk. Deliver the
+  ask per `.codex/skills/owner-decision-brief` (one standalone plain-language decision
+  brief), and keep making safe progress in parallel where you can.
+
+Do not stop before every write, and do not narrate the recovery. Lead with the chosen
+action.
+
+## Keep a lightweight handoff
+
+So a quota or network cut never forces the next session to start over, keep one small note
+while work is unfinished. Progressive and opportunistic — not a report after every step.
+
+- One file: `.codex-tmp/HANDOFF.md` — disposable scratch in the dedicated Codex agent
+  scratch dir. Never stage or commit it, and delete it once the work is finished or before
+  you publish, so it never dirties the tree at closure. While work is unfinished it will
+  show as untracked — that is expected. Update it in place; overwrite, don't grow a log.
+- Update opportunistically: before a long or risky command, after a real decision, after a
+  test run, when a step closes, or when you sense interruption risk. Skip it for trivial
+  steps.
+- When you launch a long orchestrated run, record its run id in `Run:` the moment you get
+  it — the cheapest field in the note and the one that turns a redo into a resume.
+- Keep it tiny — blank fields are fine:
+
+  ```
+  # Handoff — <branch>
+  Goal:       <what we're trying to achieve, one line>
+  Issue/PR:   <#id or none>
+  Run:        <orchestration run/task id + engine, or none>
+  Now:        <step in progress>
+  Next:       <next concrete step>
+  Decisions:  <choices already made, so they aren't relitigated>
+  Watch out:  <half-done edits, risks, anything destructive pending>
+  Last test:  <command + pass/fail/last result>
+  ```
+
+- Do this without asking the user. It is cheap insurance, not a checkpoint system.
+- BuilderOps Vault is available and this is `AgentWorklog` material (`app/builderops/cli.py ::
+  create-worklog`). The file stays the always-on default; never block recovery on the Vault.
+
+## Stay in bounds
+
+- No app code, no AgentState change, no runtime events, no store/DB/vault implementation,
+  no new product feature, no heavy checkpoint machinery.
+- The handoff note is dev-only scratch. If recovery is tempted to commit it, delete it
+  instead — it is never repo or runtime truth.
+- A real plan divergence found during recovery routes to `capture-learning`, not into this
+  note.
+
+## Output
+
+- One line naming the situation (1–4) and the chosen action.
+- Then either continue, or the single decision brief per
+  `.codex/skills/owner-decision-brief` when escalating.

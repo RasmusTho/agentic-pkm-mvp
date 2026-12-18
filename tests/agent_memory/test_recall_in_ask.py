@@ -107,8 +107,50 @@ def _retrieval_response(query: str, *, text: str = "ASK source text") -> Retriev
     )
 
 
+def _empty_retrieval_response(query: str) -> RetrievalResponse:
+    return RetrievalResponse(query=query, trace_id="trace-ask-recall", hits=[])
+
+
 def _receipt_records(path: Path) -> list[dict[str, Any]]:
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+
+
+def _block_synthesis_gate(monkeypatch) -> None:
+    """Force the Expansion Activation Gate (#2026) to block ASK synthesis.
+
+    Post-#2026, ASK answer synthesis is activated through the admissibility
+    gate, not the raw ``REASONING_ENABLE`` flag. These fallback-path tests
+    assert the literal-snippet / recall-only behavior, which is reached only
+    when the gate blocks — so block it deterministically.
+    """
+    from datetime import datetime, timezone
+
+    from app.activation.ask_synthesis import ASK_SYNTHESIS_CAPABILITY_ID
+    from app.activation.gate import (
+        ActivationDecision,
+        ConsumingAuthority,
+        GateDecisionReceipt,
+    )
+
+    def _blocked(source_ids, **kwargs):  # type: ignore[no-untyped-def]
+        return ActivationDecision(
+            capability_id=ASK_SYNTHESIS_CAPABILITY_ID,
+            activatable=False,
+            blocked_reasons=["admissibility_undeclared"],
+            admitted_artifact_ids=[],
+            receipt=GateDecisionReceipt(
+                receipt_id="blocked",
+                capability_id=ASK_SYNTHESIS_CAPABILITY_ID,
+                consuming_authority=ConsumingAuthority.READ_ONLY,
+                outcome="blocked",
+                blocked_reasons=["admissibility_undeclared"],
+                evaluated=[],
+                admitted_artifact_ids=[],
+                created_at=datetime.now(tz=timezone.utc),
+            ),
+        )
+
+    monkeypatch.setattr(ask_graph, "evaluate_ask_synthesis", _blocked)
 
 
 def test_ask_run_invokes_guarded_recall_with_receipt(tmp_path: Path, monkeypatch) -> None:
@@ -257,6 +299,97 @@ def test_recall_is_read_only(monkeypatch) -> None:
     assert calls[0].get("requested_action_scope") is None
 
 
+def test_ask_answers_from_recall_when_retrieval_is_empty(tmp_path: Path, monkeypatch) -> None:
+    """Recall-only path: zero retrieval hits but a usable may_answer memory must still answer.
+
+    Regression for #1990: the ASK answer node short-circuited with "No results found."
+    whenever retrieval returned zero hits, ignoring guarded recall even when recall produced
+    an activatable memory.
+    """
+    monkeypatch.chdir(tmp_path)
+    vault_root = tmp_path / "vault"
+    vault_root.mkdir()
+    monkeypatch.setenv("VAULT_ROOT", str(vault_root))
+    monkeypatch.setenv("REASONING_ENABLE", "1")
+    vault = _vault(vault_root)
+    store = ReviewDecisionStore(tmp_path / "review_decisions.sqlite3")
+    _materialize(
+        _candidate("candidate-recall-only"),
+        vault=vault,
+        store=store,
+    )
+
+    captured_context: dict[str, str] = {}
+    llm_calls: list[str] = []
+
+    def _fake_retrieve(request):  # type: ignore[no-untyped-def]
+        return _empty_retrieval_response(request.query)
+
+    def _fake_llm_answer(question: str, context: str, ask_settings):  # type: ignore[no-untyped-def]
+        captured_context["context"] = context
+        llm_calls.append(question)
+        return "Answer composed from recalled memory only.", {"provider": "test"}
+
+    monkeypatch.setattr(ask_graph, "retrieve", _fake_retrieve)
+    monkeypatch.setattr(ask_graph, "llm_answer", _fake_llm_answer)
+
+    state = run_ask_graph("How does recall runtime stay read-only?", trace_id="trace-recall-only")
+
+    assert state.hits == []
+    assert state.recalled
+    assert state.recalled[0].title == "Recall runtime"
+    # The answer node must NOT short-circuit; LLM composition runs over recalled memory.
+    assert llm_calls == ["How does recall runtime stay read-only?"]
+    assert "RECALLED MEMORY 1" in captured_context["context"]
+    assert state.answer.startswith("Answer composed from recalled memory only.")
+    # Treatment A (#1972): recall fired, so the answer carries the attribution footer.
+    assert "Recalled from: Recall runtime" in state.answer
+    assert state.answer != "No results found."
+
+
+def test_ask_recall_only_fallback_uses_content_not_match_reason(tmp_path: Path, monkeypatch) -> None:
+    """Non-reasoning recall-only fallback surfaces the recalled fact, not match metadata (#1990).
+
+    Regression for the Codex review note: when REASONING is disabled and retrieval is empty,
+    the fallback must answer from the recalled memory body, not from the lexical match reason
+    (e.g. "content matched ...").
+    """
+    monkeypatch.chdir(tmp_path)
+    vault_root = tmp_path / "vault"
+    vault_root.mkdir()
+    monkeypatch.setenv("VAULT_ROOT", str(vault_root))
+    monkeypatch.delenv("REASONING_ENABLE", raising=False)
+    vault = _vault(vault_root)
+    store = ReviewDecisionStore(tmp_path / "review_decisions.sqlite3")
+    _materialize(
+        _candidate(
+            "candidate-recall-content",
+            title="Recall runtime",
+            content="Guarded memory recall remains read-only awareness.",
+        ),
+        vault=vault,
+        store=store,
+    )
+
+    def _fake_retrieve(request):  # type: ignore[no-untyped-def]
+        return _empty_retrieval_response(request.query)
+
+    monkeypatch.setattr(ask_graph, "retrieve", _fake_retrieve)
+    _block_synthesis_gate(monkeypatch)
+
+    state = run_ask_graph("How does recall runtime stay read-only?", trace_id="trace-recall-content")
+
+    assert state.hits == []
+    assert state.recalled
+    assert state.answer != "No results found."
+    # The actual recalled fact must appear; match-reason metadata must not be the answer.
+    assert "Guarded memory recall remains read-only awareness." in state.answer
+    assert "matched" not in state.answer
+    assert state.recalled_content[state.recalled[0].artifact_id] == (
+        "Guarded memory recall remains read-only awareness."
+    )
+
+
 def test_no_recall_when_no_relevant_memory(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.chdir(tmp_path)
     vault_root = tmp_path / "vault"
@@ -278,6 +411,7 @@ def test_no_recall_when_no_relevant_memory(tmp_path: Path, monkeypatch) -> None:
         return _retrieval_response(request.query, text="Vault fallback snippet should remain normal.")
 
     monkeypatch.setattr(ask_graph, "retrieve", _fake_retrieve)
+    _block_synthesis_gate(monkeypatch)
 
     state = run_ask_graph("fallback snippet", trace_id="trace-no-recall")
 

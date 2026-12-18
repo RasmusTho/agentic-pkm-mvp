@@ -2,13 +2,13 @@ State: SoT v5.5 baseline locked with the forward line clarifying v6 design direc
 Doc role: Core SoT
 Authority: Canonical design principles for how architecture and roadmap changes should be framed. This document owns the stable principles for modularity, flexibility, authority boundaries, and documentation layering. It does not override current runtime behavior defined in `docs/ARCHITECTURE.md` and `docs/STATUS.md`.
 Owner: Architecture / SoT coordination
-Last reviewed: 2026-03-27
+Last reviewed: 2026-07-28
 
 # Design Principles
 
 ## Purpose
 
-This document defines the stable design principles that guide architectural evolution in the Agentic PKM / Yggdrasil system.
+This document defines the stable design principles that guide architectural evolution in the Agentic PKM / Mimer system.
 
 It exists to keep high-level design work systematic:
 - principles define the enduring rules,
@@ -21,6 +21,7 @@ It exists to keep high-level design work systematic:
 
 - System-level design principles for modularity and flexibility.
 - Authority boundaries for interaction, cognition, execution, memory, and governance.
+- Shared visual-language rules for new and revised human-facing components.
 - Documentation-layer rules for where architectural intent, sequencing, and implementation detail belong.
 
 ## Out of Scope
@@ -36,6 +37,8 @@ It exists to keep high-level design work systematic:
 - `docs/STATUS.md` — present-tense operational posture.
 - `docs/AGENTS.md` — current runtime agent architecture.
 - `docs/plans/V60_ARCHITECTURE_TARGET.md` — wanted-state context for larger target-state moves.
+- `companion-ui/docs/DESIGN_HANDOFF_GOVERNANCE.md` — governed external-design handoff for
+  Companion UI.
 
 ## Reading Order
 
@@ -78,6 +81,7 @@ It exists to keep high-level design work systematic:
 - Interaction, cognition, execution, memory, and governance are distinct layers.
 - A layer should have one primary responsibility and a clear contract with adjacent layers.
 - A layer may depend on another layer’s contract, but should not absorb its authority.
+- Changed (2026-06-16): the code-level projection of these layers onto `app.*` packages — a directional, forward-only import-dependency contract with the interaction layer import-protected — is governed by `docs/adr/ADR-0013-code-dependency-direction.md` and enforced (non-blocking) by `importlinter.ini`.
 
 ### 4. Explicit Mutation Authority
 
@@ -111,11 +115,41 @@ It exists to keep high-level design work systematic:
 - Generality should come from clean seams and reusable contracts, not from collapsing distinct concepts into one runtime construct.
 - When a distinction matters semantically, the design should preserve it even if one implementation temporarily compresses it.
 
-### 9. System-of-Systems Thinking
+### 9. Volatility Isolation
 
-- Yggdrasil should be treated as a system-of-systems, not as one undifferentiated agent runtime.
+- Mimer should be treated as a modular, differentiated decomposition, not as one undifferentiated agent runtime.
 - Interaction, cognition, execution, memory, and governance must be able to evolve at different speeds.
 - Cross-layer coupling should be deliberate, minimal, and documented.
+
+### 10. Single-Operator Scale
+
+- The system serves exactly one human on trusted personal infrastructure. Design for that
+  reality, not for a hypothetical enterprise deployment.
+- The simplest mechanism that satisfies the current contract wins. Enterprise-grade patterns —
+  high availability, horizontal scaling, multi-tenancy, zero-trust internal auth, pluggable
+  provider abstractions for hypothetical futures — require an explicit contract or ADR demand;
+  they are never default posture.
+- Ready beats perfect: ship the boring version and let real usage generate the evidence for the
+  next iteration. Robustness investment follows observed failure, not imagined failure.
+- Data integrity and the governed-mutation invariants (Principles 4–5) are not relaxed by this
+  principle; they are what single-operator trust rests on.
+- The builder-side twin of this principle is `AGENTS.md :: Proportional delivery` (right-size
+  default); this principle governs product architecture, that one governs how we build.
+
+### 11. Shared Visual Language
+
+- Every new or revised human-facing visual component, whether it belongs to a Product surface or a
+  Builder surface, must use the canonical **Yggdrasil Design System**.
+- `companion-ui/companion-app/colors_and_type.css` is the repository's binding token source for
+  governed design handoffs. The matching live design system must pass the
+  `.codex/skills/yggdrasil-design-handoff/SKILL.md` parity gate before external design generation.
+- Existing Yggdrasil primitives should be reused before a new primitive, token, or visual idiom is
+  proposed. A necessary extension is an explicit design-system proposal, not a silent local
+  invention.
+- This principle governs visual language only. A component's behavior, authority, persistence, and
+  shipped-state truth remain with its local owner contracts.
+- This is a rule for new and revised work; it does not claim that every historical surface already
+  conforms.
 
 ## Documentation Design Principles
 

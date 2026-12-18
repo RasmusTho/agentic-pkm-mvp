@@ -9,6 +9,14 @@ Convert retrospective learnings into bounded, verifiable GitHub Issues that matc
 
 This is the maintenance-learning intake lane. It is distinct from `docs-to-issue` (which converts active SoT docs into product-feature backlog) and from `capture-learning` (which creates a BuilderOps `LearningSignal`).
 
+Learning issues are Builder System or boundary work by default. Before creating or normalizing an
+Issue, classify whether the proposed repair changes only Builder System artifacts, changes
+Product/Runtime truth, or crosses the boundary. Use
+`docs/architecture/SBS_OPERATING_MODEL.md :: Builder System Boundary And Work Classification` and
+route Product/Runtime effects through the relevant Product owner docs and SBS impact procedure.
+Builder learning must not be promoted into runtime/user memory, HKA, or MEM merely because it was
+useful; that requires an explicit Product System authority path.
+
 ## When to invoke
 
 Invoke when:
@@ -53,53 +61,57 @@ Use the canonical contract shape from `.codex/skills/_shared/ISSUE_CONTRACT.md` 
 - `## Context` links the source record: `BuilderOps LearningSignal <id>`, `BuilderOps PromotionIntent <id>`, `docs/learning-log.md :: YYYY-MM-DD entry`, or `PR #N`.
 - `## Source Anchors` names the upstream artifact(s) that absorb the fix; use the most local actionable item.
 - `## Applies learning` is filled for learning issues (not left blank): link the BuilderOps LearningSignal/receipt, historical learning-log entry, or retro marker that produced this issue.
+- `## SBS Impact` names `Builder System / CES boundary` for Builder-only learning repairs, or names
+  both Builder and Product owner surfaces when the learning changes Product/Runtime contracts,
+  memory, or shipped behavior.
 
 If an AC cannot carry a resolvable `Verify:` target, refine or split before marking `agent:ready`.
 
 ## Allowed labels (canonical only)
 
-Use the canonical taxonomy from `.codex/skills/_shared/LABEL_TAXONOMY.md`, including its governance-lane exception: governance-lane learning issues add `lane:governance` in addition to the canonical delivery label set so Project filtering and verification routing stay aligned with `AGENTS.md` and `docs/development/DELIVERY_FEEDBACK_LOOP.md`.
+Use the canonical taxonomy from `.codex/skills/_shared/LABEL_TAXONOMY.md`, including its governance-lane exception: governance-lane learning issues add `lane:governance` in addition to the canonical delivery label set so verification routing stays aligned with `AGENTS.md` and `docs/development/DELIVERY_FEEDBACK_LOOP.md`.
 
 ## Creating the issue
 
 Choose the label set based on readiness before running `gh issue create`:
 
-**Bounded, testable, and unblocked -> `agent:ready`, Status=Ready:**
+**Bounded, testable, and unblocked -> `agent:ready`:**
 ```bash
+python3 scripts/validate_issue_readiness.py --body-file <body-file> --label agent:ready
 gh issue create \
   --repo <owner/repo> \
   --title "<type>: <bounded outcome>" \
   --label "type:task,prio:med,agent:ready" \
   --body "..."
-# Then set Project Status=Ready
 ```
 For governance-lane learning issues, also add `--label "lane:governance"` so the issue is visible in the governance lane filter and keeps the relaxed governance verification path.
 
-**Dependency unresolved -> `agent:blocked`, Status=Backlog:**
+**Dependency unresolved -> `agent:blocked`:**
 ```bash
 gh issue create \
   --repo <owner/repo> \
   --title "<type>: <bounded outcome>" \
   --label "type:task,prio:med,agent:blocked" \
   --body "..."
-# Then set Project Status=Backlog
 ```
 
-**Requires human decision -> `agent:needs-human`, Status=Backlog:**
+**Requires human decision -> `agent:needs-human`:**
 ```bash
 gh issue create \
   --repo <owner/repo> \
   --title "<type>: <bounded outcome>" \
   --label "type:task,prio:med,agent:needs-human" \
   --body "..."
-# Then set Project Status=Backlog
 ```
 
-Do not apply `agent:ready` unless every AC has a resolvable `Verify:` target and no dependency blocks execution.
+Do not apply `agent:ready` unless strict validation exits 0. Never use
+`--observe-only` for a ready-label mutation. Every AC must have a resolvable `Verify:` target and no
+dependency may block execution.
 
 **Issue body (all cases):** use the body template from `.codex/skills/_shared/ISSUE_CONTRACT.md`, with the learning-specific requirements above (`## Context` links the source record; `## Applies learning` filled, e.g. `Applies learning from \`BuilderOps LearningSignal <id>\``).
 
-After creation, add to Project `Agent Delivery Control Plane` and verify Status matches the chosen readiness state.
+Project add/status operations are optional cold-path projection repair. Do not invoke GraphQL or
+ProjectV2 as part of Issue readiness or creation.
 
 ## Raw-intake normalization path
 
@@ -124,13 +136,15 @@ Signs a raw-intake issue needs normalization:
    ```
 4. Fix labels - remove non-canonical, add correct ones:
    ```bash
+   gh issue view <N> --repo <owner/repo> --json body --jq .body > /tmp/issue-<N>-body.md
+   python3 scripts/validate_issue_readiness.py --body-file /tmp/issue-<N>-body.md --label agent:ready
    gh issue edit <N> --repo <owner/repo> \
      --remove-label "governance,ci,maintenance" \
      --add-label "type:task,prio:med,agent:ready"
    ```
 5. Fix title if needed:
    ```bash
-   gh issue edit <N> --repo <owner/repo> --title "type:task: <bounded outcome>"
+   gh issue edit <N> --repo <owner/repo> --title "<type>: <bounded outcome>"
    ```
 6. Verify:
    ```bash
@@ -143,7 +157,7 @@ Signs a raw-intake issue needs normalization:
 
 **Backlog receipt (new issue):**
 ```
-BACKLOG RECEIPT: Issue #N created - "<title>", labeled type:task/prio:med/agent:ready, added to Project "Agent Delivery Control Plane", Status=Ready. Source: BuilderOps LearningSignal <id>, BuilderOps PromotionIntent <id>, or docs/learning-log.md :: YYYY-MM-DD compatibility entry.
+BACKLOG RECEIPT: Issue #N created - "<title>", labeled type:task/prio:med/agent:ready. Source: BuilderOps LearningSignal <id>, BuilderOps PromotionIntent <id>, or docs/learning-log.md :: YYYY-MM-DD compatibility entry.
 ```
 
 **Normalization receipt (existing issue updated):**
@@ -153,9 +167,9 @@ NORMALIZATION RECEIPT: Issue #N normalized to canonical contract. Sections added
 
 **Delivery receipt template (filled by verification-and-closure at merge):**
 ```
-DELIVERY RECEIPT: Issue #N delivered by PR #M. Merge commit: <sha>. CI: passed. Docs updated: yes/no. Upstream artifact repaired: <path>. Project Status: Done.
+DELIVERY RECEIPT: Issue #N delivered by PR #M. Merge commit: <sha>. CI: passed. Docs updated: yes/no. Upstream artifact repaired: <path>. Optional Project repair: <Done|none>.
 ```
 
 ## Capturing learning
 
-**Capturing learning:** if during this work you notice a divergence from plan - you did something you did not expect to do, or discovered an earlier artifact was wrong - route it through `capture-learning`, which owns the invocation timing: invoke immediately only when the divergence needs upstream repair now; otherwise note the signal for `learning-retrospective`. Only log if you can name an upstream artifact that could absorb the fix.
+On a plan divergence (you did something unexpected, or discovered an earlier artifact was wrong), route it through `capture-learning` — it owns the invocation timing and the "name an upstream artifact or don't log" gate.

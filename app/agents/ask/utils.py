@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import Any, Iterable, List
 
 from app.agent_memory.recall_explanation import RecallExplanation
+from app.components.llm.fabric import LLMBackendTimeout
 from app.reasoning.models import ReasoningMode
 from app.reasoning.provider import run_reasoning
 from app.settings.models import AskSettings, DEFAULT_ASK_SYSTEM_PROMPT, build_ask_system_prompt
@@ -60,7 +61,11 @@ def score_hit(hit: dict[str, Any]) -> float:
 
 def _collect_hit_text(hit: dict[str, Any]) -> str:
     payload = hit.get("payload") or {}
-    text_fields = [hit.get("snippet"), payload.get("text"), payload.get("raw_text"), hit.get("text")]
+    # Prefer the full note body for grounding; the keyword-window snippet is a
+    # display artefact and only a last resort here. Preferring the snippet
+    # truncates synthesis input to ~300 chars and starves the LLM of content
+    # that lives outside the match window (the cause of weak ASK grounding).
+    text_fields = [hit.get("text"), payload.get("text"), payload.get("raw_text"), hit.get("snippet")]
     for candidate in text_fields:
         if candidate:
             return str(candidate)
@@ -72,14 +77,38 @@ def build_ask_context(
     hits: List[dict[str, Any]],
     ask_settings: AskSettings,
     recalled: List[RecallExplanation] | None = None,
+    recalled_content: dict[str, str] | None = None,
 ) -> str:
     max_chars = max(0, int(ask_settings.max_context_chars or 0))
     remaining = max_chars if max_chars > 0 else None
     parts: list[str] = [f"Question: {question}", ""]
+    content_map = recalled_content or {}
     for idx, explanation in enumerate(recalled or [], start=1):
         parts.append(f"[RECALLED MEMORY {idx}] title=\"{explanation.title}\"")
         parts.append(f"why_now={explanation.why_now}")
+        trust_state = getattr(explanation, "trust_state", None) or "unspecified"
+        review_state = getattr(explanation, "review_state", None)
+        review_value = getattr(review_state, "value", review_state) or "unspecified"
+        source_provenance = getattr(explanation, "source_provenance", None)
+        source_refs = getattr(source_provenance, "source_refs", ())
+        parts.append(f"trust_state={trust_state}")
+        parts.append(f"review_state={review_value}")
+        if source_refs:
+            parts.append(
+                "provenance_refs="
+                + ", ".join(source_refs)
+            )
         parts.append("authority_limits=" + ", ".join(explanation.authority_limits))
+        # Ground synthesis in the recalled fact itself, not just its metadata.
+        # In the recall-only path (no retrieval hits) the body is the only
+        # grounding the model gets; without it an admitted synthesis would
+        # replace the correct literal fallback with an ungrounded answer.
+        body = (content_map.get(explanation.artifact_id) or "").strip()
+        if body:
+            if remaining is not None:
+                body = body[:remaining]
+                remaining -= len(body)
+            parts.append(f"content={body}")
         parts.append("")
     for idx, hit in enumerate(hits, start=1):
         payload = hit.get("payload") or {}
@@ -95,7 +124,15 @@ def build_ask_context(
         parts.append("")
         if remaining is not None:
             remaining -= len(snippet)
-    return "\n".join(parts).strip()
+    assembled = "\n".join(parts).strip()
+    # The per-block budget above only bounds body/source text; the framing lines
+    # ([SOURCE n]/[RECALLED MEMORY n]/why_now/authority_limits/Question) are not
+    # counted, so a note that consumes the full budget overflows by the framing
+    # bytes (16082 vs 16000 reproduced). Apply a final cap to the assembled
+    # string so the prompt honors the max_context_chars contract.
+    if max_chars > 0 and len(assembled) > max_chars:
+        assembled = assembled[:max_chars]
+    return assembled
 
 
 def llm_answer(question: str, context: str, ask_settings: AskSettings) -> tuple[str | None, dict[str, Any] | None]:
@@ -110,6 +147,8 @@ def llm_answer(question: str, context: str, ask_settings: AskSettings) -> tuple[
             agent="ask.api",
             kind="ask.answer",
         )
+    except LLMBackendTimeout:
+        raise
     except Exception:
         return None, None
     route = run.llm_route if hasattr(run, "llm_route") else None

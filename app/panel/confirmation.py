@@ -28,7 +28,13 @@ from app.agents.panel.writeback import (
 from app.events.panel import PanelIntentEvent
 from app.events.schema import make_outbox_event
 from app.outbox.events import INDEX_OUTBOX_PATH
-from app.services.outbox import append_jsonl_outbox_event, coerce_outbox_event, write_outbox_event
+from app.services.outbox import (
+    EVENT_ID_FINGERPRINT,
+    append_jsonl_outbox_event,
+    coerce_outbox_event,
+    derive_idempotency_key,
+    write_outbox_event,
+)
 from app.write_guard import DEFAULT_WRITE_GUARD, WriteGuard, WritesBlockedError
 
 logger = logging.getLogger(__name__)
@@ -114,6 +120,34 @@ class UnknownProposalError(LookupError):
     pass
 
 
+class PanelReceiptPersistenceError(RuntimeError):
+    """Neither outbox sink persisted the panel.action.* accountability receipt.
+
+    Raised by :func:`_emit_projection_event` so
+    :meth:`PanelConfirmationService.confirm` withholds the success ack rather
+    than returning a ``receipt_id`` for a receipt that was never durable
+    (P-5 receipt-before-ack; T-panel-confirm,
+    ``docs/architecture/formal-model.md :: 2.1``). The panel confirm route maps
+    this to a withheld-ack 500, mirroring T-capture's
+    ``authority_receipt_persistence_failed`` (``app/api/routes/capture.py``).
+
+    Carries the failed ``event_name`` and ``trace_id`` so the route can return a
+    trace-correlatable withheld-ack detail (T-capture returns ``trace_id`` in
+    its 500 body).
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        event_name: str | None = None,
+        trace_id: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.event_name = event_name
+        self.trace_id = trace_id
+
+
 @dataclass
 class StagedProposal:
     artifact_id: str
@@ -155,6 +189,7 @@ class ConfirmRequest(BaseModel):
 
 
 class Receipt(BaseModel):
+    receipt_id: str | None = None
     action_taken: str
     outcome: str
     timestamp: str
@@ -544,29 +579,87 @@ def _emit_projection_event(
     payload: dict[str, Any],
     trace_id: str,
     outbox_path: Path | None = None,
-) -> None:
+) -> str:
     evt = make_outbox_event(
         event=event_name,
         source="panel_agent.confirmation",
         payload=payload,
         trace_id=trace_id,
     )
-    # Write to JSONL audit log
+    # Receipt-before-ack (P-5, T-panel-confirm): the JSONL audit log is the
+    # required local accountability sink; the DB outbox is mirrored when a pg
+    # backend / DSN is configured (same pattern as panel_agent/runtime.py). At
+    # least one sink must persist the panel.action.* receipt before confirm()
+    # acknowledges — a swallowed failure that still returned event_id would ack
+    # a lost receipt. Mirrors capture.py::_emit_capture_event.
     resolved = outbox_path or _resolve_outbox_path()
+    emitted = False
     try:
-        append_jsonl_outbox_event(resolved, evt, default_source="panel_agent.confirmation")
-    except Exception:
-        logger.debug("projection event jsonl write skipped event=%s", event_name)
-    # Mirror to DB outbox when backend is pg (same pattern as panel_agent/runtime.py)
+        emitted = append_jsonl_outbox_event(
+            resolved, evt, default_source="panel_agent.confirmation"
+        )
+    except Exception as exc:
+        logger.warning(
+            "projection event jsonl write failed event=%s err=%s", event_name, exc
+        )
+
     backend = (os.getenv("STORE_BACKEND") or "").strip().lower()
     db_url = os.getenv("DATABASE_URL") or os.getenv("DB_DSN")
     if backend == "pg" or db_url:
         outbox_evt = coerce_outbox_event(evt, default_source="panel_agent.confirmation")
         if outbox_evt is not None:
             try:
-                write_outbox_event(outbox_evt, idempotency_key=outbox_evt.event_id)
+                stored_id = write_outbox_event(
+                    outbox_evt,
+                    idempotency_key=derive_idempotency_key(
+                        outbox_evt.event, outbox_evt.event_id, EVENT_ID_FINGERPRINT
+                    ),
+                )
+                emitted = emitted or bool(stored_id)
             except Exception as exc:
-                logger.debug("projection event db outbox write skipped event=%s err=%s", event_name, exc)
+                logger.warning(
+                    "projection event db outbox write failed event=%s err=%s",
+                    event_name,
+                    exc,
+                )
+
+    if not emitted:
+        raise PanelReceiptPersistenceError(
+            f"panel {event_name} receipt was not persisted to any outbox sink",
+            event_name=event_name,
+            trace_id=trace_id,
+        )
+    return evt.event_id
+
+
+def _event_name(event: Any) -> str:
+    if isinstance(event, dict):
+        return str(event.get("event") or event.get("event_type") or "")
+    return str(getattr(event, "event", None) or getattr(event, "event_type", None) or "")
+
+
+def _event_receipt_id(event: Any) -> str | None:
+    payload: Any = None
+    if isinstance(event, dict):
+        explicit = event.get("event_id")
+        payload = event.get("payload")
+    else:
+        explicit = getattr(event, "event_id", None)
+        payload = getattr(event, "payload", None)
+    if explicit:
+        return str(explicit)
+    if isinstance(payload, dict) and payload.get("receipt_id"):
+        return str(payload.get("receipt_id"))
+    return None
+
+
+def _first_event_receipt_id(events: list[Any], event_name: str) -> str | None:
+    for event in events:
+        if _event_name(event) == event_name:
+            receipt_id = _event_receipt_id(event)
+            if receipt_id:
+                return receipt_id
+    return None
 
 
 def _resolve_note_file(note_path: str | None) -> Path | None:
@@ -739,7 +832,10 @@ class PanelConfirmationService:
                 events_emitted=["panel.action.blocked"],
             )
             self._idempotency.set(request.idempotency_key, resp)
-            self._proposals.remove(request.proposal_id)
+            # A WriteGuard block is transient (health/maintenance lock), not a
+            # terminal decision: keep the proposal staged (in-memory + DB) so a
+            # post-reopen retry resolves the proposal instead of failing as
+            # unknown_proposal. Only reject/execution outcomes drop the staging.
             return resp
 
         if request.action == "reject":
@@ -763,12 +859,8 @@ class PanelConfirmationService:
             result = _self_mod.execute_panel_intent(corrected_event)
         else:
             result = _self_mod.execute_panel_intent(proposal.intent_event)
-        events: list[str] = []
-        for e in result.emitted_events:
-            if isinstance(e, dict):
-                events.append(e.get("event", ""))
-            else:
-                events.append(getattr(e, "event", str(e)))
+        emitted_events = list(result.emitted_events or [])
+        events = [_event_name(e) for e in emitted_events]
 
         # Classify outcome: if all checked actions were logged (not triggered), surface as logged.
         checked_actions = [a for a in result.actions if a.checked]
@@ -779,11 +871,12 @@ class PanelConfirmationService:
 
         is_corrected = bool(request.correction and request.correction.enabled)
         correction_note = "corrected" if is_corrected else None
+        receipt_id: str | None
 
         if all_logged and not any_triggered:
             # Logged outcome: emit panel.action.logged if not already present
             if "panel.action.logged" not in events:
-                _emit_projection_event(
+                receipt_id = _emit_projection_event(
                     "panel.action.logged",
                     {
                         "note_uuid": proposal.intent_event.payload.note.uuid,
@@ -793,7 +886,20 @@ class PanelConfirmationService:
                     trace_id=proposal.trace_id or request.idempotency_key,
                 )
                 events.append("panel.action.logged")
+            else:
+                receipt_id = _first_event_receipt_id(emitted_events, "panel.action.logged")
+                if receipt_id is None:
+                    receipt_id = _emit_projection_event(
+                        "panel.action.logged",
+                        {
+                            "note_uuid": proposal.intent_event.payload.note.uuid,
+                            "note_path": proposal.intent_event.payload.note.path,
+                            "proposal_id": request.proposal_id,
+                        },
+                        trace_id=proposal.trace_id or request.idempotency_key,
+                    )
             receipt = Receipt(
+                receipt_id=receipt_id,
                 action_taken="confirm",
                 outcome="logged",
                 timestamp=now_iso,
@@ -817,7 +923,25 @@ class PanelConfirmationService:
                     inverse_action = str(inv)
                     break
 
+            receipt_id = request.idempotency_key
+            if "panel.action.logged" not in events:
+                receipt_id = _emit_projection_event(
+                    "panel.action.logged",
+                    {
+                        "note_uuid": proposal.intent_event.payload.note.uuid,
+                        "note_path": proposal.intent_event.payload.note.path,
+                        "proposal_id": request.proposal_id,
+                        "status": "success",
+                        "outcome": "success",
+                    },
+                    trace_id=proposal.trace_id or request.idempotency_key,
+                )
+                events.append("panel.action.logged")
+            else:
+                receipt_id = _first_event_receipt_id(emitted_events, "panel.action.logged") or receipt_id
+
             receipt = Receipt(
+                receipt_id=receipt_id,
                 action_taken="confirm",
                 outcome="success",
                 timestamp=now_iso,
@@ -849,6 +973,7 @@ __all__ = [
     "ConfirmRequest",
     "ConfirmResponse",
     "PanelConfirmationService",
+    "PanelReceiptPersistenceError",
     "panel_staging_store_posture",
     "ProposalStore",
     "Receipt",

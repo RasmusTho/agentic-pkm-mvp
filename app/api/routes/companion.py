@@ -3,23 +3,37 @@
 from __future__ import annotations
 
 import datetime
+from dataclasses import asdict
+import errno
 import heapq
 import json
+import logging
 import os
 import re
 from pathlib import Path, PurePosixPath
-from typing import Any, Literal
+from typing import Any, Iterator, Literal
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 import yaml
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 import app.api.routes.canvas as canvas_module
 import app.panel.confirmation as confirm_module
+from app.chat.reflection_conversation import (
+    ReflectionConversationService,
+    build_evening_reflection_offer,
+    load_reflection_settings,
+)
 from app.agent_memory.candidate import MemoryCandidate, MemoryType
+from app.agent_memory.materialization import (
+    MemoryMaterializationError,
+    MemoryMaterializationResult,
+    materialize_promoted_memory,
+)
 from app.agent_memory.promotion import (
     PromotedMemory,
     PromotionError,
@@ -39,9 +53,23 @@ from app.agent_memory.posture_projection import (
     AgentMemoryPostureTarget,
     agent_memory_posture_for_artifacts,
 )
-from app.api.routes.artifacts import _content_hash, _extract_title
-from app.chat.canvas_writer import _body_contains_frontmatter, _split_frontmatter
-from app.config.paths import VaultRootMisconfiguredError, resolve_vault_root
+from app.auth import require_loopback_or_api_key
+from app.text.helpers import (
+    body_contains_frontmatter as _body_contains_frontmatter,
+    content_hash as _content_hash,
+    extract_title as _extract_title,
+    split_frontmatter as _split_frontmatter,
+)
+from app.config.environment import active_environment
+from app.config.paths import (
+    VaultRootMisconfiguredError,
+    resolve_optional_vault_root,
+)
+from app.domain.commitments import (
+    CommitmentRecord,
+    query_next_and_waiting_commitments,
+)
+from app.api.routes.ingest_binding import ingest_binding_status
 from app.events.panel import (
     NoteRef,
     PanelActionMapping,
@@ -51,7 +79,10 @@ from app.events.panel import (
     PanelIntentEvent,
     PanelIntentPayload,
 )
-from app.knowledge.write_ops import write_note_from_absolute
+from app.health_contract import DEFAULT_CONTRACT
+from app.knowledge.errors import KnowledgeWriteConflict
+from app.knowledge.write_ops import read_note_text_with_version, write_note_from_absolute
+from app.journaling.day_context import assemble_day_context
 from app.observability.status_service import OrientationSignals, get_orientation_signals
 from app.orientation.leave_point_cursor import latest_leave_point_projection
 from app.orientation.runtime import build_orientation_frame
@@ -64,12 +95,25 @@ from app.receipts.artifact_receipts import ArtifactReceiptTarget, receipts_for_a
 from app.relevance import collect_now_moments
 from app.resurfacing.runtime import evaluate_resurfacing_candidates
 from app.services.artifact_identity import resolve_note_artifact_identity
+from app.services.commitment_persistence import load_commitments
+from app.services.llm import LLMError
 from app.tts.cache import TTSUnsafeCacheRootError, audio_path
 from app.tts.config import load_tts_config
 from app.tts.planning import TTSNormalizedTextEmptyError, build_tts_plan
 from app.tts.service import synthesize_tts
 from app.tts.status import tts_runtime_status
-from app.vault.manager import MachineRole, VaultContext, get_vault_manager
+from app.vault.active_context import ActiveContextResolver
+from app.vault.layout import LAYOUT_NOTE_NAME
+from app.vault.manager import (
+    SETTINGS_DIR_NAME,
+    MachineRole,
+    VaultContext,
+    existing_init_target_entries,
+    get_vault_manager,
+    is_vault_root,
+    nearest_enclosing_vault_root,
+)
+from app.vault.paths import resolve_vault_system_dir_rel_or_default
 from app.vault.settings_service import (
     SettingDefinition,
     SettingsService,
@@ -77,8 +121,30 @@ from app.vault.settings_service import (
     SettingsWriteError,
 )
 from app.write_guard import DEFAULT_WRITE_GUARD, WritesBlockedError
+from app.standing_questions.registration import register_question_explicitly
 
 router = APIRouter(prefix="/companion", tags=["companion"])
+
+logger = logging.getLogger(__name__)
+
+
+def _reflection_now() -> datetime.datetime:
+    """Local-time seam shared by offer evaluation and deterministic tests."""
+    return datetime.datetime.now().astimezone()
+
+
+class QuestionRegistrationRequest(BaseModel):
+    """One explicit human request to register an open standing question."""
+
+    text: str = Field(min_length=1)
+    scope: str = Field(default="personal", min_length=1)
+
+
+class QuestionRegistrationResponse(BaseModel):
+    question_id: str
+    status: Literal["open"]
+    registered_via: Literal["explicit"]
+    receipt_locator: str
 
 _LAST_ACTIVE_LOAD_ATTEMPTED_ATTR = "_companion_last_active_load_attempted"
 
@@ -102,6 +168,24 @@ class VaultIdentityState(BaseModel):
     provenance: str
 
 
+class IngestBindingResponse(BaseModel):
+    """Whether the watcher/worker are actually bound to the selected vault (#3119).
+
+    Vault *selection* (this API process's in-process ``VaultManager`` state)
+    and vault *ingest binding* (the watcher/worker's own boot-time
+    ``WATCHER_VAULT_PATH``) are independent by design (#2476). This surfaces
+    that divergence instead of leaving it silent: ``state`` is one of
+    ``"bound"`` (watcher confirmed on the same vault), ``"diverged"`` (watcher
+    alive but bound elsewhere), ``"unbound"`` (no fresh watcher heartbeat), or
+    ``"unknown"`` (no vault selected yet to compare against).
+    """
+
+    state: str
+    bound: bool
+    detail: str
+    watcher_vault_path: str | None = None
+
+
 class CompanionTTSRequest(BaseModel):
     text: str = Field(..., min_length=1)
     language: str | None = None
@@ -112,6 +196,8 @@ class CompanionTTSSegment(BaseModel):
     index: int
     text: str
     language: str
+    provider: str | None = None
+    voice_id: str | None = None
 
 
 class CompanionTTSPlanResponse(BaseModel):
@@ -165,6 +251,7 @@ class VaultContextResponse(BaseModel):
     machine_role: str | None = None
     validation_error: str | None = None
     permissions: dict[str, bool] = Field(default_factory=dict)
+    active_context: dict[str, Any] | None = None
 
 
 class VaultSelectRequest(BaseModel):
@@ -177,6 +264,11 @@ class VaultInitializeRequest(BaseModel):
     vault_name: str | None = None
     machine_role: MachineRole = "primary"
     remember: bool = True
+    # Explicit, understood confirmation that the human accepts writing the
+    # settings scaffold into the chosen folder when that folder is already
+    # populated (#2518). Default ``False`` so a non-empty target refuses with
+    # 409 until the human confirms; an empty/new target ignores it.
+    confirm: bool = False
 
 
 class VaultInitializeResponse(BaseModel):
@@ -238,14 +330,20 @@ class VaultSelectionRequiredAction(BaseModel):
 
 class VaultSelectionRequiredResponse(BaseModel):
     state: Literal["vault_selection_required"] = "vault_selection_required"
-    reason: Literal["vault_root_misconfigured"] = "vault_root_misconfigured"
+    reason: Literal[
+        "vault_root_misconfigured", "no_vault_bound", "uninitialized"
+    ] = "vault_root_misconfigured"
     message: str
-    configured_vault_root: str
+    configured_vault_root: str | None = None
     context: VaultContextResponse
     recent_vaults: list[KnownVaultResponse] = Field(default_factory=list)
     actions: list[VaultSelectionRequiredAction] = Field(default_factory=list)
     requested_note_path: str | None = None
     trace_id: str | None = None
+    # Additive posture declaration consumed by the Companion picker.  It is
+    # deliberately independent of picker ``reason``: a configured vault can
+    # be temporarily unavailable without being uninitialized or misconfigured.
+    runtime_reconnecting: bool = False
 
 
 class VaultSettingUpdateRequest(BaseModel):
@@ -258,12 +356,60 @@ class VaultSettingUpdateResponse(BaseModel):
     settings: VaultSettingsResponse
 
 
+class VaultBrowseBreadcrumbSegment(BaseModel):
+    """One clickable segment of the current browse path (#2565).
+
+    ``name`` is the folder name for display; ``path`` is the absolute path of
+    the directory at that point in the breadcrumb so a click navigates there. The
+    breadcrumb is confined to the allowed base root: the first segment is the
+    base itself, never an ancestor outside it.
+    """
+
+    name: str
+    path: str
+
+
+class VaultBrowseEntry(BaseModel):
+    """An immediate subdirectory of the browsed folder (#2565).
+
+    Only directories are listed (folder browser, not a file picker). ``is_vault``
+    is the server-declared vault-detection verdict — the UI renders it, it does
+    not classify locally. A vault folder offers "Open" (``vault.select``); a
+    plain folder offers "Initialize a vault here" (``vault.initialize``).
+    """
+
+    name: str
+    path: str
+    is_vault: bool
+
+
+class VaultBrowseResponse(BaseModel):
+    """Read-only directory listing for the visual folder browser (#2565).
+
+    The browser confines navigation to a configurable base root (``base``) and
+    rejects any path that escapes it (see ``_resolve_browse_target``). Files are
+    never listed; only immediate subdirectories. ``parent`` is the parent
+    directory's absolute path when it is still within the base, else ``None``
+    (the base is the floor — you cannot navigate above it). ``truncated`` is
+    ``True`` when the directory held more than the configured cap.
+    """
+
+    path: str
+    base: str
+    is_vault: bool
+    parent: str | None = None
+    breadcrumb: list[VaultBrowseBreadcrumbSegment] = Field(default_factory=list)
+    entries: list[VaultBrowseEntry] = Field(default_factory=list)
+    truncated: bool = False
+
+
 _BROWSE_EXCLUDE_DIR_PREFIXES = (".", "__")
 
 
 def _vault_context_response(context: VaultContext) -> VaultContextResponse:
     manager = get_vault_manager()
     permissions = manager.permissions_for_context(context)
+    active_context = ActiveContextResolver().resolve(context)
     return VaultContextResponse(
         status=context.status,
         active_vault_id=context.active_vault_id,
@@ -280,7 +426,25 @@ def _vault_context_response(context: VaultContext) -> VaultContextResponse:
             "allowSharedSettingsEdits": permissions.allow_shared_settings_edits,
             "allowLocalSettingsEdits": permissions.allow_local_settings_edits,
         },
+        active_context=asdict(active_context),
     )
+
+
+# Authority-bearing vault-local keys: editing these grants or revokes
+# project-write / settings-edit authority. A clone must NOT be able to grant
+# itself authority it does not already hold via a plain local-settings edit, even
+# with allowLocalSettingsEdits=true. Each key is gated by the *highest* class of
+# authority it could grant, so no key can be used to escalate past its own ceiling:
+#   - allowWritesToVault: grants vault-write authority -> require vault-write.
+#   - allowSharedSettingsEdits: grants shared-settings authority -> require the
+#     clone to already hold shared-settings authority (a satellite with writes
+#     but allowSharedSettingsEdits=false must not flip it on itself and then edit
+#     shared settings).
+#   - machineRole: changing the role re-derives every permission default,
+#     including shared-settings authority (e.g. satellite -> primary), so it is
+#     the strongest escalation vector and requires shared-settings authority too.
+_WRITE_AUTHORITY_LOCAL_KEYS = frozenset({"allowWritesToVault"})
+_SHARED_EDIT_AUTHORITY_LOCAL_KEYS = frozenset({"machineRole", "allowSharedSettingsEdits"})
 
 
 def _setting_blocked_reason(definition: SettingDefinition, context: VaultContext) -> str | None:
@@ -297,8 +461,20 @@ def _setting_blocked_reason(definition: SettingDefinition, context: VaultContext
             return "writes disabled by machine role or local permission"
         if not permissions.allow_shared_settings_edits:
             return "shared settings edits disabled for this local role"
-    if definition.scope == "vault-local" and not permissions.allow_local_settings_edits:
-        return "local settings edits disabled for this local role"
+    if definition.scope == "vault-local":
+        if not permissions.allow_local_settings_edits:
+            return "local settings edits disabled for this local role"
+        # Read-only ceiling / no self-escalation, gated by authority class.
+        if (
+            definition.key in _WRITE_AUTHORITY_LOCAL_KEYS
+            and not permissions.allow_writes_to_vault
+        ):
+            return "authority-bearing local setting cannot be changed without vault-write authority"
+        if definition.key in _SHARED_EDIT_AUTHORITY_LOCAL_KEYS and (
+            not permissions.allow_writes_to_vault
+            or not permissions.allow_shared_settings_edits
+        ):
+            return "authority-bearing local setting cannot be changed without shared-settings-edit authority"
     return None
 
 
@@ -409,6 +585,125 @@ def _vault_selection_required_response(
     )
 
 
+def _runtime_reconnecting_for_configured_vault(
+    configured_vault_root: Path | None,
+) -> bool:
+    """Return the declared transient-runtime posture for a configured vault.
+
+    The picker must never infer reachability from an exception message or from
+    its own ``reason``.  ``unhealthy`` is the health contract's explicit
+    runtime-unavailable state (and is the state that makes ``/readyz`` return
+    503); all other contract states leave the additive field false.
+    """
+    if configured_vault_root is None:
+        return False
+    try:
+        health = DEFAULT_CONTRACT.evaluate()
+    except Exception:
+        # A failed read cannot honestly declare the reconnecting posture.
+        return False
+    return health.get("state") == "unhealthy"
+
+
+def _no_vault_selection_required_response(
+    *,
+    requested_note_path: str | None = None,
+    trace_id: str | None = None,
+    configured_vault_root: Path | None = None,
+) -> VaultSelectionRequiredResponse:
+    return VaultSelectionRequiredResponse(
+        reason="no_vault_bound",
+        message=(
+            "No vault is selected. Open the configured vault, choose a recent "
+            "vault, or create a new vault to continue."
+            if configured_vault_root is not None
+            else "No vault is bound. Open an existing vault, choose a recent "
+            "vault, or create a new vault to continue."
+        ),
+        configured_vault_root=str(configured_vault_root)
+        if configured_vault_root is not None
+        else None,
+        context=_vault_context_response(VaultContext(status="none")),
+        recent_vaults=_recent_vaults_response(),
+        actions=[
+            VaultSelectionRequiredAction(
+                kind="open_existing",
+                label="Open existing vault",
+                endpoint="/api/companion/vault/select",
+            ),
+            VaultSelectionRequiredAction(
+                kind="create_new",
+                label="Create new vault",
+                endpoint="/api/companion/vault/initialize",
+            ),
+            VaultSelectionRequiredAction(
+                kind="open_recent",
+                label="Open recent vault",
+                endpoint="/api/companion/vault/select",
+            ),
+        ],
+        requested_note_path=requested_note_path,
+        trace_id=trace_id,
+        runtime_reconnecting=_runtime_reconnecting_for_configured_vault(
+            configured_vault_root
+        ),
+    )
+
+
+def _uninitialized_selection_required_response(
+    *,
+    selected_vault_path: Path | None = None,
+    requested_note_path: str | None = None,
+    trace_id: str | None = None,
+) -> VaultSelectionRequiredResponse:
+    """Picker/init response for a selected-but-uninitialized vault write.
+
+    Mirrors :func:`_no_vault_selection_required_response` but names the residual
+    state ``uninitialized`` so the picker/init path can distinguish a vault that
+    is selected and readable but not yet initialized (#2336) from a genuinely
+    unselected (``no_vault_bound``) context. The selected directory is surfaced
+    on ``configured_vault_root`` so the caller can offer initialization.
+    """
+    return VaultSelectionRequiredResponse(
+        reason="uninitialized",
+        message=(
+            "The selected vault is not initialized yet. Initialize it to enable "
+            "writes, or open a different vault to continue."
+        ),
+        configured_vault_root=str(selected_vault_path)
+        if selected_vault_path is not None
+        else None,
+        context=_vault_context_response(
+            VaultContext(
+                status="uninitialized",
+                active_vault_path=str(selected_vault_path)
+                if selected_vault_path is not None
+                else None,
+            )
+        ),
+        recent_vaults=_recent_vaults_response(),
+        actions=[
+            VaultSelectionRequiredAction(
+                kind="open_existing",
+                label="Open existing vault",
+                endpoint="/api/companion/vault/select",
+            ),
+            VaultSelectionRequiredAction(
+                kind="create_new",
+                label="Create new vault",
+                endpoint="/api/companion/vault/initialize",
+            ),
+            VaultSelectionRequiredAction(
+                kind="open_recent",
+                label="Open recent vault",
+                endpoint="/api/companion/vault/select",
+            ),
+        ],
+        requested_note_path=requested_note_path,
+        trace_id=trace_id,
+    )
+
+
 def _vault_settings_response(context: VaultContext) -> VaultSettingsResponse:
     service = SettingsService()
     resolution = service.resolve(context)
@@ -437,12 +732,152 @@ def _vault_settings_response(context: VaultContext) -> VaultSettingsResponse:
     )
 
 
-def _active_companion_vault_root() -> Path:
+class NoVaultBoundError(RuntimeError):
+    """Raised when no vault is selected.
+
+    Distinct from :class:`VaultRootMisconfiguredError` (a *set-but-missing*
+    vault root, #1757). Per the Option-2 decision (2026-06-20, #2309) a
+    configured ``VAULT_ROOT`` is no longer silently adopted as the active
+    vault: when nothing is selected the companion boundary routes to the
+    no-vault picker instead of reading the configured root or defaulting to
+    ``./vault`` (#2006 / no-vault idle-boot invariant). The configured-but-
+    unselected root (if any) is carried on ``configured_path`` so the picker
+    can offer it as a one-click open rather than reading it.
+    """
+
+    def __init__(self, message: str, *, configured_path: Path | None = None) -> None:
+        super().__init__(message)
+        self.configured_path = configured_path
+
+
+class VaultUninitializedError(RuntimeError):
+    """Raised when a write boundary resolves a selected-but-uninitialized vault.
+
+    Distinct from :class:`NoVaultBoundError` (genuinely unselected — ``none`` /
+    ``missing`` / ``invalid``). A selected vault that is readable but not yet
+    initialized (#2309) must not be written to (Codex #2325 P1), and the picker/
+    init path needs to name that residual state ``uninitialized`` rather than
+    collapsing it into ``no_vault_bound`` (#2336). The selected directory is
+    carried on ``selected_path`` so the response can offer initialization.
+    """
+
+    def __init__(self, message: str, *, selected_path: Path | None = None) -> None:
+        super().__init__(message)
+        self.selected_path = selected_path
+
+
+# Vault statuses whose selected directory is an existing, readable vault root.
+# Reads work for a *selected* vault even before it is fully initialized
+# (Design-Handoff settings present); writes/permissions still require the
+# ``selected`` status via :meth:`VaultManager.permissions_for_context`. A
+# ``none`` / ``missing`` / ``invalid`` context has no readable selected
+# directory and routes to the picker.
+_READABLE_SELECTED_STATUSES: frozenset[str] = frozenset({"selected", "uninitialized"})
+
+
+def _active_companion_vault_root(*, require_initialized: bool = False) -> Path:
     manager = get_vault_manager()
     context = _companion_vault_context_with_lazy_last_active(manager)
-    if context.status == "selected" and context.active_vault_path:
+    # Writes require a fully-initialized vault (status ``selected``); reads also
+    # accept a selected-but-``uninitialized`` directory (#2309). An uninitialized
+    # vault is readable but never writable (Codex #2325 P1): the human must
+    # initialize it before a write boundary will resolve its root.
+    allowed = frozenset({"selected"}) if require_initialized else _READABLE_SELECTED_STATUSES
+    if context.status in allowed and context.active_vault_path:
         return Path(context.active_vault_path).expanduser()
-    return resolve_vault_root()
+    # A write boundary on a selected-but-``uninitialized`` vault is blocked, but
+    # the residual state is distinct from a genuinely unselected context: name it
+    # ``uninitialized`` so the picker/init path can offer initialization rather
+    # than collapsing it into ``no_vault_bound`` (#2336). The selected directory
+    # is carried so the response can surface it.
+    if (
+        require_initialized
+        and context.status == "uninitialized"
+        and context.active_vault_path
+    ):
+        raise VaultUninitializedError(
+            "the selected vault is not initialized",
+            selected_path=Path(context.active_vault_path).expanduser(),
+        )
+    # No vault is selected. Per the no-vault idle-boot invariant (#2005/#2006)
+    # and the Option-2 decision (2026-06-20, #2309), the configured VAULT_ROOT
+    # is NOT silently read as the active vault — selection is the only source
+    # of truth. A set-but-missing VAULT_ROOT still surfaces as
+    # VaultRootMisconfiguredError; a set-and-present root is offered to the
+    # picker as a one-click open (``configured_path``) but never read until the
+    # human selects it.
+    configured = resolve_optional_vault_root()  # raises on set-but-missing
+    raise NoVaultBoundError("no vault is selected", configured_path=configured)
+
+
+def _active_companion_vault_root_or_picker(
+    *,
+    requested_note_path: str | None = None,
+    trace_id: str | None = None,
+    require_initialized: bool = False,
+) -> Path | VaultSelectionRequiredResponse:
+    """Resolve the active vault root, or the picker state when none is bound.
+
+    Shared no-vault routing for the companion boundaries: a set-but-missing
+    ``VAULT_ROOT`` yields the ``vault_root_misconfigured`` picker state and an
+    unset / no-vault selection yields the ``no_vault_bound`` picker state. Both
+    return 200, never a 500 and never a silent ``./vault`` default.
+
+    ``require_initialized=True`` (write boundaries) additionally routes a
+    selected-but-``uninitialized`` vault to the picker, so a write never lands
+    on a vault that has not been initialized (Codex #2325 P1). That blocked write
+    yields the ``uninitialized`` picker state, distinct from ``no_vault_bound``,
+    so the picker/init path can offer initialization (#2336).
+    """
+    try:
+        return _active_companion_vault_root(require_initialized=require_initialized)
+    except VaultRootMisconfiguredError as exc:
+        return _vault_selection_required_response(
+            exc,
+            requested_note_path=requested_note_path,
+            trace_id=trace_id,
+        )
+    except VaultUninitializedError as exc:
+        return _uninitialized_selection_required_response(
+            selected_vault_path=exc.selected_path,
+            requested_note_path=requested_note_path,
+            trace_id=trace_id,
+        )
+    except NoVaultBoundError as exc:
+        return _no_vault_selection_required_response(
+            requested_note_path=requested_note_path,
+            trace_id=trace_id,
+            configured_vault_root=exc.configured_path,
+        )
+
+
+@router.post(
+    "/questions/register",
+    response_model=QuestionRegistrationResponse | VaultSelectionRequiredResponse,
+    dependencies=[Depends(require_loopback_or_api_key)],
+)
+def register_companion_question(
+    req: QuestionRegistrationRequest,
+) -> QuestionRegistrationResponse | VaultSelectionRequiredResponse:
+    """Register text the owner explicitly supplied; no proposal parse is involved."""
+    vault_root = _active_companion_vault_root_or_picker(require_initialized=True)
+    if isinstance(vault_root, VaultSelectionRequiredResponse):
+        return vault_root
+    try:
+        note, receipt = register_question_explicitly(
+            text=req.text, scope=req.scope, vault_root=vault_root
+        )
+    except WritesBlockedError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail={"error": "writeguard_blocked", "state": "blocked", "message": str(exc)},
+        ) from exc
+    return QuestionRegistrationResponse(
+        question_id=note["question_id"],
+        status="open",
+        registered_via="explicit",
+        receipt_locator=str(receipt.locator),
+    )
 
 
 def _companion_vault_context_with_lazy_last_active(manager: Any) -> VaultContext:
@@ -453,24 +888,300 @@ def _companion_vault_context_with_lazy_last_active(manager: Any) -> VaultContext
     return context
 
 
-@router.get("/vault/context", response_model=VaultContextResponse)
-def read_companion_vault_context() -> VaultContextResponse:
+@router.get(
+    "/vault/context",
+    response_model=VaultContextResponse | VaultSelectionRequiredResponse,
+)
+def read_companion_vault_context() -> VaultContextResponse | VaultSelectionRequiredResponse:
     manager = get_vault_manager()
     context = manager.context
     if context.status == "none":
         context = manager.load_last_active()
     if context.status == "none":
+        # No selected vault and none restored from last-active. Distinguish a
+        # set-but-missing VAULT_ROOT (#1757) from the unset / no-vault case
+        # (#2006): both return the vault_selection_required picker state (200,
+        # never a 500 or a silent ./vault default), with known_vaults surfaced.
         try:
-            resolve_vault_root()
+            root = resolve_optional_vault_root()
         except VaultRootMisconfiguredError as exc:
-            context = _vault_selection_required_context(exc)
+            return _vault_selection_required_response(exc)
+        if root is None:
+            return _no_vault_selection_required_response()
     return _vault_context_response(context)
 
 
-@router.post("/vault/select", response_model=VaultContextResponse)
+@router.post(
+    "/vault/select",
+    response_model=VaultContextResponse,
+    dependencies=[Depends(require_loopback_or_api_key)],
+)
 def select_companion_vault(req: VaultSelectRequest) -> VaultContextResponse:
     context = get_vault_manager().select_vault(Path(req.path), remember=req.remember)
     return _vault_context_response(context)
+
+
+# --- Visual folder browser (#2565) ------------------------------------------
+#
+# Path-safety model (single-actor / trusted-LAN per project posture, but the
+# endpoint must still be containment-safe, not an arbitrary-filesystem read):
+#
+#   1. Browsing is confined to a single configurable BASE ROOT
+#      (``VAULT_BROWSE_ROOT``, else the configured vault's PARENT, else the
+#      runtime vault-mount base, else the process home — see
+#      ``_resolve_browse_base``). The base is resolved to its realpath once.
+#   2. EVERY requested path is resolved to its realpath (``Path.resolve``, which
+#      collapses ``..`` and follows symlinks) and must be the base or a
+#      descendant of it. Anything else — ``..`` traversal, an absolute path
+#      outside the base, or a symlink whose target escapes the base — is
+#      rejected with 400, because the realpath comparison is done AFTER symlink
+#      resolution, so a symlink pointing outside the base fails containment.
+#   3. Only directories are ever listed, and only the IMMEDIATE children
+#      (folders only — never files). The number of entries is capped
+#      (``VAULT_BROWSE_MAX_ENTRIES``) so a huge directory cannot exhaust memory.
+#   4. The base itself is the floor: ``parent`` is ``None`` at the base, so the
+#      browser can never walk above the base.
+#
+# This is intentionally a read-only listing surface. It does not select,
+# initialize, or otherwise mutate anything — selection/initialization stay on
+# the existing ``vault.select`` / ``vault.initialize`` authority.
+
+
+def _parse_browse_max_entries() -> int:
+    raw = (os.getenv("VAULT_BROWSE_MAX_ENTRIES") or "").strip()
+    try:
+        value = int(raw) if raw else 1000
+    except ValueError:
+        return 1000
+    return value if value > 0 else 1000
+
+
+_BROWSE_MAX_ENTRIES = _parse_browse_max_entries()
+
+
+def _resolve_browse_base() -> Path:
+    """Resolve the base root the folder browser is confined to (#2565).
+
+    Resolution order, first that yields a usable directory:
+
+    1. ``VAULT_BROWSE_ROOT`` env override (explicit operator choice);
+    2. the configured vault's PARENT directory (so the human browses the folder
+       that holds their vault — e.g. the iCloud Obsidian container), resolved via
+       the optional resolver so a missing/unset root degrades rather than raises;
+    3. the filesystem root (``/``) as the default base, so a fresh install can
+       navigate to wherever the host vaults are mounted without the operator
+       preconfiguring a base (the base floor would otherwise dead-end first run).
+
+    Always returned as a realpath so the containment check compares like with
+    like. Never raises: a misconfigured/unset vault root falls through to ``/``.
+    """
+    override = (os.getenv("VAULT_BROWSE_ROOT") or "").strip()
+    if override:
+        candidate = Path(override).expanduser()
+        try:
+            return candidate.resolve()
+        except (OSError, RuntimeError):
+            # RuntimeError: a symlink loop in VAULT_BROWSE_ROOT itself; degrade
+            # to the unresolved path rather than 500 every browse request (this
+            # helper runs before the request-path guards and promises not to raise).
+            return candidate
+
+    try:
+        # Channel-aware (pass the active environment, like the other companion
+        # helpers): a channel-specific binding such as PKM_ENVIRONMENT=test +
+        # VAULT_ROOT_TEST must resolve the configured vault's parent as the base —
+        # otherwise it is ignored and the base falls through to '/', broadening
+        # the first picker screen to the whole tree (#2565 Codex P2).
+        configured = resolve_optional_vault_root(environment=active_environment())
+    except VaultRootMisconfiguredError:
+        configured = None
+    if configured is not None:
+        try:
+            parent = configured.expanduser().resolve().parent
+        except (OSError, RuntimeError):
+            parent = configured.expanduser().parent
+        if parent.is_dir():
+            return parent
+
+    # Fresh install / standard Compose posture (no VAULT_BROWSE_ROOT, no
+    # configured VAULT_ROOT): default to the filesystem root so the visual picker
+    # can navigate to wherever the host vaults are mounted (e.g. /Users,
+    # /Volumes, or a bind-mount path) WITHOUT the operator preconfiguring a base
+    # — otherwise the base floor (parent=None) dead-ends fresh installs. Safe
+    # here: the endpoint lists folder names only (never file content), is
+    # require_loopback_or_api_key-gated with the real client auth forwarded by
+    # the page-server proxy, and is single-user/trusted-LAN. Operators can still
+    # narrow the surface by setting VAULT_BROWSE_ROOT.
+    return Path("/").resolve()
+
+
+def _is_within_base(candidate: Path, base: Path) -> bool:
+    """True iff ``candidate`` is ``base`` or a descendant of it (realpaths)."""
+    if candidate == base:
+        return True
+    try:
+        candidate.relative_to(base)
+        return True
+    except ValueError:
+        return False
+
+
+def _resolve_browse_target(requested: str, base: Path) -> Path:
+    """Resolve a requested browse path to a contained realpath, or reject.
+
+    The requested path may be absolute or relative. It is resolved to its
+    realpath (collapsing ``..`` and following symlinks) and must be the base or a
+    descendant — otherwise a 400 is raised (containment failure). An empty
+    request resolves to the base itself.
+    """
+    text = (requested or "").strip()
+    if not text:
+        return base
+    # SECURITY (CodeQL py/path-injection — contained, by design): `text` is a
+    # user-supplied directory path, but it is used ONLY to list folder names
+    # (never to read file content), and it is hard-contained to `base`: it is
+    # realpath-resolved below (collapsing `..`, following symlinks) and then
+    # `_is_within_base` rejects anything that is not the base or a descendant —
+    # so `..` traversal, absolute-outside paths, and symlink escapes all raise
+    # 400. The endpoint is loopback/API-key gated, single-user/trusted-LAN.
+    # CodeQL does not recognise the `relative_to` containment as a sanitizer, so
+    # its alert on this line is a false positive (dismissed; see PR #2572).
+    raw = Path(text).expanduser()
+    if not raw.is_absolute():
+        raw = base / raw
+    try:
+        # Python 3.14's non-strict Path.resolve() no longer raises for a
+        # self-referential symlink. stat() still follows the link and reports
+        # ELOOP, giving this endpoint one version-independent loop signal
+        # before resolve() and the directory check could turn it into a 404.
+        raw.stat()
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise HTTPException(status_code=400, detail="invalid browse path") from exc
+    try:
+        resolved = raw.resolve()
+    except (OSError, RuntimeError) as exc:
+        # RuntimeError: Path.resolve() raises it (not OSError) on a symlink loop;
+        # a bad symlink in the requested path must be a 400, never a 500.
+        raise HTTPException(status_code=400, detail="invalid browse path") from exc
+    if not _is_within_base(resolved, base):
+        # Containment failure: ``..`` traversal, an absolute path outside the
+        # base, or a symlink whose realpath target escapes the base. Never list
+        # outside the base.
+        raise HTTPException(
+            status_code=400,
+            detail="requested path is outside the allowed browse root",
+        )
+    return resolved
+
+
+def _browse_breadcrumb(target: Path, base: Path) -> list[VaultBrowseBreadcrumbSegment]:
+    """Breadcrumb from the base (inclusive) down to ``target``, base-confined."""
+    segments: list[VaultBrowseBreadcrumbSegment] = [
+        VaultBrowseBreadcrumbSegment(name=base.name or str(base), path=str(base))
+    ]
+    if target == base:
+        return segments
+    try:
+        rel_parts = target.relative_to(base).parts
+    except ValueError:  # pragma: no cover - target is always contained here
+        return segments
+    current = base
+    for part in rel_parts:
+        current = current / part
+        segments.append(
+            VaultBrowseBreadcrumbSegment(name=part, path=str(current))
+        )
+    return segments
+
+
+@router.get(
+    "/vault/browse",
+    response_model=VaultBrowseResponse,
+    dependencies=[Depends(require_loopback_or_api_key)],
+)
+def browse_companion_vault_folder(
+    path: str = Query("", description="Directory to list (absolute or base-relative)"),
+) -> VaultBrowseResponse:
+    """Read-only folder listing for the visual vault folder browser (#2565).
+
+    Returns the resolved directory, a base-confined clickable breadcrumb, its
+    immediate SUBDIRECTORIES (folders only; each with a server-declared
+    ``is_vault`` flag), and the parent dir when still within the base. Browsing
+    is confined to the base root and every path is realpath-checked for
+    containment — see the path-safety model above. Vault detection reuses the
+    runtime's own ``is_vault_root`` marker (``settings/vault.md``), the same
+    marker ``vault.select`` validates, so the UI's "Open vs Initialize" verdict
+    matches what selecting the folder will actually do.
+    """
+    base = _resolve_browse_base()
+    target = _resolve_browse_target(path, base)
+
+    if not target.is_dir():
+        raise HTTPException(status_code=404, detail="not a directory")
+
+    entries: list[VaultBrowseEntry] = []
+    truncated = False
+    # Iterate lazily and enforce the cap DURING iteration: never materialize +
+    # sort the whole directory first, so a very large home/mounted folder can't
+    # blow up memory/latency (#2565). The bounded subset is sorted afterwards.
+    try:
+        for child in target.iterdir():
+            name = child.name
+            if name.startswith(_BROWSE_EXCLUDE_DIR_PREFIXES):
+                # Hidden / dunder folders (.obsidian, .git, __pycache__) are noise
+                # in a vault-picker context; skip them like the note browser does.
+                continue
+            # Re-check containment on the child's REALPATH before following it as a
+            # directory or probing its vault marker. child.is_dir() and
+            # is_vault_root() follow symlinks, so a symlinked child whose real
+            # target escapes the base must be skipped here too — otherwise the
+            # listing would expose an entry that direct navigation rejects with a
+            # 400, breaking the post-realpath containment contract (#2565).
+            try:
+                resolved_child = child.resolve()
+                if not resolved_child.is_dir():
+                    continue  # folders only — never list files
+            except (OSError, RuntimeError):
+                # RuntimeError: a symlink loop on this child — skip it rather
+                # than 500 the whole listing (base can default to '/').
+                continue
+            if not _is_within_base(resolved_child, base):
+                continue  # symlink/junction escaping the browse base
+            if len(entries) >= _BROWSE_MAX_ENTRIES:
+                truncated = True
+                break
+            try:
+                child_is_vault = is_vault_root(resolved_child)
+            except OSError:
+                child_is_vault = False
+            entries.append(
+                VaultBrowseEntry(name=name, path=str(child), is_vault=child_is_vault)
+            )
+    except OSError as exc:
+        raise HTTPException(status_code=400, detail=f"cannot list directory: {exc}") from exc
+    entries.sort(key=lambda entry: entry.name.lower())
+
+    parent: str | None = None
+    if target != base:
+        parent_path = target.parent
+        if _is_within_base(parent_path, base):
+            parent = str(parent_path)
+
+    try:
+        target_is_vault = is_vault_root(target)
+    except OSError:
+        target_is_vault = False
+
+    return VaultBrowseResponse(
+        path=str(target),
+        base=str(base),
+        is_vault=target_is_vault,
+        parent=parent,
+        breadcrumb=_browse_breadcrumb(target, base),
+        entries=entries,
+        truncated=truncated,
+    )
 
 
 @router.get("/now", response_model=list[dict])
@@ -483,18 +1194,46 @@ def read_companion_now() -> list[dict]:
     context = _companion_vault_context_with_lazy_last_active(get_vault_manager())
     if context.status == "selected" and context.active_vault_path:
         return collect_now_moments(context)
-    # Parity with `_active_companion_vault_root`: fall back to the configured VAULT_ROOT.
-    try:
-        root = resolve_vault_root()
-    except VaultRootMisconfiguredError:
-        return []
-    return collect_now_moments(VaultContext(status="selected", active_vault_path=str(root)))
+    return []
 
 
-@router.post("/vault/initialize", response_model=VaultInitializeResponse)
+@router.post(
+    "/vault/initialize",
+    response_model=VaultInitializeResponse,
+    dependencies=[Depends(require_loopback_or_api_key)],
+)
 def initialize_companion_vault(req: VaultInitializeRequest) -> VaultInitializeResponse:
+    target = Path(req.path)
+    # Personal-vault-write guard (#2518): initializing writes the settings
+    # scaffold INTO the chosen folder. When that folder is already populated
+    # (an existing personal Obsidian vault resolves to ``uninitialized`` and is
+    # a valid picker target), require an explicit, understood confirmation
+    # before the write. A brand-new/missing or empty target initializes
+    # friction-free (preserves #2312 AC1). This is a single-actor, in-band
+    # proportional guard — the human confirms their own write — not a
+    # governance/agent approval loop (#2475). Manager-direct callers (CLI,
+    # test-channel bootstrap) are deliberate operator actions and bypass this
+    # picker-facing gate.
+    if not req.confirm:
+        existing = existing_init_target_entries(target)
+        if existing:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "error": "vault_init_confirmation_required",
+                    "message": (
+                        f"This folder already contains {len(existing)} item(s). "
+                        "Initializing will add a settings/ scaffold to your "
+                        "existing vault. Confirm to initialize into it."
+                    ),
+                    "path": str(target),
+                    "existing_entry_count": len(existing),
+                    "existing_entries_sample": list(existing[:10]),
+                    "requires_confirmation": True,
+                },
+            )
     result = get_vault_manager().initialize_vault(
-        Path(req.path),
+        target,
         vault_name=req.vault_name,
         machine_role=req.machine_role,
         remember=req.remember,
@@ -543,7 +1282,7 @@ def update_companion_vault_setting(req: VaultSettingUpdateRequest) -> VaultSetti
     if blocked_reason:
         raise HTTPException(status_code=403, detail=blocked_reason)
     try:
-        updated = service.update_setting(context, req.key, req.value)
+        updated, _receipt = service.update_setting(context, req.key, req.value, surface="api", actor="human")
     except SettingsWriteError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     refreshed = manager.select_vault(Path(context.active_vault_path), remember=False)
@@ -577,13 +1316,67 @@ class VaultNoteListResponse(BaseModel):
     total_count: int
 
 
+# Commitments are surfaced from durable vault artefacts (slice 1, #2073), not from any
+# ephemeral AgentState. The surface is read/proposal-only: it carries an explicit
+# read-only marker and never triggers a commitment write or state transition.
+COMMITMENT_SURFACE_SOURCE = "vault.commitment_artefacts"
+
+
+class CommitmentSurfaceItem(BaseModel):
+    commitment_id: str
+    kind: str
+    state: str
+    summary: str | None = None
+    target_ref: str | None = None
+    source_goal: str | None = None
+    # Optional commitment-layer provenance (mirrors the durable record). Absent
+    # values stay ``None`` and render as an omitted line — never fabricated.
+    waiting_on: str | None = None
+    waiting_since: str | None = None
+    review_cadence: str | None = None
+    last_reviewed: str | None = None
+    # Server-computed relative form of ``last_reviewed`` (e.g. "3d ago"). The
+    # relative calc lives here, server-side, so the pure HTML render stays
+    # clockless. ``None`` when ``last_reviewed`` is absent or unparseable.
+    last_reviewed_relative: str | None = None
+
+
+class CommitmentSurfaceState(BaseModel):
+    """Read-only projection of active commitments (next_action / waiting / review_return).
+
+    Mirrors the read-only projection style of the other companion read models
+    (``WorkspaceOrientationGuards`` / ``WorkspaceOrientationMemory``): an explicit
+    ``read_only`` marker plus an ``authority_role`` of ``derived``. The surface degrades
+    honestly — if the durable read fails it reports ``degraded`` with a reason rather than
+    a confident empty list that would contradict the durable source (cross-task invariant
+    CI-2).
+    """
+
+    next: list[CommitmentSurfaceItem] = Field(default_factory=list)
+    waiting: list[CommitmentSurfaceItem] = Field(default_factory=list)
+    review_return: list[CommitmentSurfaceItem] = Field(default_factory=list)
+    read_only: bool = True
+    authority_role: str = "derived"
+    source: str = COMMITMENT_SURFACE_SOURCE
+    degraded: bool = False
+    degraded_reason: str | None = None
+    # Read-time freshness stamp for the whole surface (ISO-8601, UTC). Drives the
+    # "as of …" provenance footer. ``None`` on a degraded read (no confident
+    # freshness when the durable source could not be read).
+    as_of: str | None = None
+
+
 class RuntimeState(BaseModel):
     environment_label: str
     api_base_url_label: str
     trace_id: str
     vault_identity: VaultIdentityState
+    ingest: IngestBindingResponse
     reorient: dict[str, list[dict[str, str | bool]]] = Field(default_factory=dict)
-    resurface: dict[str, list[dict[str, str | list[str]]]] = Field(default_factory=dict)
+    resurface: dict[str, list[dict[str, str | list[str] | bool]] | int | bool] = Field(
+        default_factory=dict
+    )
+    commitments: CommitmentSurfaceState = Field(default_factory=CommitmentSurfaceState)
 
 
 class CanvasState(BaseModel):
@@ -615,6 +1408,12 @@ class SuggestionsState(BaseModel):
     pending_receipts: list[dict[str, str]] = Field(default_factory=list)
 
 
+class ReflectionOfferState(BaseModel):
+    label: str
+    action: Literal["journaling.reflection.begin"]
+    tap_required: Literal[True]
+
+
 class WorkspaceUpdateCapabilityState(BaseModel):
     available: bool
     state: str
@@ -639,6 +1438,20 @@ class WorkspaceStateResponse(BaseModel):
     panel: PanelState
     suggestions: SuggestionsState
     guards: GuardState
+    reflection_offer: ReflectionOfferState | None = None
+
+
+class ReflectionStartRequest(BaseModel):
+    note_path: str
+    for_date: datetime.date | None = None
+
+
+class ReflectionStartResponse(BaseModel):
+    state: Literal["started"] = "started"
+    note_path: str
+    session_id: str
+    session_log_path: str
+    opening_turn: str
 
 
 ORIENTATION_CONTRACT_VERSION = "workspace_orientation.v1"
@@ -778,6 +1591,21 @@ class WorkspaceOrientationMutationIntent(BaseModel):
     trace_id: str
 
 
+class WorkspaceOrientationRecentsAnchor(BaseModel):
+    """Server-declared most-recently-edited Find/recency projection.
+
+    Explicitly NOT a leave_point and NOT a continuity claim.  The UI renders
+    this as a labeled Find sub-affordance ("Open your most recent note") and
+    must omit it when the field is absent.  Declared by the runtime on the
+    orientation payload per WORKSPACE_ORIENTATION_CONTRACT.md §recents_anchor.
+    """
+
+    note_path: str
+    """Browser-safe runtime-relative note path for /workspace?note_path=..."""
+    display_label: str
+    """Display label derived from the note's first H1 or its filename stem."""
+
+
 class WorkspaceOrientationResponse(BaseModel):
     scope: WorkspaceOrientationScope
     meta: WorkspaceOrientationMeta
@@ -789,6 +1617,7 @@ class WorkspaceOrientationResponse(BaseModel):
     governance: WorkspaceOrientationGovernance
     guards: WorkspaceOrientationGuards
     mutation_intents: list[WorkspaceOrientationMutationIntent] = Field(default_factory=list)
+    recents_anchor: WorkspaceOrientationRecentsAnchor | None = None
 
 
 class WorkspaceBodyUpdateRequest(BaseModel):
@@ -820,6 +1649,14 @@ class VaultReceiptState(BaseModel):
     status: str
     timestamp: str
     state: str
+    # Receipts v2 display fields (#3363) — additive, optional. Declared by the
+    # projection (app/receipts/artifact_receipts.py) with documented fallbacks;
+    # without these declarations pydantic would silently drop the keys at
+    # model_validate and the vault-browser payload would never carry them.
+    display_verb: str | None = None
+    run_key: str | None = None
+    run_label: str | None = None
+    target_absolute: str | None = None
 
 
 class VaultAgentMemoryPostureItemState(BaseModel):
@@ -893,6 +1730,20 @@ class VaultBrowserPaginationState(BaseModel):
     has_previous: bool
 
 
+class VaultNestedRootState(BaseModel):
+    """A nested initialized vault root surfaced as a selectable boundary (#2313).
+
+    Nested vault roots appear in the parent browser as drill-in targets, NOT as
+    merged notes — their (possibly private) contents never surface through the
+    parent's note listing. ``note_path`` is the vault-relative folder path of the
+    child root; ``name`` is the folder name for display.
+    """
+
+    note_path: str
+    name: str
+    kind: Literal["nested_vault_root"] = "nested_vault_root"
+
+
 class VaultBrowserStateResponse(BaseModel):
     notes: list[VaultBrowserNoteState]
     query: str
@@ -903,6 +1754,9 @@ class VaultBrowserStateResponse(BaseModel):
     identity_available: bool
     active_filters: dict[str, list[str]] = Field(default_factory=dict)
     pagination: VaultBrowserPaginationState
+    # Nested initialized vault roots under the selected vault, surfaced as
+    # selectable boundaries (drill-in) and never merged into ``notes`` (#2313).
+    nested_vault_roots: list[VaultNestedRootState] = Field(default_factory=list)
 
 
 class VaultLinkIndexResponse(BaseModel):
@@ -1048,6 +1902,22 @@ def _vault_identity_state(vault_root: Path) -> VaultIdentityState:
             provenance="settings",
         )
 
+    # In the container the vault is bound at /app/vault, so neither VAULT_ROOT's
+    # basename nor the selected-context name (also derived from /app/vault)
+    # recovers the operator's real vault name — both collapse to the generic
+    # "vault". VAULT_HOST_ROOT carries the real host path (e.g. …/Niflheim),
+    # written by export_runtime_env.sh to survive that divergence (issue #2141),
+    # so prefer its basename before falling back to path-derived identity.
+    host_root_raw = os.getenv("VAULT_HOST_ROOT", "").strip()
+    if host_root_raw:
+        host_name = Path(host_root_raw).name
+        if host_name and host_name != "vault":
+            return VaultIdentityState(
+                vault_name=host_name,
+                channel=channel,
+                provenance="host_root",
+            )
+
     try:
         context = get_vault_manager().context
     except Exception:
@@ -1070,7 +1940,8 @@ def _vault_identity_state(vault_root: Path) -> VaultIdentityState:
                 provenance="selected",
             )
 
-    # No configured name: infer identity from the VAULT_ROOT path as before.
+    # No configured name and no host-root hint: infer identity from the
+    # VAULT_ROOT path as before.
     vault_root_raw = os.getenv("VAULT_ROOT", "").strip()
     vault_name = vault_root.name or str(vault_root)
     if not vault_root_raw:
@@ -1088,17 +1959,42 @@ def _vault_identity_state(vault_root: Path) -> VaultIdentityState:
     )
 
 
+def _ingest_binding_state(vault_root: Path) -> IngestBindingResponse:
+    """Report whether the watcher/worker are actually bound to ``vault_root``.
+
+    Never raises — a heartbeat read failure degrades to ``"unbound"`` rather
+    than breaking the workspace/capture response (#3119: making the gap
+    visible must not introduce a new outage of its own).
+    """
+
+    try:
+        status = ingest_binding_status(selected_vault_path=str(vault_root))
+    except Exception:
+        logger.warning("ingest binding status check failed", exc_info=True)
+        return IngestBindingResponse(
+            state="unbound",
+            bound=False,
+            detail="ingest binding status could not be determined",
+            watcher_vault_path=None,
+        )
+    return IngestBindingResponse(
+        state=status.state,
+        bound=status.is_bound,
+        detail=status.detail,
+        watcher_vault_path=status.watcher_vault_path,
+    )
+
+
 def _list_vault_notes(vault_root: Path, q: str = "") -> list[VaultNoteEntry]:
     if not vault_root.exists():
         return []
     q_lower = q.strip().lower()
     notes: list[VaultNoteEntry] = []
-    for path in vault_root.rglob("*.md"):
+    for path, rel in _iter_vault_note_files(vault_root):
         try:
-            parts = path.relative_to(vault_root).parts
+            parts = PurePosixPath(rel).parts
             if any(p.startswith(_BROWSE_EXCLUDE_DIR_PREFIXES) for p in parts):
                 continue
-            rel = path.relative_to(vault_root).as_posix()
             if q_lower and q_lower not in rel.lower():
                 body_preview = path.read_text(encoding="utf-8", errors="replace")
                 title = _extract_title(body_preview, fallback=path.stem)
@@ -1122,10 +2018,9 @@ def _list_vault_notes(vault_root: Path, q: str = "") -> list[VaultNoteEntry]:
 def list_vault_notes(
     q: str = Query("", description="Optional search filter by title or path"),
 ) -> VaultNoteListResponse | VaultSelectionRequiredResponse:
-    try:
-        vault_root = _active_companion_vault_root()
-    except VaultRootMisconfiguredError as exc:
-        return _vault_selection_required_response(exc)
+    vault_root = _active_companion_vault_root_or_picker()
+    if isinstance(vault_root, VaultSelectionRequiredResponse):
+        return vault_root
     notes = _list_vault_notes(vault_root, q=q)
     return VaultNoteListResponse(
         notes=notes,
@@ -1194,6 +2089,16 @@ def _find_workspace_note(vault_root: Path, safe_note_path: str) -> Path | None:
         )
     if not os.path.isfile(target_real):
         return None
+    # Nested-vault boundary (#2313): even on a direct read-by-path, a note owned
+    # by a deeper nested vault root must NOT be served through the parent-selected
+    # vault — otherwise a caller who knows/guesses a child-vault-relative path
+    # bypasses the enumeration prune and reads (or edits) a private child note.
+    # Resolve to not-found so the parent acts as if the child subtree does not
+    # exist (the confidentiality invariant; this also gates the read-then-write
+    # workspace path, not just listings).
+    selected_root = Path(root_real)
+    if nearest_enclosing_vault_root(Path(target_real), search_root=selected_root) != selected_root:
+        return None
     return Path(target_real)
 
 
@@ -1202,6 +2107,101 @@ def _vault_relative(path: Path, vault_root: Path) -> str | None:
         return path.relative_to(vault_root).as_posix()
     except ValueError:
         return None
+
+
+def _owning_vault_root(note_path: Path, *, selected_root: Path) -> Path | None:
+    """Resolve a note's owning vault = its nearest enclosing vault root (#2313).
+
+    The selected root is the floor of the search; a deeper nested vault root that
+    encloses the note owns it instead. Returns ``None`` when the note is not
+    contained within ``selected_root``. Thin wrapper over
+    ``app.vault.manager.nearest_enclosing_vault_root`` so the read surface owns a
+    single owning-vault identity seam.
+    """
+    return nearest_enclosing_vault_root(note_path, search_root=selected_root)
+
+
+def _iter_vault_note_files(vault_root: Path) -> "Iterator[tuple[Path, str]]":
+    """Yield ``(absolute_path, vault_relative_posix)`` for the SELECTED vault only.
+
+    Nested-vault boundary (#2313): the enumeration of a parent vault STOPS at any
+    nested initialized vault root strictly below ``vault_root``. A folder is a
+    vault root iff it carries the ``settings/vault.md`` marker
+    (``is_vault_root``); the selected ``vault_root`` itself carries the marker but
+    is never pruned (it is the floor). A private child vault's subtree is treated
+    as if it does not exist, so its notes never surface through the parent's read
+    surfaces (the primary confidentiality invariant).
+
+    Efficiency: this prunes during traversal with ``os.walk`` + in-place
+    ``dirs[:]`` pruning, so a pruned child-vault subtree is never descended into
+    (one ``stat`` per directory, no per-note ancestor rescan). This replaces a
+    full ``rglob('*.md')`` scan that ignored vault boundaries and would have
+    enumerated the entire tree before filtering.
+    """
+    root_str = str(vault_root)
+    for dirpath, dirnames, filenames in os.walk(root_str):
+        # Prune in place: do not descend into nested vault roots (deeper markers)
+        # or hidden/dot directories. Sorting keeps traversal deterministic.
+        kept: list[str] = []
+        for name in dirnames:
+            if name.startswith("."):
+                continue
+            child = Path(dirpath) / name
+            # Only DEEPER nested roots are boundaries; the selected root is the
+            # floor and is never itself a child dir encountered here.
+            if is_vault_root(child):
+                continue
+            kept.append(name)
+        dirnames[:] = sorted(kept)
+        for filename in sorted(filenames):
+            if not filename.endswith(".md"):
+                continue
+            candidate = Path(dirpath) / filename
+            # os.walk prunes nested-vault *directories*, but a .md *symlink* in the
+            # parent can point into a pruned child vault (or outside the selected
+            # vault) and read_text() would follow it — leaking the child note
+            # through the parent's enumeration even though the direct /workspace
+            # read now rejects the same real target. Gate symlinks on real-path
+            # ownership so only parent-owned notes are yielded (#2313). Non-symlink
+            # files are parent-owned by construction (child dirs already pruned).
+            if candidate.is_symlink():
+                try:
+                    real = candidate.resolve()
+                except OSError:
+                    continue
+                if nearest_enclosing_vault_root(real, search_root=vault_root) != vault_root.resolve():
+                    continue
+            safe_path = _vault_relative(candidate, vault_root)
+            if safe_path is None:
+                continue
+            yield candidate, safe_path
+
+
+def _iter_nested_vault_roots(vault_root: Path) -> "Iterator[str]":
+    """Yield vault-relative posix paths of nested vault roots directly bounding
+    the selected vault's enumeration (#2313).
+
+    These are the deeper initialized vault roots whose subtrees the parent
+    enumeration prunes. They are surfaced to the picker/browser as selectable
+    boundaries (drill-in targets), NOT merged into the parent's note listing.
+    Only the topmost nested root on each branch is reported — a vault nested
+    inside an already-pruned child is the child's concern, not the parent's.
+    """
+    root_str = str(vault_root)
+    for dirpath, dirnames, _filenames in os.walk(root_str):
+        kept: list[str] = []
+        for name in sorted(dirnames):
+            if name.startswith("."):
+                continue
+            child = Path(dirpath) / name
+            if is_vault_root(child):
+                safe_path = _vault_relative(child, vault_root)
+                if safe_path is not None:
+                    yield safe_path
+                # Do not descend past a nested boundary.
+                continue
+            kept.append(name)
+        dirnames[:] = kept
 
 
 def _active_canvas_session(safe_note_path: str, vault_root: Path) -> object | None:
@@ -1354,6 +2354,93 @@ def _workspace_update_capability(
     )
 
 
+def _relative_days_ago(iso_date: str | None, *, today: datetime.date) -> str | None:
+    """Render an ISO date as a short relative string (e.g. ``"3d ago"``).
+
+    Server-side so the pure HTML render stays clockless. Returns ``None`` when the
+    input is absent or unparseable — an unknown freshness is omitted, never guessed.
+    A future date (clock skew / typo) is clamped to ``"today"`` rather than shown
+    as a negative age.
+    """
+    if not iso_date:
+        return None
+    try:
+        parsed = datetime.date.fromisoformat(iso_date.strip())
+    except ValueError:
+        return None
+    days = (today - parsed).days
+    if days <= 0:
+        return "today"
+    if days == 1:
+        return "1d ago"
+    return f"{days}d ago"
+
+
+def _commitment_surface_item(
+    record: CommitmentRecord, *, today: datetime.date
+) -> CommitmentSurfaceItem:
+    return CommitmentSurfaceItem(
+        commitment_id=record.commitment_id,
+        kind=record.commitment_kind,
+        state=record.state,
+        summary=record.summary,
+        target_ref=record.target_ref,
+        source_goal=record.source_goal,
+        waiting_on=record.waiting_on,
+        waiting_since=record.waiting_since,
+        review_cadence=record.review_cadence,
+        last_reviewed=record.last_reviewed,
+        last_reviewed_relative=_relative_days_ago(record.last_reviewed, today=today),
+    )
+
+
+def _commitment_surface_state(vault_root: Path) -> CommitmentSurfaceState:
+    """Read-only commitment surface for the companion workspace state (#2074).
+
+    Reads exclusively from the durable vault artefacts (slice 1's ``load_commitments``),
+    never from ephemeral ``AgentState``, and projects active commitments through the
+    domain query ``query_next_and_waiting_commitments`` for next/waiting. The
+    ``review_return`` bucket is surfaced by commitment *kind* among still-active
+    (non-``done``) records, because ``review_return`` is a commitment kind rather than a
+    state in the query projection.
+
+    Degrades honestly: any failure to read the durable source returns a surface marked
+    ``degraded`` with a reason instead of a confident empty list (cross-task invariant
+    CI-2). Strictly read-only — no write or state transition is triggered here.
+    """
+    context = VaultContext(
+        status="selected",
+        active_vault_id=os.getenv("VAULT_ID") or None,
+        active_vault_name=vault_root.name,
+        active_vault_path=str(vault_root),
+    )
+    try:
+        records = load_commitments(vault_context=context)
+    except Exception as exc:  # durable read failed — degrade, never claim "no commitments"
+        logger.warning("commitment surface degraded: durable read failed: %s", exc)
+        return CommitmentSurfaceState(
+            degraded=True,
+            degraded_reason="durable_read_failed",
+        )
+
+    now = datetime.datetime.now(datetime.timezone.utc)
+    today = now.date()
+    projection = query_next_and_waiting_commitments(records)
+    review_return = [
+        record
+        for record in records
+        if record.commitment_kind == "review_return" and record.state != "done"
+    ]
+    return CommitmentSurfaceState(
+        next=[_commitment_surface_item(r, today=today) for r in projection.next_items],
+        waiting=[_commitment_surface_item(r, today=today) for r in projection.waiting_items],
+        review_return=[_commitment_surface_item(r, today=today) for r in review_return],
+        # Read-time freshness for the "as of …" footer. Stamped only on a healthy
+        # read; a degraded read returns above with as_of left None.
+        as_of=now.isoformat(timespec="seconds"),
+    )
+
+
 def _reorient_state(signals: OrientationSignals | None = None) -> dict[str, list[dict[str, str | bool]]]:
     def item(
         label: str,
@@ -1420,13 +2507,15 @@ def _reorient_state(signals: OrientationSignals | None = None) -> dict[str, list
     }
 
 
-def _resurface_state(safe_note_path: str, signals: OrientationSignals | None = None) -> dict[str, list[dict[str, str | list[str]]]]:
+def _resurface_state(
+    safe_note_path: str, signals: OrientationSignals | None = None
+) -> dict[str, list[dict[str, str | list[str] | bool]] | int | bool]:
     evaluation = evaluate_resurfacing_candidates(signals=signals)
-    candidates: list[dict[str, str | list[str]]] = []
+    candidates: list[dict[str, str | list[str] | bool]] = []
     for candidate in evaluation.candidates:
-        signals = candidate.why_now.signals
+        candidate_signals = candidate.why_now.signals
         source_link = _safe_resurface_source_link(candidate.candidate_id)
-        signal_labels = [f"{signal.name}={signal.value}" for signal in signals]
+        signal_labels = [f"{signal.name}={signal.value}" for signal in candidate_signals]
         candidates.append(
             {
                 "candidate_id": candidate.candidate_id,
@@ -1437,9 +2526,14 @@ def _resurface_state(safe_note_path: str, signals: OrientationSignals | None = N
                 ),
                 "source_link": source_link,
                 "signal_labels": signal_labels,
+                "pinned": candidate.pinned,
             }
         )
-    return {"candidates": candidates}
+    return {
+        "candidates": candidates,
+        "scarce_count": evaluation.scarce_count,
+        "more_held_back": evaluation.more_held_back,
+    }
 
 
 def _safe_resurface_source_link(candidate_id: str) -> str:
@@ -1474,16 +2568,40 @@ def _memory_review_decision_store() -> ReviewDecisionStore:
 
 
 def _memory_review_vault_context() -> VaultContext:
-    context = get_vault_manager().context
+    context = _companion_vault_context_with_lazy_last_active(get_vault_manager())
     if context.active_vault_id or context.active_vault_path:
         return context
-    vault_root = resolve_vault_root()
-    return VaultContext(
-        status="selected",
-        active_vault_id=os.getenv("VAULT_ID") or None,
-        active_vault_name=vault_root.name,
-        active_vault_path=str(vault_root),
-    )
+    try:
+        resolve_optional_vault_root(environment=active_environment())
+    except VaultRootMisconfiguredError as exc:
+        return VaultContext(
+            status="missing",
+            active_vault_path=str(exc.configured_path),
+            validation_error=str(exc),
+        )
+    return VaultContext(status="none")
+
+
+def _memory_review_selection_required_response(
+    context: VaultContext,
+) -> VaultSelectionRequiredResponse | None:
+    if context.status == "selected" and (
+        context.active_vault_id or context.active_vault_path
+    ):
+        return None
+    if context.status == "missing" and context.active_vault_path:
+        return _vault_selection_required_response(
+            VaultRootMisconfiguredError("VAULT_ROOT", Path(context.active_vault_path))
+        )
+    if context.active_vault_path:
+        return _no_vault_selection_required_response(
+            configured_vault_root=Path(context.active_vault_path),
+        )
+    try:
+        configured = resolve_optional_vault_root(environment=active_environment())
+    except VaultRootMisconfiguredError as exc:
+        return _vault_selection_required_response(exc)
+    return _no_vault_selection_required_response(configured_vault_root=configured)
 
 
 def _memory_review_channel() -> str:
@@ -1516,11 +2634,12 @@ def _orientation_leave_point(
     *,
     frame_label: str | None,
     identity: VaultIdentityState,
+    vault_root: Path,
 ) -> WorkspaceOrientationLeavePoint:
     projection = latest_leave_point_projection(
         vault_id=identity.vault_name,
         channel=identity.channel,
-        vault_root=_active_companion_vault_root(),
+        vault_root=vault_root,
         derived_label=frame_label,
         derived_at=_orientation_iso(signals.ingestion.last_run_at),
     )
@@ -1720,8 +2839,110 @@ def _orientation_governance_summary() -> WorkspaceOrientationGovernance:
     )
 
 
-def _orientation_identity() -> VaultIdentityState:
-    return _vault_identity_state(_active_companion_vault_root())
+_UUID_RE = re.compile(
+    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+    re.IGNORECASE,
+)
+
+
+def _orientation_recents_anchor(vault_root: Path) -> WorkspaceOrientationRecentsAnchor | None:
+    """Return the server-declared most-recently-edited Find/recency projection.
+
+    Scans vault_root recursively for .md files and picks the one with the
+    greatest mtime.  Deterministic tiebreak: path sort (ascending) when
+    multiple notes share the same mtime, so the lexicographically first path
+    wins.  Returns None when the vault is empty or unreadable.
+
+    This is a Find/recency projection only — NOT a leave_point and NOT a
+    continuity claim.  The display_label is derived from the note's first H1
+    heading or its filename stem.
+
+    Human-notes only: files under the system directory (VAULT_SYSTEM_DIR_REL,
+    which contains companion notes and other machine-generated artefacts) are
+    excluded.  Files under the Design-Handoff ``settings/`` directory
+    (``vault.md``, ``local.md`` and the rest of the scaffold) are excluded for
+    the same reason — they are machine configuration, never human notes. Since
+    the orientation entry projection now only runs for an *initialized* vault
+    (#2653), which always carries that scaffold, surfacing a settings file as
+    "your most recent note" would otherwise be a real production mis-projection.
+    The vault layout note (``vault.layout.md``, #3120/#3133) is excluded by its
+    reserved name too: it is machine configuration authored under the system
+    folder on init, so it must never surface as a human note even when the
+    resolved system-dir boundary and the note's on-disk folder disagree (e.g. a
+    ``VAULT_SYSTEM_DIR_REL`` override that points elsewhere than the packaged
+    default system folder). Excluding by name keeps this a security-boundary
+    guard, not a folder-alignment assumption (#3134).
+    Notes whose only available label is a bare UUID stem (no H1 heading) are also
+    excluded — a UUID is an internal identity marker, not a human-meaningful
+    label.
+    """
+    system_dir_rel = resolve_vault_system_dir_rel_or_default(vault_root)
+    try:
+        vault_root_resolved = vault_root.resolve(strict=True)
+    except Exception:
+        return None
+    system_dir_abs = vault_root / system_dir_rel
+    system_dir_resolved = (vault_root / system_dir_rel).resolve(strict=False)
+    # The committed Design-Handoff settings scaffold is machine config, not a
+    # human note (mirrors the system-dir exclusion above).
+    settings_dir_abs = vault_root / SETTINGS_DIR_NAME
+    settings_dir_resolved = settings_dir_abs.resolve(strict=False)
+
+    def _is_relative_to(path: Path, parent: Path) -> bool:
+        try:
+            path.relative_to(parent)
+            return True
+        except ValueError:
+            return False
+
+    candidates: list[tuple[float, str, Path, Path]] = []
+    try:
+        for path, _safe in _iter_vault_note_files(vault_root):
+            try:
+                if not path.is_file():
+                    continue
+                # The vault layout note is machine config, never a human note.
+                # Exclude it by its reserved name so the resolved-system-dir
+                # boundary and the note's actual on-disk folder need not agree
+                # (#3134).
+                if path.name == LAYOUT_NOTE_NAME:
+                    continue
+                if _is_relative_to(path, system_dir_abs):
+                    continue
+                if _is_relative_to(path, settings_dir_abs):
+                    continue
+                resolved_path = path.resolve(strict=True)
+                if not _is_relative_to(resolved_path, vault_root_resolved):
+                    continue
+                if _is_relative_to(resolved_path, system_dir_resolved):
+                    continue
+                if _is_relative_to(resolved_path, settings_dir_resolved):
+                    continue
+                candidates.append((resolved_path.stat().st_mtime, str(path), path, resolved_path))
+            except Exception:
+                continue
+    except Exception:
+        return None
+    if not candidates:
+        return None
+
+    # Deterministic order: newest first; for equal mtime, path sort wins.
+    for _, _, path, resolved_path in sorted(candidates, key=lambda item: (-item[0], item[1])):
+        try:
+            body = resolved_path.read_text(encoding="utf-8", errors="replace")
+            label = _extract_title(body, fallback=path.stem)
+        except Exception:
+            continue
+        # Skip labels that are bare UUIDs and continue to the next valid human note.
+        if _UUID_RE.match(label):
+            continue
+        note_path = str(path.relative_to(vault_root))
+        return WorkspaceOrientationRecentsAnchor(note_path=note_path, display_label=label)
+    return None
+
+
+def _orientation_identity(vault_root: Path) -> VaultIdentityState:
+    return _vault_identity_state(vault_root)
 
 
 def _orientation_error(trace_id: str, message: str) -> HTTPException:
@@ -1950,11 +3171,8 @@ def _select_vault_notes(
     # materializing the full sorted collection in memory.
     selected_heap: list[tuple[str, VaultBrowserNoteState]] = []
     previous_cursor_heap: list[str] = []
-    for candidate in vault_root.rglob("*.md"):
+    for candidate, safe_path in _iter_vault_note_files(vault_root):
         if not candidate.is_file():
-            continue
-        safe_path = _vault_relative(candidate, vault_root)
-        if safe_path is None:
             continue
         if _is_hidden_browser_path(safe_path):
             continue
@@ -2184,11 +3402,10 @@ def _collect_relation_notes(vault_root: Path) -> list[dict[str, object]]:
     notes: list[dict[str, object]] = []
     if not vault_root.exists():
         return notes
-    for candidate in vault_root.rglob("*.md"):
+    for candidate, safe_path in _iter_vault_note_files(vault_root):
         if not candidate.is_file():
             continue
-        safe_path = _vault_relative(candidate, vault_root)
-        if safe_path is None or _is_hidden_browser_path(safe_path):
+        if _is_hidden_browser_path(safe_path):
             continue
         try:
             body = candidate.read_text(encoding="utf-8")
@@ -2542,7 +3759,46 @@ def _compose_note_with_preserved_frontmatter(*, original_content: str, new_body:
     return new_body if new_body.endswith("\n") else f"{new_body}\n"
 
 
-@router.get("/vault-browser", response_model=VaultBrowserStateResponse)
+def _write_rewritten_note_or_409(
+    note_path: Path,
+    content: str,
+    *,
+    vault_root: Path,
+    expected_version: str,
+) -> None:
+    try:
+        write_note_from_absolute(
+            note_path,
+            content,
+            vault_root=vault_root,
+            expected_version=expected_version,
+        )
+    except KnowledgeWriteConflict as exc:
+        receipt = exc.receipt
+        if receipt is not None and receipt.outcome == "conflict_staged":
+            detail: dict[str, str] = {
+                "error": "write_conflict_staged",
+                "state": "conflict_staged",
+                "message": (
+                    "The note changed before this edit committed; "
+                    "the proposal was preserved separately."
+                ),
+            }
+            if receipt.conflict_artifact is not None:
+                detail["conflict_artifact"] = receipt.conflict_artifact
+        else:
+            detail = {
+                "error": "write_conflict",
+                "state": "failure",
+                "message": str(exc),
+            }
+        raise HTTPException(status_code=409, detail=detail) from exc
+
+
+@router.get(
+    "/vault-browser",
+    response_model=VaultBrowserStateResponse | VaultSelectionRequiredResponse,
+)
 def read_companion_vault_browser(
     q: str = Query("", description="Case-insensitive path/title filter"),
     limit: int = Query(250, ge=1, le=1000),
@@ -2558,7 +3814,9 @@ def read_companion_vault_browser(
     # identity, and explicit empty / error / identity-unavailable states.
     # Hidden / dot-prefixed folders are excluded.
     # Metadata filters (kind, zone, review_state, trust) added in #1254.
-    vault_root = _active_companion_vault_root()
+    vault_root = _active_companion_vault_root_or_picker()
+    if isinstance(vault_root, VaultSelectionRequiredResponse):
+        return vault_root
     effective_limit = min(limit, _safe_vault_browse_max_notes())
     active_filters: dict[str, list[str]] = {}
     if kind:
@@ -2590,6 +3848,18 @@ def read_companion_vault_browser(
     identity_available = (
         bool(identity.vault_name.strip()) and identity.channel in {"dev", "test", "prod"}
     )
+    # Surface nested vault roots as selectable boundaries (drill-in), never as
+    # merged notes (#2313). Skip any under hidden/dot folders for parity with
+    # the note enumeration's hidden-path exclusion.
+    nested_roots = [
+        VaultNestedRootState(
+            note_path=child_path,
+            name=PurePosixPath(child_path).name,
+        )
+        for child_path in _iter_nested_vault_roots(vault_root)
+        if not _is_hidden_browser_path(child_path + "/_")
+    ]
+    nested_roots.sort(key=lambda root: root.note_path)
     return VaultBrowserStateResponse(
         notes=selected,
         query=q,
@@ -2600,6 +3870,7 @@ def read_companion_vault_browser(
         identity_available=identity_available,
         active_filters=active_filters,
         pagination=pagination,
+        nested_vault_roots=nested_roots,
     )
 
 
@@ -2621,11 +3892,10 @@ def _collect_vault_note_paths(vault_root: Path, *, limit: int) -> tuple[list[str
     """
     paths: list[str] = []
     truncated = False
-    for candidate in vault_root.rglob("*.md"):
+    for candidate, safe_path in _iter_vault_note_files(vault_root):
         if not candidate.is_file():
             continue
-        safe_path = _vault_relative(candidate, vault_root)
-        if safe_path is None or _is_hidden_browser_path(safe_path):
+        if _is_hidden_browser_path(safe_path):
             continue
         paths.append(safe_path)
         if len(paths) >= limit:
@@ -2635,13 +3905,18 @@ def _collect_vault_note_paths(vault_root: Path, *, limit: int) -> tuple[list[str
     return paths, truncated
 
 
-@router.get("/vault-link-index", response_model=VaultLinkIndexResponse)
-def read_companion_vault_link_index() -> VaultLinkIndexResponse:
+@router.get(
+    "/vault-link-index",
+    response_model=VaultLinkIndexResponse | VaultSelectionRequiredResponse,
+)
+def read_companion_vault_link_index() -> VaultLinkIndexResponse | VaultSelectionRequiredResponse:
     # #1431 — complete read-only note-path listing so the Companion UI can seed
     # VaultLinkResolver and resolve vault-internal wikilinks end-to-end. Mirrors
     # the vault browser's read-only posture (no mutation, no write path); the UI
     # must not read the filesystem directly (UI_RUNTIME_BOUNDARIES).
-    vault_root = _active_companion_vault_root()
+    vault_root = _active_companion_vault_root_or_picker()
+    if isinstance(vault_root, VaultSelectionRequiredResponse):
+        return vault_root
     note_paths, truncated = _collect_vault_note_paths(
         vault_root, limit=_safe_vault_link_index_max()
     )
@@ -2659,7 +3934,10 @@ def read_companion_vault_link_index() -> VaultLinkIndexResponse:
     )
 
 
-@router.get("/vault-related", response_model=VaultRelatedResponse)
+@router.get(
+    "/vault-related",
+    response_model=VaultRelatedResponse | VaultSelectionRequiredResponse,
+)
 def read_companion_vault_related(
     note_path: str | None = Query(
         default=None,
@@ -2670,7 +3948,7 @@ def read_companion_vault_related(
         description="Artifact UUID to use as the Find scope.",
     ),
     limit: int = Query(10, ge=1, le=50),
-) -> VaultRelatedResponse:
+) -> VaultRelatedResponse | VaultSelectionRequiredResponse:
     """Return deterministic, read-only related artifacts for one vault artifact.
 
     This intentionally does not reuse ``/search`` because that route is text /
@@ -2691,7 +3969,11 @@ def read_companion_vault_related(
         else None
     )
     safe_artifact_uuid = artifact_uuid.strip() if artifact_uuid else None
-    vault_root = _active_companion_vault_root()
+    vault_root = _active_companion_vault_root_or_picker(
+        requested_note_path=safe_note_path,
+    )
+    if isinstance(vault_root, VaultSelectionRequiredResponse):
+        return vault_root
     notes = _collect_relation_notes(vault_root)
     target = _resolve_related_scope(
         notes,
@@ -2719,18 +4001,20 @@ def read_companion_vault_related(
 
 @router.post(
     "/vault-browser/actions/queue-review",
-    response_model=VaultBrowserQueueReviewResponse,
+    response_model=VaultBrowserQueueReviewResponse | VaultSelectionRequiredResponse,
 )
 def queue_vault_browser_review(
     req: VaultBrowserQueueReviewRequest,
-) -> VaultBrowserQueueReviewResponse:
+) -> VaultBrowserQueueReviewResponse | VaultSelectionRequiredResponse:
     safe_note_path = (
         _validate_workspace_markdown_note_path(req.note_path)
         if req.note_path is not None
         else None
     )
     safe_artifact_uuid = req.artifact_uuid.strip() if req.artifact_uuid else None
-    vault_root = _active_companion_vault_root()
+    vault_root = _active_companion_vault_root_or_picker(requested_note_path=safe_note_path)
+    if isinstance(vault_root, VaultSelectionRequiredResponse):
+        return vault_root
     target = _resolve_vault_action_scope(
         _collect_relation_notes(vault_root),
         note_path=safe_note_path,
@@ -2763,14 +4047,106 @@ def queue_vault_browser_review(
     )
 
 
-@router.get("/orientation", response_model=WorkspaceOrientationResponse)
-def read_companion_orientation() -> WorkspaceOrientationResponse:
+@router.post("/briefing/first-contact")
+def trigger_first_contact_briefing() -> dict[str, object]:
+    """Run the derived day-start fallback without widening orientation reads."""
+
+    from app.briefing.trigger import first_contact_briefing
+
+    context = _companion_vault_context_with_lazy_last_active(get_vault_manager())
+    if context.status != "selected" or not context.active_vault_path:
+        return {
+            "triggered": False,
+            "reason": "vault_not_selected",
+            "briefing": read_today_briefing(),
+        }
+    result = first_contact_briefing(vault_context=context)
+    return {
+        "triggered": result.triggered,
+        "reason": result.reason,
+        "date": result.briefing_date.isoformat(),
+        "briefing": read_today_briefing(),
+    }
+
+
+@router.get("/briefing/today")
+def read_today_briefing() -> dict[str, object]:
+    """Return the read-only day-start projection and honest listen availability."""
+
+    from app.briefing.config import BRIEFING_TIMEZONE
+    from app.briefing.surface import collect_day_start_briefing
+
+    today = datetime.datetime.now(ZoneInfo(BRIEFING_TIMEZONE)).date()
+    context = _companion_vault_context_with_lazy_last_active(get_vault_manager())
+    if context.status != "selected" or not context.active_vault_path:
+        projection: dict[str, object] = {
+            "state": "pending",
+            "date": today.isoformat(),
+            "preview": "",
+            "degraded_sections": [],
+            "sections": [],
+            "read_only": True,
+            "reason": "vault_not_selected",
+        }
+    else:
+        projection = dict(
+            collect_day_start_briefing(vault_context=context, for_date=today)
+        )
+
+    try:
+        config = load_tts_config()
+        status = tts_runtime_status(config)
+        providers = status.get("providers", {})
+        provider_available = any(
+            bool(provider.get("available"))
+            for provider in providers.values()
+            if isinstance(provider, dict)
+        )
+        tts_available = bool(config.enabled and provider_available)
+    except Exception:
+        # Audio is additive. A status-probe failure must leave the text card usable.
+        tts_available = False
+    projection["tts_available"] = tts_available
+    projection["tts_unavailable_reason"] = (
+        None
+        if projection["tts_available"]
+        else "Local TTS provider/model unavailable."
+    )
+    return projection
+
+
+@router.get(
+    "/orientation",
+    response_model=WorkspaceOrientationResponse | VaultSelectionRequiredResponse,
+)
+def read_companion_orientation() -> WorkspaceOrientationResponse | VaultSelectionRequiredResponse:
     trace_id = uuid4().hex
     generated_at = datetime.datetime.now(datetime.timezone.utc)
     stale_after = generated_at + datetime.timedelta(seconds=ORIENTATION_STALE_AFTER_SECONDS)
 
     try:
-        identity = _orientation_identity()
+        # The orientation/entry projection applies the ``status == "selected"``
+        # selection gate (``require_initialized=True``), the same gate the write
+        # boundary uses. A configured ``VAULT_ROOT`` is never silently resolved as
+        # the active vault when nothing is *selected*: a ``none`` context yields
+        # the ``no_vault_bound`` picker and a selected-but-``uninitialized`` bare
+        # directory (``active_vault_id is null``) yields the ``uninitialized``
+        # picker — never a ``VAULT_ROOT``-derived orientation that the page maps to
+        # ``cold_start`` (the #2309 Option-2 split-brain on the entry path, #2653).
+        #
+        # This is narrower than read tolerance on the *content* surfaces: a
+        # selected-but-``uninitialized`` directory stays readable for the note read
+        # and vault-browser enumeration (#2312). Only the entry projection requires
+        # ``selected``, because ``SYSTEM_ENTRY_POINT_SPEC.md`` gates the
+        # ``cold_start`` state on a *bound/selected* vault — an unselected vault is
+        # the ``no_vault`` picker, not ``cold_start``.
+        vault_root = _active_companion_vault_root_or_picker(
+            trace_id=trace_id,
+            require_initialized=True,
+        )
+        if isinstance(vault_root, VaultSelectionRequiredResponse):
+            return vault_root
+        identity = _orientation_identity(vault_root)
         orientation_signals = get_orientation_signals()
     except HTTPException:
         raise
@@ -2793,6 +4169,7 @@ def read_companion_orientation() -> WorkspaceOrientationResponse:
             orientation_signals,
             frame_label=frame.explanation.leave_point,
             identity=identity,
+            vault_root=vault_root,
         )
         open_loops = _orientation_open_loops(frame.explanation.open_items)
         notable_changes = _orientation_notable_changes(
@@ -2844,6 +4221,8 @@ def read_companion_orientation() -> WorkspaceOrientationResponse:
             ),
         )
 
+    recents_anchor = _orientation_recents_anchor(vault_root)
+
     degraded = bool(degraded_reasons)
     return WorkspaceOrientationResponse(
         scope=WorkspaceOrientationScope(
@@ -2874,6 +4253,7 @@ def read_companion_orientation() -> WorkspaceOrientationResponse:
             ),
         ),
         mutation_intents=mutation_intents,
+        recents_anchor=recents_anchor,
     )
 
 
@@ -2968,14 +4348,12 @@ def read_companion_workspace(
 ) -> WorkspaceStateResponse | VaultSelectionRequiredResponse:
     trace_id = uuid4().hex
     safe_note_path = _validate_workspace_note_path(note_path)
-    try:
-        vault_root = _active_companion_vault_root()
-    except VaultRootMisconfiguredError as exc:
-        return _vault_selection_required_response(
-            exc,
-            requested_note_path=safe_note_path,
-            trace_id=trace_id,
-        )
+    vault_root = _active_companion_vault_root_or_picker(
+        requested_note_path=safe_note_path,
+        trace_id=trace_id,
+    )
+    if isinstance(vault_root, VaultSelectionRequiredResponse):
+        return vault_root
     artifact_path = _find_workspace_note(vault_root, safe_note_path)
     if artifact_path is None:
         raise HTTPException(
@@ -3004,6 +4382,24 @@ def read_companion_workspace(
         writeguard_status=writeguard_status,
     )
     orientation_signals = get_orientation_signals()
+    reflection_offer: ReflectionOfferState | None = None
+    settings_path = vault_root / SETTINGS_DIR_NAME
+    if settings_path.is_dir():
+        reflection_context = VaultContext(
+            status="selected",
+            active_vault_path=str(vault_root),
+            settings_path=str(settings_path),
+        )
+        try:
+            offer = build_evening_reflection_offer(
+                now=_reflection_now(),
+                settings=load_reflection_settings(reflection_context),
+            )
+        except (OSError, ValueError):
+            logger.warning("reflection offer settings unavailable", exc_info=True)
+        else:
+            if offer is not None:
+                reflection_offer = ReflectionOfferState.model_validate(offer.as_payload())
 
     content_hash = _content_hash(body)
     selectable_options: list[PanelSelectableOption] = []
@@ -3033,8 +4429,10 @@ def read_companion_workspace(
             api_base_url_label=_safe_api_label(),
             trace_id=trace_id,
             vault_identity=_vault_identity_state(vault_root),
+            ingest=_ingest_binding_state(vault_root),
             reorient=_reorient_state(signals=orientation_signals),
             resurface=_resurface_state(safe_note_path, signals=orientation_signals),
+            commitments=_commitment_surface_state(vault_root),
         ),
         canvas=_canvas_state(safe_note_path, vault_root, canvas_enabled),
         panel=_panel_state(identity.artifact_id, selectable_options=selectable_options),
@@ -3046,13 +4444,74 @@ def read_companion_workspace(
             degraded=not canvas_enabled or writeguard_status == "unknown",
             workspace_update=workspace_update,
         ),
+        reflection_offer=reflection_offer,
     )
 
 
-@router.post("/workspace/update", response_model=WorkspaceBodyUpdateResponse)
+@router.post(
+    "/journaling/reflection/start",
+    response_model=ReflectionStartResponse | VaultSelectionRequiredResponse,
+)
+def start_companion_reflection(
+    req: ReflectionStartRequest,
+) -> ReflectionStartResponse | VaultSelectionRequiredResponse:
+    """Start only from an explicit Companion action on the active note."""
+    safe_note_path = _validate_workspace_markdown_note_path(req.note_path)
+    vault_root = _active_companion_vault_root_or_picker(
+        requested_note_path=safe_note_path,
+        require_initialized=True,
+    )
+    if isinstance(vault_root, VaultSelectionRequiredResponse):
+        return vault_root
+    note_path = _find_workspace_note(vault_root, safe_note_path)
+    if note_path is None:
+        raise HTTPException(
+            status_code=404,
+            detail={
+                "error": "note_not_found",
+                "message": "No note exists for the requested reflection note_path",
+                "note_path": safe_note_path,
+            },
+        )
+    context = VaultContext(
+        status="selected",
+        active_vault_path=str(vault_root),
+        settings_path=str(vault_root / SETTINGS_DIR_NAME),
+    )
+    day_context = assemble_day_context(
+        vault_context=context,
+        for_date=req.for_date or _reflection_now().date(),
+    )
+    try:
+        conversation = ReflectionConversationService(vault_root=vault_root).start(
+            note_path=note_path,
+            day_context=day_context,
+        )
+    except LLMError as exc:
+        # Reflection is optional cognition; fail visibly and rely on the
+        # service's pre-artifact opening order to avoid an empty transcript.
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "error": "reflection_provider_unavailable",
+                "message": str(exc),
+            },
+        ) from exc
+    return ReflectionStartResponse(
+        note_path=safe_note_path,
+        session_id=conversation.session.session_id,
+        session_log_path=conversation.session.log_path.relative_to(vault_root).as_posix(),
+        opening_turn=conversation.opening_turn,
+    )
+
+
+@router.post(
+    "/workspace/update",
+    response_model=WorkspaceBodyUpdateResponse | VaultSelectionRequiredResponse,
+)
 def update_companion_workspace_note_body(
     req: WorkspaceBodyUpdateRequest,
-) -> WorkspaceBodyUpdateResponse:
+) -> WorkspaceBodyUpdateResponse | VaultSelectionRequiredResponse:
     safe_active_note_path = _validate_workspace_markdown_note_path(req.active_note_path)
     safe_target_note_path = _validate_workspace_markdown_note_path(req.target_note_path)
     if safe_active_note_path != safe_target_note_path:
@@ -3067,7 +4526,12 @@ def update_companion_workspace_note_body(
             },
         )
 
-    vault_root = _active_companion_vault_root()
+    vault_root = _active_companion_vault_root_or_picker(
+        requested_note_path=safe_active_note_path,
+        require_initialized=True,
+    )
+    if isinstance(vault_root, VaultSelectionRequiredResponse):
+        return vault_root
     note_path = _find_workspace_note(vault_root, safe_active_note_path)
     if note_path is None:
         raise HTTPException(
@@ -3119,7 +4583,7 @@ def update_companion_workspace_note_body(
             },
         ) from exc
 
-    original_content = note_path.read_text(encoding="utf-8")
+    original_content, expected_version = read_note_text_with_version(note_path)
     content_hash_before = _content_hash(original_content)
     if req.content_hash is not None and req.content_hash != content_hash_before:
         raise HTTPException(
@@ -3136,7 +4600,16 @@ def update_companion_workspace_note_body(
         original_content=original_content,
         new_body=req.new_body,
     )
-    write_note_from_absolute(note_path, new_content, vault_root=vault_root)
+    # Shared knowledge-write seam (#3450): the active-note path is REWRITTEN-
+    # classified, so it requires an expected_version. We already read
+    # ``original_content`` above for the content-hash freshness check, so its
+    # hash is the exact expected_version the filesystem seam recomputes.
+    _write_rewritten_note_or_409(
+        note_path,
+        new_content,
+        vault_root=vault_root,
+        expected_version=expected_version,
+    )
     updated_content = note_path.read_text(encoding="utf-8")
     content_hash_after = _content_hash(updated_content)
     return WorkspaceBodyUpdateResponse(
@@ -3160,8 +4633,11 @@ class BodyUpdateResponse(BaseModel):
     content_hash: str
 
 
-@router.post("/workspace/body", response_model=BodyUpdateResponse)
-def update_workspace_body(req: BodyUpdateRequest) -> BodyUpdateResponse:
+@router.post(
+    "/workspace/body",
+    response_model=BodyUpdateResponse | VaultSelectionRequiredResponse,
+)
+def update_workspace_body(req: BodyUpdateRequest) -> BodyUpdateResponse | VaultSelectionRequiredResponse:
     if not _truthy_env("WORKSPACE_UPDATE_FLOW_ENABLED", default=False):
         raise HTTPException(
             status_code=403,
@@ -3176,7 +4652,12 @@ def update_workspace_body(req: BodyUpdateRequest) -> BodyUpdateResponse:
         ) from exc
 
     safe_note_path = _validate_workspace_markdown_note_path(req.note_path)
-    vault_root = _active_companion_vault_root()
+    vault_root = _active_companion_vault_root_or_picker(
+        requested_note_path=safe_note_path,
+        require_initialized=True,
+    )
+    if isinstance(vault_root, VaultSelectionRequiredResponse):
+        return vault_root
     note_path = _find_workspace_note(vault_root, safe_note_path)
     if note_path is None:
         raise HTTPException(
@@ -3193,14 +4674,22 @@ def update_workspace_body(req: BodyUpdateRequest) -> BodyUpdateResponse:
             },
         )
 
-    current = note_path.read_text(encoding="utf-8")
+    current, expected_version = read_note_text_with_version(note_path)
     frontmatter_block, _ = _split_frontmatter(current)
     if frontmatter_block is not None:
         new_content = f"---{frontmatter_block}\n---\n{req.new_body}"
     else:
         new_content = req.new_body if req.new_body.endswith("\n") else req.new_body + "\n"
 
-    write_note_from_absolute(note_path, new_content, vault_root=vault_root)
+    # Shared knowledge-write seam (#3450): this path is REWRITTEN-classified,
+    # so it requires an expected_version. ``current`` was just read above, so
+    # its hash is the exact expected_version the filesystem seam recomputes.
+    _write_rewritten_note_or_409(
+        note_path,
+        new_content,
+        vault_root=vault_root,
+        expected_version=expected_version,
+    )
 
     written = note_path.read_text(encoding="utf-8")
     return BodyUpdateResponse(
@@ -3225,8 +4714,11 @@ class NoteSaveResponse(BaseModel):
     content_hash: str
 
 
-@router.post("/note/save", response_model=NoteSaveResponse)
-def save_note_body(req: NoteSaveRequest) -> NoteSaveResponse:
+@router.post(
+    "/note/save",
+    response_model=NoteSaveResponse | VaultSelectionRequiredResponse,
+)
+def save_note_body(req: NoteSaveRequest) -> NoteSaveResponse | VaultSelectionRequiredResponse:
     """Human-initiated direct edit of the active note body.
 
     This is a first-class human operation over the user's own vault. It is
@@ -3256,10 +4748,17 @@ def save_note_body(req: NoteSaveRequest) -> NoteSaveResponse:
         # The health snapshot could not even be evaluated (e.g. a minimally
         # configured vault). The human-edit path fails open — this courtesy
         # data-safety net must never block the user from editing their own note.
+        # formal-model.md F-C: owner-decided to keep this fail-open (epic #2778
+        # chat decision, 2026-08-02) — not a pending decision, current behavior stands.
         pass
 
     safe_note_path = _validate_workspace_markdown_note_path(req.note_path)
-    vault_root = _active_companion_vault_root()
+    vault_root = _active_companion_vault_root_or_picker(
+        requested_note_path=safe_note_path,
+        require_initialized=True,
+    )
+    if isinstance(vault_root, VaultSelectionRequiredResponse):
+        return vault_root
     note_path = _find_workspace_note(vault_root, safe_note_path)
     if note_path is None:
         raise HTTPException(
@@ -3276,7 +4775,7 @@ def save_note_body(req: NoteSaveRequest) -> NoteSaveResponse:
             },
         )
 
-    current = note_path.read_text(encoding="utf-8")
+    current, expected_version = read_note_text_with_version(note_path)
     if req.expected_content_hash and _content_hash(current) != req.expected_content_hash:
         raise HTTPException(
             status_code=409,
@@ -3293,7 +4792,17 @@ def save_note_body(req: NoteSaveRequest) -> NoteSaveResponse:
     else:
         new_content = req.new_body if req.new_body.endswith("\n") else req.new_body + "\n"
 
-    write_note_from_absolute(note_path, new_content, vault_root=vault_root)
+    # Shared knowledge-write seam (#3450): this path is REWRITTEN-classified,
+    # so it requires an expected_version. ``current`` was just read above
+    # (and already validated against ``expected_content_hash`` when the
+    # caller supplied one), so its hash is the exact expected_version the
+    # filesystem seam recomputes.
+    _write_rewritten_note_or_409(
+        note_path,
+        new_content,
+        vault_root=vault_root,
+        expected_version=expected_version,
+    )
 
     written = note_path.read_text(encoding="utf-8")
     return NoteSaveResponse(
@@ -3399,12 +4908,27 @@ class MemoryReviewReceipt(BaseModel):
     recorded_at: str
 
 
+class MemoryMaterializationProjection(BaseModel):
+    """Projection of the durable-materialization outcome for an accepted memory.
+
+    Copied from the runtime ``MemoryMaterializationResult``; the endpoint never
+    mints materialization identity or outcome. ``terminal`` reflects whether the
+    promotion decision was marked terminal after a successful durable write.
+    """
+
+    status: str
+    artifact_path: str | None = None
+    receipt_id: str | None = None
+    terminal: bool
+
+
 class MemoryReviewDecisionResponse(BaseModel):
     status: Literal["accepted", "rejected", "revised", "deferred"]
     candidate_id: str
     candidate_pending: bool
     receipt: MemoryReviewReceipt | None = None
     revision_candidate_id: str | None = None
+    materialization: MemoryMaterializationProjection | None = None
     detail: str | None = None
 
 
@@ -3447,6 +4971,17 @@ def _memory_review_receipt_projection(promoted: PromotedMemory) -> MemoryReviewR
         decision_notes=promoted.decision_notes,
         revision_of=promoted.revision_of,
         recorded_at=_orientation_iso(promoted.promoted_at) or promoted.promoted_at.isoformat(),
+    )
+
+
+def _memory_materialization_projection(
+    result: MemoryMaterializationResult,
+) -> MemoryMaterializationProjection:
+    return MemoryMaterializationProjection(
+        status=result.status,
+        artifact_path=result.artifact_path,
+        receipt_id=result.receipt_id,
+        terminal=result.terminal,
     )
 
 
@@ -3538,12 +5073,12 @@ def get_memory_review_queue() -> MemoryReviewQueueResponse:
 
 @router.post(
     "/memory/review-queue/{candidate_id}/decision",
-    response_model=MemoryReviewDecisionResponse,
+    response_model=MemoryReviewDecisionResponse | VaultSelectionRequiredResponse,
     response_model_exclude_none=False,
 )
 def post_memory_review_decision(
     candidate_id: str, req: MemoryReviewDecisionRequest
-) -> MemoryReviewDecisionResponse:
+) -> MemoryReviewDecisionResponse | VaultSelectionRequiredResponse:
     """Record a governed review outcome (accept/reject/revise) or defer."""
 
     queue = _orientation_memory_review_queue()
@@ -3570,6 +5105,13 @@ def post_memory_review_decision(
                 "no review decision was recorded and no receipt exists."
             ),
         )
+
+    vault_context = _memory_review_vault_context()
+    selection_required = _memory_review_selection_required_response(vault_context)
+    if selection_required is not None:
+        return selection_required
+    channel = _memory_review_channel()
+    decision_store = _memory_review_decision_store()
 
     if req.action == "accept":
         # Dry-run the governed promotion gate on a frozen copy before
@@ -3598,17 +5140,53 @@ def post_memory_review_decision(
             reviewed_by=req.reviewed_by,
             notes=req.notes,
         )
-        _memory_review_decision_store().record_decision(
+        decision_store.record_decision(
             decided,
-            vault_context=_memory_review_vault_context(),
-            channel=_memory_review_channel(),
+            vault_context=vault_context,
+            channel=channel,
         )
         promoted = promote_memory_candidate(decided)
+        # Materialize the accepted candidate into the vault. For semantic
+        # candidates this writes the agent-promoted artifact through WriteGuard,
+        # appends the promotion receipt, and marks the stored decision terminal.
+        # If the durable write is blocked (e.g. WriteGuard safe-mode), the
+        # promotion stays non-terminal/actionable and the response reports the
+        # candidate is still pending materialization rather than failing the
+        # accept outright.
+        try:
+            materialization = materialize_promoted_memory(
+                decided,
+                vault_context=vault_context,
+                channel=channel,
+                decision_store=decision_store,
+            )
+            materialization_projection = _memory_materialization_projection(materialization)
+            candidate_pending = not materialization.terminal
+        except MemoryMaterializationError as exc:
+            materialization_projection = MemoryMaterializationProjection(
+                status="blocked",
+                artifact_path=None,
+                receipt_id=None,
+                terminal=False,
+            )
+            candidate_pending = True
+            # The durable write was blocked (e.g. WriteGuard safe-mode). The
+            # durable decision store keeps the promote decision non-terminal, but
+            # the live in-memory entry has already transitioned to PROMOTED.
+            # Reset it to PENDING so the candidate stays on the live review
+            # drawer and the reviewer can retry the accept without a restart.
+            queue.reset_to_pending(candidate_id)
+            logger.warning(
+                "memory materialization blocked for candidate %s: %s",
+                candidate_id,
+                exc,
+            )
         return MemoryReviewDecisionResponse(
             status="accepted",
             candidate_id=candidate_id,
-            candidate_pending=False,
+            candidate_pending=candidate_pending,
             receipt=_memory_review_receipt_projection(promoted),
+            materialization=materialization_projection,
         )
 
     if req.action == "reject":
@@ -3619,10 +5197,10 @@ def post_memory_review_decision(
             reviewed_by=req.reviewed_by,
             notes=req.notes,
         )
-        _memory_review_decision_store().record_decision(
+        decision_store.record_decision(
             decided,
-            vault_context=_memory_review_vault_context(),
-            channel=_memory_review_channel(),
+            vault_context=vault_context,
+            channel=channel,
         )
         rejected = reject_memory_candidate(decided)
         return MemoryReviewDecisionResponse(
@@ -3642,10 +5220,10 @@ def post_memory_review_decision(
         notes=req.notes,
         revision=revision_candidate,
     )
-    _memory_review_decision_store().record_decision(
+    decision_store.record_decision(
         decided,
-        vault_context=_memory_review_vault_context(),
-        channel=_memory_review_channel(),
+        vault_context=vault_context,
+        channel=channel,
     )
     revision_entry = queue.get(revision_candidate.candidate_id)
     revised = revise_memory_candidate(decided, revision_entry)

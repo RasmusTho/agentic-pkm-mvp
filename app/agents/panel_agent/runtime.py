@@ -9,11 +9,13 @@ from typing import Any, Callable, Iterable
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from app.agents.panel.filters import strip_ai_panels
 from app.agents.panel.writeback import (
     annotate_action_ids,
     new_option_id,
     remove_actions_from_markdown,
     stable_action_id,
+    strip_ai_status_block,
     upsert_executed_ids,
     write_receipts,
 )
@@ -25,11 +27,19 @@ from app.agents.panel_agent.settings import get_panel_agent_decider, get_panel_a
 from app.agents.panel_agent.state import PanelAgentState
 from app.agents.panel_agent.wiring import get_default_action_wiring
 from app.components.settings.panel_actions_loader import load_panel_action_catalog
+from app.config.paths import VaultRootMisconfiguredError, resolve_optional_vault_root
 from app.events.panel import NoteRef, PanelIntentEvent, PanelLogEntry, PanelRuntimeActionResult
 from app.events.schema import make_outbox_event
 from app.outbox.events import INDEX_OUTBOX_PATH
-from app.services.outbox import append_jsonl_outbox_event, coerce_outbox_event, write_outbox_event
+from app.services.outbox import (
+    EVENT_ID_FINGERPRINT,
+    append_jsonl_outbox_event,
+    coerce_outbox_event,
+    derive_idempotency_key,
+    write_outbox_event,
+)
 from app.objects import ObjectStore
+from app.write_guard import DEFAULT_WRITE_GUARD
 
 logger = logging.getLogger(__name__)
 
@@ -79,7 +89,12 @@ def _write_db_outbox_events(events: Iterable[Any]) -> None:
         if outbox_event is None:
             continue
         try:
-            write_outbox_event(outbox_event, idempotency_key=outbox_event.event_id)
+            write_outbox_event(
+                outbox_event,
+                idempotency_key=derive_idempotency_key(
+                    outbox_event.event, outbox_event.event_id, EVENT_ID_FINGERPRINT
+                ),
+            )
         except Exception as exc:
             print(f"WARN: failed to enqueue DB outbox event {outbox_event.event}: {exc}")
 
@@ -110,8 +125,21 @@ def execute_panel_intent(
     intent_event: PanelIntentEvent,
     *,
     outbox_path: Path | None = None,
+    vault_root: Path | None = None,
+    vault_uuid: str | None = None,
     allow_legacy_promotion_without_trust_verb: bool = False,
 ) -> PanelRuntimeResult:
+    # Guard-at-seam (#2808, formal-model.md Divergence F-A): assert WriteGuard
+    # here, at the write seam itself, before any filesystem mutation. API
+    # callers (PanelConfirmationService, CheckboxProjectionService) already
+    # assert caller-side before invoking this function — that stays as
+    # defense-in-depth (distinct action strings). This is the only assert that
+    # covers the CLI (`panel run`/`panel run-many`) and outbox-worker
+    # (`PANEL_SCAN_REQUESTED`) production call sites, which reach this seam
+    # with no caller-side guard. Raising here (rather than swallowing) keeps
+    # the contract uniform with the sibling guarded writers: callers that want
+    # a soft "blocked" outcome catch `WritesBlockedError` themselves.
+    DEFAULT_WRITE_GUARD.assert_writes_allowed("panel.writeback")
     policy_flags = {
         "execution_mode": "watcher" if intent_event.source.trigger == "watcher" else "manual",
         "allow_legacy_promotion_without_trust_verb": allow_legacy_promotion_without_trust_verb,
@@ -145,8 +173,30 @@ def execute_panel_intent(
     panel_hints = [
         {"id": action.id, "label": action.label, "checked": action.checked} for action in actions
     ]
-    vault_root_env = os.getenv("VAULT_ROOT") or os.getenv("WATCHER_VAULT_PATH")
-    vault_root = Path(vault_root_env).expanduser() if vault_root_env else None
+    # Vault resolution (#2476): prefer an explicitly-passed, already-resolved
+    # ``vault_root`` (the watcher/outbox-worker path threads the vault it resolved
+    # through its own canonical resolver — see app/workers/outbox_worker.py) and
+    # otherwise funnel through the canonical optional resolver. This removes the
+    # pre-#2476 bare ``os.getenv("VAULT_ROOT") or os.getenv("WATCHER_VAULT_PATH")``
+    # read that silently bypassed the canonical resolver and could bind a stale
+    # vault. The same shape (prefer the passed-in vault, else resolve) is used by
+    # cognition._resolve_vault_root, which prefers state.vault_root.
+    #
+    # Note dedup (_resolve_note_file) and writeback (_apply_note_writeback /
+    # write_companion) all consume this value, so a convergent source is
+    # load-bearing for write-to-correct-vault. resolve_optional_vault_root()
+    # returns None when no vault is bound and raises only on a set-but-missing
+    # path (caught here and treated as no-vault, mirroring cognition.py).
+    #
+    # The standalone WATCHER_VAULT_PATH fallback that used to live here is dropped:
+    # WATCHER_VAULT_PATH is the watcher's env var (app/watcher/config.py), and the
+    # watcher-driven chain now passes its already-resolved vault down explicitly
+    # rather than having the panel runtime re-read the env directly.
+    if vault_root is None:
+        try:
+            vault_root = resolve_optional_vault_root()
+        except VaultRootMisconfiguredError:
+            vault_root = None
     decider_mode = get_panel_agent_decider()
     initial_state = PanelAgentState(
         trace_id=intent_event.trace_id,
@@ -257,7 +307,7 @@ def execute_panel_intent(
         _persist_log(intent_event.payload.note, state.log_entry)
 
     # --- Panel writeback: remove executed checkboxes and write receipts ---
-    _apply_note_writeback(state, note_text, vault_root)
+    _apply_note_writeback(state, note_text, vault_root, vault_uuid=vault_uuid)
 
     return PanelRuntimeResult(
         intent=intent_event,
@@ -352,8 +402,20 @@ def _write_proposals_to_panel(
         return markdown
 
     if panel_end is None or panel_start is None:
-        # No clear panel structure found; append at end (fallback).
-        lines.extend(proposal_lines)
+        # Never append a loose authority-bearing checkbox. Establish the
+        # smallest fenced Panel that the parser recognises instead.
+        if lines and lines[-1].strip():
+            lines.append("")
+        lines.extend(
+            [
+                "%% AI:Start %%%%",
+                "## AI-instruktion",
+                "",
+                "## AI-åtgärder",
+                *proposal_lines,
+                "%% AI:End %%%%",
+            ]
+        )
         return "\n".join(lines)
 
     # Find the AI-åtgärder / AI-actions heading within the panel.
@@ -395,6 +457,8 @@ def _apply_note_writeback(
     state: PanelAgentState,
     original_note_text: str,
     vault_root: Path | None,
+    *,
+    vault_uuid: str | None = None,
 ) -> None:
     """Remove executed checkboxes, write proposal suggestions, write receipts, and persist to vault file.
 
@@ -584,7 +648,7 @@ def _apply_note_writeback(
     upsert_executed_ids(note_uuid, [stable_action_id(label) for label in all_done_labels])
 
     # Refresh companion content_hash so it reflects the post-writeback content.
-    _refresh_companion_hash(note_uuid, updated, vault_root, note_file)
+    _refresh_companion_hash(vault_uuid or note_uuid, updated, vault_root, note_file)
 
     logger.info(
         "panel writeback applied note_path=%s removed=%d receipts=%d proposals=%d fallbacks=%d no_match=%s",
@@ -610,11 +674,33 @@ def _refresh_companion_hash(
         from app.services.companion_note import read_companion, write_companion
         from scripts.yaml_roundtrip import load_frontmatter
 
-        companion = read_companion(vault_root, note_uuid)
+        frontmatter, body = load_frontmatter(updated_text)
+        # Companions are keyed by the vault-native frontmatter uuid. After the
+        # #3510 cutover the panel chain carries the canonical store id, which for
+        # retained legacy rows differs from the vault uuid, so resolve the
+        # companion from the note's own frontmatter first and only fall back to
+        # the caller-supplied id.
+        vault_uuid = ""
+        if isinstance(frontmatter, dict):
+            raw = frontmatter.get("uuid") or frontmatter.get("id") or ""
+            vault_uuid = str(raw).strip()
+            if vault_uuid.startswith("[[") and vault_uuid.endswith("]]"):
+                vault_uuid = vault_uuid[2:-2].strip()
+        companion = None
+        for candidate in dict.fromkeys([vault_uuid, note_uuid]):
+            if not candidate:
+                continue
+            companion = read_companion(vault_root, candidate)
+            if companion is not None:
+                break
         if companion is None:
             return
-        _, body = load_frontmatter(updated_text)
-        content = (body or updated_text).strip()
+        # Canonicalize the same way ingest does (KERNEL-06, #2768 fix): strip both
+        # the `%% AI:Start/End %%` fence and the `> [!info]- AI status` receipt
+        # callout before hashing, so this post-writeback refresh converges on the
+        # same content_hash ingest already stamped rather than re-diverging it with
+        # a fresh receipt timestamp on every panel run.
+        content = strip_ai_status_block(strip_ai_panels(body or updated_text)).strip()
         new_hash = hashlib.sha256(content.encode("utf-8")).hexdigest()
         if companion.content_hash == new_hash:
             return

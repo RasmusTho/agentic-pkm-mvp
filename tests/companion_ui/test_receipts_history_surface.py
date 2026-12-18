@@ -43,6 +43,8 @@ from companion_ui.workspace.receipts_history import (
     RECEIPTS_HISTORY_MAX_ROWS,
     RECEIPTS_OVERLAY_ID,
     RECEIPTS_PROJECTION_ENDPOINT,
+    governance_counts_row_html,
+    governance_counts_view,
     receipts_history_fragment,
     receipts_history_modal_markup,
     receipts_history_unavailable_fragment,
@@ -298,17 +300,27 @@ def test_history_renders_runtime_receipt_projections() -> None:
     assert RECEIPTS_OVERLAY_ID == "receipts"
     assert RECEIPTS_OVERLAY_ID in DECLARED_OVERLAYS
     assert RECEIPTS_OVERLAY_ID in SHIPPED_OVERLAY_OCCUPANTS
-    assert RECEIPTS_OVERLAY_ID in SHIPPED_TOPBAR_SURFACES
+    # CUIDR-04 (#2447): the receipts launcher is displaced off the topbar
+    # (IDENTITY + Capture only). It is reachable via the System Map overlay's
+    # receipts node (receipts.open), a never-clipping surface — and, since
+    # NAV-2 (ui-audit), via a direct launcher in the composed bottom bar.
+    assert RECEIPTS_OVERLAY_ID not in SHIPPED_TOPBAR_SURFACES
     html = _render_workspace()
     modal = _modal(html)
     assert 'data-overlay-id="receipts"' in modal
     assert 'data-authority="receipt"' in modal
-    icon = re.search(
-        r'<button[^>]*data-testid="workspace-surface-icon-receipts"[^>]*>', html
+    topbar = re.search(
+        r'<header[^>]*data-region="workspace-header".*?</header>', html, re.S
     )
-    assert icon, "topbar must render the receipts surface icon"
-    assert 'data-intent="receipts.open"' in icon.group(0)
-    assert "overlayHost.mount('receipts')" in icon.group(0)
+    assert topbar, "topbar (data-region=workspace-header) must render"
+    assert 'data-testid="workspace-surface-icon-receipts"' not in topbar.group(0), (
+        "the receipts launcher must not sit on the topbar"
+    )
+    map_node = re.search(
+        r'<button[^>]*data-surface-id="receipts"[^>]*>', html
+    )
+    assert map_node, "receipts must be reachable via the System Map overlay node"
+    assert 'data-intent="receipts.open"' in map_node.group(0)
     script = _modal_script(html)
     assert "register('receipts'" in script
     assert RECEIPTS_HISTORY_FRAGMENT_ROUTE in script
@@ -357,7 +369,9 @@ def test_surface_is_strictly_read_only() -> None:
         "the receipts modal offers only dismiss and the guidance toggle"
     )
     assert 'data-intent="guidance.toggle"' in buttons[0]
-    assert 'data-testid="receipts-history-close"' in buttons[1]
+    # CUIDR-02: close button is now emitted by the shared overlay-frame header;
+    # testid is overlay-frame-close (was receipts-history-close pre-CUIDR-02).
+    assert 'data-testid="overlay-frame-close"' in buttons[1]
     for forbidden_element in ("<form", "<input", "<textarea", "<select"):
         assert forbidden_element not in modal
 
@@ -513,6 +527,53 @@ def test_empty_history_is_honest() -> None:
 
 
 # ---------------------------------------------------------------------------
+# Regression (#2155): the history fetch guards on response.ok before reading
+# and injecting the fragment body — a non-2xx HTML body must fall into the
+# calm unavailable .catch branch, never be written verbatim into innerHTML.
+# ---------------------------------------------------------------------------
+
+
+def test_history_fetch_guards_response_ok() -> None:
+    script = _modal_script(_render_workspace())
+
+    # The loader must check response.ok before reading the body, mirroring the
+    # sibling guard in vault_settings_panel.py: a non-2xx response throws and
+    # is handled by the existing .catch unavailable branch.
+    ok_guard = re.search(r"if\s*\(\s*!\s*\w+\.ok\s*\)\s*\{[^}]*throw", script)
+    assert ok_guard, (
+        "the receipts-history loader must throw on a non-ok response before "
+        "reading the fragment body"
+    )
+
+    # The guard must come before the body is read and injected — an error body
+    # must never reach innerHTML.
+    guard_pos = ok_guard.start()
+    text_pos = script.index(".text()")
+    inner_pos = script.index("body.innerHTML = html")
+    assert guard_pos < text_pos < inner_pos, (
+        "the response-ok guard must run before r.text() and the innerHTML "
+        "injection"
+    )
+
+
+def test_open_can_focus_target_receipt() -> None:
+    """CUIDR-07: receipt-history opens can target the receipt from the applied card."""
+    html = _render_workspace()
+    script = _modal_script(html)
+    host_script = _host_script(html)
+
+    assert "mount: function(id, detail)" in host_script
+    assert "occ.open(detail || {})" in host_script
+    assert "open: function(detail)" in script
+    assert "detail && detail.receiptId ? detail.receiptId : ''" in script
+    assert "function focusReceipt(receiptId)" in script
+    assert "data-targeted-receipt" in script
+    assert "candidate.getAttribute('data-receipt-id') === String(receiptId)" in script
+    assert "row.scrollIntoView({block: 'center', inline: 'nearest'});" in script
+    assert "row.focus({preventScroll: true});" in script
+
+
+# ---------------------------------------------------------------------------
 # AC5: the modal dismisses to the anchor with no route reset
 # ---------------------------------------------------------------------------
 
@@ -536,8 +597,10 @@ def test_dismisses_to_anchor() -> None:
     # the host, and Esc is host-owned (one Esc owner).
     html = _render_workspace()
     modal = _modal(html)
+    # CUIDR-02: close button is now emitted by the shared overlay-frame header;
+    # testid is overlay-frame-close (was receipts-history-close pre-CUIDR-02).
     close = re.search(
-        r'<button[^>]*data-testid="receipts-history-close"[^>]*>', modal
+        r'<button[^>]*data-testid="overlay-frame-close"[^>]*>', modal
     )
     assert close, "the modal must offer an explicit dismiss control"
     assert 'data-intent="overlay.dismiss"' in close.group(0)
@@ -556,3 +619,95 @@ def test_dismisses_to_anchor() -> None:
         "window.open",
     ):
         assert forbidden not in script, f"modal must not call {forbidden}"
+
+
+# ---------------------------------------------------------------------------
+# AC1–AC5 (#2246): governance counts row — read-only projection in receipts modal
+# ---------------------------------------------------------------------------
+
+
+def test_governance_counts_render_as_read_only_projection() -> None:
+    """AC1–AC5 (#2246): governance counts row on receipts surface.
+
+    Verify:
+    - Counts row renders with data-region="governance-counts" and
+      data-authority="read-only-projection" when payload supplies governance.*
+    - Omitted when payload absent or all counts zero (no zero-state)
+    - No mutation affordance (no confirm/reject/execute button)
+    """
+    # AC1: row renders with correct data attributes when governance data present.
+    governance_with_counts = {
+        "pending_proposal_count": 3,
+        "pending_receipt_count": 1,
+        "latest_receipt_outcome": "logged",
+    }
+    html = governance_counts_row_html(governance_with_counts)
+    assert html != ""
+    assert 'data-region="governance-counts"' in html
+    assert 'data-authority="read-only-projection"' in html
+    assert 'data-read-only="true"' in html
+    assert 'data-testid="governance-counts-row"' in html
+    # Counts are present verbatim.
+    assert "3" in html  # pending proposals
+    assert "1" in html  # pending receipts
+    assert "logged" in html  # latest outcome
+
+    # AC2: row omitted when all counts zero and outcome absent.
+    assert governance_counts_view(None) is None
+    assert governance_counts_row_html(None) == ""
+    assert governance_counts_view({}) is None
+    assert governance_counts_row_html({}) == ""
+
+    all_zero = {
+        "pending_proposal_count": 0,
+        "pending_receipt_count": 0,
+        "latest_receipt_outcome": "none",
+    }
+    assert governance_counts_view(all_zero) is None
+    assert governance_counts_row_html(all_zero) == ""
+
+    unknown_outcome = {
+        "pending_proposal_count": 0,
+        "pending_receipt_count": 0,
+        "latest_receipt_outcome": "unknown",
+    }
+    assert governance_counts_view(unknown_outcome) is None
+    assert governance_counts_row_html(unknown_outcome) == ""
+
+    # Partial counts still render (non-zero field present).
+    partial = {"pending_proposal_count": 2, "pending_receipt_count": 0}
+    partial_html = governance_counts_row_html(partial)
+    assert partial_html != ""
+    assert "2" in partial_html
+    assert 'data-authority="read-only-projection"' in partial_html
+
+    # Meaningful outcome alone triggers render (zero counts + real outcome).
+    outcome_only = {
+        "pending_proposal_count": 0,
+        "pending_receipt_count": 0,
+        "latest_receipt_outcome": "logged",
+    }
+    outcome_html = governance_counts_row_html(outcome_only)
+    assert outcome_html != ""
+    assert "logged" in outcome_html
+
+    # AC3: no mutation affordance — no confirm/reject/execute control.
+    assert "<button" not in html
+    assert "<form" not in html
+    assert "<input" not in html
+    assert "confirm" not in html.lower()
+    assert "reject" not in html.lower()
+    assert "execute" not in html.lower()
+
+    # Pure view projection contract.
+    view = governance_counts_view(governance_with_counts)
+    assert view is not None
+    assert view["proposals"] == 3
+    assert view["receipts"] == 1
+    assert view["outcome"] == "logged"
+
+    # Coercion: string counts work.
+    str_counts = {"pending_proposal_count": "5", "pending_receipt_count": "0"}
+    str_view = governance_counts_view(str_counts)
+    assert str_view is not None
+    assert str_view["proposals"] == 5

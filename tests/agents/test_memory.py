@@ -1,13 +1,8 @@
-import os
 from datetime import datetime, timedelta, timezone
-from app.memory.store import remember, recall, decay
+from app.memory_kv.store import remember, recall, decay
 
-def _set_env():
-    os.environ.setdefault("MEMORY_ENABLED", "true")
-    os.environ.setdefault("DATABASE_URL", "postgresql+psycopg://app:app@127.0.0.1:15432/app")
 
 def test_memory_store_roundtrip():
-    _set_env()
     agent = "normalizer"
     kind = "normalized"
     oid = "00000000-0000-0000-0000-000000000000"
@@ -28,3 +23,33 @@ def test_memory_store_roundtrip():
     future = datetime.now(timezone.utc) + timedelta(days=1)
     deleted = decay(agent, kind, before_ts=future)
     assert deleted >= 1
+
+
+def test_memory_store_scopes_equal_object_ids_by_binding():
+    agent = "normalizer"
+    kind = "binding-isolation"
+    oid = "11111111-1111-4111-8111-111111111111"
+
+    remember(
+        agent,
+        kind,
+        oid,
+        "trace-a",
+        {"binding": "a"},
+        vault_binding_id="binding-a",
+    )
+    remember(
+        agent,
+        kind,
+        oid,
+        "trace-b",
+        {"binding": "b"},
+        vault_binding_id="binding-b",
+    )
+
+    assert recall(
+        agent, kind, object_id=oid, vault_binding_id="binding-a"
+    )[0]["binding"] == "a"
+    assert recall(
+        agent, kind, object_id=oid, vault_binding_id="binding-b"
+    )[0]["binding"] == "b"

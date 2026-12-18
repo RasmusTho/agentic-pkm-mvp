@@ -15,7 +15,10 @@ The surface is a top modal mounted on the shared overlay host (#1785,
 - a session-capture list showing this session's captures with their
   written / not-yet-written state. **A write is claimed only on the runtime
   acknowledgement** (the endpoint surfaces the deterministic writer's
-  ``WriteReceipt`` verbatim); the UI never fabricates one.
+  ``WriteReceipt`` verbatim); the UI never fabricates one. If the runtime
+  reports that the vault write happened but its AuthorityReceipt was not
+  persisted, the item is shown as written with acknowledgement pending, never
+  as retryable not-yet-written.
 - **Offline honesty:** when the runtime is unreachable the composer stays
   usable, each unwritten capture is plainly labeled not yet written with its
   full text kept visible in the session list, and text is never silently
@@ -36,7 +39,11 @@ from dataclasses import dataclass, field, replace
 
 from companion_ui.workspace.guidance_layer import (
     guidance_callout_markup,
-    guidance_toggle_markup,
+    guidance_toggle_markup,  # noqa: F401 (re-exported for callers)
+)
+from companion_ui.workspace.overlay_frame import (
+    overlay_frame_header,
+    overlay_frame_root_attrs,
 )
 
 # The overlay-host id this surface occupies (declared in
@@ -48,10 +55,16 @@ CAPTURE_OVERLAY_ID = "capture"
 CAPTURE_ENDPOINT = "/api/companion/capture"
 
 # Session-capture states. A capture is `written` only when the runtime
-# acknowledged it; everything else is honestly `not_yet_written`.
+# acknowledged it. `written_unacknowledged` is the explicit post-write failure
+# state for "vault write happened, AuthorityReceipt persistence failed".
 WRITTEN = "written"
+WRITTEN_UNACKNOWLEDGED = "written_unacknowledged"
 NOT_YET_WRITTEN = "not_yet_written"
-CAPTURE_STATES: tuple[str, ...] = (WRITTEN, NOT_YET_WRITTEN)
+CAPTURE_STATES: tuple[str, ...] = (
+    WRITTEN,
+    WRITTEN_UNACKNOWLEDGED,
+    NOT_YET_WRITTEN,
+)
 
 
 @dataclass(frozen=True)
@@ -62,6 +75,11 @@ class CaptureAck:
     (``app/api/routes/capture.py::CaptureResponse``): the deterministic
     writer's receipt surfaced verbatim. The UI only ever builds this from an
     actual runtime response — never locally.
+
+    ``ingest_warning`` (#3119) is populated when the runtime reports the
+    watcher/worker are not confirmed bound to the vault this capture landed
+    in — the write itself still succeeded; this is advisory, not a failure
+    state, and never turns a ``written`` capture into ``not_yet_written``.
     """
 
     note_path: str
@@ -69,6 +87,7 @@ class CaptureAck:
     adapter: str
     captured_at: str
     trace_id: str
+    ingest_warning: str | None = None
 
 
 @dataclass(frozen=True)
@@ -93,9 +112,10 @@ class SessionCapture:
             raise ValueError(
                 "a write is never claimed without the runtime acknowledgement"
             )
-        if self.state == NOT_YET_WRITTEN and self.ack is not None:
+        if self.state != WRITTEN and self.ack is not None:
             raise ValueError(
-                "a not-yet-written capture cannot carry an acknowledgement reference"
+                "only a runtime-acknowledged written capture can carry an "
+                "acknowledgement reference"
             )
 
 
@@ -158,8 +178,22 @@ def capture_modal_markup() -> str:
     ``capture.open``). The host scrim sits underneath; the panel renders as a
     top modal above it. Deliberately absent: any due-date field, any task
     state, any checkbox — a capture is vault intake, not a task.
+
+    Header furniture is emitted by :func:`overlay_frame.overlay_frame_header`
+    (CUIDR-02, #2445) in the canonical order: title · ⓘ · close. The root
+    carries ``data-overlay-frame-position="center"`` (the frame contract).
     """
-    return """
+    _frame_root = overlay_frame_root_attrs(
+        overlay_id=CAPTURE_OVERLAY_ID, position="center"
+    )
+    _frame_header = overlay_frame_header(
+        overlay_id=CAPTURE_OVERLAY_ID,
+        title="Capture",
+        guidance_surface="capture",
+    )
+    _guidance = guidance_callout_markup("capture")
+    return (
+        """
   <!-- Capture modal (#1791, SEP-08b) — friction-free intake appended to the
        vault inbox through the governed endpoint (#1790). A write is claimed
        only on the runtime acknowledgement; offline captures are plainly
@@ -191,18 +225,20 @@ def capture_modal_markup() -> str:
       pointer-events: auto;
       width: 100%;
     }
-    .capture-modal-header {
+    /* overlay-frame-header styles (CUIDR-02) — title/info/close in order */
+    .overlay-frame-header {
       align-items: center;
       display: flex;
+      gap: 6px;
       justify-content: space-between;
     }
-    .capture-modal-title {
+    .overlay-frame-title {
       color: var(--fg-1);
       font-family: var(--font-ui);
       font-size: var(--text-sm);
       font-weight: 600;
     }
-    .capture-modal-close {
+    .overlay-frame-close {
       background: transparent;
       border: none;
       color: var(--fg-2);
@@ -272,18 +308,23 @@ def capture_modal_markup() -> str:
       .capture-session-state {
       color: var(--accent);
     }
+    .capture-session-item[data-capture-state="written_unacknowledged"]
+      .capture-session-state {
+      color: var(--warning, var(--accent));
+    }
   </style>
   <div class="capture-modal" id="capture-modal" data-testid="capture-modal"
        data-region="capture-modal" role="dialog" aria-modal="true"
-       aria-label="Capture to inbox" hidden>
+       aria-label="Capture to inbox"
+       """
+        + _frame_root
+        + """
+       hidden>
     <div class="capture-modal-panel">
-      <div class="capture-modal-header">
-        <span class="capture-modal-title">Capture</span>
-        """ + guidance_toggle_markup("capture") + """
-        <button class="capture-modal-close" data-testid="capture-close"
-                onclick="overlayHost.dismiss()" aria-label="Close">&times;</button>
-      </div>
-      """ + guidance_callout_markup("capture") + """
+      """
+        + _frame_header
+        + _guidance
+        + """
       <textarea class="capture-input" id="capture-input"
                 data-testid="capture-input" data-region="capture-input"
                 rows="4" placeholder="What needs taking care of?"
@@ -301,6 +342,7 @@ def capture_modal_markup() -> str:
     </div>
   </div>
   <!-- /capture-modal -->"""
+    )
 
 
 def capture_modal_script() -> str:
@@ -340,6 +382,25 @@ def capture_modal_script() -> str:
         li.setAttribute('data-ack-trace-id', ack.trace_id || '');
         li.setAttribute('data-ack-captured-at', ack.captured_at || '');
         stateSpan.textContent = 'written \\u00b7 ' + (ack.note_path || '');
+        // #3119 — the write succeeded, but the watcher/worker may not be
+        // confirmed bound to this vault (a vault selected/initialized
+        // through the picker is an in-process API selection only; the
+        // watcher/worker bind independently at boot). Surface that instead
+        // of leaving success as the only visible signal.
+        if (ack.ingest_warning) {
+          li.setAttribute('data-ack-ingest-warning', ack.ingest_warning);
+          var warnSpan = document.createElement('span');
+          warnSpan.className = 'capture-session-ingest-warning';
+          warnSpan.setAttribute('data-testid', 'capture-ingest-warning');
+          warnSpan.textContent = 'ingest not yet bound \\u00b7 ' + ack.ingest_warning;
+          li.appendChild(textSpan);
+          li.appendChild(stateSpan);
+          li.appendChild(warnSpan);
+          list.insertBefore(li, list.firstChild);
+          return;
+        }
+      } else if (state === 'written_unacknowledged') {
+        stateSpan.textContent = 'written \\u00b7 acknowledgement pending';
       } else {
         stateSpan.textContent = 'not yet written';
       }
@@ -353,12 +414,46 @@ def capture_modal_script() -> str:
       if (input.value === text) { input.value = ''; }
     }
 
+    function preserveRefusedCaptureDraft(text) {
+      if (!text) { return; }
+      try {
+        window.sessionStorage.setItem('companion.refusedWriteDraft.v1', JSON.stringify({
+          kind: 'capture',
+          text: text
+        }));
+      } catch (e) {}
+    }
+
+    function renderVaultSelectionRequired(data, text) {
+      var draftText = input ? input.value : text;
+      if (window.renderVaultSelectionRequiredPicker &&
+          window.renderVaultSelectionRequiredPicker(data, {
+            kind: 'capture',
+            text: draftText
+          })) {
+        return true;
+      }
+      if (!data || data.state !== 'vault_selection_required' ||
+          !data.vault_selection_required_html) {
+        return false;
+      }
+      preserveRefusedCaptureDraft(draftText);
+      document.open();
+      document.write(data.vault_selection_required_html);
+      document.close();
+      return true;
+    }
+
     function onWritten(text, ack) {
       // The written claim is made only here, from the runtime
       // acknowledgement payload — never locally.
       addEntry(text, 'written', ack);
       clearComposerIfUnchanged(text);
-      setStatus('');
+      // #3119 — a bare "written" success must not paper over the runtime
+      // reporting that ingest is not confirmed bound to this vault; the
+      // status line is the surface most likely to still be visible once the
+      // session-list entry scrolls away.
+      setStatus(ack && ack.ingest_warning ? ('Written, but ' + ack.ingest_warning) : '');
     }
 
     function onNotWritten(text, reason) {
@@ -366,6 +461,14 @@ def capture_modal_script() -> str:
       // plain not-yet-written label; the composer stays usable; no
       // acknowledgement is fabricated on this path.
       addEntry(text, 'not_yet_written', null);
+      clearComposerIfUnchanged(text);
+      setStatus(reason);
+    }
+
+    function onWrittenUnacknowledged(text, reason) {
+      // The runtime reported a post-write acknowledgement failure. Do not
+      // invite a retry that would duplicate the vault entry.
+      addEntry(text, 'written_unacknowledged', null);
       clearComposerIfUnchanged(text);
       setStatus(reason);
     }
@@ -390,12 +493,31 @@ def capture_modal_script() -> str:
           body: JSON.stringify({text: text})
         }).then(function(resp) {
           if (resp.ok) {
-            return resp.json().then(function(ack) { onWritten(text, ack); });
+            return resp.json().then(function(ack) {
+              if (ack && ack.state === 'vault_selection_required') {
+                if (renderVaultSelectionRequired(ack, text)) { return; }
+                onNotWritten(
+                  text,
+                  ack.message || 'No vault is selected. Open a vault before capturing.'
+                );
+                return;
+              }
+              onWritten(text, ack);
+            });
           }
           return resp.json().catch(function() { return null; }).then(function(body) {
-            var msg = (body && body.detail && body.detail.message)
+            if (body && body.state === 'vault_selection_required' &&
+                renderVaultSelectionRequired(body, text)) {
+              return;
+            }
+            var detail = body && body.detail ? body.detail : null;
+            var msg = (detail && detail.message)
               ? body.detail.message
               : 'The runtime did not acknowledge the capture (HTTP ' + resp.status + ').';
+            if (detail && detail.state === 'not_acknowledged') {
+              onWrittenUnacknowledged(text, msg);
+              return;
+            }
             onNotWritten(text, msg);
           });
         }).catch(function() {
@@ -425,6 +547,7 @@ __all__ = [
     "CAPTURE_STATES",
     "NOT_YET_WRITTEN",
     "WRITTEN",
+    "WRITTEN_UNACKNOWLEDGED",
     "CaptureAck",
     "CaptureSessionState",
     "SessionCapture",

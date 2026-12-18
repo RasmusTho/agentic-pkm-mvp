@@ -37,6 +37,25 @@ body:
     validations:
       required: true
   - type: textarea
+    id: sbs_impact
+    attributes:
+      label: SBS Impact
+      description: |
+        Target System Breakdown Structure classification for routing, boundary review, and follow-up ownership.
+        Run Product/Runtime System, Builder System, or boundary-work classification in docs/architecture/SBS_OPERATING_MODEL.md §3, then the SBS impact procedure in §4; use "none"/"unaffected" explicitly rather than leaving a field blank.
+      placeholder: |
+        - Primary subsystem:
+        - Secondary subsystem(s):
+        - Write class:
+        - Persistence impact:
+        - Derived/rebuildable impact:
+        - New or changed contract:
+        - Owner-doc impact:
+        - Transition debt impact:
+        - Boundary risk:
+    validations:
+      required: true
+  - type: textarea
     id: constraints
     attributes:
       label: Constraints
@@ -76,7 +95,7 @@ body:
         Exact commands or checks that execute the `Verify:` targets declared in Acceptance Criteria.
         This section is the procedural form of the AC verification plan — commands should resolve every Verify target, not duplicate them.
       placeholder: |
-        - `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 pytest -q tests/<module>/test_<name>.py`
+        - `pytest -q tests/<module>/test_<name>.py`
         - `python -m app.cli ...`
         - doc check: `docs/<PATH>.md :: <anchor>` present after change
     validations:
@@ -89,27 +108,5 @@ body:
       placeholder: |
         - docs/PANEL_AGENT.md
         - docs/ROADMAP.md
-    validations:
-      required: true
-  - type: dropdown
-    id: priority
-    attributes:
-      label: Priority
-      options:
-        - prio:high
-        - prio:med
-        - prio:low
-      default: 1
-    validations:
-      required: true
-  - type: dropdown
-    id: agent_state
-    attributes:
-      label: Agent State
-      options:
-        - agent:needs-human
-        - agent:ready
-        - agent:blocked
-      default: 0
     validations:
       required: true

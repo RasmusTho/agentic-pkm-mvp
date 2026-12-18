@@ -20,6 +20,7 @@ from .base import (
     RelationMembership,
     RelationIndex,
     VectorIndex,
+    identity_generation_component,
 )
 
 
@@ -89,6 +90,14 @@ class MemoryObjectStore(ObjectStore):
             self._order.append(object_id)
         self._objects[object_id] = record
 
+    def put_if_absent(
+        self, object_id: UUID, *, kind: str, source_ref: str, payload: dict
+    ) -> bool:
+        if object_id in self._objects:
+            return False
+        self.put(object_id, kind=kind, source_ref=source_ref, payload=payload)
+        return True
+
     def list_by_kind(self, kind: str, *, limit: int = 100) -> Iterable[dict]:
         out: list[dict] = []
         for oid in self._order:
@@ -102,7 +111,9 @@ class MemoryObjectStore(ObjectStore):
                 break
         return out
 
-    def list_objects(self, kind: str | None = None, *, limit: int = 100) -> Iterable[dict]:
+    def list_objects(
+        self, kind: str | None = None, *, limit: int | None = 100
+    ) -> Iterable[dict]:
         out: list[dict] = []
         for oid in self._order:
             rec = self._objects.get(oid)
@@ -111,7 +122,7 @@ class MemoryObjectStore(ObjectStore):
             if kind is not None and rec.get("kind") != kind:
                 continue
             out.append(rec)
-            if len(out) >= limit:
+            if limit is not None and len(out) >= limit:
                 break
         return out
 
@@ -169,7 +180,13 @@ class MemoryVectorIndex(VectorIndex):
         embedding: list[float],
         model: str,
         identity: EmbeddingIdentity | None = None,
+        reconcilable_fallback: bool = False,
     ) -> None:
+        # reconcilable_fallback is accepted for interface parity with PgVectorIndex.
+        # The in-memory index has no per-row identity column and is dev/test-only,
+        # so fallback recording / mixed-identity handling is out of scope here
+        # (see docs/EMBEDDING_RELIABILITY/DIMENSION_CONSISTENCY_AND_REINDEX.md "Out of Scope").
+        del reconcilable_fallback
         embedding_floats = coerce_floats(embedding)
         resolved_identity = self._ensure_identity(identity, allow_initialize=True)
         dim = len(embedding_floats)
@@ -210,6 +227,43 @@ class MemoryVectorIndex(VectorIndex):
 
     def count_vectors(self) -> int:
         return len(self._entries)
+
+    def generation(self) -> str:
+        """Opaque store-generation token (G1res-1, #2981; identity-aware per
+        ADR-0059 D2, #3403): ``seq`` advances on every upsert and the entry
+        count drops on purge, so any committed upsert/purge changes the
+        token. The leading component is a short hash of the current store
+        identity (empty-string component when no identity has been
+        established yet), so a repin — the identity being replaced without
+        any entry being rewritten — also moves the token, matching
+        ``PgVectorIndex.generation()``."""
+        return f"{identity_generation_component(self._identity)}:{self._seq}:{len(self._entries)}"
+
+    def all_rows(self) -> list[dict]:
+        """Return every durable row for a cache rebuild (KERNEL-05, I-D3).
+
+        Contract uniformity with ``PgVectorIndex.all_rows()`` (ADR-0059 step 3):
+        each row also carries ``model``/``provider``. Unlike the Pg backend, this
+        in-memory store enforces a single store-wide identity at ``upsert()`` time
+        (dev/test-only; mixed-identity detection is Pg-only per
+        ``docs/EMBEDDING_RELIABILITY/DIMENSION_CONSISTENCY_AND_REINDEX.md`` "Out of
+        Scope"), so ``provider`` here reflects the identity snapshot recorded on the
+        entry rather than a genuinely divergent per-row value.
+        """
+        return [
+            {
+                "object_id": entry.object_id,
+                "kind": entry.kind,
+                "source_ref": entry.source_ref,
+                "payload": dict(entry.payload or {}),
+                "embedding": list(entry.embedding or []),
+                "model": entry.model,
+                "provider": entry.identity.provider if entry.identity else None,
+                "dim": entry.identity.dim if entry.identity else None,
+                "normalize": entry.identity.normalize if entry.identity else None,
+            }
+            for entry in sorted(self._entries.values(), key=lambda e: e.seq)
+        ]
 
     def search(self, vector: list[float], *, k: int = 5, identity: EmbeddingIdentity | None = None) -> list:
         if not self._entries:

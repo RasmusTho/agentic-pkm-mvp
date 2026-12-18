@@ -1,0 +1,17 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://yggdrasil.local/schemas/events/ingest.object.deleted.v1.schema.json",
+  "title": "ingest.object.deleted payload (v1)",
+  "description": "Payload of the ingest.object.deleted outbox event. vault_sync emits canonical lifecycle identity in uuid/object_id and retained frontmatter continuity in vault_uuid. app/workers/outbox_worker.py::handle_ingest_object_deleted uses canonical object_id to purge vectors. The schema pins the emitted shape without over-constraining other consumers.",
+  "type": "object",
+  "additionalProperties": true,
+  "properties": {
+    "uuid": { "type": ["string", "null"], "description": "Canonical lifecycle object id." },
+    "object_id": { "type": ["string", "null"], "description": "Canonical store_objects identity." },
+    "vault_uuid": { "type": ["string", "null"], "description": "Retained frontmatter continuity identity." },
+    "path": { "type": ["string", "null"] },
+    "deleted": { "type": "boolean" },
+    "reason": { "type": ["string", "null"] },
+    "source": { "type": ["string", "null"] }
+  }
+}

@@ -27,6 +27,16 @@ CONTAINER_TESTIDS: frozenset[str] = frozenset(
         "workspace-quick-open",
         "workspace-browse-vault",
         "workspace-header-row",
+        # CUIDR-04 (#2447): Capture is the single topbar launcher; the operator
+        # telemetry region holds the relocated runtime disclosure; the composed
+        # bottom bar holds the Map + Help wayfinding controls.
+        "workspace-surface-icon-capture",
+        "workspace-surface-icon-vault-settings",
+        "workspace-operator-telemetry-region",
+        "workspace-bottom-bar",
+        "workspace-surface-icon-map",
+        # #3364 (DESIGN_AUDIT §4.1, B3): reserved bottom-bar status slot.
+        "workspace-status-slot",
         # Runtime status popover rows
         "workspace-runtime-status-popover",
         "workspace-runtime-channel",
@@ -58,6 +68,9 @@ CONTAINER_TESTIDS: frozenset[str] = frozenset(
         "workspace-note-frontmatter",
         # Note body
         "workspace-note-body",
+        # VOICE-03: all voice-turn status, answer, and citation copy is scoped
+        # to this read-only, single-turn surface.
+        "voice-push-to-talk",
         # Outline
         "note-outline",
         "note-outline-link",
@@ -98,7 +111,6 @@ CONTAINER_TESTIDS: frozenset[str] = frozenset(
         # Properties panel
         "workspace-note-properties",
         "vault-properties-label",
-        "vault-properties-mode",
         "vault-property-value",
         "vault-property-key",
         # Responsive collapse elements (§7.5 / #1342)
@@ -134,6 +146,20 @@ CONTAINER_TESTIDS: frozenset[str] = frozenset(
         # map text (center node, surface nodes, parked note) lives inside
         # this container.
         "system-map-overlay",
+        # Vault settings panel (vault-selector / settings work) — all labels,
+        # status copy, action buttons, and setting rows live inside this
+        # section; child testids are dynamic (vault-permission-{key},
+        # vault-setting-save-{key}, etc.) so the outer container is registered.
+        "vault-settings-panel",
+        # Loaded-note vault SWITCH overlay (#2590) — the reused Choose-a-vault
+        # overlay (vault-selection-required / vault-picker) is hosted here as a
+        # hidden reveal opened by the "V" chip; all its titles, copy, rows, and
+        # footer live inside this container, so the outer host is registered.
+        "vault-switch-host",
+        # Relocated scoped-settings editor in the Settings drawer (#2590) — the
+        # vault.settings.write editor moved here; its child testids are dynamic
+        # (vault-setting-save-{key}, etc.), so the outer host is registered.
+        "vault-settings-section",
     }
 )
 
@@ -220,10 +246,21 @@ CONTAINER_CLASSES: frozenset[str] = frozenset(
         "palette-blocked",
         "palette-receipt",
         "palette-title",
+        # Rail-vs-palette explicit role labels (CUIDR-09 / E2, #2453)
+        "palette-surface-role",
+        "rail-surface-role",
         # Guidance layer (#1788, SEP-06) — opt-in explanatory callouts plus
         # the ⓘ toggle affordance (topbar, overlay heads, re-entry card)
         "guidance-callout",
         "guidance-toggle",
+        # Overlay frame (CUIDR-02, #2445) — shared header furniture emitted by
+        # overlay_frame.py; every overlay title, status-pill, info, and close
+        # button routes through these classes (sole-source contract).
+        "overlay-frame-header",
+        "overlay-frame-title",
+        "overlay-frame-status-pill",
+        "overlay-frame-info",
+        "overlay-frame-close",
     }
 )
 

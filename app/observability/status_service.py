@@ -6,7 +6,7 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Iterable
+from typing import Callable, Iterable, Optional
 
 from app.config.environment import active_environment
 from app.events.types import PROMOTE_INTENT_CREATED, PROMOTE_DONE
@@ -174,7 +174,13 @@ def _iter_object_records(store) -> Iterable[dict]:
     try:
         with _connect() as conn:
             with conn.cursor() as cur:
-                cur.execute("SELECT object_id, payload, source_ref FROM store_objects")
+                from app.instance.binding_ids import COMPATIBILITY_BINDING_ID
+
+                cur.execute(
+                    "SELECT object_id, payload, source_ref FROM store_objects "
+                    "WHERE vault_binding_id = %s",
+                    (COMPATIBILITY_BINDING_ID,),
+                )
                 rows = cur.fetchall()
         for row in rows or []:
             oid = str(row.get("object_id") or "")
@@ -631,7 +637,7 @@ def _count_outbox_pending_db() -> int | None:
         cur = conn.cursor()
         cur.execute("select count(*) from outbox where delivered_at is null")
         row = cur.fetchone()
-        return int(row[0]) if row else 0
+        return int(outbox_service._row_value(row, 0)) if row else 0
     except Exception:
         return None
     finally:
@@ -654,7 +660,7 @@ def _count_outbox_total_db() -> int | None:
         cur = conn.cursor()
         cur.execute("select count(*) from outbox")
         row = cur.fetchone()
-        return int(row[0]) if row else 0
+        return int(outbox_service._row_value(row, 0)) if row else 0
     except Exception:
         return None
     finally:
@@ -771,7 +777,9 @@ def _get_watcher_automation_status(
     if write_guard is None:
         write_guard = _get_write_guard_status()
     tick_record = _read_last_json_record(watcher_settings.paths.watcher_tick_log)
-    watcher_run_record = _last_watcher_run_record(watcher_settings.paths.panel_event_log)
+    # Read watcher.run records from the dedicated telemetry log (watcher_run_log),
+    # NOT panel_event_log / index-outbox. Per-tick writes were routed there from #2253.
+    watcher_run_record = _last_watcher_run_record(watcher_settings.paths.watcher_run_log)
     watcher_payload = watcher_run_record.get("payload") if isinstance(watcher_run_record, dict) else {}
     if not isinstance(watcher_payload, dict):
         watcher_payload = {}
@@ -978,12 +986,61 @@ def _get_watcher_lifecycle_status() -> WatcherLifecycleStatus | None:
     )
 
 
+# v6.0 feature-seam probe provider.
+#
+# The probe imports interaction-layer modules (app.api.routes.*) and downward
+# capabilities (app.resurfacing, app.domain.commitments). Doing that import from
+# this Foundation (observability) module is an upward/backward dependency that
+# ADR-0013 forbids and that import-linter cannot see when done via a runtime
+# importlib string. The probe therefore lives in the interaction layer
+# (app.api.v6_seams.check_v6_seams) and registers itself here through this
+# provider hook. When no provider is registered (e.g. a Foundation-only process
+# that never wired the API/CLI), _get_v6_seams returns None and the seam field is
+# simply omitted — Foundation stays upward-free and statically enforceable.
+_V6SeamsProvider = Callable[[], dict[str, str]]
+_v6_seams_provider: Optional[_V6SeamsProvider] = None
+_SourceUnderstandingAvailabilityProvider = Callable[[], bool]
+_source_understanding_availability_provider: Optional[_SourceUnderstandingAvailabilityProvider] = None
+
+
+def register_v6_seams_provider(provider: _V6SeamsProvider) -> None:
+    """Register the interaction-layer v6.0 seam probe.
+
+    Called by the interaction layer (app.api / app.cli) so this Foundation
+    status service can report seam state without importing the interaction layer.
+    """
+
+    global _v6_seams_provider
+    _v6_seams_provider = provider
+
+
+def register_source_understanding_availability_provider(
+    provider: _SourceUnderstandingAvailabilityProvider | None,
+) -> None:
+    """Register API-owned source-understanding route availability."""
+
+    global _source_understanding_availability_provider
+    _source_understanding_availability_provider = provider
+
+
 def _get_v6_seams() -> dict | None:
+    provider = _v6_seams_provider
+    if provider is None:
+        return None
     try:
-        from app.cli.health import _check_v6_seams  # lazy to avoid circular import
-        return _check_v6_seams()
+        return provider()
     except Exception:
         return None
+
+
+def _source_understanding_available() -> bool:
+    provider = _source_understanding_availability_provider
+    if provider is None:
+        return False
+    try:
+        return bool(provider())
+    except Exception:
+        return False
 
 
 def _env_flag(name: str, *, default: bool = False) -> bool:
@@ -996,14 +1053,6 @@ def _env_flag(name: str, *, default: bool = False) -> bool:
     if value in _FALSE_VALUES:
         return False
     return default
-
-
-def _module_importable(name: str) -> bool:
-    try:
-        __import__(name)
-    except Exception:
-        return False
-    return True
 
 
 def _db_outbox_ready(
@@ -1164,8 +1213,8 @@ def _integrated_runtime_v1_matrix(
         ),
         "source_understanding": cap(
             "optional",
-            "enabled" if _module_importable("app.api.routes.source_understanding") else "unavailable",
-            "API-only P0 projection; no Companion UI affordance or governed apply path is claimed",
+            "enabled" if _source_understanding_available() else "unavailable",
+            "API-only P0 projection is shipped; route registration is owned by the API assembly",
             "outputs are non-authoritative and do not write memory, index, vault notes, or receipts",
         ),
         "canvas_chat": cap(
@@ -1192,6 +1241,32 @@ def _integrated_runtime_v1_matrix(
     return matrix
 
 
+def _get_heimdal_ingress_status():
+    """Project the startup ingress preflight (#4422) into /api/status.
+
+    Lazy import to keep observability decoupled from the heimdal package at
+    module import time; None before the lifespan preflight has run.
+    """
+    try:
+        from app.heimdal.ingress_preflight import current_ingress_status
+
+        result = current_ingress_status()
+    except Exception:  # pragma: no cover - status must never fail on this
+        return None
+    if result is None:
+        return None
+    from app.observability.status_model import HeimdalIngressStatus
+
+    return HeimdalIngressStatus(
+        raw_store_key_available=result.raw_store_key_available,
+        raw_liveness_schema_available=result.raw_liveness_schema_available,
+        lanes=dict(result.lanes),
+        detail=result.detail,
+        checked_at=result.checked_at,
+        media_consent_grant_available=result.media_consent_grant_available,
+    )
+
+
 def get_system_status() -> SystemStatus:
     sot_meta = get_sot_metadata()
     ingestion = get_ingestion_status()
@@ -1212,6 +1287,7 @@ def get_system_status() -> SystemStatus:
         ingestion=ingestion,
         worker_queue=worker_queue,
     )
+    heimdal_ingress = _get_heimdal_ingress_status()
     return SystemStatus(
         timestamp=datetime.now(timezone.utc),
         environment=active_environment(),
@@ -1239,6 +1315,7 @@ def get_system_status() -> SystemStatus:
         instance_provenance=_get_instance_provenance_status(),
         context_dimensions=_status_context_dimensions(Path(INDEX_OUTBOX_PATH)),
         v6_0_seams=_get_v6_seams(),
+        heimdal_ingress=heimdal_ingress,
         integrated_runtime_v1=_integrated_runtime_v1_matrix(
             write_guard=write_guard,
             worker_queue=worker_queue,

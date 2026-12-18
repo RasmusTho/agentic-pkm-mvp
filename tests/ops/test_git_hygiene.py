@@ -1,7 +1,18 @@
 from pathlib import Path
 import subprocess
+import time
+from contextlib import nullcontext
+
+import pytest
 
 from scripts import git_hygiene
+
+
+GENERATION = "a" * 32
+
+
+def _allow_lifecycle_authority(_targets):
+    return nullcontext(lambda: None)
 
 
 def test_preflight_reports_dirty_tree_and_in_progress_operation(
@@ -227,12 +238,15 @@ def test_preflight_accepts_stale_local_base_when_head_contains_remote(
     }
 
 
-def test_preflight_diverged_base_branch_still_fails(tmp_path, monkeypatch) -> None:
+def test_preflight_accepts_diverged_local_base_when_head_contains_remote(
+    tmp_path, monkeypatch
+) -> None:
     git_dir = tmp_path / ".git"
     git_dir.mkdir()
 
     monkeypatch.setattr(git_hygiene, "run_git", _fake_base_branch_run_git(tmp_path, git_dir))
-    # HEAD containing origin/main does not rescue a diverged local base ref.
+    # A shared root worktree may leave its local main ref diverged. That is
+    # advisory when this isolated publication branch contains origin/main.
     monkeypatch.setattr(
         git_hygiene.subprocess,
         "run",
@@ -241,15 +255,16 @@ def test_preflight_diverged_base_branch_still_fails(tmp_path, monkeypatch) -> No
 
     report = git_hygiene.preflight_report(tmp_path, base_branch="main")
 
-    assert report["ok"] is False
+    assert report["ok"] is True
     assert report["checks"]["base_branch"] == {
         "base_branch": "main",
         "remote_ref": "origin/main",
         "local_sha": "local-main-sha",
         "remote_sha": "origin-main-sha",
         "status": "diverged",
-        "head_contains_remote": None,
-        "mismatch": True,
+        "reason": "advisory_diverged_local_base_ref",
+        "head_contains_remote": True,
+        "mismatch": False,
     }
 
 
@@ -429,6 +444,72 @@ def test_janitor_plan_preserves_open_and_draft_pr_branches(
     }
 
 
+@pytest.mark.parametrize("status", ("active", "released", "complete"))
+def test_janitor_plan_preserves_branch_for_missing_registered_checkout(
+    tmp_path,
+    monkeypatch,
+    status,
+) -> None:
+    missing_worktree = tmp_path / "missing"
+    record = {
+        "path": str(missing_worktree),
+        "branch": "codex/registered",
+        "generation": GENERATION,
+        "owner": "owner",
+        "status": status,
+        "registered_at": 10,
+        "heartbeat_at": 20,
+        "expires_at": 30,
+    }
+    if status in {"released", "complete"}:
+        record[f"{status}_at"] = 30
+    else:
+        record["expires_at"] = 200
+
+    def fake_run_git(args: list[str], _cwd: Path) -> str:
+        if args == ["branch", "--show-current"]:
+            return "main"
+        if args == ["rev-parse", "--show-toplevel"]:
+            return str(tmp_path)
+        if args == ["worktree", "list", "--porcelain"]:
+            return f"worktree {tmp_path}\nHEAD root\nbranch refs/heads/main\n\n"
+        if args == ["for-each-ref", "--format=%(refname:short)", "refs/heads"]:
+            return "main\ncodex/registered\n"
+        if args == [
+            "for-each-ref",
+            "--format=%(refname:short)",
+            "refs/remotes/origin",
+        ]:
+            return "origin/codex/registered\n"
+        if args in (
+            ["stash", "list", "--date=unix"],
+            ["worktree", "prune", "--dry-run"],
+            ["remote", "prune", "origin", "--dry-run"],
+        ):
+            return ""
+        raise AssertionError(f"unexpected git command: {args}")
+
+    monkeypatch.setattr(git_hygiene, "run_git", fake_run_git)
+
+    report = git_hygiene.build_janitor_plan(
+        tmp_path,
+        pr_states={"codex/registered": {"state": "MERGED"}},
+        lifecycle_records={str(missing_worktree): record},
+        now=100,
+    )
+
+    assert report["candidates"]["local_branches"] == []
+    assert report["candidates"]["remote_branches"] == []
+    assert {
+        (item["artifact"], item["reason"])
+        for item in report["skipped"]
+        if item.get("name") == "codex/registered"
+    } == {
+        ("local_branch", "lifecycle_registration"),
+        ("remote_branch", "lifecycle_registration"),
+    }
+
+
 def test_janitor_plan_deletes_only_merged_unchecked_local_branch(
     tmp_path, monkeypatch
 ) -> None:
@@ -523,6 +604,93 @@ def test_janitor_plan_skips_dirty_worktree(tmp_path, monkeypatch) -> None:
         item["artifact"] == "worktree" and item["reason"] == "dirty_worktree"
         for item in report["skipped"]
     )
+    assert report["preservation_receipts"] == [
+        {
+            "artifact": "worktree",
+            "path": str(dirty_worktree),
+            "branch": "codex/dirty",
+            "reason": "dirty_worktree",
+            "action": "preserve",
+            "next_action": "preserve local drift; inspect or commit it before any cleanup",
+        }
+    ]
+
+
+def test_janitor_plan_skips_locked_worktree(tmp_path, monkeypatch) -> None:
+    locked_worktree = tmp_path / "locked"
+    locked_worktree.mkdir()
+
+    def fake_run_git(args: list[str], _cwd: Path) -> str:
+        if args == ["branch", "--show-current"]:
+            return "main"
+        if args == ["rev-parse", "--show-toplevel"]:
+            return str(tmp_path)
+        if args == ["worktree", "list", "--porcelain"]:
+            return (
+                f"worktree {tmp_path}\nHEAD abc\nbranch refs/heads/main\n\n"
+                f"worktree {locked_worktree}\nHEAD def\nbranch refs/heads/codex/locked\nlocked active Claude session\n\n"
+            )
+        if args == ["for-each-ref", "--format=%(refname:short)", "refs/heads"]:
+            return "main\ncodex/locked"
+        if args == ["for-each-ref", "--format=%(refname:short)", "refs/remotes/origin"]:
+            return ""
+        if args in (["stash", "list", "--date=unix"], ["worktree", "prune", "--dry-run"], ["remote", "prune", "origin", "--dry-run"]):
+            return ""
+        raise AssertionError(f"unexpected git command: {args}")
+
+    monkeypatch.setattr(git_hygiene, "run_git", fake_run_git)
+    monkeypatch.setattr(git_hygiene, "_is_ancestor", lambda *_args: True)
+    monkeypatch.setattr(git_hygiene, "_worktree_dirty", lambda _path: False)
+
+    report = git_hygiene.build_janitor_plan(
+        tmp_path, pr_states={"codex/locked": {"state": "MERGED"}}
+    )
+
+    assert report["reclaimable_worktrees"] == []
+    assert report["preservation_receipts"][0]["reason"] == "locked_worktree"
+    assert report["preservation_receipts"][0]["action"] == "preserve"
+
+
+def test_janitor_plan_preserves_locked_missing_worktree(tmp_path, monkeypatch) -> None:
+    missing_locked_worktree = tmp_path / "missing-locked"
+
+    def fake_run_git(args: list[str], _cwd: Path) -> str:
+        if args == ["branch", "--show-current"]:
+            return "main"
+        if args == ["rev-parse", "--show-toplevel"]:
+            return str(tmp_path)
+        if args == ["worktree", "list", "--porcelain"]:
+            return (
+                f"worktree {tmp_path}\nHEAD abc\nbranch refs/heads/main\n\n"
+                f"worktree {missing_locked_worktree}\nHEAD def\nbranch refs/heads/codex/locked-missing\nlocked active Claude session\n\n"
+            )
+        if args == ["for-each-ref", "--format=%(refname:short)", "refs/heads"]:
+            return "main\ncodex/locked-missing"
+        if args == ["for-each-ref", "--format=%(refname:short)", "refs/remotes/origin"]:
+            return ""
+        if args in (["stash", "list", "--date=unix"], ["worktree", "prune", "--dry-run"], ["remote", "prune", "origin", "--dry-run"]):
+            return ""
+        raise AssertionError(f"unexpected git command: {args}")
+
+    monkeypatch.setattr(git_hygiene, "run_git", fake_run_git)
+    monkeypatch.setattr(git_hygiene, "_is_ancestor", lambda *_args: True)
+
+    report = git_hygiene.build_janitor_plan(
+        tmp_path, pr_states={"codex/locked-missing": {"state": "MERGED"}}
+    )
+
+    assert report["orphaned_worktrees"] == []
+    assert report["reclaimable_worktrees"] == []
+    assert report["preservation_receipts"] == [
+        {
+            "artifact": "worktree",
+            "path": str(missing_locked_worktree),
+            "branch": "codex/locked-missing",
+            "reason": "locked_worktree",
+            "action": "preserve",
+            "next_action": "preserve the lock; verify the owning session before any cleanup",
+        }
+    ]
 
 
 def test_janitor_plan_remote_merged_branch_is_delete_candidate(
@@ -671,7 +839,13 @@ def test_janitor_apply_creates_rescue_before_remote_delete(tmp_path, monkeypatch
         },
     )
 
-    report = git_hygiene.janitor_apply(tmp_path, pr_states={"closed-unmerged": {"state": "CLOSED"}})
+    report = git_hygiene.janitor_apply(
+        tmp_path,
+        active_lease_loader=lambda: [],
+        lifecycle_authority_guard=_allow_lifecycle_authority,
+        lifecycle_records={},
+        pr_states={"closed-unmerged": {"state": "CLOSED"}},
+    )
 
     assert report["ok"] is True
     assert commands.index(
@@ -680,10 +854,400 @@ def test_janitor_apply_creates_rescue_before_remote_delete(tmp_path, monkeypatch
             "refs/archive/git-hygiene/20260607T000000Z/closed-unmerged",
             "origin/closed-unmerged",
         ]
-    ) < commands.index(["push", "origin", rescue_refspec])
-    assert commands.index(["push", "origin", rescue_refspec]) < commands.index(
-        ["push", "origin", "--delete", "closed-unmerged"]
+    ) < commands.index(["push", "--no-verify", "origin", rescue_refspec])
+    assert commands.index(["push", "--no-verify", "origin", rescue_refspec]) < commands.index(
+        ["ls-remote", "--exit-code", "origin", rescue_refspec.split(":", 1)[0]]
     )
+    assert commands.index(
+        ["ls-remote", "--exit-code", "origin", rescue_refspec.split(":", 1)[0]]
+    ) < commands.index(
+        ["push", "--no-verify", "origin", ":refs/heads/closed-unmerged"]
+    )
+
+
+@pytest.mark.parametrize(
+    (
+        "active_lease_loader",
+        "lifecycle_records",
+        "lifecycle_authority_guard",
+        "reason",
+    ),
+    (
+        (
+            None,
+            {},
+            _allow_lifecycle_authority,
+            "authoritative_lease_reload_required",
+        ),
+        (
+            lambda: [],
+            None,
+            _allow_lifecycle_authority,
+            "registered_lifecycle_guard_required",
+        ),
+        (
+            lambda: [],
+            {},
+            None,
+            "authoritative_lifecycle_revalidation_required",
+        ),
+    ),
+)
+def test_janitor_apply_requires_explicit_cleanup_authority(
+    tmp_path,
+    monkeypatch,
+    active_lease_loader,
+    lifecycle_records,
+    lifecycle_authority_guard,
+    reason,
+) -> None:
+    commands: list[list[str]] = []
+    monkeypatch.setattr(
+        git_hygiene,
+        "run_git_result",
+        lambda args, _cwd: commands.append(args),
+    )
+
+    report = git_hygiene.janitor_apply(
+        tmp_path,
+        active_lease_loader=active_lease_loader,
+        lifecycle_records=lifecycle_records,
+        lifecycle_authority_guard=lifecycle_authority_guard,
+        pr_states={},
+    )
+
+    assert report["ok"] is False
+    assert report["destructive_actions"] == []
+    assert report["errors"][0]["reason"] == reason
+    assert commands == []
+
+
+def test_janitor_apply_rereads_lease_authority_before_removal(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    worktree = tmp_path / "candidate"
+    worktree.mkdir()
+    commands: list[list[str]] = []
+    lease_reads = 0
+
+    def load_leases():
+        nonlocal lease_reads
+        lease_reads += 1
+        if lease_reads == 1:
+            return []
+        return [
+            {
+                "resource_id": f"worktree:{worktree}",
+                "execution_id": "new-claim",
+                "expires_at": 3000000000,
+            }
+        ]
+
+    monkeypatch.setattr(
+        git_hygiene,
+        "run_git_result",
+        lambda args, _cwd: (
+            commands.append(args)
+            or subprocess.CompletedProcess(["git", *args], 0, "", "")
+        ),
+    )
+    monkeypatch.setattr(
+        git_hygiene,
+        "build_janitor_plan",
+        lambda *args, **kwargs: {
+            "mode": "report",
+            "remote_policy": "merged-and-closed-with-rescue",
+            "destructive_actions": [],
+            "candidates": {
+                "local_branches": [],
+                "worktrees": [],
+                "orphaned_worktrees": [],
+                "remote_branches": [],
+                "remote_branches_requiring_rescue": [],
+                "old_stashes": [],
+            },
+            "reclaimable_worktrees": [
+                {
+                    "path": str(worktree),
+                    "branch": "codex/candidate",
+                    "merge_proof": "merged_pr",
+                }
+            ],
+            "orphaned_worktrees": [],
+            "skipped": [],
+            "prune_candidates": {"worktree": [], "remote": []},
+            "active_leases_respected": [],
+            "preservation_receipts": [],
+        },
+    )
+
+    report = git_hygiene.janitor_apply(
+        tmp_path,
+        active_lease_loader=load_leases,
+        lifecycle_authority_guard=_allow_lifecycle_authority,
+        lifecycle_records={
+            str(worktree): {
+                "path": str(worktree),
+                "branch": "codex/candidate",
+                "generation": GENERATION,
+                "owner": "completed-owner",
+                "status": "complete",
+                "registered_at": 10,
+                "heartbeat_at": 20,
+                "complete_at": 30,
+                "expires_at": 30,
+            }
+        },
+        pr_states={"codex/candidate": {"state": "MERGED"}},
+    )
+
+    assert report["ok"] is False
+    assert report["errors"][0]["reason"] == "lease_authority_changed"
+    assert lease_reads >= 2
+    assert commands == [["fetch", "--prune", "origin"]]
+
+
+def test_janitor_apply_rereads_lease_authority_before_branch_delete(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    worktree = tmp_path / "candidate"
+    worktree.mkdir()
+    commands: list[list[str]] = []
+    lease_reads = 0
+
+    def load_leases():
+        nonlocal lease_reads
+        lease_reads += 1
+        if lease_reads < 4:
+            return []
+        return [
+            {
+                "resource_id": "branch:codex/candidate",
+                "execution_id": "new-claim",
+                "expires_at": 3000000000,
+            }
+        ]
+
+    monkeypatch.setattr(
+        git_hygiene,
+        "run_git_result",
+        lambda args, _cwd: (
+            commands.append(args)
+            or subprocess.CompletedProcess(["git", *args], 0, "", "")
+        ),
+    )
+    monkeypatch.setattr(
+        git_hygiene,
+        "build_janitor_plan",
+        lambda *args, **kwargs: {
+            "mode": "report",
+            "remote_policy": "merged-and-closed-with-rescue",
+            "destructive_actions": [],
+            "candidates": {
+                "local_branches": [],
+                "worktrees": [],
+                "orphaned_worktrees": [],
+                "remote_branches": [],
+                "remote_branches_requiring_rescue": [],
+                "old_stashes": [],
+            },
+            "reclaimable_worktrees": [
+                {
+                    "path": str(worktree),
+                    "branch": "codex/candidate",
+                    "merge_proof": "merged_pr",
+                }
+            ],
+            "orphaned_worktrees": [],
+            "skipped": [],
+            "prune_candidates": {"worktree": [], "remote": []},
+            "active_leases_respected": [],
+            "preservation_receipts": [],
+        },
+    )
+
+    report = git_hygiene.janitor_apply(
+        tmp_path,
+        active_lease_loader=load_leases,
+        lifecycle_authority_guard=_allow_lifecycle_authority,
+        lifecycle_records={},
+        pr_states={"codex/candidate": {"state": "MERGED"}},
+    )
+
+    assert report["ok"] is False
+    assert report["errors"][0]["reason"] == "lease_authority_changed"
+    assert ["worktree", "remove", str(worktree)] in commands
+    assert ["branch", "-D", "codex/candidate"] not in commands
+
+
+def test_janitor_apply_aborts_when_fetch_fails(tmp_path, monkeypatch) -> None:
+    commands: list[list[str]] = []
+    plan_called = False
+
+    def fake_result(args: list[str], _cwd: Path):
+        commands.append(args)
+        return subprocess.CompletedProcess(["git", *args], 1, "", "offline")
+
+    def forbidden_plan(*_args, **_kwargs):
+        nonlocal plan_called
+        plan_called = True
+        raise AssertionError("plan must not run after failed fetch")
+
+    monkeypatch.setattr(git_hygiene, "run_git_result", fake_result)
+    monkeypatch.setattr(git_hygiene, "build_janitor_plan", forbidden_plan)
+
+    report = git_hygiene.janitor_apply(
+        tmp_path,
+        active_lease_loader=lambda: [],
+        lifecycle_authority_guard=_allow_lifecycle_authority,
+        lifecycle_records={},
+        pr_states={},
+    )
+
+    assert report["ok"] is False
+    assert plan_called is False
+    assert commands == [["fetch", "--prune", "origin"]]
+
+
+@pytest.mark.parametrize(
+    "malformed_expiry",
+    (True, float("nan"), float("inf"), float("-inf")),
+)
+def test_janitor_apply_rejects_malformed_lease_expiry(
+    tmp_path,
+    monkeypatch,
+    malformed_expiry,
+) -> None:
+    commands: list[list[str]] = []
+    plan_called = False
+
+    def fake_result(args: list[str], _cwd: Path):
+        commands.append(args)
+        return subprocess.CompletedProcess(["git", *args], 0, "", "")
+
+    def forbidden_plan(*_args, **_kwargs):
+        nonlocal plan_called
+        plan_called = True
+        raise AssertionError("plan must not run with malformed lease authority")
+
+    monkeypatch.setattr(git_hygiene, "run_git_result", fake_result)
+    monkeypatch.setattr(git_hygiene, "build_janitor_plan", forbidden_plan)
+
+    report = git_hygiene.janitor_apply(
+        tmp_path,
+        active_lease_loader=lambda: [
+            {
+                "resource_id": "worktree:/repo/worktrees/active",
+                "execution_id": "active-owner",
+                "expires_at": malformed_expiry,
+            }
+        ],
+        lifecycle_authority_guard=_allow_lifecycle_authority,
+        lifecycle_records={},
+        pr_states={},
+    )
+
+    assert report["ok"] is False
+    assert report["errors"][0]["reason"] == "active_lease_authority_invalid"
+    assert plan_called is False
+    assert commands == [["fetch", "--prune", "origin"]]
+
+
+def test_janitor_rescue_publication_works_from_guarded_main_checkout(
+    tmp_path, monkeypatch
+) -> None:
+    remote = tmp_path / "remote.git"
+    repo = tmp_path / "repo"
+    subprocess.run(["git", "init", "--bare", remote], check=True)
+    subprocess.run(["git", "init", "--initial-branch=main", repo], check=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.name", "Test User"], cwd=repo, check=True)
+    (repo / "file.txt").write_text("base\n", encoding="utf-8")
+    subprocess.run(["git", "add", "file.txt"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-m", "base"], cwd=repo, check=True)
+    subprocess.run(["git", "remote", "add", "origin", str(remote)], cwd=repo, check=True)
+    subprocess.run(["git", "push", "origin", "main"], cwd=repo, check=True)
+    subprocess.run(["git", "checkout", "-b", "closed-unmerged"], cwd=repo, check=True)
+    (repo / "branch.txt").write_text("rescue me\n", encoding="utf-8")
+    subprocess.run(["git", "add", "branch.txt"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-m", "branch"], cwd=repo, check=True)
+    subprocess.run(["git", "push", "origin", "closed-unmerged"], cwd=repo, check=True)
+    subprocess.run(["git", "checkout", "main"], cwd=repo, check=True)
+
+    hook = repo / ".git" / "hooks" / "pre-push"
+    hook.write_text(
+        "#!/bin/sh\n"
+        "test \"$(git symbolic-ref --short HEAD)\" != main || {\n"
+        "  echo 'direct-main push rejected' >&2\n"
+        "  exit 1\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    hook.chmod(0o755)
+    rescue_ref = "refs/archive/git-hygiene/20260607T000000Z/closed-unmerged"
+    monkeypatch.setattr(
+        git_hygiene,
+        "build_janitor_plan",
+        lambda *args, **kwargs: {
+            "mode": "report",
+            "remote_policy": "merged-and-closed-with-rescue",
+            "destructive_actions": [],
+            "candidates": {
+                "local_branches": [],
+                "worktrees": [],
+                "orphaned_worktrees": [],
+                "remote_branches": [],
+                "remote_branches_requiring_rescue": [
+                    {"branch": "closed-unmerged", "rescue_ref": rescue_ref}
+                ],
+                "old_stashes": [],
+            },
+            "skipped": [],
+            "prune_candidates": {"worktree": [], "remote": []},
+            "active_leases_respected": [],
+        },
+    )
+
+    guarded_main = subprocess.run(
+        ["git", "push", "origin", "main:refs/heads/main"],
+        cwd=repo,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert guarded_main.returncode != 0
+    assert "direct-main push rejected" in guarded_main.stderr
+
+    report = git_hygiene.janitor_apply(
+        repo,
+        active_lease_loader=lambda: [],
+        lifecycle_authority_guard=_allow_lifecycle_authority,
+        lifecycle_records={},
+        pr_states={"closed-unmerged": {"state": "CLOSED"}},
+    )
+
+    assert report["ok"] is True
+    assert subprocess.run(
+        ["git", "show-ref", "--verify", "--quiet", rescue_ref],
+        cwd=remote,
+        check=False,
+    ).returncode == 0
+    assert subprocess.run(
+        ["git", "show-ref", "--verify", "--quiet", "refs/heads/closed-unmerged"],
+        cwd=remote,
+        check=False,
+    ).returncode != 0
+    guarded_main_after_cleanup = subprocess.run(
+        ["git", "push", "origin", "main:refs/heads/main"],
+        cwd=repo,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert guarded_main_after_cleanup.returncode != 0
+    assert "direct-main push rejected" in guarded_main_after_cleanup.stderr
 
 
 def test_janitor_apply_does_not_delete_remote_when_rescue_push_fails(
@@ -697,7 +1261,7 @@ def test_janitor_apply_does_not_delete_remote_when_rescue_push_fails(
 
     def fake_run_git_result(args: list[str], _cwd: Path) -> subprocess.CompletedProcess[str]:
         commands.append(args)
-        if args == ["push", "origin", rescue_refspec]:
+        if args == ["push", "--no-verify", "origin", rescue_refspec]:
             return subprocess.CompletedProcess(["git", *args], 1, "", "rejected")
         return subprocess.CompletedProcess(["git", *args], 0, "", "")
 
@@ -728,10 +1292,162 @@ def test_janitor_apply_does_not_delete_remote_when_rescue_push_fails(
         },
     )
 
-    report = git_hygiene.janitor_apply(tmp_path, pr_states={"closed-unmerged": {"state": "CLOSED"}})
+    report = git_hygiene.janitor_apply(
+        tmp_path,
+        active_lease_loader=lambda: [],
+        lifecycle_authority_guard=_allow_lifecycle_authority,
+        lifecycle_records={},
+        pr_states={"closed-unmerged": {"state": "CLOSED"}},
+    )
 
     assert report["ok"] is False
-    assert ["push", "origin", "--delete", "closed-unmerged"] not in commands
+    assert ["push", "--no-verify", "origin", ":refs/heads/closed-unmerged"] not in commands
+
+
+def test_janitor_apply_does_not_delete_remote_when_rescue_verification_fails(
+    tmp_path, monkeypatch
+) -> None:
+    commands: list[list[str]] = []
+    rescue_ref = "refs/archive/git-hygiene/20260607T000000Z/closed-unmerged"
+
+    def fake_run_git_result(args: list[str], _cwd: Path) -> subprocess.CompletedProcess[str]:
+        commands.append(args)
+        if args == ["ls-remote", "--exit-code", "origin", rescue_ref]:
+            return subprocess.CompletedProcess(["git", *args], 2, "", "not found")
+        return subprocess.CompletedProcess(["git", *args], 0, "", "")
+
+    monkeypatch.setattr(git_hygiene, "run_git_result", fake_run_git_result)
+    monkeypatch.setattr(
+        git_hygiene,
+        "build_janitor_plan",
+        lambda *args, **kwargs: {
+            "mode": "report",
+            "remote_policy": "merged-and-closed-with-rescue",
+            "destructive_actions": [],
+            "candidates": {
+                "local_branches": [],
+                "worktrees": [],
+                "orphaned_worktrees": [],
+                "remote_branches": [],
+                "remote_branches_requiring_rescue": [
+                    {"branch": "closed-unmerged", "rescue_ref": rescue_ref}
+                ],
+                "old_stashes": [],
+            },
+            "skipped": [],
+            "prune_candidates": {"worktree": [], "remote": []},
+            "active_leases_respected": [],
+        },
+    )
+
+    report = git_hygiene.janitor_apply(
+        tmp_path,
+        active_lease_loader=lambda: [],
+        lifecycle_authority_guard=_allow_lifecycle_authority,
+        lifecycle_records={},
+        pr_states={"closed-unmerged": {"state": "CLOSED"}},
+    )
+
+    assert report["ok"] is False
+    assert ["push", "--no-verify", "origin", ":refs/heads/closed-unmerged"] not in commands
+
+
+def test_janitor_rescue_delete_uses_exact_full_ref_for_ref_like_branch(
+    tmp_path, monkeypatch
+) -> None:
+    commands: list[list[str]] = []
+    branch = "refs/heads/main"
+    rescue_ref = f"refs/archive/git-hygiene/20260607T000000Z/{branch}"
+
+    def fake_run_git_result(args: list[str], _cwd: Path) -> subprocess.CompletedProcess[str]:
+        commands.append(args)
+        return subprocess.CompletedProcess(["git", *args], 0, "", "")
+
+    monkeypatch.setattr(git_hygiene, "run_git_result", fake_run_git_result)
+    monkeypatch.setattr(
+        git_hygiene,
+        "build_janitor_plan",
+        lambda *args, **kwargs: {
+            "mode": "report",
+            "remote_policy": "merged-and-closed-with-rescue",
+            "destructive_actions": [],
+            "candidates": {
+                "local_branches": [],
+                "worktrees": [],
+                "orphaned_worktrees": [],
+                "remote_branches": [],
+                "remote_branches_requiring_rescue": [
+                    {"branch": branch, "rescue_ref": rescue_ref}
+                ],
+                "old_stashes": [],
+            },
+            "skipped": [],
+            "prune_candidates": {"worktree": [], "remote": []},
+            "active_leases_respected": [],
+        },
+    )
+
+    report = git_hygiene.janitor_apply(
+        tmp_path,
+        active_lease_loader=lambda: [],
+        lifecycle_authority_guard=_allow_lifecycle_authority,
+        lifecycle_records={},
+        pr_states={branch: {"state": "CLOSED"}},
+    )
+
+    assert report["ok"] is True
+    assert ["push", "--no-verify", "origin", ":refs/heads/refs/heads/main"] in commands
+    assert ["push", "--no-verify", "origin", ":refs/heads/main"] not in commands
+    assert ["push", "--no-verify", "origin", "--delete", branch] not in commands
+
+
+@pytest.mark.parametrize("branch", ["--force", "main"])
+def test_janitor_rescue_transport_rejects_unsafe_branch(
+    tmp_path, monkeypatch, branch: str
+) -> None:
+    commands: list[list[str]] = []
+
+    def fake_run_git_result(args: list[str], _cwd: Path) -> subprocess.CompletedProcess[str]:
+        commands.append(args)
+        return subprocess.CompletedProcess(["git", *args], 0, "", "")
+
+    monkeypatch.setattr(git_hygiene, "run_git_result", fake_run_git_result)
+    monkeypatch.setattr(
+        git_hygiene,
+        "build_janitor_plan",
+        lambda *args, **kwargs: {
+            "mode": "report",
+            "remote_policy": "merged-and-closed-with-rescue",
+            "destructive_actions": [],
+            "candidates": {
+                "local_branches": [],
+                "worktrees": [],
+                "orphaned_worktrees": [],
+                "remote_branches": [],
+                "remote_branches_requiring_rescue": [
+                    {
+                        "branch": branch,
+                        "rescue_ref": f"refs/archive/git-hygiene/20260607T000000Z/{branch}",
+                    }
+                ],
+                "old_stashes": [],
+            },
+            "skipped": [],
+            "prune_candidates": {"worktree": [], "remote": []},
+            "active_leases_respected": [],
+        },
+    )
+
+    report = git_hygiene.janitor_apply(
+        tmp_path,
+        active_lease_loader=lambda: [],
+        lifecycle_authority_guard=_allow_lifecycle_authority,
+        lifecycle_records={},
+        pr_states={branch: {"state": "CLOSED"}},
+    )
+
+    assert report["ok"] is False
+    assert not any(command[0] == "push" for command in commands)
 
 
 def test_janitor_dry_run_integration_with_temp_repo(tmp_path) -> None:
@@ -778,14 +1494,475 @@ def test_janitor_dry_run_integration_with_temp_repo(tmp_path) -> None:
         },
     )
 
-    assert {
-        "path": str(tmp_path / "clean-wt"),
-        "branch": "codex/merged-branch",
-    } in report["candidates"]["worktrees"]
+    candidate = next(
+        item
+        for item in report["candidates"]["worktrees"]
+        if item["path"] == str(tmp_path / "clean-wt")
+    )
+    assert candidate["branch"] == "codex/merged-branch"
+    assert candidate["head"]
+    assert candidate["merge_proof"] == "ancestor_of_origin_main"
+    # The same enriched candidate is surfaced under the canonical reclaim key.
+    assert candidate in report["reclaimable_worktrees"]
     assert any(item["branch"] == "codex/missing" for item in report["candidates"]["orphaned_worktrees"])
     assert any(
         item["artifact"] == "worktree" and item["branch"] == "codex/dirty" and item["reason"] == "dirty_worktree"
         for item in report["skipped"]
+    )
+
+
+def _reclaim_run_git(tmp_path, worktrees_porcelain: str, local_refs: str):
+    def fake_run_git(args: list[str], _cwd: Path) -> str:
+        if args == ["branch", "--show-current"]:
+            return "main"
+        if args == ["rev-parse", "--show-toplevel"]:
+            return str(tmp_path)
+        if args == ["worktree", "list", "--porcelain"]:
+            return worktrees_porcelain
+        if args == ["for-each-ref", "--format=%(refname:short)", "refs/heads"]:
+            return local_refs
+        if args == ["for-each-ref", "--format=%(refname:short)", "refs/remotes/origin"]:
+            return ""
+        if args == ["stash", "list", "--date=unix"]:
+            return ""
+        if args == ["worktree", "prune", "--dry-run"]:
+            return ""
+        if args == ["remote", "prune", "origin", "--dry-run"]:
+            return ""
+        raise AssertionError(f"unexpected git command: {args}")
+
+    return fake_run_git
+
+
+def test_report_emits_reclaimable_worktrees_distinct_from_orphaned(
+    tmp_path, monkeypatch
+) -> None:
+    """AC1: --mode report surfaces reclaimable_worktrees (present-but-merged,
+    clean, non-lease, non-root), distinct from orphaned_worktrees."""
+    clean_wt = tmp_path / "clean-wt"
+    clean_wt.mkdir()
+    missing_wt = tmp_path / "missing-wt"
+
+    porcelain = (
+        f"worktree {tmp_path}\nHEAD abc\nbranch refs/heads/main\n\n"
+        f"worktree {clean_wt}\nHEAD def\nbranch refs/heads/deliver/foo\n\n"
+        f"worktree {missing_wt}\nHEAD ghi\nbranch refs/heads/codex/gone\n\n"
+    )
+    monkeypatch.setattr(
+        git_hygiene,
+        "run_git",
+        _reclaim_run_git(tmp_path, porcelain, "main\ndeliver/foo\ncodex/gone"),
+    )
+    # deliver/foo is an ancestor of origin/main (fast-forward merge).
+    monkeypatch.setattr(
+        git_hygiene,
+        "_is_ancestor",
+        lambda _cwd, ancestor, descendant: ancestor == "deliver/foo"
+        and descendant == "origin/main",
+    )
+    monkeypatch.setattr(git_hygiene, "_worktree_dirty", lambda _path: False)
+
+    report = git_hygiene.janitor_report(tmp_path)
+
+    assert "reclaimable_worktrees" in report
+    assert "orphaned_worktrees" in report
+    reclaim_paths = {item["path"] for item in report["reclaimable_worktrees"]}
+    orphaned_paths = {item["path"] for item in report["orphaned_worktrees"]}
+    # The present-but-merged worktree is reclaimable.
+    assert str(clean_wt) in reclaim_paths
+    # The missing worktree is orphaned, not reclaimable — the two lists are distinct.
+    assert str(missing_wt) in orphaned_paths
+    assert reclaim_paths.isdisjoint(orphaned_paths)
+    foo = next(item for item in report["reclaimable_worktrees"] if item["path"] == str(clean_wt))
+    assert foo["branch"] == "deliver/foo"
+    assert foo["merge_proof"] == "ancestor_of_origin_main"
+
+
+def test_reclaimable_gates_on_merge_state_not_codex_prefix_squash_via_pr(
+    tmp_path, monkeypatch
+) -> None:
+    """AC2: candidacy gates on merge state, not codex/ prefix; squash-merged
+    branches (not ancestors) are caught via MERGED/CLOSED PR state."""
+    squash_wt = tmp_path / "deliver-squash"
+    squash_wt.mkdir()
+    docs_wt = tmp_path / "docs-merged"
+    docs_wt.mkdir()
+
+    porcelain = (
+        f"worktree {tmp_path}\nHEAD abc\nbranch refs/heads/main\n\n"
+        f"worktree {squash_wt}\nHEAD def\nbranch refs/heads/deliver/squashed\n\n"
+        f"worktree {docs_wt}\nHEAD ghi\nbranch refs/heads/docs/note\n\n"
+    )
+    monkeypatch.setattr(
+        git_hygiene,
+        "run_git",
+        _reclaim_run_git(
+            tmp_path, porcelain, "main\ndeliver/squashed\ndocs/note"
+        ),
+    )
+    # Neither branch is an ancestor of origin/main (squash merge rewrites history).
+    monkeypatch.setattr(git_hygiene, "_is_ancestor", lambda *_args: False)
+    monkeypatch.setattr(git_hygiene, "_worktree_dirty", lambda _path: False)
+
+    report = git_hygiene.build_janitor_plan(
+        tmp_path,
+        pr_states={
+            "deliver/squashed": {"state": "MERGED", "isDraft": False, "number": 11},
+            "docs/note": {"state": "CLOSED", "isDraft": False, "number": 12},
+        },
+    )
+
+    reclaim = {item["path"]: item for item in report["reclaimable_worktrees"]}
+    # Non-codex branches that are not ancestors are still reclaimable via PR state.
+    assert str(squash_wt) in reclaim
+    assert reclaim[str(squash_wt)]["merge_proof"] == "merged_pr"
+    assert str(docs_wt) in reclaim
+    assert reclaim[str(docs_wt)]["merge_proof"] == "closed_pr"
+    # No worktree was skipped for a branch-prefix reason.
+    assert not any(
+        item.get("artifact") == "worktree" and item.get("reason") == "non_codex_branch"
+        for item in report["skipped"]
+    )
+
+
+def test_reclaimable_skips_dirty_lease_open_pr_and_root_with_reasons(
+    tmp_path, monkeypatch
+) -> None:
+    """AC4: dirty, lease-held, open-PR, and root worktrees are skipped with
+    explicit reasons."""
+    dirty_wt = tmp_path / "dirty"
+    dirty_wt.mkdir()
+    leased_wt = tmp_path / "leased"
+    leased_wt.mkdir()
+    openpr_wt = tmp_path / "open-pr"
+    openpr_wt.mkdir()
+
+    porcelain = (
+        f"worktree {tmp_path}\nHEAD abc\nbranch refs/heads/main\n\n"
+        f"worktree {dirty_wt}\nHEAD d1\nbranch refs/heads/feat/dirty\n\n"
+        f"worktree {leased_wt}\nHEAD d2\nbranch refs/heads/feat/leased\n\n"
+        f"worktree {openpr_wt}\nHEAD d3\nbranch refs/heads/feat/open\n\n"
+    )
+    monkeypatch.setattr(
+        git_hygiene,
+        "run_git",
+        _reclaim_run_git(
+            tmp_path, porcelain, "main\nfeat/dirty\nfeat/leased\nfeat/open"
+        ),
+    )
+    monkeypatch.setattr(git_hygiene, "_is_ancestor", lambda *_args: True)
+    monkeypatch.setattr(
+        git_hygiene,
+        "_worktree_dirty",
+        lambda path: path == str(dirty_wt),
+    )
+
+    report = git_hygiene.build_janitor_plan(
+        tmp_path,
+        active_leases=[
+            {
+                "resource_id": f"worktree:{leased_wt}",
+                "execution_id": "agent-x",
+                "expires_at": 3000000000,
+            }
+        ],
+        pr_states={
+            "feat/dirty": {"state": "MERGED", "isDraft": False},
+            "feat/open": {"state": "OPEN", "isDraft": False},
+        },
+        now=2000000000,
+    )
+
+    reasons = {
+        item["path"]: item["reason"]
+        for item in report["skipped"]
+        if item.get("artifact") == "worktree"
+    }
+    assert reasons[str(tmp_path)] == "root_worktree"
+    assert reasons[str(dirty_wt)] == "dirty_worktree"
+    assert reasons[str(leased_wt)] == "active_lease"
+    assert reasons[str(openpr_wt)] == "open_or_draft_pr"
+    assert any(
+        item["path"] == str(leased_wt) and item["reason"] == "active_lease"
+        for item in report["preservation_receipts"]
+    )
+    # None of the skipped worktrees leaked into reclaimable.
+    reclaim_paths = {item["path"] for item in report["reclaimable_worktrees"]}
+    assert reclaim_paths.isdisjoint(
+        {str(tmp_path), str(dirty_wt), str(leased_wt), str(openpr_wt)}
+    )
+
+
+def test_reclaimable_unknown_merge_state_is_skipped_not_reclaimed(
+    tmp_path, monkeypatch
+) -> None:
+    """A clean non-root worktree that is neither an ancestor nor PR-confirmed
+    merged/closed is held back as unknown merge state, never reclaimed."""
+    unknown_wt = tmp_path / "unknown"
+    unknown_wt.mkdir()
+
+    porcelain = (
+        f"worktree {tmp_path}\nHEAD abc\nbranch refs/heads/main\n\n"
+        f"worktree {unknown_wt}\nHEAD d1\nbranch refs/heads/feat/unknown\n\n"
+    )
+    monkeypatch.setattr(
+        git_hygiene,
+        "run_git",
+        _reclaim_run_git(tmp_path, porcelain, "main\nfeat/unknown"),
+    )
+    monkeypatch.setattr(git_hygiene, "_is_ancestor", lambda *_args: False)
+    monkeypatch.setattr(git_hygiene, "_worktree_dirty", lambda _path: False)
+
+    # pr_states present but missing this branch -> _pr_state returns "unknown".
+    report = git_hygiene.build_janitor_plan(tmp_path, pr_states={})
+
+    assert report["reclaimable_worktrees"] == []
+    assert any(
+        item.get("artifact") == "worktree"
+        and item["path"] == str(unknown_wt)
+        and item["reason"] == "unknown_merge_state"
+        for item in report["skipped"]
+    )
+
+
+def test_janitor_apply_removes_reclaimable_worktree_and_branch(
+    tmp_path, monkeypatch
+) -> None:
+    """AC3: --mode apply removes a verified-reclaimable worktree + its local
+    branch. An ancestor-proven branch keeps the conservative ``git branch -d`` and
+    the worktree remove never uses --force. (Force-delete for PR-proven
+    non-ancestor branches is covered in tests/scripts/test_git_hygiene_reclaim.py.)
+    """
+    commands: list[list[str]] = []
+
+    def fake_run_git_result(args: list[str], _cwd: Path):
+        commands.append(args)
+        return subprocess.CompletedProcess(["git", *args], 0, "", "")
+
+    monkeypatch.setattr(git_hygiene, "run_git_result", fake_run_git_result)
+    monkeypatch.setattr(
+        git_hygiene,
+        "build_janitor_plan",
+        lambda *args, **kwargs: {
+            "mode": "report",
+            "remote_policy": "merged-and-closed-with-rescue",
+            "destructive_actions": [],
+            "candidates": {
+                "local_branches": [],
+                "worktrees": [],
+                "remote_branches": [],
+                "remote_branches_requiring_rescue": [],
+                "old_stashes": [],
+            },
+            "reclaimable_worktrees": [
+                {
+                    "path": str(tmp_path / "deliver-foo"),
+                    "branch": "deliver/foo",
+                    "merge_proof": "ancestor_of_origin_main",
+                }
+            ],
+            "orphaned_worktrees": [],
+            "skipped": [],
+            "prune_candidates": {"worktree": [], "remote": []},
+            "active_leases_respected": [],
+        },
+    )
+
+    report = git_hygiene.janitor_apply(
+        tmp_path,
+        active_lease_loader=lambda: [],
+        lifecycle_authority_guard=_allow_lifecycle_authority,
+        lifecycle_records={},
+        pr_states={"deliver/foo": {"state": "MERGED"}},
+    )
+
+    assert report["ok"] is True
+    assert ["worktree", "remove", str(tmp_path / "deliver-foo")] in commands
+    # Ancestor-proven branch keeps the conservative -d.
+    assert ["branch", "-d", "deliver/foo"] in commands
+    # The worktree remove never uses --force, and an ancestor branch is never
+    # force-deleted.
+    assert not any("--force" in cmd for cmd in commands)
+    assert ["branch", "-D", "deliver/foo"] not in commands
+
+
+def test_janitor_apply_skips_branch_delete_when_worktree_remove_fails(
+    tmp_path, monkeypatch
+) -> None:
+    """If the worktree remove fails (e.g. became dirty), do not delete the branch."""
+    commands: list[list[str]] = []
+    target = str(tmp_path / "deliver-foo")
+
+    def fake_run_git_result(args: list[str], _cwd: Path):
+        commands.append(args)
+        if args == ["worktree", "remove", target]:
+            return subprocess.CompletedProcess(["git", *args], 1, "", "is dirty")
+        return subprocess.CompletedProcess(["git", *args], 0, "", "")
+
+    monkeypatch.setattr(git_hygiene, "run_git_result", fake_run_git_result)
+    monkeypatch.setattr(
+        git_hygiene,
+        "build_janitor_plan",
+        lambda *args, **kwargs: {
+            "mode": "report",
+            "remote_policy": "merged-and-closed-with-rescue",
+            "destructive_actions": [],
+            "candidates": {
+                "local_branches": [],
+                "worktrees": [],
+                "remote_branches": [],
+                "remote_branches_requiring_rescue": [],
+                "old_stashes": [],
+            },
+            "reclaimable_worktrees": [
+                {"path": target, "branch": "deliver/foo", "merge_proof": "merged_pr"}
+            ],
+            "orphaned_worktrees": [],
+            "skipped": [],
+            "prune_candidates": {"worktree": [], "remote": []},
+            "active_leases_respected": [],
+        },
+    )
+
+    report = git_hygiene.janitor_apply(
+        tmp_path,
+        active_lease_loader=lambda: [],
+        lifecycle_authority_guard=_allow_lifecycle_authority,
+        lifecycle_records={},
+        pr_states={"deliver/foo": {"state": "MERGED"}},
+    )
+
+    assert report["ok"] is False
+    assert ["branch", "-d", "deliver/foo"] not in commands
+
+
+def test_janitor_apply_preserves_worktrees_when_receipts_exist(tmp_path, monkeypatch) -> None:
+    commands: list[list[str]] = []
+
+    def fake_run_git_result(args: list[str], _cwd: Path):
+        commands.append(args)
+        return subprocess.CompletedProcess(["git", *args], 0, "", "")
+
+    monkeypatch.setattr(git_hygiene, "run_git_result", fake_run_git_result)
+    monkeypatch.setattr(
+        git_hygiene,
+        "build_janitor_plan",
+        lambda *args, **kwargs: {
+            "mode": "report",
+            "remote_policy": "merged-and-closed-with-rescue",
+            "destructive_actions": [],
+            "candidates": {
+                "local_branches": [{"branch": "merged-branch"}],
+                "worktrees": [],
+                "remote_branches": [{"branch": "merged-remote"}],
+                "remote_branches_requiring_rescue": [],
+                "old_stashes": [{"ref": "stash@{0}"}],
+            },
+            "reclaimable_worktrees": [{"path": str(tmp_path / "safe"), "branch": "safe"}],
+            "orphaned_worktrees": [],
+            "skipped": [],
+            "prune_candidates": {"worktree": [], "remote": []},
+            "active_leases_respected": [],
+            "preservation_receipts": [
+                {
+                    "artifact": "worktree",
+                    "path": str(tmp_path / "locked"),
+                    "branch": "locked",
+                    "reason": "locked_worktree",
+                    "action": "preserve",
+                    "next_action": "preserve the lock; verify the owning session before any cleanup",
+                }
+            ],
+        },
+    )
+
+    report = git_hygiene.janitor_apply(
+        tmp_path,
+        active_lease_loader=lambda: [],
+        lifecycle_authority_guard=_allow_lifecycle_authority,
+        lifecycle_records={},
+        pr_states={},
+    )
+
+    assert report["ok"] is False
+    assert report["errors"][0]["reason"] == "preservation_evidence_present"
+    assert commands == [["fetch", "--prune", "origin"]]
+
+
+def test_janitor_apply_worktree_reclaim_is_idempotent(tmp_path) -> None:
+    """AC3 idempotency: a second apply over an already-reclaimed worktree is a
+    no-op (nothing left to remove)."""
+    # A real bare remote (not the repo itself) so the worktree-reclaim path is
+    # isolated from the out-of-scope remote-branch cleanup: only `main` is
+    # published, so the local `deliver/foo` is never seen as a merged remote ref.
+    remote = tmp_path / "remote.git"
+    subprocess.run(["git", "init", "--bare", "--initial-branch=main", remote], check=True)
+    repo = tmp_path / "repo"
+    subprocess.run(["git", "init", "--initial-branch=main", repo], check=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.name", "Test User"], cwd=repo, check=True)
+    (repo / "file.txt").write_text("base\n", encoding="utf-8")
+    subprocess.run(["git", "add", "file.txt"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-m", "base"], cwd=repo, check=True)
+    # Non-codex branch, fast-forward merged into main (ancestor of origin/main).
+    subprocess.run(["git", "checkout", "-b", "deliver/foo"], cwd=repo, check=True)
+    (repo / "foo.txt").write_text("foo\n", encoding="utf-8")
+    subprocess.run(["git", "add", "foo.txt"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-m", "foo"], cwd=repo, check=True)
+    subprocess.run(["git", "checkout", "main"], cwd=repo, check=True)
+    subprocess.run(["git", "merge", "--ff-only", "deliver/foo"], cwd=repo, check=True)
+    subprocess.run(["git", "remote", "add", "origin", str(remote)], cwd=repo, check=True)
+    subprocess.run(["git", "push", "origin", "main"], cwd=repo, check=True)
+    subprocess.run(["git", "fetch", "origin"], cwd=repo, check=True)
+    clean_wt = tmp_path / "deliver-foo-wt"
+    subprocess.run(["git", "worktree", "add", str(clean_wt), "deliver/foo"], cwd=repo, check=True)
+
+    pr_states = {"deliver/foo": {"state": "MERGED"}}
+
+    lifecycle_records = {
+        str(clean_wt.resolve()): {
+            "path": str(clean_wt.resolve()),
+            "branch": "deliver/foo",
+            "generation": GENERATION,
+            "owner": "completed-owner",
+            "status": "complete",
+            "registered_at": -20,
+            "heartbeat_at": -10,
+            "complete_at": 0,
+            "expires_at": 0,
+        }
+    }
+    first = git_hygiene.janitor_apply(
+        repo,
+        active_lease_loader=lambda: [],
+        lifecycle_authority_guard=_allow_lifecycle_authority,
+        lifecycle_records=lifecycle_records,
+        pr_states=pr_states,
+    )
+    assert first["ok"] is True
+    # The worktree was removed (no --force) and its local branch deleted.
+    assert not clean_wt.exists()
+    assert "deliver/foo" not in git_hygiene._local_branches(repo)
+    assert any(
+        action.get("artifact") == "worktree"
+        and action.get("action") == "remove"
+        and action.get("path") == str(clean_wt)
+        for action in first["destructive_actions"]
+    )
+
+    # Re-run: the worktree and branch are gone, so there is nothing to reclaim.
+    second = git_hygiene.janitor_apply(
+        repo,
+        active_lease_loader=lambda: [],
+        lifecycle_authority_guard=_allow_lifecycle_authority,
+        lifecycle_records=lifecycle_records,
+        pr_states=pr_states,
+    )
+    assert second["ok"] is True
+    assert second["reclaimable_worktrees"] == []
+    assert not any(
+        action.get("artifact") == "worktree" and action.get("action") == "remove"
+        for action in second["destructive_actions"]
     )
 
 
@@ -841,3 +2018,330 @@ def test_default_command_entrypoint_keeps_explicit_command(monkeypatch) -> None:
 
     assert git_hygiene.main_with_default_command("janitor", ["janitor"]) == 0
     assert captured["argv"] == ["janitor"]
+
+
+# ---------------------------------------------------------------------------
+# in_shared_root() and require_dedicated_worktree preflight tests
+# ---------------------------------------------------------------------------
+
+
+def _make_subprocess_run_fake(git_dir_out: str, common_dir_out: str, returncode: int = 0):
+    """Return a fake subprocess.run that answers --git-dir and --git-common-dir queries."""
+
+    def fake_run(args, **kwargs):
+        if args[:2] == ["git", "rev-parse"]:
+            flag = args[2] if len(args) > 2 else ""
+            if flag == "--git-dir":
+                return subprocess.CompletedProcess(args, returncode, git_dir_out, "")
+            if flag == "--git-common-dir":
+                return subprocess.CompletedProcess(args, returncode, common_dir_out, "")
+        # fall through for any other subprocess calls (merge-base, etc.)
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    return fake_run
+
+
+def test_in_shared_root_returns_true_in_primary_worktree(tmp_path, monkeypatch) -> None:
+    """in_shared_root() returns True when --git-dir and --git-common-dir agree."""
+    git_dir = str(tmp_path / ".git")
+    monkeypatch.setattr(
+        git_hygiene.subprocess,
+        "run",
+        _make_subprocess_run_fake(git_dir + "\n", git_dir + "\n"),
+    )
+    assert git_hygiene.in_shared_root(str(tmp_path)) is True
+
+
+def test_in_shared_root_returns_false_in_linked_worktree(tmp_path, monkeypatch) -> None:
+    """in_shared_root() returns False when --git-dir and --git-common-dir differ."""
+    # In a linked worktree --git-dir points to a per-worktree sub-dir inside
+    # .git/worktrees/<name> while --git-common-dir points to the shared .git root.
+    linked_git_dir = str(tmp_path / ".git" / "worktrees" / "linked")
+    common_dir = str(tmp_path / ".git")
+    monkeypatch.setattr(
+        git_hygiene.subprocess,
+        "run",
+        _make_subprocess_run_fake(linked_git_dir + "\n", common_dir + "\n"),
+    )
+    assert git_hygiene.in_shared_root(str(tmp_path)) is False
+
+
+def test_in_shared_root_returns_false_on_subprocess_error(tmp_path, monkeypatch) -> None:
+    """in_shared_root() returns False (never raises) when git commands fail."""
+    monkeypatch.setattr(
+        git_hygiene.subprocess,
+        "run",
+        _make_subprocess_run_fake("", "", returncode=128),
+    )
+    assert git_hygiene.in_shared_root(str(tmp_path)) is False
+
+
+def test_in_shared_root_real_repo_vs_linked_worktree(tmp_path) -> None:
+    """Integration: in_shared_root() is True in the primary repo and False in a
+    linked worktree created by ``git worktree add``."""
+    repo = tmp_path / "repo"
+    subprocess.run(["git", "init", "--initial-branch=main", repo], check=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.name", "Test User"], cwd=repo, check=True)
+    (repo / "file.txt").write_text("base\n", encoding="utf-8")
+    subprocess.run(["git", "add", "file.txt"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-m", "base"], cwd=repo, check=True)
+    linked = tmp_path / "linked"
+    subprocess.run(["git", "worktree", "add", str(linked), "-b", "wt-branch", "main"], cwd=repo, check=True)
+
+    assert git_hygiene.in_shared_root(str(repo)) is True
+    assert git_hygiene.in_shared_root(str(linked)) is False
+
+
+def test_preflight_shared_root_flag_off_is_unchanged(tmp_path, monkeypatch) -> None:
+    """When require_dedicated_worktree is False (default), behaviour is unchanged:
+    shared_root_worktree is False in the checks dict and ok is not affected."""
+    git_dir = tmp_path / ".git"
+    git_dir.mkdir()
+
+    def fake_run_git(args: list[str], _cwd: Path) -> str:
+        if args == ["status", "--porcelain"]:
+            return ""
+        if args == ["branch", "--show-current"]:
+            return "feature/x"
+        if args == ["rev-parse", "--show-toplevel"]:
+            return str(tmp_path)
+        if args == ["rev-parse", "--git-dir"]:
+            return str(git_dir)
+        raise AssertionError(f"unexpected git command: {args}")
+
+    monkeypatch.setattr(git_hygiene, "run_git", fake_run_git)
+    # Even if in_shared_root would return True, the flag being False must suppress it.
+    monkeypatch.setattr(git_hygiene, "in_shared_root", lambda *_a, **_kw: True)
+
+    report = git_hygiene.preflight_report(tmp_path)
+
+    assert report["checks"]["shared_root_worktree"] is False
+    assert report["ok"] is True
+
+
+def test_preflight_require_dedicated_worktree_fails_in_shared_root(
+    tmp_path, monkeypatch
+) -> None:
+    """When require_dedicated_worktree=True and in_shared_root() returns True,
+    preflight_report must set ok=False and shared_root_worktree=True."""
+    git_dir = tmp_path / ".git"
+    git_dir.mkdir()
+
+    def fake_run_git(args: list[str], _cwd: Path) -> str:
+        if args == ["status", "--porcelain"]:
+            return ""
+        if args == ["branch", "--show-current"]:
+            return "main"
+        if args == ["rev-parse", "--show-toplevel"]:
+            return str(tmp_path)
+        if args == ["rev-parse", "--git-dir"]:
+            return str(git_dir)
+        raise AssertionError(f"unexpected git command: {args}")
+
+    monkeypatch.setattr(git_hygiene, "run_git", fake_run_git)
+    monkeypatch.setattr(git_hygiene, "in_shared_root", lambda *_a, **_kw: True)
+
+    report = git_hygiene.preflight_report(tmp_path, require_dedicated_worktree=True)
+
+    assert report["ok"] is False
+    assert report["checks"]["shared_root_worktree"] is True
+
+
+def test_preflight_require_dedicated_worktree_passes_in_linked_worktree(
+    tmp_path, monkeypatch
+) -> None:
+    """When require_dedicated_worktree=True but in_shared_root() returns False
+    (we are in a linked worktree), preflight_report must not add a failure for
+    the worktree isolation check."""
+    git_dir = tmp_path / ".git"
+    git_dir.mkdir()
+
+    def fake_run_git(args: list[str], _cwd: Path) -> str:
+        if args == ["status", "--porcelain"]:
+            return ""
+        if args == ["branch", "--show-current"]:
+            return "feature/y"
+        if args == ["rev-parse", "--show-toplevel"]:
+            return str(tmp_path)
+        if args == ["rev-parse", "--git-dir"]:
+            return str(git_dir)
+        raise AssertionError(f"unexpected git command: {args}")
+
+    monkeypatch.setattr(git_hygiene, "run_git", fake_run_git)
+    monkeypatch.setattr(git_hygiene, "in_shared_root", lambda *_a, **_kw: False)
+
+    report = git_hygiene.preflight_report(tmp_path, require_dedicated_worktree=True)
+
+    assert report["ok"] is True
+    assert report["checks"]["shared_root_worktree"] is False
+
+
+# ---------------------------------------------------------------------------
+# CLI exit-code tests for --require-dedicated-worktree
+# ---------------------------------------------------------------------------
+
+
+def _make_clean_fake_run_git(tmp_path, git_dir):
+    """Minimal fake_run_git for a clean worktree with no branch/worktree args expected."""
+
+    def fake_run_git(args: list[str], _cwd: Path) -> str:
+        if args == ["status", "--porcelain"]:
+            return ""
+        if args == ["branch", "--show-current"]:
+            return "feature/z"
+        if args == ["rev-parse", "--show-toplevel"]:
+            return str(tmp_path)
+        if args == ["rev-parse", "--git-dir"]:
+            return str(git_dir)
+        raise AssertionError(f"unexpected git command: {args}")
+
+    return fake_run_git
+
+
+def test_cli_require_dedicated_worktree_nonzero_in_shared_root(
+    tmp_path, monkeypatch
+) -> None:
+    """main() returns a non-zero exit code when --require-dedicated-worktree is
+    passed and in_shared_root() is True (simulates running in the shared root)."""
+    git_dir = tmp_path / ".git"
+    git_dir.mkdir()
+
+    monkeypatch.setattr(git_hygiene, "run_git", _make_clean_fake_run_git(tmp_path, git_dir))
+    monkeypatch.setattr(git_hygiene, "in_shared_root", lambda *_a, **_kw: True)
+
+    exit_code = git_hygiene.main(
+        ["--cwd", str(tmp_path), "preflight", "--require-dedicated-worktree"]
+    )
+
+    assert exit_code != 0, "Expected non-zero exit when in the shared root worktree"
+
+
+def test_cli_require_dedicated_worktree_zero_in_linked_worktree(
+    tmp_path, monkeypatch
+) -> None:
+    """main() returns 0 when --require-dedicated-worktree is passed but
+    in_shared_root() returns False (linked/dedicated worktree)."""
+    git_dir = tmp_path / ".git"
+    git_dir.mkdir()
+
+    monkeypatch.setattr(git_hygiene, "run_git", _make_clean_fake_run_git(tmp_path, git_dir))
+    monkeypatch.setattr(git_hygiene, "in_shared_root", lambda *_a, **_kw: False)
+
+    exit_code = git_hygiene.main(
+        ["--cwd", str(tmp_path), "preflight", "--require-dedicated-worktree"]
+    )
+
+    assert exit_code == 0, "Expected zero exit when in a dedicated worktree"
+
+
+def test_cli_without_require_flag_zero_even_if_in_shared_root(
+    tmp_path, monkeypatch
+) -> None:
+    """When --require-dedicated-worktree is absent, main() returns 0 regardless
+    of whether the cwd is the shared root (library default stays off)."""
+    git_dir = tmp_path / ".git"
+    git_dir.mkdir()
+
+    monkeypatch.setattr(git_hygiene, "run_git", _make_clean_fake_run_git(tmp_path, git_dir))
+    monkeypatch.setattr(git_hygiene, "in_shared_root", lambda *_a, **_kw: True)
+
+    exit_code = git_hygiene.main(["--cwd", str(tmp_path), "preflight"])
+
+    assert exit_code == 0, "Expected zero exit when flag is absent (library default is off)"
+
+
+def test_janitor_apply_stash_drop_targets_survive_index_shift(tmp_path) -> None:
+    """Regression for #4333: a stale positional stash index must never cause
+    ``janitor_apply`` to drop a stash that was not itself a candidate.
+
+    Real ``git stash`` state, newest to oldest after four ``git stash push``
+    calls:
+
+        stash@{0} B  (candidate: preserve-local-drift marker)
+        stash@{1} X  (non-candidate, interleaved between the two candidates)
+        stash@{2} A  (candidate: preserve-local-drift marker)
+        stash@{3} Y  (non-candidate, sits below A)
+
+    ``build_janitor_plan`` captures A's positional selector as ``stash@{2}``
+    when the plan is built. Dropping B first (``stash@{0}``) shifts every
+    entry below it up by one, so the stale ``stash@{2}`` now names Y, not A.
+    The unfixed loop in ``janitor_apply`` drops B, then blindly drops
+    whatever now sits at ``stash@{2}``: Y is destroyed as collateral damage
+    and A survives untouched -- exactly the incident's signature (a marked
+    candidate survives while an unrelated, unmarked entry is destroyed). The
+    fix must re-resolve each candidate's stable commit identity immediately
+    before dropping it, so both real candidates (A, B) are dropped and both
+    non-candidates (X, Y) survive.
+    """
+    remote = tmp_path / "remote.git"
+    subprocess.run(["git", "init", "--bare", "--initial-branch=main", str(remote)], check=True)
+    repo = tmp_path / "repo"
+    subprocess.run(["git", "init", "--initial-branch=main", str(repo)], check=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.name", "Test User"], cwd=repo, check=True)
+    (repo / "file.txt").write_text("base\n", encoding="utf-8")
+    subprocess.run(["git", "add", "file.txt"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-m", "base"], cwd=repo, check=True)
+    subprocess.run(["git", "remote", "add", "origin", str(remote)], cwd=repo, check=True)
+    subprocess.run(["git", "push", "origin", "main"], cwd=repo, check=True)
+
+    def push_stash(content: str, message: str) -> str:
+        (repo / "file.txt").write_text(content, encoding="utf-8")
+        subprocess.run(["git", "stash", "push", "-m", message], cwd=repo, check=True)
+        return subprocess.run(
+            ["git", "rev-parse", "stash@{0}"],
+            cwd=repo,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+
+    sha_y = push_stash("y\n", "unrelated Y (oldest, becomes collateral target)")
+    sha_a = push_stash("a\n", "preserve-local-drift A")
+    sha_x = push_stash("x\n", "unrelated X (interleaved non-candidate)")
+    sha_b = push_stash("b\n", "preserve-local-drift B")
+
+    # Let real wall-clock time move past the pushes above so stale_after_days=0
+    # reliably makes every entry's committer epoch compare as "old".
+    time.sleep(1.1)
+
+    def current_shas() -> set[str]:
+        listing = subprocess.run(
+            ["git", "stash", "list", "--format=%H"],
+            cwd=repo,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.split()
+        return set(listing)
+
+    assert current_shas() == {sha_y, sha_a, sha_x, sha_b}
+
+    report = git_hygiene.janitor_apply(
+        repo,
+        active_lease_loader=lambda: [],
+        lifecycle_authority_guard=_allow_lifecycle_authority,
+        lifecycle_records={},
+        pr_states={},
+        stale_after_days=0,
+    )
+
+    after = current_shas()
+
+    # Exactly the two marked candidates were dropped ...
+    assert sha_b not in after, "B (marked, index 0) should have been dropped"
+    assert sha_a not in after, (
+        "A (marked, index 2 at plan time) should have been dropped -- if this "
+        "fails, A survived because the drop loop is still using a stale "
+        "positional index instead of re-resolving A's identity"
+    )
+    # ... and both non-candidates survive untouched.
+    assert sha_x in after, "X (unmarked, between the two candidates) must survive"
+    assert sha_y in after, (
+        "Y (unmarked, below A) must survive -- if this fails, Y was destroyed "
+        "as collateral damage by a stale stash@{2} that shifted onto it after "
+        "B's drop, reproducing the #4333 incident"
+    )
+    assert after == {sha_x, sha_y}
+    assert report["ok"] is True, report["errors"]

@@ -1,0 +1,1134 @@
+{
+  "tables": {
+    "acquisition_requests": {
+      "classification": "explicitly-global",
+      "reason": "`acquisition_requests` is queued acquisition requests against those sources, written by `app/knowledge_acquisition/acquisition_requests.py`. A request describes work to fetch from an external account. No column on it records a vault.",
+      "owning_revision": "b5c6d7e8f9a0",
+      "declaring_revisions": [
+        "b5c6d7e8f9a0"
+      ],
+      "binding_key": "not-applicable",
+      "binding_column": null,
+      "producers": [
+        {
+          "module": "app/knowledge_acquisition/acquisition_requests.py",
+          "operations": [
+            "insert",
+            "update"
+          ]
+        }
+      ],
+      "rebuild_mechanism": "row-scoped",
+      "escalation_conditions": []
+    },
+    "acquisition_source_registry": {
+      "classification": "explicitly-global",
+      "reason": "`acquisition_source_registry` is the registry of pollable acquisition sources, written by `app/knowledge_acquisition/source_registry.py`. Its `binding_id` primary key and `account_binding_id` column name an *external source* binding — a playlist, feed or account the instance polls — not a vault binding, and its uniqueness constraint is over (collection_kind, collection_ref, account). No column on it records a vault.",
+      "owning_revision": "bd79f3044759",
+      "declaring_revisions": [
+        "bd79f3044759"
+      ],
+      "binding_key": "not-applicable",
+      "binding_column": null,
+      "producers": [
+        {
+          "module": "app/knowledge_acquisition/source_registry.py",
+          "operations": [
+            "insert",
+            "update"
+          ]
+        }
+      ],
+      "rebuild_mechanism": "row-scoped",
+      "escalation_conditions": []
+    },
+    "agent_memories": {
+      "classification": "binding-scoped",
+      "reason": "MVR-05A residual revision f8a05a9b0001 keys `agent_memories` by `(vault_binding_id, id)`. `app/memory_kv/store.py` resolves the scalar binding for every remember, recall, and decay operation and fails loudly when a configured database still has the legacy shape, preventing one vault from recalling or deleting another vault's working memory.",
+      "owning_revision": "d1e8a0c5f37b",
+      "declaring_revisions": [
+        "d1e8a0c5f37b",
+        "f8a05a9b0001"
+      ],
+      "binding_key": "keyed",
+      "binding_column": "vault_binding_id",
+      "producers": [
+        {
+          "module": "app/memory_kv/store.py",
+          "operations": [
+            "delete",
+            "insert"
+          ]
+        }
+      ],
+      "rebuild_mechanism": "row-scoped",
+      "escalation_conditions": []
+    },
+    "audit": {
+      "classification": "binding-scoped",
+      "reason": "MVR-05A3 revision e6c4a2b8d1f3 adds `audit.vault_binding_id` and a composite canonical-object reference while its globally minted receipt id remains collision-safe. Object deletion clears only object_id, preserving the receipt's known binding provenance.",
+      "owning_revision": "e6c4a2b8d1f3",
+      "declaring_revisions": [
+        "202510241200",
+        "e6c4a2b8d1f3"
+      ],
+      "binding_key": "keyed",
+      "binding_column": "vault_binding_id",
+      "producers": [
+        {
+          "module": "app/services/audit.py",
+          "operations": [
+            "insert"
+          ]
+        }
+      ],
+      "rebuild_mechanism": "row-scoped",
+      "escalation_conditions": [
+        "authority-or-receipt-rows"
+      ]
+    },
+    "chunks": {
+      "classification": "binding-scoped",
+      "reason": "Text chunks use their minted UUID id plus binding-aware uniqueness and composite canonical-parent reference; app/stores/pg.py deletes only the selected binding.",
+      "owning_revision": "f4a05a4b0001",
+      "declaring_revisions": [
+        "202510241200"
+      ],
+      "binding_key": "keyed",
+      "binding_column": "vault_binding_id",
+      "producers": [
+        {
+          "module": "app/stores/pg.py",
+          "operations": [
+            "delete"
+          ]
+        }
+      ],
+      "rebuild_mechanism": "row-scoped",
+      "escalation_conditions": [
+        "inbound-fk-target"
+      ]
+    },
+    "decision_outcomes": {
+      "classification": "binding-scoped",
+      "reason": "The `decision_outcomes` receipt projection now stamps every judgment with vault_binding_id; its per-binding decision/rung uniqueness prevents one vault's receipt from colliding with another. CAL-04's calibration rebuild locks the table and replaces only the selected binding after exact canonical-log parity.",
+      "owning_revision": "b1c2d3e4f5a6",
+      "declaring_revisions": [
+        "b1c2d3e4f5a6",
+        "f5a05a5b0001"
+      ],
+      "binding_key": "keyed",
+      "binding_column": "vault_binding_id",
+      "producers": [
+        {
+          "module": "app/receipts/outcome_receipt_projection.py",
+          "operations": [
+            "insert"
+          ]
+        },
+        {
+          "module": "app/jobs/calibration_projection.py",
+          "operations": [
+            "delete",
+            "insert"
+          ]
+        }
+      ],
+      "rebuild_mechanism": "row-scoped",
+      "escalation_conditions": [
+        "authority-or-receipt-rows"
+      ]
+    },
+    "decisions": {
+      "classification": "binding-scoped",
+      "reason": "The decisions projection carries a mandatory vault_binding_id and app/jobs/decisions_projection.py replaces only the selected binding with DELETE plus replay while preserving other vault rows.",
+      "owning_revision": "e1d2c3b4a5f6",
+      "declaring_revisions": [
+        "202510241200",
+        "a80043832e29",
+        "e1d2c3b4a5f6",
+        "f5a05a5b0001"
+      ],
+      "binding_key": "keyed",
+      "binding_column": "vault_binding_id",
+      "producers": [
+        {
+          "module": "app/jobs/decisions_projection.py",
+          "operations": [
+            "delete",
+            "insert"
+          ]
+        },
+        {
+          "module": "app/services/decisions.py",
+          "operations": [
+            "insert"
+          ]
+        },
+        {
+          "module": "app/stores/postgres.py",
+          "operations": [
+            "insert"
+          ]
+        }
+      ],
+      "rebuild_mechanism": "binding-scoped-replacement",
+      "escalation_conditions": [
+        "authority-or-receipt-rows"
+      ]
+    },
+    "embeddings": {
+      "classification": "binding-scoped",
+      "reason": "Deprecated embeddings retain their minted UUID id and use binding-matched composite object and chunk references; app/stores/pg.py deletes only a named binding.",
+      "owning_revision": "f4a05a4b0001",
+      "declaring_revisions": [
+        "202510241200",
+        "a80043832e29"
+      ],
+      "binding_key": "keyed",
+      "binding_column": "vault_binding_id",
+      "producers": [
+        {
+          "module": "app/stores/pg.py",
+          "operations": [
+            "delete"
+          ]
+        }
+      ],
+      "rebuild_mechanism": "row-scoped",
+      "escalation_conditions": []
+    },
+    "entity_review_operations": {
+      "classification": "binding-scoped",
+      "reason": "The entity-review operation journal is already scoped by an explicit `vault_identity` column, and its exactly-once guard `entity_review_operations_active_entry_idx` is UNIQUE (vault_identity, queue_entry_id) WHERE state <> 'cleared' (EROJ-01, #4350). Rows carry the committed `outbox_event_id` and `decision_digest`, so they are receipt-bearing. It reaches binding scope through the vault-identity namespace rather than through `vault_binding_id`; reconciling the two namespaces is MVR-05B's resolver work, not a durable-schema gap.",
+      "owning_revision": "e7a2b9c4d1f8",
+      "declaring_revisions": [
+        "e7a2b9c4d1f8"
+      ],
+      "binding_key": "keyed",
+      "binding_column": "vault_identity",
+      "producers": [
+        {
+          "module": "app/heimdal/entity_review_operation_journal.py",
+          "operations": [
+            "insert",
+            "update"
+          ]
+        }
+      ],
+      "rebuild_mechanism": "row-scoped",
+      "escalation_conditions": [
+        "authority-or-receipt-rows"
+      ]
+    },
+    "episode_artifact_binding": {
+      "classification": "binding-scoped",
+      "reason": "The episode_artifact_binding assignment ledger uses PRIMARY KEY (vault_binding_id, artifact_ref, episode_id), so identical vault-derived references remain isolated across bindings.",
+      "owning_revision": "b7c8d9e0f1a2",
+      "declaring_revisions": [
+        "b7c8d9e0f1a2",
+        "f5a05a5b0001"
+      ],
+      "binding_key": "keyed",
+      "binding_column": "vault_binding_id",
+      "producers": [
+        {
+          "module": "app/episodes/assignment.py",
+          "operations": [
+            "insert",
+            "update"
+          ]
+        }
+      ],
+      "rebuild_mechanism": "row-scoped",
+      "escalation_conditions": [
+        "key-rewrite"
+      ]
+    },
+    "episode_engine_state": {
+      "classification": "binding-scoped",
+      "reason": "`episode_engine_state` holds segmentation-engine cursors and open segments under PRIMARY KEY (vault_binding_id, key), keeping identical runtime state families independent per vault binding.",
+      "owning_revision": "a1b2c3d4e5f6",
+      "declaring_revisions": [
+        "a1b2c3d4e5f6",
+        "f5a05a5b0001"
+      ],
+      "binding_key": "keyed",
+      "binding_column": "vault_binding_id",
+      "producers": [
+        {
+          "module": "app/episodes/engine_state.py",
+          "operations": [
+            "delete",
+            "insert"
+          ]
+        }
+      ],
+      "rebuild_mechanism": "row-scoped",
+      "escalation_conditions": [
+        "key-rewrite"
+      ]
+    },
+    "episodes": {
+      "classification": "binding-scoped",
+      "reason": "The episodes projection is keyed by (vault_binding_id, episode_id), and app/jobs/episodes_projection.py deletes and replays only the requested binding's vault notes.",
+      "owning_revision": "e0f2a9c4b7d1",
+      "declaring_revisions": [
+        "e0f2a9c4b7d1",
+        "f5a05a5b0001"
+      ],
+      "binding_key": "keyed",
+      "binding_column": "vault_binding_id",
+      "producers": [
+        {
+          "module": "app/episodes/closure.py",
+          "operations": [
+            "update"
+          ]
+        },
+        {
+          "module": "app/episodes/recut.py",
+          "operations": [
+            "update"
+          ]
+        },
+        {
+          "module": "app/episodes/segmenter.py",
+          "operations": [
+            "insert"
+          ]
+        },
+        {
+          "module": "app/jobs/episodes_projection.py",
+          "operations": [
+            "insert",
+            "delete"
+          ]
+        }
+      ],
+      "rebuild_mechanism": "binding-scoped-replacement",
+      "escalation_conditions": [
+        "key-rewrite"
+      ]
+    },
+    "file_state": {
+      "classification": "binding-scoped",
+      "reason": "`file_state` is vault-sync bookkeeping: one row per (binding, absolute note path). Rekeyed to (vault_binding_id, path) by MVR-05A0 (#4543); `path text PRIMARY KEY` made two bindings share one row for the same relative path.",
+      "owning_revision": "c7f4b1a83d29",
+      "declaring_revisions": [
+        "c7f4b1a83d29"
+      ],
+      "binding_key": "keyed",
+      "binding_column": "vault_binding_id",
+      "producers": [
+        {
+          "module": "app/services/vault_sync.py",
+          "operations": [
+            "delete",
+            "insert"
+          ]
+        }
+      ],
+      "rebuild_mechanism": "row-scoped",
+      "escalation_conditions": []
+    },
+    "heimdal_consent_grant": {
+      "classification": "explicitly-global",
+      "reason": "`heimdal_consent_grant` is the consent ledger authorising capture, written by `app/heimdal/consent_ledger.py` and keyed by grant ref and scope. A grant authorises a device and adapter, which is instance-wide. Explicitly global per MVR-05's acceptance criteria.",
+      "owning_revision": "c4f7a1b2d9e3",
+      "declaring_revisions": [
+        "c4f7a1b2d9e3"
+      ],
+      "binding_key": "not-applicable",
+      "binding_column": null,
+      "producers": [
+        {
+          "module": "app/heimdal/consent_ledger.py",
+          "operations": [
+            "insert"
+          ]
+        }
+      ],
+      "rebuild_mechanism": "row-scoped",
+      "escalation_conditions": []
+    },
+    "heimdal_raw_consent_association": {
+      "classification": "explicitly-global",
+      "reason": "`heimdal_raw_consent_association` is the append-only many-grant lineage authority for each global raw liveness generation, written by `app/heimdal/raw_store.py` during raw admission. It carries no vault binding and is explicitly global per MVR-05's acceptance criteria.",
+      "owning_revision": "a9d7c5e3b1f0",
+      "declaring_revisions": [
+        "a9d7c5e3b1f0"
+      ],
+      "binding_key": "not-applicable",
+      "binding_column": null,
+      "producers": [
+        {
+          "module": "app/heimdal/raw_store.py",
+          "operations": [
+            "insert"
+          ]
+        }
+      ],
+      "rebuild_mechanism": "row-scoped",
+      "escalation_conditions": []
+    },
+    "heimdal_media_receipt": {
+      "classification": "explicitly-global",
+      "reason": "`heimdal_media_receipt` is append-only receipts for media capture, written by `app/heimdal/media_receipts.py` and keyed by capture id. The row attests that a device captured media under a consent grant. Explicitly global per MVR-05's acceptance criteria.",
+      "owning_revision": "e3c1a7f5d2b8",
+      "declaring_revisions": [
+        "e3c1a7f5d2b8"
+      ],
+      "binding_key": "not-applicable",
+      "binding_column": null,
+      "producers": [
+        {
+          "module": "app/heimdal/media_receipts.py",
+          "operations": [
+            "insert"
+          ]
+        }
+      ],
+      "rebuild_mechanism": "row-scoped",
+      "escalation_conditions": []
+    },
+    "heimdal_meeting_analysis_revision": {
+      "classification": "explicitly-global",
+      "reason": "`heimdal_meeting_analysis_revision` is successive revisions of a session's analysis projection, written by `app/heimdal/meeting_projection.py`. Each revision is derived from the session and its segments. Explicitly global per MVR-05's acceptance criteria.",
+      "owning_revision": "b8d3f0a5c2e4",
+      "declaring_revisions": [
+        "b8d3f0a5c2e4"
+      ],
+      "binding_key": "not-applicable",
+      "binding_column": null,
+      "producers": [
+        {
+          "module": "app/heimdal/meeting_projection.py",
+          "operations": [
+            "delete",
+            "insert"
+          ]
+        }
+      ],
+      "rebuild_mechanism": "row-scoped",
+      "escalation_conditions": []
+    },
+    "heimdal_meeting_asr_derivation": {
+      "classification": "explicitly-global",
+      "reason": "`heimdal_meeting_asr_derivation` is derived ASR state for a session, written by `app/heimdal/meeting_projection.py` by delete-and-replace per session. Derived from the session's audio. Explicitly global per MVR-05's acceptance criteria.",
+      "owning_revision": "b8d3f0a5c2e4",
+      "declaring_revisions": [
+        "b8d3f0a5c2e4"
+      ],
+      "binding_key": "not-applicable",
+      "binding_column": null,
+      "producers": [
+        {
+          "module": "app/heimdal/meeting_projection.py",
+          "operations": [
+            "delete",
+            "insert"
+          ]
+        }
+      ],
+      "rebuild_mechanism": "row-scoped",
+      "escalation_conditions": []
+    },
+    "heimdal_meeting_block": {
+      "classification": "explicitly-global",
+      "reason": "`heimdal_meeting_block` is meeting blocks derived from a session, written by `app/heimdal/meeting_blocks.py` and keyed by block id. Blocks are a segmentation of the capture. Explicitly global per MVR-05's acceptance criteria.",
+      "owning_revision": "c9e4a1b6d3f5",
+      "declaring_revisions": [
+        "c9e4a1b6d3f5"
+      ],
+      "binding_key": "not-applicable",
+      "binding_column": null,
+      "producers": [
+        {
+          "module": "app/heimdal/meeting_blocks.py",
+          "operations": [
+            "insert",
+            "update"
+          ]
+        }
+      ],
+      "rebuild_mechanism": "row-scoped",
+      "escalation_conditions": []
+    },
+    "heimdal_meeting_block_refusal": {
+      "classification": "explicitly-global",
+      "reason": "`heimdal_meeting_block_refusal` is refusals recorded against a meeting block, written by `app/heimdal/meeting_blocks.py`. A refusal is a governance fact about the capture, held before anything reaches a vault. Explicitly global per MVR-05's acceptance criteria.",
+      "owning_revision": "c9e4a1b6d3f5",
+      "declaring_revisions": [
+        "c9e4a1b6d3f5"
+      ],
+      "binding_key": "not-applicable",
+      "binding_column": null,
+      "producers": [
+        {
+          "module": "app/heimdal/meeting_blocks.py",
+          "operations": [
+            "insert"
+          ]
+        }
+      ],
+      "rebuild_mechanism": "row-scoped",
+      "escalation_conditions": []
+    },
+    "heimdal_meeting_finalization_receipt": {
+      "classification": "binding-scoped",
+      "reason": "MVR-05A residual revision f8a05a9b0001 gives `heimdal_meeting_finalization_receipt` the composite key `(vault_binding_id, session_id, state_sha256)`. `app/heimdal/meeting_finalization.py` resolves that same binding from the materialization root and scopes idempotency, supersession, receipt reads, and outbox emission to it.",
+      "owning_revision": "d0f5b2c7e4a6",
+      "declaring_revisions": [
+        "d0f5b2c7e4a6",
+        "f8a05a9b0001"
+      ],
+      "binding_key": "keyed",
+      "binding_column": "vault_binding_id",
+      "producers": [
+        {
+          "module": "app/heimdal/meeting_finalization.py",
+          "operations": [
+            "insert"
+          ]
+        }
+      ],
+      "rebuild_mechanism": "row-scoped",
+      "escalation_conditions": [
+        "key-rewrite"
+      ]
+    },
+    "heimdal_meeting_segment": {
+      "classification": "explicitly-global",
+      "reason": "`heimdal_meeting_segment` is ASR segments for a captured session, written by `app/heimdal/meeting_ledger.py`. Segments are derived from the audio, not from vault content. Explicitly global per MVR-05's acceptance criteria.",
+      "owning_revision": "a7c2e9f4b1d3",
+      "declaring_revisions": [
+        "a7c2e9f4b1d3"
+      ],
+      "binding_key": "not-applicable",
+      "binding_column": null,
+      "producers": [
+        {
+          "module": "app/heimdal/meeting_ledger.py",
+          "operations": [
+            "insert"
+          ]
+        }
+      ],
+      "rebuild_mechanism": "row-scoped",
+      "escalation_conditions": []
+    },
+    "heimdal_meeting_segment_conflict": {
+      "classification": "explicitly-global",
+      "reason": "`heimdal_meeting_segment_conflict` is recorded conflicts between competing segment submissions for a session, written by `app/heimdal/meeting_ledger.py`. A conflict is a property of the capture stream. Explicitly global per MVR-05's acceptance criteria.",
+      "owning_revision": "a7c2e9f4b1d3",
+      "declaring_revisions": [
+        "a7c2e9f4b1d3"
+      ],
+      "binding_key": "not-applicable",
+      "binding_column": null,
+      "producers": [
+        {
+          "module": "app/heimdal/meeting_ledger.py",
+          "operations": [
+            "insert"
+          ]
+        }
+      ],
+      "rebuild_mechanism": "row-scoped",
+      "escalation_conditions": []
+    },
+    "heimdal_meeting_session": {
+      "classification": "explicitly-global",
+      "reason": "`heimdal_meeting_session` is the meeting-session ledger, written by `app/heimdal/meeting_ledger.py` and keyed by session id. A session is a capture window on a device. Explicitly global per MVR-05's acceptance criteria.",
+      "owning_revision": "a7c2e9f4b1d3",
+      "declaring_revisions": [
+        "a7c2e9f4b1d3"
+      ],
+      "binding_key": "not-applicable",
+      "binding_column": null,
+      "producers": [
+        {
+          "module": "app/heimdal/meeting_ledger.py",
+          "operations": [
+            "insert",
+            "update"
+          ]
+        }
+      ],
+      "rebuild_mechanism": "row-scoped",
+      "escalation_conditions": []
+    },
+    "heimdal_meeting_user_note_revision": {
+      "classification": "explicitly-global",
+      "reason": "`heimdal_meeting_user_note_revision` is user note revisions attached to a meeting block, written by `app/heimdal/meeting_blocks.py`. These are in-session annotations on the block, not vault notes; the vault-note projection is a separate path that writes files. Explicitly global per MVR-05's acceptance criteria.",
+      "owning_revision": "c9e4a1b6d3f5",
+      "declaring_revisions": [
+        "c9e4a1b6d3f5"
+      ],
+      "binding_key": "not-applicable",
+      "binding_column": null,
+      "producers": [
+        {
+          "module": "app/heimdal/meeting_blocks.py",
+          "operations": [
+            "insert"
+          ]
+        }
+      ],
+      "rebuild_mechanism": "row-scoped",
+      "escalation_conditions": []
+    },
+    "heimdal_observation_cursor": {
+      "classification": "explicitly-global",
+      "reason": "`heimdal_observation_cursor` is per-consumer cursors over that log, written by `app/heimdal/cursor_store.py`. A cursor is a consumer's position in an instance-wide stream. Explicitly global per MVR-05's acceptance criteria.",
+      "owning_revision": "8b21e6a1f0c4",
+      "declaring_revisions": [
+        "8b21e6a1f0c4"
+      ],
+      "binding_key": "not-applicable",
+      "binding_column": null,
+      "producers": [
+        {
+          "module": "app/heimdal/cursor_store.py",
+          "operations": [
+            "insert"
+          ]
+        }
+      ],
+      "rebuild_mechanism": "row-scoped",
+      "escalation_conditions": []
+    },
+    "heimdal_observation_log": {
+      "classification": "explicitly-global",
+      "reason": "`heimdal_observation_log` is the append-only observation log, written by `app/heimdal/observation_log.py`, carrying a topic and payload per observation and a database trigger rejecting any UPDATE or DELETE. Explicitly global per MVR-05's acceptance criteria.",
+      "owning_revision": "8b21e6a1f0c4",
+      "declaring_revisions": [
+        "8b21e6a1f0c4"
+      ],
+      "binding_key": "not-applicable",
+      "binding_column": null,
+      "producers": [
+        {
+          "module": "app/heimdal/observation_log.py",
+          "operations": [
+            "insert"
+          ]
+        }
+      ],
+      "rebuild_mechanism": "row-scoped",
+      "escalation_conditions": []
+    },
+    "heimdal_raw_deletion_receipt": {
+      "classification": "explicitly-global",
+      "reason": "`heimdal_raw_deletion_receipt` is the durable receipt and post-erasure cold-cleanup queue for governed raw erasure, written by `app/heimdal/raw_liveness.py`. Receipt identity and erasure facts stay append-only; the same module may update only the payload's ordered cleanup refs under the reconciliation guard. The rows store no vault reference and are explicitly global per MVR-05's acceptance criteria.",
+      "owning_revision": "a3f9d1c6e2b8",
+      "declaring_revisions": [
+        "a3f9d1c6e2b8"
+      ],
+      "binding_key": "not-applicable",
+      "binding_column": null,
+      "producers": [
+        {
+          "module": "app/heimdal/raw_liveness.py",
+          "operations": [
+            "insert",
+            "update"
+          ]
+        }
+      ],
+      "rebuild_mechanism": "row-scoped",
+      "escalation_conditions": []
+    },
+    "heimdal_raw_deletion_tombstone": {
+      "classification": "explicitly-global",
+      "reason": "`heimdal_raw_deletion_tombstone` is the append-only terminal authority for governed raw erasure generations, written by `app/heimdal/raw_liveness.py` in the same transaction as the deletion receipt and all-copy raw deletion. It carries no vault binding because raw evidence identity is instance-global.",
+      "owning_revision": "c5d8a1e4f2b7",
+      "declaring_revisions": [
+        "c5d8a1e4f2b7"
+      ],
+      "binding_key": "not-applicable",
+      "binding_column": null,
+      "producers": [
+        {
+          "module": "app/heimdal/raw_liveness.py",
+          "operations": [
+            "insert"
+          ]
+        }
+      ],
+      "rebuild_mechanism": "row-scoped",
+      "escalation_conditions": []
+    },
+    "heimdal_raw_liveness_generation": {
+      "classification": "explicitly-global",
+      "reason": "`heimdal_raw_liveness_generation` is the append-only generation ledger that binds each global raw identity to one durable record and raw reference, written by `app/heimdal/raw_liveness.py` during admission and migration backfill.",
+      "owning_revision": "c5d8a1e4f2b7",
+      "declaring_revisions": [
+        "c5d8a1e4f2b7"
+      ],
+      "binding_key": "not-applicable",
+      "binding_column": null,
+      "producers": [
+        {
+          "module": "app/heimdal/raw_liveness.py",
+          "operations": [
+            "insert"
+          ]
+        }
+      ],
+      "rebuild_mechanism": "row-scoped",
+      "escalation_conditions": []
+    },
+    "heimdal_raw_read_receipt": {
+      "classification": "explicitly-global",
+      "reason": "`heimdal_raw_read_receipt` is append-only receipts for reads of the raw layer, written by `app/heimdal/raw_read_gate.py`. A receipt records who read which raw record under which grant — a property of the raw layer's access control, not of any vault. Explicitly global per MVR-05's acceptance criteria.",
+      "owning_revision": "f1c7e2a9b4d6",
+      "declaring_revisions": [
+        "f1c7e2a9b4d6"
+      ],
+      "binding_key": "not-applicable",
+      "binding_column": null,
+      "producers": [
+        {
+          "module": "app/heimdal/raw_read_gate.py",
+          "operations": [
+            "insert"
+          ]
+        }
+      ],
+      "rebuild_mechanism": "row-scoped",
+      "escalation_conditions": []
+    },
+    "heimdal_raw_response_lease": {
+      "classification": "explicitly-global",
+      "reason": "`heimdal_raw_response_lease` is the append-only validity lease for a raw response, written by `app/heimdal/raw_liveness.py` and scoped to a global raw generation rather than to a vault.",
+      "owning_revision": "c5d8a1e4f2b7",
+      "declaring_revisions": [
+        "c5d8a1e4f2b7"
+      ],
+      "binding_key": "not-applicable",
+      "binding_column": null,
+      "producers": [
+        {
+          "module": "app/heimdal/raw_liveness.py",
+          "operations": [
+            "insert"
+          ]
+        }
+      ],
+      "rebuild_mechanism": "row-scoped",
+      "escalation_conditions": []
+    },
+    "heimdal_raw_retention_claim": {
+      "classification": "explicitly-global",
+      "reason": "`heimdal_raw_retention_claim` is the append-only retirement boundary for one raw liveness generation. It is written by `app/heimdal/raw_liveness.py` before a retention writer waits for response leases, so polling cannot reopen an eligible generation.",
+      "owning_revision": "c5d8a1e4f2b7",
+      "declaring_revisions": [
+        "c5d8a1e4f2b7"
+      ],
+      "binding_key": "not-applicable",
+      "binding_column": null,
+      "producers": [
+        {
+          "module": "app/heimdal/raw_liveness.py",
+          "operations": [
+            "insert"
+          ]
+        }
+      ],
+      "rebuild_mechanism": "row-scoped",
+      "escalation_conditions": []
+    },
+    "heimdal_raw_record": {
+      "classification": "explicitly-global",
+      "reason": "`heimdal_raw_record` is the immutable raw capture identity/provenance row, keyed by content identity and written by `app/heimdal/raw_store.py` at ingest. The row exists because a sensor produced bytes, before and independently of any vault; encrypted copies live in `heimdal_raw_representation`. Explicitly global per MVR-05's acceptance criteria.",
+      "owning_revision": "d5a8e2f1b6c3",
+      "declaring_revisions": [
+        "d5a8e2f1b6c3"
+      ],
+      "binding_key": "not-applicable",
+      "binding_column": null,
+      "producers": [
+        {
+          "module": "app/heimdal/raw_store.py",
+          "operations": [
+            "delete",
+            "insert"
+          ]
+        },
+        {
+          "module": "app/heimdal/raw_liveness.py",
+          "operations": [
+            "delete"
+          ]
+        }
+      ],
+      "rebuild_mechanism": "row-scoped",
+      "escalation_conditions": []
+    },
+    "heimdal_raw_representation": {
+      "classification": "explicitly-global",
+      "reason": "`heimdal_raw_representation` stores registered encrypted copies for a global `heimdal_raw_record` identity. It carries no vault binding and is created, activated, resolved and erased only through `app/heimdal/raw_store.py`; its scope follows the global raw identity it references.",
+      "owning_revision": "e7b4c9d2a6f1",
+      "declaring_revisions": [
+        "e7b4c9d2a6f1"
+      ],
+      "binding_key": "not-applicable",
+      "binding_column": null,
+      "producers": [
+        {
+          "module": "app/heimdal/raw_store.py",
+          "operations": [
+            "delete",
+            "insert",
+            "update"
+          ]
+        },
+        {
+          "module": "app/heimdal/raw_liveness.py",
+          "operations": [
+            "delete"
+          ]
+        }
+      ],
+      "rebuild_mechanism": "row-scoped",
+      "escalation_conditions": []
+    },
+    "membership": {
+      "classification": "binding-scoped",
+      "reason": "membership identity prepends vault_binding_id to the effective catalog primary key: fresh id or retained historical (object_id,set_id). The fresh sets(id) FK remains unchanged.",
+      "owning_revision": "f4a05a4b0001",
+      "declaring_revisions": [
+        "202510241200",
+        "a80043832e29"
+      ],
+      "binding_key": "keyed",
+      "binding_column": "vault_binding_id",
+      "producers": [
+        {
+          "module": "app/store/membership_store.py",
+          "operations": [
+            "insert"
+          ]
+        },
+        {
+          "module": "app/stores/pg.py",
+          "operations": [
+            "delete"
+          ]
+        }
+      ],
+      "rebuild_mechanism": "row-scoped",
+      "escalation_conditions": [
+        "key-rewrite"
+      ]
+    },
+    "objects": {
+      "classification": "binding-scoped",
+      "reason": "The filesystem-watcher continuity mirror: one row per vault note, written by app/services/vault_sync.py. Rekeyed to (vault_binding_id, id) with objects_uuid_idx scoped to UNIQUE (vault_binding_id, uuid) by MVR-05A1 (#4560), because `id` is the note's artifact UUID and two bindings holding the same note collided on it.",
+      "owning_revision": "d1e8a0c5f37b",
+      "declaring_revisions": [
+        "fe9a3607841f",
+        "202510241200",
+        "d1e8a0c5f37b"
+      ],
+      "binding_key": "keyed",
+      "binding_column": "vault_binding_id",
+      "producers": [
+        {
+          "module": "app/services/vault_sync.py",
+          "operations": [
+            "insert",
+            "update"
+          ]
+        }
+      ],
+      "rebuild_mechanism": "row-scoped",
+      "escalation_conditions": []
+    },
+    "objects_embeddings": {
+      "classification": "binding-scoped",
+      "reason": "MVR-05A residual revision f8a05a9b0001 removes the dead `objects_embeddings` table. It had zero producers and zero readers under `app/**`, was superseded by `store_vector_index`, and therefore has no live rows or runtime seam that can leak across bindings; the nominal binding column records its classified retirement state.",
+      "owning_revision": "fe9a3607841f",
+      "declaring_revisions": [
+        "fe9a3607841f",
+        "f8a05a9b0001"
+      ],
+      "binding_key": "keyed",
+      "binding_column": "vault_binding_id",
+      "producers": [],
+      "rebuild_mechanism": "no-producer",
+      "escalation_conditions": []
+    },
+    "outbox": {
+      "classification": "binding-scoped",
+      "reason": "MVR-05A7 revision f6a05a7b0001 adds `outbox.vault_binding_id` and preserves pre-cutover idempotency lineage in `legacy_key`. `app/services/outbox.py` resolves the scalar binding before insert, and both producer and worker reject the stale global shape, so durable effects cannot be dispatched across vault bindings.",
+      "owning_revision": "f3a1c9d2e4b7",
+      "declaring_revisions": [
+        "f3a1c9d2e4b7",
+        "f6a05a7b0001"
+      ],
+      "binding_key": "keyed",
+      "binding_column": "vault_binding_id",
+      "producers": [
+        {
+          "module": "app/services/outbox.py",
+          "operations": [
+            "insert",
+            "update"
+          ]
+        }
+      ],
+      "rebuild_mechanism": "row-scoped",
+      "escalation_conditions": [
+        "authority-or-receipt-rows"
+      ]
+    },
+    "relations": {
+      "classification": "binding-scoped",
+      "reason": "Legacy relations retain their minted UUID key and one vault_binding_id shared by both composite object endpoints. The disabled app/store/relation_index.py SQL seam is retired; app/stores/pg.py's per-binding delete is the only durable mutation.",
+      "owning_revision": "f4a05a4b0001",
+      "declaring_revisions": [
+        "202510241200"
+      ],
+      "binding_key": "keyed",
+      "binding_column": "vault_binding_id",
+      "producers": [
+        {
+          "module": "app/stores/pg.py",
+          "operations": [
+            "delete"
+          ]
+        }
+      ],
+      "rebuild_mechanism": "row-scoped",
+      "escalation_conditions": []
+    },
+    "sets": {
+      "classification": "binding-scoped",
+      "reason": "MVR-05A residual revision f8a05a9b0001 keys `sets` by `(vault_binding_id, id)`, makes set names unique only within a binding, and rewrites the fresh-lineage `membership` foreign key to the composite endpoint. The only app insert is the guarded `STORE_SCHEMA_AUTOCREATE` scratch fixture in `app/stores/pg.py`; production has no live set mutator, while `app/store/membership_store.py` resolves a pre-provisioned name inside the caller's binding.",
+      "owning_revision": "202510241200",
+      "declaring_revisions": [
+        "202510241200",
+        "f8a05a9b0001"
+      ],
+      "binding_key": "keyed",
+      "binding_column": "vault_binding_id",
+      "producers": [
+        {
+          "module": "app/stores/pg.py",
+          "operations": [
+            "insert"
+          ]
+        }
+      ],
+      "rebuild_mechanism": "row-scoped",
+      "escalation_conditions": [
+        "inbound-fk-target"
+      ]
+    },
+    "standing_questions": {
+      "classification": "binding-scoped",
+      "reason": "The standing_questions projection keys question and source-path identity inside vault_binding_id; app/standing_questions/projection.py deletes and replays only one binding at a time.",
+      "owning_revision": "4d1e0c9a3329",
+      "declaring_revisions": [
+        "4d1e0c9a3329",
+        "f5a05a5b0001"
+      ],
+      "binding_key": "keyed",
+      "binding_column": "vault_binding_id",
+      "producers": [
+        {
+          "module": "app/standing_questions/projection.py",
+          "operations": [
+            "insert",
+            "delete"
+          ]
+        }
+      ],
+      "rebuild_mechanism": "binding-scoped-replacement",
+      "escalation_conditions": [
+        "key-rewrite"
+      ]
+    },
+    "store_objects": {
+      "classification": "binding-scoped",
+      "reason": "MVR-05A3 revision e6c4a2b8d1f3 makes the canonical store_objects identity `(vault_binding_id, object_id)` and removes global object-id uniqueness. app/stores/pg.py writes, reads, updates, and deletes only within an explicit binding.",
+      "owning_revision": "e6c4a2b8d1f3",
+      "declaring_revisions": [
+        "c2766a04d001",
+        "e6c4a2b8d1f3"
+      ],
+      "binding_key": "keyed",
+      "binding_column": "vault_binding_id",
+      "producers": [
+        {
+          "module": "app/episodes/assignment.py",
+          "operations": [
+            "update"
+          ]
+        },
+        {
+          "module": "app/stores/pg.py",
+          "operations": [
+            "delete",
+            "insert",
+            "update"
+          ]
+        }
+      ],
+      "rebuild_mechanism": "row-scoped",
+      "escalation_conditions": [
+        "key-rewrite",
+        "inbound-fk-target",
+        "authority-or-receipt-rows"
+      ]
+    },
+    "store_relation_memberships": {
+      "classification": "binding-scoped",
+      "reason": "MVR-05A3 revision e6c4a2b8d1f3 namespaces store_relation_memberships by `(vault_binding_id, src_id, rel, value)`. The PgRelationIndex producer and reset seam always name that binding.",
+      "owning_revision": "e6c4a2b8d1f3",
+      "declaring_revisions": [
+        "c2766a04d001",
+        "e6c4a2b8d1f3"
+      ],
+      "binding_key": "keyed",
+      "binding_column": "vault_binding_id",
+      "producers": [
+        {
+          "module": "app/stores/pg.py",
+          "operations": [
+            "delete",
+            "insert"
+          ]
+        }
+      ],
+      "rebuild_mechanism": "row-scoped",
+      "escalation_conditions": [
+        "key-rewrite"
+      ]
+    },
+    "store_relations": {
+      "classification": "binding-scoped",
+      "reason": "MVR-05A3 revision e6c4a2b8d1f3 namespaces store_relations by `(vault_binding_id, src_id, dst_id, rel)`, and requires both endpoints to resolve inside that same binding. PgRelationIndex scopes every mutation and read.",
+      "owning_revision": "e6c4a2b8d1f3",
+      "declaring_revisions": [
+        "c2766a04d001",
+        "e6c4a2b8d1f3"
+      ],
+      "binding_key": "keyed",
+      "binding_column": "vault_binding_id",
+      "producers": [
+        {
+          "module": "app/stores/pg.py",
+          "operations": [
+            "delete",
+            "insert"
+          ]
+        }
+      ],
+      "rebuild_mechanism": "row-scoped",
+      "escalation_conditions": [
+        "key-rewrite"
+      ]
+    },
+    "store_vector_index": {
+      "classification": "binding-scoped",
+      "reason": "MVR-05A3 revision e6c4a2b8d1f3 makes store_vector_index identity `(vault_binding_id, object_id)`. PgVectorIndex scopes vectors, metadata joins, diagnostics, rebuild reset, and source-object joins to one binding.",
+      "owning_revision": "e6c4a2b8d1f3",
+      "declaring_revisions": [
+        "c2766a04d001",
+        "e6c4a2b8d1f3"
+      ],
+      "binding_key": "keyed",
+      "binding_column": "vault_binding_id",
+      "producers": [
+        {
+          "module": "app/episodes/assignment.py",
+          "operations": [
+            "update"
+          ]
+        },
+        {
+          "module": "app/stores/pg.py",
+          "operations": [
+            "delete",
+            "insert",
+            "update"
+          ]
+        }
+      ],
+      "rebuild_mechanism": "row-scoped",
+      "escalation_conditions": [
+        "key-rewrite"
+      ]
+    },
+    "vector_index_meta": {
+      "classification": "binding-scoped",
+      "reason": "MVR-05A3 revision e6c4a2b8d1f3 replaces the global vector_index_meta singleton with one checked id=1 row per vault_binding_id. PgVectorIndex reads, creates, repairs, generations, and resets only its binding's identity row.",
+      "owning_revision": "e6c4a2b8d1f3",
+      "declaring_revisions": [
+        "c2766a04d001",
+        "e6c4a2b8d1f3"
+      ],
+      "binding_key": "keyed",
+      "binding_column": "vault_binding_id",
+      "producers": [
+        {
+          "module": "app/stores/pg.py",
+          "operations": [
+            "delete",
+            "insert"
+          ]
+        }
+      ],
+      "rebuild_mechanism": "row-scoped",
+      "escalation_conditions": [
+        "key-rewrite"
+      ]
+    },
+    "youtube_account_binding": {
+      "classification": "explicitly-global",
+      "reason": "`youtube_account_binding` is OAuth account bindings for the YouTube adapter, written by `app/knowledge_acquisition/youtube_account_binding.py` and unique per channel. It binds the instance to an external account. No column on it records a vault.",
+      "owning_revision": "a2f1c3e4d5b6",
+      "declaring_revisions": [
+        "a2f1c3e4d5b6"
+      ],
+      "binding_key": "not-applicable",
+      "binding_column": null,
+      "producers": [
+        {
+          "module": "app/knowledge_acquisition/youtube_account_binding.py",
+          "operations": [
+            "delete",
+            "insert",
+            "update"
+          ]
+        }
+      ],
+      "rebuild_mechanism": "row-scoped",
+      "escalation_conditions": []
+    },
+    "youtube_api_quota_daily": {
+      "classification": "explicitly-global",
+      "reason": "`youtube_api_quota_daily` is per-day API quota accounting for that adapter, written by `app/knowledge_acquisition/youtube_api_client.py`. Quota is charged against the instance's API credentials. No column on it records a vault.",
+      "owning_revision": "d9e0f1a2b3c4",
+      "declaring_revisions": [
+        "d9e0f1a2b3c4"
+      ],
+      "binding_key": "not-applicable",
+      "binding_column": null,
+      "producers": [
+        {
+          "module": "app/knowledge_acquisition/youtube_api_client.py",
+          "operations": [
+            "insert"
+          ]
+        }
+      ],
+      "rebuild_mechanism": "row-scoped",
+      "escalation_conditions": []
+    }
+  }
+}

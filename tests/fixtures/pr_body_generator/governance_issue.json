@@ -1,0 +1,23 @@
+{
+  "lane": "governance",
+  "issue_number": 3275,
+  "summary": [
+    "add a PR body generator for governance lane delivery",
+    "document local PR body preparation before opening a PR"
+  ],
+  "sbs_impact": {
+    "primary_subsystem": "Builder System",
+    "secondary_subsystems": "PR governance, CI contract",
+    "write_class": "governance/tooling",
+    "persistence_impact": "none beyond generated PR body text",
+    "derived_rebuildable_impact": "generated PR bodies are reproducible from inputs",
+    "new_or_changed_contract": "PR bodies can be generated from lane inputs",
+    "owner_doc_impact": "docs/development/PR_HOT_PATH.md and docs/STATUS.md updated",
+    "transition_debt_impact": "reduces PR-contract churn",
+    "boundary_risk": "low"
+  },
+  "owner_doc_resolution": "updated",
+  "builderops_records": "#3275 dispatcher claim lease-a3e06b41 and PR-body generator output",
+  "builderops_reason": "Issue-backed Builder System governance slice with PR contract helper output.",
+  "notes": "Generated body remains editable before PR creation."
+}

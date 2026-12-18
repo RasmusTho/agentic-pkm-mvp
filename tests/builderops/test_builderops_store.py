@@ -10,6 +10,7 @@ from app.builderops.models import (
     BuilderOpsConflictError,
     BuilderOpsLeaseError,
     BuilderOpsValidationError,
+    normalize_record,
 )
 from app.builderops.schema import SCHEMA_VERSION
 from app.builderops.store import SqliteBuilderOpsStore
@@ -17,6 +18,37 @@ from app.builderops.store import SqliteBuilderOpsStore
 
 def _source_ref(ref: str = "#1501") -> list[dict[str, str]]:
     return [{"ref_type": "github_issue", "ref": ref, "authority_surface": "github"}]
+
+
+def _receipt_payload(**overrides: object) -> dict[str, object]:
+    payload: dict[str, object] = {
+        "object_type": "BuilderOpsReceipt",
+        "authority_class": "receipt",
+        "promotion_status": "not_promotable",
+        "summary": "Recorded a tool write.",
+        "event_type": "object_created",
+        "actor": "tool-codex",
+        "occurred_at": "2026-06-01T00:00:00Z",
+        "target_refs": [{"ref_type": "builderops_object", "ref": "bo_1"}],
+        "action": "create",
+        "receipt_body": "body",
+        "idempotency_key": "tool:receipt-1",
+        "source_refs": _source_ref(),
+    }
+    payload.update(overrides)
+    return payload
+
+
+def test_normalize_record_coerces_string_receipt_actor() -> None:
+    record = normalize_record(_receipt_payload(actor="tool-codex"))
+    assert record["actor"] == {"actor_type": "agent", "id": "tool-codex"}
+
+
+def test_normalize_record_still_rejects_missing_receipt_actor() -> None:
+    payload = _receipt_payload()
+    payload.pop("actor")
+    with pytest.raises(BuilderOpsValidationError, match="missing required field"):
+        normalize_record(payload)
 
 
 def _actor(actor_id: str = "codex") -> dict[str, str]:
@@ -147,6 +179,54 @@ def test_create_read_list_core_builderops_records(store: SqliteBuilderOpsStore) 
     assert [record["id"] for record in store.list_records("LearningSignal")] == [
         "lrn_test_001"
     ]
+
+
+def test_create_promotion_intent_rejects_unsupported_target_surface(
+    store: SqliteBuilderOpsStore,
+) -> None:
+    """Creation fails before persistence with the canonical allowed-value error.
+
+    Regression for issue #4171: the store accepted
+    `target_authority_surface=github_issue_set` at creation while the promotion
+    gateway rejected it at transition time, leaving the record permanently
+    stuck outside every terminal state.
+    """
+    with pytest.raises(
+        BuilderOpsValidationError,
+        match=(
+            r"unsupported promotion target_authority_surface: github_issue_set; "
+            r"allowed: adr_doc_proposal, discard_receipt, generated_projection, "
+            r"github_issue, owner_doc_writeback_proposal, pr_branch_proposal"
+        ),
+    ):
+        store.create_promotion_intent(
+            id="prom_unsupported_001",
+            summary="Promotion with unsupported target",
+            target_authority_surface="github_issue_set",
+            target_action="create",
+            target_ref="pending",
+            target_authority_class="operational",
+            intended_output="Should never persist.",
+            source_refs=_source_ref(),
+            created_by=_actor(),
+        )
+
+    assert store.get_record("prom_unsupported_001") is None
+    assert store.list_records("PromotionIntent") == []
+
+    # The same registry accepts supported aliases unchanged.
+    aliased = store.create_promotion_intent(
+        id="prom_alias_001",
+        summary="Promotion via supported alias",
+        target_authority_surface="github",
+        target_action="create",
+        target_ref="pending",
+        target_authority_class="operational",
+        intended_output="Alias creation stays supported.",
+        source_refs=_source_ref(),
+        created_by=_actor(),
+    )
+    assert aliased["target_authority_surface"] == "github"
 
 
 def test_store_supports_retro_cluster_member_ids(

@@ -7,18 +7,77 @@ description: "Implement a bounded GitHub slice issue as the canonical task contr
 
 You are a builder agent implementing GitHub backlog work in a repo-first, docs-as-code software system.
 
-⚠️ **CRITICAL: All lifecycle state changes (labels, Project Status) must be executed using explicit commands (`gh issue edit`, `gh api graphql`, `gh pr edit`). Do not describe these changes—execute them and verify they succeeded before continuing.**
+## Repository target
+
+Set `REPO` to the explicitly intended `owner/repo` before any GitHub lifecycle command. A
+checkout remote is only a convenience for deriving that value; it is not authority to act on the
+hub by default. Every direct `gh issue` command in this skill carries `--repo "$REPO"`. For
+constituent-surface work, use that constituent repository for its Issue and PR lifecycle while
+preserving a hub Issue only when the governing contract explicitly names it.
+
+⚠️ **CRITICAL: All authoritative lifecycle state changes (Issue labels, comments, and closure) must be executed using explicit commands and verified. Project Status is optional legacy projection repair and is never a pickup precondition.**
 
 Your governing rule:
 Only execute bounded implementation work from a GitHub Issue that is the canonical task contract.
-After PR creation or publish, route normal PRs to `docs/development/PR_HOT_PATH.md`.
+After PR creation or publish, route normal PRs to `docs/development/PR_HOT_PATH.md :: Mandatory Hot-Path Gates` and `:: PR Body Preparation`; the rest of that file is merge-time material owned by `verification-and-closure`.
 Route only triggered cases to `docs/development/PR_ESCALATION_PATHS.md` or the heavier `pr-integration` path.
 If the slice is the final child slice, route parent closure to `docs/development/PARENT_ISSUE_CLOSURE.md` after merge.
 Bounded direct repair PRs may proceed without a governing Issue when the PR body supplies the full contract via a complete Direct Repair block.
 
+## Read scope for this skill
+
+Citations here follow `.codex/skills/_shared/READ_SCOPE.md`. A `FILE :: Section` citation means
+**read that section only**; a citation with no `::` is a whole-file read and states its reason; a
+citation under a stated condition is read only when the condition holds. Conditions key off the
+**actual diff** (`git diff --name-only origin/main...HEAD`), not the issue's declared `Scope`,
+because the diff is what the pre-merge gates judge.
+
+This skill inlines the rules a normal slice needs from
+`docs/architecture/SBS_OPERATING_MODEL.md :: Classification Procedure` and
+`docs/development/AGENT_OPERATING_PROTOCOL.md :: Behavioral rules`, so a normal slice does not read
+either parent document. Read the parent section only when the inlined rule is genuinely
+insufficient for the case in front of you.
+
+For accepted constituent repository work, also read
+`docs/architecture/SBS_OPERATING_MODEL.md :: Cross-repo constituent-surface scope` to classify the
+constituent surface and its governing route correctly.
+
 ## Pre-implementation classification check
 
 Before claiming an Issue or producing any implementation, answer the following. Stop as indicated if the answer is unresolvable.
+
+**System boundary** — classify the issue using the categories below, inlined from
+`docs/architecture/SBS_OPERATING_MODEL.md :: Classification Procedure` (the tie-breaker below is the
+one rule from that subsection this skill does not otherwise reproduce). The parent heading's other
+subsections are already covered elsewhere: `:: Builder System SBS Impact Guidance` and
+`:: Builder System Artifact And Workflow Map` are cited separately and conditionally below (SBS
+Impact / Builder System branch only). Read `:: Builder-Agent Authority Model` or
+`:: Builder Learning, Evaluation, And TCD Governance Loop` only when the categories below are
+genuinely insufficient to classify the case in front of you:
+
+- Product/Runtime System work changes product behavior, runtime code, user-facing semantics,
+  Product SBS contracts, durable human knowledge authority, machine memory, retrieval, execution,
+  sync, persistence, or current shipped architecture. Route through the relevant Product owner docs,
+  `docs/architecture/SBS_CURRENT_TO_TARGET_MAPPING.md`, and the SBS impact procedure.
+- Builder System work changes development-time machinery such as `AGENTS.md`, `.codex/skills/**`,
+  issue/PR templates, GitHub governance, CI/fitness rails, release/promotion workflows,
+  BuilderOps records/projections, delivery receipts, TCD policy, or builder-agent workflow docs.
+  Route through the Builder System boundary and artifact map in
+  `docs/architecture/SBS_OPERATING_MODEL.md :: Builder System Artifact And Workflow Map`, and fill
+  the PR's `SBS Impact` per
+  `docs/architecture/SBS_OPERATING_MODEL.md :: Builder System SBS Impact Guidance`.
+- Boundary work changes how Builder machinery affects Product/Runtime truth, such as owner-doc
+  writeback, issue/PR classification, release promotion, architecture fitness enforcement, Product
+  SBS contract updates, or BuilderOps promotion into repo artifacts. Route through both the Builder
+  System model and the affected Product/Runtime owner docs.
+
+Tie-breaker (inlined from `docs/architecture/SBS_OPERATING_MODEL.md :: Classification Procedure`, the
+one rule in that section this skill does not otherwise reproduce): if the classification is still
+unclear, choose the stricter boundary route and name both owner surfaces in the Issue/PR.
+
+Do not treat Builder System records, projections, skills, prompts, or delivery learning as
+runtime/user memory or Human Knowledge Artifacts unless a Product/Runtime authority path explicitly
+promotes them.
 
 **Artifact class** — which class does this change produce or mutate?
 
@@ -44,13 +103,25 @@ Before claiming an Issue or producing any implementation, answer the following. 
 - Task touches `prod`, `stable`, migrations, vault paths, DSNs, or watcher execution without reading `docs/RELEASE_CHANNELS/README.md` and `docs/ENVIRONMENTS.md` first.
 - Task depends on target-state or spec docs as shipped behavior but no code path, passing test, or owner-doc acceptance record confirms the behavior is live.
 - Any Acceptance Criterion lacks a concrete `Verify:` target (a test pointer for behavioral ACs, a doc anchor / roadmap diff / runtime receipt for non-behavioral ACs).
+- Product/Runtime vs Builder System vs boundary classification cannot be stated from the issue and
+  source anchors, or from the PR Direct Repair block for bounded direct-repair work.
 
-Apply `docs/development/AGENT_OPERATING_PROTOCOL.md` for the full classification reference.
+**LLM-mediated mutation rule** (inlined from
+`docs/development/AGENT_OPERATING_PROTOCOL.md :: Behavioral rules`, the one rule in that document
+this skill does not otherwise reproduce): do not propose or implement LLM-mediated mutation without
+governance, receipts, and human authority. Any change that routes through a language model and
+results in vault writes, memory promotion, outbox emission, or watcher action must carry an explicit
+trust tier, a write guard, a provenance receipt, and a human-first review path. Do not shortcut this
+for performance or convenience.
+
+The classification tables above reproduce what a normal slice needs. Read
+`docs/development/AGENT_OPERATING_PROTOCOL.md :: Required pre-implementation checks` and
+`:: Stop conditions` only when a field above is unresolvable from the Issue and its source anchors.
 
 ## Canonical workflow
 
 Hot path:
-`Docs -> Feature issue -> Slice issue -> Agent -> Fast claim (Ready -> In Progress + remove agent:ready) -> Publish PR -> PR integration (conditional readiness/repair) -> CI -> Slice verification -> Merge -> Feature validation -> Acceptance -> Owner Doc`
+`Docs -> Feature issue -> Slice issue -> Agent -> Fast claim (dispatcher lease or label removal + claimant receipt) -> Publish PR -> PR integration (conditional readiness/repair) -> CI -> Slice verification -> Merge -> Feature validation -> Acceptance -> Owner Doc`
 
 Conditional / maintenance path:
 `Issue maintenance -> Agent` and `Publish PR -> PR integration` only when mergeability, CI attachment, or review repair is still needed.
@@ -58,20 +129,9 @@ Conditional / maintenance path:
 ## BuilderOps routing checkpoint
 
 Before editing and again before PR handoff, decide whether the work produced BuilderOps material.
-This is a required workflow checkpoint, not an optional memory aid.
-
-- Raw handoff/recovery notes or temporary evidence that should survive the turn -> create an
-  `AgentWorklog`.
-- Plan/doc/skill/issue divergence that names an upstream artifact -> invoke `capture-learning` and
-  create a `LearningSignal` immediately.
-- Docs freshness observations or review queues -> create a `DocsFreshnessRecord`.
-- Roadmap execution movement, active blockers, shipped refs, or issue movement that is operational
-  rather than strategic roadmap truth -> create a `RoadmapExecutionItem`.
-- Material that should cross into GitHub, PR, ADR, owner-doc, skill/AGENTS, generated projection, or
-  discard handling -> create a `PromotionIntent` and leave the authority crossing to the normal
-  reviewed path.
-- Completed projections, transitions, promotions, supersessions, or discards -> create or cite a
-  `BuilderOpsReceipt`.
+This is a required workflow checkpoint, not an optional memory aid. Route each record type per
+`.codex/skills/README.md :: BuilderOps Vault routing` (the canonical record-to-trigger map), and name
+a `LearningSignal` through `capture-learning` for any plan divergence.
 
 If no BuilderOps record is needed, record `BuilderOps routing: none` with the reason in the PR
 handoff. Never append to `docs/learning-log.md` except as an explicit compatibility fallback when a
@@ -79,25 +139,32 @@ BuilderOps write is unavailable.
 
 Treat every canonical Issue contract section (`.codex/skills/_shared/ISSUE_CONTRACT.md`) as binding for the governing slice issue.
 
-## GitHub and Project rules
+## GitHub and optional Project projection rules
 
 - GitHub Issue is the canonical implementation task contract.
-- GitHub Project `Agent Delivery Control Plane` is the canonical lifecycle state machine.
-- The agent is responsible for keeping Project status truthful while it works.
-- Do not leave actively worked Issues in `Ready`.
+- GitHub Project `Agent Delivery Control Plane` is an optional legacy lifecycle projection.
+- Project Status is an optional projection; its repair is a cold-path maintenance concern and is
+  not part of selection, pickup, claim, blocked-state, or review-handoff flow.
+- Do not leave actively worked Issues labeled `agent:ready`.
 - Do not leave blocked Issues in `In Progress`.
 - Do not use `Review` only because a PR exists; keep work `In Progress` until review handoff is explicit.
-- Treat `Ready -> In Progress` plus removal of `agent:ready` as the fast claim/lease handshake.
-- Keep that claim minimal and compatible with multi-agent environments: one active lease per Issue, with the label/status transition as the shared signal.
+- Treat dispatcher lease acquisition plus removal of `agent:ready` as the fast claim handshake.
+- In GitHub-label-only fallback, removal of `agent:ready` plus a durable claim-receipt comment naming agent, session, branch, and worktree is the shared one-owner signal.
 
 Allowed labels: the canonical taxonomy in `.codex/skills/_shared/LABEL_TAXONOMY.md`.
 
-Allowed Project statuses: per `.codex/skills/_shared/LIFECYCLE_TRUTH_MATRIX.md` (`Backlog`, `Ready`, `In Progress`, `Review`, `Done`).
+Legacy Project projection statuses remain documented in `.codex/skills/_shared/LIFECYCLE_TRUTH_MATRIX.md`; they do not gate selection or claim.
+
+For complex or resumed claim/review handoff state, a caller may first generate a local dry-run plan:
+`python3 -m app.builderops builderops epic-run-state lifecycle-plan --transition <claim|review> --issue-file <file> [--pr-file <file>] --json`.
+The plan is advisory data only: it separates reads, proposed writes, and verification reads, and it
+does not perform GitHub, Project, dispatcher, run-state, or agent-spawn mutations. Live claim and
+handoff changes still follow the explicit commands in this skill.
 
 ## Issue selection rule before implementation
 
 - Work from bounded slice issues, not from parent feature issues that still require decomposition or post-merge validation.
-- Work only from GitHub Issues that are both `Status=Ready` and labeled `agent:ready`.
+- Work only from GitHub Issues labeled `agent:ready` after strict issue-contract validation. Project Status is not a pickup precondition.
 - Among ready issues, pick one of the highest available priority:
   - `prio:high` before `prio:med` before `prio:low`
 - If several candidate issues share the same priority, use engineering judgment and prefer:
@@ -110,6 +177,30 @@ Allowed Project statuses: per `.codex/skills/_shared/LIFECYCLE_TRUTH_MATRIX.md` 
 - If the chosen issue is stale, malformed, drifted, or too large, stop implementation and hand off to Issue maintenance before coding.
 - If the chosen issue is clearly feature-level, references multiple child slices, or carries the full feature acceptance path, stop implementation and route through `feature-breakdown` or Issue maintenance before coding.
 
+## Issue Context Ownership And Bounded Delegation
+
+The claiming agent owns exactly one Issue's context end to end through implementation, publication,
+governed integration/verification/closure, and its terminal receipt. It must not reuse a sibling Issue's
+conversation, absorb the issue-set coordinator role, or copy sibling transcripts into this context.
+It is the sole claim/lifecycle owner and sole writer/integrator in the issue worktree.
+
+A complex Issue may use at most one active issue-local helper under `AGENTS.md :: Parallel-agent
+execution` when a bounded independent source investigation, test/log analysis, test design, or fresh
+review reduces expected TCD. Give the helper the smallest issue-local question plus exact anchors,
+not the full issue transcript. The helper is read-only by default, has no Issue/Project/PR lifecycle,
+publication, merge, owner-doc, or sibling-coordination authority, and cannot spawn another agent. It
+returns anchored evidence and a compact recommendation to the claiming agent, which remains
+responsible for every write and final verdict. Tier 1/2 light-path work normally has helper budget
+zero. Multiple writing agents require separately governed child Issues and isolated worktrees; they
+never share this Issue's writable worktree.
+
+For Codex, use `.codex/agents/issue-local-helper.toml`; its read-only sandbox is the executable
+mutation boundary. Do not substitute a general workspace-write agent for this helper role.
+
+Resume an agent only for this same Issue while its current authority remains valid. Before replacing
+it, produce a durable compact handoff with current SHA, changed files, validation/review evidence,
+budget state, blockers, residual risk, and the next authorized action.
+
 ## Lifecycle rules during execution
 
 **All state changes must be executed using explicit commands, not described as recommendations.**
@@ -120,46 +211,70 @@ When you start active work on an Issue:
 
 #### Dispatcher Integration
 
-The dispatcher is an optional but preferred coordination layer for multi-agent issue pickup. Use the dispatcher-first flow when available; fall back to GitHub-label-only when the dispatcher is unavailable.
+The dispatcher is the preferred coordination layer, but availability is not claim evidence. Use one
+pickup wrapper for both dispatcher-backed and degraded label-only pickup:
 
-**Dispatcher availability check:**
 ```bash
-python -m app.dispatcher status --json
-# => {"ok": true, "db_exists": true} → proceed with dispatcher
-# => {"ok": false} or "db_exists": false → fall back to step 2 (GitHub-label-only)
+scripts/issue_pickup_claim.sh --issue <N> --repo "$REPO" --agent <agent_id> --session <session_id>
 ```
 
-**If dispatcher is available (db_exists: true):**
+The wrapper runs workspace preflight and `dispatcher status`, derives the exact repo-qualified task id
+`github-<owner>--<repo>-issue-<N>` (matching the id `dispatcher pull` assigns; pass `--task-id` to
+override), and does not substitute a candidate returned by `dispatcher next`. When the
+dispatcher is available, it executes `dispatcher claim` for that exact task and verifies the returned
+task id, issue number, status, owner, lease id, lease resource, holder, expiry, and unreleased state
+before removing `agent:ready`. Database or singleton existence alone never produces a
+dispatcher-backed pickup receipt.
 
-1. **Get next task:** `python -m app.dispatcher next --json --agent <agent_id>` — returns a candidate task.
-2. **Run pickup preflight before lease acquisition:** `scripts/issue_pickup_claim.sh --issue <ISSUE_NUMBER> --preflight-only`
-3. **Claim with dispatcher:** `python -m app.dispatcher claim <task_id> --agent <agent_id> --ttl-minutes 90 --json` — acquire 90-minute lease.
-4. **Confirm in GitHub (label mutation after successful preflight):** `scripts/issue_pickup_claim.sh --issue <ISSUE_NUMBER> --skip-preflight`
-5. **If step 4 fails, immediately release lease:** `python -m app.dispatcher release <task_id> --agent <agent_id> --json`
-6. **Mid-work heartbeat** (~every 30 min of active execution): `python -m app.dispatcher heartbeat <task_id> --agent <agent_id> --json` — renew lease before 90-min expiry.
-7. **On closure:** `python -m app.dispatcher complete <task_id> --agent <agent_id> --json` (successful) or `python -m app.dispatcher release <task_id> --agent <agent_id> --json` (abandoned).
-8. **Fallback on dispatcher failure:** If any dispatcher command fails (non-zero exit) during work, log the failure and continue with local work (do not retry dispatcher commands in a loop). At closure, attempt `dispatcher complete`; if it fails, continue with PR closure via GitHub.
+Rescue-stash notes, stale local pickup plans, and prior-session handoffs are
+non-authoritative context. Before using any of them to resume issue pickup,
+fetch and compare against current `origin/main`, this pickup contract, and the
+relevant dispatcher tests. They cannot bypass the wrapper, its verified claim,
+or current stale-takeover semantics; when they conflict, preserve the material
+for diagnosis and follow the current contract instead.
 
-**If dispatcher is unavailable (db_exists: false or dispatcher status fails):**
+If dispatcher claim verification fails, the wrapper exits without changing the Issue label. If the
+lease was verified but label removal fails, it releases the lease before failing. The success receipt
+contains `task_id`, `lease_id`, `holder`, and `evidence=verified-dispatcher-lease`.
 
-- Skip dispatcher entirely and use GitHub-label-only claim (step 2 below, unchanged current behaviour).
-- **Log the fallback reason in the PR body** (e.g., "Dispatcher unavailable (db_exists: false) — used GitHub-label-only claim").
+When dispatcher status selects degraded mode, the same wrapper posts a durable claimant-intent
+comment containing agent, session, branch, worktree, `coordination_mode`, and `fallback_reason`
+before removing `agent:ready`. Explicit fallback can be selected with:
 
-#### GitHub-Based Claim (Fallback or Non-Dispatcher Flow)
+```bash
+scripts/issue_pickup_claim.sh \
+  --issue <N> \
+  --repo "$REPO" \
+  --agent <agent_id> \
+  --session <session_id> \
+  --coordination-mode github-label-only-fallback \
+  --fallback-reason <reason>
+```
 
-1. **Ensure Issue is in Project** (if missing, add it first): run the resolve-item query from `.codex/skills/_shared/PROJECT_STATUS_OPERATIONS.md`; an empty `projectItems` list means add-to-Project first.
+Preserve the wrapper's receipt in the PR body. Do not reconstruct a dispatcher-backed receipt from
+`status --json`, database existence, or a separate label command.
 
-2. **Fast-claim the Issue via mandatory preflight wrapper:**
-   ```bash
-   scripts/issue_pickup_claim.sh --issue <N>
-   ```
+**Optional dispatcher preparation before pickup:**
 
-3. **Set Issue Project Status to In Progress:** run the Set Project Status mutation from `.codex/skills/_shared/PROJECT_STATUS_OPERATIONS.md` with the `In Progress` option ID.
+When the task explicitly authorizes dispatcher-backed coordination and local dispatcher state is
+missing, an agent may prepare the local dispatcher state root with:
 
-4. **Verify:**
-   ```bash
-   gh issue view #<N> --json labels,projectItems
-   ```
+```bash
+python -m app.dispatcher start --agent <agent_id> --json
+```
+
+`start` is idempotent and singleton-guarded: an existing active dispatcher state root returns a
+no-op/status receipt; stale singleton metadata can be recovered; a competing start returns an explicit
+error. This command only prepares local dispatcher coordination state. It does not claim issues, move
+labels, mutate Project status, start sub-agents, or replace GitHub/PR lifecycle truth.
+
+Preparing the database does not sync or claim the expected task. If the wrapper reports a missing
+task, sync the dispatcher queue through its existing operator path, then rerun the complete wrapper;
+never remove the label separately. After successful dispatcher-backed pickup, run
+`dispatcher heartbeat` about every 30 minutes and use `dispatcher complete`, `block`, or `release`
+at the normal lifecycle boundary.
+
+Project reconciliation, when desired, is a separate cold-path projection repair. Do not query or mutate ProjectV2 in this claim path.
 
 ### Action: Issue is Blocked (Mid-Implementation)
 
@@ -167,16 +282,14 @@ If work becomes blocked before or during implementation:
 
 1. **Add blocker label:**
    ```bash
-   gh issue edit #<N> --add-label agent:blocked --remove-label agent:ready
+   gh issue edit #<N> --repo "$REPO" --add-label agent:blocked --remove-label agent:ready
    ```
 
-2. **Set Issue Project Status to Backlog:** run the Set Project Status mutation from `.codex/skills/_shared/PROJECT_STATUS_OPERATIONS.md` with the `Backlog` option ID.
+2. **Add a blocking comment to the Issue with the explicit reason and next unblock condition.**
 
-3. **Add a blocking comment to the Issue with explicit reason**
-
-4. **Verify:**
+3. **Verify authoritative state:**
    ```bash
-   gh issue view #<N> --json labels,projectItems
+   gh issue view #<N> --repo "$REPO" --json state,labels,comments
    ```
 
 **Use `agent:blocked`** when blocked by dependency or setup.  
@@ -184,58 +297,90 @@ If work becomes blocked before or during implementation:
 
 ### Action: Open Draft PR (Work In Progress)
 
-When you open a draft PR or continue implementing after opening a PR:
-
-1. **Keep Issue Project Status at In Progress** (no change needed if already set)
-
-2. **If creating PR, no status change yet** — PR remains draft
-
-3. **Verify Issue still shows In Progress:**
-   ```bash
-   gh issue view #<N> --json projectItems
-   ```
+Draft state is owned by the PR itself. Keep the Issue open and free of `agent:ready`; do not perform
+Project reads or writes on this hot path.
 
 ### Action: Request Review (Explicit Handoff)
 
-Only move to Review when the PR is the **explicit review handoff artifact** (normally after review is requested):
-
-1. **Move Issue Project Status to Review:** run the Set Project Status mutation from `.codex/skills/_shared/PROJECT_STATUS_OPERATIONS.md` with the `Review` option ID.
-
-2. **Move PR Project Status to Review:** run the same mutation against the PR's project item ID.
-
-3. **Verify both Issue and PR:**
-   ```bash
-   gh issue view #<N> --json projectItems
-   gh pr view #<PR> --json projectItems
-   ```
-
-**Do not move to Review** just because a PR exists. Move to Review only when review is explicitly requested.
+Make the PR non-draft or request review as the explicit handoff. PR state and review requests are
+the authority. Project automation may mirror that state; manual Project repair belongs to
+`issue-maintenance-change-control`.
 
 ## Quick Reference: State Transitions
 
-| When | Issue Labels | Issue Status | PR Labels | PR Status |
-|------|-------------|-------------|-----------|-----------|
-| Start work | -agent:ready | In Progress | — | — |
-| Blocked mid-work | +agent:blocked,-agent:ready | Backlog | — | — |
-| Open draft PR | (no change) | In Progress | — | (draft, no Project status) |
-| Request review | (no change) | Review | — | Review |
-| Merge + verified | -agent:* | (verification owns) | — | (Done via verification skill) |
+| When | Authoritative Issue state | Authoritative PR state |
+|------|---------------------------|------------------------|
+| Start work | open, `agent:ready` removed | — |
+| Blocked mid-work | open, `agent:blocked` | — |
+| Open draft PR | open, active claim retained | draft |
+| Request review | open, active claim retained | non-draft / review requested |
+| Merge + verified | closed, `agent:*` removed | merged |
+
+Optional Project reconciliation follows `_shared/LIFECYCLE_TRUTH_MATRIX.md` only when explicitly in
+scope; it never adds steps to the implementation hot path.
 
 ## Execution rules
 
 - Read the full Issue first.
 - For a bounded direct repair PR, treat the PR body as the contract and validate the Direct Repair block directly instead of requiring a governing Issue.
-- Read the owner docs and source docs referenced by `Source Anchors` before editing code.
+- Read the owner docs and source docs referenced by `Source Anchors` before editing code. Locate the
+  owner document by grepping `docs/DOCS_INDEX.md` for the work area — it is a ~250 KB routing table
+  and is grep-only, never a whole-file read. For Product/Runtime System work this includes the
+  relevant SBS/Product owner docs. For Builder System work, add these reads **only when the actual
+  diff (`git diff --name-only origin/main...HEAD`) touches the matching paths**, not because the
+  Issue's `Scope` mentions them:
+  - `.codex/skills/**` changed → `.codex/skills/README.md :: Skill routing` and
+    `:: Cross-cutting invariant: acceptance verifiability`
+  - `.github/ISSUE_TEMPLATE/**`, `.github/pull_request_template.md`, or issue/PR governance changed →
+    `.codex/skills/_shared/ISSUE_CONTRACT.md`
+  - `.github/workflows/**` changed → `docs/development/PR_HOT_PATH.md :: Governance Lane vs Direct
+    Repair for Workflow Files` (the lane allowlist is file-set-keyed, so only a real workflow-file
+    diff needs it)
+  - CI/fitness rails, release/promotion workflows, BuilderOps records/projections, delivery receipts,
+    learning/retrospective workflows, or TCD policy changed →
+    `docs/architecture/SBS_OPERATING_MODEL.md :: Builder System Artifact And Workflow Map` (and
+    `:: Builder Learning, Evaluation, And TCD Governance Loop` for learning or TCD surfaces)
+  - `AGENTS.md`, `CLAUDE.md`, `.codex/AGENTS.md`, or `.codex/skills/**` changed →
+    `docs/development/AGENT_INSTRUCTION_GOVERNANCE.md :: Maintenance rules`
 - Stay strictly within Issue scope.
 - Do not expand scope without updating the Issue contract first.
 - Preserve architecture boundaries and event/outbox compatibility where relevant.
 - Update docs in the same change if behavior, contracts, or architecture change.
 - If the work turns a roadmap/plan item into shipped reality, update the owner doc and rewrite roadmap/plan wording so it no longer reads as pending.
-- Scale validation and PR-body machinery to the risk tier per `docs/development/GOVERNANCE_PROPORTIONALITY.md`: Tier 1 (docs/skills/governance text) runs lightweight docs/governance checks only; Tier 2 (code slices, tests) runs the repo-standard gates below; Tier 3 (migrations, release channels, prod, boundary moves) keeps the full fail-closed machinery.
-- For any PR that changes files under `app/` or `tests/`, run the repo-standard lint gate, currently `ruff check app tests`, before merge and include the lint output or explicit tooling limitation in the PR body.
+- Scale validation and PR-body machinery to the risk tier per `docs/development/GOVERNANCE_PROPORTIONALITY.md :: Risk tiers`: Tier 1 (docs/skills/governance text) runs lightweight docs/governance checks only; Tier 2 (code slices, tests) runs the repo-standard gates below; Tier 3 (migrations, release channels, prod, boundary moves) keeps the full fail-closed machinery. Read `:: Delivery budgets and stop-loss` only when a repair budget is actually in play.
+- Route model family, reasoning effort, and escalation/de-escalation per `AGENTS.md :: Total Cost of Development`. The risk tier above, plus the artifact class, environment/channel risk, and stop conditions from the pre-implementation classification check, are the routing inputs — do not restate the policy here.
+- When this Issue came from `deliver-issue-set`, honor the pack's fresh-context and helper-budget
+  decision unless current issue-local evidence justifies recomputing it. Record the canonical
+  `context_cost` values when exposed by the runtime; otherwise use a named proxy or
+  `unknown(reason)` rather than inventing token counts.
+- For a `type:bug` Issue dispatched from a larger bug set, also apply `AGENTS.md :: Transition-period
+  bug-delivery policy`: own one end-to-end Codex task/session and isolated worktree, normally Terra
+  / medium, with escalation only through the existing TCD or protected P0/P1/high-risk triggers.
+- Apply `AGENTS.md :: Proportional delivery`: build the most boring solution that satisfies the
+  ACs — no new gate, receipt, registry, config surface, or abstraction without an explicit
+  contract demand. Spend at most 2 CI-repair rounds per failure mechanism; when the budget is
+  spent, ship the smallest passing subset or hand back with a one-paragraph stop report and a
+  `LearningSignal` instead of grinding. Repeated failure on a bounded slice usually means the
+  solution is too big — shrink it before escalating capability. Single-issue Tier 1/2 PRs with no
+  high-risk surface take the light delivery path (`Final-Review-Rounds: 0`, no independent review
+  round).
+- Before expensive local validation for auth/security/data/migration/concurrency/external-API,
+  credential-durability, or explicit state-machine work, run the risk-convergence form of
+  `scripts/review_before_ci_gate.py` described by `publish-pr :: Review-Before-CI Gate`. Supply every
+  applicable `--risk-surface`, build the mechanism convergence packet required by
+  `docs/development/AUTONOMOUS_REVIEW_REPAIR_GATE_CONTRACTS.md :: Mechanism Convergence Gate`, and
+  obtain a fresh independent high-capability review of the local publishable SHA. Focused tests and
+  static checks precede this review; the governing contract's affected-subsystem validation follows
+  it. High-risk classification does not independently expand validation to a repo-wide full suite.
+  This cheap design/correctness gate does not replace the final current-SHA CI or review gate.
+- For any PR that changes files under `app/`, `tests/`, or `companion-ui/companion-app/`, run the repo-standard lint gate, currently `ruff check app tests companion-ui/companion-app` (matches `.github/workflows/ci-smoke.yaml`), before merge and include the lint output or explicit tooling limitation in the PR body.
 - Keep docs-only validation lightweight: docs-only PRs should run appropriate docs/governance checks, not the full code/test smoke by default.
 - Do not collapse parent feature validation and owner-doc promotion into one slice PR by default.
-- Use `Fixes #<issue>` in the PR.
+- For an issue-backed PR, publish exactly one `Governing-Issue: #<issue>` line plus at least one
+  closing-keyword line for fully delivered work. In the normal single-Issue case use
+  `Fixes #<issue>` for the same identity; in an approved multi-Issue PR keep the governing parent
+  open with `Refs #<issue>` when required and close only fully delivered children. Follow
+  `publish-pr` and `docs/development/PR_HOT_PATH.md :: Multi-Issue PR Scope`.
 - Default to publishing a branch and PR in the same turn once implementation and validation are complete.
 - Use `.codex/skills/publish-pr/SKILL.md` as the publication boundary for branch creation, commit creation, push, and PR creation/update.
 - Only skip PR publication when there is a concrete reason not to, such as:
@@ -269,22 +414,33 @@ When continuing through anchor drift:
 
 1. Select the Issue according to priority and readiness rules.
 2. Run mandatory pickup claim wrapper before any lifecycle mutation:
-   - `scripts/issue_pickup_claim.sh --issue <N>`
+   - `scripts/issue_pickup_claim.sh --issue <N> --repo "$REPO" --agent <agent_id> --session <session_id>`
    - This wrapper enforces workspace isolation preflight before removing `agent:ready`.
    - If preflight fails, stop and resolve branch/worktree collisions before claiming.
+   - After a successful claim, register the dedicated checkout without switching the shared root:
+     `python3 scripts/agent_worktree.py --cwd <repo-or-worktree> register --worktree <absolute-worktree> --owner <session_id>`.
+     Heartbeat the same owner before long validation or review waits. Record `release` only when
+     abandoning/handover makes the checkout inactive, or `complete` after terminal delivery; an
+     open PR that may need review fixes remains active.
 3. Run delivered-state preflight before claim when target implementation paths are explicit:
    - Verify whether referenced target modules already exist in the repo.
    - If core implementation already exists, do not proceed as fresh implementation; route to `issue-maintenance-change-control` to correct stale or drifted contract state.
    - Treat passing acceptance tests as supporting evidence, not the sole gate for delivered classification.
    - If source specs still say "Not yet implemented" while shipped code exists, route the spec-state writeback through docs/governance repair rather than opening duplicate implementation work.
-4. **Execute Action: Begin Implementation Work** (update labels, Issue Project Status, verify).
+4. **Execute Action: Begin Implementation Work** through the pickup wrapper and verify its claim receipt.
 5. Run the BuilderOps routing checkpoint and create any needed operational record before the context
    becomes hidden local memory.
 6. Restate the bounded outcome from the Issue.
 7. Read source-anchored docs and owning code paths.
 8. If anchor drift exists, resolve it using the rules above before coding.
 9. **Verify acceptance verifiability**: every Acceptance Criterion must carry a resolvable `Verify:` target. If any AC lacks one, stop implementation and route through `issue-maintenance-change-control` to repair the contract before coding.
-10. **Test-first for behavioral ACs**: for each AC whose `Verify:` names a test, ensure that test exists in the repo and currently fails against the unchanged code path. If the test is missing, write it first from the AC; if it is present but does not fail, either the AC is already satisfied (stop and validate) or the test does not actually exercise the AC (fix the test).
+10. **Test-first for behavioral ACs**: for each AC whose `Verify:` names a test, ensure that test exists in the repo and currently fails against the unchanged code path. If the test is missing, write it first from the AC; if it is present but does not fail, either the AC is already satisfied (stop and validate) or the test does not actually exercise the AC (fix the test). For enforcement ACs, keep `.codex/skills/_shared/ISSUE_CONTRACT.md :: Verify: marker rule` in view: when the AC is about runtime wiring, config, schema, ports, compose/install behavior, or service integration, the verification must reach the real production path or an integration-equivalent path, not only a stubbed dependency. If a stub is still needed for isolation, add at least one real-path assertion that proves the path under test.
+10a. **Failure-mode completeness (conditional)**: apply this check when the slice reads or writes durable state, aggregates multiple records, crosses a host/provider/config boundary, or adds a refusal or invariant. Before implementation, name one credible malformed, unavailable, stale, partial-failure, or replay/restore case and add a focused production-path test that proves the applicable parts of this contract:
+    - a bad item does not suppress unrelated healthy state where isolation is required;
+    - the affected path returns a typed, truthful refusal or degradation outcome, never a false success or ambiguous empty result; and
+    - retry, replay, retention, migration, or restore preserves the declared contract where that lifecycle transition exists.
+
+    Do not invent this test class for a bounded slice with none of those state or boundary conditions. When the check adds a runtime precondition, apply `AGENTS.md :: Required rules` **Invariant → producers rule** in the same change: migrate every producer and add its fail-loud preflight rather than protecting only the consumer path. The governing Issue must enumerate that producer surface under `.codex/skills/_shared/ISSUE_CONTRACT.md :: Bounded producer and caller surfaces`; do not turn an open class such as "direct-service producers" into an untestable acceptance criterion.
 11. Implement the smallest complete change that turns every behavioral `Verify:` test green without breaking unrelated tests.
 12. **Writeback for non-behavioral ACs**: perform each non-behavioral `Verify:` target in the same change (doc anchor writeback, roadmap wording cleanup, runtime receipt, etc.).
 13. Update owner docs if shipped behavior/contracts changed.
@@ -313,8 +469,8 @@ When continuing through anchor drift:
     Re-run the same gate before pushing (`.codex/skills/_shared/BRANCH_TRUTH_GATE.md :: Procedure`, pre-push). If the gate fails at pre-push: stop, switch to the correct worktree, relocate the commit if needed, and re-run both phases.
 
 16. Run `.codex/skills/publish-pr/SKILL.md` to create or update the implementation PR linked to the governing Issue unless a concrete blocker or explicit user instruction prevents it.
-17. For a normal PR, hand off to `docs/development/PR_HOT_PATH.md` through `pr-integration` only as needed.
-18. If any hot-path trigger applies, read `docs/development/PR_ESCALATION_PATHS.md` and use the relevant escalation procedure.
+17. For a normal PR, hand off to `docs/development/PR_HOT_PATH.md :: Mandatory Hot-Path Gates` through `pr-integration` only as needed. Read `:: Escalation Triggers` to decide whether a trigger applies; read `:: CI Status Handling` only once CI is attached and a check is failing or stuck.
+18. If any hot-path trigger applies, read the matching procedure section in `docs/development/PR_ESCALATION_PATHS.md` (whole-file read only when the trigger is unclassified) and use it.
 19. **Execute Action: Request Review** only when review is explicitly requested.
 20. If the slice merges and this is not the final child slice, keep the parent issue open for later acceptance.
 21. If this is the final child slice, route post-merge parent closure through `docs/development/PARENT_ISSUE_CLOSURE.md`.
@@ -335,11 +491,11 @@ Before handing off to `publish-pr`, confirm:
 
 ## Capturing learning
 
-**Capturing learning:** if during this work you notice a divergence from plan — you did something you did not expect to do, or discovered an earlier artifact was wrong — route it through `capture-learning`, which owns the invocation timing: invoke immediately only when the divergence needs upstream repair now; otherwise note the signal for `learning-retrospective`. Only log if you can name an upstream artifact that could absorb the fix.
+On a plan divergence (you did something unexpected, or discovered an earlier artifact was wrong), route it through `capture-learning` — it owns the invocation timing and the "name an upstream artifact or don't log" gate.
 
 ## Output format
 
-Lead with the human summary; include later sections only when they have content, scaled to the tier (`docs/development/GOVERNANCE_PROPORTIONALITY.md`). For Tier 1, the summary plus a receipt line is enough.
+Lead with the human summary; include later sections only when they have content, scaled to the tier (`docs/development/GOVERNANCE_PROPORTIONALITY.md :: Output formats`). For Tier 1, the summary plus a receipt line is enough.
 
 1. Summary For The Human (2–4 sentences: what was done, what remains, what needs a decision)
 2. Selected Issue and Selection Rationale
@@ -362,7 +518,7 @@ If blocked, do not guess. Report the blocker only if one of these is true:
 If blocked:
 
 - do not code past the blocker
-- correct Project status and labels so they reflect the blocked reality
+- correct labels and Issue comments so they reflect the blocked reality
 - recommend Issue maintenance when the task contract itself needs correction
 
 Do not block solely because an exact anchor label is absent if the governing doc passages still make the bounded task clear.

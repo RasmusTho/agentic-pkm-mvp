@@ -9,12 +9,10 @@ blocker is still open.
 
 from __future__ import annotations
 
-import importlib
 import io
 import json
 import os
 import subprocess
-import sys
 import time
 from dataclasses import dataclass
 from functools import lru_cache
@@ -24,14 +22,13 @@ from typing import Any
 import pytest
 from fastapi.testclient import TestClient
 
-_COMPANION_APP_ROOT = Path(__file__).resolve().parents[2] / "companion-ui" / "companion-app"
-if str(_COMPANION_APP_ROOT) not in sys.path:
-    sys.path.insert(0, str(_COMPANION_APP_ROOT))
-
 import app.api.routes.canvas as canvas_module
 import app.api.routes.companion as companion_module
+import app.api.routes.vault_resolution as vault_resolution_module
 import app.panel.confirmation as confirm_module
 from app.api.app import app
+from app.vault.app_local import AppLocalSettingsStore
+from app.vault.manager import VaultManager
 from app.panel.confirmation import SAME_TURN_TTL_SECONDS
 from companion_ui.workspace.serve_dev_page import make_handler
 
@@ -55,6 +52,7 @@ RESUME_PERSISTENCE_BLOCKERS = (1877,)
 class GoldenPathContext:
     client: TestClient
     vault: Path
+    app_local_path: Path
     outbox: Path
     note_path: str
 
@@ -70,6 +68,33 @@ def _clear_runtime_state() -> None:
     canvas_module._undone_history.clear()
     confirm_module._proposal_store.clear()
     confirm_module._idempotency_store.clear()
+
+
+def _rebind_confirmation_stores() -> None:
+    """Rebuild the confirmation module's process-global stores against the current env.
+
+    This is the env-pickup / restart-simulation that the fixture and the resume
+    leg need: the module-level ``_proposal_store`` / ``_idempotency_store`` /
+    ``_service`` are constructed from the environment at import time, so they must
+    be reconstructed after the fixture monkeypatches staging paths and channel,
+    and again when ``test_resume_leg_after_restart`` simulates a process restart.
+
+    We deliberately do NOT ``importlib.reload(confirm_module)``: reload re-executes
+    the module body and rebinds every class object it defines (``Receipt``,
+    ``ConfirmResponse``, ...). Any other test that imported those classes by name
+    keeps a reference to the pre-reload class, so a subsequent
+    ``isinstance(response.receipt, Receipt)`` in a sibling suite fails against the
+    now-stale class object. Rebuilding only the store/service singletons keeps the
+    class identities stable while still re-reading the environment from disk.
+    """
+    confirm_module._proposal_store = confirm_module.ProposalStore.durable_default()
+    confirm_module._idempotency_store = (
+        confirm_module.ConfirmIdempotencyStore.durable_default()
+    )
+    confirm_module._service = confirm_module.PanelConfirmationService(
+        confirm_module._proposal_store,
+        confirm_module._idempotency_store,
+    )
 
 
 @pytest.fixture()
@@ -109,13 +134,28 @@ def golden_path(
     monkeypatch.delenv("CANVAS_ENABLED", raising=False)
     monkeypatch.delenv("WORKSPACE_UPDATE_FLOW_ENABLED", raising=False)
     monkeypatch.setattr(companion_module, "_configured_vault_name", lambda: "vault-test")
-    importlib.reload(confirm_module)
+    # Option-2 (#2309): a configured VAULT_ROOT is no longer the active vault —
+    # select the test vault so the integrated runtime resolves it instead of the
+    # no-vault picker. The golden path writes (confirm/save), so initialize it.
+    app_local_path = tmp_path / "app-local.md"
+    _vault_manager = VaultManager(
+        app_local_store=AppLocalSettingsStore(app_local_path)
+    )
+    _vault_manager.initialize_vault(vault, vault_name="vault-test", remember=True)
+    monkeypatch.setattr(companion_module, "get_vault_manager", lambda: _vault_manager)
+    monkeypatch.setattr(
+        vault_resolution_module,
+        "get_vault_manager",
+        lambda: _vault_manager,
+    )
+    _rebind_confirmation_stores()
     confirm_module._proposal_store.clear()
     confirm_module._idempotency_store.clear()
 
     return GoldenPathContext(
         client=TestClient(app),
         vault=vault,
+        app_local_path=app_local_path,
         outbox=outbox,
         note_path="notes/golden-path.md",
     )
@@ -369,7 +409,10 @@ def test_confirm_and_receipt_leg(golden_path: GoldenPathContext) -> None:
 
 
 @pytest.mark.uat_integrated_runtime
-def test_resume_leg_after_restart(golden_path: GoldenPathContext) -> None:
+def test_resume_leg_after_restart(
+    golden_path: GoldenPathContext,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     queued = _queue_review(golden_path)
     assert confirm_module._proposal_store.get(queued["proposal_id"]) is not None
 
@@ -379,7 +422,19 @@ def test_resume_leg_after_restart(golden_path: GoldenPathContext) -> None:
             RESUME_PERSISTENCE_BLOCKERS,
         )
 
-    importlib.reload(confirm_module)
+    _rebind_confirmation_stores()
+    restarted_manager = VaultManager(
+        app_local_store=AppLocalSettingsStore(golden_path.app_local_path)
+    )
+    restarted_context = restarted_manager.load_last_active()
+    assert restarted_context.status == "selected"
+    assert restarted_context.active_vault_path == str(golden_path.vault.resolve())
+    monkeypatch.setattr(companion_module, "get_vault_manager", lambda: restarted_manager)
+    monkeypatch.setattr(
+        vault_resolution_module,
+        "get_vault_manager",
+        lambda: restarted_manager,
+    )
     resumed = TestClient(app)
     workspace = _get(resumed, "/api/companion/workspace", note_path=golden_path.note_path)
     assert workspace["artifact"]["note_path"] == golden_path.note_path

@@ -1,0 +1,10 @@
+# Local TTS engines for the Companion UI read-back path (app/tts/providers.py).
+# Installed into the runtime image (Dockerfile) so `piper` is on PATH and
+# `kokoro_onnx` is importable. Model files are NOT installed here — they live on
+# the external SSD (scripts/fetch_tts_models.sh + companion-ui/docs/LOCAL_FIRST_TTS_CONTRACT.md).
+#
+# Piper 1.6 uses CPython-ABI3 manylinux wheels published for both x86_64 and
+# aarch64; Kokoro 0.5 supports Python 3.12. The main image workflow executes
+# both packages on each published platform before emitting its proof receipt.
+piper-tts==1.6.0
+kokoro-onnx==0.5.0

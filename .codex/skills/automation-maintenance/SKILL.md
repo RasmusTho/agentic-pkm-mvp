@@ -56,6 +56,20 @@ specific justified exception. The redirect workspace
 
 ## BuilderOps CLI dependency setup
 
+**Two separate BuilderOps systems exist; use the right client for each.** This section's
+`scripts/builderops_cli.sh` wraps the pre-existing local BuilderOps **Vault record** store
+(`LearningSignal`/worklog/promotion/receipt vault artifacts and `generate-projections`
+exports) — a system distinct from the newer BuilderOps **control plane** (task/lease/
+attempt/promotion/receipt coordination authority for the build process itself, hosted on
+the independent control-plane host). For control-plane operations, use the authenticated
+API-only client instead:
+`scripts/builderops_api_client.sh` (`python -m app.builderops.control_plane`; see
+`docs/BUILDEROPS_CONTROL_PLANE/API_ONLY_CLIENT_CUTOVER.md`). Do not redirect the Vault-record
+commands below (`list`, `create-learning-signal`, `generate-projections`) to the new client:
+their read/projection path still depends on the local Vault SQLite store until BCP-03/06
+import that authority into the control plane, and writing new records through the new
+client alone would make them invisible to `list`/`generate-projections` (a split-brain).
+
 BuilderOps CLI commands require `click`, `pydantic`, and `sqlite3`.  Host Python
 interpreters (e.g. `/opt/homebrew/bin/python3`) typically lack these packages.
 
@@ -67,6 +81,9 @@ scripts/builderops_cli.sh builderops list --type LearningSignal --json
 scripts/builderops_cli.sh builderops create-learning-signal \
   --summary "..." --content "..." --signal-type workflow \
   --source-ref github_issue:#1234 --json
+BUILDEROPS_DB_PATH=/path/to/intended/builderops.sqlite3 \
+  scripts/builderops_cli.sh builderops generate-projections \
+  --output-dir docs/generated/builderops --json
 
 # Option 2 — explicit venv python from the repo root or a worktree:
 .venv/bin/python3 -m app.builderops builderops list --type LearningSignal --json
@@ -89,10 +106,17 @@ Do not require agents to install deps globally or bypass the venv.  Do not fall
 back to `docs/learning-log.md` as a substitute for BuilderOps CLI unavailability;
 fix the Python interpreter instead.
 
+For projection regeneration from recurring automations or Codex app worktrees, select the intended
+BuilderOps store explicitly before writing generated projection files. If the target directory
+already contains generated projections with records and the selected store would shrink them, the CLI
+fails before writing; fix the store selection (`BUILDEROPS_DB_PATH`, `BUILDEROPS_STATE_DIR`, or
+`--db-path`) rather than hand-editing `docs/generated/builderops/*.md`.
+
 ## BuilderOps adoption checks
 
-When maintaining repo automations, also inspect whether recurring prompts route BuilderOps material
-without depending on human memory.
+The routing table is canonical in `.codex/skills/README.md :: BuilderOps Vault routing`; below is the
+automation-specific application. When maintaining repo automations, also inspect whether recurring
+prompts route BuilderOps material without depending on human memory.
 
 - Automations that inspect delivery learning must read BuilderOps `LearningSignal` records first and
   use `docs/learning-log.md` only for historical or explicit compatibility fallback entries.
@@ -122,5 +146,4 @@ Follow-up Issue: <#n or "none">
 
 ## Capturing learning
 
-**Capturing learning:** if this work reveals a repeatable workflow gap, create a BuilderOps
-`LearningSignal`; use `docs/learning-log.md` only as an explicit compatibility fallback.
+On a plan divergence (you did something unexpected, or discovered an earlier artifact was wrong), route it through `capture-learning` — it owns the invocation timing and the "name an upstream artifact or don't log" gate.

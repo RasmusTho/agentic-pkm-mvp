@@ -77,7 +77,7 @@ CHANNEL_SPECS: dict[str, dict[str, Any]] = {
 }
 
 #: Services inside a compose overlay that carry channel env vars.
-CHANNEL_SERVICES = ("api", "worker", "watcher")
+CHANNEL_SERVICES = ("api", "worker", "watcher", "heimdal-capture-watch")
 
 #: Env keys whose effective value decides which channel's DB a service writes to.
 CHANNEL_CRITICAL_DSN_KEYS = ("DATABASE_URL", "DB_DSN")
@@ -296,6 +296,55 @@ def _interpolate_env_file_path(
     return resolved
 
 
+def _interpolate_environment_value(
+    expr: str,
+    lookup: Callable[[str], str | None],
+) -> str | None:
+    """Interpolate a compose `environment:` scalar value the way compose does.
+
+    Same substitution grammar as :func:`_interpolate_env_file_path`
+    (``$VAR``, ``${VAR}``, ``${VAR-default}``, ``${VAR:-default}``), but a
+    different unresolvable rule: an env_file *path* expression that resolves
+    to an empty string is meaningless (no file to read), so that function
+    folds "empty" and "unresolvable" together. A Compose `environment:`
+    *value* has no such constraint — an empty string is exactly what
+    ``${VAR:-}`` produces against an unset shell variable, and detecting that
+    blank-override shape is the whole point of Issue #4230's check. Returns
+    ``None`` only for a genuinely unsupported expression form (e.g.
+    ``${VAR:?err}``, nested expressions) or a result that still contains
+    ``$`` — both truly unresolvable, unlike a legitimate empty string.
+    """
+    out: list[str] = []
+    pos = 0
+    for match in _ENV_FILE_VAR_PATTERN.finditer(expr):
+        out.append(expr[pos:match.start()])
+        pos = match.end()
+        if match.group("escaped"):
+            out.append("$")
+            continue
+        named = match.group("named")
+        if named is not None:
+            out.append(lookup(named) or "")
+            continue
+        braced = match.group("braced") or ""
+        if _BRACED_SIMPLE.match(braced):
+            out.append(lookup(braced) or "")
+            continue
+        default_match = _BRACED_DEFAULT.match(braced)
+        if default_match is None or "$" in default_match.group("default"):
+            return None  # unsupported expression form — unresolvable
+        value = lookup(default_match.group("name"))
+        if default_match.group("colon"):
+            out.append(value if value else default_match.group("default"))
+        else:
+            out.append(value if value is not None else default_match.group("default"))
+    out.append(expr[pos:])
+    resolved = "".join(out)
+    if "$" in resolved:
+        return None
+    return resolved
+
+
 def _service_env_file_layers(service_dict: dict[str, Any]) -> list[EnvFileLayer]:
     """Extract the env_file chain declared on one compose service dict."""
     raw = service_dict.get("env_file")
@@ -453,6 +502,7 @@ def check_compose_channel_isolation(
     channel: str,
     base_compose_path: Path | None = None,
     environ: Mapping[str, str] | None = None,
+    load_dotenv: bool = True,
 ) -> PreflightResult:
     """Check that *compose_path* overlay binds correctly for *channel*.
 
@@ -471,6 +521,12 @@ def check_compose_channel_isolation(
     interpolation environment for env_file path expressions (default:
     ``os.environ``, matching how compose is invoked).
 
+    *load_dotenv* controls whether a ``.env`` next to the compose files is read
+    as an interpolation default (compose's normal behaviour). Set it to
+    ``False`` to make resolution hermetic from any repo-root ``.env`` — e.g. a
+    test that asserts the *committed* env_file fallback, where a stray ``.env``
+    on the runner would otherwise inject a winning layer and mask config drift.
+
     Returns a :class:`PreflightResult`; call ``.ok`` to test pass/fail.
     Raises ``ValueError`` if *channel* is unknown.
     """
@@ -486,7 +542,7 @@ def check_compose_channel_isolation(
 
     lookup = _make_var_lookup(
         os.environ if environ is None else environ,
-        _load_dotenv(compose_dir),
+        _load_dotenv(compose_dir) if load_dotenv else {},
     )
 
     base_compose = base_compose_path or (compose_dir / BASE_COMPOSE_FILENAME)
@@ -597,14 +653,28 @@ def _check_db_dsn(
     for key in CHANNEL_CRITICAL_DSN_KEYS:
         dsn = env.get(key)
         if dsn is not None:
-            expected_on_violation = _dsn_violation(dsn, spec)
+            resolved_dsn = _interpolate_env_file_path(dsn, lookup)
+            if resolved_dsn is None:
+                result.violations.append(
+                    BindingViolation(
+                        service=svc_name,
+                        field=key,
+                        expected=(
+                            f"resolvable {key} expression containing "
+                            f"{db_fragment!r}"
+                        ),
+                        actual=dsn,
+                    )
+                )
+                continue
+            expected_on_violation = _dsn_violation(resolved_dsn, spec)
             if expected_on_violation:
                 result.violations.append(
                     BindingViolation(
                         service=svc_name,
                         field=key,
                         expected=expected_on_violation,
-                        actual=dsn,
+                        actual=resolved_dsn,
                     )
                 )
             if chain_error is not None:
@@ -668,6 +738,234 @@ def _check_db_dsn(
                     ),
                 )
             )
+
+
+# ---------------------------------------------------------------------------
+# environment:-vs-env_file: blank-override clobber detection (Issue #4230)
+# ---------------------------------------------------------------------------
+
+def check_environment_env_file_clobber(
+    compose_path: Path,
+    channel: str,
+    base_compose_path: Path | None = None,
+    environ: Mapping[str, str] | None = None,
+    load_dotenv: bool = True,
+) -> PreflightResult:
+    """Detect a blank `environment:` override shadowing a non-empty env_file value.
+
+    Compose's `environment:` block always wins over `env_file:` for the same
+    key. When an overlay declares a key like ``${VAR:-}`` and the invoking
+    shell never populates ``VAR`` — deliberate, since
+    ``scripts/lib/deploy_channel_compose.sh`` never passes the governed
+    runtime env file as a Compose CLI ``--env-file`` (that would expose DSNs
+    to Compose interpolation, #3875) — the interpolated value is an empty
+    string, and it silently shadows whatever value the same key would
+    otherwise receive from the service's ``env_file`` chain. This is the
+    exact shape that crash-looped ``heimdal-capture-watch`` on every
+    dev-channel deploy until commit ``f95a6811`` deleted the offending
+    `environment:` entries (Issue #4230's "already fixed" instance).
+
+    This check is channel-agnostic: it does not validate which channel a
+    binding belongs to (that is ``check_compose_channel_isolation``'s job),
+    only whether an explicit override is blank while the same key's
+    ``env_file`` chain would otherwise supply a real value. It runs over
+    :data:`CHANNEL_SERVICES` (currently including ``heimdal-capture-watch``)
+    the same way the DSN-isolation check does.
+
+    The inspected ``environment:`` mapping is the *merged* base-plus-overlay
+    model (#4613, PR #4599 review r3700034271): Compose merges the base
+    file's per-service ``environment:`` mapping into the overlay's per key,
+    with the overlay winning, so a blank override inherited from the base
+    compose (e.g. the base ``VAULT_*_REL: ${VAR:-}`` entries) clobbers a
+    non-empty env_file value exactly like one declared in the overlay
+    itself. Inspecting only the overlay's own mapping silently passed both
+    when the overlay redeclared the service without the entry and when the
+    overlay omitted the service entirely.
+
+    Read-only: never mutates compose, pin, or env_file layers, requires no
+    Docker and no network — pure YAML plus env_file text, mirroring
+    :func:`check_compose_channel_isolation`'s design constraints.
+    """
+    compose_data = _load_compose(compose_path)
+    services = compose_data.get("services") or {}
+    compose_dir = compose_path.resolve().parent
+
+    lookup = _make_var_lookup(
+        os.environ if environ is None else environ,
+        _load_dotenv(compose_dir) if load_dotenv else {},
+    )
+
+    base_compose = base_compose_path or (compose_dir / BASE_COMPOSE_FILENAME)
+    base_services: dict[str, Any] | None = None
+    if base_compose.is_file():
+        base_services = _load_compose(base_compose).get("services") or {}
+
+    result = PreflightResult(channel=channel, compose_path=str(compose_path))
+
+    for svc_name in CHANNEL_SERVICES:
+        svc = services.get(svc_name) or {}
+        overlay_env = _service_env(svc)
+
+        overlay_layers = _service_env_file_layers(svc)
+        if base_services is None:
+            base_env: dict[str, str | None] = {}
+            chain = [EnvFileLayer(path_expr=str(BASE_ENV_DEFAULTS_REL))]
+        else:
+            base_svc = base_services.get(svc_name) or {}
+            base_env = _service_env(base_svc)
+            chain = _service_env_file_layers(base_svc)
+        chain = chain + overlay_layers
+
+        # Compose merges the base file's per-service `environment:` mapping
+        # into the overlay's (per-key, overlay wins), so a blank override
+        # inherited from the base compose clobbers exactly like one declared
+        # in the overlay itself (#4613, PR #4599 review r3700034271).
+        # Inspect the merged mapping, not only the overlay's.
+        env: dict[str, str | None] = {**base_env, **overlay_env}
+        if not env:
+            continue
+
+        for key, raw_value in env.items():
+            if raw_value is None or "$" not in raw_value:
+                # No shell-interpolation token: a literal explicit value
+                # (including a deliberate literal `""`, e.g. the test
+                # channel's fail-closed `WATCHER_VAULT_PATH: ""`) is an
+                # intentional authoring choice, not the shell-interpolation
+                # clobber shape this check targets.
+                continue
+            resolved_override = _interpolate_environment_value(raw_value, lookup)
+            if resolved_override != "":
+                # Non-blank, or unresolvable (unsupported expression form):
+                # neither is a proven blank-clobber.
+                continue
+
+            resolution = _resolve_key_through_chain(key, chain, compose_dir, lookup)
+            if resolution.error is not None or not resolution.value:
+                # Unverifiable or genuinely absent from the env_file chain
+                # too: no non-blank value is being shadowed.
+                continue
+
+            result.violations.append(
+                BindingViolation(
+                    service=svc_name,
+                    field=key,
+                    expected=(
+                        f"no blank `environment:` override for {key!r} — "
+                        "the env_file chain supplies a non-empty value that "
+                        "would otherwise apply"
+                    ),
+                    actual=(
+                        f"explicit environment override {raw_value!r} resolves "
+                        f"to an empty value, shadowing {resolution.value!r} "
+                        f"from env_file layer {resolution.source}"
+                    ),
+                )
+            )
+
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Effective-value accessor (#3903)
+# ---------------------------------------------------------------------------
+
+def resolve_effective_dsn(
+    compose_path: Path,
+    service: str,
+    key: str,
+    base_compose_path: Path | None = None,
+    environ: Mapping[str, str] | None = None,
+    load_dotenv: bool = True,
+) -> str | None:
+    """Return the effective value of one env key for one compose service.
+
+    Same resolution :func:`check_compose_channel_isolation` performs internally
+    (explicit ``environment:`` wins; an omitted key falls back to the merged
+    ``env_file`` chain, later files win) — the accessor form, for a caller that
+    needs *the value* rather than a pass/fail verdict. ``check_compose_channel_isolation``
+    only ever exposes a resolved value via ``BindingViolation.actual``, and only
+    when that value is a channel mismatch; this function returns it
+    unconditionally, independent of whether it happens to be channel-correct.
+
+    No channel-correctness check is performed here (there is no ``channel``
+    parameter): the caller supplied *compose_path* already pins the intended
+    overlay, and the whole point of asking is to find out what is actually
+    bound, not to validate it. This is intended for a live preflight that needs
+    to connect using the *real* effective binding — e.g. #3903's PROD
+    deploy-time outbox inspection, which must never independently re-derive
+    Compose's ``environment:``-over-``env_file`` precedence (see the module
+    docstring; that reinvention is exactly what broke round 2/3 of #3903's
+    review).
+
+    **Deliberate divergence from** :func:`_check_db_dsn`: when *key* is set
+    explicitly in ``environment:``, this function returns that value
+    immediately and never calls :func:`_env_file_chain_error` — unlike
+    ``_check_db_dsn``, which flags a violation for a structurally broken
+    env_file chain (missing required layer, unreadable layer, unresolvable
+    path expression) even when the DSN itself is explicit, because Compose
+    still has to load that chain to start the service at all. That check is
+    a static-analysis FITNESS concern (would this compose file let the
+    service start), not a value-resolution one: once a key is explicit, its
+    *value* does not depend on the env_file chain in any way, so an
+    accessor whose only job is "what does this key resolve to" gains
+    nothing by inspecting it. A caller connecting to that resolved value
+    (rather than statically checking the file) is also not exposed by
+    skipping it: a genuinely broken chain still fails the deploy loudly and
+    independently at ``compose up`` time — a hard, non-silent gate that
+    exists whether or not this function looked at the chain first. Verified
+    by :func:`test_resolve_effective_dsn_ignores_chain_errors_when_dsn_is_explicit`
+    in ``tests/release_channels/test_channel_isolation_preflight.py``.
+
+    Returns ``None`` when the key is neither set explicitly nor resolvable
+    through the env_file chain (compose would start the service without this
+    binding at all), or when the effective value cannot be verified (an
+    unresolvable interpolation expression, a missing required layer, an
+    unreadable layer, or a winning bare-``KEY`` unset line) — callers needing a
+    fail-closed posture must treat ``None`` as "unknown, do not trust", exactly
+    as :func:`_check_db_dsn` does internally for the omitted-key case (the one
+    case where this function's fail-closed posture does match ``_check_db_dsn``'s).
+
+    Same design constraints as :func:`check_compose_channel_isolation`:
+    read-only, no Docker, no network — this resolves the *declared* binding
+    from YAML plus env_file text, it does not query a running container.
+    Parameters mirror that function's; see its docstring for
+    *base_compose_path* / *environ* / *load_dotenv* semantics.
+    """
+    compose_data = _load_compose(compose_path)
+    services = compose_data.get("services") or {}
+    compose_dir = compose_path.resolve().parent
+
+    lookup = _make_var_lookup(
+        os.environ if environ is None else environ,
+        _load_dotenv(compose_dir) if load_dotenv else {},
+    )
+
+    base_compose = base_compose_path or (compose_dir / BASE_COMPOSE_FILENAME)
+    base_services: dict[str, Any] | None = None
+    if base_compose.is_file():
+        base_services = _load_compose(base_compose).get("services") or {}
+
+    svc = services.get(service) or {}
+    env = _service_env(svc)
+
+    dsn = env.get(key)
+    if dsn is not None:
+        return _interpolate_env_file_path(dsn, lookup)
+
+    # Key omitted from the overlay: resolve through the merged env_file chain
+    # (base layers first, overlay layers appended — later files win), mirroring
+    # check_compose_channel_isolation's own chain construction exactly.
+    overlay_layers = _service_env_file_layers(svc)
+    if base_services is None:
+        chain = [EnvFileLayer(path_expr=str(BASE_ENV_DEFAULTS_REL))]
+    else:
+        chain = _service_env_file_layers(base_services.get(service) or {})
+    chain = chain + overlay_layers
+
+    resolution = _resolve_key_through_chain(key, chain, compose_dir, lookup)
+    if resolution.error is not None:
+        return None
+    return resolution.value
 
 
 # ---------------------------------------------------------------------------

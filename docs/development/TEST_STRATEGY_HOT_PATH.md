@@ -5,8 +5,8 @@ Owner: Builder-agent governance
 Temporal class: operational
 Review cadence: event-driven
 Source of truth: code, workflow files, and repo-local skill docs
-Last reviewed: 2026-05-14
-Last verified against: `.github/workflows/smoke.yml`, `.github/workflows/ci-smoke.yaml`, `.github/workflows/issue-pr-governance.yml`, `tests/architecture/test_agent_skill_entrypoints.py`, `tests/architecture/test_dispatcher_skill_integration.py`, `docs/development/PR_HOT_PATH.md`, `docs/development/PR_ESCALATION_PATHS.md`, `docs/development/PARENT_ISSUE_CLOSURE.md`, `.codex/skills/issue-to-code/SKILL.md`, `.codex/skills/pr-integration/SKILL.md`, `.codex/skills/verification-and-closure/SKILL.md`
+Last reviewed: 2026-08-12
+Last verified against: `.github/workflows/ci-smoke.yaml`, `.github/workflows/browser-runtime.yml`, `.github/workflows/issue-pr-governance.yml`, `tests/architecture/test_agent_skill_entrypoints.py`, `tests/architecture/test_dispatcher_skill_integration.py`, `docs/development/PR_HOT_PATH.md`, `docs/development/PR_ESCALATION_PATHS.md`, `docs/development/PARENT_ISSUE_CLOSURE.md`, `.codex/skills/issue-to-code/SKILL.md`, `.codex/skills/pr-integration/SKILL.md`, `.codex/skills/verification-and-closure/SKILL.md`, `scripts/select_pr_tests.py`, `scripts/docs_guard_logic.py`, `tests/knowledge/linux_acl.py`, `tests/knowledge/test_linux_acl_fixture.py`, `tests/ops/test_ci_workflow.py`, `tests/ops/test_review_before_ci_gate.py`, `tests/governance/test_ci_smoke_docs_only_gate.py`, `tests/governance/test_ci_smoke_post_merge_proof_concurrency.py`
 
 # Test Strategy for the Hot Path
 
@@ -17,9 +17,105 @@ The goal is to keep docs-only and governance/skill PRs cheap while preserving di
 
 - Skill entrypoints and shared skill-index routing are covered by `tests/architecture/test_agent_skill_entrypoints.py`.
 - Dispatcher-oriented skill sequencing is covered by `tests/architecture/test_dispatcher_skill_integration.py`.
-- The broad runtime smoke workflows live in `.github/workflows/smoke.yml` and `.github/workflows/ci-smoke.yaml`.
+- The broad runtime smoke workflow lives in `.github/workflows/ci-smoke.yaml`; it also carries the skills-consistency lint that previously ran in the retired duplicate `smoke` workflow.
+- Pure PR title/body metadata edits are validated by `Issue and PR Governance` while CI Smoke jobs
+  remain skipped. An `edited` event carrying `changes.base.ref.from` is a merge-input retarget and
+  therefore keeps full CI Smoke enabled. Metadata events use a separate concurrency suffix so a
+  skipped metadata run cannot cancel a same-PR source/integration run. CI Smoke retains PR-number
+  versus push-ref concurrency identities and latest-wins cancellation for source/integration events,
+  without allowing a PR run to cancel an unrelated `main` push (or the reverse);
+  `tests/governance/test_ci_smoke_post_merge_proof_concurrency.py` is the executable proof.
 - Governance PR contract checks live in `.github/workflows/issue-pr-governance.yml`.
 - The hot-path and direct-repair invariants are covered by `tests/architecture/test_pr_hot_path_governance.py`.
+- PR unit CI uses `scripts/select_pr_tests.py` to map changed files to subsystem-scoped pytest targets. Shared CI/test configuration, migrations, dependencies, and shared fixtures run the deterministic broad suite; E2E coverage is deferred to post-merge and nightly validation. This document is `scripts/select_pr_tests.py`'s `docs/development/` contract for the `scripts/docs_guard_logic.py :: GOVERNANCE_TEMPORAL_ENFORCEMENT` temporal-owner-doc exemption, and the check enforces that pairing specifically: update this doc, not `docs/STATUS.md`/`docs/ROADMAP.md`/etc., when the selection script's behavior changes.
+- The startup-redesign contract owner selects both its static contract suites and the exact docs-index Verify target `tests/architecture/test_docs_index.py::test_all_docs_are_listed_in_docs_index`. Its selector regression must include the mixed shape of startup docs, `docs/DOCS_INDEX.md`, the selector, and governance tests so a docs-index proof cannot disappear behind a green scoped run.
+- Statically declared selector file and node-id targets must be collectable. Before pytest receives a selected node id, the selector checks its file portion exists; its always-selected selector fitness test collect-checks every static file/node-id target so a rename or deletion fails in the changing PR rather than an unrelated downstream selection.
+- The `pr-unit-tests-not-pg` (`Unit tests (not pg)`) job's `code` paths-filter in `.github/workflows/ci-smoke.yaml` includes `AGENTS.md`, `CLAUDE.md`, `.codex/**`, and `docs/**` (#4281): a PR touching only those paths runs the real lane (install, mypy, the KERNEL-13 gate, the selected pytest run) instead of self-skipping to a bare `success`. Once the filter fires, `scripts/select_pr_tests.py`'s shared `GOVERNANCE_TARGETS` (used by both the governance-only branch and the `docs_authoring` subsystem) includes `tests/architecture` and `tests/ops/test_review_before_ci_gate.py` alongside `tests/governance`/`tests/scripts`/`tests/ops/test_ci_workflow.py`, because those are the suites that actually assert on `AGENTS.md`/`CLAUDE.md`/`.codex/**`/`docs/**` content; `CLAUDE.md` is also in the docs-only exact-match set alongside `AGENTS.md` so a `CLAUDE.md`-only PR resolves to the scoped docs lane rather than the unowned/full-suite fallback. `tests/governance/test_ci_smoke_docs_only_gate.py` is the executable proof for this pairing, including a reproduction of the exact diff shape from PR #4275.
+- Every `builder_system` match includes `tests/architecture/test_builderops_store_boundary.py` as an exact run target, not only as an ownership prefix. Ordinary `app/builderops/**` changes must execute the audited store-access guard so new direct-store sites cannot bypass it while their own subsystem tests remain green.
+- `_is_governance_only`/`_is_docs_only` tolerate a changed `tests/**` path inside `GOVERNANCE_TARGETS`/`DOCS_TARGETS` as scope-neutral so a *pure* governance-only/docs-only PR keeps resolving to that lane. Several of those tolerated directories/files are also real per-subsystem scope signal in `SUBSYSTEMS` (`tests/architecture/test_builderops_store_boundary.py` for `builder_system`, `tests/architecture/test_no_hardcoded_vault_layout.py` for `vault`, `tests/governance/`/`scripts/` for `builder_system`/`ops_deploy`, `tests/ops/` for `ops`) — on a mixed PR that also touches one of those subsystem's owned paths, the selector unions that subsystem's own targets into the governance/docs selection (`_foreign_subsystem_matches`) instead of silently narrowing to the governance/docs-only target set and dropping the other subsystem's real coverage (#4336). `subsystems` then lists every contributing subsystem (e.g. `governance,builder_system`), never just `governance`/`docs` alone, whenever this applies; `tests/scripts/test_select_pr_tests.py`'s mixed-PR cases are the executable proof.
+- The neutral top-level `llm_contract/**` leaf is owned by the `model_access` selector. A kernel change runs its direct contract suite, the BuilderOps adapter/runner compatibility suites, and the exact neutral-kernel/import-boundary architecture guards.
+- Every `vault` match includes `tests/architecture/test_no_hardcoded_vault_layout.py` as an exact run target, not only as an ownership prefix. Ordinary `app/vault/**` changes must execute the vault-layout guard without widening the subsystem to all architecture tests.
+- The `properties` subsystem's trigger set is `tests/properties/` plus `PROPERTIES_CENSUSED_APP_SITES` in `scripts/select_pr_tests.py`: the exact `app/` files indexed by a (file, line)-keyed census registry in `tests/properties/_machinery.py` (`REGISTERED_MIRRORS`, `WRITE_FRONTMATTER_SITE_CLASSIFICATION`, `WRITE_MISSING_SITE_CLASSIFICATION`, `WRITE_NOTE_RELATIVE_SITE_CLASSIFICATION`, `STORE_PAYLOAD_SINK_CLASSIFICATION`). Without this, an ordinary edit to one of those files can shift a censused call site's line number without touching `tests/properties/` at all, so `tests/properties` would not run in that PR's affected-subsystem selection and the census would silently go stale until a later full-suite run caught it (#4269). This is additive: `properties` unions into whatever other subsystem already owns the same file (e.g. `store_ingest`, `promotion_panel`) rather than replacing it. Keep `PROPERTIES_CENSUSED_APP_SITES` in sync with those registries' key sets when either side changes.
+- A vault-file replacement may claim Linux ACL preservation only after the real named-user ACL
+  fixture in `tests/knowledge/test_linux_acl_fixture.py` passes. The fixture compares the complete
+  numeric access ACL before and after a same-directory staged atomic replacement; mode bits alone
+  are insufficient. `Unit tests (not pg)` installs Ubuntu's `acl` package before the selected suite,
+  and a Linux runner without working `getfacl`/`setfacl` support fails loud rather than skipping or
+  emulating the proof. Non-Linux local runs may skip because they do not implement the governed
+  Ubuntu platform semantics. This fixture is prerequisite evidence only; it does not claim that an
+  unpublished vault replacement mechanism is delivered.
+- Runtime-start harness tests that exercise `scripts/start_full_system.sh` and its process-cleanup behavior are owned by the `ops_deploy` selector, even when the touched files live under `tests/helpers/` or `tests/runtime/`.
+- Store and vault-ingest changes are owned by the `store_ingest` selection and run its focused
+  `tests/stores`, `tests/ingest`, and architecture contracts in the ordinary `not pg` job. That job
+  intentionally excludes live-Postgres tests; a PR that changes a Postgres store or vault ingest
+  path must record its explicit `pg`/integrated-runtime validation separately rather than treating
+  the selected CI result as database-path evidence.
+- The exact shared producer `app/objects/__init__.py` uses the same `store_ingest` selection: its
+  canonical object-store facade writes through the store provider seam and emits ingest lifecycle
+  events, and its selection includes the exact ObjectStore outbox-emission regression. The exact
+  `app/outbox/events.py` producer belongs to both `outbox_worker` and `memory_retrieval`, so its
+  selection unions delivery-worker/event, indexer, and event-envelope contract coverage. Other
+  `app/objects/**` and `app/outbox/**` paths remain unowned unless explicitly mapped.
+- The push-lane `CI gate: vaultwide panel verifier` step (`.github/workflows/ci-smoke.yaml ::
+  smoke-docker`) exercises the MVR-01B instance-state deployment producer against the composed
+  runtime only after merge. Its protected verification logic has pre-merge signal (#4371): every
+  `vault` subsystem match (`app/instance/**`) runs
+  `tests/ops/test_instance_state_volume_contract.py` as an exact target, including the staged-backup
+  regression tests (`test_staged_backup_verification_succeeds_on_fresh_deployment`,
+  `test_staged_backup_failure_surfaces_underlying_cause`,
+  `test_inconsistent_registry_ledger_still_fails_closed`), so a backup/ownership verification defect
+  fails the changing PR instead of first turning `main`'s post-merge smoke red. The docker-compose
+  integration itself (mounts, launcher sequence, seeded vault) remains post-merge-only coverage.
+- E2E tests under `tests/e2e/` run after merge and in the nightly suite, not on ordinary PRs. Opt-in classes (live LLM, browser, human UAT, eval) remain in their dedicated post-merge or nightly lanes.
+- The #4841 production devUI transport is a security-boundary change. Its focused contract set is
+  `tests/ops/test_prod_devui_gateway_config.py`,
+  `tests/companion_ui/test_devui_gateway_admission.py`, and `tests/api/test_devui_api.py`, plus
+  every production-producer target when a producer changes (`deploy`, `prod-up`, `prod-start-full`,
+  and `prod-ui`). Merge evidence requires exact-head CI; stale checks from a prior branch head do
+  not satisfy this transport contract.
+- Combined devUI shell recovery #4836 has an explicit pre-merge exception to that post-merge
+  browser default: after publishing the candidate ref, an operator must dispatch
+  `.github/workflows/browser-runtime.yml` against that exact ref (for example,
+  `gh workflow run browser-runtime.yml --ref <published-candidate-ref>`). Native
+  `workflow_dispatch` resolution binds the pinned checkout and the evidence artifact to exact
+  `${{ github.sha }}`. The dispatch fails when
+  `tests/companion_ui/test_devui_overview_journeys.py` is absent, collects zero tests, fails, or
+  skips any required journey; a green run also requires its JUnit result, Overview browser receipt,
+  Playwright trace, screenshots, and hashed manifest in the exact-SHA artifact. The receipt is the
+  exact `devui-overview-browser-accessibility.v1` object: no fields may be missing or added; its
+  `github_sha` and test-module identity must match the run, and fixture versions must name exactly
+  `connected-overview-focus` and `hostile-source-state-matrix`. `token_sha256` must equal the
+  accepted binding-token SHA-256
+  `7d8cdd49f59061f895959159a08e82348e7e02eb8b8ba7426020a50c7fa915b1`, and the nonempty
+  screenshot list must exactly match the archived screenshots. Accessibility results must report
+  `passed` for exactly desktop, narrow, 200% zoom, keyboard, screen-reader name/focus order, print,
+  and JavaScript-off checks; `failures` must be an empty string list, and unresolved visual
+  questions must be a string list. The hashed manifest embeds that validated receipt and records the
+  receipt, JUnit, trace, and screenshot files consistently. Runner-temporary paths are declared only
+  at step scope, where the `runner` context is available for both push and dispatch evaluation. The
+  workflow retains its push-to-`main` path and deliberately has no `pull_request` trigger. The
+  ordinary PR unit CI does not provide this browser proof. Neither a local screenshot nor a
+  post-merge run substitutes for the exact published #4836 candidate run. The exact required JUnit
+  nodeid inventory for that candidate is:
+  - `tests/companion_ui/test_devui_overview_journeys.py::test_real_gateway_overview_focus_return_journey_preserves_subject_context_and_sha`
+  - `tests/companion_ui/test_devui_overview_journeys.py::test_focus_api_failure_renders_honest_visual_error_without_url_probing`
+  - `tests/companion_ui/test_devui_overview_journeys.py::test_connected_shell_freezes_server_identity_selector_and_aria_contract`
+  - `tests/companion_ui/test_devui_overview_journeys.py::test_connected_shell_renders_full_server_state_matrix_without_reclassification`
+  - `tests/companion_ui/test_devui_overview_journeys.py::test_gateway_shell_is_safe_accessible_no_egress_and_effect_free`
+  The dispatch rejects any missing, renamed, duplicated, unexpected, skipped, or unexecuted nodeid.
+  The receipt's canonical `required_nodeids` list and `journey_assertions` map must name exactly that
+  inventory, with every nodeid reporting passed URL assertions, network assertions, and status
+  assertions plus an empty page errors list. The manifest records both required and executed nodeids
+  plus per-node collected/executed/passed/skipped results and any JUnit-inventory error while hashing
+  the bound evidence. This pre-merge #4836 candidate artifact must exist before M, but it is not a
+  field or prerequisite reference inside the later strict #4748 receipt. #4748 runs its own distinct
+  final-M browser proof and produces a separate self-describing
+  `devui-overview-browser-accessibility.v1` receipt/artifact at M. Only the downstream
+  `devui-stage-a-read-only-owner-pilot.v1` ledger may bind the candidate and final artifacts: it
+  records each exact tested SHA and an `evidence_artifact_sha256` derived from the canonical archived
+  artifact inventory, then fails closed on a missing or mismatched artifact/digest. Consequently,
+  ordinary unit CI, a local screenshot, a post-merge run, a matching Git SHA, or either strict
+  receipt alone cannot substitute for the required cross-run binding.
 
 ## Check Levels
 
@@ -36,7 +132,7 @@ The goal is to keep docs-only and governance/skill PRs cheap while preserving di
    - Examples: tests limited to the changed code path, including narrow behavior tests around touched modules.
 
 5. Runtime smoke tests
-   - Examples: `.github/workflows/smoke.yml` and the heavy slices in `.github/workflows/ci-smoke.yaml`.
+   - Examples: the heavy slices in `.github/workflows/ci-smoke.yaml`.
 
 6. Release/promotion smoke
    - Examples: promotion-channel or release-specific smoke that proves the runtime surface being released is healthy.
@@ -63,8 +159,8 @@ The goal is to keep docs-only and governance/skill PRs cheap while preserving di
 
 - Run level 1.
 - Run level 2 if the change affects skills or agent entrypoints.
-- Run level 4 for the touched runtime surface.
-- Run level 5 only when the touched runtime surface is the thing smoke is meant to prove.
+- Run level 4 for the touched runtime surface. In PR CI, the touched System of Interest is selected from changed paths and mapped to focused pytest targets; cross-subsystem paths union their owners' targets, while unknown runtime code fails selection until an owner is declared.
+- Run level 5 after merge when the touched runtime surface is the thing smoke is meant to prove.
 - Use level 6 for promotion or release validation.
 
 ### Release / Promotion PRs
@@ -76,7 +172,31 @@ The goal is to keep docs-only and governance/skill PRs cheap while preserving di
 - Docs-only PRs should not run full runtime smoke by default.
 - Governance/skill PRs should run cheap skill coherence and workflow invariant tests before any broader smoke.
 - Runtime PRs should run focused tests first and add smoke only when the runtime surface is actually touched.
+- Subsystem-scoped CI must be conservative: workflow/test configuration, dependency files, migrations, and shared fixtures choose the broad deterministic suite. Unmapped runtime paths fail selection until an owner is declared; they must never silently borrow the whole repository's suite.
+- E2E coverage is reserved for post-merge, nightly, or explicit manual verification.
+- When a governing contract names an exact-ref browser proof, dispatch the dedicated workflow only
+  after publishing the candidate and authenticate the result and artifacts against its resolved
+  SHA; do not reinterpret ordinary unit CI as browser evidence.
+- Slow or flaky test classes should be marked and routed to their dedicated subsystem, nightly, or manual workflow. They must not install dependencies or invoke pytest on unrelated PRs.
 - Direct repair PRs are classified by the surfaces they touch, not by whether they carry a governing issue.
 - Failing required checks must be classified, not ignored as out-of-scope.
 - A required check that is stale, missing, or unrelated to the current head SHA is a blocking classification problem, not a silent pass.
 
+## Historical selector replay
+
+`scripts/replay_pr_test_selection.py` measures how the current affected-test selector classifies
+historical accepted-main deltas without changing CI or creating a second subsystem-policy source.
+It walks a bounded first-parent sample, fingerprints `scripts/select_pr_tests.py`, and emits the
+changed paths, selected subsystems and targets, plus aggregate full-suite, unowned-path, and
+multi-subsystem rates:
+
+```bash
+python3 scripts/replay_pr_test_selection.py --ref origin/main --limit 100 --json
+```
+
+The report is a rebuildable observation, never delivery authority. It applies the selector at the
+current checkout to historical changed-file sets; it does not reconstruct the selector revision
+that existed at each merge. Git history alone also cannot establish historical failing-test recall,
+CI duration or runner cost, review effort, or escaped-defect frequency. Those measurements require
+separately attributable CI and delivery evidence and must remain `not observable` when that evidence
+is unavailable rather than being inferred from this replay.

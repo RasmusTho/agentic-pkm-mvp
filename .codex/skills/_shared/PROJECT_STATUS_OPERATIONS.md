@@ -4,6 +4,8 @@ State: Shared skill contract. Canonical GitHub Project GraphQL operations.
 
 Single source for the GraphQL blocks that read and mutate Project state. Skills reference these
 operations by name instead of carrying inline copies. Project: `Agent Delivery Control Plane`.
+This is optional legacy projection repair: use it only when a governing workflow explicitly places
+Project repair in scope, never as a readiness, pickup, review, merge, or closure gate.
 
 Resolve stable identifiers once per run and reuse cached values instead of repeating lookups.
 Batch field mutations into one bounded pass near workflow completion where possible.
@@ -39,6 +41,18 @@ An empty `projectItems` list means the item is not in the Project yet — add it
 
 The single canonical mutation; pass the option ID for the target status (`Backlog`, `Ready`,
 `In Progress`, `Review`, `Done` — see `LIFECYCLE_TRUTH_MATRIX.md`):
+
+Before setting an Issue item to `Ready`, first run strict executable-contract validation on the
+exact Issue body that will be paired with `agent:ready`:
+
+```bash
+python3 scripts/validate_issue_readiness.py --body-file <body-file> --label agent:ready
+```
+
+Do not use `--observe-only` for a `Ready` mutation. If the command does not exit 0, do not set
+Project Status to `Ready`; keep or move the Issue to the appropriate non-executable state already
+allowed by the lifecycle truth matrix. This strict readiness check does not replace existing Source
+Anchors validation when that validation is part of the Issue path.
 
 ```bash
 gh api graphql -f projectId="$PROJECT_ID" -f itemId="$ITEM_ID" \

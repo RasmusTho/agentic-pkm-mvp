@@ -1,12 +1,13 @@
-State: SoT v5.5 Reality-MVP baseline locked; v5.6 delivery line closed; this is the top-level operations entrypoint for the current runtime while v6.0 seams are shipped in bounded form and broader v6.1+ consumption remains planned.
+State: SoT v5.5 Reality-MVP baseline locked; v5.6 delivery line closed; this is the top-level operations entrypoint for the current runtime while v6.0 seams are shipped in bounded form and broader v6.1+ consumption remains planned. The live host split was re-verified on 2026-08-22: Mac mini is Ollama-only and product runtime belongs on the new Linux/Tailscale hosts.
 Doc role: Core SoT
 Authority: Top-level operator guidance for the current runtime; delegates specialized operational detail to linked companion docs but remains the main operational entrypoint.
 Owner: Runtime / operator playbook
 Temporal class: operational
 Review cadence: event-driven
 Source of truth: mixed
-Last reviewed: 2026-06-13
-Last verified against: docs/STATUS.md, docs/ARCHITECTURE.md, docs/ROADMAP.md, docs/HEALTH.md, docs/INFRASTRUCTURE.md, docs/ENVIRONMENTS.md, docs/OBSERVABILITY.md, docs/CONTEXTUAL_RELEVANCE_ENGINE/README.md, app/relevance/now_surface.py, tests/relevance/test_vault_native_moments.py, Makefile, scripts/verify_runtime_stack.sh, merged PR #1948, and current repo state at 811c9b97 on 2026-06-13
+Last reviewed: 2026-08-22
+Last live runtime verification: 2026-08-22 (see `docs/ENVIRONMENTS.md`)
+Last verified against: docs/STATUS.md, docs/ARCHITECTURE.md, docs/ROADMAP.md, docs/HEALTH.md, docs/INFRASTRUCTURE.md, docs/ENVIRONMENTS.md, docs/OBSERVABILITY.md, docs/ASK_PROVENANCE_MANIFEST/README.md, docs/CONTEXTUAL_RELEVANCE_ENGINE/README.md, app/agent_memory/ask_provenance_manifest.py, app/relevance/now_surface.py, tests/agent_memory/test_ask_provenance_manifest.py, tests/relevance/test_vault_native_moments.py, Makefile, docker-compose.test.yml, docker-compose.legacy-vault.yml, docker-compose.test-vault.yml, scripts/start_full_system.sh, scripts/verify_runtime_stack.sh, merged PRs #1948/#1977/#2115/#2119/#2127/#2128/#2129/#2131/#2135/#2140/#2142, and current repo state on 2026-07-15
 # Operations Playbook
 
 Use this document as the operator-facing starting point for runtime operations.
@@ -16,6 +17,9 @@ Specialized companion documents:
 - `docs/OBSERVABILITY.md` - runtime observability signals, counters, and span/log contracts
 - `docs/INFRASTRUCTURE.md` - local runtime stack, Docker/Colima setup, and local observability stack
 - `docs/SECURITY_ARCHITECTURE.md` - security review routing, threat-model tiers, and security invariants
+- `docs/YGGDRASIL_PLATFORM_AND_OPERATIONS_SYSTEM/README.md` - target ownership boundary for the
+  ecosystem operational platform; this playbook remains the current operator entrypoint and runbook
+  router
 
 Reading order:
 1. Start here for runtime expectations, core checks, and escalation paths.
@@ -29,11 +33,36 @@ Reading order:
 9. Use `docs/SECURITY_ARCHITECTURE.md` and `docs/security/API_SECURITY_MATRIX.md` before changing
    API exposure, auth/rate-limit posture, external provider/tool execution, or mutation-capable
    route behavior.
+10. Use `docs/YGGDRASIL_PLATFORM_AND_OPERATIONS_SYSTEM/README.md` when deciding whether a host,
+    Docker/Colima, Compose, channel-topology, lifecycle-wrapper, platform-health, or runbook change
+    belongs to the operational platform rather than to a Product/Runtime or Builder System owner.
 
 CLI note:
 - `python -m app.cli --help` and `python -m app.cli <command> --help` remain the authoritative command discovery surface because the CLI evolves faster than the docs.
 - Runtime verification note: `make verify-runtime` is the authoritative local operator check for the live Docker stack because it verifies service health plus in-container CLI health, rather than the host shell environment.
 - Canvas note: `python -m app.cli canvas ...` and `/api/canvas/*` now exist as bounded session surfaces behind `CANVAS_ENABLED`; they are materially supported for bounded co-authoring, but still not part of the default production operator surface.
+
+### Heimdal raw-store capacity receipt
+
+Use `python -m app.cli heimdal capacity --vault-root <vault>` to inspect an
+aggregate-only capacity receipt for Heimdal's encrypted raw store. The command
+reports counts and encrypted-byte totals for the first seven hot days,
+archive-eligible records within the configured retention bound, and expired
+records. It requires `_heimdal/settings.md` to declare a valid
+`retention_window_days`; missing policy fails loud. It neither reads raw
+payloads nor performs archive, retention, or storage lifecycle work.
+
+### Heimdal time-spend projection (SCREEN-05)
+
+Use `python -m app.cli heimdal time-spend [--week YYYY-Www]` to print the JSON
+time-spend rollup over screen span observations (by app/project/scope/day/week),
+and `python -m app.cli heimdal time-spend --rebuild --vault-root <vault>
+[--week YYYY-Www]` to deterministically re-fold the observation stream from
+event zero and (re)write the weekly markdown projection note(s) at
+`heimdal/time-spend/YYYY-Www.md`. The note is a derived, rebuildable projection
+(`requires_review`, never authority): rebuilding overwrites only its own prior
+projection and refuses to touch any other note at the path. A missing store
+backend fails loud (`STORE_BACKEND=memory` or a Postgres DSN is required).
 
 ## Version & Release Workflow
 - Run `python scripts/bump_version.py <new_version>` to update `settings.app_version`, core docs, and project memory (supporting `--dry-run`).
@@ -46,6 +75,73 @@ CLI note:
   (preflight, smoke test, soak, rollback rehearsal, and receipt), use
   `docs/runbooks/PROD_GO_LIVE_ACCEPTANCE.md`. Treat release channels as an operator-governed
   capability with outstanding feature acceptance, not as a fully accepted baseline workflow.
+
+### Forward-only migration floor: `objects` binding key (MVR-05A1, #4560)
+
+Alembic revision `d1e8a0c5f37b` takes ownership of `objects` and `agent_memories`, changes the
+`objects` primary key from `(id)` to `(vault_binding_id, id)`, and scopes `objects_uuid_idx` to
+`UNIQUE (vault_binding_id, uuid)`. The same change **deletes** `app/db/migrations_obsidian.sql` and
+`scripts/run_migration.py`. Operator consequences:
+
+- **A stale database is now refused at startup, not silently reshaped.** The vault-sync seam runs
+  `app/db/db.py::assert_objects_schema` alongside the existing `file_state` preflight, so a database
+  that never ran `alembic upgrade head` fails with a message naming that command instead of an
+  opaque `UndefinedColumn` part-way through a watcher tick. Before #4560 the runtime bootstrap
+  reshaped `objects` on every process boot, which is why the stale state used to be survivable.
+- **Migration authority is unchanged and is now the only authority.** `scripts/run_migrations.sh`
+  (`alembic upgrade head`) applies it, and the compose `migrate` one-shot still gates every runtime
+  container. What changed is that application processes no longer issue any schema statements at
+  startup: before #4560 the first `conn_rw()` of every process replayed the bootstrap SQL, which
+  dropped and re-added `objects_pkey` unconditionally. Existing rows in both tables are adopted in
+  place and attributed to the `legacy-compatibility-binding` sentinel; nothing is recreated, moved,
+  or dropped.
+- **The migration refuses rather than repairs three states.** It stops with an explicit hint if an
+  inbound foreign key still references `objects` (run the #3510 cutover first), if the database
+  holds duplicate `(vault_binding_id, uuid)` rows (reconcile them first — `app/objects/identity.py`
+  already refuses to resolve a duplicated `objects.uuid`), or if a single-column unique index on
+  `uuid` or on `id` survives under some other name (drop it with `DROP INDEX`, or
+  `ALTER TABLE public.objects DROP CONSTRAINT` if it backs a constraint — either one re-imposes the
+  exact constraint the rekey removes). All three refusals are atomic and leave every row untouched.
+- **The revision is forward-only** per `docs/RELEASE_CHANNELS/README.md :: Rollback posture`. Rolling
+  the `stable` ref back to a pre-#4560 image has two possible outcomes, both measured:
+  - on a **single-binding** database the old image starts and its startup bootstrap **silently
+    restores `PRIMARY KEY (id)`**. Rows survive, and `objects_uuid_idx` stays binding-scoped because
+    `CREATE UNIQUE INDEX IF NOT EXISTS` matches on name — which means the old image's
+    `on conflict (uuid)` upsert fallback raises `InvalidColumnReference`. Its primary
+    `on conflict (id)` path works again once the key is restored, so vault-sync ingest continues.
+    Re-run `alembic upgrade head` on a post-#4560 image before creating a second vault binding.
+  - on a database that already holds **two bindings for one artifact UUID** the old image cannot
+    start: `conn_rw()` raises `UniqueViolation: could not create unique index "objects_pkey"` and
+    the schema is left untouched. Roll forward rather than back.
+
+### Forward-only migration floor: `file_state` binding key (MVR-05A0, #4543)
+
+Alembic revision `c7f4b1a83d29` takes ownership of the vault-sync `file_state` table (previously
+created at runtime by the legacy bootstrap SQL, deleted by #4560) and changes its primary key from
+`path` to `(vault_binding_id, path)`. Operator consequences:
+
+- **Migration authority is unchanged.** `scripts/run_migrations.sh` (`alembic upgrade head`) applies
+  it. Existing rows are adopted in place and attributed to the `legacy-compatibility-binding`
+  sentinel; nothing is recreated, moved, or dropped.
+- **The revision is forward-only** per `docs/RELEASE_CHANNELS/README.md :: Rollback posture`. Rolling
+  the `stable` ref back to a pre-#4543 image leaves the database on the new key. That image's
+  `file_state` **upserts** then fail loudly — `ON CONFLICT (path)` has no unique index on `path`
+  alone to match, so Postgres raises `InvalidColumnReference`. Its reads and its path/uuid deletes
+  still execute and stay correct while only one binding exists, which is the only state a rolled-back
+  image can be in. Expect vault-sync **ingest to stop loudly**, not to corrupt. Roll forward rather
+  than back.
+- The constraint rebuild takes a brief `ACCESS EXCLUSIVE` lock on `file_state`. Apply it through the
+  normal `migrate` one-shot, which runtime containers already gate on, rather than against a live
+  writer.
+- **`FileStateSchemaMissingError` means the migration has not run.** A vault-sync producer refuses
+  to touch the table when it is absent, still carries the old `path`-only key, or has a stray unique
+  index on `path` alone. It fails *before* any effect, so no partial write is left behind — run
+  `scripts/run_migrations.sh` and restart. The adapter and API paths propagate the error with its
+  `alembic upgrade head` hint intact; the watcher's deletion-reconciliation path
+  (`app/watcher/vault_watcher.py`) catches broad exceptions and reports only
+  `Warning: unable to reconcile deletion for <path>` plus an incremented error count, so on that path
+  check the schema explicitly rather than expecting the hint.
+- Schema truth for the table is `docs/DB_SCHEMA.md :: file_state`.
 
 ## Runtime prerequisites (registry watcher)
 - `DATABASE_URL` or `DB_DSN` is required in runtime; startup must fail fast if missing.
@@ -71,6 +167,25 @@ Current runtime path:
 1. The registry watcher scans the vault, emits DB outbox events, and appends `watcher.run` audit rows so status can count runtime ticks.
 2. The worker consumes DB outbox rows and performs ingest/index, panel scan, and promotion work, preserving bounded retries for transient missing or unstable notes before giving up.
 3. Health, status, and metrics confirm whether that path is healthy.
+
+## Heimdal screen derivation: host-local model precondition
+
+The screen derivation stage (`app/heimdal/screen_derivation.py`, SCREEN-02) refuses to send a raw
+screen frame to any endpoint it cannot prove is inside this host's trust boundary (HEIM-12: zero
+raw-class egress). Two operator-visible consequences:
+
+- **Endpoint.** The stage reads `OLLAMA_BASE_URL` / `OLLAMA_HOST` / `OLLAMA_URL` and accepts only a
+  loopback address, or a hostname listed in `HEIMDAL_SCREEN_VISION_HOST_LOCAL_HOSTS`. A
+  container-network service name is not loopback, so the compose stack declares it explicitly
+  (`docker-compose.prod.yml` sets `HEIMDAL_SCREEN_VISION_HOST_LOCAL_HOSTS: ollama`). Setting that
+  variable is an operator assertion that the named host really is inside this machine's boundary.
+  Without it the stage refuses loudly rather than degrading — that refusal is the feature.
+- **Model.** The route resolves to the census-declared local vision model `ollama/llava:7b`
+  (`docs/settings/models/providers.yaml`). `scripts/cold_boot.sh` does **not** pull it, so the first
+  derivation run on a fresh host fails loud until `ollama pull llava:7b` has run.
+
+The stage has no tick driver yet (SCREEN-06 owns the control surface), so neither precondition
+affects the current runtime path until a caller exists.
 
 ## Canonical Local Test Bootstrap
 
@@ -107,11 +222,34 @@ Operational intent:
 - the bootstrap path is itself part of the productized verification contract, not just setup glue
 - startup, deterministic `make verify-runtime`, and scripted UAT/idempotence slices are shipped, so treat this path as the supported local verification lane while broader bootstrap hardening stays bounded to explicit follow-up slices
 
+TEST startup has two fail-closed Compose modes. With no selected vault, the universal TEST overlay
+keeps the watcher disabled and its vault path empty. With an explicit TEST vault, startup composes
+the selected-vault mount and then the TEST-only activation overlay, which binds the watcher to the
+same in-container `/app/vault` target regardless of inherited parent-shell watcher values.
+
 Use `docs/runbooks/UAT_PANEL_WATCHER.md` for the detailed walkthrough and `docs/runbooks/RUNBOOK_RESET_TO_ZERO.md` when you need the full reset semantics.
 
 When the issue is startup topology or Compose wiring, switch to `docs/INFRASTRUCTURE.md`.
 When the issue is signal interpretation, switch to `docs/OBSERVABILITY.md`.
 When the issue is health semantics or degraded-state rules, switch to `docs/HEALTH.md`.
+
+## ASK provenance shadow operations
+
+The ASK provenance manifest is an opt-in read-side experiment, not a canonical
+audit store. It is disabled unless `ASK_PROVENANCE_MANIFEST_ENABLED=1` and a
+local `ASK_PROVENANCE_PRIVACY_KEY` is present. Its JSONL file must remain below
+the fixed repo-local `runtime/agent_memory` root; resolved path/root symlinks
+and escapes fail closed, so it cannot be relocated into a vault or index
+surface.
+
+Enabled capture is dispatched after the answer through a bounded queue to one
+daemon worker. File locks, atomic replacement, retention, and fsync therefore
+do not extend ASK response latency or create unbounded worker threads. Records
+expire after 14 days, are capped at 256 entries, and startup pruning plus an
+hourly per-path janitor removes expired records even if no later ASK occurs. An
+expired, malformed, inaccessible, or identity-incomplete record is not
+comparable and must yield `indeterminate`. Capture/janitor failure is logged
+locally and never changes the ASK response or authorizes a write.
 
 ## Watcher Operations
 
@@ -140,6 +278,7 @@ Watcher auto-exec enablement rule:
 - Before enabling auto-exec for a wider runtime scope, confirm the effective allowlist, recent skip counters, and write-guard/provenance context are coherent across both CLI surfaces.
 - When the question is release or merge readiness rather than a live local diagnosis, corroborate the operator view with the enforced CI summary line (`CI SUMMARY GATES ok=<bool>`).
 - `python -m app.cli settings-validate` is the schema validation gate for repo-shipped panel action catalog/wiring and watcher settings. It rejects invalid panel action ids, missing required panel fields, malformed watcher `auto_run` values, and unknown watcher allowlist action ids.
+- The same governed seam now covers watcher-detected `settings/local.md` deltas for runtime-gating keys, so direct value edits to `enableVaultWatcher` / `enableAutoIndexing` emit `SettingsWriteReceipt`s, and deleting either key from frontmatter emits the same governed file-surface receipt without reintroducing the key (#2512). The registry keeps `settings/local.md` state shared across watcher specs, so a single human edit still yields one receipt per changed runtime-gating setting.
 - This validation path does not widen runtime authority: watcher auto-exec remains guarded by `WATCHER_AUTO_EXEC`, allowlist policy, and per-note `ai_panel_auto_run: never` opt-out.
 - Sync-latency measurement mode is operator-scoped: keep `vault/@Settings/watchers.md` allowlist at default (`promote.evergreen`) and run harness/measurement sessions with `WATCHER_MEASUREMENT_MODE=1`. This temporarily appends `ingest.summary.create` during the run and returns to the default posture after the process exits.
 
@@ -215,12 +354,108 @@ Companion docs:
 - The API container runs `scripts/start_api.sh` (migrations + `uvicorn`).
 - The worker runs `python -m app.workers.outbox_worker` (consumes DB outbox).
 - The watcher runs `python -m app.cli watcher run` (registry loop; emits `ingest.vault.changed` / `panel.scan.requested` DB outbox events and appends `watcher.run` audit rows to the JSONL event log).
+- Governed channel deploys run the `migrate` service as an explicit one-shot step before recreating
+  long-lived services. When HAR-02's legacy raw-evidence backfill is present, that exact invocation
+  is wrapped with the declared `heimdal-raw-migrate` consumer from the existing shared raw-store-key
+  domain. The trusted migration receipt selects this gate only for HAR-02's exact revision; unrelated
+  inventories perform no raw-key lookup. A value-free resolution preflight runs after migration
+  inventory/dry-run but before any deploy mutation; the exact one-shot wrapper resolves again
+  immediately before Alembic and delivers only a temporary migrate-specific handle. Missing,
+  malformed, or domain-divergent material therefore cannot stop active writers or advance deployment
+  state, and diagnostics remain value-free. This wiring does not create, rotate, read back, or
+  otherwise mutate host secret material.
 - Legacy dev stacks may include agent/redis containers; they are not part of the runtime start-system path.
 - `scripts/start_full_system.sh` is the supported startup wrapper. It now auto-probes Ollama reachability from inside the containerized runtime and persists the selected Docker-reachable endpoint into `tmp/runtime.env` before declaring startup healthy.
 - When `LLM_PROVIDER=ollama`, startup tries the configured endpoint first, then Docker-safe candidates such as `host.docker.internal`, before failing the run.
 - Companion UI channel launchers (`make dev-ui`, `make test-ui`, `make prod-ui`) bind the browser
-  UI to `127.0.0.1` by default. Set `CUI_BIND_LAN=1` to explicitly opt into a `0.0.0.0`
-  bind for trusted LAN/Tailscale UAT. Public internet exposure remains unsupported.
+  UI to `127.0.0.1` by default. Set `CUI_BIND_LAN=1` to explicitly opt a channel into a
+  `0.0.0.0` bind for trusted LAN/Tailscale UAT. Public internet exposure remains unsupported.
+- The Companion UI proxy pins `/api/companion/*` to the same runtime origin so browser UAT does not
+  cross providers or devices accidentally. Runtime-unreachable and wrong-device states are distinct
+  operator-visible failures rather than generic vault setup prompts.
+- Companion TTS is a local-first runtime surface: configured local voices can be selected for clean
+  Markdown read-back, mixed-language segments may route to different voices, and production
+  deployment depends on an explicitly configured, Tailscale-reachable external Ollama endpoint; the
+  Mac mini is model-serving infrastructure only.
+- Governed channel deploys obtain `TTS_ENABLED` and `TTS_HOST_ROOT` only from the selected generated
+  runtime-env snapshot. The canonical exporter publishes that file atomically; deploy preflight
+  fail-closes unreadable, malformed, duplicate, or invalid enabled configuration before migration,
+  pin, or Compose mutation. Long-form bind semantics refuse to create a root that disappears after
+  validation, and governed Compose output is reduced to validated internal IDs or fixed redacted
+  status. Rollback bypasses this deploy-only check and clears stale caller selectors before using
+  the tracked disabled fallback, so recovery remains available. The detailed contract and
+  provisioning steps
+  live in `companion-ui/docs/LOCAL_FIRST_TTS_CONTRACT.md` and
+  `docs/runbooks/RUNBOOK_TTS_PROVISIONING.md`.
+
+### BuilderOps cockpit live GitHub plane (#4484)
+- The cockpit's `github-live` source reads GitHub REST from **inside the `api` container** via the
+  `gh` CLI, which the runtime image installs (`Dockerfile`, runtime-stage apt layer) alongside
+  `ffmpeg`/`espeak-ng`. Before #4484 the binary was absent, so the plane refused on every channel
+  regardless of configuration.
+- The plane is opt-in per channel. `docker-compose.dev.yml :: api` and
+  `docker-compose.prod.yml :: api` bind
+  `COCKPIT_GITHUB_REPO=RasmusTho/agentic-pkm-mvp`; `test` deliberately leaves it unset and renders
+  the source as *not enabled* rather than broken. The prod entry is committed configuration only;
+  it is not evidence that a particular revision is deployed.
+- The token is host-supplied, never committed. Provision it as the **Keychain item** for the declared
+  optional identifier `github.token` under consumer `heimdal-api-ingress` (#4489) — do not hand-write
+  an env file: on a governed `scripts/deploy_channel.sh` run the layer's file is bootstrap-owned and
+  rebuilt from declared identifiers only, so a hand-written value is discarded. The bootstrap then
+  materializes `GITHUB_TOKEN` onto `HOST_SECRET_RUNTIME_ENV_FILE_API`, the same layer that delivers
+  `HEIMDAL_RAW_STORE_KEY`. A repo-scoped read-only token suffices — the plane issues GET requests
+  only and persists nothing.
+- Because `github.token` is declared `optional`, a host with no token still deploys normally and the
+  Heimdal ingress lanes are unaffected; the plane simply refuses.
+- **A token that is present but malformed fails the whole channel deploy.** Fail-closed here is
+  deliberate — a present-but-wrong credential is a misconfiguration, not an opt-out — but the cost is
+  that `docker compose` never runs, so no service starts, not just the cockpit. The error names the
+  logical id (`github.token`), never the value. Fix the Keychain item and re-run. The same has always
+  been true of a malformed `heimdal.raw-store-key`; tracked as deferred defect `KD-4489-malformed-declared-secret-aborts-channel-deploy` on #4172.
+- Note the coupling: this layer is only materialized when `heimdal.raw-store-key` also resolves, so
+  provisioning the GitHub token alone is not sufficient on the governed deploy path. Identifier and
+  account derivation: `docs/LOCAL_SECRET_PROVISIONING/README.md :: Declared identifier contract`.
+- On Demerzel only, after the corresponding commit is available, run
+  `python3 scripts/check_prod_devui_focus_prerequisites.py`. Its stdout is one JSON object containing
+  only the non-secret repository identity plus separate presence booleans for `github.token` and
+  `heimdal.raw-store-key`; exit 0 requires the exact repository and both values. Do not run it on a
+  laptop or copy ambient credential material into a receipt. The command is read-only and does not
+  provision, install, rotate, deploy, restart, or validate a credential by echoing it.
+- The committed repository binding is not deployment or credential-presence evidence. Only a
+  separately governed Demerzel preflight and deployment verification can establish those facts.
+- Check it with `curl -s localhost:18001/api/cockpit/registry | jq '.sources[] |
+  select(.name=="github-live")'`. Full path and rationale:
+  `docs/BUILDEROPS_COCKPIT/GITHUB_LIVE_PLANE.md :: What makes that command answer fresh (#4484)`.
+
+### Builder Thread serialized writer
+
+Builder Thread is retired under #5128. There is no service, endpoint, client,
+startup command, environment contract, inbox projection, or supported operator
+procedure to configure or run.
+
+Route delivery questions and review discussion through GitHub Issues and PR
+comments, normative content through repository docs, and builder-operational
+material through typed BuilderOps records. Retained Builder Thread v1 artifacts
+remain inert: operations must not read, inspect, parse, migrate, repair, project,
+log, archive, or delete their content. Historical audit and recovery documents
+are evidence only and provide no reactivation or fallback authority.
+
+### Karakeep managed source service (KMA-02)
+- `docker-compose.karakeep.yml` is the repo-owned deployment for the self-hosted Karakeep
+  read-later source on the mac mini (Heimdal's external source dependency; ADR-0049 §1). It pins the
+  `karakeep`/`meilisearch` images, declares the durable `karakeep-data` / `karakeep-meilisearch-data`
+  volumes, health-checks both services, and binds to loopback only — there is no public ingress.
+- Secrets and the private endpoint ride the operator-owned, gitignored `config/karakeep.env`
+  (template: `config/karakeep.env.example`); the committed manifest and template carry no credential
+  or endpoint value.
+- Backup / update / rollback steps (and their verification checks) live in
+  `docs/KARAKEEP_MIMER_ACQUISITION/DEPLOY_KARAKEEP_AS_A_MANAGED_SERVICE.md :: Restart / Durability Posture`.
+- `app.heimdal.karakeep_service.assert_fetch_ready` is the fail-loud gate: Heimdal acquisition is
+  refused when a required config reference is absent or service health is red, while Mimer replay of
+  already-published evidence is unaffected.
+- Scope note: this ships the deployment manifest/runbook and the fetch-readiness gate only. The live
+  acquisition pipeline (Heimdal fetch → published evidence → Mimer candidates) is not accepted as
+  shipped until the parent Karakeep acquisition feature (#3367) completes its acceptance slice.
 
 Detailed startup, local topology, and recovery procedures live in `docs/INFRASTRUCTURE.md`.
 Task-specific operator walkthroughs live in `docs/runbooks/`.
@@ -232,10 +467,141 @@ Task-specific operator walkthroughs live in `docs/runbooks/`.
 - Store the API key in environment or secret manager; rotate by updating deployments and monitoring logs for legacy usage.
 
 ## Observability
-- Logs: JSON-formatted via `app/observability.setup_logging()`. Hook into your logging stack (CloudWatch, ELK, etc.).
+- Logs: a JSON formatter is available via `app/observability.setup_logging()`, but it is **not called at startup**, so logs are **not JSON-formatted by default**. Until a startup hook calls `setup_logging()`, logs are plain text; do not assume structured JSON when wiring a logging stack (CloudWatch, ELK, etc.).
+- Version: `GET /version` returns the running git SHA and build time (`OBSSTAB-05`); `/api/health` also carries a `version` field. Use it to confirm which commit is actually deployed during an incident.
 - Metrics: enable `METRICS_ENABLED=1` to expose Prometheus metrics under `/metrics` using `prometheus-fastapi-instrumentator` (secure access appropriately).
 - Runtime signals and interpretation live in `docs/OBSERVABILITY.md`.
 - Local Prometheus+Grafana recipe lives in `docs/INFRASTRUCTURE.md` (Docker Compose).
+
+## Prod probe and push alert (scheduled backstop)
+
+`ops/host-setup/mac-mini/prod_probe.py` is the hard-down backstop probe installed as
+a launchd job (`com.yggdrasil.prod-probe`) on the mac mini. It runs on a configurable
+interval (default 60 s), curls `/readyz` and `/api/health` `required_ok` (NOT the
+top-level `ok`), checks worker-heartbeat staleness, and dispatches one push alert on
+the first outage transition. Once the probe sees the first healthy run after that
+outage, it emits one recovery signal and clears the outage state so a later distinct
+outage can alert again. The configured channel remains pluggable (ntfy / Telegram /
+mail — channel choice is an operator decision set via `PROD_PROBE_CHANNEL`).
+
+**Two distinct Makefile targets — do not confuse them:**
+
+| Target | What it does |
+| --- | --- |
+| `make live-prod-probe` | Invokes the real probe script against `PROBE_BASE_URL` (default `localhost:8000`) — a live spot-check of the actual prod stack. Exits 0 if healthy, 1 if prod is down. |
+| `make check-prod-channel` | Runs the pytest channel-isolation suites (`tests/ops/test_release_channel_isolation.py`, `tests/ops/test_release_channel_startup_targets.py`) to confirm that prod and test channels are correctly isolated. No live network calls to the running stack. |
+| `make check-test-channel` | Same channel-isolation suites plus the test-channel preflight (`tests/release_channels/test_channel_isolation_preflight.py`). |
+
+**Transition / recovery guarantee:** A sustained outage sends one down alert, repeated
+down probes suppress while the outage remains active, and the first healthy run sends one
+recovery signal and clears the outage state. A later distinct outage alerts again.
+The state marker (`PROD_PROBE_STATE_FILE`, default `/tmp/yggdrasil-prod-probe.state`)
+is rebuildable; delete it to reset the transition state manually.
+
+**Install:** See `ops/host-setup/mac-mini/install.sh` for how to register the launchd
+job. The plist is at `ops/host-setup/mac-mini/com.yggdrasil.prod-probe.plist`.
+
+## Prod backup watcher (stale or failed nightly dump)
+
+`ops/host-setup/mac-mini/prod_backup_probe.py` is the watcher for the nightly prod DB
+dump (`local.prod-pgdump` on the mac mini, which runs `~/bin/prod-pgdump-run.sh`). It is
+installed as its own launchd job, `com.yggdrasil.prod-backup-probe`, and runs hourly.
+
+**Why it exists:** the dump job failed every night from 2026-07-06 to 2026-07-29 and the
+gap went unseen for three weeks, because nothing read its log. The underlying TCC
+permission bug is fixed; this watcher closes the detection gap that let it hide.
+
+**It does not depend on the backup job working.** The load-bearing signal is the dump
+directory itself, so a job that stops firing entirely — and therefore writes no `FAIL`
+line at all — is still caught. Three checks run on every pass and every failure is
+reported in one alert:
+
+| Check | Signal | Default budget |
+| --- | --- | --- |
+| Dump freshness | newest `prod-*.dump` in `BACKUP_DIR` (`/Volumes/T7/prod-db-backups`) | `BACKUP_MAX_AGE_HOURS=48` — tolerates one missed night |
+| Status verdict | last line of `BACKUP_STATUS_FILE` (`~/Library/Logs/prod-pgdump.status`) reports `OK`, not `FAIL` | — |
+| Status freshness | that line's own ISO-8601 timestamp | `BACKUP_STATUS_MAX_AGE_HOURS=30` — a job that did not fire |
+
+**Unverifiable is never healthy.** A missing or unmounted `/Volumes/T7`, an unreadable
+directory, an empty status file, or a garbled status line all alert. The watcher never
+reports green on a signal it could not read.
+
+### The TCC hop (one-time setup)
+
+launchd starts jobs unattributed, with no TCC grants, so it cannot read the removable
+volume holding the dumps. Verified on the mini 2026-07-29 — and the failure mode is
+deceptive:
+
+```
+py_isdir True                                        # stat is allowed
+py_listdir_ERR PermissionError [Errno 1] Operation not permitted
+```
+
+`Path.glob` silently swallows that `PermissionError` and yields nothing, so a naive
+implementation reports "no dumps found" forever instead of "I am blind". The watcher
+therefore uses `os.scandir` and separates *not mounted* from *permission denied*.
+
+The fix is the same loopback ssh hop the backup job itself uses, through this watcher's
+own key and its own read-only lister (`ops/host-setup/mac-mini/prod_backup_list.sh`,
+installed to `~/bin/prod-backup-list.sh`) — no credential or code path is shared with the
+backup job. `install.sh` wires the plist and prints these steps; run them once:
+
+```bash
+ssh-keygen -t ed25519 -N '' -C prod-backup-list -f ~/.ssh/id_ed25519_prod_backup_list
+```
+
+Then add the public key to `~/.ssh/authorized_keys` as a single line, locked to a forced
+command so it can only ever list dumps:
+
+```
+command="$HOME/bin/prod-backup-list.sh",no-port-forwarding,no-agent-forwarding,no-X11-forwarding,no-pty ssh-ed25519 AAAA... prod-backup-list
+```
+
+Until that is done the watcher sends **one** alert saying it cannot see the dump volume
+and naming the fix, then suppresses. The status-file checks keep working meanwhile, so a
+failed or non-firing backup is still caught. Verify the hop with:
+
+```bash
+ssh -F /dev/null -i ~/.ssh/id_ed25519_prod_backup_list -o IdentitiesOnly=yes -o BatchMode=yes localhost
+# → one "<epoch-mtime> <path>" line per dump, or MISSING / DENIED / EMPTY
+```
+
+**Transition / recovery guarantee:** identical to the prod probe — one alert on entering
+a bad state, suppressed while it persists, one recovery signal on the first healthy run,
+then re-armed for a later distinct failure. A failed push does *not* record the state, so
+a channel outage retries on the next run instead of swallowing the alert. The state
+marker (`PROD_BACKUP_PROBE_STATE_FILE`, default
+`/tmp/yggdrasil-prod-backup-probe.state`) is rebuildable; delete it to re-arm manually.
+
+The channel is pluggable via `PROD_BACKUP_PROBE_CHANNEL` (`ntfy` | `telegram` | `mail` |
+`none`) and defaults to the same `NTFY_TOPIC` the prod probe pushes to, so the operator
+watches one topic for both.
+
+```bash
+make live-prod-backup-probe                              # live spot-check; exit 1 = backup failed or stale
+PROD_BACKUP_PROBE_CHANNEL=none make live-prod-backup-probe   # dry run: log the verdict, push nothing
+launchctl list | grep prod-backup-probe                  # confirm the job is loaded
+```
+
+**Known current state:** prod is down entirely (issue #4282 — the `pkm-prod_pgdata`
+volume is gone), so the status file legitimately reports `FAIL pg_dump_failed` and the
+newest dump is from 2026-07-11. The watcher alerts on both facts, which is correct: there
+is no current prod backup. Expect it to stay in the alerted (suppressed) state until prod
+is restored and a dump lands.
+
+**Install:** `ops/host-setup/mac-mini/install.sh` step 4c registers the launchd job. The
+plist is at `ops/host-setup/mac-mini/com.yggdrasil.prod-backup-probe.plist`.
+
+The probe and its lister are installed to `~/bin/` and run under `/usr/bin/python3`, not
+out of the repo checkout and not under the gateway venv. Both are deliberate: the probe
+is stdlib-only, and a backup watcher must not go dark because the repo is parked on a
+feature branch or the gateway venv was never built. `install.sh` is the single producer
+of those copies, so the host and the repo cannot drift.
+
+**Status as of 2026-07-29:** both `com.yggdrasil.prod-backup-probe` and
+`com.yggdrasil.prod-probe` are loaded on the mini and have each pushed one live alert to
+the `yggdrasil-prod-alerts` ntfy topic. The backup watcher is in its suppressed
+alerted state pending the one-time key setup and the prod restore (#4282).
 
 ## Runtime health: watcher → DB outbox → worker
 - Watcher heartbeat: `WATCHER_HEARTBEAT_PATH` (default `/app/tmp/watcher_heartbeat.json` in containers, `tmp/watcher_heartbeat.json` on host).
@@ -263,6 +629,22 @@ Task-specific operator walkthroughs live in `docs/runbooks/`.
 - Treat `INDEX_OUTBOX_PATH` JSONL lines as audit evidence only. A line in JSONL does not prove a DB
   outbox row is pending, delivered, or failed, and `python -m app.cli status` keeps
   `events_log` separate from `worker_queue` for that reason.
+- A PROD deploy (`scripts/deploy_channel.sh deploy prod <sha>`) refuses to proceed — before pin or
+  Compose mutation — when pending outbox rows are already at the terminal retry boundary and would
+  deterministically dead-letter on worker restart (#3903). The deploy log always carries a
+  `prod pending-retry preflight: ok|skipped:<reason>|blocked ...` status line; on a block, resolve
+  the underlying processing failure first (this preflight never mutates the queue), then redeploy.
+  Rollback is deliberately not gated. Full contract:
+  `docs/HEALTH.md :: Outbox and dead-letter signals`.
+- A `dev` or `test` deploy (`scripts/deploy_channel.sh deploy <dev|test> <sha>`) refuses to proceed
+  — before pin or migration mutation — when a `CHANNEL_SERVICES` service's compose `environment:`
+  override resolves blank while its `env_file` chain would otherwise supply a non-empty value for
+  the same key (#4230; the shape that crash-looped `heimdal-capture-watch` before commit
+  `f95a6811`). The deploy log always carries a
+  `dev/test environment clobber preflight: ok|skipped:<reason>|blocked ...` status line; on a
+  block, remove the blank override so the value rides the `env_file` chain instead. This preflight
+  is read-only and is not applied to `prod` or to rollback. Full contract:
+  `docs/RELEASE_CHANNELS/README.md :: Environment:-vs-env_file: blank-override clobber invariant`.
 
 Operator triage order:
 1. Run `make verify-runtime`.
@@ -287,6 +669,7 @@ Use `python -m app.cli <command> --help` for the full, current argument list. Th
 | `settings-explain` | Show settings provenance and effective resolution. |
 | `canvas open|edit|close` | Operate the bounded canvas co-authoring surface when `CANVAS_ENABLED=1`. |
 | `llm check` | Probe LLM/embedding endpoint reachability. |
+| `index rebuild|doctor|reconcile` | Rebuild derived vectors, diagnose drift read-only, or explicitly reconcile stale/mixed rows. |
 | `pipe <note.md>` | Run ingest for a note/path outside the watcher loop. |
 | `pkm-alpha-ingest`, `vault-alpha-ingest` | Compatibility aliases for legacy startup and ingest callers; prefer the neutral ingest commands for new scripts. |
 | `make verify-runtime` | Check container health plus in-container runtime health/status for the live Docker stack. |
@@ -311,6 +694,16 @@ Startup/runtime verification now treats task routes and embeddings explicitly:
 - `checks.llm_task_routes` verifies the effective chat/reasoning/embed/eval routes for the current config.
 - `checks.embedding_index` reports `rebuild_required=true|false` and the active/stored embedding identity relationship.
 - `make verify-runtime` prints both the task-route summary and the embedding-index rebuild state from inside the containerized stack.
+- Index operations share the canonical text contract in `docs/DB_SCHEMA.md :: store_vector_index`.
+  Every producer removes AI panels to a fixed point once, then uses those exact bytes for the
+  provider call, content hash, and derived `content`/`text` aliases. A remainder containing only
+  whitespace is treated as non-indexable rather than embedded or upserted as an empty vector payload;
+  any prior derived vector is removed.
+  `index doctor` remains read-only. During explicit `index reconcile`, a present authoritative
+  source that has become canonically non-indexable is selected regardless of its stored hash or
+  identity. Before deletion, reconcile locks and reclassifies that source in the same transaction as
+  the conditional vector purge: a newly indexable source is embedded instead, while a source that
+  disappeared retains the vector-payload fallback. The source row is never mutated.
 
 ## Startup telemetry (startup_status.json)
 - Location: `tmp/startup_status.json` (workspace root on the host).
@@ -349,7 +742,58 @@ Quick issue routing:
 
 ## Companion UI Entry Surfaces
 
-- Current Companion UI operator-visible entry surfaces include the server-rendered System Entry Point substrate: entry-state declarations, latency-ladder re-entry treatment, unified topbar/overlay host, Panel command palette, governed capture modal, memory review drawer, read-only receipts history modal, system map overlay, opt-in guidance layer, settings drawer, and the state-gallery validation harness.
+- Current Companion UI operator-visible entry surfaces include the server-rendered System Entry Point substrate: entry-state declarations, latency-ladder re-entry treatment, unified topbar/overlay host, Panel command palette, governed capture modal, memory review drawer, read-only receipts history modal, system map overlay, opt-in guidance layer, settings drawer, read-only commitment surfacing, and the state-gallery validation harness.
 - Capture uses `POST /api/companion/capture`; it is a governed vault-inbox append through WriteGuard and `app.knowledge.write_ops`, with `capture.inbox.appended` emitted as metadata-only operational evidence.
 - Memory review uses `GET /api/companion/memory/review-queue` and `POST /api/companion/memory/review-queue/{candidate_id}/decision`; accept/reject/revise are governed review outcomes, while defer remains non-terminal queue state.
 - Parent #1782 is closed through #1795 validation. Operators should treat source-peek presentation, posture emphasis switching, and the context lane / place band as unshipped follow-ups unless a later owner-doc update promotes them.
+
+## DB snapshot/restore
+
+**Scope: dev-ergonomics and on-demand forensic dump — this is NOT scheduled disaster recovery.**
+The vault (Obsidian iCloud) is the durable system-of-record; the database is a disposable projection.
+These Makefile targets are for bug-reproduction and incident investigation only.
+Do not use them as a prod DR restore path.
+
+Three targets are available:
+
+| Target | Purpose |
+|---|---|
+| `make db-snapshot` | Dumps the dev/test DB to a timestamped `.dump` file under `.db-snapshots/dev_<UTCstamp>.dump`. Refuses prod-looking DSNs; use `make db-dump-prod` for explicit prod forensic dumps. |
+| `make db-restore` | Restores from the most-recent **dev_/test_** snapshot (or pass `SNAPSHOT=<path>` for a named file). |
+| `make db-dump-prod` | Writes a timestamped forensic dump from the prod DB on demand (no scheduling). Source `.env.prod.local` first. Dump-only — it never restores. |
+
+All three targets derive the DSN from `DATABASE_URL` / `DB_DSN` via `app/db/dsn.py::resolve_dsn()` — no hardcoded connection strings.
+
+Host-published Postgres ports (see `docker-compose.*.yml`): **dev = `app_dev` on `15433`**, test = `app_test` on `15434`, prod = `app` on `15432`.
+
+Dump files are written to `.db-snapshots/` which is gitignored. No retention/purge policy exists; remove old files manually.
+
+**Restore safety (data-loss guard):**
+- A bare `make db-restore` only ever considers `dev_*.dump` / `test_*.dump` snapshots — it will **never** auto-select a `prod_*.dump`. (A named `SNAPSHOT=<path>` restore of any file is still allowed for deliberate forensic work.)
+- `db-restore` **refuses** to run when the resolved target DSN looks like prod (database name exactly `app`, or host port `15432`) unless you pass `ALLOW_PROD_RESTORE=1`. This stops a stray `.env.prod.local` in your shell from rewriting prod.
+
+**Usage examples:**
+
+```bash
+# Dev snapshot + restore cycle (dev = app_dev on host port 15433)
+export DATABASE_URL=postgresql://app:app@127.0.0.1:15433/app_dev
+make db-snapshot                            # → .db-snapshots/dev_20260628T...Z.dump
+# ...reproduce a bug, mutate state...
+make db-restore                             # restores from the latest dev_/test_ snapshot
+make db-restore SNAPSHOT=.db-snapshots/dev_20260628T153000Z.dump   # named restore
+
+# Test DB is app_test on host port 15434:
+#   export DATABASE_URL=postgresql://app:app@127.0.0.1:15434/app_test
+
+# Prod forensic dump (operator-only, no automation)
+source .env.prod.local
+make db-dump-prod                           # → .db-snapshots/prod_20260628T...Z.dump
+```
+
+**Constraints:**
+- These `make` targets are unscheduled and manual; there is no off-host/cloud backup
+  strategy and no automated purge. Scheduling exists only for the separate nightly mac
+  mini job `local.prod-pgdump` (dumps to `/Volumes/T7/prod-db-backups`), which is watched
+  by `com.yggdrasil.prod-backup-probe` — see *Prod backup watcher* above.
+- These dumps must not become a production DR restore path.
+- pg_dump / pg_restore must be installed on the host (they are not bundled in containers).

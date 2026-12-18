@@ -1,6 +1,6 @@
 State: Concept contract companion (agent memory and knowledge; human-authored truth remains primary).
-Changed: 2026-06-13 — Durable Memory and Recall shipped review-decision receipts, queue reconciliation, governed semantic-memory materialization, guarded recall receipts, and Companion provenance surfacing. `may_write=false` remains the default for recalled memory unless a future governed owner contract changes it.
-Changed: 2026-06-12 — `docs/AGENT-FLOWS.md` explicitly declines the `may_write` widening slot reserved below for Yggdrasil-mediated agent memory; `may_write=false` remains universal unless a future governed owner contract changes it. Human-declared direct filesystem write zones (see `docs/AGENT-FLOWS.md` §7) are a separate human-delegated access mode, not a `may_write` widening and not agent memory.
+Changed: 2026-07-15 — Guarded recall now admits complete same-scope provisional memory only as visible low-trust read or explicitly cited proposal support; it remains permanently `may_write=false`. Durable Memory and Recall continues to ship review-decision receipts, queue reconciliation, governed semantic-memory materialization, guarded recall receipts, and Companion provenance surfacing.
+Changed: 2026-06-12 — `docs/AGENT-FLOWS.md` explicitly declines the `may_write` widening slot reserved below for Mimer-mediated agent memory; `may_write=false` remains universal unless a future governed owner contract changes it. Human-declared direct filesystem write zones (see `docs/AGENT-FLOWS.md` §7) are a separate human-delegated access mode, not a `may_write` widening and not agent memory.
 
 # Agent Memory and Knowledge Contract
 
@@ -231,6 +231,17 @@ The system states why the recalled memory matters and what its provenance and au
 - Recall must remain bounded by trust, scope, and write policy.
 - Memory may support suggestion or explanation, but not silent authority escalation.
 
+`docs/adr/ADR-0025-memory-authority-direct-write-policy.md` re-affirms (does not relax) these rules
+and names the direct-write tier: memory written outside the governed candidate → review → promote
+lifecycle is **provisional / low-trust**, admitted at read and cited-proposal only and never at
+tool-use / APPLY. No-silent-escalation is codified there — promotion, deprecation, supersession, and
+deletion all require a governance transition or human review — re-affirming the `authority_guard`
+conjunction in `app/agent_memory/authority_guard.py` and the unreviewed-memory-never-hidden-authority
+rule (`docs/SEMANTIC_AUTHORITY_MATRIX.md` reading rule 3). Enforcement of the trust-tier ceiling at
+the write boundary is the `docs/PROVISIONAL_MEMORY/` implementation chain under epic #2314;
+WriteGuard is health-state-only today. The former #2354 reference was invalid and is superseded by
+that specification directory.
+
 ## Review and promotion rules
 
 Promotion should be explicit and reviewable.
@@ -353,6 +364,13 @@ agent_memory:
 
 ## Bounded memory/context admissibility default
 
+> **Superseded for the admit-by predicate (#2023).** The **inbound admit-by predicate** — *what
+> context/memory is eligible to enter a proposal, answer, or action* — is now owned by
+> `docs/CONCEPTS/CONTEXT_ADMISSIBILITY_CONTRACT.md`. The conservative default recorded here (the
+> #1598 default) remains valid as the *influence* posture for already-admitted material and is
+> consistent with the tiers in that contract, but it is no longer the authoritative admissibility
+> statement. For admission decisions, read the admissibility contract first.
+
 This section records the conservative admissibility default in force until a separate governed
 contract explicitly changes it. It governs how memory and context may be used across three
 influence tiers.
@@ -376,7 +394,7 @@ separate governed contract explicitly changes it with receipts and human review.
 candidate to active memory must not occur silently from context influence; explicit lifecycle
 transitions with receipts are required.
 
-`docs/AGENT-FLOWS.md` has explicitly declined this widening slot for Yggdrasil-mediated agent
+`docs/AGENT-FLOWS.md` has explicitly declined this widening slot for Mimer-mediated agent
 memory; the slot remains reserved for a future governed owner contract. Note the distinction in
 `docs/AGENT-FLOWS.md` §4/§7: Markdown written by human-delegated direct filesystem agents in
 declared workspace roots is an observed external artifact, not agent memory and not a mediated
@@ -402,6 +420,9 @@ Current runtime now ships the Durable Memory and Recall subset:
   actionable;
 - guarded recall invokes the memory authority guard, emits a recall receipt, and does not persist
   activation state as artifact authority;
+- complete same-scope provisional records enter ASK only through the inbound admissibility and
+  outbound authority guards, surface low-trust/review/provenance posture in the bounded context,
+  require an explicit citation for proposal use, and remain permanently `may_write=false`;
 - Companion surfaces materialized-memory provenance, recall provenance, and authority posture.
 
 This shipped subset does not introduce a vector-store choice, context-bundle persistence,

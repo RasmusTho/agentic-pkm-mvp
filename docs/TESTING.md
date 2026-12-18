@@ -13,6 +13,12 @@ Authority: Canonical testing and validation strategy for the active baseline, in
 - LLM eval (DeepEval/Ragas): opt-in `@pytest.mark.eval` tests for ASK/retrieval quality (see `docs/eval.md`).
 - Property-based ingest invariants: `tests/ingest/test_normalize_properties.py` ensures normalize outputs Core-6 fields robustly.
 
+## Architecture And SBS Fitness Checks
+
+Architecture tests under `tests/architecture/` include deterministic fitness checks for target-state boundaries that are stable enough to enforce mechanically.
+
+The first SBS enforcement rail is `tests/architecture/test_sbs_fitness_rules.py::test_target_sbs_contracts_do_not_reintroduce_active_vault_identity`. It is a read-only pytest check that scans target public SBS contract stubs outside the WSP ActiveContextSet contract for `activeVault`, `vaultPath`, `active_vault`, `vault_path`, `vault_root`, `vault path`, or `vault root` contract terms. Violations fail with file and line context and should be corrected by using an ActiveContextSet reference plus source binding. The check reports only; it does not mutate policy, memory, retrieval, knowledge, execution, or contract docs.
+
 ## Companion UI Browser Runtime Tests
 
 Decision (#1435): Companion UI client-JS runtime behaviour uses Playwright, not Selenium or
@@ -37,9 +43,13 @@ degradation; they are not a new product bundle authority.
 Execution:
 - Normal companion UI test runs skip browser-runtime tests unless explicitly enabled.
 - Local opt-in command:
-  `COMPANION_UI_BROWSER_TESTS=1 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 pytest -q tests/companion_ui/test_mermaid_browser.py`
-- CI runs the browser suite in `.github/workflows/browser-runtime.yml` as a separate non-blocking
-  job. The existing smoke gates must not install browser binaries or depend on this job.
+  `COMPANION_UI_BROWSER_TESTS=1 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 pytest -q tests/companion_ui/test_runtime_unavailable_browser.py tests/companion_ui/test_mermaid_browser.py`
+- CI runs these in `.github/workflows/browser-runtime.yml`: the deterministic, fully offline
+  `test_runtime_unavailable_browser.py` runs as a **blocking** gate, while `test_mermaid_browser.py`
+  stays advisory (step-level `continue-on-error`) so its heavier-ESM flakiness cannot block a PR.
+  The existing smoke gates must not install browser binaries or depend on this job.
+- Live UI smoke (`tests/companion_ui/test_companion_ui_live_smoke.py`) is a separate opt-in check
+  against a *running* gateway; it skips unless `COMPANION_UI_SMOKE_URL` is set, so it never gates a PR.
 
 ## Panel Read-Mode Checkbox Projection Coverage
 
@@ -219,7 +229,7 @@ The CI surface should stay small and explicit. The intended steady-state roles a
 | Workflow role | Purpose | Expected posture |
 | --- | --- | --- |
 | `pr-smoke` | Fast merge blocker: lint, settings validation, `not pg` smoke, architecture/contract checks, deterministic Quality Wave UAT harness, fitness summary parsing | required on PRs |
-| `integration-nightly` | Full `pytest -m "not pg and not alpha_llm"` suite, explicit deterministic Quality Wave acceptance harness, first bounded PG contracts lane, runtime contract regressions, fitness gates | nightly / scheduled |
+| `integration-nightly` | Full non-PG/alpha-excluded CI suite, explicit deterministic Quality Wave acceptance harness, first bounded PG contracts lane, runtime contract regressions, fitness gates | nightly / scheduled |
 | `release-uat` | Quality Wave gate (UAT harness + golden vault + full QW suite), fitness gates | release/UAT gate (tags + manual) |
 
 Human-need acceptance scenarios should map onto those roles explicitly instead of silently riding along with smoke:
@@ -230,9 +240,11 @@ Human-need acceptance scenarios should map onto those roles explicitly instead o
 Older overlapping workflows may still exist while the surface is being consolidated, but new coverage should map to these roles instead of adding more partial gates.
 
 Current implementation:
-- `.github/workflows/ci-smoke.yaml` — PR smoke with explicit system dependency parity (`ffmpeg`, `ripgrep`), required `ruff check app tests` and `settings-validate` checks, split baseline pytest and deterministic Quality Wave UAT harness steps, and path-based skipping of the heavy pytest slices for docs-only PRs that do not touch code, tests, scripts, workflow, Docker, dependency, or Makefile surfaces.
+- `.github/workflows/ci-smoke.yaml` — PR smoke for pull-request creation, reopening, code/integration updates (`synchronize`), and base-ref retargets represented by `edited`, with explicit system dependency parity (`ffmpeg`, `ripgrep`), required `ruff check app tests` and `settings-validate` checks, split baseline pytest and deterministic Quality Wave UAT harness steps, and path-based skipping of the heavy pytest slices for docs-only PRs that do not touch code, tests, scripts, workflow, Docker, dependency, or Makefile surfaces. Pure PR title/body metadata edits keep the workflow jobs skipped and are checked by `.github/workflows/issue-pr-governance.yml`.
 - `.github/workflows/integration-nightly.yaml` — full suite nightly at 02:00 UTC, explicit deterministic acceptance harness coverage via `tests/quality_wave/test_uat_harness.py`, first bounded PG contracts lane (`tests/int/test_pg_backend.py`, `tests/api/test_status_store_pg.py`, `tests/indexer/test_outbox_roundtrip_pg.py`), runtime contract regressions, and fitness gates.
 - `.github/workflows/release-uat.yaml` — UAT harness + golden vault + full QW suite + fitness gates; triggered on version tags and manual dispatch.
+
+Dedicated PR workflows are path-scoped to the subsystem they validate: PanelAgent live-LLM E2E runs only for panel/promotion/LLM changes, Companion UI browser runtime only for Companion UI/API/web changes, app-image validation only for image inputs, and import-linter only when the import graph or its contract changes. Generic PR pytest excludes opt-in live/provider/browser/UAT/eval markers.
 
 ### Nightly deterministic acceptance harness
 
@@ -273,8 +285,13 @@ First-green definition:
 
 - `ruff check app tests`
 - `mypy app`
-- `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 pytest -q -m "not pg"`
-- `python -m app.cli settings-validate --json`
+- the governing Issue's `Verify:` targets and focused tests for the affected subsystem
+- `python -m app.cli settings-validate --json` when settings/runtime contracts are affected
+
+The repo-wide non-PG suite is an escalation, not the default. Run it when the governing contract
+names it or cross-system blast radius cannot be covered by focused subsystem tests:
+
+- `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 scripts/run_with_host_lease.py --resource pytest-not-pg --execution-id <issue-or-pr>:<sha> --wait-seconds 900 -- pytest -p pytest_asyncio.plugin -p anyio.pytest_plugin -q -m "not pg"`
 
 > **Plugin-load guard:** <!-- plugin-load-guard --> When `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1` is set, flags provided by
 > plugins are not available unless the plugin is also explicitly loaded with `-p <plugin_name>`.
@@ -285,9 +302,13 @@ First-green definition:
 > Do not assume installing a plugin is sufficient — verify the flag resolves with an explicit
 > `-p` load if autoload is disabled.
 
-For fast local runs that bypass workspace/global pytest configuration, prefer:
-- `STORE_BACKEND=memory PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 pytest -q -m "not pg" -c /dev/null`
+When that repo-wide escalation is required and must bypass workspace/global pytest configuration, prefer:
+- `STORE_BACKEND=memory PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 scripts/run_with_host_lease.py --resource pytest-not-pg --execution-id <issue-or-pr>:<sha> --wait-seconds 900 -- pytest -p pytest_asyncio.plugin -p anyio.pytest_plugin -q -m "not pg" -c /dev/null`
 - `make smoke` (parallel by default via `pytest-xdist`; override workers with `SMOKE_WORKERS=<n|auto>`, and include e2e lane with `SMOKE_E2E_WORKERS=<n>`)
+
+Bare repo-wide pytest commands in older feature/spec evidence are descriptive shorthand only. Local
+execution always routes the full non-PG or broad repo smoke suite through the repo-common host lease;
+targeted file/directory suites do not require that lease.
 
 ## Concurrency Tests (docs-only)
 These regression suites live in `docs/CONCURRENCY.md` and the new watcher/promotion/test libraries.
@@ -323,7 +344,7 @@ Example commands:
   - `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 pytest -q tests/agents/panel_agent/test_panel_wiring.py -m "not pg"`
 
 ## Debugging hanging tests
-- `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 PYTHONFAULTHANDLER=1 pytest -vv -m "not pg" --faulthandler-timeout 60`
+- `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 PYTHONFAULTHANDLER=1 python3 scripts/run_with_host_lease.py --resource pytest-not-pg --execution-id <issue-or-pr>:<sha>:debug --wait-seconds 900 -- pytest -p pytest_asyncio.plugin -p anyio.pytest_plugin -vv -m "not pg" --faulthandler-timeout 60`
 - Note: the dump shows where the test is blocked (e.g. filesystem read / iCloud / background threads).
 
 ## Reality-MVP pipeline sanity
@@ -354,12 +375,12 @@ Example commands:
 | Type | Focus | Command |
 | --- | --- | --- |
 | Unit | Pure functions (retrieval, guardrails) | `PYTHONPATH="$(pwd)" pytest tests/retrieval -q` |
-| Smoke (local/CI) | CLI + pipelines without Postgres | `LLM_PROVIDER=mock PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 pytest -q -m "not pg"` |
+| Smoke (local/CI) | CLI + pipelines without Postgres | `LLM_PROVIDER=mock PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 scripts/run_with_host_lease.py --resource pytest-not-pg --execution-id <issue-or-pr>:<sha>:smoke --wait-seconds 900 -- pytest -p pytest_asyncio.plugin -p anyio.pytest_plugin -q -m "not pg"` |
 | Transcribe smoke | yt-dlp + ffmpeg + faster-whisper stubs | `pytest -q tests/test_transcribe_smoke.py -m "not pg"` |
 | Hybrid search | End-to-end recall | `pytest -q tests/test_hybrid_search.py` |
 | Reality-MVP e2e | Note → ingest → index → ASK sanity (memory backend) | `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 pytest -q tests/e2e/test_reality_mvp_pipeline.py --maxfail=1` |
 
 ## Selective runs & mocking
-- Set `LLM_PROVIDER=mock` and `LLM_MOCK_RESPONSE='{"type":"note","trust":"own","tags":["topic/test"],"confidence":0.95}'` for deterministic answers (mirrors `.github/workflows/smoke.yml`).
+- Set `LLM_PROVIDER=mock` and `LLM_MOCK_RESPONSE='{"type":"note","trust":"own","tags":["topic/test"],"confidence":0.95}'` for deterministic answers (mirrors `.github/workflows/ci-smoke.yaml`).
 - Mock ASR by patching `app.media.transcribe.WhisperModel`; see `tests/test_transcribe_smoke.py`.
 <!-- SECTION:TESTING-MATRIX:END -->

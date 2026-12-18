@@ -11,8 +11,17 @@ from app.config.database import default_database_name
 from app.config.environment import ENV_DEV, ENV_TEST, active_environment
 from app.health_contract import DEFAULT_CONTRACT
 from app.settings.panel_actions_settings import load_panel_actions_settings, panel_action_ids
+from app.settings.locations import LEGACY_COMPILED_DIR, resolve_settings_file
 from app.settings.watcher_settings import invalid_allowed_actions, load_watcher_settings, resolve_auto_exec_state
 from app.settings.runtime import get_settings_bundle
+from app.settings.ingestion import (
+    STATE_NO_VAULT,
+    get_compiled_generation_tts_origin,
+    get_settings_ingestion_state,
+)
+from app.settings.reasoning_route import describe_effective_reasoning_route
+from app.settings.prompts import resolve_ask_system_prompt
+from app.settings.tiering import active_settings_profile
 
 
 # group 1 = "://user:", group 2 = "@" — replaces only the password portion
@@ -65,6 +74,14 @@ def build_settings_explain_payload() -> dict[str, Any]:
     allowed_action_ids = sorted(panel_action_ids(panel_settings))
     invalid_actions = invalid_allowed_actions(watcher_settings, allowed_action_ids)
     write_guard = DEFAULT_CONTRACT.evaluate()
+    _, ask_prompt_origin = resolve_ask_system_prompt()
+    tts_settings = get_settings_bundle().tts
+    # Explain the source that compiled the active bundle (or retained the
+    # last-valid bundle), never a convenient repository-relative file.
+    ingestion_state = get_settings_ingestion_state()
+    tts_origin = ingestion_state.tts_origin
+    if ingestion_state.state == STATE_NO_VAULT:
+        tts_origin = get_compiled_generation_tts_origin() or tts_origin
     settings_provider = None
     settings_model = None
     settings_base_url = None
@@ -78,7 +95,11 @@ def build_settings_explain_payload() -> dict[str, Any]:
     except Exception:
         pass
     if settings_provider is None and settings_model is None and settings_base_url is None:
-        providers_md = Path(os.getenv("VAULT_ROOT", "vault")) / "@Settings" / "providers.md"
+        providers_md = resolve_settings_file(
+            Path(os.getenv("VAULT_ROOT", "vault")),
+            "providers.md",
+            legacy_paths=(LEGACY_COMPILED_DIR / "providers.md",),
+        )
         if providers_md.exists():
             text = providers_md.read_text(encoding="utf-8")
             m = re.search(r"```yaml settings\s*(.*?)```", text, re.S)
@@ -161,6 +182,19 @@ def build_settings_explain_payload() -> dict[str, Any]:
                 "openai_base_url": "env:OPENAI_BASE_URL" if env_base_url else ("settings:providers.default_chat.base_url" if settings_base_url else "unresolved"),
             },
         },
+        "llm": {"reasoning_model": describe_effective_reasoning_route()},
+        "tts": {
+            "voices": {
+                "sv": {"value": tts_settings.voices.sv, "origin": tts_origin, "tier": active_settings_profile()},
+                "en_us": {"value": tts_settings.voices.en_us, "origin": tts_origin, "tier": active_settings_profile()},
+                "en_gb": {"value": tts_settings.voices.en_gb, "origin": tts_origin, "tier": active_settings_profile()},
+            },
+            "fallback_policy": {"value": tts_settings.fallback_policy, "origin": tts_origin, "tier": active_settings_profile()},
+            "legacy_env_overrides": {
+                key: "deprecated" for key in ("TTS_SV_VOICE", "TTS_EN_US_VOICE", "TTS_EN_GB_VOICE", "TTS_ALLOW_BROWSER_FALLBACK", "TTS_ALLOW_CLOUD_FALLBACK") if os.getenv(key) is not None
+            },
+        },
+        "prompts": {"ask.system_prompt": {"origin": ask_prompt_origin}},
     }
 
 

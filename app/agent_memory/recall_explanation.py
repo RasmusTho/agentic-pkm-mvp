@@ -6,6 +6,7 @@ records. It does not implement retrieval, activation engines, or UI rendering.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from enum import Enum
 from typing import Optional
 
@@ -17,6 +18,7 @@ from app.agent_memory.promotion import PromotedMemory
 
 class RecallUseRight(str, Enum):
     ACTIVATABLE = "activatable"
+    CITED_PROPOSAL = "cited_proposal"
     INSTRUCTIONAL = "instructional"
     ACTION_AUTHORIZING = "action_authorizing"
 
@@ -31,6 +33,7 @@ class ActivationReason(str, Enum):
 
 class MemoryLifecycleState(str, Enum):
     PROMOTED = "promoted"
+    PROVISIONAL = "provisional"
     REVISED = "revised"
     REJECTED = "rejected"
 
@@ -50,6 +53,7 @@ class RecallExplanation(BaseModel):
     use_right: RecallUseRight
     lifecycle_state: MemoryLifecycleState
     review_state: ReviewState
+    trust_state: Optional[str] = None
     activation_reason: ActivationReason
     why_now: str
     bundle_reference: Optional[str] = None
@@ -160,3 +164,24 @@ def build_recall_explanation(
         authority_source=authority_source,
         receipt_reference=receipt_reference,
     )
+
+
+def render_recall_footer(recalled: Sequence[RecallExplanation]) -> str:
+    """Render the treatment-A attribution footer for recalled memory (#1972).
+
+    A human-visible, source-linked footer keyed to each memory's recall receipt.
+    Returns "" when no memory was recalled (no attribution is shown then) or when
+    no recalled item carries a receipt reference. Attribution lives outside the
+    answer prose, so the agent's voice is preserved; it never invents attribution.
+    """
+
+    parts: list[str] = []
+    for explanation in recalled:
+        receipt = (explanation.receipt_reference or "").strip()
+        if not receipt:
+            continue
+        title = (explanation.title or "").strip() or explanation.artifact_id
+        parts.append(f"{title} · receipt {receipt}")
+    if not parts:
+        return ""
+    return "Recalled from: " + "; ".join(parts)

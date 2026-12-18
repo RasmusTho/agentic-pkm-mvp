@@ -55,13 +55,145 @@ Per document, we compute:
 - `emb_norm` = normalized embedding similarity score
 - `overlap_bonus` = fraction of query tokens present in doc tokens
 
-Current weights:
+Current weights (weighted linear fusion):
 - `combined = 0.5*bm25_norm + 0.4*emb_norm + 0.1*overlap_bonus`
+
+This weighted linear fusion is the ratified current topology (see
+`docs/adr/ADR-0024-retrieval-topology.md`). The weights are an intentional first-pass **trust
+encoding** — exact lexical match (BM25) weighted above fuzzy semantic match (embeddings), with a
+small overlap bonus — not an arbitrary tuning artifact.
+
+**Tuning config surface (ADR-0059 D3, #3404):** the fusion weights above, and the rerank gate
+described in *Optional Rerank*, are no longer literals/inline env reads — they come from a single
+typed `RetrievalTuning` config (`app/settings/models.py::RetrievalTuning`), settings-backed like
+`EmbeddingProfiles`, resolved once per process (never a per-query `os.getenv`) by
+`app.retrieval.tuning.get_retrieval_tuning()`. `app/retrieval/hybrid.py::_rank_eligible` reads
+`linear_weights` from it instead of the literal; `app/retrieval/hook_adapter.py` and
+`app/retrieval/hybrid_rerank_hook.py` read the `rerank`/`rerank_top_k` gate from it. With no
+override set anywhere, every field reproduces today's behavior exactly (parity-tested:
+`tests/retrieval/test_retrieval_tuning_config.py::test_default_config_ranking_parity`).
+
+**Selectable strategies (ADR-0059 D3 step 5, #3407) — implemented, not default:** `fusion="rrf"`
+and `rerank="conditional"` are real, resolvable, exercised code paths, not reserved placeholders.
+Neither is the shipped default: `fusion` stays `"linear"` and `rerank` stays `"off"` unless an
+operator explicitly overrides them. **Flipping either default is a separate owner call gated on
+eval evidence, recorded against ADR-0059** — this doc will say so explicitly if/when that happens;
+until then, treat both as selectable-not-default.
+
+- **Weighted RRF** (`fusion="rrf"`, `app/retrieval/hybrid.py::_weighted_rrf_combined`): per-signal
+  rank lists over the BM25, embedding, and overlap-bonus scores — computed over the same
+  eligible-only partition the linear branch uses — combined as `Σ w_s / (rrf_k + rank_s)`, then
+  min-max normalized so the exposed `score` stays in `[0, 1]` (identical contract to `linear`).
+  `rrf_signal_weights` covers the `lexical` (BM25) and `dense` (embedding) terms only; the overlap
+  term uses a fixed internal multiplier (`_RRF_OVERLAP_WEIGHT = 0.2` in `hybrid.py`) chosen to
+  preserve the same 5:4:1 ratio the linear defaults encode (0.5:0.4:0.1) against the RRF defaults'
+  2x scaling (1.0:0.8) — it is not user-configurable, since it is not part of the lexical>=dense
+  trust-hierarchy knob those two fields guard.
+- **Conditional rerank** (`rerank="conditional"`, `app/retrieval/hook_adapter.py::maybe_rerank`): a
+  deterministic score-margin gate, never a keyword classifier. It recomputes normalized BM25 fresh
+  over the current admitted candidate set's texts (independent of which fusion strategy produced
+  them) and skips the rerank hook when the top-1 vs top-2 gap is `>= rerank_score_margin` — the
+  exact-match case where reranking measurably hurts. Otherwise it reranks exactly like `"always"`,
+  and containment (`_contain_rerank`) applies identically either way.
+
+Fields and defaults:
+- `fusion`: `linear` (default; the formula above) | `rrf` (implemented, selectable, not default —
+  see above; ADR-0059 D3 step 5 / issue #3407)
+- `linear_weights`: `{bm25: 0.5, embedding: 0.4, overlap: 0.1}` — today's trust encoding, now visible
+  config; override via `RETRIEVAL_LINEAR_WEIGHTS="bm25,embedding,overlap"` (e.g. `"0.5,0.4,0.1"`)
+- `rrf_k`: `60` (used only when `fusion="rrf"`; 30-40 favors top-1 precision per the ADR-0059 audit
+  citations — on very small corpora `k=60` flattens per-rank differences more than a smaller `k`
+  would, see `## Eval evidence` on issue #3407's PR)
+- `rrf_signal_weights`: `{lexical: 1.0, dense: 0.8}` — per-signal multipliers on `1/(k+rank)` for
+  the BM25/embedding terms, `lexical >= dense` by default so the trust hierarchy survives the
+  strategy swap; used only when `fusion="rrf"`
+- `retrieve_depth`: `500` — **dormant by construction today.** The in-memory cache is full-corpus
+  (every document is already scored regardless of this value); the field exists now so the config
+  shape does not churn later if/when an ANN backend or a non-full-corpus cache makes it meaningful.
+  Documented as dormant, not silently ignored.
+- `rerank`: `off` (default, today's behavior) | `always` (reranks every result through the existing
+  optional rerank hook) | `conditional` (implemented, selectable, not default — see above;
+  ADR-0059 D3 step 5 / issue #3407)
+- `rerank_top_k`: `100`
+- `rerank_score_margin`: `0.2` — conditional-gate threshold; used only when `rerank="conditional"`
+
+Env overrides (resolved once at process start, not per query): `RETRIEVAL_FUSION`,
+`RETRIEVAL_LINEAR_WEIGHTS`, `RETRIEVAL_RRF_K`, `RETRIEVAL_RRF_SIGNAL_WEIGHTS`,
+`RETRIEVAL_RETRIEVE_DEPTH`, `RETRIEVAL_RERANK`, `RETRIEVAL_RERANK_TOP_K`,
+`RETRIEVAL_RERANK_SCORE_MARGIN`. A junk override value fails loud (raises) rather than silently
+reverting to the default. The existing `RERANK_ENABLE`/`RERANK_TOP_K`/`RERANK_PROVIDER` env vars
+keep working as overrides into this surface (compat): `RERANK_ENABLE` truthy maps to `rerank="always"`
+when the new `RETRIEVAL_RERANK` knob is unset; `RERANK_TOP_K` maps to `rerank_top_k` when
+`RETRIEVAL_RERANK_TOP_K` is unset; `RERANK_PROVIDER` is unrelated to this config shape and continues
+to select the reranker implementation directly (`app/retrieval/rerank/provider.py`).
+
+**Live serving path — durable index via a cache-through (KERNEL-05, #2870; G1res-1, #2981):** the
+served source of truth is the durable Postgres/pgvector index (`PgVectorIndex` /
+`store_vector_index`). The in-process memory store (`MemoryHybridStore` in `app/retrieval/hybrid.py`)
+is a **cache-through** of that durable index, not an independently written truth —
+`rebuild_from_durable_index()` (`app/retrieval/hybrid.py:268-309`) is the only production path
+allowed to populate it, and it is warmed once at API startup (`_warm_retrieval_cache()` in
+`app/api/app.py:177-193`, called from `lifespan`) so every retrieval entrypoint
+(`app/retrieval/hybrid.py:hybrid_search`/`scoped_hybrid_search`, consumed through the typed
+`app/retrieval/capability.py` wrapper) shares the same warmed cache. Freshness is bounded, not
+per-query-live: `scoped_hybrid_search` revalidates the cache against a cheap durable
+store-generation token (`PgVectorIndex.generation()`, `app/stores/pg.py`) at most once per a
+configurable minimum interval (`_revalidate_cache_generation()`, `app/retrieval/hybrid.py:235-261`;
+default/floor 1s via `RETRIEVAL_GENERATION_MIN_CHECK_INTERVAL_S`), and forces a full rebuild on a
+generation mismatch — so a committed upsert/purge becomes visible without a process restart, bounded
+by that check interval rather than being instantly live. **The token is identity-aware
+(ADR-0059 D2, #3403):** it is `identity_hash:count:max(updated_at)`, where `identity_hash` is a
+short stable hash of `vector_index_meta.identity_json` (empty-string component when no identity row
+exists) — every `VectorIndex` implementation (`PgVectorIndex`, `MemoryVectorIndex`) computes it via
+the shared `app/stores/base.py::identity_generation_component` helper. This closes a gap the
+row-count/`max(updated_at)` token alone left open: an ADR-0052 repin that rewrites the stored
+embedding identity WITHOUT rewriting any `store_vector_index` row now still moves the token and
+forces a rebuild, instead of silently continuing to serve stale-identity vectors across a repin.
+`_revalidate_cache_generation()` itself is unchanged — it only ever compares the token as an opaque
+string. This closes the durable-spine direction ADR-0024
+recorded and the once-per-process staleness gap that remained after KERNEL-05; see ADR-0024's
+2026-07-05 status annotation for what is now superseded. Remaining scope under the RAG/memory
+decomposition epic (#2314) is retrieval-quality work (RRF/HyDE/low-trust-weights/eval, next
+paragraph), not the serving-path migration, which is delivered. Default retrieval is
+metadata-filtered hybrid with **rerank off by default** (`RERANK_ENABLE` unset/false; see *Optional
+Rerank*).
+
+**The durable index is the vector read authority; the serving path never embeds documents
+(ADR-0059 D1, step 2):** `rebuild_from_durable_index()` now passes each row's stored `embedding`
+through to the cache document it builds, and `MemoryHybridStore._ensure_indexes()`
+(`app/retrieval/hybrid.py`) computes only BM25/tokenization for documents that already carry a
+preloaded vector — it never calls the document-embedding client for them. This closes the R1 gap
+ADR-0059 recorded: previously every generation-mismatch rebuild re-embedded the entire corpus on the
+**read** path, which scaled cost/latency with vault size and could fire the sanctioned Gemini
+write-path fallback (ADR-0023/ADR-0052) from a query. Mixed-identity rows (CTI-2 fallback writes)
+load as-is — they are dimension-matched and L2-renormalized by construction, so the cache scores them
+the same way `PgVectorIndex.search()` already does. A durable row whose stored vector is
+unexpectedly empty/missing does not fail the rebuild: it is logged and picked up by the store's
+per-document lazy-embed fallback, scoped to that row only. The lazy-embed path otherwise exists only
+for test-seeded corpora built directly via `set_documents()`/`add_document()` without an
+`embedding` — it is unreachable from `rebuild_from_durable_index()` given ingest always writes
+vectors. Query embedding is unchanged: embedded live, per query, with the primary identity (CTI-3).
+See `docs/adr/ADR-0059-unified-retrieval-path-pgvector-read-authority.md :: D1`.
+
+**Selectable-not-default, not future work:** RRF (Reciprocal Rank Fusion) over the weighted linear
+sum is implemented — `docs/adr/ADR-0059-unified-retrieval-path-pgvector-read-authority.md`
+(Accepted, owner-ratified 2026-07-10) is the ADR-0024-anticipated "new ADR" that adopts it as a
+selectable, config-gated strategy (`RetrievalTuning.fusion="rrf"`, see above; ADR-0059 D3 step 5 /
+issue #3407). It ships dark by config, not by missing code: the default stays `"linear"` until an
+eval-gated owner call flips it. HyDE / query expansion and provenance-aware / low-trust signal
+weights remain undecided future work, deferred behind the future `SearchPort` boundary
+(`docs/ROADMAP.md :: Abstraction Layer Hardening`); adopting either is still a new decision. None of
+this changes the current default scoring above. One related decision is already taken but not yet enacted:
+Episode-closure decay — a derived, post-fusion rank multiplier per
+`docs/adr/ADR-0058-event-horizon-closure-decay.md` (Accepted 2026-07-10), landing via ERE-06
+(#3181); until that slice merges it is not current scoring behavior.
 
 ### Scope filter
 Optional operational-scope filtering:
-- the current runtime uses `ASK_DOMAIN_SCOPE` and `bridge_domains` as compatibility labels for a
-  narrower scope filter and explicit inclusion mechanism
+- the active scope is bound per request (#2921) and threaded from the ASK request into
+  `scoped_hybrid_search`; `ASK_DOMAIN_SCOPE` remains the process-level default when a request binds
+  none, and `bridge_domains` remains the explicit inclusion mechanism — both are compatibility
+  labels for a narrower scope filter, not the full context model
 - matching may use document payload markers such as `domain` / `bridge_domains`
 - path- or `source_ref`-derived hints are runtime heuristics for current scope handling, not the
   full semantics of human context or artifact meaning
@@ -73,12 +205,24 @@ Optional operational-scope filtering:
   - `docs/CONCEPTS/SALIENCE_AND_ATTENTIONAL_RELEVANCE_CONTRACT.md`
 
 ## Optional Rerank (Current)
-Rerank is opt-in and controlled by env vars:
-- `RERANK_ENABLE=1` to enable reordering
-- `RERANK_TOP_K` to limit how many results the reranker returns explicitly
-- `RERANK_PROVIDER` selects the implementation (`none`, `mock`, `ce_local`, `ce_http`)
+Rerank is opt-in, gated by the `RetrievalTuning.rerank` field (see *Scoring* above; `off` by
+default). It is still controlled by env vars, same effective knobs as before (ADR-0059 D3, #3404 —
+compat preserved):
+- `RERANK_ENABLE=1` to enable reordering (maps to `rerank="always"`)
+- `RERANK_TOP_K` to limit how many results the reranker returns explicitly (maps to `rerank_top_k`)
+- `RERANK_PROVIDER` selects the implementation (`none`, `mock`, `ce_local`, `ce_http`) — unrelated to
+  the `RetrievalTuning` shape, read directly by `app/retrieval/rerank/provider.py`
+- `rerank="conditional"` (deterministic score-margin gate, implemented — ADR-0059 D3 step 5 /
+  #3407, selectable, not default) — see *Scoring* above
 
-Implementation lives under `app/retrieval/rerank/` and is applied via `app/retrieval/hook_adapter.py`.
+Implementation lives under `app/retrieval/rerank/` and is applied via `app/retrieval/hook_adapter.py`
+and `app/retrieval/hybrid_rerank_hook.py`, both of which resolve the gate through
+`app.retrieval.tuning.get_retrieval_tuning()`.
+
+The compiled retrieval bundle is the production authority for the rerank gate and
+top-k. `RERANK_ENABLE`, `RERANK_TOP_K`, and `RERANK_PROVIDER` remain visible
+one-release bootstrap overrides; the provider override selects only the reranker
+implementation, never an LLM provider.
 
 ## Output Shape
 `hybrid_search` returns a list of dicts like:

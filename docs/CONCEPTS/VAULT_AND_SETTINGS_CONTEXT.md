@@ -59,6 +59,14 @@ The local clone role is structurally represented in vault-local settings:
 
 The first implementation gates obvious writes/background services by `allowWritesToVault`, `enableVaultWatcher`, and `enableAutoIndexing`. `readOnlySatellite` is a hard ceiling for vault project writes, watcher, indexing, and shared settings edits even if local settings try to enable them. Local settings edits are governed separately by `allowLocalSettingsEdits`, so a machine can be configured to adjust `settings/local.md` without gaining vault project write permission.
 
+Authority-bearing local keys are gated by the highest class of authority they could grant, so `allowLocalSettingsEdits` alone never lets a clone escalate past its own ceiling through the Companion settings route:
+
+- `allowWritesToVault` requires the clone to already hold vault-write authority.
+- `allowSharedSettingsEdits` requires the clone to already hold shared-settings-edit authority — a satellite with writes but shared edits disabled cannot flip it on itself and then edit shared settings.
+- `machineRole` re-derives every permission default (for example `satellite` to `primary` re-enables shared edits), so it is the strongest escalation vector and also requires shared-settings-edit authority.
+
+Benign local keys (for example `localExportPath`) remain editable under `allowLocalSettingsEdits`.
+
 ## Identity Model
 
 Three identities are distinct:
@@ -68,6 +76,27 @@ Three identities are distinct:
 - `localInstanceId`: identifies one local clone/copy of a logical vault. It is stored in `<vault>/settings/local.md`, which is Git-ignored.
 
 Known vaults must not be keyed only by `vaultId`; two local paths can point to clones of the same logical vault and still require separate `localInstanceId` values.
+
+### Dormant instance registry boundary
+
+The runtime package boundary for this mechanical state is now
+`app.instance.vault_registry`. It provides a versioned, locked, atomic registry model with stable
+`vault_binding_id`, logical `vault_id`, and clone-local `local_instance_id` kept distinct. The old
+`app.vault.app_local` path is a compatibility re-export. Persisted and migrated registrations use
+one instance-owned root resolver: lexical/symlink aliases compare by canonical path, while existing
+roots also compare by device/inode so bind-mount aliases cannot become separate bindings. Each
+multi-file main/snapshot/checksum update carries a private prepared/committed journal; restart rolls
+prepared state back and committed state forward before any lock-respecting read.
+
+This is an enabling boundary, not a multi-vault authority cutover. MVR-01B has installed the
+protected channel-scoped instance-state volume and host-global ownership ledger/key. The canonical
+deploy and start wrappers now fence restart, stop the four container writers, capture/import or
+preserve the final legacy scalar payload, seed the complete operator-attested legacy-owner
+inventory, create a checksum-verified backup, and clear the fence only after all steps succeed. An
+optional verified restore runs in that same stopped interval before consumers start. The scalar
+legacy app-local store remains the production picker authority until MVR-01C installs and verifies
+the rollback gateway and cutover guards. The dormant registry cannot grant content access, activate
+a second production binding, relocate, transfer, or remove an active binding by itself.
 
 ## Settings Scopes
 
@@ -80,6 +109,8 @@ Settings precedence is:
 5. Runtime/session overrides.
 
 App-local settings must not override project behavior unless a setting definition explicitly marks the key as app-local.
+
+A source's authority comes from where it was read (its source class), not from the `scope` it declares in its own frontmatter. A forged `scope: vault-shared` inside an app-local source does not let it set project-scope keys; the mismatch is reported as a validation error and the declared scope is ignored. Likewise, each vault file-backed setting is bound to its declared `definition.file` during resolution: a later vault-shared/local file cannot override a key owned by another file (for example `companion-ui.md` cannot set `handoffFolder`, which is owned by `paths.md`).
 
 Examples:
 
@@ -103,12 +134,16 @@ Rules:
 - The Markdown body explains the file.
 - Shared paths should be vault-relative.
 - Absolute paths are local-only.
+- Vault-relative paths must stay inside the selected vault. A relative path that resolves outside the vault through parent traversal (for example `handoffFolder: ../OtherProject`) is rejected during path resolution, not silently resolved to a sibling directory.
 - Writers preserve the Markdown body where feasible.
 - Writers keep stable key order.
 - Conflict markers (`<<<<<<<`, `=======`, `>>>>>>>`) make the file invalid; conflicted settings are not applied.
-- Invalid settings degrade safely; they are reported rather than silently applied.
+- Invalid settings degrade safely; they are reported rather than silently applied. A corrupt app-local registry (for example one with conflict markers) degrades to the no-vault picker state rather than failing vault data/edit routes.
+- A missing generated identity (`vaultId`, `localInstanceId`) is healed by writing the settings file only when the clone has vault-write authority. A `readOnlySatellite` (or any write-disabled clone) is given a non-persisted runtime id instead, so reading a vault never mutates it from a read-only role.
 
 ## Initial Vault Files
+
+Initializing into a **non-empty** folder (an existing personal vault) requires an explicit, understood confirmation first: `POST /api/companion/vault/initialize` refuses a populated target with `409 vault_init_confirmation_required` unless `confirm: true` is set, and the Companion UI surfaces an in-band "Confirm initialize" gesture. A brand-new/missing or empty folder initializes with no confirmation. See `docs/ENVIRONMENTS.md` ([Vault initialization and the personal-vault-write constraint](../ENVIRONMENTS.md#vault-init)) for the full contract (#2518).
 
 Vault initialization creates missing files only:
 
@@ -119,9 +154,18 @@ Vault initialization creates missing files only:
   workflow.md
   design-handoff.md
   companion-ui.md
+  youtube.md
   local.md
   .gitignore
 ```
+
+`youtube.md` (YouTube source-sync shared defaults, YSS-01 — see
+`docs/YOUTUBE_SOURCE_SYNC/SOURCE_SYNC_CONTRACT.md :: Settings model`) is created at
+initialization but is not a *required* file: validation does not demand it, settings resolution
+falls back to built-in defaults when it is absent, and a `youtubeSync.*` settings write scaffolds
+it from the same initializer seed — so vaults initialized before it existed stay valid and fully
+writable. The same scaffold-on-write applies to every static vault-shared settings file; only
+`vault.md` and `local.md` (per-vault / per-machine seeds) must exist before a write.
 
 `settings/.gitignore` ignores local-only settings:
 
@@ -150,6 +194,35 @@ Examples:
 
 On vault switch, services should stop old watchers/jobs, clear cached vault paths, reload settings, emit or handle `vault.changed`, and restart only when the next context is selected and permissions allow it.
 
+### Which vault a service starts on (shipped, MVR-02 / #3856)
+
+Gating answers *may this service run*. It does not answer *against which binding*. That second
+question is now resolved by one explicit instance-level resolver
+(`app/instance/default_vault.py`), not by interaction history:
+
+- Precedence is **one-request override → retained session selection → explicit
+  `default_vault_binding_id` → explicit legacy bootstrap adapter → no-vault**, and the resolved
+  selection reports which branch produced it. MVR-05 owns the HTTP carriers.
+- An unknown, removed, or unauthorized explicit selection **fails closed**. A service must
+  surface the selection failure rather than degrade to `last_active_vault_ref`, another registry
+  entry, the working directory, or `./vault` — a silent substitution is a write against the
+  wrong vault. No-vault stays a valid, truthful, idle result.
+- `default_vault_binding_id` is durable instance-local mechanical state on the MVR-01
+  instance-state volume, distinct from `last_active_vault_ref` (history) and from the
+  `VAULT_ROOT` env bootstrap (deployment). It survives restart and force-recreate; a
+  request/session selection does not survive unless its own session contract says so, and after
+  session loss the explicit default (or no-vault) is what becomes visible rather than a guessed
+  prior selection.
+- **Selection is not authority.** Resolving a binding never widens permissions: the gating rules
+  above, the write guard, and the GOV boundary still apply per binding before any content use.
+  The default is instance selection only — not authority, not UI state.
+- Setting or clearing the default is an authenticated administrative act through the API or the
+  headless CLI, and it publishes exactly one versioned `instance.default_vault.changed` event
+  (`docs/EVENTS.md`). It never mutates `last_active_vault_ref`.
+
+Full terminology, producers, provenance vocabulary, and the one-time last-active migration live
+in `docs/ENVIRONMENTS.md :: Vault terminology`.
+
 Suggested event payload:
 
 ```json
@@ -168,7 +241,7 @@ Suggested event payload:
 | --- | --- | --- | --- |
 | No vault selected | `none` | App shell, Companion UI, vault picker, built-in defaults, app-local prefs, docs/help | Watcher, indexer, handoff writer, vault-relative resolver, sync |
 | First-time local vault | `selected` after init | Create settings folder/files, write local settings, start allowed services | Unsafe overwrite of existing files |
-| Existing Obsidian vault without Design Handoff settings | `uninitialized` | Show initialize action, choose another vault | Watcher, indexer, writers |
+| Existing Obsidian vault without Design Handoff settings | `uninitialized` | Show initialize action (confirm first when the folder is non-empty, #2518), choose another vault | Watcher, indexer, writers; scaffolding a populated folder without explicit confirm |
 | Missing moved vault | `missing` | Locate, choose another, remove recent, create new | Vault-scoped work |
 | Invalid settings or Git conflict | `invalid` | Show validation error, open/reload settings | Applying invalid settings |
 | Same logical vault cloned twice | `selected` per path | Separate known-vault records by path/local instance | Collapsing records by `vaultId` |
@@ -201,7 +274,15 @@ Obsidian remains a valid settings editor. The settings service should reload on 
 
 ## Future Multi-Vault
 
-The first foundation keeps one active vault. Future multi-active-vault work must preserve:
+The current runtime keeps one active vault. MVR-01B now durably records one prepared binding at
+`/app/instance-state/agentic-pkm/vault-registry.md` for container deployments, with API, worker,
+watcher, and Heimdal using one resolved cross-process store and a shared host-global root-ownership
+fence. A populated registry cannot recover by silently replacing a lost ledger/key, and startup
+requires the complete legacy-owner bootstrap receipt. An env-selected uninitialized folder is
+recorded as a provisional read-only binding without
+writing into that content root. These records remain mechanical and `authority: dormant`; legacy
+scalar settings continue to select the active vault and every second-registration producer stays
+sealed until MVR-01C. Future multi-active-vault work must preserve:
 
 - path/local-instance identity separate from logical `vaultId`,
 - per-vault settings service instances,

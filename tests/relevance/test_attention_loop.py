@@ -13,8 +13,11 @@ from pathlib import Path
 from uuid import uuid4
 
 from app.relevance import AttentionLoop, DeclaredPattern, query_reachout_receipts
+from app.relevance.materialization import materialize_moment
+from app.relevance.now_surface import collect_now_moments
 from app.relevance.schema import (
     Moment,
+    MomentLifecycle,
     MomentNeed,
     MomentProvenance,
     MomentTrigger,
@@ -25,7 +28,12 @@ from app.relevance.schema import (
 from app.vault.manager import VaultContext
 
 
-def _moment(band: UrgencyBand, *, ref: str = "Projects/Contextual Relevance Engine.md") -> Moment:
+def _moment(
+    band: UrgencyBand,
+    *,
+    ref: str = "Projects/Contextual Relevance Engine.md",
+    lifecycle: MomentLifecycle = "proposed",
+) -> Moment:
     return Moment(
         uuid=uuid4().hex,
         created="2026-06-13T07:00:00Z",
@@ -33,6 +41,7 @@ def _moment(band: UrgencyBand, *, ref: str = "Projects/Contextual Relevance Engi
         need=MomentNeed(basis="commitment-risk", summary=f"slipping deadline ({band})"),
         surfaced_refs=[SurfacedRef(ref=ref, why="deadline in 1 day")],
         urgency=MomentUrgency(band=band, basis="test", evaluator="test"),
+        lifecycle=lifecycle,
         provenance=MomentProvenance(produced_by="test", inputs_digest="sha256:test"),
     )
 
@@ -113,6 +122,73 @@ def test_declared_pattern_changes_surfacing_with_receipts(tmp_path: Path) -> Non
     assert len(rows) == 2
     assert all(row["payload"]["external_side_effect"] is False for row in rows)
     assert all(row["payload"]["governance_tier"] == "act" for row in rows)
+
+
+def test_defer_persists_deferred_lifecycle(tmp_path: Path) -> None:
+    """A deferred moment persists a ``deferred`` lifecycle in the materialized artifact.
+
+    Regression for #2015: the defer path emitted a receipt but left
+    ``Moment.lifecycle`` at ``proposed``, so the glance projection kept showing a
+    deferred moment as ``proposed`` with no durable retry/audit state.
+    """
+
+    vault = tmp_path / "vault"
+    vault.mkdir(parents=True, exist_ok=True)
+    ctx = VaultContext(status="selected", active_vault_id="v1", active_vault_path=str(vault))
+    receipts = tmp_path / "reachout.jsonl"
+    moment_receipts = tmp_path / "moment.jsonl"
+
+    moment = _moment("timely")
+    # Materialize first (lifecycle starts at the default "proposed").
+    result = materialize_moment(moment, vault_context=ctx, outbox_path=moment_receipts)
+    assert result.status == "materialized"
+
+    before = collect_now_moments(ctx)
+    assert before and before[0]["lifecycle"] == "proposed"
+
+    # Deep focus -> a "timely" moment is below the bar and defers.
+    loop = AttentionLoop(ctx, outbox_path=receipts)
+    [decision] = loop.tick(moments=[moment], interruptibility="focus")
+    assert decision.outcome == "defer"
+
+    # The materialized artifact now carries a durable "deferred" lifecycle.
+    after = collect_now_moments(ctx)
+    assert after and after[0]["moment_id"] == before[0]["moment_id"]
+    assert after[0]["lifecycle"] == "deferred"
+
+
+def test_collect_now_moments_excludes_terminal_lifecycle(tmp_path: Path) -> None:
+    """Dismissed and expired artifacts remain durable but are not live "now" views."""
+    ctx = _ctx(tmp_path)
+    receipts = tmp_path / "moments.jsonl"
+
+    for lifecycle in ("dismissed", "expired"):
+        result = materialize_moment(
+            _moment("timely", lifecycle=lifecycle),
+            vault_context=ctx,
+            outbox_path=receipts,
+        )
+        assert result.status == "materialized"
+
+    assert collect_now_moments(ctx) == []
+
+
+def test_collect_now_moments_preserves_non_terminal_lifecycle(tmp_path: Path) -> None:
+    """Current proposal, engagement, and deferral artifacts remain in the live view."""
+    ctx = _ctx(tmp_path)
+    receipts = tmp_path / "moments.jsonl"
+    expected_ids: set[str] = set()
+
+    for lifecycle in ("proposed", "surfaced", "engaged", "deferred"):
+        result = materialize_moment(
+            _moment("timely", lifecycle=lifecycle),
+            vault_context=ctx,
+            outbox_path=receipts,
+        )
+        assert result.status == "materialized"
+        expected_ids.add(result.moment_uuid)
+
+    assert {view["moment_id"] for view in collect_now_moments(ctx)} == expected_ids
 
 
 def test_no_reachout_when_writes_blocked(tmp_path: Path) -> None:

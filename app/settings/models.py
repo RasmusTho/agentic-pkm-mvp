@@ -41,6 +41,17 @@ class Providers(BaseModel):
 
 
 class LLMRoutingSettings(BaseModel):
+    timeout_seconds: float | None = Field(
+        default=None,
+        gt=0,
+        description="Compiled LLM request timeout; legacy LLM_TIMEOUT overrides when set.",
+    )
+    temperature: float | None = Field(
+        default=None,
+        ge=0,
+        le=2,
+        description="Compiled LLM sampling temperature; legacy LLM_TEMPERATURE overrides when set.",
+    )
     class RouteTarget(BaseModel):
         model_id: str | None = Field(
             default=None,
@@ -201,15 +212,191 @@ class QaLLMSettings(BaseModel):
 class EmbeddingProfile(BaseModel):
     provider: str = Field(default="mock", description="Embedding provider identifier (mock|ollama|http).")
     model: str = Field(default="nomic-embed-text:latest", description="Embedding model identifier.")
-    dim: int = Field(default=1536, description="Embedding dimension for this profile.")
+    # Matches app/embedding_config.py::DEFAULT_EMBED_DIM (768) — closes the
+    # EMBED_DIM/DEFAULT_EMBED_DIM drift (#2296/#2297) rather than layering a
+    # third stale value alongside it. See docs/EMBEDDINGS.md :: EMBED_DIM.
+    dim: int = Field(default=768, description="Embedding dimension for this profile.")
     normalize: bool = Field(default=True, description="Apply L2 normalization when true.")
+    primary_provider: str | None = Field(
+        default=None,
+        description=(
+            "Preferred embedding provider for this profile. "
+            "Takes precedence over the 'provider' field when set. "
+            "Operator can also set EMBED_PRIMARY_PROVIDER env var (env wins over profile)."
+        ),
+    )
+    fallback_provider: str | None = Field(
+        default=None,
+        description=(
+            "Fallback embedding provider for this profile, used by EMBEDREL-05 "
+            "fallback orchestration when the primary fails after retries. "
+            "Ignored at runtime until EMBEDREL-05 is wired. "
+            "Operator can also set EMBED_FALLBACK_PROVIDER env var (env wins over profile)."
+        ),
+    )
+    no_prefix: bool = Field(
+        default=True,
+        description=(
+            "True when the model family requires no query/passage prefix formatting "
+            "(docs/EMBEDDINGS.md :: Model-specific formatting). Both nomic-embed-text "
+            "and BGE-M3 are no-prefix models; recorded per-profile so this is not "
+            "re-litigated per call site if an E5-family (prefix-requiring) profile is "
+            "added later."
+        ),
+    )
+    max_input_chars: int | None = Field(
+        default=None,
+        description=(
+            "Recommended EMBED_MAX_INPUT_CHARS value for this profile (see "
+            "app/llm/embeddings.py::_embedding_max_input_chars). This is "
+            "descriptive/advisory, not auto-applied: the actual chunking budget "
+            "is still read from the EMBED_MAX_INPUT_CHARS env var at call time. "
+            "Operators activating a profile whose max_input_chars differs from "
+            "the built-in default (6000, tuned for nomic-embed-text's ~2k-token "
+            "window) must also set EMBED_MAX_INPUT_CHARS explicitly — see the "
+            "cutover runbook (docs/ops/BGE_M3_CUTOVER_RUNBOOK.md)."
+        ),
+    )
 
 
 class EmbeddingProfiles(BaseModel):
     default_profile: str = Field(default="default", description="Profile name to use when unspecified.")
     profiles: Dict[str, EmbeddingProfile] = Field(
-        default_factory=dict,
-        description="Named embedding profiles keyed by profile name.",
+        default_factory=lambda: {
+            "bge-m3": EmbeddingProfile(
+                provider="ollama",
+                model="bge-m3",
+                dim=1024,
+                normalize=True,
+                no_prefix=True,
+                # ~8192-token window (vs. nomic-embed-text's ~2k) allows a larger
+                # in-budget chunk before the mean-pooling fallback kicks in,
+                # producing better long-note vectors. See docs/EMBEDDINGS.md ::
+                # Oversized input handling.
+                max_input_chars=24000,
+            ),
+        },
+        description=(
+            "Named embedding profiles keyed by profile name. Registering the "
+            "'bge-m3' profile here makes it SELECTABLE (EMBED_PROFILE=bge-m3 or "
+            "default_profile: bge-m3 in runtime/settings/embeddings.yaml); it is "
+            "not the shipped default and activating it is an explicit operator "
+            "action gated on pulling bge-m3 into Ollama and running a full "
+            "re-index (docs/ops/BGE_M3_CUTOVER_RUNBOOK.md, ADR-0052, #2984)."
+        ),
+    )
+
+
+class LinearFusionWeights(BaseModel):
+    """Weights for the ratified linear-fusion strategy (ADR-0024, encoded as config by ADR-0059 D3).
+
+    Defaults (0.5/0.4/0.1) are today's trust encoding: exact lexical match (BM25) weighted above
+    fuzzy semantic match (embeddings), with a small overlap bonus. Changing these values is a
+    ranking-behavior change; the shipped default reproduces
+    `app/retrieval/hybrid.py::_rank_eligible` exactly.
+    """
+
+    bm25: float = Field(default=0.5, ge=0.0, description="Weight on the normalized BM25 (lexical) score.")
+    embedding: float = Field(default=0.4, ge=0.0, description="Weight on the normalized embedding (semantic) similarity score.")
+    overlap: float = Field(default=0.1, ge=0.0, description="Weight on the query/doc token-overlap bonus.")
+
+
+class RRFSignalWeights(BaseModel):
+    """Per-signal multipliers on ``1/(k + rank)`` for the weighted RRF fusion strategy.
+
+    Implemented behind ``fusion="rrf"`` (ADR-0059 D3 step 5, issue #3407); still ships dark — the
+    default ``fusion`` stays ``"linear"`` until an eval-gated owner call flips it. ``lexical >=
+    dense`` by default so the trust hierarchy that the linear weights encode today survives the
+    strategy swap — weighted RRF, not vanilla RRF. The token-overlap signal (the linear formula's
+    third, smallest term) is intentionally not exposed here as a user-tunable weight — it is not
+    part of the trust-hierarchy knob this model guards; see
+    ``app/retrieval/hybrid.py::_RRF_OVERLAP_WEIGHT`` for its fixed multiplier.
+    """
+
+    lexical: float = Field(default=1.0, ge=0.0, description="Multiplier on the lexical (BM25) reciprocal-rank signal.")
+    dense: float = Field(default=0.8, ge=0.0, description="Multiplier on the dense (embedding) reciprocal-rank signal.")
+
+
+class RetrievalTuning(BaseModel):
+    """Typed, settings-backed, env-overridable retrieval tuning surface (ADR-0059 D3, #3404).
+
+    Resolved once per process via ``app.retrieval.tuning.get_retrieval_tuning()`` — never a
+    per-query ``os.getenv`` read. With no override set anywhere, every field below reproduces
+    today's ranking exactly (byte-identical parity is a hard constraint of #3404). ``fusion="rrf"``
+    and ``rerank="conditional"`` are implemented (ADR-0059 D3 step 5, issue #3407) but ship dark:
+    selecting either is a valid, resolvable config choice, never the shipped default. A default
+    flip is a separate owner call gated on eval evidence, recorded against ADR-0059.
+    """
+
+    fusion: Literal["linear", "rrf"] = Field(
+        default="linear",
+        description=(
+            "Fusion strategy. 'linear' (default) matches today's ranking exactly. 'rrf' is "
+            "implemented (ADR-0059 D3 step 5 / #3407, weighted RRF) but ships dark: selecting it "
+            "is a deliberate operator/eval action, never the shipped default."
+        ),
+    )
+    linear_weights: LinearFusionWeights = Field(default_factory=LinearFusionWeights)
+    rrf_k: int = Field(
+        default=60,
+        ge=1,
+        description="RRF k constant (30-40 favors top-1 precision per the ADR-0059 audit citations); used only when fusion='rrf'.",
+    )
+    rrf_signal_weights: RRFSignalWeights = Field(default_factory=RRFSignalWeights)
+    retrieve_depth: int = Field(
+        default=500,
+        ge=1,
+        description=(
+            "Per-signal candidate depth. Dormant by construction today: the in-memory cache is "
+            "full-corpus, so every document is already scored regardless of this value. Recorded "
+            "now (ADR-0059 D3) so the config shape does not churn later if/when an ANN backend or a "
+            "non-full-corpus cache makes it meaningful; documented as dormant, not silently ignored."
+        ),
+    )
+    rerank: Literal["off", "always", "conditional"] = Field(
+        default="off",
+        description=(
+            "Rerank gate. 'off' (default) matches today's behavior. 'always' reranks every result "
+            "through the existing optional rerank hook. 'conditional' is implemented (ADR-0059 D3 "
+            "step 5 / #3407): a deterministic score-margin gate, not a keyword classifier — it "
+            "reranks only when the top BM25 result does not already dominate. Ships dark; the "
+            "default stays 'off'."
+        ),
+    )
+    rerank_top_k: int = Field(
+        default=100,
+        ge=1,
+        description="Maximum results handed to the reranker when rerank is active.",
+    )
+    rerank_score_margin: float = Field(
+        default=0.2,
+        ge=0.0,
+        le=1.0,
+        description=(
+            "Score-margin threshold for the conditional rerank gate: rerank is skipped when the "
+            "top-1 vs top-2 normalized-BM25 gap over the admitted candidate set is >= this value. "
+            "Used only when rerank='conditional'."
+        ),
+    )
+
+
+class TTSSettings(BaseModel):
+    """Vault-shared voice and fallback posture for the local TTS path.
+
+    The browser/cloud modes are intentionally lab-only experiments.  The
+    production resolver clamps them to ``local_only``; an explicit legacy
+    environment override remains available for one release.
+    """
+
+    class Voices(BaseModel):
+        sv: str = Field(default="sv_SE-lisa-medium", min_length=1)
+        en_us: str = Field(default="bf_isabella", min_length=1)
+        en_gb: str = Field(default="bf_isabella", min_length=1)
+
+    voices: Voices = Field(default_factory=Voices)
+    fallback_policy: Literal["local_only", "browser", "cloud"] = Field(
+        default="local_only",
+        description="Fallback posture; browser/cloud are lab-tier only and cloud remains refused by synthesis.",
     )
 
 
@@ -227,6 +414,7 @@ DEFAULT_ASK_SYSTEM_PROMPT = (
     '- Prefer items in the "hot" zone over "warm", and both over "cold"/unspecified.\n'
     "- When multiple sources agree, synthesize them.\n"
     "- When sources disagree, say that they disagree and summarize the main positions.\n"
+    "- When a source directly contains the answer (a definition, list, or stated fact), give it in full and enumerate the items; do not abstain when the content is present.\n"
     "- If the answer is not clearly supported by the sources, explicitly say you are unsure.\n"
     "Keep answers concise but not cryptic. Use clear, direct language and avoid filler."
 )
@@ -243,6 +431,7 @@ def build_ask_system_prompt(owner_name: Optional[str] = None) -> str:
         '- Prefer items in the "hot" zone over "warm", and both over "cold"/unspecified.\n'
         "- When multiple sources agree, synthesize them.\n"
         "- When sources disagree, say that they disagree and summarize the main positions.\n"
+        "- When a source directly contains the answer (a definition, list, or stated fact), give it in full and enumerate the items; do not abstain when the content is present.\n"
         "- If the answer is not clearly supported by the sources, explicitly say you are unsure.\n"
         "Keep answers concise but not cryptic. Use clear, direct language and avoid filler."
     )
@@ -322,6 +511,8 @@ class SettingsBundle(BaseModel):
     providers: Providers = Field(default_factory=Providers)
     llm_routing: LLMRoutingSettings = Field(default_factory=LLMRoutingSettings)
     embedding_profiles: EmbeddingProfiles = Field(default_factory=EmbeddingProfiles)
+    retrieval_tuning: RetrievalTuning = Field(default_factory=RetrievalTuning)
+    tts: TTSSettings = Field(default_factory=TTSSettings)
     agents: Dict[str, Any] = Field(default_factory=dict)
     yggdrasil_paths: Optional[YggdrasilPaths] = None
     instance: InstanceSettings = Field(default_factory=InstanceSettings)

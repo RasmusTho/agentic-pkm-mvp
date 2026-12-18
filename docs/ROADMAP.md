@@ -5,8 +5,8 @@ Owner: Product / architecture forward line
 Temporal class: strategic
 Review cadence: biweekly
 Source of truth: mixed
-Last reviewed: 2026-06-13
-Last verified against: docs/STATUS.md, docs/ARCHITECTURE.md, docs/DOCS_INDEX.md, docs/OPERATIONS.md, docs/HUMAN-FLOWS.md, docs/CONTEXTUAL_RELEVANCE_ENGINE/README.md, docs/CONCEPTS/MOMENT_ARTIFACT_CONTRACT.md, docs/CONCEPTS/RELEVANCE_EVALUATOR_CONTRACT.md, docs/CONCEPTS/REACHOUT_AND_SCARCITY_GATE_CONTRACT.md, docs/plans/CONTEXTUAL_RELEVANCE_ENGINE.md, app/relevance/evaluator.py, app/relevance/materialization.py, app/relevance/now_surface.py, companion-ui/companion-app/companion_ui/workspace/now_surface.py, tests/relevance/test_vault_native_moments.py, merged PR #1948, and current repo state at 811c9b97 on 2026-06-13
+Last reviewed: 2026-07-08
+Last verified against: docs/STATUS.md, docs/ARCHITECTURE.md, docs/DOCS_INDEX.md, docs/OPERATIONS.md, docs/HUMAN-FLOWS.md, docs/CONTEXTUAL_RELEVANCE_ENGINE/README.md, docs/CONCEPTS/MOMENT_ARTIFACT_CONTRACT.md, docs/CONCEPTS/RELEVANCE_EVALUATOR_CONTRACT.md, docs/CONCEPTS/REACHOUT_AND_SCARCITY_GATE_CONTRACT.md, docs/plans/CONTEXTUAL_RELEVANCE_ENGINE.md, app/relevance/evaluator.py, app/relevance/materialization.py, app/relevance/now_surface.py, companion-ui/companion-app/companion_ui/workspace/now_surface.py, tests/relevance/test_vault_native_moments.py, merged PRs #1948/#1977/#2092/#2097/#2098/#2133/#2137/#2140/#2142, and current repo state at 8e19a275 on 2026-07-08
 
 # Roadmap — Strategic Control
 
@@ -39,9 +39,49 @@ They guide future security work but do not, by themselves, change the roadmap ba
 runtime exposure, or claim public internet readiness.
 
 Contextual Relevance Engine sequencing: CRE-01/CRE-02 are delivered concept-contract groundwork,
-and CRE-03 has shipped the vault-native pull moment plus glance-surface slice. The broader proactive
-attention loop is still the next bounded implementation step, not shipped baseline behavior; routine
+CRE-03 shipped the vault-native pull moment plus glance-surface slice, and CRE-04 shipped the
+governed in-app proactive reach-out loop (#1964): the relevance tick records a reach-out or
+deliberate-suppression receipt per candidate and projects threshold-cleared in-app nudges. The
+remaining reach-out work is OS-push delivery and external connectors, which stay deferred; routine
 issue movement for this line belongs in BuilderOps RoadmapExecutionItem records.
+
+External-connectivity (MCP) sequencing: the operator's app estate and its MCP surface are
+inventoried in `docs/audits/APP_MCP_CONNECTIVITY_2026-07-07.md` (advisory snapshot). Three
+directions are deliberately kept separate. **Direction A — assistant connectors** (Claude/agent
+sessions connecting to third-party MCP servers such as Home Assistant, Todoist, Drafts, Google
+Workspace) is operator configuration, not backlog work, and creates no roadmap claims.
+**Direction B — Mimer as an MCP client adapter** is the first build candidate: ADR-0061 now
+accepts MCP as an additional adapter under A2/B1/C1, so the next bounded slice may build a thin
+stdio-only sidecar over the existing ask, governed-capture, retrieve/search, read-note, and health
+endpoints. Capture's response already carries its governed receipt; no separate receipt read-back
+endpoint is claimed. The adapter preserves the authority envelope the `mimer-*` skills and
+`docs/contracts/MIMER_CLIENT_CONTRACT.md` encode; it enters the backlog only through
+feature-breakdown, and no MCP server exists today (`app/mcp/vault_tools.py` is internal plumbing,
+not a transport). The accepted contract still requires implementation-level dependency/filesystem
+isolation and a fixed route allowlist; process separation alone is not enforcement. A second build
+item joins it on the same footing: the audit's
+D1 owner decision (read-later consolidation) is ruled — self-host Karakeep on the mac mini as the
+free, local-first read-later/highlights source. Per ADR-0049, Heimdal owns Karakeep REST fetch,
+attribution, and the durable published-evidence handoff; Mimer/KAP owns refinement into
+review-required candidates after that handoff. Raindrop.io stays (not replaced) as the bookmark
+layer with its official MCP adopted. **Direction
+C — Mimer as an MCP client** (Home Assistant presence/state, calendar, tasks, reading history
+consumed as CRE context signals and Knowledge Acquisition Platform intake) is the concrete
+successor to the deferred CRE "external connectors" line and stays sequenced behind the Direction B
+build items. D2 (task-home consolidation) is also ruled: Todoist for personal/household tasks
+(cross-platform, spouse is Android) and Bring! for the shared grocery list, both adopted via
+Direction A (official/community MCP through Home Assistant); work tasks stay on Microsoft's tools
+untouched, deferred behind the not-yet-built Mimer work-satellite (own LLM API, isolated from the
+personal instance) named in `docs/plans/PROTOCOL_SATELLITE_SYNC.md` — that satellite-sync protocol
+remains Spec/planned, not implemented, and is the actual gap if work coverage is ever built.
+Standing governance invariant: generic third-party MCP servers never receive vault write access;
+MCP-originated writes route through Mimer's governed capture endpoint. ADR-0056's separate,
+owner-permitted direct-filesystem transport remains available only under the client contract's
+human-delegation and write-discipline rules.
+Executable specification lanes: `docs/MIMER_MCP_CLIENT_ADAPTER/` (B1) and
+`docs/KARAKEEP_MIMER_ACQUISITION/` (B2). B3 reuses the existing Heimdal/voice lanes (#3026/#3338),
+while B4 remains docs-enrichment work and B5 remains conditional; neither Direction A connector
+configuration nor those unready items create implementation issues in this handoff.
 
 ## Status vocabulary
 - **Shipped** — merged to main; code/doc exists.
@@ -58,10 +98,12 @@ issue movement for this line belongs in BuilderOps RoadmapExecutionItem records.
 ## Now / Next / Later
 - **Now**
   - **Major roadmap reset and SoT reconciliation** — active sequencing guard. Do not generate the next normal backlog wave from target-state docs. First reconcile shipped runtime, delivered seams, owner-doc promotion state, BuilderOps projection boundaries, and open GitHub state using `docs/plans/MAJOR_ROADMAP_RESET_2026_06_04.md`.
-  - **Integrated Runtime v1 release line (#1874)** — active integration sequencing item for route parity, readiness matrix, Panel staging persistence, golden-path UAT, negative-safety UAT, and docs reduction.
-  - **Contextual Relevance Engine** — CRE-03 shipped the first runtime seam for vault-native,
-    pull-only moments and a read-only glance projection; continue with the proactive attention loop
-    only through the bounded follow-up issue.
+  - **SBS operationalization initiative** — target-state architecture adoption and transition control. Purpose: make the 2030 target SBS actionable through ADRs, contracts, mapping, registers, fitness rules, issue tracking, and PR impact classification without claiming shipped runtime behavior. Status: target-state docs/contracts resident; the operating layer (operating model, roadmap, hardened debt register, prioritized fitness roadmap, review-gate fallback policy) is resident; implementation enforcement remains in progress. Tracking issue: #2337. Operating-model umbrella: #2378. Delivery issue set: #2355 with child delivery slices #2356-#2363. Operational usage (how to classify work, Definition of Ready/Done, owner-doc writeback, review-gate fallback policy, source-of-truth matrix) is owned by `docs/architecture/SBS_OPERATING_MODEL.md`; initiative phase intent/status is owned by `docs/architecture/SBS_ROADMAP.md` (Phase 0 architecture residency → Phase 5 opportunistic physical separation). Contract-first adoption phase plan: Phase 0 decision anchoring, Phase 1 current-to-target mapping, Phase 2 critical contracts, Phase 3 first enforcement rails, Phase 4 containment adapters, Phase 5 selective physical split (`docs/architecture/SBS_OPERATIONALIZATION_PLAN.md`). Source docs: `docs/SYSTEM_BREAKDOWN_STRUCTURE.md`, `docs/architecture/SBS_OPERATIONALIZATION_PLAN.md`, `docs/architecture/SBS_OPERATING_MODEL.md`, `docs/architecture/SBS_ROADMAP.md`, `docs/architecture/SBS_CURRENT_TO_TARGET_MAPPING.md`, `docs/architecture/SBS_BOUNDARY_REGISTER.md`, `docs/architecture/SBS_TRANSITION_DEBT.md`, and `docs/architecture/SBS_FITNESS_RULES.md`. Non-goals: no immediate fourteen-module split, no no-vault rewrite, no Obsidian removal, no full distributed consensus, and no target-state-as-shipped claim. First slices: ActiveContextSet, GovernedWriteProtocol, ArtifactContract, StorePort, ContextBundle, MemoryRecord, ExecutionRequest, and ReplicationEnvelope.
+  - **Integrated Runtime v1 release line (#1874)** — closed/completed 2026-06-12; delivered route parity, readiness matrix, Panel staging persistence, golden-path UAT, negative-safety UAT, and docs reduction.
+  - **Contextual Relevance Engine** — CRE-03 shipped the vault-native pull-only moments and a
+    read-only glance projection, and CRE-04 (#1964) shipped the governed in-app proactive reach-out
+    loop on the relevance tick; remaining reach-out work (OS-push delivery, external connectors) is
+    deferred to bounded follow-up issues.
   - **v5.5 baseline lock + safety guard** — runtime/startup defaults `WATCHER_AUTO_EXEC=1`, but operators can force emit-only mode with `WATCHER_AUTO_EXEC=0`; allowlists, dedup/idempotency, optimistic writes, and write-guard/status signals remain the real enablement gates for safe rollout.
   - Keep the shipped PanelAgent LangGraph decider opt-in and watcher policy auto-exec plumbing stable under the v5.5 baseline guardrails while broader rollout stays gated.
   - Watcher → panel → planner/orchestrator automation with safety limits now includes dedup reports, promotion consumer visibility, and explicit skipped receipts.
@@ -94,6 +136,7 @@ issue movement for this line belongs in BuilderOps RoadmapExecutionItem records.
   - Canvas-session scaffolding is shipped in bounded form through #598/#599/#600/#601, and owner-doc promotion has landed via subsequent docs work: session logs, body-scoped co-authoring, governance-intent routing, and a gated API/CLI surface now exist behind `CANVAS_ENABLED`. Broader hybrid Panel/Chat behavior and richer Chat cognition remain separate follow-up work.
 - **Later**
   - Watcher auto-exec of panel plans with guardrails and rollback; richer panel actions (summary/reply) via tool/MCP boundary.
+  - External-connectivity (MCP) line: Mimer-as-MCP-server first build candidate (Direction B), then runtime consumption of external MCP signal sources (Direction C) — sequencing and governance invariant in `External-connectivity (MCP) sequencing` above; evidence base `docs/audits/APP_MCP_CONNECTIVITY_2026-07-07.md`.
   - PanelAgent 2.0 expansion beyond the current slices remains bounded even after real-vault acceptance; break new behavior into smaller tracked slices first.
   - Reasoning/reflective layers with eval gates; expanded observability counters for orchestration/A2A.
   - Collaboration/multi-user after single-user flows are stable.
@@ -174,6 +217,66 @@ Deliverables:
 - Template-based bounded agents and reusable capabilities can coexist without collapsing into one central agent.
 - Governed mutation paths remain explicit and mediated across interaction and automation surfaces.
 - The v6 target operating model classifies proposed changes as current-state bug fixes, enabling changes, or target-state changes before implementation begins.
+
+## Abstraction Layer Hardening (v6.x planned)
+
+Current-state inventory: 12 explicit abstraction protocols/ABCs span storage (ObjectStore, VectorIndex, RelationIndex, DecisionsStore, DispatcherStore), LLM/reasoning (LLM Adapter, BasePlanner, ReasoningFacade, EmbeddingProvider), vault (KnowledgePort, VaultPort), sync (SyncLayer), retrieval (BaseReranker), and execution (PlanExecutor). Six gaps were identified where concrete modules are wired together by callers without a shared protocol:
+
+**Priority 1 — highest ROI, natural companions to Phase 1 structural separation:**
+- `AgentProtocol` — no shared protocol for concrete agents in `agents/`; orchestrator, policy layer, and dispatcher each carry bespoke agent-handling logic. A protocol enables uniform reasoning about permissions, timeout, and budget across all agent implementations.
+- `SearchPort` — `retrieval/`, `search/`, and `relevance/` are composed directly by callers. A single `SearchPort` (query → ranked results) decouples every consumer agent from retrieval topology (vector-only, hybrid, re-ranked) and makes retrieval strategies swappable. Required before the retrieval quality improvements below can be A/B tested safely.
+
+**Priority 2 — enabling for Deep Agent introduction (Phase 2):**
+- `ChunkIndexPipeline` — `ingest/` and `indexer/` share no protocol; a typed pipeline interface enables swappable chunking and indexing strategies without touching ingest orchestration.
+- `ConfigPort` — three config systems (ENV, `config/`, `settings/`) are accessed directly; a unified access point improves testability and unblocks future hot-reload or remote config.
+
+**Priority 3 — independent, pick up opportunistically:**
+- `NotificationPort` — outbound delivery (webhooks, push, TTS trigger) is scattered across modules; a unified egress abstraction simplifies the outbox→consumer contract.
+- Agent memory store alignment — `agent_memory/` state may not route through the same `ObjectStore` protocol as the rest of the system, creating a parallel persistence track that complicates the storage abstraction story.
+
+Sequencing: Priority 1 items belong in Phase 1 deliverables. Priority 2 items are prerequisites or natural companions for Phase 2 (Deep Agent Introduction). Priority 3 items are independent and non-blocking.
+
+### Retrieval quality improvements (post-SearchPort)
+
+These are deferred until `SearchPort` exists as the safe boundary for swapping strategies:
+
+- **RRF over weighted sum** — current hybrid scoring uses hardcoded 0.5/0.4/0.1 weights (BM25/semantic/overlap). Reciprocal Rank Fusion is more robust to score-scale differences between lexical and dense signals. Note: the weights are intentional as a first-pass trust encoding; RRF should be validated not to degrade the trust hierarchy before replacing them.
+- **Provenance-aware signal weights** — the retrieval scoring has two deliberate trust layers: (1) signal trust (BM25 = exact match = high confidence; semantic = fuzzy = slightly lower), and (2) source provenance trust (vault origin +0.4, own_reviewed +0.2, evergreen +0.2, own_raw +0.1). The long-term direction is to make Layer 1 weights configurable per source type — AI-generated memory artifacts should receive a lower semantic weight than human-authored notes because LLM-generated text is semantically dense and inflates retrieval rank artificially.
+- **Query expansion / HyDE** — single-pass retrieval misses abstract or personal queries ("what was I exploring about X last year"). HyDE (generate a hypothetical answer, embed it) or multi-query (N rephrased variants, merged via RRF) are the standard remedies. Most valuable for PKM-style retrospective queries.
+- **Eval framework** — no automated signal when retrieval quality regresses. RAGAS or an LLM-as-judge faithfulness/relevance scorer in CI is the strategic gap with highest risk exposure.
+
+### Retrieval / embedding topology ratified (baseline captured, 2026-06-20)
+
+The current retrieval and embedding topology is now captured as decision records so the hardening
+work above reasons against a ratified baseline rather than implicit code reality (#2317, part of the
+RAG/memory decomposition epic #2314):
+
+- **`docs/adr/ADR-0024-retrieval-topology.md`** — ratifies the shipped topology: in-memory hybrid
+  serving (`app/retrieval/hybrid.py`), weighted linear fusion `combined = 0.5*bm25_norm +
+  0.4*emb_norm + 0.1*overlap_bonus`, rerank-off by default, with the durable Postgres/pgvector
+  `PgVectorIndex` as the forward **direction** (not yet the serving path). RRF / HyDE /
+  low-trust-weights / eval remain named future work behind `SearchPort` (the items listed above).
+- **`docs/adr/ADR-0023-embedding-egress-gemini-fallback.md`** — ratifies Ollama-primary embedding
+  with a **dimension-matched (768)** Gemini `gemini-embedding-001` @ 768 auto-fallback (L2-renormalized,
+  query path uses the primary identity). The fallback write is **MIXED-IDENTITY / reconcilable** — the
+  Gemini vector carries the Gemini identity, reconciled via `index reconcile` once Ollama recovers
+  (see `docs/EMBEDDING_RELIABILITY/README.md` CTI-1/2/3). Supersedes the no-generic-fallback
+  invariant as a scoped exception (not a blanket reversal).
+
+These are docs/decision-only ratifications (no behavior change). The runtime work they ratify against
+(durable-spine migration; Gemini adapter wiring; aligning the `DEFAULT_EMBED_DIM` code constant to
+`768`) is tracked under #2314 / #2292 / #2296 / #2297. (ADR numbering note: #2317 originally named
+ADR-0015/0016, but those plus 0017–0022 were already taken by the SBS series; the ratifications use
+the next free numbers 0023/0024, with 0025 reserved for sibling #2318.)
+
+### Embedding Reliability reconciliation (W5 adopts #2292)
+
+The RAG/memory wave plan (epic #2314) does **not** create a parallel embedding-reliability track. **#2292 is the single Embedding Reliability hub**, and the W5 embedding wave adopts it rather than duplicating it. Mapping of the EMBEDREL children (native sub-issues of #2292):
+
+- **#2293 / #2294 / #2295 — DONE / reuse.** Execution queue + backpressure + retry (EMBEDREL-02), pluggable provider registry with primary/fallback selection (EMBEDREL-03), and the Gemini adapter at `output_dimensionality=768` (EMBEDREL-04) are closed and are reused by W5.
+- **#2296 / #2297 — the only open carry-forward items.** Provider fallback orchestration (Ollama-primary, Gemini-fallback, EMBEDREL-05) and dimension consistency + mixed-identity detection + reconcile/re-index migration (EMBEDREL-06) remain open and carry forward into W5.
+
+No parallel hub will be created. Two governance items are anchored elsewhere rather than resolved here: the no-generic-fallback reversal is governed by the embedding-fallback ADR (ADR-0023, created by #2317 — renumbered from the issue's "ADR-0015" label because ADR-0015–0022 are already taken), and the EMBED_DIM 1536→768 drift is recorded as a carry item on #2297. See `docs/EMBEDDINGS.md :: Fallback rule`.
 
 ## Deep Agents as runtime layer exploration (future work)
 
@@ -308,6 +411,15 @@ Explicit rule: "LLM reasoning must never directly trigger execution."
 | v6.0 seams | Capability-seam baseline on top of v5.5/v5.6: closed capability spec directories, minimal orientation/resurfacing runtimes, commitment domain + minimal runtime, context-dimensions payload + runtime threading, read-only Chat cognition scaffold, flag-gated canvas session slice. Preserves all v5.5/v5.6 safety properties. | Shipped (seam-level baseline) |
 | v6.1+ | Broader v6.0 target-state work that the seams enable: full Chat mutation surface, Panel/Chat capability consumption, next-action/review-cycle commitment surfacing, persistence-surface runtime separation, relation-aware signal fusion. Target described in `docs/plans/V60_ARCHITECTURE_TARGET.md`. | Planned (post-v6.0 seams) |
 
+Reconciliation note (OD-1, `docs/architecture/evolution-graph.md :: Owner decisions`, owner
+decision 2026-08-02 on epic #2778): this table's strict v6.1-follows-seams reading is superseded by
+the owner-decided parallel-tracks sequencing — v6.1 chat-mutation/capability-consumption surfaces
+and substrate closeout (kernel closeout, property layer, backup) run on parallel tracks, not
+substrate-first-then-v6.1, with the substrate track keeping its own internal ordering. This table
+row is retained as historical seam-baseline context, not current sequencing authority. The
+parallel-tracks decision recorded here is this roadmap's current sequencing rule; the evolution
+graph remains advisory decision evidence.
+
 ## Tracks (details moved)
 - Watcher track details: `docs/tracks/TRACK_WATCHER.md`
 - PanelAgent LangGraph track: `docs/tracks/TRACK_PANELAGENT_LANGGRAPH.md`
@@ -321,20 +433,21 @@ The repo now adopts a GitHub-based delivery control plane for implementation wor
 
 - Docs/ADRs/owner docs define intent and architecture.
 - GitHub Issues are the canonical task contract.
-- GitHub Project v2 is the delivery state machine.
-- Local Agent Issue Dispatcher is the active hot-path claim/heartbeat coordination layer; GitHub
-  Issues, labels, PRs, and Project state remain the durable lifecycle truth.
+- GitHub Issues, labels, PRs, and CI are the durable delivery truth.
+- GitHub Project v2 is an optional legacy lifecycle projection.
+- Local Agent Issue Dispatcher is an optional claim/heartbeat collision guard used through the
+  `issue-to-code` pickup wrapper.
 - Coding agents execute only bounded Issues.
 - PR + CI are the validation loop.
 
-Delivery lifecycle:
+Optional Project projection:
 
 `Backlog -> Ready -> In Progress -> Review -> Done`
 
 Builder-agent rule:
 
-- agents only pick Issues with `Status=Ready` and label `agent:ready`
-- `agent:ready` is the pickup qualifier for `Ready`, not a separate lifecycle state
+- agents only pick Issues with a strictly validated `agent:ready` label
+- Project Status never gates pickup
 - Issues must carry the full task contract, including `Source Anchors`, `Suggested Validation`, `Source Docs`, and acceptance criteria with inline `Verify:` targets
 - agents must follow `Constraints`
 - agents must satisfy `Acceptance Criteria`
@@ -343,7 +456,8 @@ Builder-agent rule:
 Platform-state note:
 
 - repo-side enforcement lives in `.github/ISSUE_TEMPLATE/*`, `.github/pull_request_template.md`, `.github/workflows/issue-pr-governance.yml`, and `.github/github-governance.yml`
-- GitHub labels, Project fields/views, and Project automation must match that contract
+- GitHub labels and PR/Issue state must match that contract; Project fields/views/automation may
+  mirror it as a rebuildable projection
 
 ## Release Channels
 
@@ -404,7 +518,7 @@ All six task specs are complete and closed; promotion and rollback skills are au
 
 ## Companion UI integration roadmap (2026-05-19)
 
-- First visual alignment pass delivered (#1119): Yggdrasil design tokens, note body as primary surface, companion rail placeholder, dev/staging marker. This is a dev/staging shell, not a production Companion UI contract.
+- First visual alignment pass delivered (#1119): Mimer design tokens, note body as primary surface, companion rail placeholder, dev/staging marker. This is a dev/staging shell, not a production Companion UI contract.
 - Existing model/runtime foundations confirmed shipped and not to be rebuilt: Canvas Core models and session API (`canvas_core/`, `app/api/routes/canvas.py`), Panel models and confirmation service (`panel/`, `app/panel/confirmation.py`), Canvas Suggestion Flow models (`canvas_suggestion_flow/`), `GET /api/artifacts/note` artifact read endpoint. Remaining Companion UI work is browser wiring, read-side state discovery, stub replacement, and production shell hardening.
 - Governance stub replaced: `_StubPipeline` in `app/api/routes/canvas.py` wired to real `CanvasPanelPipeline` that stages proposals in `ProposalStore`; Panel correction path in `PanelConfirmationService` implemented.
 - Product mode integration is implemented in the dev/staging workspace shell: Find renders source candidates with explanation and Panel handoff; Reorient renders read-only orientation sections from the orientation runtime with source links and Panel handoff hints; Resurface renders low-pressure why-now candidates from the resurfacing runtime with dismiss, snooze, and pin affordances; and Act renders Panel-first proposal review and receipts through the existing confirmation path.

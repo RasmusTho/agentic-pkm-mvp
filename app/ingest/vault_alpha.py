@@ -15,11 +15,12 @@ import yaml
 
 from app.agents.classifier.agent import run as classify_run
 from app.agents.panel.filters import strip_ai_panels
+from app.agents.panel.writeback import strip_ai_status_block
 from app.ingest.config import resolve_ingest_config
+from app.ingest.episode_ref import episode_ref_from_frontmatter
 from app.index.outbox import append_jsonl
 from app.observability.ingest_meta import record_ingest_run
-from app.obs.log import with_trace_id
-from app.retrieval.hybrid import get_store
+from app.observability.log import with_trace_id
 from app.search.service import ingest_object as index_ingest_object
 from app.settings.runtime import get_settings_bundle
 from app.services.companion_eligibility import (
@@ -34,10 +35,11 @@ from app.services.companion_note import (
     write_companion,
 )
 from app.services.note_uuid import ensure_note_uuid
-from app.objects import DomainObject, ObjectStore
+from app.objects import DomainObject, ObjectStore, resolve_canonical_object_id
 from app.stores import get_object_store
 from app.vault.layout import ensure_vault_layout
 from app.vault.paths import get_vault_system_dir_rel
+from app.vault.manager import iter_vault_markdown_files
 
 #: Sentinel written to created_by_instance when runtime identity is unavailable.
 _UNKNOWN_INSTANCE = "unknown"
@@ -87,9 +89,37 @@ class VaultAlphaSummary:
 
 _TEST_NOTE_REL = Path("Test") / "Alpha-HumanFlows.md"
 
+# System subfolders never indexed as knowledge -- ``companions`` is the
+# existing exclusion; ``drafts`` is the Create staging area
+# (``app.expansion.create.DRAFTS_SUBDIR``, EXP-3 #2996, spec
+# ``docs/MIMER_CAPABILITY_HARDENING/EXPANSION_CONNECT_AND_CREATE.md`` §2.3:
+# "staging content is not indexed as knowledge and cannot be retrieved into
+# any context" -- the anti-laundering keystone). Kept as a plain tuple of
+# literal strings (not imported from app.expansion) so app.ingest never takes
+# an import dependency on app.expansion for a two-token exclusion list.
+_UNINDEXED_SYSTEM_SUBFOLDERS: tuple[str, ...] = ("companions", "drafts")
+
 
 def _is_locked_error(exc: Exception) -> bool:
     return isinstance(exc, OSError) and getattr(exc, "errno", None) == 35
+
+
+def _is_unindexed_system_path(rel_path: Path, *, system_root: Path) -> bool:
+    """True if *rel_path* falls under a system subfolder this ingest walk must
+    never index (spec ``staged_drafts_invisible_to_retrieval`` keystone).
+
+    Checks both the literal ``_system`` folder name and the vault's
+    configured system-dir name (``get_vault_system_dir_rel``), matching the
+    two-shape check the pre-existing companions exclusion already used.
+    """
+    parts = rel_path.parts[:2]
+    if len(parts) < 2:
+        return False
+    return parts in (
+        ("_system", subfolder) for subfolder in _UNINDEXED_SYSTEM_SUBFOLDERS
+    ) or parts in (
+        (system_root.parts[0], subfolder) for subfolder in _UNINDEXED_SYSTEM_SUBFOLDERS
+    )
 
 
 _LOCKED_FILES_LOG_ENV = "LOCKED_FILES_LOG_PATH"
@@ -232,6 +262,8 @@ def _frontmatter_title(frontmatter: dict) -> str | None:
     return _normalize_title(value)
 
 
+
+
 def _derive_title(body: str, path: Path) -> str:
     first_non_empty: str | None = None
     for line in body.splitlines():
@@ -366,7 +398,7 @@ def _select_candidates(
             root = vault_root / folder
         if not root.exists() or not root.is_dir():
             continue
-        for path in sorted(root.rglob("*.md")):
+        for path in iter_vault_markdown_files(vault_root, subtree_root=root):
             try:
                 rel_path = path.relative_to(vault_root)
             except ValueError:
@@ -375,7 +407,7 @@ def _select_candidates(
             if rel_display.startswith("."):
                 continue
             system_root = Path(get_vault_system_dir_rel(vault_root))
-            if rel_path.parts[:2] == ("_system", "companions") or rel_path.parts[:2] == (*system_root.parts[:1], "companions"):
+            if _is_unindexed_system_path(rel_path, system_root=system_root):
                 continue
             if not path.is_file():
                 continue
@@ -404,7 +436,10 @@ def _store_object_count(store: ObjectStore) -> int:
         if isinstance(store, PgObjectStore):
             with _connect() as conn:
                 with conn.cursor() as cur:
-                    cur.execute("SELECT count(*) FROM store_objects")
+                    cur.execute(
+                        "SELECT count(*) FROM store_objects WHERE vault_binding_id = %s",
+                        (store.vault_binding_id,),
+                    )
                     row = cur.fetchone()
                     if row:
                         return int(row[0]) if isinstance(row, (list, tuple)) else int(row.get("count", 0))
@@ -438,9 +473,11 @@ def _ingest_single(path: Path, *, vault_root: Path, trace_id: str, raw_text: str
 
     title = _frontmatter_title(frontmatter) or _derive_title(body, path)
     review_state = str(frontmatter.get("review_state") or "provisional")
+    trust = str(frontmatter.get("trust") or "unreviewed")
+    language = str(frontmatter.get("language") or frontmatter.get("lang") or "und")
     maturity = str(frontmatter.get("maturity") or "note")
     domain = str(frontmatter.get("domain") or "").strip() or "unscoped"
-    stripped_body = strip_ai_panels(body)
+    stripped_body = strip_ai_status_block(strip_ai_panels(body))
     stripped_text = stripped_body.strip()
     ingest_fingerprint = _compute_ingest_fingerprint(stripped_text, path)
     text_sha256 = str(ingest_fingerprint.get("text_sha256") or "")
@@ -453,6 +490,7 @@ def _ingest_single(path: Path, *, vault_root: Path, trace_id: str, raw_text: str
         note_uuid = _derive_note_uuid(frontmatter_uuid, companion_uuid, rel_path, invalid_frontmatter=True)
     else:
         note_uuid = _derive_note_uuid(frontmatter_uuid, companion_uuid or fingerprint_uuid, rel_path)
+    canonical_object_id = resolve_canonical_object_id(note_uuid)
 
     companion_settings = load_companion_settings(vault_root)
     is_rename = companion is not None and companion.source_ref != str(rel_path)
@@ -494,10 +532,12 @@ def _ingest_single(path: Path, *, vault_root: Path, trace_id: str, raw_text: str
         )
 
     core6 = {
-        "id": note_uuid,
+        "id": canonical_object_id,
         "title": title,
         "review_state": review_state,
         "origin": "vault",
+        "source_ref": str(path),
+        "trust": trust,
         "domain": domain,
     }
 
@@ -509,10 +549,17 @@ def _ingest_single(path: Path, *, vault_root: Path, trace_id: str, raw_text: str
         "maturity": maturity,
         "domain": domain,
         "ingest_fingerprint": ingest_fingerprint,
+        # This obj is written to the store_objects table via ObjectStore().save_object -> (pg)
+        # store.put (a full-overwrite of the payload column). Carry episode_ref (round-5 finding):
+        # the carrying get_object_store().put(store_payload) below is in a try/except:pass, so if it
+        # throws this is the surviving store_objects row -- an absent episode_ref is blind-dropped to
+        # 'unbound' on the next cold rebuild.
+        "episode_ref": episode_ref_from_frontmatter(frontmatter),
+        "vault_uuid": note_uuid,
     }
 
     obj = DomainObject(
-        uuid=note_uuid,
+        uuid=canonical_object_id,
         kind="note",
         payload=payload,
         source_ref=str(path),
@@ -522,22 +569,34 @@ def _ingest_single(path: Path, *, vault_root: Path, trace_id: str, raw_text: str
     ObjectStore().save_object(obj, emit_outbox=False, trace_id=trace_id)
 
     try:
-        classify_res = classify_run(note_uuid, trace_id=trace_id)
+        classify_res = classify_run(canonical_object_id, trace_id=trace_id)
     except Exception:
         classify_res = {}
 
     try:
-        object_uuid = uuid.UUID(note_uuid)
+        object_uuid = uuid.UUID(canonical_object_id)
     except Exception:
         object_uuid = uuid.uuid4()
 
     store_payload = {
+        "artifact_id": str(object_uuid),
+        "stable_id": str(object_uuid),
         "title": title,
         "origin": "vault",
+        "source_role": "vault_note",
         "source": str(path),
+        "source_ref": str(path),
+        "path": str(path),
         "domain": domain,
+        "language": language,
+        "trust": trust,
+        "review_state": review_state,
         "text": stripped_text,
         "ingest_fingerprint": ingest_fingerprint,
+        # Vault-canonical episode binding (ERE-03/ERE-05): carry the frontmatter's episode_ref into
+        # the DB projection so a reingest never blind-drops a stamped binding (round-2 Finding 1).
+        "episode_ref": episode_ref_from_frontmatter(frontmatter),
+        "vault_uuid": note_uuid,
     }
 
     try:
@@ -552,21 +611,15 @@ def _ingest_single(path: Path, *, vault_root: Path, trace_id: str, raw_text: str
         pass
 
     try:
-        get_store().add_document(
-            doc_id=str(object_uuid),
-            text=stripped_text,
-            source_ref=str(path),
-            payload=store_payload,
-        )
-    except Exception:
-        pass
-
-    try:
+        # Durable write only (KERNEL-05, I-D3): the retrieval cache is never
+        # written here directly. It is populated exclusively by
+        # app.retrieval.hybrid.rebuild_from_durable_index() loading from
+        # store_vector_index, which this upsert feeds.
         index_ingest_object(
             object_id=object_uuid,
             kind="note",
             source_ref=str(path),
-            payload={"title": title, "origin": "vault", "source": str(path), "domain": domain},
+            payload=store_payload,
             text=stripped_text,
         )
     except Exception:
@@ -574,7 +627,7 @@ def _ingest_single(path: Path, *, vault_root: Path, trace_id: str, raw_text: str
 
     normalize_payload = {
         "event": "ingest.normalize",
-        "object_id": note_uuid,
+        "object_id": canonical_object_id,
         "core6": core6,
         "payload": payload,
         "trace_id": trace_id,
@@ -582,7 +635,7 @@ def _ingest_single(path: Path, *, vault_root: Path, trace_id: str, raw_text: str
     try:
         append_jsonl(
             {
-                "object_id": note_uuid,
+                "object_id": canonical_object_id,
                 "kind": "pipeline",
                 "source_ref": str(path),
                 "payload": {"normalize": normalize_payload, "classify": classify_res},
@@ -591,7 +644,7 @@ def _ingest_single(path: Path, *, vault_root: Path, trace_id: str, raw_text: str
     except Exception:
         pass
 
-    return note_uuid
+    return canonical_object_id
 
 
 def run_vault_alpha_ingest(
@@ -721,7 +774,7 @@ def _ingest_candidates(
             rel_path = path.relative_to(vault_root)
             rel_display = str(rel_path)
             system_root = Path(get_vault_system_dir_rel(vault_root))
-            if rel_path.parts[:2] == ("_system", "companions") or rel_path.parts[:2] == (*system_root.parts[:1], "companions"):
+            if _is_unindexed_system_path(rel_path, system_root=system_root):
                 continue
             if rel_display in processed:
                 continue
@@ -744,7 +797,7 @@ def _ingest_candidates(
             frontmatter_uuid_raw = _normalize_uuid(frontmatter.get("uuid") or frontmatter.get("id") or "")
             needs_uuid_write = not bool(frontmatter_uuid_raw)
             title = _frontmatter_title(frontmatter) or _derive_title(body, path)
-            stripped_text = strip_ai_panels(body).strip()
+            stripped_text = strip_ai_status_block(strip_ai_panels(body)).strip()
             ingest_fingerprint = _compute_ingest_fingerprint(stripped_text, path)
             frontmatter_uuid, frontmatter_invalid = _sanitize_uuid(frontmatter_uuid_raw)
             text_sha256 = str(ingest_fingerprint.get("text_sha256") or "")
@@ -774,7 +827,7 @@ def _ingest_candidates(
             if note_uuid and not force and not cold_rebuild:
                 parsed_uuid = None
                 try:
-                    parsed_uuid = uuid.UUID(note_uuid)
+                    parsed_uuid = uuid.UUID(resolve_canonical_object_id(note_uuid))
                 except Exception:
                     parsed_uuid = None
                 existing = store.get(parsed_uuid) if parsed_uuid else None

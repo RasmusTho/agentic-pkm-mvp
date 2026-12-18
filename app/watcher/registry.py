@@ -7,7 +7,7 @@ import logging
 import os
 import time
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import timezone, datetime
 from pathlib import Path
 from uuid import uuid4
@@ -15,22 +15,51 @@ from uuid import uuid4
 import yaml
 
 from app.agents.panel.agent import handle_note_update
-from app.agents.panel_agent.policy import watcher_panel_candidate_for_path
-from app.components.concurrency import OptimisticWriteGuard, VersionMismatch
+from app.agents.panel.writeback import upsert_executed_ids
+from app.config.database import explicit_runtime_database_url
+from app.briefing.trigger import scheduled_briefing_tick
+from app.agents.panel_agent.policy import (
+    watcher_panel_candidate_for_path,
+    watcher_panel_writeback_allowed,
+)
 from app.events.schema import OutboxEvent
 from app.events.types import INGEST_VAULT_CHANGED, PANEL_SCAN_REQUESTED
+from app.knowledge.errors import KnowledgeWriteConflict
+from app.knowledge.write_ops import read_note_text_with_version
+from app.knowledge.write_ops import write_note_from_absolute
+from app.journaling.review import process_journal_reviews_tick
+from app.objects import resolve_canonical_object_id
 from app.services.note_uuid import ensure_note_uuid
-from app.services.outbox import append_jsonl_outbox_event, insert_object_and_outbox, write_outbox_event
+from app.services.outbox import (
+    EVENT_ID_FINGERPRINT,
+    append_jsonl_outbox_event,
+    derive_idempotency_key,
+    insert_object_and_outbox,
+    payload_fingerprint,
+    write_outbox_event,
+)
+from app.settings.env_defaults import env_str
+from app.settings.locations import LEGACY_COMPILED_DIR
 from app.settings.panel_actions import PanelActionMapping, load_panel_action_mappings
 from app.settings.tiering import resolve_dev_lab_env_typed, resolve_dev_lab_env_value
 from app.settings.watcher_settings import load_watcher_settings, resolve_auto_exec_enabled
 from app.vault.manager import VaultManager
+from app.vault.manager import iter_vault_markdown_files
+from app.vault.paths import resolve_vault_system_dir_rel_or_default
 from app.vault.layout import load_layout
 from app.watcher.events import emit_watcher_run_event
 from app.watcher.heartbeat import resolve_heartbeat_path, write_registry_heartbeat
 from app.watcher.scope import derive_scope_roots, matches_scope
+from app.watcher.settings_delta import (
+    SETTINGS_SOURCE_DIR_NAME,
+    handle_settings_detected_delta,
+    handle_settings_source_delta,
+    is_settings_control_path,
+    is_runtime_gating_owner_path,
+    is_settings_source_path,
+    settings_delta_state_values,
+)
 from app.watcher.state import WatcherState
-from app.write_guard import DEFAULT_WRITE_GUARD
 from scripts.yaml_roundtrip import load_frontmatter
 
 _TRUE_VALUES = {"1", "true", "yes", "on"}
@@ -38,8 +67,7 @@ _TRUE_VALUES = {"1", "true", "yes", "on"}
 DEFAULT_SCOPE_GLOB = "*.md,**/*.md"
 
 MIN_TICK_SLEEP_SECONDS = 0.05
-
-_WRITE_GUARD = OptimisticWriteGuard()
+BRIEFING_TICK_INTERVAL_SECONDS = 15 * 60
 
 logger = logging.getLogger(__name__)
 
@@ -104,14 +132,21 @@ def _scan_markdown_many(
 ) -> Iterable[tuple[Path, float, Path]]:
     seen: set[Path] = set()
     for scan_root in scan_roots:
-        for path in sorted(scan_root.rglob("*.md")):
+        for path in iter_vault_markdown_files(
+            vault_root, subtree_root=scan_root, include_settings=True
+        ):
             try:
                 rel = path.relative_to(vault_root)
             except Exception:
                 continue
             if any(part.startswith(".") for part in rel.parts):
                 continue
-            if rel in seen or not _matches_scope(rel, scope_glob):
+            # Settings sources are a runtime control surface, not ordinary
+            # watcher content.  Always include them even when a user narrows
+            # the note scope, otherwise an edit silently cannot take effect.
+            if rel in seen or (
+                not _matches_scope(rel, scope_glob) and not is_settings_source_path(rel)
+            ):
                 continue
             try:
                 mtime = path.stat().st_mtime
@@ -242,7 +277,11 @@ def _emit_registry_watcher_run_event(
     summary: dict[str, object],
     watcher_name: str,
 ) -> None:
-    """Emit a watcher.run event to the outbox so `status` can count registry watcher ticks."""
+    """Emit a watcher.run event to the DEDICATED telemetry log.
+
+    NOTE: uses cfg.watcher_run_log (not cfg.outbox_path / index-outbox.jsonl).
+    Per-tick watcher.run writes must not land in the index/embedding audit sink.
+    """
     try:
         run_summary = {
             "changed": summary.get("changed_in_tick", 0),
@@ -264,7 +303,7 @@ def _emit_registry_watcher_run_event(
             run_summary,
             vault_root=cfg.vault_path,
             snapshot_path=None,
-            outbox_path=cfg.outbox_path,
+            telemetry_log_path=cfg.watcher_run_log,
             trigger=f"registry:{watcher_name}",
         )
     except Exception:
@@ -275,22 +314,46 @@ def _write_jsonl_event(event: OutboxEvent, outbox_path: Path) -> None:
     append_jsonl_outbox_event(outbox_path, event, default_source="watcher.registry")
 
 
-def _write_markdown_if_changed(note_path: Path, original: str, updated: str) -> bool:
+def _write_markdown_if_changed(
+    note_path: Path,
+    original: str,
+    updated: str,
+    *,
+    expected_version: str,
+    vault_root: Path,
+) -> bool:
     if original == updated:
         return False
-    expected_version = _WRITE_GUARD.compute_version(original.encode("utf-8"))
-    DEFAULT_WRITE_GUARD.assert_writes_allowed("panel watcher update")
     try:
-        _WRITE_GUARD.write_if_unchanged(note_path, expected_version, updated)
-        return True
-    except VersionMismatch:
+        rel_path = note_path.relative_to(vault_root)
+    except ValueError:
         return False
+    if not watcher_panel_writeback_allowed(rel_path, vault_root=vault_root):
+        return False
+    try:
+        write_note_from_absolute(
+            note_path,
+            updated,
+            vault_root=vault_root,
+            action="panel watcher update",
+            expected_version=expected_version,
+        )
+        return True
+    except KnowledgeWriteConflict as exc:
+        if exc.receipt is not None and exc.receipt.outcome == "conflict_staged":
+            return False
+        raise
 
 
-def _read_panel_note_with_retry(note_path: Path, *, attempts: int = 5, base_sleep: float = 0.2) -> str:
+def _read_panel_note_with_retry(
+    note_path: Path,
+    *,
+    attempts: int = 5,
+    base_sleep: float = 0.2,
+) -> tuple[str, str]:
     for attempt in range(attempts):
         try:
-            return note_path.read_text(encoding="utf-8")
+            return read_note_text_with_version(note_path)
         except OSError as exc:
             if exc.errno in {errno.ENOENT, errno.EPERM, errno.EACCES, errno.EROFS} and attempt + 1 < attempts:
                 time.sleep(base_sleep * (2**attempt))
@@ -331,13 +394,13 @@ def _process_panel_note(
         str(rel_path),
         str(note_path),
     )
-    try:
-        markdown = _read_panel_note_with_retry(note_path)
-    except Exception as exc:
-        state.errors += 1
-        print(f"WARN: failed to read panel note {note_path}: {exc}")
+    if not watcher_panel_writeback_allowed(rel_path, vault_root=vault_root):
+        logger.info(
+            "panel note skipped non-rewritten class relative_path=%s note_path=%s",
+            str(rel_path),
+            str(note_path),
+        )
         return 0
-
     try:
         note_uuid = _ensure_panel_note_uuid_with_retry(note_path, vault_root=vault_root)
     except Exception as exc:
@@ -345,32 +408,62 @@ def _process_panel_note(
         print(f"WARN: failed to ensure uuid for {note_path}: {exc}")
         return 0
 
+    try:
+        markdown, expected_version = _read_panel_note_with_retry(note_path)
+    except Exception as exc:
+        state.errors += 1
+        print(f"WARN: failed to read panel note {note_path}: {exc}")
+        return 0
+
     frontmatter, _ = load_frontmatter(markdown)
     note_title = frontmatter.get("title") if isinstance(frontmatter, dict) else None
 
     try:
+        # Keep the retained frontmatter UUID as filesystem/companion identity,
+        # but route every panel-store operation through canonical objects.id.
+        canonical_note_id = resolve_canonical_object_id(note_uuid)
         result = handle_note_update(
-            note_id=note_uuid,
+            note_id=canonical_note_id,
             old_markdown=markdown,
             new_markdown=markdown,
             action_mappings=action_mappings,
             note_path=str(note_path),
             proactive_assist=True,
+            persist_executed_ids=False,
         )
     except Exception as exc:
         state.errors += 1
         print(f"WARN: panel agent failed for {note_path}: {exc}")
         return 0
 
-    try:
-        _write_markdown_if_changed(note_path, markdown, result.updated_markdown)
-    except Exception as exc:
-        state.errors += 1
-        print(f"WARN: failed to write panel updates for {note_path}: {exc}")
+    if result.updated_markdown != markdown:
+        try:
+            wrote = _write_markdown_if_changed(
+                note_path,
+                markdown,
+                result.updated_markdown,
+                expected_version=expected_version,
+                vault_root=vault_root,
+            )
+        except Exception as exc:
+            state.errors += 1
+            print(f"WARN: failed to write panel updates for {note_path}: {exc}")
+            return 0
+        if not wrote:
+            state.errors += 1
+            print(f"WARN: stale write prevented for {note_path}")
+            return 0
+
+    executed_action_ids = getattr(result, "executed_action_ids", [])
+    if executed_action_ids:
+        upsert_executed_ids(canonical_note_id, executed_action_ids)
 
     for event in result.events:
         try:
-            write_outbox_event(event)
+            write_outbox_event(
+                event,
+                idempotency_key=derive_idempotency_key(event.event, event.event_id, EVENT_ID_FINGERPRINT),
+            )
         except Exception:
             state.enqueue_failures_total += 1
             logger.exception(
@@ -447,16 +540,23 @@ class RegistryConfig:
     max_bad_ticks: int
     bad_tick_backoff_seconds: float
     specs: list[WatcherSpec]
+    # Dedicated telemetry sink for watcher.run events — separate from
+    # outbox_path (index-outbox.jsonl) so per-tick writes do not bloat it.
+    watcher_run_log: Path = field(default_factory=lambda: Path("tmp/watcher_run.jsonl"))
 
     @classmethod
     def from_env(cls, specs: list[WatcherSpec], config_path: Path) -> "RegistryConfig":
-        enable = _as_bool(os.getenv("WATCHER_ENABLE", "1"))
+        enable = _as_bool(env_str("WATCHER_ENABLE"))
         vault_raw = (os.getenv("WATCHER_VAULT_PATH") or "").strip()
         if enable and not vault_raw:
-            raise ValueError("WATCHER_VAULT_PATH is required when WATCHER_ENABLE=1")
+            # No vault bound — idle until one is opened instead of raising
+            # (#2005). The registry comes up disabled; each spec tick
+            # short-circuits on `enable=False`.
+            logger.info("watcher registry idling: WATCHER_ENABLE=1 but no vault bound")
+            enable = False
         vault_path = Path(vault_raw or ".").expanduser()
-        if enable:
-            _validate_registry_vault(vault_path)
+        if enable and not _validate_registry_vault(vault_path):
+            enable = False
         scope_glob, scope_source, inbox_source = _resolve_scope_glob(vault_path)
         logger.info(
             "watcher scope resolved vault_path=%s scope_glob=%s provenance=%s inbox_source=%s",
@@ -479,6 +579,7 @@ class RegistryConfig:
         )
         watcher_settings = load_watcher_settings(vault_path)
         outbox_path = Path(os.getenv("INDEX_OUTBOX_PATH") or watcher_settings.paths.index_outbox)
+        watcher_run_log = Path(os.getenv("WATCHER_RUN_LOG_PATH") or watcher_settings.paths.watcher_run_log)
         state_dir = Path(os.getenv("WATCHER_STATE_DIR") or watcher_settings.paths.watcher_state.parent).expanduser()
         heartbeat_path = Path(os.getenv("WATCHER_HEARTBEAT_PATH", resolve_heartbeat_path()))
         summary_interval = _as_int(os.getenv("WATCHER_SUMMARY_INTERVAL"), fallback=60)
@@ -547,6 +648,7 @@ class RegistryConfig:
             max_bad_ticks=max_bad_ticks,
             bad_tick_backoff_seconds=bad_tick_backoff_seconds,
             specs=specs,
+            watcher_run_log=watcher_run_log,
         )
 
 
@@ -565,6 +667,25 @@ class WatcherSummary:
 class WatcherTickResult:
     summary: WatcherSummary
     last_trace_id: str | None
+
+
+@dataclass
+class BriefingTickCadence:
+    """Best-effort retry cadence; never the briefing generation truth."""
+
+    last_attempt_at: float | None = None
+    interval_seconds: float = BRIEFING_TICK_INTERVAL_SECONDS
+
+    def claim_if_due(self, *, now: float) -> bool:
+        if (
+            self.last_attempt_at is not None
+            and now - self.last_attempt_at < self.interval_seconds
+        ):
+            return False
+        # Claim before composition so a failed write cannot create a tight
+        # watcher retry loop. The dated note remains the idempotency truth.
+        self.last_attempt_at = now
+        return True
 
 
 def _expand_env_values(value: object) -> object:
@@ -614,6 +735,7 @@ def _build_watchers_payload(
             "errors_total": state.errors,
             "rate_limited_total": state.rate_limited,
             "enqueue_failures_total": state.enqueue_failures_total,
+            "scope_status": state.scope_status,
         }
         if state.last_trace_id:
             payload[spec.name]["last_trace_id"] = state.last_trace_id
@@ -622,10 +744,42 @@ def _build_watchers_payload(
     return payload
 
 
+def _overall_watcher_status(states: Mapping[str, WatcherState]) -> str:
+    """Roll per-watcher scope visibility up into the top-level heartbeat status.
+
+    Any watcher that is running blind (zero-match) or misconfigured
+    (missing scope-prefix directory) degrades the whole registry heartbeat so
+    health surfaces can distinguish "running and seeing files" from "running
+    and blind" (#2988).
+    """
+    if any(state.scope_status != "ok" for state in states.values()):
+        return "degraded"
+    return "running"
+
+
 def _warn_once_per_minute(state: WatcherState, message: str, *, now: float) -> None:
     if state.last_stop_warning is None or now - state.last_stop_warning >= 60:
         print(message)
         state.last_stop_warning = now
+
+
+def _warn_scope_once_per_interval(
+    state: WatcherState,
+    message: str,
+    *,
+    now: float,
+    interval: float,
+) -> None:
+    """Log a scope-visibility warning at most once per `interval` seconds.
+
+    Distinct from `_warn_once_per_minute` (which guards the stop-file warning)
+    so scope warnings and stop-file warnings do not clobber each other's
+    cooldown windows.
+    """
+    window = interval if interval and interval > 0 else 60.0
+    if state.last_scope_warning is None or now - state.last_scope_warning >= window:
+        logger.warning(message)
+        state.last_scope_warning = now
 
 
 def _summary_line(
@@ -683,9 +837,30 @@ def _auto_exec_enabled(vault_root: Path) -> bool:
     return resolve_auto_exec_enabled(vault_root=vault_root)
 
 
-def _validate_registry_vault(vault_path: Path) -> None:
+# Vault statuses that mean "no usable vault yet, but not a misconfiguration":
+# the registry idles until a vault is opened/initialized instead of fail-exiting
+# (#2005 — flips the #1991 hard precondition). A *set-but-missing*
+# (status="missing") or otherwise *invalid* vault still fails loud.
+_IDLE_VAULT_STATUSES = {"none", "uninitialized"}
+
+
+def _validate_registry_vault(vault_path: Path) -> bool:
+    """Return True when the registry should run; False when it should idle.
+
+    Raises only for a *loud* misconfiguration (set-but-missing or invalid vault
+    path, or a vault whose settings disable the watcher). An absent or
+    uninitialized vault returns False so the caller builds an idle runtime.
+    """
+
     manager = VaultManager()
     context = manager.validate_vault(vault_path)
+    if context.status in _IDLE_VAULT_STATUSES:
+        logger.info(
+            "watcher registry idling: no usable vault bound (status=%s path=%s)",
+            context.status,
+            vault_path,
+        )
+        return False
     if context.status != "selected":
         detail = f": {context.validation_error}" if context.validation_error else ""
         remedy = (
@@ -699,9 +874,18 @@ def _validate_registry_vault(vault_path: Path) -> None:
     permissions = manager.permissions_for_context(context)
     if not permissions.enable_vault_watcher:
         raise ValueError("watcher registry is disabled by settings/local.md")
+    return True
 
 
-def _db_outbox_required() -> bool:
+def db_outbox_required() -> bool:
+    """Whether watcher event delivery must reach the DB outbox to count.
+
+    True when ``WATCHER_REQUIRE_DB_OUTBOX`` is set OR when ``STORE_BACKEND=pg``
+    — the shipped production default (`config/runtime.defaults.env`), so this
+    is NOT an opt-in-only switch. Public because the vault-watcher tick's
+    delete-tombstone path must resolve required intent identically (#4214 D3);
+    one definition, one answer.
+    """
     require_db = resolve_dev_lab_env_value(
         "WATCHER_REQUIRE_DB_OUTBOX",
         default="0",
@@ -713,8 +897,22 @@ def _db_outbox_required() -> bool:
     return backend == "pg"
 
 
+# Historical internal name, kept so the in-module call sites below read the same
+# as they did before the helper was published.
+_db_outbox_required = db_outbox_required
+
+
 def _has_db_outbox_env() -> bool:
-    return bool(os.getenv("DATABASE_URL") or os.getenv("DB_DSN"))
+    """Whether the environment names a database the watcher could enqueue into.
+
+    Resolved through the same ``app.config.database`` helper the self-owned
+    outbox policy and ``conn_rw()`` use (#4214 D1). Reading only
+    ``DATABASE_URL``/``DB_DSN`` here was the same narrow predicate: it made the
+    required path raise "DSN required" for a runtime that named its database
+    through ``PKM_DB_*``/``POSTGRES_*`` and would have connected fine, and it
+    made the optional path skip the DB enqueue for that same runtime.
+    """
+    return explicit_runtime_database_url(os.environ) is not None
 
 
 def _panel_candidate_for_path(note_path: Path) -> tuple[bool, bool]:
@@ -824,6 +1022,29 @@ def _emit_panel_events(
     return trace_id
 
 
+def _sync_settings_local_state(
+    states: Mapping[str, WatcherState],
+    *,
+    rel_str: str,
+    values: Mapping[str, object],
+) -> None:
+    for state in states.values():
+        state.update_file_state(rel_str, settings_runtime_values=values)
+
+
+def _invalidate_settings_generation(
+    states: Mapping[str, WatcherState],
+    *,
+    rel_str: str,
+    values: Mapping[str, object] | None,
+) -> None:
+    for state in states.values():
+        state.invalidate_file_observation(
+            rel_str,
+            settings_runtime_values=values,
+        )
+
+
 def _collect_changed_entries(
     cfg: RegistryConfig,
     spec: WatcherSpec,
@@ -831,16 +1052,27 @@ def _collect_changed_entries(
     summary: dict[str, object],
     *,
     scan_roots: Iterable[Path],
+    states: Mapping[str, WatcherState],
+    handled_settings_sources: set[Path] | None = None,
 ) -> tuple[list[ChangedEntry], list[str]]:
     changed_entries: list[ChangedEntry] = []
     scanned_paths: list[str] = []
     for rel, mtime, path in _scan_markdown_many(cfg.vault_path, scan_roots, spec.scope_glob):
         summary["scanned_files"] = int(summary["scanned_files"]) + 1
+        # Settings sources are scanned outside a narrow content scope so their
+        # runtime configuration can reload.  They must not, however, make a
+        # blind content scope look healthy.
+        if _matches_scope(rel, spec.scope_glob):
+            summary["scope_matched_files"] = int(summary.get("scope_matched_files", 0)) + 1
         rel_str = str(rel)
         scanned_paths.append(rel_str)
         last_mtime = state.last_mtime(rel_str)
         previous_hash = state.last_hash(rel_str)
-        if last_mtime is not None and last_mtime == mtime:
+        if (
+            last_mtime is not None
+            and last_mtime == mtime
+            and not is_runtime_gating_owner_path(rel)
+        ):
             state.update_file_state(rel_str, mtime=mtime, content_hash=previous_hash)
             continue
         hashed = _hash_file(path)
@@ -852,7 +1084,82 @@ def _collect_changed_entries(
         if previous_hash is not None and previous_hash == digest:
             state.update_file_state(rel_str, mtime=mtime, content_hash=digest)
             continue
+        settings_delta = handle_settings_detected_delta(
+            vault_root=cfg.vault_path,
+            rel_path=rel,
+            previous_values=state.last_settings_runtime_values(rel_str),
+            observed_digest=digest,
+            observed_missing=False,
+        )
+        if settings_delta.errors:
+            state.errors += len(settings_delta.errors)
+            summary["settings_write_errors_in_tick"] = int(summary.get("settings_write_errors_in_tick", 0)) + len(
+                settings_delta.errors
+            )
+        if settings_delta.receipts:
+            summary["settings_receipts_in_tick"] = int(summary.get("settings_receipts_in_tick", 0)) + len(
+                settings_delta.receipts
+            )
+        if settings_delta.processed_digest is not None:
+            digest = settings_delta.processed_digest
+        if settings_delta.deferred:
+            # The gating delta could not be routed (vault not selected). Do
+            # not record the file as seen: it must re-process on a later tick
+            # once the vault validates, or the unrouted on-disk edit would
+            # silently become effective through resolution.
+            _invalidate_settings_generation(
+                states,
+                rel_str=rel_str,
+                values=settings_delta_state_values(settings_delta),
+            )
+            continue
+        if is_settings_source_path(rel):
+            # Settings markdown is runtime control input, never ordinary vault
+            # content.  Record it as seen for every spec, reload it only once
+            # per registry tick, then keep it out of panel/ingest emissions.
+            state.update_file_state(rel_str, mtime=mtime, content_hash=digest)
+            if handled_settings_sources:
+                continue
+            if handled_settings_sources is not None:
+                handled_settings_sources.add(rel)
+            source_delta = handle_settings_source_delta(
+                rel_path=rel,
+                vault_root=cfg.vault_path,
+            )
+            if source_delta.reloaded:
+                summary["settings_source_reloads_in_tick"] = (
+                    int(summary.get("settings_source_reloads_in_tick", 0)) + 1
+                )
+            if source_delta.errors:
+                state.errors += len(source_delta.errors)
+                summary["settings_source_errors_in_tick"] = int(
+                    summary.get("settings_source_errors_in_tick", 0)
+                ) + len(source_delta.errors)
+            continue
+        if is_settings_control_path(
+            rel,
+            configured_system_dir=resolve_vault_system_dir_rel_or_default(
+                cfg.vault_path
+            ),
+        ):
+            state.update_file_state(rel_str, mtime=mtime, content_hash=digest)
+            if settings_delta.values is not None:
+                _sync_settings_local_state(
+                    states,
+                    rel_str=rel_str,
+                    values=settings_delta_state_values(settings_delta) or {},
+                )
+            changed_entries.append(
+                ChangedEntry(rel_path=rel, mtime=mtime, digest=digest)
+            )
+            continue
         changed_entries.append(ChangedEntry(rel_path=rel, mtime=mtime, digest=digest))
+        if settings_delta.values is not None:
+            _sync_settings_local_state(
+                states,
+                rel_str=rel_str,
+                values=settings_delta_state_values(settings_delta) or {},
+            )
     return changed_entries, scanned_paths
 
 
@@ -879,6 +1186,9 @@ def _panel_emit_allowed(
     panel_auto_exec_enabled: bool,
     state: WatcherState,
 ) -> bool:
+    if not watcher_panel_writeback_allowed(rel_path, vault_root=cfg.vault_path):
+        summary["panel_skipped_policy"] = int(summary.get("panel_skipped_policy", 0)) + 1
+        return False
     candidate, ok = _panel_candidate_for_path(cfg.vault_path / rel_path)
     if not ok:
         state.errors += 1
@@ -906,8 +1216,21 @@ def _emit_changed_entry(
     action_mappings: Mapping[str, PanelActionMapping],
     process_panel_notes_inline: bool,
 ) -> str | None:
-    last_seen = state.last_seen(str(entry.rel_path))
-    state.update_file_state(str(entry.rel_path), mtime=entry.mtime, content_hash=entry.digest, seen_at=now)
+    rel_path = str(entry.rel_path)
+    last_seen = state.last_seen(rel_path)
+    previous_file_state = dict(state.files[rel_path]) if rel_path in state.files else None
+    required_db = (
+        spec.emit_event in {PANEL_SCAN_REQUESTED, INGEST_VAULT_CHANGED}
+        and _db_outbox_required()
+    )
+    state.update_file_state(rel_path, mtime=entry.mtime, content_hash=entry.digest, seen_at=now)
+    if is_settings_control_path(
+        entry.rel_path,
+        configured_system_dir=resolve_vault_system_dir_rel_or_default(
+            cfg.vault_path
+        ),
+    ):
+        return None
     should_skip, reason = _should_skip_changed_entry(spec=spec, state=state, last_seen=last_seen, now=now)
     if should_skip:
         if reason == "rate_limit":
@@ -927,16 +1250,33 @@ def _emit_changed_entry(
         current_mtime, current_digest = _maybe_heal_ingest_uuid(
             cfg, state, entry.rel_path, current_mtime, current_digest
         )
-    trace_id = _emit_watch_event(
-        spec=spec,
-        cfg=cfg,
-        outbox_path=cfg.outbox_path,
-        vault_root=cfg.vault_path,
-        rel_path=entry.rel_path,
-        mtime=current_mtime,
-        content_hash=current_digest,
-        state=state,
-    )
+    try:
+        trace_id = _emit_watch_event(
+            spec=spec,
+            cfg=cfg,
+            outbox_path=cfg.outbox_path,
+            vault_root=cfg.vault_path,
+            rel_path=entry.rel_path,
+            mtime=current_mtime,
+            content_hash=current_digest,
+            state=state,
+            required_db=required_db,
+        )
+    except Exception:
+        # Delivery and its durable observation cursor are one state
+        # transition: if emission fails, restore the pre-observation state so
+        # finalization cannot suppress an unchanged-file retry.
+        #
+        # Not gated on required_db (#4214 D6): the non-required path can raise
+        # too — `append_jsonl_outbox_event` is unwrapped, so an OSError on the
+        # compensating JSONL sink propagates here with NEITHER sink written.
+        # Rolling back only for required delivery dropped that observation
+        # permanently once `_finalize_spec_tick` saved the advanced cursor.
+        if previous_file_state is None:
+            state.files.pop(rel_path, None)
+        else:
+            state.files[rel_path] = previous_file_state
+        raise
     if not trace_id:
         return None
     state.last_trace_id = trace_id
@@ -965,6 +1305,7 @@ def _emit_watch_event(
     mtime: float,
     content_hash: str | None,
     state: WatcherState,
+    required_db: bool | None = None,
 ) -> str | None:
     if spec.emit_event == "panel.scan.requested":
         trace_id = uuid4().hex
@@ -982,12 +1323,25 @@ def _emit_watch_event(
             payload=payload,
         )
         append_jsonl_outbox_event(outbox_path, event, default_source="watcher.registry")
-        require_db = _db_outbox_required()
+        require_db = _db_outbox_required() if required_db is None else required_db
         if require_db and not _has_db_outbox_env():
-            raise RuntimeError("DATABASE_URL or DB_DSN required for watcher DB outbox")
+            raise RuntimeError(
+                "Required watcher DB outbox delivery, but the runtime names no database: "
+                "set DATABASE_URL/DB_DSN (or the PKM_DB_*/POSTGRES_* keys "
+                "resolve_runtime_database_url reads)."
+            )
         if require_db or _has_db_outbox_env():
             try:
-                write_outbox_event(event)
+                # Watcher-run scoped key: (topic, relative path, run-window
+                # fingerprint mtime+hash) — a retried tick dedups, a new file
+                # state produces a new row (I-E1).
+                write_outbox_event(
+                    event,
+                    idempotency_key=derive_idempotency_key(
+                        PANEL_SCAN_REQUESTED, str(rel_path), payload_fingerprint(payload)
+                    ),
+                    required_db=require_db,
+                )
             except Exception:
                 state.enqueue_failures_total += 1
                 if require_db:
@@ -1020,9 +1374,13 @@ def _emit_watch_event(
     append_jsonl_outbox_event(outbox_path, event, default_source="watcher.registry")
 
     if spec.emit_event == INGEST_VAULT_CHANGED:
-        require_db = _db_outbox_required()
+        require_db = _db_outbox_required() if required_db is None else required_db
         if require_db and not _has_db_outbox_env():
-            raise RuntimeError("DATABASE_URL or DB_DSN required for watcher DB outbox")
+            raise RuntimeError(
+                "Required watcher DB outbox delivery, but the runtime names no database: "
+                "set DATABASE_URL/DB_DSN (or the PKM_DB_*/POSTGRES_* keys "
+                "resolve_runtime_database_url reads)."
+            )
         if require_db or _has_db_outbox_env():
             try:
                 insert_object_and_outbox(
@@ -1030,6 +1388,7 @@ def _emit_watch_event(
                     spec.emit_event,
                     trace_id=trace_id,
                     source="watcher.registry",
+                    required_db=require_db,
                 )
             except Exception:
                 state.enqueue_failures_total += 1
@@ -1052,9 +1411,12 @@ def _run_spec_tick(
     state: WatcherState,
     *,
     now: float,
+    states: Mapping[str, WatcherState] | None = None,
     process_panel_notes_inline: bool = False,
+    handled_settings_sources: set[Path] | None = None,
 ) -> dict[str, object]:
     tick_start = now
+    handled_settings_sources = handled_settings_sources if handled_settings_sources is not None else set()
     state.ticks_run += 1
     errors_before = state.errors
 
@@ -1072,6 +1434,7 @@ def _run_spec_tick(
         "rate_limited": state.rate_limited,
         "enqueue_failures_total": state.enqueue_failures_total,
         "scanned_files": 0,
+        "scope_matched_files": 0,
         "hashed_files": 0,
         "bytes_read": 0,
         "scope_glob": spec.scope_glob,
@@ -1098,8 +1461,119 @@ def _run_spec_tick(
         state.save(_state_path(cfg.state_dir, spec.name))
         raise FileNotFoundError(f"Vault path not found: {cfg.vault_path}")
 
-    scan_roots = derive_scope_roots(cfg.vault_path, spec.scope_glob)
-    changed_entries, scanned_paths = _collect_changed_entries(cfg, spec, state, summary, scan_roots=scan_roots)
+    try:
+        scan_roots = derive_scope_roots(cfg.vault_path, spec.scope_glob)
+        for source_name in (SETTINGS_SOURCE_DIR_NAME, LEGACY_COMPILED_DIR.name):
+            settings_sources_root = cfg.vault_path / source_name
+            if settings_sources_root.exists():
+                scan_roots = [*scan_roots, settings_sources_root]
+    except FileNotFoundError as exc:
+        # Static scope-prefix directory does not exist under the bound vault
+        # (e.g. an env scope glob naming a folder the vault does not have).
+        # Fail loud (a warning naming the directory) rather than crashing the
+        # tick loop or silently reporting a clean "healthy" tick (#2988).
+        state.scope_status = "missing_prefix"
+        summary["scope_status"] = "missing_prefix"
+        summary["scope_missing_detail"] = str(exc)
+        summary["scope_glob"] = spec.scope_glob
+        _warn_scope_once_per_interval(
+            state,
+            f"WATCHER_SCOPE_MISSING_PREFIX: watcher={spec.name} scope_glob={spec.scope_glob!r} {exc}",
+            now=now,
+            interval=cfg.summary_interval,
+        )
+        return _finalize_spec_tick(cfg, state, summary, tick_start, None, spec.name)
+
+    active_states = states or {spec.name: state}
+    changed_entries, scanned_paths = _collect_changed_entries(
+        cfg,
+        spec,
+        state,
+        summary,
+        scan_roots=scan_roots,
+        states=active_states,
+        handled_settings_sources=handled_settings_sources,
+    )
+    removed_runtime_gating_owner_files = sorted(
+        Path(path)
+        for path in state.files.keys() - set(scanned_paths)
+        if is_runtime_gating_owner_path(Path(path))
+    )
+    pending_runtime_gating_deletions: set[str] = set()
+    if removed_runtime_gating_owner_files:
+        summary["runtime_gating_owner_file_deletions_in_tick"] = len(removed_runtime_gating_owner_files)
+        for rel_path in removed_runtime_gating_owner_files:
+            rel_str = str(rel_path)
+            settings_delta = handle_settings_detected_delta(
+                vault_root=cfg.vault_path,
+                rel_path=rel_path,
+                previous_values=state.last_settings_runtime_values(rel_str),
+                observed_missing=True,
+            )
+            if settings_delta.errors:
+                state.errors += len(settings_delta.errors)
+                summary["settings_write_errors_in_tick"] = int(
+                    summary.get("settings_write_errors_in_tick", 0)
+                ) + len(settings_delta.errors)
+            if settings_delta.receipts:
+                summary["settings_receipts_in_tick"] = int(
+                    summary.get("settings_receipts_in_tick", 0)
+                ) + len(settings_delta.receipts)
+            if settings_delta.errors or settings_delta.deferred:
+                retained_values = settings_delta_state_values(settings_delta)
+                if retained_values is not None:
+                    _sync_settings_local_state(
+                        active_states,
+                        rel_str=rel_str,
+                        values=retained_values,
+                    )
+                pending_runtime_gating_deletions.add(rel_str)
+            else:
+                for active_state in active_states.values():
+                    active_state.files.pop(rel_str, None)
+
+    removed_settings_sources = sorted(
+        Path(path)
+        for path in state.files.keys() - set(scanned_paths)
+        if is_settings_source_path(Path(path))
+    )
+    if removed_settings_sources:
+        summary["settings_source_deletions_in_tick"] = len(
+            removed_settings_sources
+        )
+        if not handled_settings_sources:
+            if handled_settings_sources is not None:
+                handled_settings_sources.add(removed_settings_sources[0])
+            removed_delta = handle_settings_source_delta(
+                rel_path=removed_settings_sources[0],
+                vault_root=cfg.vault_path,
+            )
+            if removed_delta.reloaded:
+                summary["settings_source_reloads_in_tick"] = (
+                    int(summary.get("settings_source_reloads_in_tick", 0)) + 1
+                )
+            if removed_delta.errors:
+                state.errors += len(removed_delta.errors)
+                summary["settings_source_errors_in_tick"] = len(
+                    removed_delta.errors
+                )
+
+    if int(summary.get("scope_matched_files", 0)) == 0:
+        # The scope glob's directory exists, but the tick matched zero
+        # content files — the watcher is running but blind (#2988). Settings
+        # sources may still be scanned/reloaded outside that content scope.
+        state.scope_status = "zero_match"
+        summary["scope_status"] = "zero_match"
+        _warn_scope_once_per_interval(
+            state,
+            f"WATCHER_SCOPE_ZERO_MATCH: watcher={spec.name} scope_glob={spec.scope_glob!r} "
+            f"matched 0 files across scan_roots={[str(root) for root in scan_roots]}",
+            now=now,
+            interval=cfg.summary_interval,
+        )
+    else:
+        state.scope_status = "ok"
+        summary["scope_status"] = "ok"
 
     summary["changed_in_tick"] = len(changed_entries)
     state.changed_detected += len(changed_entries)
@@ -1148,7 +1622,7 @@ def _run_spec_tick(
     elapsed_ms = max(int((time.time() - tick_start) * 1000), 0)
     summary["tick_ms"] = elapsed_ms
     _apply_guardrails_registry(cfg, state, summary)
-    state.prune_files(scanned_paths)
+    state.prune_files([*scanned_paths, *pending_runtime_gating_deletions])
 
     return _finalize_spec_tick(cfg, state, summary, tick_start, scan_roots[0] if scan_roots else None, spec.name)
 
@@ -1160,20 +1634,29 @@ def run_registry_once(config_path: Path) -> dict[str, dict[str, object]]:
         for spec in cfg.specs
     }
     now = time.time()
+    handled_settings_sources: set[Path] = set()
     summaries = {
         spec.name: _run_spec_tick(
             cfg,
             spec,
             states[spec.name],
             now=now,
+            states=states,
             process_panel_notes_inline=True,
+            handled_settings_sources=handled_settings_sources,
         )
         for spec in cfg.specs
     }
+    summaries["briefing"] = _run_briefing_tick(
+        cfg,
+        now=now,
+        cadence=BriefingTickCadence(),
+    )
+    summaries["journal_review"] = _run_journal_review_tick(cfg)
     enqueue_failures_total = sum(state.enqueue_failures_total for state in states.values())
     write_registry_heartbeat(
         path=cfg.heartbeat_path,
-        status="running",
+        status=_overall_watcher_status(states),
         watchers=_build_watchers_payload(cfg.specs, states),
         outbox_path=cfg.outbox_path,
         vault_path=cfg.vault_path,
@@ -1187,23 +1670,50 @@ def run_registry_once(config_path: Path) -> dict[str, dict[str, object]]:
 
 def run_registry_forever(config_path: Path, *, max_ticks: int | None = None) -> None:
     cfg = load_registry_config(config_path)
+    # `watcher run` is the production entrypoint.  Compile its bound vault at
+    # boot just as API and worker do; the registry config is authoritative for
+    # this process and need not depend on VAULT_ROOT being set separately.
+    try:
+        from app.settings.ingestion import ingest_settings
+
+        ingest_settings(
+            reason="registry_watcher_startup",
+            vault_root=cfg.vault_path,
+        )
+    except Exception as exc:  # pragma: no cover - defensive; ingestion degrades
+        logger.warning("Settings ingestion at registry watcher startup failed: %s", exc)
     states = {
         spec.name: WatcherState.load(_state_path(cfg.state_dir, spec.name))
         for spec in cfg.specs
     }
     tick_limit = max_ticks if max_ticks is not None and max_ticks > 0 else None
+    briefing_cadence = BriefingTickCadence()
 
     tick = 0
     while True:
         now = time.time()
+        handled_settings_sources: set[Path] = set()
         summaries = {
-            spec.name: _run_spec_tick(cfg, spec, states[spec.name], now=now)
+            spec.name: _run_spec_tick(
+                cfg,
+                spec,
+                states[spec.name],
+                now=now,
+                states=states,
+                handled_settings_sources=handled_settings_sources,
+            )
             for spec in cfg.specs
         }
+        summaries["briefing"] = _run_briefing_tick(
+            cfg,
+            now=now,
+            cadence=briefing_cadence,
+        )
+        summaries["journal_review"] = _run_journal_review_tick(cfg)
         enqueue_failures_total = sum(state.enqueue_failures_total for state in states.values())
         write_registry_heartbeat(
             path=cfg.heartbeat_path,
-            status="running",
+            status=_overall_watcher_status(states),
             watchers=_build_watchers_payload(cfg.specs, states),
             outbox_path=cfg.outbox_path,
             vault_path=cfg.vault_path,
@@ -1240,8 +1750,79 @@ def run_registry_forever(config_path: Path, *, max_ticks: int | None = None) -> 
         time.sleep(sleep_seconds)
 
 
+def _run_briefing_tick(
+    cfg: RegistryConfig,
+    *,
+    now: float,
+    cadence: BriefingTickCadence,
+) -> dict[str, object]:
+    """Run the sparse Daily Briefing hook once per registry cycle."""
+
+    if not cfg.enable:
+        return {"triggered": False, "reason": "watcher_disabled"}
+    if cfg.stop_file.exists():
+        return {"triggered": False, "reason": "watcher_paused"}
+    if not cadence.claim_if_due(now=now):
+        return {"triggered": False, "reason": "cadence_not_due"}
+    try:
+        context = VaultManager().validate_vault(cfg.vault_path)
+        result = scheduled_briefing_tick(
+            vault_context=context,
+            now=datetime.fromtimestamp(now, tz=timezone.utc),
+        )
+        return {
+            "triggered": result.triggered,
+            "reason": result.reason,
+            "date": result.briefing_date.isoformat(),
+        }
+    except Exception as exc:
+        logger.exception("daily briefing scheduled tick failed")
+        return {"triggered": False, "reason": "generation_failed", "error": str(exc)}
+
+
+def _run_journal_review_tick(cfg: RegistryConfig) -> dict[str, object]:
+    """Advance durable checked journal intent on every production watcher cycle."""
+
+    if not cfg.enable:
+        return {"scanned": 0, "reason": "watcher_disabled"}
+    if cfg.stop_file.exists():
+        return {"scanned": 0, "reason": "watcher_paused"}
+    try:
+        context = VaultManager().validate_vault(cfg.vault_path)
+        if context.status != "selected" or not context.active_vault_path:
+            return {"scanned": 0, "reason": "vault_not_selected"}
+        override = os.getenv("JOURNAL_REVIEW_OUTBOX_PATH", "").strip()
+        receipt_path = (
+            Path(override).expanduser()
+            if override
+            else cfg.state_dir / "journal-review-outbox.jsonl"
+        )
+        result = process_journal_reviews_tick(
+            vault_context=context,
+            outbox_path=receipt_path,
+        )
+        return {
+            "scanned": len(result.scanned_dates),
+            "materialized": result.materialized,
+            "pending": result.pending,
+            "reason": "processed",
+        }
+    except Exception as exc:
+        # The checked candidate remains the pending authority. Surface the
+        # failure and let the next production watcher cycle retry it.
+        logger.exception("journal review production tick failed")
+        return {
+            "scanned": 0,
+            "materialized": 0,
+            "pending": 1,
+            "reason": "processing_failed",
+            "error": str(exc),
+        }
+
+
 __all__ = [
     "WatcherSpec",
+    "BriefingTickCadence",
     "RegistryConfig",
     "load_registry_config",
     "run_registry_once",

@@ -31,6 +31,43 @@ Generated BuilderOps projections are review views, not authority. `docs/DOCS_IND
 stable document role/routing authority, and `docs/ROADMAP.md` remains the strategic sequencing
 authority. Do not rewrite either file solely to capture high-churn operational state.
 
+## BuilderOps projection regeneration — store selection and fail-loud rule
+
+`generate-projections` is a BuilderOps **Vault record** store operation (LearningSignal/worklog/
+promotion/receipt vault artifacts exported to markdown) — a separate system from the newer
+BuilderOps **control plane** client (`scripts/builderops_api_client.sh`,
+`docs/BUILDEROPS_CONTROL_PLANE/API_ONLY_CLIENT_CUTOVER.md`), which covers task/lease/attempt/
+promotion/receipt coordination authority for the build process and has no `generate-projections`
+equivalent. Stay on `scripts/builderops_cli.sh` for this operation.
+
+When this audit runs a `generate-projections` command to regenerate checked-in projections under
+`docs/generated/builderops/`, it **must** select the intended BuilderOps store explicitly before
+writing. The default store (`runtime/builderops/builderops.sqlite3`) is gitignored, machine-local,
+and not shared across devices or worktrees; regenerating from a partial or wrong store will silently
+drop records.
+
+**Required:** set `BUILDEROPS_DB_PATH`, `BUILDEROPS_STATE_DIR`, or `--db-path` to the canonical
+store before invoking `generate-projections`. Use the wrapper:
+
+```bash
+BUILDEROPS_DB_PATH=/path/to/intended/builderops.sqlite3 \
+  scripts/builderops_cli.sh builderops generate-projections \
+  --output-dir docs/generated/builderops
+```
+
+**Fail-loud requirement:** if the selected store has fewer records than the existing checked-in
+projection, the generator's count-based shrink guard (`_guard_against_incomplete_projection_store`
+in `app/builderops/projections.py`) fails before writing. The guard compares record *counts*, not
+record IDs — a wrong store with an equal or greater count can still overwrite the projection while
+dropping specific record IDs, so selecting the intended store explicitly (above) is the primary
+safeguard, not the count guard. Do not suppress the failure or work around it by hand-editing the
+generated files; fix the store selection instead.
+
+A regen diff is expected — the backing store is non-reproducible over time. Treat missing records
+in the regenerated output as a store-selection signal, not data loss. See
+`docs/builderops/BUILDEROPS_VAULT_PROJECTIONS.md :: Non-Authoritative and Non-Reproducible` and
+`docs/builderops/BUILDEROPS_VAULT_STORE.md :: Store Location`.
+
 ## First context to load
 
 - Read `AGENTS.md` first.
@@ -46,7 +83,7 @@ Treat temporal drift as a mismatch between a document's current claims and one o
 
 - shipped code
 - runtime/operator surfaces
-- open Issues / Project state / merged PRs
+- open Issues / merged PRs / optional Project projection when relevant
 - other owning SoT docs
 - elapsed time since the last explicit verification
 
@@ -105,4 +142,4 @@ When updating, also report:
 
 ## Capturing learning
 
-**Capturing learning:** if during this work you notice a divergence from plan — you did something you did not expect to do, or discovered an earlier artifact was wrong — route it through `capture-learning`, which owns the invocation timing: invoke immediately only when the divergence needs upstream repair now; otherwise note the signal for `learning-retrospective`. Create a BuilderOps `LearningSignal`; use `docs/learning-log.md` only as an explicit compatibility fallback. Only log if you can name an upstream artifact that could absorb the fix.
+On a plan divergence (you did something unexpected, or discovered an earlier artifact was wrong), route it through `capture-learning` — it owns the invocation timing and the "name an upstream artifact or don't log" gate.

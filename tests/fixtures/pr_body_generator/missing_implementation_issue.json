@@ -1,0 +1,20 @@
+{
+  "lane": "implementation",
+  "summary": [
+    "ship an implementation change"
+  ],
+  "sbs_impact": {
+    "primary_subsystem": "Builder System",
+    "secondary_subsystems": "none",
+    "write_class": "implementation",
+    "persistence_impact": "none",
+    "derived_rebuildable_impact": "none",
+    "new_or_changed_contract": "none",
+    "owner_doc_impact": "none",
+    "transition_debt_impact": "none",
+    "boundary_risk": "low"
+  },
+  "owner_doc_resolution": "none",
+  "builderops_records": "none",
+  "builderops_reason": "implementation fixture"
+}

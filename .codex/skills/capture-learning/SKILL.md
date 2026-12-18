@@ -8,8 +8,23 @@ description: "Create one BuilderOps LearningSignal when a concrete divergence is
 Maintenance-path repair skill. Creates one BuilderOps `LearningSignal` record when a plan
 divergence is concrete enough to name an upstream artifact now.
 
+This is a Builder System workflow. A `LearningSignal` records builder-learning input; it is not
+runtime/user memory, a Human Knowledge Artifact, or Product MEM/HKA authority. Promotion into
+Product/Runtime truth requires the explicit Product System authority path named by
+`docs/architecture/SBS_OPERATING_MODEL.md`.
+
 `docs/learning-log.md` is historical/compatibility material after #1506. Do not treat it as the
 primary operational learning store.
+
+## Cross-repository capture
+
+Learning from constituent-repository work uses the same BuilderOps `LearningSignal` path. Set
+`REPO` to the repository that produced the observation and qualify GitHub provenance as
+`github_issue:${REPO}#<issue>`; qualify a repo-local upstream artifact as
+`repo_doc:${REPO}:<path>`. The source ref preserves origin only: it neither moves GitHub tracking
+to the hub nor transfers repo authority. The BuilderOps store accepts these repository-qualified
+references as provenance under `docs/builderops/BUILDEROPS_VAULT_STORE.md :: Repository-qualified
+learning provenance`.
 
 ## When to invoke
 
@@ -31,7 +46,8 @@ All three are required:
 2. **Upstream artifact** — the named artifact that could absorb the fix. Examples:
    - `AGENTS.md §Governance lane`
    - `.codex/skills/issue-to-code/SKILL.md`
-   - `docs/templates/ task-contract template`
+   - `.codex/skills/_shared/ISSUE_CONTRACT.md` (task-contract sections)
+   - `docs/architecture/SBS_OPERATING_MODEL.md :: Builder System Artifact And Workflow Map`
    - `"unknown — flag for retro"` (last resort only)
 3. **Source** — which skill or moment noticed it (e.g. `issue-to-code`, `verification-and-closure`, `human`)
 
@@ -40,7 +56,7 @@ All three are required:
 Create one `LearningSignal` through the BuilderOps CLI. Use `signal_type=workflow_divergence`
 unless a more specific workflow signal type is clearly better.
 
-Suggested command shape:
+Suggested command shape (`<agent-id>` is the invoking agent, e.g. `codex`, `claude`):
 
 ```bash
 python -m app.cli builderops create-learning-signal \
@@ -50,9 +66,9 @@ Source: <skill name or human>
 Diverged: <one sentence>
 Upstream artifact: <path or section>" \
   --signal-type workflow_divergence \
-  --source-ref "github_issue:#<issue>" \
-  --source-ref "repo_doc:<upstream-artifact-path>" \
-  --created-by codex \
+  --source-ref "github_issue:${REPO}#<issue>" \
+  --source-ref "repo_doc:${REPO}:<upstream-artifact-path>" \
+  --created-by "<agent-id>" \
   --idempotency-key "learning:<YYYY-MM-DD>:<issue-or-context>:<short-slug>" \
   --json
 ```

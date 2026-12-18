@@ -8,6 +8,14 @@ Reading note:
 - not the full target-state architecture,
 - and not a claim that the current compose/runtime wiring is the permanent system decomposition.
 
+## New-host boundary (verified 2026-08-22)
+
+This runbook's `make` and Compose commands operate the local fallback runtime. They do not deploy or
+verify the new Linux/Tailscale hosts. The Mac mini is reserved for Ollama/model serving only. Do not
+use the old Mac mini `pkm-*` containers, or a local Compose health check, as evidence for promotion to
+the new `ygg-dev`, `ygg-test`, or `ygg-prod` runtime. Promotion requires the exact-host deployment
+handoff and a durable test verification receipt.
+
 ## Concept map: startup vs verification vs promotion vs rollback
 
 These are four separate operations with different goals, risks, and rollback surfaces. Do not conflate them.
@@ -30,29 +38,38 @@ The repo provides several startup commands. Choose based on the channel and requ
 | --- | --- | --- | --- | --- | --- | --- |
 | `make dev-start-full` | dev | `docker-compose.yaml:docker-compose.dev.yml` | `pkm-dev` | `dev` | From `.env.dev.local` | **Canonical dev startup.** Loads `.env.dev.local` for vault defaults; no inline path needed. |
 | `make dev-up` | dev | `docker-compose.yaml:docker-compose.dev.yml` | `pkm-dev` | `dev` | No | Bring up dev containers only (no health-gate wait). Not a substitute for `dev-start-full`. |
-| `make prod-start-full VAULT_ROOT=<path>` | prod (`stable`) | `docker-compose.yaml:docker-compose.prod.yml` | `pkm-prod` | `prod` | Yes | **Canonical prod startup.** All four bindings explicit. |
+| `make prod-start-full` | prod (`stable`) | `docker-compose.yaml:docker-compose.prod.yml` | `pkm-prod` | `prod` | From `.env.prod.local` | **Canonical prod startup.** Loads the configured Midgård prod vault default; no inline path needed. |
 | `make prod-up` | prod | `docker-compose.yaml:docker-compose.prod.yml` | `pkm-prod` | `prod` | No | Bring up prod containers only (no health-gate wait). Not a substitute for `prod-start-full`. |
-| `make test-start-full VAULT_ROOT=<path>` | test | `docker-compose.yaml:docker-compose.test.yml` | `pkm-test` | `test` | Yes | **Canonical test startup.** All four bindings explicit. Use for staged promotion verification (see `promote-to-test` skill). |
+| `make test-start-full VAULT_ROOT=<path>` | test | `docker-compose.yaml:docker-compose.test.yml` | `pkm-test` | `test` | Yes (by design) | **Canonical promotion-verification test startup.** All four bindings explicit; the explicit `VAULT_ROOT` is a deliberate guard so staged promotion never verifies against the wrong/absent vault (see `promote-to-test` skill). For *local* resettable test iteration use `make start-test-system` instead (no-vault-idle-capable). |
 | `make test-up` | test | `docker-compose.yaml:docker-compose.test.yml` | `pkm-test` | `test` | Uses `TEST_VAULT_ROOT` | Bring up test containers only (no health-gate wait). Not a substitute for `test-start-full`. |
-| `make start` | dev/test | `docker-compose.yaml` (base) | (default) | inherited | Yes (or set `ALLOW_LEGACY_VAULT=1`) | Generic local startup for dev/test iteration. `scripts/start_full_system.sh` exits if `VAULT_ROOT` is unset. |
+| `make start` | dev/test | `docker-compose.yaml` (base) | (default) | inherited | No — idles if unset | Generic local startup for dev/test iteration. As of #2005, `scripts/start_full_system.sh` boots a **no-vault idle posture** when `VAULT_ROOT` is unset (the watcher idles, the API serves the picker state) instead of exiting. A *set-but-missing* `VAULT_ROOT` still fails loud. |
 | `make alpha-up VAULT_ROOT=<path>` | **Legacy.** Equivalent to the old prod startup before explicit env binding existed. Runs `scripts/start_full_system.sh` without explicit compose file, project name, or `PKM_ENVIRONMENT`. | — | — | — | Yes | **Do not use for new prod startups.** Use `make prod-start-full` instead. |
-| `scripts/start_full_system.sh` | Varies | Inherits caller env | Inherits caller env | Inherits caller env | Caller-supplied | Core startup script invoked by `make` targets above. Do not call directly unless you have set all four bindings explicitly. |
+| `scripts/start_full_system.sh` | Varies | Inherits caller env | Inherits caller env | Inherits caller env | Caller-supplied | Core generic startup script. Do not call directly for prod; use `make prod-start-full` so the Midgård preflight runs before the generic no-vault-capable path. |
 
-**Rule:** for a dev startup, use `make dev-start-full` (vault defaults from `.env.dev.local`). For a prod startup, use `make prod-start-full VAULT_ROOT=<path>`. For a test-channel startup, use `make test-start-full VAULT_ROOT=<path>`. These targets enforce all four explicit bindings and run the health-gate wait. `make alpha-up` and bare `scripts/start_full_system.sh` calls lack one or more of these guarantees.
+**Rule:** for a dev startup, use `make dev-start-full` (vault defaults from `.env.dev.local`). For a prod startup, use `make prod-start-full` (vault defaults from `.env.prod.local`). For a test-channel startup, use `make test-start-full VAULT_ROOT=<path>`. These targets enforce channel identity and run the health-gate wait. `make alpha-up` and bare `scripts/start_full_system.sh` calls lack one or more of these guarantees.
+
+`make dev-start-full` and `make prod-start-full` also run the BuilderOps/dispatcher startup
+bootstrap before Compose services start. That bootstrap is operational coordination only: it can
+initialize local dispatcher/BuilderOps SQLite state and optionally pull the GitHub issue queue when
+`gh` is available, but GitHub sync degradation does not fail runtime startup and does not make
+dispatcher state authoritative over Issues, PRs, or CI.
+
+**Companion UI launchers and no-vault idle boot.** The `make dev-ui` / `make test-ui` / `make prod-ui` Companion UI launchers (shared `scripts/lib/companion_ui_startup.sh`) also honor no-vault idle boot (#2005): with no vault configured they start the channel and serve the in-app vault picker instead of refusing. When a vault *is* configured, a basename that does not match the channel's expected vault is **fatal on prod** — `make prod-ui` refuses to boot against a non-Midgård vault, because its write-capable worker would bind and write the operator's real vault — and **advisory (warn-only) on dev/test**, whose scratch vaults defer to the in-app selection (`VAULT_ROOT` is only the initial default). `make prod-ui-doctor` reports the same prod mismatch as a failure.
 
 ## Prod startup (canonical)
 
 For the production runtime (`stable` channel against the real vault), use the `prod-start-full` target.
 This uses the prod compose overlay, the `pkm-prod` project namespace, explicit `prod` environment, and an
-operator-supplied `VAULT_ROOT`. Do not guess or substitute a dev/test vault path.
+operator-configured Midgård vault root from `.env.prod.local`. The `scripts/prod/start_midgard_stack.sh`
+preflight fails before the generic no-vault-capable startup script if the configured vault is missing,
+empty, or not Midgård. Do not guess or substitute a dev/test vault path.
 
 ```bash
-export VAULT_ROOT="/absolute/path/to/your/real/vault"
 make prod-start-full
 ```
 
 - API is exposed on host port **18000**.
-- `VAULT_ROOT` must be set to the real operator vault path by the operator before startup.
+- `.env.prod.local` must set `VAULT_ROOT` to the real Midgård vault path once per machine.
 - The prod runtime root is the repo checkout directory (e.g., `/path/to/repo`), not a sub-directory. Ensure the correct worktree is used.
 
 For LLM configuration when using a local Ollama endpoint via the OpenAI-compatible API (provider=`openai`):
@@ -86,7 +103,7 @@ EOF
   spaces in values correctly.
 - `.env.dev.local` is gitignored and must not be committed. It contains machine-specific absolute paths.
 - The file format is Docker Compose env-file format (`KEY=VALUE`), not a shell script.
-- Default dev vault: Niflheim. Default prod/stable vault: Midgård (operator-configured). Bifröst/test
+- Default dev vault: Niflheim. Default prod/stable vault: Midgård via `.env.prod.local`. Bifröst/test
   mapping is not a confirmed default; do not encode it without explicit operator confirmation.
 
 ### Dev startup after every reboot
@@ -216,6 +233,23 @@ A startup is complete and healthy when:
 
 Check the receipt before enabling watcher auto-exec or accepting traffic.
 
+In normal dev startup, a required embedding index rebuild can be deferred when the API, DB, watcher,
+and worker services are otherwise healthy. In that case `make dev-start-full` may complete with
+`index rebuild: required`; run `AUTO_BOOTSTRAP=1 make dev-start-full` or the printed index rebuild
+command to repair the derived index. Strict verification mode still fails until the rebuild is
+completed.
+
+Watcher startup readiness is gated by the watcher heartbeat file for the selected channel
+(`/app/tmp-test/watcher_heartbeat.json` for `pkm-test`, `/app/tmp/watcher_heartbeat.json` otherwise).
+The wrapper waits up to `WATCHER_HEARTBEAT_TIMEOUT` seconds and treats a heartbeat observed on the
+timeout boundary as ready, so slow first startup can pass when the watcher did become healthy within
+the configured window. Increase `WATCHER_HEARTBEAT_TIMEOUT` for cold image rebuilds or slow first
+watcher bootstraps; do not use it to mask a watcher that never writes a heartbeat.
+
+If no heartbeat is written within the timeout, startup still fails loud with
+`watcher_heartbeat_timeout`, writes `tmp/startup_status.json`, and captures compose/service
+diagnostics under `tmp/startup-logs/` before exiting.
+
 ## Command-first startup (dev/test)
 1. From repo root, run:
 ```
@@ -258,7 +292,7 @@ Architectural reading note:
 - while the higher-level architecture still distinguishes interaction, cognition, execution, memory, and governance above these startup mechanics.
 
 Deprecated:
-- `scripts/run_alpha_stack.sh` and `scripts/run_alpha_live.sh` are legacy helpers. Use `make prod-start-full VAULT_ROOT=<path>` (prod) or `make start` (dev/test) instead.
+- `scripts/run_alpha_stack.sh` and `scripts/run_alpha_live.sh` are legacy helpers. Use `make prod-start-full` (prod) or `make start` (dev/test) instead.
 - `make alpha-up` is a legacy alias for the old prod startup without explicit env binding. Prefer `make prod-start-full`.
 
 ## Watcher registry (multi-spec)
@@ -311,4 +345,4 @@ export KNOWLEDGE_ALLOW_FALLBACK=0
 - If `/api/health` fails:
   - check heartbeat files in `/app/tmp`
   - `docker logs --tail 200 workspace-api-1|workspace-worker-1|workspace-watcher-1`
-  - rerun `make prod-start-full VAULT_ROOT=<path>` (prod) or `make start` (dev/test) after fixing config/env.
+  - rerun `make prod-start-full` (prod) or `make start` (dev/test) after fixing config/env.

@@ -4,7 +4,8 @@ Covers:
 - vault_identity field present in runtime response
 - vault_name derived from last path component of VAULT_ROOT
 - channel read from PKM_ENVIRONMENT, CHANNEL, PKM_CHANNEL (in that order)
-- provenance="env" when VAULT_ROOT is set and used, "default" when absent
+- provenance="env" when VAULT_ROOT is set and used; no-vault (unset, none
+  selected) routes to the vault picker instead of a ./vault default (#2184)
 - provenance="fallback" when VAULT_ROOT is invalid and runtime falls back
 - vault paths containing spaces (iCloud Mobile Documents)
 """
@@ -16,8 +17,12 @@ import pytest
 from fastapi.testclient import TestClient
 
 import app.api.routes.canvas as canvas_module
+import app.api.routes.companion as companion_module
 import app.panel.confirmation as confirm_module
 from app.api.app import app
+from app.vault.app_local import AppLocalSettingsStore
+from app.vault.manager import VaultManager
+from tests.api._vault_test_helpers import bind_selected_vault
 
 
 @pytest.fixture(autouse=True)
@@ -57,9 +62,20 @@ def _workspace(client: TestClient, note_path: str = "notes/note.md"):
     return client.get("/api/companion/workspace", params={"note_path": note_path})
 
 
+def _bind_no_vault_manager(monkeypatch: pytest.MonkeyPatch, store_dir: Path) -> VaultManager:
+    app_local_path = store_dir / ".app-local.md"
+    monkeypatch.setenv("DESIGN_HANDOFF_APP_LOCAL_SETTINGS", str(app_local_path))
+    mgr = VaultManager(app_local_store=AppLocalSettingsStore(app_local_path))
+    monkeypatch.setattr(companion_module, "get_vault_manager", lambda: mgr)
+    if hasattr(mgr, companion_module._LAST_ACTIVE_LOAD_ATTEMPTED_ATTR):
+        delattr(mgr, companion_module._LAST_ACTIVE_LOAD_ATTEMPTED_ATTR)
+    return mgr
+
+
 def test_vault_identity_present_in_runtime(
     client: TestClient, vault_note: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    bind_selected_vault(monkeypatch, vault_note.parent.parent)
     monkeypatch.setenv("PKM_ENVIRONMENT", "dev")
     resp = _workspace(client)
     assert resp.status_code == 200
@@ -70,6 +86,7 @@ def test_vault_identity_present_in_runtime(
 def test_vault_name_derived_from_vault_root_basename(
     client: TestClient, vault_note: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    bind_selected_vault(monkeypatch, tmp_path)
     monkeypatch.delenv("PKM_ENVIRONMENT", raising=False)
     # tmp_path basename is used as vault_name
     resp = _workspace(client)
@@ -78,9 +95,29 @@ def test_vault_name_derived_from_vault_root_basename(
     assert identity["vault_name"] == tmp_path.name
 
 
+def test_vault_name_prefers_host_root_over_container_path(
+    client: TestClient, vault_note: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """In the container VAULT_ROOT is /app/vault; the real operator vault name
+    comes from VAULT_HOST_ROOT (issue #2141), so a correctly-mounted Niflheim
+    must not be mislabeled "vault"."""
+    bind_selected_vault(monkeypatch, vault_note.parent.parent)
+    monkeypatch.delenv("PKM_ENVIRONMENT", raising=False)
+    monkeypatch.setenv(
+        "VAULT_HOST_ROOT",
+        "/Users/op/Library/Mobile Documents/iCloud~md~obsidian/Documents/Niflheim",
+    )
+    resp = _workspace(client)
+    assert resp.status_code == 200
+    identity = resp.json()["runtime"]["vault_identity"]
+    assert identity["vault_name"] == "Niflheim"
+    assert identity["provenance"] == "host_root"
+
+
 def test_vault_channel_from_pkm_environment(
     client: TestClient, vault_note: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    bind_selected_vault(monkeypatch, vault_note.parent.parent)
     monkeypatch.setenv("PKM_ENVIRONMENT", "dev")
     monkeypatch.delenv("CHANNEL", raising=False)
     monkeypatch.delenv("PKM_CHANNEL", raising=False)
@@ -92,6 +129,7 @@ def test_vault_channel_from_pkm_environment(
 def test_vault_channel_from_channel_env(
     client: TestClient, vault_note: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    bind_selected_vault(monkeypatch, vault_note.parent.parent)
     monkeypatch.delenv("PKM_ENVIRONMENT", raising=False)
     monkeypatch.setenv("CHANNEL", "dev")
     monkeypatch.delenv("PKM_CHANNEL", raising=False)
@@ -103,6 +141,7 @@ def test_vault_channel_from_channel_env(
 def test_vault_channel_from_pkm_channel_env(
     client: TestClient, vault_note: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    bind_selected_vault(monkeypatch, vault_note.parent.parent)
     monkeypatch.delenv("PKM_ENVIRONMENT", raising=False)
     monkeypatch.delenv("CHANNEL", raising=False)
     monkeypatch.setenv("PKM_CHANNEL", "test")
@@ -114,17 +153,23 @@ def test_vault_channel_from_pkm_channel_env(
 def test_vault_provenance_env_when_vault_root_set(
     client: TestClient, vault_note: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    bind_selected_vault(monkeypatch, vault_note.parent.parent)
     resp = _workspace(client)
     assert resp.status_code == 200
     identity = resp.json()["runtime"]["vault_identity"]
     assert identity["provenance"] == "env"
 
 
-def test_vault_provenance_default_when_vault_root_absent(
+def test_no_vault_root_routes_to_picker_not_default_vault(
     client: TestClient, vault_note: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # No vault selected and VAULT_ROOT unset must route the human into the vault
+    # picker (#2184 / no-vault idle-boot invariant) instead of silently
+    # defaulting to a CWD-relative ./vault. A ./vault on disk must NOT be picked
+    # up implicitly.
     monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("VAULT_ROOT", raising=False)
+    _bind_no_vault_manager(monkeypatch, tmp_path)
     default_vault = Path("vault").resolve()
     default_note = default_vault / "notes" / "note.md"
     default_note.parent.mkdir(parents=True, exist_ok=True)
@@ -134,8 +179,12 @@ def test_vault_provenance_default_when_vault_root_absent(
     )
     resp = _workspace(client)
     assert resp.status_code == 200
-    identity = resp.json()["runtime"]["vault_identity"]
-    assert identity["provenance"] == "default"
+    data = resp.json()
+    assert data["state"] == "vault_selection_required"
+    assert data["reason"] == "no_vault_bound"
+    assert data["configured_vault_root"] is None
+    # Must not have masqueraded the CWD ./vault as a selected/default vault.
+    assert "runtime" not in data
 
 
 def test_vault_root_invalid_returns_selection_required_state(
@@ -144,6 +193,7 @@ def test_vault_root_invalid_returns_selection_required_state(
     monkeypatch.chdir(tmp_path)
     missing_vault = tmp_path / "missing-vault"
     monkeypatch.setenv("VAULT_ROOT", str(missing_vault))
+    _bind_no_vault_manager(monkeypatch, tmp_path)
     resp = _workspace(client)
     assert resp.status_code == 200
     data = resp.json()
@@ -173,6 +223,7 @@ def test_mounted_vault_reports_truthful_identity(
     client: TestClient, vault_note: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # A configured vault name is authoritative: provenance="settings", real name.
+    bind_selected_vault(monkeypatch, vault_note.parent.parent)
     _configure_runtime_vault(monkeypatch, tmp_path, "Niflheim")
     resp = _workspace(client)
     assert resp.status_code == 200
@@ -195,6 +246,7 @@ def test_configured_vault_name_does_not_allow_missing_vault_root_fallback(
     )
     missing_vault = tmp_path / "host-only" / "Niflheim"
     monkeypatch.setenv("VAULT_ROOT", str(missing_vault))
+    _bind_no_vault_manager(monkeypatch, tmp_path)
     _configure_runtime_vault(monkeypatch, tmp_path, "Niflheim")
     resp = _workspace(client, note_path="notes/note.md")
     assert resp.status_code == 200
@@ -209,6 +261,7 @@ def test_configured_vault_name_hot_reloads_without_restart(
 ) -> None:
     from app.settings import runtime as settings_runtime
 
+    bind_selected_vault(monkeypatch, vault_note.parent.parent)
     runtime_dir = _configure_runtime_vault(monkeypatch, tmp_path, "Niflheim")
     assert (
         _workspace(client).json()["runtime"]["vault_identity"]["vault_name"]
@@ -236,7 +289,7 @@ def test_vault_name_safe_for_path_with_spaces(
         "---\nuuid: nifl-uuid-1\n---\n\n# Note\n\nBody.\n",
         encoding="utf-8",
     )
-    monkeypatch.setenv("VAULT_ROOT", str(vault_dir))
+    bind_selected_vault(monkeypatch, vault_dir)
     monkeypatch.setenv("PKM_ENVIRONMENT", "dev")
     monkeypatch.delenv("CANVAS_ENABLED", raising=False)
     resp = _workspace(client)

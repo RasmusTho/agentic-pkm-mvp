@@ -1,4 +1,4 @@
-State: Active specification directory (forward line; not shipped reality). Parent feature issue #1959; child issues filed on GitHub, which is the authoritative backlog.
+State: Delivered capability specification directory. Parent validation hub #1959 closed as completed on 2026-06-15 after child slices #1970-#1972 delivered; GitHub remains the authoritative backlog and validation record.
 Doc role: Capability specification
 Authority: Specifies the runtime activation of guarded memory recall. Semantic authority for memory remains in `docs/CONCEPTS/AGENT_MEMORY_AND_KNOWLEDGE_CONTRACT.md`; the durable-memory model/boundary remains in `docs/DURABLE_MEMORY_AND_RECALL/` and `docs/AGENT_MEMORY/`; current runtime posture remains in `docs/STATUS.md`.
 
@@ -8,11 +8,13 @@ Authority: Specifies the runtime activation of guarded memory recall. Semantic a
 
 The closed `docs/DURABLE_MEMORY_AND_RECALL/` capability shipped the memory model, durable review
 decisions, governed materialization, the authority guard, recall explanation, and
-`app/agent_memory/recall_activation.py::activate_guarded_recall` — and explicitly recorded that those
-last pieces have **zero production call sites** ("dormant by design, not by defect"): no path recalls
-promoted memory into reasoning. This capability closes exactly that gap.
+`app/agent_memory/recall_activation.py::activate_guarded_recall`. At that point those last pieces
+had **zero production call sites** ("dormant by design, not by defect"): no path recalled promoted
+memory into reasoning. This capability closed exactly that gap: `app/agents/ask/graph.py` now calls
+`activate_guarded_recall` from the ASK graph, so guarded recall has a live production call site and
+is no longer dormant.
 
-In scope:
+Historical scope (delivered):
 
 - a **retrieval** step that selects the *relevant* promoted memories for a query (not "all promoted
   memory"); scarcity matters — recall must be selective;
@@ -48,6 +50,6 @@ depends on slice 1; slice 3 depends on slice 2 **and** an owner decision on the 
 ## Relationship to GitHub issues
 
 Parent feature/validation hub: **#1959** (was the original "invoke guarded recall" issue, reshaped
-here after a pre-implementation scoping finding). Each child posts a validation receipt to #1959; the
-final child (`SURFACE_RECALL_IN_ANSWER`) carries the parent-closure + owner-doc promotion handoff.
-Part of the v6.1 delivery hub #1956.
+here after a pre-implementation scoping finding). Each child posted a validation receipt to #1959; the
+final child (`SURFACE_RECALL_IN_ANSWER`) carried the parent-closure + owner-doc promotion handoff, and
+the hub closed as completed on 2026-06-15. Part of the v6.1 delivery hub #1956.

@@ -12,7 +12,7 @@ Last verified against: docs/COGNITIVE_PROSTHESIS_CHARTER.md, docs/HUMAN-FLOWS.md
 
 ## Purpose
 
-Define Companion UI as the human-facing product shell for Yggdrasil's cognitive prosthesis
+Define Companion UI as the human-facing product shell for Mimer's cognitive prosthesis
 functions.
 
 Companion UI is not a fourth interaction authority surface. It hosts and coordinates the
@@ -126,7 +126,19 @@ Current shipped runtime truth is owned by:
   inspect, dismiss, snooze, or pin when those actions are explicitly scoped. No alert, badge,
   notification inbox, focus stealing, or persistent monitoring stream is implied by this mode.
 - Current-state caveat: minimal resurfacing runtime seams exist; full product-surface suggestion
-  orchestration remains target-state.
+  orchestration remains target-state. The read-only card surface carries the "scarce glance, not a
+  feed" treatment (Claude-Design pass): scarce bordered cards capped to a server-declared scarce
+  count, pinned cards sorted to the top with a cool "pinned" tag, provenance-first why-now, a single
+  cool relation glyph, source pointer, receded disabled actions, a settled-green "at rest" empty
+  that is unmistakable from the amber "can't say" degraded state, and a withheld line that signals
+  "more was held below the line" without any count or badge. The resurfacing runtime declares
+  `scarce_count` and `more_held_back` and tags each candidate with a read-only `pinned` flag (always
+  false until pin persistence lands). With today's ≤3-signal evaluator the surfaced set never exceeds
+  the scarce count, so `more_held_back` stays false in practice and the withheld line and scarce cap
+  remain dormant until a richer relevance source surfaces more candidates than the cap; likewise the
+  pinned sort/tag does not fire while `pinned` is always false. The dismiss/snooze/pin actions remain
+  disabled pending persistence, and the underlying suggestion/ranking orchestration is still
+  target-state.
 
 ### 4) Act
 
@@ -224,6 +236,40 @@ Authority comes from:
 - write guards;
 - explicit human decisions;
 - owner docs.
+
+## Runtime control actions
+
+The UI transports human intent into the system across multiple interaction origins (UI, CLI, file
+edit, and future MCP/API). The authoritative register for which control actions the UI may initiate
+and how they route is maintained in `companion-ui/docs/UI_RUNTIME_BOUNDARIES.md :: Control-action
+register` and in
+`docs/INTERACTION_SURFACES_AND_AUTHORITY/DEFINE_RUNTIME_CONTROL_ACTION_BOUNDARY.md`.
+
+The canonical two-tier classification:
+
+1. **Vault binding (pre-init)** — vault select / init / reload. Routes through app-local / WSP
+   binding, not vault-scoped governance. The vault is not yet initialized, so this is the human's
+   only surface.
+
+2. **Runtime gating (post-init)** — `enableVaultWatcher` / `enableAutoIndexing`, plus
+   `youtubeSync.enabled` / `youtubeSync.runnerEnabled` (YSS-01, #3916). These are
+   authority-bearing: the first pair reconfigures whether the watcher/indexing runtime runs; the
+   second pair gates the YouTube Source Sync capability/runner. Writes route
+   through the single server-side governed seam: WriteGuard health-gate + actor-tagged
+   `SettingsWriteReceipt` (who / surface / when). No human/agent approval loop — a human may
+   already flip these via a direct hand-edit of the owning settings file (the file-originated door),
+   and the watcher routes that delta through the same gate before runtime acceptance. Receipts are
+   wired for the API door and watcher file-originated door (`surface='file'`); the CLI (`app.cli
+   vault`, init/preflight only) is NOT yet wired. The full register (setting key / effect /
+   authority class / seam) lives in
+   `companion-ui/docs/UI_RUNTIME_BOUNDARIES.md :: Control-action register`.
+
+3. **External-boundary enable** — TTS provider enable. EBF applies; not re-decided here
+   (`#2086`/`#1699`).
+
+The UI is the **transport** of human intent; it is not itself the authority. The server classifies
+the write and applies the deterministic governance gate. The UI never re-derives authority from the
+response.
 
 ## Safe Onboarding Path
 

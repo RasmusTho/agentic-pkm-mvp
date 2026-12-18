@@ -3,14 +3,13 @@ from app.events.types import (
     PROMOTION_PROJECT_SKIP,
 )
 
-import os
 import uuid
 from datetime import datetime, timezone
 
-from app.agents.projector.agent import run as project_run
-from app.objects import ObjectStore, DomainObject
+import pytest
 
-os.environ.setdefault("DATABASE_URL", "postgresql+psycopg://app:app@127.0.0.1:15432/app")
+from app.agents.projector.agent import _record_membership_db, run as project_run
+from app.objects import ObjectStore, DomainObject
 
 
 def _create_object() -> str:
@@ -39,3 +38,12 @@ def test_projector_returns_structure() -> None:
         assert result.get("object_id")
         assert "set_name" in result
         assert "promote" in result
+
+
+def test_projector_memory_backend_does_not_open_membership_database(monkeypatch) -> None:
+    monkeypatch.setenv("STORE_BACKEND", "memory")
+    monkeypatch.setattr(
+        "app.agents.projector.agent.save_membership",
+        lambda *_args, **_kwargs: pytest.fail("memory backend opened membership database"),
+    )
+    _record_membership_db("object", "published", "trace")

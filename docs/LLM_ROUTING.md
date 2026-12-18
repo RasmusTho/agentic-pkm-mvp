@@ -15,7 +15,8 @@ Related docs:
 
 ## Concepts
 
-- **Router**: Deterministic route selector. Produces `LLMRoute {provider, model, mode, reason, degraded}`
+- **Router**: Deterministic route selector. Produces
+  `LLMRoute {provider, model, mode, reason, degraded, embedding_identity}`
   from `LLMTaskIntent`. It is deterministic and settings-aware.
 - **Fabric**: Runtime entrypoint that binds a route to an actual client. It exposes:
   - `get_chat_client(LLMTaskIntent)` → `ChatClient` with `.chat(...)`
@@ -41,21 +42,44 @@ Routing is intentionally deterministic and single-source:
 3. **Environment defaults** — env vars fill in provider/model defaults when the task policy leaves them blank.
 4. **Built-in defaults** — used when no settings or env override is present.
 
+For embeddings, a blank compiled task target also permits the operator activation seam
+`EMBED_PROFILE` to select one complete named identity (provider, model, dimension, and
+normalization) before the generic `EMBED_MODEL` / `OLLAMA_EMBED_MODEL` environment fallback is
+applied. The checked-in `profile: default` plus `ollama.embed.nomic_embed_text` compiled target is
+the shipped no-activation placeholder, so it defers as one unit to embedding-profile resolution:
+an explicit `EMBED_PROFILE` or an operator-selected `embedding_profiles.default_profile` replaces
+the whole target, while the unchanged default profile still resolves to nomic. Any other explicit
+compiled `primary.{model_id,provider,model,profile}` target remains
+higher-precedence settings authority. This prevents a profile activation such as `bge-m3` from
+being blocked by the placeholder or combined with the shipped `nomic-embed-text` model fallback
+into a non-existent hybrid identity.
+
+For a forced embedding route, the router resolves and attaches one exact
+`embedding_identity` before returning. Implicit named, global, and default embedding profiles do
+not alter that forced identity. Provider and model are canonicalized together: an untagged Ollama
+model gains `:latest`, while an invalid forced provider degrades coherently to
+`mock/mock-embedding`. The fabric consumes the attached identity without resolving it again.
+
 Current state:
 - Chat, reasoning, eval, and embedding routes can each carry separate preferred model choices.
-- Embedding fallback is blocked unless the fallback preserves the resolved embedding identity.
+- Embedding fallback is blocked unless the fallback is **dimension-matched** and its mixed-identity write is bound to reconcile discipline. The sanctioned fallback is Ollama-primary with a Gemini `gemini-embedding-001` @ `output_dimensionality=768` (L2-renormalized) auto-fallback on primary failure; the write is **MIXED-IDENTITY / reconcilable** (carries the Gemini identity, reconciled via `index reconcile` once Ollama recovers), and the query path always uses the primary identity — per `docs/adr/ADR-0023-embedding-egress-gemini-fallback.md`, `docs/EMBEDDINGS.md :: Fallback rule`, and `docs/EMBEDDING_RELIABILITY/README.md` CTI-1/2/3. Generic fallback that changes dimension/normalization, or switches identity without that discipline, remains blocked.
 - Endpoint repair is operational and separate from provider substitution.
+- The router never emits a route whose `model` belongs to a different provider than the one that will execute the call. `LLM_PROVIDER` binds the executing provider on the enforced path **and** on the no-explicit-policy default path: the env provider is bound only when `LLM_PROVIDER_ENFORCE=1` (enforce) or when the task has no explicit policy (`router.py`: `if enforce or not has_explicit_task_policy`). For a task that *does* carry an explicit policy (e.g. `tasks.qa` with a cloud primary) and `LLM_PROVIDER` set **without** enforce, the router falls through to the policy primary — so `LLM_PROVIDER` does not necessarily run that call. To force an explicit-policy task onto the env provider, set `LLM_PROVIDER_ENFORCE=1`; then the resolved route uses a candidate (primary or fallback) that provider actually serves — e.g. an `ollama`-enforced chat task with a cloud-primary policy resolves to the local `ollama` fallback model, not the cloud model. When `LLM_PROVIDER_ENFORCE=1` and no candidate is served by the enforced provider, the router fails loud (`LLMRouteError`) rather than guessing a cross-provider route. The model swap is surfaced via `LLMRoute.reason` (`enforced-provider:<provider>`).
 
-Tests: `tests/components/llm/test_router.py::test_router_respects_env_defaults`
+Tests: `tests/components/llm/test_router.py::test_router_respects_env_defaults`, `tests/components/llm/test_router_enforced_provider.py`
 
 ## Supported environment variables
 
 Core routing:
 - `LLM_PROVIDER` — default provider (`mock`, `ollama`, `openai`, `deepseek`).
 - `LLM_MODEL` — default chat/completions model.
+- `EMBED_PROFILE` — selects a registered complete embedding identity when the compiled embedding
+  task target is blank or is the checked-in `profile: default`/nomic placeholder (for example
+  `bge-m3` during the governed cutover).
 - `EMBED_MODEL` / `OLLAMA_EMBED_MODEL` — embedding model name for embed routes.
 - `LLM_FORCE_PROVIDER` — hard override for router provider (all tasks).
 - `LLM_FORCE_MODEL` — hard override for router model (all tasks).
+- `LLM_PROVIDER_ENFORCE` — when truthy (`1`/`true`/`yes`/`on`), require `LLM_PROVIDER` to be set and bind every chat task to that provider; the router resolves to a model the provider serves or fails loud rather than emitting a cross-provider route.
 
 Compiled routing settings:
 - `vault/@Settings/llm_routing.md`
@@ -122,5 +146,5 @@ Tests: `tests/e2e/test_llm_routing_e2e.py::test_force_override_affects_ask_api`
 
 - Task-aware routing is implemented for the current task classes through the compiled settings file.
 - Generic chat/reasoning fallback can remain local or mock when the task policy allows it.
-- Embeddings are stricter: if the configured provider/model implies a different identity, startup must fail or require rebuild instead of silently degrading.
-- Multi-provider load balancing and rate limit handling are out of scope for the current fabric.
+- Embeddings are stricter: if the configured provider/model implies a different identity, startup must fail or require rebuild instead of silently degrading. The one sanctioned exception is the **dimension-matched (768/L2)** Gemini fallback per `docs/adr/ADR-0023-embedding-egress-gemini-fallback.md`; its write is mixed-identity (carries the Gemini identity) and reconcilable, the query path uses the primary identity, and a mixed-identity index triggers `index reconcile`, not silent degradation (`docs/EMBEDDING_RELIABILITY/README.md` CTI-1/2/3).
+- Multi-provider load balancing and rate limit handling are out of scope for the current fabric. The Gemini embedding fallback above is a single dimension-matched reliability fallback, not load balancing.

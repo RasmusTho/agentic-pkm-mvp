@@ -1,0 +1,126 @@
+name: builderops-control-plane
+
+x-builderops-image: &builderops-image
+  image: ${BUILDEROPS_IMAGE_REPOSITORY:?BuilderOps image repository is required}@${BUILDEROPS_IMAGE_DIGEST:?BuilderOps immutable image digest is required}
+  restart: unless-stopped
+  networks: [builderops-internal]
+  secrets:
+    - builderops_database_url
+
+services:
+  db:
+    # This separately built pin is PostgreSQL 16 plus WAL-G. It is not the
+    # Product pgvector image and must be immutable for the same reason as the
+    # API pin.
+    image: ${BUILDEROPS_POSTGRES_IMAGE_REPOSITORY:?BuilderOps PostgreSQL image repository is required}@${BUILDEROPS_POSTGRES_IMAGE_DIGEST:?BuilderOps PostgreSQL immutable image digest is required}
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: builderops
+      POSTGRES_USER: builderops_owner
+      POSTGRES_PASSWORD_FILE: /run/secrets/builderops_database_owner_password
+      BUILDEROPS_DATABASE_APP_PASSWORD_FILE: /run/secrets/builderops_database_app_password
+    command:
+      - postgres
+      - -c
+      - config_file=/etc/postgresql/builderops-postgresql.conf
+    volumes:
+      - builderops-pgdata:/var/lib/postgresql/data
+      - ./config/builderops/postgresql.conf:/etc/postgresql/builderops-postgresql.conf:ro
+      - ./scripts/builderops/local_wal_guard.sh:/app/scripts/builderops/local_wal_guard.sh:ro
+      - ./scripts/builderops/init_roles.sh:/docker-entrypoint-initdb.d/10-builderops-roles.sh:ro
+    secrets:
+      - builderops_database_owner_password
+      - builderops_database_app_password
+    networks: [builderops-internal]
+    healthcheck:
+      # Probing 127.0.0.1 would pass even under the buggy listen_addresses=localhost
+      # default, since loopback is reachable regardless. Probe the container's own
+      # builderops-internal network address so migrate/api/worker only see healthy
+      # once the server actually accepts connections from other containers.
+      test: ["CMD-SHELL", "/app/scripts/builderops/local_wal_guard.sh && pg_isready -h \"$(hostname -i)\" -U builderops_owner -d builderops"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+
+  migrate:
+    <<: *builderops-image
+    restart: "no"
+    command: ["python", "-m", "app.builderops.control_plane.migrate"]
+    environment:
+      BUILDEROPS_DATABASE_URL_FILE: /run/secrets/builderops_database_owner_url
+    secrets: !override
+      - builderops_database_owner_url
+    depends_on:
+      db:
+        condition: service_healthy
+
+  api:
+    <<: *builderops-image
+    command: ["uvicorn", "app.builderops.control_plane.service:production_app", "--factory", "--host", "0.0.0.0", "--port", "8000"]
+    environment:
+      BUILDEROPS_DATABASE_URL_FILE: /run/secrets/builderops_database_url
+      BUILDEROPS_CREDENTIAL_MANIFEST_FILE: /run/secrets/builderops_api_credentials
+      BUILDEROPS_LOCAL_DURABILITY_MODE: ${BUILDEROPS_LOCAL_DURABILITY_MODE:?Local BuilderOps durability mode is required}
+      BUILDEROPS_PROBE_TOKEN_FILE: /run/secrets/builderops_probe_token
+    secrets: !override
+      - builderops_database_url
+      - builderops_api_credentials
+      - builderops_probe_token
+    ports:
+      - "127.0.0.1:${BUILDEROPS_API_PORT:-18100}:8000"
+    depends_on:
+      db:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "-m", "app.builderops.control_plane.health_probe", "liveness"]
+      interval: 10s
+      timeout: 3s
+      retries: 6
+
+  worker:
+    <<: *builderops-image
+    command: ["python", "-m", "app.builderops.control_plane.worker"]
+    environment:
+      BUILDEROPS_DATABASE_URL_FILE: /run/secrets/builderops_database_url
+      BUILDEROPS_EXECUTOR_CREDENTIAL_MAP_FILE: /run/secrets/builderops_executor_credentials
+    secrets: !override
+      - builderops_database_url
+      - builderops_executor_credentials
+    depends_on:
+      db:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "-m", "app.builderops.control_plane.health_probe", "worker"]
+      interval: 20s
+      timeout: 5s
+      retries: 6
+
+networks:
+  builderops-internal:
+    name: builderops-control-plane-internal
+    internal: true
+
+volumes:
+  builderops-pgdata:
+    external: true
+    name: builderops-control-plane_pgdata
+
+secrets:
+  builderops_database_owner_password:
+    file: ${BUILDEROPS_SECRET_ROOT:?BuilderOps host secret root is required}/database-owner-password
+  builderops_database_owner_url:
+    file: ${BUILDEROPS_SECRET_ROOT:?BuilderOps host secret root is required}/database-owner-url
+  builderops_database_app_password:
+    file: ${BUILDEROPS_SECRET_ROOT:?BuilderOps host secret root is required}/database-app-password
+  builderops_database_url:
+    file: ${BUILDEROPS_SECRET_ROOT:?BuilderOps host secret root is required}/database-app-url
+  builderops_api_credentials:
+    file: ${BUILDEROPS_SECRET_ROOT:?BuilderOps host secret root is required}/api-credentials.json
+  builderops_executor_credentials:
+    file: ${BUILDEROPS_SECRET_ROOT:?BuilderOps host secret root is required}/executor-credentials.json
+  builderops_probe_token:
+    file: ${BUILDEROPS_SECRET_ROOT:?BuilderOps host secret root is required}/probe-token

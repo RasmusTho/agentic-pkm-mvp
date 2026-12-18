@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import uuid
 from datetime import datetime, timedelta, timezone
 
@@ -29,10 +30,10 @@ def _parse_rfc3339(timestamp_str: str) -> datetime:
     return datetime.fromisoformat(timestamp_str.replace("Z", "+00:00"))
 
 
-def _expires_at(ttl_seconds: int) -> str:
+def _expires_at(ttl_seconds: int, *, now: str | None = None) -> str:
     """Calculate expiry timestamp given TTL in seconds."""
-    now = datetime.now(timezone.utc)
-    expires = now + timedelta(seconds=ttl_seconds)
+    current = datetime.now(timezone.utc) if now is None else _parse_rfc3339(now)
+    expires = current + timedelta(seconds=ttl_seconds)
     return expires.isoformat(timespec="seconds")
 
 
@@ -41,11 +42,12 @@ def claim(
     task_id: str,
     agent_id: str,
     ttl_minutes: int = 90,
+    takeover_stale: bool = False,
 ) -> tuple[TaskRecord, LeaseRecord]:
     """Claim a task by creating a lease and updating task state.
 
     Atomically within a single transaction:
-    1. Check if task is ready and unleased
+    1. Check if task is ready and unleased, or explicitly take over an expired lease
     2. Create lease
     3. Update task with lease reference and claimed_by
     4. Emit task.claimed event
@@ -55,9 +57,11 @@ def claim(
     lease_id = _make_lease_id()
     ttl_seconds = ttl_minutes * 60
     now = _utc_now()
-    expires = _expires_at(ttl_seconds)
+    expires = _expires_at(ttl_seconds, now=now)
+    event_payload: dict[str, object] = {"ttl_minutes": ttl_minutes}
 
     with store._connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         task_row = conn.execute(
             "SELECT * FROM dispatcher_tasks WHERE task_id = ?",
             (task_id,)
@@ -66,10 +70,49 @@ def claim(
         if task_row is None:
             raise ValueError(f"Task {task_id} not found")
 
-        if task_row["lease_id"] is not None:
-            raise ValueError(f"Cannot claim task {task_id}: already has active lease")
+        existing_lease_id = task_row["lease_id"]
+        if existing_lease_id is not None:
+            existing_lease = conn.execute(
+                "SELECT * FROM dispatcher_leases WHERE lease_id = ?",
+                (existing_lease_id,),
+            ).fetchone()
+            if existing_lease is None:
+                raise ValueError(f"Cannot claim task {task_id}: already has active lease")
 
-        if task_row["status"] != "ready":
+            is_expired = (
+                existing_lease["released_at"] is None
+                and _parse_rfc3339(existing_lease["expires_at"]) <= _parse_rfc3339(now)
+            )
+            if not is_expired:
+                raise ValueError(f"Cannot claim task {task_id}: already has active lease")
+            if not takeover_stale:
+                raise ValueError(
+                    f"Cannot claim task {task_id}: lease has expired; retry with --takeover-stale"
+                )
+            if task_row["status"] not in {"claimed", "ready"}:
+                raise ValueError(
+                    f"Cannot claim task {task_id}: not eligible for stale takeover "
+                    f"(current: {task_row['status']})"
+                )
+
+            result = conn.execute(
+                """
+                UPDATE dispatcher_leases
+                SET released_at = ?, release_reason = 'stale_takeover'
+                WHERE lease_id = ? AND released_at IS NULL
+                """,
+                (now, existing_lease_id),
+            )
+            if result.rowcount == 0:
+                raise ValueError(
+                    f"Cannot claim task {task_id}: preconditions changed (concurrent lease update)"
+                )
+            event_payload["takeover"] = {
+                "previous_holder": existing_lease["holder"],
+                "previous_lease_id": existing_lease_id,
+                "previous_expires_at": existing_lease["expires_at"],
+            }
+        elif task_row["status"] != "ready":
             raise ValueError(
                 f"Cannot claim task {task_id}: not in ready status (current: {task_row['status']})"
             )
@@ -86,15 +129,50 @@ def claim(
         result = conn.execute(
             """
             UPDATE dispatcher_tasks
-            SET lease_id = ?, claimed_by = ?, status = 'claimed', updated_at = ?
-            WHERE task_id = ? AND status = 'ready' AND lease_id IS NULL
+            SET lease_id = ?, claimed_by = ?, lease_expires_at = ?, status = 'claimed', updated_at = ?
+            WHERE task_id = ?
+              AND status = ?
+              AND lease_id IS ?
             """,
-            (lease_id, agent_id, now, task_id)
+            (
+                lease_id,
+                agent_id,
+                expires,
+                now,
+                task_id,
+                task_row["status"],
+                existing_lease_id,
+            )
         )
 
         if result.rowcount == 0:
             raise ValueError(f"Cannot claim task {task_id}: preconditions changed (concurrent claim or status change)")
 
+        event = EventRecord(
+            event_id=_make_event_id(),
+            timestamp=now,
+            task_id=task_id,
+            event_type="task.claimed",
+            actor=agent_id,
+            lease_id=lease_id,
+            payload=event_payload,
+        )
+        conn.execute(
+            """
+            INSERT INTO dispatcher_events (
+                event_id, timestamp, task_id, event_type, actor, lease_id, payload
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                event.event_id,
+                event.timestamp,
+                event.task_id,
+                event.event_type,
+                event.actor,
+                event.lease_id,
+                json.dumps(event.payload, sort_keys=True, ensure_ascii=False),
+            ),
+        )
         conn.commit()
 
     lease = LeaseRecord(
@@ -110,16 +188,8 @@ def claim(
     task = store.get_task(task_id)
     assert task is not None, f"task {task_id} missing after successful claim"
 
-    event = EventRecord(
-        event_id=_make_event_id(),
-        timestamp=now,
-        task_id=task_id,
-        event_type="task.claimed",
-        actor=agent_id,
-        lease_id=lease_id,
-        payload={"ttl_minutes": ttl_minutes},
-    )
-    store.append_event(event)
+    if store._event_writer is not None:
+        store._event_writer.append(event)
 
     return task, lease
 
@@ -131,46 +201,50 @@ def heartbeat(
 ) -> LeaseRecord:
     """Update the heartbeat timestamp of an active lease.
 
-    The lease TTL is not extended; heartbeat only updates the last-seen timestamp
-    and can be used to track activity.
+    A heartbeat renews the active lease for its original TTL and updates the
+    last-seen timestamp.
 
     Raises ValueError if task/lease not found or held by a different agent.
     """
-    task = store.get_task(task_id)
-    if task is None:
-        raise ValueError(f"Task {task_id} not found")
-
-    if task.lease_id is None:
-        raise ValueError(f"Task {task_id} has no active lease")
-
-    lease = store.get_lease(task.lease_id)
-    if lease is None:
-        raise ValueError(f"Lease {task.lease_id} not found")
-
-    if lease.holder != agent_id:
-        raise ValueError(
-            f"Cannot heartbeat lease {task.lease_id}: held by {lease.holder}, not {agent_id}"
-        )
-
     now = _utc_now()
-    lease.heartbeat_at = now
-    store.upsert_lease(lease)
-
-    task.last_heartbeat_at = now
-    task.updated_at = now
-    store.upsert_task(task)
-
-    event = EventRecord(
-        event_id=_make_event_id(),
-        timestamp=now,
-        task_id=task_id,
-        event_type="task.heartbeat",
-        actor=agent_id,
-        lease_id=lease.lease_id,
-    )
-    store.append_event(event)
-
-    return lease
+    with store._connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        task = conn.execute("SELECT * FROM dispatcher_tasks WHERE task_id = ?", (task_id,)).fetchone()
+        if task is None:
+            raise ValueError(f"Task {task_id} not found")
+        if task["lease_id"] is None:
+            raise ValueError(f"Task {task_id} has no active lease")
+        lease = conn.execute("SELECT * FROM dispatcher_leases WHERE lease_id = ?", (task["lease_id"],)).fetchone()
+        if lease is None:
+            raise ValueError(f"Lease {task['lease_id']} not found")
+        if lease["holder"] != agent_id:
+            raise ValueError(
+                f"Cannot heartbeat lease {task['lease_id']}: held by {lease['holder']}, not {agent_id}"
+            )
+        if lease["released_at"] is not None or _parse_rfc3339(lease["expires_at"]) <= _parse_rfc3339(now):
+            raise ValueError(f"Cannot heartbeat lease {task['lease_id']}: lease has expired")
+        # Renew only while the holder still owns an unexpired lease.  The
+        # lease and task expiry updates share this transaction so a stale
+        # takeover cannot observe one without the other.
+        expires = _expires_at(int(lease["ttl_seconds"]), now=now)
+        updated = conn.execute(
+            "UPDATE dispatcher_leases SET heartbeat_at = ?, expires_at = ? WHERE lease_id = ? AND holder = ? AND released_at IS NULL AND expires_at > ?",
+            (now, expires, lease["lease_id"], agent_id, now),
+        )
+        if updated.rowcount != 1:
+            raise ValueError(f"Cannot heartbeat lease {task['lease_id']}: lease changed concurrently")
+        updated = conn.execute(
+            "UPDATE dispatcher_tasks SET last_heartbeat_at = ?, lease_expires_at = ?, updated_at = ? WHERE task_id = ? AND lease_id = ? AND claimed_by = ?",
+            (now, expires, now, task_id, lease["lease_id"], agent_id),
+        )
+        if updated.rowcount != 1:
+            raise ValueError(f"Cannot heartbeat lease {task['lease_id']}: task changed concurrently")
+        event = EventRecord(_make_event_id(), now, task_id, "task.heartbeat", agent_id, lease["lease_id"])
+        conn.execute("INSERT INTO dispatcher_events (event_id, timestamp, task_id, event_type, actor, lease_id, payload) VALUES (?, ?, ?, ?, ?, ?, ?)", (event.event_id, event.timestamp, event.task_id, event.event_type, event.actor, event.lease_id, None))
+        conn.commit()
+    if store._event_writer is not None:
+        store._event_writer.append(event)
+    return LeaseRecord(lease["lease_id"], lease["resource"], agent_id, lease["ttl_seconds"], lease["acquired_at"], expires, now)
 
 
 def release(
@@ -209,6 +283,7 @@ def release(
     task.lease_id = None
     task.claimed_by = None
     task.last_heartbeat_at = None
+    task.lease_expires_at = None
 
     if task.blocked_reason is None:
         task.status = "ready"
@@ -232,6 +307,174 @@ def release(
     return task
 
 
+def _observe_expired_leases(store: SqliteStore) -> list[tuple[str, str]]:
+    """Snapshot the ``(task_id, lease_id)`` pairs that currently look expired.
+
+    This is only an *observation*: the pairs it returns may already be stale by
+    the time the caller acts on them (a concurrent ``claim(..., takeover_stale=
+    True)`` can release the observed lease and install a replacement). The
+    authoritative expiry/ownership recheck happens later, under the write lock,
+    in :func:`_reclaim_one`. Kept as a separate function so the observe/reclaim
+    boundary is an explicit, deterministically testable interleaving point
+    (regression #3617).
+    """
+    now = _utc_now()
+    with store._connect() as conn:
+        rows = conn.execute(
+            """
+            SELECT t.task_id, t.lease_id
+            FROM dispatcher_tasks t
+            JOIN dispatcher_leases l ON t.lease_id = l.lease_id
+            WHERE l.released_at IS NULL AND l.expires_at < ?
+            ORDER BY l.expires_at
+            """,
+            (now,),
+        ).fetchall()
+    return [(row["task_id"], row["lease_id"]) for row in rows]
+
+
+def _reclaim_one(
+    store: SqliteStore,
+    task_id: str,
+    lease_id: str,
+    actor: str,
+) -> EventRecord | None:
+    """Atomically reclaim a single observed expired lease, or no-op.
+
+    Everything — the expiry/ownership recheck, the lease release, the task
+    clear, and the release event — happens inside one ``BEGIN IMMEDIATE``
+    transaction so a concurrent stale takeover cannot slip between the checks
+    and the writes. The mutation is fenced on the *captured* ``lease_id``:
+
+    - the task must still reference the captured expired lease, and
+    - that lease must still be unreleased and still expired.
+
+    If a takeover already released the observed lease and moved the task onto a
+    replacement lease after :func:`_observe_expired_leases` sampled it, both
+    conditional updates match zero rows and the function returns ``None`` rather
+    than erasing the valid replacement claim (regression #3617).
+
+    Returns the emitted ``task.released`` event on success, else ``None``.
+    """
+    now = _utc_now()
+    with store._connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+
+        task_row = conn.execute(
+            "SELECT * FROM dispatcher_tasks WHERE task_id = ?", (task_id,)
+        ).fetchone()
+        # Only reclaim while the task still references the captured expired
+        # lease. A stale takeover repoints the task at a new lease, so this
+        # guard is what keeps GC from clobbering the replacement.
+        if task_row is None or task_row["lease_id"] != lease_id:
+            conn.rollback()
+            return None
+
+        lease_row = conn.execute(
+            "SELECT * FROM dispatcher_leases WHERE lease_id = ?", (lease_id,)
+        ).fetchone()
+        if lease_row is None:
+            conn.rollback()
+            return None
+        # Re-validate liveness under the write lock: a lease released or renewed
+        # since observation must not be reclaimed.
+        if lease_row["released_at"] is not None:
+            conn.rollback()
+            return None
+        if _parse_rfc3339(lease_row["expires_at"]) >= _parse_rfc3339(now):
+            conn.rollback()
+            return None
+
+        released = conn.execute(
+            """
+            UPDATE dispatcher_leases
+            SET released_at = ?, release_reason = 'expired'
+            WHERE lease_id = ? AND released_at IS NULL
+            """,
+            (now, lease_id),
+        )
+        if released.rowcount == 0:
+            conn.rollback()
+            return None
+
+        next_status = "blocked" if task_row["blocked_reason"] is not None else "ready"
+        cleared = conn.execute(
+            """
+            UPDATE dispatcher_tasks
+            SET lease_id = NULL,
+                claimed_by = NULL,
+                last_heartbeat_at = NULL,
+                lease_expires_at = NULL,
+                status = ?,
+                updated_at = ?
+            WHERE task_id = ? AND lease_id = ?
+            """,
+            (next_status, now, task_id, lease_id),
+        )
+        if cleared.rowcount == 0:
+            conn.rollback()
+            return None
+
+        event = EventRecord(
+            event_id=_make_event_id(),
+            timestamp=now,
+            task_id=task_id,
+            event_type="task.released",
+            actor=actor,
+            lease_id=lease_id,
+            payload={"reason": "expired"},
+        )
+        conn.execute(
+            """
+            INSERT INTO dispatcher_events (
+                event_id, timestamp, task_id, event_type, actor, lease_id, payload
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                event.event_id,
+                event.timestamp,
+                event.task_id,
+                event.event_type,
+                event.actor,
+                event.lease_id,
+                json.dumps(event.payload, sort_keys=True, ensure_ascii=False),
+            ),
+        )
+        conn.commit()
+
+    return event
+
+
+def _reclaim_observed_leases(
+    store: SqliteStore,
+    observed: list[tuple[str, str]],
+    actor: str,
+) -> list[str]:
+    """Reclaim each observed expired lease atomically; skip any that moved on.
+
+    One lease's failure never aborts the sweep. Once ``_reclaim_one`` commits,
+    the release is durable (including the ``task.released`` row written inside
+    that transaction), so the task counts as reclaimed even if the best-effort
+    JSONL mirror append then fails — a mirror error must not strand the
+    remaining expired leases or drop the return list.
+    """
+    reclaimed: list[str] = []
+    for task_id, lease_id in observed:
+        try:
+            event = _reclaim_one(store, task_id, lease_id, actor)
+        except Exception:
+            continue
+        if event is None:
+            continue
+        reclaimed.append(task_id)
+        if store._event_writer is not None:
+            try:
+                store._event_writer.append(event)
+            except Exception:
+                pass
+    return reclaimed
+
+
 def reclaim_expired_leases(
     store: SqliteStore,
     actor: str = "dispatcher-gc",
@@ -239,61 +482,13 @@ def reclaim_expired_leases(
     """Find and release all expired leases.
 
     Reclaims expired leases with audit trail attribution to the specified actor.
+    Each reclamation rechecks the captured lease id, unreleased state, and expiry
+    inside a single write transaction and clears task ownership only when the task
+    still references the captured expired lease, so it can never erase a
+    replacement lease acquired through ``claim(..., takeover_stale=True)`` after
+    GC selected the old expired lease (#3617).
 
     Returns list of task_ids that had leases reclaimed.
     """
-    now = _utc_now()
-
-    with store._connect() as conn:
-        rows = conn.execute(
-            """
-            SELECT t.task_id, t.lease_id, l.expires_at, l.holder
-            FROM dispatcher_tasks t
-            JOIN dispatcher_leases l ON t.lease_id = l.lease_id
-            WHERE l.released_at IS NULL AND l.expires_at < ?
-            ORDER BY l.expires_at
-            """,
-            (now,)
-        ).fetchall()
-
-    reclaimed = []
-    for row in rows:
-        task_id = row["task_id"]
-        lease_id = row["lease_id"]
-        try:
-            task = store.get_task(task_id)
-            lease = store.get_lease(lease_id)
-
-            if task is None or lease is None:
-                continue
-
-            lease.released_at = now
-            lease.release_reason = "expired"
-            store.upsert_lease(lease)
-
-            task.lease_id = None
-            task.claimed_by = None
-            task.last_heartbeat_at = None
-            if task.blocked_reason is None:
-                task.status = "ready"
-            else:
-                task.status = "blocked"
-            task.updated_at = now
-            store.upsert_task(task)
-
-            event = EventRecord(
-                event_id=_make_event_id(),
-                timestamp=now,
-                task_id=task_id,
-                event_type="task.released",
-                actor=actor,
-                lease_id=lease_id,
-                payload={"reason": "expired"},
-            )
-            store.append_event(event)
-
-            reclaimed.append(task_id)
-        except (ValueError, Exception):
-            pass
-
-    return reclaimed
+    observed = _observe_expired_leases(store)
+    return _reclaim_observed_leases(store, observed, actor)

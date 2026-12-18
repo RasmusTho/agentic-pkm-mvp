@@ -8,13 +8,16 @@ from typing import Any, Dict
 
 import yaml
 
+from app.config.paths import resolve_optional_vault_root
+from app.settings.locations import (
+    LEGACY_COMPILED_DIR,
+    LEGACY_SYSTEM_SETTINGS,
+    read_settings_mapping,
+    resolve_settings_file,
+)
 from app.vault.layout import load_layout
 from app.vault.manager import VaultContext
 from app.vault.settings_service import SettingsService
-
-
-_SETTINGS_REL_PATH = Path("_system") / "settings" / "system-settings.yaml"
-_ALT_SETTINGS_REL_PATH = Path("@Settings") / "system-settings.yaml"
 
 
 @dataclass(frozen=True)
@@ -36,6 +39,15 @@ class ResolvedVaultPaths:
 
 class VaultPathResolutionError(RuntimeError):
     """Raised when vault-scoped paths cannot be resolved from the active context."""
+
+
+class NoVaultSelectedError(RuntimeError):
+    """Raised when a vault path helper is called without a selected vault.
+
+    Runtime callers that previously relied on the silent ``Path("vault")``
+    CWD fallback must now branch on this explicit no-vault signal instead of
+    reading or writing under the current working directory (#2384).
+    """
 
 
 class VaultPathResolver:
@@ -70,7 +82,21 @@ def _vault_relative_path(vault_root: Path, setting: Any) -> Path:
     path = Path(raw).expanduser()
     if path.is_absolute():
         raise VaultPathResolutionError(f"{setting.key} must be vault-relative; absolute paths are local-only")
+    resolved = (vault_root / path).resolve()
+    if not _is_within(resolved, vault_root.resolve()):
+        raise VaultPathResolutionError(
+            f"{setting.key} resolves outside the selected vault; parent traversal is not allowed"
+        )
     return vault_root / path
+
+
+def _is_within(candidate: Path, root: Path) -> bool:
+    """True if ``candidate`` is ``root`` itself or contained within it."""
+    try:
+        candidate.relative_to(root)
+    except ValueError:
+        return False
+    return True
 
 
 def _optional_local_path(vault_root: Path, value: object) -> Path | None:
@@ -86,20 +112,31 @@ def _optional_local_path(vault_root: Path, value: object) -> Path | None:
 
 
 def _resolve_vault_root(vault_root: Path | None = None) -> Path:
+    """Resolve the vault root for path helpers.
+
+    An explicit ``vault_root`` always wins. Otherwise resolution defers to
+    :func:`app.config.paths.resolve_optional_vault_root`, which returns ``None``
+    when ``VAULT_ROOT`` is unset (no selected vault) and still raises
+    :class:`VaultRootMisconfiguredError` for a set-but-missing root. The legacy
+    silent ``Path("vault")`` CWD fallback is gone (#2384): a no-vault state now
+    raises :class:`NoVaultSelectedError` so runtime callers skip rather than
+    synthesize a CWD-relative vault.
+    """
     if vault_root is not None:
         return vault_root.expanduser()
-    env_root = os.getenv("VAULT_ROOT")
-    if env_root:
-        return Path(env_root).expanduser()
-    # Keep the historical fallback for non-runtime contexts.
-    return Path("vault").expanduser()
+    resolved = resolve_optional_vault_root()
+    if resolved is None:
+        raise NoVaultSelectedError(
+            "vault path resolution requires a selected vault; VAULT_ROOT is unset"
+        )
+    return resolved.expanduser()
 
 
 def _read_system_settings(path: Path) -> Dict[str, Any]:
     if not path.exists():
         return {}
     try:
-        payload = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        payload = read_settings_mapping(path)
     except Exception:
         return {}
     return payload if isinstance(payload, dict) else {}
@@ -122,11 +159,12 @@ def _extract_paths(settings: Dict[str, Any]) -> Dict[str, str]:
 
 
 def _paths_data(vault_root: Path) -> Dict[str, str]:
-    for settings_path in (vault_root / _SETTINGS_REL_PATH, vault_root / _ALT_SETTINGS_REL_PATH):
-        settings = _read_system_settings(settings_path)
-        if settings:
-            return _extract_paths(settings)
-    return {}
+    settings_path = resolve_settings_file(
+        vault_root,
+        "system-settings.md",
+        legacy_paths=(LEGACY_SYSTEM_SETTINGS, LEGACY_COMPILED_DIR / "system-settings.yaml"),
+    )
+    return _extract_paths(_read_system_settings(settings_path))
 
 
 def resolve_vault_inbox_dir_rel(vault_root: Path) -> VaultPathValue:
@@ -210,12 +248,59 @@ def get_vault_system_dir_rel(vault_root: Path | None = None) -> str:
     return resolve_vault_system_dir_rel(root).value
 
 
+def _default_system_dir_rel() -> str:
+    """The packaged default system folder name.
+
+    Used as a graceful fallback for runtime paths that must keep working on a
+    vault that was created by ``initialize_vault`` and carries only
+    ``settings/*.md`` (no ``vault.layout.md`` / ``system-settings.yaml``).
+    Importing lazily avoids a hard dependency on the layout/settings packages at
+    module import time.
+    """
+
+    try:
+        from app.settings.default_vault_layout import load_default_vault_layout
+
+        payload = load_default_vault_layout()
+        layout = payload.get("layout")
+        if isinstance(layout, dict):
+            value = layout.get("system_folder")
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+        paths = payload.get("paths")
+        if isinstance(paths, dict):
+            value = paths.get("system_dir_rel")
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+    except Exception:
+        pass
+    return "_system"
+
+
+def resolve_vault_system_dir_rel_or_default(vault_root: Path | None = None) -> str:
+    """Resolve the vault system dir, degrading to the packaged default.
+
+    The deterministic resolver raises when a vault carries no layout note,
+    ``system-settings.yaml``, or env override. The Contextual Relevance Engine
+    runs on a default-on background tick that must not raise on a freshly
+    ``initialize_vault``-created vault, so it resolves through this helper and
+    falls back to the packaged default system folder instead of raising.
+    """
+
+    root = _resolve_vault_root(vault_root)
+    try:
+        return resolve_vault_system_dir_rel(root).value
+    except FileNotFoundError:
+        return _default_system_dir_rel()
+
+
 def get_vault_runtime_dir_rel(vault_root: Path | None = None) -> str:
     root = _resolve_vault_root(vault_root)
     return resolve_vault_runtime_dir_rel(root).value
 
 
 __all__ = [
+    "NoVaultSelectedError",
     "ResolvedVaultPaths",
     "VaultPathResolutionError",
     "VaultPathResolver",
@@ -226,4 +311,5 @@ __all__ = [
     "resolve_vault_inbox_dir_rel",
     "resolve_vault_runtime_dir_rel",
     "resolve_vault_system_dir_rel",
+    "resolve_vault_system_dir_rel_or_default",
 ]

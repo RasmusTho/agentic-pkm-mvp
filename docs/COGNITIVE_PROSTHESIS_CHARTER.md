@@ -1,6 +1,6 @@
 State: SoT v5.5 baseline; v6 active planning direction. Charter document; describes product-level thesis, not shipped implementation.
 Doc role: Core SoT
-Authority: Product-level thesis for Yggdrasil as a local-first cognitive prosthesis, second-brain environment, and governed memory/runtime substrate for agents. Other docs should remain compatible with this charter; where they diverge, this charter wins on intent and they win on current implementation truth.
+Authority: Product-level thesis for Mimer as a local-first cognitive prosthesis, second-brain environment, and governed memory/runtime substrate for agents. Other docs should remain compatible with this charter; where they diverge, this charter wins on intent and they win on current implementation truth.
 Owner: Product / kernel
 Temporal class: timeless
 Review cadence: event-driven
@@ -8,11 +8,11 @@ Source of truth: mixed
 Last reviewed: 2026-05-12
 Last verified against: docs/PROJECT_KERNEL.md, docs/HUMAN-FLOWS.md, docs/ARCHITECTURE.md, docs/CONCEPTS/COGNITIVE_ONTOLOGY.md, docs/CONCEPTS/AGENT_ONTOLOGY_CONTRACT.md, docs/CONCEPTS/ARCHIVE_BRAIN_CONTRACT.md
 
-# Cognitive Prosthesis Charter — Yggdrasil / agentic-pkm-mvp
+# Cognitive Prosthesis Charter — Mimer / agentic-pkm-mvp
 
-> Audience: product, architecture, and builder-agent readers who need a single page that explains *what Yggdrasil is for* before reading the kernel, architecture, or concept contracts.
+> Audience: product, architecture, and builder-agent readers who need a single page that explains *what Mimer is for* before reading the kernel, architecture, or concept contracts.
 
-This document is the product-level thesis for Yggdrasil. It does not redefine the kernel
+This document is the product-level thesis for Mimer. It does not redefine the kernel
 (`docs/PROJECT_KERNEL.md`), the human flows (`docs/HUMAN-FLOWS.md`), or the runtime architecture
 (`docs/ARCHITECTURE.md`). It frames them.
 
@@ -22,7 +22,7 @@ charter describes a capability as a product property, current implementation tru
 
 ## 1. Product thesis
 
-Yggdrasil is three things at once, and the design only works when all three are held together:
+Mimer is three things at once, and the design only works when all three are held together:
 
 1. **A local-first cognitive prosthesis for the human.** It supports cognitive functions a human
    cannot reliably do unaided — durable capture, reorientation, retrieval, commitment tracking,
@@ -41,7 +41,7 @@ the prosthesis active rather than passive.
 
 ## 2. Human cognitive burdens the system supports
 
-The system exists because unaided cognition leaks. The cognitive burdens Yggdrasil is meant to
+The system exists because unaided cognition leaks. The cognitive burdens Mimer is meant to
 absorb or share with the human include:
 
 - **Holding too much in working memory.** Open loops, in-flight projects, unfinished thoughts,
@@ -63,6 +63,51 @@ absorb or share with the human include:
   leave a receipt the human can read.
 
 For the canonical inventory of human needs, see `docs/CONCEPTS/USER_NEEDS_MODEL.md`.
+
+### 2.1 Two classes of cognitive value: Maintenance and Expansion
+
+The burdens above are the system's **Cognitive Maintenance** work: preserving cognition so nothing
+load-bearing is lost — capture, organization, recall, retrieval, orientation, context integrity,
+continuity, and the audit trail that keeps all of it trustworthy. Its goal is to **prevent loss**.
+
+Maintenance is necessary but not sufficient. The original purpose of Mimer also includes
+**Cognitive Expansion**: helping the human become *more capable than they would be without the
+system*. Its goal is not to prevent loss but to **improve cognition** —
+
+- **Reflection** — examining what is understood, uncertain, open, or neglected.
+- **Synthesis** — drawing scattered material into clearer, more durable understanding.
+- **Insight generation** — surfacing non-obvious connections the human had not made.
+- **Exploration and serendipitous discovery** — bringing latent but newly-relevant material back into view.
+- **Learning and skill development** — understanding that compounds instead of being re-learned.
+- **Creativity** — holding generative material open, recombining it, selectively stabilizing it.
+- **Decision quality** — turning intent and evidence into better-grounded choices.
+- **Human development** — the human's own reasoning, judgement, and output improving over time.
+
+Both classes are first-class purpose. Maintenance protects the human's cognition; Expansion grows
+it. A system that only does Maintenance is a very good filing cabinet; the prosthesis thesis
+requires both. Which Expansion capabilities are *live today* versus deliberately pre-positioned
+behind activation is current-state truth owned by `docs/STATUS.md`, not this charter.
+
+### 2.2 The cognitive arc
+
+Maintenance and Expansion are not separate pipelines; they are two passes over one arc the human
+moves through with the system:
+
+**Capture → Understand → Enhance → Decide → Act → Reflect.**
+
+| Arc stage | Human function (kernel / HUMAN-FLOWS) | Maintenance pass (prevent loss) | Expansion pass (improve cognition) |
+|---|---|---|---|
+| **Capture** | externalize fleeting thought | get it to a stable, provenance-bearing place | make likely intent visible before it is fully formed |
+| **Understand** | source → interpret → stabilize | keep source identity and references attached | synthesis, interpretation lenses, clearer durable concepts |
+| **Enhance** | develop and curate knowledge | reduce entropy, keep findable | compile, connect, surface insight and newly-relevant material |
+| **Decide** | intent → propose → decide | keep open loops and commitments legible | better-grounded proposals and next actions |
+| **Act** | execute → receipt | bounded, reversible, receipted writes | act through delegated capability on the human's behalf |
+| **Reflect** | review → recalibrate; learn | re-surface what drifted; restore trust | learning that compounds; the human's own growth |
+
+The arc owns no mechanism; it is the intent overlay that the kernel, human flows, and runtime
+architecture each serve. Today the Maintenance pass is largely live and the Expansion pass is
+largely pre-positioned — that asymmetry is intentional sequencing (`docs/ROADMAP.md` and the
+roadmap reset), and closing it is the system's next major frontier.
 
 ## 3. Distinguishing the kinds of state in the system
 

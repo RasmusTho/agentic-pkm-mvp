@@ -18,7 +18,7 @@ It is the Layer 6 detail for `docs/SEMANTIC_SYSTEM_ARCHITECTURE.md` and the mirr
 
 The durable, authoritative set is the human-readable surface; machine mirrors sit beneath it.
 
-- **Vault authority.** Human-readable Markdown (vault notes + system-owned companion notes) is the durable continuity set and the source of meaning. DB/index/cache state must be rebuildable from it (kernel constraint; owner: `SYSTEM_OF_SYSTEMS_ARCHITECTURE.md`).
+- **Vault authority.** Human-readable Markdown (vault notes + system-owned companion notes) is the durable continuity set and the source of meaning. DB/index/cache state must be rebuildable from it (kernel constraint; owner: `MODULAR_ARCHITECTURE.md`).
 - **Frontmatter authority.** Durable artifact fields are defined by `docs/FRONTMATTER.md`. A mirror may *project* frontmatter (e.g. into store columns) but the frontmatter on the human surface is authoritative; the projected copy is not.
 - **Receipt authority.** Receipts are governance-recorded durable records (Layer 4), **not** mirrors. A receipt is not rebuildable from the vault and must not be treated as a regenerable cache (owner: `MIRROR_RECEIPT_DECISION.md`, `RECEIPT_TRACE_ACCOUNTABILITY_CONTRACT.md`).
 - **Runtime authority boundary.** Runtime/session state (Layer 5) is ephemeral and also non-authoritative, but it is distinct from a mirror: a mirror is rebuildable from durable sources, while runtime state is discardable and not reconstructed (boundary owned by #1369).
@@ -82,6 +82,17 @@ The following are the failure modes this contract exists to prevent. Each is pro
 2. **Runtime-derived metadata becoming canonical semantics.** Ranking scores, salience/zone overlays, retrieval timestamps, and similar derived metadata must not be persisted into frontmatter as durable fields.
 3. **Retrieval heuristics becoming durable authority.** A heuristic that worked well in retrieval is still a heuristic; it does not earn durable standing by being useful.
 4. **Implicit authority migration into DB/index layers.** No code path may make the DB the de facto source of truth by writing values that exist nowhere on the durable surface. If a value must be durable, it belongs in the vault/companion/receipt set, mirrored *from* there.
+
+> **Conformance note (decisions / judgment log, feat #2969, 2026-07-05).** The judgment log
+> (`decisions` — the `review` / `evaluate` / `classification` verdicts) was previously a rule-4
+> violation: a durable value that existed only in Postgres, on no durable surface. It is now a
+> **receipt** on the readable surface — a WriteGuard-gated, append-only JSONL receipt log under
+> `vault/<system_dir>/receipts/decisions/` is the canonical record, and the Postgres `decisions`
+> table is a rebuildable projection over it (`app/receipts/decision_receipt_log.py`,
+> `app/jobs/decisions_projection.py`; owner: `docs/DECISION_RECEIPT_LOG/README.md`). The receipt
+> log rides the vault's iCloud/git durability; the projection loses no meaning on rebuild
+> (`rebuild_decisions_projection()` + doctor equivalence). This closes the standing rule-4 tension
+> for decisions and aligns `docs/architecture/runtime-semantics.md` row 12.
 
 ## Implementation boundary guidance
 

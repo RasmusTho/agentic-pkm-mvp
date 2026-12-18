@@ -39,7 +39,19 @@ Out of scope:
 
 ## Prerequisites
 
-Use a clean repo checkout and a clean test channel:
+Use a clean repo checkout and the **one** idempotent test-channel bootstrap —
+it runs `vault init`, derives the canonical channel env (absolute paths,
+host-reachable DSN, `tmp-test/` artifacts, single watcher), and fails loud on
+any inconsistency, so no manual env exports are needed (issue #1997):
+
+```bash
+make bootstrap-test-channel          # config + Docker stack
+# or, for the config layer only (no Docker engine):
+make bootstrap-test-channel-config
+```
+
+The bootstrap is the source of truth. The explicit equivalent it replaces — kept
+only for reference — is:
 
 ```bash
 make test-vault-init
@@ -50,7 +62,32 @@ export INDEX_OUTBOX_PATH="$(pwd)/tmp-test/index-outbox.jsonl"
 export COMPANION_UI_URL="http://127.0.0.1:18002"
 ```
 
-For a full local stack proof, start the test stack first:
+`make bootstrap-test-channel` self-seeds the full bring-up (it passes `VAULT_ROOT`
+explicitly into `make test-start-full`), so the all-in-one path needs no shell exports.
+The **standalone** steps below, however, read the caller's process env — `channel-preflight`,
+`make test-start-full` run on their own, and Leg-1 `settings explain` all require the channel
+env to be exported in the shell before those child processes start.
+
+<!-- standalone host env seed -->
+To seed a clean shell for those standalone host commands, either keep the reference exports
+above, or export the canonical env that the bootstrap derives:
+
+```bash
+while IFS= read -r line; do
+  [ -n "$line" ] || continue
+  export "$line"
+done < <(python -m app.cli ops bootstrap-test-channel --print-env)
+```
+
+To validate the live env at any point, run the fail-loud channel preflight (run it in a
+seeded shell, per the note above):
+
+```bash
+python -m app.cli ops channel-preflight --channel test --context host
+```
+
+For a full local stack proof, start the test stack first (either via the self-seeding
+`make bootstrap-test-channel`, or in a shell seeded as above):
 
 ```bash
 make test-start-full

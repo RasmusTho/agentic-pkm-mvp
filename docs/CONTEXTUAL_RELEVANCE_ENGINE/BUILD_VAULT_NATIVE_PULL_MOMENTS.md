@@ -51,7 +51,7 @@ proactivity is built on top.
 
 ## How to Verify (Pre-Merge)
 
-- `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 pytest -q tests/relevance tests/companion_ui/test_now_surface.py`
+- `pytest -q tests/relevance tests/companion_ui/test_now_surface.py`
 - `ruff check app tests`
 - Post a validation receipt to the parent feature issue.
 
@@ -69,5 +69,4 @@ proactivity is built on top.
 
 ## Related GitHub Issues
 
-Filed as `agent:blocked` (on CRE-01, CRE-02). Becomes `agent:ready` when both contracts merge. May
-split into more than one issue if the evaluator and the now-surface render are large.
+Filed as #1924; closed 2026-06-13.

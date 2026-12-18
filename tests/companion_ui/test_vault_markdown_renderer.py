@@ -124,6 +124,125 @@ def test_gfm_table_does_not_capture_pipe_paragraph_after_blank_line() -> None:
     assert "<p>This paragraph has A | B text.</p>" in rendered.html
 
 
+def _table_link_resolver() -> VaultLinkResolver:
+    # Notes referenced by the table-cell wikilink tests below resolve so the
+    # alias renders as the visible link text rather than a missing diagnostic.
+    return VaultLinkResolver(
+        {
+            "Authentication System": "Notes/Authentication System.md",
+            "Database Layer": "Notes/Database Layer.md",
+            "Sync Engine": "Notes/Sync Engine.md",
+        }
+    )
+
+
+def test_gfm_table_cell_with_inline_code_pipe_keeps_columns() -> None:
+    # A pipe inside an inline code span is literal content, not a column
+    # delimiter, so the body row keeps its column count and the table renders.
+    rendered = render_vault_markdown(
+        "\n".join(
+            [
+                "| Name | Code |",
+                "| --- | --- |",
+                "| Pipe | `a|b` |",
+            ]
+        )
+    )
+
+    assert "<tbody></tbody>" not in rendered.html
+    assert "<td>Pipe</td>" in rendered.html
+    assert "<td><code>a|b</code></td>" in rendered.html
+    assert "<p>| Pipe" not in rendered.html
+
+
+def test_gfm_table_cell_with_aliased_wikilink_keeps_columns() -> None:
+    # An Obsidian aliased wikilink ``[[Note|Alias]]`` carries a pipe that is an
+    # alias separator, not a column delimiter (the common real-vault case).
+    rendered = render_vault_markdown(
+        "\n".join(
+            [
+                "| Topic | Reference |",
+                "| --- | --- |",
+                "| Auth | [[Authentication System|auth]] |",
+            ]
+        ),
+        link_resolver=_table_link_resolver(),
+    )
+
+    assert "<tbody></tbody>" not in rendered.html
+    assert "<td>Auth</td>" in rendered.html
+    assert 'data-link-state="resolved"' in rendered.html
+    assert ">auth</a>" in rendered.html
+    assert "<p>| Auth" not in rendered.html
+
+
+def test_gfm_table_unmatched_backtick_keeps_pipes_as_delimiters() -> None:
+    # An unterminated backtick must not open a code span that swallows later
+    # column delimiters (Codex P2 on PR #2596): GFM only treats a backtick run
+    # as code when it has a matching close, so the row keeps all its columns.
+    rendered = render_vault_markdown(
+        "\n".join(
+            [
+                "| A | B | C |",
+                "| --- | --- | --- |",
+                "| x | `unterminated | y |",
+            ]
+        )
+    )
+
+    assert "<tbody></tbody>" not in rendered.html
+    assert rendered.html.count("<tr>") == 2
+    assert "<td>x</td>" in rendered.html
+    assert "<td>y</td>" in rendered.html
+    assert "<p>| x |" not in rendered.html
+
+
+def test_gfm_table_unclosed_wikilink_keeps_pipes_as_delimiters() -> None:
+    # An unclosed ``[[`` must not open a wikilink span that swallows later
+    # column delimiters (Codex P2 on PR #2596): only closed ``[[...]]`` tokens
+    # protect their pipes, so the malformed row keeps all its columns.
+    rendered = render_vault_markdown(
+        "\n".join(
+            [
+                "| A | B | C |",
+                "| --- | --- | --- |",
+                "| x | [[unterminated | y |",
+            ]
+        )
+    )
+
+    assert "<tbody></tbody>" not in rendered.html
+    assert rendered.html.count("<tr>") == 2
+    assert "<td>x</td>" in rendered.html
+    assert "<td>y</td>" in rendered.html
+    assert "<p>| x |" not in rendered.html
+
+
+def test_gfm_table_every_body_cell_aliased_wikilink_keeps_all_rows() -> None:
+    # Every body cell holds an aliased wikilink; the pipes must not inflate the
+    # column count, so all rows survive and each alias resolves to link text.
+    rendered = render_vault_markdown(
+        "\n".join(
+            [
+                "| Topic | Reference |",
+                "| --- | --- |",
+                "| Auth | [[Authentication System|auth]] |",
+                "| Data | [[Database Layer|db]] |",
+                "| Sync | [[Sync Engine|sync]] |",
+            ]
+        ),
+        link_resolver=_table_link_resolver(),
+    )
+
+    assert "<tbody></tbody>" not in rendered.html
+    # Header row plus three body rows, none dumped into a fallback paragraph.
+    assert rendered.html.count("<tr>") == 4
+    assert "<p>| Auth" not in rendered.html
+    for alias in (">auth</a>", ">db</a>", ">sync</a>"):
+        assert alias in rendered.html
+    assert rendered.html.count('data-link-state="resolved"') == 3
+
+
 def test_frontmatter_excluded_from_body() -> None:
     rendered = render_vault_markdown(_fixture("frontmatter-properties.md"))
 
@@ -231,6 +350,24 @@ def test_missing_image_still_uses_partial_alongside_existing_asset() -> None:
     assert "nonexistent-image.png" in rendered.html
 
 
+def test_image_with_leading_space_renders_img() -> None:
+    # #2158 — the parser's _ASSET_RE records '![alt]( url)' (leading space inside
+    # the parens) as an asset, so the renderer's inline token must match it too
+    # and resolve the trimmed target, not escape it as literal text.
+    rendered = render_vault_markdown(
+        f"![Pattern fixture]( {UAT_IMAGE_PATH})",
+        note_path="Companion_UI_Markdown_Feature_UAT.md",
+        asset_resolver=_uat_asset_resolver(),
+    )
+
+    assert '<img class="vault-image"' in rendered.html
+    assert 'data-asset-state="allowed"' in rendered.html
+    assert f'src="{UAT_IMAGE_SRC}"' in rendered.html
+    assert 'alt="Pattern fixture"' in rendered.html
+    # The escaped literal markdown must not leak through.
+    assert "![Pattern fixture]" not in rendered.html
+
+
 def _wikilink_resolver() -> VaultLinkResolver:
     # Stub resolver seeded with a single existing note (#1345). A real workspace
     # request seeds the same shape from the active-vault link index.
@@ -336,3 +473,76 @@ def test_no_write_calls() -> None:
     ).read_text(encoding="utf-8")
     for forbidden_call in ("httpx.", "WorkspaceHttpClient", ".post(", ".put(", ".patch(", ".delete("):
         assert forbidden_call not in renderer_source
+
+
+def test_gfm_table_accepts_one_and_two_dash_separators() -> None:
+    # GFM requires only a single dash per delimiter cell; many editors emit
+    # one- or two-dash separators. They must render as tables, not collapse.
+    for separator in ("| - | - |", "| -- | -- |"):
+        rendered = render_vault_markdown(
+            "\n".join(["| A | B |", separator, "| 1 | 2 |"])
+        )
+        assert "<table>" in rendered.html, separator
+        assert "<td>1</td>" in rendered.html
+        assert "<p>| A | B |" not in rendered.html
+
+
+def test_gfm_single_column_table_renders() -> None:
+    rendered = render_vault_markdown(
+        "\n".join(["| Name |", "| --- |", "| Alice |", "| Bob |"])
+    )
+
+    assert "<table>" in rendered.html
+    assert "<th>Name</th>" in rendered.html
+    assert "<td>Alice</td>" in rendered.html
+    assert "<td>Bob</td>" in rendered.html
+
+
+def test_gfm_table_applies_column_alignment() -> None:
+    rendered = render_vault_markdown(
+        "\n".join(["| L | C | R |", "| :-- | :-: | --: |", "| 1 | 2 | 3 |"])
+    )
+
+    # Left is the default (no redundant style); center/right are explicit.
+    assert "<th>L</th>" in rendered.html
+    assert '<th style="text-align:center">C</th>' in rendered.html
+    assert '<th style="text-align:right">R</th>' in rendered.html
+    assert '<td style="text-align:right">3</td>' in rendered.html
+
+
+def test_gfm_table_escaped_pipe_does_not_break_row() -> None:
+    # A backslash-escaped pipe inside a cell must NOT split the row or collapse
+    # the table to a paragraph (the row stays intact). The span-aware splitter
+    # (#2596) keeps the escaped pipe as literal cell content.
+    rendered = render_vault_markdown(
+        "\n".join(["| A | B |", "| --- | --- |", r"| a \| b | c |"])
+    )
+
+    assert "<table>" in rendered.html
+    assert rendered.html.count("<tr>") == 2
+    assert "<p>|" not in rendered.html
+    assert "<td>c</td>" in rendered.html
+
+
+def test_wide_table_is_wrapped_for_horizontal_scroll() -> None:
+    rendered = render_vault_markdown(
+        "\n".join(["| A | B |", "| --- | --- |", "| 1 | 2 |"])
+    )
+
+    assert '<div class="vault-table-scroll">' in rendered.html
+    assert rendered.html.index("vault-table-scroll") < rendered.html.index("<table>")
+
+
+def test_borderless_single_column_delimiter_is_not_a_broken_table() -> None:
+    # Regression (Codex post-merge P2): a one-column header followed by a
+    # border-less '---' delimiter must NOT yield a header-only <table> + stray
+    # <hr> (_is_table_start used to disagree with _render_table). It is treated
+    # as ordinary text + a thematic break instead.
+    rendered = render_vault_markdown("| Name |\n---\n| Alice |")
+
+    assert "<tbody></tbody>" not in rendered.html
+    assert "<table>" not in rendered.html
+    # The proper single-column form (border pipe in the delimiter) still works.
+    proper = render_vault_markdown("| Name |\n| --- |\n| Alice |")
+    assert "<table>" in proper.html
+    assert "<td>Alice</td>" in proper.html

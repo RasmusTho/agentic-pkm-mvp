@@ -12,6 +12,7 @@ All session state is in-memory for the lifetime of the API process.
 
 from __future__ import annotations
 
+import logging
 import os
 from dataclasses import dataclass
 from pathlib import Path
@@ -22,23 +23,29 @@ from fastapi import APIRouter, HTTPException
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
-from app.api.routes.artifacts import _content_hash
 from app.services.artifact_identity import resolve_note_artifact_identity
-from app.chat.canvas_writer import CanvasWriter, GovernanceBearingMutationError, _split_frontmatter
+from app.chat.canvas_writer import CanvasWriter, GovernanceBearingMutationError
+from app.text.helpers import content_hash as _content_hash, split_frontmatter as _split_frontmatter
 from app.write_guard import WritesBlockedError
 from app.chat.coauthoring_cognition import CoAuthoringCognition, CoAuthoringUnavailableError
 from app.chat.governance_router import GovernanceActionType, GovernanceRouter
-from app.chat.intent_classifier import (
+from app.components.llm.constrained import CompletionFn
+from app.components.llm.intent_classifier import (
     IntentClass,
     IntentClassification,
     IntentClassifierCognition,
 )
 from app.chat.session_log import SessionLog, SessionLogWriter
-from app.config.paths import resolve_vault_root
-from app.reasoning.facade import ReasoningFacade, get_reasoning_facade
+from app.api.routes.vault_resolution import (
+    active_vault_root_or_selection_required,
+    resolve_active_vault_root,
+)
+from app.reasoning.facade import ReasoningModeFacade, get_reasoning_mode_facade
 from app.orientation.leave_point_cursor import capture_leave_point_cursor
 from app.panel.canvas_pipeline import CanvasPanelPipeline
 from app.panel.confirmation import _proposal_store as _panel_proposal_store
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/canvas", tags=["canvas"])
 
@@ -68,26 +75,51 @@ def _require_canvas() -> None:
 
 
 def _get_vault_root() -> Path:
-    return resolve_vault_root().expanduser().resolve()
+    return resolve_active_vault_root()
 
 
-def _coauthor_facade_factory() -> ReasoningFacade:
+def _get_vault_root_or_picker(
+    *,
+    requested_note_path: str | None = None,
+    require_initialized: bool = True,
+) -> Path | JSONResponse:
+    return active_vault_root_or_selection_required(
+        requested_note_path=requested_note_path,
+        require_initialized=require_initialized,
+    )
+
+
+def _session_vault_root(session: SessionLog) -> Path:
+    if session.vault_root is not None:
+        return session.vault_root.expanduser().resolve()
+    return _get_vault_root()
+
+
+def _session_vault_root_or_picker(session: SessionLog) -> Path | JSONResponse:
+    if session.vault_root is not None:
+        return session.vault_root.expanduser().resolve()
+    return _get_vault_root_or_picker()
+
+
+def _coauthor_facade_factory() -> ReasoningModeFacade:
     """Reasoning facade used by the co-authoring cognition.
 
     Indirected through a module-level function so tests can substitute a
     deterministic stub without a live LLM provider.
     """
-    return get_reasoning_facade()
+    return get_reasoning_mode_facade()
 
 
-def _intent_classifier_facade_factory() -> ReasoningFacade:
-    """Reasoning facade used by the intent-classifier cognition.
+def _intent_classifier_completion() -> CompletionFn | None:
+    """Raw LLM completion override used by the intent-classifier cognition.
 
-    Indirected through a module-level function so tests can substitute a
-    deterministic stub without a live LLM provider, mirroring
-    ``_coauthor_facade_factory``.
+    ``None`` routes through the shared constrained-completion utility's real
+    provider path (schema-constrained ``ChatClient``). Indirected through a
+    module-level function so tests can substitute a deterministic completion
+    stub without a live LLM provider, mirroring ``_coauthor_facade_factory``.
+    Schema validation runs below this seam either way (KERNEL-07).
     """
-    return get_reasoning_facade()
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -182,6 +214,27 @@ class ExploratoryResponse(BaseModel):
     )
 
 
+class UnknownIntentReask(BaseModel):
+    """Returned when intent classification failed schema validation (UNKNOWN).
+
+    The explicit landing surface for ``IntentClass.UNKNOWN`` (KERNEL-07): the
+    request degrades to read-only handling — no body is generated, no edit is
+    applied, nothing is staged — and the response carries a re-ask affordance
+    so the surface can prompt the user to rephrase. This replaces the former
+    silent ``CO_AUTHORING`` fall-through, which converted classification
+    failures into body edits.
+    """
+
+    status: Literal["unknown_intent_reask"] = "unknown_intent_reask"
+    session_id: str
+    reask: bool = True
+    detail: str = (
+        "Could not reliably classify the intent — no edit was applied. "
+        "Please rephrase the request (for example, name the edit you want, "
+        "or ask a question about the note)."
+    )
+
+
 class CloseResponse(BaseModel):
     session_id: str
     log_path: str
@@ -244,7 +297,7 @@ def _capture_leave_point_for_session(
     source_kind: Literal["artifact_activation", "canvas_session", "session_end"],
     capture_reason: Literal["artifact_focus", "artifact_interaction", "session_end"],
 ) -> None:
-    vault_root = _get_vault_root()
+    vault_root = _session_vault_root(session)
     try:
         safe_note_path = str(session.note_path.relative_to(vault_root))
         identity = resolve_note_artifact_identity(
@@ -271,9 +324,11 @@ def _capture_leave_point_for_session(
 
 
 @router.post("/sessions", response_model=OpenSessionResponse)
-def open_session(req: OpenSessionRequest) -> OpenSessionResponse:
+def open_session(req: OpenSessionRequest) -> OpenSessionResponse | JSONResponse:
     _require_canvas()
-    vault_root = _get_vault_root()
+    vault_root = _get_vault_root_or_picker(requested_note_path=req.note_path)
+    if isinstance(vault_root, JSONResponse):
+        return vault_root
     try:
         note_path = _validate_note_path(req.note_path, vault_root)
     except ValueError as exc:
@@ -296,23 +351,25 @@ def open_session(req: OpenSessionRequest) -> OpenSessionResponse:
 
 
 @router.post("/sessions/{session_id}/edits", response_model=EditResponse)
-def apply_edit(session_id: str, req: EditRequest) -> EditResponse:
+def apply_edit(session_id: str, req: EditRequest) -> EditResponse | JSONResponse:
     _require_canvas()
     session = _sessions.get(session_id)
     if session is None:
         raise HTTPException(status_code=404, detail=f"Session {session_id!r} not found")
+    vault_root = _session_vault_root_or_picker(session)
+    if isinstance(vault_root, JSONResponse):
+        return vault_root
     if req.content_hash is not None:
         current_hash = _content_hash(session.note_path.read_text(encoding="utf-8"))
         if current_hash != req.content_hash:
             raise HTTPException(status_code=409, detail="content_hash mismatch")
     body_before = _note_body(session.note_path)
-    vault_root = _get_vault_root()
     log_writer = SessionLogWriter(vault_root=vault_root)
     writer = CanvasWriter(vault_root=vault_root, log_writer=log_writer)
     try:
         writer.apply_edit(session, req.new_body, req.change_summary)
     except WritesBlockedError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
+        raise _writeguard_blocked_http(exc) from exc
     except GovernanceBearingMutationError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     body_after = _note_body(session.note_path)
@@ -418,11 +475,19 @@ def _route_governance_bearing(
         note_path=safe_note_path,
     )
     gov = GovernanceRouter(panel_pipeline=pipeline, session_log_writer=log_writer)
-    pending = gov.request_governance_action(
-        session,
-        action_type,
-        _governance_intent_payload(original_request, classification),
-    )
+    try:
+        pending = gov.request_governance_action(
+            session,
+            action_type,
+            _governance_intent_payload(original_request, classification),
+        )
+    except WritesBlockedError as exc:
+        # The system write-guard is closed (health/maintenance lock). Routing a
+        # governance-bearing intent stages a proposal and appends a session-log
+        # turn — both are governed writes. Reject cleanly with the same
+        # structured/retryable 409 the body-edit paths use, rather than letting
+        # the WritesBlockedError surface as a 500 (#2188).
+        raise _writeguard_blocked_http(exc) from exc
     return GovernanceHandoffRef(
         intent_id=pending.intent_id,
         action_type=pending.action_type.value,
@@ -434,6 +499,53 @@ def _handoff_response(ref: GovernanceHandoffRef) -> JSONResponse:
     return JSONResponse(status_code=409, content=ref.model_dump())
 
 
+def _writeguard_blocked_http(exc: WritesBlockedError) -> HTTPException:
+    """Translate a closed write-guard into a structured, retryable 409.
+
+    Mirrors the companion/capture boundary translation
+    (``app/api/routes/capture.py``, ``app/api/routes/companion.py``): a blocked
+    write is a transient health-gate state, so the body carries
+    ``error``/``state``/``message``/``reason`` rather than a flat string. A
+    client can distinguish this retryable block from a permanent rejection (e.g.
+    a 422 governance-bearing mutation) by the structured ``error`` discriminator.
+    """
+    return HTTPException(
+        status_code=409,
+        detail={
+            "error": "writeguard_blocked",
+            "state": "blocked",
+            "message": str(exc),
+            "reason": exc.reason,
+        },
+    )
+
+
+def _draft_unknown_classification_case(
+    *,
+    vault_root: Path,
+    utterance: str,
+    classification: IntentClassification,
+) -> None:
+    """Draft an UNKNOWN classification as an eval-case candidate (KERNEL-15, #2777).
+
+    Best-effort: a blocked write-state or any other failure here must never
+    break the UNKNOWN re-ask response it accompanies, so every exception is
+    caught and logged, never re-raised.
+    """
+    try:
+        from app.eval.failure_capture import draft_unknown_classification_case
+
+        draft_unknown_classification_case(
+            vault_root=vault_root,
+            utterance=utterance,
+            surface="canvas",
+            rationale=classification.rationale,
+            trace_id=classification.trace_id,
+        )
+    except Exception:
+        logger.exception("coauthor failure-to-eval draft failed for UNKNOWN classification")
+
+
 @router.post("/sessions/{session_id}/coauthor", response_model=CoAuthorResponse)
 def coauthor(session_id: str, req: CoAuthorRequest) -> CoAuthorResponse | JSONResponse:
     _require_canvas()
@@ -441,19 +553,43 @@ def coauthor(session_id: str, req: CoAuthorRequest) -> CoAuthorResponse | JSONRe
     if session is None:
         raise HTTPException(status_code=404, detail=f"Session {session_id!r} not found")
 
-    vault_root = _get_vault_root()
+    vault_root = _session_vault_root_or_picker(session)
+    if isinstance(vault_root, JSONResponse):
+        return vault_root
     current_body = _note_body(session.note_path)
 
     # -----------------------------------------------------------------------
     # Intent classification (Phase 4): classify the *intent* before generation.
     #
-    # Conservative degraded policy: when the classifier is unavailable or
-    # returns an untrusted response it yields ``classified=False`` defaulting
-    # to ``CO_AUTHORING``, which falls through to the existing generate path
-    # — no regression and no fabricated routing.
+    # The classification is schema-validated at the LLM boundary (KERNEL-07):
+    # an unavailable provider or an untrusted/invalid completion yields the
+    # explicit ``UNKNOWN`` class, which lands read-only with a re-ask
+    # affordance below. Only a schema-validated classification can route to a
+    # mutation-capable path.
     # -----------------------------------------------------------------------
-    classifier = IntentClassifierCognition(facade_factory=_intent_classifier_facade_factory)
+    classifier = IntentClassifierCognition(completion=_intent_classifier_completion())
     classification = classifier.classify(intent=req.intent, current_body=current_body)
+
+    if classification.intent_class is IntentClass.UNKNOWN:
+        # Explicit UNKNOWN landing surface: degrade to read-only handling plus
+        # a re-ask affordance. Never fall through to generate-and-apply — the
+        # silent CO_AUTHORING failure default is gone (audit invariant I-A2).
+        # The classifier already logged the degradation reason; record the
+        # landing here so the re-ask rate is observable per session.
+        logger.info(
+            "coauthor intent landed UNKNOWN (session=%s): %s",
+            session_id,
+            classification.rationale or "no rationale",
+        )
+        _draft_unknown_classification_case(
+            vault_root=vault_root,
+            utterance=req.intent,
+            classification=classification,
+        )
+        return JSONResponse(
+            status_code=200,
+            content=UnknownIntentReask(session_id=session_id).model_dump(),
+        )
 
     if classification.classified and classification.intent_class is IntentClass.GOVERNANCE_BEARING:
         # Governance-bearing intent detected at the intent level — do NOT
@@ -479,8 +615,20 @@ def coauthor(session_id: str, req: CoAuthorRequest) -> CoAuthorResponse | JSONRe
             content=ExploratoryResponse(session_id=session_id).model_dump(),
         )
 
-    # CO_AUTHORING or degraded (classified=False) — fall through to the
-    # existing generate-and-apply path, unchanged.
+    if not (classification.classified and classification.intent_class is IntentClass.CO_AUTHORING):
+        # Structural guard (I-A2): the generate-and-apply path is an explicit
+        # CO_AUTHORING match, never a positional else-branch. A new IntentClass
+        # member or a reordered ladder must fail loud here instead of falling
+        # through to body mutation.
+        logger.error(
+            "coauthor routing ladder fell through without a validated CO_AUTHORING class "
+            "(intent_class=%s classified=%s)",
+            classification.intent_class,
+            classification.classified,
+        )
+        raise HTTPException(status_code=500, detail="intent routing error")
+
+    # Schema-validated CO_AUTHORING — proceed to the generate-and-apply path.
     cognition = CoAuthoringCognition(facade_factory=_coauthor_facade_factory)
     try:
         generated = cognition.generate_body(
@@ -516,9 +664,9 @@ def coauthor(session_id: str, req: CoAuthorRequest) -> CoAuthorResponse | JSONRe
         )
     except WritesBlockedError as exc:
         # The system write-guard is closed (health/maintenance lock). The
-        # co-authoring body edit is a governed write — reject it cleanly and
-        # leave the note untouched (#1961).
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
+        # co-authoring body edit is a governed write — reject it cleanly with a
+        # structured/retryable 409 and leave the note untouched (#1961).
+        raise _writeguard_blocked_http(exc) from exc
     except GovernanceBearingMutationError:
         # Defense in depth: the writer caught a governance-bearing body the
         # cognition let through. Route with default FRONTMATTER_UPDATE; the
@@ -550,11 +698,14 @@ def coauthor(session_id: str, req: CoAuthorRequest) -> CoAuthorResponse | JSONRe
 
 
 @router.delete("/sessions/{session_id}/edits/last", response_model=UndoResponse)
-def undo_last_edit(session_id: str) -> UndoResponse:
+def undo_last_edit(session_id: str) -> UndoResponse | JSONResponse:
     _require_canvas()
     session = _sessions.get(session_id)
     if session is None:
         raise HTTPException(status_code=404, detail=f"Session {session_id!r} not found")
+    vault_root = _session_vault_root_or_picker(session)
+    if isinstance(vault_root, JSONResponse):
+        return vault_root
 
     edits = _edit_history.setdefault(session_id, [])
     if not edits:
@@ -571,7 +722,6 @@ def undo_last_edit(session_id: str) -> UndoResponse:
             ),
         )
 
-    vault_root = _get_vault_root()
     log_writer = SessionLogWriter(vault_root=vault_root)
     writer = CanvasWriter(vault_root=vault_root, log_writer=log_writer)
     undo_id = str(uuid4())
@@ -582,7 +732,7 @@ def undo_last_edit(session_id: str) -> UndoResponse:
             f"[undo:{undo_id}] reverted edit:{latest.edit_id}",
         )
     except WritesBlockedError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
+        raise _writeguard_blocked_http(exc) from exc
     except GovernanceBearingMutationError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
@@ -597,16 +747,18 @@ def undo_last_edit(session_id: str) -> UndoResponse:
 
 
 @router.post("/sessions/{session_id}/governance", response_model=GovernanceResponse)
-def governance_action(session_id: str, req: GovernanceRequest) -> GovernanceResponse:
+def governance_action(session_id: str, req: GovernanceRequest) -> GovernanceResponse | JSONResponse:
     _require_canvas()
     session = _sessions.get(session_id)
     if session is None:
         raise HTTPException(status_code=404, detail=f"Session {session_id!r} not found")
+    vault_root = _session_vault_root_or_picker(session)
+    if isinstance(vault_root, JSONResponse):
+        return vault_root
     try:
         action_type = GovernanceActionType(req.action_type)
     except ValueError:
         raise HTTPException(status_code=422, detail=f"Unknown action_type: {req.action_type!r}")
-    vault_root = _get_vault_root()
     log_writer = SessionLogWriter(vault_root=vault_root)
     safe_note_path = str(session.note_path.relative_to(vault_root))
     identity = resolve_note_artifact_identity(
@@ -623,7 +775,12 @@ def governance_action(session_id: str, req: GovernanceRequest) -> GovernanceResp
         note_path=safe_note_path,
     )
     gov = GovernanceRouter(panel_pipeline=pipeline, session_log_writer=log_writer)
-    pending = gov.request_governance_action(session, action_type, req.payload)
+    try:
+        pending = gov.request_governance_action(session, action_type, req.payload)
+    except WritesBlockedError as exc:
+        # Direct governance endpoint: a closed write-guard must surface the same
+        # structured/retryable 409 as the body-edit paths, not a 500 (#2188).
+        raise _writeguard_blocked_http(exc) from exc
     return GovernanceResponse(
         intent_id=pending.intent_id,
         session_id=pending.session_id,
@@ -633,14 +790,17 @@ def governance_action(session_id: str, req: GovernanceRequest) -> GovernanceResp
 
 
 @router.delete("/sessions/{session_id}", response_model=CloseResponse)
-def close_session(session_id: str, total_summary: str = "session closed") -> CloseResponse:
+def close_session(session_id: str, total_summary: str = "session closed") -> CloseResponse | JSONResponse:
     _require_canvas()
     session = _sessions.pop(session_id, None)
     if session is None:
         raise HTTPException(status_code=404, detail=f"Session {session_id!r} not found")
+    vault_root = _session_vault_root_or_picker(session)
+    if isinstance(vault_root, JSONResponse):
+        _sessions[session_id] = session
+        return vault_root
     _edit_history.pop(session_id, None)
     _undone_history.pop(session_id, None)
-    vault_root = _get_vault_root()
     log_writer = SessionLogWriter(vault_root=vault_root)
     log_writer.close_session(session, total_summary)
     _capture_leave_point_for_session(

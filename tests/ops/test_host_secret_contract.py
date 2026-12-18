@@ -1,0 +1,433 @@
+import json
+from pathlib import Path
+
+import pytest
+
+from app.ops.host_secret_contract import (
+    HostSecretContract,
+    UndeclaredSecretConsumerError,
+    load_host_secret_contract,
+)
+
+
+def test_contract_rejects_undeclared_consumer_secret_pair() -> None:
+    contract = load_host_secret_contract()
+
+    contract.require_declared(
+        channel="dev", consumer="heimdal-capture-watch", secret="heimdal.raw-store-key"
+    )
+
+    with pytest.raises(UndeclaredSecretConsumerError, match="undeclared host secret request"):
+        contract.require_declared(channel="dev", consumer="heimdal-capture-watch", secret="unrelated-key")
+
+
+def test_undeclared_request_error_does_not_disclose_caller_identifiers() -> None:
+    contract = load_host_secret_contract()
+    raw_channel = "noncanonical-channel"
+    raw_consumer = "noncanonical-consumer"
+    raw_secret = "raw-key-material"
+
+    with pytest.raises(UndeclaredSecretConsumerError) as error:
+        contract.require_declared(channel=raw_channel, consumer=raw_consumer, secret=raw_secret)
+
+    message = str(error.value)
+    assert message == "undeclared host secret request"
+    assert raw_channel not in message
+    assert raw_consumer not in message
+    assert raw_secret not in message
+
+
+def test_contract_is_value_free() -> None:
+    text = Path("config/secrets/host_secret_contract.json").read_text(encoding="utf-8")
+
+    assert "value" not in text
+
+
+def test_contract_resolves_distinct_channel_scoped_keychain_accounts() -> None:
+    contract = load_host_secret_contract()
+
+    accounts = {
+        contract.keychain_account(
+            channel=channel,
+            consumer="heimdal-capture-watch",
+            secret="heimdal.raw-store-key",
+        )
+        for channel in ("dev", "test", "prod")
+    }
+
+    assert accounts == {
+        "dev:heimdal-capture-watch:heimdal.raw-store-key",
+        "test:heimdal-capture-watch:heimdal.raw-store-key",
+        "prod:heimdal-capture-watch:heimdal.raw-store-key",
+    }
+
+
+def test_contract_percent_encodes_components_to_prevent_account_collisions() -> None:
+    contract = HostSecretContract(
+        keychain_service="test",
+        keychain_account_template="{channel}:{consumer}:{secret}",
+        allowed=frozenset(
+            {
+                ("dev:ops", "watch", "key"),
+                ("dev", "ops:watch", "key"),
+            }
+        ),
+    )
+
+    left = contract.keychain_account(channel="dev:ops", consumer="watch", secret="key")
+    right = contract.keychain_account(channel="dev", consumer="ops:watch", secret="key")
+
+    assert left == "dev%3Aops:watch:key"
+    assert right == "dev:ops%3Awatch:key"
+    assert left != right
+
+
+def test_contract_rejects_undeclared_consumer_field(tmp_path: Path) -> None:
+    payload = json.loads(Path("config/secrets/host_secret_contract.json").read_text(encoding="utf-8"))
+    payload["consumers"][0]["raw_key"] = "not-a-secret-value"
+    contract_path = tmp_path / "host_secret_contract.json"
+    contract_path.write_text(json.dumps(payload), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="invalid host secret consumer declaration"):
+        load_host_secret_contract(contract_path)
+
+
+def test_contract_rejects_undeclared_top_level_field(tmp_path: Path) -> None:
+    payload = json.loads(Path("config/secrets/host_secret_contract.json").read_text(encoding="utf-8"))
+    payload["raw_key"] = "not-a-secret-value"
+    contract_path = tmp_path / "host_secret_contract.json"
+    contract_path.write_text(json.dumps(payload), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="invalid host secret contract"):
+        load_host_secret_contract(contract_path)
+
+
+@pytest.mark.parametrize("surface", ["top", "secret", "consumer"])
+def test_contract_rejects_value_bearing_field(
+    tmp_path: Path,
+    surface: str,
+) -> None:
+    payload = json.loads(Path("config/secrets/host_secret_contract.json").read_text(encoding="utf-8"))
+    if surface == "top":
+        payload["value"] = "actual-secret-material"
+    elif surface == "secret":
+        payload["secrets"][0]["value"] = "actual-secret-material"
+    else:
+        payload["consumers"][0]["value"] = "actual-secret-material"
+    contract_path = tmp_path / "host_secret_contract.json"
+    contract_path.write_text(json.dumps(payload), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="invalid host secret"):
+        load_host_secret_contract(contract_path)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [("keychain_service", "actual-secret-material"), ("version", True)],
+)
+def test_contract_rejects_noncanonical_top_level_values(
+    tmp_path: Path, field: str, value: str | bool
+) -> None:
+    payload = json.loads(Path("config/secrets/host_secret_contract.json").read_text(encoding="utf-8"))
+    payload[field] = value
+    contract_path = tmp_path / "host_secret_contract.json"
+    contract_path.write_text(json.dumps(payload), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="invalid host secret contract"):
+        load_host_secret_contract(contract_path)
+
+
+def test_contract_rejects_duplicate_json_key_that_hides_secret_material(tmp_path: Path) -> None:
+    text = Path("config/secrets/host_secret_contract.json").read_text(encoding="utf-8")
+    text = text.replace(
+        '"keychain_service": "yggdrasil.host-secrets",',
+        '"keychain_service": "actual-secret-material",\n'
+        '  "keychain_service": "yggdrasil.host-secrets",',
+    )
+    contract_path = tmp_path / "host_secret_contract.json"
+    contract_path.write_text(text, encoding="utf-8")
+
+    with pytest.raises(ValueError, match="duplicate host secret contract key"):
+        load_host_secret_contract(contract_path)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [("channels", ["dev", "secret-value"]), ("consumer", "secret-value")],
+)
+def test_contract_rejects_unknown_channel_or_consumer(
+    tmp_path: Path, field: str, value: str | list[str]
+) -> None:
+    payload = json.loads(Path("config/secrets/host_secret_contract.json").read_text(encoding="utf-8"))
+    if field == "channels":
+        payload["channels"] = value
+    else:
+        payload["consumers"][0][field] = value
+    contract_path = tmp_path / "host_secret_contract.json"
+    contract_path.write_text(json.dumps(payload), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="invalid host secret"):
+        load_host_secret_contract(contract_path)
+
+
+def test_model_provider_identifiers_are_declared_data() -> None:
+    source = Path("app/ops/host_secret_contract.py").read_text(encoding="utf-8")
+    contract = load_host_secret_contract()
+
+    assert "_INITIAL_CHANNELS" not in source
+    assert "_INITIAL_CONSUMER" not in source
+    assert "_INITIAL_SECRET" not in source
+    assert contract.binding_for("openai.api-key") == "OPENAI_API_KEY"
+    assert contract.binding_for("anthropic.api-key") == "ANTHROPIC_API_KEY"
+    assert contract.kind_for("openai.api-key") == "api-key"
+    assert contract.kind_for("anthropic.api-key") == "api-key"
+
+
+def test_model_inquiry_secret_contract_is_exact_and_value_free() -> None:
+    payload = json.loads(Path("config/secrets/host_secret_contract.json").read_text(encoding="utf-8"))
+    contract = load_host_secret_contract()
+
+    assert payload["channels"] == ["dev", "test", "prod"]
+    assert payload["secrets"] == [
+        {
+            "logical_id": "heimdal.raw-store-key",
+            "child_binding": "HEIMDAL_RAW_STORE_KEY",
+            "kind": "raw-store-key",
+            "optional": False,
+            # #4512/#3848: fed by the capture, API ingress, and one-shot
+            # migration consumers into one AES-256-GCM cipher domain.
+            "shared_key_domain": True,
+        },
+        {
+            "logical_id": "openai.api-key",
+            "child_binding": "OPENAI_API_KEY",
+            "kind": "api-key",
+            "optional": False,
+            "shared_key_domain": False,
+        },
+        {
+            "logical_id": "anthropic.api-key",
+            "child_binding": "ANTHROPIC_API_KEY",
+            "kind": "api-key",
+            "optional": False,
+            "shared_key_domain": False,
+        },
+        # #4489: the cockpit's live GitHub read wants a token, but the api
+        # consumer's layer must keep materializing for hosts that have none.
+        {
+            "logical_id": "github.token",
+            "child_binding": "GITHUB_TOKEN",
+            "kind": "token",
+            "optional": True,
+            "shared_key_domain": False,
+        },
+        {
+            "logical_id": "heimdal.archive-pass",
+            "child_binding": "HEIMDAL_ARCHIVE_PASS",
+            "kind": "archive-pass",
+            "optional": False,
+            "shared_key_domain": False,
+        },
+    ]
+    assert payload["consumers"] == [
+        {
+            "consumer": "heimdal-api-ingress",
+            "channels": ["dev", "test", "prod"],
+            "secrets": ["heimdal.raw-store-key", "github.token"],
+            "role_requirements": {},
+        },
+        {
+            "consumer": "heimdal-raw-migrate",
+            "channels": ["dev", "test", "prod"],
+            "secrets": ["heimdal.raw-store-key"],
+            "role_requirements": {},
+        },
+        {
+            "consumer": "heimdal-capture-watch",
+            "channels": ["dev", "test", "prod"],
+            "secrets": ["heimdal.raw-store-key"],
+            "role_requirements": {},
+        },
+        {
+            "consumer": "heimdal-cold-volume",
+            "channels": ["dev", "test", "prod"],
+            "secrets": ["heimdal.archive-pass"],
+            "role_requirements": {},
+        },
+        {
+            "consumer": "builderops-model-inquiry",
+            "channels": ["dev", "test", "prod"],
+            "secrets": ["openai.api-key", "anthropic.api-key"],
+            "role_requirements": {
+                "gpt_codex": ["openai.api-key"],
+                "fable": ["anthropic.api-key"],
+            },
+        },
+        {
+            "consumer": "builderops-ckm-semantic",
+            "channels": ["dev", "test", "prod"],
+            "secrets": ["openai.api-key"],
+            "role_requirements": {
+                "ckm_semantic": ["openai.api-key"],
+            },
+        },
+    ]
+    assert all("design" not in item["consumer"] for item in payload["consumers"])
+    assert contract.required_secrets_for_role(
+        consumer="builderops-model-inquiry", role="gpt_codex"
+    ) == ("openai.api-key",)
+    assert contract.required_secrets_for_role(
+        consumer="builderops-model-inquiry", role="fable"
+    ) == ("anthropic.api-key",)
+    assert contract.required_secrets_for_role(
+        consumer="builderops-ckm-semantic", role="ckm_semantic"
+    ) == ("openai.api-key",)
+    assert "value" not in json.dumps(payload).lower()
+
+
+@pytest.mark.parametrize(
+    ("surface", "value"),
+    [
+        ("channel", "x" * 20),
+        ("consumer", "secret-material"),
+        ("logical_id", ("x" * 20) + ".api-key"),
+        ("child_binding", "X" * 32),
+        ("kind", "x" * 20),
+        ("role", "x" * 20),
+    ],
+)
+def test_identifier_grammar_rejects_out_of_grammar_names(
+    tmp_path: Path,
+    surface: str,
+    value: str,
+) -> None:
+    payload = json.loads(Path("config/secrets/host_secret_contract.json").read_text(encoding="utf-8"))
+    if surface == "channel":
+        payload["channels"][0] = value
+    elif surface == "consumer":
+        payload["consumers"][0]["consumer"] = value
+    elif surface == "role":
+        payload["consumers"][1]["role_requirements"][value] = ["openai.api-key"]
+    else:
+        payload["secrets"][0][surface] = value
+    contract_path = tmp_path / "host_secret_contract.json"
+    contract_path.write_text(json.dumps(payload), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="invalid host secret"):
+        load_host_secret_contract(contract_path)
+
+
+def test_channel_isolation_holds_for_model_provider_secrets() -> None:
+    contract = load_host_secret_contract()
+
+    accounts = {
+        channel: contract.keychain_account(
+            channel=channel,
+            consumer="builderops-model-inquiry",
+            secret="openai.api-key",
+        )
+        for channel in ("dev", "test", "prod")
+    }
+
+    assert accounts == {
+        "dev": "dev:builderops-model-inquiry:openai.api-key",
+        "test": "test:builderops-model-inquiry:openai.api-key",
+        "prod": "prod:builderops-model-inquiry:openai.api-key",
+    }
+    with pytest.raises(UndeclaredSecretConsumerError):
+        contract.require_declared(
+            channel="production",
+            consumer="builderops-model-inquiry",
+            secret="openai.api-key",
+        )
+
+
+def test_runtime_raw_store_consumers_declare_raw_store_key() -> None:
+    """Every producer/transformer is declared for the shared raw-key domain.
+
+    #4422 owns API ingress, capture-watch remains the original producer, and
+    #3848 adds the exact one-shot migration transformer. All declarations are
+    loaded through the production loader for every governed channel.
+    """
+    contract = load_host_secret_contract()
+    for channel in ("dev", "test", "prod"):
+        for consumer in (
+            "heimdal-api-ingress",
+            "heimdal-raw-migrate",
+            "heimdal-capture-watch",
+        ):
+            contract.require_declared(
+                channel=channel,
+                consumer=consumer,
+                secret="heimdal.raw-store-key",
+            )
+    with pytest.raises(UndeclaredSecretConsumerError):
+        contract.require_declared(channel="dev", consumer="heimdal-api-ingress", secret="openai.api-key")
+
+
+def test_cold_volume_consumer_declares_required_channel_scoped_passphrase() -> None:
+    contract = load_host_secret_contract()
+
+    assert contract.binding_for("heimdal.archive-pass") == "HEIMDAL_ARCHIVE_PASS"
+    assert contract.kind_for("heimdal.archive-pass") == "archive-pass"
+    assert contract.is_optional("heimdal.archive-pass") is False
+    assert contract.is_shared_key_domain("heimdal.archive-pass") is False
+    for channel in ("dev", "test", "prod"):
+        contract.require_declared(
+            channel=channel,
+            consumer="heimdal-cold-volume",
+            secret="heimdal.archive-pass",
+        )
+
+
+def test_raw_store_key_declares_shared_key_domain() -> None:
+    """The raw key backs one cipher domain fed by all three consumers.
+
+    Every declared consumer of `heimdal.raw-store-key` must resolve to
+    identical material, so it is marked shared-domain. The model-provider
+    secrets keep resolving independently per consumer and are not marked.
+    """
+    contract = load_host_secret_contract()
+
+    assert contract.is_shared_key_domain("heimdal.raw-store-key") is True
+    assert contract.is_shared_key_domain("openai.api-key") is False
+    assert contract.is_shared_key_domain("anthropic.api-key") is False
+    assert contract.is_shared_key_domain("github.token") is False
+    assert contract.consumers_declared_for(
+        channel="dev", secret="heimdal.raw-store-key"
+    ) == frozenset(
+        {
+            "heimdal-capture-watch",
+            "heimdal-api-ingress",
+            "heimdal-raw-migrate",
+        }
+    )
+    with pytest.raises(UndeclaredSecretConsumerError):
+        contract.is_shared_key_domain("unrelated-key")
+
+
+@pytest.mark.parametrize(
+    ("shared_key_domain_value", "expected"),
+    [
+        pytest.param(..., "invalid host secret declaration", id="omitted"),
+        pytest.param(1, "invalid host secret identifier", id="truthy-int"),
+        pytest.param(0, "invalid host secret identifier", id="falsy-int"),
+        pytest.param("true", "invalid host secret identifier", id="string"),
+        pytest.param(None, "invalid host secret identifier", id="null"),
+    ],
+)
+def test_loader_rejects_a_declaration_without_an_explicit_boolean_shared_key_domain(
+    tmp_path: Path, shared_key_domain_value: object, expected: str
+) -> None:
+    payload = json.loads(
+        Path("config/secrets/host_secret_contract.json").read_text(encoding="utf-8")
+    )
+    if shared_key_domain_value is ...:
+        del payload["secrets"][0]["shared_key_domain"]
+    else:
+        payload["secrets"][0]["shared_key_domain"] = shared_key_domain_value
+    contract_path = tmp_path / "host_secret_contract.json"
+    contract_path.write_text(json.dumps(payload), encoding="utf-8")
+
+    with pytest.raises(ValueError, match=expected):
+        load_host_secret_contract(contract_path)

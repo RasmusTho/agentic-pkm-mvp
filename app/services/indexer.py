@@ -7,9 +7,17 @@ from datetime import datetime, timezone
 from typing import Dict
 
 from app.components.embeddings import get_embedding_client, get_embedding_identity
+from app.index.artifact_metadata import (
+    build_indexed_unit_payload,
+    canonicalize_indexable_text,
+    canonicalize_indexed_text,
+)
+from app.ingest.episode_ref import episode_ref_from_frontmatter
+from app.llm.embed_queue import EmbedDeadLetterError
+from app.llm.fallback_orchestrator import embed_with_fallback
 from app.observability.tracer import start_span
 from app.outbox.events import DEFAULT_EMBEDDING_VIEW, emit_index_embedding_failed, emit_index_object_embedded
-from app.objects import DomainObject, ObjectStore
+from app.objects import DomainObject, ObjectStore, resolve_canonical_object_id
 from app.stores import get_vector_index
 
 logger = logging.getLogger(__name__)
@@ -25,6 +33,38 @@ def llm_embed_text(*, text: str, provider: str, model: str, dim: int, normalize:
     return list(vector)
 
 
+def purge_object_vectors(object_id: _uuid.UUID) -> int:
+    """Purge every vector row for ``object_id`` from the durable index (T-delete, #2944).
+
+    Delete-path twin of the purge half of :func:`handle_ingest_object_created`:
+    lives here (not in the outbox worker) because this module is the
+    established indexer seam onto ``app.stores.get_vector_index()`` — the
+    worker's ``handle_ingest_object_deleted`` delegates its purge to this
+    function so the worker never grows a direct dependency on the
+    transitional store layer (``tests/architecture/
+    test_deprecated_store_callers.py`` forbids new callers).
+
+    Mirrors ``app/indexer/consumer.py::_purge_vectors``: a missing purge
+    primitive or a raising purge degrades to zero rows purged rather than
+    propagating, so a delete event never crash-loops the worker. Purging an
+    object with no vector rows is a documented no-op on both store backends
+    (``purge_vectors`` returns 0 instead of raising), which is what makes
+    redelivery of the same delete event converge (KERNEL-11).
+    """
+    idx = get_vector_index()
+    purge = getattr(idx, "purge_vectors", None)
+    if purge is None:
+        return 0
+    try:
+        return purge(object_id, view=DEFAULT_EMBEDDING_VIEW)
+    except Exception:
+        logger.exception(
+            "purge_vectors raised while purging deleted object's vectors object_id=%s",
+            object_id,
+        )
+        return 0
+
+
 def _is_valid_uuid(value: str | None) -> bool:
     if not value:
         return False
@@ -33,6 +73,23 @@ def _is_valid_uuid(value: str | None) -> bool:
     except Exception:
         return False
     return True
+
+
+def resolve_event_object_id(obj: Dict[str, object]) -> object:
+    """Return canonical identity for current and queued pre-cutover events.
+
+    Current producers carry ``object_id`` explicitly, but the raw ``POST
+    /ingest`` producer sets it from the caller-supplied UUID and may therefore
+    still carry a retained frontmatter identity. Every valid candidate crosses
+    the retained ``objects.uuid -> objects.id`` mapping; already-canonical IDs
+    resolve to themselves. Older vault-sync rows carry only ``uuid`` and use
+    the same path during replay after #3510.
+    """
+    object_id = obj.get("object_id")
+    candidate = object_id or obj.get("uuid")
+    if _is_valid_uuid(candidate):
+        return resolve_canonical_object_id(str(candidate))
+    return candidate
 
 
 def _infer_dim_from_error(exc: Exception) -> int | None:
@@ -44,10 +101,10 @@ def _infer_dim_from_error(exc: Exception) -> int | None:
 
 
 def handle_ingest_object_created(obj: Dict[str, object]) -> None:
-    incoming_uuid = obj.get("uuid")
+    incoming_uuid = resolve_event_object_id(obj)
     object_uuid = incoming_uuid if _is_valid_uuid(incoming_uuid) else str(_uuid.uuid4())
 
-    content = obj.get("content") or ""
+    content = str(obj.get("content") or "")
     obj_payload = obj.get("payload") or {}
     payload = {
         "title": obj.get("title"),
@@ -58,6 +115,34 @@ def handle_ingest_object_created(obj: Dict[str, object]) -> None:
         "raw_text": obj_payload.get("raw_text"),
         "text": content,
     }
+    frontmatter = obj_payload.get("frontmatter")
+    if isinstance(frontmatter, dict) and "content" in obj:
+        # Vault-change events carry the already selected note body explicitly.
+        # Preserve that selection even when it canonicalizes to empty: falling
+        # through to raw_text would re-index YAML/frontmatter for a panel-only
+        # note whose authoritative body is empty.
+        canonical_content = canonicalize_indexed_text(content)
+        payload["indexable_text_source"] = "content"
+    else:
+        canonical_content = canonicalize_indexable_text(payload)
+        payload["indexable_text_source"] = next(
+            (
+                key
+                for key in ("content", "text", "raw_text")
+                if payload.get(key)
+            ),
+            "content",
+        )
+    # Carry the note's vault-canonical episode_ref (ERE-03/ERE-05, invariant->producers): the
+    # POST /ingest → outbox → this-handler path builds a FRESH store_objects/store_vector_index
+    # payload. When the event carries frontmatter (the ingest.vault.changed path), that frontmatter
+    # is the canonical episode_ref source, so project it in -- it wins the update-merge below,
+    # keeping a stamped binding across a body-edit reingest. When the event carries NO frontmatter
+    # (the raw POST /ingest path), episode_ref is deliberately left off `payload` so the merge
+    # PRESERVES any existing DB binding and the build_indexed_unit_payload choke defaults a fresh
+    # object to the honest 'unbound' -- never clobbering a real binding with 'unbound'.
+    if isinstance(frontmatter, dict):
+        payload["episode_ref"] = episode_ref_from_frontmatter(frontmatter)
     trace_id = obj.get("trace_id")
     store = ObjectStore()
     existing = store.get_object(object_uuid)
@@ -80,23 +165,56 @@ def handle_ingest_object_created(obj: Dict[str, object]) -> None:
             source_ref=existing.source_ref,
             created_at=existing.created_at,
         )
+    domain.payload = build_indexed_unit_payload(
+        object_id=domain.uuid,
+        kind=domain.kind,
+        source_ref=domain.source_ref or "",
+        payload=domain.payload,
+        text=canonical_content,
+        bind_text_aliases=False,
+    )
     store.save_object(domain, emit_outbox=False, trace_id=trace_id)
 
+    if not canonical_content:
+        vector_index = get_vector_index()
+        vector_index.purge_vectors(
+            _uuid.UUID(str(object_uuid)), view=DEFAULT_EMBEDDING_VIEW
+        )
+        return
+
     identity = get_embedding_identity()
+    actual_identity = identity
     embedding: list[float] | None = None
     actual_dim: int | None = None
+    is_fallback = False
 
     try:
-        embedding = list(
-            llm_embed_text(
-                text=content,
+        embedding, actual_identity, is_fallback = embed_with_fallback(
+            canonical_content,
+            primary_identity=identity,
+            object_id=object_uuid,
+            primary_embed_callable=lambda: llm_embed_text(
+                text=canonical_content,
                 provider=identity.provider,
                 model=identity.model,
                 dim=identity.dim,
                 normalize=identity.normalize,
-            )
+            ),
         )
         actual_dim = len(embedding)
+    except EmbedDeadLetterError as exc:
+        actual_dim = _infer_dim_from_error(exc)
+        emit_index_embedding_failed(
+            object_id=object_uuid,
+            trace_id=trace_id,
+            source_ref=domain.source_ref,
+            provider=identity.provider,
+            model=identity.model,
+            expected_dim=identity.dim,
+            actual_dim=actual_dim,
+            error=str(exc),
+        )
+        return
     except Exception as exc:
         actual_dim = _infer_dim_from_error(exc)
         emit_index_embedding_failed(
@@ -112,28 +230,45 @@ def handle_ingest_object_created(obj: Dict[str, object]) -> None:
         return
 
     vector_index = get_vector_index()
-    model_name = identity.model
+    model_name = actual_identity.model
 
     object_uuid_val = _uuid.UUID(object_uuid)
     with start_span("indexer.upsert", trace_id, {"kind": obj.get("kind") or "note"}):
         try:
             vector_index.purge_vectors(object_uuid_val, view=DEFAULT_EMBEDDING_VIEW)
-            vector_index.upsert(
-                object_uuid_val,
-                kind=domain.kind,
-                source_ref=domain.source_ref or "",
-                payload=domain.payload,
-                embedding=embedding,
-                model=model_name,
-                identity=identity,
-            )
+            upsert_kwargs = {
+                "kind": domain.kind,
+                "source_ref": domain.source_ref or "",
+                "payload": build_indexed_unit_payload(
+                    object_id=object_uuid_val,
+                    kind=domain.kind,
+                    source_ref=domain.source_ref or "",
+                    payload=domain.payload,
+                    text=canonical_content,
+                    embedding_identity=actual_identity,
+                ),
+                "embedding": embedding,
+                "model": model_name,
+                "identity": actual_identity,
+            }
+            if is_fallback:
+                upsert_kwargs["reconcilable_fallback"] = True
+            vector_index.upsert(object_uuid_val, **upsert_kwargs)
             emit_index_object_embedded(
                 object_id=object_uuid,
                 trace_id=trace_id,
                 source_ref=domain.source_ref,
-                provider=identity.provider,
+                provider=actual_identity.provider,
                 model=model_name,
                 dim=actual_dim,
+                meta=(
+                    {
+                        "fallback_used": True,
+                        "primary_provider": identity.provider,
+                    }
+                    if is_fallback
+                    else None
+                ),
             )
         except Exception as exc:  # pragma: no cover - best-effort logging path
             logger.exception("Vector index ingest failed for %s", object_uuid)
@@ -141,9 +276,9 @@ def handle_ingest_object_created(obj: Dict[str, object]) -> None:
                 object_id=object_uuid,
                 trace_id=trace_id,
                 source_ref=domain.source_ref,
-                provider=identity.provider,
+                provider=actual_identity.provider,
                 model=model_name,
-                expected_dim=identity.dim,
+                expected_dim=actual_identity.dim,
                 actual_dim=actual_dim,
                 error=str(exc),
             )

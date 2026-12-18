@@ -23,16 +23,59 @@ For adjacent operational surfaces:
 
 The `/api/health` response now includes an `authority_spine` key with bounded operator-visible status strings for the runtime governance spine (`write_guard`, `authority_non_upgrade`, `provenance_required_for_mutations`, `read_projection_isolation`). This is a diagnostic surface only — it does not grant or deny authority and is not a semantic authority source. See `docs/HEALTH.md#authority-spine-diagnostic` for field descriptions and the non-authority boundary.
 
+## Settings ingestion state in health API
+
+The `/api/health` response includes a `settings` key reporting whether vault-authored settings
+actually took effect (SETTINGS-01 / audit F1). Fields: `state`, `source` (`vault` | `defaults`),
+`loaded_at`, and `error`. `state` is one of:
+
+- `ok` — vault settings sources compiled and are the effective bundle (`source: vault`).
+- `degraded_last_valid` — a settings edit was invalid; the last-valid bundle is retained and the edit
+  is **not** live. Code defaults are never substituted while a last-valid bundle exists. Does not
+  survive restart.
+- `invalid_sources` — startup found invalid sources with no last-valid bundle to fall back to; the
+  service boots on defaults but says so loudly (distinct from `ok`).
+- `no_vault` — no settings sources selected; the bundle builds from typed defaults with no error and
+  no `./vault` fallback (a truthful state, not degradation).
+
+This is a diagnostic surface only. Tests: `tests/settings/test_ingestion_startup.py`.
+
+The registry watcher publishes each settings-source result through the channel-scoped shared runtime
+artifact volume. The signal is a sibling of `WATCHER_HEARTBEAT_PATH` (normally
+`/app/tmp/settings-reload.json`, or `/app/tmp-test/settings-reload.json` in the test channel); use
+`SETTINGS_RELOAD_SIGNAL_PATH` only for a non-standard topology. API and worker treat that file as an
+invalidation signal and rebuild their own local `runtime/settings` projection from vault markdown on
+the next settings read. Bare local processes use a writable OS-temp fallback. The signal is derived
+runtime state, not settings authority; the vault markdown remains the source of truth. An invalid
+watcher edit propagates the degraded health state without replacing a last-valid bundle in another
+process.
+
 ## Heartbeat locations and freshness
 - Watcher heartbeat default: `tmp/watcher_heartbeat.json` (override with `WATCHER_HEARTBEAT_PATH`).
 - Worker heartbeat default: `tmp/worker_heartbeat.json` (override with `WORKER_HEARTBEAT_PATH`).
 - Freshness thresholds: `WATCHER_HEARTBEAT_STALE_SECONDS` / `WORKER_HEARTBEAT_STALE_SECONDS` (defaults: 60s).
 - Heartbeats with malformed JSON or future timestamps are treated as invalid and surface `status` values like `malformed`/`future`.
+- Registry watcher scope visibility (#2988): each watcher entry in the registry heartbeat carries `scope_status` (`ok` | `zero_match` | `missing_prefix`). A tick whose scope glob matches zero files, or whose static scope-prefix directory does not exist under the bound vault, sets the per-watcher `scope_status` and degrades the top-level heartbeat `status` from `running` to `degraded`, with a warning logged at most once per `WATCHER_SUMMARY_INTERVAL`. This distinguishes "running and seeing files" from "running and blind"; scan semantics are unchanged.
 
 Tests: `tests/api/test_health_failures.py::test_health_handles_malformed_heartbeat_json`, `tests/api/test_health_failures.py::test_health_handles_future_heartbeat_timestamp`
 
 
 Logs are the primary tracing surface; no external APM is required for the current MVP.
+
+## Scheduled host watchers (push alerts)
+Two launchd jobs on the always-on host are the only push-alerting surface; both are
+transition-based (one alert on entering a bad state, one recovery signal on the first
+healthy run) and both default to the same `NTFY_TOPIC` so the operator watches one topic.
+
+- `com.yggdrasil.prod-probe` — hard-down backstop for the running prod stack
+  (`/readyz`, `/api/health` `required_ok`, worker-heartbeat staleness).
+- `com.yggdrasil.prod-backup-probe` — the nightly prod DB dump. Alerts on a **stale**
+  backup as well as a failed one: a job that stops firing writes no `FAIL` line, so
+  dump-file freshness on `/Volumes/T7` is the load-bearing signal and the status file is
+  only a secondary reason. An unreadable signal alerts rather than passing.
+
+Both are documented in `docs/OPERATIONS.md :: Prod probe and push alert` and
+`:: Prod backup watcher`. Neither depends on the subsystem it watches.
 
 ## Incident-triage contract
 - `docs/OPERATIONS.md` remains the top-level operator routing surface.
@@ -52,6 +95,11 @@ Logs are the primary tracing surface; no external APM is required for the curren
   failures are requeued with retry metadata, duplicate `event_id` values are skipped, and exhausted
   retry paths emit `outbox.event.dead_lettered` to the events visibility path before being dropped.
   Failed retry enqueue paths remain observable through worker logs plus undelivered DB outbox rows.
+  Dispatch-level infrastructure transients (DB/network/provider-style outages classified by the
+  worker) also remain visible as pending DB outbox rows and worker warnings; they are not poison
+  dead letters and do not spend the dispatch-attempt budget. Unclassified poison handler failures
+  spend that DB-row dispatch-attempt budget and emit `outbox.event.dead_lettered` only at the
+  configured bound.
   Missing-object `index.embedding.requested` events are logged as warnings and recorded with
   `index.embedding.failed` receipts rather than crashing the worker.
   The active runtime does not claim a dedicated DLQ service.
@@ -105,7 +153,7 @@ Architectural reading note:
   - Registry watcher (`watcher run`): watcher_runs increases; emit-only ticks surface `panel_skipped_auto_exec` against candidate notes; heartbeat/tick logs and `watcher.run` audit rows should agree on recent activity.
   - Legacy snapshot watcher (`vault-watcher-run` or runtime-loop): watcher_runs increases; dry-run still emits `watcher.run`, but ingest/panel/promotion counters should not move because execution short-circuits before side effects.
   - Real run: watcher_runs increases; ingest plane counts increase when changed notes are ingested; panel_runs increases when policy allows panels to run; `promote.intent.created` increases when mapped promotion actions fire.
-- `watcher.run` payload: `{changed, ingest_attempted, ingested, panel_candidates, panel_runs, panel_promotions, panel_skipped_policy, panel_skipped_limit, panel_skipped_auto_exec, panel_skipped_allowed_actions, skipped_dedup, skipped_idempotent, skipped_writes_blocked, errors, dry_run, limit_exceeded, snapshot_path, vault_root}` plus envelope (`event_id`, `trace_id`, `timestamp`, `version`, `source.component=watcher`, `source.trigger=registry:<watcher_name>|vault_watcher_run`, `source.sot=v5.6`). Registry watcher `snapshot_path` is empty because it does not use a snapshot file. The CLI fails fast if `INDEX_OUTBOX_PATH`/`--outbox-path` is empty or points to a directory.
+- `watcher.run` payload: `{changed, ingest_attempted, ingested, panel_candidates, panel_runs, panel_promotions, panel_skipped_policy, panel_skipped_limit, panel_skipped_auto_exec, panel_skipped_allowed_actions, skipped_dedup, skipped_idempotent, skipped_writes_blocked, errors, unreconciled_deletions_terminated, dry_run, limit_exceeded, snapshot_path, vault_root}` plus envelope (`event_id`, `trace_id`, `timestamp`, `version`, `source.component=watcher`, `source.trigger=registry:<watcher_name>|vault_watcher_run`, `source.sot=v5.6`). `unreconciled_deletions_terminated` is the operator-visible terminal report for a deletion that exhausted its bounded retry budget. Registry watcher `snapshot_path` is empty because it does not use a snapshot file. The CLI fails fast if `INDEX_OUTBOX_PATH`/`--outbox-path` is empty or points to a directory.
 - **Common interpretations**:
   - Counters increase but the note is unchanged: an intent was emitted (e.g., `promote.intent.created`), but a consumer (Promotion Agent/worker) must run to mutate files.
   - `changed > 0` but `panel_runs = 0`: panel auto-run policy blocked execution or the run was `--dry-run` / max-notes guard triggered.
@@ -121,7 +169,7 @@ Architectural reading note:
 
 <!-- SECTION:OBS:BEGIN -->
 ## JSON log and span schema
-`app/obs/log.py:11-58` emits one line per span with:
+`app/observability/log.py:11-58` emits one line per span with:
 | Field | Type | Description |
 | --- | --- | --- |
 | `trace_id` | str | Propagated from the CLI or generated when missing. |
@@ -143,6 +191,20 @@ Example (QA response):
   "status": "ok"
 }
 ```
+
+### Service-process JSON logs (API, worker, watcher)
+The API, worker, and watcher processes install a shared JSON formatter (`app/observability/logging_setup.py`) on the root logger at process setup — `app/api/app.py::_create_app` (API), `app/workers/outbox_worker.py::run` via `_ensure_logging_configured` (worker), and `app/cli/watcher.py` `watcher run`/`watcher once` (watcher). Every stdlib `logging.getLogger(__name__)` call site renders as one JSON object per line on stdout; call sites keep the stdlib logging API and there is no external aggregation stack.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `timestamp` | str | ISO-8601 UTC record time. |
+| `level` / `logger` / `message` | str | Standard stdlib record fields. |
+| `status` | "ok" \| "error" | `error` for records at ERROR and above (span-schema convention). |
+| `trace_id` | str (optional) | Present when the `app/observability/tracer.py` contextvar is bound; the API trace middleware binds the request `x-trace-id` for the request duration. |
+| `extra` | dict (optional) | Fields passed via `logger.*(..., extra={...})`. |
+| `exc` | str (optional) | Formatted traceback when exception info is attached. |
+
+`trace_id`, `status`, and `extra` reuse the span-schema names above, so the same jq recipes correlate instrumented spans and general service logs.
 
 ## jq recipes
 - Latency per node (average):  

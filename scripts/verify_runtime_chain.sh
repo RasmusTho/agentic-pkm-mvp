@@ -1,8 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "${ROOT}"
+source "${ROOT}/scripts/lib/heimdal_cold_volume_preflight.sh"
+heimdal_cold_volume_preflight_effective "${ROOT}"
+source "${ROOT}/scripts/lib/instance_ownership_host_state.sh"
+prepare_instance_ownership_host_state_dir
+
 LOG_PATH="${LOG_PATH:-verification_log.txt}"
 REPORT_PATH="${REPORT_PATH:-verification_report.md}"
+GIT_SHA="$(git rev-parse --short HEAD)"
 
 mkdir -p "$(dirname "$LOG_PATH")" "$(dirname "$REPORT_PATH")" 2>/dev/null || true
 
@@ -149,6 +157,31 @@ if [ ! -d "$VAULT_ROOT" ]; then
   EXIT_CODE=2
   exit 2
 fi
+
+# Base compose no longer binds /app/vault (#2386). This verifier brings the
+# stack up via bare `docker compose` with an explicitly bound VAULT_ROOT and
+# execs/asserts under /app/vault, so include the legacy overlay and carry the
+# host path in VAULT_HOST_ROOT. Seed COMPOSE_FILE explicitly (preserving the
+# implicit docker-compose.override.yml that an explicit file list would drop)
+# before appending the overlay.
+export VAULT_HOST_ROOT="$VAULT_ROOT"
+if [ -z "${COMPOSE_FILE:-}" ]; then
+  COMPOSE_FILE="docker-compose.yaml"
+  [ -f docker-compose.override.yml ] && COMPOSE_FILE="${COMPOSE_FILE}:docker-compose.override.yml"
+fi
+case ":${COMPOSE_FILE}:" in
+  *":docker-compose.legacy-vault.yml:"*) ;;
+  *) COMPOSE_FILE="${COMPOSE_FILE}:docker-compose.legacy-vault.yml" ;;
+esac
+case "${COMPOSE_PROJECT_NAME:-}:${COMPOSE_FILE}:" in
+  pkm-test:*|*:docker-compose.test.yml:*)
+    case ":${COMPOSE_FILE}:" in
+      *":docker-compose.test-vault.yml:"*) ;;
+      *) COMPOSE_FILE="${COMPOSE_FILE}:docker-compose.test-vault.yml" ;;
+    esac
+    ;;
+esac
+export COMPOSE_FILE
 
 _log "START verify_runtime_chain"
 _log "INFO LOCAL_UID=${LOCAL_UID:-<unset>} LOCAL_GID=${LOCAL_GID:-<unset>}"
@@ -306,7 +339,7 @@ else
   _record_fail "mypy failed"
 fi
 
-if _run "PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 pytest -q -m 'not pg'"; then
+if _run "python3 scripts/run_with_host_lease.py --resource pytest-not-pg --execution-id verify-runtime-chain:${GIT_SHA}:$$ --wait-seconds 900 -- env PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 pytest -p pytest_asyncio.plugin -p anyio.pytest_plugin -q -m 'not pg'"; then
   :
 else
   section_g_ok=0

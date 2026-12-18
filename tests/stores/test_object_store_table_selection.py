@@ -1,9 +1,15 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from types import SimpleNamespace
 from uuid import uuid4
 
-from app.store.object_store import DomainObject, ObjectStore
+from app.objects import (
+    DomainObject,
+    ObjectStore,
+    save_object_in_transaction,
+    update_object_source_ref_in_transaction,
+)
 
 
 class FakeCanonicalStore:
@@ -23,7 +29,15 @@ class FakeCanonicalStore:
             "created_at": datetime.now(timezone.utc),
         }
 
-    def list_objects(self, kind: str | None = None, *, limit: int = 100):
+    def put_if_absent(
+        self, object_id, *, kind: str, source_ref: str, payload: dict
+    ) -> bool:
+        if self.record is not None:
+            return False
+        self.put(object_id, kind=kind, source_ref=source_ref, payload=payload)
+        return True
+
+    def list_objects(self, kind: str | None = None, *, limit: int | None = 100):
         rows = list(self.rows)
         if kind is not None:
             rows = [row for row in rows if row.get("kind") == kind]
@@ -35,7 +49,7 @@ class FakeCanonicalStore:
         return sum(1 for row in self.rows if row.get("kind") == kind)
 
 
-def test_get_object_uses_memory_cache(monkeypatch):
+def test_get_object_uses_explicit_memory_backend(monkeypatch):
     obj = DomainObject(
         uuid="mem-1",
         kind="capture_note",
@@ -43,15 +57,112 @@ def test_get_object_uses_memory_cache(monkeypatch):
         source_ref="vault://Inbox/note.md",
         created_at=datetime.now(timezone.utc),
     )
-    from app.store import object_store as legacy
+    from app import objects as legacy
 
     legacy._MEMORY_STORE.clear()
     legacy._MEMORY_STORE[obj.uuid] = obj
-    monkeypatch.setattr("app.store.object_store.resolve_store_backend", lambda: "memory")
+    monkeypatch.setattr(
+        "app.objects.resolve_object_store_port",
+        lambda: _fake_binding("memory", FakeCanonicalStore()),
+    )
 
     got = ObjectStore().get_object("mem-1")
     assert got is not None
     assert got.uuid == "mem-1"
+
+
+def test_save_object_raises_when_port_resolution_fails(monkeypatch):
+    """Fail-loud (KERNEL-03 / I-S4): no silent in-memory fallback on store errors."""
+    import pytest
+
+    from app import objects as legacy
+
+    legacy._MEMORY_STORE.clear()
+    monkeypatch.setattr(
+        "app.objects.resolve_object_store_port",
+        lambda: (_ for _ in ()).throw(RuntimeError("missing dsn")),
+    )
+    obj = DomainObject(
+        uuid="fallback-1",
+        kind="capture_note",
+        payload={"plane": "vault"},
+        source_ref="vault://Inbox/fallback.md",
+        created_at=datetime.now(timezone.utc),
+    )
+
+    with pytest.raises(RuntimeError, match="missing dsn"):
+        ObjectStore().save_object(obj, emit_outbox=False, trace_id="test")
+
+    assert "fallback-1" not in legacy._MEMORY_STORE
+
+
+def test_transactional_writes_evict_explicit_memory_entries(monkeypatch):
+    from app import objects as legacy
+
+    object_id = str(uuid4())
+    cached = DomainObject(
+        uuid=object_id,
+        kind="note",
+        payload={"version": "stale"},
+        source_ref="old.md",
+        created_at=datetime.now(timezone.utc),
+    )
+    legacy._MEMORY_STORE[object_id] = cached
+    monkeypatch.setattr("app.stores.pg.assert_store_schema_with_connection", lambda *_a, **_k: None)
+    monkeypatch.setattr("app.stores.pg.put_object_with_connection", lambda *_a, **_k: None)
+    monkeypatch.setattr(
+        "app.stores.pg.update_object_source_ref_with_connection", lambda *_a, **_k: None
+    )
+
+    save_object_in_transaction(object(), cached)
+    assert object_id not in legacy._MEMORY_STORE
+
+    legacy._MEMORY_STORE[object_id] = cached
+    update_object_source_ref_in_transaction(object(), object_id=object_id, source_ref="new.md")
+    assert object_id not in legacy._MEMORY_STORE
+
+
+def test_postgres_reads_ignore_stale_process_memory(monkeypatch):
+    from app import objects as legacy
+
+    oid = uuid4()
+    legacy._MEMORY_STORE[str(oid)] = DomainObject(
+        uuid=str(oid),
+        kind="note",
+        payload={"version": "stale"},
+        source_ref="old.md",
+        created_at=datetime.now(timezone.utc),
+    )
+    durable = {
+        "object_id": oid,
+        "kind": "note",
+        "payload": {"version": "committed"},
+        "source_ref": "new.md",
+        "created_at": datetime.now(timezone.utc),
+    }
+    monkeypatch.setattr(
+        "app.objects.resolve_object_store_port",
+        lambda: _fake_binding("pg", FakeCanonicalStore(record=durable)),
+    )
+
+    got = ObjectStore().get_object(str(oid))
+
+    assert got is not None
+    assert got.payload == {"version": "committed"}
+    assert got.source_ref == "new.md"
+    assert legacy._MEMORY_STORE[str(oid)].payload == {"version": "stale"}
+
+
+def _fake_binding(backend: str, store: FakeCanonicalStore):
+    return SimpleNamespace(
+        name="object_store",
+        backend=backend,
+        store=store,
+        classification="rebuildable",
+        rebuild_source="test fixture",
+        owner_subsystem="PDM",
+        contract="StorePort",
+    )
 
 
 def test_get_object_delegates_to_canonical_store(monkeypatch):
@@ -63,8 +174,8 @@ def test_get_object_delegates_to_canonical_store(monkeypatch):
         "source_ref": "vault://Inbox/note.md",
         "created_at": datetime.now(timezone.utc),
     }
-    monkeypatch.setattr("app.store.object_store.resolve_store_backend", lambda: "pg")
-    monkeypatch.setattr("app.store.object_store.get_object_store", lambda: FakeCanonicalStore(record=row))
+    store = FakeCanonicalStore(record=row)
+    monkeypatch.setattr("app.objects.resolve_object_store_port", lambda: _fake_binding("pg", store))
 
     obj = ObjectStore().get_object(str(oid))
     assert obj is not None
@@ -89,8 +200,8 @@ def test_list_objects_delegates_to_canonical_store(monkeypatch):
             "created_at": datetime.now(timezone.utc),
         },
     ]
-    monkeypatch.setattr("app.store.object_store.resolve_store_backend", lambda: "pg")
-    monkeypatch.setattr("app.store.object_store.get_object_store", lambda: FakeCanonicalStore(rows=rows))
+    store = FakeCanonicalStore(rows=rows)
+    monkeypatch.setattr("app.objects.resolve_object_store_port", lambda: _fake_binding("pg", store))
 
     listed = ObjectStore().list_objects(limit=5)
     assert len(listed) == 2
@@ -107,7 +218,34 @@ def test_count_objects_delegates_to_canonical_store(monkeypatch):
             "created_at": datetime.now(timezone.utc),
         }
     ]
-    monkeypatch.setattr("app.store.object_store.resolve_store_backend", lambda: "pg")
-    monkeypatch.setattr("app.store.object_store.get_object_store", lambda: FakeCanonicalStore(rows=rows))
+    store = FakeCanonicalStore(rows=rows)
+    monkeypatch.setattr("app.objects.resolve_object_store_port", lambda: _fake_binding("pg", store))
 
     assert ObjectStore().count_objects() == 1
+
+
+def test_create_object_once_delegates_atomic_winner_to_store_port(monkeypatch):
+    oid = uuid4()
+    store = FakeCanonicalStore()
+    monkeypatch.setattr(
+        "app.objects.resolve_object_store_port", lambda: _fake_binding("pg", store)
+    )
+    first = DomainObject(
+        uuid=str(oid),
+        kind="immutable",
+        payload={"winner": "first"},
+        source_ref="test:first",
+        created_at=datetime.now(timezone.utc),
+    )
+    second = DomainObject(
+        uuid=str(oid),
+        kind="immutable",
+        payload={"winner": "second"},
+        source_ref="test:second",
+        created_at=datetime.now(timezone.utc),
+    )
+
+    assert ObjectStore().create_object_once(first) is True
+    assert ObjectStore().create_object_once(second) is False
+    assert store.record is not None
+    assert store.record["payload"] == {"winner": "first"}

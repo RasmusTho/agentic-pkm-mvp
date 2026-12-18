@@ -1,7 +1,10 @@
+import ast
 import os
 import re
 import subprocess
 from pathlib import Path
+
+import pytest
 
 
 def _runtime_env_base(tmp_path: Path) -> tuple[Path, Path, dict[str, str]]:
@@ -17,7 +20,7 @@ def _runtime_env_base(tmp_path: Path) -> tuple[Path, Path, dict[str, str]]:
 
 
 def _write_default_provider_settings(vault_root: Path) -> None:
-    settings_dir = vault_root / "@Settings"
+    settings_dir = vault_root / "settings"
     settings_dir.mkdir(parents=True, exist_ok=True)
     (settings_dir / "providers.md").write_text(
         """---
@@ -53,6 +56,150 @@ def test_export_runtime_env_emits_uid_gid(tmp_path: Path) -> None:
     assert re.search(r"^LOCAL_GID=\d+$", text, re.M)
 
 
+def test_export_runtime_env_writes_container_vault_root(tmp_path: Path) -> None:
+    """The container-facing ``VAULT_ROOT`` must be the in-container mount path.
+
+    Compose loads this file via service ``env_file:`` so its values become the
+    *container* environment read by ``resolve_vault_root()``. Writing the host
+    path here makes in-container resolution raise ``VaultRootMisconfiguredError``
+    and the API 503s (issue #2141).
+    """
+    repo_root, out_path, env = _runtime_env_base(tmp_path)
+    host_vault = env["VAULT_ROOT"]
+
+    subprocess.check_call(["bash", "scripts/export_runtime_env.sh"], cwd=str(repo_root), env=env)
+
+    text = out_path.read_text(encoding="utf-8")
+    assert re.search(r"^VAULT_ROOT=/app/vault$", text, re.M)
+    # The host path must not be the container's VAULT_ROOT.
+    assert f"VAULT_ROOT={host_vault}" not in text
+
+
+def test_export_runtime_env_writes_host_root_for_mount_interpolation(tmp_path: Path) -> None:
+    """The host path is preserved under ``VAULT_HOST_ROOT`` for compose to
+    interpolate the bind-mount source ``${VAULT_HOST_ROOT:-...}:/app/vault``.
+
+    Wrappers (cold_boot.sh, verify_runtime_stack.sh) pass this file as
+    ``docker compose --env-file`` without exporting a shell ``VAULT_ROOT``, so
+    the host path must live in the file under a distinct name (issue #2141).
+    """
+    repo_root, out_path, env = _runtime_env_base(tmp_path)
+    host_vault = env["VAULT_ROOT"]
+
+    subprocess.check_call(["bash", "scripts/export_runtime_env.sh"], cwd=str(repo_root), env=env)
+
+    text = out_path.read_text(encoding="utf-8")
+    assert re.search(rf"^VAULT_HOST_ROOT={re.escape(host_vault)}$", text, re.M)
+
+
+def test_export_runtime_env_container_vault_root_matches_compose_mount(tmp_path: Path) -> None:
+    """The container VAULT_ROOT must equal the legacy compatibility bind-mount target.
+
+    Guards against re-introducing a container VAULT_ROOT that diverges from the
+    fixed `/app/vault` mount target (which would regress to the #2141 503). After
+    #2386 the `/app/vault` mount lives in the explicit ``docker-compose.legacy-vault.yml``
+    overlay, not the base compose, but the container-facing VAULT_ROOT it carries
+    is still `/app/vault`.
+    """
+    repo_root, out_path, env = _runtime_env_base(tmp_path)
+    legacy_compose = (repo_root / "docker-compose.legacy-vault.yml").read_text(encoding="utf-8")
+    assert ":/app/vault\"" in legacy_compose  # the fixed mount target (explicit overlay)
+
+    subprocess.check_call(["bash", "scripts/export_runtime_env.sh"], cwd=str(repo_root), env=env)
+
+    text = out_path.read_text(encoding="utf-8")
+    assert re.search(r"^VAULT_ROOT=/app/vault$", text, re.M)
+
+
+def test_legacy_app_vault_mount_requires_explicit_vault(tmp_path: Path) -> None:
+    """Any retained ``/app/vault`` compatibility mount requires an explicit vault.
+
+    The base compose must carry no ``/app/vault`` fallback, and the legacy
+    overlay's mount source must use the required-variable form
+    (``${VAULT_HOST_ROOT:?...}``) so an unset ``VAULT_ROOT`` / ``VAULT_HOST_ROOT``
+    cannot select it via a ``./vault`` fallback.
+    """
+    repo_root = Path(__file__).resolve().parents[2]
+    import yaml
+
+    base_data = yaml.safe_load((repo_root / "docker-compose.yaml").read_text(encoding="utf-8"))
+    base_sources: list[str] = []
+    base_mounts: list[str] = []
+    for service in base_data.get("services", {}).values():
+        for vol in service.get("volumes", []) or []:
+            base_mounts.append(str(vol))
+            base_sources.append(str(vol).split(":", 1)[0])
+    assert not any(v.endswith(":/app/vault") for v in base_mounts), (
+        "base compose must not carry a /app/vault fallback mount"
+    )
+    assert not any("./vault" in s for s in base_sources), (
+        "base compose must not carry a ./vault fallback source"
+    )
+
+    legacy = (repo_root / "docker-compose.legacy-vault.yml").read_text(encoding="utf-8")
+    legacy_lines = [
+        line.strip()
+        for line in legacy.splitlines()
+        if line.strip().endswith(':/app/vault"')
+    ]
+    assert legacy_lines, "expected the /app/vault mount in the legacy overlay"
+    for line in legacy_lines:
+        # Required-variable form: an unset VAULT_HOST_ROOT errors out rather than
+        # synthesizing ./vault — the mount cannot be selected by a no-vault startup.
+        assert "${VAULT_HOST_ROOT:?" in line, line
+        assert "./vault" not in line, line
+
+
+def test_export_runtime_env_no_vault_omits_both_vault_vars(tmp_path: Path) -> None:
+    """No-vault idle posture (#2005) writes neither VAULT_ROOT nor VAULT_HOST_ROOT."""
+    repo_root, out_path, env = _runtime_env_base(tmp_path)
+    env["NO_VAULT_MODE"] = "1"
+    env.pop("LLM_PROVIDER", None)
+
+    subprocess.check_call(["bash", "scripts/export_runtime_env.sh"], cwd=str(repo_root), env=env)
+
+    text = out_path.read_text(encoding="utf-8")
+    assert not re.search(r"^VAULT_ROOT=", text, re.M)
+    assert not re.search(r"^VAULT_HOST_ROOT=", text, re.M)
+    assert re.search(r"^LLM_PROVIDER=mock$", text, re.M)
+
+
+def test_export_runtime_env_no_vault_preserves_llm_provider(tmp_path: Path) -> None:
+    """The idle runtime env keeps the preflight-validated provider selector."""
+    repo_root, out_path, env = _runtime_env_base(tmp_path)
+    env["NO_VAULT_MODE"] = "1"
+    env["LLM_PROVIDER"] = "synthetic-no-vault-provider"
+
+    subprocess.check_call(["bash", "scripts/export_runtime_env.sh"], cwd=str(repo_root), env=env)
+
+    lines = out_path.read_text(encoding="utf-8").splitlines()
+    assert [line for line in lines if line.startswith("LLM_PROVIDER=")] == [
+        "LLM_PROVIDER=synthetic-no-vault-provider"
+    ]
+
+
+def test_compose_volume_source_uses_host_root_var() -> None:
+    """Every legacy vault bind mount must source from VAULT_HOST_ROOT.
+
+    Guards the issue #2141 contract: the mount source is the host path
+    (VAULT_HOST_ROOT), independent of the container-facing VAULT_ROOT=/app/vault
+    that the same runtime env file carries. After #2386 the mount lives in the
+    explicit ``docker-compose.legacy-vault.yml`` overlay and uses the
+    required-variable form so it cannot fall back to ``./vault``.
+    """
+    repo_root = Path(__file__).resolve().parents[2]
+    compose = (repo_root / "docker-compose.legacy-vault.yml").read_text(encoding="utf-8")
+    mount_lines = [
+        line.strip()
+        for line in compose.splitlines()
+        if line.strip().endswith(':/app/vault"')
+    ]
+    assert mount_lines, "expected at least one /app/vault bind mount in the legacy overlay"
+    for line in mount_lines:
+        assert "${VAULT_HOST_ROOT:?" in line
+        assert "./vault" not in line
+
+
 def test_export_runtime_env_emits_watcher_runtime_env_file(tmp_path: Path) -> None:
     repo_root, out_path, env = _runtime_env_base(tmp_path)
 
@@ -81,6 +228,267 @@ def _runtime_env_with_db(tmp_path: Path) -> tuple[Path, Path, dict[str, str]]:
     repo_root, out_path, env = _runtime_env_base(tmp_path)
     env.setdefault("DATABASE_URL", "postgresql+psycopg://app:app@db:5432/app")
     return repo_root, out_path, env
+
+
+def _install_settings_location_import_failure(
+    tmp_path: Path, env: dict[str, str], *, fail_on_import: int
+) -> None:
+    """Inject a deterministic failure into a child Python process only.
+
+    ``export_runtime_env.sh`` runs Python from the repository root, so shadowing
+    the checked-out ``app`` package is not reliable. ``sitecustomize`` instead
+    adds a narrow import hook for the exact required module while leaving every
+    installed package and the successful path untouched.
+
+    This injection hook's own directory is placed first on the child's
+    ``PYTHONPATH``, which means Python's site machinery finds THIS
+    ``sitecustomize.py`` before any other -- including whichever real one the
+    interpreter would otherwise load (e.g. Homebrew's, whose only
+    load-bearing line wires up the actual third-party site-packages
+    directory via ``site.addsitedir(...)``). Left unhandled, that would
+    shadow the real hook and break every third-party import (e.g.
+    ``pydantic_settings``) in the child process -- the same class of defect
+    as putting ``REPO_ROOT`` on ``PYTHONPATH`` (issue #4186), just
+    self-inflicted by this test's own fixture instead. Since this hook is a
+    deliberate, necessary replacement of ``sitecustomize`` (there is no
+    private-directory-symlink alternative here), it must instead
+    RE-DELEGATE: locate and execute whatever real ``sitecustomize`` module
+    this interpreter would have loaded absent the injected hook directory,
+    before installing the controlled ``app.settings.locations`` import
+    failure below.
+    """
+    hook_dir = tmp_path / "python-hook"
+    hook_dir.mkdir()
+    counter_path = tmp_path / "settings-location-import-count"
+    (hook_dir / "sitecustomize.py").write_text(
+        """\
+import importlib.abc
+import importlib.machinery
+import importlib.util
+import os
+from pathlib import Path
+import sys
+
+# Re-delegate to the real sitecustomize this interpreter would otherwise
+# load (issue #4186): search sys.path with this hook's own directory
+# excluded, and if a real `sitecustomize` module is found elsewhere, execute
+# it through its own spec/loader in a temporary module. The temporary module
+# keeps the real hook's __spec__, __loader__, and __file__ metadata intact;
+# source-reading into this replacement module's globals does not. A venv
+# interpreter that ships no sitecustomize.py of its own leaves this as a no-op.
+_this_dir = os.path.dirname(os.path.abspath(__file__))
+_search_path = [p for p in sys.path if os.path.abspath(p) != _this_dir]
+_real_spec = importlib.machinery.PathFinder().find_spec(
+    "sitecustomize", path=_search_path
+)
+if (
+    _real_spec is not None
+    and _real_spec.loader is not None
+    and hasattr(_real_spec.loader, "exec_module")
+    and (_real_spec.origin is None or os.path.abspath(_real_spec.origin) != os.path.abspath(__file__))
+):
+    _real_module = importlib.util.module_from_spec(_real_spec)
+    _injected_module = sys.modules[__name__]
+    sys.modules[_real_spec.name] = _real_module
+    try:
+        _real_spec.loader.exec_module(_real_module)
+    finally:
+        sys.modules[_real_spec.name] = _injected_module
+
+_counter = Path(os.environ["PKM_SETTINGS_LOCATION_IMPORT_COUNTER"])
+_fail_on = int(os.environ["PKM_SETTINGS_LOCATION_IMPORT_FAIL_ON"])
+
+
+class _FailSettingsLocations(importlib.abc.MetaPathFinder, importlib.abc.Loader):
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname != "app.settings.locations":
+            return None
+        count = int(_counter.read_text() if _counter.exists() else "0") + 1
+        _counter.write_text(str(count))
+        if count == _fail_on:
+            return importlib.util.spec_from_loader(fullname, self)
+        return None
+
+    def create_module(self, spec):
+        return None
+
+    def exec_module(self, module):
+        raise ImportError("injected settings-location import failure")
+
+
+sys.meta_path.insert(0, _FailSettingsLocations())
+""",
+        encoding="utf-8",
+    )
+    inherited_pythonpath = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = os.pathsep.join(
+        part for part in (str(hook_dir), inherited_pythonpath) if part
+    )
+    env["PKM_SETTINGS_LOCATION_IMPORT_COUNTER"] = str(counter_path)
+    env["PKM_SETTINGS_LOCATION_IMPORT_FAIL_ON"] = str(fail_on_import)
+
+
+@pytest.mark.parametrize(
+    ("fail_on_import", "provider"),
+    [(1, "mock"), (2, "ollama")],
+    ids=("primary-provider-resolution", "ollama-provider-resolution"),
+)
+def test_export_runtime_env_fails_loudly_when_settings_location_import_fails(
+    tmp_path: Path, fail_on_import: int, provider: str
+) -> None:
+    """Each required settings-location import exposes its original failure."""
+    repo_root, _, env = _runtime_env_with_db(tmp_path)
+    env["LLM_PROVIDER"] = provider
+    if provider == "ollama":
+        env["OLLAMA_URL"] = "http://ollama:11434"
+    _install_settings_location_import_failure(tmp_path, env, fail_on_import=fail_on_import)
+
+    result = subprocess.run(
+        ["bash", "scripts/export_runtime_env.sh"],
+        cwd=repo_root,
+        env=env,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+
+    assert result.returncode != 0
+    assert "injected settings-location import failure" in result.stderr
+    assert "NameError: name 'resolve_settings_file' is not defined" not in result.stderr
+    assert "NameError: name 'LEGACY_COMPILED_DIR' is not defined" not in result.stderr
+
+
+def test_export_runtime_env_delegated_sitecustomize_preserves_loader_metadata(
+    tmp_path: Path,
+) -> None:
+    """A delegated hook executes with its own import-spec metadata.
+
+    A source-file hook is enough to expose the original bug: executing its
+    source in the injection module gives it the injection module's ``__file__``
+    and ``__spec__``. Running the export path also proves the controlled import
+    failure still fires after delegation.
+    """
+    repo_root, _, env = _runtime_env_with_db(tmp_path)
+    real_hook_dir = tmp_path / "real-python-hook"
+    real_hook_dir.mkdir()
+    metadata_path = tmp_path / "delegated-sitecustomize-metadata"
+    (real_hook_dir / "sitecustomize.py").write_text(
+        """\
+import importlib.machinery
+import importlib.util
+import os
+from pathlib import Path
+import sys
+
+if __spec__ is None or __spec__.name != "sitecustomize":
+    raise RuntimeError("delegated sitecustomize lost its spec")
+if __loader__ is not __spec__.loader:
+    raise RuntimeError("delegated sitecustomize lost its loader")
+if Path(__file__).resolve() != Path(__spec__.origin).resolve():
+    raise RuntimeError("delegated sitecustomize lost its file metadata")
+Path(os.environ["PKM_DELEGATED_SITECUSTOMIZE_METADATA"]).write_text(
+    f"{__spec__.name}|{Path(__file__).resolve()}|{type(__loader__).__name__}",
+    encoding="utf-8",
+)
+
+# This module stands in for "an interpreter that already ships its own
+# sitecustomize.py". On a plain interpreter that is the end of the line.
+# But on some real developer interpreters (e.g. Homebrew's macOS CPython)
+# this stand-in is not actually the last word: the interpreter needs a
+# *further* sitecustomize hop of its own -- e.g. Homebrew's ships one,
+# further down sys.path, whose only load-bearing line wires up the
+# interpreter's actual third-party site-packages directory via
+# ``site.addsitedir(...)`` -- to make third-party imports (like
+# ``pydantic_settings``) work at all. A fixture that stops delegating
+# after this one hop silently breaks every such interpreter, which is
+# the same class of defect this whole fixture chain exists to guard
+# against (issue #4186), just one layer deeper. Re-run the identical
+# re-delegation search used by the settings-location-failure hook, one
+# level further down, so this stand-in stays host-agnostic instead of
+# only working on interpreters that need exactly one sitecustomize hop.
+#
+# Excluding only this module's own directory is not enough here: the
+# settings-location-failure hook's directory still precedes this one on
+# sys.path (it put itself first specifically so it would be found before
+# this stand-in), and searching that back into scope would re-find *it*
+# and recurse forever. Search only what comes after this module's own
+# sys.path entry, so both this stand-in and everything already visited
+# ahead of it are excluded.
+_this_dir = os.path.dirname(os.path.abspath(__file__))
+_this_index = next(
+    i for i, p in enumerate(sys.path) if os.path.abspath(p) == _this_dir
+)
+_search_path = sys.path[_this_index + 1 :]
+_further_spec = importlib.machinery.PathFinder().find_spec(
+    "sitecustomize", path=_search_path
+)
+if (
+    _further_spec is not None
+    and _further_spec.loader is not None
+    and hasattr(_further_spec.loader, "exec_module")
+    and (
+        _further_spec.origin is None
+        or os.path.abspath(_further_spec.origin) != os.path.abspath(__file__)
+    )
+):
+    _further_module = importlib.util.module_from_spec(_further_spec)
+    _this_module = sys.modules[__name__]
+    sys.modules[_further_spec.name] = _further_module
+    try:
+        _further_spec.loader.exec_module(_further_module)
+    finally:
+        sys.modules[_further_spec.name] = _this_module
+""",
+        encoding="utf-8",
+    )
+    env["PYTHONPATH"] = str(real_hook_dir)
+    env["PKM_DELEGATED_SITECUSTOMIZE_METADATA"] = str(metadata_path)
+    _install_settings_location_import_failure(tmp_path, env, fail_on_import=1)
+
+    result = subprocess.run(
+        ["bash", "scripts/export_runtime_env.sh"],
+        cwd=repo_root,
+        env=env,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+
+    assert result.returncode != 0
+    assert "injected settings-location import failure" in result.stderr
+    name, origin, loader_name = metadata_path.read_text(encoding="utf-8").split("|")
+    assert name == "sitecustomize"
+    assert Path(origin) == (real_hook_dir / "sitecustomize.py").resolve()
+    assert loader_name == "SourceFileLoader"
+
+
+def test_export_runtime_env_import_failure_paths_do_not_leave_unbound_location_helpers() -> None:
+    """The two embedded blocks import required location helpers outside fallbacks."""
+    script = (Path(__file__).resolve().parents[2] / "scripts/export_runtime_env.sh").read_text(
+        encoding="utf-8"
+    )
+    blocks = re.findall(
+        r"python3 - <<'PY' >> \"\$runtime_env_output_path\"\n(.*?)\nPY", script, re.S
+    )
+    assert len(blocks) == 2
+
+    for block in blocks:
+        tree = ast.parse(block)
+        location_imports = [
+            statement
+            for statement in tree.body
+            if isinstance(statement, ast.ImportFrom)
+            and statement.module == "app.settings.locations"
+        ]
+        assert len(location_imports) == 1
+        assert {
+            alias.name for alias in location_imports[0].names
+        } == {"LEGACY_COMPILED_DIR", "resolve_settings_file"}
+        assert all(
+            "app.settings.locations" not in ast.unparse(node)
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Try)
+        )
 
 
 def test_export_runtime_env_derives_openai_base_from_openai_base_url(tmp_path: Path) -> None:

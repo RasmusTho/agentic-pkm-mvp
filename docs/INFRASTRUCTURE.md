@@ -1,4 +1,11 @@
-State: SoT v5.5 baseline (descriptive, ops-oriented). If a detail drifts, prefer scripts/compose and update this doc.
+State: SoT v5.5 baseline (descriptive, ops-oriented). Local Compose is the fallback runtime; the live
+product topology is the new Linux/Tailscale host split recorded below. If a detail drifts, prefer live
+host evidence and the deployment contract, then update this doc.
+
+Documentation hierarchy: `docs/YGGDRASIL_PLATFORM_AND_OPERATIONS_SYSTEM/README.md` owns the
+target operational-platform boundary. This document owns the local Docker/Colima fallback description
+and records the verified live host boundary; it does not claim that the new-host deployment handoff is
+already a separately delivered implementation.
 
 ## v5.5 Baseline Delta (Current Reality)
 - Registry watcher is the runtime default; legacy snapshot watcher is dev-only.
@@ -6,11 +13,24 @@ State: SoT v5.5 baseline (descriptive, ops-oriented). If a detail drifts, prefer
 - Watcher auto-run defaults on (`WATCHER_AUTO_EXEC=1`); set `WATCHER_AUTO_EXEC=0` for emit-only mode. LangGraph/Reasoning rollout remains opt-in.
 - See `docs/STATUS.md` and `docs/ARCHITECTURE.md` for the current baseline and forward line.
 
-# Infrastructure — Local Runtime (Docker + Colima)
+# Infrastructure — Local Fallback and New-Host Runtime
 
-This document describes the current local runtime for the Agentic PKM stack. It mirrors the active docker-compose setup and the supporting scripts.
+This document describes the local Docker + Colima fallback and the current live host boundary for the
+Agentic PKM stack. It does not claim that local Compose is the live product deployment.
 
-## Stack Overview
+## Current live host boundary (verified 2026-08-22)
+
+- Dedicated Ollama host: Ollama/model serving only; no product API, worker, watcher, database, or Companion UI.
+- `ygg-dev`: Linux/Tailscale dev runtime, API `:18001`, Companion UI `:8111`; reachable but degraded.
+- `ygg-test`: intended isolated test runtime; no reachable host or endpoint was found.
+- `ygg-prod`: Linux/Tailscale prod runtime, API `:18000`; liveness responds but functional health is
+  failing and Companion UI `:8113` is unavailable.
+- Both live APIs report `git_sha=unknown`; promotion cannot use them as immutable artifact evidence.
+
+The repository still documents and supports local Compose commands for fallback development and
+verification. Those commands do not deploy the new hosts and are not promotion evidence.
+
+## Local fallback stack overview
 - Host: macOS
 - Container runtime: Colima provides the Docker daemon.
 - Orchestration: Docker Compose in repo root.
@@ -27,6 +47,137 @@ macOS host
               └── worker (workspace-app image)
 ```
 API and worker share the same Python image built from the repo.
+
+## Cross-container vault and scalar-rollback contract
+
+The full-host-vault overlay binds the selected host vault read-only into
+`instance-state-init` and writable into `api`, `worker`, and `watcher`. The init
+container must see the same selected root as the runtime consumers so deployment
+admission can validate drained legacy-owner roots from inside its container
+namespace without granting that fence controller vault-write authority.
+
+The scalar-rollback overlay also exposes the repo-owned policy sources
+read-only to `instance-state-init` at:
+
+- `/run/scalar-rollback-policy/docker-compose.yaml`
+- `/run/scalar-rollback-policy/docker-compose.scalar-rollback.yml`
+- `/run/scalar-rollback-policy/nginx.conf`
+
+The rollback guard fails closed unless that init service and all three policy
+mounts are present. The ownership ledger keeps the selected vault's primary
+identity inode-bound, while parent-chain identities are canonical-path-bound so
+the same vault remains verifiable across container bind mounts. Nested-root
+collision checks still compare authenticated sealed roots by resolved path when
+their persisted parent identities cannot be compared directly.
+
+### Authenticated v1 convergence boundary
+
+The path-bound parent-chain identity is persisted under ledger schema v2. A
+direct ledger load refuses an established schema-v1 ledger; only the fenced
+registry-consistency path may migrate it, after the registry and complete
+owner inventory authenticate every mutable owner field. That path verifies the
+materialized root and protected primary fingerprint, then accepts either the
+complete key-authenticated legacy or already-converged chain, or the
+key-authenticated portable ancestor segment that survives the `/Users` or
+`/Volumes` bind mount. The portable case deliberately treats only that stable
+segment as proof; it does not recreate or trust a container-local parent
+namespace. A mixed or merely hex-shaped chain without one of those proofs is
+not migration authority. Migration preserves authority, generations, root
+fingerprints, sealed roots, and transition history; it replaces only legacy
+ancestor fingerprints and the schema marker. Malformed, unknown, inaccessible,
+or unauthenticated state fails closed without rewriting or resetting the ledger
+or key.
+
+## Feasibility: capacity-managed dev/test runtime
+
+**Status:** Advisory feasibility snapshot, 2026-08-17. This section describes a
+possible infrastructure posture; it does not change the current `dev` / `test` /
+`prod` channel contracts or claim that a resource allocator is shipped.
+
+### Decision summary
+
+The proposed model is feasible for the current single-host Docker + Colima
+topology:
+
+- `prod` remains outside the resource pool and is never stopped by local
+  development/test scheduling.
+- `dev` and `test` remain distinct channels with distinct data, configuration,
+  ports, and runtime-artifact paths.
+- A non-production runtime slot may be allocated exclusively to `dev` or `test`.
+  The default allocation is `dev`; a test run first stops the `dev` runtime and
+  restores it after verification.
+- If future host-capacity evidence permits it, an allocator may grant `dev`
+  and `test` simultaneous runtime leases. Parallelism is an optimization, not a
+  channel or isolation requirement.
+
+This means that `test` does not need permanently reserved CPU, memory, ports, or
+containers. The test *contract* remains available on demand even when the test
+runtime is stopped.
+
+### Evidence for feasibility
+
+| Concern | Existing evidence | Feasibility result |
+| --- | --- | --- |
+| Channel identity | Compose projects are explicitly named `pkm-dev`, `pkm-test`, and `pkm-prod`; the Makefile provides channel-specific start/down targets (`Makefile :: COMPOSE_*`, `dev-down`, `test-down`, `dev-start-full`, `test-start-full`). | **Feasible.** The runtime can be stopped and started by channel without changing channel identity. |
+| Port separation | Dev uses Postgres/API ports `15433`/`18001`; test uses `15434`/`18002`; prod uses `15432`/`18000` ([ENVIRONMENTS.md](ENVIRONMENTS.md#parallel-local-stacks)). | **Feasible.** Exclusive mode needs no new port allocation; parallel mode already has fixed port separation. |
+| Persistent state | Dev and test use separate Postgres identities and runtime paths: `app_dev`/`tmp-dev` and `app_test`/`tmp-test` ([ENVIRONMENTS.md](ENVIRONMENTS.md#stores-and-persistence), [RELEASE_CHANNELS](RELEASE_CHANNELS/README.md#channel-model)). The `dev-down` and `test-down` targets do not remove named volumes. | **Feasible with guardrails.** Stopping containers must not be combined with volume deletion or reset unless the test workflow explicitly requests it. |
+| Clean verification | `make test-start-full VAULT_ROOT=<path>` is the explicit test startup path, while `make bootstrap-test-channel` owns the idempotent test bootstrap (`Makefile :: test-start-full`, `Makefile :: bootstrap-test-channel`). | **Feasible.** Test can be a cold-start verification mode rather than an always-on service. |
+| Code identity | The deployment model distinguishes the running channel from the candidate code ref; exact-SHA test UAT may use an isolated worktree or pinned image ([DEPLOYMENT_AND_ENVIRONMENTS.md](deployment/DEPLOYMENT_AND_ENVIRONMENTS.md#build-once--promote-model)). | **Conditional.** The allocator must never switch a dirty development checkout into test verification. Test needs a clean candidate checkout or image. |
+| Mutual exclusion | Existing deployment and instance-state paths already use host-global leases and restart fences for mutation/recreate operations ([DEPLOYMENT_AND_ENVIRONMENTS.md](deployment/DEPLOYMENT_AND_ENVIRONMENTS.md#current-reality)). | **Partial.** These protect deployment/state transitions; they are not yet a general dev/test runtime-slot allocator. |
+| Capacity decision | The repo has startup disk-space checks, but this study found no canonical CPU/memory budget or admission receipt for deciding whether `dev` and `test` may run concurrently. | **Open.** Dynamic parallelism requires measurement and an explicit admission rule before it should be enabled. |
+
+### Recommended operating shape
+
+Use a two-level policy:
+
+1. **Safe default — exclusive non-prod slot.** `dev` owns the slot. A bounded
+   test run acquires the slot, verifies that `dev` is stopped, starts the test
+   channel with its explicit bindings, records the result, stops test, and
+   restores dev. This is the minimum viable shape and does not require a new
+   capacity model.
+2. **Optional optimization — capacity-aware parallelism.** A future allocator
+   may keep both channels active only after a read-only capacity check proves
+   the host margin and obtains a short-lived `dev`/`test` runtime lease. A failed
+   or unavailable capacity check falls back to exclusive mode; it must not
+   silently start a second stack.
+
+The resource allocator should own only runtime admission and lifecycle
+coordination. It must not choose vaults, promotion refs, migration policy, or
+release authority. Those remain owned by the environment, release-channel, and
+deployment contracts.
+
+### Required safety invariants for a future allocator
+
+- `prod` is never a candidate for automatic stop, restart, or resource
+  reclamation.
+- A `test` start fails closed unless the effective `PKM_ENVIRONMENT`, DB DSN,
+  vault binding, runtime-artifact path, Compose project, and candidate code
+  identity all resolve to test.
+- Stopping a runtime releases containers and ports but preserves its channel
+  data volumes and operator-configured vaults.
+- A test run uses a clean candidate checkout or immutable image; it does not
+  use uncommitted dev worktree state as release evidence.
+- Switching back to dev proves the dev project is healthy and that no test
+  runtime remains bound to dev ports, volumes, vault paths, or runtime-env
+  files.
+- A crash or interrupted switch leaves an observable terminal state and a
+  recoverable previous allocation; it must not report success merely because
+  `docker compose down` returned zero.
+
+### Feasibility conclusion and next evidence
+
+The infrastructure does not need permanent test capacity to retain test's
+verification value. The lowest-risk next shape is therefore **exclusive,
+on-demand test execution with persistent channel state**, followed by a measured
+capacity-admission experiment if parallelism remains valuable.
+
+Before enabling dynamic parallelism, collect host-local evidence for cold-start
+time, peak and steady-state CPU/memory, disk growth during image/build/start,
+and the recovery time from an interrupted switch. The result should be a
+versioned capacity receipt, not an operator intuition or a fixed hardware
+assumption. Until that receipt and a runtime-slot lease exist, treat parallel
+`dev` + `test` as supported by Compose topology but not as an admitted capacity
+policy.
 
 ## Services
 - **db**: `pgvector/pgvector:pg16`, credentials `app/app`, database `app`, exposed on `127.0.0.1:15432`.
@@ -109,16 +260,27 @@ export METRICS_ENABLED=1
 uvicorn app.main:app --reload --port 18000
 ```
 
-Start Prometheus + Grafana:
+Optional worker metrics: the outbox worker exposes a Prometheus `/metrics` endpoint (via `prometheus_client`) only when `WORKER_METRICS_PORT` is set to a valid TCP port from `1` through `65535`; it stays off by default. The Prometheus scrape config expects port `9101`:
+
+```bash
+WORKER_METRICS_PORT=9101 python -m app.workers.outbox_worker
+```
+
+The main compose file passes `WORKER_METRICS_PORT` through to the `worker` service (default empty = off); scraping a containerized worker additionally requires publishing that port from the container, so the host-run worker above is the simple path.
+
+Start Prometheus + Alertmanager + Grafana:
 
 ```bash
 docker compose -f ops/observability/docker-compose.yaml up
 ```
 
 - Prometheus UI: `http://localhost:9090`
+- Alertmanager UI: `http://localhost:9093`
 - Grafana UI: `http://localhost:3000`
 
 Grafana should use Prometheus at `http://prometheus:9090` as a data source.
+
+Alerting: `ops/observability/alerts.yml` ships basic rules (always-on scrape target down for 5m, API 5xx rate > 5% over 15m from the instrumentator's `http_requests_total`, worker poll loop stalled via `pkm_worker_last_tick_timestamp_seconds`). The opt-in worker target is deliberately excluded from the generic down rule — it would otherwise fire a permanent false critical while `WORKER_METRICS_PORT` is unset (the default) — and is instead covered by `WorkerMetricsDown`, which only fires once the worker `/metrics` endpoint has been seen up within the last hour and then become unreachable. Alertmanager runs with a log/UI-only null receiver — no external notification channels.
 
 When finished:
 

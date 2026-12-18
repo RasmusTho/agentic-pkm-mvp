@@ -28,6 +28,8 @@ Use this skill when the task is a docs-only change that evolves or clarifies aut
   - `.github/ISSUE_TEMPLATE/*.yml`
   - `.github/pull_request_template.md`
   - `.github/workflows/issue-pr-governance.yml`
+  - `companion-ui/docs/`
+  - `companion-ui/design_handoff/`
 - the change does not alter code, runtime behavior, contracts, or shipped reality
 
 ## Working rules
@@ -36,6 +38,7 @@ Use this skill when the task is a docs-only change that evolves or clarifies aut
 - A governing GitHub Issue is not required for this lane.
 - Do not create backlog work automatically; use `docs-to-issue` later if the authored docs should become bounded implementation work.
 - Keep current-state docs honest. Do not write future-state intent as shipped reality.
+- Verify every factual claim you add (dates, PR/issue numbers, phase status, citations) directly against the named owning doc or GitHub object before commit — especially when the claim arrives from a sub-agent summary rather than the source itself. A sub-agent's assertion is a lead, not a citation; the coordinator who commits the sentence owns its truth (seen: PR #2756 committed a wrong canvas phase count/date from an unverified sub-agent claim; the review gate caught it pre-merge).
 - If the task starts affecting implementation or delivered behavior, stop using this lane and switch back to the normal Issue-first implementation workflow.
 
 ## Publication discipline
@@ -50,4 +53,4 @@ Use this skill when the task is a docs-only change that evolves or clarifies aut
 
 ## Capturing learning
 
-**Capturing learning:** if during this work you notice a divergence from plan — you did something you did not expect to do, or discovered an earlier artifact was wrong — route it through `capture-learning`, which owns the invocation timing: invoke immediately only when the divergence needs upstream repair now; otherwise note the signal for `learning-retrospective`. Only log if you can name an upstream artifact that could absorb the fix.
+On a plan divergence (you did something unexpected, or discovered an earlier artifact was wrong), route it through `capture-learning` — it owns the invocation timing and the "name an upstream artifact or don't log" gate.

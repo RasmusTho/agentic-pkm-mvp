@@ -8,14 +8,19 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
-VAULT_TEST="vault-test"
+# Seed the selected test vault, honoring only test-channel selectors. Plain
+# VAULT_ROOT may point at the operator/prod vault and must not redirect test
+# seeding; bootstrap_test_channel.sh exports VAULT_ROOT_TEST/TEST_VAULT_ROOT
+# before calling this helper. Fall back to the repo-local scratch vault only when
+# no test-channel selector is configured.
+VAULT_TEST="${VAULT_ROOT_TEST:-${TEST_VAULT_ROOT:-vault-test}}"
 SYSTEM_CONFIG="${VAULT_TEST}/System/Config"
 TEST_DIR="${VAULT_TEST}/Test"
 PYTHON="${PYTHON:-$(if [ -x .venv/bin/python ]; then printf '%s' .venv/bin/python; elif command -v python3.12 >/dev/null 2>&1; then command -v python3.12; elif command -v python3 >/dev/null 2>&1; then command -v python3; else command -v python; fi)}"
 
 # ── Directory structure ───────────────────────────────────────────────────────
 
-echo "==> Creating vault-test/ directory structure"
+echo "==> Creating ${VAULT_TEST}/ directory structure"
 mkdir -p "${SYSTEM_CONFIG}"
 mkdir -p "${TEST_DIR}"
 
@@ -32,6 +37,17 @@ fi
 echo "==> Copying panel-action-wiring.yaml to ${SYSTEM_CONFIG}/"
 cp "${WIRING_SRC}" "${WIRING_DST}"
 
+# ── Vault-settings init (issue #1991 invariant) ───────────────────────────────
+# Vault init became a hard runtime precondition (#1991): a vault missing the
+# vault-settings files validates as `uninitialized` and the watcher fail-exits.
+# init_test_vault.sh is a producer of the test vault, so it must run vault init
+# (issue #1997 symptom 1 / F4 invariant→producers rule). Idempotent: existing
+# settings files are kept. --no-remember so the operator's last-active vault
+# pointer is never rewritten.
+
+echo "==> Initializing vault settings (idempotent, #1991 invariant)"
+"${PYTHON}" -m app.cli vault init --path "${VAULT_TEST}" --machine-role primary --no-remember
+
 # ── UAT notes ─────────────────────────────────────────────────────────────────
 
 echo "==> Seeding UAT notes into ${TEST_DIR}/"
@@ -41,7 +57,7 @@ VAULT_ROOT="${VAULT_TEST}" "${PYTHON}" -m app.cli uat-seed-vault-test \
 
 # ── Verify structure ──────────────────────────────────────────────────────────
 
-echo "==> Verifying vault-test/ structure"
+echo "==> Verifying ${VAULT_TEST}/ structure"
 
 errors=0
 
@@ -76,12 +92,12 @@ if [ "${uat_count}" -eq 0 ]; then
 fi
 
 if [ "${errors}" -gt 0 ]; then
-  echo "FAIL: vault-test/ structure incomplete (${errors} error(s))" >&2
+  echo "FAIL: ${VAULT_TEST}/ structure incomplete (${errors} error(s))" >&2
   exit 1
 fi
 
 cat <<SUMMARY
-SUCCESS: vault-test/ initialized
+SUCCESS: ${VAULT_TEST}/ initialized
   System/Config/panel-action-wiring.yaml  ✓
   Test/                                    ✓ (${uat_count} UAT note(s))
   Idempotent: run again to verify no drift

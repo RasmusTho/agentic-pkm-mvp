@@ -159,13 +159,25 @@ def test_drawer_sections_render_and_display_prefs_work() -> None:
     assert 'data-overlay-id="settings"' in drawer
     assert 'data-drawer-side="right"' in drawer
     assert 'data-open="false"' in drawer
-    assert 'data-authority="local-ui"' in drawer
+    # #2590: the drawer is a real (writable) settings surface with mixed
+    # authority declared per section, not a single frame-wide read-only
+    # render. The root carries data-authority="mixed"; the frame renders
+    # NO frame-wide status pill (it would mislabel the writable sections).
+    assert 'data-authority="mixed"' in drawer
+    assert 'data-testid="overlay-frame-status-pill"' not in drawer
     assert 'data-intent="overlay.dismiss"' in drawer
     assert "settings" in SHIPPED_OVERLAY_OCCUPANTS
     assert "overlayHost.register('settings'" in _controller_script(html)
 
-    # All four declared sections render, in the declared order.
-    assert SETTINGS_SECTIONS == ("display", "listening", "behaviour", "connection")
+    # All declared sections render, in the declared order. #2590 adds the
+    # "vault" section (the relocated scoped-settings editor) after connection.
+    assert SETTINGS_SECTIONS == (
+        "display",
+        "listening",
+        "behaviour",
+        "connection",
+        "vault",
+    )
     positions = []
     for section in SETTINGS_SECTIONS:
         marker = f'data-settings-section="{section}"'
@@ -226,15 +238,26 @@ def test_drawer_sections_render_and_display_prefs_work() -> None:
     assert 'data-intent="settings.set"' in drawer
     assert 'data-intent="settings.reset"' in drawer
 
-    # Topbar affordance: settings is a shipped topbar surface with the
-    # declared settings.open intent mounting through the host.
-    assert "settings" in SHIPPED_TOPBAR_SURFACES
-    icon = re.search(
-        r'<button[^>]*data-testid="workspace-surface-icon-settings"[^>]*>', html
+    # CUIDR-04 (#2447) keeps the *topbar* to IDENTITY + Capture only — settings
+    # is not a SHIPPED_TOPBAR_SURFACES surface. NAV-1 (ui-audit) adds a direct
+    # Settings launcher to the composed *bottom bar* so preferences are reachable
+    # without first opening the System Map; the map settings node remains too.
+    assert "settings" not in SHIPPED_TOPBAR_SURFACES
+    bottom_bar = re.search(
+        r'<[^>]*data-region="bottom-bar"[^>]*>(.*?)</(?:div|footer|nav)>',
+        html,
+        re.S,
     )
-    assert icon, "topbar must render the settings surface icon"
-    assert 'data-intent="settings.open"' in icon.group(0)
-    assert "overlayHost.mount('settings')" in icon.group(0)
+    assert bottom_bar is not None, "composed bottom bar must render"
+    assert 'data-testid="workspace-surface-icon-settings"' in bottom_bar.group(1), (
+        "NAV-1: the Settings launcher must sit in the composed bottom bar"
+    )
+    assert "settings.open" in bottom_bar.group(1)
+    map_node = re.search(
+        r'<button[^>]*data-surface-id="settings"[^>]*>', html
+    )
+    assert map_node, "settings must be reachable via the System Map overlay node"
+    assert 'data-intent="settings.open"' in map_node.group(0)
 
     # Pure host model: settings mounts and dismisses back to the anchor with
     # the anchor context preserved by construction.
@@ -248,6 +271,247 @@ def test_drawer_sections_render_and_display_prefs_work() -> None:
     assert mounted.stack == ("settings",)
     back = dismiss(mounted)
     assert back == state
+
+
+# ---------------------------------------------------------------------------
+# NAV-2 / NAV-4 (ui-audit): direct bottom-bar launchers for History/Receipts,
+# Memory, and Search (⌘K). NAV-1 added the Settings launcher to the composed
+# bottom bar so preferences were reachable without first opening the System
+# Map; NAV-2 extends that to the remaining frequently-used secondary surfaces
+# (History/Receipts, Memory) and NAV-4 adds the Search / ⌘K palette pill. The
+# map is the complete index, not the only door — every launcher reuses the
+# existing intent + host occupant, and the System Map node stays too.
+# ---------------------------------------------------------------------------
+
+
+def _bottom_bar(html: str) -> str:
+    match = re.search(
+        r'<[^>]*data-region="bottom-bar"[^>]*>(.*?)</(?:div|footer|nav)>',
+        html,
+        re.S,
+    )
+    assert match is not None, "composed bottom bar must render"
+    return match.group(1)
+
+
+def test_bottom_bar_direct_launchers_nav2_nav4() -> None:
+    html = _render()
+    bottom_bar = _bottom_bar(html)
+
+    # AC1: History/Receipts, Memory, and Search are each reachable in 1 click
+    # from the working shell — direct launchers in the composed bottom bar,
+    # not only via the map. Each emits the surface's existing open intent.
+    for testid, intent in (
+        ("workspace-surface-icon-receipts", "receipts.open"),
+        ("workspace-surface-icon-memory", "memory.open"),
+        ("workspace-surface-icon-cmd", "cmd.open"),
+    ):
+        assert f'data-testid="{testid}"' in bottom_bar, (
+            f"NAV-2/NAV-4: the {testid} launcher must sit in the composed bottom bar"
+        )
+        assert f'data-intent="{intent}"' in bottom_bar, (
+            f"NAV-2/NAV-4: the bottom-bar launcher must emit {intent}"
+        )
+
+    # NAV-4: the Search pill carries the ⌘K hint in its title so the
+    # keyboard-first fast path is discoverable from the visible affordance.
+    cmd_launcher = re.search(
+        r'<button[^>]*data-testid="workspace-surface-icon-cmd"[^>]*>',
+        bottom_bar,
+    )
+    assert cmd_launcher, "NAV-4: the Search / ⌘K launcher must render"
+    assert "⌘K" in cmd_launcher.group(0), (
+        "NAV-4: the Search launcher title must carry the ⌘K hint"
+    )
+
+    # AC2: launchers reuse existing intents/host occupants — no invented
+    # surfaces. receipts.open / memory.open / cmd.open are the shipped
+    # overlay-open intents; the launchers mount the same registered occupants.
+    for intent, occupant in (
+        ("receipts.open", "receipts"),
+        ("memory.open", "memory"),
+        ("cmd.open", "cmd"),
+    ):
+        assert occupant in SHIPPED_OVERLAY_OCCUPANTS, (
+            f"{occupant} must be a shipped overlay occupant the launcher reuses"
+        )
+        assert f"overlayHost.mount('{occupant}')" in bottom_bar, (
+            f"the bottom-bar launcher must mount the existing {occupant} occupant"
+        )
+
+    # AC2: the System Map nodes are retained — additive direct access, not a
+    # removal. Each surface still has its routing node in the map overlay.
+    for surface_id, intent in (
+        ("receipts", "receipts.open"),
+        ("memory", "memory.open"),
+        ("palette", "cmd.open"),
+    ):
+        map_node = re.search(
+            rf'<button[^>]*data-surface-id="{surface_id}"[^>]*>', html
+        )
+        assert map_node, (
+            f"{surface_id} must remain reachable via the System Map overlay node"
+        )
+        assert f'data-intent="{intent}"' in map_node.group(0)
+
+
+def test_runtime_projection_launchers_gated_to_loaded_note_shell() -> None:
+    # NAV-2/NAV-4 false-affordance regression (Codex P2, PR #2636). History,
+    # Memory, and Search surface RUNTIME PROJECTIONS that depend on a live
+    # note/runtime. On the fields-None shells (vault-selection picker, runtime
+    # error) the page's own route contract (map_available_routes) marks those
+    # surfaces unavailable — only `operator` is routable there — and Search has
+    # no registered `cmd` occupant (panel_palette emits nothing). So all three
+    # runtime-projection launchers must be ABSENT on those shells. Settings
+    # (config, legitimate on degraded shells) and Map / Help (no runtime
+    # dependency) must remain PRESENT.
+    fields_none_shells = {
+        "vault-selection-required": render_index_html(
+            api_base_url="http://127.0.0.1:18001",
+            note_path="",
+            vault_selection_required={
+                "title": "Choose a vault",
+                "message": "Pick a vault to continue.",
+                "context": {"status": "none"},
+                "recent_vaults": [],
+                "actions": [],
+            },
+        ),
+        "error": render_index_html(
+            api_base_url="http://127.0.0.1:18001",
+            note_path="",
+            error="Runtime unreachable",
+        ),
+    }
+    for shell_name, shell_html in fields_none_shells.items():
+        # The runtime-projection launchers AND their open intents are fully
+        # absent — no bottom-bar pill and no live map routing node (those
+        # surfaces are not routable when fields is None).
+        for testid, intent in (
+            ("workspace-surface-icon-receipts", "receipts.open"),
+            ("workspace-surface-icon-memory", "memory.open"),
+            ("workspace-surface-icon-cmd", "cmd.open"),
+        ):
+            assert f'data-testid="{testid}"' not in shell_html, (
+                f"NAV-2/NAV-4: the {testid} runtime-projection launcher must "
+                f"not render on the {shell_name} shell (surface unavailable there)"
+            )
+            assert f'data-intent="{intent}"' not in shell_html, (
+                f"no element may advertise {intent} on the {shell_name} shell "
+                "(the surface is not routable when fields is None)"
+            )
+        # Settings (config) and Map / Help (no runtime dependency) stay present,
+        # so this gates the runtime-projection launchers alone, not NAV-1 or the
+        # always-present wayfinding affordances.
+        for testid in (
+            "workspace-surface-icon-settings",
+            "workspace-surface-icon-map",
+            "workspace-help-toggle",
+        ):
+            assert f'data-testid="{testid}"' in shell_html, (
+                f"the {testid} launcher must still render on the {shell_name} "
+                "shell (Settings is config; Map/Help have no runtime dependency)"
+            )
+
+
+def test_bottom_bar_collapses_to_icon_only_on_narrow_viewport() -> None:
+    # NAV-2/NAV-4 overflow regression (Codex P2, PR #2636). On the loaded-note
+    # shell the right-anchored, no-wrap bottom bar holds up to six labeled
+    # pills (Map, History, Memory, Settings, Search, Help); without a narrow
+    # treatment the leftmost clip off-screen on ≤480px, making the new 1-click
+    # access unreachable on mobile (regresses AC1). Pixels can't be measured in
+    # a unit test, so assert the CSS contract that keeps all six reachable:
+    # each pill's text is a hideable `.launcher-label`, a ≤480px media rule
+    # hides it (icon-only), and the accessible name (aria-label) is preserved.
+    html = _render()
+    bottom_bar = _bottom_bar(html)
+
+    # Each launcher wraps its text in a `.launcher-label` span and keeps its
+    # aria-label, so collapsing to icon-only never strips the accessible name.
+    launchers = {
+        "workspace-surface-icon-map": "Open system map",
+        "workspace-surface-icon-receipts": "Open history",
+        "workspace-surface-icon-memory": "Open memory review",
+        "workspace-surface-icon-settings": "Open settings",
+        "workspace-surface-icon-cmd": "Open search command palette",
+        "workspace-help-toggle": None,  # Help uses title, not aria-label
+    }
+    for testid, aria_label in launchers.items():
+        button = re.search(
+            rf'<button[^>]*data-testid="{testid}"[^>]*>.*?</button>',
+            bottom_bar,
+            re.S,
+        )
+        assert button, f"{testid} launcher must render in the bottom bar"
+        assert '<span class="launcher-label">' in button.group(0), (
+            f"{testid}: the text label must be a hideable .launcher-label span"
+        )
+        if aria_label is not None:
+            assert f'aria-label="{aria_label}"' in button.group(0), (
+                f"{testid}: the accessible name must survive icon-only collapse"
+            )
+
+    # The narrow-viewport rule collapses the row to icon-only by hiding the
+    # label — this is the contract that keeps all six reachable on mobile.
+    narrow_rule = re.search(
+        r"@media\s*\(max-width:\s*480px\)\s*\{[^}]*\.launcher-label\s*\{\s*display:\s*none",
+        html,
+    )
+    assert narrow_rule, (
+        "a ≤480px media rule must hide .launcher-label so the six bottom-bar "
+        "pills collapse to icon-only and none clip off-screen (Codex P2 #2636)"
+    )
+
+
+# ---------------------------------------------------------------------------
+# White-input AC (#2448, D4): no input renders with default white chrome
+# against the dark theme. The settings time inputs are brought onto the dark
+# palette via a design-system class / variables; no inline white background.
+# ---------------------------------------------------------------------------
+
+
+def test_settings_time_inputs_on_dark_palette() -> None:
+    html = _render()
+    drawer = _drawer_markup(html)
+    behaviour = _section(drawer, "behaviour")
+
+    # Every <input type="time"> carries a design-system style hook — a DS class
+    # or a CSS variable — so it never renders default white chrome.
+    time_inputs = re.findall(r"<input[^>]*type=\"time\"[^>]*>", behaviour)
+    assert time_inputs, "the behaviour section must render the quiet-hours time inputs"
+    for tag in time_inputs:
+        assert "settings-time-input" in tag, (
+            f"every time input must carry the design-system class: {tag}"
+        )
+
+    # The DS class pins the time field onto the dark palette via design-system
+    # variables (background var(--bg-raised), color var(--fg-1)).
+    assert ".settings-time-input" in html
+    assert "var(--bg-raised" in html
+    assert "var(--fg-1" in html
+
+    # The S2 rail textarea (active-note body-update input) is brought onto the
+    # dark palette too — no default white textarea chrome inside the dark rail
+    # (#2448 D4 / S2-rail).
+    rail_textarea = re.search(
+        r'<textarea[^>]*data-testid="workspace-active-note-body-update-input"[^>]*>',
+        html,
+    )
+    assert rail_textarea, "the rail body-update textarea must render in the shell"
+    assert "rail-textarea" in rail_textarea.group(0), (
+        f"the rail textarea must carry the design-system class: {rail_textarea.group(0)}"
+    )
+    assert ".rail-textarea" in html
+    # The DS rule pins it to the dark palette via design-system variables.
+    rail_css = html.split(".rail-textarea {", 1)[1].split("}", 1)[0] if ".rail-textarea {" in html else ""
+    assert "var(--bg-raised" in rail_css and "var(--fg-1" in rail_css, (
+        "the .rail-textarea rule must use the dark-palette DS variables"
+    )
+
+    # No input anywhere on the page carries an inline white background against
+    # the dark theme.
+    for white in ("background: white", "background:#fff", "background: #fff", "background:white"):
+        assert white not in html, f"no input may carry inline {white!r} on the dark theme"
 
 
 # ---------------------------------------------------------------------------
@@ -573,3 +837,154 @@ def test_connection_posture_is_read_only() -> None:
     # Pure projection degrades to declared-unknown, never to a picker.
     empty_rows = connection_posture_rows({})
     assert all(value == "unknown" for _t, _l, value in empty_rows)
+
+
+# ---------------------------------------------------------------------------
+# #2590: the relocated scoped-settings editor renders as the drawer's "vault"
+# section — a server-write surface, distinct from the render-only / read-only
+# Local UI sections, that still posts vault.settings.write with the #2518
+# confirm guard preserved.
+# ---------------------------------------------------------------------------
+
+
+def test_vault_section_hosts_relocated_scoped_settings_as_server_write() -> None:
+    from companion_ui.workspace.vault_settings_panel import (
+        VAULT_SETTINGS_ENDPOINT,
+        VAULT_SETTINGS_FRAGMENT_ROUTE,
+        VAULT_SETTINGS_FRAGMENT_SETTINGS_PARAM,
+        VAULT_SETTINGS_FRAGMENT_SETTINGS_VALUE,
+    )
+
+    html = _render()
+    drawer = _drawer_markup(html)
+
+    # The vault section renders inside the Settings drawer, after connection.
+    assert 'data-settings-section="vault"' in drawer
+    assert 'data-testid="settings-section-vault"' in drawer
+    assert drawer.index('data-settings-section="connection"') < drawer.index(
+        'data-settings-section="vault"'
+    )
+
+    # It is a SERVER-WRITE surface — distinct from the render-only / read-only /
+    # local-ui authority of the other sections, so the drawer's render-only badge
+    # logic does not mislabel it.
+    vault_open = drawer.index('data-settings-section="vault"')
+    vault_tag = drawer[drawer.rindex("<section", 0, vault_open) : drawer.index(">", vault_open)]
+    assert 'data-authority="server-write"' in vault_tag
+
+    # The relocated editor host is the controller's resolved root + carries the
+    # settings-scoped fragment-reload path and the settings-write endpoint.
+    assert 'data-testid="vault-settings-section"' in drawer
+    assert f'data-api-path="{VAULT_SETTINGS_ENDPOINT}"' in drawer
+    expected_fragment = (
+        f"{VAULT_SETTINGS_FRAGMENT_ROUTE}"
+        f"?{VAULT_SETTINGS_FRAGMENT_SETTINGS_PARAM}={VAULT_SETTINGS_FRAGMENT_SETTINGS_VALUE}"
+    )
+    assert f'data-fragment-path="{expected_fragment}"' in drawer
+
+    # The scoped-settings editor body (the vault.settings.write surface) is
+    # mounted here — re-homed, not dropped.
+    assert 'data-testid="vault-settings-body"' in drawer
+    assert 'data-intent="vault.settings.write"' in html
+
+    # The switch / foreign-form chrome (typed paths, Role select) does NOT leak
+    # onto the settings surface — vault switching is the Choose-a-vault overlay.
+    assert 'data-testid="vault-open-path"' not in drawer
+    assert 'data-testid="vault-init-path"' not in drawer
+    assert 'data-testid="vault-init-role"' not in drawer
+
+    # The write controller (single owner of vault.settings.write) is emitted on
+    # the loaded-note page, with the #2518 init/confirm guard preserved.
+    assert "vault-settings-panel-controller" in html
+    assert "vault_init_confirmation_required" in html
+
+    # Authority labeling stays truthful (#2590 Codex P2): the drawer's authority
+    # note no longer blanket-claims "never touch the vault" — it scopes that to
+    # the preference sections and names the Vault section as the server-write
+    # exception, so a real runtime write is not mislabeled as a local preference.
+    note_start = drawer.index('data-testid="settings-authority-note"')
+    note = " ".join(drawer[note_start : drawer.index("</p>", note_start)].split())
+    assert "Vault section" in note
+    assert "writes scoped vault settings to the runtime" in note
+
+
+def test_vault_section_write_posts_to_settings_endpoint_with_confirm_preserved() -> None:
+    """The relocated editor still posts vault.settings.write to
+    /api/companion/vault/settings, and the #2518 init-confirm round-trip is
+    intact in the same controller (re-homed write path, not a new one)."""
+    from companion_ui.workspace.vault_settings_panel import (
+        VAULT_SETTINGS_ENDPOINT,
+        vault_settings_panel_script,
+        vault_settings_section_markup,
+    )
+
+    section = vault_settings_section_markup(
+        {
+            "context": {"status": "selected"},
+            "definitions": [
+                {
+                    "key": "allowWritesToVault",
+                    "type": "boolean",
+                    "scope": "vault",
+                    "editable": True,
+                }
+            ],
+            "settings": [{"key": "allowWritesToVault", "value": True}],
+            "validation_errors": [],
+        }
+    )
+    # The relocated editor renders the scoped Save form posting vault.settings.write.
+    assert 'data-intent="vault.settings.write"' in section
+    assert f'data-api-path="{VAULT_SETTINGS_ENDPOINT}"' in section
+    assert 'data-testid="vault-setting-save-allowWritesToVault"' in section
+
+    script = vault_settings_panel_script()
+    # The single write controller binds the relocated section as its root.
+    assert '[data-testid="vault-settings-section"]' in script
+    # vault.settings.write posts to the settings endpoint.
+    assert (
+        "form.matches('[data-intent=\"vault.select\"],"
+        "[data-intent=\"vault.initialize\"],"
+        "[data-intent=\"vault.settings.write\"]')" in script
+    )
+    assert "JSON.stringify({ key: key, value: value })" in script
+    # The #2518 init-confirm guard is preserved in the same controller.
+    assert "vault_init_confirmation_required" in script
+
+
+def test_vault_section_editor_on_dark_palette_no_white_chrome() -> None:
+    """The relocated Settings -> Vault editor wears the dark input/button palette
+    under the drawer host — no default-browser white chrome (#2590 Codex P2b).
+
+    The .vault-setting-row grid + the dark palette were previously scoped only
+    under .vault-settings-panel (emitted by vault_settings_panel_markup), which
+    the loaded-note page no longer renders. The relocated section must carry the
+    shared editor styles itself, scoped to .vault-settings-section-host, so the
+    editor never falls back to white chrome on the dark theme (mirrors the
+    settings time-input no-white-chrome AC, #2448 D4).
+    """
+    html = _render()
+    drawer = _drawer_markup(html)
+
+    # The editor styles resolve under the new drawer host.
+    assert ".vault-setting-row {" in drawer
+    assert ".vault-settings-section-host input" in drawer
+    assert ".vault-settings-section-host select" in drawer
+    assert ".vault-settings-section-host textarea" in drawer
+    assert ".vault-settings-section-host button" in drawer
+
+    # The dark design-system palette (same tokens as the rest of the drawer).
+    section_styles = drawer[drawer.index(".vault-setting-row {") :]
+    assert "var(--bg-raised" in section_styles
+    assert "var(--fg-1" in section_styles
+
+    # No control on the page carries an inline white background on the dark theme.
+    for white in (
+        "background: white",
+        "background:#fff",
+        "background: #fff",
+        "background:white",
+    ):
+        assert white not in html, (
+            f"the relocated vault editor must not carry inline {white!r} (#2590 P2b)"
+        )

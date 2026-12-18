@@ -295,7 +295,89 @@ The current shipped browser, referred to as **Vault Browser MLP v0**, is the bas
 
 Vault Browser MLP v0 provides:
 
-- read-only enumeration of Markdown notes in the active vault
+- read-only enumeration of Markdown notes in the active vault — the vault the
+  human has **selected**. A configured `VAULT_ROOT` is no longer silently read
+  as the active vault: with nothing selected the endpoint returns the
+  `vault_selection_required` picker state (200), never a note list (#2309 /
+  Option-2, 2026-06-20). Selecting an existing directory makes it readable even
+  before it is fully initialized; writes/permissions still require an
+  initialized vault.
+  - **No-vault front door — "Choose a vault" overlay (#2564, part of #2561).**
+    The `vault_selection_required` surface is rendered in the *same graphical
+    idiom as the note Browse-vault overlay*: a titled overlay, a focused filter
+    that only filters the visible list, clean clickable rows, and a footer
+    count. The server-declared configured vault is the **pinned first row**
+    (badged "configured"); the server-declared recents follow as clickable rows
+    (name + a read-only mono path shown for confidence + a quiet last-opened
+    time); a **"Browse for a vault folder…"** entry row sits last and switches
+    the same overlay to **filesystem (folder-browser) mode** (#2565 / Ask 3b,
+    delivered). **Selection is always a visual row click —
+    never a typed path.** The filter input narrows the visible list only; it is
+    never a path-to-select field. First-run / no-recents is never an empty
+    labelled region — the pinned configured row plus the Browse row are the
+    whole surface. Operator affordances (Reload, Open settings folder) live
+    behind the overlay's ⓘ / Operator drawer, off the front door; the
+    machine-Role select and typed path fields are removed from the cold picker
+    (Role folds into the Ask-3b "Initialize here" confirm; typed-path chrome is
+    retired everywhere — the loaded-note in-app switch reuses this same overlay,
+    #2590). The overlay dispatches the existing `vault.select` action —
+    with one bounded exception: when the picker is shown with
+    `reason="uninitialized"` (a selected-but-uninitialized vault), it also renders
+    a single **"Initialize this vault"** affordance (`data-intent="vault.initialize"`
+    on the configured path, reusing the existing initialize authority incl. the
+    #2518 409-confirm round-trip) so that state is not a dead end; no Role/typed-path
+    chrome is reintroduced. Surfacing the `uninitialized` response from write-boundary
+    client handlers into this picker is tracked separately (write-routing follow-up).
+    Vault resolution/identity stays server-declared; the UI performs no classification.
+  - **Filesystem folder-browser mode (#2565, part of #2561).** Clicking
+    "Browse for a vault folder…" switches the **same overlay** to a visual folder
+    browser in the **same graphical idiom** (one graphical language): a
+    **clickable breadcrumb** of the current path (click a segment to go up —
+    never type), a filter that only narrows the **current folder's** visible
+    entries, clean clickable **folder rows**, and a footer count. A folder the
+    server detects as a vault carries a **vault-green badge** + an **"Open"**
+    affordance (the existing `vault.select`); a non-vault folder offers
+    **"Initialize a vault here"** (the existing `vault.initialize`, reusing the
+    #2518 409-confirm round-trip). **There is never a path-to-select field** —
+    navigation is folder-row + breadcrumb clicks. This makes **first-run work**:
+    a fresh install (`no_vault_bound`, `configured_vault_root: null`, empty
+    recents) binds a vault entirely visually via Browse → navigate →
+    Open/Initialize, closing the P1 dead-end where the cold picker had no
+    configured row, no recents, and an inert Browse. The folder rows are rendered
+    client-side from the **server-declared** browse listing; `is_vault` is the
+    endpoint's verdict, the UI only renders it (no client-side classification).
+  - **Folder-enumeration endpoint — `GET /api/companion/vault/browse` (#2565).**
+    A read-only directory-listing surface owned by the runtime
+    (`app/api/routes/companion.py`). For a directory it returns the current
+    resolved `path`, the confining `base`, a base-confined `breadcrumb` of
+    clickable segments, the immediate **subdirectories** (`entries`: each `name`,
+    absolute `path`, and a server-declared `is_vault` flag — **folders only;
+    files are never listed**), the `parent` directory when still within the base
+    (`null` at the base — the base is the floor), an `is_vault` flag for the
+    target itself, and a `truncated` flag when the entry cap is reached.
+    **Vault detection** reuses the runtime's own `is_vault_root` marker
+    (`settings/vault.md` — the same marker `validate_vault`/`vault.select`
+    require), so the UI's "Open vs Initialize" verdict matches what selecting the
+    folder will actually do; it does not re-derive identity. **Path-safety model
+    (path-injection surface):** browsing is confined to a configurable **base
+    root** — `VAULT_BROWSE_ROOT` env, else the configured vault's **parent**
+    directory, else the **filesystem root (`/`)** so a fresh install (no
+    `VAULT_BROWSE_ROOT`, no configured vault) can navigate to wherever host
+    vaults are mounted instead of dead-ending at a narrow base; operators narrow
+    the surface by setting `VAULT_BROWSE_ROOT`. Every requested path is resolved to its
+    **realpath** (collapsing `..` and following symlinks) and must be the base or
+    a descendant; anything that escapes — `..` traversal, an absolute path
+    outside the base, or a **symlink whose realpath target escapes** the base —
+    is rejected with **400**, and nothing outside the base is ever listed. A
+    **symlink loop** (which makes `Path.resolve()` raise `RuntimeError`, not
+    `OSError`) is handled the same way — a 400 when navigated into, skipped when
+    encountered as a child — never a 500. The
+    number of entries is capped (`VAULT_BROWSE_MAX_ENTRIES`, default 1000). This
+    is single-user / trusted-LAN per project posture, but the endpoint is still
+    containment-safe, not an arbitrary-filesystem read. The endpoint is read-only
+    (it lists; it never selects, initializes, or mutates — those stay on the
+    existing `vault.select` / `vault.initialize` authority) and is loopback /
+    API-key gated like the other vault-mutation-adjacent routes.
 - a `read_only: true` invariant on the browser endpoint
 - active vault/channel identity in the response payload (`vault_identity`, `identity_available`)
 - deterministic case-insensitive path/title filtering via a single `q` parameter
@@ -423,8 +505,10 @@ The currently shipped Companion UI vault browser (from #1225 / PR #1239 and foll
 
 **#1468 (bounded cursor pagination):** The vault browser API now accepts a `cursor` query parameter in addition to `limit`. Pagination is cursor-mode over deterministic lexicographic note paths after server-side enumeration and filtering; `q`, `kind`, `zone`, `review_state`, and `trust` semantics remain unchanged. The response includes a `pagination` object with `mode`, `cursor`, `next_cursor`, `page_size`, `returned_notes`, `total_filtered_notes`, `has_next`, and `has_previous`. The Companion UI renders server-declared pagination controls from that payload and forwards `cursor`/`limit` back to the API. The UI does not read the filesystem, and the endpoint remains read-only.
 
-**#1471 (UI-only multi-note selection substrate):** Vault Browser rows now include a local selection checkbox (`data-testid="workspace-vault-browser-selection-toggle"`) and row-level `data-selected` state. Selection is classified as `ui_only`: toggling a row updates only Companion UI DOM state and the local selected-count summary (`data-testid="workspace-vault-browser-selection-summary"`). It does not navigate, call the server, create receipts, persist selection state, or introduce bulk review/trust/edit actions. Existing note opening remains the separate read-only row link.
+**#1471 (UI-only multi-note selection substrate) — REMOVED by #2526 (PR #2529, 2026-06-25):** This substrate previously added a per-row selection checkbox (`data-testid="workspace-vault-browser-selection-toggle"`), row-level `data-selected` state, and a local selected-count summary (`data-testid="workspace-vault-browser-selection-summary"`), all classified `ui_only`. It is now removed: no action was ever wired to it (toggling only updated DOM/selected-count state and never navigated, called the server, created receipts, persisted state, or introduced bulk review/trust/edit actions), so it was dead UI carrying no capability and was flagged in a live operator review. The browser list no longer renders the selection checkbox, the `data-selected` row attribute, or the selected-count summary; note opening remains the separate read-only row link. A future bulk-action capability that genuinely needs multi-select must re-introduce the substrate together with the action it serves (not as a standalone `ui_only` affordance).
 
 **#1283 (visually distinguish companion vs human notes):** Delivered by PR #1323 (2026-05-26). Browser list rows with `kind=companion_note` carry three additional attributes: `data-companion="true"`, `data-kind="companion_note"`, and CSS class `vault-browser-row--companion`. The kind match uses an exact frozenset lookup (`_COMPANION_KINDS = frozenset({"companion_note"})`) — no substring heuristics. The inspector panel similarly carries these attributes when the active note is a companion. Human note rows carry none of these attributes. No new kind classification is introduced; the treatment is driven entirely by the server-declared `kind` field from the normalized metadata payload. Extends §4.1 (`VaultArtifact`) visual treatment without altering companion note semantics or introducing new API fields.
 
 **#1288 (persistent left-pane Vault Browser navigation):** Delivered by PR #1324 (2026-05-26). The workspace layout shifts from a two-column (note + agent-rail) to a three-column grid (`280px left-pane | 1fr center | 320px right`). The vault browser moves from the collapsible agent-rail `<details>` into a persistent `<nav class="vault-browser-left-pane" data-testid="workspace-vault-browser-left-pane" data-region="vault-browser-pane">` element. The `workspace-layout--three-col` CSS class enables the grid; at ≤899px viewports the class collapses to `grid-template-columns: 1fr` and hides the left pane (`display: none`) so the center note pane retains full width. Browser entry links remain same-origin relative `/?note_path=…` paths — no absolute external URLs. The vault browser is removed from the agent-rail; the agent-rail retains Canvas/Panel/agent controls only. No graph view, timeline, saved views, inspector, or other out-of-scope capabilities are added. UAT confirmed: left pane renders vault browser outline and note selection navigates in the central pane. Satisfies `VAULT_BROWSER_UI_REQUIREMENTS.md § R2` (persistent left-pane target) and `§ R4` (selection reliability).
+
+**#2590 (loaded-note vault switch reuses the Choose-a-vault overlay):** Part of #2561. The loaded-note vault surface (the "V" vault chip on a loaded note) previously rendered the old foreign-form drawer — typed "Open existing vault" / "Create/init vault" path fields, a machine-Role select, Initialize / Reload, plus the scoped-settings editor. That violated the same two rules #2564 fixed for first contact (no typed paths; one graphical language) and conflated vault *switching* with vault *settings*. This slice separates the two concerns by **reuse, not rebuild**: the "V" chip now opens the **same `_render_vault_selection_required_section` Choose-a-vault overlay** (delivered for the first-contact picker by #2564/#2565/#2572), hosted as a hidden reveal (`data-testid="vault-switch-host"`) over the loaded note — same titled overlay, same visible-list filter, same clickable rows, same Browse-for-a-folder filesystem mode over `GET /api/companion/vault/browse`, same operator ⓘ drawer, and the **same `_render_vault_picker_script` controller** (it dispatches the existing `vault.select` / `vault.initialize` authorities, incl. the #2518 409-confirm). The ONE new render-side piece is a small `_vault_switch_payload(fields)` data-shaper that builds the payload the overlay already consumes (a neutral `reason="switch"`, switch copy from the server-declared `runtime_vault_name`); it adds no browser, controller, or endpoint, and fabricates no path — switching is always a visual row/Browse click, never a typed path or a Role select. The scoped vault **settings** (the `enableVaultWatcher` / `allowWritesToVault` / `allowSharedSettingsEdits` / `allowLocalSettingsEdits` flags, handoff/assets folder fields, Save) relocate to a new **"vault" section of the Settings drawer** (a server-write surface, `data-authority="server-write"`); the existing `vault.settings.write` controller (`vault_settings_panel_script`) stays the single owner of that write and the #2518 confirm guard — only its mount point moved. Reload / "Open settings folder" / Role are reached behind the overlay's ⓘ / Operator drawer / the init confirm, not the front of the switch. Vault resolution/identity stay server-declared; no new authority. Multi-vault active switching remains future (#2566 / #2143). See `docs/SYSTEM_ENTRY_POINT/SETTINGS_DRAWER.md` for the relocated settings section.

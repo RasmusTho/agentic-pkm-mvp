@@ -1,0 +1,1409 @@
+from __future__ import annotations
+
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+import scripts.select_pr_tests as selector
+from scripts.select_pr_tests import select_tests
+
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+def test_stage_a_aro03_contract_selects_route_tests() -> None:
+    for path in selector.ARO03_ROUTE_CONTRACT_PATHS:
+        selection = select_tests([path])
+
+        assert selection.full_suite is False
+        assert selection.unowned_paths == ()
+        assert set(selector.ARO03_ROUTE_TESTS) <= set(selection.targets)
+
+
+def test_companion_ui_change_selects_companion_and_api_targets() -> None:
+    selection = select_tests(["companion-ui/companion-app/src/workspace.ts", "tests/api/test_status_api.py"])
+
+    assert selection.full_suite is False
+    assert "companion_ui" in selection.subsystems
+    assert "tests/companion_ui" in selection.targets
+    assert "tests/api" in selection.targets
+    assert "tests/e2e/test_panel_to_promotion_consume.py" not in selection.targets
+    assert "tests/e2e" not in selection.targets
+    assert selection.pytest_args.startswith('-q -m "not pg and not alpha_llm')
+    assert "not panel_llm_e2e" in selection.pytest_args
+
+
+def test_static_web_surface_is_owned_by_builder_system_and_companion_ui() -> None:
+    selection = select_tests(["app/web/static/cockpit.html", "app/web/static/signboard.js"])
+
+    assert selection.full_suite is False
+    assert selection.unowned_paths == ()
+    assert "builder_system" in selection.subsystems
+    assert "companion_ui" in selection.subsystems
+    assert "tests/dispatcher" in selection.targets
+    assert "tests/builderops" in selection.targets
+    assert "tests/api" in selection.targets
+
+
+def test_canvas_chat_change_selects_chat_coverage() -> None:
+    selection = select_tests(["app/chat/session_log.py", "tests/chat/test_session_log_writer.py"])
+
+    assert selection.full_suite is False
+    assert selection.subsystems == ("canvas_chat", "properties")
+    assert selection.unowned_paths == ()
+    assert "tests/chat" in selection.targets
+    assert "tests/chat/test_session_log_writer.py" in selection.targets
+
+
+def test_briefing_change_selects_briefing_coverage() -> None:
+    selection = select_tests(["app/briefing/compose.py"])
+
+    assert selection.full_suite is False
+    assert selection.subsystems == ("briefing", "properties")
+    assert selection.unowned_paths == ()
+    assert "tests/briefing" in selection.targets
+
+
+def test_archival_contract_change_selects_archival_coverage() -> None:
+    selection = select_tests(
+        [
+            "app/archival/contracts.py",
+            "docs/contracts/GOVERNED_ARCHIVAL_FLOW.md",
+            "tests/archival/test_contracts.py",
+            "tests/architecture/test_governed_archival_contract.py",
+        ]
+    )
+
+    assert selection.full_suite is False
+    assert "archival" in selection.subsystems
+    assert selection.unowned_paths == ()
+    assert "tests/archival" in selection.targets
+    assert "tests/architecture/test_governed_archival_contract.py" in selection.targets
+
+
+def test_instance_registry_change_selects_vault_coverage() -> None:
+    selection = select_tests(
+        ["app/instance/vault_registry.py", "tests/instance/test_vault_registry.py"]
+    )
+    vault_module_selection = select_tests(["app/vault/some_new_file.py"])
+
+    assert selection.full_suite is False
+    assert selection.subsystems == ("vault", "properties")
+    assert selection.unowned_paths == ()
+    assert "tests/instance" in selection.targets
+    assert "tests/vault" in selection.targets
+    assert "tests/instance/test_vault_registry.py" in selection.targets
+    assert (
+        "tests/architecture/test_no_hardcoded_vault_layout.py"
+        in vault_module_selection.targets
+    )
+
+
+def test_mvr05_authority_recovery_architecture_test_has_vault_ci_owner() -> None:
+    path = "tests/architecture/test_mvr05_authority_recovery.py"
+
+    selection = select_tests([path])
+
+    assert selection.full_suite is False
+    assert selection.subsystems == ("vault",)
+    assert selection.unowned_paths == ()
+    assert path in selection.targets
+    assert "tests/ops/test_instance_state_volume_contract.py" in selection.targets
+
+
+def test_knowledge_runtime_modules_select_vault_knowledge_and_port_coverage() -> None:
+    selection = select_tests(
+        [
+            "app/knowledge/adapters.py",
+            "app/knowledge/contracts.py",
+        ]
+    )
+
+    assert selection.full_suite is False
+    assert selection.subsystems == ("vault",)
+    assert selection.unowned_paths == ()
+    assert "tests/knowledge" in selection.targets
+    assert "tests/ports" in selection.targets
+
+
+def test_vault_sync_delete_seam_selects_vault_lifecycle_coverage() -> None:
+    selection = select_tests(["app/services/vault_sync.py"])
+
+    assert selection.full_suite is False
+    assert selection.unowned_paths == ()
+    assert "vault" in selection.subsystems
+    assert "tests/services/test_vault_sync_lifecycle.py" in selection.targets
+    assert "tests/watcher/test_vault_watcher_delete_required_outbox.py" in selection.targets
+
+
+def test_ci_workflow_change_selects_governance_contract_tests() -> None:
+    selection = select_tests([".github/workflows/ci.yml"])
+
+    assert selection.full_suite is False
+    assert selection.subsystems == ("governance",)
+    assert "tests/governance" in selection.targets
+
+
+def test_governance_docs_change_selects_governance_tests() -> None:
+    selection = select_tests(["docs/development/TEST_STRATEGY_HOT_PATH.md"])
+
+    assert selection.full_suite is False
+    assert selection.subsystems == ("governance",)
+    assert "tests/governance" in selection.targets
+
+
+def test_unknown_runtime_surface_fails_closed_until_it_has_an_owner() -> None:
+    selection = select_tests(["app/new_surface/example.py"])
+
+    assert selection.full_suite is False
+    assert selection.subsystems == ("unowned",)
+    assert selection.unowned_paths == ("app/new_surface/example.py",)
+
+
+def test_builder_system_architecture_fitness_test_has_ci_owner() -> None:
+    path = "tests/architecture/test_builderops_store_boundary.py"
+
+    selection = select_tests([path])
+
+    assert selection.full_suite is False
+    assert selection.subsystems == ("builder_system",)
+    assert selection.unowned_paths == ()
+    assert path in selection.targets
+
+
+def test_quality_wave_tests_have_ci_owner() -> None:
+    path = "tests/quality_wave/test_cold_rebuild.py"
+
+    selection = select_tests([path])
+
+    assert selection.full_suite is False
+    assert selection.subsystems == ("quality_wave",)
+    assert selection.unowned_paths == ()
+    assert "tests/quality_wave" in selection.targets
+    assert path in selection.targets
+
+
+def test_proxmox_inventory_boundary_has_builder_system_ci_owner() -> None:
+    selection = select_tests(["app/proxmox/inventory.py"])
+
+    assert selection.full_suite is False
+    assert selection.subsystems == ("builder_system",)
+    assert selection.unowned_paths == ()
+    assert "tests/proxmox" in selection.targets
+
+
+def test_model_access_kernel_change_selects_contract_and_boundary_coverage() -> None:
+    selection = select_tests(["llm_contract/__init__.py"])
+
+    assert selection.full_suite is False
+    assert selection.subsystems == ("model_access",)
+    assert selection.unowned_paths == ()
+    assert "tests/model_access" in selection.targets
+    assert "tests/builderops/test_model_inquiry_adapters.py" in selection.targets
+    assert "tests/builderops/test_model_inquiry_runner.py" in selection.targets
+    assert "tests/architecture/test_llm_contract_kernel.py" in selection.targets
+    assert "tests/architecture/test_import_boundary.py" in selection.targets
+
+
+def test_builder_model_access_resolver_selects_model_access_coverage() -> None:
+    selection = select_tests(["app/builderops/model_access_resolver.py"])
+
+    assert selection.full_suite is False
+    assert "model_access" in selection.subsystems
+    assert "tests/model_access" in selection.targets
+    assert "tests/builderops/test_model_inquiry_adapters.py" in selection.targets
+    assert "tests/builderops/test_model_inquiry_runner.py" in selection.targets
+    assert "tests/architecture/test_import_boundary.py" in selection.targets
+
+
+def test_deploy_pin_file_selects_ops_deploy() -> None:
+    selection = select_tests(["config/deploy/dev.env"])
+
+    assert selection.full_suite is False
+    assert selection.subsystems == ("ops_deploy",)
+    assert selection.unowned_paths == ()
+    assert "tests/ops" in selection.targets
+    assert "tests/scripts" in selection.targets
+    assert "tests/deploy" in selection.targets
+
+
+def test_release_channels_module_change_has_a_ci_owner() -> None:
+    # First registration of app/release_channels/ (#3903 round 5): its own
+    # direct suites live in tests/release_channels/, but tests/deploy/ already
+    # owns test_cutover_readiness.py, test_fleet_model_fitness.py, and the
+    # real deploy-entrypoint suites that exercise these modules -- both must
+    # be selected or a change here leaves half its coverage unrun.
+    selection = select_tests(
+        [
+            "app/release_channels/channel_isolation_preflight.py",
+            "tests/release_channels/test_channel_isolation_preflight.py",
+        ]
+    )
+
+    assert selection.full_suite is False
+    assert selection.subsystems == ("release_channels",)
+    assert selection.unowned_paths == ()
+    assert "tests/release_channels" in selection.targets
+    assert "tests/deploy" in selection.targets
+    assert "tests/release_channels/test_channel_isolation_preflight.py" in selection.targets
+
+
+def test_release_channels_sibling_modules_are_owned() -> None:
+    # The other five app/release_channels/ modules (cutover_readiness,
+    # fleet_model_fitness, prepare_promotion, prod_ref_fitness,
+    # reversibility) must resolve the same way, not just the one module this
+    # PR happens to touch.
+    for module in (
+        "cutover_readiness",
+        "fleet_model_fitness",
+        "prepare_promotion",
+        "prod_ref_fitness",
+        "reversibility",
+    ):
+        selection = select_tests([f"app/release_channels/{module}.py"])
+        assert selection.full_suite is False
+        assert selection.unowned_paths == ()
+        assert "release_channels" in selection.subsystems
+        assert "tests/release_channels" in selection.targets
+        assert "tests/deploy" in selection.targets
+
+
+def test_ops_contract_change_selects_ops_coverage() -> None:
+    selection = select_tests(["app/ops/host_secret_contract.py", "tests/ops/test_host_secret_contract.py"])
+
+    assert selection.full_suite is False
+    assert selection.subsystems == ("ops",)
+    assert selection.unowned_paths == ()
+    assert "tests/ops" in selection.targets
+    assert "tests/ops/test_host_secret_contract.py" in selection.targets
+
+
+def test_deploy_pin_cannot_mask_an_unowned_runtime_path() -> None:
+    selection = select_tests(["config/deploy/dev.env", "app/new_surface/example.py"])
+
+    assert selection.full_suite is False
+    assert selection.subsystems == ("unowned",)
+    assert selection.unowned_paths == ("app/new_surface/example.py",)
+
+
+def test_settings_facade_and_shared_adapters_have_safe_owners() -> None:
+    selection = select_tests(
+        [
+            "app/cli/__init__.py",
+            "app/cli/settings_explain.py",
+            "app/components/settings/providers_loader.py",
+            "app/config/paths.py",
+            "app/services/companion_eligibility.py",
+            "app/services/settings.py",
+        ]
+    )
+
+    assert selection.full_suite is True
+    assert selection.unowned_paths == ()
+    assert selection.reason == "shared CI/test/runtime configuration changed"
+    assert "tests --ignore=tests/e2e" in selection.pytest_args
+
+    for adapter_path in (
+        "app/cli/settings_explain.py",
+        "app/components/settings/providers_loader.py",
+        "app/tts/config.py",
+        "app/services/companion_eligibility.py",
+        "app/services/settings.py",
+    ):
+        focused_selection = select_tests([adapter_path])
+        assert focused_selection.subsystems == ("settings",)
+        assert focused_selection.unowned_paths == ()
+        assert "tests/cli/test_settings_explain_cli.py" in focused_selection.targets
+        assert "tests/services/test_companion_eligibility.py" in focused_selection.targets
+
+    tts_selection = select_tests(["app/tts/config.py", "vault/settings/tts.md"])
+    assert tts_selection.subsystems == ("settings",)
+    assert tts_selection.unowned_paths == ()
+    assert "tests/tts" in tts_selection.targets
+
+
+def test_settings_adapter_cannot_mask_unknown_runtime_path() -> None:
+    selection = select_tests(
+        [
+            "app/services/settings.py",
+            "app/new_surface/example.py",
+        ]
+    )
+
+    assert selection.full_suite is False
+    assert selection.subsystems == ("unowned",)
+    assert selection.unowned_paths == ("app/new_surface/example.py",)
+
+
+def test_docs_authoring_and_skill_paths_are_owned() -> None:
+    # Reproduces the #3476 / PR #3475 failure: a docs-authoring PR touching
+    # docs/contracts/**, docs/HEIMDAL/**, api/openapi.yaml, and .codex/skills/**
+    # together must resolve to defined docs/governance test targets instead of
+    # unowned_paths, even though none of these four paths individually
+    # disqualifies the PR from the docs-only or governance-only fast paths.
+    selection = select_tests(
+        [
+            "docs/contracts/SOME_OTHER_CONTRACT.md",
+            "docs/HEIMDAL/SOME_NEW_DOC.md",
+            "api/openapi.yaml",
+            ".codex/skills/some-skill/SKILL.md",
+        ]
+    )
+
+    assert selection.full_suite is False
+    assert selection.unowned_paths == ()
+    assert "unowned" not in selection.subsystems
+    assert "docs_authoring" in selection.subsystems
+    assert "companion_ui" in selection.subsystems
+    assert "tests/governance" in selection.targets
+    assert "tests/scripts" in selection.targets
+    assert "tests/companion_ui" in selection.targets
+    assert "tests/api" in selection.targets
+    assert "tests/architecture/test_openapi_sync.py" in selection.targets
+
+
+def test_unknown_app_module_is_unowned() -> None:
+    # A genuinely unknown product/runtime path must still fail closed with
+    # unowned_paths and exit 2 — the docs-authoring/skill-contract ownership
+    # fix above must not weaken this guarantee.
+    selection = select_tests(["app/brand_new_surface/whatever.py"])
+
+    assert selection.full_suite is False
+    assert selection.subsystems == ("unowned",)
+    assert selection.unowned_paths == ("app/brand_new_surface/whatever.py",)
+
+    result = subprocess.run(
+        [
+            sys.executable,
+            "scripts/select_pr_tests.py",
+            "--changed-file",
+            "app/brand_new_surface/whatever.py",
+        ],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+    )
+
+    assert result.returncode == 2
+    assert "unowned_paths=app/brand_new_surface/whatever.py" in result.stdout
+
+
+def test_heimdal_mimer_contract_change_selects_its_owned_tests() -> None:
+    selection = select_tests(
+        [
+            "docs/KARAKEEP_MIMER_ACQUISITION/DEFINE_READING_SOURCE_AND_CANDIDATE_CONTRACT.md",
+            "docs/EVENTS.md",
+            "tests/heimdal/test_karakeep_handoff_contract.py",
+            "tests/knowledge_acquisition/test_karakeep_handoff_consumer.py",
+        ]
+    )
+
+    assert selection.full_suite is False
+    # Heimdal-local ownership and the Heimdal↔Mimer handoff both apply to
+    # shared capture/contract surfaces; selection must retain both suites.
+    assert selection.subsystems == ("heimdal", "heimdal_mimer")
+    assert "tests/heimdal" in selection.targets
+    assert "tests/knowledge_acquisition" in selection.targets
+
+
+def test_watcher_change_defers_e2e_files_to_post_merge() -> None:
+    selection = select_tests(["app/watcher/registry.py"])
+
+    assert selection.full_suite is False
+    assert selection.subsystems == ("watcher_sync",)
+    assert "tests/watcher" in selection.targets
+    assert "tests/e2e/test_runtime_loop_vault_test.py" not in selection.targets
+    assert "tests/e2e/test_watcher_registry_e2e.py" not in selection.targets
+    assert "tests/e2e/test_panel_watcher_e2e.py" not in selection.targets
+    assert "tests/e2e/test_reality_mvp_pipeline.py" not in selection.targets
+    assert "tests/e2e" not in selection.targets
+
+
+def test_runtime_health_change_has_a_ci_owner() -> None:
+    selection = select_tests(
+        [
+            "app/runtime/health_probe.py",
+            "app/cli/health.py",
+            "docker-compose.yaml",
+            "tests/invariants/test_health_probe.py",
+            "docs/OBSERVABILITY_STABILIZATION/CONTAINER_HEALTH_SIGNALS.md",
+        ]
+    )
+
+    assert selection.full_suite is False
+    assert selection.subsystems == ("runtime_health",)
+    assert selection.unowned_paths == ()
+    assert "tests/health" in selection.targets
+    assert "tests/invariants" in selection.targets
+    assert "tests/api" in selection.targets
+
+
+def test_relevance_runtime_and_regression_changes_select_relevance_coverage() -> None:
+    selection = select_tests(["app/relevance/now_surface.py", "tests/relevance/test_attention_loop.py"])
+
+    assert selection.full_suite is False
+    assert selection.subsystems == ("relevance",)
+    assert "tests/relevance" in selection.targets
+    assert "tests/relevance/test_attention_loop.py" in selection.targets
+    assert not selection.unowned_paths
+
+
+def test_index_rebuild_cli_change_selects_memory_retrieval_coverage() -> None:
+    selection = select_tests(["app/cli/index_rebuild.py"])
+
+    assert selection.full_suite is False
+    assert selection.subsystems == ("memory_retrieval", "properties")
+    assert selection.unowned_paths == ()
+    assert "tests/indexer" in selection.targets
+    assert "tests/index" in selection.targets
+    assert "tests/search" in selection.targets
+    assert "tests/services/test_indexer_worker.py" in selection.targets
+    assert "tests/cli/test_index_rebuild_resilience.py" in selection.targets
+    assert "tests/cli/test_index_doctor_mixed_identity.py" in selection.targets
+
+
+def test_runtime_index_producers_select_memory_retrieval_coverage() -> None:
+    selection = select_tests(
+        [
+            "app/indexer/consumer.py",
+            "app/search/service.py",
+            "app/services/indexer.py",
+        ]
+    )
+
+    assert selection.full_suite is False
+    assert selection.subsystems == ("memory_retrieval", "properties")
+    assert selection.unowned_paths == ()
+    assert "tests/index" in selection.targets
+    assert "tests/indexer" in selection.targets
+    assert "tests/search" in selection.targets
+    assert "tests/services/test_indexer_worker.py" in selection.targets
+
+
+def test_reasoning_expansion_paths_select_owned_cognition_coverage() -> None:
+    selection = select_tests(
+        [
+            "app/reasoning/schema.py",
+            "app/reasoning/provider.py",
+            "app/reasoning/multi.py",
+            "app/expansion/create.py",
+            "tests/reasoning/test_reasoning_multi_note.py",
+            "tests/reasoning/test_reasoning_llm_logging.py",
+            "tests/expansion/test_create_draft_lifecycle.py",
+            "docs/MIMER_CAPABILITY_HARDENING/EXPANSION_CONNECT_AND_CREATE.md",
+        ]
+    )
+
+    assert selection.full_suite is False
+    assert selection.subsystems == ("reasoning_expansion", "properties")
+    assert selection.unowned_paths == ()
+    assert "tests/reasoning" in selection.targets
+    assert "tests/expansion" in selection.targets
+    assert "tests/invariants" in selection.targets
+
+
+def test_curation_adapter_change_selects_curation_coverage() -> None:
+    selection = select_tests(
+        [
+            "app/curation/contradiction_triage.py",
+            "tests/curation/test_contradiction_triage_adapter.py",
+            "docs/CONTRADICTION_TRIAGE_BENCH/README.md",
+        ]
+    )
+
+    assert selection.full_suite is False
+    assert selection.subsystems == ("curation",)
+    assert selection.unowned_paths == ()
+    assert "tests/curation" in selection.targets
+    assert "tests/invariants" in selection.targets
+
+
+def test_premortem_admission_change_selects_decision_calibration_coverage() -> None:
+    selection = select_tests(
+        [
+            "app/calibration/premortem_admission.py",
+            "tests/calibration/test_premortem_admission.py",
+        ]
+    )
+
+    assert selection.full_suite is False
+    assert selection.subsystems == ("decision_calibration",)
+    assert "tests/calibration" in selection.targets
+    assert "tests/services/test_outcome_receipt_log.py" in selection.targets
+    assert "tests/agent_memory/test_ask_synthesis_gate.py" in selection.targets
+
+
+def test_temporal_posture_change_selects_semantic_noncollapse_coverage() -> None:
+    selection = select_tests(
+        [
+            "app/temporal/posture.py",
+            "config/temporal_posture.v1.json",
+            "tests/temporal/test_temporal_posture.py",
+        ]
+    )
+
+    assert selection.full_suite is False
+    assert selection.subsystems == ("temporal_posture",)
+    assert "tests/temporal" in selection.targets
+    assert "tests/retrieval/test_view_freshness_metadata.py" in selection.targets
+
+
+def test_journaling_change_has_a_ci_owner() -> None:
+    selection = select_tests(
+        ["app/journaling/day_context.py", "tests/journaling/test_assemble_day_context.py"]
+    )
+
+    assert selection.full_suite is False
+    assert selection.subsystems == ("journaling",)
+    assert selection.unowned_paths == ()
+    assert "tests/journaling" in selection.targets
+
+
+def test_journal_activation_and_compilation_seams_have_ci_owners() -> None:
+    selection = select_tests(
+        [
+            "app/activation/journal_draft.py",
+            "app/knowledge_compilation/proposal_builders.py",
+        ]
+    )
+
+    assert selection.full_suite is False
+    assert selection.subsystems == ("journaling",)
+    assert selection.unowned_paths == ()
+    assert "tests/activation/test_journal_draft_activation.py" in selection.targets
+    assert "tests/knowledge_compilation/test_proposal_builders.py" in selection.targets
+
+
+def test_store_ingest_change_selects_its_owned_contract_tests() -> None:
+    selection = select_tests(["app/stores/postgres.py", "tests/ingest/test_vault_root_ingest_pg.py"])
+
+    assert selection.full_suite is False
+    assert selection.subsystems == ("store_ingest", "properties")
+    assert selection.unowned_paths == ()
+    assert "tests/stores" in selection.targets
+    assert "tests/ingest" in selection.targets
+    assert "tests/architecture" in selection.targets
+    assert (
+        "tests/services/test_outbox_idempotency.py::test_save_object_content_change_emits_new_event"
+        in selection.targets
+    )
+
+
+def test_missing_node_id_target_is_filtered(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    """The CLI path must not pass a missing node-id target to pytest."""
+    missing_target = "tests/services/test_removed_target.py::test_removed"
+    monkeypatch.setattr(
+        selector,
+        "SUBSYSTEMS",
+        (("store_ingest", ("app/stores/",), (missing_target,)),),
+    )
+    monkeypatch.setattr(sys, "argv", ["select_pr_tests.py", "--changed-file", "app/stores/postgres.py"])
+
+    assert selector.main() == 0
+    assert missing_target not in capsys.readouterr().out
+
+
+def test_existing_node_id_target_is_selected(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    """The node-id guard preserves collectable targets on the CLI path."""
+    target = "tests/scripts/test_select_pr_tests.py::test_existing_node_id_target_is_selected"
+    monkeypatch.setattr(
+        selector,
+        "SUBSYSTEMS",
+        (("store_ingest", ("app/stores/",), (target,)),),
+    )
+    monkeypatch.setattr(sys, "argv", ["select_pr_tests.py", "--changed-file", "app/stores/postgres.py"])
+
+    assert selector.main() == 0
+    assert target in capsys.readouterr().out
+
+
+def test_static_target_collectability_fitness_is_always_selected(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Every scoped PR runs the static-target collectability fitness."""
+    monkeypatch.setattr(sys, "argv", ["select_pr_tests.py", "--changed-file", "app/stores/postgres.py"])
+
+    assert selector.main() == 0
+    assert selector.STATIC_TARGET_COLLECTABILITY_FITNESS in capsys.readouterr().out
+
+
+def test_missing_static_target_keeps_collectability_fitness_selected(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A deleted static target still schedules the fitness that catches it."""
+    missing_target = "tests/services/test_removed_target.py::test_removed"
+    monkeypatch.setattr(
+        selector,
+        "SUBSYSTEMS",
+        (
+            (
+                "store_ingest",
+                ("app/stores/", missing_target.split("::", 1)[0]),
+                (missing_target,),
+            ),
+        ),
+    )
+    monkeypatch.setattr(sys, "argv", ["select_pr_tests.py", "--changed-file", missing_target.split("::", 1)[0]])
+
+    assert selector.main() == 0
+    output = capsys.readouterr().out
+    assert missing_target not in output
+    assert selector.STATIC_TARGET_COLLECTABILITY_FITNESS in output
+
+
+def test_static_selector_targets_are_collectable() -> None:
+    """A renamed/deleted static selector target fails in the PR that changes it."""
+    targets = tuple(
+        target
+        for _, _, subsystem_targets in selector.SUBSYSTEMS
+        for target in subsystem_targets
+        if target.split("::", 1)[0].endswith(".py")
+    ) + selector.STATIC_SELECTOR_NODE_ID_TARGETS
+
+    result = subprocess.run(
+        [sys.executable, "-m", "pytest", "--collect-only", "-q", *targets],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_app_change_to_censused_file_selects_properties_subsystem() -> None:
+    """A change to an app/ file indexed by a tests/properties/_machinery.py line-keyed
+    census (e.g. STORE_PAYLOAD_SINK_CLASSIFICATION, REGISTERED_MIRRORS) must select the
+    properties subsystem even when tests/properties/ itself is untouched -- otherwise the
+    census silently goes stale for that PR's affected-subsystem CI run (#4269)."""
+    selection = select_tests(["app/watcher/vault_watcher.py"])
+
+    assert selection.full_suite is False
+    assert "properties" in selection.subsystems
+    assert "tests/properties" in selection.targets
+
+
+def test_object_store_module_selects_store_ingest_regressions() -> None:
+    """The shared object-store producer belongs to the store/ingest contracts."""
+    selection = select_tests(["app/objects/__init__.py"])
+
+    assert selection.full_suite is False
+    assert selection.subsystems == ("store_ingest", "properties")
+    assert selection.unowned_paths == ()
+    assert "tests/stores" in selection.targets
+    assert "tests/ingest" in selection.targets
+    assert "tests/architecture" in selection.targets
+    assert (
+        "tests/services/test_outbox_idempotency.py::test_save_object_content_change_emits_new_event"
+        in selection.targets
+    )
+
+
+def test_outbox_worker_change_selects_worker_regressions() -> None:
+    """Outbox-worker changes must reach pytest, not fail as unowned in CI."""
+    selection = select_tests(
+        ["app/workers/outbox_worker.py", "tests/workers/test_outbox_worker.py"]
+    )
+
+    assert selection.full_suite is False
+    assert selection.subsystems == ("outbox_worker",)
+    assert selection.unowned_paths == ()
+    assert "tests/workers" in selection.targets
+    assert "tests/worker" in selection.targets
+    assert "tests/services/test_outbox_idempotency.py" in selection.targets
+    assert "tests/events" in selection.targets
+    assert "tests/workers/test_outbox_worker.py" in selection.targets
+
+
+def test_outbox_embedding_events_select_shared_regressions() -> None:
+    """Embedding-event producers require worker delivery and indexer coverage."""
+    selection = select_tests(["app/outbox/events.py"])
+
+    assert selection.full_suite is False
+    assert selection.subsystems == ("memory_retrieval", "outbox_worker")
+    assert selection.unowned_paths == ()
+    assert "tests/workers" in selection.targets
+    assert "tests/events" in selection.targets
+    assert "tests/indexer" in selection.targets
+    assert "tests/index" in selection.targets
+    assert "tests/services/test_indexer_worker.py" in selection.targets
+    assert "tests/architecture/test_events_outbox_contracts.py" in selection.targets
+
+
+def test_worker_metrics_module_change_has_a_ci_owner() -> None:
+    """The worker /metrics endpoint module is outbox_worker surface: its
+    coverage lives in tests/workers/test_worker_metrics.py, so a change must
+    route to the worker regressions rather than fail-close as unowned."""
+    selection = select_tests(
+        ["app/workers/metrics.py", "tests/workers/test_worker_metrics.py"]
+    )
+
+    assert selection.full_suite is False
+    assert selection.subsystems == ("outbox_worker",)
+    assert selection.unowned_paths == ()
+    assert "tests/workers" in selection.targets
+    assert "tests/workers/test_worker_metrics.py" in selection.targets
+
+
+def test_heimdal_capture_adapter_change_has_a_ci_owner() -> None:
+    selection = select_tests(["app/heimdal/capture_adapter.py", "tests/heimdal/test_capture_adapter.py"])
+
+    assert selection.full_suite is False
+    # Capture adapter changes also exercise the cross-constituent handoff
+    # contract, so the narrower Heimdal owner coexists with heimdal_mimer.
+    assert selection.subsystems == ("heimdal", "heimdal_mimer")
+    assert selection.unowned_paths == ()
+    assert "tests/heimdal" in selection.targets
+    assert "tests/heimdal/test_capture_adapter.py" in selection.targets
+
+
+def test_heimdal_cli_change_has_a_ci_owner() -> None:
+    """The dedicated Heimdal CLI must select its subsystem suite in PR CI."""
+    selection = select_tests(["app/cli/heimdal.py"])
+
+    assert selection.full_suite is False
+    assert selection.subsystems == ("heimdal",)
+    assert selection.unowned_paths == ()
+    assert "tests/heimdal" in selection.targets
+
+
+def test_shared_panel_watcher_e2e_file_is_deferred_to_post_merge() -> None:
+    selection = select_tests(["tests/e2e/test_panel_watcher_e2e.py"])
+
+    assert selection.full_suite is False
+    assert selection.subsystems == ("e2e",)
+    assert selection.targets == selector.ALWAYS_TARGETS
+
+
+def test_unowned_e2e_file_is_deferred_to_post_merge() -> None:
+    selection = select_tests(["tests/e2e/test_new_cross_system_flow.py"])
+
+    assert selection.full_suite is False
+    assert selection.subsystems == ("e2e",)
+    assert "deferred" in selection.reason
+
+
+@pytest.mark.parametrize(
+    ("changed_files", "expected_subsystems", "changed_test_path"),
+    [
+        pytest.param(
+            ["docs/development/TEST_STRATEGY_HOT_PATH.md", "tests/governance/test_new_thing.py"],
+            # tests/governance/ is also builder_system's own scope signal
+            # (builder_system's real targets include tests/builderops and
+            # tests/dispatcher, not just tests/governance) -- #4336 unions
+            # that real subsystem in rather than absorbing it silently into
+            # the governance-only branch.
+            ("governance", "builder_system"),
+            "tests/governance/test_new_thing.py",
+            id="docs-only+test",
+        ),
+        pytest.param(
+            [".codex/skills/publish-pr/SKILL.md", "tests/scripts/test_new_helper.py"],
+            # tests/scripts/ is also ops_deploy's own scope signal (its real
+            # targets include tests/ops and tests/deploy, not just
+            # tests/scripts) -- #4336 unions it in instead of dropping it.
+            ("governance", "ops_deploy"),
+            "tests/scripts/test_new_helper.py",
+            id="governance-only+test",
+        ),
+        pytest.param(
+            ["scripts/x.sh", "tests/governance/test_y.py"],
+            ("builder_system", "ops_deploy"),
+            "tests/governance/test_y.py",
+            id="subsystem+out-of-subsystem-test",
+        ),
+    ],
+)
+def test_changed_test_files_always_selected(
+    changed_files: list[str], expected_subsystems: tuple[str, ...], changed_test_path: str
+) -> None:
+    selection = select_tests(changed_files)
+
+    assert selection.full_suite is False
+    assert selection.subsystems == expected_subsystems
+    assert changed_test_path in selection.targets
+
+
+def test_3383_shape_scripts_change_still_selects_out_of_subsystem_governance_test() -> None:
+    # Reproduces the #3383 false-green: an ops_deploy-scoped change (scripts/x.sh)
+    # must not silently drop a co-changed tests/governance/** file from the run.
+    selection = select_tests(["scripts/x.sh", "tests/governance/test_y.py"])
+
+    assert selection.full_suite is False
+    assert "ops_deploy" in selection.subsystems
+    assert "tests/governance/test_y.py" in selection.targets
+
+
+def test_docs_file_with_foreign_subsystem_test_still_gets_full_subsystem_coverage() -> None:
+    # A tests/** file OUTSIDE this branch's own blanket target dirs (DOCS_TARGETS)
+    # must still route the PR through the subsystem loop instead of being absorbed
+    # into a narrower docs-only run that drops the rest of that subsystem's tests.
+    selection = select_tests(["docs/foo.md", "tests/watcher/test_x.py"])
+
+    assert selection.full_suite is False
+    assert selection.subsystems == ("watcher_sync",)
+    assert "tests/watcher" in selection.targets
+    assert "tests/e2e/test_watcher_registry_e2e.py" not in selection.targets
+
+
+def test_docs_file_with_unmapped_test_fails_closed_until_it_has_an_owner() -> None:
+    selection = select_tests(["docs/foo.md", "tests/brandnew_subsystem/test_a.py"])
+
+    assert selection.full_suite is False
+    assert selection.subsystems == ("unowned",)
+    assert "no subsystem owner" in selection.reason
+
+
+def test_governance_file_with_foreign_subsystem_test_still_gets_full_subsystem_coverage() -> None:
+    # Governance-only analog of the docs-only case above: _is_governance_only
+    # shares the same _non_test_signal/_within_target_dirs tolerance logic,
+    # parameterized on GOVERNANCE_TARGETS instead of DOCS_TARGETS. Since #3476,
+    # .codex/skills/** is also an owned docs_authoring path in its own right,
+    # so this mixed changeset now retains both the foreign subsystem's
+    # coverage (watcher_sync) and the skill-contract owner's own governance
+    # coverage (docs_authoring) instead of silently absorbing the skill path.
+    selection = select_tests([".codex/skills/x/SKILL.md", "tests/watcher/test_x.py"])
+
+    assert selection.full_suite is False
+    assert selection.subsystems == ("watcher_sync", "docs_authoring")
+    assert "tests/watcher" in selection.targets
+    assert "tests/e2e/test_watcher_registry_e2e.py" not in selection.targets
+    assert "tests/governance" in selection.targets
+
+
+def test_governance_file_with_unmapped_test_fails_closed_until_it_has_an_owner() -> None:
+    # Uses .codex/agents/ (governance-only eligible, but not a docs_authoring
+    # prefix) rather than .codex/skills/, which is now an owned docs_authoring
+    # surface in its own right (see test_docs_authoring_and_skill_paths_are_owned)
+    # and would no longer reproduce a genuinely unowned combination.
+    selection = select_tests([".codex/agents/x.toml", "tests/brandnew_subsystem/test_a.py"])
+
+    assert selection.full_suite is False
+    assert selection.subsystems == ("unowned",)
+    assert "no subsystem owner" in selection.reason
+
+
+def test_skill_contract_file_with_unmapped_test_still_gets_docs_authoring_coverage() -> None:
+    # .codex/skills/** is an owned docs_authoring surface since #3476, so
+    # mixing it with an unmapped tests/** subsystem no longer forces the
+    # whole changeset to unowned_paths: the skill path resolves via
+    # docs_authoring and the unmapped test file still runs as an explicit
+    # pytest target (changed test files are always selected directly).
+    selection = select_tests([".codex/skills/x/SKILL.md", "tests/brandnew_subsystem/test_a.py"])
+
+    assert selection.full_suite is False
+    assert selection.subsystems == ("docs_authoring",)
+    assert selection.unowned_paths == ()
+    assert "tests/governance" in selection.targets
+    assert "tests/brandnew_subsystem/test_a.py" in selection.targets
+
+
+def test_governance_target_exact_file_entry_is_tolerated() -> None:
+    # GOVERNANCE_TARGETS' one non-directory entry (tests/ops/test_ci_workflow.py)
+    # must be matched by _within_target_dirs' exact-equality branch, not just
+    # its directory-prefix branch -- it still selects the governance lane's
+    # full target set. tests/ops/test_ci_workflow.py is also ops's own scope
+    # signal (ops's real target is the whole tests/ops directory, wider than
+    # this one exact file), so #4336 unions ops in too instead of silently
+    # narrowing to the two exact tests/ops files GOVERNANCE_TARGETS lists.
+    selection = select_tests([".codex/skills/x/SKILL.md", "tests/ops/test_ci_workflow.py"])
+
+    assert selection.full_suite is False
+    assert selection.subsystems == ("governance", "ops")
+    assert "tests/architecture" in selection.targets
+    assert "tests/ops" in selection.targets
+
+
+def test_mixed_docs_authoring_and_architecture_test_keeps_builder_targets() -> None:
+    # #4336: tests/architecture/test_builderops_store_boundary.py is
+    # individually carved out as builder_system's own diagnostic signal
+    # (scripts/select_pr_tests.py's builder_system entry), but it also lives
+    # inside GOVERNANCE_TARGETS' tolerated tests/architecture directory. A
+    # mixed PR combining it with a .codex/skills/** change must not collapse
+    # to governance-only and lose builder_system's real targets.
+    selection = select_tests(
+        [".codex/skills/x/SKILL.md", "tests/architecture/test_builderops_store_boundary.py"]
+    )
+
+    assert selection.full_suite is False
+    assert selection.subsystems != ("governance",)
+    assert "tests/builderops" in selection.targets
+    assert "tests/dispatcher" in selection.targets
+    # The pure governance-only fast path's own coverage must not regress.
+    assert "tests/architecture" in selection.targets
+    assert "tests/ops/test_review_before_ci_gate.py" in selection.targets
+
+
+def test_mixed_ops_deploy_and_architecture_test_keeps_ops_targets() -> None:
+    # #4336: scripts/select_pr_tests.py is explicitly tolerated as governance
+    # signal, but it is also ops_deploy's own scripts/-rooted scope signal.
+    # Combined with the builder_system-carved-out architecture test, the diff
+    # must resolve to real ops_deploy/builder_system coverage, not collapse
+    # to governance-only.
+    selection = select_tests(
+        ["scripts/select_pr_tests.py", "tests/architecture/test_builderops_store_boundary.py"]
+    )
+
+    assert selection.full_suite is False
+    assert selection.subsystems != ("governance",)
+    assert "tests/builderops" in selection.targets
+    assert "tests/dispatcher" in selection.targets
+    assert "tests/ops" in selection.targets
+    assert "tests/deploy" in selection.targets
+
+
+def test_mixed_docs_and_review_gate_test_keeps_ops_targets() -> None:
+    # #4336: tests/ops/test_review_before_ci_gate.py is tolerated as both
+    # governance and docs signal, but it also lives under ops's own
+    # tests/ops/ prefix. A docs-only change combined with this file must
+    # still pick up the rest of tests/ops, not collapse to docs-only.
+    selection = select_tests(["docs/STATUS.md", "tests/ops/test_review_before_ci_gate.py"])
+
+    assert selection.full_suite is False
+    assert selection.subsystems != ("docs",)
+    assert "tests/ops" in selection.targets
+
+
+def test_docs_plus_architecture_still_stays_governance_only_when_no_foreign_owner() -> None:
+    # Sibling assertion to the mixed-PR cases above: an architecture test
+    # with no individual subsystem carve-out (unlike
+    # test_builderops_store_boundary.py / test_no_hardcoded_vault_layout.py /
+    # test_pr_hot_path_governance.py, the last of which gained its own
+    # builder_system carve-out under #4343 so a pure change to that one file
+    # no longer fails closed as unowned) must still resolve through the plain
+    # governance-only fast path.
+    selection = select_tests([".codex/skills/x/SKILL.md", "tests/architecture/test_agent_skill_entrypoints.py"])
+
+    assert selection.full_suite is False
+    assert selection.subsystems == ("governance",)
+
+
+def test_existing_static_targets_survive_the_cli_existence_filter(tmp_path: Path) -> None:
+    output = tmp_path / "github-output.txt"
+
+    result = subprocess.run(
+        [
+            sys.executable,
+            "scripts/select_pr_tests.py",
+            "--changed-file",
+            "app/settings/runtime.py",
+            "--github-output",
+            str(output),
+        ],
+        cwd=REPO_ROOT,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+    # The only cross-subsystem target is the dedicated CI contract suite;
+    # selector/governance tests run when their own subsystem changes.
+    assert "tests/ci" in result.stdout
+    assert "tests/governance/test_branch_guardrail_packet.py" not in result.stdout
+
+
+def test_deleted_test_file_is_not_appended_to_cli_output(tmp_path: Path) -> None:
+    output = tmp_path / "github-output.txt"
+
+    result = subprocess.run(
+        [
+            sys.executable,
+            "scripts/select_pr_tests.py",
+            "--changed-file",
+            "scripts/x.sh",
+            "--changed-file",
+            "tests/governance/test_does_not_exist_at_head.py",
+            "--github-output",
+            str(output),
+        ],
+        cwd=REPO_ROOT,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+    assert "tests/governance/test_does_not_exist_at_head.py" not in result.stdout
+    text = output.read_text(encoding="utf-8")
+    assert "tests/governance/test_does_not_exist_at_head.py" not in text
+
+
+def test_cli_writes_github_output(tmp_path: Path) -> None:
+    output = tmp_path / "github-output.txt"
+
+    subprocess.run(
+        [
+            sys.executable,
+            "scripts/select_pr_tests.py",
+            "--changed-file",
+            "app/settings/runtime.py",
+            "--github-output",
+            str(output),
+        ],
+        cwd=REPO_ROOT,
+        check=True,
+    )
+
+    text = output.read_text(encoding="utf-8")
+    assert "full_suite=false" in text
+    assert "subsystems=settings" in text
+    assert 'pytest_args=-q -m "not pg and not alpha_llm' in text
+    assert "tests/settings" in text
+
+
+def test_panel_live_e2e_is_deferred_to_post_merge() -> None:
+    selection = select_tests(["tests/e2e/test_panel_llm_e2e.py"])
+
+    assert selection.full_suite is False
+    assert selection.subsystems == ("e2e",)
+    assert selection.targets == selector.ALWAYS_TARGETS
+    assert "tests/e2e/test_panel_llm_e2e.py" not in selection.targets
+    assert "not panel_llm_e2e" in selection.pytest_args
+
+
+def test_panel_agent_package_change_selects_promotion_panel_coverage() -> None:
+    selection = select_tests(["app/agents/panel_agent/runtime.py"])
+
+    assert selection.full_suite is False
+    assert selection.subsystems == ("promotion_panel", "properties")
+    assert "tests/panel" in selection.targets
+
+
+def test_panel_agent_regression_change_selects_its_owned_coverage() -> None:
+    selection = select_tests(["tests/agents/panel_agent/test_runtime.py"])
+
+    assert selection.full_suite is False
+    assert selection.subsystems == ("promotion_panel",)
+    assert "tests/agents/panel_agent" in selection.targets
+
+
+def test_top_level_panel_agent_regression_change_selects_its_owned_coverage() -> None:
+    selection = select_tests(["tests/agents/test_panel_pipeline_integration.py"])
+
+    assert selection.full_suite is False
+    assert selection.subsystems == ("promotion_panel",)
+    assert "tests/agents/test_panel_pipeline_integration.py" in selection.targets
+
+
+def test_panel_agent_support_runtime_change_selects_promotion_panel_coverage() -> None:
+    selection = select_tests(["app/agents/panel/runtime.py"])
+
+    assert selection.full_suite is False
+    assert selection.subsystems == ("promotion_panel",)
+    assert "tests/agents/panel_agent" in selection.targets
+
+
+def test_llm_runtime_configuration_change_selects_llm_coverage() -> None:
+    selection = select_tests(["app/config/llm.py"])
+
+    assert selection.full_suite is False
+    assert selection.subsystems == ("llm_eval",)
+    assert "tests/llm" in selection.targets
+
+
+def test_embedding_router_identity_change_selects_complete_llm_coverage() -> None:
+    selection = select_tests(
+        [
+            "app/components/embeddings/legacy.py",
+            "app/components/llm/fabric.py",
+            "app/components/llm/router.py",
+            "docs/LLM_ROUTING.md",
+            "tests/components/llm/test_router.py",
+            "tests/index/test_identity_migration.py",
+        ]
+    )
+
+    assert selection.full_suite is False
+    assert selection.subsystems == ("llm_eval",)
+    assert selection.unowned_paths == ()
+    assert "tests/components/embeddings" in selection.targets
+    assert "tests/components/llm" in selection.targets
+    assert "tests/index/test_identity_migration.py" in selection.targets
+
+
+def test_voice_contract_and_runtime_change_selects_voice_coverage() -> None:
+    selection = select_tests(
+        [
+            "app/voice/transcription.py",
+            "tests/voice/test_transcription_sharing.py",
+            "docs/MIMER_VOICE_LOOP/SHARE_TRANSCRIPTION_CAPABILITY.md",
+            "docs/contracts/MIMER_CLIENT_CONTRACT.md",
+        ]
+    )
+
+    assert selection.full_suite is False
+    # docs/contracts/MIMER_CLIENT_CONTRACT.md is both voice's specific owner
+    # and, since #3476, the generic docs_authoring docs/contracts/** owner;
+    # both matches are retained and their targets union.
+    assert selection.subsystems == ("voice", "docs_authoring")
+    assert selection.unowned_paths == ()
+    assert "tests/voice" in selection.targets
+    assert "tests/voice/test_transcription_sharing.py" in selection.targets
+    assert "tests/governance" in selection.targets
+
+
+def test_episodes_runtime_change_selects_episodes_coverage() -> None:
+    selection = select_tests(
+        [
+            "app/episodes/stream_registry.py",
+            "app/jobs/episodes_projection.py",
+            "schemas/episode-note.schema.json",
+            "tests/episodes/test_stream_registry.py",
+            "docs/EPISODE_RESOLUTION_ENGINE/STREAM_REGISTRY_AND_SIGNAL_CONTRACT.md",
+        ]
+    )
+
+    assert selection.full_suite is False
+    assert selection.subsystems == ("episodes",)
+    assert selection.unowned_paths == ()
+    assert "tests/episodes" in selection.targets
+    assert "tests/invariants" in selection.targets
+    assert "tests/architecture/test_cross_scope_flow_schema.py" in selection.targets
+    assert "tests/episodes/test_stream_registry.py" in selection.targets
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "docs/architecture/cross-scope-flow.md",
+        "schemas/_defs.schema.json",
+        "tests/architecture/test_cross_scope_flow_schema.py",
+    ],
+)
+def test_cross_scope_flow_contract_surface_selects_episodes_coverage(path: str) -> None:
+    selection = select_tests([path])
+
+    assert selection.full_suite is False
+    assert selection.subsystems == ("episodes",)
+    assert selection.unowned_paths == ()
+    assert "tests/episodes" in selection.targets
+    assert "tests/invariants" in selection.targets
+    assert "tests/architecture/test_cross_scope_flow_schema.py" in selection.targets
+
+
+def test_standing_questions_store_change_selects_owned_coverage() -> None:
+    selection = select_tests(
+        [
+            "app/standing_questions/projection.py",
+            "schemas/question-note.schema.json",
+            "tests/standing_questions/test_question_projection.py",
+        ]
+    )
+
+    assert selection.full_suite is False
+    assert selection.subsystems == ("standing_questions",)
+    assert selection.unowned_paths == ()
+    assert "tests/standing_questions" in selection.targets
+    assert "tests/standing_questions/test_question_projection.py" in selection.targets
+
+
+def test_standing_questions_migration_change_is_never_narrowed_to_its_owner() -> None:
+    # Review finding on PR #3481: the standing_questions migration used to be listed
+    # as one of the subsystem's own owned prefixes, which routed a schema change to
+    # only tests/standing_questions instead of the full suite -- a migration's blast
+    # radius is cross-cutting, not subsystem-local. Mixed with an unrelated owned
+    # file too, to prove the migration path forces full-suite rather than just
+    # widening the standing_questions selection.
+    selection = select_tests(
+        [
+            "app/standing_questions/projection.py",
+            "app/alembic/versions/4d1e0c9a3329_standing_questions_projection.py",
+        ]
+    )
+
+    assert selection.full_suite is True
+    assert selection.reason == "database migration or schema surface changed"
+
+
+def test_any_alembic_versions_migration_change_selects_full_suite() -> None:
+    # The general case behind the standing_questions-specific finding above:
+    # app/alembic/versions/ is the real migrations directory in this repo (there is
+    # no top-level alembic/), so any migration file -- not just standing_questions'
+    # -- must resolve to full-suite, never "unowned" or a narrow subsystem match.
+    selection = select_tests(["app/alembic/versions/1a739d9494af_decisions_fk_set_null.py"])
+
+    assert selection.full_suite is True
+    assert selection.reason == "database migration or schema surface changed"
+    assert "tests --ignore=tests/e2e" in selection.pytest_args
+
+
+def test_bundle_schema_and_invariant_change_selects_episodes_coverage() -> None:
+    selection = select_tests(
+        [
+            "schemas/metadata-bundle.schema.json",
+            "tests/invariants/test_episode_binding.py",
+        ]
+    )
+
+    assert selection.full_suite is False
+    assert selection.subsystems == ("episodes",)
+    assert selection.unowned_paths == ()
+    assert "tests/invariants" in selection.targets
+    assert "tests/invariants/test_episode_binding.py" in selection.targets
+
+def test_api_served_static_page_change_selects_api_coverage() -> None:
+    """The pages the API serves are co-owned surface, not an unowned app/ path.
+
+    `app/api/app.py` mounts `app/web/static`, and tests/api asserts on the
+    served HTML/JS directly, so a Signboard UI-copy change must select that
+    coverage instead of failing closed (exit 2) as unowned runtime code.
+    builder_system co-owns the prefix because the static pages (signboard,
+    cockpit) render dispatcher/BuilderOps state whose regressions live in
+    tests/dispatcher and tests/builderops (#4439 + #4406 both declare this
+    co-ownership in the subsystem map).
+    """
+    selection = select_tests(["app/web/static/signboard.js"])
+
+    assert selection.full_suite is False
+    assert selection.subsystems == ("builder_system", "companion_ui")
+    assert selection.unowned_paths == ()
+    assert "tests/api" in selection.targets
+    assert "tests/dispatcher" in selection.targets
+
+
+def test_builder_system_change_selects_its_own_regression_tests() -> None:
+    selection = select_tests(["app/builderops/cli.py"])
+
+    assert selection.full_suite is False
+    assert selection.subsystems == ("builder_system",)
+    assert "tests/builderops" in selection.targets
+    assert "tests/governance" in selection.targets
+    assert "tests/architecture/test_builderops_store_boundary.py" in selection.targets
+
+
+def test_subprocess_pythonpath_helper_change_selects_builder_system_regressions() -> None:
+    helper_path = "tests/helpers/subprocess_pythonpath.py"
+    regression_path = "tests/helpers/test_subprocess_pythonpath.py"
+
+    selection = select_tests([helper_path, regression_path])
+
+    assert selection.full_suite is False
+    assert selection.subsystems == ("builder_system",)
+    assert selection.unowned_paths == ()
+    assert "tests/builderops" in selection.targets
+    assert "tests/governance" in selection.targets
+    assert helper_path in selection.targets
+    assert regression_path in selection.targets
+
+
+def test_runtime_start_harness_change_selects_ops_deploy_regressions() -> None:
+    selection = select_tests(
+        [
+            "tests/helpers/runtime_start_harness.py",
+            "tests/runtime/test_start_full_system_version_marker.py",
+        ]
+    )
+
+    assert selection.full_suite is False
+    assert selection.subsystems == ("ops_deploy",)
+    assert selection.unowned_paths == ()
+    assert "tests/ops" in selection.targets
+    assert "tests/scripts" in selection.targets
+    assert "tests/deploy" in selection.targets
+    assert "tests/helpers/runtime_start_harness.py" in selection.targets
+    assert "tests/runtime/test_start_full_system_version_marker.py" in selection.targets
+
+
+def test_governance_test_change_is_owned_by_builder_system() -> None:
+    selection = select_tests(["tests/governance/test_project_pickup_deprecation.py"])
+
+    assert selection.full_suite is False
+    assert selection.subsystems == ("builder_system",)
+    assert selection.unowned_paths == ()
+    assert "tests/governance/test_project_pickup_deprecation.py" in selection.targets
+
+
+def test_import_linter_config_change_selects_builder_system_regressions() -> None:
+    """The architecture-fitness config must not fail selector ownership first."""
+    selection = select_tests(["importlinter.ini"])
+
+    assert selection.full_suite is False
+    assert selection.subsystems == ("builder_system",)
+    assert selection.unowned_paths == ()
+    assert "tests/builderops" in selection.targets
+    assert "tests/governance" in selection.targets
+
+
+def test_cli_standing_questions_migration_file_resolves_to_full_suite() -> None:
+    result = subprocess.run(
+        [
+            sys.executable,
+            "scripts/select_pr_tests.py",
+            "--changed-file",
+            "app/alembic/versions/4d1e0c9a3329_standing_questions_projection.py",
+        ],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+    )
+
+    assert result.returncode == 0
+    assert "full_suite=true" in result.stdout
+    assert "reason=database migration or schema surface changed" in result.stdout
+
+
+def test_cli_rejects_an_unowned_path() -> None:
+    result = subprocess.run(
+        [sys.executable, "scripts/select_pr_tests.py", "--changed-file", "app/new_surface/example.py"],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+    )
+
+    assert result.returncode == 2
+    assert "subsystems=unowned" in result.stdout
+    assert "unowned_paths=app/new_surface/example.py" in result.stdout
+
+
+def test_agent_surface_combinations_never_resolve_unowned() -> None:
+    """#4335: the whole {AGENTS.md, CLAUDE.md, .codex/**, docs/**} surface #4330
+    widened `ci-smoke.yaml`'s `code` paths-filter for must never fall through
+    every SUBSYSTEMS prefix into `unowned` (exit 2), no matter how its members
+    are combined on one PR."""
+    import itertools
+
+    universe = (
+        "AGENTS.md",
+        "CLAUDE.md",
+        ".codex/AGENTS.md",
+        ".codex/skills/x/SKILL.md",
+        ".codex/agents/reviewer.toml",
+        ".codex/config.toml",
+        "docs/STATUS.md",
+        "docs/ARCHITECTURE.md",
+        "README.md",
+    )
+
+    for size in (1, 2, 3):
+        for combo in itertools.combinations(universe, size):
+            selection = select_tests(list(combo))
+            assert selection.subsystems != ("unowned",), combo
+            assert selection.unowned_paths == (), combo
+            assert selection.full_suite is False, combo
+
+
+def test_claude_md_is_symmetric_with_agents_md_in_governance_only() -> None:
+    agents_only = select_tests(["AGENTS.md"])
+    agents_and_claude = select_tests(["AGENTS.md", "CLAUDE.md"])
+
+    assert agents_only.subsystems == ("governance",)
+    assert agents_and_claude.subsystems == ("governance",)
+    assert agents_and_claude.reason == "governance-only PR"
+
+
+def test_docs_only_lane_selects_tests_governance() -> None:
+    selection = select_tests(["docs/ARCHITECTURE.md"])
+
+    assert selection.full_suite is False
+    assert selection.subsystems == ("docs",)
+    assert "tests/governance" in selection.targets
+
+
+def test_docs_plus_tests_governance_does_not_narrow_mixed_pr() -> None:
+    selection = select_tests(
+        ["docs/ARCHITECTURE.md", "tests/governance/test_project_pickup_deprecation.py"]
+    )
+
+    assert selection.full_suite is False
+    assert "builder_system" in selection.subsystems
+    assert "tests/governance/test_project_pickup_deprecation.py" in selection.targets

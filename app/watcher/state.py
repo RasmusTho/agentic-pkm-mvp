@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from typing import Any
 
 _MIN_VALID_TS = 1_000_000_000
@@ -39,6 +39,9 @@ def _sanitize_files(raw: dict[str, dict[str, Any]] | Any) -> dict[str, dict[str,
                 new_entry["hash"] = str(entry["hash"])
             except Exception:
                 pass
+        settings_values = entry.get("settings_runtime_values")
+        if isinstance(settings_values, dict):
+            new_entry["settings_runtime_values"] = dict(settings_values)
         seen = _sanitize_ts(entry.get("last_seen"))
         emitted = _sanitize_ts(entry.get("last_emitted"))
         if seen is not None:
@@ -63,7 +66,7 @@ def _sanitize_rate_window(raw: list[float] | Any) -> list[float]:
 
 @dataclass
 class WatcherState:
-    files: dict[str, dict[str, float | str | None]] = field(default_factory=dict)
+    files: dict[str, dict[str, Any]] = field(default_factory=dict)
     changed_detected: int = 0
     intents_emitted: int = 0
     ticks_run: int = 0
@@ -79,6 +82,8 @@ class WatcherState:
     outbox_offset: int = 0
     dynamic_sleep_seconds: float | None = None
     last_emitted_event_at: float | None = None
+    scope_status: str = "ok"
+    last_scope_warning: float | None = None
 
     @classmethod
     def load(cls, path: Path) -> WatcherState:
@@ -105,6 +110,8 @@ class WatcherState:
             outbox_offset=int(data.get("outbox_offset") or 0),
             dynamic_sleep_seconds=_sanitize_ts(data.get("dynamic_sleep_seconds")),
             last_emitted_event_at=_sanitize_ts(data.get("last_emitted_event_at")),
+            scope_status=str(data.get("scope_status") or "ok"),
+            last_scope_warning=_sanitize_ts(data.get("last_scope_warning")),
         )
 
     def save(self, path: Path) -> None:
@@ -126,6 +133,8 @@ class WatcherState:
             "outbox_offset": self.outbox_offset,
             "dynamic_sleep_seconds": self.dynamic_sleep_seconds,
             "last_emitted_event_at": self.last_emitted_event_at,
+            "scope_status": self.scope_status,
+            "last_scope_warning": self.last_scope_warning,
         }
         path.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
 
@@ -133,19 +142,38 @@ class WatcherState:
         self,
         rel_path: str,
         *,
-        mtime: float,
+        mtime: float | None = None,
         content_hash: str | None = None,
+        settings_runtime_values: Mapping[str, Any] | None = None,
         seen_at: float | None = None,
         emitted_at: float | None = None,
     ) -> None:
         entry = dict(self.files.get(rel_path) or {})
-        entry["mtime"] = mtime
+        if mtime is not None:
+            entry["mtime"] = mtime
         if content_hash is not None:
             entry["hash"] = content_hash
+        if settings_runtime_values is not None:
+            entry["settings_runtime_values"] = dict(settings_runtime_values)
         if seen_at is not None:
             entry["last_seen"] = seen_at
         if emitted_at is not None:
             entry["last_emitted"] = emitted_at
+        self.files[rel_path] = entry
+
+    def invalidate_file_observation(
+        self,
+        rel_path: str,
+        *,
+        settings_runtime_values: Mapping[str, Any] | None = None,
+    ) -> None:
+        """Retain accepted settings state while forcing the file to be rehashed."""
+
+        entry = dict(self.files.get(rel_path) or {})
+        entry.pop("mtime", None)
+        entry.pop("hash", None)
+        if settings_runtime_values is not None:
+            entry["settings_runtime_values"] = dict(settings_runtime_values)
         self.files[rel_path] = entry
 
     def prune_files(self, keep_paths: Iterable[str]) -> None:
@@ -169,6 +197,11 @@ class WatcherState:
         entry = self.files.get(rel_path) or {}
         value = entry.get("hash")
         return str(value) if value is not None else None
+
+    def last_settings_runtime_values(self, rel_path: str) -> dict[str, Any] | None:
+        entry = self.files.get(rel_path) or {}
+        value = entry.get("settings_runtime_values")
+        return dict(value) if isinstance(value, dict) else None
 
     def record_rate_event(self, now: float) -> None:
         self.rate_window.append(now)

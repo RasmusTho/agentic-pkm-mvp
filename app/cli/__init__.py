@@ -11,7 +11,6 @@ import click
 import httpx
 from watchfiles import watch
 
-from app.config.environment import active_environment
 from app.observability.status_service import get_system_status
 from app.promotion.consumer import consume_promotion_intents
 from app.ingest.config import DEFAULT_VAULT_ROOT
@@ -23,6 +22,8 @@ from app.planner.schema import Plan, PlanMetadata, PlanStep, new_plan_id
 from app.cli.panel import panel as panel_cli
 from app.cli.health_contract import emit_health_contract_status
 from app.cli.watcher import vault_watcher_run, vault_watcher_daemon, watcher_group
+from app.cli.heimdal import heimdal_group
+from app.cli.episodes import episodes_group
 from app.cli.index_rebuild import index as index_cli
 from app.cli.llm_doctor import llm as llm_cli
 from app.cli import index_doctor  # noqa: F401 -- register index doctor command
@@ -32,9 +33,15 @@ from app.cli.settings_validate import run_settings_validate
 from app.cli.settings_explain import build_settings_explain_payload, emit_settings_explain
 from app.cli.builderops import builderops as builderops_cli
 from app.cli.vault import vault as vault_cli
+from app.cli.ops import ops as ops_cli
+from app.cli.decisions import decisions as decisions_cli
+from app.cli.calibration import calibration as calibration_cli
+from app.cli.briefing import briefing_group
+from app.cli.journaling import journaling_group
+from app.cli.youtube_inbox_dev import youtube_inbox_dev
 
 
-from app.config.paths import resolve_system_settings_path, resolve_vault_root
+from app.config.paths import VaultRootMisconfiguredError, resolve_optional_vault_root, resolve_system_settings_path
 from app.services import settings as settings_service
 from app.watcher.vault_watcher import OutboxPathError as WatcherOutboxPathError, run_watcher_tick
 from app.runtime.runtime_loop import OutboxPathError, RuntimeLoopConfig, resolve_outbox_path, run_forever, run_once
@@ -49,24 +56,27 @@ from app.cli.uat import (
 from app.cli.latency_harness import LatencyHarnessTimeoutError, run_latency_harness
 from app.stores import get_object_store, get_vector_index, resolve_store_backend
 from app.agents.classifier.agent import run as classify_run
-from app.agents.panel.integration import handle_panel_update
+from app.agents.panel.integration import commit_panel_update, prepare_panel_update
 from app.services.note_update import NoteUpdateResult, process_note_update
 from app.services.note_watcher import NoteWatcherService
 from app.events.models import new_event
 from app.events.types import ASK_QUERY_RECEIVED, INGEST_OBJECT_CREATED
 from app.agents.normalizer.agent import run as normalize_run
 from app.index.outbox import append_jsonl
-from app.services.outbox import write_outbox_event
+from app.services.outbox import derive_idempotency_key, payload_fingerprint, write_outbox_event
 from app.orchestrator.handler import OrchestratorContext, handle_event
 from app.orchestrator.runtime import Orchestrator
 from app.orchestrator.executor import MockPlanExecutor
 from app.a2a.schema import AgentRequest, new_response
 from app.media.transcribe import transcribe_source
-from app.obs.log import with_trace_id
+from app.observability.log import with_trace_id
 from app.cli.health import run_health
 from app.stores.plan_store import get_plan_store
 from app.settings.compiler import compile_all
+from app.settings.locations import LEGACY_COMPILED_DIR, canonical_settings_root
+from app.settings.migration import migrate_settings_location
 from app.settings.tiering import require_lab_profile
+from app.write_guard import WritesBlockedError
 from app.knowledge.write_ops import default_vault_root_for_path, write_note_from_absolute
 from app.llm.trace_inspect import (
     build_sequence_for_trace,
@@ -76,7 +86,7 @@ from app.llm.trace_inspect import (
     load_trace,
 )
 from app.settings.runtime import get_settings_bundle
-from app.settings.yggdrasil_scaffolder import YggdrasilScaffolder
+from app.settings.mimer_scaffolder import MimerScaffolder
 
 _AUDIO_EXTS = {".mp3", ".wav", ".m4a", ".aac", ".flac", ".ogg"}
 _DOWNLOAD_DIR = Path("tmp/normalize")
@@ -141,12 +151,39 @@ def _resolve_vault_root_path(
     if value is not None:
         return value
     if allow_env:
-        env_root = os.getenv("VAULT_ROOT")
-        if env_root:
-            return Path(env_root)
+        try:
+            resolved = resolve_optional_vault_root()
+        except VaultRootMisconfiguredError as exc:
+            raise click.ClickException(str(exc)) from exc
+        if resolved is not None:
+            return resolved
     if fallback_to_default:
         return DEFAULT_VAULT_ROOT
     return None
+
+
+def _require_vault_root_path(value: Path | None, *, purpose: str) -> Path:
+    resolved = _resolve_vault_root_path(value, allow_env=True, fallback_to_default=False)
+    if resolved is None:
+        raise click.ClickException(
+            f"Vault root is required for {purpose}; pass --vault-root or configure VAULT_ROOT."
+        )
+    return resolved.expanduser().resolve()
+
+
+def _resolve_mcp_vault_root_path(value: Path | None) -> Path | None:
+    if value is not None:
+        return value
+    for env_var in ("MCP_VAULT_ROOT", "VAULT_DIR"):
+        env_root = os.getenv(env_var)
+        if not env_root or not env_root.strip():
+            continue
+        resolved = Path(env_root).expanduser()
+        if not resolved.exists():
+            exc = VaultRootMisconfiguredError(env_var, resolved)
+            raise click.ClickException(str(exc)) from exc
+        return resolved.resolve()
+    return _resolve_vault_root_path(None, allow_env=True, fallback_to_default=False)
 
 
 def _resolve_yggdrasil_root(path_override: Path | None) -> Path:
@@ -286,6 +323,10 @@ cli.add_command(events_doctor)
 cli.add_command(smoke_cli, name="smoke")
 cli.add_command(builderops_cli, name="builderops")
 cli.add_command(vault_cli, name="vault")
+cli.add_command(ops_cli, name="ops")
+cli.add_command(decisions_cli, name="decisions")
+cli.add_command(calibration_cli, name="calibration")
+cli.add_command(youtube_inbox_dev)
 
 # ---------------------------------------------------------------------------
 # Canvas CLI group
@@ -308,7 +349,7 @@ def canvas_open(note_path: str, label: str, vault_root: str | None) -> None:
     from app.chat.session_log import SessionLogWriter
     from app.chat.session_store import SessionStore
 
-    root = Path(vault_root).expanduser().resolve() if vault_root else resolve_vault_root().expanduser().resolve()
+    root = _require_vault_root_path(Path(vault_root) if vault_root else None, purpose="canvas")
     note = Path(note_path).expanduser()
     if not note.is_absolute():
         note = root / note
@@ -332,7 +373,7 @@ def canvas_edit(session_id: str, body: str, summary: str, vault_root: str | None
     from app.chat.session_log import SessionLogWriter
     from app.chat.session_store import SessionStore
 
-    root = Path(vault_root).expanduser().resolve() if vault_root else resolve_vault_root().expanduser().resolve()
+    root = _require_vault_root_path(Path(vault_root) if vault_root else None, purpose="canvas")
     store = SessionStore(vault_root=root)
     session = store.load(session_id)
     if session is None:
@@ -357,7 +398,7 @@ def canvas_close(session_id: str, summary: str, vault_root: str | None) -> None:
     from app.chat.session_log import SessionLogWriter
     from app.chat.session_store import SessionStore
 
-    root = Path(vault_root).expanduser().resolve() if vault_root else resolve_vault_root().expanduser().resolve()
+    root = _require_vault_root_path(Path(vault_root) if vault_root else None, purpose="canvas")
     store = SessionStore(vault_root=root)
     session = store.load(session_id)
     if session is None:
@@ -494,6 +535,140 @@ def transcribe(source: str, as_json: bool, trace_id: Optional[str]) -> None:
 
 
 @cli.command(
+    name="acquire-replay",
+    help="Replay a KA raw record's derived levels (normalize -> extract -> candidate) with "
+    "zero source egress (KA-06). A fresh candidate materialization succeeds even though "
+    "it is not byte-comparable to a preserved replay.\n\nExample:\n  python -m app.cli acquire-replay <raw_id> "
+    "--vault-root ./vault --assert-no-source-egress",
+)
+@click.argument("raw_record_id")
+@click.option(
+    "--vault-root",
+    "vault_root",
+    required=True,
+    help="Vault root the candidate note is written to (first-write-wins).",
+)
+@click.option(
+    "--assert-no-source-egress",
+    "assert_no_source_egress",
+    is_flag=True,
+    help="Assert zero source egress (always enforced; the flag makes the guarantee explicit).",
+)
+@click.option("--json", "as_json", is_flag=True, help="Also print the JSON receipt to stdout.")
+@click.option("--trace-id", default=None, help="Attach a trace id to the run.")
+def acquire_replay(
+    raw_record_id: str,
+    vault_root: str,
+    assert_no_source_egress: bool,
+    as_json: bool,
+    trace_id: Optional[str],
+) -> None:
+    """Thin wrapper over `app.knowledge_acquisition.replay.run_replay` (the testable core).
+
+    Prints the human-readable receipt lines, optionally the structured JSON receipt, and
+    exits nonzero for a replay failure or divergence. A successful fresh candidate
+    materialization remains non-equivalent (there are no prior bytes to compare) but exits zero.
+    """
+    from app.knowledge_acquisition.replay import ReplayError, run_replay
+    from app.vault.manager import VaultContext
+
+    trace_id = with_trace_id(trace_id)
+    vault_context = VaultContext(
+        status="selected",
+        active_vault_id="cli-replay",
+        active_vault_name="CLI Replay Vault",
+        active_vault_path=str(vault_root),
+    )
+    try:
+        receipt = run_replay(
+            raw_record_id,
+            vault_context=vault_context,
+            # Always-on: the egress guard installs regardless; the flag only surfaces the
+            # guarantee explicitly in the printed receipt.
+            assert_no_source_egress=True,
+            trace_id=trace_id,
+        )
+    except ReplayError as exc:
+        raise click.ClickException(str(exc)) from exc
+
+    for line in receipt.to_lines():
+        click.echo(line)
+    if as_json:
+        click.echo(json.dumps(receipt.as_dict(), ensure_ascii=False))
+    if not receipt.equivalent and not receipt.successful_fresh_materialization:
+        raise SystemExit(1)
+
+
+@cli.command(
+    name="acquire-youtube",
+    help="Acquire a NEW YouTube URL end-to-end: fetch -> persist raw -> normalize -> "
+    "extract -> candidate note, emitting one KA-06 stage event per transition (#3106).\n\n"
+    "Example:\n  python -m app.cli acquire-youtube https://youtu.be/ID --vault-root ./vault",
+)
+@click.argument("url_or_id")
+@click.option(
+    "--vault-root",
+    "vault_root",
+    required=True,
+    help="Vault root the candidate note is written to (first-write-wins).",
+)
+@click.option("--json", "as_json", is_flag=True, help="Also print the JSON receipt to stdout.")
+@click.option("--trace-id", default=None, help="Attach a trace id to the run.")
+def acquire_youtube_cmd(
+    url_or_id: str,
+    vault_root: str,
+    as_json: bool,
+    trace_id: Optional[str],
+) -> None:
+    """Thin wrapper over `app.knowledge_acquisition.acquire.acquire_youtube` (the testable core).
+
+    Fails loud (nonzero exit) when `DATABASE_URL`/`DB_DSN` is unset (stage-event emission
+    requires a configured runtime Postgres outbox), or when any stage dead-letters.
+    """
+    from app.knowledge_acquisition.acquire import AcquisitionError, DatabaseNotConfiguredError, acquire_youtube
+    from app.vault.manager import VaultContext
+
+    trace_id = with_trace_id(trace_id)
+    vault_context = VaultContext(
+        status="selected",
+        active_vault_id="cli-acquire",
+        active_vault_name="CLI Acquire Vault",
+        active_vault_path=str(vault_root),
+    )
+    try:
+        receipt = acquire_youtube(url_or_id, vault_context=vault_context, trace_id=trace_id)
+    except DatabaseNotConfiguredError as exc:
+        raise click.ClickException(str(exc)) from exc
+    except AcquisitionError as exc:
+        raise click.ClickException(str(exc)) from exc
+
+    for line in receipt.to_lines():
+        click.echo(line)
+    if as_json:
+        click.echo(json.dumps(receipt.as_dict(), ensure_ascii=False))
+    if not receipt.ok:
+        # Loud, item-scoped failure (AC3): a dead-lettered extractor OR a WriteGuard-blocked
+        # candidate write means NO candidate note was written — surface why, then exit nonzero.
+        if receipt.blocked:
+            blocked_stage = next(
+                (s for s in receipt.stages if s.status == "blocked"), None
+            )
+            reason = blocked_stage.detail if blocked_stage else "candidate write blocked"
+            click.echo(
+                f"acquire FAILED: candidate write blocked by WriteGuard — no note written "
+                f"({reason})",
+                err=True,
+            )
+        elif receipt.dead_lettered:
+            click.echo(
+                f"acquire FAILED: stage(s) dead-lettered: {', '.join(receipt.dead_lettered)} "
+                "— no candidate note written",
+                err=True,
+            )
+        raise SystemExit(1)
+
+
+@cli.command(
     help="Run full pipeline (normalize -> classify -> optional transcribe). Accepts file, URL, or audio/YouTube."
 )
 @click.argument("source")
@@ -531,7 +706,14 @@ def pipe(source: str, as_json: bool, trace_id: Optional[str]) -> None:
             source=str(path),
         )
         try:
-            write_outbox_event(db_event)
+            write_outbox_event(
+                db_event,
+                idempotency_key=derive_idempotency_key(
+                    INGEST_OBJECT_CREATED,
+                    str(normalize_res["object_id"]),
+                    payload_fingerprint(db_payload),
+                ),
+            )
         except Exception as exc:
             click.echo(f"WARNING: pipe DB outbox emit failed: {exc}", err=True)
 
@@ -862,7 +1044,13 @@ def alpha_human_flows(
 )
 def yggdrasil_init(root_dir: Path | None) -> None:
     yggdrasil_root = _resolve_yggdrasil_root(root_dir).expanduser()
-    result = YggdrasilScaffolder(root=yggdrasil_root).scaffold()
+    try:
+        result = MimerScaffolder(root=yggdrasil_root).scaffold()
+    except WritesBlockedError as exc:
+        # Guard denied the scaffold action (#2877). The assertion precedes all
+        # filesystem mutation, so nothing was created — surface a clean
+        # non-zero CLI error rather than an uncaught traceback.
+        raise click.ClickException(f"yggdrasil-init blocked: {exc}") from exc
     created = result.get("created", [])
     existed = result.get("existed", [])
 
@@ -891,14 +1079,20 @@ def ask(question: str, vault_root: Path | None, enable_mcp_vault: bool) -> None:
         raise click.BadParameter("Question must not be empty.")
 
     event = new_event(event_type=ASK_QUERY_RECEIVED, payload={"question": question_text}, source="cli")
-    resolved_root = _resolve_vault_root_path(vault_root)
     env_flag = os.getenv("MCP_VAULT_ENABLE")
     writes_enabled = enable_mcp_vault or _truthy_flag(env_flag)
+    resolved_root = (
+        _resolve_mcp_vault_root_path(vault_root)
+        if writes_enabled or vault_root is not None
+        else None
+    )
     tool_settings: Dict[str, Any] = {}
     if resolved_root is not None:
         tool_settings["vault_root"] = str(resolved_root)
     elif writes_enabled:
-        tool_settings["vault_root"] = str(Path("vault"))
+        raise click.ClickException(
+            "Vault root is required for MCP vault writes; pass --vault-root or configure VAULT_ROOT."
+        )
     if writes_enabled:
         tool_settings["mcp_vault_enable"] = True
     else:
@@ -1023,15 +1217,16 @@ def panel_update(note_path: Path, old_path: Path | None) -> None:
         old_markdown = old_path.read_text(encoding="utf-8")
 
     ctx = OrchestratorContext(settings={"origin": "cli.panel"})
-    result = handle_panel_update(
+    prepared = prepare_panel_update(
         note_id=str(note_path),
         old_markdown=old_markdown,
         new_markdown=new_markdown,
         ctx=ctx,
     )
 
-    if result.panel.updated_markdown != new_markdown:
-        _write_note_via_knowledge_port(note_path, result.panel.updated_markdown)
+    if prepared.panel.updated_markdown != new_markdown:
+        _write_note_via_knowledge_port(note_path, prepared.panel.updated_markdown)
+    result = commit_panel_update(prepared, ctx=ctx)
 
     click.echo(f"Note: {note_path}")
     click.echo(f"Panel intents: {len(result.panel.intents)}")
@@ -1341,11 +1536,45 @@ def settings_explain_alias(as_json: bool, compact: bool) -> None:
     emit_settings_explain(payload, pretty=not compact)
 
 
-@settings.command("compile", help="Compile vault/@Settings into runtime/settings.")
+@settings.command("compile", help="Compile vault/settings into runtime/settings.")
+@click.option(
+    "--vault-root",
+    type=click.Path(path_type=Path, exists=True, file_okay=False),
+    help="Vault whose canonical settings root should be compiled.",
+)
 @click.option("--auto-heal/--no-auto-heal", default=False, help="Rewrite YAML blocks when invalid values are healed.")
-def settings_compile(auto_heal: bool) -> None:
-    bundle = compile_all(auto_heal=auto_heal)
+def settings_compile(vault_root: Path | None, auto_heal: bool) -> None:
+    try:
+        resolved_vault = _require_vault_root_path(vault_root, purpose="settings compile")
+        bundle = compile_all(auto_heal=auto_heal, vault_root=resolved_vault)
+    except WritesBlockedError as exc:
+        raise click.ClickException(f"settings compile blocked: {exc}") from exc
     click.echo(f"compiled {len(bundle.agents)} agents")
+
+
+@settings.command("migrate-location", help="Explicitly migrate one vault to <vault>/settings/.")
+@click.option(
+    "--vault-root",
+    type=click.Path(path_type=Path, exists=True, file_okay=False),
+    required=True,
+    help="Non-production vault root to migrate after operator review.",
+)
+def settings_migrate_location(vault_root: Path) -> None:
+    try:
+        receipt = migrate_settings_location(vault_root)
+    except (WritesBlockedError, FileExistsError) as exc:
+        raise click.ClickException(f"settings location migration blocked: {exc}") from exc
+    click.echo(
+        json.dumps(
+            {
+                "status": "migrated",
+                "canonical": "settings",
+                "migrated_files": receipt.value["migrated_files"],
+                "receipt_timestamp": receipt.timestamp,
+            },
+            sort_keys=True,
+        )
+    )
 
 
 @settings.command("validate", help="Validate settings registries and cross-references.")
@@ -1356,18 +1585,35 @@ def settings_validate(as_json: bool) -> None:
 
 
 @settings.command("watch", help="Watch vault settings markdown and recompile deterministically.")
-@click.option("--path", "watch_path", default="vault/@Settings", type=click.Path(path_type=Path))
+@click.option("--path", "watch_path", default="vault/settings", type=click.Path(path_type=Path))
 @click.option("--auto-heal/--no-auto-heal", default=False, help="Rewrite YAML blocks when invalid values are healed.")
 def settings_watch(watch_path: Path, auto_heal: bool) -> None:
-    compile_all(auto_heal=auto_heal)
+    vault_root = watch_path.expanduser().parent.resolve()
+    canonical_watch_path = canonical_settings_root(vault_root)
+    if watch_path.expanduser().resolve() != canonical_watch_path:
+        raise click.ClickException(
+            f"settings watch path must be the canonical root: {canonical_watch_path}"
+        )
+    watch_paths: list[Path] = []
+    if canonical_watch_path.is_dir():
+        watch_paths.append(canonical_watch_path)
+    legacy_watch_path = vault_root / LEGACY_COMPILED_DIR
+    if legacy_watch_path.is_dir() and not legacy_watch_path.is_symlink():
+        watch_paths.append(legacy_watch_path)
+    if not watch_paths:
+        raise click.ClickException(
+            f"no canonical or compatibility settings root exists under {vault_root}"
+        )
+
+    compile_all(auto_heal=auto_heal, vault_root=vault_root)
     click.echo(f"watching {watch_path}")
     last = 0.0
     try:
-        for changes in watch(str(watch_path), recursive=True):
+        for changes in watch(*(str(path) for path in watch_paths), recursive=True):
             now = time.time()
             if now - last < 0.5:
                 continue
-            compile_all(auto_heal=auto_heal)
+            compile_all(auto_heal=auto_heal, vault_root=vault_root)
             changed = ", ".join(str(Path(path).name) for _, path in changes)
             click.echo(f"settings updated: {changed}")
             last = now
@@ -1677,8 +1923,7 @@ def go_live_check(
     max_notes: int,
     apply_changes: bool,
 ) -> None:
-    resolved_vault = resolve_vault_root(vault_root)
-    resolved_vault = resolved_vault.expanduser()
+    resolved_vault = _require_vault_root_path(vault_root, purpose="go-live-check")
     if not resolved_vault.exists() or not resolved_vault.is_dir():
         raise click.ClickException(f"Vault root not found or not a directory: {resolved_vault}")
 
@@ -1740,15 +1985,22 @@ cli.add_command(panel_cli, name="panel")
 cli.add_command(watcher_group, name="watcher")
 cli.add_command(vault_watcher_run)
 cli.add_command(vault_watcher_daemon)
+cli.add_command(heimdal_group, name="heimdal")
+cli.add_command(episodes_group, name="episodes")
+cli.add_command(briefing_group, name="briefing")
+cli.add_command(journaling_group, name="journaling")
 
 @cli.command(name="embed-probe", help="Sanity-check embeddings provider model + dimension.")
 @click.option("--profile", default="default", show_default=True, help="Embedding profile (default or deterministic/test)")
 @click.option("--model", "override_model", default=None, help="Override embedding model via env")
-def embed_probe_cli(profile: str, override_model: str | None) -> None:
+@click.option("--provider", "override_provider", default=None, help="Override embedding provider (e.g. gemini, ollama, mock)")
+def embed_probe_cli(profile: str, override_model: str | None, override_provider: str | None) -> None:
     from app.cli.embed_probe import embed_probe as _embed_probe
     args = [f"--profile={profile}"]
     if override_model:
         args.append(f"--model={override_model}")
+    if override_provider:
+        args.append(f"--provider={override_provider}")
     _embed_probe.main(args=args, prog_name="embed-probe")
 
 if __name__ == "__main__":

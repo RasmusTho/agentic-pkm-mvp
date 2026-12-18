@@ -35,7 +35,7 @@ from companion_ui.renderer.vault_markdown_parser import (
 )
 
 
-_TOKEN_RE = re.compile(r"(`[^`\n]+`|!\[[^\]\n]*\]\([^) \n][^)\n]*\)|!\[\[[^\]\n]+?\]\]|\[\[[^\]\n]+?\]\])")
+_TOKEN_RE = re.compile(r"(`[^`\n]+`|!\[[^\]\n]*\]\( *[^)\n]+\)|!\[\[[^\]\n]+?\]\]|\[\[[^\]\n]+?\]\])")
 _FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})\s*([A-Za-z0-9_-]+)?\s*$")
 _HEADING_RE = re.compile(r"^(#{1,6})[ \t]+(.+?)\s*$")
 _EXPLICIT_ANCHOR_RE = re.compile(r"\s*\{#([A-Za-z0-9_-]+)\}\s*$")
@@ -43,7 +43,11 @@ _TASK_RE = re.compile(r"^\s*[-*+]\s+\[([^\]])\]\s+(.*)$")
 _UNORDERED_RE = re.compile(r"^\s*[-*+]\s+(.*)$")
 _ORDERED_RE = re.compile(r"^\s*\d+[.)]\s+(.*)$")
 _CALLOUT_RE = CALLOUT_HEADER_RE
-_TABLE_SEPARATOR_RE = re.compile(r"^\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|?\s*$")
+# One delimiter cell of a GFM table separator row: 1+ dashes with optional
+# leading/trailing colon for column alignment (GFM requires only a single dash).
+# Table-row validity + alignment is driven by _table_alignments(), which splits
+# the separator into cells and checks each against this pattern.
+_TABLE_DELIM_CELL_RE = re.compile(r"^:?-+:?$")
 _COMMENT_RE = re.compile(r"%%.*?%%", re.DOTALL)
 _AI_METADATA_COMMENT_RE = re.compile(
     r"<!--\s*ai:(?:option_id|id|proposed)=([A-Za-z0-9_.-]+)\s*-->"
@@ -386,18 +390,137 @@ def _render_table(
 
     rows = [_split_table_row(line) for line in table_lines]
     header = rows[0]
+    alignments = _table_alignments(table_lines[1]) if len(table_lines) > 1 else None
     body_rows = rows[2:]
-    head_html = "".join(f"<th>{_render_inline(cell, context)}</th>" for cell in header)
+
+    def _cell(tag: str, cell: str, column: int) -> str:
+        align = alignments[column] if alignments and column < len(alignments) else ""
+        style = f' style="text-align:{align}"' if align else ""
+        return f"<{tag}{style}>{_render_inline(cell, context)}</{tag}>"
+
+    head_html = "".join(_cell("th", cell, col) for col, cell in enumerate(header))
     body_html = "".join(
-        "<tr>" + "".join(f"<td>{_render_inline(cell, context)}</td>" for cell in row) + "</tr>"
+        "<tr>" + "".join(_cell("td", cell, col) for col, cell in enumerate(row)) + "</tr>"
         for row in body_rows
     )
-    return f"<table><thead><tr>{head_html}</tr></thead><tbody>{body_html}</tbody></table>", index
+    table_html = (
+        f"<table><thead><tr>{head_html}</tr></thead><tbody>{body_html}</tbody></table>"
+    )
+    # Wrap in a horizontal-scroll container so a wide table scrolls within the
+    # reading column instead of crushing its cells or widening the viewport.
+    return f'<div class="vault-table-scroll">{table_html}</div>', index
+
+
+def _find_code_span_close(text: str, start: int, run: int) -> int | None:
+    """Return the index just past the backtick run that closes a code span.
+
+    GFM closes a code span only with a backtick run of *exactly* the opening
+    length. Returns ``None`` when no such run exists, so an unmatched backtick
+    can be treated as ordinary text (its trailing pipes stay cell delimiters).
+    """
+    index = start
+    length = len(text)
+    while index < length:
+        if text[index] != "`":
+            index += 1
+            continue
+        run_end = index
+        while run_end < length and text[run_end] == "`":
+            run_end += 1
+        if run_end - index == run:
+            return run_end
+        index = run_end
+    return None
 
 
 def _split_table_row(line: str) -> list[str]:
-    stripped = line.strip().strip("|")
-    return [cell.strip() for cell in stripped.split("|")]
+    """Split a Markdown table row into trimmed cell strings.
+
+    A pipe is a cell delimiter only in ordinary text. It is treated as literal
+    content — never a delimiter — when it is backslash escaped (``\\|``), inside
+    a *closed* inline code span (`` `a|b` ``), or inside a *closed* Obsidian
+    wikilink (``[[Note|Alias]]``), mirroring GFM/Obsidian. Code spans honor
+    backtick run length, so ``` `` `code` `` ``` is one span. An unmatched
+    backtick run or an unclosed ``[[`` stays plain text so its trailing pipes
+    still delimit — matching the inline tokenizer, which only recognizes closed
+    backtick pairs and closed ``[[...]]`` tokens. Without this, aliased
+    wikilinks (very common in real vaults) inflate the cell count, the body row
+    fails ``_is_table_row``, and the table collapses to an empty ``<tbody>``
+    with the rows dumped into a fallback paragraph.
+    """
+    text = line.strip()
+    cells: list[str] = []
+    buffer: list[str] = []
+    index = 0
+    length = len(text)
+    while index < length:
+        char = text[index]
+        if char == "\\" and index + 1 < length:
+            # Backslash escape keeps the next char (e.g. an escaped pipe or
+            # backtick) literal rather than a delimiter or span opener.
+            buffer.append(text[index : index + 2])
+            index += 2
+            continue
+        if char == "`":
+            run_end = index
+            while run_end < length and text[run_end] == "`":
+                run_end += 1
+            close = _find_code_span_close(text, run_end, run_end - index)
+            # A closed span is consumed whole (pipes inside are literal); an
+            # unmatched backtick run stays plain text so later pipes delimit.
+            end = close if close is not None else run_end
+            buffer.append(text[index:end])
+            index = end
+            continue
+        if text.startswith("[[", index):
+            close = text.find("]]", index + 2)
+            # A closed wikilink is consumed whole (the ``|`` is an alias
+            # separator); an unclosed ``[[`` stays plain text so later pipes
+            # delimit, matching the inline tokenizer's closed-token rule.
+            end = close + 2 if close != -1 else index + 2
+            buffer.append(text[index:end])
+            index = end
+            continue
+        if char == "|":
+            cells.append("".join(buffer))
+            buffer = []
+            index += 1
+            continue
+        buffer.append(char)
+        index += 1
+    cells.append("".join(buffer))
+    # Drop the empty cells produced by the optional outer pipes of ``| a | b |``.
+    if cells and not cells[0].strip():
+        cells.pop(0)
+    if cells and not cells[-1].strip():
+        cells.pop()
+    return [cell.strip() for cell in cells]
+
+
+def _table_alignments(separator_line: str) -> list[str] | None:
+    """Per-column CSS alignment from a GFM separator row.
+
+    Returns ``None`` when the line is not a valid delimiter row. Otherwise one
+    entry per column: ``"center"``/``"right"`` for ``:--:``/``--:``, and ``""``
+    for left (the default, so no redundant ``text-align`` is emitted).
+    """
+    cells = _split_table_row(separator_line)
+    if not cells:
+        return None
+    alignments: list[str] = []
+    for cell in cells:
+        token = cell.strip()
+        if not _TABLE_DELIM_CELL_RE.match(token):
+            return None
+        left = token.startswith(":")
+        right = token.endswith(":")
+        if left and right:
+            alignments.append("center")
+        elif right:
+            alignments.append("right")
+        else:
+            alignments.append("")
+    return alignments
 
 
 def _is_table_row(
@@ -984,12 +1107,24 @@ def _render_unsupported_diagnostic(*, code: str, message: str) -> str:
 
 
 def _is_table_start(lines: list[str], index: int) -> bool:
+    if "|" not in lines[index]:
+        return False
     separator_index = _next_nonblank_index(lines, index + 1)
-    return bool(
-        separator_index is not None
-        and "|" in lines[index]
-        and bool(_TABLE_SEPARATOR_RE.match(lines[separator_index]))
-    )
+    if separator_index is None:
+        return False
+    # Stay consistent with _render_table, which consumes rows via _is_table_row
+    # (that requires a pipe). A borderless one-column delimiter ('---') would
+    # pass _table_alignments but then be rejected as a row, yielding a
+    # header-only table + a stray <hr>; treat such a line as a thematic break.
+    if "|" not in lines[separator_index]:
+        return False
+    alignments = _table_alignments(lines[separator_index])
+    if alignments is None:
+        return False
+    # GFM: the delimiter row must have the same column count as the header,
+    # so a thematic break ('---') after a line that merely contains a pipe is
+    # not mistaken for a one-column table separator.
+    return len(alignments) == len(_split_table_row(lines[index]))
 
 
 def _is_thematic_break(line: str) -> bool:

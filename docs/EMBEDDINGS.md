@@ -1,4 +1,14 @@
-State: SoT v5.5 baseline (normative embedding spec).
+State: SoT v5.5 baseline (normative embedding spec). **Update 2026-07-06 (#2984, H4):**
+the `EMBED_DIM`/`DEFAULT_EMBED_DIM` code drift (#2296/#2297) is CLOSED —
+`app/embedding_config.py::DEFAULT_EMBED_DIM`, `app/settings/__init__.py::Settings.embed_dim`,
+and `app/settings/models.py::EmbeddingProfile.dim` all now read **768**, matching this
+document's operative default (`nomic-embed-text`, unchanged shipped default). A new,
+SELECTABLE `bge-m3` embedding profile (model `bge-m3`, dim **1024**, no-prefix mode) is
+now registered (`app/settings/models.py::EmbeddingProfiles.profiles["bge-m3"]`) per
+ADR-0052, but it is **not** the shipped default — activating it is an explicit operator
+action (`EMBED_PROFILE=bge-m3` or `default_profile: bge-m3`), gated on pulling `bge-m3`
+into Ollama and running the full re-index. See `docs/runbooks/RUNBOOK_BGE_M3_CUTOVER.md` for
+the operator procedure.
 # Embeddings
 
 This document is the **normative specification** for how embeddings are produced, validated, recorded, and stored in the system.
@@ -32,6 +42,20 @@ Embeddings are **derived artifacts** (rebuildable). The canonical source of trut
 5. Vectors are **upserted** into `VectorIndex`.
 6. Indexer emits index events to outbox (success/failure) with provenance.
 
+**The read path never embeds documents (ADR-0059 D1, #3405):** document embedding happens only on
+this write path above (steps 1–6, at ingest/index time). The retrieval serving path
+(`app/retrieval/hybrid.py::rebuild_from_durable_index`) loads each row's already-stored `embedding`
+from `VectorIndex.all_rows()` straight into the in-process cache and never calls the document-embedding
+client — closing a prior gap where every cache rebuild after a generation mismatch re-embedded the
+whole corpus on a **read**, which could route the sanctioned Gemini fallback (`EMBED_FALLBACK_PROVIDER`,
+above) through a query instead of a write. The only exception is a scoped, explicit lazy-embed
+fallback for documents that reach the cache with no stored vector at all — test-seeded corpora
+(`set_documents()`/`add_document()` without an `embedding`), and, fail-safe, an individual durable row
+whose stored vector is unexpectedly empty. **Query embedding is unaffected:** the query vector is
+still embedded live, per request, with the primary identity, exactly as *Query vs Document embeddings*
+below describes. See `docs/adr/ADR-0059-unified-retrieval-path-pgvector-read-authority.md :: D1` and
+`docs/RETRIEVAL.md :: Hybrid Search :: Scoring`.
+
 ## Configuration
 
 Embedding provider/model choice is a user setting first, not a hidden runtime default. The preferred embedding route
@@ -40,20 +64,71 @@ comes from the compiled task policy; env vars supply defaults only when the poli
 ### Required / primary env vars
 
 - `LLM_PROVIDER`
-  - Supported: `ollama`, `mock`
+  - Supported: `ollama`, `gemini`, `mock` (registry also includes `deterministic`). `gemini`
+    (`gemini-embedding-001`, L2-renormalized) is the sanctioned dimension-matched fallback
+    provider — see the *Fallback rule* section below. The requested `output_dimensionality`
+    always tracks the active primary dim (768 for the shipped `nomic-embed-text` default; 1024
+    once an operator activates the `bge-m3` profile, ADR-0052) — the fallback adapter passes the
+    caller's resolved `dim` straight through, so it is never a hardcoded literal.
+  - Used as the **fallback** primary-provider source when `EMBED_PRIMARY_PROVIDER` is unset.
+- `EMBED_PRIMARY_PROVIDER`
+  - The primary embedding provider used for normal dispatch. Precedence: `EMBED_PRIMARY_PROVIDER` (env) > embedding-profile `primary_provider` > profile `provider` > `LLM_PROVIDER`. When unset, behavior is unchanged (falls back to `LLM_PROVIDER`).
+  - Setting this changes the embedding **identity** (provider) and therefore requires a vector-index rebuild — see *Change policy* and the re-index path.
+- `EMBED_FALLBACK_PROVIDER`
+  - Optional secondary provider consulted only after the primary embed path exhausts its retry budget. A **dimension-matched, L2-renormalized** fallback is required; its write is **MIXED-IDENTITY** (carries the fallback provider's identity) and **reconcilable**, with the query path always using the primary identity (`docs/EMBEDDING_RELIABILITY/README.md` CTI-1/2/3). The sanctioned posture is Ollama-primary with a Gemini `gemini-embedding-001` fallback per `docs/adr/ADR-0023-embedding-egress-gemini-fallback.md`, pinned at `output_dimensionality=768` to match the shipped `nomic-embed-text` primary; `docs/adr/ADR-0052-embedding-fallback-repin-1024-bge-m3.md` (owner-ratified 2026-07-06) re-pins this to `output_dimensionality=1024` once an operator activates the `bge-m3` profile — see `docs/runbooks/RUNBOOK_BGE_M3_CUTOVER.md`. When no Gemini key is present (`GEMINI_API_KEY` or `GOOGLE_API_KEY`), the object is dead-lettered locally and no Google egress occurs. See the disciplined-fallback / reconcile path tracked by the Embedding Reliability capability (issue #2292) and the *Fallback rule* section below.
 - `OLLAMA_HOST`
   - Example: `http://host.docker.internal:11434`
 - `EMBED_MODEL`
-  - Example (default local): `nomic-embed-text:latest`
+  - Example (default local): `nomic-embed-text:latest`. A SELECTABLE `bge-m3` profile (1024 dims,
+    no-prefix mode) is registered (`app/settings/models.py::EmbeddingProfiles.profiles["bge-m3"]`,
+    ADR-0052, #2984) but is **not** the shipped default — see `docs/runbooks/RUNBOOK_BGE_M3_CUTOVER.md`
+    to activate it.
 - `EMBED_DIM`
-  - Example for `nomic-embed-text:latest`: `768`
-  - Used as a **guardrail**. If provider returns a different dim, indexing fails for that object and an error event is emitted.
+  - **Documented/operative default: `768`** — matching both the local `nomic-embed-text` native
+    dimension and the dimension-matched Gemini `gemini-embedding-001` @ 768 fallback
+    (`docs/adr/ADR-0023-embedding-egress-gemini-fallback.md`). This is the **configured/requested**
+    dimension the runtime asserts against, and it must equal the active embedding identity's
+    dimension. Selecting the `bge-m3` profile (operator action, not automatic) moves the resolved
+    identity's dim to `1024` per `docs/adr/ADR-0052-embedding-fallback-repin-1024-bge-m3.md`.
+  - **Runtime-constant drift CLOSED (#2296/#2297, 2026-07-06):** `app/embedding_config.py::DEFAULT_EMBED_DIM`
+    (mirrored by `settings.embed_dim` and `EmbeddingProfile.dim`'s default) now reads `768`, matching
+    this documented default — no more stale `1536` literal. `EMBED_DIM` is still read as an explicit
+    env override when set; the corrected in-code default only changes behavior for a deployment that
+    left `EMBED_DIM` unset while running `nomic-embed-text` (previously silently guardrailed against
+    the wrong `1536` value).
+  - Relationship to the model's native dimension: `nomic-embed-text` emits `768` natively. The runtime includes a `dimensions` field in the Ollama payload (see Call graph), but the **legacy** `/api/embeddings` endpoint ignores it (only `/api/embed` honors `dimensions`), so the returned vector stays at the model's native size. The guardrail asserts the returned length matches `EMBED_DIM`, so `EMBED_DIM` must be set to the model's native dimension (`768` for `nomic-embed-text`, `1024` for `bge-m3`) — it does **not** resize the vector.
+  - Used as a **guardrail**. If the provider returns a vector whose length differs from `EMBED_DIM`, indexing fails for that object and an error event is emitted.
 
 ### Optional env vars
 
 - `EMBED_NORMALIZE`
   - Default behavior is to return **normalized** vectors unless explicitly disabled.
   - Changing normalization changes the embedding identity and requires rebuilding the vector index.
+- `EMBED_MAX_INPUT_CHARS`
+  - Character budget for a single embedding request. The embedding layer splits input above this budget into in-budget chunks, embeds each, and mean-pools the chunk vectors before storing, so an oversized note cannot exceed the model context window and 500 the request and **no tail content is dropped** from retrieval (see *Oversized input handling*).
+  - Default: `6000` (inline default in `_embedding_max_input_chars`, `app/llm/embeddings.py` — superseded as the canonical registry, see note below; still the current physical implementation location) — a conservative budget for `nomic-embed-text`'s ~2k-token context window. (The former `DEFAULT_EMBED_MAX_INPUT_CHARS` constant was removed in #2113.)
+  - Set to `0` (or a negative value) to disable chunking entirely.
+  - **BGE-M3 recommendation:** the `bge-m3` profile (`EmbeddingProfile.max_input_chars`) records a
+    recommended value of `24000` to fit BGE-M3's larger ~8192-token context window (fewer
+    chunk-mean-pools, better long-note vectors). This is descriptive/advisory only — selecting the
+    profile does not auto-apply it; an operator activating `bge-m3` must also set
+    `EMBED_MAX_INPUT_CHARS=24000` explicitly (see `docs/runbooks/RUNBOOK_BGE_M3_CUTOVER.md`).
+- `EMBED_MIN_CHUNK_CHARS` (#3045)
+  - Floor below which a chunk is no longer bisected on a provider 5xx (see *Oversized input handling*, defense 2). Below this size a further split cannot plausibly be a context-window problem, so the original provider error is re-raised unchanged instead of continuing to bisect.
+  - Default: `256` (inline default in `_embed_min_chunk_chars`, `app/llm/embeddings.py`).
+- `EMBED_RETRY_MAX`
+  - Maximum number of attempts per object when transient embed failures occur (HTTP 5xx, EOF, connection-reset, timeout, 408, 429).
+  - Default: `3`. Identical across dev, test, and prod — no environment-conditional branching.
+- `EMBED_RETRY_BASE_BACKOFF_S`
+  - Base sleep in seconds for exponential backoff between retry attempts. The sleep before attempt *n* is `min(base * 2^(n-1), EMBED_RETRY_MAX_BACKOFF_S)`.
+  - Default: `1.0`. At default settings the sleeps are approximately 1 s and 2 s before the second and third attempts.
+- `EMBED_RETRY_MAX_BACKOFF_S`
+  - Cap on the backoff sleep in seconds.
+  - Default: `30.0`.
+
+Embedding execution is intentionally **serial** (one in-flight embed request at a time), including the batch `index rebuild` path. The bottleneck is a memory-bound shared Ollama, so concurrent embeds would compound the OOM this path exists to prevent; backpressure here means serialization + retry-with-backoff, not fan-out. There is deliberately **no concurrency knob**. If a remote provider later needs batch throughput, a bounded executor can be added scoped to that provider.
+
+Per-object transient failures are retried with exponential **backoff** before `index.embedding.failed` is emitted. A single object failure never aborts the ingest of the remaining objects (see *Embedding Execution Queue*, `app/llm/embed_queue.py`).
 
 ## Query vs Document embeddings (RAG invariant)
 
@@ -73,7 +148,12 @@ Some embedding model families require input formatting such as:
 
 If/when such a model is used, the embedding layer MUST apply the correct formatting based on a `mode` (query vs document) parameter.
 
-Default for `nomic-embed-text` is “no special prefix”.
+Default for `nomic-embed-text` is "no special prefix". **BGE-M3 is also a no-prefix model**
+(unlike E5-family models, which do require `query:`/`passage:` formatting) — recorded once as
+`EmbeddingIdentity.no_prefix` / `EmbeddingProfile.no_prefix` (both default `True`) so this is not
+re-litigated per call site. Neither the shipped default nor the `bge-m3` profile requires any
+prefix-formatting code path; one would only be needed if an E5-family profile is added in the
+future.
 
 ## Distance metric and normalization
 
@@ -90,24 +170,142 @@ The system maintains a stable identity record resolved by `get_embedding_identit
 
 - provider (e.g., `ollama`)
 - model (e.g., `nomic-embed-text:latest`)
-- expected dimension (e.g., `768`)
+- expected dimension (the configured `EMBED_DIM` guardrail, enforced for every provider per `docs/EMBEDDING_RELIABILITY/README.md` CTI-1; documented default `768` to match `nomic-embed-text`'s native dimension and the dimension-matched Gemini `gemini-embedding-001` @ 768 fallback — see Configuration; the in-code `DEFAULT_EMBED_DIM` constant also reads `768` as of #2296/#2297's closure, 2026-07-06)
 - normalize flag (e.g., `true`)
-- (optional) formatting mode policy version (if query/passage rules apply)
+- (optional) formatting mode policy version (if query/passage rules apply) — see *Model-specific formatting*; both the shipped default and the `bge-m3` profile are no-prefix, recorded as `EmbeddingIdentity.no_prefix`
+
+The stored/persisted provenance shape (`store_vector_index.provenance.embedding_identity`,
+`docs/DB_SCHEMA.md`) remains exactly `{provider, model, dim, normalize}` — additive identity notes
+such as `no_prefix` are in-memory/call-site metadata only and are never widened into that persisted
+contract (`app/index/artifact_metadata.py::embedding_identity_provenance` projects explicitly; the
+older private name `_embedding_identity_dict` remains as an alias, not a second projection).
 
 This identity must be:
 - resolved **before** embedding,
 - recorded with the vector index metadata / provenance,
 - attached to emitted indexing events.
 
+**Provider-name resolution posture.** Provider precedence remains
+`override_provider` → `EMBED_PRIMARY_PROVIDER` → embedding-profile
+`primary_provider` → embedding-profile `provider` → `LLM_PROVIDER`. The first four
+sources are authoritative embedding configuration: a non-empty name that cannot be
+served by the live `PROVIDER_REGISTRY` (or by the client-level `deterministic`
+short-circuit) fails identity resolution before adapter dispatch or vector-index
+writes, with the rejected name and servable set in the error. The final
+`LLM_PROVIDER` source is chat-provider spillover, not an embedding-specific
+configuration statement; an unservable chat-only name retains the compatibility
+posture of resolving to `mock` instead of creating a new ingest/query outage. Empty
+or unset provider input still defaults to `mock`, and the `llm` → `ollama` and
+`fake` → `mock` aliases remain supported. Accepted names are derived from the live
+adapter registry plus `deterministic`; no separate provider-name allowlist exists.
+`python -m app.cli settings-validate` is the channel/deployment preflight for this
+posture: it rejects unservable `EMBED_PRIMARY_PROVIDER` values and every explicit
+embedding-profile `primary_provider` or `provider` before a channel can be reported
+healthy. It intentionally does not reject an unservable `LLM_PROVIDER` spillover.
+
+**Requested identity vs written identity.** `index.embedding.requested` carries the identity the
+producer *asked for*, resolved through the same `get_embeddings_client` / `get_embedding_identity`
+pair the indexer uses when it consumes the event, so the two cannot disagree about what was
+requested. It is **not** a claim about what was written: the indexer may write under a different
+identity after a sanctioned dim-matched fallback (*Fallback rule* below). The vector-index
+provenance and `index.embedding.created` remain authoritative on what actually produced the vector;
+mixed-identity detection and reconcile read those, not the request event.
+
+Emitters attach the identity by resolution, never by a hardcoded model literal. A producer that
+cannot resolve a complete identity must fail loud rather than stamp a default — a substituted
+literal is indistinguishable from a real identity downstream, and a model name no registered
+adapter serves is a false provenance claim (#4178).
+
 ### Fallback rule
 
-Embeddings do not allow generic provider fallback. The runtime may:
+**Disciplined, dim-matched fallback is permitted** as an availability bridge. The constraints are:
+
+- The fallback provider must be pinned to the **same dimension** as the primary (Gemini
+  `gemini-embedding-001`, L2-renormalized; `output_dimensionality` tracks whatever dim the caller
+  resolves — 768 to match the shipped Ollama `nomic-embed-text` default, or 1024 once an operator
+  activates the `bge-m3` profile per `docs/adr/ADR-0052-embedding-fallback-repin-1024-bge-m3.md` —
+  see `docs/runbooks/RUNBOOK_BGE_M3_CUTOVER.md`). A provider returning a different dim fails the upsert via
+  `assert_embed_dim` — it never silently writes.
+- A fallback-written index is **mixed-identity** (vectors from different providers occupy different
+  vector spaces). This state is surfaced loudly by `index doctor` as an error and is reconcilable —
+  not terminal. Each retrieval-cache rebuild also logs the mixed-identity row count (content-free;
+  ADR-0059 step 3), and `index doctor` reports the same count as a reconcile signal.
+- Once the primary provider recovers, run `index reconcile` (`python -m app.cli index reconcile`) to
+  re-embed fallback-written vectors under the primary identity, converging the index back to one
+  identity (CTI-1).
+- Identity-changing fallback that changes dim or normalization is still forbidden and will be
+  rejected at upsert time.
+
+See `docs/EMBEDDING_RELIABILITY/OPERATOR_EGRESS_DECISION.md` for the egress decision (chosen posture:
+Ollama-primary + Gemini auto-fallback), and
+`docs/EMBEDDING_RELIABILITY/DIMENSION_CONSISTENCY_AND_REINDEX.md` (EMBEDREL-06) for the mixed-identity
+detection, reconcile/re-index migration path, and dim-change rebuild path.
+
+**Chosen Gemini model:** `gemini-embedding-001`, L2-renormalized (dimension-matched to whichever
+primary identity is active — `nomic-embed-text` @768 shipped default, or `bge-m3` @1024 once an
+operator activates that profile, ADR-0052). Free tier; key supplied via `GEMINI_API_KEY` or
+`GOOGLE_API_KEY`. (`text-embedding-004` was retired January 14, 2026; `gemini-embedding-001` is the
+active stable model.) The requested `output_dimensionality` is never a hardcoded literal in the
+adapter (`app/llm/gemini_embeddings.py::_gemini_embed_one`) — it is passed through from the same
+`dim` the caller resolves for the primary, so the fallback stays dimension-matched by construction
+regardless of which profile is active; the Gemini free tier is unaffected by the dimension value, so
+fallback egress cost stays negligible either way.
+
+The remainder of this section records the underlying ADR-0023 posture the runtime implements against
+(768 dims for the shipped default; 1024 once the `bge-m3` profile is activated per ADR-0052).
+
+Embeddings do not allow **generic** provider fallback, but they **do** allow one sanctioned
+**dimension-matched, reconcilable** fallback. This reconciles the historical no-generic-fallback
+invariant with the owner-settled embedding-egress posture recorded in
+`docs/adr/ADR-0023-embedding-egress-gemini-fallback.md` (decided 2026-06-20). ADR-0023 **supersedes**
+the absolute "never switch provider" wording of this rule — but only as a scoped, dimension-matched,
+reconcilable exception, **not** a blanket reversal. The comparability intent the rule protects is
+preserved via reconcile and a primary-identity query path, not via false identity-equality.
+
+The runtime may:
 - repair the endpoint for the chosen provider (for example, choose a Docker-reachable Ollama base URL),
 - keep using the same provider/model/identity, and
 - continue only if the resolved identity remains compatible.
 
-The runtime must not silently switch to another embedding model/provider that changes provider, model, dimension, or normalization.
-If the preferred embedding identity is unavailable and no compatible fallback exists, startup should fail or require index rebuild.
+**Sanctioned dimension-matched, mixed-identity fallback (ADR-0023).** On *primary-provider failure*,
+the runtime may fall back to a named secondary provider **only when the fallback is dimension-matched
+and its mixed-identity write is bound to reconcile discipline**. The current sanctioned posture is
+**Ollama-primary with a Google Gemini `gemini-embedding-001` auto-fallback** that is:
+- **dimension-matched** — `output_dimensionality=768` to match the local `nomic-embed-text` native
+  dimension and the `EMBED_DIM=768` guardrail enforced for every provider
+  (`docs/EMBEDDING_RELIABILITY/README.md` CTI-1),
+- **normalization-matched** — L2-renormalized to match `EMBED_NORMALIZE`,
+- **MIXED-IDENTITY, not identity-preserving** — the fallback write carries the **Gemini identity**,
+  which differs from the Ollama primary identity even at equal dim (`nomic-embed-text` and
+  `gemini-embedding-001` occupy different vector spaces; cosine across them is meaningless). It is
+  **reconcilable, not done** (CTI-2): `index reconcile` re-embeds fallback-written objects under the
+  primary identity once Ollama recovers. The **query path always uses the primary identity** (CTI-3),
+  so fallback-written document vectors are knowingly-degraded matches until reconciled — never silently
+  treated as comparable.
+When the stored index mixes more than one identity (some objects under Ollama, some under the Gemini
+fallback), the system must **reconcile on mixed identity** so comparability is restored under a single
+identity. The fallback is a reliability bridge, not a license to leave a permanently heterogeneous
+index; `index doctor` surfaces the drift loudly.
+
+**Still forbidden.** The runtime must not silently switch to an embedding model/provider whose
+fallback would *change* dimension or normalization, or switch identity *without* the reconcile +
+primary-identity-query discipline above. That generic fallback remains prohibited. If the preferred
+embedding identity is unavailable and no *dimension-matched, reconcilable* fallback exists, startup
+should fail or require an index rebuild.
+
+> The runtime change that registers and wires the Gemini adapter and fallback orchestration is
+> tracked by #2292 / #2296 / #2297 and is out of scope for the ADR-0023 docs ratification; this
+> section records the accepted posture that runtime work implements against.
+
+> **BGE-M3 profile shipped as a SELECTABLE mechanism (ADR-0052, #2984, 2026-07-06).** The owner
+> ratified switching the primary embedding model to **BGE-M3 at 1024 dimensions** (replacing
+> `nomic-embed-text`@768) for Swedish/multilingual retrieval quality on this vault. The `EmbeddingIdentity`
+> / `EMBED_DIM` machinery, the `bge-m3` embedding profile, and the Gemini fallback's dimension-tracking
+> are all now implemented and mergeable — but **BGE-M3 is not the shipped runtime default**. Activating
+> it (moving the resolved identity's dim from 768 to 1024) is an explicit **operator action**
+> (`EMBED_PROFILE=bge-m3`), gated on pulling `bge-m3` into Ollama and running the full re-index — see
+> `docs/runbooks/RUNBOOK_BGE_M3_CUTOVER.md`. The mixed-identity/reconcile discipline (CTI-1/2/3) is
+> unchanged and already exercises the 768-vs-1024 pair generically (`index doctor` / `index reconcile`).
 
 ### Why identity matters
 
@@ -126,13 +324,34 @@ Normative call path:
 
 - Indexer (worker/runtime) imports `llm_embed_text` from `app.index.embeddings`
 - `app.index.embeddings.llm_embed_text(...)` routes to the provider-aware embedding implementation in `app.llm.embeddings.embed_text(...)`
-- Provider logic uses `LLM_PROVIDER` and `OLLAMA_HOST` to decide how to call the backend.
+- Provider logic resolves the embedding provider via `EMBED_PRIMARY_PROVIDER` (falling back to `LLM_PROVIDER`) and uses `OLLAMA_HOST` to decide how to call the backend. Adapters are dispatched through the registry in `app/llm/embeddings.py::PROVIDER_REGISTRY`.
 
-> **Note:** When `LLM_PROVIDER=ollama`, the runtime calls Ollama’s native `/api/embed` endpoint with `{model, input, dimensions, truncate: true}`. We only fall back to the OpenAI-compatible `/api/embeddings` mode when that compatibility layer is explicitly enabled on the Ollama daemon.
+> **Superseded registry note.** `app/llm/embeddings.py::PROVIDER_REGISTRY` is **superseded** as the
+> documented canonical adapter registry (it remains the current physical dispatch location reached
+> internally via `app/index/embeddings.py`). The live canonical access layer for chat and embeddings
+> is `app/components/llm/` (`docs/COMPONENTS.md:95` — "LLM router + fabric"); high-level modules
+> must use `get_chat_client` / `get_embeddings_client`, and
+> `tests/architecture/test_import_rules.py::test_high_level_llm_access_uses_fabric` enforces the
+> split.
+
+> **Note:** When `LLM_PROVIDER=ollama`, the runtime's **primary** embedding call is `${OLLAMA_URL}/api/embeddings` with `{model, prompt, dimensions}` (the `dimensions` field is included unless `OLLAMA_EMBED_DIMENSIONS` disables it). If that request fails, it **falls back** to the OpenAI-compatible `${OLLAMA_URL}/v1/embeddings` endpoint with `{model, input}`. This matches `app/llm/embeddings.py` (superseded — see note above) and the endpoint table in `docs/LLM.md`.
 
 Indexer MUST NOT call deterministic/test-only helpers in production paths.
 
 ## Indexing behavior and invariants
+
+Every document producer MUST select `content` → `text` → `raw_text`, remove AI panels to a fixed
+point once, and use that exact canonical result for the provider call, `provenance.content_hash`, and
+the derived row's `content`/`text` aliases. Producers MUST NOT stamp a canonical hash onto an
+embedding generated from different bytes. A canonical result containing only whitespace is
+non-indexable: do not call the embedder or upsert a vector, and purge any previous derived vector for
+that object/view. A legacy event carrying a precomputed vector is accepted only when its selected
+payload text is already canonical byte-for-byte; otherwise it is discarded fail-closed.
+
+`index reconcile` may purge a derived row for a present, canonically non-indexable source only after
+re-reading and locking that source and performing the conditional delete in the same transaction. If
+the source became indexable, reclassify and embed it; if it disappeared, preserve the vector-payload
+fallback. This prevents a stale candidate read from deleting a vector after source update/deletion.
 
 ### Success
 
@@ -146,6 +365,7 @@ For each object:
   - provenance (provider/model/identity)
   - view (e.g., `markdown.semantic`)
   - actual_dim (record what we got back)
+  - when fallback is used, `provenance.provider` reflects the fallback provider (`gemini`) and event `meta` includes `fallback_used=true` plus `primary_provider=<primary>`
 
 ### Failure
 
@@ -160,6 +380,35 @@ If embedding fails (provider error, timeout, or dimension mismatch):
   - error string
 
 This event is the canonical signal to operators that the embedding chain is misconfigured or has drifted.
+
+### Oversized input handling
+
+A single note must never abort the whole index build (#2110). The embedding layer applies three bounded defenses, in order:
+
+1. **Chunking + mean-pooling to context budget.** Before each provider call, input longer than `EMBED_MAX_INPUT_CHARS` (default `6000`) is split into in-budget chunks; each chunk is embedded and the chunk vectors are mean-pooled into a single vector. This keeps every request within the model's context window so the provider does not return HTTP 500 ("input length exceeds the context length"), while preserving tail content rather than truncating it. Set `EMBED_MAX_INPUT_CHARS=0` to disable chunking.
+2. **Adaptive chunk bisect on provider 5xx (#3045).** A char budget is a poor proxy for a token/context window: token-dense content (tables, code, unicode) can still crash the provider with a 5xx inside an otherwise "safe" `EMBED_MAX_INPUT_CHARS` chunk — content-dependent, not size-alone. When one chunk's embed attempt receives a provider HTTP 5xx response (including an adapter wrapper that preserves its response status), `_embed_single` halves that chunk and retries, recursing down to a floor (`EMBED_MIN_CHUNK_CHARS`, default `256`) before giving up — so a single pathological sub-slice bisects in place instead of failing the whole object on an unchanged char-budget guess. Transport failures, timeouts, 408/429 responses, and app-local transient markers without response status are not evidence of content-window failure, so they surface unchanged to the normal `embed_with_retry` dead-letter path without multiplying adapter calls. Below the floor the original provider error is likewise re-raised unchanged. The mechanism is provider-agnostic (no token counting, no ollama-specific detection) and deterministic (the split point is always the chunk midpoint, so the same input plus the same sequence of provider failures always produces the same decomposition).
+3. **Per-item degradation.** When a single item still fails at the provider after bisection (e.g. truncation disabled, or another transient provider/HTTP error), `embed_texts` skips that item — it logs a warning and substitutes a zero vector of the correct `expected_dim` — instead of raising and aborting the remaining batch. The zero vector preserves the dimension guardrail and contributes no similarity signal.
+
+Together these ensure an index build over a corpus containing one oversized or pathological note completes and the rest of the corpus embeds normally.
+
+### Chunk metadata schema v1 (#2323)
+
+`app/ingest/chunk_policy.py` produces a **structural chunker** (heading/section-aware, v1: character + heading boundaries only — no tokenizer/model-based windowing; that is deferred to W5) plus a documented per-chunk metadata schema, orthogonal to the oversized-input embedding defense above:
+
+- `build_structural_chunks(text, max_chars=...)` splits markdown at heading boundaries first (tracking an h1..h6 heading-path stack), then sub-splits any section still over `max_chars` with the char/line accumulator. Every returned chunk's `char_start`/`char_end` slice of the source text reconstructs its `text` exactly.
+- `build_chunks(text, *, segments=None, source_id=None, language="und", provenance=None, max_chars=...)` is the single entrypoint: when diarization `segments` are supplied it preserves the existing speaker-aware chunking path unchanged; otherwise it runs the structural chunker. Either way, every chunk is enriched with the **chunk metadata schema v1**:
+
+  | field | meaning |
+  |---|---|
+  | `chunk_id` | stable string id, deterministic from `(source_id, index, char_start, char_end)`; stays a plain string so it is directly compatible with `IncludedItem.chunk_ids: list[str]` in `app/context_bundles/schema.py` |
+  | `source_id` | the id of the source note/object this chunk was derived from |
+  | `heading_path` | list of active heading strings (h1..hN) at the chunk's position; `[]` for non-structural (diarized) chunks |
+  | `char_start` / `char_end` | offsets into the source text; for the structural path these reconstruct the chunk verbatim |
+  | `language` | inherited from the source (`und` when undetermined, matching `docs/DATA_MODEL.md`'s `store_objects` language convention) |
+  | `provenance` | free-form source locator/lineage string (e.g. a vault path), or `None` |
+
+- **Reconciliation with oversized-input mean-pooling:** `_embed_single`'s `EMBED_MAX_INPUT_CHARS` chunking/mean-pooling (above) operates independently, one level below the structural chunker — it protects any single embedding request (whether the request text is a whole note or one structural chunk) from exceeding the provider's context window. A structural chunk that is itself still oversized relative to the embedding window is transparently mean-pooled the same way a whole oversized note is; this does not disturb the chunk's `char_start`/`char_end`/`heading_path` metadata, which describes the chunk's position in the source, not how the embedding layer internally sub-splits it for the provider call. See `tests/retrieval/test_index_survives_oversized_note.py::test_oversized_note_chunks`.
+- **Served-unit switch (explicit, not silent):** producing chunk metadata does **not** by itself change what gets served. Retrieval continues to index/serve the whole note (one `store_vector_index` row per `object_id`, as today) unless a future wave introduces an explicit `CHUNK_LEVEL_SERVING_ENABLE`-style switch and wires retrieval to consume it. This PR ships the chunker and schema only; it does not flip that switch. Chunk-level serving remains out of scope until an explicit, documented switch lands.
 
 ## Storage: VectorIndex
 
@@ -190,6 +439,33 @@ Recommended checks:
    - no `index.embedding.failed`
    - stored identity matches runtime identity
    - retrieval/ASK uses the same identity
+
+### Same-dim provider/model swap → reconcile (not a full rebuild)
+
+When only the provider/model/normalization changed but the **dimension is unchanged** (for example a
+fallback-written mixed index, or an in-place model swap at the same dim), do **not** clear and rebuild
+the whole index. Run `python -m app.cli index reconcile`: it re-embeds only the non-primary-identity
+rows under the current primary identity and upserts them in place. Reconcile is idempotent (a
+converged index is a no-op on re-run) and resumable (an interrupted run leaves the index
+still-mixed-but-valid, never corrupt). See
+`docs/EMBEDDING_RELIABILITY/DIMENSION_CONSISTENCY_AND_REINDEX.md` (EMBEDREL-06).
+
+### Dim-change re-index (destructive full rebuild)
+
+When switching to a provider/model that **changes the dimension or normalization** (for example moving
+from `gemini-embedding-001` at `output_dimensionality=768` to the model's native 3072 default, or to
+`gemini-embedding-2` at 3072), the `store_vector_index` vectors cannot be reconciled in place — the
+column type and dimension are fixed. Reconcile does not apply; a full re-index is required:
+
+1) Update `EMBED_DIM`, `EMBED_MODEL`, `EMBED_NORMALIZE` and steering docs.
+2) Run `index doctor --strict` to confirm no vectors remain at the old dim (or that you intend to
+   discard them).
+3) Clear the index with `reset_vector_index` (via admin tooling), which drops `store_vector_index`
+   and `vector_index_meta`, followed by any pgvector column-type migration to the new dim.
+4) Run `index rebuild` under the new identity so every object is re-embedded.
+5) Run `index doctor --strict` to confirm all stored vectors match the new identity.
+
+The multi-vault / per-vault-dim scenario is tracked by epic #2143; this path is its building block.
 
 ## Change policy (steering docs)
 

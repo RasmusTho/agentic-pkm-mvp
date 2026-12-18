@@ -23,7 +23,12 @@ Related docs:
 Runtime settings are compiled from vault-backed Markdown settings into `runtime/settings/`.
 
 Primary source folder:
-- `vault/@Settings/`
+- `<vault>/settings/`
+
+`<vault>/settings/` is the only canonical per-vault settings root. During the
+bounded compatibility release, retired source locations remain readable with a
+warning; a canonical file shadows the corresponding legacy file and their
+contents are never merged.
 
 Compiler:
 - `python -m app.cli settings compile`
@@ -31,7 +36,13 @@ Compiler:
 Runtime settings cover the panel action catalog, watcher policy, and compiled runtime bundles under `runtime/settings/`.
 Today, `python -m app.cli settings-explain` is a narrow operator-facing diagnostics surface for environment/database state plus panel-action and watcher provenance/gating; it is not a full dump of every compiled runtime YAML.
 Compiled bundle files such as `runtime/settings/llm_routing.yaml` remain the direct artifact for the broader runtime payload, while `python -m app.cli settings-validate` checks registries, panel/watcher source artifacts, and any compiled-runtime unresolved-secret sentinels visible locally.
-They also include task-specific LLM routing policy via `vault/@Settings/llm_routing.md` -> `runtime/settings/llm_routing.yaml`.
+They also include task-specific LLM routing policy via `<vault>/settings/llm_routing.md` -> `runtime/settings/llm_routing.yaml`.
+The provider-neutral reasoning path and `settings-explain` resolve the same compiled
+`default_reasoning` route. During this one-release compatibility window,
+`REASONING_MODEL` may replace that route's model only; it never selects or changes
+the compiled provider. `llm_routing.timeout_seconds` and `.temperature` feed the
+same route; `LLM_TIMEOUT` and `LLM_TEMPERATURE` remain bootstrap overrides. The
+explain payload reports the effective identity and origin.
 
 Settings tiering guidance (operator-facing vs dev/lab-only), inventory, and migration targets are described below.
 Runtime profile switch for tier enforcement: `PKM_SETTINGS_PROFILE=operator|lab` (default `operator`).
@@ -79,18 +90,18 @@ Current artifacts:
 - Panel action wiring: `docs/settings/panel-actions.md` and `docs/settings/panel-action-wiring.yaml`
 - Flow settings: `docs/settings/flows.settings.yaml`
 
-## Prompt Registry
+## Prompt settings
 
-Prompts live as files in settings, with a small registry manifest for discovery and validation:
+The ASK system prompt is canonical vault settings at
+`<vault>/settings/prompts/ask.md`. It is seeded for a newly initialized vault,
+loaded through the Settings Spine, and exposes its effective origin through
+`settings-explain`. When the file is absent, the code registry default
+`DEFAULT_ASK_SYSTEM_PROMPT` preserves the historical behavior exactly.
 
-- Registry manifest: `docs/settings/prompts/registry.yaml`
-- Prompt files: `docs/settings/prompts/*.md` (Markdown + frontmatter + body)
-
-The registry enables:
-- deterministic discovery (no implicit globbing)
-- strict validation (frontmatter id match, required fields)
-- future governance (deprecation, allowed models, eval suite binding)
-- linkage to architectural standards (MCP/A2A/JSON Schema/etc)
+Legacy repository prompt mirrors and their registry were retired; they are not
+runtime input. The classifier's schema-constrained instructions remain
+code-owned because they are coupled to its completion schema; this slice does
+not migrate that separate classifier contract.
 
 ## Standards Registry
 
@@ -150,4 +161,13 @@ The registry lists canonical event IDs, producers/consumers, and optional schema
 - Use `python -m app.cli settings-validate --json` to validate registries, panel/watcher source artifacts, and locally compiled unresolved-secret sentinels.
 - Use `python -m app.cli settings-explain --json` to inspect environment/database resolution plus watcher/panel provenance and gate state.
 - When changing a registry or settings artifact, update the owning doc and validation expectations in the same change.
-- Treat `vault/@Settings/llm_routing.md` as the user-facing source of truth for chat, reasoning, embedding, and eval model choices. The compiler derives providers from the model registry.
+- Treat `<vault>/settings/llm_routing.md` as the user-facing source of truth for chat, reasoning, embedding, and eval model choices. The compiler derives providers from the model registry.
+- Migrate an existing vault only through the explicit governed command:
+  `python -m app.cli settings migrate-location --vault-root <path>`. The command
+  checks WriteGuard before its first mutation, refuses canonical/legacy
+  conflicts instead of overwriting or merging them, publishes the canonical
+  tree as one fsynced swap, and emits a durable settings-write receipt. Retired
+  roots and the previous canonical tree are atomically quarantined in the
+  receipt's owned `.settings-migration-*` recovery directory; they are not
+  recursively deleted during the migration. A zero-source rerun is a no-op
+  receipt and does not create another recovery directory.

@@ -26,6 +26,23 @@ Keep only these labels for the delivery control plane taxonomy:
 - `agent:ready`
 - `agent:blocked`
 - `agent:needs-human`
+- `state:known-defect`
+- `lane:governance`
+
+`state:known-defect` is a narrow registry-container exception, not an agent execution state. The
+locked rolling Known Defects Issue uses it with `type:bug` and without any `agent:*` label; normal
+implementation Issues never use it. The Issue governance workflow exempts only this exact-label
+container from the normal task-section requirement and validates its exact v1 body and live locked
+state instead. Exact registry title/body identity keeps the validation active when the selector
+label is removed, and `locked` and `unlocked` events re-run that validation.
+The deterministic helper also discovers exact trusted entry and promotion schema comments through
+the repository-wide Issue-comment API. Those comments are the durable cross-process generation
+ledger: complete title/body/label drift remains visible and fails closed instead of allowing a
+second registry to orphan committed defect authority.
+
+`lane:governance` is the one additive lane label. Apply it to governance-lane Issues and PRs in
+addition to their canonical type, priority, and agent-state labels; never apply it to the Known
+Defects registry container itself.
 
 ## Project contract
 
@@ -44,13 +61,16 @@ Status meanings:
 - `Done`: merged or otherwise fully delivered work; the Issue is closed and no `agent:*` labels remain
 
 Agent-label meanings:
-- `agent:ready`: queue-eligible work; use only with `Status=Ready`
+- `agent:ready`: strictly validated queue-eligible work; Project Status is not a pickup precondition
 - `agent:blocked`: blocked by dependency waiting, including parent validation hubs waiting on child slices; normally pair with a non-active status such as `Backlog`
 - `agent:needs-human`: blocked on a named human decision, tradeoff, missing input, or authority question; normally pair with a non-active status such as `Backlog`
 - open implementation Issues should normally carry exactly one truthful agent-state label
+- `state:known-defect`: one locked rolling registry Issue for confirmed deferred P2 entries;
+  keep it in `Backlog`, with `type:bug`, without an agent-state label, and never treat it as
+  pickup-eligible
 
 Interpretation rule:
-- GitHub Project `Status` is the preferred operational projection of lifecycle state, not the hardest source of truth.
+- GitHub Project `Status` is an optional legacy projection of lifecycle state, not a pickup gate or source of truth.
 - GitHub Issue state, agent labels, linked PR state, and merge/delivery reality outrank Project state when they disagree.
 - Agent labels qualify pickup or blocker state; they do not replace Issue/PR lifecycle truth.
 
@@ -78,9 +98,12 @@ Lifecycle guardrails:
 - issues should not move to `Review` only because a PR exists; issue state remains claim/execution truth
 - normal open PRs should default to `Review`; draft is opt-in and should be used only with an explicit reason
 - closed issues must not retain `agent:ready`, `agent:blocked`, or `agent:needs-human`
-- merged or otherwise closed terminal PR items must not remain unset or non-terminal in the Project; they should reconcile to `Done`
+- when optional Project repair is in scope, merged or otherwise closed terminal PR items should
+  reconcile to `Done`
 - parent feature issues are validation hubs, not direct pickup issues; while child slices remain outstanding they normally live in `Backlog` with `agent:blocked`
 - use `agent:needs-human` only when the blocker is a named human decision, tradeoff, missing input, or authority question
+- the `state:known-defect` registry is not an implementation Issue; promotion creates a separate
+  canonical `type:bug` Issue and links it back to the registry entry
 
 Projection rule:
 - When Project state disagrees with Issue state, PR state, or merged delivery reality, treat the Issue/PR state as authoritative and correct the Project opportunistically.
@@ -106,18 +129,43 @@ MCP-first control-plane behavior, and free-form agent queries over operational d
 Git hygiene remains local first. Hot-path preflight is read-only and checks dirty tree,
 in-progress git operations, branch/worktree mismatch, and relevant lease conflicts before local
 mutation. Broader cleanup belongs to a cold-path janitor flow that reports stale merged branches,
-orphaned worktrees, old stashes, and prune candidates while respecting active leases. Destructive
-cleanup is not automatic in v1.
+orphaned worktrees, old stashes, and prune candidates while respecting active leases and the local
+worktree lifecycle registry. Destructive cleanup is never the default: explicit apply may reclaim
+only registered, expired, clean, unlocked worktrees whose live path/branch/HEAD and generation marker
+still match, with proven merge/closure eligibility. Unregistered, active, replaced-generation, or
+orphaned lifecycle state is positive preservation evidence. Apply releases the lifecycle lock during
+fetch and planning so active owners can heartbeat, then rereads lease and lifecycle authority and
+holds the lifecycle lock only through the targeted removal. Before Git removal it durably records a
+generation-bound `removal_pending` transition. Successful removal durably retires that exact
+generation before branch deletion; restart reconciliation completes only a pending transition and
+never infers removal from an ordinary missing lifecycle record. Broad worktree-metadata pruning
+remains report-only.
+
+When a selected worktree has already been durably retired as an exact `removed` generation but its
+branch step did not complete, a later targeted apply may resume only that tombstone's bound local
+branch. A non-ancestor branch additionally requires fresh external `MERGED` PR-state and lease
+snapshots; its current local branch head must exactly match the merged PR head during planning and
+again in the final locked deletion window, then uses a compare-and-delete ref update. The retry
+preserves every other janitor candidate, confirms the checkout remains absent, and holds the
+lifecycle lock through the branch deletion while rechecking the path, branch, and generation
+binding. It atomically reserves the absent target path for that delete window, creating a missing
+immediate parent directory only to place the temporary reservation and removing it again only when
+this guard created it. Another
+`git worktree add` therefore cannot reuse the target between revalidation and branch deletion. Any
+replacement checkout, lifecycle drift, or active path/branch lease fails closed and leaves the
+branch intact.
 
 ## Enforcement intent
 
 - Issues are the canonical delivery task contract for implementation work.
 - GitHub Project is an operating view over Issue and PR truth, not a stronger authority than them.
-- Implementation PRs must reference an Issue using `Fixes #<id>`, `Closes #<id>`, or `Resolves #<id>`.
+- Implementation PRs must declare exactly one `Governing-Issue: #<id>` and at least one closing
+  keyword for fully delivered work; an approved multi-Issue governing parent may remain open while
+  closing keywords name only delivered children.
 - Docs-authoring PRs may omit an Issue reference only when they are explicitly classified as docs authoring and remain limited to approved docs-authoring surfaces.
 - Governance-lane PRs may omit an Issue reference only when they are explicitly classified as governance lane and remain limited to approved governance surfaces.
 - Agents only pick Issues labeled `agent:ready`.
-- Agents only pick Issues when `Status=Ready` and the Issue is labeled `agent:ready`.
+- Agents only pick strictly validated Issues labeled `agent:ready` and acquire the dispatcher claim when available.
 - Issue claim (`Ready` -> `In Progress` plus `agent:ready` removal) remains a synchronous skill action, not PR automation.
 - Agents must stay within Issue scope, constraints, and acceptance criteria.
 - Blank/free-form Issues are disabled at repo level.
@@ -137,6 +185,8 @@ Approved docs-authoring surfaces:
 - `.github/ISSUE_TEMPLATE/*.yml`
 - `.github/pull_request_template.md`
 - `.github/workflows/issue-pr-governance.yml`
+- `companion-ui/docs/`
+- `companion-ui/design_handoff/`
 
 Rules:
 
@@ -150,25 +200,30 @@ Rules:
 Governance lane is the separate PR path for bounded repository-governance changes that are not product/runtime implementation but are broader than docs-only authoring.
 This includes repo-meta enforcement code and focused tests when they change governance behavior rather than shipped system behavior.
 
-Approved governance surfaces:
+### Approved governance surfaces ownership
 
-- `docs/**`
-- `AGENTS.md`
-- `CLAUDE.md`
-- `.codex/AGENTS.md`
-- `.codex/skills/**`
-- `.github/github-governance.yml`
-- `.github/ISSUE_TEMPLATE/*.yml`
-- `.github/pull_request_template.md`
-- `.github/workflows/issue-pr-governance.yml`
-- `scripts/docs_guard.py`
-- `scripts/git_hygiene.py`
-- `scripts/git_hygiene_preflight.py`
-- `scripts/git_hygiene_janitor.py`
-- `scripts/reconcile_project_status.py`
-- `scripts/validate_source_anchors.py`
-- `tests/ops/test_git_hygiene.py`
-- `tests/ops/test_project_status_reconcile.py`
+The executable source of truth is
+`.github/workflows/issue-pr-governance.yml`'s
+`governanceAllowedExact` and `governanceAllowedPrefixes`.  Its governance
+lane gate is the only list that decides whether an issue-free Governance-lane
+PR is admissible.
+
+`DEV_WORKFLOW.md :: Governance lane` deliberately mirrors that full exact and
+prefix set for contributors.  The regression suite proves that mirror remains
+equal to the workflow; it is not an independent policy list.
+
+`scripts/docs_guard_logic.py :: GOVERNANCE_TEMPORAL_ENFORCEMENT` deliberately
+does **not** converge with the admission allowlist.  It is a smaller map of
+temporal enforcement scripts to their required `docs/development/` owner-doc
+pairings.  A path may be governance-lane admissible without needing that
+temporal-owner-doc exception, and an entry in the map may require a pairing
+without broadening the admission gate.  In particular,
+`scripts/docs_guard_logic.py` is in the executable admission allowlist because
+it is edited with `scripts/docs_guard.py`; its distinct temporal role is the
+explicit pairing with `docs/development/DOCUMENTATION_GUARD.md`.
+
+This document therefore records the split of responsibilities rather than
+maintaining a fourth partial allowlist.
 
 Rules:
 
@@ -300,7 +355,7 @@ GitHub platform limitations observed in this session:
 ## Required follow-up outside the repo
 
 ~~1. Optionally add branch protection or repository rules that require the governance workflow to pass before merge.~~
-Branch protection with required status checks is now active on `stable` (delivered 2026-05-10, issue #844).
+Branch protection with required status checks is now active on `stable` (delivered 2026-05-10, issue #844) and on `main` (`Unit tests (not pg)`; see the delivery receipt below).
 
 ## Governance receipts
 
@@ -314,3 +369,4 @@ Delivery receipt:
 - On 2026-03-30, the repository labels, Project v2 board, linked repository, required status taxonomy, custom `Agent State` field, and initial item states were applied on the GitHub platform.
 - On 2026-03-30, the required `Kanban` and `Agent Queue` views plus the built-in Project lifecycle automation were completed manually in the GitHub UI after the repo and field baseline was applied.
 - On 2026-05-10, required status checks (`smoke`, `smoke-docker`, `pr-contract`, `strict=true`) were added to `stable` branch protection via issue #844. A PR targeting `stable` now requires all three checks to pass before merge is permitted.
+- `main` is protected with a single required status check, `Unit tests (not pg)` (the `pr-unit-tests-not-pg` job in `.github/workflows/ci-smoke.yaml`): `contexts=["Unit tests (not pg)"]`, `strict=false`, `enforce_admins=true`, `required_pull_request_reviews=null`. A PR targeting `main` cannot be merged through the API while that check is red (HTTP 405). Verified via `gh api repos/RasmusTho/agentic-pkm-mvp/branches/main/protection` on 2026-07-29. The check was first observed hard-blocking a merge on 2026-07-17, shortly after PR #3913 (merged 2026-07-16, issue #3892) activated the PR-path gates and moved this job out of the retired `ci.yml`; the exact promotion timestamp is not recorded because branch protection is platform state, not repo state.

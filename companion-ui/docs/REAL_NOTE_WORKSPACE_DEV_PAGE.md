@@ -110,10 +110,11 @@ make dev-ui-doctor     # read-only diagnostic (no services started, no vault wri
   SSH/Colima/Docker process — and starts the dev page;
 - prints the final UAT URL(s) and the API/UI log paths.
 
-LAN/Tailscale UAT is opt-in and explicit:
+The dev channel binds the UI to `127.0.0.1` by default. To opt into LAN/Tailscale
+UAT, set `CUI_BIND_LAN=1` explicitly:
 
 ```bash
-CUI_BIND_LAN=1 make dev-ui                     # bind UI to 0.0.0.0
+CUI_BIND_LAN=1 make dev-ui                     # LAN/Tailscale bind (0.0.0.0)
 CUI_TARGET_NOTE="Some Note.md" make dev-ui     # also verify a note via the API
 ```
 

@@ -3,11 +3,19 @@
 from __future__ import annotations
 
 from pathlib import Path
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
 from app.dispatcher.events import JsonlEventWriter
-from app.dispatcher.leases import claim, heartbeat, reclaim_expired_leases, release
+from app.dispatcher.leases import (
+    _observe_expired_leases,
+    _reclaim_observed_leases,
+    claim,
+    heartbeat,
+    reclaim_expired_leases,
+    release,
+)
 from app.dispatcher.models import TaskRecord
 from app.dispatcher.store import SqliteStore
 
@@ -72,17 +80,27 @@ def test_claim_missing_task_rejected(store: SqliteStore) -> None:
         claim(store, "nonexistent", "agent-1", ttl_minutes=60)
 
 
-def test_heartbeat_updates_lease(store: SqliteStore) -> None:
+def test_heartbeat_renews_lease_and_task_expiry(store: SqliteStore, monkeypatch: pytest.MonkeyPatch) -> None:
     task = _task()
     store.upsert_task(task)
+
+    clock = iter(["2026-04-25T10:00:00+00:00", "2026-04-25T10:30:00+00:00"])
+    monkeypatch.setattr("app.dispatcher.leases._utc_now", lambda: next(clock))
 
     _, lease = claim(store, "task-1", "agent-1", ttl_minutes=60)
     original_heartbeat = lease.heartbeat_at
 
     updated_lease = heartbeat(store, "task-1", "agent-1")
 
-    assert updated_lease.expires_at == lease.expires_at
+    assert updated_lease.expires_at == "2026-04-25T11:30:00+00:00"
+    assert updated_lease.expires_at > lease.expires_at
     assert updated_lease.heartbeat_at >= original_heartbeat
+    persisted_task = store.get_task("task-1")
+    persisted_lease = store.get_lease(lease.lease_id)
+    assert persisted_task is not None
+    assert persisted_lease is not None
+    assert persisted_task.lease_expires_at == updated_lease.expires_at
+    assert persisted_lease.expires_at == updated_lease.expires_at
 
 
 def test_heartbeat_wrong_agent_rejected(store: SqliteStore) -> None:
@@ -103,7 +121,7 @@ def test_heartbeat_no_lease_rejected(store: SqliteStore) -> None:
         heartbeat(store, "task-1", "agent-1")
 
 
-def test_release_removes_lease(store: SqliteStore) -> None:
+def test_release_removes_all_task_side_lease_state(store: SqliteStore) -> None:
     task = _task()
     store.upsert_task(task)
 
@@ -113,10 +131,13 @@ def test_release_removes_lease(store: SqliteStore) -> None:
 
     assert released_task.lease_id is None
     assert released_task.claimed_by is None
+    assert released_task.last_heartbeat_at is None
+    assert released_task.lease_expires_at is None
     assert released_task.status == "ready"
 
     fetched_lease = store.get_lease(lease.lease_id)
     assert fetched_lease.released_at is not None
+    assert fetched_lease.expires_at == lease.expires_at
 
 
 def test_release_wrong_agent_rejected(store: SqliteStore) -> None:
@@ -221,3 +242,189 @@ def test_expired_lease_reclaim(store: SqliteStore) -> None:
     assert refetched.lease_id is None
     assert refetched.claimed_by is None
     assert refetched.status == "ready"
+
+
+def _expire_lease(store: SqliteStore, lease_id: str) -> str:
+    lease = store.get_lease(lease_id)
+    assert lease is not None
+    past_time = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat(
+        timespec="microseconds"
+    )
+    lease.acquired_at = past_time
+    lease.expires_at = past_time
+    lease.heartbeat_at = past_time
+    store.upsert_lease(lease)
+    return past_time
+
+
+def test_claim_takeover_stale_succeeds_with_attributed_receipt(store: SqliteStore) -> None:
+    task = _task()
+    store.upsert_task(task)
+    _, old_lease = claim(store, "task-1", "departed-agent")
+    previous_expires_at = _expire_lease(store, old_lease.lease_id)
+
+    claimed_task, lease = claim(
+        store, "task-1", "replacement-agent", takeover_stale=True
+    )
+
+    assert claimed_task.lease_id == lease.lease_id
+    assert claimed_task.claimed_by == "replacement-agent"
+    event = store.list_events("task-1")[-1]
+    assert event.event_type == "task.claimed"
+    assert event.payload["takeover"] == {
+        "previous_holder": "departed-agent",
+        "previous_lease_id": old_lease.lease_id,
+        "previous_expires_at": previous_expires_at,
+    }
+
+
+def test_takeover_releases_expired_lease_with_stale_takeover_reason(store: SqliteStore) -> None:
+    task = _task()
+    store.upsert_task(task)
+    _, old_lease = claim(store, "task-1", "departed-agent")
+    _expire_lease(store, old_lease.lease_id)
+
+    claim(store, "task-1", "replacement-agent", takeover_stale=True)
+
+    released_lease = store.get_lease(old_lease.lease_id)
+    assert released_lease is not None
+    assert released_lease.released_at is not None
+    assert released_lease.release_reason == "stale_takeover"
+
+
+def test_takeover_never_displaces_active_lease(store: SqliteStore) -> None:
+    task = _task()
+    store.upsert_task(task)
+    claim(store, "task-1", "active-agent")
+
+    with pytest.raises(ValueError, match="already has active lease"):
+        claim(store, "task-1", "replacement-agent", takeover_stale=True)
+
+
+def test_expired_lease_rejection_names_takeover_path(store: SqliteStore) -> None:
+    task = _task()
+    store.upsert_task(task)
+    _, old_lease = claim(store, "task-1", "departed-agent")
+    _expire_lease(store, old_lease.lease_id)
+
+    with pytest.raises(ValueError, match="--takeover-stale"):
+        claim(store, "task-1", "replacement-agent")
+
+
+def test_takeover_rejects_expired_blocked_task_without_mutation(store: SqliteStore) -> None:
+    from app.dispatcher.queue import block
+
+    task = _task()
+    store.upsert_task(task)
+    _, old_lease = claim(store, "task-1", "departed-agent")
+    block(store, "task-1", "waiting for dependency", "dispatcher")
+    _expire_lease(store, old_lease.lease_id)
+
+    with pytest.raises(ValueError, match="not eligible for stale takeover"):
+        claim(store, "task-1", "replacement-agent", takeover_stale=True)
+
+    unchanged_task = store.get_task("task-1")
+    unchanged_lease = store.get_lease(old_lease.lease_id)
+    assert unchanged_task is not None
+    assert unchanged_lease is not None
+    assert unchanged_task.status == "blocked"
+    assert unchanged_task.lease_id == old_lease.lease_id
+    assert unchanged_task.claimed_by == "departed-agent"
+    assert unchanged_lease.released_at is None
+    assert unchanged_lease.release_reason is None
+
+
+def test_gc_cannot_erase_replacement_lease_acquired_after_observation(
+    store: SqliteStore,
+) -> None:
+    """Deterministic interleaving regression for #3617.
+
+    GC observes an expired ``(task, old_lease)`` pair, then a stale takeover
+    installs a replacement active lease, then GC acts on its stale observation.
+    GC must no-op instead of clearing the replacement claim.
+    """
+    task = _task()
+    store.upsert_task(task)
+    _, old_lease = claim(store, "task-1", "departed-agent")
+    _expire_lease(store, old_lease.lease_id)
+
+    # 1. GC observes the expired lease (before any takeover).
+    observed = _observe_expired_leases(store)
+    assert ("task-1", old_lease.lease_id) in observed
+
+    # 2. A concurrent stale takeover releases the old lease and installs a new
+    #    active lease on the same task, after GC's observation.
+    _, new_lease = claim(store, "task-1", "replacement-agent", takeover_stale=True)
+    assert new_lease.lease_id != old_lease.lease_id
+
+    # 3. GC acts on its now-stale observation. It must not touch the replacement.
+    reclaimed = _reclaim_observed_leases(store, observed, actor="dispatcher-gc")
+
+    assert reclaimed == []
+    refetched = store.get_task("task-1")
+    assert refetched is not None
+    assert refetched.lease_id == new_lease.lease_id
+    assert refetched.claimed_by == "replacement-agent"
+    assert refetched.status == "claimed"
+
+    replacement_lease = store.get_lease(new_lease.lease_id)
+    assert replacement_lease is not None
+    assert replacement_lease.released_at is None
+
+
+def test_reclaim_noop_when_observed_lease_already_released(
+    store: SqliteStore,
+) -> None:
+    """A lease released between observation and mutation is not double-reclaimed."""
+    task = _task()
+    store.upsert_task(task)
+    _, old_lease = claim(store, "task-1", "departed-agent")
+    _expire_lease(store, old_lease.lease_id)
+
+    observed = _observe_expired_leases(store)
+    assert ("task-1", old_lease.lease_id) in observed
+
+    # The lease is released out-of-band (e.g. manual release) after observation.
+    released = store.get_lease(old_lease.lease_id)
+    assert released is not None
+    released.released_at = datetime.now(timezone.utc).isoformat(timespec="microseconds")
+    released.release_reason = "manual"
+    store.upsert_lease(released)
+
+    reclaimed = _reclaim_observed_leases(store, observed, actor="dispatcher-gc")
+
+    assert reclaimed == []
+    lease_after = store.get_lease(old_lease.lease_id)
+    assert lease_after is not None
+    # The out-of-band release reason is preserved, not overwritten to "expired".
+    assert lease_after.release_reason == "manual"
+
+
+def test_ordinary_reclaim_returns_task_and_emits_released_expired_event(
+    store: SqliteStore,
+) -> None:
+    """Non-racy reclamation still returns the task id and emits task.released."""
+    task = _task()
+    store.upsert_task(task)
+    _, old_lease = claim(store, "task-1", "departed-agent")
+    _expire_lease(store, old_lease.lease_id)
+
+    reclaimed = reclaim_expired_leases(store, actor="dispatcher-gc")
+
+    assert reclaimed == ["task-1"]
+    refetched = store.get_task("task-1")
+    assert refetched is not None
+    assert refetched.lease_id is None
+    assert refetched.claimed_by is None
+    assert refetched.status == "ready"
+
+    released_lease = store.get_lease(old_lease.lease_id)
+    assert released_lease is not None
+    assert released_lease.released_at is not None
+    assert released_lease.release_reason == "expired"
+
+    event = store.list_events("task-1")[-1]
+    assert event.event_type == "task.released"
+    assert event.actor == "dispatcher-gc"
+    assert event.lease_id == old_lease.lease_id
+    assert event.payload == {"reason": "expired"}

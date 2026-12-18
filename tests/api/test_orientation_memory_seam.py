@@ -24,11 +24,14 @@ from app.resurfacing.runtime import (
     ResurfacingSignal,
     ResurfacingWhyNow,
 )
+from tests.api._vault_test_helpers import bind_initialized_vault
 
 
 @pytest.fixture(autouse=True)
 def _clear_runtime_state(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    monkeypatch.setenv("VAULT_ROOT", str(tmp_path))
+    # Orientation requires a *selected* (initialized) vault (#2653); a bare
+    # ``uninitialized`` directory now routes to the picker.
+    bind_initialized_vault(monkeypatch, tmp_path, channel="test")
     monkeypatch.setenv("PKM_CHANNEL", "test")
     monkeypatch.setenv("LEAVE_POINT_TRACE_DB", str(tmp_path / "runtime" / "leave-point.sqlite3"))
     monkeypatch.setenv(

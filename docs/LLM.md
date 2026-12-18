@@ -18,12 +18,21 @@ For the normative embedding identity + rebuild contract, see `docs/EMBEDDINGS.md
 For routing precedence and fabric behavior, see `docs/LLM_ROUTING.md`.
 
 ## Providers (Current)
-`LLM_PROVIDER` controls both chat and embeddings.
+
+`docs/settings/models/providers.yaml` is the single source for declared provider identities,
+capabilities, and static allowlist projections. This document describes only the current
+execution status of those declared providers; it does not define another provider set.
+`LLM_PROVIDER` controls chat and is the **fallback** source for the embedding provider.
+The embedding provider is selected by `EMBED_PRIMARY_PROVIDER` (env) when set, otherwise
+`LLM_PROVIDER`; see `docs/EMBEDDINGS.md :: Configuration` for the full precedence and the
+`EMBED_FALLBACK_PROVIDER` knob.
 
 - `ollama` (default): chat via Ollama `/api/chat`; embeddings via Ollama `/api/embeddings` with fallback to `/v1/embeddings`.
 - `mock`: deterministic, no network calls.
 - `openai`: chat via OpenAI-compatible Chat Completions API.
 - `deepseek`: chat via DeepSeek API.
+
+> **Planned (not yet usable):** `gemini` is a recognized embedding-provider *selection* value, but its adapter is not yet registered in `app/llm/embeddings.py::PROVIDER_REGISTRY` (superseded as the canonical registry — see `app/components/llm/`, `docs/COMPONENTS.md:95`; this module is still the current physical dispatch location). Setting `EMBED_PRIMARY_PROVIDER=gemini` today fails with `Unsupported embedding provider`. The accepted posture (`docs/adr/ADR-0023-embedding-egress-gemini-fallback.md`) is Ollama-primary with a **dimension-matched (768)** Google Gemini (`gemini-embedding-001` @ `output_dimensionality=768`, L2-renormalized) auto-fallback consulted on primary failure; the fallback write is **MIXED-IDENTITY / reconcilable** (carries the Gemini identity, reconciled via `index reconcile` once Ollama recovers; the query path always uses the primary identity — `docs/EMBEDDING_RELIABILITY/README.md` CTI-1/2/3). The adapter lands in the Embedding Reliability capability (issue #2292; runtime wiring tracked by #2296/#2297); see `docs/EMBEDDINGS.md :: Configuration` and `:: Fallback rule` for provider selection and the fallback contract.
 
 ## Core Environment Variables (Current Reality)
 
@@ -32,15 +41,15 @@ For routing precedence and fabric behavior, see `docs/LLM_ROUTING.md`.
 - `LLM_MODEL` (default: `llama3.1:8b`) used for chat/completions
 - `LLM_REASONING_MODEL` (default: `LLM_MODEL`) used when callers request reasoning mode
 - `LLM_TIMEOUT` (seconds)
-  - chat defaults to 120s in `app/llm/adapter.py`
-  - embeddings defaults to 60s in `app/llm/embeddings.py`
+  - chat defaults to 120s in `app/llm/adapter.py` (superseded provider surface — canonical access is `app/components/llm/`, `docs/COMPONENTS.md:95`)
+  - embeddings defaults to 60s in `app/llm/embeddings.py` (superseded adapter registry — canonical access is `app/components/llm/`, `docs/COMPONENTS.md:95`)
 
 ### Ollama (Chat)
 - `OLLAMA_HOST` (default: `http://127.0.0.1:11434`)
   - Chat endpoint: `${OLLAMA_HOST}/api/chat`
 
 ### Ollama (Embeddings)
-Embeddings are handled by `app/llm/embeddings.py`.
+Embeddings are currently dispatched from `app/llm/embeddings.py` (superseded as the canonical adapter registry; the live canonical access layer is `app/components/llm/` — `docs/COMPONENTS.md:95` — via `get_embeddings_client`).
 
 - Base URL:
   - `OLLAMA_URL` (preferred) or `OLLAMA_HOST` (fallback)
@@ -48,7 +57,7 @@ Embeddings are handled by `app/llm/embeddings.py`.
 - Model:
   - `OLLAMA_EMBED_MODEL` or `EMBED_MODEL` (default: `nomic-embed-text:latest`)
 - Dimensions:
-  - `EMBED_DIM` (default: `1536`, pulled from settings when available)
+  - `EMBED_DIM` (documented default: `768`, matching `nomic-embed-text`'s native dimension and the dimension-matched Gemini `gemini-embedding-001` @ 768 fallback per `docs/adr/ADR-0023-embedding-egress-gemini-fallback.md`; the guardrail is enforced for every provider — `docs/EMBEDDING_RELIABILITY/README.md` CTI-1). The in-code `DEFAULT_EMBED_DIM`/`settings.embed_dim` constant still reads `1536` pending the runtime change in #2296/#2297, so an operator on `nomic-embed-text` must set `EMBED_DIM=768` explicitly today. This is the configured guardrail dimension. The runtime includes a `dimensions` payload field, but the legacy `/api/embeddings` endpoint (the primary call below) ignores it — only `/api/embed` honors `dimensions` — so the vector keeps the model's native size and `EMBED_DIM` must be set to match it; it does not resize the vector. See `docs/EMBEDDINGS.md` for the identity/guardrail contract.
   - `OLLAMA_EMBED_DIMENSIONS` controls whether we include `dimensions` in the payload (default: included).
 - Endpoint:
   - Primary: `${OLLAMA_URL}/api/embeddings`
@@ -75,9 +84,29 @@ Embeddings are handled by `app/llm/embeddings.py`.
 
 ## Timeouts, retries, breakers
 
-- `LLM_TIMEOUT` applies to every HTTP call.
-  - chat defaults to 120s
-  - embeddings and other adapter calls default to 60s
+- `LLM_TIMEOUT` applies to every HTTP call and defaults to 60s when unset.
+- `/api/ask` fails loud with the documented ASK timeout contract when the backend raises
+  `LLMBackendTimeout` (the current Ollama socket-timeout path). The HTTP response is
+  `504 Gateway Timeout` with the FastAPI error body also documented in
+  `docs/contracts/MIMER_CLIENT_CONTRACT.md`:
+
+  ```json
+  {
+    "detail": {
+      "error": "llm_backend_timeout",
+      "provider": "<provider>",
+      "timeout_seconds": 60.0,
+      "trace_id": "<trace id>",
+      "message": "<backend timeout detail>"
+    }
+  }
+  ```
+
+  `provider` names the backend that timed out, `timeout_seconds` is the bound that fired, and
+  `trace_id` is the request trace to use when correlating logs/status evidence. This is the expected
+  timeout surface for wedged Ollama calls on the named timeout path; it is not a successful ASK
+  response and it does not include `answer` / `sources` fields. Other provider failures can still
+  follow their existing generic error or fallback behavior until they raise `LLMBackendTimeout`.
 - No automatic retry is implemented today; the health CLI only checks reachability/basic readiness.
 - `app/quality/guardrails.DEFAULT_BREAKER` is available for future integration around provider calls.
 - For deterministic CLI/test workflows, prefer `LLM_PROVIDER=mock` until a local Ollama server or remote provider is confirmed healthy.

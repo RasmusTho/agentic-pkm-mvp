@@ -14,7 +14,9 @@ Per-channel coverage is added as each sibling issue ships:
 """
 from __future__ import annotations
 
+import os
 import re
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -48,6 +50,42 @@ def _bash_syntax_ok(path: Path) -> tuple[bool, str]:
         text=True,
     )
     return proc.returncode == 0, proc.stderr
+
+
+def _load_private_guard_config(tmp_path: Path, channel: str, env_text: str = "") -> tuple[str, str]:
+    """Load a channel's private override in an isolated minimal repo fixture."""
+    lib_dir = tmp_path / "scripts" / "lib"
+    lib_dir.mkdir(parents=True)
+    for name in ("companion_ui_startup.sh", "load_env_defaults.sh"):
+        shutil.copy2(REPO_ROOT / "scripts" / "lib" / name, lib_dir / name)
+    if env_text:
+        (tmp_path / f".env.{channel}.local").write_text(env_text, encoding="utf-8")
+
+    proc = subprocess.run(
+        [
+            "bash",
+            "-c",
+            """
+source "$1/scripts/lib/companion_ui_startup.sh"
+CUI_TEST_ROOT="$1"
+cui_repo_root() { printf '%s\\n' "$CUI_TEST_ROOT"; }
+CUI_CHANNEL="$2"
+CUI_DEFAULT_EXPECTED_VAULT_PATTERN="$3"
+CUI_DEFAULT_EXPECTED_VAULT_LABEL="$4"
+cui_load_channel_env
+printf '%s\\n%s\\n' "$CUI_EXPECTED_VAULT_PATTERN" "$CUI_EXPECTED_VAULT_LABEL"
+""",
+            "bash",
+            str(tmp_path),
+            channel,
+            "midg(å|a)rd",
+            "Midgård/Midgard",
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return tuple(proc.stdout.strip().splitlines()[-2:])  # type: ignore[return-value]
 
 
 # ── shared library (delivered by #1358, reused by #1359 / #1360) ──────────────
@@ -187,6 +225,20 @@ def test_dev_start_binds_niflheim_channel_and_ports() -> None:
         "dev start must launch the Companion UI dev page module (Issue #1358)."
     )
     assert "pkm-dev" in text, "dev start must target the pkm-dev compose project."
+
+
+def test_dev_start_defaults_to_lan_bind() -> None:
+    """The dev/Niflheim launcher must default CUI_BIND_LAN=1 for Tailscale UAT.
+
+    The shared library defaults to loopback (test/prod), but the dev launcher
+    must opt into LAN binding so the UI is reachable over Tailscale unless the
+    operator forces loopback with CUI_BIND_LAN=0.
+    """
+    text = DEV_START.read_text(encoding="utf-8")
+    assert re.search(r'\{CUI_BIND_LAN:=1\}', text), (
+        "dev start must default CUI_BIND_LAN=1 (e.g. `: \"${CUI_BIND_LAN:=1}\"`)."
+    )
+    assert "export CUI_BIND_LAN" in text, "dev start must export CUI_BIND_LAN to the launcher."
 
 
 @pytest.mark.parametrize(
@@ -354,6 +406,125 @@ def test_prod_start_binds_midgard_channel_and_ports() -> None:
     )
 
 
+def test_prod_launcher_injects_loopback_publish_declaration(tmp_path: Path) -> None:
+    """Execute the canonical prod wrapper and capture its real Compose environment."""
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    capture = tmp_path / "compose-environment"
+    fake_docker = fake_bin / "docker"
+    fake_docker.write_text(
+        """#!/bin/sh
+case "${1:-}" in
+  info)
+    exit 0
+    ;;
+  ps)
+    case "$*" in
+      *name=api*) printf '%s\n' fake-api ;;
+      *name=companion-ui*) printf '%s\n' fake-companion-ui ;;
+    esac
+    exit 0
+    ;;
+  inspect)
+    exit 0
+    ;;
+  exec)
+    case "$*" in
+      *'ls -1'*) printf '%s\n' 0 ;;
+    esac
+    exit 0
+    ;;
+  compose)
+    if [ "${2:-}" = up ]; then
+      {
+        printf 'bind=%s\n' "${COMPANION_UI_BIND_HOST-<unset>}"
+        printf 'host_port=%s\n' "${COMPANION_UI_HOST_PORT-<unset>}"
+        printf 'container_port=%s\n' "${COMPANION_UI_PORT-<unset>}"
+        printf 'api_base_url=%s\n' "${COMPANION_UI_API_BASE_URL-<unset>}"
+        printf 'serve_module=%s\n' "${COMPANION_UI_SERVE_MODULE-<unset>}"
+        printf 'environment=%s\n' "${PKM_ENVIRONMENT-<unset>}"
+        printf 'compose_file=%s\n' "${COMPOSE_FILE-<unset>}"
+        printf 'compose_project=%s\n' "${COMPOSE_PROJECT_NAME-<unset>}"
+      } > "${DOCKER_CAPTURE}"
+    fi
+    exit 0
+    ;;
+esac
+exit 0
+""",
+        encoding="utf-8",
+    )
+    fake_docker.chmod(0o700)
+    fake_curl = fake_bin / "curl"
+    fake_curl.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_curl.chmod(0o700)
+    preflight_capture = tmp_path / "preflight-invocation"
+    fake_python = fake_bin / "python"
+    fake_python.write_text(
+        "#!/bin/sh\nprintf '%s\\n%s\\n' \"${1:-}\" \"${2:-}\" >> \"${PREFLIGHT_CAPTURE}\"\nexit 0\n",
+        encoding="utf-8",
+    )
+    fake_python.chmod(0o700)
+
+    env = os.environ.copy()
+    env.update(
+        {
+            "PATH": f"{fake_bin}:{env['PATH']}",
+            "HOME": str(tmp_path),
+            "DOCKER_CAPTURE": str(capture),
+            "CUI_BIND_LAN": "0",
+            "CUI_HEALTH_ATTEMPTS": "1",
+            # HAR-03's cold-volume readiness is an independent production
+            # prerequisite. This test isolates the later gateway environment
+            # handoff after that gate has already passed.
+            "PYTHON": str(fake_python),
+            "PREFLIGHT_CAPTURE": str(preflight_capture),
+        }
+    )
+    env.pop("VAULT_ROOT", None)
+    env.pop("VAULT_HOST_ROOT", None)
+
+    result = subprocess.run(
+        ["bash", str(PROD_START)],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert capture.read_text(encoding="utf-8").splitlines() == [
+        "bind=127.0.0.1",
+        "host_port=8113",
+        "container_port=8113",
+        "api_base_url=http://api:8000",
+        "serve_module=companion_ui.workspace.serve_production_page",
+        "environment=prod",
+        "compose_file=docker-compose.yaml:docker-compose.prod.yml",
+        "compose_project=pkm-prod",
+    ]
+    assert preflight_capture.read_text(encoding="utf-8").splitlines()[:2] == [
+        str(REPO_ROOT / "scripts" / "prod_devui_gateway_preflight.py"),
+        str(REPO_ROOT / "docker-compose.prod.yml"),
+    ]
+
+    lan_capture = tmp_path / "lan-compose-environment"
+    lan_env = dict(env)
+    lan_env.update({"CUI_BIND_LAN": "1", "DOCKER_CAPTURE": str(lan_capture)})
+    lan_result = subprocess.run(
+        ["bash", str(PROD_START)],
+        cwd=REPO_ROOT,
+        env=lan_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert lan_result.returncode == 78
+    assert "production Companion publication is loopback-only" in lan_result.stderr
+    assert not lan_capture.exists()
+
+
 def test_prod_defaults_to_safe_posture_and_gates_automation() -> None:
     """Prod must default to a safe posture and gate write/automation on an
     explicit operator acknowledgement.
@@ -407,6 +578,59 @@ def test_prod_vault_guard_pattern(vault_basename: str, should_match: bool) -> No
     assert matched is should_match, (
         f"vault guard pattern match for '{vault_basename}' was {matched}, expected {should_match}."
     )
+
+
+def test_vault_guard_parameterized_with_fallback(tmp_path: Path) -> None:
+    """Private channel config overrides the wrapper fallback guard values.
+
+    Verify: Issue #2893 AC2 —
+      tests/ops/test_companion_ui_startup_targets.py::test_vault_guard_parameterized_with_fallback
+    """
+    assert _load_private_guard_config(tmp_path / "fallback", "prod") == (
+        "midg(å|a)rd",
+        "Midgård/Midgard",
+    )
+    assert _load_private_guard_config(
+        tmp_path / "override",
+        "prod",
+        "CUI_EXPECTED_VAULT_PATTERN=private-prod\n"
+        "CUI_EXPECTED_VAULT_LABEL=Private production vault\n",
+    ) == ("private-prod", "Private production vault")
+
+
+def test_prod_vault_guard_fails_loud_without_override(tmp_path: Path) -> None:
+    """The fallback prod guard still rejects a mismatched configured vault.
+
+    Verify: Issue #2893 AC2 —
+      tests/ops/test_companion_ui_startup_targets.py::test_prod_vault_guard_fails_loud_without_override
+    """
+    lib_dir = tmp_path / "scripts" / "lib"
+    lib_dir.mkdir(parents=True)
+    for name in ("companion_ui_startup.sh", "load_env_defaults.sh"):
+        shutil.copy2(REPO_ROOT / "scripts" / "lib" / name, lib_dir / name)
+    proc = subprocess.run(
+        [
+            "bash",
+            "-c",
+            """
+source "$1/scripts/lib/companion_ui_startup.sh"
+CUI_TEST_ROOT="$1"
+cui_repo_root() { printf '%s\\n' "$CUI_TEST_ROOT"; }
+CUI_CHANNEL=prod
+CUI_DEFAULT_EXPECTED_VAULT_PATTERN='midg(å|a)rd'
+CUI_DEFAULT_EXPECTED_VAULT_LABEL='Midgård/Midgard'
+cui_load_channel_env
+VAULT_ROOT="$1/Niflheim"
+cui_guard_vault_name
+""",
+            "bash",
+            str(tmp_path),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode != 0
+    assert "Refusing to boot the prod channel" in proc.stderr
 
 
 def test_prod_uses_distinct_ports_from_dev_and_test() -> None:

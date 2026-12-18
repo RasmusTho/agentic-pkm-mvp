@@ -2,19 +2,19 @@ name: Issue and PR Governance
 
 on:
   issues:
-    types: [opened, edited, reopened, labeled, unlabeled, closed]
+    types: [opened, edited, reopened, labeled, unlabeled, locked, unlocked, closed]
   pull_request:
-    types: [opened, edited, reopened, synchronize, review_requested]
+    types: [opened, edited, reopened, synchronize]
 
 permissions:
   contents: read
-  issues: write
-  pull-requests: read
 
 jobs:
   issue-agent-labels:
     if: github.event_name == 'issues'
     runs-on: ubuntu-latest
+    permissions:
+      issues: write
     steps:
       - uses: actions/github-script@v7
         with:
@@ -40,33 +40,117 @@ jobs:
   issue-shape:
     if: github.event_name == 'issues'
     runs-on: ubuntu-latest
+    permissions:
+      issues: read
     steps:
       - uses: actions/github-script@v7
         with:
           script: |
-            const body = context.payload.issue.body || "";
-            const required = [
-              "Context",
-              "Scope",
-              "Source Anchors",
-              "Constraints",
-              "Acceptance Criteria",
-              "Out of Scope",
-              "Suggested Validation",
-              "Source Docs"
-            ];
-            const missing = required.filter(section => {
-              const escaped = section.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-              const pattern = new RegExp(`^#{2,6}\\s+${escaped}\\s*$`, "m");
-              return !pattern.test(body);
+            // issue-shape-validator:start
+            const validateIssueShape = (issue) => {
+              const body = issue.body || "";
+              const labels = (issue.labels || []).map(label =>
+                typeof label === "string" ? label : label.name
+              );
+              const hasKnownDefectsIdentity =
+                labels.includes("state:known-defect")
+                || issue.title === "Known Defects Registry (rolling)"
+                || body.startsWith("<!-- known-defects-registry:v1 -->\n");
+              if (hasKnownDefectsIdentity) {
+                const expectedLabels = ["state:known-defect", "type:bug"];
+                const actualLabels = [...new Set(labels)].sort();
+                const knownDefectsRegistryBodyLines = [
+                  "<!-- known-defects-registry:v1 -->",
+                  "# Known Defects Registry",
+                  "",
+                  "This rolling Issue is the canonical low-overhead registry for confirmed deferred P2 defects.",
+                  "",
+                  "- Each schema-marked comment is one defect entry.",
+                  "- This Issue is locked, carries no `agent:*` state, is not an implementation contract, and must never receive `agent:ready`.",
+                  "- Maintainability suggestions and unproven observations do not belong here.",
+                  "- Promotion creates a normal bounded `type:bug` Issue with the canonical contract, acceptance criteria, `Verify:` targets, and truthful agent state."
+                ];
+                const expectedBody = knownDefectsRegistryBodyLines.join("\n");
+                const errors = [];
+                if (issue.title !== "Known Defects Registry (rolling)") {
+                  errors.push(
+                    "Known Defects registry title must match the exact v1 identity"
+                  );
+                }
+                if (JSON.stringify(actualLabels) !== JSON.stringify(expectedLabels)) {
+                  errors.push(
+                    "Known Defects registry must carry exactly type:bug and state:known-defect"
+                  );
+                }
+                if (body !== expectedBody) {
+                  errors.push(
+                    "Known Defects registry body must match the exact v1 container schema"
+                  );
+                }
+                if (issue.locked !== true) {
+                  errors.push("Known Defects registry must remain locked");
+                }
+                return errors;
+              }
+              const required = [
+                "Context",
+                "Scope",
+                "Source Anchors",
+                "SBS Impact",
+                "Constraints",
+                "Acceptance Criteria",
+                "Out of Scope",
+                "Suggested Validation",
+                "Source Docs"
+              ];
+              const missing = required.filter(section => {
+                const escaped = section.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+                const pattern = new RegExp(`^#{2,6}\\s+${escaped}\\s*$`, "m");
+                return !pattern.test(body);
+              });
+              return missing.length
+                ? [`Issue is missing required sections: ${missing.join(", ")}`]
+                : [];
+            };
+            // issue-shape-validator:end
+            let { data: liveIssue } = await github.rest.issues.get({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.payload.issue.number,
             });
-            if (missing.length) {
-              core.setFailed(`Issue is missing required sections: ${missing.join(', ')}`);
+            const isUnlockedRegistryBootstrap =
+              context.payload.action === "opened"
+              && liveIssue.locked !== true
+              && (liveIssue.labels || []).some(label =>
+                (typeof label === "string" ? label : label.name)
+                  === "state:known-defect"
+              );
+            if (isUnlockedRegistryBootstrap) {
+              const maxLockPolls = 10;
+              for (
+                let attempt = 0;
+                attempt < maxLockPolls && liveIssue.locked !== true;
+                attempt += 1
+              ) {
+                await new Promise(resolve => setTimeout(resolve, 1000));
+                ({ data: liveIssue } = await github.rest.issues.get({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  issue_number: context.payload.issue.number,
+                }));
+              }
+            }
+            const errors = validateIssueShape(liveIssue);
+            if (errors.length) {
+              core.setFailed(errors.join("; "));
             }
 
   issue-source-anchors:
     if: github.event_name == 'issues' && (contains(github.event.issue.labels.*.name, 'agent:ready') || contains(github.event.issue.labels.*.name, 'agent:blocked'))
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: read
     env:
       BODY: ${{ github.event.issue.body }}
     steps:
@@ -75,51 +159,483 @@ jobs:
         run: |
           python3 scripts/validate_source_anchors.py "$BODY"
 
+  issue-readiness:
+    if: github.event_name == 'issues'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: read
+    env:
+      BODY: ${{ github.event.issue.body }}
+      ISSUE_NUMBER: ${{ github.event.issue.number }}
+      LABELS: ${{ join(github.event.issue.labels.*.name, ',') }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Generate issue readiness report
+        run: |
+          mkdir -p issue-readiness
+          readiness_args=(
+            --issue-number "$ISSUE_NUMBER"
+            --output-json issue-readiness/report.json
+            --output-markdown issue-readiness/report.md
+          )
+          IFS=',' read -ra labels <<< "$LABELS"
+          for label in "${labels[@]}"; do
+            if [ -n "$label" ]; then
+              readiness_args+=(--label "$label")
+            fi
+          done
+          if [[ ",$LABELS," == *",agent:ready,"* ]]; then
+            python3 scripts/validate_issue_readiness.py "${readiness_args[@]}"
+          else
+            python3 scripts/validate_issue_readiness.py "${readiness_args[@]}" --observe-only
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: issue-readiness-${{ github.event.issue.number }}
+          path: issue-readiness/
+
   pr-contract:
     if: github.event_name == 'pull_request'
+    concurrency:
+      group: pr-contract-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
     runs-on: ubuntu-latest
+    permissions:
+      pull-requests: read
+      issues: read
     steps:
       - uses: actions/github-script@v7
         with:
           script: |
+            const crypto = require("crypto");
             const { data: pullRequest } = await github.rest.pulls.get({
               owner: context.repo.owner,
               repo: context.repo.repo,
               pull_number: context.payload.pull_request.number,
             });
             const body = pullRequest.body || "";
+            // sbs-impact-consistency:start
+            const sbsImpactWarnings = (candidateBody, changedFiles) => {
+              const impactSection = candidateBody.match(
+                /(?:^|\n)## SBS Impact\s*\n([\s\S]*?)(?=\n##\s|\n---|$)/i
+              );
+              const impactValue = (label) => {
+                if (!impactSection) return "";
+                const match = impactSection[1].match(
+                  new RegExp(`^\\s*-\\s*${label}:\\s*(.*?)\\s*$`, "im")
+                );
+                return match ? match[1].trim() : "";
+              };
+              const declaresNone = (value) => /^(?:none|unaffected)\b/i.test(value);
+              const warnings = [];
+              if (
+                changedFiles.some(path => path.startsWith("app/alembic/versions/")) &&
+                declaresNone(impactValue("Persistence impact"))
+              ) {
+                warnings.push(
+                  "SBS Impact declares `Persistence impact: none` or `unaffected`, but this PR adds an Alembic migration."
+                );
+              }
+              if (
+                changedFiles.some(path => /^docs\/contracts\/[^/]+\.md$/i.test(path)) &&
+                declaresNone(impactValue("New or changed contract"))
+              ) {
+                warnings.push(
+                  "SBS Impact declares `New or changed contract: none` or `unaffected`, but this PR changes a contract document."
+                );
+              }
+              return warnings;
+            };
+            // sbs-impact-consistency:end
+            const files = await github.paginate(github.rest.pulls.listFiles, {
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: context.payload.pull_request.number,
+              per_page: 100,
+            });
+            const changedFiles = files.map(file => file.filename);
+            for (const warning of sbsImpactWarnings(body, changedFiles)) {
+              core.warning(warning);
+            }
+            // final-review-rounds:start
+            // Canonical Final-Review-Rounds shape check. Kept as a pure function (like
+            // classifyIssueAuthority below) so a marker-extraction parity test can prove
+            // this agrees with app/dispatcher/verification_contract.py without re-typing
+            // the rule in a third place. See tests/governance/test_issue_pr_governance.py
+            // :: test_final_review_rounds_check_executes_via_canonical_implementation.
+            const resolveFinalReviewRounds = (candidateBody) => {
+              const finalReviewRoundLines = candidateBody.match(
+                /^Final-Review-Rounds:[ \t]*.*$/gm
+              ) || [];
+              const validFinalReviewRoundLines = candidateBody.match(
+                /^Final-Review-Rounds:[ \t]*[012][ \t]*$/gm
+              ) || [];
+              return {
+                declaredCount: finalReviewRoundLines.length,
+                validCount: validFinalReviewRoundLines.length,
+                satisfied:
+                  finalReviewRoundLines.length === 1 &&
+                  validFinalReviewRoundLines.length === 1,
+              };
+            };
+            // final-review-rounds:end
+            const finalReviewRounds = resolveFinalReviewRounds(body);
+            if (!finalReviewRounds.satisfied) {
+              core.setFailed(
+                "PR body must contain exactly one `Final-Review-Rounds: 0` (light delivery path per docs/development/GOVERNANCE_PROPORTIONALITY.md), `Final-Review-Rounds: 1` or `Final-Review-Rounds: 2` declaration."
+              );
+              return;
+            }
+            // builderops-routing:start
             // BuilderOps routing is mandatory delivery traceability for Tier 2+ PRs.
             // It records the BuilderOps objects/projections/receipts created, or an explicit "none" reason.
             // Tier 1 (docs/development/GOVERNANCE_PROPORTIONALITY.md): PRs declaring the
             // docs-authoring or governance lane may omit the section entirely when nothing
             // was routed — absence means "none". A present-but-unfilled section still fails.
-            const tier1LanePattern = /^\-\s+\[x\]\s+(?:Docs authoring|Governance) lane\b/im;
-            const isTier1Lane = tier1LanePattern.test(body);
-            // Anchored to line start so an inline mention of the section name in prose
-            // (e.g. a change list describing this very check) is not mistaken for the section.
-            const builderOpsRoutingMatch = body.match(/(?:^|\n)## BuilderOps Routing[\s\S]*?(?=\n##\s|\n---)|(?:^|\n)## BuilderOps Routing[\s\S]*/i);
-            const builderOpsRoutingSection = builderOpsRoutingMatch ? builderOpsRoutingMatch[0] : "";
-            const issueLinkPattern = /(Fixes|Closes|Resolves)\s+#\d+/i;
-            const hasIssueLink = issueLinkPattern.test(body);
-            const hasConcreteBuilderOpsValue = (pattern) => {
-              const match = builderOpsRoutingSection.match(pattern);
-              if (!match) {
-                return false;
-              }
-              const value = match[1].trim();
-              return value.length > 0 && !/^<.*>$/.test(value);
+            // Kept as a pure function (candidateBody + the already-classified
+            // hasIssueAuthority flag in) so a marker-extraction parity test can prove this
+            // agrees with app/dispatcher/verification_contract.py::resolve_builderops_routing_status.
+            const resolveBuilderOpsRouting = (candidateBody, hasIssueAuthority) => {
+              const tier1LanePattern = /^\-\s+\[x\]\s+(?:Docs authoring|Governance) lane\b/im;
+              const isTier1Lane = tier1LanePattern.test(candidateBody);
+              // Anchored to line start so an inline mention of the section name in prose
+              // (e.g. a change list describing this very check) is not mistaken for the section.
+              const builderOpsRoutingMatch = candidateBody.match(/(?:^|\n)## BuilderOps Routing[\s\S]*?(?=\n##\s|\n---)|(?:^|\n)## BuilderOps Routing[\s\S]*/i);
+              const builderOpsRoutingSection = builderOpsRoutingMatch ? builderOpsRoutingMatch[0] : "";
+              const hasConcreteBuilderOpsValue = (pattern) => {
+                const match = builderOpsRoutingSection.match(pattern);
+                if (!match) {
+                  return false;
+                }
+                const value = match[1].trim();
+                return value.length > 0 && !/^<.*>$/.test(value);
+              };
+              const hasBuilderOpsRouting =
+                Boolean(builderOpsRoutingSection) &&
+                hasConcreteBuilderOpsValue(/(?:^|\n)\s*-\s*Records\/projections\/receipts:\s*(.*?)\s*(?:\n|$)/i) &&
+                hasConcreteBuilderOpsValue(/(?:^|\n)\s*-\s*Reason:\s*(.*?)\s*(?:\n|$)/i);
+              const satisfied =
+                hasBuilderOpsRouting || (isTier1Lane && !hasIssueAuthority && !builderOpsRoutingSection);
+              return {
+                isTier1Lane,
+                hasSection: Boolean(builderOpsRoutingSection),
+                hasBuilderOpsRouting,
+                satisfied,
+              };
             };
-            const hasBuilderOpsRouting =
-              Boolean(builderOpsRoutingSection) &&
-              hasConcreteBuilderOpsValue(/(?:^|\n)\s*-\s*Records\/projections\/receipts:\s*(.*?)\s*(?:\n|$)/i) &&
-              hasConcreteBuilderOpsValue(/(?:^|\n)\s*-\s*Reason:\s*(.*?)\s*(?:\n|$)/i);
-            const builderOpsRoutingSatisfied =
-              hasBuilderOpsRouting || (isTier1Lane && !hasIssueLink && !builderOpsRoutingSection);
-            if (!builderOpsRoutingSatisfied) {
+            // builderops-routing:end
+            // authority-classifier:start
+            const classifyIssueAuthority = (candidateBody) => {
+              const hasUnsupportedLineSeparator = /\r(?!\n)|[\u2028\u2029]/.test(candidateBody);
+              const canonicalBody = candidateBody.replace(/\r\n/g, "\n");
+              const governingKeyword = "[Gg][Oo][Vv][Ee][Rr][Nn][Ii][Nn][Gg]-[Ii][Ss][Ss][Uu][Ee]";
+              const closingKeyword = "(?:[Ff][Ii][Xx](?:[Ee][Ss]|[Ee][Dd])?|[Cc][Ll][Oo][Ss][Ee](?:[Ss]|[Dd])?|[Rr][Ee][Ss][Oo][Ll][Vv][Ee](?:[Ss]|[Dd])?)";
+              const issueTokenPrefix = "(?:^|[^0-9A-Za-z_])";
+              const issueTokenTerminator = "(?=$|[ \\t\\r\\n.,;:)\\]}])";
+              const asciiClosingSeparator = "(?:[ \\t]+|[ \\t]*:[ \\t]*)";
+              const explicitWhitespace = "[ \\t\\n\\v\\f\\r\\x85\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000\\ufeff]";
+              const closingAttemptSeparator = `(?:${explicitWhitespace}+|${explicitWhitespace}*:${explicitWhitespace}*)`;
+              const githubIssueUrlTarget = "[Hh][Tt][Tt][Pp][Ss]?://[Gg][Ii][Tt][Hh][Uu][Bb][.][Cc][Oo][Mm]/[0-9A-Za-z_.-]+/[0-9A-Za-z_.-]+/[Ii][Ss][Ss][Uu][Ee][Ss]/";
+              const closingAttemptTarget = `(?:#|[0-9A-Za-z_.-]+/[0-9A-Za-z_.-]+#|${githubIssueUrlTarget})`;
+              const maxClosingIssues = 10;
+              const governingIssueLines = canonicalBody.match(
+                new RegExp(`^[ \\t]*${governingKeyword}[ \\t]*:.*$`, "gm")
+              ) || [];
+              const exactGoverningIssueMatches = canonicalBody.match(
+                new RegExp(`^[ \\t]*${governingKeyword}:[ \\t]*#([1-9][0-9]*)[ \\t]*$`, "gm")
+              ) || [];
+              const issueLinkMentions = canonicalBody.match(
+                new RegExp(`${issueTokenPrefix}${closingKeyword}${closingAttemptSeparator}${closingAttemptTarget}`, "gm")
+              ) || [];
+              const canonicalClosingLinePattern = new RegExp(
+                `^[ \\t]*${closingKeyword}${asciiClosingSeparator}#[1-9][0-9]*[ \\t]*$`,
+                "i"
+              );
+              const declaredClosingLines = canonicalBody.match(
+                new RegExp(
+                  `^[ \\t]*${closingKeyword}${asciiClosingSeparator}#[1-9][0-9]*[ \\t]*$`,
+                  "gm"
+                )
+              ) || [];
+              const exactIssueLinkMatches = declaredClosingLines;
+              const proseClosingMentionPattern = new RegExp(
+                `${issueTokenPrefix}${closingKeyword}${asciiClosingSeparator}#([1-9][0-9]*)${issueTokenTerminator}`,
+                "g"
+              );
+              const undeclaredClosingMentions = canonicalBody
+                .split("\n")
+                .flatMap((line, lineIndex) => {
+                  if (canonicalClosingLinePattern.test(line)) return [];
+                  return [...line.matchAll(proseClosingMentionPattern)].map(match => ({
+                    issueNumber: Number(match[1]),
+                    line: line,
+                    lineNumber: lineIndex + 1,
+                  }));
+                });
+              const neutralizedClosingLines = canonicalBody.match(
+                /^[ \t]*Verified-Closing-Issues[ \t]*:.*$/gm
+              ) || [];
+              const exactNeutralizedClosingMatches = canonicalBody.match(
+                /^[ \t]*Verified-Closing-Issues:[ \t]*#[1-9][0-9]*(?:,[ \t]*#[1-9][0-9]*)*[ \t]*$/gm
+              ) || [];
+              const refsMatches = canonicalBody.match(
+                new RegExp(`${issueTokenPrefix}[Rr][Ee][Ff][Ss][ \\t]+#[1-9][0-9]*${issueTokenTerminator}`, "gm")
+              ) || [];
+              const closingIssueNumbers = new Set(
+                exactIssueLinkMatches.map((match) => {
+                  const token = match.match(/#([1-9][0-9]*)(?=$|[ \t\r\n.,;:)\]}])/);
+                  return token ? token[1] : "";
+                })
+              );
+              const neutralizedIssueNumbers = exactNeutralizedClosingMatches.length === 1
+                ? exactNeutralizedClosingMatches[0]
+                    .split(":", 2)[1]
+                    .split(",")
+                    .map(token => Number(token.trim().slice(1)))
+                : [];
+              const governingIssueNumber = exactGoverningIssueMatches.length === 1
+                ? Number(exactGoverningIssueMatches[0].match(/#([1-9][0-9]*)/)[1])
+                : null;
+              const referencedIssueNumbers = new Set([
+                ...refsMatches.map((match) => {
+                  const token = match.match(/#([1-9][0-9]*)(?=$|[ \t\r\n.,;:)\]}])/);
+                  return token ? Number(token[1]) : 0;
+                }),
+                ...exactGoverningIssueMatches.map((match) => Number(match.match(/#([1-9][0-9]*)/)[1])),
+              ]);
+              const hasIssueLink = exactIssueLinkMatches.length > 0;
+              const hasIssueAuthority = governingIssueLines.length > 0 || issueLinkMentions.length > 0 || neutralizedClosingLines.length > 0;
+              const valid =
+                !hasUnsupportedLineSeparator &&
+                governingIssueLines.length === 1 &&
+                exactGoverningIssueMatches.length === 1 &&
+                hasIssueLink &&
+                issueLinkMentions.length === exactIssueLinkMatches.length &&
+                closingIssueNumbers.size <= maxClosingIssues &&
+                neutralizedClosingLines.length === 0;
+              const neutralizedValid =
+                !hasUnsupportedLineSeparator &&
+                governingIssueLines.length === 1 &&
+                exactGoverningIssueMatches.length === 1 &&
+                issueLinkMentions.length === 0 &&
+                neutralizedClosingLines.length === 1 &&
+                exactNeutralizedClosingMatches.length === 1 &&
+                neutralizedIssueNumbers.length > 0 &&
+                neutralizedIssueNumbers.length <= maxClosingIssues &&
+                new Set(neutralizedIssueNumbers).size === neutralizedIssueNumbers.length &&
+                neutralizedIssueNumbers.every((number, index) =>
+                  Number.isInteger(number) && number > 0 &&
+                  (index === 0 || neutralizedIssueNumbers[index - 1] < number) &&
+                  referencedIssueNumbers.has(number)
+                );
+              return {
+                closingIssues: [...closingIssueNumbers].map(Number).sort((a, b) => a - b),
+                closingIssueCount: hasIssueLink ? closingIssueNumbers.size : neutralizedIssueNumbers.length,
+                exactGoverningIssueMatches,
+                exactIssueLinkMatches,
+                governingIssueLines,
+                hasIssueAuthority,
+                hasIssueLink,
+                hasUnsupportedLineSeparator,
+                issueLinkMentions,
+                undeclaredClosingMentions,
+                governingIssue: governingIssueNumber,
+                neutralizedClosingIssues: neutralizedIssueNumbers,
+                neutralizedValid,
+                supportingIssues: [...referencedIssueNumbers]
+                  .filter(number => number !== governingIssueNumber)
+                  .sort((a, b) => a - b),
+                valid,
+              };
+            };
+            // authority-classifier:end
+            // neutralized-authority-validator:start
+            const TRUSTED_ASSOCIATIONS = new Set(["OWNER", "MEMBER", "COLLABORATOR"]);
+            const AUTHORITY_MARKER = "verified issue-set merge authority:";
+            const AUTHORITY_FIELDS = [
+              "authenticated_supporting_issues", "body_sha256", "closing_issues", "contract",
+              "governing_issue", "head_sha", "live_supporting_issues", "neutralized_body_sha256",
+              "pr_number", "repair_budget", "repository", "run_id",
+            ].sort();
+            const arraysEqual = (left, right) =>
+              left.length === right.length && left.every((value, index) => value === right[index]);
+            const hasExactFields = (value, fields) =>
+              value !== null && typeof value === "object" && !Array.isArray(value) &&
+              arraysEqual(Object.keys(value).sort(), fields);
+            const isSortedIssueArray = (value, {allowEmpty = true, maximum = null} = {}) =>
+              Array.isArray(value) && (allowEmpty || value.length > 0) &&
+              (maximum === null || value.length <= maximum) &&
+              value.every((number, index) =>
+                Number.isInteger(number) && number > 0 &&
+                (index === 0 || value[index - 1] < number)
+              );
+            const canonicalJson = value => {
+              if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
+              if (value !== null && typeof value === "object") {
+                return `{${Object.keys(value).sort().map(key =>
+                  `${JSON.stringify(key)}:${canonicalJson(value[key])}`
+                ).join(",")}}`;
+              }
+              return JSON.stringify(value);
+            };
+            const bodySha256 = value => {
+              const canonicalBody = value.endsWith("\n") ? value.slice(0, -1) : value;
+              return crypto.createHash("sha256").update(canonicalBody, "utf8").digest("hex");
+            };
+            const LEGACY_TERMINAL_LF_CUTOFF = Date.parse("2026-07-21T16:32:11Z");
+            const canonicalUtcInstant = value => {
+              if (
+                typeof value !== "string" ||
+                !/^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$/.test(value) ||
+                value.startsWith("0000-")
+              ) return null;
+              const instant = Date.parse(value);
+              return Number.isFinite(instant) &&
+                new Date(instant).toISOString() === `${value.slice(0, -1)}.000Z`
+                ? instant
+                : null;
+            };
+            const legacyAuthorityEligible = comment => {
+              const created = canonicalUtcInstant(comment.created_at);
+              const updated = canonicalUtcInstant(comment.updated_at);
+              return created !== null && updated !== null &&
+                created <= updated &&
+                created < LEGACY_TERMINAL_LF_CUTOFF && updated < LEGACY_TERMINAL_LF_CUTOFF;
+            };
+            const rawTerminalLfDigest = body =>
+              crypto.createHash("sha256").update(`${body}\n`, "utf8").digest("hex");
+            const matchesStoredBodyDigest = (body, storedDigest, {allowLegacy = false} = {}) => {
+              if (typeof storedDigest !== "string" || !/^[0-9a-f]{64}$/.test(storedDigest)) return false;
+              if (bodySha256(body) === storedDigest) return true;
+              return allowLegacy && !body.endsWith("\n") && !body.includes("\r") &&
+                rawTerminalLfDigest(body) === storedDigest;
+            };
+            const trustedAuthorityReceipts = comments => {
+              const escaped = AUTHORITY_MARKER.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+              const pattern = new RegExp(`${escaped}\\s*\`\`\`json\\s*([\\s\\S]*?)\\s*\`\`\``, "gm");
+              const receipts = [];
+              for (const comment of comments) {
+                if (!TRUSTED_ASSOCIATIONS.has(comment.author_association) || typeof comment.body !== "string") continue;
+                const matches = [...comment.body.matchAll(pattern)];
+                if (matches.length !== 1) continue;
+                try {
+                  const receipt = JSON.parse(matches[0][1]);
+                  if (receipt !== null && typeof receipt === "object" && !Array.isArray(receipt)) {
+                    receipts.push({receipt, allowLegacy: legacyAuthorityEligible(comment)});
+                  }
+                } catch {}
+              }
+              return receipts;
+            };
+            const resolveNeutralizedMergeAuthority = ({comments, issueAuthority, pullRequest, repository}) => {
+              if (!issueAuthority.neutralizedValid) return null;
+              const liveBody = pullRequest.body || "";
+              const valid = trustedAuthorityReceipts(comments).filter(entry => {
+                const {receipt, allowLegacy} = entry;
+                const closing = receipt.closing_issues;
+                const authenticatedSupporting = receipt.authenticated_supporting_issues;
+                const liveSupporting = receipt.live_supporting_issues;
+                return (
+                  hasExactFields(receipt, AUTHORITY_FIELDS) &&
+                  receipt.contract === "verified_issue_set_merge_authority.v1" &&
+                  receipt.repository === repository && receipt.pr_number === pullRequest.number &&
+                  receipt.head_sha === pullRequest.head?.sha &&
+                  typeof receipt.run_id === "string" && receipt.run_id.length > 0 &&
+                  receipt.repair_budget !== null && typeof receipt.repair_budget === "object" &&
+                  !Array.isArray(receipt.repair_budget) &&
+                  receipt.governing_issue === issueAuthority.governingIssue &&
+                  isSortedIssueArray(closing, {allowEmpty: false, maximum: 10}) &&
+                  arraysEqual(closing, issueAuthority.neutralizedClosingIssues) &&
+                  isSortedIssueArray(authenticatedSupporting) &&
+                  isSortedIssueArray(liveSupporting) &&
+                  arraysEqual(liveSupporting, issueAuthority.supportingIssues) &&
+                  authenticatedSupporting.every(number => liveSupporting.includes(number)) &&
+                  closing.every(number =>
+                    number === receipt.governing_issue || authenticatedSupporting.includes(number)
+                  ) &&
+                  typeof receipt.body_sha256 === "string" && /^[0-9a-f]{64}$/.test(receipt.body_sha256) &&
+                  typeof receipt.neutralized_body_sha256 === "string" &&
+                  /^[0-9a-f]{64}$/.test(receipt.neutralized_body_sha256) &&
+                  receipt.body_sha256 !== receipt.neutralized_body_sha256 &&
+                  matchesStoredBodyDigest(
+                    liveBody, receipt.neutralized_body_sha256, {allowLegacy}
+                  )
+                );
+              });
+              if (valid.length === 0 || new Set(valid.map(entry => canonicalJson(entry.receipt))).size !== 1) return null;
+              return valid[valid.length - 1].receipt;
+            };
+            // neutralized-authority-validator:end
+            const issueAuthority = classifyIssueAuthority(body);
+            const hasIssueAuthority = issueAuthority.hasIssueAuthority;
+            if (issueAuthority.undeclaredClosingMentions.length > 0) {
+              const offending = issueAuthority.undeclaredClosingMentions[0];
+              core.setFailed(
+                `PR body closing issue #${offending.issueNumber} on line ${offending.lineNumber}: ${offending.line}. Reword narrative prose to avoid a closing keyword directly adjacent to \`#<id>\`.`
+              );
+              return;
+            }
+            const titleClosureAttempt = classifyIssueAuthority(
+              pullRequest.title || ""
+            ).issueLinkMentions.length > 0;
+            if (titleClosureAttempt) {
+              core.setFailed("Closing keywords are forbidden in the PR title because GitHub may copy the title into a generated merge commit outside the authenticated PR-body closing set.");
+              return;
+            }
+            const commits = await github.paginate(github.rest.pulls.listCommits, {
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: context.payload.pull_request.number,
+              per_page: 100,
+            });
+            if (
+              !Number.isInteger(pullRequest.commits) ||
+              pullRequest.commits < 0 ||
+              commits.length !== pullRequest.commits
+            ) {
+              core.setFailed("PR commit enumeration is incomplete or malformed; fail closed because GitHub caps the pull-request commit list and an unscanned commit could carry closure authority.");
+              return;
+            }
+            const commitClosureAttempt = commits.some((item) => {
+              const message = item && item.commit && item.commit.message
+                ? item.commit.message
+                : "";
+              return classifyIssueAuthority(message).issueLinkMentions.length > 0;
+            });
+            if (commitClosureAttempt) {
+              core.setFailed("Closing keywords belong only in the authenticated PR-body authority contract; commit-message closing references are forbidden because GitHub can apply them outside the persisted closing set.");
+              return;
+            }
+            const builderOpsRouting = resolveBuilderOpsRouting(body, hasIssueAuthority);
+            if (!builderOpsRouting.satisfied) {
               core.setFailed("PR body must include `## BuilderOps Routing` with concrete `Records/projections/receipts:` and `Reason:` lines. Tier 1 docs-authoring/governance-lane PRs may omit the section entirely when nothing was routed (absence = none); an unfilled template section is still rejected.");
               return;
             }
-            if (hasIssueLink) {
+            if (hasIssueAuthority) {
+              if (!issueAuthority.valid && !issueAuthority.neutralizedValid) {
+                core.setFailed("Issue-backed PRs must include exactly one positive `Governing-Issue: #<id>` line and between one and ten unique positive closing issues. During verified merge only, a sorted `Verified-Closing-Issues: #<id>[, #<id>]` line with evidence-only Refs may replace closing keywords so GitHub cannot auto-close mutable body authority. The governing issue may differ from closed supporting issues in an approved multi-issue PR; issue-free lanes must omit both authority surfaces.");
+                return;
+              }
+              if (issueAuthority.neutralizedValid) {
+                const comments = await github.paginate(github.rest.issues.listComments, {
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  issue_number: pullRequest.number,
+                  per_page: 100,
+                });
+                const mergeAuthority = resolveNeutralizedMergeAuthority({
+                  comments,
+                  issueAuthority,
+                  pullRequest,
+                  repository: `${context.repo.owner}/${context.repo.repo}`,
+                });
+                if (mergeAuthority === null) {
+                  core.setFailed("A neutralized PR body is valid only during verified merge and requires one trusted, non-conflicting exact-head verified-merge authority receipt bound to the live body and complete issue set.");
+                  return;
+                }
+              }
               return;
             }
             // Regex handles Direct Repair block in any position:
@@ -166,37 +682,63 @@ jobs:
               "AGENTS.md",
               "CLAUDE.md",
               ".codex/AGENTS.md",
+              ".codex/config.toml",
               ".github/github-governance.yml",
               ".github/pull_request_template.md",
+              ".github/workflows/ci-smoke.yaml",
               ".github/workflows/issue-pr-governance.yml",
               "Makefile",
               "scripts/docs_guard.py",
+              "scripts/docs_guard_logic.py",
               "scripts/install_skills.sh",
               "scripts/agent_workspace_preflight.sh",
               "scripts/agent_workspace_cleanup.sh",
+              "scripts/agent_worktree.py",
               "scripts/git_hygiene.py",
               "scripts/git_hygiene_preflight.py",
               "scripts/git_hygiene_janitor.py",
               "scripts/issue_pickup_claim.sh",
               "scripts/reconcile_project_status.py",
+              "scripts/pr_body_generator.py",
+              "scripts/py312_smoke_test.sh",
+              "scripts/review_before_ci_gate.py",
+              "scripts/workflow_review_risk.py",
+              "scripts/run_with_host_lease.py",
+              "scripts/verify_runtime_chain.sh",
               "scripts/validate_source_anchors.py",
+              "scripts/validate_issue_readiness.py",
+              "scripts/await_pr_checks.sh",
+              "scripts/lint_skills_consistency.py",
+              "companion-ui/design_handoff/README.md",
+              "companion-ui/docs/DESIGN_HANDOFF_GOVERNANCE.md",
+              "companion-ui/prompts/codex/deliver-epic-autonomous-runner.md",
               "tests/ops/test_git_hygiene.py",
+              "tests/ops/test_agent_worktree.py",
               "tests/architecture/test_agent_skill_entrypoints.py",
               "tests/architecture/test_pr_hot_path_governance.py",
+              "tests/governance/test_codex_agents_contract.py",
+              "tests/governance/test_issue_pr_governance.py",
+              "tests/governance/test_known_defects_registry.py",
+              "tests/governance/test_ci_smoke_docs_only_gate.py",
+              "tests/governance/test_resume_work_contract.py",
+              "tests/governance/test_skills_consistency_lint.py",
               "tests/ops/test_project_status_reconcile.py",
+              "tests/ops/test_review_before_ci_gate.py",
+              "tests/ops/test_review_before_ci_workflow_risk.py",
+              "tests/ops/test_host_global_lease.py",
+              "tests/scripts/test_validate_issue_readiness.py",
+              "tests/scripts/test_docs_guard.py",
+              "tests/scripts/test_pr_body_generator.py",
             ]);
             const governanceAllowedPrefixes = [
               "docs/",
               ".github/ISSUE_TEMPLATE/",
               ".codex/skills/",
+              ".codex/agents/",
+              "companion-ui/prompts/claude-design/",
+              "tests/fixtures/issue_readiness/",
+              "tests/fixtures/pr_body_generator/",
             ];
-            const files = await github.paginate(github.rest.pulls.listFiles, {
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              pull_number: context.payload.pull_request.number,
-              per_page: 100,
-            });
-            const changedFiles = files.map(file => file.filename);
             const allowedExact = isGovernanceLane ? governanceAllowedExact : docsAllowedExact;
             const allowedPrefixes = isGovernanceLane ? governanceAllowedPrefixes : docsAllowedPrefixes;
             const disallowed = changedFiles.filter(filename => {

@@ -100,19 +100,20 @@ For environment and port details, see `docs/ENVIRONMENTS.md`.
 
 ## 4. Access Model
 
-**Default: server/LAN bind.**
+**Default: loopback bind.**
 
 | Bind target | When to use | Notes |
 |---|---|---|
-| LAN IP / `0.0.0.0` | Default server access | Trusted-device personal use |
-| Tailscale IP / `0.0.0.0` | Default tailnet access | Preferred for personal remote access |
-| `127.0.0.1` (localhost) | Explicit opt-out | Local-only fallback |
+| `127.0.0.1` (localhost) | Default local access | Local-only personal use |
+| LAN IP / `0.0.0.0` | Explicit opt-in | Trusted-device UAT only |
+| Tailscale IP / `0.0.0.0` | Explicit opt-in | Preferred over open LAN for personal multi-device UAT |
 | Public internet | Not supported now | Requires future auth/TLS/reverse-proxy hardening |
 
 Rules:
 
-- The dev server binds to `0.0.0.0` by default for server use.
-- Loopback-only binding must be an explicit operator choice (e.g., `HOST=127.0.0.1`).
+- Companion UI channel launchers bind to `127.0.0.1` by default.
+- LAN/Tailscale binding must be an explicit operator choice (for channel launchers,
+  `CUI_BIND_LAN=1`; for lower-level manual server starts, `HOST=0.0.0.0`).
 - Companion UI must never be exposed to the public internet without auth/TLS/reverse-proxy hardening.
   That hardening is deferred; it is not part of the dev server scope.
 - Work-computer access is deferred unless already safely reachable through the operator's approved
@@ -140,7 +141,7 @@ As of 2026-05-26 (after PR #1101, PR #1108, PR #1119, the Obsidian renderer/edit
 | Properties/frontmatter renderer | Shipped — `companion_ui/renderer/properties_renderer.py`; read-only YAML display, tag chips, aliases, malformed diagnostics (#1302 / PR #1314). |
 | Note outline navigation | Shipped — `companion_ui/renderer/note_outline.py`; heading navigation, desktop side panel, no rename (#1303 / PR #1316). |
 | Link preview | Shipped — `companion_ui/renderer/link_preview.py`; bounded hover preview, read-only, no write path (#1304 / PR #1325). |
-| CodeMirror 6 source editor (body-edit panel) | Shipped for dev surface — `serve_dev_page.py` body-edit panel replaces the plain textarea with a CodeMirror 6 editor loaded via ESM CDN (`esm.sh`), pre-populated with raw Markdown. Write path unchanged (`POST /api/companion/workspace/body`). No autosave. No production bundling yet (#1329). |
+| CodeMirror 6 source editor (body-edit panel) | Shipped (dev + production profiles) — `serve_dev_page.py` body-edit panel replaces the plain textarea with a CodeMirror 6 editor, pre-populated with raw Markdown. Write path unchanged (`POST /api/companion/workspace/body`). No autosave. **Self-hosted, no runtime CDN**: the editor loads from a vendored, self-contained ESM bundle served same-origin at `/static/vendor/codemirror-6.0.1.mjs` (`companion_ui/workspace/vendor/`, see its `README.md`) via a *dynamic* `import()`, so a failed load can never gate `DOMContentLoaded`; the panel degrades to a plain textarea offline (originally #1329 deferred bundling to `esm.sh`; self-hosted after the CDN-availability trap surfaced in #2884). Mermaid (`esm.sh/mermaid@10.9.1`) is still CDN-loaded but is a non-fatal dynamic import that already degrades to source. Decision (#2897): mermaid remains CDN-loaded — an accepted, documented external dependency; the product assumes internet access (recorded in `docs/DEPENDENCIES.md`). Not self-hosted (~3.5 MB + diagram-type registration risk); revisit only if fully-offline operation becomes a requirement. |
 | CodeMirror 6 adapter spike | Spike only — `companion_ui/spikes/codemirror_adapter.py`; adapter contract proven, raw-text round-trip across all Obsidian fixtures (#1305 / PR #1326). Decision: defer full production adoption until npm/browser frontend module exists. |
 | Milkdown / MDXEditor rich-editor spikes | Spike only — test-only adapters in `tests/companion_ui/rich_editor_spike_adapters.py` (#1306 / PR #1327). Decision: defer both until real browser runtime round-trip is proven. |
 | Canvas Core models and session API | Shipped — `companion_ui/canvas_core/`, `app/api/routes/canvas.py` behind `CANVAS_ENABLED` |

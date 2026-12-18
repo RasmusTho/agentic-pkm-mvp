@@ -5,8 +5,8 @@ Owner: BuilderOps governance
 Temporal class: operational
 Review cadence: event-driven
 Source of truth: app/builderops, app/cli/builderops.py, ADR-0010, BuilderOps object model
-Last reviewed: 2026-06-01
-Last verified against: issues #1501/#1502/#1507/#1508
+Last reviewed: 2026-07-27
+Last verified against: issues #1501/#1502/#1507/#1508/#3686; store-posture and receipt-bootstrap mechanics verified against app/builderops/config.py, app/builderops/cutover_evidence.py, and app/builderops/cli.py at c25f86949
 
 # BuilderOps Vault Store and CLI
 
@@ -33,6 +33,15 @@ identity. It validates supported `object_type` values and required fields before
 
 The #1502 safety layer is intentionally local and minimal. It does not provide distributed locking
 across machines, but it does serialize local SQLite writes and gives agents explicit failure modes.
+
+### Repository-qualified learning provenance
+
+`LearningSignal` creation is usable from every governed repository. When a signal cites a GitHub
+issue or repo-local upstream artifact, its `source_refs` must preserve the producing repository:
+`github_issue:<owner/repo>#<issue>` and `repo_doc:<owner/repo>:<path>`. These are provenance
+identities, not a cross-repository lifecycle command or a transfer of GitHub/repo authority. The
+same BuilderOps store may retain the signal; the originating repository remains the authority for
+its Issue, PR, and docs.
 
 ### Agent identity
 
@@ -72,21 +81,325 @@ or transitioned.
 Default state path:
 
 ```text
-runtime/builderops/builderops.sqlite3
+~/.local/state/builderops/builderops.sqlite3
 ```
+
+The default expands to an absolute, host-stable path in the current user's home directory. It is
+independent of the process working directory, so agents launched from separate checkouts or
+worktrees on the same host share one SQLite database and one lease table. The store remains
+single-host; this default does not add cross-host coordination.
 
 Override mechanisms:
 
 - `BUILDEROPS_STATE_DIR` sets the BuilderOps state directory. The default database name remains
   `builderops.sqlite3`.
-- `BUILDEROPS_DB_PATH` sets the exact SQLite database path.
-- CLI commands also accept `--db-path` for explicit one-command override, which is the preferred
-  test path.
+- `BUILDEROPS_DB_PATH` sets the exact SQLite database path. When both are set, `BUILDEROPS_DB_PATH`
+  selects the database and `BUILDEROPS_STATE_DIR` only sets the state directory; the state directory
+  does not redirect an explicit database path.
+- CLI commands generally accept `--db-path` for an explicit one-command override, which is the
+  preferred test path. The `cutover-evidence generate` producer is the exception: it rejects this
+  override because it can produce evidence only for the implicit host-stable store.
 - API/tool callers may set `builderops_db_path` through tool settings or `BUILDEROPS_DB_PATH`
   through the environment; see `docs/builderops/BUILDEROPS_VAULT_BOUNDARY.md`.
 
-The default path is repo-local runtime state and is ignored by Git via `runtime/builderops/`. It is
-not `$CODEX_HOME`, not local hidden memory, not repo authority, and not a reviewed docs surface.
+The default path is machine-local operating-plane state outside repository checkouts. It is not
+`$CODEX_HOME`, not runtime/user memory, not repo authority, and not a reviewed docs surface.
+Existing legacy stores under `<checkout>/runtime/builderops/` are not migrated, merged, deleted, or
+silently treated as the consolidated store by this code change. Absence of a legacy store in the
+current repository is not evidence that other participating repositories have no legacy state.
+With neither store override set, path loading therefore fails before opening or initializing the
+host-stable database unless the operator has installed the supported producer-generated receipt.
+The receipt is created (without running live cutover) with:
+
+```text
+python -m app.builderops builderops cutover-evidence generate \
+  --participants-file participants.json --reconciliation-file reconciliation.json \
+  --actor <operator> --json
+```
+
+The ordered participant/repository/root list is the explicit inventory boundary. The producer
+recursively discovers every legacy store beneath those roots, binds its identity and disposition,
+the actual host and numeric user, one reconciliation epoch, and a reconciled target. When that
+inventory is empty, the producer may initialize and bind a zero-record host-stable target; when it
+is non-empty, the target must already be initialized and non-empty.
+Because this producer governs the implicit host-stable store, the group-level CLI `--db-path`
+override is rejected before inspection or mutation.
+The producer also applies the shared vault-confinement guard to the implicit target path before
+legacy-store inventory, target inspection, marker stamping, or receipt creation. A target beneath
+`BUILDEROPS_VAULT_ROOT` therefore fails without mutating the database or receipt location.
+Implicit path loading applies that same guard before reading the receipt or opening the target, so
+a previously valid target later confined beneath the vault is rejected without inspection.
+The validator recomputes those bindings before SQLite initialization; copied, stale, incomplete,
+post-epoch-mutated, or empty-target receipts fail closed.
+The payload schema is `builderops.host-store-cutover.v2`; the `host-store-cutover-v1.json`
+filename is intentionally retained as the compatibility location for the prior marker.
+
+```text
+~/.local/state/builderops/host-store-cutover-v1.json
+```
+
+```json
+{
+  "schema_version": "builderops.host-store-cutover.v2",
+  "scope": "same-user-same-host",
+  "host_id": "actual local hostname",
+  "user_id": "actual local numeric uid",
+  "participants": [{"repository": "owner/repo-a", "root": "/absolute/repo-a"}],
+  "reconciliation_epoch": "7afaf9af-b94f-4b5e-8242-c3cb45fc70fb",
+  "actor": "operator identity",
+  "reconciled_at": "2026-07-15T00:00:00Z",
+  "legacy_store_inventory": [],
+  "reconciliation": [],
+  "target_store": {"path": "/absolute/state/builderops.sqlite3", "record_count": 1}
+}
+```
+
+After the operator has stopped BuilderOps writers and reconciled every discovered legacy store, the
+producer recursively inventories the ordered `participants` roots without following symlinks,
+verifies the supplied reconciliation report against that inventory and the existing non-empty
+target, stamps the target, and creates the owner-only `0600`, non-symlink receipt. A report path
+outside the discovered inventory is rejected before its records are opened. Each participant
+contains its repository identity and one unique, resolved absolute root. Receipt validation accepts
+a current working directory equal to or descended from exactly one declared root; an unrelated or
+ambiguously nested participant location fails closed.
+
+The deterministic `reconciliation_epoch` is derived from the actual host and numeric user, ordered
+participants, complete legacy-store inventory, reconciliation report, and target identity. The
+receipt binds the inventory and report with `inventory_sha256` and `reconciliation_sha256`, binds
+the target path and identity, and carries a whole-receipt digest. The target marker binds that same
+identity and epoch to an evidence digest of the receipt. Validation recomputes these bindings and
+the inventory before the implicit database can be initialized; a future cutoff, post-cutoff legacy
+write, copied host/user identity, incomplete report, changed target marker, invalid ownership or
+mode, or malformed field fails closed. Error text remains privacy-safe; host paths and contents are
+not printed.
+
+Non-blank `BUILDEROPS_DB_PATH` and `BUILDEROPS_STATE_DIR` values bypass the receipt gate during
+normal store selection, as does CLI `--db-path` for commands that support it. Blank environment
+values are treated as absent and therefore follow the receipt-gated implicit host-store path. The
+`cutover-evidence generate` command rejects CLI `--db-path` before inspection or mutation. These
+overrides remain the operator path for pinning the current store before cutover and selecting the
+reconciled store during cutover. The producer is evidence-only: it does not stop writers, migrate
+or reconcile records, or perform the live cutover.
+
+Default home-directory resolution is lazy. An absolute explicit DB/state/CLI override therefore
+continues to work in hostless automation where no user home can be resolved.
+
+### Choosing a store posture for a host
+
+The receipt route and the explicit override are not interchangeable defaults. `validate_receipt`
+re-derives its bindings on every implicit store load, so the receipt posture only holds on a host
+where those bindings are stable:
+
+- the current working directory must sit inside exactly one declared participant root;
+- `_participants` resolves each declared root with `strict=True`, so a root that no longer exists
+  fails the gate closed;
+- the legacy-store inventory beneath the declared roots is re-walked and compared on each load, and
+  any legacy-store write after the reconciliation epoch is rejected.
+
+Prefer the receipt when the host's BuilderOps working directories all live under a small set of
+long-lived roots that can be declared once, and the legacy stores beneath those roots are frozen.
+Implicit selection is then self-verifying, with no environment state to lose.
+
+Prefer the explicit override (`BUILDEROPS_STATE_DIR`, or `BUILDEROPS_DB_PATH`) when any of the
+following holds on the host:
+
+- BuilderOps commands run from worktrees under several unrelated parent directories — for example
+  `<repo>/.claude/worktrees/`, `~/.codex/worktrees/`, and `~/code/pkm-worktrees/`. Every parent has
+  to be declared, and adding a new worktree parent silently re-breaks the gate until the receipt is
+  regenerated.
+- Those parent directories are created and reaped routinely. A reaped root fails strict resolution
+  and takes store selection down with it.
+- The recursive legacy-store discovery walk over the declared roots is expensive enough that paying
+  it on every store load is unattractive.
+
+Set the override where every shell inherits it (for example `~/.zshenv`), so interactive shells,
+agent tool shells, and CLI sessions resolve the same store regardless of which checkout or worktree
+they start from. The value must be absolute (`~` expansion is applied, but a relative value is not
+resolved against any stable base): a relative `BUILDEROPS_STATE_DIR` or `BUILDEROPS_DB_PATH` is
+interpreted against each process working directory and silently produces a separate database per
+worktree, which is the exact failure this posture exists to prevent. Record the choice in a
+host-local operator note; that note is host state, not repo authority. Worked example: the primary
+development laptop was consolidated onto the explicit `BUILDEROPS_STATE_DIR` posture on 2026-07-27,
+with the reasoning kept host-locally in `~/.local/state/builderops/HOST_POSTURE.md` on that machine.
+
+Either posture yields the same host-stable store. The override does not weaken the SQLite
+separation check or the vault-confinement guard; it only bypasses the receipt gate during store
+selection.
+
+### Bootstrapping the receipt on a host with no host-stable store
+
+`cutover-evidence generate` has one narrow fresh-host bootstrap: when the declared participant roots
+contain no legacy stores, it initializes the implicit target and binds its zero-record state in the
+receipt. `build_receipt` otherwise inspects the implicit target and fails closed with `target store
+is empty` unless the database already exists, is an initialized BuilderOps database, and holds at
+least one record. The producer always resolves the target from the default state directory:
+`BUILDEROPS_STATE_DIR` does not redirect it, and the CLI rejects `--db-path` before inspection.
+
+With an empty legacy inventory, the receipt route can bootstrap a fresh host without an override:
+
+```bash
+# 1. Run from a working directory inside exactly one declared participant root, then generate.
+python -m app.builderops builderops cutover-evidence generate \
+  --participants-file participants.json --reconciliation-file reconciliation.json \
+  --actor <operator> --json
+
+# 2. Confirm that implicit selection now passes.
+scripts/builderops_cli.sh builderops list --json
+```
+
+If any legacy store is discovered, this bootstrap does not apply: stop BuilderOps writers,
+reconcile every discovered store into an already-existing non-empty target, and then generate the
+receipt. An absent, zero-byte, uninitialized, or zero-record target still fails closed in that path.
+The receipt remains worthwhile only when the bindings in `Choosing a store posture for a host` hold.
+
+### Shared artifact vault and advisory claim signals
+
+`BUILDEROPS_VAULT_ROOT` may point to the dedicated Yggdrasil BuilderOps vault. It is a shared
+Markdown artifact root, not a database or lock service. `builderops vault init` creates
+`agent-delivery/<status>/` directories plus `.builderops/claims/` for TTL-based advisory signals.
+It never creates SQLite files or provider credentials there.
+
+### Builder Thread artifact exchange
+
+State: Retired by the owner-contract amendment governed by #5128. There is no
+supported Builder Thread runtime, HTTP endpoint, client, inbox projection, or
+producer-facing skill.
+
+Use the surface that already owns the material: GitHub Issues and PR comments
+for delivery questions and review discussion, repository docs for normative
+content, and typed BuilderOps records for builder-operational material. Those
+surfaces retain their existing attribution, notification, retention, and
+authority rules; retirement creates no replacement exchange.
+
+Any retained Builder Thread v1 artifacts are inert historical data. This
+retirement does not read, inspect, parse, migrate, repair, project, log, archive,
+or delete their content, and it establishes no filesystem fallback or startup
+path. A future capability would require its own separately accepted authority
+and contract; historical audit or recovery documents cannot reactivate this one.
+
+`builderops vault init` creates `.builderops/claims/` in the shared vault for TTL-based advisory
+claim signals. Multiple agents may write claims for the same ticket. These files improve queue
+visibility and stale-recovery, but are explicitly not distributed locks: iCloud gives no global
+atomic/exclusive guarantee and a live claim must never be interpreted as exclusive ownership.
+SQLite (`BUILDEROPS_DB_PATH`) remains machine-local and fails closed if configured under the shared
+vault. Provider credentials must remain machine-local; these vault commands neither accept nor
+write provider credentials.
+
+The SQLite separation check is a store-level invariant. CLI configuration, explicit API/MCP
+`BuilderOpsBoundary` paths, completeness-report inspection, and direct `SqliteBuilderOpsStore`
+construction all reach the same guard before SQLite can open or create a file. Completeness-report
+inspection opens existing databases in SQLite read-only mode so a discovery/open race cannot create
+a replacement file. The guard checks both lexical and resolved containment, so a database symlink
+located in the shared vault cannot redirect a store open to an outside target.
+
+`builderops vault validate` additionally scans the vault for a SQLite database that is already
+there. That scan is the only part of these commands whose cost grows with vault size, and on a
+synchronized vault it deliberately avoids downloading evicted files it can prove are not database
+images; `--progress` reports what it is doing. See the operator-check block under
+`Model-inquiry artifact records` below for the command, the flag, and the measured cost.
+
+### Model-inquiry artifact records
+
+Pre-ticket model inquiries are durable file-first records under
+`$BUILDEROPS_VAULT_ROOT/model-inquiries/<inquiry_id>/`. Their immutable question, ordered turns,
+optional synthesis/readiness artifacts, and canonical `BuilderOpsReceipt` files are shared artifacts,
+not SQLite rows. A manifest written after the question and start receipt is the inquiry commit
+marker. Trace reads fail closed on missing receipts, invalid hashes, dangling input references,
+foreign inquiry IDs, or symlinked artifact paths.
+
+Inquiry writes serialize to a same-directory temporary file and install the final pathname with a
+no-overwrite link. Equal retries reconcile to the existing value; a different payload for an
+already committed path is a conflict. Local SQLite remains the mutable machine-local operational
+index and is neither created nor treated as durable inquiry authority in the shared vault.
+Turn filenames reserve their numeric sequence slot atomically on one filesystem, and turn-ID
+reservation files independently reserve the logical identity. Canonical artifact hashes bind
+content plus provenance and causal edges, while manifests and terminal receipts bind the relevant
+artifact hash. Reservation publication, turn publication, and conflict cleanup are serialized per
+inquiry across threads and processes on one host using an OS advisory file lock. Orphaned
+reservations remain visible as an incomplete trace and can be reconciled by an exact retry.
+
+The configured filesystem must support same-directory hard links, file `fsync`, and directory
+`fsync`. Inquiry creation and each immutable write enforce those operations and fail closed when
+the filesystem rejects them. A post-link directory-sync failure is reported as incomplete; an
+equal retry reconciles the installed payload and retries the directory sync. Newly created
+directory entries are synced through their parent chain before start returns.
+
+This does not promote iCloud advisory claims into distributed locks: independently synchronized
+devices can still race, and any resulting conflicting graph fails trace validation rather than
+being silently accepted.
+
+BMI-03 provider turns add adapter request ID, nullable provider-returned request ID,
+adapter/provider/model identity, canonical context/request/input/output hashes, phase, round, and
+stance to the immutable turn record. Valid output is committed before a successor request. Refusal,
+malformed output, unavailable adapters, provider errors, persistence failures, exhausted rounds,
+and consensus are recorded as canonical BuilderOps receipts.
+
+Role-to-adapter configuration and credentials remain machine-local. Shared inquiry files never
+store HTTP credentials, bearer headers, command argv, environment dumps, or raw stderr. The runner
+does not use Product/Runtime provider fallback: an unconfigured Fable role records
+`provider_unavailable`. Host-local inquiry-runner flock prevents duplicate provider execution by
+concurrent local CLI/API workers; cross-device iCloud coordination remains advisory and any
+conflicting synchronized graph fails closed.
+
+Treat the shared tree as untrusted file input. Queue operations fail closed on a symlinked vault
+root, any existing symlinked ancestor in the configured root path, pre-existing symlinked
+queue/claim ancestors, and ticket, claim, or SQLite-candidate leaves rather than following
+them outside the vault. This is a static-entry confinement guarantee, not protection from a
+malicious same-host process swapping filesystem entries between system calls. Queue tickets require
+unique YAML mapping keys plus valid `id` and normalized `status` fields; optional dispatcher
+`column` must agree with status. Advisory claims require filename-safe ticket IDs, non-empty agents,
+timezone-aware timestamps, and an increasing claim interval. Blank agent identities are rejected
+before write. Claim filenames remain non-authoritative: release matches the validated payload's
+ticket and agent, never the filename prefix. BMI-01 does not impose a maximum TTL or future-clock-skew limit because these
+files never grant exclusive ownership.
+
+Use the following operator checks before using a shared vault:
+
+```bash
+scripts/builderops_cli.sh builderops vault paths --json
+scripts/builderops_cli.sh builderops vault init "$BUILDEROPS_VAULT_ROOT" --json
+scripts/builderops_cli.sh builderops vault validate "$BUILDEROPS_VAULT_ROOT" --json
+```
+
+`vault paths` is pure path arithmetic and returns instantly. `vault validate` walks the whole vault
+to enforce the SQLite confinement invariant, so its cost scales with vault size — add `--progress`
+to get a stderr heartbeat and a final `scanned N files, opened M, skipped K non-local` line, which
+is how you tell a slow synchronized vault from a hung command. The JSON payload carries the same
+counts under `sqlite_scan`. On a synchronized (iCloud) vault the scan deliberately does not
+materialize evicted files whose size cannot be a SQLite database image; see
+`docs/BUILDEROPS_MODEL_INQUIRY/EXTERNAL_BUILDEROPS_VAULT_CONFIGURATION.md :: SQLite Confinement
+Invariant` for why that cannot hide a real database. Measured on the ~900-file shared vault
+2026-07-28: 0.13 s scan, versus ~1.4 s of extra network wait for every evicted file the previous
+scan downloaded.
+
+The resulting `agent-delivery/` tree holds BMI-01 ticket Markdown for a human to read. It is never
+an automation API or a source of authoritative lease state.
+
+It is **not** the dispatcher Signboard board. The visual Signboard at `/signboard` is served directly
+from the dispatcher SQLite store and reads no Markdown at all (#4401). The legacy
+`export-signboard` command still writes a separate, regenerable Markdown board whose cards carry
+`generated_by: dispatcher.signboard` and a different frontmatter schema from these vault tickets.
+Do not point `SIGNBOARD_ROOT` at this vault's `agent-delivery/`, and do not migrate cards between
+the two trees — see `docs/AGENT_ISSUE_DISPATCHER.md :: The projection root is not the shared
+BuilderOps vault's agent-delivery/`.
+
+Projection regeneration reads from the selected store path using the same mechanisms. Automation
+worktrees that regenerate checked-in projection views should set the intended store explicitly with
+`BUILDEROPS_DB_PATH`, `BUILDEROPS_STATE_DIR`, or `--db-path`; otherwise the guard in the projection
+generator may fail loud before overwriting existing generated projections with records from an empty
+or incomplete worktree-local store.
+
+**Store durability and regen diff expectations:** The default store at
+`~/.local/state/builderops/builderops.sqlite3` is machine-local and mutable. It is not shared across
+devices and is not reproducible over time. Unlike the former worktree-local default, worktree
+pruning does not remove it. Checked-in projections under
+`docs/generated/builderops/` are non-authoritative views over this ephemeral store; records that
+appear in a checked-in projection may be absent in the current local store after any store rotation,
+device change, or worktree lifecycle event. A regen diff — records appearing or disappearing between
+runs — is expected, not data loss. Only promotion through a real authority path (GitHub Issue, PR,
+ADR, or owner doc) makes BuilderOps material durable; a projection record alone carries no
+durability guarantee. See `docs/builderops/BUILDEROPS_VAULT_PROJECTIONS.md ::
+Non-Authoritative and Non-Reproducible` for the full consequences.
 
 ## CLI
 
@@ -177,6 +490,22 @@ python -m app.cli builderops read awl_example
 
 Each command accepts `--json` for machine-readable output. References may be supplied as JSON
 objects or as shorthand `ref_type:ref`.
+
+### Startup readiness wrapper
+
+Automation worktrees and dev/prod full-stack startup should use the supported wrapper instead of
+assuming a bare `python` binary exists on `PATH`:
+
+```bash
+scripts/builderops_cli.sh builderops list --json
+```
+
+`scripts/start_builderops_services.sh` uses this wrapper during `make dev-start-full` and
+`make prod-start-full` to verify that the BuilderOps store can initialize/list records and that the
+database path resolves predictably.
+Failure to reach GitHub during the same bootstrap is recorded as degraded startup state, but the
+BuilderOps store readiness check itself goes through the wrapper/API boundary rather than importing
+store internals or relying on host Python.
 
 ## Authority Boundary
 

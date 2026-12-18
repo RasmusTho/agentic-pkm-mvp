@@ -3,6 +3,10 @@ State: Development reference. Not an auto-loaded instruction file.
 
 These patches were captured as an intermediate migration artifact because the available GitHub connector in the earlier run could create new files but did not expose a direct update path for existing files. They are no longer the primary source of truth now that the owner-doc migration has been applied.
 
+Do not execute the embedded workflow wording. In particular, its Project-as-state-machine language
+predates the current contract: GitHub Issue/PR/label/CI truth is authoritative and Project Status is
+an optional legacy projection.
+
 ## Patch 1 — `docs/ARCHITECTURE.md`
 
 Append:
@@ -139,7 +143,9 @@ Builder-agent rules:
 - Only pick work from a GitHub Issue labeled `agent:ready`.
 - Read the full Issue before editing.
 - Treat `Context`, `Scope`, `Constraints`, `Acceptance Criteria`, and `Out of Scope` as binding.
-- Link the PR back to the governing Issue using `Fixes #<id>`, `Closes #<id>`, or `Resolves #<id>`.
+- Link an issue-backed PR with exactly one `Governing-Issue: #<id>` line plus at least one closing
+  keyword for fully delivered work; the normal single-Issue case uses the same identity for both,
+  while an approved multi-Issue parent may remain open.
 - Do not treat chat-only requests as canonical implementation tasks when an Issue is expected.
 - Do not expand scope beyond the Issue without updating the task contract first.
 ```

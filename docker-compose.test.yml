@@ -1,4 +1,16 @@
 services:
+  instance-state-init:
+    volumes:
+      - "runtime-tmp:/app/tmp-test"
+    environment:
+      DESIGN_HANDOFF_APP_LOCAL_SETTINGS: ${DESIGN_HANDOFF_APP_LOCAL_SETTINGS:-/app/tmp-test/agentic-pkm/app-local.md}
+
+  migrate:
+    environment:
+      DATABASE_URL: postgresql+psycopg://app:app@db:5432/app_test
+      DB_DSN: postgresql+psycopg://app:app@db:5432/app_test
+      LLM_PROVIDER: mock
+
   db:
     environment:
       POSTGRES_DB: app_test
@@ -12,11 +24,25 @@ services:
   api:
     ports: !override
       - "18002:8000"
+    # #2991: test channel writes heartbeat/state/outbox artifacts under
+    # /app/tmp-test instead of the base /app/tmp default. Mount the SAME
+    # per-project named runtime-tmp volume at that path so api/worker/watcher
+    # share the test-channel runtime surface too — otherwise the #2991
+    # cross-container-visibility fix would not extend to the test channel.
+    volumes:
+      - "runtime-tmp:/app/tmp-test"
     environment:
-      API_HEALTHCHECK_URL: http://host.docker.internal:18002/healthz
+      DESIGN_HANDOFF_APP_LOCAL_SETTINGS: ${DESIGN_HANDOFF_APP_LOCAL_SETTINGS:-/app/tmp-test/agentic-pkm/app-local.md}
+      API_HEALTHCHECK_URL: http://host.docker.internal:18002/readyz
       PKM_ENVIRONMENT: test
       DATABASE_URL: postgresql+psycopg://app:app@db:5432/app_test
       DB_DSN: postgresql+psycopg://app:app@db:5432/app_test
+      LLM_PROVIDER: mock
+      # Keep the universal TEST overlay fail-closed when no vault overlay is
+      # selected. The explicit legacy-vault overlay comes later and restores
+      # the operator-selected /app/vault watcher binding.
+      WATCHER_ENABLE: "0"
+      WATCHER_VAULT_PATH: ""
       WATCHER_STATE_DIR: tmp-test
       WATCHER_STOP_FILE: /app/tmp-test/WATCHER_STOP
       INDEX_OUTBOX_PATH: /app/tmp-test/index-outbox.jsonl
@@ -28,10 +54,16 @@ services:
       VAULT_DESK_DIR_REL: "🛠️ Workbench"
 
   worker:
+    volumes:
+      - "runtime-tmp:/app/tmp-test"
     environment:
+      DESIGN_HANDOFF_APP_LOCAL_SETTINGS: ${DESIGN_HANDOFF_APP_LOCAL_SETTINGS:-/app/tmp-test/agentic-pkm/app-local.md}
       PKM_ENVIRONMENT: test
       DATABASE_URL: postgresql+psycopg://app:app@db:5432/app_test
       DB_DSN: postgresql+psycopg://app:app@db:5432/app_test
+      LLM_PROVIDER: mock
+      WATCHER_ENABLE: "0"
+      WATCHER_VAULT_PATH: ""
       WATCHER_STATE_DIR: tmp-test
       WATCHER_STOP_FILE: /app/tmp-test/WATCHER_STOP
       INDEX_OUTBOX_PATH: /app/tmp-test/index-outbox.jsonl
@@ -43,10 +75,16 @@ services:
       VAULT_DESK_DIR_REL: "🛠️ Workbench"
 
   watcher:
+    volumes:
+      - "runtime-tmp:/app/tmp-test"
     environment:
+      DESIGN_HANDOFF_APP_LOCAL_SETTINGS: ${DESIGN_HANDOFF_APP_LOCAL_SETTINGS:-/app/tmp-test/agentic-pkm/app-local.md}
       PKM_ENVIRONMENT: test
       DATABASE_URL: postgresql+psycopg://app:app@db:5432/app_test
       DB_DSN: postgresql+psycopg://app:app@db:5432/app_test
+      LLM_PROVIDER: mock
+      WATCHER_ENABLE: "0"
+      WATCHER_VAULT_PATH: ""
       WATCHER_STATE_DIR: tmp-test
       WATCHER_STOP_FILE: /app/tmp-test/WATCHER_STOP
       INDEX_OUTBOX_PATH: /app/tmp-test/index-outbox.jsonl
@@ -56,3 +94,27 @@ services:
       VAULT_SYSTEM_DIR_REL: "⚙️ System"
       VAULT_INBOX_DIR_REL: "📥 Inbox"
       VAULT_DESK_DIR_REL: "🛠️ Workbench"
+
+  heimdal-capture-watch:
+    volumes:
+      - "runtime-tmp:/app/tmp-test"
+    environment:
+      DESIGN_HANDOFF_APP_LOCAL_SETTINGS: ${DESIGN_HANDOFF_APP_LOCAL_SETTINGS:-/app/tmp-test/agentic-pkm/app-local.md}
+      PKM_ENVIRONMENT: test
+      DATABASE_URL: postgresql+psycopg://app:app@db:5432/app_test
+      DB_DSN: postgresql+psycopg://app:app@db:5432/app_test
+      LLM_PROVIDER: mock
+      # HEIMDAL_CAPTURE_WATCH_DIR is deliberately NOT set here (#4362):
+      # CAPTURE_GOVERNED_KEYS (tests/deploy/test_base_runtime_env_compose.py)
+      # must ride the env_file chain, not `environment:` (which would shadow
+      # it with CLI interpolation, #3885). The test-scoped default lives in
+      # scripts/export_runtime_env.sh's test-channel branch instead.
+
+  companion-ui:
+    ports: !override
+      - "${COMPANION_UI_BIND_HOST:-127.0.0.1}:8112:8112"
+    environment:
+      PKM_ENVIRONMENT: test
+      PORT: 8112
+      COMPANION_API_BASE_URL: http://api:8000
+      COMPANION_UI_SERVE_MODULE: companion_ui.workspace.serve_dev_page

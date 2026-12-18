@@ -23,7 +23,8 @@ Implements the `orienting` treatments per re-entry shape on the existing orienta
 - **Long mist** adds the **delta strip** (`data-region="delta-strip"`, from `notable_changes`) and the right-margin **whisper column** (suppressed in narrow mode, collapsing into the card).
 - **Soft mist** renders **no card**: residual ambient cues only — caret-echo cue at the leave point plus a single peripheral "where you stopped" line, per spec §Resolved Q5.
 - **Thread fade (90s–15m)** renders no card and no peripheral line: the conversation/rail pane fades a fraction and the trajectory stays implicit, per the `CONTINUITY_AND_DECAY.md` ladder row normalized in the spec's state-enum table.
-- **Cold / first contact**: no overlay; the existing calm empty/cold copy with Browse-the-vault and System-map affordances.
+- **Cold (>7d)**: no overlay; the existing calm empty/cold copy with Browse-the-vault and System-map affordances. The leave-point cursor TTL is hard-capped at 7d (ADR-0008); re-entry beyond this window is always cold. The runtime resolver constant `_GAP_COLD_THRESHOLD` in `companion-ui/companion-app/companion_ui/workspace/entry_state.py:75` was reconciled to 7d by #2513 (closed); 8-14d vault-bound gaps now resolve to `cold_start`, not `long_mist`/`orienting`.
+- **First contact (no vault bound)**: resolves to the `no_vault` entry state and presents the guided vault picker (`SYSTEM_ENTRY_POINT_SPEC.md §First-contact / no-vault-bound picker`). This is a `no_vault` render, not a `cold_start` render.
 - **Degraded banner** (amber, names the missing source from `meta.degraded_reasons`); **stale leave point** renders the card with a qualified, guard-held resume affordance per `BLOCKED_AND_STALE_STATE_SPEC.md`.
 - **Residual ambient layer** after resume: caret echo at the stop point and marginalia dots persist into `shell_active`; dismissal never erases unresolved tension.
 - Display budget: default 3 visible items per collection; counts not enumerations; deliberate expansion never exceeds server caps (8/8/5).
@@ -68,8 +69,8 @@ Re-entry is the product's core anti-dashboard claim. A re-entry that enumerates,
 
 ## How to Verify (Pre-Merge)
 
-- `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 pytest -q tests/companion_ui/test_reentry_orientation_treatment.py`
-- `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 pytest -q tests/companion_ui/test_reentry_orientation_surface.py tests/companion_ui/test_entry_state_machine.py`
+- `pytest -q tests/companion_ui/test_reentry_orientation_treatment.py`
+- `pytest -q tests/companion_ui/test_reentry_orientation_surface.py tests/companion_ui/test_entry_state_machine.py`
 - `ruff check app tests`
 
 ## Out of Scope

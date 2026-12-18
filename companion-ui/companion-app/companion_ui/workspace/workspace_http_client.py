@@ -55,6 +55,23 @@ class WorkspaceClientNetworkError(WorkspaceClientError):
     """Network-level failure (connection refused, timeout, DNS, etc.)."""
 
 
+def _transport_error_message(exc: httpx.RequestError) -> str:
+    """Return transport text that the shared unreachable classifier can use.
+
+    Some ``httpx`` transport exceptions (notably ``ReadTimeout(\"\")`` and
+    ``ConnectTimeout(\"\")``) stringify to an empty string.  The workspace
+    posture classifier intentionally treats empty values as unclassified, so
+    retain a canonical transport marker at this boundary rather than letting a
+    real runtime outage fall through to the generic error state.
+    """
+    message = str(exc).strip()
+    if message:
+        return message
+    if isinstance(exc, httpx.TimeoutException):
+        return "timed out"
+    return "network error"
+
+
 # ---------------------------------------------------------------------------
 # Live HTTP client
 # ---------------------------------------------------------------------------
@@ -79,24 +96,114 @@ class WorkspaceHttpClient:
         self._base_url = base_url.rstrip("/")
         self._timeout = timeout
 
-    def get(self, url: str, *, params: dict[str, Any]) -> dict[str, Any]:
-        """GET request to the runtime API. Raises WorkspaceClientError on failure."""
+    def get(
+        self,
+        url: str,
+        *,
+        params: dict[str, Any],
+        headers: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        """GET request to the runtime API. Raises WorkspaceClientError on failure.
+
+        ``headers`` lets the page-server proxy forward the originating client's
+        auth context (X-Forwarded-For / X-API-Key) for auth-gated GET routes so
+        the runtime authenticates the real client rather than the loopback proxy.
+        """
         full_url = self._base_url + url
+        # Only pass `headers` to httpx when forwarding is actually requested, so
+        # the common no-auth GET path calls httpx.get exactly as before (keeping
+        # existing httpx.get mocks/side-effects that don't accept a headers kwarg
+        # working) and only the auth-forwarded proxy route adds it.
+        get_kwargs: dict[str, Any] = {"params": params, "timeout": self._timeout}
+        if headers:
+            get_kwargs["headers"] = headers
         try:
-            resp = httpx.get(full_url, params=params, timeout=self._timeout)
+            resp = httpx.get(full_url, **get_kwargs)
         except httpx.RequestError as exc:
-            raise WorkspaceClientNetworkError(str(exc)) from exc
+            raise WorkspaceClientNetworkError(_transport_error_message(exc)) from exc
         if resp.status_code >= 400:
             raise WorkspaceClientHTTPError(resp.status_code, resp.text)
         return resp.json()
 
-    def post(self, url: str, *, json: dict[str, Any]) -> dict[str, Any]:
-        """POST request to the runtime API. Raises WorkspaceClientError on failure."""
+    def get_with_status(
+        self,
+        url: str,
+        *,
+        params: dict[str, Any],
+    ) -> tuple[int, Any]:
+        """GET JSON without forwarding caller headers, retaining upstream status.
+
+        The production devUI gateway uses this narrow request shape so it can
+        construct a fresh server-side request from only its configured API
+        origin, an exact allowlisted path, and validated query parameters.  A
+        separate method keeps that no-header contract explicit and lets the
+        gateway preserve successful upstream status codes as well as JSON.
+        """
+
         full_url = self._base_url + url
         try:
-            resp = httpx.post(full_url, json=json, timeout=self._timeout)
+            resp = httpx.get(full_url, params=params, timeout=self._timeout)
         except httpx.RequestError as exc:
-            raise WorkspaceClientNetworkError(str(exc)) from exc
+            raise WorkspaceClientNetworkError(_transport_error_message(exc)) from exc
+        try:
+            payload = resp.json()
+        except ValueError as exc:
+            raise WorkspaceClientNetworkError("runtime response was not JSON") from exc
+        return resp.status_code, payload
+
+    def post(
+        self,
+        url: str,
+        *,
+        json: dict[str, Any],
+        headers: dict[str, str] | None = None,
+        timeout: float | None = None,
+    ) -> dict[str, Any]:
+        """POST request to the runtime API. Raises WorkspaceClientError on failure.
+
+        ``timeout`` lets a caller override the client's default timeout for a
+        single request (e.g. a long-running operator route) without changing
+        the timeout used by every other POST route on this client (#2993).
+        """
+        full_url = self._base_url + url
+        try:
+            request_kwargs: dict[str, Any] = {
+                "json": json,
+                "timeout": timeout if timeout is not None else self._timeout,
+            }
+            if headers is not None:
+                request_kwargs["headers"] = headers
+            resp = httpx.post(full_url, **request_kwargs)
+        except httpx.RequestError as exc:
+            raise WorkspaceClientNetworkError(_transport_error_message(exc)) from exc
+        if resp.status_code >= 400:
+            raise WorkspaceClientHTTPError(resp.status_code, resp.text)
+        return resp.json()
+
+    def post_raw(
+        self,
+        url: str,
+        *,
+        content: bytes,
+        headers: dict[str, str],
+        timeout: float | None = None,
+    ) -> dict[str, Any]:
+        """Forward a browser-owned body without interpreting its contents.
+
+        Voice queries are multipart ``MediaRecorder`` uploads. The Companion
+        server stays a same-origin transport proxy: it neither decodes nor
+        persists the audio.
+        """
+        full_url = self._base_url + url
+        try:
+            resp = httpx.post(
+                full_url,
+                content=content,
+                headers=headers,
+                timeout=timeout if timeout is not None else self._timeout,
+            )
+        except httpx.RequestError as exc:
+            raise WorkspaceClientNetworkError(_transport_error_message(exc)) from exc
         if resp.status_code >= 400:
             raise WorkspaceClientHTTPError(resp.status_code, resp.text)
         return resp.json()
@@ -107,7 +214,7 @@ class WorkspaceHttpClient:
         try:
             resp = httpx.delete(full_url, params=params, timeout=self._timeout)
         except httpx.RequestError as exc:
-            raise WorkspaceClientNetworkError(str(exc)) from exc
+            raise WorkspaceClientNetworkError(_transport_error_message(exc)) from exc
         if resp.status_code >= 400:
             raise WorkspaceClientHTTPError(resp.status_code, resp.text)
         return resp.json()

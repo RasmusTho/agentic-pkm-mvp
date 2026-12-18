@@ -267,8 +267,24 @@ class TestPrimaryPostureSurface:
         )
 
     def test_primary_posture_has_human_label(self) -> None:
+        # CUIDR-04 (#2447): the runtime pill's human label ("Online") is
+        # operator/diagnostic telemetry — it moved off the front edge into the
+        # operator-telemetry region. C1 (#2484): the local posture-emphasis
+        # pill (which rendered "recovery" as a RECOVERY indicator) is also gone
+        # from the front edge. The header still declares the posture
+        # (data-posture) server-side; the visible pill and the human runtime
+        # label live in the operator layer only.
         html = _html()
-        region = _header_strip(html)
+        header = _header_strip(html)
+        assert 'data-posture=' in header
+        assert 'data-testid="workspace-posture-pill"' not in header
+        op_region = re.search(
+            r'<section class="workspace-operator-telemetry"[^>]*>.*?</section>',
+            html,
+            re.DOTALL,
+        )
+        assert op_region, "operator-telemetry region must render"
+        region = op_region.group(0)
         assert "Online" in region or "Ok" in region or "Ready" in region
 
 
@@ -285,24 +301,63 @@ class TestWorkspaceHeaderStrip:
         assert 'data-testid="workspace-runtime-safety-strip"' not in html
         assert header.count('data-testid="workspace-header-row"') == 1
 
+        # CUIDR-04 (#2447): the runtime pill, freshness string, and quick-open
+        # hint are operator/diagnostic telemetry — removed from the front edge.
+        # The standalone "Browse vault" launcher also left the header (vault is
+        # a displaced surface reached via the System Map / the vault chip). The
+        # header now carries identity (wordmark, vault chip, vault-settings,
+        # anchor pill), the spacer, the single Capture launcher (surface-icons),
+        # and the dev ribbon — identity + Capture only. C1 (#2484): the
+        # posture-emphasis pill ("RECOVERY") no longer sits on the front edge.
         ordered_testids = [
             'data-testid="workspace-wordmark"',
             'data-testid="workspace-vault-chip"',
-            'data-testid="workspace-runtime-pill"',
-            'data-testid="workspace-freshness"',
+            'data-testid="workspace-anchor-pill"',
             'class="workspace-header-spacer"',
-            'data-testid="workspace-quick-open"',
-            'data-testid="workspace-browse-vault"',
+            'data-testid="workspace-surface-icon-capture"',
             'data-testid="workspace-dev-ribbon"',
         ]
+        # The standalone Browse-vault launcher is no longer on the header edge.
+        assert 'data-testid="workspace-browse-vault"' not in header
         positions = [header.index(token) for token in ordered_testids]
         assert positions == sorted(positions)
+        # The relocated telemetry is no longer in the header.
+        for relocated in (
+            'data-testid="workspace-runtime-pill"',
+            'data-testid="workspace-freshness"',
+        ):
+            assert relocated not in header, f"{relocated} must not sit on the header"
+        assert 'data-testid="workspace-quick-open"' not in html
 
-    def test_inactive_quick_open_is_visually_deemphasized(self) -> None:
+    def test_vault_chip_is_bounded_against_long_names(self) -> None:
+        # Codex P2 (serve_dev_page:575): the chip emits an unbounded
+        # server-authoritative runtime_vault_name. If the chip stays
+        # flex-shrink:0 with no max-width/ellipsis, a long vault name consumes
+        # the 430px header row and pushes the Capture launcher / dev ribbon
+        # off-screen (the B3/B2 clipping bug). The chip must shrink and clip.
+        long_name = "A-Very-Long-Vault-Name-That-Would-Overflow-The-Header-Row"
+        html = _html(runtime_vault_name=long_name)
+        header = _header_strip(html)
+        assert 'data-testid="workspace-vault-chip-label"' in header
+        # The chip itself must allow shrinking and clip its overflow rather than
+        # holding the full intrinsic width of the name on the front edge.
+        assert ".workspace-vault-chip {" in html
+        chip_css = html.split(".workspace-vault-chip {", 1)[1].split("}", 1)[0]
+        assert "flex-shrink: 1" in chip_css
+        assert "min-width: 0" in chip_css
+        assert "max-width:" in chip_css
+        label_css = html.split(".workspace-vault-chip-label {", 1)[1].split("}", 1)[0]
+        assert "overflow: hidden" in label_css
+        assert "text-overflow: ellipsis" in label_css
+        assert "white-space: nowrap" in label_css
+
+    def test_quick_open_hint_removed_from_front_edge(self) -> None:
+        # CUIDR-04 (#2447): the quick-open hint is operator/diagnostic chrome —
+        # removed from the front edge. ⌘K still mounts the palette via the host
+        # keyboard map; the visual hint no longer renders.
         html = _html()
-        assert "opacity: 0.46;" in html
-        assert ".workspace-quick-open span" in html
-        assert "display: none;" in html
+        assert 'data-testid="workspace-quick-open"' not in html
+        assert ".workspace-quick-open" not in html
 
     def test_runtime_status_popover_contains_runtime_fields(self) -> None:
         html = _html(
@@ -470,12 +525,17 @@ class TestHumanFacingCopy:
             assert leak not in lower_html
 
     def test_default_canvas_unavailable_actions_are_reason_states_not_buttons(self) -> None:
+        # #3362 supersedes the visible reason-state for a canvas with no
+        # active session: no action buttons AND no unavailable prose — the
+        # canvas lane rests silently (hidden marker only). Reason-states
+        # still render inside an actual session context.
         html = _html(guard_canvas_enabled=False, guard_workspace_update_available=False)
         assert 'data-testid="workspace-canvas-start"' not in html
         assert 'data-testid="workspace-canvas-close"' not in html
         assert 'data-testid="workspace-canvas-edit-submit"' not in html
         assert 'data-testid="workspace-canvas-undo"' not in html
-        assert 'data-testid="workspace-canvas-action-unavailable"' in html
+        assert "Canvas editing is currently disabled" not in html
+        assert 'data-canvas-rest="true"' in html
 
 
 # ---------------------------------------------------------------------------
@@ -484,21 +544,30 @@ class TestHumanFacingCopy:
 
 
 class TestRailEmptyState:
+    """#3362 (DESIGN_AUDIT.md §2/§6) supersedes AC7's consolidated "No active
+    session" box: at true rest the rail renders the quiet single-line-per-lane
+    summary (``workspace-rail-resting``) — a second box repeating the same
+    "nothing is happening" fact would itself violate the audit's "no boxes"
+    instruction, so the old box no longer renders at all.
+    """
+
     def test_rail_empty_state_present_when_fully_idle(self) -> None:
         html = _html()
         rail = _rail_region(html)
-        assert 'data-testid="workspace-rail-empty-state"' in rail
+        assert 'data-testid="workspace-rail-empty-state"' not in rail
+        assert 'data-testid="workspace-rail-resting"' in rail
 
     def test_rail_empty_state_carries_human_copy(self) -> None:
         html = _html()
+        rail = _rail_region(html)
         m = re.search(
-            r'data-testid="workspace-rail-empty-state".*?</div>',
-            html,
+            r'data-testid="workspace-rail-resting".*?</div>',
+            rail,
             re.DOTALL,
         )
         assert m
         text = m.group().lower()
-        assert "no active session" in text or "no active panel" in text or "nothing active" in text
+        assert "companion" in text
 
     def test_rail_empty_state_absent_when_proposals_present(self) -> None:
         html = _html(

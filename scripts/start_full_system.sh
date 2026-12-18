@@ -4,6 +4,11 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
+app_code_bind_overlay=""
+if [ "${APP_CODE_BIND_MOUNT:-1}" != "0" ]; then
+  app_code_bind_overlay=":docker-compose.app-bind.yml"
+fi
+
 if ! command -v docker >/dev/null 2>&1; then
   echo "ERROR: docker is required for scripts/start_full_system.sh. Install Docker Desktop or make docker available on PATH, then retry." >&2
   exit 127
@@ -16,19 +21,84 @@ source "scripts/lib/load_env_defaults.sh"
 # Operators create .env.dev.local (or .env.test.local) with channel-specific
 # VAULT_ROOT and layout vars; these files are gitignored and never committed.
 # load_env_defaults_file handles paths with spaces safely (Python-based parser).
+_pkm_caller_vault_root_set=0
+if [ -n "${VAULT_ROOT+x}" ]; then
+  _pkm_caller_vault_root_set=1
+fi
+_pkm_channel_vault_root_set=0
 _pkm_initial_channel="${PKM_ENVIRONMENT:-${ENVIRONMENT:-${CHANNEL:-${PKM_CHANNEL:-}}}}"
 _pkm_initial_channel_lower="$(printf '%s' "${_pkm_initial_channel}" | tr '[:upper:]' '[:lower:]' | xargs 2>/dev/null || printf '%s' "${_pkm_initial_channel}")"
 if [ -n "${_pkm_initial_channel_lower:-}" ]; then
   load_env_defaults_file ".env.${_pkm_initial_channel_lower}.local"
+  if [ -n "${VAULT_ROOT+x}" ]; then
+    _pkm_channel_vault_root_set=1
+  fi
 fi
 unset _pkm_initial_channel _pkm_initial_channel_lower
 
 load_env_defaults_file ".env"
 load_env_defaults_file "config/runtime.defaults.env"
+# This launcher already passes an unset channel to the deployment wrapper as
+# `dev` below. Resolve the MVR-03 topology declaration from that same implicit
+# channel so an explicit cutover cannot arrive with an undeclared listener.
+_pkm_deploy_pin_channel="${PKM_ENVIRONMENT:-${ENVIRONMENT:-${CHANNEL:-${PKM_CHANNEL:-dev}}}}"
+_pkm_deploy_pin_channel="$(printf '%s' "${_pkm_deploy_pin_channel}" | tr '[:upper:]' '[:lower:]' | xargs 2>/dev/null || printf '%s' "${_pkm_deploy_pin_channel}")"
+case "${_pkm_deploy_pin_channel:-}" in
+  dev|test|prod)
+    _pkm_deploy_pin_file="config/deploy/${_pkm_deploy_pin_channel}.env"
+    load_env_defaults_file "${_pkm_deploy_pin_file}"
+    # The channel file, not ambient shell state, owns whether this topology is
+    # proven loopback-local. Pin it exactly as deploy_channel.sh does so both
+    # native producers feed the stopped-window wrapper the same declaration.
+    _pkm_mvr03_loopback_listener="$(
+      awk -F= '/^MVR03_PRINCIPAL_LOOPBACK_LISTENER=/{print $2; exit}' "${_pkm_deploy_pin_file}"
+    )"
+    case "${_pkm_mvr03_loopback_listener}" in
+      0|1)
+        export MVR03_PRINCIPAL_LOOPBACK_LISTENER="${_pkm_mvr03_loopback_listener}"
+        ;;
+      *)
+        echo "ERROR: MVR03_PRINCIPAL_LOOPBACK_LISTENER is missing or invalid for the selected channel" >&2
+        exit 78
+        ;;
+    esac
+    ;;
+esac
+unset _pkm_deploy_pin_channel _pkm_deploy_pin_file _pkm_mvr03_loopback_listener
+
+if [ "$_pkm_caller_vault_root_set" -eq 0 ] && [ "$_pkm_channel_vault_root_set" -eq 0 ]; then
+  # A bare start with no caller- or channel-selected vault must stay in the
+  # no-vault idle posture. Generic repo .env can still provide shared defaults
+  # (LLM, DB, ports), but it must not silently bind an operator vault.
+  unset VAULT_ROOT
+  unset VAULT_HOST_ROOT
+fi
+
+compose_up_build_args=("--build")
+if [ "${APP_CODE_BIND_MOUNT:-1}" = "0" ]; then
+  compose_up_build_args=()
+fi
+unset _pkm_caller_vault_root_set _pkm_channel_vault_root_set
 
 source "scripts/lib/runtime_endpoint_probe.sh"
+source "scripts/lib/worker_heartbeat_probe.sh"
+source "scripts/lib/pinned_image_guard.sh"
 source "scripts/lib/start_full_system_env.sh"
+source "scripts/lib/instance_state_deployment.sh"
+source "scripts/lib/heimdal_cold_volume_preflight.sh"
 apply_start_full_system_defaults
+heimdal_cold_volume_preflight_effective "$ROOT"
+
+# Signboard is a dispatcher projection. Resolve this on the host before the
+# BuilderOps bootstrap and forward the same absolute path into the API
+# container via tmp/runtime.env; ``/Users`` is mounted at the same path. The
+# default comes from app/dispatcher/signboard.py, never from a literal here
+# (#4198). With no vault selected the variable stays unset and the bootstrap
+# degrades visibly instead of writing to an invented root.
+source "scripts/lib/signboard_root.sh"
+resolve_signboard_root_env
+DISPATCHER_HOST_STATE_DIR="$(python3 -c 'from pathlib import Path; import os; print(Path(os.environ.get("DISPATCHER_HOST_STATE_DIR", "runtime/dispatcher")).expanduser().resolve())')"
+export DISPATCHER_HOST_STATE_DIR
 
 if [ -n "${DATABASE_URL:-}" ] && [ -z "${DB_DSN:-}" ]; then
   DB_DSN="$DATABASE_URL"
@@ -660,17 +730,17 @@ resolve_channel_defaults() {
   normalized_env="$(printf "%s" "$raw_env" | tr '[:upper:]' '[:lower:]' | xargs)"
   case "$normalized_env" in
     dev)
-      COMPOSE_FILE="${COMPOSE_FILE:-docker-compose.yaml:docker-compose.dev.yml}"
+      COMPOSE_FILE="${COMPOSE_FILE:-docker-compose.yaml${app_code_bind_overlay}:docker-compose.dev.yml}"
       COMPOSE_PROJECT_NAME="${COMPOSE_PROJECT_NAME:-pkm-dev}"
       API_BASE_URL="${API_BASE_URL:-http://127.0.0.1:18001}"
       ;;
     test)
-      COMPOSE_FILE="${COMPOSE_FILE:-docker-compose.yaml:docker-compose.test.yml}"
+      COMPOSE_FILE="${COMPOSE_FILE:-docker-compose.yaml${app_code_bind_overlay}:docker-compose.test.yml}"
       COMPOSE_PROJECT_NAME="${COMPOSE_PROJECT_NAME:-pkm-test}"
       API_BASE_URL="${API_BASE_URL:-http://127.0.0.1:18002}"
       ;;
     prod)
-      COMPOSE_FILE="${COMPOSE_FILE:-docker-compose.yaml:docker-compose.prod.yml}"
+      COMPOSE_FILE="${COMPOSE_FILE:-docker-compose.yaml${app_code_bind_overlay}:docker-compose.prod.yml}"
       COMPOSE_PROJECT_NAME="${COMPOSE_PROJECT_NAME:-pkm-prod}"
       API_BASE_URL="${API_BASE_URL:-http://127.0.0.1:18000}"
       ;;
@@ -685,12 +755,34 @@ resolve_channel_defaults() {
   export COMPOSE_FILE COMPOSE_PROJECT_NAME API_BASE_URL
 }
 
+export_prod_build_identity() {
+  local should_export=0
+  [ "${PKM_EFFECTIVE_CHANNEL:-}" = "prod" ] && should_export=1
+  if [ "$should_export" -ne 1 ]; then
+    return 0
+  fi
+  if [ -z "${VCS_REF:-}" ] || [ "${VCS_REF:-}" = "unknown" ]; then
+    VCS_REF="$(git rev-parse HEAD 2>/dev/null || printf '%s' "${VCS_REF:-unknown}")"
+  fi
+  if [ -z "${VCS_REF:-}" ] || [ "${VCS_REF:-}" = "unknown" ]; then
+    echo "ERROR: prod startup requires a non-unknown VCS_REF for image build identity." >&2
+    echo "Set VCS_REF explicitly or run from a git checkout before starting prod." >&2
+    exit 2
+  fi
+  if [ -z "${BUILT_AT:-}" ] || [ "${BUILT_AT:-}" = "unknown" ]; then
+    BUILT_AT="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+  fi
+  export VCS_REF BUILT_AT
+}
+
 START_FLIGHT_RECORDER="${START_FLIGHT_RECORDER:-1}"
 FLIGHT_RECORDER_INTERVAL="${FLIGHT_RECORDER_INTERVAL:-5}"
 FLIGHT_RECORDER_DURATION="${FLIGHT_RECORDER_DURATION:-0}"
 VERIFY_ACTIVE="${VERIFY_ACTIVE:-0}"
 ALLOW_LEGACY_VAULT="${ALLOW_LEGACY_VAULT:-0}"
 resolve_channel_defaults
+prepare_instance_ownership_host_state_dir
+export_prod_build_identity
 API_BASE_URL="${API_BASE_URL%/}"
 HEALTH_ENDPOINT="${HEALTH_ENDPOINT:-$API_BASE_URL/healthz}"
 HEALTH_MAX_ATTEMPTS="${HEALTH_MAX_ATTEMPTS:-12}"
@@ -716,6 +808,50 @@ debug_dump() {
   run_docker_compose logs --tail=200 api || true
 }
 
+watcher_heartbeat_ready() {
+  run_docker_compose exec -T watcher sh -c "test -s ${container_watcher_heartbeat_path}" >/dev/null 2>&1
+}
+
+wait_for_watcher_heartbeat() {
+  local watcher_deadline watcher_sleep remaining sleep_for
+  watcher_deadline=$((SECONDS + WATCHER_HEARTBEAT_TIMEOUT))
+  watcher_sleep="${WATCHER_HEARTBEAT_POLL_SECONDS:-2}"
+
+  while true; do
+    if watcher_heartbeat_ready; then
+      return 0
+    fi
+    if [ "$SECONDS" -ge "$watcher_deadline" ]; then
+      break
+    fi
+    remaining=$((watcher_deadline - SECONDS))
+    if [ "$remaining" -lt "$watcher_sleep" ]; then
+      sleep_for="$remaining"
+    else
+      sleep_for="$watcher_sleep"
+    fi
+    if [ "$sleep_for" -le 0 ]; then
+      break
+    fi
+    sleep "$sleep_for"
+  done
+
+  # Boundary check: accept a heartbeat that arrived before the configured
+  # timeout but would otherwise be missed by the poll sleep.
+  if watcher_heartbeat_ready; then
+    return 0
+  fi
+
+  EXIT_REASON="watcher_heartbeat_timeout"
+  EXIT_CODE=1
+  export EXIT_REASON EXIT_CODE
+  write_startup_status 0 "$EXIT_REASON"
+  echo "ERROR: watcher heartbeat not detected at ${container_watcher_heartbeat_path} after $WATCHER_HEARTBEAT_TIMEOUT seconds" >&2
+  capture_startup_logs || true
+  debug_dump
+  return 1
+}
+
 for dir in tmp logs tmp/startup-logs; do
   mkdir -p "$dir"
   if [ ! -w "$dir" ]; then
@@ -730,6 +866,46 @@ for dir in tmp logs tmp/startup-logs; do
 done
 
 check_startup_disk_space
+
+builderops_bootstrap_environment="${PKM_ENVIRONMENT:-${ENVIRONMENT:-${CHANNEL:-${PKM_CHANNEL:-}}}}"
+builderops_bootstrap_environment="$(printf '%s' "${builderops_bootstrap_environment:-}" | tr '[:upper:]' '[:lower:]')"
+if [ "${BUILDEROPS_BOOTSTRAP:-1}" = "1" ]; then
+  case "${builderops_bootstrap_environment:-}" in
+    dev|prod)
+      set_phase "builderops_bootstrap"
+      # BUILDEROPS_BOOTSTRAP_REPO, when set, is a space-separated owner/repo
+      # list (e.g. "RasmusTho/agentic-pkm-mvp RasmusTho/bifrost"). Left unset,
+      # builderops_startup.py falls back to its own multi-repo DEFAULT_REPOS
+      # — do not hardcode a single repo here, or that fallback never runs.
+      builderops_bootstrap_repo_args=()
+      if [ -n "${BUILDEROPS_BOOTSTRAP_REPO:-}" ]; then
+        for builderops_bootstrap_repo in ${BUILDEROPS_BOOTSTRAP_REPO}; do
+          builderops_bootstrap_repo_args+=(--repo "$builderops_bootstrap_repo")
+        done
+      fi
+      # ${arr[@]} on a possibly-empty array throws "unbound variable" under
+      # this script's `set -u` on macOS's bash 3.2, so only splice it in when
+      # non-empty rather than expanding it unconditionally.
+      if [ "${#builderops_bootstrap_repo_args[@]}" -gt 0 ]; then
+        builderops_bootstrap_args=(
+          "${builderops_bootstrap_repo_args[@]}"
+          --startup-status-path "$startup_status_path"
+          --status-output "$ROOT/tmp/builderops_startup_status.json"
+        )
+      else
+        builderops_bootstrap_args=(
+          --startup-status-path "$startup_status_path"
+          --status-output "$ROOT/tmp/builderops_startup_status.json"
+        )
+      fi
+      if ! scripts/start_builderops_services.sh "${builderops_bootstrap_args[@]}"; then
+        echo "WARNING: BuilderOps bootstrap failed unexpectedly; Builder System routing is degraded to GitHub-label-only claims where GitHub is reachable; continuing runtime startup" >&2
+      fi
+      mark_phase_ok "builderops_bootstrap"
+      ;;
+  esac
+fi
+unset builderops_bootstrap_environment
 
 flight_recorder_log_path="$ROOT/tmp/flightrecorder-$(date -u +"%Y%m%d-%H%M%S").log"
 flight_recorder_pid=""
@@ -764,37 +940,102 @@ check_docker_daemon() {
 }
 
 
+# Vault binding. Three distinct states (issue #2005 flips the #1991 fail-exit
+# to idle-until-opened, the symmetric reverse of an invariant):
+#   - VAULT_ROOT unset            -> NO-VAULT IDLE posture (boot, no exit 2).
+#   - VAULT_ROOT set but missing  -> FAIL LOUD (exit 1) — unchanged regression
+#                                    guard (open-vault-on-missing-vault).
+#   - VAULT_ROOT set and present  -> normal vault bring-up.
+NO_VAULT_MODE=0
 vault_host_path="${VAULT_ROOT:-}"
 if [ -z "$vault_host_path" ]; then
-  if [ "$ALLOW_LEGACY_VAULT" -ne 1 ]; then
-    echo "ERROR: VAULT_ROOT is required (set ALLOW_LEGACY_VAULT=1 to default to ./vault)" >&2
-    exit 2
+  if [ "$ALLOW_LEGACY_VAULT" -eq 1 ]; then
+    vault_host_path="./vault"
+  else
+    NO_VAULT_MODE=1
   fi
-  vault_host_path="./vault"
 fi
-if [ ! -d "$vault_host_path" ]; then
-  echo "ERROR: Vault root is missing: $vault_host_path" >&2
-  exit 1
-fi
-vault_host_path="$(cd "$vault_host_path" && pwd)"
-export VAULT_ROOT="$vault_host_path"
-apply_start_full_system_vault_defaults "$vault_host_path"
-
-echo "Vault env: VAULT_ROOT=${VAULT_ROOT}"
-echo "Vault env: VAULT_SYSTEM_DIR_REL=${VAULT_SYSTEM_DIR_REL:-<not set>}"
-echo "Vault env: VAULT_INBOX_DIR_REL=${VAULT_INBOX_DIR_REL:-<not set>}"
-echo "Vault env: VAULT_DESK_DIR_REL=${VAULT_DESK_DIR_REL:-<not set>}"
-
-if [ -z "${VAULT_LAYOUT_NOTE_REL:-}" ]; then
-  layout_count=$(find "$vault_host_path" -mindepth 2 -maxdepth 2 -type f -name "vault.layout.md" 2>/dev/null | wc -l | tr -d '[:space:]')
-  if [ "${layout_count:-0}" -gt 1 ]; then
-    preferred_layout=""
-    if [ -n "${VAULT_SYSTEM_DIR_REL:-}" ] && [ -f "$vault_host_path/${VAULT_SYSTEM_DIR_REL}/vault.layout.md" ]; then
-      preferred_layout="${VAULT_SYSTEM_DIR_REL}/vault.layout.md"
+if [ "$NO_VAULT_MODE" -eq 1 ]; then
+  # No vault bound: the stack comes up, the watcher idles, the API serves the
+  # picker state. No vault dir, mount, rw probe, layout, ingest, index rebuild,
+  # or ask-verify is attempted — those resume when a vault is opened.
+  echo "Vault env: VAULT_ROOT=<unset> — no-vault idle posture (open a vault to activate)"
+  unset VAULT_ROOT
+  unset VAULT_HOST_ROOT
+  export WATCHER_VAULT_PATH=""
+  # No vault to watch: force the watcher off so startup does not wait on a
+  # watcher heartbeat that never arrives. The generated runtime env already
+  # writes WATCHER_ENABLE=0, and `watcher run` raises before emitting a
+  # heartbeat, so START_WATCHERS=1 (the runtime default decided above) would
+  # hang the no-vault idle boot until WATCHER_HEARTBEAT_TIMEOUT (#2184). The
+  # watcher resumes when a vault is opened and the stack is re-armed.
+  START_WATCHERS=0
+else
+  if [ ! -d "$vault_host_path" ]; then
+    echo "ERROR: Vault root is missing: $vault_host_path" >&2
+    exit 1
+  fi
+  vault_host_path="$(cd "$vault_host_path" && pwd)"
+  export VAULT_ROOT="$vault_host_path"
+  # Distinct host-path var for the compose bind-mount source. The generated
+  # runtime env sets the container's VAULT_ROOT to /app/vault, so the mount
+  # source must come from VAULT_HOST_ROOT, not VAULT_ROOT (issue #2141).
+  export VAULT_HOST_ROOT="$vault_host_path"
+  apply_start_full_system_vault_defaults "$vault_host_path"
+  # Legacy /app/vault compatibility mount (#2386, Slice 05D of #2311): the base
+  # compose no longer binds /app/vault, so an explicitly bound vault includes the
+  # docker-compose.legacy-vault.yml overlay here. It is appended ONLY on this
+  # explicit-vault branch — never in the no-vault idle posture — and its source
+  # ${VAULT_HOST_ROOT:?...} errors rather than falling back to ./vault. Skip the
+  # duplicate append if COMPOSE_FILE already names the overlay (operator override).
+  # When COMPOSE_FILE is unset (no channel selected), seed the base compose first
+  # so the overlay augments rather than replaces it. Setting COMPOSE_FILE switches
+  # Compose from its implicit docker-compose.yaml + docker-compose.override.yml load
+  # to an explicit file list, which drops the automatic override; preserve it
+  # explicitly so a bare active-vault start keeps the override's worker env
+  # (OPENAI_BASE_URL / OPENAI_API_KEY).
+  if [ -z "${COMPOSE_FILE:-}" ]; then
+    COMPOSE_FILE="docker-compose.yaml${app_code_bind_overlay}"
+    if [ -f "docker-compose.override.yml" ]; then
+      COMPOSE_FILE="${COMPOSE_FILE}:docker-compose.override.yml"
     fi
-    if [ -n "$preferred_layout" ]; then
-      export VAULT_LAYOUT_NOTE_REL="$preferred_layout"
-      echo "Vault layout note: auto-selected '$VAULT_LAYOUT_NOTE_REL' (multiple candidates detected)"
+  fi
+  case ":${COMPOSE_FILE}:" in
+    *":docker-compose.legacy-vault.yml:"*) ;;
+    *) COMPOSE_FILE="${COMPOSE_FILE}:docker-compose.legacy-vault.yml" ;;
+  esac
+  if [ "${COMPOSE_PROJECT_NAME:-}" = "pkm-test" ]; then
+    case ":${COMPOSE_FILE}:" in
+      *":docker-compose.test-vault.yml:"*) ;;
+      *) COMPOSE_FILE="${COMPOSE_FILE}:docker-compose.test-vault.yml" ;;
+    esac
+  fi
+  export COMPOSE_FILE
+fi
+
+# Full-host mounts (/Users, /Volumes) for in-process vault selection are
+# compose-static (#2310) so any disk's vault is reachable at its host-absolute
+# path; activation requires Colima to share those dirs
+# (docs/ops/COLIMA_FULL_HOST_MOUNT.md).
+echo "Vault mounts: /Users + /Volumes are compose-static (#2310) — requires Colima to share them"
+
+if [ "$NO_VAULT_MODE" -ne 1 ]; then
+  echo "Vault env: VAULT_ROOT=${VAULT_ROOT}"
+  echo "Vault env: VAULT_SYSTEM_DIR_REL=${VAULT_SYSTEM_DIR_REL:-<not set>}"
+  echo "Vault env: VAULT_INBOX_DIR_REL=${VAULT_INBOX_DIR_REL:-<not set>}"
+  echo "Vault env: VAULT_DESK_DIR_REL=${VAULT_DESK_DIR_REL:-<not set>}"
+
+  if [ -z "${VAULT_LAYOUT_NOTE_REL:-}" ]; then
+    layout_count=$(find "$vault_host_path" -mindepth 2 -maxdepth 2 -type f -name "vault.layout.md" 2>/dev/null | wc -l | tr -d '[:space:]')
+    if [ "${layout_count:-0}" -gt 1 ]; then
+      preferred_layout=""
+      if [ -n "${VAULT_SYSTEM_DIR_REL:-}" ] && [ -f "$vault_host_path/${VAULT_SYSTEM_DIR_REL}/vault.layout.md" ]; then
+        preferred_layout="${VAULT_SYSTEM_DIR_REL}/vault.layout.md"
+      fi
+      if [ -n "$preferred_layout" ]; then
+        export VAULT_LAYOUT_NOTE_REL="$preferred_layout"
+        echo "Vault layout note: auto-selected '$VAULT_LAYOUT_NOTE_REL' (multiple candidates detected)"
+      fi
     fi
   fi
 fi
@@ -807,7 +1048,7 @@ if [ -z "$runtime_env_path" ]; then
   esac
 fi
 RUNTIME_ENV_PATH="$runtime_env_path"
-bash scripts/export_runtime_env.sh
+NO_VAULT_MODE="$NO_VAULT_MODE" bash scripts/export_runtime_env.sh
 scope_glob_raw="${WATCHER_SCOPE_GLOB:-}"
 scope_glob_raw="${scope_glob_raw#"${scope_glob_raw%%[![:space:]]*}"}"
 scope_glob_raw="${scope_glob_raw%"${scope_glob_raw##*[![:space:]]}"}"
@@ -832,6 +1073,15 @@ case "${COMPOSE_PROJECT_NAME:-}" in
   pkm-test) _container_tmp_dir="/app/tmp-test" ;;
   *)        _container_tmp_dir="/app/tmp" ;;
 esac
+# NOTE: /app/tmp[-test] is always the `runtime-tmp` Docker-managed named
+# volume declared in docker-compose.yaml, never a host bind mount (not even
+# under the app-bind code overlay, whose more specific /app/tmp mount target
+# still shadows the ./:/app bind at that nested path). There is therefore no
+# host-side tmp dir that reliably mirrors container-written runtime artifacts
+# like the worker/watcher heartbeats; read those through the container
+# boundary (`docker compose exec`, see scripts/lib/worker_heartbeat_probe.sh
+# and watcher_heartbeat_ready/wait_for_watcher_heartbeat below) rather than
+# from a host path (#4361).
 # The host-side "latest tick log" pointer always lives under the host tmp/
 # directory for operator convenience regardless of channel.
 latest_tick_log_path="$ROOT/tmp/latest_watcher_tick_log"
@@ -839,9 +1089,18 @@ tick_log_path="${_container_tmp_dir}/watcher_tick-$(date -u +"%Y%m%d-%H%M%S").js
 printf "WATCHER_TICK_LOG_PATH=%s\n" "$tick_log_path" >> "$runtime_env_path"
 export WATCHER_TICK_LOG_PATH="$tick_log_path"
 printf "%s\n" "$tick_log_path" > "$latest_tick_log_path"
+# Channel-correct container path for the watcher heartbeat artifact. For pkm-test
+# it is /app/tmp-test/; reading the hardcoded /app/tmp/watcher_heartbeat.json
+# would falsely report a missing heartbeat for the test stack (issue #1997
+# symptom 3). Prod/dev keep /app/tmp/ — no runtime change.
+container_watcher_heartbeat_path="${_container_tmp_dir}/watcher_heartbeat.json"
 unset _container_tmp_dir
 
-echo "Vault host path: $vault_host_path -> /app/vault"
+if [ "$NO_VAULT_MODE" -eq 1 ]; then
+  echo "Vault host path: <none> — no-vault idle posture (no /app/vault bind)"
+else
+  echo "Vault host path: $vault_host_path -> /app/vault"
+fi
 
 run_docker_compose() {
   if [ -n "${runtime_env:-}" ]; then
@@ -849,6 +1108,36 @@ run_docker_compose() {
   else
     docker compose "$@"
   fi
+}
+
+# All production producers must validate the committed Companion publication
+# before this generic launcher can invoke Compose. `make prod-start-full`
+# reaches it through the Midgård wrapper, and a direct prod/explicit-prod-
+# compose invocation is also a supported operational path.
+_pkm_prod_devui_gateway_selected=0
+case ":${COMPOSE_FILE:-}:" in
+  *":docker-compose.prod.yml:"*) _pkm_prod_devui_gateway_selected=1 ;;
+esac
+_pkm_prod_gateway_channel="${PKM_ENVIRONMENT:-${ENVIRONMENT:-${CHANNEL:-${PKM_CHANNEL:-}}}}"
+_pkm_prod_gateway_channel="$(printf '%s' "$_pkm_prod_gateway_channel" | tr '[:upper:]' '[:lower:]' | xargs 2>/dev/null || printf '%s' "$_pkm_prod_gateway_channel")"
+if [ "$_pkm_prod_gateway_channel" = "prod" ] || [ "${COMPOSE_PROJECT_NAME:-}" = "pkm-prod" ]; then
+  _pkm_prod_devui_gateway_selected=1
+fi
+if [ "$_pkm_prod_devui_gateway_selected" -eq 1 ]; then
+  "${PYTHON:-python3}" "$ROOT/scripts/prod_devui_gateway_preflight.py" \
+    "$ROOT/docker-compose.prod.yml" || exit $?
+fi
+unset _pkm_prod_devui_gateway_selected _pkm_prod_gateway_channel
+
+ensure_prod_instance_state_volume() {
+  if [ "${COMPOSE_PROJECT_NAME:-}" != "pkm-prod" ]; then
+    return 0
+  fi
+  if docker volume inspect pkm-prod_instance-state >/dev/null 2>&1; then
+    return 0
+  fi
+  docker volume create --label agentic-pkm.surface=instance-state \
+    pkm-prod_instance-state >/dev/null
 }
 
 check_compose_port_conflicts() {
@@ -923,6 +1212,13 @@ PY
 }
 
 run_preflight
+ensure_prod_instance_state_volume
+if prepare_instance_state_deployment run_docker_compose "${PKM_ENVIRONMENT:-dev}"; then
+  :
+else
+  instance_state_rc=$?
+  exit "${instance_state_rc}"
+fi
 start_startup_watchdog "$STARTUP_TIMEOUT_SECONDS"
 
 llm_provider="${LLM_PROVIDER:-}"
@@ -942,6 +1238,42 @@ if [ "${AUTO_BOOTSTRAP:-0}" -eq 1 ] && [ "$llm_requires_ollama" -eq 1 ]; then
   preflight_services+=(ollama)
 fi
 check_compose_port_conflicts "${preflight_services[@]}"
+
+# Pinned-image build guard (#4361): never silently build over an image pin.
+# app_image_pinned_mode (scripts/lib/pinned_image_guard.sh) reads the FINAL
+# resolved COMPOSE_FILE rather than APP_CODE_BIND_MOUNT alone, because
+# callers such as `make prod-start-full` (via scripts/prod/start_midgard_stack.sh)
+# set COMPOSE_FILE directly without ever touching APP_CODE_BIND_MOUNT.
+if app_image_pinned_mode "${COMPOSE_FILE:-}"; then
+  compose_up_build_args=()
+  pinned_pull_targets=()
+  for pinned_svc in api worker watcher; do
+    for candidate_svc in "${preflight_services[@]}"; do
+      if [ "$candidate_svc" = "$pinned_svc" ]; then
+        pinned_pull_targets+=("$pinned_svc")
+      fi
+    done
+  done
+  if [ "${#pinned_pull_targets[@]}" -gt 0 ]; then
+    pinned_image_ref="${APP_IMAGE_REPOSITORY:-ghcr.io/rasmustho/pkm-app}:${APP_IMAGE_TAG:-dev-local}"
+    echo "Pinned-image mode: pulling ${pinned_image_ref} for: ${pinned_pull_targets[*]}"
+    if ! run_docker_compose pull "${pinned_pull_targets[@]}"; then
+      if [ "${APP_BUILD_OVERRIDE:-0}" = "1" ]; then
+        echo "WARNING: pinned image pull failed for ${pinned_image_ref}; APP_BUILD_OVERRIDE=1 is set, building locally instead. Running content will NOT match the pin." >&2
+        compose_up_build_args=("--build")
+      else
+        EXIT_REASON="pinned_image_pull_failed"
+        EXIT_CODE=1
+        export EXIT_REASON EXIT_CODE
+        write_startup_status 0 "$EXIT_REASON"
+        echo "ERROR: pinned image pull failed for ${pinned_image_ref}; refusing to silently build over the pin." >&2
+        echo "Set APP_BUILD_OVERRIDE=1 to explicitly allow a local build instead of the pin (running content will then diverge from the pin)." >&2
+        exit 1
+      fi
+    fi
+  fi
+  unset pinned_pull_targets pinned_image_ref pinned_svc candidate_svc
+fi
 
 alpha_rebuild="${ALPHA_REBUILD:-0}"
 alpha_rebuild_pull="${ALPHA_REBUILD_PULL:-0}"
@@ -1035,10 +1367,12 @@ log_flight_recorder_path() {
 
 log_worker_heartbeat_snapshot() {
   log_section "worker heartbeat"
-  if [ -f tmp/worker_heartbeat.json ]; then
-    tail -n 20 tmp/worker_heartbeat.json >>"$startup_log_path" 2>&1 || true
+  local container_path
+  container_path="$(resolve_container_worker_heartbeat_path)"
+  if worker_heartbeat_ready "$container_path"; then
+    run_docker_compose exec -T worker sh -c "tail -n 20 ${container_path}" >>"$startup_log_path" 2>&1 || true
   else
-    append_startup_log "tmp/worker_heartbeat.json missing"
+    append_startup_log "${container_path} missing (checked via docker compose exec worker)"
   fi
 }
 
@@ -1217,22 +1551,34 @@ run_worker_probe() {
     return
   fi
   echo "--- WORKER HEARTBEAT ---"
+  local container_worker_heartbeat_path
+  container_worker_heartbeat_path="$(resolve_container_worker_heartbeat_path)"
   local worker_start
   worker_start=$SECONDS
   local heartbeat_ready=0
   while [ $((SECONDS - worker_start)) -lt "$WORKER_HEARTBEAT_TIMEOUT" ]; do
-    if [ -s tmp/worker_heartbeat.json ]; then
+    if worker_heartbeat_ready "$container_worker_heartbeat_path"; then
       heartbeat_ready=1
       break
     fi
     sleep 1
   done
+  # Boundary check: accept a heartbeat that arrived before the configured
+  # timeout but would otherwise be missed by the poll sleep (mirrors
+  # wait_for_watcher_heartbeat's own boundary check).
+  if [ "$heartbeat_ready" -ne 1 ] && worker_heartbeat_ready "$container_worker_heartbeat_path"; then
+    heartbeat_ready=1
+  fi
   if [ "$heartbeat_ready" -ne 1 ]; then
-    echo "ERROR: worker heartbeat file missing after $WORKER_HEARTBEAT_TIMEOUT seconds" >&2
+    EXIT_REASON="worker_heartbeat_timeout"
+    EXIT_CODE=1
+    export EXIT_REASON EXIT_CODE
+    write_startup_status 0 "$EXIT_REASON"
+    echo "ERROR: worker heartbeat not detected at ${container_worker_heartbeat_path} after $WORKER_HEARTBEAT_TIMEOUT seconds" >&2
     run_docker_compose logs --tail=200 worker || true
     exit 1
   fi
-  tail -n 1 tmp/worker_heartbeat.json
+  tail_worker_heartbeat "$container_worker_heartbeat_path" || true
 }
 
 wait_for_healthz() {
@@ -1555,11 +1901,11 @@ PY
 
 if [ "$START_MODE" = "diagnostic" ]; then
   echo "START_MODE=diagnostic: running API in the foreground (no detach)"
-  run_docker_compose up --build db api
+  run_docker_compose up ${compose_up_build_args[@]+"${compose_up_build_args[@]}"} db api
   exit $?
 fi
 
-if ! capture_step compose_up "db_api" compose_up --build db api; then
+if ! capture_step compose_up "db_api" compose_up ${compose_up_build_args[@]+"${compose_up_build_args[@]}"} db api; then
   EXIT_REASON="compose_up_failed"
   EXIT_CODE=1
   export EXIT_REASON EXIT_CODE
@@ -1587,9 +1933,11 @@ set_phase "db_probe"
 run_db_probe
 mark_phase_ok "db_probe"
 wait_for_healthz
-set_phase "vault_rw_probe"
-probe_vault_mount_rw
-mark_phase_ok "vault_rw_probe"
+if [ "$NO_VAULT_MODE" -ne 1 ]; then
+  set_phase "vault_rw_probe"
+  probe_vault_mount_rw
+  mark_phase_ok "vault_rw_probe"
+fi
 
 set_phase "object_stats"
 store_stats_json=$(run_docker_compose exec -T api python -m app.cli store stats --json || true)
@@ -1715,12 +2063,18 @@ if [ "${VERIFY_ACTIVE:-0}" -eq 1 ] && [ "$BOOTSTRAP_STATE" = "active" ]; then
   fi
   mark_phase_ok "llm_probe"
 fi
-if [ "${VERIFY_ACTIVE:-0}" -eq 1 ]; then
+if [ "$NO_VAULT_MODE" -eq 1 ]; then
+  echo "INFO: no-vault idle posture — skipping vault layout ensure"
+fi
+
+if [ "$NO_VAULT_MODE" -ne 1 ] && [ "${VERIFY_ACTIVE:-0}" -eq 1 ]; then
   set_phase "vault_layout"
 fi
 
 layout_json=""
-if [ "${VERIFY_ACTIVE:-0}" -eq 1 ]; then
+if [ "$NO_VAULT_MODE" -eq 1 ]; then
+  layout_json=""
+elif [ "${VERIFY_ACTIVE:-0}" -eq 1 ]; then
   layout_json=$(run_docker_compose exec -T api python -m app.cli vault-layout-ensure --vault-root /app/vault --json)
 else
   set +e
@@ -1777,9 +2131,9 @@ fi
 
 reset_runtime_state="${RESET_RUNTIME_STATE:-1}"
 if [ "$reset_runtime_state" -eq 1 ] && { [ "$START_WATCHERS" -eq 1 ] || [ "$START_WORKER" -eq 1 ]; }; then
-  run_docker_compose exec -T api sh -c 'rm -f /app/tmp/index-outbox.jsonl /app/tmp/watcher_heartbeat.json /app/tmp/worker_heartbeat.json'
+  run_docker_compose exec -T api sh -c "rm -f /app/tmp/index-outbox.jsonl /app/tmp/worker_heartbeat.json ${container_watcher_heartbeat_path}"
   if [ "$START_WATCHERS" -eq 1 ]; then
-    run_docker_compose exec -T watcher sh -c 'rm -f /app/tmp/watcher_heartbeat.json' || true
+    run_docker_compose exec -T watcher sh -c "rm -f ${container_watcher_heartbeat_path}" || true
   fi
 fi
 
@@ -1791,26 +2145,16 @@ fi
 # startup from OOM-killing each other. Keep the startup order staggered and
 # leave the host configured with at least 4 GB for this wrapper.
 if [ "$START_WORKER" -eq 1 ]; then
-  compose_up --build worker
+  compose_up ${compose_up_build_args[@]+"${compose_up_build_args[@]}"} worker
   run_worker_probe
 fi
 
 if [ "$START_WATCHERS" -eq 1 ]; then
-  compose_up --build watcher
+  compose_up ${compose_up_build_args[@]+"${compose_up_build_args[@]}"} watcher
 fi
 
 if [ "$START_WATCHERS" -eq 1 ]; then
-  watcher_ready=0
-  watcher_deadline=$((SECONDS + WATCHER_HEARTBEAT_TIMEOUT))
-  while [ $SECONDS -lt $watcher_deadline ]; do
-    if run_docker_compose exec -T watcher sh -c 'test -s /app/tmp/watcher_heartbeat.json' >/dev/null 2>&1; then
-      watcher_ready=1
-      break
-    fi
-    sleep 2
-  done
-  if [ "$watcher_ready" -ne 1 ]; then
-    echo "ERROR: watcher heartbeat not detected at /app/tmp/watcher_heartbeat.json after $WATCHER_HEARTBEAT_TIMEOUT seconds" >&2
+  if ! wait_for_watcher_heartbeat; then
     exit 1
   fi
 fi
@@ -1914,7 +2258,11 @@ index_doctor_status="skipped"
 index_issue_count=0
 
 auto_bootstrap="${AUTO_BOOTSTRAP:-0}"
-if [ "${VERIFY_ACTIVE:-0}" -eq 1 ] && [ "$auto_bootstrap" -eq 1 ]; then
+# Explicit embedding-provider configuration must be rejected before this
+# startup path can report a vault-backed runtime healthy.  This is independent
+# of whether an index rebuild was requested, so it cannot be gated on
+# AUTO_BOOTSTRAP or VERIFY_ACTIVE.
+if [ "$NO_VAULT_MODE" -ne 1 ]; then
   set +e
   settings_validate_json=$(run_docker_compose exec -T api python -m app.cli settings validate --json)
   settings_validate_status=$?
@@ -1947,17 +2295,22 @@ elif [ "$api_health_index_rebuild" -eq 1 ] && [ "$auto_bootstrap" -ne 1 ]; then
   fi
 fi
 
-if ! run_docker_compose exec -T api sh -c '[ -d /app/vault ]' >/dev/null 2>&1; then
-  echo "ERROR: /app/vault mount is missing inside the api container" >&2
-  exit 1
-fi
+if [ "$NO_VAULT_MODE" -ne 1 ]; then
+  if ! run_docker_compose exec -T api sh -c '[ -d /app/vault ]' >/dev/null 2>&1; then
+    echo "ERROR: /app/vault mount is missing inside the api container" >&2
+    exit 1
+  fi
 
-vault_note_count=$(run_docker_compose exec -T api sh -c 'find /app/vault -name "*.md" | wc -l' | tr -d '[:space:]')
-vault_note_count=${vault_note_count:-0}
-if [ "$vault_note_count" -le 0 ]; then
-  echo "INFO: /app/vault contains no markdown files for the watcher scope"
+  vault_note_count=$(run_docker_compose exec -T api sh -c 'find /app/vault -name "*.md" | wc -l' | tr -d '[:space:]')
+  vault_note_count=${vault_note_count:-0}
+  if [ "$vault_note_count" -le 0 ]; then
+    echo "INFO: /app/vault contains no markdown files for the watcher scope"
+  else
+    echo "INFO: /app/vault contains $vault_note_count markdown files"
+  fi
 else
-  echo "INFO: /app/vault contains $vault_note_count markdown files"
+  vault_note_count=0
+  echo "INFO: no-vault idle posture — no /app/vault mount; ingest/index/verify skipped"
 fi
 
 if [ "$BOOTSTRAP_STATE" = "empty" ]; then
@@ -1971,7 +2324,7 @@ object_count="$objects_before"
 vector_count="$vectors_before"
 ingest_summary_json="{}"
 ingest_status=0
-if [ "$objects_before" -le 0 ]; then
+if [ "$NO_VAULT_MODE" -ne 1 ] && [ "$objects_before" -le 0 ]; then
   ingest_run="yes"
   if [ "$BOOTSTRAP_STATE" = "empty" ]; then
     set +e
@@ -2217,7 +2570,9 @@ if [ "$BOOTSTRAP_STATE" = "active" ]; then
   fi
 fi
 
-if [ "$VERIFY_ACTIVE" -eq 1 ]; then
+if [ "$VERIFY_ACTIVE" -eq 1 ] && [ "$NO_VAULT_MODE" -eq 1 ]; then
+  echo "VERIFY: skipped — no-vault idle posture (open a vault, then re-run verify)"
+elif [ "$VERIFY_ACTIVE" -eq 1 ]; then
   if [ "$BOOTSTRAP_STATE" = "empty" ]; then
     EXIT_REASON="verify_empty_system"
     EXIT_CODE=1
@@ -2323,7 +2678,12 @@ PY
 fi
 
 set_phase "runtime_verify"
-if ! RUNTIME_ENV_PATH="$runtime_env_path" API_BASE_URL="$API_BASE_URL" bash scripts/verify_runtime_stack.sh; then
+runtime_verify_allow_deferred_index_rebuild=0
+runtime_verify_channel="$(printf "%s" "${PKM_ENVIRONMENT:-${ENVIRONMENT:-${CHANNEL:-${PKM_CHANNEL:-}}}}" | tr '[:upper:]' '[:lower:]' | xargs)"
+if [ "${VERIFY_ACTIVE:-0}" -ne 1 ] && [ "$index_rebuild_status" = "required" ] && [ "$runtime_verify_channel" = "dev" ]; then
+  runtime_verify_allow_deferred_index_rebuild=1
+fi
+if ! RUNTIME_ENV_PATH="$runtime_env_path" API_BASE_URL="$API_BASE_URL" RUNTIME_VERIFY_ALLOW_DEFERRED_INDEX_REBUILD="$runtime_verify_allow_deferred_index_rebuild" bash scripts/verify_runtime_stack.sh; then
   EXIT_REASON="runtime_verify_failed"
   EXIT_CODE=1
   export EXIT_REASON EXIT_CODE

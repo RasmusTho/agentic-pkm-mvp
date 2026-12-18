@@ -1,63 +1,111 @@
 from __future__ import annotations
 
 import time
+import re
 from typing import Any
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
+from fastapi.responses import JSONResponse
 from pydantic import AliasChoices, BaseModel, Field
 
 from app.agents.ask.graph import run_ask_graph
 from app.agents.ask.utils import get_ask_settings
+from app.components.llm.fabric import LLMBackendTimeout
 from app.events.models import new_trace_id
 from app.observability.status_service import record_ask_error, record_ask_query
 from app.retrieval.hybrid import get_store as get_hybrid_store
-from app.stores import get_object_store
+from app.retrieval.hybrid import rebuild_from_durable_index
+from app.tts.config import load_tts_config
+from app.tts.planning import build_tts_plan
+from app.tts.service import synthesize_tts
+from app.voice.transcription import transcribe_voice_audio
 
 _HYBRID_WARMED = False
 
 
 def _ensure_hybrid_store_loaded() -> None:
+    """Warm the in-process retrieval cache from the durable vector index.
+
+    The primary production init call site is the FastAPI lifespan warm in
+    ``app/api/app.py::_warm_retrieval_cache`` (audit F2 / #2900), which covers
+    every retrieval entrypoint sharing the module-level ``_STORE``, not just
+    ``/api/ask``. This per-request call is a defensive fallback for contexts
+    where the ASGI lifespan did not run (e.g. a route invoked directly in a
+    test without app startup) — the cache is populated ONLY by a load/rebuild
+    from ``store_vector_index`` (KERNEL-05, audit invariant I-D3), never by
+    scanning the object store or any other ad-hoc fan-in. Safe to call on
+    every request; the rebuild itself is a no-op once the process has already
+    warmed.
+    """
     global _HYBRID_WARMED
     hybrid = get_hybrid_store()
     if hybrid.all():
         _HYBRID_WARMED = True
         return
 
-    store = get_object_store()
-    docs_added = 0
-    seen: set[str] = set()
-
-    try:
-        records = list(store.list_objects(limit=100000))
-    except Exception:
-        records = []
-
-    for rec in records:
-        payload = rec.get("payload") or {}
-        text = payload.get("text") or payload.get("content")
-        if not text:
-            continue
-        doc_id = str(rec.get("object_id") or rec.get("id") or payload.get("uuid") or "")
-        if not doc_id or doc_id in seen:
-            continue
-        hybrid.add_document(
-            doc_id=doc_id,
-            text=str(text),
-            source_ref=rec.get("source_ref"),
-            payload=payload,
-        )
-        seen.add(doc_id)
-        docs_added += 1
-
+    docs_added = rebuild_from_durable_index()
     if docs_added > 0:
         _HYBRID_WARMED = True
 
 router = APIRouter()
 
+# A voice turn is a query, not a recording. Keep the limit deliberately small
+# and reject it before handing bytes to the shared ASR engine.
+VOICE_ASK_MAX_AUDIO_BYTES = 5 * 1024 * 1024
+VOICE_ASK_ACCEPTED_CONTENT_TYPES = {
+    "audio/wav", "audio/x-wav", "audio/wave", "audio/m4a", "audio/mp4",
+    "audio/webm", "audio/ogg", "application/ogg",
+}
+VOICE_ASK_SUFFIX_BY_CONTENT_TYPE = {
+    "audio/wav": ".wav",
+    "audio/x-wav": ".wav",
+    "audio/wave": ".wav",
+    "audio/m4a": ".m4a",
+    "audio/mp4": ".mp4",
+    "audio/webm": ".webm",
+    "audio/ogg": ".ogg",
+    "application/ogg": ".ogg",
+}
+
 
 class AskRequest(BaseModel):
     question: str = Field(validation_alias=AliasChoices("question", "query"))
     zone_strategy: str | None = "default"
+    # The caller's active scope for this turn (#2921). This is the production binding that
+    # activates the scope prefilter; omitted, the ambient `ASK_DOMAIN_SCOPE` process default
+    # applies and behaviour is unchanged. Binding context is not granting access: cross-scope
+    # admission remains a governed CrossScopeFlow decision (#2314), which no scope string can
+    # substitute for.
+    #
+    # TRANSITIONAL SURFACE. Owned by MVR-05B (#3860). MVR-03 (#3857) has since landed and
+    # deliberately did NOT absorb this field -- ruling recorded here so the marker is not left
+    # naming a resolved issue as its resolver:
+    #
+    #   MVR-03 removed the *reason* this field exists. #2921 chose the request context because
+    #   `ActiveContextResolver` returned scope status `unknown` ("Scope is not resolved by the
+    #   current active-vault runtime"), so binding retrieval to WSP would have left the prefilter
+    #   dormant. `app/vault/active_context_v1.py` + `app/instance/active_context_service.py` now
+    #   resolve a KNOWN server-derived scope (canonical `"default"` until the WSP context policy
+    #   declares narrower), and the selection endpoints reject client-authored scope outright.
+    #
+    #   MVR-03 did not replace this field, because its own contract keeps production HTTP carrier
+    #   propagation sealed until MVR-05B: "This slice owns store/auth semantics; MVR-05B owns the
+    #   production header dependency and call-site test." Rebinding /api/ask here would breach
+    #   that seal and ship an unproven request path.
+    #
+    # When #3860 lands, replace this with the server-derived scope read off the immutable
+    # selection snapshot resolved from `X-Active-Context-Session` / `X-Active-Context-Override`
+    # -- the threading below `run_ask_graph` is unaffected, and the PRECEDENCE HAZARD below goes
+    # away structurally because the scope stops being client-supplied.
+    #
+    # PRECEDENCE HAZARD, stated honestly: this binding REPLACES `ASK_DOMAIN_SCOPE` rather than
+    # narrowing within it. It narrows only relative to the UNSCOPED default. No deployment
+    # artifact in this repo sets `ASK_DOMAIN_SCOPE`, and this route has no authentication of its
+    # own, so if a deployment ever sets that variable as a containment control this precedence
+    # must become intersecting (env scope as a ceiling). Pinned by
+    # tests/retrieval/test_active_scope_request_binding.py::test_request_scope_overrides_ambient_env_scope
+    # and documented in RUNTIME_SCOPE_PREFILTER_AND_ENVELOPE.md :: Activation in Production.
+    scope: str | None = None
 
 
 class AskSource(BaseModel):
@@ -69,11 +117,69 @@ class AskSource(BaseModel):
     path: str | None = None
 
 
+class RecallAttribution(BaseModel):
+    """Structured provenance for a memory the ASK answer recalled (#1972)."""
+
+    memory_id: str
+    title: str
+    why_now: str
+    receipt_id: str
+
+
 class AskResponse(BaseModel):
     answer: str
     sources: list[AskSource]
     latency_ms: int
     llm_route: dict[str, Any] | None = None
+    # Treatment A: the attribution footer lives in `answer`; this is the same
+    # provenance in structured form (keyed to the recall receipt). None when recall
+    # did not fire.
+    recalled: list[RecallAttribution] | None = None
+    # Expansion Activation Gate (#2026): receipt id for an admitted ASK answer
+    # synthesis plus the grounded sources the gate admitted into it. None/empty
+    # when the gate blocked synthesis and the literal snippet was served.
+    synthesis_receipt_id: str | None = None
+    synthesis_source_ids: list[str] | None = None
+
+
+class VoiceAskResponse(BaseModel):
+    """One client-agnostic, read-only voice ASK turn (VOICE-01)."""
+
+    transcript: str
+    detected_language: str
+    answer: str
+    sources: list[AskSource]
+    speech_plan: dict[str, Any]
+    audio_url: str | None = None
+    degraded: bool = False
+    reason: str | None = None
+    session_id: str | None = None
+    trace_id: str
+
+
+def _looks_like_decodable_audio(audio: bytes) -> bool:
+    """Cheap container validation before ASR; the engine handles actual decode."""
+
+    return (
+        audio.startswith(b"RIFF") and audio[8:12] == b"WAVE"
+    ) or audio.startswith(b"OggS") or audio.startswith(b"\x1aE\xdf\xa3") or audio[4:8] == b"ftyp"
+
+
+def _capture_intent_suggestion(transcript: str) -> str | None:
+    """Surface obvious capture wording without granting this read route write power.
+
+    This is intentionally only a suggestion classifier.  It never imports a
+    capture/write adapter, so a classifier error or false positive cannot
+    mutate the vault.  A richer model classifier may replace it without
+    changing that deterministic authority boundary.
+    """
+
+    normalized = transcript.strip().casefold()
+    # Only an imperative at the start of the utterance is a capture request.
+    # Retrieval questions may legitimately quote or discuss capture wording.
+    if re.match(r"(?:remember|add|save|spara|kom ihåg)\b", normalized):
+        return "That sounds like something to capture — use the capture surface to save it."
+    return None
 
 
 def _to_source(hit: Any) -> AskSource:
@@ -109,7 +215,21 @@ async def ask(req: AskRequest, request: Request) -> AskResponse:
     ask_settings = get_ask_settings()
     trace_id = getattr(request.state, "trace_id", None) or request.headers.get("x-trace-id") or new_trace_id()
     try:
-        state = run_ask_graph(req.question, trace_id=trace_id, ask_settings=ask_settings)
+        state = run_ask_graph(
+            req.question, trace_id=trace_id, ask_settings=ask_settings, active_scope=req.scope
+        )
+    except LLMBackendTimeout as exc:
+        record_ask_error()
+        raise HTTPException(
+            status_code=504,
+            detail={
+                "error": "llm_backend_timeout",
+                "provider": exc.provider,
+                "timeout_seconds": exc.timeout_seconds,
+                "trace_id": trace_id,
+                "message": str(exc),
+            },
+        ) from exc
     except Exception:
         record_ask_error()
         raise
@@ -118,12 +238,145 @@ async def ask(req: AskRequest, request: Request) -> AskResponse:
     latency_ms = int((time.perf_counter() - start) * 1000)
     record_ask_query(float(latency_ms))
     sources = [_to_source(hit) for hit in top_hits]
+    recalled = [
+        RecallAttribution(
+            memory_id=exp.artifact_id,
+            title=exp.title or "",
+            why_now=exp.why_now or "",
+            receipt_id=exp.receipt_reference or "",
+        )
+        for exp in (getattr(state, "recalled", None) or [])
+        if exp.receipt_reference
+    ]
+    synthesis_source_ids = list(getattr(state, "synthesis_source_ids", None) or [])
     return AskResponse(
         answer=answer_text,
         sources=sources,
         latency_ms=latency_ms,
         llm_route=getattr(state, "llm_route", None),
+        recalled=recalled or None,
+        synthesis_receipt_id=getattr(state, "synthesis_receipt_id", None),
+        synthesis_source_ids=synthesis_source_ids or None,
     )
 
 
-__all__ = ["router", "AskRequest", "AskResponse"]
+@router.post("/ask/voice", response_model=VoiceAskResponse)
+async def ask_voice(
+    request: Request,
+    audio: UploadFile = File(...),
+    session_id: str | None = Form(None),
+    zone_strategy: str | None = Form("default"),
+    # Same per-request active-scope binding as `/api/ask` (#2921); a voice turn must not be a
+    # scope-isolation hole just because it arrives as form data.
+    scope: str | None = Form(None),
+) -> VoiceAskResponse | JSONResponse:
+    """Turn transient client audio into a grounded, optionally spoken answer.
+
+    The route is deliberately composed only from read-only seams: shared ASR,
+    ASK, and the derived TTS cache.  It must never become a capture shortcut.
+    """
+
+    trace_id = getattr(request.state, "trace_id", None) or request.headers.get("x-trace-id") or new_trace_id()
+    content_type = (audio.content_type or "").split(";", 1)[0].casefold()
+    if content_type and content_type not in VOICE_ASK_ACCEPTED_CONTENT_TYPES:
+        raise HTTPException(status_code=415, detail={"error": "audio_undecodable", "trace_id": trace_id})
+    audio_bytes = await audio.read()
+    if len(audio_bytes) > VOICE_ASK_MAX_AUDIO_BYTES:
+        raise HTTPException(status_code=413, detail={"error": "audio_too_large", "trace_id": trace_id})
+    if not _looks_like_decodable_audio(audio_bytes):
+        raise HTTPException(status_code=415, detail={"error": "audio_undecodable", "trace_id": trace_id})
+
+    try:
+        # The validated MIME type, not an optional client filename, governs
+        # decoding. Browser FormData blobs commonly arrive as a generic name.
+        suffix = VOICE_ASK_SUFFIX_BY_CONTENT_TYPE.get(content_type, ".wav")
+        transcription = transcribe_voice_audio(audio_bytes, suffix=suffix)
+    except Exception as exc:
+        # Do not invent an answer when the local-only engine is unavailable.
+        raise HTTPException(status_code=503, detail={"error": "stt_unavailable", "trace_id": trace_id}) from exc
+
+    transcript = str(transcription.get("text") or "").strip()
+    detected_language = str(transcription.get("language") or "unknown")
+    if not transcript:
+        raise HTTPException(status_code=503, detail={"error": "stt_unavailable", "trace_id": trace_id})
+
+    suggestion = _capture_intent_suggestion(transcript)
+    if suggestion is not None:
+        plan = build_tts_plan(text=suggestion, config=load_tts_config(), language=detected_language)
+        return VoiceAskResponse(
+            transcript=transcript,
+            detected_language=detected_language,
+            answer=suggestion,
+            sources=[],
+            speech_plan=plan,
+            session_id=session_id,
+            trace_id=trace_id,
+            degraded=True,
+            reason="capture_intent_surfaced",
+        )
+
+    try:
+        if not _HYBRID_WARMED:
+            _ensure_hybrid_store_loaded()
+        state = run_ask_graph(
+            transcript,
+            trace_id=trace_id,
+            ask_settings=get_ask_settings(),
+            active_scope=scope,
+        )
+    except Exception:
+        # The heard text is still useful, but no ungrounded substitute answer is.
+        return JSONResponse(
+            status_code=503,
+            content={
+                "error": "ask_unavailable",
+                "message": "Grounded ASK is temporarily unavailable.",
+                "transcript": transcript,
+                "detected_language": detected_language,
+                "session_id": session_id,
+                "trace_id": trace_id,
+            },
+        )
+
+    answer_text = state.answer or "No results found."
+    sources = [_to_source(hit) for hit in state.hits]
+    config = load_tts_config()
+    plan = build_tts_plan(text=answer_text, config=config, language=detected_language)
+    if not config.enabled:
+        return VoiceAskResponse(
+            transcript=transcript,
+            detected_language=detected_language,
+            answer=answer_text,
+            sources=sources,
+            speech_plan=plan,
+            session_id=session_id,
+            trace_id=trace_id,
+            degraded=True,
+            reason="tts_unavailable",
+        )
+    result = synthesize_tts(text=answer_text, config=config, language=detected_language)
+    if not bool(result.get("ok")):
+        return VoiceAskResponse(
+            transcript=transcript,
+            detected_language=detected_language,
+            answer=answer_text,
+            sources=sources,
+            speech_plan=plan,
+            session_id=session_id,
+            trace_id=trace_id,
+            degraded=True,
+            reason="tts_unavailable",
+        )
+    return VoiceAskResponse(
+        transcript=transcript,
+        detected_language=detected_language,
+        answer=answer_text,
+        sources=sources,
+        speech_plan=plan,
+        audio_url=str(result.get("audio_url") or plan["audio_url"]),
+        session_id=session_id,
+        trace_id=trace_id,
+    )
+
+
+__all__ = ["router", "AskRequest", "AskResponse", "RecallAttribution", "VoiceAskResponse"]

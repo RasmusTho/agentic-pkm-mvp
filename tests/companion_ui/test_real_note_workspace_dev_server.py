@@ -53,12 +53,47 @@ class _FakeClient:
         self._get_result = get_result
         self._get_error = get_error
         self.get_calls: list[tuple[str, dict]] = []
+        self.get_headers: list[dict[str, str]] = []
+        self.post_calls: list[tuple[str, dict[str, Any]]] = []
 
-    def get(self, url: str, *, params: dict[str, Any]) -> dict[str, Any]:
+    def get(
+        self, url: str, *, params: dict[str, Any], headers: dict[str, str] | None = None
+    ) -> dict[str, Any]:
         self.get_calls.append((url, params))
+        self.get_headers.append(dict(headers or {}))
         if self._get_error is not None:
             raise self._get_error
         return self._get_result or {}
+
+    def post(
+        self, url: str, *, json: dict[str, Any], headers: dict[str, str] | None = None
+    ) -> dict[str, Any]:
+        self.post_calls.append((url, json))
+        if url == "/api/companion/journaling/reflection/start":
+            return {
+                "state": "started",
+                "note_path": str(json.get("note_path") or ""),
+                "session_id": "reflection-session-1",
+                "opening_turn": "What stood out today?",
+            }
+        return {}
+
+
+class _WorkspaceWithOrientationClient:
+    def __init__(self, *, workspace_payload: dict[str, Any], orientation_payload: dict[str, Any]) -> None:
+        self._workspace_payload = workspace_payload
+        self._orientation_payload = orientation_payload
+        self.get_calls: list[tuple[str, dict[str, Any]]] = []
+
+    def get(
+        self, url: str, *, params: dict[str, Any], headers: dict[str, str] | None = None
+    ) -> dict[str, Any]:
+        self.get_calls.append((url, params))
+        if url == "/api/companion/workspace":
+            return self._workspace_payload
+        if url == "/api/companion/orientation":
+            return self._orientation_payload
+        return {}
 
     def post(self, url: str, *, json: dict[str, Any]) -> dict[str, Any]:
         return {}
@@ -101,10 +136,24 @@ def _note_payload(
 # ---------------------------------------------------------------------------
 
 
-def _start_server(client: _FakeClient, api_base_url: str) -> tuple[HTTPServer, int]:
+def _start_server(
+    client: _FakeClient,
+    api_base_url: str,
+    *,
+    runtime_channel: str = "",
+    runtime_git_sha: str = "",
+) -> tuple[HTTPServer, int]:
     from companion_ui.workspace.serve_dev_page import make_handler
 
-    handler = make_handler(client=client, api_base_url=api_base_url)
+    handler_kwargs: dict[str, Any] = {
+        "client": client,
+        "api_base_url": api_base_url,
+    }
+    if runtime_channel:
+        handler_kwargs["runtime_channel"] = runtime_channel
+    if runtime_git_sha:
+        handler_kwargs["runtime_git_sha"] = runtime_git_sha
+    handler = make_handler(**handler_kwargs)
     server = HTTPServer(("127.0.0.1", 0), handler)  # port 0 = OS-assigned
     port = server.server_address[1]
     t = threading.Thread(target=server.serve_forever, daemon=True)
@@ -262,6 +311,7 @@ class TestLoadConfig:
             "port": 8113,
             "api_base_url": "http://127.0.0.1:18000",
             "api_timeout_seconds": 2.0,
+            "ask_timeout_seconds": 120.0,
         }
 
 
@@ -440,7 +490,10 @@ class TestRenderIndexHtml:
             error="Connection refused",
         )
         assert "error" in html.lower() or "Error" in html
-        assert "Connection refused" in html
+        # #3361 (DESIGN_AUDIT.md §3.1 bug B2) — an unstructured transport
+        # error never echoes its raw text; the calm posture copy replaces it.
+        assert "Connection refused" not in html
+        assert "Can't reach the vault right now" in html
 
     def test_note_not_found_renders_distinct_state(self) -> None:
         from companion_ui.workspace.serve_dev_page import handle_get
@@ -489,8 +542,12 @@ class TestRenderIndexHtml:
             api_base_url="http://127.0.0.1:18001",
             error="<b>bad</b>",
         )
+        # #3361 (DESIGN_AUDIT.md §3.1 bug B2) — an unstructured error string
+        # never reaches user-facing copy at all (not even escaped): the calm
+        # posture copy replaces it, so there is nothing to inject.
         assert "<b>bad</b>" not in html
-        assert "&lt;b&gt;" in html
+        assert "&lt;b&gt;" not in html
+        assert "Can't reach the vault right now" in html
 
     def test_valid_html_doctype(self) -> None:
         from companion_ui.workspace.serve_dev_page import render_index_html
@@ -509,7 +566,9 @@ class TestHandleGet:
         from companion_ui.workspace.serve_dev_page import handle_get
 
         class _RootClient(_FakeClient):
-            def get(self, url: str, *, params: dict[str, Any]) -> dict[str, Any]:
+            def get(
+                self, url: str, *, params: dict[str, Any], headers: dict[str, str] | None = None
+            ) -> dict[str, Any]:
                 self.get_calls.append((url, params))
                 if url == "/api/companion/orientation":
                     return {}
@@ -548,6 +607,9 @@ class TestHandleGet:
         assert 'data-testid="workspace-reentry-orientation"' in html
         assert client.get_calls == [
             ("/api/companion/orientation", {}),
+            # OBSSTAB-08 (#2615): entry-state path also fetches live health for
+            # the ambient operator-health glyph.
+            ("/api/health", {}),
             ("/api/companion/vault-browser", {"q": "", "limit": 250}),
         ]
         assert 'data-testid="workspace-orientation-vault-entry"' in html
@@ -564,10 +626,47 @@ class TestHandleGet:
             client=client,
             api_base_url="http://127.0.0.1:18001",
         )
-        assert len(client.get_calls) == 1
+        assert len(client.get_calls) == 2
         workspace_url, workspace_params = client.get_calls[0]
         assert workspace_url == "/api/companion/workspace"
         assert workspace_params.get("note_path") == "Some/Note.md"
+        assert client.get_calls[1] == ("/api/companion/orientation", {})
+
+    def test_note_workspace_populates_relocated_orientation_telemetry(self) -> None:
+        from companion_ui.workspace.serve_dev_page import handle_get
+
+        client = _WorkspaceWithOrientationClient(
+            workspace_payload=_note_payload(),
+            orientation_payload={
+                "meta": {
+                    "freshness": "fresh",
+                    "as_of": "2026-06-10T12:00:00Z",
+                    "trace_id": "trace-orientation-1",
+                },
+            },
+        )
+
+        html = handle_get(
+            query_string="note_path=Some%2FNote.md",
+            client=client,  # type: ignore[arg-type]
+            api_base_url="http://127.0.0.1:18001",
+        )
+
+        assert client.get_calls == [
+            ("/api/companion/workspace", {"note_path": "Some/Note.md"}),
+            ("/api/companion/orientation", {}),
+        ]
+        pop_start = html.find('data-testid="workspace-runtime-status-popover"')
+        pop_end = html.find("</details>", pop_start)
+        assert pop_start >= 0
+        popover_html = html[pop_start:pop_end]
+        assert 'data-testid="workspace-freshness-as-of"' in popover_html
+        assert 'data-testid="workspace-orientation-as-of"' in popover_html
+        assert 'data-testid="workspace-orientation-trace-id"' in popover_html
+        assert 'data-authority="read-only-projection"' in popover_html
+        assert "fresh" in popover_html
+        assert "2026-06-10T12:00:00Z" in popover_html
+        assert "trace-orientation-1" in popover_html
 
     def test_successful_load_renders_note_fields(self) -> None:
         from companion_ui.workspace.serve_dev_page import handle_get
@@ -584,6 +683,41 @@ class TestHandleGet:
         assert "sha256-deadbeef" in html
         assert "This is the note body." in html
 
+    def test_reflection_offer_reaches_explicit_same_origin_action(self) -> None:
+        payload = _note_payload()
+        payload["reflection_offer"] = {
+            "label": "Reflect on today?",
+            "action": "journaling.reflection.begin",
+            "tap_required": True,
+        }
+        client = _FakeClient(get_result=payload)
+        server, port = _start_server(client, "http://127.0.0.1:18001")
+        try:
+            page = httpx.get(
+                f"http://127.0.0.1:{port}/?note_path=Some%2FNote.md",
+                timeout=5.0,
+            )
+            assert page.status_code == 200
+            assert 'data-testid="evening-reflection-offer"' in page.text
+            assert 'data-action="journaling.reflection.begin"' in page.text
+            assert "/api/companion/journaling/reflection/start" in page.text
+
+            started = httpx.post(
+                f"http://127.0.0.1:{port}/api/companion/journaling/reflection/start",
+                json={"note_path": "Some/Note.md", "for_date": "2026-07-15"},
+                timeout=5.0,
+            )
+        finally:
+            server.shutdown()
+            server.server_close()
+
+        assert started.status_code == 200
+        assert started.json()["state"] == "started"
+        assert client.post_calls[-1] == (
+            "/api/companion/journaling/reflection/start",
+            {"note_path": "Some/Note.md", "for_date": "2026-07-15"},
+        )
+
     def test_client_error_renders_error_state(self) -> None:
         from companion_ui.workspace.serve_dev_page import handle_get
 
@@ -595,7 +729,10 @@ class TestHandleGet:
             client=client,
             api_base_url="http://127.0.0.1:19999",
         )
-        assert "Connection refused" in html
+        # #3361 (DESIGN_AUDIT.md §3.1 bug B2) — the raw transport error never
+        # reaches visible copy; the calm posture copy replaces it.
+        assert "Connection refused" not in html
+        assert "Can't reach the vault right now" in html
         assert "error" in html.lower() or "Error" in html
 
     def test_api_base_url_shown_in_output(self) -> None:
@@ -624,6 +761,32 @@ class TestLiveServer:
     def test_get_root_has_dev_marker(self, live_server_ok) -> None:
         resp = httpx.get(f"http://127.0.0.1:{live_server_ok['port']}/")
         assert "DEV" in resp.text or "STAGING" in resp.text
+
+    def test_gateway_channel_marker_is_vault_independent(self) -> None:
+        client = _FakeClient(
+            get_result={
+                "state": "vault_selection_required",
+                "reason": "no_vault_bound",
+                "recent_vaults": [],
+                "actions": [],
+            }
+        )
+        server, port = _start_server(
+            client,
+            "http://127.0.0.1:18002",
+            runtime_channel="test",
+            runtime_git_sha="a" * 40,
+        )
+        try:
+            resp = httpx.get(f"http://127.0.0.1:{port}/", timeout=5.0)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+        assert resp.status_code == 200
+        assert '<meta name="pkm-runtime-channel" content="test">' in resp.text
+        assert f'<meta name="pkm-runtime-git-sha" content="{"a" * 40}">' in resp.text
+        assert 'data-testid="workspace-vault-channel"' not in resp.text
 
     def test_get_root_has_api_base_url(self, live_server_ok) -> None:
         resp = httpx.get(f"http://127.0.0.1:{live_server_ok['port']}/")
@@ -656,7 +819,10 @@ class TestLiveServer:
         )
         assert resp.status_code == 200
         assert "error" in resp.text.lower() or "Error" in resp.text
-        assert "Connection refused" in resp.text
+        # #3361 (DESIGN_AUDIT.md §3.1 bug B2) — the raw transport error never
+        # reaches visible copy; the calm posture copy replaces it.
+        assert "Connection refused" not in resp.text
+        assert "Can't reach the vault right now" in resp.text
 
 
 # ---------------------------------------------------------------------------
@@ -908,6 +1074,56 @@ class TestSameOriginProxyRoutes:
         assert resp.json() == payload
         assert client.get_calls == [("/api/companion/vault/notes", {"q": "Inbox"})]
 
+    def test_vault_browse_proxy_uses_server_side_client(self) -> None:
+        # #2565: the visual folder browser's listing fetch must be proxied to the
+        # runtime via the server-side client (same-origin), not 404'd by the UI
+        # server — otherwise the Browse row enters filesystem mode but the first
+        # listing fails, leaving fresh installs unable to bind a vault visually.
+        payload = {
+            "path": "/vaults",
+            "base": "/vaults",
+            "is_vault": False,
+            "parent": None,
+            "breadcrumb": [{"name": "vaults", "path": "/vaults"}],
+            "entries": [{"name": "Niflheim", "path": "/vaults/Niflheim", "is_vault": True}],
+            "truncated": False,
+        }
+        client = _FakeClient(get_result=payload)
+        server, port = _start_server(client, "http://127.0.0.1:18001")
+        try:
+            resp = httpx.get(
+                f"http://127.0.0.1:{port}/api/companion/vault/browse",
+                params={"path": "/vaults"},
+            )
+        finally:
+            server.shutdown()
+
+        assert resp.status_code == 200
+        assert resp.json() == payload
+        assert client.get_calls == [("/api/companion/vault/browse", {"path": "/vaults"})]
+
+    def test_vault_browse_proxy_forwards_client_auth_context(self) -> None:
+        # #2565 security: the browse route is require_loopback_or_api_key-gated
+        # and enumerates folder names, so the proxy must forward the originating
+        # client's auth context (X-API-Key / X-Forwarded-For) — otherwise a remote
+        # client reaching the LAN-bound UI is laundered into loopback and can
+        # enumerate folders even when API-key auth should reject it.
+        client = _FakeClient(get_result={"entries": []})
+        server, port = _start_server(client, "http://127.0.0.1:18001")
+        try:
+            httpx.get(
+                f"http://127.0.0.1:{port}/api/companion/vault/browse",
+                params={"path": "/vaults"},
+                headers={"X-API-Key": "uat-secret"},
+            )
+        finally:
+            server.shutdown()
+
+        assert client.get_headers, "browse proxy recorded no forwarded headers"
+        forwarded = client.get_headers[-1]
+        assert forwarded.get("X-API-Key") == "uat-secret"
+        assert "X-Forwarded-For" in forwarded
+
     def test_vault_notes_proxy_returns_structured_runtime_error(self) -> None:
         client = _FakeClient(get_error=WorkspaceClientNetworkError("Connection refused"))
         server, port = _start_server(client, "http://127.0.0.1:19999")
@@ -999,27 +1215,36 @@ class TestBodyEditPanelRendering:
         assert "data-raw-body=" in html
         assert "# Hello" in html
 
-    def test_codemirror_esm_loader_present(self) -> None:
+    def test_codemirror_loaded_from_self_hosted_bundle(self) -> None:
+        # The editor loads from a same-origin vendored bundle via a *dynamic*
+        # import(), not a DCL-gating static import from the esm.sh CDN (#2884).
+        # Dedicated coverage: test_editor_bundle_self_hosted.py.
+        from companion_ui.workspace.serve_dev_page import CODEMIRROR_MODULE_URL
+
         html = self._html(update_flow_available=True)
         assert 'type="module"' in html
-        assert "esm.sh/codemirror" in html
+        assert "esm.sh/codemirror" not in html
+        assert f"await import('{CODEMIRROR_MODULE_URL}')" in html
         assert "_cmView" in html
 
-    def test_body_editor_reads_from_cmview_not_textarea_value(self) -> None:
+    def test_body_editor_reads_from_cmview_when_editor_mounted(self) -> None:
         html = self._html(update_flow_available=True)
-        # The Canvas CodeMirror composer reads from the live _cmView, not a
-        # textarea. (The separate direct human editor legitimately reads its own
-        # plain <textarea>.value — that is the noteEditor, not bodyEditor.)
+        # The Canvas composer reads from the live _cmView when CodeMirror mounted,
+        # falling back to the plain-textarea value only when the bundle was
+        # unreachable (offline degrade). (The separate direct human editor reads
+        # its own plain <textarea>.value — that is the noteEditor, not bodyEditor.)
         assert "window._cmView" in html
         assert "window._cmView.state.doc.toString()" in html
-        assert "var newBody = window._cmView.state.doc.toString();" in html
+        assert "newBody = window._cmView.state.doc.toString();" in html
+        # Offline degrade: read the injected fallback textarea when _cmView absent.
+        assert "window._cmFallbackTextarea" in html
 
     def test_submit_guards_against_uninitialized_editor(self) -> None:
         html = self._html(update_flow_available=True)
-        # submit() must bail out early (not post) when _cmView is not ready
-        assert "if (!window._cmView)" in html
+        # submit() must bail out (not post) when neither the editor nor the
+        # offline fallback textarea is available.
         assert "Editor not ready" in html
-        # the fallback empty-string path must not exist
+        # the old always-empty fallback path must not exist
         assert "_cmView ? window._cmView.state.doc.toString() : ''" not in html
 
     def test_codemirror_absent_when_flow_disabled(self) -> None:

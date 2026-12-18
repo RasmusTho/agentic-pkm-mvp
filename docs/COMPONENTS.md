@@ -9,8 +9,8 @@ This document is an implementation catalog (it may mention current entrypoints/c
 System-level design rules for modularity, capability-based composition, and documentation-layer boundaries live in `docs/DESIGN_PRINCIPLES.md`.
 
 Scope note: this document is the current component catalog (descriptive wiring and ownership of shipped building blocks). The contract model for how components compose and how external systems attach lives separately and does not replace this catalog:
-- `docs/SYSTEM_OF_SYSTEMS_ARCHITECTURE.md` — kernel/extension-fabric spine and the eight-subsystem map.
-- `docs/INTEGRATION_FABRIC_CONTRACT.md` — integration-class taxonomy, per-class contract fields, and the authority rule that external components may provide capability, transport, inference, or interface but must not become semantic authority unless promoted through Yggdrasil contracts.
+- `docs/MODULAR_ARCHITECTURE.md` — kernel/extension-fabric spine and the eight-subsystem map.
+- `docs/INTEGRATION_FABRIC_CONTRACT.md` — integration-class taxonomy, per-class contract fields, and the authority rule that external components may provide capability, transport, inference, or interface but must not become semantic authority unless promoted through Mimer contracts.
 - `docs/CAPABILITY_CONTRACT_MODEL.md` — capability definition (distinct from agents, UIs, services, and tools), standard capability contract shape, and canonical capability examples.
 For the ontology/runtime distinction behind terms such as `artifact`, `object`, `agent`, `plan`,
 and `promotion`, also read:
@@ -43,11 +43,22 @@ Environment note:
 - **VectorIndex (memory/pg)** — Embedding storage + similarity search. Maturity: Baseline. See `docs/EMBEDDINGS.md` for the embedding contract.
 - **RelationIndex (memory/pg)** — Relation graph storage for typed links and provenance edges. Maturity: Baseline.
 
+Single store generation (KERNEL-03, #2765):
+
+- `app/stores/*` is the only write generation for the durable store tables; the legacy
+  `app/store/object_store.py` / `app/store/vector_store.py` writers were removed. `DomainObject`
+  and the `ObjectStore` facade are owned by `app/objects` and write through the
+  `app.stores` provider seam only (guard: `tests/architecture/test_single_store_writer.py`).
+- Backend resolution is fail-loud: the in-memory backend requires an explicit
+  `STORE_BACKEND=memory`, and a configured-but-unreachable Postgres (`DATABASE_URL`/`DB_DSN`)
+  raises at first store access instead of silently degrading to volatile in-memory state
+  (guard: `tests/stores/test_provider_fail_loud.py`).
+
 ## File-based system artifacts
 
 - **Companion Note** — First-class system artifact linked 1:1 with a tracked vault note in the
   normal case; preserves continuity, identity-repair context, and bounded ingest/healing metadata.
-  Portable and file-based; not a cache. Maturity: Planned/forward-line contract.
+  Portable and file-based; not a cache. Maturity: Active.
 
 ## Ingest / pipeline agents
 
@@ -70,9 +81,9 @@ Interpretation note:
 - not as evidence that retrieval must remain architecturally centered in one agent surface.
 
 - **Hybrid retrieval** — Combined lexical + semantic retrieval with optional reranking overlays.
-  Current runtime scope filtering uses `ASK_DOMAIN_SCOPE` + `bridge_domains` as compatibility
-  labels for a narrower operational-scope policy, not as the full context model. Maturity:
-  Baseline.
+  Current runtime scope filtering takes the active scope from the per-request binding (#2921),
+  falling back to `ASK_DOMAIN_SCOPE`; that label plus `bridge_domains` are compatibility labels for
+  a narrower operational-scope policy, not the full context model. Maturity: Baseline.
 - **Rerankers** — Optional reranking providers with deterministic fallbacks. Maturity: Baseline.
 - **EmbeddingProvider** — Abstraction boundary for embedding generation. Every embedding is tagged
   with the generating provider/model and remains a derived runtime artifact rather than an identity
@@ -88,11 +99,28 @@ Interpretation note:
 
 - **ASK API** — Question answering endpoint returning answers plus source references/latency. Maturity: Baseline.
 - **Reasoning layer** — Optional structured reasoning overlays (claims/evidence/inference). Maturity: Experimental.
-- **ReasoningFacade** — Shared reasoning/tool entrypoint for LangGraph agents. Maturity: Planned. Forward-line only; not part of the locked v5.5 baseline.
-- **BaseLangGraphAgent** — Common agent scaffolding for LangGraph inner loops. Maturity: Planned. Forward-line only; not part of the locked v5.5 baseline.
+- **ReasoningFacade** — Tool-facing reasoning entrypoint for the panel/pilot LangGraph paths (`reason` / `chat` / `structured` / `tool_use`). Maturity: Experimental. Code present (`app/components/reasoning/facade.py`, imported by the panel/pilot agents) but opt-in and roadmap-gated off; not part of the locked v5.5 baseline. (The separate `app/reasoning/facade.py` is the canvas/chat reasoning facade — claims/evidence/rank/answer/plan — not this tool-use facade.)
+- **LangGraph agent scaffolding** — Common state/graph scaffolding for LangGraph inner loops: `AgentStateBase` and `build_agent_graph` in `app/components/reasoning/graph_builder.py`. Maturity: Experimental. Code present but opt-in and roadmap-gated off; not part of the locked v5.5 baseline.
 - **Panel agent** — Panel parsing + intent emission/execution for note interaction. Maturity: Active.
 - **Vault Browser** — Human-first navigation and orientation surface over the vault. Current shipped behavior is `Vault Browser MLP v0` (read-only Markdown enumeration with deterministic title/path filtering, active-vault identity, empty/error/identity-unavailable states, and note selection into Companion workspace). Long-term capability contract (concepts, action modes, MLP-vs-future boundary, non-goals) lives in `docs/VAULT_BROWSER_CAPABILITY_CONTRACT.md`. Maturity: MLP (read-only).
 - **LLM router + fabric** — Canonical access layer for chat + embeddings (`app/components/llm/router.py`, `app/components/llm/fabric.py`). High-level modules must use `get_chat_client` / `get_embeddings_client`; routes are reported via `/api/health`. Maturity: Active.
+
+### llm_contract
+
+- **Neutral LLM Contract Kernel** — Provider-free, side-effect-free contracts shared by the Product
+  and Builder model runtimes: the seven-field model-access intent, grouped role resolution,
+  capability requirements/results, explicit degradation provenance, schema validation, adapter/result
+  protocol, closed failure classes, and ADR-0063's five fallback requirements. The leaf package owns
+  no routing policy, mutable registry, credentials, provider/session transport, health receipts, or
+  store. Importing it loads no Product or Builder runtime module and does not resolve provider
+  configuration. Its JSON Schema validator permits only same-document fragment references, uses a
+  no-retrieval registry, and normalizes invalid payloads and unresolvable references to
+  `SchemaValidationError`. Builder Model Inquiry retains its concrete adapters and re-exports the
+  moved compatibility names from `llm_contract`. The kernel lives outside the `app` package because
+  importing any `app.*` child first executes `app/__init__.py`, which resolves Product provider
+  configuration; `app/ports/` is additionally rejected because its initializer executes Product
+  vault/service dependencies. Maturity: Active contract surface; runtime adoption starts in later
+  Model Access Substrate slices.
 
 Direction note:
 - ASK remains a valid current runtime surface,

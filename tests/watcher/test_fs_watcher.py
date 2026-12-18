@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+import logging
 from importlib import reload
 from pathlib import Path
 
@@ -18,9 +20,16 @@ class RecordingVaultPort:
         self.messages: list[tuple[str, str | None]] = []
 
     def read_note(self, path: Path) -> NoteRead:
-        text = path.read_text(encoding="utf-8")
+        raw = path.read_bytes()
+        text = raw.decode("utf-8")
         frontmatter, body = load_frontmatter(text)
-        return NoteRead(path=path, frontmatter=frontmatter, body=body, mtime_ns=path.stat().st_mtime_ns)
+        return NoteRead(
+            path=path,
+            frontmatter=frontmatter,
+            body=body,
+            mtime_ns=path.stat().st_mtime_ns,
+            version=hashlib.sha256(raw).hexdigest(),
+        )
 
     def ensure_uuid(self, note: NoteRead, *, expected_mtime_ns: int | None = None) -> EnsureUuidResult:
         if note.frontmatter.get("uuid"):
@@ -29,12 +38,24 @@ class RecordingVaultPort:
             self.append_inbox_item(f"Deferred UUID injection for {note.path.name}")
             return EnsureUuidResult(deferred=True, wrote=False, uuid_value=None, reason="active_edit")
         note.frontmatter["uuid"] = "generated-uuid"
-        self.write_frontmatter(note.path, note.frontmatter, note.body, expected_mtime_ns=expected_mtime_ns)
+        self.write_frontmatter(
+            note.path,
+            note.frontmatter,
+            note.body,
+            expected_mtime_ns=expected_mtime_ns,
+            expected_version=note.version,
+        )
         self.append_inbox_item(f"Injected UUID in {note.path.name}", uri="obsidian://advanced-uri?vault=Vault")
         return EnsureUuidResult(deferred=False, wrote=True, uuid_value="generated-uuid")
 
     def write_frontmatter(
-        self, path: Path, frontmatter: dict[str, object], body: str, *, expected_mtime_ns: int | None = None
+        self,
+        path: Path,
+        frontmatter: dict[str, object],
+        body: str,
+        *,
+        expected_mtime_ns: int | None = None,
+        expected_version: str | None = None,
     ) -> bool:
         path.write_text(dump_frontmatter(frontmatter, body), encoding="utf-8")
         return True
@@ -52,6 +73,51 @@ class RecordingVaultPort:
 
     def append_inbox_item(self, message: str, *, vault_path: Path | None = None, uri: str | None = None) -> None:
         self.messages.append((message, uri))
+
+
+class FlakyVaultPort(RecordingVaultPort):
+    """RecordingVaultPort that raises once on a targeted sync call, then recovers."""
+
+    def __init__(self, *, fail_upsert_for: str | None = None, fail_delete: bool = False) -> None:
+        super().__init__()
+        self.fail_upsert_for = fail_upsert_for
+        self.fail_delete = fail_delete
+
+    def upsert_note_object(
+        self, path: Path, frontmatter: dict[str, object], body: str, fm_changed: bool, body_changed: bool
+    ) -> None:
+        if self.fail_upsert_for and Path(path).name == self.fail_upsert_for:
+            raise RuntimeError("simulated transient outbox/enqueue failure")
+        super().upsert_note_object(path, frontmatter, body, fm_changed, body_changed)
+
+    def delete_note(self, path: Path, *, uuid_value: str | None = None) -> None:
+        if self.fail_delete:
+            self.fail_delete = False  # fail exactly once, then recover
+            raise RuntimeError("simulated transient delete-sync failure")
+        super().delete_note(path, uuid_value=uuid_value)
+
+
+class PersistentlyFailingVaultPort(RecordingVaultPort):
+    """RecordingVaultPort that raises on every upsert for the target note.
+
+    Models a non-transient fault (e.g. a permanently-invalid outbox payload the
+    in-transaction enqueue rejects on every scan), used to prove scan_once does
+    not re-emit a full traceback on every re-scan. Set fail_upsert_for to None
+    to model recovery.
+    """
+
+    def __init__(self, *, fail_upsert_for: str | None) -> None:
+        super().__init__()
+        self.fail_upsert_for = fail_upsert_for
+        self.upsert_attempts = 0
+
+    def upsert_note_object(
+        self, path: Path, frontmatter: dict[str, object], body: str, fm_changed: bool, body_changed: bool
+    ) -> None:
+        if self.fail_upsert_for and Path(path).name == self.fail_upsert_for:
+            self.upsert_attempts += 1
+            raise RuntimeError("permanent invalid-payload failure")
+        super().upsert_note_object(path, frontmatter, body, fm_changed, body_changed)
 
 
 def _load_watcher(monkeypatch: pytest.MonkeyPatch, vault_dir: Path):
@@ -165,3 +231,131 @@ def test_deleted_note_propagates_to_port(monkeypatch: pytest.MonkeyPatch, tmp_pa
     deleted_path, deleted_uuid = port.deletes[-1]
     assert deleted_path.endswith("note.md")
     assert deleted_uuid == "dead-beef"
+
+
+def test_scan_survives_upsert_failure_and_processes_remaining_notes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    (vault / "bad.md").write_text("---\nuuid: bad-1\n---\n\nBad body", encoding="utf-8")
+    (vault / "good.md").write_text("---\nuuid: good-1\n---\n\nGood body", encoding="utf-8")
+
+    watcher = _load_watcher(monkeypatch, vault)
+    monkeypatch.setattr(watcher, "active_edit", lambda _: False)
+    port = FlakyVaultPort(fail_upsert_for="bad.md")
+
+    # A raising sync call on one note must not crash the scan loop.
+    watcher.scan_once(port)
+
+    upserted = {Path(p).name for p, *_ in port.upserts}
+    assert "good.md" in upserted  # loop moved on to the healthy note
+    assert "bad.md" not in upserted  # failing note was skipped, not recorded
+
+    # STATE was not recorded for the failed note, so a later healthy scan retries it.
+    port.fail_upsert_for = None
+    watcher.scan_once(port)
+    upserted = {Path(p).name for p, *_ in port.upserts}
+    assert "bad.md" in upserted
+
+
+def test_scan_survives_delete_failure_and_retries(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    note = vault / "note.md"
+    note.write_text("---\nuuid: del-1\n---\n\nBody", encoding="utf-8")
+
+    watcher = _load_watcher(monkeypatch, vault)
+    monkeypatch.setattr(watcher, "active_edit", lambda _: False)
+    port = FlakyVaultPort(fail_delete=True)
+    watcher.scan_once(port)  # index the note → STATE populated
+    assert str(note) in watcher.STATE
+
+    note.unlink()
+    watcher.scan_once(port)  # delete_note raises once; loop must survive
+
+    assert port.deletes == []  # the failed delete was not recorded as done
+    assert str(note) in watcher.STATE  # STATE preserved → retry on next scan
+
+    watcher.scan_once(port)  # port recovered → delete now succeeds
+    assert port.deletes
+    assert str(note) not in watcher.STATE
+
+
+def test_persistent_upsert_failure_logs_traceback_once(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    (vault / "bad.md").write_text("---\nuuid: bad-1\n---\n\nBad body", encoding="utf-8")
+
+    watcher = _load_watcher(monkeypatch, vault)
+    monkeypatch.setattr(watcher, "active_edit", lambda _: False)
+    port = PersistentlyFailingVaultPort(fail_upsert_for="bad.md")
+
+    scans = 5
+    with caplog.at_level(logging.WARNING, logger="scripts.fs_watcher"):
+        for _ in range(scans):
+            watcher.scan_once(port)
+
+    # Back-off is preserved: every scan still re-attempts the failing note.
+    assert port.upsert_attempts == scans
+
+    records = [r for r in caplog.records if r.name == "scripts.fs_watcher"]
+    with_traceback = [r for r in records if r.exc_info is not None]
+    without_traceback = [r for r in records if r.exc_info is None]
+
+    # Full traceback emitted only on the first observed failure.
+    assert len(with_traceback) == 1
+    assert with_traceback[0].levelno == logging.ERROR
+    # Subsequent failures downgraded to WARNING with no traceback — no per-scan flood.
+    assert len(without_traceback) == scans - 1
+    assert all(r.levelno == logging.WARNING for r in without_traceback)
+
+
+def test_recovered_note_clears_failed_path_tracking(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    (vault / "bad.md").write_text("---\nuuid: bad-1\n---\n\nBad body", encoding="utf-8")
+
+    watcher = _load_watcher(monkeypatch, vault)
+    monkeypatch.setattr(watcher, "active_edit", lambda _: False)
+    bad_path = str(vault / "bad.md")
+
+    port = PersistentlyFailingVaultPort(fail_upsert_for="bad.md")
+    watcher.scan_once(port)
+    assert bad_path in watcher.FAILED_SYNC_PATHS  # first failure tracked
+
+    port.fail_upsert_for = None  # note recovers
+    watcher.scan_once(port)
+    assert bad_path not in watcher.FAILED_SYNC_PATHS  # cleared on success → next fault logs fresh traceback
+
+
+def test_failed_upsert_then_deleted_note_is_pruned_from_tracking(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    note = vault / "bad.md"
+    note.write_text("---\nuuid: bad-1\n---\n\nBad body", encoding="utf-8")
+
+    watcher = _load_watcher(monkeypatch, vault)
+    monkeypatch.setattr(watcher, "active_edit", lambda _: False)
+    bad_path = str(note)
+
+    port = PersistentlyFailingVaultPort(fail_upsert_for="bad.md")
+    watcher.scan_once(port)
+    assert bad_path in watcher.FAILED_SYNC_PATHS  # first failure tracked
+    assert bad_path not in watcher.STATE  # never recorded, since the first upsert failed
+
+    note.unlink()  # removed from the vault before it ever synced successfully
+    watcher.scan_once(port)
+
+    # It is neither re-scanned (gone from disk) nor a stale-delete path (never in
+    # STATE), so it must be pruned — not leaked, and not left to suppress the first
+    # traceback of a future note re-created at the same path.
+    assert bad_path not in watcher.FAILED_SYNC_PATHS

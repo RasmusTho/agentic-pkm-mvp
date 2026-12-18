@@ -8,6 +8,10 @@ import requests
 
 from app.config.llm import get_provider
 from app.llm.trace import log_llm_call
+from app.settings.env_defaults import env_float
+
+
+_DISPATCH_PROVIDERS = frozenset({"mock", "ollama", "openai", "deepseek"})
 
 
 def _prov() -> str:
@@ -37,6 +41,8 @@ def generate(
     m = _rmodel() if reasoning else _model()
     raw_response: Dict[str, Any] | Any = {}
 
+    if p not in _DISPATCH_PROVIDERS:
+        raise ValueError("unsupported provider")
     if p == "mock":
         mock = os.getenv("LLM_MOCK_RESPONSE", "UNSURE")
         content = str(mock)
@@ -53,7 +59,7 @@ def generate(
         r = requests.post(
             ollama_host.rstrip("/") + "/api/chat",
             json={"model": m, "messages": messages, "stream": False},
-            timeout=float(os.getenv("LLM_TIMEOUT", "120")),
+            timeout=env_float("LLM_TIMEOUT"),
         )
         r.raise_for_status()
         raw_response = r.json()
@@ -71,7 +77,7 @@ def generate(
             url,
             headers={"Authorization": f"Bearer {api}", "Content-Type": "application/json"},
             data=json.dumps({"model": m, "messages": messages}),
-            timeout=float(os.getenv("LLM_TIMEOUT", "60")),
+            timeout=env_float("LLM_TIMEOUT"),
         )
         r.raise_for_status()
         raw_response = r.json()
@@ -85,14 +91,11 @@ def generate(
             url,
             headers={"Authorization": f"Bearer {api}", "Content-Type": "application/json"},
             data=json.dumps({"model": m, "messages": messages}),
-            timeout=float(os.getenv("LLM_TIMEOUT", "60")),
+            timeout=env_float("LLM_TIMEOUT"),
         )
         r.raise_for_status()
         raw_response = r.json()
         content = raw_response["choices"][0]["message"]["content"]
-    else:
-        raise ValueError("unsupported provider")
-
     log_llm_call(
         provider=p,
         model=m,

@@ -114,6 +114,13 @@ class DevPageState:
     runtime_vault_name: str = "unresolved"
     runtime_vault_channel: str = "unknown"
     runtime_vault_provenance: str = "unresolved"
+    # Ingest-binding visibility (#3119): whether the watcher/worker are
+    # actually bound to the runtime-selected vault, distinct from whether the
+    # vault itself is reachable (`runtime_vault_provenance`). "unknown" means
+    # no vault is selected yet, so there is nothing to compare against.
+    runtime_ingest_state: str = "unknown"
+    runtime_ingest_bound: bool = True
+    runtime_ingest_detail: str = ""
     canvas_session_id: str | None = None
     canvas_session_state: str = "idle"
     canvas_user_present: bool = False
@@ -147,6 +154,10 @@ class DevPageState:
     find_payload_available: bool = False
     reorient_sections: dict[str, list[dict[str, Any]]] | None = None
     resurface_candidates: list[dict[str, Any]] | None = None
+    resurface_scarce_count: int | None = None
+    resurface_more_held_back: bool = False
+    commitments_surface: dict[str, Any] | None = None
+    reflection_offer: dict[str, Any] | None = None
     suggestion_cards: list[dict[str, Any]] | None = None
     suggested_insertions: list[dict[str, Any]] | None = None
     guard_writeguard_status: str = "ok"
@@ -176,6 +187,11 @@ class DevPageState:
     vault_browser_active_filters: dict[str, Any] = field(default_factory=dict)
     vault_browser_pagination: dict[str, Any] = field(default_factory=dict)
     is_loaded: bool = False
+    # When the runtime reports no selected vault, the workspace endpoint returns
+    # a `vault_selection_required` picker payload (200) instead of an artifact.
+    # The page renders the vault picker rather than a blank note (#2309).
+    vault_selection_required: bool = False
+    vault_selection_payload: dict[str, Any] | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -223,6 +239,29 @@ class RealNoteWorkspaceDevPage:
         except WorkspaceClientError as exc:
             self._trusted_hash_refresh_notes.discard(intent.note_path)
             self.state = DevPageState(error=str(exc))
+            return self.state
+
+        # The runtime contract is a JSON object; a non-dict 200 body (null,
+        # array, string) would raise AttributeError on the .get() calls below
+        # and propagate as a 500/blank page. Degrade to the graceful error
+        # state used for every other failure mode instead.
+        if not isinstance(raw, dict):
+            self._trusted_hash_refresh_notes.discard(intent.note_path)
+            self.state = DevPageState(
+                error="Malformed workspace payload (expected a JSON object)."
+            )
+            return self.state
+
+        # No vault is selected: the runtime returns the `vault_selection_required`
+        # picker payload (200) instead of an artifact. Surface it as the picker
+        # state rather than a successfully-loaded empty note (#2309). The page
+        # server renders the vault picker; selecting a vault re-resolves reads.
+        if raw.get("state") == "vault_selection_required":
+            self._trusted_hash_refresh_notes.discard(intent.note_path)
+            self.state = DevPageState(
+                vault_selection_required=True,
+                vault_selection_payload=raw,
+            )
             return self.state
 
         artifact = raw.get("artifact") or {}
@@ -276,6 +315,15 @@ class RealNoteWorkspaceDevPage:
         find_payload = raw_find_payload or runtime_find_payload or {}
         reorient_payload = raw.get("reorient") or runtime.get("reorient") or {}
         resurface_payload = raw.get("resurface") or runtime.get("resurface") or {}
+        # Commitments live on RuntimeState (slice 2, #2074). A *missing* field
+        # (older payload) must degrade to "not-shown" rather than a confident
+        # empty surface, so distinguish absence (None) from a present surface.
+        if "commitments" in runtime:
+            commitments_payload: dict[str, Any] | None = runtime.get("commitments")
+        elif "commitments" in raw:
+            commitments_payload = raw.get("commitments")
+        else:
+            commitments_payload = None
         vault_browser_identity = vault_browser.get("vault_identity") or {}
 
         # The runtime echoes artifact_id only when supplied in the request.
@@ -424,6 +472,9 @@ class RealNoteWorkspaceDevPage:
             runtime_vault_name=(runtime.get("vault_identity") or {}).get("vault_name") or "unresolved",
             runtime_vault_channel=(runtime.get("vault_identity") or {}).get("channel") or "unknown",
             runtime_vault_provenance=(runtime.get("vault_identity") or {}).get("provenance") or "unresolved",
+            runtime_ingest_state=(runtime.get("ingest") or {}).get("state") or "unknown",
+            runtime_ingest_bound=bool((runtime.get("ingest") or {}).get("bound", True)),
+            runtime_ingest_detail=(runtime.get("ingest") or {}).get("detail") or "",
             canvas_session_id=canvas.get("session_id"),
             canvas_session_state=session_state,
             canvas_user_present=bool(canvas.get("user_present", False)),
@@ -461,6 +512,14 @@ class RealNoteWorkspaceDevPage:
             find_payload_available=find_payload_available,
             reorient_sections=_reorient_sections_from_payload(reorient_payload),
             resurface_candidates=_resurface_candidates_from_payload(resurface_payload),
+            resurface_scarce_count=_resurface_scarce_count_from_payload(resurface_payload),
+            resurface_more_held_back=_resurface_more_held_back_from_payload(resurface_payload),
+            commitments_surface=_commitment_surface_from_payload(commitments_payload),
+            reflection_offer=(
+                dict(raw["reflection_offer"])
+                if isinstance(raw.get("reflection_offer"), dict)
+                else None
+            ),
             suggested_insertions=_suggested_insertions_from_payload(suggestions),
             guard_writeguard_status=guards.get("writeguard_status") or "ok",
             guard_canvas_enabled=bool(guards.get("canvas_enabled", True)),
@@ -775,7 +834,15 @@ class RealNoteWorkspaceDevPage:
             )
             self.state.canvas_recovery_acknowledged = True
             self.state.canvas_conflict_detected = False
-            self.state.canvas_can_edit_body = self.state.canvas_runtime_can_edit_body
+            # Re-enable editing with the SAME conjunction load() uses: clearing
+            # the conflict is not enough — the workspace_update capability must
+            # still be available, otherwise the UI gate would diverge from the
+            # server-declared capability and let apply_canvas_edit POST edits
+            # the load path forbids.
+            self.state.canvas_can_edit_body = (
+                self.state.canvas_runtime_can_edit_body
+                and self.state.guard_workspace_update_available
+            )
         return self.state
 
     def undo_last_canvas_edit(
@@ -928,6 +995,9 @@ class RealNoteWorkspaceDevPage:
             "runtime_vault_name": self.state.runtime_vault_name,
             "runtime_vault_channel": self.state.runtime_vault_channel,
             "runtime_vault_provenance": self.state.runtime_vault_provenance,
+            "runtime_ingest_state": self.state.runtime_ingest_state,
+            "runtime_ingest_bound": self.state.runtime_ingest_bound,
+            "runtime_ingest_detail": self.state.runtime_ingest_detail,
             "canvas_session_id": self.state.canvas_session_id,
             "canvas_session_state": self.state.canvas_session_state,
             "canvas_user_present": self.state.canvas_user_present,
@@ -961,6 +1031,10 @@ class RealNoteWorkspaceDevPage:
             "find_payload_available": self.state.find_payload_available,
             "reorient_sections": self.state.reorient_sections or {},
             "resurface_candidates": self.state.resurface_candidates or [],
+            "resurface_scarce_count": self.state.resurface_scarce_count,
+            "resurface_more_held_back": self.state.resurface_more_held_back,
+            "commitments_surface": self.state.commitments_surface,
+            "reflection_offer": self.state.reflection_offer,
             "suggestion_cards": self.state.suggestion_cards or [],
             "suggested_insertions": self.state.suggested_insertions or [],
             "guard_writeguard_status": self.state.guard_writeguard_status,
@@ -1029,6 +1103,15 @@ def _proposal_rows_from_panel(
         # executed. Passed through verbatim; the UI invents no receipt and
         # infers no success. None unless the server declared it.
         reflected_receipt = raw.get("reflected_receipt")
+        # Server-declared lane / governance posture and blocked-recourse payload
+        # (CUIDR-08). Threaded through ProposalRow.as_render_dict() so the rail +
+        # palette label cards from runtime truth; the UI never invents a lane.
+        # Surfaced only when the runtime declared them — an absent lane defaults
+        # to the governed label downstream and an absent block_reason yields the
+        # calm fallback.
+        lane_raw = raw.get("lane")
+        governed_raw = raw.get("governed")
+        block_reason_raw = raw.get("block_reason")
         row = ProposalRow(
             proposal_id=raw.get("proposal_id", ""),
             artifact_id=raw.get("artifact_id") or artifact_id,
@@ -1039,6 +1122,13 @@ def _proposal_rows_from_panel(
             proposal_origin=str(proposal_origin) if proposal_origin else None,
             reflected_receipt=(
                 reflected_receipt if isinstance(reflected_receipt, dict) else None
+            ),
+            lane=str(lane_raw) if lane_raw is not None else None,
+            governed=bool(governed_raw) if governed_raw is not None else None,
+            block_reason=(
+                block_reason_raw
+                if isinstance(block_reason_raw, dict) and block_reason_raw
+                else None
             ),
         )
         rows.append(row.as_render_dict())
@@ -1144,9 +1234,142 @@ def _resurface_candidates_from_payload(resurface: dict[str, Any]) -> list[dict[s
                 "relation_to_active_artifact": relation,
                 "source_link": source_link,
                 "signal_labels": [str(label) for label in signal_labels],
+                "pinned": bool(raw.get("pinned", False)),
             }
         )
     return candidates
+
+
+def _resurface_scarce_count_from_payload(resurface: dict[str, Any]) -> int | None:
+    """Server-declared scarce display cap, honest-by-omission.
+
+    Returns ``None`` (no cap → render the set as-is) unless the server declares a
+    positive count. The UI never widens or paginates beyond it.
+    """
+    raw = resurface.get("scarce_count")
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        return None
+    return raw if raw > 0 else None
+
+
+def _resurface_more_held_back_from_payload(resurface: dict[str, Any]) -> bool:
+    """Whether the server held more candidates below the surfaced set.
+
+    Drives the withheld line. Honest-by-omission: only true when the server says
+    so (or aliases ``held_back`` / ``withheld``); never inferred client-side."""
+    for key in ("more_held_back", "held_back", "withheld"):
+        if bool(resurface.get(key, False)):
+            return True
+    return False
+
+
+def _commitment_item_from_raw(
+    raw: dict[str, Any],
+    *,
+    family: str,
+    index: int,
+) -> dict[str, Any] | None:
+    """Normalize one slice-2 ``CommitmentSurfaceItem`` for rendering.
+
+    ``family`` is the render family (``next-action`` or ``review-cycle``) the
+    bucket belongs to — the human-facing distinction between "what is mine to do
+    next" and "what returns to me for review".
+    """
+    if not isinstance(raw, dict):
+        return None
+    summary = str(raw.get("summary") or "").strip()
+    target_ref = str(raw.get("target_ref") or "").strip()
+    # An id-only commitment (no summary, no target reference) is still a real
+    # active commitment the durable read returned. Dropping it here can collapse
+    # a non-empty surface into a false ``empty`` "nothing here" state, which is
+    # the one place a confident zero is legitimate — so it must never be implied
+    # by a render-normalization skip. Render it as a fallback row keyed on its
+    # commitment_id/kind/state instead of returning ``None``; the downstream
+    # renderer already omits the absent summary/target sub-elements gracefully.
+    commitment_id = str(
+        raw.get("commitment_id") or raw.get("id") or f"{family}-{index}"
+    )
+
+    def _opt(key: str) -> str:
+        return str(raw.get(key) or "").strip()
+
+    return {
+        "commitment_id": commitment_id,
+        "family": family,
+        "kind": _opt("kind"),
+        "state": _opt("state"),
+        "summary": summary,
+        "target_ref": target_ref,
+        "source_goal": _opt("source_goal"),
+        # Optional commitment-layer provenance — carried through verbatim. The
+        # relative form of last_reviewed is computed server-side; the render
+        # only displays it (and omits any line whose value is empty).
+        "waiting_on": _opt("waiting_on"),
+        "waiting_since": _opt("waiting_since"),
+        "review_cadence": _opt("review_cadence"),
+        "last_reviewed_relative": _opt("last_reviewed_relative"),
+    }
+
+
+def _commitment_surface_from_payload(
+    commitments: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Normalize the slice-2 ``runtime.commitments`` field for rendering.
+
+    Returns a render-ready surface that distinguishes four states honestly:
+
+    - ``not-shown``: the field was absent (older payload) — never imply zero
+      commitments when the surface was simply not provided.
+    - ``degraded``: the API reported a degraded durable read — surface it as
+      unavailable with the reason, never a confident empty list (CI-2).
+    - ``empty``: a healthy read returned no active commitments — the one case
+      where a confident "nothing here" is legitimate.
+    - ``populated``: active commitments grouped into the next-action family
+      (next + waiting) and the review-cycle family (review_return).
+    """
+    if commitments is None or not isinstance(commitments, dict):
+        return {"state": "not-shown", "read_only": True}
+
+    if bool(commitments.get("degraded")):
+        return {
+            "state": "degraded",
+            "read_only": True,
+            "degraded_reason": str(commitments.get("degraded_reason") or "unknown"),
+        }
+
+    def _bucket(key: str, family: str) -> list[dict[str, Any]]:
+        raw_items = commitments.get(key) or []
+        if not isinstance(raw_items, list):
+            return []
+        items: list[dict[str, Any]] = []
+        for index, raw in enumerate(raw_items, start=1):
+            item = _commitment_item_from_raw(raw, family=family, index=index)
+            if item is not None:
+                items.append(item)
+        return items
+
+    # Next-action family: actionable "mine to do next" — the query projection's
+    # next + waiting buckets. Review-cycle family: review_return.
+    next_action_items = _bucket("next", "next-action") + _bucket(
+        "waiting", "next-action"
+    )
+    review_cycle_items = _bucket("review_return", "review-cycle")
+
+    # Whole-surface freshness stamp (ISO-8601 from the API), shown in the footer
+    # of healthy states. Absent/blank ⇒ the render simply omits the footer.
+    as_of = str(commitments.get("as_of") or "").strip()
+
+    if not next_action_items and not review_cycle_items:
+        return {"state": "empty", "read_only": True, "as_of": as_of}
+
+    return {
+        "state": "populated",
+        "read_only": bool(commitments.get("read_only", True)),
+        "next_action": next_action_items,
+        "review_cycle": review_cycle_items,
+        "as_of": as_of,
+    }
+
 
 def _suggestion_cards_from_payload(suggestions: dict[str, Any]) -> list[dict[str, Any]]:
     cards: list[dict[str, Any]] = []

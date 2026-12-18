@@ -50,3 +50,42 @@ def test_ci_smoke_gates_heavy_pytest_for_docs_only_prs() -> None:
     assert "heavy_smoke:" in workflow
     assert "Skip heavy pytest smoke for docs-only PR" in workflow
     assert "github.event_name != 'pull_request' || steps.changes.outputs.heavy_smoke == 'true'" in workflow
+
+
+def test_full_ci_smoke_excludes_pr_metadata_edits_but_keeps_code_events() -> None:
+    """PR contract edits have their own lightweight governance workflow.
+
+    CI Smoke's expensive Unit/smoke/Docker jobs must only begin when the PR's
+    code or integration inputs can have changed.  The Issue and PR Governance
+    workflow continues to validate `edited` events, so removing the event here
+    does not make PR metadata unvalidated.
+    """
+    workflow = _workflow_text()
+    trigger = workflow.split("  pull_request:", maxsplit=1)[1].split(
+        "\n\nconcurrency:", maxsplit=1
+    )[0]
+    governance = (REPO_ROOT / ".github" / "workflows" / "issue-pr-governance.yml").read_text(
+        encoding="utf-8"
+    )
+
+    trigger_types = next(
+        line.strip() for line in trigger.splitlines() if line.strip().startswith("types:")
+    )
+    assert trigger_types == "types: [opened, synchronize, reopened, edited]"
+    assert "types: [opened, edited, reopened, synchronize]" in governance
+
+
+def test_no_workflow_step_is_green_on_absent_provider_secret() -> None:
+    workflow_dir = REPO_ROOT / ".github" / "workflows"
+    all_workflows = "\n".join(
+        path.read_text(encoding="utf-8")
+        for path in sorted(workflow_dir.iterdir())
+        if path.is_file()
+    )
+
+    assert "PANEL_AGENT_LLM_E2E_CI" not in all_workflows
+    assert "Detect live-LLM CI configuration" not in all_workflows
+    assert "steps.live-llm.outputs.enabled" not in all_workflows
+    assert "Detect Codex secret" not in all_workflows
+    assert "CODEX_API_KEY=${{ secrets.CODEX_API_KEY }}" not in all_workflows
+    assert "codex run docs-guardian" not in all_workflows

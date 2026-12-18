@@ -1,0 +1,717 @@
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from scripts.validate_issue_readiness import classify_issue_body
+
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+FIXTURE_DIR = REPO_ROOT / "tests/fixtures/issue_readiness"
+
+
+@pytest.mark.parametrize(
+    ("fixture_name", "expected_classification", "guidance_snippet"),
+    [
+        ("valid_ready_candidate.md", "ready_candidate", "No repair required"),
+        ("missing_constraints.md", "missing_required_sections", "Constraints"),
+        ("missing_source_docs.md", "missing_source_docs", "Source Docs"),
+        ("ac_without_verify.md", "missing_verify_markers", "Verify"),
+        ("ambiguous_intent.md", "ambiguous_intent", "vague intent"),
+        ("authority_risk.md", "authority_risk", "authority question"),
+        ("legacy_malformed_body.md", "unknown", "canonical task template"),
+    ],
+)
+def test_fixture_classifications(
+    fixture_name: str,
+    expected_classification: str,
+    guidance_snippet: str,
+) -> None:
+    body = (FIXTURE_DIR / fixture_name).read_text(encoding="utf-8")
+
+    report = classify_issue_body(body, issue_number=3212, labels=["type:task", "prio:high"])
+
+    assert report.issue_number == 3212
+    assert report.readiness_classification == expected_classification
+    assert any(guidance_snippet in item for item in report.repair_guidance)
+
+
+def test_ready_candidate_reports_required_detail() -> None:
+    body = (FIXTURE_DIR / "valid_ready_candidate.md").read_text(encoding="utf-8")
+
+    report = classify_issue_body(body, labels=["prio:high", "agent:ready", "prio:high"])
+
+    assert report.labels == ["agent:ready", "prio:high"]
+    assert report.required_sections.missing == []
+    assert report.source_docs_present is True
+    assert report.source_docs_missing is False
+    assert report.acceptance_criteria.present is True
+    assert report.acceptance_criteria.count == 2
+    assert report.verify_markers_present is True
+    assert report.verify_markers_missing is False
+    assert report.human_exception_required is False
+
+
+def test_rejects_literal_newline_escaped_headings() -> None:
+    body = (FIXTURE_DIR / "valid_ready_candidate.md").read_text(encoding="utf-8")
+    body = body.replace("\n## SBS Impact", r"\n## SBS Impact")
+
+    report = classify_issue_body(body, labels=["agent:ready"])
+
+    assert report.readiness_classification == "missing_required_sections"
+    assert "SBS Impact" in report.required_sections.missing
+
+
+def test_missing_verify_reports_exact_item_guidance() -> None:
+    body = (FIXTURE_DIR / "ac_without_verify.md").read_text(encoding="utf-8")
+
+    report = classify_issue_body(body)
+
+    assert report.readiness_classification == "missing_verify_markers"
+    assert report.acceptance_criteria.missing_verify_items == [
+        "- [ ] The checker identifies acceptance criteria without verify markers."
+    ]
+    assert "acceptance criteria without verify markers" in report.repair_guidance[-1]
+
+
+def test_ready_issue_accepts_new_behavioral_verify_test_file() -> None:
+    body = (FIXTURE_DIR / "valid_ready_candidate.md").read_text(encoding="utf-8")
+    body = body.replace(
+        "tests/scripts/test_validate_issue_readiness.py::test_fixture_classifications",
+        "tests/scripts/test_new_readiness_case.py::test_new_readiness_case",
+    )
+
+    report = classify_issue_body(body, labels=["agent:ready"])
+
+    assert report.readiness_classification == "ready_candidate"
+    assert report.acceptance_criteria.missing_verify_file_paths == []
+
+
+def test_ready_issue_rejects_missing_root_level_verify_file_path() -> None:
+    body = (FIXTURE_DIR / "valid_ready_candidate.md").read_text(encoding="utf-8")
+    body = body.replace(
+        "tests/scripts/test_validate_issue_readiness.py::test_fixture_classifications",
+        "pyproject.tmol::missing_target",
+    )
+
+    report = classify_issue_body(body, labels=["agent:ready"])
+
+    assert report.readiness_classification == "missing_verify_file_paths"
+    assert report.acceptance_criteria.missing_verify_file_paths == ["pyproject.tmol"]
+
+
+def test_ready_issue_rejects_missing_non_behavioral_verify_file_path() -> None:
+    body = (FIXTURE_DIR / "valid_ready_candidate.md").read_text(encoding="utf-8")
+    body = body.replace(
+        "tests/scripts/test_validate_issue_readiness.py::test_fixture_classifications",
+        "doc writeback at `docs/missing-readiness-guidance.md :: verify-rule`",
+    )
+
+    report = classify_issue_body(body, labels=["agent:ready"])
+
+    assert report.readiness_classification == "missing_verify_file_paths"
+    assert report.acceptance_criteria.missing_verify_file_paths == [
+        "docs/missing-readiness-guidance.md"
+    ]
+    assert "non-test file-based" in report.repair_guidance[0]
+
+
+def test_prose_prefixed_backticked_verify_path_resolves() -> None:
+    body = (FIXTURE_DIR / "valid_ready_candidate.md").read_text(encoding="utf-8")
+    body = body.replace(
+        "tests/scripts/test_validate_issue_readiness.py::test_fixture_classifications",
+        (
+            "doc writeback at `docs/development/DEV_WORKFLOW.md :: "
+            "Acceptance verifiability` (step 3)"
+        ),
+    )
+
+    report = classify_issue_body(body, labels=["agent:ready"])
+
+    assert report.readiness_classification == "ready_candidate"
+    assert report.acceptance_criteria.missing_verify_file_paths == []
+
+
+def test_backticked_missing_verify_path_still_rejected() -> None:
+    body = (FIXTURE_DIR / "valid_ready_candidate.md").read_text(encoding="utf-8")
+    body = body.replace(
+        "tests/scripts/test_validate_issue_readiness.py::test_fixture_classifications",
+        "doc writeback at `docs/missing-readiness-guidance.md :: verify-rule` (step 3)",
+    )
+
+    report = classify_issue_body(body, labels=["agent:ready"])
+
+    assert report.readiness_classification == "missing_verify_file_paths"
+    assert report.acceptance_criteria.missing_verify_file_paths == [
+        "docs/missing-readiness-guidance.md"
+    ]
+
+
+def test_joined_verify_targets_report_the_actual_cause() -> None:
+    """A joined multi-target `Verify:` line gets a split hint, not just
+    "file not found" for a file that exists (#3857, #3859)."""
+    body = (FIXTURE_DIR / "valid_ready_candidate.md").read_text(encoding="utf-8")
+    body = body.replace(
+        "`tests/scripts/test_validate_issue_readiness.py::test_fixture_classifications`",
+        "doc writeback at `docs/development/DEV_WORKFLOW.md :: Acceptance verifiability`"
+        " + doc writeback at",
+    )
+
+    report = classify_issue_body(body, labels=["agent:ready"])
+
+    assert report.readiness_classification == "missing_verify_file_paths"
+    assert report.acceptance_criteria.missing_verify_file_paths == [
+        "`docs/development/DEV_WORKFLOW.md"
+    ]
+    assert report.acceptance_criteria.joined_verify_targets == [
+        "doc writeback at `docs/development/DEV_WORKFLOW.md :: Acceptance verifiability`"
+        " + doc writeback at"
+    ]
+    assert any(
+        "one `Verify:` line per target" in item for item in report.repair_guidance
+    )
+
+
+def test_multiple_verify_lines_on_one_ac_stay_one_acceptance_item() -> None:
+    """Several targets split one per `Verify:` line do not raise the AC count."""
+    body = (FIXTURE_DIR / "valid_ready_candidate.md").read_text(encoding="utf-8")
+    body = body.replace(
+        "  - Verify: `tests/governance/test_issue_pr_governance.py"
+        "::test_issue_readiness_workflow_is_strict_for_agent_ready_only`",
+        "  - Verify: `tests/governance/test_issue_pr_governance.py"
+        "::test_issue_readiness_workflow_is_strict_for_agent_ready_only`\n"
+        "  - Verify: doc writeback at `docs/development/DEV_WORKFLOW.md"
+        " :: Acceptance verifiability`",
+    )
+
+    report = classify_issue_body(body, labels=["agent:ready"])
+
+    assert report.readiness_classification == "ready_candidate"
+    assert report.acceptance_criteria.count == 2
+    assert report.acceptance_criteria.missing_verify_file_paths == []
+
+
+def test_ready_issue_accepts_existing_verify_file_path() -> None:
+    body = (FIXTURE_DIR / "valid_ready_candidate.md").read_text(encoding="utf-8")
+
+    report = classify_issue_body(body, labels=["agent:ready"])
+
+    assert report.readiness_classification == "ready_candidate"
+    assert report.acceptance_criteria.missing_verify_file_paths == []
+
+
+def test_readiness_accepts_real_path_containing_vague_authority_token() -> None:
+    body = (FIXTURE_DIR / "valid_ready_candidate.md").read_text(encoding="utf-8")
+    body = body.replace(
+        "tests/scripts/test_validate_issue_readiness.py::test_fixture_classifications",
+        (
+            "tests/architecture/test_pr_hot_path_governance.py::"
+            "test_hot_path_doc_defers_escalation_and_names_direct_repair_contract"
+        ),
+    )
+
+    report = classify_issue_body(body, labels=["agent:ready"])
+
+    assert report.readiness_classification == "ready_candidate"
+    assert report.acceptance_criteria.missing_verify_file_paths == []
+
+
+def test_readiness_still_rejects_nonexistent_path_with_vague_token() -> None:
+    body = (FIXTURE_DIR / "valid_ready_candidate.md").read_text(encoding="utf-8")
+    body = body.replace(
+        "tests/scripts/test_validate_issue_readiness.py::test_fixture_classifications",
+        "tests/architecture/test_nonexistent_hot_path_thing.py::test_x",
+    )
+
+    report = classify_issue_body(body, labels=["agent:ready"])
+
+    assert report.readiness_classification == "missing_verify_file_paths"
+    assert report.acceptance_criteria.missing_verify_file_paths == [
+        "tests/architecture/test_nonexistent_hot_path_thing.py"
+    ]
+
+
+def test_ready_issue_accepts_existing_root_level_verify_file_path() -> None:
+    body = (FIXTURE_DIR / "valid_ready_candidate.md").read_text(encoding="utf-8")
+    body = body.replace(
+        "tests/scripts/test_validate_issue_readiness.py::test_fixture_classifications",
+        "pyproject.toml::test_new_readiness_case",
+    )
+
+    report = classify_issue_body(body, labels=["agent:ready"])
+
+    assert report.readiness_classification == "ready_candidate"
+    assert report.acceptance_criteria.missing_verify_file_paths == []
+
+
+def test_ready_issue_does_not_require_future_verify_test_function() -> None:
+    body = (FIXTURE_DIR / "valid_ready_candidate.md").read_text(encoding="utf-8")
+    body = body.replace(
+        "tests/scripts/test_validate_issue_readiness.py::test_fixture_classifications",
+        "tests/scripts/test_validate_issue_readiness.py::test_new_readiness_case",
+    )
+
+    report = classify_issue_body(body, labels=["agent:ready"])
+
+    assert report.readiness_classification == "ready_candidate"
+
+
+@pytest.mark.parametrize(
+    "verify_path",
+    [
+        "/tests/scripts/test_validate_issue_readiness.py",
+        "../tests/scripts/test_validate_issue_readiness.py",
+    ],
+)
+def test_ready_issue_rejects_non_repo_relative_verify_file_path(verify_path: str) -> None:
+    body = (FIXTURE_DIR / "valid_ready_candidate.md").read_text(encoding="utf-8")
+    body = body.replace(
+        "tests/scripts/test_validate_issue_readiness.py::test_fixture_classifications",
+        f"{verify_path}::test_fixture_classifications",
+    )
+
+    report = classify_issue_body(body, labels=["agent:ready"])
+
+    assert report.readiness_classification == "missing_verify_file_paths"
+
+
+def test_diff_of_file_target_is_concrete() -> None:
+    """Contract-legal workflow-diff targets are concrete observables (#4464);
+    the #4448-shaped body classifies ready_candidate."""
+    body = (FIXTURE_DIR / "nonbehavioral_verify_targets.md").read_text(encoding="utf-8")
+
+    report = classify_issue_body(body, labels=["agent:ready"])
+
+    assert report.readiness_classification == "ready_candidate"
+    assert report.acceptance_criteria.missing_verify_items == []
+    assert report.acceptance_criteria.missing_verify_file_paths == []
+
+
+def test_diff_of_file_target_requires_existing_file() -> None:
+    body = (FIXTURE_DIR / "valid_ready_candidate.md").read_text(encoding="utf-8")
+    body = body.replace(
+        "`tests/scripts/test_validate_issue_readiness.py::test_fixture_classifications`",
+        "diff of `.github/workflows/does-not-exist.yml` adding a lane step",
+    )
+
+    report = classify_issue_body(body, labels=["agent:ready"])
+
+    assert report.readiness_classification == "missing_verify_file_paths"
+    assert report.acceptance_criteria.missing_verify_file_paths == [
+        ".github/workflows/does-not-exist.yml"
+    ]
+
+
+def test_marker_presence_target_is_concrete() -> None:
+    """A backticked literal asserted present in a durable repo file is a
+    concrete observable (#4464, #4448 AC shape)."""
+    body = (FIXTURE_DIR / "valid_ready_candidate.md").read_text(encoding="utf-8")
+    body = body.replace(
+        "Verify: `tests/scripts/test_validate_issue_readiness.py::test_fixture_classifications`",
+        (
+            "Verify: `pytestmark = pytest.mark.browser_runtime` present in "
+            "`tests/companion_ui/test_cockpit_journeys.py`, deselected by the "
+            "PR marker expression in `scripts/select_pr_tests.py`"
+        ),
+    )
+
+    report = classify_issue_body(body, labels=["agent:ready"])
+
+    assert report.readiness_classification == "ready_candidate"
+    assert report.acceptance_criteria.missing_verify_file_paths == []
+
+
+def test_trailing_prose_annotation_is_concrete() -> None:
+    """A backticked canonical target followed by explanatory prose stays
+    concrete, and path extraction carries no backtick residue (#4464)."""
+    body = (FIXTURE_DIR / "valid_ready_candidate.md").read_text(encoding="utf-8")
+    body = body.replace(
+        "Verify: `tests/scripts/test_validate_issue_readiness.py::test_fixture_classifications`",
+        (
+            "Verify: `tests/scripts/test_validate_issue_readiness.py::"
+            "test_fixture_classifications` (enforcement: exercises the "
+            "production `classify_issue_body` call site)"
+        ),
+    )
+
+    report = classify_issue_body(body, labels=["agent:ready"])
+
+    assert report.readiness_classification == "ready_candidate"
+    assert report.acceptance_criteria.missing_verify_file_paths == []
+
+
+def test_annotated_repo_anchor_target_is_concrete() -> None:
+    """The canonical DEV_WORKFLOW example form — a backticked repo anchor plus
+    'removed or rewritten as delivered.' — is concrete (#4464)."""
+    body = (FIXTURE_DIR / "valid_ready_candidate.md").read_text(encoding="utf-8")
+    body = body.replace(
+        "Verify: `tests/scripts/test_validate_issue_readiness.py::test_fixture_classifications`",
+        (
+            "Verify: `docs/development/DEV_WORKFLOW.md :: Acceptance "
+            "verifiability` removed or rewritten as delivered."
+        ),
+    )
+
+    report = classify_issue_body(body, labels=["agent:ready"])
+
+    assert report.readiness_classification == "ready_candidate"
+    assert report.acceptance_criteria.missing_verify_file_paths == []
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        "diff of uncommitted local changes",
+        "`some marker` present in the deployed environment",
+        "`` present in `tests/scripts/test_validate_issue_readiness.py`",
+        "diff of `<workflow file>` adding a step",
+        "`<marker>` present in `tests/scripts/test_validate_issue_readiness.py`",
+    ],
+)
+def test_unresolvable_target_still_rejected(target: str) -> None:
+    """Extending the grammar (#4464) must not admit genuinely unresolvable
+    targets: no durable repo path, placeholder tokens, or prose-only claims."""
+    body = (FIXTURE_DIR / "valid_ready_candidate.md").read_text(encoding="utf-8")
+    body = body.replace(
+        "Verify: `tests/scripts/test_validate_issue_readiness.py::test_fixture_classifications`",
+        f"Verify: {target}",
+    )
+
+    report = classify_issue_body(body)
+
+    assert report.readiness_classification == "missing_verify_markers"
+    assert report.acceptance_criteria.missing_verify_items == [
+        "- [ ] The checker reports a ready candidate for canonical issue bodies."
+    ]
+
+
+def test_inline_tail_marker_with_resolvable_target_is_declared() -> None:
+    """The inline tail form (`- [ ] text. Verify: <target>`) used by the
+    model-inquiry proposal contract stays a declared marker (#4464)."""
+    body = (FIXTURE_DIR / "valid_ready_candidate.md").read_text(encoding="utf-8")
+    body = body.replace(
+        (
+            "- [ ] The checker reports a ready candidate for canonical issue bodies.\n"
+            "  - Verify: `tests/scripts/test_validate_issue_readiness.py::test_fixture_classifications`"
+        ),
+        (
+            "- [ ] The seam is deterministic. Verify: "
+            "`tests/scripts/test_validate_issue_readiness.py::test_fixture_classifications`"
+        ),
+    )
+
+    report = classify_issue_body(body, labels=["agent:ready"])
+
+    assert report.readiness_classification == "ready_candidate"
+    assert report.acceptance_criteria.missing_verify_file_paths == []
+
+
+def test_inline_marker_mention_in_prose_is_not_a_target() -> None:
+    """A mid-line mention inside AC prose whose tail is not a resolvable
+    target is not parsed as a marker declaration (#4464)."""
+    body = (FIXTURE_DIR / "valid_ready_candidate.md").read_text(encoding="utf-8")
+    body = body.replace(
+        "- [ ] The checker reports a ready candidate for canonical issue bodies.",
+        (
+            "- [ ] The checker accepts ACs whose prose mentions the "
+            "Verify: marker grammar without carrying a second target."
+        ),
+    )
+
+    report = classify_issue_body(body, labels=["agent:ready"])
+
+    assert report.readiness_classification == "ready_candidate"
+    assert report.acceptance_criteria.missing_verify_file_paths == []
+
+
+@pytest.mark.parametrize("target", ["<test pointer>", "none", "n/a", "TBD"])
+def test_placeholder_verify_targets_are_not_concrete(target: str) -> None:
+    body = (FIXTURE_DIR / "valid_ready_candidate.md").read_text(encoding="utf-8")
+    body = body.replace(
+        "Verify: `tests/scripts/test_validate_issue_readiness.py::test_fixture_classifications`",
+        f"Verify: {target}",
+    )
+
+    report = classify_issue_body(body)
+
+    assert report.readiness_classification == "missing_verify_markers"
+    assert report.acceptance_criteria.missing_verify_items == [
+        "- [ ] The checker reports a ready candidate for canonical issue bodies."
+    ]
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        "tests/<module>/test_<name>.py::test_<case>",
+        "doc writeback at docs/<PATH>.md :: <anchor>",
+    ],
+)
+def test_template_shaped_verify_targets_are_not_concrete(target: str) -> None:
+    body = (FIXTURE_DIR / "valid_ready_candidate.md").read_text(encoding="utf-8")
+    body = body.replace(
+        "Verify: `tests/scripts/test_validate_issue_readiness.py::test_fixture_classifications`",
+        f"Verify: {target}",
+    )
+
+    report = classify_issue_body(body)
+
+    assert report.readiness_classification == "missing_verify_markers"
+    assert report.acceptance_criteria.missing_verify_items == [
+        "- [ ] The checker reports a ready candidate for canonical issue bodies."
+    ]
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        "manual QA",
+        "tests/scripts/test_validate_issue_readiness.py",
+        "runtime receipt: delivery_receipt",
+        "doc writeback at docs/STATUS.md",
+    ],
+)
+def test_readiness_rejects_verify_targets_without_resolvable_authority(
+    target: str,
+) -> None:
+    body = (FIXTURE_DIR / "valid_ready_candidate.md").read_text(
+        encoding="utf-8"
+    )
+    body = body.replace(
+        "Verify: `tests/scripts/test_validate_issue_readiness.py::test_fixture_classifications`",
+        f"Verify: {target}",
+    )
+
+    report = classify_issue_body(body)
+
+    assert report.readiness_classification == "missing_verify_markers"
+    assert report.acceptance_criteria.missing_verify_items == [
+        "- [ ] The checker reports a ready candidate for canonical issue bodies."
+    ]
+
+
+@pytest.mark.parametrize("invalid_target", ["manual QA", ""])
+def test_readiness_rejects_mixed_resolvable_verify_markers(
+    invalid_target: str,
+) -> None:
+    body = (FIXTURE_DIR / "valid_ready_candidate.md").read_text(
+        encoding="utf-8"
+    )
+    body = body.replace(
+        "Verify: `tests/scripts/test_validate_issue_readiness.py::test_fixture_classifications`",
+        (
+            "Verify: "
+            "`tests/scripts/test_validate_issue_readiness.py::"
+            "test_fixture_classifications`\n"
+            f"  Verify: {invalid_target}"
+        ),
+    )
+
+    report = classify_issue_body(body)
+
+    assert report.readiness_classification == "missing_verify_markers"
+    assert report.acceptance_criteria.missing_verify_items == [
+        "- [ ] The checker reports a ready candidate for canonical issue bodies."
+    ]
+
+
+def test_readiness_rejects_duplicate_resolvable_verify_markers() -> None:
+    body = (FIXTURE_DIR / "valid_ready_candidate.md").read_text(
+        encoding="utf-8"
+    )
+    marker = (
+        "Verify: `tests/scripts/test_validate_issue_readiness.py::"
+        "test_fixture_classifications`"
+    )
+    body = body.replace(marker, f"{marker}\n  {marker}")
+
+    report = classify_issue_body(body)
+
+    assert report.readiness_classification == "missing_verify_markers"
+    assert report.acceptance_criteria.missing_verify_items == [
+        "- [ ] The checker reports a ready candidate for canonical issue bodies."
+    ]
+
+
+@pytest.mark.parametrize("source_docs", ["- <path>", "- `<path>`", "- `docs/<path>.md`", "- TBD"])
+def test_placeholder_source_docs_are_missing(source_docs: str) -> None:
+    body = (FIXTURE_DIR / "valid_ready_candidate.md").read_text(encoding="utf-8")
+    body = body.replace(
+        "## Source Docs\n- `.codex/skills/_shared/ISSUE_CONTRACT.md`\n- `.github/workflows/issue-pr-governance.yml`",
+        f"## Source Docs\n{source_docs}",
+    )
+
+    report = classify_issue_body(body)
+
+    assert report.readiness_classification == "missing_source_docs"
+    assert report.source_docs_present is False
+    assert report.source_docs_missing is True
+
+
+def test_blocked_or_needs_human_labels_are_not_agentable() -> None:
+    body = (FIXTURE_DIR / "valid_ready_candidate.md").read_text(encoding="utf-8")
+
+    blocked = classify_issue_body(body, labels=["agent:blocked"])
+    needs_human = classify_issue_body(body, labels=["agent:needs-human"])
+
+    assert blocked.readiness_classification == "not_agentable"
+    assert blocked.human_exception_required is True
+    assert needs_human.readiness_classification == "not_agentable"
+    assert needs_human.human_exception_required is True
+
+
+def test_cli_observe_only_writes_json_and_markdown(tmp_path: Path) -> None:
+    json_path = tmp_path / "readiness.json"
+    markdown_path = tmp_path / "readiness.md"
+
+    result = subprocess.run(
+        [
+            sys.executable,
+            "scripts/validate_issue_readiness.py",
+            "--body-file",
+            str(FIXTURE_DIR / "ac_without_verify.md"),
+            "--issue-number",
+            "3212",
+            "--label",
+            "agent:ready,lane:governance",
+            "--output-json",
+            str(json_path),
+            "--output-markdown",
+            str(markdown_path),
+            "--observe-only",
+        ],
+        cwd=REPO_ROOT,
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+
+    assert result.stdout == ""
+    payload = json.loads(json_path.read_text(encoding="utf-8"))
+    assert payload["readiness_classification"] == "missing_verify_markers"
+    assert payload["issue_number"] == 3212
+    assert payload["labels"] == ["agent:ready", "lane:governance"]
+    assert "Classification: `missing_verify_markers`" in markdown_path.read_text(encoding="utf-8")
+
+
+def test_cli_succeeds_ready_candidate_without_observe_only() -> None:
+    result = subprocess.run(
+        [
+            sys.executable,
+            "scripts/validate_issue_readiness.py",
+            "--body-file",
+            str(FIXTURE_DIR / "valid_ready_candidate.md"),
+            "--label",
+            "agent:ready",
+        ],
+        cwd=REPO_ROOT,
+        text=True,
+        capture_output=True,
+    )
+
+    assert result.returncode == 0
+    payload = json.loads(result.stdout)
+    assert payload["readiness_classification"] == "ready_candidate"
+
+
+@pytest.mark.parametrize(
+    ("fixture_name", "expected_classification"),
+    [
+        ("missing_constraints.md", "missing_required_sections"),
+        ("ac_without_verify.md", "missing_verify_markers"),
+    ],
+)
+def test_cli_fails_non_ready_without_observe_only(
+    fixture_name: str,
+    expected_classification: str,
+) -> None:
+    result = subprocess.run(
+        [
+            sys.executable,
+            "scripts/validate_issue_readiness.py",
+            "--body-file",
+            str(FIXTURE_DIR / fixture_name),
+            "--label",
+            "agent:ready",
+        ],
+        cwd=REPO_ROOT,
+        text=True,
+        capture_output=True,
+    )
+
+    assert result.returncode == 1
+    payload = json.loads(result.stdout)
+    assert payload["readiness_classification"] == expected_classification
+
+
+def test_cli_reads_issue_number_from_environment(tmp_path: Path) -> None:
+    json_path = tmp_path / "readiness.json"
+
+    result = subprocess.run(
+        [
+            sys.executable,
+            "scripts/validate_issue_readiness.py",
+            "--body-file",
+            str(FIXTURE_DIR / "valid_ready_candidate.md"),
+            "--output-json",
+            str(json_path),
+            "--observe-only",
+        ],
+        cwd=REPO_ROOT,
+        env={"ISSUE_NUMBER": "3212", **os.environ},
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+
+    assert result.stdout == ""
+    payload = json.loads(json_path.read_text(encoding="utf-8"))
+    assert payload["issue_number"] == 3212
+
+
+def test_declared_parent_reference_must_be_machine_parseable() -> None:
+    """A declared child->parent reference must be exactly one canonical
+    ``Parent: #<N>`` line (INV-DG-3, #4443)."""
+    body = (FIXTURE_DIR / "valid_ready_candidate.md").read_text(encoding="utf-8")
+
+    canonical = body + "\nParent: #4447\n"
+    report = classify_issue_body(canonical, issue_number=1, labels=["type:task"])
+    assert report.readiness_classification == "ready_candidate"
+
+    for malformed_line in (
+        "Parent: **#4447**",
+        "Parent: #4447 and #4448",
+        "Parent: see #4447",
+    ):
+        report = classify_issue_body(
+            body + f"\n{malformed_line}\n", issue_number=1, labels=["type:task"]
+        )
+        assert report.readiness_classification == "malformed_parent_reference", malformed_line
+        assert any("Parent: #<N>" in item for item in report.repair_guidance)
+
+    duplicated = body + "\nParent: #4447\nParent: #4448\n"
+    report = classify_issue_body(duplicated, issue_number=1, labels=["type:task"])
+    assert report.readiness_classification == "malformed_parent_reference"
+
+
+def test_body_without_parent_reference_stays_ready() -> None:
+    """Orphan slices (no declared parent) remain valid, including legacy
+    prose like ``Parent feature issue: #N`` that is not the declaration
+    grammar (#4443)."""
+    body = (FIXTURE_DIR / "valid_ready_candidate.md").read_text(encoding="utf-8")
+
+    report = classify_issue_body(body, issue_number=1, labels=["type:task"])
+    assert report.readiness_classification == "ready_candidate"
+
+    legacy_prose = body + "\nParent feature issue: #3325 (validation hub).\n"
+    report = classify_issue_body(legacy_prose, issue_number=1, labels=["type:task"])
+    assert report.readiness_classification == "ready_candidate"
+
+    descriptive_no_number = body + "\nParent: the governing validation hub for this track.\n"
+    report = classify_issue_body(descriptive_no_number, issue_number=1, labels=["type:task"])
+    assert report.readiness_classification == "ready_candidate"

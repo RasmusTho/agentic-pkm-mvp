@@ -119,6 +119,9 @@ def test_ambient_refresh_disabled_by_default(monkeypatch) -> None:
 
     assert client.get_calls == [
         ("/api/companion/orientation", {}),
+        # OBSSTAB-08 (#2615): entry-state path also fetches live health for the
+        # ambient operator-health glyph.
+        ("/api/health", {}),
         ("/api/companion/vault-browser", {"q": "", "limit": 250}),
     ]
     assert 'data-testid="workspace-reentry-orientation"' in html
@@ -139,6 +142,9 @@ def test_ambient_refresh_uses_foreground_pull_after_staleness(monkeypatch) -> No
 
     assert client.get_calls == [
         ("/api/companion/orientation", {}),
+        # OBSSTAB-08 (#2615): entry-state path also fetches live health for the
+        # ambient operator-health glyph.
+        ("/api/health", {}),
         ("/api/companion/vault-browser", {"q": "", "limit": 250}),
     ]
     assert 'data-ambient-refresh="enabled"' in html
@@ -233,8 +239,9 @@ def test_orientation_vault_entry_includes_browser_control_handlers() -> None:
         },
     )
 
-    assert 'onclick="vaultBrowserToggleSelection(event, this)"' in html
     assert 'onclick="vbToggleFilter(this)"' in html
-    assert "function vaultBrowserToggleSelection(event, control)" in html
     assert "function vbToggleFilter(el)" in html
+    # #2526: the dead ui_only selection checkbox/toggle was removed; only the
+    # filter-toggle control handler remains in the orientation vault entry.
+    assert "vaultBrowserToggleSelection" not in html
     assert "method: 'POST'" not in html

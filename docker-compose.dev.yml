@@ -1,26 +1,99 @@
 services:
+  migrate:
+    environment:
+      LLM_PROVIDER: mock
+      DATABASE_URL: postgresql+psycopg://app:app@db:5432/app_dev
+      DB_DSN: postgresql+psycopg://app:app@db:5432/app_dev
+
   db:
     environment:
       POSTGRES_DB: app_dev
     ports: !override
       - "15433:5432"
+    # Named volume so app_dev data survives container recreation (issue #2254).
+    # Without this, `docker compose up --force-recreate db` wipes store_objects
+    # and watcher mtime saturation prevents re-population via normal watch ticks.
+    volumes:
+      - pgdata-dev:/var/lib/postgresql/data
 
   api:
     ports: !override
       - "18001:8000"
     environment:
+      LLM_PROVIDER: mock
       PKM_ENVIRONMENT: dev
       DATABASE_URL: postgresql+psycopg://app:app@db:5432/app_dev
       DB_DSN: postgresql+psycopg://app:app@db:5432/app_dev
+      # Enables the BuilderOps cockpit's opt-in `github-live` plane on the dev
+      # channel only (#4484). Dev is the channel whose port is the plane's own
+      # stated acceptance form -- `localhost:18001/api/cockpit/registry`
+      # (docs/BUILDEROPS_COCKPIT/GITHUB_LIVE_PLANE.md :: Concretely). test/prod
+      # deliberately leave the key unset, so their behavior stays byte-identical
+      # to the pre-#4484 refusal and the source renders *not enabled* rather
+      # than broken (EXT-8, #4481); turning another channel on is a promotion
+      # -lane act, not a side effect of making enablement possible. The read is
+      # read-only and persists nothing; the token it needs arrives separately on
+      # the api consumer's host-secret env layer (see docker-compose.yaml :: api).
+      COCKPIT_GITHUB_REPO: RasmusTho/agentic-pkm-mvp
+      # Deliberately no VAULT_ROOT / VAULT_ROOT_DEV keys here (#3875, follow-up
+      # to #3659/#3666 review thread PRRT_kwDOQEip6s6RRnQ2). Compose's service
+      # `environment:` mapping always wins over `env_file:` for a given key,
+      # and `${VAULT_ROOT:-}` only interpolates from the Compose CLI/shell
+      # environment -- never from a service `env_file:`. `deploy_channel_compose.sh`
+      # deliberately does not pass the governed runtime env file as a CLI
+      # `--env-file` (that would expose its DSNs to Compose interpolation), so
+      # an explicit key here always resolved to an empty string and blanked
+      # whatever the base compose's `env_file:` chain (config/runtime.defaults.env
+      # + the WATCHER_RUNTIME_ENV_FILE-referenced runtime env) actually bound --
+      # erasing an active dev vault selection on every deploy. Omitting the
+      # keys lets the governed env_file chain supply the value untouched, and
+      # as a side effect a stale parent-shell VAULT_ROOT/VAULT_ROOT_DEV can no
+      # longer leak in either, since Compose only interpolates variables that
+      # are textually referenced in the compose file.
 
   worker:
     environment:
+      LLM_PROVIDER: mock
       PKM_ENVIRONMENT: dev
       DATABASE_URL: postgresql+psycopg://app:app@db:5432/app_dev
       DB_DSN: postgresql+psycopg://app:app@db:5432/app_dev
+      # See the `api` service comment above: no VAULT_ROOT / VAULT_ROOT_DEV
+      # keys here so the governed env_file chain supplies the binding.
 
   watcher:
     environment:
+      LLM_PROVIDER: mock
       PKM_ENVIRONMENT: dev
       DATABASE_URL: postgresql+psycopg://app:app@db:5432/app_dev
       DB_DSN: postgresql+psycopg://app:app@db:5432/app_dev
+      # See the `api` service comment above: no VAULT_ROOT / VAULT_ROOT_DEV
+      # keys here so the governed env_file chain supplies the binding.
+
+  heimdal-capture-watch:
+    # The host-secret env_file layer (HOST_SECRET_RUNTIME_ENV_FILE) now lives
+    # in the base compose file (#4362) so every channel, not just dev, gets
+    # it deterministically -- no per-channel override needed here anymore.
+    # The governed deploy wrapper materializes that layer from the declared
+    # Keychain consumer and removes it after Compose creates the container.
+    # The `environment` reset below still guards against a stray
+    # HEIMDAL_RAW_STORE_KEY reaching this service through any other channel
+    # (`environment:` always wins over `env_file:`), so the bootstrap layer
+    # stays the only source.
+    environment:
+      LLM_PROVIDER: mock
+      PKM_ENVIRONMENT: dev
+      DATABASE_URL: postgresql+psycopg://app:app@db:5432/app_dev
+      DB_DSN: postgresql+psycopg://app:app@db:5432/app_dev
+      HEIMDAL_RAW_STORE_KEY: !reset null
+
+  companion-ui:
+    ports: !override
+      - "${COMPANION_UI_BIND_HOST:-127.0.0.1}:8111:8111"
+    environment:
+      PKM_ENVIRONMENT: dev
+      PORT: 8111
+      COMPANION_API_BASE_URL: http://api:8000
+      COMPANION_UI_SERVE_MODULE: companion_ui.workspace.serve_dev_page
+
+volumes:
+  pgdata-dev:

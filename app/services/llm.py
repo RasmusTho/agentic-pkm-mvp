@@ -11,6 +11,10 @@ from urllib.parse import urlparse
 import requests
 
 from app.llm.trace import log_llm_call
+from app.settings.env_defaults import env_float
+
+
+_DISPATCH_PROVIDERS = frozenset({"mock", "ollama", "openai", "deepseek"})
 
 _DEFAULT_MAX_RETRIES = int(os.getenv("LLM_MAX_RETRIES", "3"))
 _DEFAULT_BASE_DELAY = float(os.getenv("LLM_BASE_DELAY", "0.1"))
@@ -18,6 +22,15 @@ _DEFAULT_BASE_DELAY = float(os.getenv("LLM_BASE_DELAY", "0.1"))
 
 class LLMError(Exception):
     pass
+
+
+class LLMBackendTimeout(LLMError):
+    def __init__(self, *, provider: str, timeout_seconds: float) -> None:
+        self.provider = provider
+        self.timeout_seconds = timeout_seconds
+        super().__init__(
+            f"{provider} backend timed out after {timeout_seconds:g}s"
+        )
 
 
 def _minimal_validate(payload: dict, schema: dict) -> None:
@@ -67,10 +80,13 @@ def _ollama_chat(
     user: str,
     model: str,
     temperature: float = 0.0,
-    timeout: float = 12.0,
+    timeout: float | None = None,
     max_tokens: int | None = None,
+    response_format: dict[str, Any] | str | None = None,
 ) -> str:
-    body = {
+    if timeout is None:
+        timeout = env_float("LLM_TIMEOUT")
+    body: dict[str, Any] = {
         "model": model,
         "messages": [
             {"role": "system", "content": system},
@@ -80,6 +96,10 @@ def _ollama_chat(
     }
     if max_tokens is not None:
         body["options"]["num_predict"] = int(max_tokens)
+    if response_format is not None:
+        # Ollama structured outputs: "json" for JSON mode, or a JSON Schema
+        # object for schema-constrained decoding (KERNEL-07).
+        body["format"] = response_format
 
     base = _ollama_base_url()
     parsed = urlparse(base)
@@ -93,16 +113,19 @@ def _ollama_chat(
     conn_class = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
     conn = conn_class(host, port, timeout=timeout)
     try:
-        conn.request("POST", path, body=json.dumps(body), headers={"Content-Type": "application/json"})
-        resp = conn.getresponse()
-        if resp.status != 200:
-            raise RuntimeError(f"ollama http {resp.status}")
-        buf = []
-        while True:
-            chunk = resp.read(65536)
-            if not chunk:
-                break
-            buf.append(chunk)
+        try:
+            conn.request("POST", path, body=json.dumps(body), headers={"Content-Type": "application/json"})
+            resp = conn.getresponse()
+            if resp.status != 200:
+                raise RuntimeError(f"ollama http {resp.status}")
+            buf = []
+            while True:
+                chunk = resp.read(65536)
+                if not chunk:
+                    break
+                buf.append(chunk)
+        except (TimeoutError, socket.timeout) as exc:
+            raise LLMBackendTimeout(provider="ollama", timeout_seconds=timeout) from exc
         raw = b"".join(buf).decode("utf-8", errors="replace")
         text = ""
         for line in raw.splitlines():
@@ -191,6 +214,8 @@ def with_llm_retries(
     while True:
         try:
             return fn()
+        except LLMBackendTimeout:
+            raise
         except KeyboardInterrupt:
             raise
         except Exception as exc:
@@ -250,11 +275,23 @@ def _http_chat(
     model: str,
     messages: list[dict[str, str]],
     timeout: float,
+    temperature: float = 0.0,
     max_tokens: int | None = None,
+    response_format: dict[str, Any] | str | None = None,
 ) -> tuple[str, dict[str, Any]]:
-    payload: dict[str, Any] = {"model": model, "messages": messages}
+    payload: dict[str, Any] = {"model": model, "messages": messages, "temperature": temperature}
     if max_tokens is not None:
         payload["max_tokens"] = int(max_tokens)
+    if response_format is not None:
+        # OpenAI-compatible JSON mode. NOTE: the caller's JSON Schema is NOT
+        # transmitted on this path — a dict response_format degrades to generic
+        # {"type": "json_object"}, so the model is only nudged toward JSON and
+        # schema misses (wrong enum member, missing field) surface as UNKNOWN
+        # re-asks instead of being prevented by constrained decoding. Safe
+        # (caller-side validate_payload in app/components/llm/constrained.py is
+        # the real gate) but classification availability is lower here than on
+        # the Ollama path, which does receive the schema object via `format`.
+        payload["response_format"] = {"type": "json_object"}
     resp = requests.post(
         url,
         headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
@@ -263,7 +300,16 @@ def _http_chat(
     )
     resp.raise_for_status()
     data = resp.json()
-    return _extract_openai_content(data), data
+    content = _extract_openai_content(data)
+    # An HTTP 200 with no content is a silent provider failure: a truncated or
+    # empty completion would otherwise propagate as an empty answer and
+    # manufacture a false-green synthesis receipt (#2190). Fail loud instead.
+    if not str(content or "").strip():
+        raise LLMError(
+            f"real provider returned an empty response on HTTP {resp.status_code} "
+            f"(model={model}); refusing to treat a blank completion as success"
+        )
+    return content, data
 
 
 def call_llm(
@@ -275,7 +321,10 @@ def call_llm(
     trace_id: Optional[str] = None,
     provider_override: str | None = None,
     model_override: str | None = None,
+    timeout_seconds: float | None = None,
+    temperature: float | None = None,
     max_tokens: int | None = None,
+    response_format: dict[str, Any] | str | None = None,
 ) -> str:
     def _deterministic_response_for_kind() -> str:
         if kind and "ranking" in str(kind):
@@ -292,7 +341,19 @@ def call_llm(
 
     provider = _normalize_provider(provider_override) or _normalize_provider(os.getenv("LLM_PROVIDER")) or "mock"
     model = _normalize_model(model_override) or _default_model()
-    temperature = float(os.getenv("LLM_TEMPERATURE", "0"))
+    # Existing environment values are one-release bootstrap overrides.  The
+    # compiled route supplies the normal value without introducing a second
+    # provider/model selection path.
+    if "LLM_TEMPERATURE" in os.environ:
+        temperature = float(os.environ["LLM_TEMPERATURE"])
+    elif temperature is None:
+        temperature = 0.0
+    if "LLM_TIMEOUT" in os.environ:
+        timeout = env_float("LLM_TIMEOUT")
+    elif timeout_seconds is not None:
+        timeout = timeout_seconds
+    else:
+        timeout = env_float("LLM_TIMEOUT")
     system = pack.get("system", "")
     user = pack.get("user", "")
     messages = [{"role": "system", "content": system}, {"role": "user", "content": user}]
@@ -300,6 +361,11 @@ def call_llm(
     response_payload: dict[str, Any] = {}
     kind_lower = (kind or "").lower()
 
+    if provider not in _DISPATCH_PROVIDERS:
+        raise LLMError(
+            f"unsupported LLM provider {provider!r}; deterministic stub responses are "
+            "confined to provider == 'mock'"
+        )
     if provider == "mock":
         mock_override = os.getenv("LLM_MOCK_RESPONSE")
         use_override = False
@@ -316,6 +382,29 @@ def call_llm(
         else:
             response_text = _deterministic_response_for_kind()
         response_payload = {"content": response_text}
+
+        # Deterministic stub backfill is confined to provider == "mock" (#2108).
+        # Only the deterministic provider may substitute a canned response when
+        # the (mock) content is empty or the reasoning/ranking shape is missing.
+        # Real providers must never be silently replaced by a stub — a swallowed
+        # provider error that returns canned text manufactures a false-green
+        # synthesis receipt and defeats the fail-loud promotion caution
+        # (#1997/#1999, ASK synthesis gate #2026).
+        if str(response_text or "").strip() in {"", "{}"}:
+            response_text = _deterministic_response_for_kind()
+            response_payload = {"content": response_text}
+        parsed = _parsed(response_text)
+        if kind and "reasoning" in str(kind):
+            if not parsed or not parsed.get("claims") and not parsed.get("evidence"):
+                response_text = _deterministic_reasoning_response()
+                response_payload = {"content": response_text}
+        if kind and "ranking" in str(kind):
+            parsed = _parsed(response_text)
+            if not parsed or not parsed.get("ranking"):
+                response_text = _deterministic_ranking_response(
+                    [str(p) for p in pack.values() if isinstance(p, str)]
+                )
+                response_payload = {"content": response_text}
     elif provider == "ollama":
         try:
             response_text = with_llm_retries(
@@ -324,14 +413,27 @@ def call_llm(
                     user,
                     str(model),
                     temperature,
-                    timeout=float(os.getenv("LLM_TIMEOUT", "12")),
+                    timeout=timeout,
                     max_tokens=max_tokens,
+                    response_format=response_format,
                 )
             )
-        except LLMError:
-            response_text = _deterministic_response_for_kind()
-        except (socket.timeout, ConnectionRefusedError, RuntimeError):
-            response_text = _deterministic_response_for_kind()
+        except LLMBackendTimeout:
+            raise
+        except (LLMError, socket.timeout, ConnectionRefusedError, RuntimeError, OSError) as exc:
+            raise LLMError(
+                f"ollama provider call failed (model={model}); refusing to substitute a "
+                f"deterministic response: {exc}"
+            ) from exc
+        # An HTTP 200 with no message content yields an empty string here. Treating
+        # a blank completion as a successful answer manufactures a false-green
+        # synthesis receipt (#2190); fail loud so the empty real-provider response
+        # surfaces instead of propagating downstream.
+        if not str(response_text or "").strip():
+            raise LLMError(
+                f"ollama provider returned an empty response (model={model}); "
+                "refusing to treat a blank completion as success"
+            )
         response_payload = {"content": response_text}
     elif provider == "openai":
         try:
@@ -348,12 +450,16 @@ def call_llm(
                 api_key=api_key,
                 model=str(model),
                 messages=messages,
-                timeout=float(os.getenv("LLM_TIMEOUT", "60")),
+                timeout=timeout,
+                temperature=temperature,
                 max_tokens=max_tokens,
+                response_format=response_format,
             )
-        except Exception:
-            response_text = _deterministic_response_for_kind()
-            response_payload = {"content": response_text}
+        except Exception as exc:
+            raise LLMError(
+                f"openai provider call failed (model={model}); refusing to substitute a "
+                f"deterministic response: {exc}"
+            ) from exc
     elif provider == "deepseek":
         try:
             api_key = os.environ["DEEPSEEK_API_KEY"]
@@ -365,31 +471,16 @@ def call_llm(
                 api_key=api_key,
                 model=str(model),
                 messages=messages,
-                timeout=float(os.getenv("LLM_TIMEOUT", "60")),
+                timeout=timeout,
+                temperature=temperature,
                 max_tokens=max_tokens,
+                response_format=response_format,
             )
-        except Exception:
-            response_text = _deterministic_response_for_kind()
-            response_payload = {"content": response_text}
-    else:
-        response_text = _deterministic_response_for_kind()
-        response_payload = {"content": response_text}
-
-    if str(response_text or "").strip() in {"", "{}"}:
-        response_text = _deterministic_response_for_kind()
-        response_payload = {"content": response_text}
-    # Enforce deterministic reasoning/ranking shape when upstream returns non-JSON or empty content.
-    parsed = _parsed(response_text)
-    if kind and "reasoning" in str(kind):
-        if not parsed or not parsed.get("claims") and not parsed.get("evidence"):
-            response_text = _deterministic_reasoning_response()
-            response_payload = {"content": response_text}
-            parsed = _parsed(response_text)
-    if kind and "ranking" in str(kind):
-        if not parsed or not parsed.get("ranking"):
-            response_text = _deterministic_ranking_response([str(p) for p in pack.values() if isinstance(p, str)])
-            response_payload = {"content": response_text}
-
+        except Exception as exc:
+            raise LLMError(
+                f"deepseek provider call failed (model={model}); refusing to substitute a "
+                f"deterministic response: {exc}"
+            ) from exc
     log_llm_call(
         provider=provider or "unknown",
         model=str(model),

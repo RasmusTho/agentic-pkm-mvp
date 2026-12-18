@@ -5,14 +5,22 @@ Owner: Runtime / architecture SoT
 Temporal class: operational
 Review cadence: event-driven
 Source of truth: mixed
-Last reviewed: 2026-06-13
-Last verified against: docs/STATUS.md, docs/ROADMAP.md, docs/OPERATIONS.md, docs/HUMAN-FLOWS.md, docs/CONTEXTUAL_RELEVANCE_ENGINE/README.md, docs/CONCEPTS/MOMENT_ARTIFACT_CONTRACT.md, docs/CONCEPTS/RELEVANCE_EVALUATOR_CONTRACT.md, docs/CONCEPTS/REACHOUT_AND_SCARCITY_GATE_CONTRACT.md, docs/plans/CONTEXTUAL_RELEVANCE_ENGINE.md, app/relevance/evaluator.py, app/relevance/materialization.py, app/relevance/now_surface.py, companion-ui/companion-app/companion_ui/workspace/now_surface.py, tests/relevance/test_vault_native_moments.py, merged PR #1948, and current repo state at 811c9b97 on 2026-06-13
+Last reviewed: 2026-07-08
+Last verified against: docs/STATUS.md, docs/ROADMAP.md, docs/OPERATIONS.md, docs/HUMAN-FLOWS.md, docs/CONTEXTUAL_RELEVANCE_ENGINE/README.md, docs/CONCEPTS/MOMENT_ARTIFACT_CONTRACT.md, docs/CONCEPTS/RELEVANCE_EVALUATOR_CONTRACT.md, docs/CONCEPTS/REACHOUT_AND_SCARCITY_GATE_CONTRACT.md, docs/plans/CONTEXTUAL_RELEVANCE_ENGINE.md, app/relevance/evaluator.py, app/relevance/materialization.py, app/relevance/now_surface.py, companion-ui/companion-app/companion_ui/workspace/now_surface.py, tests/relevance/test_vault_native_moments.py, merged PRs #1948/#1977/#2092/#2097/#2098/#2133, docker-compose.yaml, docs/architecture/system-context-overlay.md, docs/deployment/DEPLOYMENT_AND_ENVIRONMENTS.md, and PR #3200 merge b3726a7e on 2026-07-08. This review stamp does not cover later doc changes unless those changes are named by their own review/verification evidence.
 
 # Architecture — SoT v5.5 Reality-MVP baseline (v5.6 delivered, v6.0 seams shipped)
 
 This document is the active architecture source of truth for the SoT v5.5 Reality-MVP baseline and the place where current runtime contracts are defined.
 
+> This document owns *how the runtime is wired*. It does **not** own *why the system exists* — that is [`COGNITIVE_PROSTHESIS_CHARTER.md`](COGNITIVE_PROSTHESIS_CHARTER.md) (purpose plus the Cognitive Maintenance / Expansion model) and [`HUMAN-FLOWS.md`](HUMAN-FLOWS.md) (the human functions), which win on intent. Read the charter first: every runtime surface below exists to serve a stage of the cognitive arc (Capture → Understand → Enhance → Decide → Act → Reflect). Most *Cognitive Expansion* surfaces are deliberately pre-positioned behind activation gates rather than live today — `docs/STATUS.md` carries their current activation status.
+
 Forward-looking plan lives in `docs/ROADMAP.md`. Historical snapshots are no longer retained as live repo files; use git history for removed background material. If a roadmap document conflicts with this document on current-state runtime architecture, this document wins.
+
+## Target-State Architecture Reference
+
+`docs/ARCHITECTURE.md` owns current runtime architecture and current-vs-planned status. The target System Breakdown Structure is owned by `docs/SYSTEM_BREAKDOWN_STRUCTURE.md`; its operationalization is owned by `docs/architecture/SBS_OPERATIONALIZATION_PLAN.md`.
+
+Current architecture and target architecture may intentionally differ during transition. Major changes should classify SBS impact, update the relevant target contract/register when needed, and avoid claiming target-state boundaries as shipped behavior unless `docs/STATUS.md` and runtime evidence support the claim.
 
 This architecture focuses on the runtime and data model for the Mimer module (the Obsidian vault + ingestion/indexing/agents) within the broader Yggdrasil system.
 
@@ -26,10 +34,13 @@ The current architecture is a local-first Mimer runtime, not the full Yggdrasil 
 - `ReasoningFacade`, LangGraph, A2A, MCP descriptors, canvas-session scaffolding, and Orchestrator V2 are real repo surfaces,
   but their current status is mixed: some are active runtime paths, some are flagged pilots, and
   some are scaffolding or reference contracts rather than broad production rollout;
-- `app/relevance/` now ships the first Contextual Relevance Engine runtime seam: deterministic
-  vault-native, pull-only moment evaluation, governed materialization into non-authoritative moment
-  artifacts with receipts, and a read-only Companion "now" projection. The proactive reach-out loop
-  and external connector inputs are not shipped architecture.
+- `app/relevance/` ships the Contextual Relevance Engine runtime seam: deterministic vault-native
+  moment evaluation, governed materialization into non-authoritative moment artifacts with receipts,
+  a read-only Companion "now" / glance projection, and — as of #1964 — the governed proactive
+  reach-out loop (`app/relevance/attention_loop.py`, driven by `app/watcher/relevance_tick.py`) that
+  records a reach-out or deliberate-suppression receipt per candidate on the relevance tick and
+  projects threshold-cleared in-app nudges. OS-push delivery and external connector inputs are not
+  yet shipped architecture.
 - the planned architecture continues toward capability-based composition, separate Panel and Chat
   interaction surfaces, governed execution, and relation-aware context without treating ASK,
   retrieval, a single agent, or historical AMG/SetDB terminology as the architectural center.
@@ -99,6 +110,64 @@ The current runtime sits inside a small local system boundary:
   - optional observability stack components such as Prometheus and Grafana.
 
 In the current v5.5 baseline, the implemented center of gravity is still the Mimer module: vault-first ingestion, indexing, retrieval, and agent behavior around the Obsidian knowledge surface. Other Yggdrasil modules remain useful conceptual boundaries, but they are not equally implemented in the current runtime.
+
+### Deployed infrastructure classification (current reality)
+
+This subsection is **non-SBS-owned**: it is a current-reality infrastructure classification, not a
+boundary allocation, and it does not create a new allocation table. The Compose rows describe the
+local fallback; the live product runtime is the Linux/Tailscale host split recorded in
+`docs/ENVIRONMENTS.md`. It applies the four-class
+lifecycle-role rule from `docs/architecture/system-context-overlay.md` (SBI-1) — SoI component /
+COTS system element (deployed configuration) / enabling system / external system — to every
+`docker-compose.yaml` service and every host process listed in
+`docs/deployment/DEPLOYMENT_AND_ENVIRONMENTS.md :: Environment matrix :: Local Compose fallback
+matrix (verified 2026-07-06)`. For module/host detail, see `docs/architecture/SBS_BOUNDARY_REGISTER.md` (target SBS
+boundary maturity) and `docs/deployment/DEPLOYMENT_AND_ENVIRONMENTS.md` (deploy topology,
+ports, gateways) — this table references, and does not duplicate, either.
+
+| Deployed element | Binding | Classification |
+| --- | --- | --- |
+| `app/`, `mimer_runtime/`, contracts/schemas, companion-note surface | in-repo runtime code | SoI component |
+| `db` (Postgres/pgvector, `docker-compose.yaml:2-14`) | compose service | COTS system element |
+| `ollama` (`docker-compose.yaml:16-31`) | local fallback compose service | COTS system element |
+| Dedicated Ollama host reached from the Linux runtime | Tailscale-reachable remote provider | External system |
+| `api` (`docker-compose.yaml:37-99`) | compose service (SoI component runtime, containerized) | SoI component |
+| `worker` (`docker-compose.yaml:101-142`) | compose service (SoI component runtime, containerized) | SoI component |
+| `watcher` (`docker-compose.yaml:144-188`) | compose service (SoI component runtime, containerized) | SoI component |
+| `companion-ui` (`docker-compose.yaml:190-221`) | compose service (SoI component runtime, containerized) | SoI component |
+| Companion UI gateways (dev/test/prod host processes launched by `scripts/lib/companion_ui_startup.sh`, `DEPLOYMENT_AND_ENVIRONMENTS.md` current-reality row "Startup wrappers") | host process, not containerized | SoI component |
+| Docker / Colima (container runtime hosting the compose services) | host process | Enabling system |
+| Tailscale mesh (`ops/host-setup/README.md`) | host process / network | Enabling system |
+| GitHub (CI, registry via GHCR, issue/PR governance — Builder System, `docs/architecture/SBS_OPERATING_MODEL.md:75,84`) | external managed service | Enabling system |
+| iCloud (Obsidian vault sync transport, `docs/INTEGRATION_FABRIC_CONTRACT.md:42`) | external managed service | External system |
+
+**Ollama's classification attaches to the deployment binding, not the product name**: the same
+Ollama binary is a COTS system element when the runtime provisions and supervises it as the
+`ollama` compose service, and an external system when the runtime instead reaches an
+already-running Ollama over the network as a host/remote provider — these are two distinct rows
+above because they are two distinct bindings, never both at once for a given deployment.
+
+This table classifies lifecycle role only; it does not resolve the dual-role hazard (infrastructure
+as both enabling system and a domain of interest the SoI observes/actuates), which is deferred to
+the companion thread named in `docs/architecture/system-context-overlay.md`. The Compose entries are
+the local fallback classification; live new-host deployment remains unqualified until the authoritative
+deployment handoff, immutable artifact identity, and host isolation proofs exist.
+
+The host-global ownership ledger is an additional deployment-boundary guard:
+ledger schema v2 stores the selected vault's primary filesystem identity and
+canonical parent-chain identities for cross-container verification. A direct
+load refuses an established persisted v1 ledger; the fenced registry-consistency
+path is the only migration authority. It authenticates the complete mutable
+owner record against the registry and owner inventory, verifies the materialized
+primary identity and protected root locator, and accepts either the complete
+key-authenticated legacy or already-converged ancestor chain or the
+key-authenticated portable segment under the `/Users` or `/Volumes` bind mount.
+The portable case does not require recreating a prior container's root
+namespace, and it does not treat the remaining container-local ancestors as
+proof. Migration preserves ownership and transition authority and replaces only
+legacy ancestor fingerprints plus the schema marker. Malformed, unknown,
+inaccessible, mixed-representation, or unauthenticated state remains
+fail-closed and is never reset or rewritten.
 
 ## Artifact surfaces (current reading, forward-line aligned)
 
@@ -171,12 +240,14 @@ Connector/Watcher/Inbox decisions (architecture alternatives, watcher matrix, in
 
 ## System-of-systems view
 
-The architecture spine for Yggdrasil as a system-of-systems with a stable kernel and replaceable extension fabric lives in `docs/SYSTEM_OF_SYSTEMS_ARCHITECTURE.md`. That document owns the kernel/extension-fabric framing and the eight-subsystem map (Human Surface, Knowledge & Artifact, Runtime Projection, Capability, Agent/Orchestration, Governance/Authority, Integration Fabric, Observability/Fitness). This document remains authoritative for the current runtime baseline and current-vs-planned status.
+The architecture spine for Yggdrasil as a system-of-systems with a stable kernel and replaceable extension fabric lives in `docs/MODULAR_ARCHITECTURE.md`. That document owns the kernel/extension-fabric framing and the eight-subsystem map (Human Surface, Knowledge & Artifact, Runtime Projection, Capability, Agent/Orchestration, Governance/Authority, Integration Fabric, Observability/Fitness). This document remains authoritative for the current runtime baseline and current-vs-planned status.
+
+For long-horizon decomposition and change-impact reasoning, use `docs/SYSTEM_BREAKDOWN_STRUCTURE.md`. For the transition plan, boundary register, debt register, fitness rules, and critical contract stubs, use `docs/architecture/SBS_OPERATIONALIZATION_PLAN.md`.
 
 The complementary **semantic** decomposition lives in `docs/SEMANTIC_SYSTEM_ARCHITECTURE.md`. That document owns the seven semantic layers (ontology, artifact model, representation, governance/authority, runtime, machine mirror, UI projection), the authority topology over artifacts and runtime structures, and the artifact-flow and runtime-vs-durable boundary maps. Where the structural spine answers "which subsystem runs this?", the semantic map answers "what does this mean, what is authoritative, and how does meaning flow and mutate?".
 
 Lower-level contracts that attach to the spine:
-- `docs/INTEGRATION_FABRIC_CONTRACT.md` owns the integration-class taxonomy (human surface, model provider, embedding provider, storage backend, sync transport, parser/OCR, tool/MCP provider, external UI shell, observer/telemetry source, agent runtime), the per-class contract fields, and the authority rule that external components may provide capability, transport, inference, or interface but must not become semantic authority unless promoted through Yggdrasil contracts.
+- `docs/INTEGRATION_FABRIC_CONTRACT.md` owns the integration-class taxonomy (human surface, model provider, embedding provider, storage backend, sync transport, parser/OCR, tool/MCP provider, external UI shell, observer/telemetry source, agent runtime), the per-class contract fields, and the authority rule that external components may provide capability, transport, inference, or interface but must not become semantic authority unless promoted through Mimer contracts.
 - `docs/CAPABILITY_CONTRACT_MODEL.md` owns the capability definition (distinct from agents, UIs, services, and tools), the standard capability contract shape, and the canonical capability examples (retrieval, orientation, resurfacing, context building, citation checking, memory candidate extraction, note patch proposal, archive exposure, commitment surfacing).
 - `docs/EMERGENT_FEATURES_MODEL.md` owns the composition pattern that new emergent features must follow on top of the kernel and extension fabric (`trigger + context bundle + capability composition + policy evaluation + proposal/action + receipt + feedback signal`), and the rule that emergent features must remain observable and must not bypass governance, write guards, provenance, or authority boundaries. Docs-only; does not introduce a runtime composition engine or orchestration framework.
 
@@ -259,11 +330,13 @@ document records only the architectural consequence:
 - file-based eventual consistency matters more than any one transport
 - device asymmetry is an operational condition, not a different ontology of artifacts
 - environment (`dev` vs `prod`) is an operational/runtime distinction, not a different ontology of artifacts or a different semantic model
+- one running stack binds one active vault; API/UI and watcher/worker processes must share that binding, and switching the active vault currently requires a process restart — the known containment and follow-up for this live in `docs/architecture/SBS_TRANSITION_DEBT.md` (D13–D14)
 
 See also:
 - `docs/HUMAN-FLOWS.md`
 - `docs/ENVIRONMENTS.md`
 - `docs/CONCEPTS/INSTANCE_DEVICE_AND_REPLICA_CONTRACT.md`
+- `docs/architecture/SBS_TRANSITION_DEBT.md` (D13–D14, active-vault topology debt)
 
 ## Reading Rules
 - This document is architecture-first, not ontology-first: terms such as `object`, `store_objects`, `agent`, and `event` refer to runtime representations and execution units unless stated otherwise.
@@ -363,6 +436,9 @@ Tests: `tests/architecture/test_architecture_tests_validation.py::test_import_bo
 ## Boundary Enforcement
 - Current runtime retrieval uses `ASK_DOMAIN_SCOPE` and `bridge_domains` as compatibility labels
   for a narrower operational-scope filter and explicit inclusion mechanism.
+- The active scope is bound PER REQUEST (#2921): the ASK request carries it down to the retrieval
+  prefilter, and `ASK_DOMAIN_SCOPE` is the process-level default when a request binds none. See
+  `docs/RUNTIME_CORRECTNESS_KERNEL/RUNTIME_SCOPE_PREFILTER_AND_ENVELOPE.md :: Activation in Production`.
 - Read these as current implementation terms, not as the full human context model.
 - By default, retrieval remains conservative and excludes results outside the active operational
   scope unless explicit inclusion is present.
@@ -440,12 +516,14 @@ Tests: `tests/architecture/test_architecture_tests_validation.py::test_import_bo
   human commitment/project layer described in `docs/PROJECT_KERNEL.md` and the commitment concept
   contracts.
 <!-- commitment-first-class -->
-- Commitment-runtime surface (delivered baseline): runtime includes a bounded commitment read
+- Commitment-runtime surface (shipped read-only baseline): runtime includes a bounded commitment read
   model for `next`/`waiting` surfacing, governed transition metadata linking receipts
   (`before_state`, `after_state`, `cause`, `receipt_event_id`, `trace_id`), a receipt-governed
   APPLY gate that rejects state mutations not on the APPLY path (PR #703, issue #694), and
   optional salience/staleness signal consumption in commitment query ranking (PR #705, issue #695).
-  Commitments remain distinct from note `review_state`/`maturity` semantics.
+  Beyond that APPLY gate, commitment mutation, reminders, and automatic closure are not shipped
+  (`docs/STATUS.md` owns the delivered read-side scope). Commitments remain distinct from note
+  `review_state`/`maturity` semantics.
 - Derived / overlay metadata: system-owned overlays such as `zone`, recency, or salience are computed from signals and remain outside the core contract.
 - Agent reasoning operates on Core-6 + state axes + policy profiles (see `docs/NOTE_KIND_POLICIES.md`) + derived overlays.
 
@@ -498,11 +576,14 @@ Tests: `tests/architecture/test_architecture_tests_validation.py::test_import_bo
    - Registry watcher: config-driven loop (`configs/watchers.yaml`, `python -m app.cli watcher run`) emits `panel.scan.requested` and `ingest.vault.changed`, appends `watcher.run` audit events for status counting, writes heartbeat + tick logs, and enqueues DB outbox events. JSONL outbox is audit-only.
    - Legacy snapshot watcher (`vault-watcher-run`) is dev-only and not used in runtime start-system flows.
 2) **External corpus ingest (minimal)** — a small drop folder/pipeline for real external documents ingested as `external_raw` runtime objects, stored in ObjectStore and indexed without surfacing as vault notes (txt/md drop-folder CLI implemented; newsletters/PDFs can extend the same path).
-3) **ASK API** — FastAPI endpoint returning answer text plus sources `{uuid, title, origin (vault/external), zone overlay if known, path/source_ref}` and latency; uses hybrid retrieval over both planes with an in-process HybridStore warmed from `store_objects` on first use. `zone` is passed through when present on the hit payload, but derived zone coverage is not guaranteed baseline behavior.
+3) **ASK API** — FastAPI endpoint returning answer text plus sources `{uuid, title, origin (vault/external), zone overlay if known, path/source_ref}` and latency; uses hybrid retrieval over both planes with an in-process HybridStore that is a cache-through of the durable `store_vector_index`, rebuilt via `rebuild_from_durable_index()` on first use per process (KERNEL-05, #2767 — audit invariant I-D3; full capability-promotion writeback tracked as a follow-up issue). `zone` is passed through when present on the hit payload, but derived zone coverage is not guaranteed baseline behavior.
 4) **Orientation API (read-only seam)** — FastAPI endpoint returning a situational frame without requiring a query term. It composes only derived runtime signals (recent activity, open-loop proxies, and context-change hints) and exposes explicit explanation fields (`leave_point`, `open_items`, `notable_change`) with no mutation intents.
 5) **Observability backend** — status service that aggregates per-store projection counts (vault vs external), ingest timestamps/errors, and ASK query counts/latency; exposed via CLI and interim GUI.
 6) **Interim GUI** — simple FastAPI-served page (root `/`) that shows status (object counts, last ingest, ASK stats) and an ASK input with answers + visible sources; explicitly a temporary observability/interaction surface.
 7) **Panel action catalog & watcher settings** — the canonical action catalog (`docs/settings/panel-actions.md`) + `vault/@Settings/watchers.md` describe allowed `watcher_allowed` actions, auto-run env (`WATCHER_AUTO_EXEC`), and outbox paths; `python -m app.cli settings-explain` and `python -m app.cli settings-validate` emit provenance + validation output for reviews.
+- Runtime-gating settings deltas from `settings/local.md` now route through the same governed seam and emit `SettingsWriteReceipt`s for watcher-detected file edits to `enableVaultWatcher` / `enableAutoIndexing` (#2512).
+8) **Active-context selection (WSP seam, MVR-03 #3857)** — `POST/PUT/GET/DELETE /api/companion/active-context/selection` drive a TTL-bound, process-local `ContextSelectionStore` keyed by an expiring server-minted bearer used *in addition to* the #2223 gate. Each resolution yields one immutable, generation-stamped `ActiveContextSetV1` (`app/vault/active_context_v1.py`) with server-derived workspace/scope/sphere/situated-identity, a principal resolved from the private delegated operator-role record (`app/instance/local_operator_principal.py`), and a per-binding GOV verdict (`app/governance/binding_authority.py`). Selection carries no authority: action, write class, and permission stay separate GOV inputs per call. **Not yet wired into the request hot path** — production carrier propagation (`X-Active-Context-Session` / `X-Active-Context-Override`) and binding-keyed retrieval/persistence are MVR-05A/05B. The `minimum_runtime_principal` floor and its auth-producer fence are implemented and fail-closed, but their deployment-wrapper activation is not yet automated; an operator runs the cutover commands explicitly inside the MVR-01B stopped window. The v0 `ActiveContextResolver` remains the transitional projection for scalar-`VaultContext` callers, and `/api/companion/vault/select` remains the named legacy-global adapter.
+9) **Governed capture and live-meeting client seam (CDLM)** — the Hub admits audio/image/video/document originals only on durable raw-write + event-commit receipts; persists meeting session/segment gaps; exposes revisable transcript/default-analysis projections; guards editor-owned `user_note` bytes from every derived writer; and finalizes transcript, analysis, and verbatim notes as three separate create-once artifacts. Bifrost retains originals and unacknowledged notes locally, renders the five durable transfer states, and keeps “your notes” separate from “AI keeps updating.” Hub remains the only entity-merge executor/journal authority. The shipped `main` capability is test-channel-proven by run `cdlm10-868e042e59`; this architecture claim does not imply prod activation or physical-device HCAP-09 acceptance.
 All current runtime surfaces build on the same Store abstraction (ObjectStore, VectorIndex, RelationIndex), event envelope, and vault-first write boundary.
 
 ## Current vs Planned Status
@@ -510,6 +591,7 @@ All current runtime surfaces build on the same Store abstraction (ObjectStore, V
 | Area | Actual status | Planned / non-baseline status |
 | --- | --- | --- |
 | Mimer runtime | Active baseline: vault ingest, registry watcher, DB outbox, worker/indexing, PanelAgent, ASK, status/health, and guarded writes. | Broader Yggdrasil module expansion remains conceptual/planned unless a current owner doc says otherwise. |
+| Cross-device capture + live meeting | Shipped on `main`: receipt-gated Bifrost custody and five-state queue; governed Hub media/meeting routes; revisable transcript/default analysis; fail-closed user-note ownership; separated final artifacts; test-channel composed receipt on #4383. | Prod-channel activation is release work, not implied. Physical-device locked-screen/call/Watch-haptic truth remains the operator receipt on bifrost#21. Rich templates, participant inference, public ingress, and client-side merge execution remain out of scope. |
 | Artifact persistence | Active reading model: human vault notes, system companion notes, and rebuildable runtime DB/index projections. | v6 target-state work refines writing/retention/system surfaces; it must not revive DB-primary or AMG-primary wording. |
 | Watcher path | Registry watcher (`python -m app.cli watcher run`) is the production-facing default; legacy snapshot watchers and `runtime-loop` are lab/dev-only. | Sync and autonomy validation continue through bounded harnesses and follow-up slices. |
 | PanelAgent | Active governed mutation-capable surface with action catalog, watcher gates, provenance, and write guards. | Richer cognition may support Panel later, but execution remains downstream of policy, validation, and events. |
@@ -517,9 +599,12 @@ All current runtime surfaces build on the same Store abstraction (ObjectStore, V
 | Reasoning/LangGraph | `ReasoningFacade` exists; ASK and PanelAgent use LangGraph in active runtime paths; reviewer and note-hygiene reasoning now route through the shared facade seam while preserving existing write-authority boundaries. | Broader Promotion/Hygiene graph adoption remains phased and gated; facade adoption does not imply full LangGraph baseline rollout or production Deep Agent expansion. |
 | Orchestrator | V1 is default. V2 is flag-selected via `ORCHESTRATOR_VERSION=v2` and includes dependency-aware parallel scheduling, event/trace compatibility, compensation/rollback, retry metadata handling, retry/backoff observability, checkpoint/resume with configurable interval persistence, and the #456 timeout-discriminator fix for documented executor `tool_timeout` errors. Per-tool timeout via `tool_timeout_seconds` setting is supported on both V1 and V2 (see `docs/contracts/TIMEOUT_AND_SLA_CONTRACT.md`). | Broad V2 adoption is not baseline. Plan-level timeout budgets and repo-wide A2A/runtime delivery SLA remain non-baseline. |
 | A2A | Internal schema and audit helpers are current-state contracts (`agent.request.created`, `agent.response.created`, `agent.error.created`); routed in-process agent calls exist where handlers are registered. | No production A2A transport, retry queue, dead-letter queue, or repo-wide delivery SLA is claimed. |
-| MCP/tools | Descriptor registry, registry-backed ToolProvider boundary, validation, deterministic/mock execution, internal tools, gated real `mcp.vault.append_note`, and an optional remote multiplex seam with deterministic local fallback exist. | Dynamic discovery, broader remote server integration, and richer versioning are planned. |
+| MCP/tools | Descriptor registry, registry-backed internal ToolProvider boundary, validation, deterministic/mock execution, internal tools, gated real `mcp.vault.append_note`, and an optional consumer-side remote multiplex seam with deterministic local fallback exist. **No external Mimer MCP server is shipped.** | ADR-0061 accepts a distinct producer-side client adapter under A2/B1/C1: a constituent-owned sidecar over the governed HTTP API, stdio only, no network listener, no new auth, and exactly ask/governed-capture/retrieve-search/note-read/health. Implementation and composed client acceptance remain downstream. Streamable HTTP plus per-device auth are deferred, separately gated follow-ons. |
 | Orientation / Resurfacing / Salience | Minimal read-only runtime seams delivered: orientation frame (`app/orientation/runtime.py`, returns `leave_point`/`open_items`/`notable_change` without a query), resurfacing candidates (`app/resurfacing/runtime.py`, emits "why now" signal provenance without mutation), and opt-in derived salience/staleness signal payload on retrieval (`include_signal_payload=True`). Contracts accepted per FINDING_AND_REORIENTING spec (#392); no durable salience field is stored on any artifact. | Full interaction-surface integration (Panel/Chat consumption), relation-aware signal fusion, and resurfacing-triggered mutations remain future work outside these capability seams. |
-| Chat / Deep Agents | A read-only Chat cognition scaffold exists for planning/decomposition through the shared `ReasoningFacade`. Separately, a flag-gated canvas co-authoring slice exists behind `CANVAS_ENABLED` for direct in-place note-body edits plus governance routing (CLI/API session flow, served Companion UI region, `/coauthor` body edits, and Chat-to-Panel handoff for governance-bearing intents). | Chat is the planned canvas-shaped interaction surface; the current canvas slice is non-baseline, non-prod by default, and does not by itself establish the full future Chat surface. Any broader Chat or Deep Agent mutation remains gated through governed execution. |
+| Decision-history admission | A read-only Pre-mortem admission adapter (`app/calibration/premortem_admission.py`) accepts exactly one explicit canonical `decision_record`, reuses `resolve_vault_uuid` plus CAL-01 `iter_outcome_receipts`, excludes governance/cross-scope/unresolvable material before rendering, and emits only citation-resolved evidence with content-free coverage counts. | Reflective/model packets, recommendations, outcome inference, scheduling, profiles, writeback, and a user-facing Pre-mortem surface remain unshipped. |
+| Temporal posture | A pure read-time adapter (`app/temporal/posture.py`) applies the versioned `config/temporal_posture.v1.json` allowlist to explicit policy-permitted timestamps and can emit only `unknown`, `historical`, or `review_due`, plus a content-free fixed-clock report. It renders source/index drift separately and never mutates artifacts or retrieval results. | Revalidation fetches, validity claims, per-artifact posture persistence, expiry, notification, ranking/filtering, and use beyond the explicit allowlist remain unshipped. |
+| Context dimensions | Canonical payload contract delivered in `app/context_dimensions.py` (`ContextDimensions`: `scope: str` defaulting to `"default"`, `sphere_memberships: list[str]` defaulting to empty, `situated_identity: str \| None`), replacing the legacy single-`domain` field (`from_legacy_domain` maps old `domain` values into `scope` for back-compat). Threaded through runtime paths: the vault watcher extracts per-note dimensions from frontmatter (`app/watcher/vault_watcher.py::extract_context_dimensions_for_note`, `scope`/`domain` frontmatter keys with global-scope fallback); the orientation seam passes the dimensions through unchanged (`app/orientation/runtime.py::pass_through_context_dimensions`); the observability status service surfaces the most recent dimensions from the index outbox as `ContextDimensionsStatus` on the status payload (`app/observability/status_service.py`, `app/observability/status_model.py`). Orchestrator plan-context resolution (`app/orchestrator/runtime.py`, `app/orchestrator/v2_runtime.py`) and the event envelope/outbox schema (`app/events/models.py`, `app/events/schema.py`, `app/services/outbox.py`) also carry `context_dimensions` as a `scope`/`sphere_memberships`/`situated_identity` payload. Delivered per `docs/SCOPE_SPHERE_SITUATED_IDENTITY/` (#645, implementation #730/#731/#733, cross-surface tests #759). | Panel/Chat consumption of the payload, relation-aware use of `sphere_memberships` in retrieval/ranking, and richer `situated_identity` semantics beyond pass-through storage remain future work outside this capability seam. |
+| Chat / Deep Agents | A read-only Chat cognition scaffold exists for planning/decomposition through the shared `ReasoningFacade`. Separately, canvas co-authoring (Phases 1–4, closed 2026-06-09 per `docs/CANVAS_CHAT_SURFACE/README.md`) is shipped flag-gated behind `CANVAS_ENABLED` (off by default) for direct in-place note-body edits plus governance routing (CLI/API session flow, served Companion UI region, `/coauthor` body edits, and Chat-to-Panel handoff for governance-bearing intents). | Chat is the planned canvas-shaped interaction surface; the current canvas slice is non-baseline, non-prod by default, and does not by itself establish the full future Chat surface. Any broader Chat or Deep Agent mutation remains gated through governed execution. |
 | Satellite sync | Instance/device plumbing and sync-latency validation harnesses exist. | Full satellite-sync behavior remains planned, not a current runtime claim. |
 
 ## Operational and Implementation Detail
@@ -630,7 +715,7 @@ hybrid Chat/Panel crossings are bounded by
 - The Vault Browser is the human-first navigation and orientation projection over the vault hosted in Companion UI.
 - It is a projection layer, not authority: Markdown/frontmatter remains the human control surface; stores/DB remain machine mirrors.
 - Read-only browsing, UI-only state, bounded system writes, governance writes, agent proposals, and blocked actions are kept as distinct action modes; the browser renders server-declared modes and never reclassifies locally.
-- Current shipped Companion UI behavior is `Vault Browser MLP v0` plus the System Entry Point shell substrate: server-declared entry state, latency-ladder re-entry treatments, a unified topbar/shared overlay host, and shipped overlay occupants for Panel command palette, governed capture, memory candidate review, read-only receipts history, system map, opt-in guidance, and settings. The final state-gallery validation harness closed parent #1782 through #1795; source-peek presentation, posture emphasis switching, and the context lane / place band remain unshipped follow-ups. The long-term vault-browser capability contract — concepts, action modes, MLP-vs-future scope, non-goals — is owned by `docs/VAULT_BROWSER_CAPABILITY_CONTRACT.md`; entry/shell composition is owned by `companion-ui/docs/SYSTEM_ENTRY_POINT_SPEC.md`.
+- Current shipped Companion UI behavior is `Vault Browser MLP v0` plus the System Entry Point shell substrate: server-declared entry state, latency-ladder re-entry treatments, a unified topbar/shared overlay host, and shipped overlay occupants for Panel command palette, governed capture, memory candidate review, read-only receipts history, system map, opt-in guidance, settings, and read-only commitment surfacing. The final state-gallery validation harness closed parent #1782 through #1795; source-peek presentation, posture emphasis switching, and the context lane / place band remain unshipped follow-ups. The long-term vault-browser capability contract — concepts, action modes, MLP-vs-future scope, non-goals — is owned by `docs/VAULT_BROWSER_CAPABILITY_CONTRACT.md`; entry/shell composition is owned by `companion-ui/docs/SYSTEM_ENTRY_POINT_SPEC.md`.
 
 ## Capability Model
 
@@ -656,9 +741,12 @@ Development control model:
 
 - Docs define intent, contracts, and owner boundaries.
 - GitHub Issues are the canonical task contract for implementation work.
-- GitHub Project v2 is the delivery state machine.
-- Local Agent Issue Dispatcher is the active operational coordination primitive for claim ordering,
-  leases, heartbeats, and completion; GitHub Issue/PR truth still outranks dispatcher state.
+- GitHub Project v2 is an optional legacy projection, not a pickup gate.
+- Dispatcher SQLite is the active volatile coordination primitive for claim ordering, leases,
+  heartbeats, and completion; GitHub Issues / PRs / CI remain durable delivery truth.
+- The external BuilderOps Vault stores durable BuilderOps Markdown artifacts plus shared TTL-based
+  advisory claim signals. It does not contain dispatcher SQLite or authoritative leases; advisory
+  files provide visibility only and never distributed-lock semantics.
 - Coding agents are the execution layer that implement bounded Issues.
 - Pull requests are the implementation artifact.
 - CI/test workflows are the validation loop.
@@ -666,7 +754,7 @@ Development control model:
 
 Canonical delivery sequence:
 
-`Docs -> Issue -> Project -> Agent -> PR -> CI -> Feedback`
+`Docs -> Issue -> issue-to-code claim + implementation -> PR -> CI -> Verification -> Feedback`
 
 Required Issue contract:
 
@@ -688,7 +776,7 @@ Required label ontology:
 - priority: `prio:high`, `prio:med`, `prio:low`
 - agent qualifiers: `agent:ready`, `agent:blocked`, `agent:needs-human`
 
-Required Project state machine:
+Optional legacy Project projection states:
 
 - `Backlog -> Ready -> In Progress -> Review -> Done`
 
@@ -698,12 +786,12 @@ Optional Project field:
 
 Guardrails for builder agents:
 
-- Project `Status` is the primary lifecycle signal.
-- `agent:ready` qualifies an Issue for pickup only when `Status=Ready`.
-- `In Progress` covers active implementation and open PR work before explicit review handoff.
-- `Review` begins only when review handoff is explicit, normally after review is requested.
+- A strictly validated `agent:ready` label is the external pickup qualifier.
+- Project Status is a rebuildable projection and does not gate pickup.
+- Issue/PR state is authoritative throughout implementation and review; the optional Project
+  automation may mirror open/draft/non-draft state.
 - Closed or delivered work must not retain `agent:*` labels.
-- Agents only pick Issues with `Status=Ready` and label `agent:ready`.
+- Agents only pick Issues with a strictly validated `agent:ready` label and no conflicting dispatcher claim.
 - Agents must stay within the linked Issue scope.
 - Agents must respect the linked Issue constraints.
 - Agents must satisfy the linked Issue acceptance criteria before claiming completion.
@@ -732,6 +820,14 @@ components are shipped under `app/builderops/` as build-plane infrastructure:
   GitHub authority surfaces.
 - **BuilderOps generated projections** — Markdown projection generator for `learning-summary`,
   `docs-freshness`, `roadmap-execution`, and `promotion-queue` views over BuilderOps Vault records.
+- **Model Inquiry bridge** — the repository provides a fail-closed remote launcher contract and
+  repository-declared provider-API adapters for independent Fable and GPT/Codex turns. Neutral
+  `xhigh` intent resolves through the Builder provider census and host-secret contract; a missing or
+  malformed Keychain credential reaches the runner as a value-free logical identifier so it can
+  persist a typed terminal receipt before any adapter call. Subscription CLIs remain interactive
+  tools and are not reachable from headless entrypoints. Host credential values and deployment
+  remain operator configuration outside Git. See `docs/BUILDEROPS_MODEL_INQUIRY/`; the current
+  remote-host deployment is tracked separately in #3586.
 
 ### Authority boundary (BuilderOps non-authority rule)
 

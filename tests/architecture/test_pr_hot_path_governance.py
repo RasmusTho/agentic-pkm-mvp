@@ -19,6 +19,59 @@ def _read(rel_path: str) -> str:
     return path.read_text(encoding="utf-8")
 
 
+def test_devui_gateway_admission_owner_docs_preserve_security_and_topology() -> None:
+    security = _read("docs/SECURITY.md")
+    access = _read("companion-ui/docs/LOCAL_ACCESS_MODEL.md")
+    runtime = _read("companion-ui/docs/UI_RUNTIME_BOUNDARIES.md")
+    exposure = _read("companion-ui/docs/PRODUCTION_EXPOSURE_SECURITY_PROFILE.md")
+    deployment = _read("docs/deployment/DEPLOYMENT_AND_ENVIRONMENTS.md")
+    devui = _read("docs/DEVUI.md")
+    strategy = _read("docs/development/TEST_STRATEGY_HOT_PATH.md")
+    stage = _read("docs/DEVUI_STAGE_A_READ_ONLY_OVERVIEW/README.md")
+    parent = _read("docs/DEVUI_STAGE_A_READ_ONLY_OVERVIEW/PARENT_FEATURE_ISSUE.md")
+
+    security_and_topology = "\n".join(
+        (security, access, runtime, exposure, deployment, devui)
+    )
+    for fragment in (
+        "COMPANION_UI_BIND_HOST=127.0.0.1",
+        "127.0.0.1:8113:8113",
+        "GET `/api/devui/overview`",
+        "GET `/api/devui/focus`",
+        "resolve_auth_subject(request, None)",
+        "SUBJECT_TRUSTED_COMPANION_PROXY",
+        "including `Via`",
+        "no page/static route",
+    ):
+        assert fragment in security_and_topology, fragment
+
+    assert "http://127.0.0.1:8113/devui/overview" in devui
+    assert "port `18000` remains direct API health/version diagnostics" in devui
+    assert "#4841 is transport only" in devui
+    assert "#4836 must consume this transport unchanged" in devui
+    assert "#4833 must verify its published candidate" in devui
+
+    for fragment in (
+        "tests/ops/test_prod_devui_gateway_config.py",
+        "tests/companion_ui/test_devui_gateway_admission.py",
+        "tests/api/test_devui_api.py",
+        "exact-head CI",
+    ):
+        assert fragment in strategy, fragment
+
+    for ledger in (stage, parent):
+        assert "#4841" in ledger
+        assert "#4836" in ledger
+        assert "127.0.0.1:8113" in ledger
+        assert "Port `18000` remains" in ledger
+
+    # Transport is not presentation authority. The actual #4836 candidate
+    # remains governed by the source-authorized Yggdrasil route.
+    for ledger in (devui, stage, parent):
+        assert "Yggdrasil" in ledger
+        assert "#4836" in ledger
+
+
 def test_hot_path_doc_defers_escalation_and_names_direct_repair_contract() -> None:
     text = _read("docs/development/PR_HOT_PATH.md")
 
@@ -55,12 +108,42 @@ def test_verification_skill_distinguishes_issue_backed_and_direct_repair_modes()
     text = _read(".codex/skills/verification-and-closure/SKILL.md")
 
     for fragment in (
-        "For issue-backed PRs, close or update the governing Issue as usual.",
+        "For issue-backed PRs, close the exact closing issues and update the governing issue",
         "For direct repair PRs, verify the `Direct Repair` block instead of issue ACs.",
         "Do not create an Issue after the fact solely for a bounded direct repair.",
         "Direct repair merged: PR #<n>, type=<type>, validation=<checks>.",
     ):
         assert fragment in text, fragment
+
+
+def test_verification_execution_checklist_uses_exact_closing_issue_set() -> None:
+    text = _read(".codex/skills/verification-and-closure/SKILL.md")
+
+    for fragment in (
+        "explicitly close every and only the authenticated `closing_issues`",
+        "remove all agent labels from every closed issue",
+        "never project an unclosed governing parent `Done`",
+        "same PR-specific\n    result on every exact closed issue",
+        "governing/closing identities equal the\n   durable receipt",
+        "bounded monotonic supporting additions may be retained only as evidence",
+    ):
+        assert fragment in text
+
+
+def test_verification_merge_uses_fixed_non_closing_commit_identity() -> None:
+    text = _read(".codex/skills/verification-and-closure/SKILL.md")
+    normalized_text = " ".join(text.split())
+
+    for fragment in (
+        "reject any mismatch or title closing attempt",
+        "exact-head REST endpoint using the verified SHA",
+        "fixed non-closing commit title/message",
+        "Never use GitHub-synthesized or caller-supplied free-form merge text",
+        "prove its title/message contains no canonical or malformed closing attempt",
+        "converts every authenticated closer to evidence-only `Refs`",
+        "`closingIssuesReferences` is empty",
+    ):
+        assert fragment in normalized_text
 
 
 def test_issue_to_code_skill_accepts_direct_repair_without_unconditional_issue_traceability() -> None:
@@ -74,15 +157,29 @@ def test_issue_to_code_skill_accepts_direct_repair_without_unconditional_issue_t
         assert fragment in text, fragment
 
 
+def test_issue_to_code_requires_canonical_issue_authority_at_publication() -> None:
+    text = _read(".codex/skills/issue-to-code/SKILL.md")
+
+    for fragment in (
+        "exactly one `Governing-Issue: #<issue>` line",
+        "closing-keyword line for fully delivered work",
+        "approved multi-Issue PR",
+        "PR_HOT_PATH.md :: Multi-Issue PR Scope",
+    ):
+        assert fragment in " ".join(text.split())
+
+
 def test_issue_pr_governance_accepts_direct_repair_block_without_lane_checkbox() -> None:
     text = _read(".github/workflows/issue-pr-governance.yml")
 
     for fragment in (
         "const directRepairSectionMatch = body.match(/## Direct Repair",
-        "const builderOpsRoutingMatch = body.match(/(?:^|\\n)## BuilderOps Routing",
+        "const builderOpsRoutingMatch = candidateBody.match(/(?:^|\\n)## BuilderOps Routing",
         "const hasBuilderOpsRouting =",
         "const tier1LanePattern =",
-        "const builderOpsRoutingSatisfied =",
+        "const classifyIssueAuthority =",
+        "const hasIssueAuthority =",
+        "const builderOpsRouting = resolveBuilderOpsRouting(body, hasIssueAuthority);",
         "PR body must include `## BuilderOps Routing`",
         "const isDirectRepair =",
         "if (isDirectRepair) {",
@@ -96,8 +193,12 @@ def test_issue_pr_governance_accepts_direct_repair_block_without_lane_checkbox()
     assert text.index("const directRepairSectionMatch = body.match(/## Direct Repair") < text.index(
         "const docsAuthoringPattern ="
     )
-    assert text.index("const builderOpsRoutingMatch = body.match(/(?:^|\\n)## BuilderOps Routing") < text.index(
-        "const issueLinkPattern ="
+    # resolveBuilderOpsRouting (issue #4272) is a pure function defined ahead of
+    # classifyIssueAuthority; the ordering invariant that matters is unchanged:
+    # the BuilderOps Routing section-matching logic is defined before the
+    # authority classifier.
+    assert text.index("const builderOpsRoutingMatch = candidateBody.match(/(?:^|\\n)## BuilderOps Routing") < text.index(
+        "const classifyIssueAuthority ="
     )
     assert text.index("if (isDirectRepair) {") < text.index("const docsAuthoringPattern =")
 
@@ -113,7 +214,143 @@ def test_pr_template_includes_builderops_routing_receipt() -> None:
         assert fragment in text, fragment
 
 
+def test_publication_surfaces_require_governing_issue_identity() -> None:
+    template = _read(".github/pull_request_template.md")
+    publish_skill = _read(".codex/skills/publish-pr/SKILL.md")
+
+    assert "Governing-Issue: #" in template
+    assert "Governing-Issue: #<ISSUE_NUMBER>" in publish_skill
+    assert "Fixes #<ISSUE_NUMBER>" in publish_skill
+
+
+def test_canonical_agent_rules_allow_open_multi_issue_governor() -> None:
+    agents = _read("AGENTS.md")
+    normalized_agents = " ".join(agents.split())
+
+    for fragment in (
+        "exactly one `Governing-Issue: #<id>` line",
+        "the governing parent may remain open",
+        "closing keywords name only the fully delivered issues",
+        "PR_HOT_PATH.md :: Multi-Issue PR Scope",
+    ):
+        assert fragment in normalized_agents
+
+
+def test_open_governing_parent_uses_issue_set_gate_not_unfinished_feature_acs() -> None:
+    agents = " ".join(_read("AGENTS.md").split())
+    hot_path = " ".join(_read("docs/development/PR_HOT_PATH.md").split())
+    closure_skill = " ".join(
+        _read(".codex/skills/verification-and-closure/SKILL.md").split()
+    )
+
+    for text in (agents, hot_path, closure_skill):
+        assert "exact closing" in text
+        assert "issue-set contract" in text
+        assert "unfinished feature" in text
+        assert "do not block delivery" in text
+    assert "all acceptance criteria from the governing Issue" not in closure_skill
+
+
+def test_canonical_merge_policy_neutralizes_mutable_body_closers() -> None:
+    agents = " ".join(_read("AGENTS.md").split())
+    hot_path = " ".join(_read("docs/development/PR_HOT_PATH.md").split())
+    closure_skill = " ".join(
+        _read(".codex/skills/verification-and-closure/SKILL.md").split()
+    )
+
+    for fragment in (
+        "neutralize",
+        "fixed non-closing",
+        "explicitly close",
+        "authenticated issue set",
+        "race-added",
+        "restoring the authenticated body",
+        "durable receipt",
+    ):
+        assert (
+            fragment in agents.lower()
+            or fragment in hot_path.lower()
+            or fragment in closure_skill.lower()
+        )
+    for fragment in (
+        "scripts/prepare_verified_issue_set_merge.py",
+        "scripts/build_verified_issue_set_merge_phase.py",
+        "closingIssuesReferences` is empty",
+        "latest `pr-contract` run triggered by that `edited` event",
+        "Never reuse the pre-edit green `pr-contract` result",
+        "explicitly close every and only",
+        "plan_post_merge_reconciliation",
+        "restore the authenticated original PR body",
+        "prepared/merged/reconciled/restored",
+        "merged-but-incomplete",
+        "without resetting attempts or repair accounting",
+        "every and only authenticated closing issue",
+    ):
+        assert fragment in closure_skill
+
+    for fragment in (
+        "prepared/merged/reconciled/restored phases",
+        "every and only authenticated issue is closed",
+        "resumes a crashed post-merge sequence idempotently",
+        "without resetting attempts or repair accounting",
+    ):
+        assert fragment in hot_path
+
+    verification_closer = " ".join(
+        _read(".codex/agents/verification-closer.toml").split()
+    )
+    for fragment in (
+        "prepared -> merged -> reconciled -> restored",
+        "merged but incomplete",
+        "without resetting attempts or repair accounting",
+        "every and only the authenticated closing issues",
+    ):
+        assert fragment in verification_closer
+
+
+def test_dispatcher_owner_doc_owns_schema_v6_merge_and_closure_invariants() -> None:
+    owner_doc = " ".join(_read("docs/AGENT_ISSUE_DISPATCHER.md").split())
+
+    for fragment in (
+        "SCHEMA_VERSION = 6",
+        "All v1 requests have unknown exact closure authority",
+        "verification_legacy_recovery_audit.v2",
+        "at most 10 closing issues",
+        "prepared -> merged -> reconciled -> restored",
+        "synthetic or malformed open-PR `merge_commit_sha`",
+        "One bounded GraphQL `ClosedEvent.closer` batch",
+        "a merge commit message can never become closer authority",
+        "trusted-but-invalid receipt fails closed",
+        "post-merge owner-doc check: PR #<PR>;",
+    ):
+        assert fragment in owner_doc
+
+
+def test_owner_doc_policy_requires_pr_specific_child_and_open_parent_receipts() -> None:
+    agents = " ".join(_read("AGENTS.md").split())
+    hot_path = " ".join(_read("docs/development/PR_HOT_PATH.md").split())
+    closure_skill = " ".join(
+        _read(".codex/skills/verification-and-closure/SKILL.md").split()
+    )
+    owner_doc_skill = " ".join(
+        _read(".codex/skills/post-merge-owner-doc/SKILL.md").split()
+    )
+
+    assert "post-merge owner-doc result is PR-specific" in agents
+    assert "every exact closed issue" in agents
+    assert "distinct open governing parent" in agents
+    assert "generic receipt or one for another PR" in agents
+    assert "PR-specific receipt on every closed child" in hot_path
+    assert "every exact closed issue" in closure_skill
+    assert "post-merge owner-doc check: PR #<PR>;" in closure_skill
+    assert "every exact authenticated closing issue" in owner_doc_skill
+    assert "distinct open governing parent" in owner_doc_skill
+    assert "generic receipt" in owner_doc_skill
+
+
 import re as _re
+
+from app.dispatcher.verification_contract import resolve_builderops_routing_status
 
 
 _REQUIRED_FIELDS_PATTERNS = [
@@ -127,18 +364,15 @@ _DIRECT_REPAIR_REGEX = _re.compile(
     r"## Direct Repair[\s\S]*?(?=\n##\s|\n---)|## Direct Repair[\s\S]*",
     _re.IGNORECASE,
 )
-_BUILDEROPS_ROUTING_REGEX = _re.compile(
-    r"(?:^|\n)## BuilderOps Routing[\s\S]*?(?=\n##\s|\n---)|(?:^|\n)## BuilderOps Routing[\s\S]*",
-    _re.IGNORECASE,
-)
-_BUILDEROPS_ROUTING_FIELDS = [
-    _re.compile(r"(?:^|\n)\s*-\s*Records/projections/receipts:\s*(.*?)\s*(?:\n|$)", _re.IGNORECASE),
-    _re.compile(r"(?:^|\n)\s*-\s*Reason:\s*(.*?)\s*(?:\n|$)", _re.IGNORECASE),
-]
 
 
 def _is_direct_repair(body: str) -> bool:
-    """Python port of the JavaScript `isDirectRepair` logic in issue-pr-governance.yml."""
+    """Python port of the JavaScript `isDirectRepair` logic in issue-pr-governance.yml.
+
+    No canonical `verification_contract` twin exists for this check yet (issue
+    #4343 out-of-scope note); this remains the file's own port until one is
+    added under a separate issue.
+    """
     m = _DIRECT_REPAIR_REGEX.search(body)
     if not m:
         return False
@@ -147,44 +381,35 @@ def _is_direct_repair(body: str) -> bool:
 
 
 def _has_builderops_routing(body: str) -> bool:
-    """Python port of the JavaScript `hasBuilderOpsRouting` logic."""
-    m = _BUILDEROPS_ROUTING_REGEX.search(body)
-    if not m:
-        return False
-    section = m.group(0)
-    for pattern in _BUILDEROPS_ROUTING_FIELDS:
-        match = pattern.search(section)
-        if not match:
-            return False
-        value = match.group(1).strip()
-        if not value or _re.fullmatch(r"<.*>", value):
-            return False
-    return True
+    """Thin wrapper over the canonical `verification_contract` twin.
 
-
-_TIER1_LANE_REGEX = _re.compile(
-    r"^\-\s+\[x\]\s+(?:Docs authoring|Governance) lane\b",
-    _re.IGNORECASE | _re.MULTILINE,
-)
+    `has_issue_authority` only affects `BuilderOpsRoutingStatus.satisfied`, not
+    `.has_builderops_routing`, so any fixed value is safe here.
+    """
+    return resolve_builderops_routing_status(
+        body, has_issue_authority=False
+    ).has_builderops_routing
 
 
 def _builderops_routing_satisfied(body: str) -> bool:
-    """Python port of the JavaScript `builderOpsRoutingSatisfied` logic.
+    """Thin wrapper over the canonical `verification_contract` twin.
 
     Tier 1 lane PRs (docs/development/GOVERNANCE_PROPORTIONALITY.md) may omit the
     BuilderOps Routing section entirely only when they are not issue-backed —
     absence means "none". A present but unfilled section is still rejected at
     every tier, and issue-backed PRs use the higher Tier 2+ requirement.
+
+    `has_issue_authority` mirrors this file's own long-standing Fixes/Closes/
+    Resolves detection (not the stricter `Governing-Issue:` line format that
+    `resolve_issue_authority` requires) so every existing fixture's expected
+    outcome is unchanged by this import swap.
     """
-    if _has_builderops_routing(body):
-        return True
-    section_present = bool(_BUILDEROPS_ROUTING_REGEX.search(body))
-    has_issue_link = _re.search(r"(Fixes|Closes|Resolves)\s+#\d+", body, _re.IGNORECASE)
-    return (
-        _TIER1_LANE_REGEX.search(body) is not None
-        and has_issue_link is None
-        and not section_present
+    has_issue_authority = bool(
+        _re.search(r"(Fixes|Closes|Resolves)\s+#\d+", body, _re.IGNORECASE)
     )
+    return resolve_builderops_routing_status(
+        body, has_issue_authority=has_issue_authority
+    ).satisfied
 
 
 _VALID_DIRECT_REPAIR_FIELDS = (
@@ -196,6 +421,56 @@ _VALID_BUILDEROPS_ROUTING = (
     "- Records/projections/receipts: none\n"
     "- Reason: no operational BuilderOps material produced"
 )
+
+
+_CLOSING_LINE = _re.compile(
+    r"^[ \t]*(?:fix(?:es|ed)?|close(?:s|d)?|resolve(?:s|d)?)[ \t]*:?[ \t]+#[1-9][0-9]*[ \t]*$",
+    _re.IGNORECASE,
+)
+_CLOSING_MENTION = _re.compile(
+    r"(?<![0-9A-Za-z_])(?:fix(?:es|ed)?|close(?:s|d)?|resolve(?:s|d)?)[ \t]*:?[ \t]+#([1-9][0-9]*)(?=$|[ \t.,;:)\]}])",
+    _re.IGNORECASE,
+)
+
+
+def _undeclared_prose_closers(body: str) -> list[tuple[int, int, str]]:
+    """Mirror the pr-contract rule: closers belong on dedicated declaration lines."""
+    found: list[tuple[int, int, str]] = []
+    for line_number, line in enumerate(body.splitlines(), start=1):
+        if _CLOSING_LINE.fullmatch(line):
+            continue
+        for match in _CLOSING_MENTION.finditer(line):
+            found.append((int(match.group(1)), line_number, line))
+    return found
+
+
+def test_prose_closing_keyword_is_rejected() -> None:
+    """AC1: prose cannot grant GitHub closing authority."""
+    body = (
+        "## BuilderOps Routing\n"
+        "Daily audit found PR #4141 closed #4140 while review comments remained."
+    )
+    assert _undeclared_prose_closers(body) == [
+        (4140, 2, "Daily audit found PR #4141 closed #4140 while review comments remained.")
+    ]
+
+    workflow = _read(".github/workflows/issue-pr-governance.yml")
+    assert "const undeclaredClosingMentions =" in workflow
+    assert "PR body closing issue #${offending.issueNumber} on line ${offending.lineNumber}" in workflow
+    assert "Reword narrative prose to avoid a closing keyword directly adjacent" in workflow
+
+
+def test_declared_closing_lines_still_pass() -> None:
+    """AC2: canonical single- and multi-issue declarations remain valid authority."""
+    single_issue = "Governing-Issue: #4211\n\nFixes #4211"
+    multi_issue = "Governing-Issue: #4200\n\nCloses #4201\nResolves #4202"
+
+    assert _undeclared_prose_closers(single_issue) == []
+    assert _undeclared_prose_closers(multi_issue) == []
+
+    workflow = _read(".github/workflows/issue-pr-governance.yml")
+    assert "const canonicalClosingLinePattern =" in workflow
+    assert "const declaredClosingLines = canonicalBody.match(" in workflow
 
 
 def test_direct_repair_accepted_when_block_is_first_section() -> None:
@@ -260,6 +535,30 @@ def test_tier1_lane_pr_may_omit_builderops_routing() -> None:
 
     docs_body = "- [x] Docs authoring lane\n\n## Summary\nDocs clarification."
     assert _builderops_routing_satisfied(docs_body), "Expected docs-lane PR without section to pass"
+
+
+def test_canonical_tier1_lane_import_detects_governance_removal(monkeypatch) -> None:
+    """Proves the import swap closes the blind spot named in issue #4343.
+
+    If "Governance" were dropped from the tier-1 lane rule in the canonical
+    `verification_contract.TIER1_LANE_PATTERN` (mirroring a hypothetical
+    matching regression in the workflow's own JS `tier1LanePattern`), this
+    file's `_builderops_routing_satisfied` must observe that change, because
+    it now calls the canonical twin instead of carrying its own untouched
+    local copy of the regex.
+    """
+    import app.dispatcher.verification_contract as verification_contract
+
+    narrowed_pattern = _re.compile(
+        r"^\-\s+\[x\]\s+Docs authoring lane\b", _re.IGNORECASE | _re.MULTILINE
+    )
+    monkeypatch.setattr(verification_contract, "TIER1_LANE_PATTERN", narrowed_pattern)
+
+    governance_body = "- [x] Governance lane\n\n## Summary\nSkill text fix."
+    assert not _builderops_routing_satisfied(governance_body), (
+        "Expected a canonical TIER1_LANE_PATTERN regression to be visible "
+        "through the imported twin instead of masked by a local copy"
+    )
 
 
 def test_tier1_lane_pr_with_unfilled_section_still_rejected() -> None:

@@ -1,16 +1,15 @@
 from __future__ import annotations
 
 import importlib
-import json
 import os
 import shutil
 import subprocess
-import time
 from pathlib import Path
 from typing import Any, Dict
 
 import httpx
 
+from app.api.v6_seams import check_v6_seams
 from app.components.llm.fabric import describe_default_route_policies, describe_default_routes
 from app.services.companion_diagnostics import companion_diagnostics_summary
 from app.config.environment import active_environment
@@ -19,14 +18,14 @@ from app.knowledge.errors import KnowledgeConfigError
 from app.knowledge.health import obsidian_dependency_status
 from app.knowledge.settings import KnowledgeAdapter, load_knowledge_settings
 from app.cli.settings_explain import mask_dsn
-from app.obs.log import span, with_trace_id
-from app.runtime.worker_heartbeat import resolve_worker_heartbeat_path
+from app.observability.log import span, with_trace_id
+from app.version import get_runtime_version
+from app.runtime.health_probe import _watcher_runtime_status, _worker_runtime_status
+from app.settings.ingestion import get_settings_ingestion_state
 from app.settings.panel_actions import get_panel_actions_diagnostics
 from app.stores.db_health import ping_postgres, resolve_dsn
-from app.watcher.heartbeat import resolve_heartbeat_path
 
 _TRUE_VALUES = {"1", "true", "yes", "on"}
-
 
 def _result(ok: bool, detail: str, *, data: Dict[str, Any] | None = None) -> Dict[str, Any]:
     out: Dict[str, Any] = {"ok": ok, "detail": detail}
@@ -43,23 +42,6 @@ def _annotate_required(payload: Dict[str, Any], *, required: bool, severity: str
     payload["required"] = required
     payload["severity"] = severity or ("required" if required else "optional")
     return payload
-
-
-def _env_float(name: str, fallback: float) -> float:
-    raw = os.getenv(name)
-    if raw is None:
-        return fallback
-    try:
-        return float(raw)
-    except Exception:
-        return fallback
-
-
-def _is_enabled(env_name: str, default: bool = True) -> bool:
-    raw = os.getenv(env_name)
-    if raw is None:
-        return default
-    return raw.strip().lower() in _TRUE_VALUES
 
 
 def _watcher_required() -> bool:
@@ -104,6 +86,35 @@ def _check_panel_actions() -> Dict[str, Any]:
     return _result(True, detail, data={"resolved_root": resolved, "count": count})
 
 
+def _check_dead_letters() -> Dict[str, Any]:
+    """Read-only dead-letter signal reflecting the health-contract fields (KERNEL-12 / #2774).
+
+    Mirrors `dead_lettered_count` / `oldest_undelivered_age_seconds` from
+    `HealthContract.evaluate()` via the shared `dead_letter_snapshot()` helper,
+    so the CLI check and the `/healthz`-`/readyz` contract snapshot can never
+    disagree on the computation. Detection only — no auto-repair.
+    """
+    try:
+        from app.health_contract import dead_letter_snapshot
+
+        snap = dead_letter_snapshot()
+    except Exception as exc:
+        return _result(
+            True,
+            f"dead-letter signal unavailable ({_exception_kind(exc)})",
+            data={"skipped": True},
+        )
+    ok = snap["dead_letter_status"] != "warn"
+    if ok:
+        detail = "no dead-lettered outbox events above threshold"
+    else:
+        detail = (
+            f"dead-letter breach: {snap['dead_lettered_count']} dead-lettered event(s), "
+            f"oldest undelivered {snap['oldest_undelivered_age_seconds']:.1f}s"
+        )
+    return _result(ok, detail, data=dict(snap))
+
+
 def _check_outbox_path() -> Dict[str, Any]:
     path = Path(os.environ.get("INDEX_OUTBOX_PATH", "./tmp/index-outbox.jsonl")).expanduser()
     try:
@@ -138,7 +149,7 @@ def _check_ollama() -> Dict[str, Any]:
             data={"provider": provider},
         )
     try:
-        resp = httpx.get(f"{base}/api/tags", timeout=float(os.environ.get("LLM_TIMEOUT", "5")))
+        resp = httpx.get(f"{base}/api/tags", timeout=_health_probe_timeout())
         resp.raise_for_status()
         data = resp.json()
         result = _result(
@@ -151,6 +162,14 @@ def _check_ollama() -> Dict[str, Any]:
     result["provider"] = provider
     result["base_url"] = base
     return result
+
+
+def _health_probe_timeout() -> float:
+    """Return the short, health-only timeout without coupling to LLM generation."""
+    try:
+        return float(os.environ.get("HEALTH_PROBE_TIMEOUT", "2"))
+    except (TypeError, ValueError):
+        return 2.0
 
 
 def _check_llm_router() -> Dict[str, Any]:
@@ -168,7 +187,12 @@ def _check_llm_router() -> Dict[str, Any]:
     }
 
 
-def _provider_env_check(provider: str, model: str) -> Dict[str, Any]:
+def _provider_env_check(
+    provider: str,
+    model: str,
+    *,
+    ollama_probe: Dict[str, Any] | None = None,
+) -> Dict[str, Any]:
     normalized = (provider or "").strip().lower()
     resolved_model = (model or "").strip()
     if not resolved_model:
@@ -176,7 +200,7 @@ def _provider_env_check(provider: str, model: str) -> Dict[str, Any]:
     if normalized in {"", "mock", "deterministic"}:
         return {"ok": True, "detail": f"deterministic/local route ({resolved_model})", "status": "ok"}
     if normalized == "ollama":
-        result = _check_ollama()
+        result = ollama_probe if ollama_probe is not None else _check_ollama()
         return {
             "ok": bool(result.get("ok")),
             "detail": result.get("detail", ""),
@@ -198,7 +222,11 @@ def _provider_env_check(provider: str, model: str) -> Dict[str, Any]:
     return {"ok": False, "detail": f"Unsupported provider for route verification: {normalized}", "status": "fail"}
 
 
-def _check_llm_task_routes(router_check: Dict[str, Any]) -> Dict[str, Any]:
+def _check_llm_task_routes(
+    router_check: Dict[str, Any],
+    *,
+    ollama_probe: Dict[str, Any] | None = None,
+) -> Dict[str, Any]:
     policies = router_check.get("route_policies") or {}
     route_statuses: Dict[str, Any] = {}
     overall = True
@@ -217,7 +245,7 @@ def _check_llm_task_routes(router_check: Dict[str, Any]) -> Dict[str, Any]:
                 "model": model,
             }
             continue
-        probe = _provider_env_check(provider, model)
+        probe = _provider_env_check(provider, model, ollama_probe=ollama_probe)
         route_statuses[task_kind] = {
             "ok": bool(probe.get("ok")),
             "detail": probe.get("detail", ""),
@@ -273,6 +301,13 @@ def _check_embedding_index() -> Dict[str, Any]:
         "rebuild_reason": diag.get("rebuild_reason"),
         "issues": diag.get("issues") or [],
         "warnings": diag.get("warnings") or [],
+        # #2324: metadata/provenance completeness + coverage-gap findings. These are
+        # read-only diagnostics surfaced alongside the identity-drift status above; they
+        # do not affect `ok`/`rebuild_required` (no auto-repair from a health check), but
+        # let an operator see completeness/coverage drift without running the CLI doctor
+        # separately.
+        "metadata_completeness": diag.get("metadata_completeness"),
+        "vault_coverage": diag.get("vault_coverage"),
     }
 
 
@@ -352,112 +387,6 @@ def _check_obsidian_dependencies() -> Dict[str, Any]:
     if status.ok:
         return _result(True, "Obsidian dependency checks passed", data=data)
     return _result(False, "Obsidian dependency checks failed", data=data)
-
-
-def _heartbeat_status(
-    *,
-    name: str,
-    path: Path,
-    stale_seconds: float,
-    now: float,
-    skip: bool = False,
-) -> Dict[str, Any]:
-    if skip:
-        return {"ok": True, "detail": "disabled (skipped)", "status": "disabled"}
-
-    if not path.exists():
-        return {
-            "ok": False,
-            "detail": f"{name} not running (no heartbeat)",
-            "path": str(path),
-            "status": "missing",
-        }
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except Exception as exc:
-        return {
-            "ok": False,
-            "detail": f"{name} heartbeat malformed ({_exception_kind(exc)})",
-            "path": str(path),
-            "status": "malformed",
-        }
-    ts_raw = raw.get("ts")
-    try:
-        ts_value = float(ts_raw)
-    except Exception:
-        return {
-            "ok": False,
-            "detail": f"{name} heartbeat missing timestamp",
-            "path": str(path),
-            "status": "invalid",
-        }
-    if ts_value > now:
-        return {
-            "ok": False,
-            "detail": f"{name} heartbeat timestamp is in the future",
-            "path": str(path),
-            "status": "future",
-        }
-    freshness = max(0.0, now - ts_value)
-    ok = freshness <= stale_seconds
-    paused_value = bool(raw.get("paused", False))
-    detail = (
-        f"{name} running (fresh {freshness:.1f}s, paused={paused_value})"
-        if ok
-        else f"{name} stale (last seen {freshness:.1f}s ago)"
-    )
-    payload: Dict[str, Any] = {
-        "ok": ok,
-        "detail": detail,
-        "path": str(path),
-        "freshness_seconds": freshness,
-        "paused": paused_value,
-        "status": "ok" if ok else "stale",
-    }
-    for key in (
-        "pid",
-        "scope_glob",
-        "ticks_total",
-        "errors_total",
-        "vault_path",
-        "outbox_path",
-        "processed_total",
-        "enqueue_failures_total",
-    ):
-        if key in raw:
-            payload[key] = raw[key]
-    watchers_raw = raw.get("watchers")
-    if isinstance(watchers_raw, dict):
-        payload["watchers"] = watchers_raw
-    return payload
-
-
-def _watcher_runtime_status(now: float | None = None) -> Dict[str, Any]:
-    now = now if now is not None else time.time()
-    heartbeat_path = resolve_heartbeat_path()
-    stale_seconds = _env_float("WATCHER_HEARTBEAT_STALE_SECONDS", 60.0)
-    return _heartbeat_status(
-        name="watcher",
-        path=heartbeat_path,
-        stale_seconds=stale_seconds,
-        now=now,
-    )
-
-
-def _worker_runtime_status(now: float | None = None) -> Dict[str, Any]:
-    backend = (os.getenv("STORE_BACKEND") or "memory").strip().lower()
-    enabled_default = backend != "memory"
-    skip = not _is_enabled("WORKER_ENABLE", default=enabled_default)
-    now = now if now is not None else time.time()
-    heartbeat_path = resolve_worker_heartbeat_path()
-    stale_seconds = _env_float("WORKER_HEARTBEAT_STALE_SECONDS", 60.0)
-    return _heartbeat_status(
-        name="worker",
-        path=heartbeat_path,
-        stale_seconds=stale_seconds,
-        now=now,
-        skip=skip,
-    )
 
 
 def _db_runtime_status() -> Dict[str, Any]:
@@ -572,6 +501,26 @@ def _suggested_actions(checks: dict[str, dict[str, Any]], runtime: dict[str, dic
                 "command": "docker compose restart worker",
             }
         )
+    elif worker_status == "blocked_pending_mvr06":
+        actions.append(
+            {
+                "id": "worker_binding_blocked",
+                "severity": "required",
+                "message": "Worker has pending rows that do not match its active binding",
+                "command_hint": "Keep rows pending for governed MVR-06 resolution",
+            }
+        )
+
+    dead_letters = checks.get("dead_letters", {})
+    if dead_letters.get("ok") is False:
+        actions.append(
+            {
+                "id": "outbox_dead_letters",
+                "severity": "required",
+                "message": str(dead_letters.get("detail") or "Dead-lettered outbox events detected"),
+                "command_hint": "grep outbox.event.dead_lettered $INDEX_OUTBOX_PATH",
+            }
+        )
 
     obsidian = checks.get("obsidian", {})
     if obsidian.get("ok") is False and obsidian.get("required"):
@@ -621,26 +570,11 @@ def _check_authority_spine() -> Dict[str, str]:
     }
 
 
-def _check_v6_seams() -> Dict[str, str]:
-    def _seam(module: str) -> str:
-        try:
-            importlib.import_module(module)
-            return "enabled"
-        except Exception:
-            return "disabled"
-
-    canvas_gate_on = os.getenv("CANVAS_ENABLED", "0").strip().lower() in _TRUE_VALUES
-    canvas_importable = _seam("app.api.routes.canvas") == "enabled"
-    # Canvas is only truly "enabled" when both the gate is on AND the router imports.
-    # If the gate is on but the import fails, surface "disabled" so the misleading
-    # appearance of an active route does not mask the broken-import case.
-    canvas_state = "enabled" if (canvas_gate_on and canvas_importable) else "disabled"
-    return {
-        "orientation": _seam("app.api.routes.orientation"),
-        "resurfacing": _seam("app.resurfacing"),
-        "commitments": _seam("app.domain.commitments"),
-        "canvas": canvas_state,
-    }
+def _settings_ingestion_status() -> Dict[str, Any]:
+    """Effective-settings ingestion state (SET-1): ok / degraded_last_valid /
+    invalid_sources / no_vault, so a bad vault edit is visible on the surface
+    instead of silently running on code defaults."""
+    return get_settings_ingestion_state().to_payload()
 
 
 @span("health.check")
@@ -650,12 +584,19 @@ def run_health(*, trace_id: str | None = None, **kwargs: Any) -> Dict[str, Any]:
         "ffmpeg": _annotate_required(_check_ffmpeg(), required=False),
         "yt_dlp": _annotate_required(_check_yt_dlp(), required=False),
         "index_outbox": _annotate_required(_check_outbox_path(), required=True),
+        # Alerting signal only (KERNEL-12): loud on the surface, but not a
+        # required check — a dead-letter breach must not flip the aggregate
+        # probe that drives container restarts, and never blocks writes.
+        "dead_letters": _annotate_required(_check_dead_letters(), required=False),
         "panel_actions": _annotate_required(_check_panel_actions(), required=False),
         "ollama": _annotate_required(_check_ollama(), required=_ollama_required()),
         "obsidian": _annotate_required(_check_obsidian_dependencies(), required=_obsidian_required()),
     }
     checks["llm_router"] = _annotate_required(_check_llm_router(), required=False)
-    checks["llm_task_routes"] = _annotate_required(_check_llm_task_routes(checks["llm_router"]), required=True)
+    checks["llm_task_routes"] = _annotate_required(
+        _check_llm_task_routes(checks["llm_router"], ollama_probe=checks["ollama"]),
+        required=True,
+    )
     checks["llm_providers"] = _annotate_required(_check_llm_providers(checks["ollama"]), required=False)
     checks["embedding_index"] = _annotate_required(_check_embedding_index(), required=True)
     checks["companion_diagnostics"] = _annotate_required(_check_companion_diagnostics(), required=False)
@@ -671,5 +612,6 @@ def run_health(*, trace_id: str | None = None, **kwargs: Any) -> Dict[str, Any]:
     ok = bool(checks_ok and runtime_ok)
     required_ok = bool(_required_checks_ok(checks) and runtime_ok)
     suggested_actions = _suggested_actions(checks, runtime)
-    return {"environment": active_environment(), "ok": ok, "required_ok": required_ok, "checks": checks, "runtime": runtime, "trace_id": trace_id, "suggested_actions": suggested_actions, "v6_0_seams": _check_v6_seams(), "authority_spine": _check_authority_spine()}
+    runtime_version = get_runtime_version()
+    return {"environment": active_environment(), "ok": ok, "required_ok": required_ok, "checks": checks, "runtime": runtime, "settings": _settings_ingestion_status(), "trace_id": trace_id, "suggested_actions": suggested_actions, "v6_0_seams": check_v6_seams(), "authority_spine": _check_authority_spine(), "version": runtime_version.get("git_sha", "unknown")}
 __all__ = ["run_health"]

@@ -5,7 +5,7 @@ Owner: Architecture / product
 Temporal class: strategic
 Review cadence: event-driven
 Source of truth: SoT
-Last reviewed: 2026-06-02
+Last reviewed: 2026-07-15
 Last verified against: docs/HUMAN-FLOWS.md, docs/HUMAN_FLOW_TO_RUNTIME_MAP.md, docs/SEPARATING_PERSISTENCE_SURFACES/README.md, docs/COMPANION_UI_PRODUCT_SPEC.md, docs/VAULT_BROWSER_CAPABILITY_CONTRACT.md, docs/CONCEPTS/ARTIFACT_PROJECTION_AND_SOURCE_CONTRACT.md, docs/CONCEPTS/COMPANION_NOTE_CONTRACT.md, docs/CONCEPTS/ARCHIVE_BRAIN_CONTRACT.md, #1488
 
 # Vault Topology Contract
@@ -43,6 +43,36 @@ When a future topology source is missing, stale, conflicting, or not configured,
 Topology-derived zones may be used as explanatory metadata only until a later bounded implementation issue defines their source, fields, UI treatment, and tests. Any future use for ordering, overlays, or filters must surface the contributing topology signal, weight or deterministic rule, provenance, and degradation state in the browser response or UI. Opaque semantic ranking remains out of scope.
 
 #1473 remains deferred after this decision. It may be rewritten or split only into bounded implementation issues that name the concrete topology source, the projection fields, the degradation behavior, and the visible ranking/filter/overlay signals. Until then, the shipped Vault Browser posture remains frontmatter-preferred/path-derived zone projection over the active vault.
+
+## Runtime selection model
+
+The future runtime-selection model for registered vaults is specified in
+`docs/MULTI_VAULT_RUNTIME/README.md` and tracked by parent validation hub #2143. It separates four
+concepts that topology must not collapse:
+
+- an instance-local registry records known content-vault identities, paths, and provenance;
+- an explicit instance default is distinct from interaction history and deployment bootstrap;
+- request/session selection resolves a versioned zero/one/many-binding `ActiveContextSet`;
+- dimensions are non-authoritative groupings over registered vaults.
+
+That specification does **not** make registry, selector, or dimensions authoritative for shipped
+Vault Browser reads today. The active-vault-only decision above remains current until #2143's
+bounded implementation children merge and their owner-doc promotion verifies the production
+call sites. Even after delivery, selection does not determine content authority: GOV evaluates
+each selected binding independently, and topology-derived browser fields retain the explicit
+source/authority/provenance/degradation requirements above.
+
+MVR-01B has shipped the non-authoritative topology-safety substrate: a durable per-channel registry
+store shared by every container consumer, a host-global canonical-root ownership ledger/key, and
+recoverable registration/transfer/removal lineage. That substrate prevents one physical content
+root (or an overlapping ancestor/descendant alias) from becoming active in different channel
+ownership domains, while preserving nested child-vault traversal boundaries within one channel.
+It does not change the runtime topology authority decision: the registry is still dormant,
+production reads remain on the legacy scalar selection, and MVR-01C is the sole cutover owner.
+
+Single-vault remains the floor throughout the migration. No-vault and one-vault states stay valid,
+and an invalid explicit selection must fail closed rather than fall back silently to another
+registry member, CWD, or `./vault`.
 
 ## Allowed topologies
 
@@ -89,6 +119,67 @@ Multiple vaults are allowed when, and only when, they preserve the cognitive and
 5. **Human authority and provenance survive the split.** Every topology must preserve human authority over machine edits, provenance for retained material, receipts for executed intents, and write guards on machine-touched artifacts, per `docs/INTERACTION_SURFACES_AND_AUTHORITY/README.md`, `docs/CONCEPTS/AGENT_ONTOLOGY_CONTRACT.md`, and `docs/CONCEPTS/RECEIPT_TRACE_ACCOUNTABILITY_CONTRACT.md`. A topology that weakens any of these is not a legitimate topology.
 6. **Reversibility to single vault.** Every multi-vault topology must remain reducible to a single-vault topology without loss of meaning, attribution, or receipts. The single-vault layout is the floor of the contract.
 
+## Dimensions
+
+Shipped by MVR-04 (#3858). A **dimension** is instance-local grouping metadata over registered
+vault bindings: a bounded `dimension_id`, display metadata, a monotonic dimension revision, and an
+**ordered** list of `vault_binding_id` values. It is durable registry state
+(`app/instance/vault_dimensions.py`, stored in the instance registry's `dimensions` extension
+slot), administered through the authenticated Companion API `/api/instance/dimensions` and the
+headless `python -m app.instance.runtime dimension-*` commands.
+
+A dimension is **not** an authority object, and that is the whole point of the shape:
+
+- It never grants, upgrades, or implies authority. It carries no action, write class, permission,
+  scope, sphere, principal, role, or confidentiality field.
+- It is not a topology. Grouping A and B does not make either a master, a satellite, or a mount of
+  the other, and it does not change which topology rules above apply to them.
+- It does not merge identity. Two local clones of one logical vault are two members, never one, and
+  every resolved member keeps its own binding id, local instance id, revision, and provenance.
+- It never chooses a default. The explicit instance default is separate durable state with its own
+  producer; a dimension cannot set, seed, or substitute for it.
+
+**Member resolution is all-or-nothing.** Resolving a dimension asks GOV about every member
+independently, with the decision inputs the calling endpoint or command contract supplied — the
+dimension itself is never one of them, so a binding reached through a group is authorized exactly
+as one named directly. An unknown, stale, removed, or unauthorized member fails the **entire**
+resolution with a bounded, redacted, member-specific error. It never returns an authorized subset,
+never excludes the offending member, never substitutes another binding, and never falls back to the
+instance default.
+
+Stored membership may legitimately go stale, and that stored row is inert data rather than a grant.
+Authenticated instance administration may **inspect** stored membership — including stale or
+unauthorized rows, so an operator can see them — and **repair** it by removing a member or deleting
+the dimension. That inspection is registry administration: it is not an `ActiveContextSet` and not a
+permission result. Additions and resolution still fail closed.
+
+**Malformed-state recovery is explicit and destructive only to the malformed slot.** Ordinary
+dimension administration continues to fail closed when the durable `dimensions` extension slot cannot
+be parsed; it never skips, normalizes, or infers membership. The sole recovery route is the
+authenticated `POST /api/instance/dimensions/recover-malformed` producer and matching
+`python -m app.instance.runtime dimension-recover-malformed` command. It requires the exact registry
+revision observed by the operator, removes the whole malformed `dimensions` slot rather than guessing
+a partial repair, preserves registrations and unrelated extension keys, and returns the old revision,
+new revision, and removed-slot identity. It is not a general extension-write route.
+
+**Deleting a dimension deletes nothing else.** Registrations, content roots, and receipts are
+untouched; the bindings remain independently selectable. Conversely, removing a registration
+transactionally removes that binding from every dimension in the same locked registry transaction,
+preserving the remaining member order and recording a bounded repair receipt on each affected
+dimension — so a dangling member is never observable. Production registration removal itself remains
+`capability_not_ready` until MVR-06B activates the consumer floor.
+
+A dimension may seed an explicit many-binding selection: `POST`/`PUT
+/api/companion/active-context/selection` accepts one stored `dimension_id` as selection *intent*.
+The server resolves it through the locked dimension service and persists the resulting validated
+explicit binding set plus the dimension revision. Workspace, scope, sphere memberships, situated
+identity, principal, action, and permission stay server-derived. A client cannot author a member
+list, a filter expression, or an unknown dimension, and combining explicit bindings with a
+`dimension_id` is refused rather than merged.
+
+See `docs/contracts/ACTIVE_CONTEXT_SET.md` for the snapshot seam and
+`docs/MULTI_VAULT_RUNTIME/GROUP_VAULT_BINDINGS_BY_DIMENSION.md` for the delivering specification.
+
 ## What this contract does not do
 
 This contract does not:
@@ -98,6 +189,7 @@ This contract does not:
 - change ingest, retrieval, or write-guard behavior;
 - define companion-ui implementation, onboarding flow, or any UI surface;
 - change context-bundle, memory, or sync semantics;
+- turn dimensions into roles, confidentiality boundaries, or topology authority;
 - replace `docs/SEPARATING_PERSISTENCE_SURFACES/README.md` as the SoT for the persistence surface trichotomy; this contract is the topology layer on top of that vocabulary.
 
 ## Relationship to neighbouring contracts

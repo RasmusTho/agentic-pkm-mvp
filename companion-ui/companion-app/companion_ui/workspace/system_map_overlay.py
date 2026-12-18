@@ -38,7 +38,11 @@ from dataclasses import dataclass, field
 
 from companion_ui.workspace.guidance_layer import (
     guidance_callout_markup,
-    guidance_toggle_markup,
+    guidance_toggle_markup,  # noqa: F401
+)
+from companion_ui.workspace.overlay_frame import (
+    overlay_frame_header,
+    overlay_frame_root_attrs,
 )
 
 # The overlay-host id this surface occupies (declared in
@@ -62,7 +66,9 @@ PARKED_SURFACES: tuple[str, ...] = ("context_lane", "place_band")
 
 # The declared intents routable nodes emit — all existing spec vocabulary
 # (§Intent vocabulary); the map introduces none. The Panel rail routes by
-# focusing the shipped pane and therefore emits no intent.
+# focusing the shipped pane and therefore emits no intent. The governance
+# index node routes via receipts.open (its counts live on the receipts surface,
+# #2246, TELEMETRY_RELOCATION-02).
 ROUTE_INTENTS: dict[str, str] = {
     "anchor": "overlay.dismiss",
     "vault": "vault.open",
@@ -70,7 +76,13 @@ ROUTE_INTENTS: dict[str, str] = {
     "memory": "memory.open",
     "capture": "capture.open",
     "receipts": "receipts.open",
+    "governance": "receipts.open",
     "settings": "settings.open",
+    # Operator/diagnostics layer (#2447, CUIDR-04): the operator drawer is no
+    # longer a free-floating front-edge pill — it is reached from the System
+    # Map as the operator layer. The drawer carries all runtime/diagnostic
+    # telemetry (runtime status, freshness, as-of) that left the top edge.
+    "operator": "operator.open",
 }
 
 # Surfaces the map controller can route to via an existing affordance.
@@ -82,15 +94,15 @@ _ROUTABLE_SURFACE_IDS: tuple[str, ...] = (
     "memory",
     "capture",
     "receipts",
+    "governance",
     "settings",
+    "operator",
 )
 
 # The entry-point center node (issue #1787: "the entry-point center node plus
 # one node per composition-table surface").
-MAP_CENTER_NAME = "Entry point · the document anchor"
-MAP_CENTER_SUB = (
-    "cold start → orientation (latency ladder) → unified shell → any surface → back"
-)
+MAP_CENTER_NAME = "Home · your current note"
+MAP_CENTER_SUB = "Start here, move to any area, and come back."
 
 
 @dataclass(frozen=True)
@@ -149,155 +161,187 @@ class MapNode:
 MAP_SURFACES: tuple[MapNode, ...] = (
     MapNode(
         surface_id="orientation",
-        name="Orientation re-entry",
+        name="Welcome back",
         modes=("reorient",),
-        reached="the entry substrate (orienting) — reached by returning, never by opening",
-        returns="becomes the shell on resume",
+        reached="where you land when you return — it appears, you don't open it",
+        returns="becomes your workspace when you resume",
         status="shipped",
-        status_note="shipped — re-entry surface; state machine #1783; mist treatments #1784",
+        status_note="Ready — the gentle screen that greets you when you come back",
     ),
     MapNode(
         surface_id="anchor",
-        name="Document anchor (active note)",
+        name="Your current note",
         modes=("find", "reorient", "resurface", "act"),
-        reached="the shell's primary column",
-        returns="— (it is the anchor)",
+        reached="the main column of your workspace",
+        returns="— (this is home)",
         status="shipped",
-        status_note="shipped — the canonical note body every overlay returns to",
+        status_note="Ready — the note you are reading; every panel returns you to it",
         routable=True,
     ),
     MapNode(
         surface_id="vault",
-        name="Vault Browser",
+        name="Browse your notes",
         modes=("find",),
-        reached="left pane; modal in narrow mode",
-        returns="re-anchors the shell",
+        reached="the left pane; opens as a panel on a narrow screen",
+        returns="brings you back to your note",
         status="shipped",
-        status_note="shipped — browse/find (Projection); queue_review is the one governed handoff",
+        status_note="Ready — browse and open your notes; sending one for review is a tracked action",
         routable=True,
     ),
     MapNode(
         surface_id="panel",
-        name="Panel rail",
+        name="Suggestions rail",
         modes=("act",),
-        reached="right rail (the shipped agent rail)",
-        returns="stays on anchor",
+        reached="the right-hand rail",
+        returns="keeps you on your note",
         status="shipped",
-        status_note="shipped — proposal → confirmation → receipt (governed)",
+        status_note="Ready — review the companion suggestions; confirm or decline, with a record kept",
         routable=True,
     ),
     MapNode(
         surface_id="palette",
-        name="⌘K Panel command palette",
+        name="Command bar (⌘K)",
         modes=("act",),
-        reached="command overlay (⌘K · cmd.open)",
-        returns="dismisses to anchor",
+        reached="the command bar (⌘K)",
+        returns="closes back to your note",
         status="shipped",
-        status_note="shipped (#1786, SEP-04) — a Panel presentation, not new authority",
+        status_note="Ready — a faster way to act on the same suggestions as the rail",
         routable=True,
     ),
     MapNode(
         surface_id="chat_rail",
-        name="Chat rail slot",
+        name="Chat",
         modes=("find", "act"),
-        reached="margin rail slot (bottom sheet when narrow)",
-        returns="dismisses to anchor",
+        reached="a slot in the side rail (a bottom sheet on a narrow screen)",
+        returns="closes back to your note",
         status="partial",
-        status_note="slot defined by the spec; occupant owned by the canvas-chat lane (#1716+)",
+        status_note="In progress — the space is reserved; the chat itself is still being built",
     ),
     MapNode(
         surface_id="suggestions",
-        name="Canvas suggestion blocks",
+        name="Inline suggestions",
         modes=("act",),
-        reached="staged block inside the document",
-        returns="stays on anchor",
+        reached="shown inline, inside your note",
+        returns="keeps you on your note",
         status="shipped",
-        status_note="shipped — proposal → body-edit lane (no receipt)",
+        status_note="Ready — suggested edits you can accept right in the text",
     ),
     MapNode(
         surface_id="memory",
-        name="Memory candidate review drawer",
+        name="Memory review",
         modes=("reorient", "act"),
-        reached="right drawer overlay (memory.open)",
-        returns="dismisses to anchor",
+        reached="a drawer on the right",
+        returns="closes back to your note",
         status="shipped",
-        status_note="shipped — endpoints #1792; drawer #1793; governed review outcomes",
+        status_note="Ready — review what the companion proposes to remember",
         routable=True,
     ),
     MapNode(
         surface_id="peek",
         name="Source peek",
         modes=("find",),
-        reached="anchored popover (source.peek)",
-        returns="dismisses to anchor",
+        reached="a small popover anchored to the text",
+        returns="closes back to your note",
         status="shipped",
-        status_note="shipped — provenance lines are live; no map route exists on no-vault/error renders",
+        status_note="Ready — shows where a detail came from",
     ),
     MapNode(
         surface_id="posture",
-        name="Posture emphasis switch",
+        name="Emphasis switch",
         modes=(),
-        reached="centered overlay (posture.open)",
-        returns="anchor preserved with carry-forward set",
+        reached="a centered panel",
+        returns="keeps your note, with your choice carried forward",
         status="new",
-        status_note="new — not yet shipped",
+        status_note="Not built yet",
     ),
     MapNode(
         surface_id="map",
-        name="System map overlay",
+        name="System map",
         modes=("reorient",),
-        reached="topbar + cold-start affordance (map.open)",
-        returns="dismisses to anchor; nodes route to surfaces",
+        reached="the Map button, and from the welcome screen",
+        returns="closes back to your note; pick any area to go there",
         status="shipped",
-        status_note="shipped (#1787, SEP-05) — you are here",
+        status_note="Ready — you are here",
     ),
     MapNode(
         surface_id="settings",
-        name="Settings drawer",
+        name="Settings",
         modes=(),
-        reached="right drawer overlay (settings.open)",
-        returns="dismisses to anchor",
+        reached="a drawer on the right",
+        returns="closes back to your note",
         status="shipped",
-        status_note="shipped (#1789, SEP-07) — Local UI preferences; canonical hash untouched",
+        status_note="Ready — your preferences for this app; your notes are untouched",
         routable=True,
     ),
     MapNode(
         surface_id="tts",
-        name="TTS read-back",
+        name="Listen (read-back)",
         modes=(),
-        reached="per-surface Listen control → plan popover",
-        returns="stays on anchor",
+        reached="the Listen control on each area — with a short plan before audio",
+        returns="keeps you on your note",
         status="shipped",
-        status_note="shipped — local listening; the plan is inspected before audio",
+        status_note="Ready — listen out loud; you see the plan before it speaks",
     ),
     MapNode(
         surface_id="capture",
-        name="Capture",
+        name="Quick capture",
         modes=("act",),
-        reached="top modal (⌘N · capture.open)",
-        returns="dismisses to anchor",
+        reached="a panel at the top (⌘N)",
+        returns="closes back to your note",
         status="shipped",
-        status_note="shipped (#1791, SEP-08b) — governed append to the vault inbox",
+        status_note="Ready — quickly save a thought to your inbox",
         routable=True,
     ),
     MapNode(
         surface_id="receipts",
-        name="Receipts / history",
+        name="History",
         modes=("act", "reorient"),
-        reached="top modal (receipts.open)",
-        returns="dismisses to anchor",
+        reached="a panel at the top",
+        returns="closes back to your note",
         status="shipped",
-        status_note="shipped (#1794, SEP-10) — runtime receipts rendered verbatim, never invented",
+        status_note="Ready — a history of what the companion has done",
         routable=True,
     ),
     MapNode(
-        surface_id="guidance",
-        name="Guidance layer",
-        modes=(),
-        reached="ⓘ toggle on topbar, overlay heads, re-entry card",
-        returns="cross-cutting; persists nothing",
+        surface_id="governance",
+        name="Action counts",
+        modes=("act", "reorient"),
+        reached="on the History panel — the counts row at its top",
+        returns="closes back to your note through the History panel",
         status="shipped",
-        status_note="shipped (#1788, SEP-06) — cross-cutting local UI toggle",
+        status_note="Ready — a running count of tracked actions, shown on the History panel",
+        routable=True,
+    ),
+    MapNode(
+        surface_id="resurface_rail",
+        name="Notes brought back",
+        modes=("resurface",),
+        reached="appears in your main workspace when the companion resurfaces notes",
+        returns="stays in your workspace",
+        status="shipped",
+        status_note="Ready — notes the companion brings back for another look",
+    ),
+    MapNode(
+        surface_id="guidance",
+        name="On-screen tips",
+        modes=(),
+        reached="the ⓘ toggle — on the Map button, panel headers, and the welcome card",
+        returns="a helper that stays out of the way; remembers nothing",
+        status="shipped",
+        status_note="Ready — turn short on-screen tips on or off",
+    ),
+    MapNode(
+        surface_id="operator",
+        name="System status",
+        modes=(),
+        reached="the System map",
+        returns="dims but stays open; returns to your note",
+        status="shipped",
+        status_note=(
+            "Ready — runtime status and timing for this app; "
+            "not needed day to day"
+        ),
+        routable=True,
     ),
 )
 
@@ -311,18 +355,42 @@ def _e(value: object) -> str:
     return _html.escape(str(value if value is not None else ""), quote=True)
 
 
-def _node_html(node: MapNode, *, available: bool) -> str:
+def _node_html(
+    node: MapNode,
+    *,
+    available: bool,
+    open_loops_count: int = 0,
+    operator_health_glyph_html: str = "",
+) -> str:
     """Render one surface node.
 
     Routable nodes whose route is live on this page render as buttons that
     route through the controller; everything else renders as a plainly
     non-interactive article carrying its truthful reach and status — present,
     legible, inert.
+
+    ``open_loops_count`` — when non-zero and the node is the memory surface,
+    renders a read-only index count annotation (data-testid=
+    "map-memory-node-open-loops-count", data-authority="read-only-projection").
+    Omitted when zero or absent (no zero-state — open loops belong to a
+    trajectory; legitimately none on first contact).
+
+    ``operator_health_glyph_html`` — when non-empty and the node is the
+    operator surface, renders the ambient health glyph (OBSSTAB-08, #2615) as
+    a label annotation on this node. The glyph lives inside the System Map
+    overlay (the operator layer) so it satisfies the CUIDR-04 constraint that
+    ``operator.open`` must not appear as a free-floating front-edge affordance.
+    Omitted when empty (no zero-state; the node renders without it on pages
+    that do not have health data).
     """
+    # data-mode keeps the machine product-mode tokens (a stable hook); the
+    # visible chip shows a human label — raw enum tokens like "find reorient
+    # resurface act" / "local-ui" mean nothing to a non-developer.
     mode = _e(node.mode_attr)
+    mode_label = _e(" · ".join(m.capitalize() for m in node.modes))
     reach = (
         f'<p class="map-node-reach" data-testid="system-map-node-reach">'
-        f"reached: {_e(node.reached)} · returns: {_e(node.returns)}</p>"
+        f"How to reach it: {_e(node.reached)} · How it returns: {_e(node.returns)}</p>"
     )
     status = (
         f'<p class="map-node-status" data-testid="system-map-node-status" '
@@ -330,7 +398,25 @@ def _node_html(node: MapNode, *, available: bool) -> str:
     )
     head = (
         f'<span class="map-node-name">{_e(node.name)}</span>'
-        f'<span class="map-node-mode">{mode}</span>'
+        f'<span class="map-node-mode">{mode_label}</span>'
+    )
+    # Relocated open-loops index count on the memory map node (#2247,
+    # TELEMETRY_RELOCATION-03): omit when zero or absent (no zero-state).
+    # data-authority="read-only-projection" — projection only, no mutation.
+    open_loops_html = (
+        f'<p class="map-node-open-loops-count" '
+        f'data-testid="map-memory-node-open-loops-count" '
+        f'data-authority="read-only-projection">'
+        f'{open_loops_count} open loop{"s" if open_loops_count != 1 else ""}</p>'
+        if node.surface_id == "memory" and open_loops_count > 0
+        else ""
+    )
+    # Ambient health glyph on the operator node (OBSSTAB-08, #2615): a calm
+    # level-0 indicator inside the operator layer — never front-surface.
+    health_html = (
+        operator_health_glyph_html
+        if node.surface_id == "operator" and operator_health_glyph_html
+        else ""
     )
     if node.routable and available:
         intent = ROUTE_INTENTS.get(node.surface_id)
@@ -340,7 +426,8 @@ def _node_html(node: MapNode, *, available: bool) -> str:
             f'data-surface-id="{node.surface_id}" data-mode="{mode}" '
             f'data-status="{node.status}" data-routable="true"{intent_attr} '
             f"onclick=\"systemMap.route('{node.surface_id}')\">"
-            f'<span class="map-node-head">{head}</span>{reach}{status}</button>'
+            f'<span class="map-node-head">{head}</span>{reach}{status}'
+            f'{open_loops_html}{health_html}</button>'
         )
     unavailable = (
         '<p class="map-node-unavailable" data-testid="system-map-node-unavailable">'
@@ -354,11 +441,22 @@ def _node_html(node: MapNode, *, available: bool) -> str:
         f'data-surface-id="{node.surface_id}" data-mode="{mode}" '
         f'data-status="{node.status}" data-routable="false"{current} '
         f'aria-disabled="true">'
-        f'<span class="map-node-head">{head}</span>{reach}{status}{unavailable}</article>'
+        f'<span class="map-node-head">{head}</span>{reach}{status}'
+        f'{unavailable}{open_loops_html}{health_html}</article>'
     )
 
 
-def system_map_overlay_markup(*, available_routes: tuple[str, ...] = ()) -> str:
+def system_map_overlay_markup(
+    *,
+    available_routes: tuple[str, ...] = (),
+    orientation_freshness: str = "",
+    orientation_as_of: str = "",
+    orientation_trace_id: str = "",
+    entry_trajectory: str = "",
+    entry_leave_point: str = "",
+    open_loops_count: int = 0,
+    operator_health_glyph_html: str = "",
+) -> str:
     """The system map overlay markup — closed by default, never unbidden.
 
     ``available_routes`` declares which routable surfaces are actually live on
@@ -366,6 +464,31 @@ def system_map_overlay_markup(*, available_routes: tuple[str, ...] = ()) -> str:
     surfaces offer only the routes that truthfully exist there, e.g. the
     Vault Browser as the declared ``cold_start → shell_active`` path).
     Undeclared ids are rejected — availability is a contract, not a hint.
+
+    ``orientation_freshness``, ``orientation_as_of``, ``orientation_trace_id``
+    carry the relocated telemetry from the removed "Re-entry snapshot" meta
+    row (#2171/#2245). When present and non-empty they render as a read-only
+    projection row in the entry-point center node. When absent nothing renders
+    — no placeholder, no zero-state row.
+
+    ``entry_trajectory``, ``entry_leave_point`` carry the relocated cold_start
+    provenance diagnostic (#2525): the cold trajectory token (e.g.
+    ``cold (>14d)``) and the server-declared ``leave_point`` status (e.g.
+    ``absent`` / ``present``) that the door's provenance line used to surface as
+    raw runtime tokens. They render as a read-only projection row in the
+    entry-point center node — same ``data-authority="read-only-projection"``
+    contract as the freshness row, pull-only, no zero-state (omitted when both
+    are empty). The map re-classifies nothing; this is a projection of the
+    server-declared orientation payload.
+
+    ``open_loops_count`` — when non-zero, renders a read-only index count
+    annotation on the memory map node (#2247, TELEMETRY_RELOCATION-03).
+    Omitted when zero or absent (no zero-state).
+
+    ``operator_health_glyph_html`` — when non-empty, renders the ambient
+    health glyph (OBSSTAB-08, #2615) as a label annotation on the operator
+    map node. Lives inside the system-map-overlay markers (the operator layer)
+    so it satisfies the CUIDR-04 constraint. Omitted when empty.
     """
     declared = routable_surface_ids()
     for surface_id in available_routes:
@@ -375,10 +498,58 @@ def system_map_overlay_markup(*, available_routes: tuple[str, ...] = ()) -> str:
             )
     available = frozenset(available_routes)
     nodes = "".join(
-        _node_html(node, available=node.surface_id in available)
+        _node_html(
+            node,
+            available=node.surface_id in available,
+            open_loops_count=open_loops_count,
+            operator_health_glyph_html=operator_health_glyph_html,
+        )
         for node in MAP_SURFACES
     )
     parked = " ".join(PARKED_SURFACES)
+    _frame_root = overlay_frame_root_attrs(
+        overlay_id=SYSTEM_MAP_OVERLAY_ID, position="center"
+    )
+    _frame_header = overlay_frame_header(
+        overlay_id=SYSTEM_MAP_OVERLAY_ID,
+        title="System Map",
+        guidance_surface="map",
+    )
+    # Relocated telemetry: freshness/as_of/trace_id render only when the
+    # orientation payload supplies them (zero-state = omit, no placeholder).
+    # data-authority="read-only-projection" — no mutation affordance.
+    _f = orientation_freshness.strip()
+    _a = orientation_as_of.strip()
+    _t = orientation_trace_id.strip()
+    entry_point_meta_html = (
+        f"""
+      <div class="map-center-meta" data-testid="map-entry-point-freshness"
+        data-authority="read-only-projection"
+        data-region="map-entry-point-meta">
+        <span data-testid="map-entry-point-meta-freshness"><code>{_html.escape(_f)}</code></span>
+        {(f'<span data-testid="map-entry-point-meta-as-of">{_html.escape(_a)}</span>') if _a else ''}
+        {(f'<span class="map-meta-diagnostic" data-testid="map-entry-point-meta-trace-id"><code>{_html.escape(_t)}</code></span>') if _t else ''}
+      </div>"""
+        if (_f or _a or _t)
+        else ""
+    )
+    # Relocated cold_start provenance (#2525): the cold trajectory + the
+    # server-declared leave_point status that the door's provenance line used
+    # to surface as raw tokens. Same read-only-projection contract as the
+    # freshness row; omitted entirely when neither is supplied (no zero-state).
+    _traj = entry_trajectory.strip()
+    _lp = entry_leave_point.strip()
+    entry_point_provenance_html = (
+        f"""
+      <div class="map-center-meta" data-testid="map-entry-point-provenance"
+        data-authority="read-only-projection"
+        data-region="map-entry-point-provenance">
+        {(f'<span data-testid="map-entry-point-provenance-trajectory">trajectory: <code>{_html.escape(_traj)}</code></span>') if _traj else ''}
+        {(f'<span data-testid="map-entry-point-provenance-leave-point">leave_point: <code>{_html.escape(_lp)}</code></span>') if _lp else ''}
+      </div>"""
+        if (_traj or _lp)
+        else ""
+    )
     return f"""
   <!-- system-map-overlay start -->
   <!-- System map overlay (#1787, SEP-05) — a renderer/router index
@@ -426,6 +597,16 @@ def system_map_overlay_markup(*, available_routes: tuple[str, ...] = ()) -> str:
     }}
     .map-center-name {{ color: var(--accent, #d4a843); font-size: 15px; }}
     .map-center-sub {{ color: var(--fg-2, #7a9ab8); font-size: 12px; margin-top: 4px; }}
+    .map-center-meta {{
+      color: var(--fg-3, #3d5570); font-family: var(--font-mono, monospace);
+      font-size: 10px; margin-top: 6px; display: flex; gap: 8px;
+      justify-content: center; flex-wrap: wrap;
+    }}
+    .map-center-meta code {{ font-family: inherit; }}
+    /* The runtime correlation id (trace id) is an operator/diagnostic detail
+       with no meaning to a human reader — keep it in the DOM for operators but
+       hide it from the default human view (mirrors the #1418 diagnostics gate). */
+    body[data-diagnostics="false"] .map-meta-diagnostic {{ display: none; }}
     .system-map-grid {{
       display: grid; gap: 10px; grid-template-columns: repeat(2, 1fr);
     }}
@@ -455,6 +636,10 @@ def system_map_overlay_markup(*, available_routes: tuple[str, ...] = ()) -> str:
     .map-node-unavailable {{
       color: var(--amber, #f09030); font-size: 10px; margin: 4px 0 0;
     }}
+    .map-node-open-loops-count {{
+      color: var(--cyan, #00d4e8); font-family: var(--font-mono, monospace);
+      font-size: 10px; margin: 4px 0 0;
+    }}
     .system-map-parked {{
       border-top: 1px dashed var(--border, #152030);
       color: var(--fg-3, #3d5570); font-size: 11px; margin: 14px 0 0;
@@ -465,36 +650,28 @@ def system_map_overlay_markup(*, available_routes: tuple[str, ...] = ()) -> str:
     data-testid="system-map-overlay" data-region="system-map-overlay"
     data-overlay-id="{SYSTEM_MAP_OVERLAY_ID}" data-open="false"
     data-authority="projection"
+    {_frame_root}
     role="dialog" aria-modal="false" aria-hidden="true"
     aria-label="System map">
-    <header class="system-map-head">
-      <div>
-        <span class="system-map-kicker">System map</span>
-        <h2 class="system-map-title">Every surface, one index</h2>
-      </div>
-      {guidance_toggle_markup('map')}
-      <button type="button" class="system-map-close"
-        data-testid="system-map-close" data-intent="overlay.dismiss"
-        aria-label="Close and return to the document"
-        onclick="overlayHost.dismiss()">&times;</button>
-    </header>
+    {_frame_header}
     {guidance_callout_markup('map')}
-    <p class="system-map-note" data-testid="system-map-note">An index of the
-      companion's surfaces — it renders and routes, nothing more. Everything
-      opens over the document anchor and returns to it; nothing here
-      re-classifies anything.</p>
+    <p class="system-map-note" data-testid="system-map-note">A map of everything
+      in your companion and how to get there. Each area opens over your current
+      note and brings you back to it.</p>
     <div class="map-center" data-testid="system-map-center"
       data-region="system-map-center">
       <div class="map-center-name">{_e(MAP_CENTER_NAME)}</div>
       <div class="map-center-sub">{_e(MAP_CENTER_SUB)}</div>
+      {entry_point_meta_html}
+      {entry_point_provenance_html}
     </div>
     <div class="system-map-grid" data-testid="system-map-grid">
       {nodes}
     </div>
     <p class="system-map-parked" data-testid="system-map-parked-note"
-      data-parked-surfaces="{parked}">Parked (spec §Parked, Q15–Q16): the
-      context lane and the place band have no grounded source yet and are not
-      reachable from anywhere — including here.</p>
+      data-parked-surfaces="{parked}">Not available yet: a context lane and a
+      place band are planned but not built, so they can't be opened from
+      anywhere — including here.</p>
   </div>
   <!-- system-map-overlay end -->"""
 
@@ -532,31 +709,72 @@ def system_map_overlay_script() -> str:
       if (el.focus) { el.focus(); }
     }
     window.systemMap = {
-      // Routing composes existing surfaces: dismiss the map back to the
-      // document anchor first (overlay grammar — no route reset, no data
-      // loss), then open/focus the target via its own shipped affordance.
+      // Routing composes existing surfaces — no route reset, no data loss.
+      //
+      // map -> overlay (NAV-3b, #2640): use overlayHost.replace(<target>), an
+      // ATOMIC swap of the map's single history entry for the destination's at
+      // the same depth. This replaces the old dismiss()->mount() shape, whose
+      // async history.back() was still pending when mount() pushed — the delayed
+      // popstate got swallowed and browser history desynced from
+      // data-overlay-stack, so the next Back/Forward acted on the wrong overlay.
+      // The map is the topmost overlay when its node is clicked, so the stack is
+      // non-empty and replace performs a true swap (never the empty-stack push
+      // fallback).
+      //
+      // map -> non-overlay focus target (anchor / vault / panel / operator):
+      // there is no destination host overlay to swap to, so these still dismiss
+      // the map back to the anchor and then focus/open the target via its own
+      // shipped affordance.
       route: function(id) {
-        window.overlayHost.dismiss();
         // Focus selectors use unquoted CSS attribute values so the script
         // never embeds another surface's quoted test markers.
         if (id === 'anchor') {
+          window.overlayHost.dismiss();
           focusRegion('[data-region=document-column], [data-region=note-body]');
           return;
         }
         if (id === 'vault') {
+          // Vault is a focus target on WIDE viewports (the persistent inline
+          // left pane) but an OVERLAY on narrow ones (vaultBrowser.focus()
+          // falls through to open() -> overlayHost.mount('vault')). NAV-3b
+          // (#2640): when vault opens as the overlay, route it through the
+          // atomic swap — dismiss()+focus() would mount the vault overlay right
+          // after a pending history.back() (popping=true), re-introducing the
+          // race replace() exists to kill (Back would need a second press).
+          if (window.vaultBrowser && window.vaultBrowser.prefersOverlay
+              && window.vaultBrowser.prefersOverlay()) {
+            window.overlayHost.replace('vault');
+            return;
+          }
+          // Wide viewport: dismiss the map and focus the inline pane (mounts
+          // nothing -> no race). The orientation/no_vault surfaces also land
+          // here (their vaultBrowser shim has no prefersOverlay), where vault is
+          // a focus target, not a host overlay.
+          window.overlayHost.dismiss();
           if (window.vaultBrowser) { window.vaultBrowser.focus(); return; }
           focusRegion('[data-testid=workspace-orientation-vault-entry]');
           return;
         }
         if (id === 'panel') {
+          window.overlayHost.dismiss();
           focusRegion('[data-testid=workspace-agent-rail]');
           return;
         }
-        if (id === 'palette') { window.overlayHost.mount('cmd'); return; }
-        if (id === 'memory') { window.overlayHost.mount('memory'); return; }
-        if (id === 'capture') { window.overlayHost.mount('capture'); return; }
-        if (id === 'receipts') { window.overlayHost.mount('receipts'); return; }
-        if (id === 'settings') { window.overlayHost.mount('settings'); return; }
+        if (id === 'palette') { window.overlayHost.replace('cmd'); return; }
+        if (id === 'memory') { window.overlayHost.replace('memory'); return; }
+        if (id === 'capture') { window.overlayHost.replace('capture'); return; }
+        if (id === 'receipts') { window.overlayHost.replace('receipts'); return; }
+        if (id === 'governance') { window.overlayHost.replace('receipts'); return; }
+        if (id === 'settings') { window.overlayHost.replace('settings'); return; }
+        // Operator layer (#2447): the operator drawer is the home for the
+        // runtime/diagnostic telemetry that left the front edge. It is a
+        // client-rendered diagnostics surface, not a host overlay occupant, so
+        // routing to it dismisses the map and opens the drawer directly.
+        if (id === 'operator') {
+          window.overlayHost.dismiss();
+          if (window.companionOperator) { window.companionOperator.open(); }
+          return;
+        }
       }
     };
   })();

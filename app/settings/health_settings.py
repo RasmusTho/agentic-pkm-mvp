@@ -7,18 +7,17 @@ from pathlib import Path
 from typing import Any
 
 from app.settings.source import SettingsSource, build_source
+from app.settings.locations import (
+    LEGACY_HEALTH_SETTINGS,
+    contained_settings_path,
+    resolve_settings_file,
+)
 from app.settings.tiering import is_lab_profile
 
 import yaml
 
-from app.config.paths import resolve_vault_root
+from app.config.paths import VaultRootMisconfiguredError, resolve_optional_vault_root
 from app.vault.paths import get_vault_system_dir_rel
-
-
-def _settings_rel_path(vault_root: Path) -> Path:
-    system_dir_rel = get_vault_system_dir_rel(vault_root)
-    return Path(system_dir_rel) / "Settings" / "health.md"
-
 
 
 @dataclass(frozen=True)
@@ -27,6 +26,10 @@ class HealthThresholds:
     outbox_recover_oldest_age_s: float
     degrade_samples: int
     recover_samples: int
+    # Dead-letter signal thresholds (KERNEL-12 / #2774). Optional in vault
+    # settings frontmatter so existing deployed health.md files keep loading.
+    dead_lettered_warn: int = 1
+    oldest_undelivered_age_warn_s: float = 600.0
 
     @staticmethod
     def defaults() -> HealthThresholds:
@@ -35,6 +38,8 @@ class HealthThresholds:
             outbox_recover_oldest_age_s=5.0,
             degrade_samples=3,
             recover_samples=10,
+            dead_lettered_warn=1,
+            oldest_undelivered_age_warn_s=600.0,
         )
 
     def to_payload(self) -> dict[str, Any]:
@@ -43,6 +48,8 @@ class HealthThresholds:
             "outbox_recover_oldest_age_s": self.outbox_recover_oldest_age_s,
             "degrade_samples": self.degrade_samples,
             "recover_samples": self.recover_samples,
+            "dead_lettered_warn": self.dead_lettered_warn,
+            "oldest_undelivered_age_warn_s": self.oldest_undelivered_age_warn_s,
         }
 
 
@@ -80,6 +87,8 @@ class HealthSettingsLoadResult:
     settings: HealthSettingsV1
     source: SettingsSource
     errors: list[str]
+    vault_status: str = "selected"
+    configured_vault_root: str | None = None
 
 
 _ENV_OVERRIDE_SPEC = {
@@ -98,6 +107,14 @@ _ENV_OVERRIDE_SPEC = {
     "HEALTH_THRESHOLDS_RECOVER_SAMPLES": (
         "recover_samples",
         int,
+    ),
+    "HEALTH_THRESHOLDS_DEAD_LETTERED_WARN": (
+        "dead_lettered_warn",
+        int,
+    ),
+    "HEALTH_THRESHOLDS_OLDEST_UNDELIVERED_AGE_WARN_S": (
+        "oldest_undelivered_age_warn_s",
+        float,
     ),
 }
 
@@ -122,8 +139,75 @@ def load_health_settings(
         profile_env: Mapping used to determine the active settings profile
             (defaults to ``os.environ``).  Inject a custom mapping in tests.
     """
-    vault_root = vault_root or resolve_vault_root()
-    target = vault_root / _settings_rel_path(vault_root)
+    if vault_root is None:
+        try:
+            vault_root = resolve_optional_vault_root()
+        except VaultRootMisconfiguredError as exc:
+            # Set-but-missing VAULT_ROOT stays loud/misconfigured (#2384): report
+            # an explicit not_selected vault status with the configured root,
+            # rather than reading settings from a synthesized ./vault.
+            return HealthSettingsLoadResult(
+                status="missing",
+                settings=HealthSettingsV1.defaults(),
+                source=SettingsSource(path="", mtime=None, sha256=None),
+                errors=[],
+                vault_status="not_selected",
+                configured_vault_root=str(exc.configured_path),
+            )
+        if vault_root is None:
+            # No vault selected: report no-vault identity instead of falling back
+            # to a CWD-relative ./vault default root (#2384).
+            return HealthSettingsLoadResult(
+                status="missing",
+                settings=HealthSettingsV1.defaults(),
+                source=SettingsSource(path="", mtime=None, sha256=None),
+                errors=[],
+                vault_status="none",
+                configured_vault_root=None,
+            )
+
+    resolved_root = Path(vault_root).expanduser().resolve()
+    canonical_target = resolve_settings_file(resolved_root, "health.md")
+    if canonical_target.exists():
+        legacy_paths = [LEGACY_HEALTH_SETTINGS]
+        try:
+            configured_health = contained_settings_path(
+                resolved_root,
+                resolved_root
+                / Path(get_vault_system_dir_rel(vault_root))
+                / "Settings"
+                / "health.md",
+            )
+        except (OSError, ValueError):
+            # Canonical authority must not depend on a valid retired layout.
+            # The fixed legacy path is still observed so shadowing stays loud.
+            pass
+        else:
+            legacy_paths.insert(0, configured_health.relative_to(resolved_root))
+        target = resolve_settings_file(
+            resolved_root,
+            "health.md",
+            legacy_paths=tuple(legacy_paths),
+        )
+    else:
+        configured_health_lexical = (
+            resolved_root
+            / Path(get_vault_system_dir_rel(vault_root))
+            / "Settings"
+            / "health.md"
+        )
+        configured_health = contained_settings_path(
+            resolved_root, configured_health_lexical
+        )
+
+        target = resolve_settings_file(
+            vault_root,
+            "health.md",
+            legacy_paths=(
+                configured_health.relative_to(resolved_root),
+                LEGACY_HEALTH_SETTINGS,
+            ),
+        )
     source = build_source(target)
     if not target.exists():
         return HealthSettingsLoadResult(
@@ -131,6 +215,8 @@ def load_health_settings(
             settings=HealthSettingsV1.defaults(),
             source=source,
             errors=[],
+            vault_status="selected",
+            configured_vault_root=str(vault_root),
         )
 
     raw, parse_errors = _read_frontmatter(target)
@@ -176,6 +262,8 @@ def load_health_settings(
         settings=active_settings,
         source=source,
         errors=errors,
+        vault_status="selected",
+        configured_vault_root=str(vault_root),
     )
 
 
@@ -213,6 +301,19 @@ def _parse_thresholds(data: dict[str, Any], errors: list[str]) -> HealthThreshol
         raw_value = raw_thresholds.get(key)
         if raw_value is None:
             threshold_errors.append(f"missing thresholds.{key}")
+            continue
+        try:
+            values[key] = caster(raw_value)
+        except Exception:
+            threshold_errors.append(f"invalid thresholds.{key}")
+    # Dead-letter thresholds are OPTIONAL (default when absent) so settings
+    # files written before KERNEL-12 keep loading without a status="fail".
+    for key, caster in [
+        ("dead_lettered_warn", int),
+        ("oldest_undelivered_age_warn_s", float),
+    ]:
+        raw_value = raw_thresholds.get(key)
+        if raw_value is None:
             continue
         try:
             values[key] = caster(raw_value)
@@ -281,6 +382,8 @@ def _apply_env_overrides(
         "outbox_recover_oldest_age_s": thresholds.outbox_recover_oldest_age_s,
         "degrade_samples": thresholds.degrade_samples,
         "recover_samples": thresholds.recover_samples,
+        "dead_lettered_warn": thresholds.dead_lettered_warn,
+        "oldest_undelivered_age_warn_s": thresholds.oldest_undelivered_age_warn_s,
     }
     errors: list[str] = []
     for env_key, (field, caster) in _ENV_OVERRIDE_SPEC.items():

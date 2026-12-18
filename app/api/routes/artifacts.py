@@ -8,16 +8,16 @@ Rejects path traversal and paths outside the configured vault root.
 
 from __future__ import annotations
 
-import hashlib
 import os
-import re
 from pathlib import Path
 from typing import Optional
 
 from fastapi import APIRouter, HTTPException, Query
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
-from app.config.paths import resolve_vault_root
+from app.api.routes.vault_resolution import active_vault_root_or_selection_required
+from app.text.helpers import content_hash, extract_title
 
 router = APIRouter(prefix="/artifacts", tags=["artifacts"])
 
@@ -30,27 +30,10 @@ class ArtifactNoteResponse(BaseModel):
     content_hash: str
 
 
-def _extract_title(body: str, fallback: str) -> str:
-    for line in body.splitlines():
-        stripped = line.strip()
-        if stripped.startswith("# "):
-            return _plain_title(stripped[2:])
-    return fallback
-
-
-def _plain_title(text: str) -> str:
-    text = text.strip(" #\t")
-    text = re.sub(r"`([^`]+)`", r"\1", text)
-    text = re.sub(r"!\[([^\]]*)\]\([^)]+\)", r"\1", text)
-    text = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", text)
-    text = re.sub(r"(\*\*|__)(.+?)\1", r"\2", text)
-    text = re.sub(r"(?<!\*)\*(?!\*)(.+?)(?<!\*)\*(?!\*)", r"\1", text)
-    text = re.sub(r"(?<!_)_(?!_)(.+?)(?<!_)_(?!_)", r"\1", text)
-    return re.sub(r"\s+", " ", text).strip()
-
-
-def _content_hash(text: str) -> str:
-    return hashlib.sha1(text.encode("utf-8")).hexdigest()[:16]
+# Private module-level aliases preserved for any same-module callers;
+# cross-module consumers must import from app.text.helpers directly.
+_extract_title = extract_title
+_content_hash = content_hash
 
 
 def _resolve_and_validate(
@@ -96,8 +79,12 @@ def _resolve_and_validate(
 def read_artifact_note(
     note_path: str = Query(..., description="Vault-relative path to the note (absolute paths are rejected)"),
     artifact_id: Optional[str] = Query(None, description="Artifact UUID; echoed back in response"),
-) -> ArtifactNoteResponse:
-    vault_root = resolve_vault_root()
+) -> ArtifactNoteResponse | JSONResponse:
+    vault_root = active_vault_root_or_selection_required(
+        requested_note_path=note_path,
+    )
+    if isinstance(vault_root, JSONResponse):
+        return vault_root
 
     resolved = _resolve_and_validate(note_path, vault_root)
 

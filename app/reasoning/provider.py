@@ -7,14 +7,40 @@ from pathlib import Path
 from typing import Any, Dict, List, Tuple
 from uuid import UUID
 
-from app.components.llm.fabric import LLMTaskIntent, get_chat_client
+from app.components.llm.fabric import ChatClient, LLMBackendTimeout
 from app.components.llm.router import LLMRoute
+from app.settings.reasoning_route import resolve_effective_reasoning_route
+from app.llm.trace import log_llm_call
 from app.reasoning.prompts import SYSTEM_PROMPT, build_user_prompt
 from app.reasoning.schema import ReasoningInput, ReasoningOutput, ReasoningValidationError, validate_output
 from app.reasoning.models import ReasoningMode, ReasoningRun
 from app.stores import get_object_store
 
 _FIXTURE_PATH = Path("data") / "golden" / "reasoning_samples.jsonl"
+
+
+class ReasoningRouteExecutionError(RuntimeError):
+    """Execution failure carrying the immutable route selected for that call."""
+
+    def __init__(self, route: LLMRoute, cause: Exception) -> None:
+        self.route = route
+        super().__init__(str(cause))
+
+
+def _log_route_failure(
+    route: LLMRoute, *, agent: str | None, kind: str | None, trace_id: str | None
+) -> None:
+    log_llm_call(
+        provider=route.provider,
+        model=route.model,
+        agent=agent or "reasoning",
+        kind=kind or "reasoning",
+        messages=[],
+        response={"outcome": "provider_failure"},
+        response_text="provider_failure",
+        trace_id=trace_id,
+        status="failed",
+    )
 
 
 def _call_chat(
@@ -25,13 +51,19 @@ def _call_chat(
     kind: str | None,
     trace_id: str | None,
 ) -> str:
-    response, _ = _call_chat_with_route(
-        task_kind=task_kind,
-        pack=pack,
-        agent=agent,
-        kind=kind,
-        trace_id=trace_id,
-    )
+    try:
+        response, _ = _call_chat_with_route(
+            task_kind=task_kind,
+            pack=pack,
+            agent=agent,
+            kind=kind,
+            trace_id=trace_id,
+        )
+    except ReasoningRouteExecutionError as exc:
+        # Every provider-neutral reasoning caller, not only CLAIMS, records
+        # the immutable route selected before its failed execution.
+        _log_route_failure(exc.route, agent=agent, kind=kind or task_kind, trace_id=trace_id)
+        raise
     return response
 
 
@@ -53,14 +85,20 @@ def _call_chat_with_route(
     kind: str | None,
     trace_id: str | None,
 ) -> tuple[str, dict[str, object]]:
-    client = get_chat_client(LLMTaskIntent(task_kind=task_kind, risk="high"))
-    response = client.chat(
-        task_kind,
-        pack,
-        agent=agent,
-        kind=kind,
-        trace_id=trace_id,
-    )
+    # All provider-neutral reasoning paths use the same effective resolver as
+    # settings-explain and failure tracing.
+    route = resolve_effective_reasoning_route()
+    client = ChatClient(route)
+    try:
+        response = client.chat(
+            task_kind,
+            pack,
+            agent=agent,
+            kind=kind,
+            trace_id=trace_id,
+        )
+    except Exception as exc:
+        raise ReasoningRouteExecutionError(route, exc) from exc
     return response, _route_payload(client.route)
 
 
@@ -177,6 +215,16 @@ def _reasoning_backend() -> str:
     return backend
 
 
+def _reasoning_uses_mock_route() -> bool:
+    if _reasoning_backend() == "mock":
+        return True
+    try:
+        route = resolve_effective_reasoning_route()
+    except Exception:
+        return False
+    return route.provider == "mock"
+
+
 def _simple_preview(text: str, limit: int = 120) -> str:
     text = text or ""
     return text[:limit] + ("..." if len(text) > limit else "")
@@ -200,23 +248,30 @@ def run_reasoning(
         kind_name = "ask.answer"
     if mode == ReasoningMode.CLAIMS:
         if not object_ids:
+            output = ReasoningOutput(
+                outcome="missing_input", degraded_reason="missing_input"
+            )
             return ReasoningRun(
                 mode=mode,
                 trace_id=trace_id,
                 object_uuids=[],
                 status="failed",
                 error="no object ids provided",
+                result=output.model_dump(),
             )
         object_id = object_ids[0]
         text, metadata = _load_object_text(object_id)
         if not text:
+            output = ReasoningOutput(
+                outcome="missing_input", degraded_reason="missing_input"
+            )
             return ReasoningRun(
                 mode=mode,
                 trace_id=trace_id,
                 object_uuids=[object_id],
                 status="failed",
                 error="object missing or has no text",
-                result={"claims": [], "evidence": [], "inferences": []},
+                result=output.model_dump(),
             )
         reasoning_input = ReasoningInput(
             object_uuid=str(object_id),
@@ -225,18 +280,45 @@ def run_reasoning(
             relations=[],
         )
         try:
-            output = get_deliberation_agent().reason(reasoning_input)
+            output = validate_output(get_deliberation_agent().reason(reasoning_input))
         except Exception as exc:  # pragma: no cover - defensive
+            output = ReasoningOutput(
+                outcome="provider_failure", degraded_reason="provider_failure"
+            )
+            trace_payload = {
+                "outcome": output.outcome,
+                "degraded_reason": output.degraded_reason,
+            }
+            if not isinstance(exc, ReasoningRouteExecutionError):
+                failed_route = resolve_effective_reasoning_route()
+                log_llm_call(
+                    provider=failed_route.provider,
+                    model=failed_route.model,
+                    agent=agent_name,
+                    kind=kind_name,
+                    messages=[],
+                    response=trace_payload,
+                    response_text=json.dumps(trace_payload, sort_keys=True),
+                    trace_id=trace_id,
+                    status="failed",
+                )
             return ReasoningRun(
                 mode=mode,
                 trace_id=trace_id,
                 object_uuids=[object_id],
                 status="failed",
                 error=str(exc),
-                result={"claims": [], "evidence": [], "inferences": []},
+                result=output.model_dump(),
+            )
+        has_content = bool(output.claims or output.evidence or output.inferences)
+        if not has_content:
+            output = output.model_copy(
+                update={
+                    "outcome": "empty_output",
+                    "degraded_reason": "empty_provider_output",
+                }
             )
         result = output.model_dump()
-        has_content = bool(output.claims or output.evidence)
         status_val = "ok" if has_content else "failed"
         err_val = None if has_content else "no claims or evidence produced"
         return ReasoningRun(
@@ -261,8 +343,7 @@ def run_reasoning(
                 error="object missing or has no text",
                 result={"summary": "", "issues": [], "suggestions": []},
             )
-        backend = _reasoning_backend()
-        if backend == "mock":
+        if _reasoning_uses_mock_route():
             summary = f"Summary: {_simple_preview(text, 90)}"
             issues = ["needs review for clarity"]
             suggestions = ["Clarify objectives", "Add sources"]
@@ -278,6 +359,8 @@ def run_reasoning(
                 trace_id=trace_id,
             )
             data = json.loads(raw)
+            if not isinstance(data, dict):
+                raise ValueError("review output was not a JSON object")
         except Exception as exc:
             return ReasoningRun(
                 mode=mode,
@@ -314,8 +397,7 @@ def run_reasoning(
                 error="no candidate texts found",
                 result={"ranking": []},
             )
-        backend = _reasoning_backend()
-        if backend == "mock":
+        if _reasoning_uses_mock_route():
             ranking = []
             for idx, (oid, text) in enumerate(texts):
                 score = max(0.0, 1.0 - 0.05 * idx)
@@ -346,6 +428,8 @@ def run_reasoning(
                 trace_id=trace_id,
             )
             data = json.loads(raw)
+            if not isinstance(data, dict):
+                raise ValueError("ranking output was not a JSON object")
         except Exception as exc:
             return ReasoningRun(
                 mode=mode,
@@ -364,6 +448,83 @@ def run_reasoning(
             result={"ranking": ranking},
             status="ok" if ok else "failed",
             error=None if ok else "ranking has no reasons" if ranking else "no ranking produced",
+        )
+    if mode == ReasoningMode.PLANNING:
+        goal = (question or "").strip()
+        if not goal:
+            return ReasoningRun(
+                mode=mode,
+                trace_id=trace_id,
+                object_uuids=list(object_ids),
+                status="failed",
+                error="goal is required for planning mode",
+                result={"plan": "", "steps": []},
+            )
+        context_lines: List[str] = []
+        for oid in object_ids:
+            text, _ = _load_object_text(oid)
+            if text:
+                context_lines.append(f"- {oid}: {_simple_preview(text, 180)}")
+        backend = _reasoning_backend()
+        provider = (os.getenv("LLM_PROVIDER") or "mock").strip().lower()
+        provider = "mock" if provider in {"", "fake"} else provider
+        if backend == "mock" or provider == "mock":
+            result = {
+                "plan": f"MOCK_PLAN: {goal}",
+                "steps": [
+                    "Clarify the goal and its constraints.",
+                    "Identify the relevant context and assumptions.",
+                    "Outline the concrete steps that reach the goal.",
+                ],
+            }
+            return ReasoningRun(
+                mode=mode,
+                trace_id=trace_id,
+                object_uuids=list(object_ids),
+                result=result,
+                status="ok",
+            )
+        user_lines = [f"Goal: {goal}"]
+        if context_lines:
+            user_lines.append("")
+            user_lines.append("Context:")
+            user_lines.extend(context_lines)
+        sys_prompt = system_prompt or (
+            "You are a planning assistant. Return JSON with plan (str) and steps (list of str)."
+        )
+        try:
+            raw = _call_chat(
+                task_kind="plan",
+                pack={"system": sys_prompt, "user": "\n".join(user_lines)},
+                agent=agent_name,
+                kind=kind_name,
+                trace_id=trace_id,
+            )
+            data = json.loads(raw)
+            if not isinstance(data, dict):
+                raise ValueError("planning output was not a JSON object")
+            plan_text = str(data.get("plan") or "").strip()
+            raw_steps = data.get("steps") or []
+            # Keep the documented {"plan": str, "steps": list[str]} contract even
+            # when the model returns a scalar or a list of non-strings.
+            steps = [str(step) for step in raw_steps] if isinstance(raw_steps, list) else []
+        except Exception as exc:
+            return ReasoningRun(
+                mode=mode,
+                trace_id=trace_id,
+                object_uuids=list(object_ids),
+                status="failed",
+                error=str(exc),
+                result={"plan": "", "steps": []},
+            )
+        ok = bool(plan_text or steps)
+        return ReasoningRun(
+            mode=mode,
+            trace_id=trace_id,
+            object_uuids=list(object_ids),
+            result={"plan": plan_text, "steps": steps},
+            status="ok" if ok else "failed",
+            error=None if ok else "empty planning result",
         )
     if mode == ReasoningMode.ASK_ANSWER:
         backend = _reasoning_backend()
@@ -410,7 +571,12 @@ def run_reasoning(
                 trace_id=trace_id,
             )
             answer_text = (raw or "").strip()
+        except LLMBackendTimeout:
+            raise
         except Exception as exc:
+            if isinstance(exc, ReasoningRouteExecutionError):
+                route_payload = _route_payload(exc.route)
+                _log_route_failure(exc.route, agent=agent_name, kind=kind_name, trace_id=trace_id)
             return ReasoningRun(
                 mode=mode,
                 trace_id=trace_id,

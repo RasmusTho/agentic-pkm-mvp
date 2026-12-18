@@ -7,6 +7,7 @@ reach-out (no notification / push / alert affordance).
 
 from __future__ import annotations
 
+import re
 from datetime import date
 from pathlib import Path
 
@@ -65,3 +66,111 @@ def test_now_surface_renders_vault_native_moments_pull_only(
     lowered = html.lower()
     for token in ("notification", "push", "alert", "<button"):
         assert token not in lowered, f"glance surface must not include a {token} affordance"
+
+
+def test_ref_href_blocks_dangerous_scheme() -> None:
+    """#2153 — a dangerous URL scheme on a ref must never reach the rendered href."""
+    moment = {
+        "moment_id": "m1",
+        "title": "Moment",
+        "surfaced_refs": [
+            {"ref": "javascript:alert(1)", "why": "evil"},
+            {"ref": "Projects/Contextual Relevance Engine.md", "why": "safe"},
+        ],
+    }
+    html = render_now_surface_html([moment])
+    hrefs = re.findall(r'href="([^"]*)"', html)
+
+    # The dangerous scheme must not survive into any href (latent stored XSS).
+    assert 'href="javascript' not in html.lower()
+    assert not any("javascript:" in href.lower() for href in hrefs)
+    # The label is still shown as inert text, just without a clickable href.
+    assert "alert(1)" in html
+    # A normal vault-relative ref still produces a working, space-encoded href.
+    assert 'href="Projects/Contextual%20Relevance%20Engine.md"' in html
+
+
+def test_ref_href_malformed_url_renders_inert() -> None:
+    moment = {
+        "moment_id": "m1",
+        "title": "Moment",
+        "surfaced_refs": [{"ref": "http://[bad", "why": "malformed"}],
+    }
+
+    html = render_now_surface_html([moment])
+
+    assert "http://[bad" in html
+    assert 'href="http://[bad"' not in html
+    assert 'data-blocked-ref="true"' in html
+
+
+def test_empty_refs_omits_ul() -> None:
+    """#2163 — a moment with no surfaced_refs renders no empty <ul>."""
+    no_refs = {"moment_id": "m1", "title": "Moment", "surfaced_refs": []}
+    absent = {"moment_id": "m2", "title": "Moment"}
+
+    assert '<ul class="moment-refs">' not in render_now_surface_html([no_refs])
+    assert '<ul class="moment-refs">' not in render_now_surface_html([absent])
+
+    # When refs DO exist, the list is still rendered.
+    with_ref = {
+        "moment_id": "m3",
+        "title": "Moment",
+        "surfaced_refs": [{"ref": "Notes/x.md", "why": "linked"}],
+    }
+    assert '<ul class="moment-refs">' in render_now_surface_html([with_ref])
+
+
+def test_protocol_relative_ref_is_not_live_href() -> None:
+    """#2180 — network-path refs (//host, ///host, backslash variants) must not
+    render a live external href."""
+    blocked = [
+        "//evil.com/pwn",  # protocol-relative
+        "/\\evil.com/pwn",  # backslash variant -> //evil.com
+        "///evil.com/pwn",  # triple-slash network-path
+        "/\\/evil.com/pwn",  # backslash triple-slash variant
+        "/etc/passwd",  # absolute path is not a relative vault ref
+    ]
+    moment = {
+        "moment_id": "m1",
+        "title": "Moment",
+        "surfaced_refs": [{"ref": ref, "why": "blocked"} for ref in blocked],
+    }
+    html = render_now_surface_html([moment])
+    hrefs = re.findall(r'href="([^"]*)"', html)
+
+    # Every network-path / absolute ref renders inert (no href at all) — asserted
+    # structurally rather than by fragile URL-substring matching.
+    assert hrefs == []
+    assert html.count('data-blocked-ref="true"') == len(blocked)
+
+
+def test_ref_href_allows_vault_relative_and_http() -> None:
+    """#2180 — genuine relative paths and http/https refs still render a working href."""
+    moment = {
+        "moment_id": "m1",
+        "title": "Moment",
+        "surfaced_refs": [
+            {"ref": "Projects/Plan.md", "why": "vault"},
+            {"ref": "https://example.com/doc", "why": "external https"},
+        ],
+    }
+    html = render_now_surface_html([moment])
+    assert 'href="Projects/Plan.md"' in html
+    assert 'href="https://example.com/doc"' in html
+
+
+def test_unparseable_ref_fails_closed_without_crashing() -> None:
+    """#2180 — a ref that breaks urlsplit (invalid IPv6 literal) renders inert,
+    never aborting the whole surface."""
+    moment = {
+        "moment_id": "m1",
+        "title": "Moment",
+        "surfaced_refs": [
+            {"ref": "/\\[bad", "why": "malformed"},
+            {"ref": "Notes/ok.md", "why": "valid alongside"},
+        ],
+    }
+    html = render_now_surface_html([moment])  # must not raise
+    assert 'data-blocked-ref="true"' in html  # the malformed ref is inert
+    assert 'href="Notes/ok.md"' in html  # the valid sibling still renders
