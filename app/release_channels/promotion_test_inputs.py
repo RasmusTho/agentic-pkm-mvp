@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import subprocess
 import sys
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -107,8 +108,11 @@ def read_observation(value: object) -> dict[str, Any]:
     """Validate one runner observation."""
     if not isinstance(value, Mapping) or value.get("observation_version") != OBSERVATION_VERSION:
         raise ObservationError("observation_version_invalid")
-    observation = {
+    observation: dict[str, Any] = {
         "candidate_sha": _require(value, "candidate_sha", _SHA),
+        # The PROD revision whose image built the baseline schema in this run.
+        "baseline_sha": _require(value, "baseline_sha", _SHA),
+        "baseline_image": _require(value, "baseline_image", _IMAGE),
         "repository": _require(value, "repository", _REPOSITORY),
         "image_index_digest": _require(value, "image_index_digest", _DIGEST),
         "platform_digest": _require(value, "platform_digest", _DIGEST),
@@ -190,12 +194,28 @@ def build_inputs(observation: Mapping[str, Any], *, stable_sha: str) -> dict[str
     return {"manifest": manifest, "rendered": rendered, "context": context}
 
 
+def _tree(repo: Path, sha: str) -> str:
+    completed = subprocess.run(
+        ["git", "rev-parse", "--verify", "--quiet", sha + "^{tree}"],
+        cwd=repo, capture_output=True, text=True, check=False,
+    )
+    tree = completed.stdout.strip()
+    if completed.returncode != 0 or re.fullmatch(r"[0-9a-f]{40}", tree) is None:
+        raise ObservationError("baseline_tree_unavailable")
+    return tree
+
+
 def prepare(observation_path: Path, out_dir: Path, *, source_repo: Path) -> dict[str, str]:
     """Write manifest, rendered, context and check report beside each other."""
     from app.release_channels import promotion_receipt as receipts
 
     observation = read_observation(json.loads(observation_path.read_text(encoding="utf-8")))
     stable_sha = receipts._resolve_authoritative_prod_baseline(source_repo)
+    # The writer labels the run with the current stable. Refuse unless the run's
+    # baseline image was built from exactly stable's tree, so the signed migration
+    # path is the one the runner exercised.
+    if _tree(source_repo, observation["baseline_sha"]) != _tree(source_repo, stable_sha):
+        raise ObservationError("tested_baseline_is_not_stable")
     inputs = build_inputs(observation, stable_sha=stable_sha)
     report = receipts.build_promotion_test_check_report(
         rendered=inputs["rendered"],

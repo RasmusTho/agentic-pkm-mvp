@@ -90,10 +90,12 @@ def _source_repo(tmp_path: Path) -> tuple[Path, str, str]:
     return repo, baseline, _git(repo, "rev-parse", "HEAD")
 
 
-def _observation(sha: str) -> dict:
+def _observation(sha: str, baseline: str = "0" * 40) -> dict:
     return {
         "observation_version": inputs.OBSERVATION_VERSION,
         "candidate_sha": sha,
+        "baseline_sha": baseline,
+        "baseline_image": REPOSITORY + "@sha256:" + "f" * 64,
         "repository": REPOSITORY,
         "image_index_digest": "sha256:" + "a" * 64,
         "platform_digest": "sha256:" + "b" * 64,
@@ -112,7 +114,7 @@ def test_prepare_builds_writer_accepted_inputs(tmp_path, monkeypatch) -> None:
     repo, baseline, sha = _source_repo(tmp_path)
     monkeypatch.setattr(receipts, "_fetch_authoritative_prod_baseline", lambda: baseline)
     observation_path = tmp_path / "observations.json"
-    observation_path.write_text(json.dumps(_observation(sha)))
+    observation_path.write_text(json.dumps(_observation(sha, baseline)))
 
     written = inputs.prepare(observation_path, tmp_path / "inputs", source_repo=repo)
     loaded = {name: json.loads(Path(path).read_text()) for name, path in written.items()}
@@ -142,6 +144,16 @@ def test_prepare_builds_writer_accepted_inputs(tmp_path, monkeypatch) -> None:
             prod_admission_context=mismatched,
             check_results={name: True for name in inputs.OBSERVED_CHECKS}, source_repo=repo,
         )
+
+
+def test_prepare_refuses_a_baseline_other_than_stable(tmp_path, monkeypatch) -> None:
+    repo, baseline, sha = _source_repo(tmp_path)
+    monkeypatch.setattr(receipts, "_fetch_authoritative_prod_baseline", lambda: baseline)
+    observation_path = tmp_path / "observations.json"
+    # The run migrated from a revision whose tree is not stable's.
+    observation_path.write_text(json.dumps(_observation(sha, sha)))
+    with pytest.raises(inputs.ObservationError, match="tested_baseline_is_not_stable"):
+        inputs.prepare(observation_path, tmp_path / "inputs", source_repo=repo)
 
 
 def test_observation_with_missing_check_is_refused() -> None:

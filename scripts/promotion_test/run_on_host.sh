@@ -44,6 +44,26 @@ docker run -d --privileged --name "$dind" --restart no \
 for _ in $(seq 60); do docker exec "$dind" docker info >/dev/null 2>&1 && break; sleep 2; done
 docker exec "$dind" apk add --no-cache bash python3 py3-yaml curl diffutils coreutils >/dev/null
 
+# Identity: the platform image is the linux/amd64 member of the stated index, and each
+# image carries the source revision it is named for.
+docker exec "$dind" docker manifest inspect "$index_image" > "$out/index-manifest.json"
+python3 - "$out/index-manifest.json" "${platform_image#*@}" <<'PY'
+import json, sys
+index = json.load(open(sys.argv[1]))
+members = [m.get("digest") for m in index.get("manifests", [])
+           if m.get("platform", {}).get("os") == "linux"
+           and m.get("platform", {}).get("architecture") == "amd64"]
+if members != [sys.argv[2]]:
+    raise SystemExit(f"platform image is not the index's linux/amd64 member: {members}")
+PY
+for pair in "$baseline_image=$baseline_sha" "$platform_image=$candidate_sha"; do
+  image=${pair%=*} sha=${pair#*=}
+  docker exec "$dind" docker pull -q "$image" >/dev/null
+  revision=$(docker exec "$dind" docker image inspect "$image" \
+    --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}')
+  [ "$revision" = "$sha" ] || { echo "$image is revision $revision, not $sha" >&2; exit 5; }
+done
+
 set +e
 docker exec "$dind" bash "$runner/scripts/promotion_test/stack.sh" "$src" "$out" \
   "$baseline_sha" "$baseline_image" "$candidate_sha" "$platform_image" "$db_image" \
@@ -61,9 +81,10 @@ sudo -u "$ui_user" "${ui_env[@]}" "$ui_python" -m app.release_channels.promotion
 sudo -u "$ui_user" "${ui_env[@]}" "$ui_python" "$runner/scripts/promotion_test/ui_check.py" \
   http://127.0.0.1:18091/ "$candidate_sha" > "$out/check-ui.out" 2>&1 && ui=true
 
-python3 - "$out" "$candidate_sha" "$index_image" "$platform_image" "$db_image" "$smoke" "$ui" <<'PY'
+python3 - "$out" "$candidate_sha" "$index_image" "$platform_image" "$db_image" "$smoke" "$ui" \
+  "$baseline_sha" "$baseline_image" <<'PY'
 import datetime, json, pathlib, sys
-out, sha, index_image, platform_image, db_image, smoke, ui = sys.argv[1:]
+out, sha, index_image, platform_image, db_image, smoke, ui, baseline_sha, baseline_image = sys.argv[1:]
 out = pathlib.Path(out)
 observed = dict(line.split("=", 1) for line in (out / "observations.env").read_text().split())
 checks = {name: observed.get(name) == "true" for name in ("readiness", "schema", "version")}
@@ -71,6 +92,8 @@ checks.update(smoke=smoke == "true", ui=ui == "true")
 observation = {
     "observation_version": "promotion-test-observation.v1",
     "candidate_sha": sha,
+    "baseline_sha": baseline_sha,
+    "baseline_image": baseline_image,
     "repository": index_image.split("@")[0],
     "image_index_digest": index_image.split("@")[1],
     "platform_digest": platform_image.split("@")[1],
