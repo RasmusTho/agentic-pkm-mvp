@@ -290,11 +290,11 @@ replaceable mechanisms behind adapters; external standards adapt to the ontology
   from below: FD boundaries are semantic (canonical vs derived vs advisory), not technological.
 - **Embodied:** store ports + provider resolution (`app/stores/provider.py`), embedding identity
   gate + reconcilable fallback (ADR-0023 posture), `docs/ENVIRONMENTS.md` (vault names mutable,
-  never hardcoded), import-direction gate (ADR-0013). **Violated:** the `activeVault` scalar leak
+  never hardcoded), import-direction gate (ADR-0071, formerly ADR-0013). **Violated:** the `activeVault` scalar leak
   (SBS transition debt D1) — a file-root standing in for a context set; WSP seams are the remedy.
 - **Operational failure:** replacing a provider forces a semantic migration (the CW-6/#2297 class);
   multi-vault built on `activeVault` would harden a technology accident into an architecture.
-- **Evaluation hook:** import-boundary tests (ADR-0013 gate); the no-`activeVault`-in-target-contracts
+- **Evaluation hook:** import-boundary tests (ADR-0071 gate); the no-`activeVault`-in-target-contracts
   CI rail (SBS Phase 2); embedding-identity gate tests (CTI-1).
 - **Belongs in:** architecture docs + CI.
 
