@@ -1559,3 +1559,82 @@ def test_host_global_lease_is_governance_lane_allowed() -> None:
     assert '"scripts/py312_smoke_test.sh"' in text
     assert '"scripts/verify_runtime_chain.sh"' in text
     assert '"tests/ops/test_host_global_lease.py"' in text
+
+
+def _run_production_pr_contract(body: str, pull: dict, messages: list[str], listed: int | None, compare: str) -> dict:
+    """Run the complete production pr-contract script with GitHub reads substituted."""
+    source = textwrap.dedent(_read_workflow().split("  pr-contract:", 1)[1].split("          script: |\n", 1)[1])
+    script = r"""
+const {source, body, pull, messages, listed, compare} = JSON.parse(process.argv[1]);
+const AsyncFunction = Object.getPrototypeOf(async function(){}).constructor;
+(async () => {
+  const failures = [], reads = [], comparisons = [];
+  const commits = messages.map(message => ({commit: {message}})).slice(0, listed === null ? messages.length : listed);
+  const github = {
+    rest: {
+      pulls: {get: async () => ({data: {body, title: "bounded change", commits: messages.length, ...pull}}),
+              listFiles: "files", listCommits: "commits"},
+      issues: {listComments: "comments"},
+      repos: {compareCommitsWithBasehead: async request => {
+        comparisons.push(request.basehead);
+        if (compare === "error") throw Error("compare unavailable");
+        return {data: {status: compare}};
+      }},
+    },
+    paginate: async method => {
+      reads.push(method);
+      if (method === "comments") throw Error("native intake requested merge authentication");
+      return method === "commits" ? commits : [];
+    },
+  };
+  await new AsyncFunction("github", "context", "core", "require", source)(github,
+    {repo: {owner: "RasmusTho", repo: "agentic-pkm-mvp"}, payload: {pull_request: {number: 1}}},
+    {setFailed: message => failures.push(message), warning: () => {}}, require);
+  process.stdout.write(JSON.stringify({failures, reads, comparisons}));
+})();
+"""
+    payload = {"source": source, "body": body, "pull": pull, "messages": messages, "listed": listed, "compare": compare}
+    completed = subprocess.run(["node", "-e", script, json.dumps(payload)], cwd=REPO_ROOT, capture_output=True, text=True, check=False)
+    assert completed.returncode == 0, completed.stderr
+    return json.loads(completed.stdout)
+
+
+def _accepted_nonclosing_body() -> str:
+    data = json.loads((REPO_ROOT / "tests/fixtures/pr_body_generator/governance_issue.json").read_text())
+    data.update(non_closing=True, closing_issues=[])
+    return generate_pr_body_from_mapping(data)
+
+
+HEAD_SHA = "a" * 40
+CLOSING_MESSAGES = [f"Change {index}\n\nFixes #{index + 1}" for index in range(300)]
+
+
+def test_stable_pr_with_head_on_main_skips_commit_scan() -> None:
+    for status in ("ahead", "identical"):
+        result = _run_production_pr_contract(
+            _accepted_nonclosing_body(), {"base": {"ref": "stable"}, "head": {"sha": HEAD_SHA}},
+            CLOSING_MESSAGES, 250, status,
+        )
+
+        assert result["failures"] == [], (status, result)
+        assert "commits" not in result["reads"]
+        assert result["comparisons"] == [f"{HEAD_SHA}...main"]
+
+
+@pytest.mark.parametrize(("base", "status", "listed", "message"), [
+    ("main", "ahead", None, "commit-message closing references are forbidden"),
+    ("stable", "diverged", None, "commit-message closing references are forbidden"),
+    ("stable", "behind", None, "commit-message closing references are forbidden"),
+    ("stable", "error", None, "commit-message closing references are forbidden"),
+    ("stable", "diverged", 250, "PR commit enumeration is incomplete"),
+])
+def test_commit_scan_remains_for_other_bases_and_unproven_heads(base, status, listed, message) -> None:
+    messages = CLOSING_MESSAGES if listed else CLOSING_MESSAGES[:2]
+    result = _run_production_pr_contract(
+        _accepted_nonclosing_body(), {"base": {"ref": base}, "head": {"sha": HEAD_SHA}},
+        messages, listed, status,
+    )
+
+    assert "commits" in result["reads"]
+    assert len(result["failures"]) == 1 and message in result["failures"][0], result
+    assert result["comparisons"] == ([] if base == "main" else [f"{HEAD_SHA}...main"])
