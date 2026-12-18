@@ -15,3 +15,6 @@ mypy==1.11.2
 pydantic-settings==2.6.1
 jsonschema==4.23.0
 python-dateutil==2.9.0.post0
+# Same pin as .github/workflows/import-linter.yaml; tests/architecture/test_package_registry.py
+# runs the real lint-imports entrypoint and reads the import graph through grimp (ADR-0071).
+import-linter==2.11
