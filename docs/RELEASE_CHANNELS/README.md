@@ -345,6 +345,15 @@ rollback) was merged into `main` with a merge commit. The merge changed no file;
 commit an ancestor of `main`, which candidate admission requires. `stable` itself did not move. Such a
 reconciliation must be merged with a merge commit, because a squash or rebase drops the ancestry.
 
+On 2026-12-18 (#6850) `stable` was moved to record what PROD actually runs. PROD had been deployed on
+2026-08-28 from `a5df4ffa`, which never entered `stable`, so the promotion tooling would have derived
+PROD's migrations from a June baseline. A protected PR merged `a5df4ffa` into `stable` with a merge
+commit (`2c234a02b`) whose tree equals that of `a5df4ffa`. That PR could not pass `pr-contract` (2,815
+carried commits), so the owner approved a one-time removal of the required status checks for that
+merge only; the protection was restored identically 22 seconds later. The new `stable` was then merged
+into `main` with a merge commit that changed no file. From then on a PR to `stable` whose head is on
+`main` skips only `pr-contract`'s commit scan (#6847).
+
 **Reproducibility invariant.** A checkout must remain reconstructible from committed Git state,
 with a clean working tree. `prod_ref_fitness.py` retains that read-only guard, now defaulting to
 `stable`. This checkout fitness result does not qualify generated M or replace pinned C/D evidence:
