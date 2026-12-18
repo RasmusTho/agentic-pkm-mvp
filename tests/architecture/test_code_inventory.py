@@ -108,3 +108,36 @@ def test_code_inventory_distinguishes_planned_from_deprecated() -> None:
         assert in_planned, (
             f"{pkg} must appear in the Planned section"
         )
+
+
+def test_code_inventory_matches_package_registry() -> None:
+    """The generated package map and the hand-written status sections agree with the registry (ADR-0071)."""
+    import re
+
+    from scripts import package_registry as pr
+
+    registry = pr.load_registry()
+    text = CODE_INVENTORY.read_text(encoding="utf-8")
+    assert pr.expected_inventory(registry, text) == text, (
+        "docs/CODE_INVENTORY.md's Complete Package Map is out of sync with "
+        "docs/architecture/package_registry.json; run `python3 scripts/package_registry.py write`"
+    )
+
+    def packages_in(lines: list[str]) -> set[str]:
+        found = set(re.findall(r"`app/([a-z_]+)`", "\n".join(lines)))
+        return found & set(registry.packages)  # top-level modules such as app/health are not packages
+
+    sections = {
+        "Canonical Runtime Paths": "canonical",
+        "Deprecated Packages": "deprecated",
+        "Planned Packages": "planned",
+    }
+    for heading, status in sections.items():
+        listed = packages_in(_section_lines(text, heading))
+        assert listed, f"expected packages under '## {heading}'"
+        wrong = sorted(n for n in listed if registry.packages[n].status != status)
+        assert not wrong, f"'## {heading}' lists packages whose registry status is not {status}: {wrong}"
+
+    support_line = next(line for line in text.splitlines() if line.startswith("Notable support packages include:"))
+    wrong = sorted(n for n in packages_in([support_line]) if registry.packages[n].status != "support")
+    assert not wrong, f"support list names packages whose registry status is not support: {wrong}"

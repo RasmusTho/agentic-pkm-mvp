@@ -99,12 +99,12 @@ It exists to keep high-level design work systematic:
 
 ### 3. Separation of System Layers
 
-**Routing metadata:** ID `DP-03`; applicability `layer-or-import-boundary-change`; owner `docs/DESIGN_PRINCIPLES.md :: 3. Separation of System Layers`; required reading `docs/adr/ADR-0013-code-dependency-direction.md :: Decision`; enforcement `blocking`.
+**Routing metadata:** ID `DP-03`; applicability `layer-or-import-boundary-change`; owner `docs/DESIGN_PRINCIPLES.md :: 3. Separation of System Layers`; required reading `docs/adr/ADR-0071-package-registry-and-layer-ratchet.md :: Decision`; enforcement `blocking`.
 
 - Interaction, cognition, execution, memory, and governance are distinct layers.
 - A layer should have one primary responsibility and a clear contract with adjacent layers.
 - A layer may depend on another layer’s contract, but should not absorb its authority.
-- Changed (2026-06-16; blocking since 2026-06-24): the code-level projection of these layers onto `app.*` packages — a directional, forward-only import-dependency contract with the interaction layer import-protected — is governed by `docs/adr/ADR-0013-code-dependency-direction.md` and enforced by `importlinter.ini`.
+- Changed (2026-12-18, #6846): the code-level projection of these layers onto `app.*` packages — interaction import-protected, forward-only direction and leaf-like foundation, with known violations in a shrinking baseline — is governed by `docs/adr/ADR-0071-package-registry-and-layer-ratchet.md` (superseding the withdrawn ADR-0013). `docs/architecture/package_registry.json` assigns each package its layer and generates the contracts in `importlinter.ini`.
 
 ### 4. Explicit Mutation Authority
 
