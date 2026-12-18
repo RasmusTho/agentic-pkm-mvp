@@ -379,13 +379,54 @@ def test_malformed_boot_request_is_refused(data):
         linux.DeploymentSupervisor(SimpleNamespace(channel='test')).request({'action': 'channel-boot', **data})
 
 
-def test_prod_has_no_boot_path(tmp_path):
+def test_prod_boot_unit_is_installed_after_commit(tmp_path, monkeypatch):
+    calls, diagnostics = [], []
+    install = channel_boot.install_boot_unit
+    monkeypatch.setattr(channel_boot, 'install_boot_unit',
+                        lambda channel, command: install(channel, command, tmp_path))
+    monkeypatch.setattr(channel_boot, 'sys', SimpleNamespace(platform='linux'))
+    monkeypatch.setattr(channel_boot.os, 'geteuid', lambda: 0)
+
+    channel_boot.install_boot_unit_after_commit(
+        SimpleNamespace(terminal_result='committed'), 'prod',
+        lambda argv: calls.append(argv) or '', diagnostics.append,
+    )
+
+    text = (tmp_path / 'yggdrasil-channel-boot-prod.service').read_text()
+    assert text == channel_boot.unit_text('prod')
+    assert 'Requires=docker.service yggdrasil-bws-deploy@prod.service' in text
+    assert 'ExecStart=/usr/local/libexec/yggdrasil-bws-deploy channel-boot prod' in text
+    assert calls == [['systemctl', 'daemon-reload'],
+                     ['systemctl', 'enable', 'yggdrasil-channel-boot-prod.service']]
+    assert diagnostics == []
+
+
+def test_prod_boot_request_is_served(tmp_path, monkeypatch):
+    effects = _Effects(tmp_path)
+    monkeypatch.setattr(channel_boot, 'ChannelBootEffects', lambda *_args: effects)
+    monkeypatch.setattr(linux, 'PasswordSource', lambda _config: None)
+    supervisor = linux.DeploymentSupervisor(SimpleNamespace(channel='prod'))
+    monkeypatch.setattr(supervisor, '_require_current_config', lambda: None)
+    channels = []
+
+    def rpc(channel, request):
+        channels.append(channel)
+        return supervisor.request(request)
+
+    channel_boot.boot('prod', rpc, sleep=lambda _seconds: None)
+
+    assert set(channels) == {'prod'}
+    assert effects.events[:2] == ['password', 'start db']
+    assert supervisor.boot.reason is None
+
+
+def test_unknown_channel_has_no_boot_path(tmp_path):
     with pytest.raises(PostgresDeployError):
-        channel_boot.install_boot_unit('prod', lambda *_a: '', tmp_path)
+        channel_boot.install_boot_unit('stage', lambda *_a: '', tmp_path)
     with pytest.raises(PostgresDeployError):
-        channel_boot.boot('prod', lambda *_a: {})
+        channel_boot.boot('stage', lambda *_a: {})
     with pytest.raises(PostgresDeployError):
-        linux.DeploymentSupervisor(SimpleNamespace(channel='prod')).request(
+        linux.DeploymentSupervisor(SimpleNamespace(channel='stage')).request(
             {'action': 'channel-boot', 'operation_id': str(uuid4())})
 
 
