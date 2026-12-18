@@ -414,6 +414,13 @@ def poll(directory: Path, *, build: Callable[[], int] = latest_build,
         # A legacy passed/TEST heavy receipt is already terminal. Do not run it
         # again or treat it as permission to replay this candidate on DEV.
         run_id = build()
+        # GitHub's run list has returned an older run first (#6854). Run IDs
+        # only grow, so a lower one than the checkpointed candidate is stale:
+        # admitting it would replace the checkpoint and readmit the candidate.
+        if checkpoint and run_id < checkpoint['candidate']['run_id']:
+            print(json.dumps({'result': 'stale_build_ignored', 'source_run_id': run_id,
+                              'checkpoint_run_id': checkpoint['candidate']['run_id']}, sort_keys=True))
+            return 0
         candidate = load(run_id)
         if checkpoint and (checkpoint['candidate']['run_id'], checkpoint['candidate']['run_attempt']) == (
             candidate.run_id, candidate.run_attempt

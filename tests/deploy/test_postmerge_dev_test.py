@@ -789,6 +789,65 @@ def test_controller_known_failure_does_not_block_next_candidate(tmp_path):
     assert calls == [('dev', candidate), ('dev', next_candidate)]
 
 
+
+def _accepted_through_test(tmp_path, candidate, calls):
+    tmp_path.chmod(0o700)
+
+    def deploy(channel, received):
+        calls.append((channel, received))
+        return _native_receipt(channel, received)
+
+    def heavy(received):
+        calls.append(('heavy', received))
+        return dict(HEAVY_PASSED)
+
+    options = {'build': lambda: candidate.run_id, 'load': lambda _run: candidate, 'deploy': deploy,
+               'heavy': heavy, 'current_main': lambda: candidate.sha}
+    assert driver.poll(tmp_path, **options) == 0
+    assert driver.poll(tmp_path, **options) == 0
+    assert calls == [('dev', candidate), ('heavy', candidate), ('test', candidate)]
+    return options
+
+
+def test_stale_build_after_accepted_candidate_has_no_effect(tmp_path):
+    candidate = driver.Candidate(SHA, DIGEST, 50011775179, 1, 456)
+    stale = driver.Candidate('c' * 40, 'sha256:' + 'd' * 64, 49181151529, 1, 455)
+    newer = driver.Candidate('e' * 40, 'sha256:' + 'f' * 64, 50011775180, 1, 457)
+    calls = []
+    options = _accepted_through_test(tmp_path, candidate, calls)
+    path = tmp_path / 'postmerge-dev-test.json'
+    accepted = json.loads(path.read_text())
+    accepted.pop('observation')
+    calls.clear()
+    # GitHub's run list returns an older run first: nothing is loaded, deployed
+    # or run, and the accepted candidate's checkpoint stays as it was.
+    for _ in range(3):
+        assert driver.poll(tmp_path, **{**options, 'build': lambda: stale.run_id,
+                                        'load': lambda _run: pytest.fail('stale build loaded')}) == 0
+        stored = json.loads(path.read_text())
+        stored.pop('observation')
+        assert stored == accepted
+    # The accepted candidate is not admitted again once the list is right.
+    assert driver.poll(tmp_path, **options) == 0
+    assert calls == []
+    # A genuinely newer build is still admitted.
+    assert driver.poll(tmp_path, **{**options, 'build': lambda: newer.run_id, 'load': lambda _run: newer,
+                                    'current_main': lambda: newer.sha}) == 0
+    assert calls == [('dev', newer)]
+
+
+def test_same_run_rerun_attempt_is_still_admitted(tmp_path):
+    candidate = driver.Candidate(SHA, DIGEST, 123, 1, 456)
+    rerun = replace(candidate, run_attempt=2, artifact_id=457)
+    calls = []
+    options = _accepted_through_test(tmp_path, candidate, calls)
+    calls.clear()
+    assert driver.poll(tmp_path, **options) == 0
+    assert calls == []
+    assert driver.poll(tmp_path, **{**options, 'load': lambda _run: rerun}) == 0
+    assert calls == [('dev', rerun)]
+
+
 def test_vm_fetches_new_candidate_objects_without_checkout_or_credentials(tmp_path, monkeypatch):
     from app.ops import postgres_deploy_linux as linux
     upstream = tmp_path / 'upstream'
