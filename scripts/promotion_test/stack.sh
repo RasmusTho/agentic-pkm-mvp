@@ -37,9 +37,12 @@ services:
     volumes:
       - $db_volume:/var/lib/postgresql/data
   api:
+    # The render declares a read-only api. /app/runtime is the only path the api
+    # writes in its own filesystem (TEST's api, docker diff), so it gets a tmpfs.
     read_only: true
     tmpfs:
       - /tmp
+      - /app/runtime:mode=1777
     environment:
       PKM_ENVIRONMENT: dev
     ports: !override

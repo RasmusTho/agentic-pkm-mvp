@@ -89,6 +89,24 @@ provide actual isolated functional observations for C/D. Fixtures, CI green, nat
 Markdown PASS do not establish that live receipt. See `promote-to-test` for its producer contract.
 Physical model qualification, production effects and feature acceptance remain separate gates.
 
+The runner is `scripts/promotion_test/run_on_host.sh` (#6856). It runs on the TEST VM as root, inside an
+isolated Docker instance, because the instance-state launcher refuses to prepare state while TEST's own
+writers run on the same host. The steps:
+
+1. It migrates an empty database with the image PROD runs, which gives PROD's schema.
+2. The candidate image migrates that database to the candidate's head.
+3. It starts the candidate api and companion UI.
+4. It records readiness, version and schema, and applies the smoke and UI checks.
+5. It removes the instance, its storage and its image.
+
+`python -m app.release_channels.promotion_test_inputs prepare` then turns `observations.json` into the
+writer's render, manifest, admission context and check report.
+
+The isolated stack has no model access, no embedding index service, no worker or watcher and no vault
+content. By owner decision (2026-12-18), smoke and UI pass when only those named dependencies fail
+(`HEALTH_EXCEPTIONS` in that module); any other required failure fails them. The PROD deploy health
+gate still requires full health with real model access after the update.
+
 ## Human need this serves
 
 One specific cognitive-support outcome from `docs/CONCEPTS/USER_NEEDS_MODEL.md`:
