@@ -50,6 +50,11 @@ Every normal stable advancement uses a governed PR targeting `stable`; pinned-im
 same requirement. Read back protection: enforce admins, PR required, strict `smoke`, `smoke-docker`
 and `pr-contract`, force pushes disabled, deletion disabled. Never write stable directly.
 
+`pr-contract` skips its commit-message scan for a PR to `stable` only when GitHub's compare API
+proves the PR head is already on `main` (#6847): those commits passed the scan on their way into
+`main`, and GitHub applies commit-message closing keywords only on the default branch. Every other
+`pr-contract` rule still applies; a head that is not on `main` is scanned in full.
+
 1. Preserve S and the previous-good C/D pin in the approved plan before effects.
 2. Run the channel-isolation guard against the prod checkout's own full compose path:
    `python -m app.release_channels.channel_isolation_preflight <prod-checkout>/docker-compose.prod.yml prod`.

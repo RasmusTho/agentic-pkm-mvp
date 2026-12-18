@@ -664,29 +664,55 @@ jobs:
               core.setFailed("Closing keywords are forbidden in the PR title because GitHub may copy the title into a generated merge commit outside the authenticated PR-body closing set.");
               return;
             }
-            const commits = await github.paginate(github.rest.pulls.listCommits, {
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              pull_number: context.payload.pull_request.number,
-              per_page: 100,
-            });
-            if (
-              !Number.isInteger(pullRequest.commits) ||
-              pullRequest.commits < 0 ||
-              commits.length !== pullRequest.commits
-            ) {
-              core.setFailed("PR commit enumeration is incomplete or malformed; fail closed because GitHub caps the pull-request commit list and an unscanned commit could carry closure authority.");
-              return;
-            }
-            const commitClosureAttempt = commits.some((item) => {
-              const message = item && item.commit && item.commit.message
-                ? item.commit.message
-                : "";
-              return classifyIssueAuthority(message).issueLinkMentions.length > 0;
-            });
-            if (commitClosureAttempt) {
-              core.setFailed("Closing keywords belong only in the authenticated PR-body authority contract; commit-message closing references are forbidden because GitHub can apply them outside the persisted closing set.");
-              return;
+            // stable-head-on-main:start
+            // GitHub applies commit-message closing keywords only on the default
+            // branch. A PR to stable whose head is already on main adds no commit
+            // that has not passed this scan on its way into main (#6847). Any
+            // other base, or an unreadable or negative ancestry answer, keeps it.
+            const stableHeadOnMain = async () => {
+              const head = pullRequest.head && pullRequest.head.sha;
+              if (!pullRequest.base || pullRequest.base.ref !== "stable"
+                  || typeof head !== "string" || !/^[0-9a-f]{40}$/.test(head)) {
+                return false;
+              }
+              try {
+                const { data: comparison } = await github.rest.repos.compareCommitsWithBasehead({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  basehead: `${head}...main`,
+                  per_page: 1,
+                });
+                return comparison.status === "ahead" || comparison.status === "identical";
+              } catch (error) {
+                return false;
+              }
+            };
+            // stable-head-on-main:end
+            if (!(await stableHeadOnMain())) {
+              const commits = await github.paginate(github.rest.pulls.listCommits, {
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                pull_number: context.payload.pull_request.number,
+                per_page: 100,
+              });
+              if (
+                !Number.isInteger(pullRequest.commits) ||
+                pullRequest.commits < 0 ||
+                commits.length !== pullRequest.commits
+              ) {
+                core.setFailed("PR commit enumeration is incomplete or malformed; fail closed because GitHub caps the pull-request commit list and an unscanned commit could carry closure authority.");
+                return;
+              }
+              const commitClosureAttempt = commits.some((item) => {
+                const message = item && item.commit && item.commit.message
+                  ? item.commit.message
+                  : "";
+                return classifyIssueAuthority(message).issueLinkMentions.length > 0;
+              });
+              if (commitClosureAttempt) {
+                core.setFailed("Closing keywords belong only in the authenticated PR-body authority contract; commit-message closing references are forbidden because GitHub can apply them outside the persisted closing set.");
+                return;
+              }
             }
             const builderOpsRouting = resolveBuilderOpsRouting(body, hasIssueAuthority);
             if (!builderOpsRouting.satisfied) {
