@@ -5,8 +5,8 @@ Owner: Product / human-function SoT
 Temporal class: strategic
 Review cadence: event-driven
 Source of truth: mixed
-Last reviewed: 2026-09-27
-Last verified against: docs/PROJECT_KERNEL.md, docs/ARCHITECTURE.md, docs/STATUS.md, docs/OPERATIONS.md, docs/GLOSSARY.md, docs/adr/ADR-0044-research08-d1-conforms-to-acknowledged-sos.md, docs/adr/ADR-0050-cross-repo-governance-and-bifrost-client-repo.md, docs/adr/ADR-0051-episode-as-ontological-primitive.md, docs/adr/ADR-0054-episode-resolution-engine-is-a-mimer-organ.md, docs/HEIMDAL/CAPABILITY_CHARTER.md, docs/BIFROST/APP_TOPOLOGY_AND_PLATFORMS.md, docs/DECISION_RECEIPT_LOG/README.md, docs/KNOWLEDGE_ACQUISITION/README.md, docs/EPISODE_RESOLUTION_ENGINE/README.md, docs/CONTEXTUAL_RELEVANCE_ENGINE/README.md, docs/CONCEPTS/MOMENT_ARTIFACT_CONTRACT.md, docs/CONCEPTS/RELEVANCE_EVALUATOR_CONTRACT.md, docs/CONCEPTS/REACHOUT_AND_SCARCITY_GATE_CONTRACT.md, docs/plans/CONTEXTUAL_RELEVANCE_ENGINE.md, app/relevance/now_surface.py, tests/relevance/test_vault_native_moments.py, merged PRs #1948/#1977/#2092/#2097/#2098/#2133, docs/MEETING_CONTEXT_ASSISTANCE/README.md, docs/CONCEPTS/ARTIFACT_RETENTION_POLICY_CONTRACT.md, docs/HUMAN_FLOW_TO_RUNTIME_MAP.md, docs/plans/SCENARIO_ACCEPTANCE_MATRIX.md, and current repo baseline at 393ca4287 (2026-09-27)
+Last reviewed: 2026-12-19 (active note body update check only)
+Last verified against: tests/api/test_note_body_metadata.py (#6865, active note body update). Previous broader review covered docs/PROJECT_KERNEL.md, docs/ARCHITECTURE.md, docs/STATUS.md, docs/OPERATIONS.md, docs/GLOSSARY.md, docs/adr/ADR-0044-research08-d1-conforms-to-acknowledged-sos.md, docs/adr/ADR-0050-cross-repo-governance-and-bifrost-client-repo.md, docs/adr/ADR-0051-episode-as-ontological-primitive.md, docs/adr/ADR-0054-episode-resolution-engine-is-a-mimer-organ.md, docs/HEIMDAL/CAPABILITY_CHARTER.md, docs/BIFROST/APP_TOPOLOGY_AND_PLATFORMS.md, docs/DECISION_RECEIPT_LOG/README.md, docs/KNOWLEDGE_ACQUISITION/README.md, docs/EPISODE_RESOLUTION_ENGINE/README.md, docs/CONTEXTUAL_RELEVANCE_ENGINE/README.md, docs/CONCEPTS/MOMENT_ARTIFACT_CONTRACT.md, docs/CONCEPTS/RELEVANCE_EVALUATOR_CONTRACT.md, docs/CONCEPTS/REACHOUT_AND_SCARCITY_GATE_CONTRACT.md, docs/plans/CONTEXTUAL_RELEVANCE_ENGINE.md, app/relevance/now_surface.py, tests/relevance/test_vault_native_moments.py, merged PRs #1948/#1977/#2092/#2097/#2098/#2133, docs/MEETING_CONTEXT_ASSISTANCE/README.md, docs/CONCEPTS/ARTIFACT_RETENTION_POLICY_CONTRACT.md, docs/HUMAN_FLOW_TO_RUNTIME_MAP.md, docs/plans/SCENARIO_ACCEPTANCE_MATRIX.md, and current repo baseline at 393ca4287 (2026-09-27)
 
 
 # Human Flows — Yggdrasil
@@ -1423,7 +1423,9 @@ For Niflheim dev UAT, active-note body updates in Companion workspace must stay 
 - entering the active-note body update flow must be explicit and note-local
 - update attempts must be scoped to the active note path only
 - target paths must resolve to Markdown note files (`.md`) before any write occurs
-- successful updates must preserve frontmatter and UUID while changing body content
+- successful updates must preserve frontmatter, including UUID, trust and original line endings, byte for byte
+- if the editor cannot identify the metadata boundary safely or the replacement introduces frontmatter, the update must fail and leave the note unchanged
+- reopening or saving an unchanged note with CRLF or CR line endings must not report a conflict. An edit based on stale content must still fail
 - blocked updates must show a clear guard reason (for example WriteGuard or capability disabled)
 - failed updates must show a clear failure state distinct from blocked
 - blocked/failed update attempts must preserve loaded workspace context so the note and status surfaces remain visible
