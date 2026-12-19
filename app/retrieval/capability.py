@@ -180,7 +180,10 @@ def index_readiness(
 ) -> RetrievalIndexReadiness:
     """Read scoped index readiness through the durable index owner port."""
 
-    from app.stores import get_vector_index
+    # Keep the deprecated ``app.stores`` package behind the existing index/search
+    # facade. Retrieval owns the readiness contract; it does not become another
+    # direct caller of the transitional store package.
+    from app.search.service import get_vector_index
 
     binding_ids = tuple(active_context.binding_ids) if active_context is not None else None
     try:

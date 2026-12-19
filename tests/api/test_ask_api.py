@@ -1,10 +1,26 @@
 from fastapi.testclient import TestClient
 
 from app.api.app import app
+from app.retrieval.capability import RetrievalIndexReadiness
 from app.retrieval.hybrid import get_store
 
 
+def _keep_synthetic_cache(monkeypatch) -> None:
+    """Keep direct cache fixtures intact while exercising the ASK consumer."""
+
+    monkeypatch.setattr("app.api.app._warm_retrieval_cache", lambda: None)
+    monkeypatch.setattr(
+        "app.api.routes.ask.warm_retrieval_cache",
+        lambda: RetrievalIndexReadiness("ready", indexed_documents_for_context=2, indexed_documents_total=2),
+    )
+    monkeypatch.setattr("app.api.routes.ask._HYBRID_WARMED", False)
+
+
 def test_ask_endpoint_returns_sources(monkeypatch, mock_product_api_routes):
+    # This fixture seeds the cache-through with a synthetic corpus. Keep startup
+    # and route warm-up on the new Retrieval-owned boundary so the fixture is not
+    # replaced by an empty durable index before the request runs.
+    _keep_synthetic_cache(monkeypatch)
     monkeypatch.setattr("app.index.embeddings.embed_texts", lambda texts, **_kwargs: [[0.1, 0.1, 0.1] for _ in texts])
     monkeypatch.setattr("app.index.embeddings.embed_text", lambda text, **_kwargs: [0.1, 0.1, 0.1])
     monkeypatch.setattr("app.retrieval.hybrid.embed_text", lambda text, language=None: [0.1, 0.1, 0.1])
@@ -34,6 +50,7 @@ def test_ask_endpoint_returns_sources(monkeypatch, mock_product_api_routes):
 
 def test_ask_payload_without_zone_does_not_fail(monkeypatch, mock_product_api_routes):
     """Regression test: normal ingested artifacts without payload zone should not produce misleading behavior."""
+    _keep_synthetic_cache(monkeypatch)
     monkeypatch.setattr("app.index.embeddings.embed_texts", lambda texts, **_kwargs: [[0.1, 0.1, 0.1] for _ in texts])
     monkeypatch.setattr("app.index.embeddings.embed_text", lambda text, **_kwargs: [0.1, 0.1, 0.1])
     monkeypatch.setattr("app.retrieval.hybrid.embed_text", lambda text, language=None: [0.1, 0.1, 0.1])
