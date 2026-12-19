@@ -1351,6 +1351,17 @@ def test_orientation_runtime_change_selects_observability_coverage() -> None:
     assert "tests/api" in selection.targets
 
 
+def test_context_bundle_orientation_consumer_selects_retrieval_coverage() -> None:
+    """The ContextBundle role consumer must not fail closed as unowned code."""
+    selection = select_tests(["app/orientation/bundle_consumer.py"])
+
+    assert selection.full_suite is False
+    assert selection.subsystems == ("memory_retrieval",)
+    assert selection.unowned_paths == ()
+    assert "tests/orientation" in selection.targets
+    assert "tests/api/test_orientation_consumes_bundle.py" in selection.targets
+
+
 def test_worker_metrics_module_change_has_a_ci_owner() -> None:
     """The worker /metrics endpoint module is outbox_worker surface: its
     coverage lives in tests/workers/test_worker_metrics.py, so a change must

@@ -704,6 +704,10 @@ effort improved before adopting further changes.
   explicitly owned by `events_receipts`, while the derived orientation adapter
   (`app/orientation/runtime.py`) is owned by `observability`; these seams must not fail CI
   selection as unowned when their outbox-corruption behavior changes.
+- The ContextBundle orientation consumer (`app/orientation/bundle_consumer.py`) is an exact
+  `memory_retrieval` owner alongside the emitted-bundle route. It selects
+  `tests/orientation` and `tests/api/test_orientation_consumes_bundle.py`, so a public role-bucket
+  boundary change runs its route and projection proofs instead of failing closed as unowned.
 - The exact shared producer `app/objects/__init__.py` uses the same `store_ingest` selection: its
   canonical object-store facade writes through the store provider seam and emits ingest lifecycle
   events, and its selection includes the exact ObjectStore outbox-emission regression. The exact

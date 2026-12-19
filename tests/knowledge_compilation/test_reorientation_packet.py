@@ -58,7 +58,7 @@ def _included(
     *,
     path: str | None = None,
     reason: str = "return-to-work source",
-    source_role: str | None = "fact",
+    source_role: str | None = None,
     trust_state: str | None = "reviewed",
     review_state: str | None = "confirmed",
     retrieval_score: float | None = None,

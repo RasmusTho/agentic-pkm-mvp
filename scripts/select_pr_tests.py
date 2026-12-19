@@ -1001,6 +1001,11 @@ SUBSYSTEMS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
             # Emitted ContextBundles are the retrieval capability's process-local
             # addressability cache (MVR-05B4c5); its route proofs are in tests/api.
             "app/context_bundles/",
+            # Orientation consumes the emitted ContextBundle role contract. Keep
+            # this exact adapter on the retrieval/orientation acceptance surface
+            # instead of failing a source-anchored role-boundary change closed as
+            # unowned runtime code.
+            "app/orientation/bundle_consumer.py",
             "app/index/",
             # Index rebuild is the memory-retrieval CLI producer for the
             # canonical vector rows exercised by the index suites.
@@ -1032,6 +1037,8 @@ SUBSYSTEMS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
             "tests/context_bundles",
             "tests/api/test_context_bundle_route.py",
             "tests/api/test_mvr05b4c_emitted_bundle_binding.py",
+            "tests/api/test_orientation_consumes_bundle.py",
+            "tests/orientation",
             "tests/index",
             "tests/indexer",
             "tests/search",

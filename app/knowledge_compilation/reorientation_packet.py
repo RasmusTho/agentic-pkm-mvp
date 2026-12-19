@@ -103,17 +103,14 @@ def _summary(
     *,
     fact_count: int,
     inference_count: int,
-    retrieval_candidate_count: int,
     candidate_count: int,
-    unclassified_count: int,
     excluded_count: int,
     stale: bool,
     max_summary_chars: int,
 ) -> str:
     text = (
         f"bundle={bundle.id}; facts={fact_count}; inferences={inference_count}; "
-        f"retrieval_candidates={retrieval_candidate_count}; candidate_refs={candidate_count}; "
-        f"unclassified={unclassified_count}; exclusions={excluded_count}; stale={stale}"
+        f"candidate_refs={candidate_count}; exclusions={excluded_count}; stale={stale}"
     )
     return _bounded(text, max_summary_chars)
 
@@ -156,9 +153,7 @@ def assemble_reorientation_packet_from_bundle(
             bundle,
             fact_count=len(frame.facts),
             inference_count=len(frame.inferences),
-            retrieval_candidate_count=len(frame.retrieval_candidates),
             candidate_count=len(frame.candidate_actions),
-            unclassified_count=len(frame.unclassified),
             excluded_count=len(frame.exclusions),
             stale=frame.stale,
             max_summary_chars=max_summary_chars,
