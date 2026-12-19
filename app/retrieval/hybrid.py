@@ -853,14 +853,24 @@ def scoped_artifact_lookup(
                 for result in results
                 if not owned_refs.intersection(
                     identity
-                    for identity in (result.get("id"), result.get("doc_id"), result.get("source_ref"))
+                    for identity in (
+                        result.get("id"),
+                        result.get("doc_id"),
+                        result.get("source_ref"),
+                        (result.get("payload") or {}).get("provenance_ref"),
+                    )
                     if isinstance(identity, str)
                 )
             ]
         resolved_refs = {
             identity
             for result in results
-            for identity in (result.get("id"), result.get("doc_id"), result.get("source_ref"))
+            for identity in (
+                result.get("id"),
+                result.get("doc_id"),
+                result.get("source_ref"),
+                (result.get("payload") or {}).get("provenance_ref"),
+            )
             if isinstance(identity, str)
         }
         for record in evidence_reader.read(artifact_ids):

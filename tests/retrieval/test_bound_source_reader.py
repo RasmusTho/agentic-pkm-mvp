@@ -58,6 +58,16 @@ def test_bound_evidence_reader_contract(monkeypatch) -> None:
     monkeypatch.setattr(hybrid, "_revalidate_cache_generation", lambda: None)
     row = _published_row()
     ref, reader = _reader_for(monkeypatch, row, episode_id="episode-a")
+    hybrid._STORE.add_document(
+        doc_id="indexed-projection",
+        text="indexed projection",
+        source_ref="indexed-source",
+        payload={
+            "domain": "work",
+            "vault_binding_id": "binding-a",
+            "provenance_ref": ref,
+        },
+    )
 
     valid = retrieve(RetrievalRequest(
         query="episode-a", scope="work", artifact_ids=(ref,),
