@@ -188,7 +188,9 @@ def _binding(evidence: dict[str, Any], *, phase: str, api: Api,
         if not green(api, archive, candidate, run.get("created_at", ""), channel=channel):
             raise PromotionRefused("current_candidate_green_evidence_required")
     _protection(api)
-    comparison = api("GET", f"repos/{REPOSITORY}/compare/{baseline}...{candidate.sha}")
+    # One commit per page: an unpaged compare over a long stable gap exceeds the
+    # GitHub read cap; `status` alone decides ancestry.
+    comparison = api("GET", f"repos/{REPOSITORY}/compare/{baseline}...{candidate.sha}?per_page=1")
     if not isinstance(comparison, dict) or comparison.get("status") not in {"ahead", "identical"}:
         raise PromotionRefused("stable_ancestry_reconciliation_required")
     stable = _ref(api, "stable")
@@ -299,7 +301,7 @@ def _authorize_promotion(plan: Path, *, phase: str, source_repo: Path,
     receipt, registry, context, report = _functional_inputs(plan, evidence, binding)
     accepted = prepare_prod_activation(
         receipt, registry, context, check_report=report,
-        source_repo=source_repo, now=now or datetime.now(timezone.utc),
+        source_repo=source_repo, now=now or datetime.now(timezone.utc).replace(microsecond=0),
         promotion_plan=plan if phase == "deploy" else None,
     )
     # Functional verification can take time. Refuse a changed frontier before the caller acts.
