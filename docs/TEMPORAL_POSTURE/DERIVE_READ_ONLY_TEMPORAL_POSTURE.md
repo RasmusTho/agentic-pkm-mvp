@@ -11,6 +11,8 @@ can_parallelize_with: []
 
 # Derive Read-Only Temporal Posture
 
+Removed on 2026-12-19 by #6859: the code, config and tests named below were deleted because nothing in production called them. The `Verify:` targets below are historical.
+
 State: Implemented. Delivered by issue #3549 on 2026-07-13.
 
 ## Purpose

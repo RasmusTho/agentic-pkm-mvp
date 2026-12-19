@@ -1,4 +1,4 @@
-State: Implemented. Delivered by issue #3549 on 2026-07-13.
+State: Removed. Delivered by issue #3549 on 2026-07-13; deleted by #6859 on 2026-12-19 because nothing called it.
 Doc role: Feature specification
 Authority: Defines a narrow read-only temporal-posture experiment. Subordinate to `docs/CONCEPTS/TEMPORAL_VALIDITY_AND_STALENESS_CONTRACT.md` for semantic boundaries.
 Owner: Product / cognitive support
@@ -17,11 +17,13 @@ View/cache freshness and source-vs-index drift already exist, but they are not f
 
 | Task | Purpose | Status |
 | --- | --- | --- |
-| [DERIVE_READ_ONLY_TEMPORAL_POSTURE.md](DERIVE_READ_ONLY_TEMPORAL_POSTURE.md) | Implement and evaluate a narrow, policy-driven overlay with no content or retrieval mutation. | Delivered by #3549 |
+| [DERIVE_READ_ONLY_TEMPORAL_POSTURE.md](DERIVE_READ_ONLY_TEMPORAL_POSTURE.md) | Implement and evaluate a narrow, policy-driven overlay with no content or retrieval mutation. | Delivered by #3549; removed by #6859 |
 
-The shipped slice is `app/temporal/posture.py` with the repo-governed
-`config/temporal_posture.v1.json` allowlist. It recomputes presentation metadata at read time and
-returns a content-free fixed-clock corpus receipt; it stores no per-artifact posture.
+The delivered slice was `app/temporal/posture.py` with the repo-governed
+`config/temporal_posture.v1.json` allowlist. It recomputed presentation metadata at read time and
+returned a content-free fixed-clock corpus receipt, and it stored no per-artifact posture. Nothing in
+production ever called it, so #6859 deleted the module, its config and its tests on 2026-12-19. The
+rest of this document records the experiment's design; it describes no shipped behavior.
 
 ## Interaction safety
 

@@ -49,12 +49,6 @@
       "status": "canonical",
       "owner": "MEM"
     },
-    "capture": {
-      "layer": "execution",
-      "status": "deprecated",
-      "owner": "SIP",
-      "note": "No production importer (2026-12-18); remove."
-    },
     "chat": {
       "layer": "interaction",
       "status": "support",
@@ -179,12 +173,6 @@
       "owner": "WSP",
       "note": "Instance registry, ownership ledger and vault bindings."
     },
-    "io": {
-      "layer": "foundation",
-      "status": "deprecated",
-      "owner": "EBF",
-      "note": "Empty package (2026-12-18); remove."
-    },
     "jobs": {
       "layer": "execution",
       "status": "support",
@@ -209,12 +197,6 @@
       "layer": "cognition",
       "status": "canonical",
       "owner": "MEM"
-    },
-    "langgraph": {
-      "layer": "execution",
-      "status": "deprecated",
-      "owner": "CAO",
-      "note": "No production importer (2026-12-18); remove."
     },
     "llm": {
       "layer": "foundation",
@@ -324,12 +306,6 @@
       "status": "canonical",
       "owner": "GOV"
     },
-    "proxmox": {
-      "layer": "execution",
-      "status": "deprecated",
-      "owner": "platform-ops",
-      "note": "No production importer (2026-12-18); remove."
-    },
     "quality": {
       "layer": "governance",
       "status": "support",
@@ -386,18 +362,6 @@
       "status": "support",
       "owner": "EXE"
     },
-    "schemas": {
-      "layer": "foundation",
-      "status": "deprecated",
-      "owner": "CES",
-      "note": "No production importer (2026-12-18); remove."
-    },
-    "scripts": {
-      "layer": "foundation",
-      "status": "deprecated",
-      "owner": "platform-ops",
-      "note": "Empty package (2026-12-18); remove."
-    },
     "search": {
       "layer": "cognition",
       "status": "canonical",
@@ -448,12 +412,6 @@
       "owner": "SFC",
       "note": "Reserved seam for multi-device sync."
     },
-    "temporal": {
-      "layer": "cognition",
-      "status": "deprecated",
-      "owner": "RCA",
-      "note": "No production importer (2026-12-18); remove."
-    },
     "testing": {
       "layer": "foundation",
       "status": "support",
@@ -493,12 +451,6 @@
       "layer": "execution",
       "status": "canonical",
       "owner": "EXE"
-    },
-    "writeback": {
-      "layer": "execution",
-      "status": "deprecated",
-      "owner": "HKA",
-      "note": "No production importer (2026-12-18); remove."
     }
   },
   "baseline": [
@@ -854,18 +806,6 @@
       "rule": "execution-forward-only",
       "importer": "app.workers.outbox_worker",
       "imported": "app.episode_debrief.synthesis",
-      "tracking": "#6846"
-    },
-    {
-      "rule": "execution-forward-only",
-      "importer": "app.writeback.bundle_proposal",
-      "imported": "app.context_bundles.schema",
-      "tracking": "#6846"
-    },
-    {
-      "rule": "execution-forward-only",
-      "importer": "app.writeback.production_proposal",
-      "imported": "app.context_bundles.schema",
       "tracking": "#6846"
     },
     {

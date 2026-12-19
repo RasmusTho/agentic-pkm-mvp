@@ -36,7 +36,6 @@ must agree with this table (`tests/architecture/test_code_inventory.py`).
 | `app/briefing` | execution | `canonical` | CAO |  |
 | `app/builderops` | governance | `canonical` | builder-system | Builder System, not Product runtime. |
 | `app/calibration` | cognition | `canonical` | MEM |  |
-| `app/capture` | execution | `deprecated` | SIP | No production importer (2026-12-18); remove. |
 | `app/chat` | interaction | `support` | HIX |  |
 | `app/cli` | interaction | `canonical` | HIX |  |
 | `app/components` | foundation | `support` | CAO | Tool providers (LLM fabric, embeddings, rerankers, settings loaders) importable by all layers. |
@@ -61,13 +60,11 @@ must agree with this table (`tests/architecture/test_code_inventory.py`).
 | `app/indexer` | execution | `canonical` | DRI |  |
 | `app/ingest` | execution | `canonical` | SIP |  |
 | `app/instance` | memory | `canonical` | WSP | Instance registry, ownership ledger and vault bindings. |
-| `app/io` | foundation | `deprecated` | EBF | Empty package (2026-12-18); remove. |
 | `app/jobs` | execution | `support` | EXE |  |
 | `app/journaling` | execution | `canonical` | CAO |  |
 | `app/knowledge` | memory | `support` | HKA |  |
 | `app/knowledge_acquisition` | execution | `support` | SIP |  |
 | `app/knowledge_compilation` | cognition | `canonical` | MEM |  |
-| `app/langgraph` | execution | `deprecated` | CAO | No production importer (2026-12-18); remove. |
 | `app/llm` | foundation | `support` | EBF |  |
 | `app/mcp` | foundation | `support` | EBF |  |
 | `app/media` | execution | `support` | SIP |  |
@@ -89,7 +86,6 @@ must agree with this table (`tests/architecture/test_code_inventory.py`).
 | `app/ports` | foundation | `support` | CES |  |
 | `app/promotion` | governance | `support` | GOV |  |
 | `app/proposals` | governance | `canonical` | GOV |  |
-| `app/proxmox` | execution | `deprecated` | platform-ops | No production importer (2026-12-18); remove. |
 | `app/quality` | governance | `support` | OEF |  |
 | `app/reasoning` | cognition | `support` | CAO |  |
 | `app/rebuildability` | governance | `canonical` | DRI |  |
@@ -101,8 +97,6 @@ must agree with this table (`tests/architecture/test_code_inventory.py`).
 | `app/retention` | governance | `canonical` | GOV |  |
 | `app/retrieval` | cognition | `canonical` | RCA |  |
 | `app/runtime` | execution | `support` | EXE |  |
-| `app/schemas` | foundation | `deprecated` | CES | No production importer (2026-12-18); remove. |
-| `app/scripts` | foundation | `deprecated` | platform-ops | Empty package (2026-12-18); remove. |
 | `app/search` | cognition | `canonical` | RCA |  |
 | `app/services` | execution | `support` | EXE | Mixed: grab-bag whose modules duplicate other packages; split candidate. |
 | `app/settings` | foundation | `canonical` | GOV |  |
@@ -112,7 +106,6 @@ must agree with this table (`tests/architecture/test_code_inventory.py`).
 | `app/store` | memory | `deprecated` | PDM | Superseded by app/objects and app/stores; remaining shims only. |
 | `app/stores` | memory | `deprecated` | PDM | Transitional store layer; migrate callers to service + outbox boundaries. |
 | `app/sync` | execution | `planned` | SFC | Reserved seam for multi-device sync. |
-| `app/temporal` | cognition | `deprecated` | RCA | No production importer (2026-12-18); remove. |
 | `app/testing` | foundation | `support` | CES |  |
 | `app/text` | foundation | `support` | CES |  |
 | `app/tts` | execution | `support` | HIX |  |
@@ -121,7 +114,6 @@ must agree with this table (`tests/architecture/test_code_inventory.py`).
 | `app/watcher` | execution | `canonical` | EXE |  |
 | `app/web` | interaction | `support` | HIX |  |
 | `app/workers` | execution | `canonical` | EXE |  |
-| `app/writeback` | execution | `deprecated` | HKA | No production importer (2026-12-18); remove. |
 <!-- package-registry:end -->
 
 ## Canonical Runtime Paths
@@ -156,14 +148,8 @@ These packages are retained for compatibility or historical reference. **Do not 
 | --- | --- |
 | `app/store` | Superseded by `app/stores` and bounded service/outbox patterns. No new callers. |
 | `app/stores` | Transitional store layer. Migrate callers toward service + outbox boundaries. No new extensions. |
-| `app/langgraph` | No production importer (2026-12-18). Remove. |
-| `app/temporal` | No production importer (2026-12-18). Remove. |
-| `app/writeback` | No production importer (2026-12-18). Remove. |
-| `app/capture` | No production importer (2026-12-18). Remove. |
-| `app/schemas` | No production importer (2026-12-18). Remove. |
-| `app/proxmox` | No production importer (2026-12-18). Remove. |
-| `app/io` | Empty package (2026-12-18). Remove. |
-| `app/scripts` | Empty package (2026-12-18). Remove. |
+
+Removed on 2026-12-19 by #6859 because nothing imported them: `langgraph`, `temporal`, `writeback`, `capture`, `schemas`, `io`, `scripts`, `proxmox` (formerly under `app/`).
 
 ## Planned Packages
 
