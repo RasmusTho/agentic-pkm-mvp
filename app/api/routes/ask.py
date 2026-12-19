@@ -319,11 +319,17 @@ def _run_ask(
     retrieval_tuning=None,
     llm_routing=None,
 ) -> AskResponse:
-    if not _HYBRID_WARMED:
-        _ensure_retrieval_ready()
     start = time.perf_counter()
     ask_settings = ask_settings or get_ask_settings()
     trace_id = getattr(request.state, "trace_id", None) or request.headers.get("x-trace-id") or new_trace_id()
+    if not _HYBRID_WARMED:
+        readiness = _ensure_retrieval_ready()
+        if readiness.state == "unavailable":
+            record_ask_error()
+            raise HTTPException(
+                status_code=503,
+                detail={"error": "index_unavailable", "trace_id": trace_id},
+            )
     try:
         graph_kwargs = {
             "ask_settings": ask_settings,
@@ -468,8 +474,21 @@ async def ask_voice(
                 ) from exc
 
         try:
+            readiness = None
             if not _HYBRID_WARMED:
-                _ensure_hybrid_store_loaded()
+                readiness = _ensure_retrieval_ready()
+            if readiness is not None and readiness.state == "unavailable":
+                return JSONResponse(
+                    status_code=503,
+                    content={
+                        "error": "index_unavailable",
+                        "message": "Grounded ASK is temporarily unavailable.",
+                        "transcript": transcript,
+                        "detected_language": detected_language,
+                        "session_id": session_id,
+                        "trace_id": trace_id,
+                    },
+                )
             state = run_ask_graph(
                 question,
                 trace_id=trace_id,

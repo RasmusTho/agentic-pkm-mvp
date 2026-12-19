@@ -74,7 +74,8 @@ the active binding set. Those counts come from the `VectorIndex` owner port, and
 as `warm_retrieval_cache()`; interaction and operations consumers do not inspect the local
 `MemoryHybridStore` or call its `all()` method. An empty scoped index is therefore a successful
 empty retrieval, while unavailable, partial, stale, and foreign-scope states remain explicit
-degradations.
+degradations. If warm-up is unavailable, the ASK HTTP and voice consumers return
+`index_unavailable` rather than converting the outage into an empty answer.
 
 Legacy compatibility adapter (#5707): `app/search/service.py:hybrid_search(query_text,
 query_vector, *, k)` and its `search_hybrid` alias (both exported from `app.search`) are adapters

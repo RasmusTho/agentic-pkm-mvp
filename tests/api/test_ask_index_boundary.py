@@ -39,3 +39,25 @@ def test_ask_uses_retrieval_readiness(monkeypatch) -> None:
         assert response.json()["sources"] == []
     finally:
         ask_module._HYBRID_WARMED = False
+
+
+def test_ask_reports_retrieval_unavailable(monkeypatch) -> None:
+    """A warm-up outage is not allowed to masquerade as an empty successful answer."""
+
+    monkeypatch.setattr("app.api.app._warm_retrieval_cache", lambda: None)
+    monkeypatch.setattr(
+        ask_module,
+        "warm_retrieval_cache",
+        lambda: RetrievalIndexReadiness("unavailable", reason="index owner unavailable"),
+    )
+    monkeypatch.setattr(
+        ask_module,
+        "run_ask_graph",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("ASK graph ran while unavailable")),
+    )
+    ask_module._HYBRID_WARMED = False
+
+    response = TestClient(app).post("/api/ask", json={"question": "backend outage"})
+
+    assert response.status_code == 503
+    assert response.json()["detail"]["error"] == "index_unavailable"

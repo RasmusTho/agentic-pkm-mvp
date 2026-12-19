@@ -206,10 +206,14 @@ def index_readiness(
         state = "empty"
     else:
         state = "ready"
+    # A bound consumer may learn only its own count. Keep the unscoped total as
+    # an internal readiness signal for wrong-scope classification, never as a
+    # cross-vault projection in the returned contract.
+    visible_total = scoped if active_context is not None else total
     return RetrievalIndexReadiness(
         state,
         indexed_documents_for_context=scoped,
-        indexed_documents_total=total,
+        indexed_documents_total=visible_total,
     )
 
 
@@ -236,6 +240,11 @@ def _readiness_from_scoped(
     )
     total = int(getattr(scoped, "indexed_documents_total", 0) or 0)
     scoped_count = int(getattr(scoped, "indexed_documents_for_context", 0) or 0)
+    has_bound_scope = (
+        request.active_context is not None
+        or request.artifact_binding_ids is not None
+        or bool(getattr(scoped, "active_scope", None))
+    )
     if freshness_state == "partial":
         state: IndexReadinessState = "partial"
     elif freshness_state == "stale":
@@ -248,10 +257,13 @@ def _readiness_from_scoped(
         state = "empty"
     else:
         state = "ready"
+    # ``total`` is useful above to distinguish foreign-context material from a
+    # genuinely empty index, but it must not cross a bound read boundary.
+    visible_total = scoped_count if has_bound_scope else total
     return RetrievalIndexReadiness(
         state,
         indexed_documents_for_context=scoped_count,
-        indexed_documents_total=total,
+        indexed_documents_total=visible_total,
     )
 
 

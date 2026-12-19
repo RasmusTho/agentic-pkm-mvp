@@ -352,7 +352,7 @@ def test_search_backend_substitution(bound, monkeypatch) -> None:
         (RetrievalIndexReadiness("empty"), OperationStatus.SUCCEEDED, "succeeded", 0),
         (RetrievalIndexReadiness("partial", 1, 2), OperationStatus.DEGRADED_READ, "partial", 1),
         (RetrievalIndexReadiness("stale", 2, 2), OperationStatus.DEGRADED_READ, "stale_index", 2),
-        (RetrievalIndexReadiness("wrong_scope", 0, 2), OperationStatus.DEGRADED_READ, "wrong_scope", 0),
+        (RetrievalIndexReadiness("wrong_scope", 0, 0), OperationStatus.DEGRADED_READ, "wrong_scope", 0),
     )
     for readiness, expected_status, expected_state, expected_count in cases:
         monkeypatch.setattr(
