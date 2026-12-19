@@ -7,7 +7,6 @@ from app.retrieval.hybrid import (
     ScopeDenial,
     _clamp_in_context,
     _intrinsic_evidence_role,
-    get_store,
     scoped_hybrid_search,
     scoped_artifact_lookup,
 )
@@ -16,6 +15,35 @@ from app.vault.active_context_v1 import ActiveContextSetV1
 from app.settings.models import RetrievalTuning
 
 ViewFreshnessState = Literal["fresh", "stale", "partial", "unknown"]
+IndexReadinessState = Literal["ready", "empty", "unavailable", "partial", "stale", "wrong_scope"]
+
+
+@dataclass(frozen=True)
+class RetrievalIndexReadiness:
+    """Typed readiness reported by the retrieval owner.
+
+    Counts are always binding-scoped when an active context is supplied.  A
+    consumer can therefore distinguish a legitimate empty result from an
+    unavailable, partial, stale, or foreign-context index without touching the
+    local cache-through implementation.
+    """
+
+    state: IndexReadinessState
+    indexed_documents_for_context: int = 0
+    indexed_documents_total: int = 0
+    reason: str | None = None
+    source: str = "retrieval.durable_index"
+
+    def to_dict(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "state": self.state,
+            "indexed_documents_for_context": self.indexed_documents_for_context,
+            "indexed_documents_total": self.indexed_documents_total,
+            "source": self.source,
+        }
+        if self.reason:
+            payload["reason"] = self.reason
+        return payload
 
 
 @dataclass(frozen=True)
@@ -144,6 +172,99 @@ class RetrievalResponse:
     # excluded. Carried alongside hits so consumers (the ASK envelope seam) can surface them —
     # denials are scope-level, not per-hit, so downstream hit truncation must never drop them.
     denials: tuple[ScopeDenial, ...] = ()
+    index_readiness: RetrievalIndexReadiness | None = None
+
+
+def index_readiness(
+    *, active_context: ActiveContextSetV1 | None = None
+) -> RetrievalIndexReadiness:
+    """Read scoped index readiness through the durable index owner port."""
+
+    # Keep the deprecated ``app.stores`` package behind the existing index/search
+    # facade. Retrieval owns the readiness contract; it does not become another
+    # direct caller of the transitional store package.
+    from app.search.service import get_vector_index
+
+    binding_ids = tuple(active_context.binding_ids) if active_context is not None else None
+    try:
+        index = get_vector_index()
+        total = index.count_vectors_for_bindings()
+        scoped = (
+            index.count_vectors_for_bindings(binding_ids)
+            if active_context is not None
+            else total
+        )
+    except Exception as exc:
+        return RetrievalIndexReadiness(
+            "unavailable",
+            reason=f"index owner unavailable: {type(exc).__name__}",
+        )
+
+    if active_context is not None and total > 0 and scoped == 0:
+        state: IndexReadinessState = "wrong_scope"
+    elif scoped == 0:
+        state = "empty"
+    else:
+        state = "ready"
+    # A bound consumer may learn only its own count. Keep the unscoped total as
+    # an internal readiness signal for wrong-scope classification, never as a
+    # cross-vault projection in the returned contract.
+    visible_total = scoped if active_context is not None else total
+    return RetrievalIndexReadiness(
+        state,
+        indexed_documents_for_context=scoped,
+        indexed_documents_total=visible_total,
+    )
+
+
+def warm_retrieval_cache() -> RetrievalIndexReadiness:
+    """Warm retrieval through its owner and return the resulting readiness."""
+
+    from app.retrieval.hybrid import rebuild_from_durable_index
+
+    try:
+        rebuild_from_durable_index()
+    except Exception as exc:
+        return RetrievalIndexReadiness(
+            "unavailable",
+            reason=f"retrieval warm-up failed: {type(exc).__name__}",
+        )
+    return index_readiness()
+
+
+def _readiness_from_scoped(
+    request: RetrievalRequest, scoped: Any
+) -> RetrievalIndexReadiness:
+    freshness_state = (
+        request.view_freshness.state if request.view_freshness is not None else "unknown"
+    )
+    total = int(getattr(scoped, "indexed_documents_total", 0) or 0)
+    scoped_count = int(getattr(scoped, "indexed_documents_for_context", 0) or 0)
+    has_bound_scope = (
+        request.active_context is not None
+        or request.artifact_binding_ids is not None
+        or bool(getattr(scoped, "active_scope", None))
+    )
+    if freshness_state == "partial":
+        state: IndexReadinessState = "partial"
+    elif freshness_state == "stale":
+        state = "stale"
+    elif total > 0 and scoped_count == 0 and (
+        request.active_context is not None or getattr(scoped, "active_scope", None)
+    ):
+        state = "wrong_scope"
+    elif scoped_count == 0 and total == 0:
+        state = "empty"
+    else:
+        state = "ready"
+    # ``total`` is useful above to distinguish foreign-context material from a
+    # genuinely empty index, but it must not cross a bound read boundary.
+    visible_total = scoped_count if has_bound_scope else total
+    return RetrievalIndexReadiness(
+        state,
+        indexed_documents_for_context=scoped_count,
+        indexed_documents_total=visible_total,
+    )
 
 
 def _artifact_scope_of(payload: dict[str, Any]) -> str:
@@ -257,6 +378,7 @@ def retrieve(request: RetrievalRequest) -> RetrievalResponse:
             ),
             tuning=request.retrieval_tuning,
         )
+    readiness = _readiness_from_scoped(request, scoped)
     raw_hits = scoped.results
     diagnostics: dict[str, Any] = {
         "query": request.query,
@@ -285,6 +407,7 @@ def retrieve(request: RetrievalRequest) -> RetrievalResponse:
                 "scope": request.scope,
                 "domain": request.domain,
             },
+            "index_readiness": readiness.to_dict(),
         },
         "temporal_validity": {
             "state": view_freshness_state,
@@ -328,14 +451,10 @@ def retrieve(request: RetrievalRequest) -> RetrievalResponse:
             for binding in request.active_context.source_bindings
         }
         admitted: list[dict[str, Any]] = []
-        rejected = 0
-        # Count the complete candidate set, not only the already-ranked result
-        # window. Binding eligibility itself runs in hybrid.py before scoring
-        # and top-k; this count is observability only.
-        for document in get_store().all():
-            binding_id = (document.payload or {}).get("vault_binding_id")
-            if not isinstance(binding_id, str) or binding_id not in allowed_bindings:
-                rejected += 1
+        # Binding eligibility runs in hybrid.py before scoring and top-k. The
+        # retrieval owner carries the scoped count and rejection count forward;
+        # consumers never inspect the cache-through row list.
+        rejected = int(getattr(scoped, "rejected_unbound_hits", 0) or 0)
         for raw in raw_hits:
             payload = dict(raw.get("payload") or {})
             binding_id = payload.get("vault_binding_id")
@@ -360,6 +479,7 @@ def retrieve(request: RetrievalRequest) -> RetrievalResponse:
         metadata=metadata,
         diagnostics=diagnostics,
         denials=tuple(scoped.denials),
+        index_readiness=readiness,
     )
 
 
@@ -367,8 +487,12 @@ __all__ = [
     "RetrievalHit",
     "RetrievalRequest",
     "RetrievalResponse",
+    "RetrievalIndexReadiness",
+    "IndexReadinessState",
     "RetrievalSignalPayload",
     "RetrievalViewFreshness",
     "ViewFreshnessState",
+    "index_readiness",
     "retrieve",
+    "warm_retrieval_cache",
 ]

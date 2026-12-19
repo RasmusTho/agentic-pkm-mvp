@@ -147,6 +147,12 @@ def test_ask_request_scope_excludes_out_of_scope_material(
     monkeypatch.setattr(
         ask_graph, "llm_answer", lambda question, context, ask_settings: ("In scope.", {"provider": "mock"})
     )
+    # The fixture seeds the in-process cache directly. Keep the application
+    # startup boundary from replacing that synthetic corpus with the empty
+    # durable index; readiness/warm-up is covered by its dedicated boundary
+    # tests, while this test exercises request-scope admission.
+    monkeypatch.setattr("app.api.app._warm_retrieval_cache", lambda: None)
+    monkeypatch.setattr("app.api.routes.ask._HYBRID_WARMED", True)
 
     client = TestClient(app)
     response = client.post(
@@ -182,6 +188,10 @@ def test_ambient_env_scope_remains_process_default(monkeypatch) -> None:
     monkeypatch.setattr(
         ask_graph, "llm_answer", lambda question, context, ask_settings: ("In scope.", {"provider": "mock"})
     )
+    # Keep the synthetic cache seeded above while exercising the ambient-scope
+    # compatibility path; warm-up itself is covered by the Retrieval boundary.
+    monkeypatch.setattr("app.api.app._warm_retrieval_cache", lambda: None)
+    monkeypatch.setattr("app.api.routes.ask._HYBRID_WARMED", True)
 
     client = TestClient(app)
     response = client.post("/api/ask", json={"question": "stateful workflow engine"})
@@ -286,6 +296,9 @@ def test_request_scope_overrides_ambient_env_scope(monkeypatch) -> None:
     monkeypatch.setattr(
         ask_graph, "llm_answer", lambda question, context, ask_settings: ("Bound.", {"provider": "mock"})
     )
+    # Preserve the synthetic cache while this test checks scope precedence.
+    monkeypatch.setattr("app.api.app._warm_retrieval_cache", lambda: None)
+    monkeypatch.setattr("app.api.routes.ask._HYBRID_WARMED", True)
 
     client = TestClient(app)
     response = client.post(

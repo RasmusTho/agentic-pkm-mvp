@@ -98,6 +98,9 @@ class ScopedRetrieval:
     denials: tuple[ScopeDenial, ...] = ()
     scope_policy_prefiltered: bool = True
     active_scope: str | None = None
+    indexed_documents_total: int = 0
+    indexed_documents_for_context: int = 0
+    rejected_unbound_hits: int = 0
 
 
 def _normalize_embedding(raw: Any) -> list[float] | None:
@@ -874,8 +877,23 @@ def scoped_artifact_lookup(
         results.extend(_bound_heimdal_results(heimdal_refs, scope=scope,
             episode_id=episode_id, binding_ids=allowed_binding_ids))
     return ScopedRetrieval(
-        results=results, denials=_denials_for_excluded(excluded, scope, set()),
-        scope_policy_prefiltered=True, active_scope=scope,
+        results=results,
+        denials=_denials_for_excluded(excluded, scope, set()),
+        scope_policy_prefiltered=True,
+        active_scope=scope,
+        indexed_documents_total=len(docs),
+        indexed_documents_for_context=len(eligible),
+        rejected_unbound_hits=(
+            sum(
+                1
+                for document in docs
+                if allowed_binding_ids is not None
+                and (
+                    not isinstance((document.payload or {}).get("vault_binding_id"), str)
+                    or (document.payload or {}).get("vault_binding_id") not in allowed_binding_ids
+                )
+            )
+        ),
     )
 
 
@@ -912,7 +930,12 @@ def scoped_hybrid_search(
     docs = _STORE.all()
     scope = (scope or "").strip() or _resolve_domain_scope()
     if not docs:
-        return ScopedRetrieval(results=[], denials=(), scope_policy_prefiltered=True, active_scope=scope)
+        return ScopedRetrieval(
+            results=[],
+            denials=(),
+            scope_policy_prefiltered=True,
+            active_scope=scope,
+        )
 
     # 1) PREFILTER before ranking — eligibility decides membership, not similarity.
     if allowed_binding_ids is None:
@@ -920,6 +943,15 @@ def scoped_hybrid_search(
         eligible_idx, excluded = _partition_by_scope(docs, scope)
     else:
         eligible_idx, excluded = _partition_by_scope(docs, scope, allowed_binding_ids)
+
+    rejected_unbound = 0
+    if allowed_binding_ids is not None:
+        rejected_unbound = sum(
+            1
+            for document in docs
+            if not isinstance((document.payload or {}).get("vault_binding_id"), str)
+            or (document.payload or {}).get("vault_binding_id") not in allowed_binding_ids
+        )
 
     # Content-free denials for relevant-but-excluded material (never a silent drop). The empty
     # eligible set is likewise no longer a silent early-exit.
@@ -944,6 +976,9 @@ def scoped_hybrid_search(
         denials=denials,
         scope_policy_prefiltered=True,
         active_scope=scope,
+        indexed_documents_total=len(docs),
+        indexed_documents_for_context=len(eligible_idx),
+        rejected_unbound_hits=rejected_unbound,
     )
 
 

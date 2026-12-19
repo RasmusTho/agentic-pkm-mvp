@@ -65,6 +65,8 @@ _STATUS_BY_STATE: Mapping[str, OperationStatus] = {
     "stale_context": OperationStatus.CONFLICTED,
     "identity_conflict": OperationStatus.CONFLICTED,
     "index_unavailable": OperationStatus.DEGRADED_READ,
+    "wrong_scope": OperationStatus.DEGRADED_READ,
+    "stale_index": OperationStatus.DEGRADED_READ,
     "artifact_inaccessible": OperationStatus.REJECTED,
     "artifact_not_found": OperationStatus.NOT_FOUND,
     "capability_unavailable": OperationStatus.NOT_SUPPORTED,
@@ -124,14 +126,13 @@ def read_capability_discovery() -> CapabilityDiscovery:
     )
 
 
-def search_read_owner(
-    request: OperationRequest,
-    context: ActiveContextSetV1,
-    roots: tuple[ContextBoundReadRoot, ...],
-    registry_store: VaultRegistryStore,
-) -> ReadResult:
-    """Canonical retrieval-capability owner for ``artifact.search``."""
-    return _search_owner(request, context, roots, registry_store)
+def search_read_owner(retrieve_fn: Callable[..., Any]) -> ReadOwner:
+    """Bind the retrieval capability at composition, not in operations."""
+
+    def owner(request, context, roots, registry_store):  # type: ignore[no-untyped-def]
+        return _search_owner(request, context, roots, registry_store, retrieve_fn)
+
+    return owner
 
 
 @dataclass(frozen=True)
@@ -311,10 +312,8 @@ def bounded_limit(request: OperationRequest, default: int, maximum: int) -> int 
     return value
 
 
-def _search_owner(request, context, roots, registry_store) -> ReadResult:  # type: ignore[no-untyped-def]
+def _search_owner(request, context, roots, registry_store, retrieve_fn) -> ReadResult:  # type: ignore[no-untyped-def]
     from app.instance.context_settings import IncompatibleBindingSettingsError, resolve_context_settings
-    from app.retrieval.capability import RetrievalRequest, retrieve
-    from app.retrieval.hybrid import get_store
 
     query = request.arguments.get("query")
     limit = bounded_limit(request, 10, 50)
@@ -325,31 +324,45 @@ def _search_owner(request, context, roots, registry_store) -> ReadResult:  # typ
     except IncompatibleBindingSettingsError:
         return ReadResult("context_unavailable", warning="incompatible_binding_settings")
     try:
-        response = retrieve(
-            RetrievalRequest(
-                query=query,
-                k=limit,
-                trace_id=request.request_id,
-                scope=context.scope,
-                active_context=context,
-                settings_bundle_digest=settings.cache_bundle_digest,
-                retrieval_tuning=settings.retrieval_tuning,
-            )
+        response = retrieve_fn(
+            query=query,
+            k=limit,
+            trace_id=request.request_id,
+            scope=context.scope,
+            active_context=context,
+            settings_bundle_digest=settings.cache_bundle_digest,
+            retrieval_tuning=settings.retrieval_tuning,
         )
-        indexed_total = len(get_store().all())
     except Exception:
         return ReadResult("index_unavailable", warning="retrieval index is unavailable")
     provenance = response.metadata.get("provenance", {})
-    rejected = provenance.get("active_context", {}).get("rejected_unbound_hits", 0)
+    index_meta = provenance.get("index_readiness", {})
+    readiness = getattr(response, "index_readiness", None)
+    readiness_state = getattr(readiness, "state", None) or index_meta.get("state") or "ready"
+    indexed_total = int(
+        getattr(readiness, "indexed_documents_total", index_meta.get("indexed_documents_total", 0))
+        or 0
+    )
+    indexed_for_context = int(
+        getattr(
+            readiness,
+            "indexed_documents_for_context",
+            index_meta.get("indexed_documents_for_context", 0),
+        )
+        or 0
+    )
     freshness = {
         **dict(response.metadata.get("temporal_validity", {})),
         "source": "retrieval.durable_index",
         "context_generation": context.generation,
-        "indexed_documents_for_context": max(indexed_total - int(rejected), 0),
+        "indexed_documents_for_context": indexed_for_context,
+        "indexed_documents_total": indexed_total,
+        "index_readiness": readiness_state,
     }
-    if freshness["indexed_documents_for_context"] == 0:
-        # An empty index for the selected bindings cannot answer "no matches".
-        return ReadResult("index_unavailable", (), freshness, "no indexed documents for the selected bindings")
+    if readiness_state == "unavailable":
+        return ReadResult("index_unavailable", (), freshness, "retrieval index is unavailable")
+    if readiness_state == "wrong_scope":
+        return ReadResult("wrong_scope", (), freshness, "no indexed documents for the selected bindings")
     items = tuple(
         read_item(
             hit.doc_id, _hit_locator(hit), context, hit.payload.get("vault_binding_id"),
@@ -360,6 +373,10 @@ def _search_owner(request, context, roots, registry_store) -> ReadResult:  # typ
         for hit in response.hits
         if hit.doc_id
     )
+    if readiness_state == "stale":
+        return ReadResult("stale_index", items, freshness, "retrieval index is stale")
+    if readiness_state == "partial":
+        return ReadResult("partial", items, freshness, "retrieval index is partial")
     return ReadResult("succeeded", items, freshness)
 
 
