@@ -74,7 +74,6 @@ from app.agent_memory.posture_projection import (
 from app.auth import api_key_header, require_loopback_or_api_key, resolve_auth_subject
 from app.settings.models import SCREEN_CONTROL_KEYS
 from app.text.helpers import (
-    body_contains_frontmatter as _body_contains_frontmatter,
     content_hash as _content_hash,
     extract_title as _extract_title,
     split_frontmatter as _split_frontmatter,
@@ -133,6 +132,7 @@ from app.events.panel import (
 )
 from app.health_contract import DEFAULT_CONTRACT
 from app.knowledge.errors import KnowledgeWriteConflict
+from app.knowledge.note_body import UnsafeBodyEdit, replace_note_body
 from app.knowledge.write_ops import read_note_text_with_version, write_note_from_absolute
 from app.journaling.day_context import assemble_day_context
 from app.observability.status_service import OrientationSignals, get_orientation_signals
@@ -5053,23 +5053,26 @@ def _rank_related_notes(
     return results[:limit]
 
 
-def _compose_note_with_preserved_frontmatter(*, original_content: str, new_body: str) -> str:
-    if _body_contains_frontmatter(new_body):
+def _workspace_content_hash(raw: str) -> str:
+    # Workspace reads and save responses use universal newlines. Keep the
+    # filesystem expected_version bound to the exact, unmodified byte snapshot.
+    return _content_hash(raw.replace("\r\n", "\n").replace("\r", "\n"))
+
+
+def _compose_note_with_preserved_frontmatter(
+    *, original_content: str, new_body: str, active_note: bool = False
+) -> str:
+    try:
+        return replace_note_body(original_content, new_body)
+    except UnsafeBodyEdit as exc:
+        if active_note:
+            raise HTTPException(
+                status_code=422,
+                detail={"error": "frontmatter_update_not_allowed", "state": "failure", "message": str(exc)},
+            ) from exc
         raise HTTPException(
-            status_code=422,
-            detail={
-                "error": "frontmatter_update_not_allowed",
-                "state": "failure",
-                "message": (
-                    "active-note body update only accepts body content; "
-                    "frontmatter changes require a governed flow"
-                ),
-            },
-        )
-    frontmatter_inner, _ = _split_frontmatter(original_content)
-    if frontmatter_inner is not None:
-        return f"---{frontmatter_inner}\n---\n{new_body}"
-    return new_body if new_body.endswith("\n") else f"{new_body}\n"
+            status_code=400, detail={"error": "frontmatter_in_body", "message": str(exc)}
+        ) from exc
 
 
 def _write_rewritten_note_or_409(
@@ -6387,8 +6390,12 @@ def update_companion_workspace_note_body(
         ) from exc
 
     original_content, expected_version = read_note_text_with_version(note_path)
-    content_hash_before = _content_hash(original_content)
-    if req.content_hash is not None and req.content_hash != content_hash_before:
+    content_hash_before = _workspace_content_hash(original_content)
+    if (
+        req.content_hash is not None
+        and req.content_hash != content_hash_before
+        and req.content_hash != _content_hash(original_content)
+    ):
         raise HTTPException(
             status_code=409,
             detail={
@@ -6402,6 +6409,7 @@ def update_companion_workspace_note_body(
     new_content = _compose_note_with_preserved_frontmatter(
         original_content=original_content,
         new_body=req.new_body,
+        active_note=True,
     )
     # Shared knowledge-write seam (#3450): the active-note path is REWRITTEN-
     # classified, so it requires an expected_version. We already read
@@ -6468,21 +6476,10 @@ def update_workspace_body(req: BodyUpdateRequest) -> BodyUpdateResponse | VaultS
             detail={"error": "note_not_found", "message": "No note exists for the requested note_path"},
         )
 
-    if _body_contains_frontmatter(req.new_body):
-        raise HTTPException(
-            status_code=400,
-            detail={
-                "error": "frontmatter_in_body",
-                "message": "new_body must not contain a frontmatter block; frontmatter is governed separately",
-            },
-        )
-
     current, expected_version = read_note_text_with_version(note_path)
-    frontmatter_block, _ = _split_frontmatter(current)
-    if frontmatter_block is not None:
-        new_content = f"---{frontmatter_block}\n---\n{req.new_body}"
-    else:
-        new_content = req.new_body if req.new_body.endswith("\n") else req.new_body + "\n"
+    new_content = _compose_note_with_preserved_frontmatter(
+        original_content=current, new_body=req.new_body
+    )
 
     # Shared knowledge-write seam (#3450): this path is REWRITTEN-classified,
     # so it requires an expected_version. ``current`` was just read above, so
@@ -6575,31 +6572,25 @@ def save_note_body(
             detail={"error": "note_not_found", "message": "No note exists for the requested note_path"},
         )
 
-    if _body_contains_frontmatter(req.new_body):
-        raise HTTPException(
-            status_code=400,
-            detail={
-                "error": "frontmatter_in_body",
-                "message": "new_body must not contain a frontmatter block; frontmatter is preserved automatically",
-            },
-        )
-
     current, expected_version = read_note_text_with_version(note_path)
-    if req.expected_content_hash and _content_hash(current) != req.expected_content_hash:
+    current_hash = _workspace_content_hash(current)
+    if (
+        req.expected_content_hash
+        and req.expected_content_hash != current_hash
+        and req.expected_content_hash != _content_hash(current)
+    ):
         raise HTTPException(
             status_code=409,
             detail={
                 "error": "content_hash_mismatch",
                 "message": "The note changed since you opened it. Reload to pick up the latest, then re-apply your edit.",
-                "content_hash": _content_hash(current),
+                "content_hash": current_hash,
             },
         )
 
-    frontmatter_inner, _ = _split_frontmatter(current)
-    if frontmatter_inner is not None:
-        new_content = f"---{frontmatter_inner}\n---\n{req.new_body}"
-    else:
-        new_content = req.new_body if req.new_body.endswith("\n") else req.new_body + "\n"
+    new_content = _compose_note_with_preserved_frontmatter(
+        original_content=current, new_body=req.new_body
+    )
 
     # Shared knowledge-write seam (#3450): this path is REWRITTEN-classified,
     # so it requires an expected_version. ``current`` was just read above

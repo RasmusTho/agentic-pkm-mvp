@@ -33,7 +33,7 @@ Implements the co-authoring write path:
    - the `new_body` targets a path other than `session.note_path`
    - no session is open (no-session writes are not authorized)
 
-4. **Frontmatter preserved** — the writer reads the current note, separates frontmatter from body, applies the edit to the body only, and reassembles. Frontmatter is never touched by the co-authoring path.
+4. **Frontmatter preserved** — Canvas and Companion use `app/knowledge/note_body.py` to copy the original prefix through the closing delimiter byte for byte, including LF, CRLF or CR line endings. When the delimiter ends the file, a nonempty replacement starts on a new line. An ambiguous or missing closing delimiter, or a replacement that could introduce metadata, stops the edit before the file or session log changes. Ordinary notes without frontmatter remain editable.
 
 5. **Undo semantics** — because writes go to the vault file immediately, Obsidian's file watcher picks up saves normally. Undo is the user's own editor undo, not a system-level rollback mechanism.
 
