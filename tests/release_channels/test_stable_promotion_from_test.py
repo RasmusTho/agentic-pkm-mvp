@@ -206,6 +206,32 @@ def test_protected_merge_preserves_tested_image_and_signed_baseline(admitted):
         a['authorize']('deploy', candidate_sha=a['merged'])
 
 
+def test_ancestry_comparison_requests_one_commit_page(admitted):
+    # A long stable gap makes an unpaged compare exceed the 2 MiB GitHub read cap.
+    a = admitted
+    seen = []
+
+    def api(method, path, data=None):
+        if '/compare/' in path:
+            seen.append(path)
+        return a['api'](method, path, data)
+
+    a['authorize'](api=api)
+    assert seen == [f"repos/{REPOSITORY}/compare/{a['baseline']}...{a['sha']}?per_page=1"]
+
+
+def test_default_validation_time_is_whole_seconds(admitted, monkeypatch):
+    # The receipt validator refuses sub-second times; the real clock has them.
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return NOW.replace(microsecond=123456).astimezone(tz)
+
+    monkeypatch.setattr(promotion, 'datetime', Clock)
+    accepted = admitted['authorize'](now=None)
+    assert accepted['candidate'] == asdict(admitted['candidate'])
+
+
 @pytest.mark.parametrize('fault', ['approval', 'model', 'cutover', 'protection', 'ancestry', 'test_green', 'image'])
 def test_promotion_refuses_unqualified_inputs(admitted, fault):
     a = admitted
