@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Sequence
 from pathlib import Path
 from uuid import UUID
 
@@ -19,6 +19,8 @@ from app.episodes.assignment import BINDING_STATE_ACTIVE, BINDING_TABLE
 from app.episodes.engine_state import STATE_TABLE
 from app.events.types import EPISODE_CLOSED
 from app.instance.binding_ids import COMPATIBILITY_BINDING_ID
+from app.heimdal.publish import read_published_observation
+from app.retrieval.evidence_reader import EvidenceReader, EvidenceRecord
 
 CONSUMER_ID = "episode_debrief.trigger"
 CURSOR_KEY = f"cursor:episode.closed:{CONSUMER_ID}"
@@ -262,7 +264,7 @@ def bound_heimdal_observations(refs: list[str], *, scope: str, episode_id: str,
     with conn_rw() as conn:
         with conn.cursor() as cur:
             cur.execute("""
-                SELECT DISTINCT ON (b.artifact_ref) b.artifact_ref, h.payload
+                SELECT DISTINCT ON (b.artifact_ref) b.artifact_ref, b.vault_binding_id, h.payload
                 FROM episode_artifact_binding b JOIN heimdal_observation_log h
                   ON b.artifact_ref = 'heimdal.observations:' || (h.payload->'payload'->>'observation_id')
                 WHERE b.artifact_ref = ANY(%s) AND b.episode_id=%s AND b.scope=%s
@@ -271,3 +273,75 @@ def bound_heimdal_observations(refs: list[str], *, scope: str, episode_id: str,
             """, (refs, episode_id, scope, sorted(binding_ids if binding_ids is not None else {COMPATIBILITY_BINDING_ID})))
             rows = cur.fetchall()
     return rows
+
+
+@dataclass(frozen=True)
+class EpisodeBoundEvidenceReader:
+    """Composition-bound reader for exact Heimdal membership of one Episode."""
+
+    episode_id: str
+    scope: str
+    binding_ids: tuple[str, ...]
+
+    def owns(self, artifact_id: str) -> bool:
+        return artifact_id.startswith("heimdal.observations:")
+
+    def read(self, artifact_ids: Sequence[str]) -> tuple[EvidenceRecord, ...]:
+        refs = [ref for ref in artifact_ids if ref.startswith("heimdal.observations:")]
+        if not refs:
+            return ()
+        rows = bound_heimdal_observations(
+            refs,
+            scope=self.scope,
+            episode_id=self.episode_id,
+            binding_ids=set(self.binding_ids),
+        )
+        records: list[EvidenceRecord] = []
+        for row in rows:
+            if isinstance(row, dict):
+                ref = str(row["artifact_ref"])
+                binding_id = str(row["vault_binding_id"])
+                envelope = row["payload"]
+            else:
+                ref = str(row[0])
+                if len(row) >= 3:
+                    binding_id = str(row[1])
+                    envelope = row[2]
+                else:
+                    if len(self.binding_ids) != 1:
+                        raise ValueError("bound Heimdal observation has no binding identity")
+                    binding_id = self.binding_ids[0]
+                    envelope = row[1]
+            if binding_id not in self.binding_ids:
+                raise ValueError("bound Heimdal observation has a foreign binding")
+            observation = read_published_observation(
+                envelope,
+                expected_observation_id=ref.removeprefix("heimdal.observations:"),
+            )
+            scope_hint = observation.payload.get("scope_hint")
+            source_scope = scope_hint.strip() if isinstance(scope_hint, str) and scope_hint.strip() else "default"
+            if source_scope != self.scope:
+                raise ValueError("Heimdal source has no admitted in-scope content")
+            records.append(EvidenceRecord(
+                artifact_ref=ref,
+                object_id=ref,
+                text=observation.content,
+                scope=self.scope,
+                binding_id=binding_id,
+                source_ref=ref,
+                payload={
+                    "domain": self.scope,
+                    "provenance_ref": ref,
+                    "heimdal_observation": dict(observation.payload),
+                },
+            ))
+        return tuple(records)
+
+
+def bound_evidence_reader(
+    *, episode_id: str, scope: str, binding_ids: Sequence[str],
+) -> EvidenceReader:
+    """Bind Episode membership before handing exact-source reads to Retrieval."""
+    if not episode_id or not scope or not binding_ids:
+        raise ValueError("bound evidence reader requires Episode, scope and binding ids")
+    return EpisodeBoundEvidenceReader(episode_id, scope, tuple(binding_ids))

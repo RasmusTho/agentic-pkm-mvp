@@ -127,6 +127,11 @@ with partial-failure walks:
   from the Episode note persist. Partial failure: if a dismiss receipt is lost (outbox at-least-once), the
   `review_state: archived` frontmatter flip is still the commit point (receipt-before-ack precedent from
   the Decision Receipt Log) — the disposition is never lost even if the receipt is.
+- **INV-DEBRIEF-F — exact source membership is composed, never inferred by Retrieval.** Episode
+  Debrief binds the reader to the Episode's active membership and binding before calling Retrieval;
+  the Heimdal source owner validates and normalizes raw observations. Missing membership, a foreign
+  binding, or invalid source provenance remains an unresolved citation and cannot be replaced by a
+  ranked or indexed projection.
 
 If any of these seams could not be given an invariant, the slice boundaries would be wrong. They can; the
 boundaries hold.

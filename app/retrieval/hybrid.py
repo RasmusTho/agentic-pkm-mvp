@@ -16,6 +16,7 @@ except ImportError:
 
 from app.components.embeddings import EmbeddingIdentity, get_embedding_identity
 from app.components.retrieval import embed_docs, embed_query
+from app.retrieval.evidence_reader import EvidenceReader
 from app.retrieval.hook_adapter import maybe_rerank
 from app.retrieval.tuning import get_retrieval_tuning
 from app.settings.models import RetrievalTuning
@@ -810,39 +811,10 @@ def _contain_rerank(
     return reranked
 
 
-def _bound_heimdal_results(refs: list[str], *, scope: str, episode_id: str,
-                           binding_ids: set[str] | None) -> list[dict[str, Any]]:
-    """Read immutable log evidence only through the Episode's exact active binding.
-
-    Heimdal has no vault index bundle. Binding authority is the existing Episode
-    ledger, never an invented vault path or payload copy of a vault binding.
-    """
-    from app.episode_debrief.store import bound_heimdal_observations
-    from app.heimdal.publish import canonical_content_hash
-    from app.episodes.segmenter import _DEFAULT_SCOPE
-    rows = bound_heimdal_observations(refs, scope=scope, episode_id=episode_id, binding_ids=binding_ids)
-    results = []
-    for row in rows:
-        ref, envelope = (row["artifact_ref"], row["payload"]) if isinstance(row, dict) else row
-        payload = envelope["payload"]
-        text = payload.get("content")
-        scope_hint = payload.get("scope_hint")
-        source_scope = scope_hint.strip() if isinstance(scope_hint, str) and scope_hint.strip() else _DEFAULT_SCOPE
-        if source_scope != scope or not isinstance(text, str) or not text.strip():
-            raise ValueError("Heimdal source has no admitted in-scope content")
-        if payload.get("provenance", {}).get("content_hash") != canonical_content_hash(text):
-            raise ValueError("Heimdal source content hash cannot be resolved")
-        results.append({"id": ref, "doc_id": ref, "source_ref": ref, "text": text,
-            "score": 1.0, "snippet": None, "payload": {"domain": scope,
-                "provenance_ref": ref, "heimdal_observation": payload},
-            "evidence_role_in_context": "background"})
-    return results
-
-
 def scoped_artifact_lookup(
     artifact_ids: tuple[str, ...], *, scope: str | None,
     allowed_binding_ids: set[str] | None = None,
-    episode_id: str | None = None,
+    evidence_reader: EvidenceReader | None = None,
 ) -> ScopedRetrieval:
     """Resolve explicit membership through the same scope/evidence prefilter.
 
@@ -870,12 +842,61 @@ def scoped_artifact_lookup(
             "payload": payload,
             "evidence_role_in_context": _clamp_in_context(_intrinsic_evidence_role(payload)),
         })
-    heimdal_refs = [identity for identity in artifact_ids if identity.startswith("heimdal.observations:")]
-    if heimdal_refs:
-        if not episode_id:
-            raise ValueError("Heimdal retrieval requires exact Episode membership")
-        results.extend(_bound_heimdal_results(heimdal_refs, scope=scope,
-            episode_id=episode_id, binding_ids=allowed_binding_ids))
+    if evidence_reader is not None:
+        owned_refs = {identity for identity in wanted if evidence_reader.owns(identity)}
+        if owned_refs:
+            # A missing bound source must remain missing.  Remove any indexed
+            # projection for ids owned by the reader before asking it to read;
+            # ranked or foreign material can never become an exact substitute.
+            results = [
+                result
+                for result in results
+                if not owned_refs.intersection(
+                    identity
+                    for identity in (
+                        result.get("id"),
+                        result.get("doc_id"),
+                        result.get("source_ref"),
+                        (result.get("payload") or {}).get("provenance_ref"),
+                    )
+                    if isinstance(identity, str)
+                )
+            ]
+        resolved_refs = {
+            identity
+            for result in results
+            for identity in (
+                result.get("id"),
+                result.get("doc_id"),
+                result.get("source_ref"),
+                (result.get("payload") or {}).get("provenance_ref"),
+            )
+            if isinstance(identity, str)
+        }
+        for record in evidence_reader.read(artifact_ids):
+            if record.artifact_ref not in wanted:
+                raise ValueError("evidence reader returned an unrequested source")
+            if record.artifact_ref in resolved_refs:
+                raise ValueError("evidence reader duplicated an indexed source")
+            if record.scope != scope:
+                raise ValueError("bound evidence source differs from the requested scope")
+            if not record.binding_id or (
+                allowed_binding_ids is not None and record.binding_id not in allowed_binding_ids
+            ):
+                raise ValueError("bound evidence source has a foreign binding")
+            if not isinstance(record.text, str) or not record.text.strip():
+                raise ValueError("bound evidence source has no admitted content")
+            results.append({
+                "id": record.object_id,
+                "doc_id": record.object_id,
+                "source_ref": record.source_ref or record.artifact_ref,
+                "text": record.text,
+                "score": 1.0,
+                "snippet": None,
+                "payload": dict(record.payload),
+                "evidence_role_in_context": _clamp_in_context(record.evidence_role),
+            })
+            resolved_refs.add(record.artifact_ref)
     return ScopedRetrieval(
         results=results,
         denials=_denials_for_excluded(excluded, scope, set()),
