@@ -68,6 +68,13 @@ query, scope/domain inputs, trace id, hit metadata, response `metadata.provenanc
 freshness, or an opt-in salience/staleness signal payload seam. It adapts the current results; it
 does not introduce relation-aware ranking, orientation, resurfacing, or a new retrieval agent.
 
+Exact-source lookup is also owned by this capability. A consumer composes a bounded
+`EvidenceReader` and supplies it on the request; the reader owns episode membership and source-side
+validation, then returns normalized exact records. Retrieval never decodes a source envelope,
+imports a consumer's storage implementation, or substitutes ranked/indexed material when a reader-
+owned reference is missing. This keeps source representation changes behind the reader while making
+the lookup substitutable at composition.
+
 Retrieval also owns the read-side index boundary. `RetrievalIndexReadiness` reports `ready`,
 `empty`, `unavailable`, `partial`, `stale`, or `wrong_scope` together with counts restricted to
 the active binding set. Those counts come from the `VectorIndex` owner port, and warm-up is exposed

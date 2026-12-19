@@ -31,6 +31,7 @@ from app.instance.scalar_binding_runtime import resolve_scalar_binding_runtime
 from app.knowledge.write_ops import read_note_text_with_version, write_note_from_absolute
 from app.reasoning.multi import ReasoningSourceInput, materialize_reasoning_inputs
 from app.retrieval.capability import RetrievalHit, RetrievalRequest, retrieve
+from app.retrieval.evidence_reader import EvidenceReader
 from app.receipts.decision_receipt_log import iter_decision_receipts
 from app.workers.outbox_binding_gate import current_binding_effect_window
 from app.write_guard import DEFAULT_WRITE_GUARD, WriteGuard
@@ -103,6 +104,7 @@ def _read_episode(path: Path, episode_id: str, scope: str) -> tuple[str, str, di
 def _sources(
     members: tuple[tuple[str, str], ...], *, scope: str, root: Path,
     source_binding_id: str, effect_binding_id: str, episode_id: str, episode_fields: Mapping[str, Any],
+    evidence_reader: EvidenceReader,
 ) -> tuple[tuple[create.SourceInput, ...], tuple[tuple[str, tuple[str, ...]], ...]]:
     if not members or any(member_scope != scope for _, member_scope in members):
         raise DebriefSynthesisError("cross_scope_no_flow: active binding scope differs from trigger")
@@ -123,7 +125,9 @@ def _sources(
     identities = tuple(item.identity for item in artifacts)
     response = retrieve(RetrievalRequest(
         query=episode_id, scope=scope, domain=scope, k=len(identities),
-        artifact_episode_id=episode_id, artifact_ids=identities, artifact_binding_ids=(source_binding_id,) if source_binding_id != COMPATIBILITY_BINDING_ID else None,
+        artifact_ids=identities,
+        artifact_binding_ids=(source_binding_id,) if source_binding_id != COMPATIBILITY_BINDING_ID else None,
+        evidence_reader=evidence_reader,
     ))
     by_identity: dict[str, RetrievalHit] = {}
     for hit in response.hits:
@@ -283,8 +287,12 @@ def synthesize_debrief(
                 expansion_records.emit_expansion_gate_receipt(decision, receipt_path=activation_path)
             source_request = None
             if not draft_path.exists() or debrief_id not in fields.get("debrief_ref", []):
+                evidence_reader = store.bound_evidence_reader(
+                    episode_id=episode_id, scope=scope, binding_ids=(source_binding,)
+                )
                 sources, sections = _sources(members, scope=scope, root=root,
-                    source_binding_id=source_binding, effect_binding_id=binding, episode_id=episode_id, episode_fields=fields)
+                    source_binding_id=source_binding, effect_binding_id=binding, episode_id=episode_id,
+                    episode_fields=fields, evidence_reader=evidence_reader)
                 source_request = create.CreateRequest(kind=create.OutputKind.EPISODE_DEBRIEF,
                     title=f"Episode debrief: {fields['title']}", sources=sources, debrief_sections=sections, reasoning_binding_id=binding)
             if draft_path.exists():
@@ -326,8 +334,12 @@ def synthesize_debrief(
                 _, current_members, current_binding = store.synthesis_inputs(episode_id, projection_binding_ids=projection_ids)
                 if (current_members, current_binding) != (members, source_binding):
                     raise DebriefSynthesisError("Episode membership changed before linking")
+                current_reader = store.bound_evidence_reader(
+                    episode_id=episode_id, scope=scope, binding_ids=(current_binding,)
+                )
                 current_sources, current_sections = _sources(current_members, scope=scope, root=root,
-                    source_binding_id=current_binding, effect_binding_id=binding, episode_id=episode_id, episode_fields=fields)
+                    source_binding_id=current_binding, effect_binding_id=binding, episode_id=episode_id,
+                    episode_fields=fields, evidence_reader=current_reader)
                 current_request = create.CreateRequest(kind=create.OutputKind.EPISODE_DEBRIEF,
                     title=f"Episode debrief: {fields['title']}", sources=current_sources,
                     debrief_sections=current_sections, reasoning_binding_id=binding)

@@ -10,6 +10,7 @@ from app.retrieval.hybrid import (
     scoped_hybrid_search,
     scoped_artifact_lookup,
 )
+from app.retrieval.evidence_reader import EvidenceReader
 from app.retrieval.context_cache import runtime_context_cache_identity
 from app.vault.active_context_v1 import ActiveContextSetV1
 from app.settings.models import RetrievalTuning
@@ -102,7 +103,7 @@ class RetrievalRequest:
     # Explicit membership retrieval: no ranking may replace a bound source.
     artifact_ids: tuple[str, ...] | None = None
     artifact_binding_ids: tuple[str, ...] | None = None
-    artifact_episode_id: str | None = None
+    evidence_reader: EvidenceReader | None = None
 
 
 @dataclass(frozen=True)
@@ -359,7 +360,7 @@ def retrieve(request: RetrievalRequest) -> RetrievalResponse:
         scoped = scoped_artifact_lookup(
             request.artifact_ids, scope=request.scope,
             allowed_binding_ids=set(request.artifact_binding_ids) if request.artifact_binding_ids is not None else None,
-            episode_id=request.artifact_episode_id,
+            evidence_reader=request.evidence_reader,
         )
     else:
         scoped = scoped_hybrid_search(
