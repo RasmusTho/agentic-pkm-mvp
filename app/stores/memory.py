@@ -228,6 +228,16 @@ class MemoryVectorIndex(VectorIndex):
     def count_vectors(self) -> int:
         return len(self._entries)
 
+    def count_vectors_for_bindings(self, binding_ids: Iterable[str] | None = None) -> int:
+        allowed = set(binding_ids) if binding_ids is not None else None
+        if allowed is None:
+            return len(self._entries)
+        return sum(
+            1
+            for entry in self._entries.values()
+            if entry.payload.get("vault_binding_id") in allowed
+        )
+
     def generation(self) -> str:
         """Opaque store-generation token (G1res-1, #2981; identity-aware per
         ADR-0059 D2, #3403): ``seq`` advances on every upsert and the entry

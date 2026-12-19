@@ -1645,6 +1645,28 @@ class PgVectorIndex(VectorIndex):
             return int(row.get("total") or 0)
         return int(list(row.values())[0] or 0)
 
+    def count_vectors_for_bindings(self, binding_ids: Iterable[str] | None = None) -> int:
+        _ensure_tables()
+        with _connect() as conn:
+            with conn.cursor() as cur:
+                if binding_ids is None:
+                    cur.execute("SELECT count(*) AS total FROM store_vector_index")
+                else:
+                    ids = tuple(binding_ids)
+                    if not ids:
+                        return 0
+                    cur.execute(
+                        "SELECT count(*) AS total FROM store_vector_index "
+                        "WHERE vault_binding_id = ANY(%s)",
+                        (list(ids),),
+                    )
+                row = cur.fetchone()
+        if not row:
+            return 0
+        if isinstance(row, dict):
+            return int(row.get("total") or 0)
+        return int(list(row.values())[0] or 0)
+
     def generation(self) -> str:
         """Cheap opaque store-generation token (G1res-1, #2981; identity-aware
         per ADR-0059 D2, #3403).

@@ -245,10 +245,11 @@ def test_read_failures_are_typed_and_never_ambiguous_empty_success(bound, monkey
     assert state(adapter.invoke(_request(READ_OPERATION_ID, context, generation="999", targets=_TARGET), carrier)) == (
         OperationStatus.CONFLICTED, "stale_context")
 
-    # Unavailable index: empty for the bound vault, or failing outright.
+    # An empty index is a successful, empty answer; an index failure is a
+    # distinct degraded outcome.
     get_store().set_documents([])
     empty = adapter.invoke(search, carrier)
-    assert state(empty) == (OperationStatus.DEGRADED_READ, "index_unavailable") and empty.items == ()
+    assert state(empty) == (OperationStatus.SUCCEEDED, "succeeded") and empty.items == ()
     import app.retrieval.capability as capability
 
     def broken(_request):
@@ -275,3 +276,101 @@ def test_read_failures_are_typed_and_never_ambiguous_empty_success(bound, monkey
     assert state(adapter.invoke(by_path, carrier)) == (OperationStatus.INVALID, "invalid_arguments")
     assert state(adapter.invoke(_request("artifact.unknown", context), carrier)) == (
         OperationStatus.NOT_SUPPORTED, "capability_unavailable")
+
+
+def test_search_backend_substitution(bound, monkeypatch) -> None:
+    """The operation consumer only consumes Retrieval's typed boundary.
+
+    A cache-through backend with no ``all()`` method must not affect the
+    consumer.  The same production owner is exercised across the distinct
+    readiness states, including the scoped foreign-context refusal.
+    """
+
+    adapter, carrier, context, _root, first = bound
+    import app.retrieval.capability as capability
+    import app.retrieval.hybrid as hybrid
+    from app.retrieval.capability import (
+        RetrievalHit,
+        RetrievalIndexReadiness,
+        RetrievalResponse,
+    )
+
+    class NoAllBackend:
+        def all(self):  # pragma: no cover - reaching this is the failure under test
+            raise AssertionError("consumer reached the local hybrid store")
+
+    monkeypatch.setattr(hybrid, "get_store", lambda: NoAllBackend())
+    request = _request(SEARCH_OPERATION_ID, context, arguments={"query": "ordered"})
+
+    def hit(artifact_id: str, title: str) -> RetrievalHit:
+        return RetrievalHit(
+            object_id=artifact_id,
+            doc_id=artifact_id,
+            text=title,
+            score=0.5,
+            snippet=title,
+            source_ref=f"{title.lower()}.md",
+            payload={
+                "title": title,
+                "note_path": f"{title.lower()}.md",
+                "vault_binding_id": first.vault_binding_id,
+            },
+        )
+
+    def response(request, readiness, hits=()):  # type: ignore[no-untyped-def]
+        return RetrievalResponse(
+            query=request.query,
+            hits=list(hits),
+            metadata={
+                "provenance": {
+                    "active_context": {"rejected_unbound_hits": 0},
+                    "index_readiness": readiness.to_dict(),
+                },
+                "temporal_validity": {
+                    "state": "fresh",
+                    "is_fresh": True,
+                    "is_stale": False,
+                    "is_partial": False,
+                    "is_unknown": False,
+                },
+            },
+            index_readiness=readiness,
+        )
+
+    ready = RetrievalIndexReadiness("ready", indexed_documents_for_context=2, indexed_documents_total=2)
+    monkeypatch.setattr(
+        capability,
+        "retrieve",
+        lambda req: response(req, ready, (hit("first", "First"), hit("second", "Second"))),
+    )
+    ordered = adapter.invoke(request, carrier)
+    assert ordered.status is OperationStatus.SUCCEEDED
+    assert [item.resource_id for item in ordered.items] == ["first", "second"]
+    assert ordered.extensions["freshness"]["indexed_documents_for_context"] == 2
+
+    cases = (
+        (RetrievalIndexReadiness("empty"), OperationStatus.SUCCEEDED, "succeeded", 0),
+        (RetrievalIndexReadiness("partial", 1, 2), OperationStatus.DEGRADED_READ, "partial", 1),
+        (RetrievalIndexReadiness("stale", 2, 2), OperationStatus.DEGRADED_READ, "stale_index", 2),
+        (RetrievalIndexReadiness("wrong_scope", 0, 0), OperationStatus.DEGRADED_READ, "wrong_scope", 0),
+    )
+    for readiness, expected_status, expected_state, expected_count in cases:
+        monkeypatch.setattr(
+            capability,
+            "retrieve",
+            lambda req, readiness=readiness: response(
+                req, readiness, (hit("partial", "Partial"),) if readiness.state in {"partial", "stale"} else ()
+            ),
+        )
+        outcome = adapter.invoke(request, carrier)
+        assert outcome.status is expected_status
+        assert outcome.extensions["read_state"] == expected_state
+        assert outcome.extensions["freshness"]["indexed_documents_for_context"] == expected_count
+
+    def unavailable(_request):
+        raise RuntimeError("index backend unavailable")
+
+    monkeypatch.setattr(capability, "retrieve", unavailable)
+    failed = adapter.invoke(request, carrier)
+    assert failed.status is OperationStatus.DEGRADED_READ
+    assert failed.extensions["read_state"] == "index_unavailable"

@@ -262,10 +262,10 @@ def _warm_retrieval_cache() -> None:
     init, means no route-specific warm can be skipped or added without
     cold-start coverage — new routes cannot silently regress I-D3.
     """
-    from app.retrieval.hybrid import rebuild_from_durable_index
+    from app.retrieval.capability import warm_retrieval_cache
 
     try:
-        rebuild_from_durable_index()
+        warm_retrieval_cache()
     except Exception as exc:  # pragma: no cover - defensive logging
         logger.warning("Retrieval cache warm from durable index failed: %s", exc)
 

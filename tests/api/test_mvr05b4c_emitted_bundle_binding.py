@@ -31,11 +31,6 @@ BUNDLE_ID = "cb-shared-id"
 _TUNINGS: list[object] = []
 
 
-class _EmptyStore:
-    def all(self) -> list:
-        return []
-
-
 @pytest.fixture()
 def two_bindings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     import app.vault.manager as vault_manager_module
@@ -76,7 +71,6 @@ def two_bindings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         )
 
     monkeypatch.setattr(capability_module, "scoped_hybrid_search", search)
-    monkeypatch.setattr(capability_module, "get_store", lambda: _EmptyStore())
     clear_emitted_bundles()
     yield TestClient(app), first, second, searched
     clear_emitted_bundles()

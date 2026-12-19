@@ -21,6 +21,7 @@ from app.api.routes.companion import (
 from app.instance.context_bound_read import ContextBoundReadRoot
 from app.instance.vault_registry import VaultRegistryStore
 from app.knowledge.write_ops import read_note_text_with_version
+from app.retrieval import capability as retrieval_capability
 from app.operations.contracts import OperationItemOutcome
 from app.operations.read_operations import (
     LIST_OPERATION_ID,
@@ -45,9 +46,15 @@ def build_read_operation_handlers() -> dict[str, ReadOwner]:
     return {
         LIST_OPERATION_ID: _list_owner,
         READ_OPERATION_ID: _read_owner,
-        SEARCH_OPERATION_ID: search_read_owner,
+        SEARCH_OPERATION_ID: search_read_owner(_retrieve_for_search),
         RELATED_OPERATION_ID: _related_owner,
     }
+
+
+def _retrieve_for_search(**kwargs):  # type: ignore[no-untyped-def]
+    """Composition adapter from operation arguments to Retrieval's typed port."""
+
+    return retrieval_capability.retrieve(retrieval_capability.RetrievalRequest(**kwargs))
 
 
 def build_read_operation_adapter(registry_store: VaultRegistryStore) -> ReadOperationAdapter:

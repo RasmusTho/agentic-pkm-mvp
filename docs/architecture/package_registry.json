@@ -642,18 +642,6 @@
     },
     {
       "rule": "execution-forward-only",
-      "importer": "app.operations.read_operations",
-      "imported": "app.retrieval.capability",
-      "tracking": "#6846"
-    },
-    {
-      "rule": "execution-forward-only",
-      "importer": "app.operations.read_operations",
-      "imported": "app.retrieval.hybrid",
-      "tracking": "#6846"
-    },
-    {
-      "rule": "execution-forward-only",
       "importer": "app.operations.write_operations",
       "imported": "app.orchestrator.executor",
       "tracking": "#6846"

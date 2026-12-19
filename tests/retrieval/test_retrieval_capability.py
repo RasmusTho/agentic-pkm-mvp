@@ -1,6 +1,11 @@
 from __future__ import annotations
 
-from app.retrieval.capability import RetrievalRequest, RetrievalSignalPayload, retrieve
+from app.retrieval.capability import (
+    RetrievalRequest,
+    RetrievalSignalPayload,
+    index_readiness,
+    retrieve,
+)
 from app.retrieval.hybrid import get_store, hybrid_search
 from app.vault.active_context_v1 import (
     ActiveContextBinding,
@@ -84,6 +89,23 @@ def test_scoped_retrieval_rejects_unbound_rows_and_preserves_binding_provenance(
         assert response.metadata["provenance"]["active_context"]["rejected_unbound_hits"] == 2
     finally:
         store.set_documents([])
+
+
+def test_scoped_readiness_hides_foreign_index_total(monkeypatch) -> None:
+    """A bound readiness response never projects the count of foreign bindings."""
+
+    class IndexOwner:
+        def count_vectors_for_bindings(self, binding_ids=None) -> int:
+            return 3 if binding_ids is None else 0
+
+    monkeypatch.setattr("app.stores.get_vector_index", lambda: IndexOwner())
+
+    readiness = index_readiness(active_context=_scoped_context())
+
+    assert readiness.state == "wrong_scope"
+    assert readiness.indexed_documents_for_context == 0
+    assert readiness.indexed_documents_total == 0
+    assert readiness.to_dict()["indexed_documents_total"] == 0
 
 
 def test_ask_compatibility_metadata_survives_capability_adapter(monkeypatch) -> None:
