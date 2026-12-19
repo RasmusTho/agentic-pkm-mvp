@@ -49,6 +49,7 @@ def _fact_item() -> IncludedItem:
     return IncludedItem(
         artifact_id="art_fact",
         reason="direct evidence",
+        source_role="fact",
         trust_state="reviewed",
         review_state="confirmed",
         provenance=ItemProvenance(origin="vault note"),
@@ -59,6 +60,7 @@ def _inferred_item() -> IncludedItem:
     return IncludedItem(
         artifact_id="art_infer",
         reason="model inference from related notes",
+        source_role="inference",
         trust_state="unreviewed",
         provenance=ItemProvenance(origin="agent inference", transformed_by="orientation"),
     )
@@ -70,6 +72,32 @@ def _candidate_item() -> IncludedItem:
         reason="candidate next action",
         source_role="candidate_action",
         provenance=ItemProvenance(origin="agent proposal"),
+    )
+
+
+def _retrieval_candidate_item() -> IncludedItem:
+    return IncludedItem(
+        artifact_id="art_retrieval_candidate",
+        reason="candidate wording is explanatory only",
+        source_role="retrieval_candidate",
+        provenance=ItemProvenance(origin="retrieval"),
+    )
+
+
+def _unknown_item() -> IncludedItem:
+    return IncludedItem(
+        artifact_id="art_unknown",
+        reason="candidate next action despite an unknown role",
+        source_role="future_role",
+        provenance=ItemProvenance(origin="retrieval"),
+    )
+
+
+def _roleless_candidate_wording_item() -> IncludedItem:
+    return IncludedItem(
+        artifact_id="art_roleless",
+        reason="candidate next action without a structured role",
+        provenance=ItemProvenance(origin="retrieval"),
     )
 
 
@@ -90,7 +118,14 @@ def test_orientation_labels_fact_inference_candidate_and_stale_context():
         reason="snapshot expired",
     )
     bundle = _bundle(
-        included=[_fact_item(), _inferred_item(), _candidate_item()],
+        included=[
+            _fact_item(),
+            _inferred_item(),
+            _retrieval_candidate_item(),
+            _candidate_item(),
+            _unknown_item(),
+            _roleless_candidate_wording_item(),
+        ],
         expiry=expiry,
     )
 
@@ -98,15 +133,25 @@ def test_orientation_labels_fact_inference_candidate_and_stale_context():
 
     fact_ids = {s.artifact_id for s in frame.facts}
     inference_ids = {s.artifact_id for s in frame.inferences}
+    retrieval_candidate_ids = {s.artifact_id for s in frame.retrieval_candidates}
     candidate_ids = {s.artifact_id for s in frame.candidate_actions}
+    unclassified_ids = {s.artifact_id for s in frame.unclassified}
 
     assert "art_fact" in fact_ids
     assert "art_infer" in inference_ids
+    assert retrieval_candidate_ids == {"art_retrieval_candidate"}
     assert "art_cand" in candidate_ids
+    assert unclassified_ids == {"art_unknown", "art_roleless"}
     # The four buckets are distinct — no leakage between them.
     assert fact_ids.isdisjoint(inference_ids)
     assert fact_ids.isdisjoint(candidate_ids)
     assert inference_ids.isdisjoint(candidate_ids)
+    assert fact_ids.isdisjoint(retrieval_candidate_ids)
+    assert inference_ids.isdisjoint(retrieval_candidate_ids)
+    assert candidate_ids.isdisjoint(retrieval_candidate_ids)
+    assert unclassified_ids.isdisjoint(
+        fact_ids | inference_ids | retrieval_candidate_ids | candidate_ids
+    )
     # Stale context is surfaced explicitly, not silently treated as current.
     assert frame.stale is True
     assert frame.stale_reason == "snapshot expired"

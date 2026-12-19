@@ -56,9 +56,11 @@ Carry moment-specific candidate evidence with scope, provenance, relevance expla
 ## Invariants
 
 - ContextBundle is candidate evidence, not accepted truth.
-- When `IncludedItem.source_role` is present, it is authoritative for orientation bucketing:
-  `retrieval_candidate` remains candidate evidence, recognized inference roles remain inferences,
-  and unknown roles do not get promoted by presentation text.
+- `IncludedItem.source_role` is the public orientation-bucketing contract: `fact`, `inference`,
+  `retrieval_candidate` evidence, and `candidate_action` are distinct; missing or unknown roles
+  are returned as `unclassified` uncertainty.
+- Orientation never classifies from `IncludedItem.reason` or provenance prose. Retrieval evidence
+  cannot become a fact or action, and an unknown role cannot become any classified bucket.
 - RCA does not write HKA.
 - Ranking does not grant authority.
 - Provider-specific retrieval details stay behind RCA/DRI/EBF boundaries unless exposed as diagnostics.

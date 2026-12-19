@@ -91,7 +91,13 @@ def test_orientation_path_consumes_emitted_bundle():
     assert body["exclusions"], "exclusions must be preserved in the orientation frame"
 
     # Included items are projected into the frame buckets, with provenance kept.
-    segments = body["facts"] + body["inferences"] + body["candidate_actions"]
+    segments = (
+        body["facts"]
+        + body["inferences"]
+        + body["retrieval_candidates"]
+        + body["candidate_actions"]
+        + body["unclassified"]
+    )
     assert segments, "bundle included items must be projected into the frame"
     assert any(seg.get("provenance") for seg in segments), "per-item provenance must be preserved"
     assert {seg["artifact_id"] for seg in segments} == {"emitted-artifact"}
@@ -111,8 +117,13 @@ def test_orientation_path_consumes_route_emitted_bundle(monkeypatch):
     resp = client.get("/api/orientation/bundle/ob-route")
     assert resp.status_code == 200
     body = resp.json()
-    segments = body["facts"] + body["inferences"] + body["candidate_actions"]
-    assert {seg["artifact_id"] for seg in segments} == {"emitted-artifact"}
+    assert {seg["artifact_id"] for seg in body["retrieval_candidates"]} == {
+        "emitted-artifact"
+    }
+    assert body["facts"] == []
+    assert body["inferences"] == []
+    assert body["candidate_actions"] == []
+    assert body["unclassified"] == []
 
 
 def test_candidate_role_survives_reason_changes(monkeypatch):
@@ -139,8 +150,20 @@ def test_candidate_role_survives_reason_changes(monkeypatch):
                 IncludedItem(
                     artifact_id="fact-artifact",
                     reason="candidate wording must not change an evidence role",
-                    source_role="evidence",
+                    source_role="fact",
                     provenance=ItemProvenance(origin="vault note"),
+                ),
+                IncludedItem(
+                    artifact_id="evidence-artifact",
+                    reason="translated evidence explanation",
+                    source_role="evidence",
+                    provenance=ItemProvenance(origin="retrieval"),
+                ),
+                IncludedItem(
+                    artifact_id="inference-artifact",
+                    reason="candidate wording must not change an inference role",
+                    source_role="inference",
+                    provenance=ItemProvenance(origin="agent inference"),
                 ),
                 IncludedItem(
                     artifact_id="unknown-role",
@@ -171,15 +194,27 @@ def test_candidate_role_survives_reason_changes(monkeypatch):
     assert resp.status_code == 200
     body = resp.json()
 
-    assert {item["artifact_id"] for item in body["candidate_actions"]} == {
+    assert {item["artifact_id"] for item in body["retrieval_candidates"]} == {
         "emitted-artifact",
-        "explicit-candidate",
+        "evidence-artifact",
     }
-    assert {item["artifact_id"] for item in body["facts"]} == {
-        "fact-artifact",
-        "unknown-role",
+    assert {item["artifact_id"] for item in body["facts"]} == {"fact-artifact"}
+    assert {item["artifact_id"] for item in body["inferences"]} == {
+        "inference-artifact"
     }
-    assert body["inferences"] == []
+    assert {item["artifact_id"] for item in body["candidate_actions"]} == {
+        "explicit-candidate"
+    }
+    assert {item["artifact_id"] for item in body["unclassified"]} == {"unknown-role"}
+    for bucket in (
+        "facts",
+        "inferences",
+        "retrieval_candidates",
+        "candidate_actions",
+        "unclassified",
+    ):
+        assert all(item["provenance"] for item in body[bucket])
+        assert all("source_role" in item for item in body[bucket])
     assert body["exclusions"]
     assert body["read_only"] is True
     assert body["may_write"] is False
