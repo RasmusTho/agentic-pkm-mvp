@@ -26,8 +26,9 @@ undifferentiated response.
 
 - requires `may_orient=True` on the bundle's authority flags and rejects `may_write=True`
 - requires `"orient"` in `bundle.intended_use` — authority flag alone is not sufficient
-- classifies each included item into `facts`, `inferences`, or `candidate_actions` based on
-  `source_role`, `reason` text, and `provenance.origin`
+- classifies each included item into `facts`, `inferences`, `retrieval_candidates`,
+  `candidate_actions`, or `unclassified` based only on the explicit `source_role` contract;
+  missing/unknown roles remain unclassified and reason text never promotes an item
 - preserves per-item provenance and exclusions on the returned `OrientationBundleFrame`
 - checks bundle expiry and surfaces `stale=True` when `stale_after` has passed, normalizing
   naive datetimes to UTC to prevent `TypeError` on comparison
@@ -44,7 +45,8 @@ facts or stale signals as current state.
 
 - [x] Orientation consumption reads from a context bundle, not from opaque prompt state alone.
   Verify: `tests/orientation/test_context_bundle_orientation.py::test_orientation_uses_context_bundle`
-- [x] The frame distinguishes facts, inferred state, candidate next actions, and stale context.
+- [x] The frame distinguishes facts, inferred state, retrieved candidate evidence, candidate next
+  actions, unclassified uncertainty, and stale context.
   Verify: `tests/orientation/test_context_bundle_orientation.py::test_orientation_labels_fact_inference_candidate_and_stale_context`
 - [x] Orientation preserves source and exclusion provenance for human inspection.
   Verify: `tests/orientation/test_context_bundle_orientation.py::test_orientation_exposes_bundle_provenance_and_exclusions`
