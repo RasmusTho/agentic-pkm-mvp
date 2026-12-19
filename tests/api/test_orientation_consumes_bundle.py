@@ -5,10 +5,15 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.api.app import app
-from app.context_bundles.runtime_registry import clear_emitted_bundles, register_emitted_bundle
+from app.context_bundles.runtime_registry import (
+    clear_emitted_bundles,
+    get_emitted_bundle,
+    register_emitted_bundle,
+)
 from app.context_bundles.schema import (
     AuthorityFlags,
     ExcludedItem,
+    IncludedItem,
     ItemProvenance,
 )
 from app.retrieval.bundle_emission import emit_retrieval_bundle
@@ -108,6 +113,76 @@ def test_orientation_path_consumes_route_emitted_bundle(monkeypatch):
     body = resp.json()
     segments = body["facts"] + body["inferences"] + body["candidate_actions"]
     assert {seg["artifact_id"] for seg in segments} == {"emitted-artifact"}
+
+
+def test_candidate_role_survives_reason_changes(monkeypatch):
+    import app.retrieval.production_bundle as production_bundle
+
+    monkeypatch.setattr(production_bundle, "retrieve", lambda request: _response())
+
+    client = TestClient(app)
+    emitted = client.get("/api/context-bundles/ob-role?query=real&intended_use=orient")
+    assert emitted.status_code == 200
+    emitted_item = emitted.json()["included"][0]
+    assert emitted_item["source_role"] == "retrieval_candidate"
+    assert emitted_item["reason"] == "selected candidate from ranked retrieval results"
+
+    route_bundle = get_emitted_bundle("ob-role")
+    assert route_bundle is not None
+    translated_candidate = route_bundle.included[0].model_copy(
+        update={"reason": "translated retrieval explanation"}
+    )
+    mixed_bundle = route_bundle.model_copy(
+        update={
+            "included": [
+                translated_candidate,
+                IncludedItem(
+                    artifact_id="fact-artifact",
+                    reason="candidate wording must not change an evidence role",
+                    source_role="evidence",
+                    provenance=ItemProvenance(origin="vault note"),
+                ),
+                IncludedItem(
+                    artifact_id="unknown-role",
+                    reason="candidate next action",
+                    source_role="future_role",
+                    provenance=ItemProvenance(origin="retrieval"),
+                ),
+                IncludedItem(
+                    artifact_id="explicit-candidate",
+                    reason="translated candidate explanation",
+                    source_role="candidate_action",
+                    provenance=ItemProvenance(origin="agent proposal"),
+                ),
+            ],
+            "excluded": [
+                ExcludedItem(
+                    artifact_id="excluded-artifact",
+                    reason="excluded from route-emitted candidate selection",
+                    provenance=ItemProvenance(origin="retrieval"),
+                )
+            ],
+        },
+        deep=True,
+    )
+    register_emitted_bundle(mixed_bundle)
+
+    resp = client.get("/api/orientation/bundle/ob-role")
+    assert resp.status_code == 200
+    body = resp.json()
+
+    assert {item["artifact_id"] for item in body["candidate_actions"]} == {
+        "emitted-artifact",
+        "explicit-candidate",
+    }
+    assert {item["artifact_id"] for item in body["facts"]} == {
+        "fact-artifact",
+        "unknown-role",
+    }
+    assert body["inferences"] == []
+    assert body["exclusions"]
+    assert body["read_only"] is True
+    assert body["may_write"] is False
 
 
 def test_orientation_path_non_write_authoritative():

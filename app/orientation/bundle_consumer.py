@@ -44,13 +44,29 @@ class OrientationBundleFrame(BaseModel):
     may_write: bool = False
 
 
-_CANDIDATE_ROLES = {"candidate_action", "candidate", "proposal"}
+_CANDIDATE_ROLES = {
+    "candidate_action",
+    "candidate",
+    "proposal",
+    "retrieval_candidate",
+}
+_INFERENCE_ROLES = {"inference", "agent_inference", "model_inference", "orientation_inference"}
 _INFERENCE_ORIGINS = {"agent inference", "model inference", "orientation inference"}
 
 
 def _classify(item: IncludedItem) -> str:
-    if item.source_role and item.source_role in _CANDIDATE_ROLES:
-        return "candidate"
+    role = (item.source_role or "").strip().lower()
+    if role:
+        if role in _CANDIDATE_ROLES:
+            return "candidate"
+        if role in _INFERENCE_ROLES:
+            return "inference"
+        # An explicit but unrecognized role is conservative: presentation text
+        # must not promote it into a candidate or inference bucket.
+        return "fact"
+
+    # Keep the legacy reason/origin fallback for clients that predate the
+    # structured source_role field. Once a role is present, it is authoritative.
     reason = (item.reason or "").lower()
     if "candidate" in reason or "proposal" in reason or "next action" in reason:
         return "candidate"

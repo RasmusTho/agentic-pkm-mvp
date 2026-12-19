@@ -68,7 +68,7 @@ def emit_retrieval_bundle(
             IncludedItem(
                 artifact_id=hit.object_id,
                 path=hit.source_ref,
-                reason="selected from ranked retrieval results",
+                reason="selected candidate from ranked retrieval results",
                 source_role="retrieval_candidate",
                 retrieval_score=hit.score,
                 provenance=ItemProvenance(origin="retrieval"),
