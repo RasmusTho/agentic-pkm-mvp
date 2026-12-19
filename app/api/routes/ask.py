@@ -35,8 +35,7 @@ from app.components.llm.fabric import LLMBackendTimeout
 from app.events.models import new_trace_id
 from app.observability.status_service import record_ask_error, record_ask_query
 from app.agents.ask.orientation import is_return_orientation_question
-from app.retrieval.hybrid import get_store as get_hybrid_store
-from app.retrieval.hybrid import rebuild_from_durable_index
+from app.retrieval.capability import RetrievalIndexReadiness, warm_retrieval_cache
 from app.tts.config import load_tts_config
 from app.tts.planning import build_tts_plan
 from app.tts.service import synthesize_tts
@@ -60,29 +59,24 @@ def _voice_sessions_for_selected_vault() -> VoiceSessions | None:
     return service
 
 
-def _ensure_hybrid_store_loaded() -> None:
-    """Warm the in-process retrieval cache from the durable vector index.
+def _ensure_retrieval_ready() -> RetrievalIndexReadiness:
+    """Warm retrieval through its public capability boundary.
 
-    The primary production init call site is the FastAPI lifespan warm in
-    ``app/api/app.py::_warm_retrieval_cache`` (audit F2 / #2900), which covers
-    every retrieval entrypoint sharing the module-level ``_STORE``, not just
-    ``/api/ask``. This per-request call is a defensive fallback for contexts
-    where the ASGI lifespan did not run (e.g. a route invoked directly in a
-    test without app startup) — the cache is populated ONLY by a load/rebuild
-    from ``store_vector_index`` (KERNEL-05, audit invariant I-D3), never by
-    scanning the object store or any other ad-hoc fan-in. Safe to call on
-    every request; the rebuild itself is a no-op once the process has already
-    warmed.
+    The route does not inspect a cache-through store or decide readiness from
+    an unscoped row list. Retrieval owns both warm-up and the index-owner
+    readiness result.
     """
     global _HYBRID_WARMED
-    hybrid = get_hybrid_store()
-    if hybrid.all():
+    readiness = warm_retrieval_cache()
+    if readiness.state != "unavailable":
         _HYBRID_WARMED = True
-        return
+    return readiness
 
-    docs_added = rebuild_from_durable_index()
-    if docs_added > 0:
-        _HYBRID_WARMED = True
+
+def _ensure_hybrid_store_loaded() -> RetrievalIndexReadiness:
+    """Compatibility shim for callers that used the old helper name."""
+
+    return _ensure_retrieval_ready()
 
 router = APIRouter()
 
@@ -326,7 +320,7 @@ def _run_ask(
     llm_routing=None,
 ) -> AskResponse:
     if not _HYBRID_WARMED:
-        _ensure_hybrid_store_loaded()
+        _ensure_retrieval_ready()
     start = time.perf_counter()
     ask_settings = ask_settings or get_ask_settings()
     trace_id = getattr(request.state, "trace_id", None) or request.headers.get("x-trace-id") or new_trace_id()

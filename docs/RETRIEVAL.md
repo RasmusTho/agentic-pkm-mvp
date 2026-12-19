@@ -68,6 +68,14 @@ query, scope/domain inputs, trace id, hit metadata, response `metadata.provenanc
 freshness, or an opt-in salience/staleness signal payload seam. It adapts the current results; it
 does not introduce relation-aware ranking, orientation, resurfacing, or a new retrieval agent.
 
+Retrieval also owns the read-side index boundary. `RetrievalIndexReadiness` reports `ready`,
+`empty`, `unavailable`, `partial`, `stale`, or `wrong_scope` together with counts restricted to
+the active binding set. Those counts come from the `VectorIndex` owner port, and warm-up is exposed
+as `warm_retrieval_cache()`; interaction and operations consumers do not inspect the local
+`MemoryHybridStore` or call its `all()` method. An empty scoped index is therefore a successful
+empty retrieval, while unavailable, partial, stale, and foreign-scope states remain explicit
+degradations.
+
 Legacy compatibility adapter (#5707): `app/search/service.py:hybrid_search(query_text,
 query_vector, *, k)` and its `search_hybrid` alias (both exported from `app.search`) are adapters
 over the canonical `app/retrieval/hybrid.py:hybrid_search`. They pass the supplied query vector and

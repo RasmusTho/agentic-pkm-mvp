@@ -79,6 +79,15 @@ class VectorIndex(Protocol):
 
     def count_vectors(self) -> int: ...
 
+    def count_vectors_for_bindings(self, binding_ids: Iterable[str] | None = None) -> int:
+        """Return the number of indexed rows visible for the supplied bindings.
+
+        ``None`` means all bindings.  A retrieval consumer uses this port for
+        scoped readiness; it must not inspect a cache-through implementation or
+        infer a count from an unscoped row list.
+        """
+        ...
+
     def all_rows(self) -> Iterable[dict]: ...
 
     def generation(self) -> str:
