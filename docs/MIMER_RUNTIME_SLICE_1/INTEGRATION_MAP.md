@@ -56,7 +56,7 @@ build/reuse decision, and the legacy `app/` reference (context only — not a de
 | --- | --- | --- | --- | --- |
 | `mimer_runtime.metadata` | `MetadataBundle` dataclass/model | conforms to `schemas/metadata-bundle.schema.json`; fields incl. `object_id`, `object_type`, `scope_id`, `source_role`, `authority_state`, `evidence_role`, `sensitivity`, provenance, `derived_from` | **NEW** (shared type; Task 2 defines, tasks 3–6 import) | `app/context_bundles/schema.py` (Pydantic style precedent only) |
 | `mimer_runtime.corpus` | `load_corpus()` / `load_group(group)` runtime equivalent | `MetadataBundle`-carrying docs from `tests/evals/fixtures/` | **NEW** (mirrors `tests/evals/_helpers.py` semantics; no `tests/` import) | `app/index/ingest_md.py` (frontmatter ingest precedent) |
-| `mimer_runtime.capture` | `capture(text: str, principal_id: str)` | obj `.metadata_bundle.scope_id`, `.metadata_bundle.source_role` | **NEW** | `app/capture/writer.py::generate_notes` (no bundle today) |
+| `mimer_runtime.capture` | `capture(text: str, principal_id: str)` | obj `.metadata_bundle.scope_id`, `.metadata_bundle.source_role` | **NEW** | `app/capture/writer.py::generate_notes` (no bundle; removed by #6859) |
 | `mimer_runtime.dri` | `derive_segment(artifact_id: str)` | segment `.metadata_bundle.derived_from`, `.metadata_bundle.scope_id`, `.metadata_bundle.provenance_event_ids` (all on the embedded bundle) | **NEW** | `app/index/ingest_md.py`, `app/store/vector_index.py` (naked rep today) |
 | `mimer_runtime.cross_scope` | `evaluate(source_scope, target_scope, operation, flow)` | decision `.allowed: bool`, `.evidence_role_in_target` (when allowed) | **NEW** | `app/governance/*` (CrossScopeFlow not modeled today) |
 | `mimer_runtime.retrieval` | `retrieve(query: str, active_scope_id: str)` | result `.candidate_items[]`, each `.metadata_bundle.scope_id/.evidence_role`, `.admissibility_status`, `.evidence_role_in_context` | **NEW** (Task 4 prefilter+rank; Task 5 candidate semantics — co-owned) | `app/components/retrieval.py::search`, `app/store/vector_index.py::VectorIndex.search_by_text` (rank-only, no scope prefilter) |
@@ -121,8 +121,8 @@ green:
 Out of scope for this slice — recorded so the boundary is explicit and the gap is not mistaken for
 slice work.
 
-- **Capture:** `app/capture/writer.py::generate_notes(bundle)` writes note artifacts; it does not
-  emit a MetadataBundle and does not stamp scope/source/authority/evidence at capture time.
+- **Capture:** `app/capture/writer.py::generate_notes(bundle)` (removed by #6859 on 2026-12-19) wrote note artifacts; it did not
+  emit a MetadataBundle and did not stamp scope/source/authority/evidence at capture time.
 - **Index / ingest:** `app/index/ingest_md.py`, `app/indexer/`, `app/ingest/` parse and embed notes.
 - **Naked-vector gap:** `app/store/vector_index.py` exposes `VectorIndex.search_by_text/​similar`
   returning `ScoredNeighbor` (a `uuid` + cosine score) — a naked vector representation with no

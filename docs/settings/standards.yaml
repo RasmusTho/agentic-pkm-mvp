@@ -5,7 +5,7 @@ standards:
     status: adopted
     scope: "All settings contracts: prompts, tools, events payloads, agent I/O."
     canonical_refs:
-      - app/schemas/
+      - schemas/
       - app/planner/schema.py
 
   - id: openapi

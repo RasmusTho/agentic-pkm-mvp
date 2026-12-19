@@ -52,6 +52,7 @@ FULL_SUITE_REASONS = (
     "shared CI/test/runtime configuration changed",
     "database migration or schema surface changed",
     "changed files have no subsystem owner",
+    "unowned runtime code was deleted",
 )
 
 FULL_SUITE_EXACT = {
@@ -516,12 +517,6 @@ SUBSYSTEMS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
             # keep its ownership explicit so the governance tests cannot be
             # filtered out as an unowned app module.
             "app/governance/design_boundary_doctor.py",
-            # The TARS inventory boundary is Builder System/CES machinery.
-            # It carries an inventory-only PVE token and its direct proof
-            # lives in tests/proxmox; leaving this new app prefix unowned
-            # fails the required selector before its deny-before-HTTP tests
-            # can run.
-            "app/proxmox/",
             # Static Builder surfaces (signboard, cockpit) render dispatcher/
             # BuilderOps state; their regressions live in tests/dispatcher and
             # tests/builderops. companion_ui co-owns this prefix because the
@@ -529,7 +524,6 @@ SUBSYSTEMS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
             "app/web/",
             "tests/builderops/",
             "tests/dispatcher/",
-            "tests/proxmox/",
             "tests/governance/",
             # BuilderOps store-access inventory fitness. Keep this exact file
             # owned without widening builder_system to all architecture tests.
@@ -564,7 +558,6 @@ SUBSYSTEMS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
         (
             "tests/builderops",
             "tests/dispatcher",
-            "tests/proxmox",
             "tests/governance",
             "tests/architecture/test_builderops_store_boundary.py",
             "tests/architecture/test_builderops_package_independence.py",
@@ -914,20 +907,6 @@ SUBSYSTEMS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
             "tests/calibration",
             "tests/services/test_outcome_receipt_log.py",
             "tests/agent_memory/test_ask_synthesis_gate.py",
-        ),
-    ),
-    (
-        "temporal_posture",
-        (
-            "app/temporal/",
-            "tests/temporal/",
-            "docs/TEMPORAL_POSTURE/",
-            "docs/CONCEPTS/TEMPORAL_VALIDITY_AND_STALENESS_CONTRACT.md",
-            "config/temporal_posture.",
-        ),
-        (
-            "tests/temporal",
-            "tests/retrieval/test_view_freshness_metadata.py",
         ),
     ),
     (
@@ -2322,7 +2301,12 @@ def _unowned_runtime_code_paths(paths: tuple[str, ...]) -> tuple[str, ...]:
     )
 
 
-def select_tests(changed_files: list[str], *, baseline: str | None = None) -> Selection:
+def select_tests(
+    changed_files: list[str],
+    *,
+    baseline: str | None = None,
+    deleted_files: frozenset[str] = frozenset(),
+) -> Selection:
     paths = tuple(path for path in (_normalize(item) for item in changed_files) if path)
     if not paths:
         return Selection(True, (), (), "no changed files were provided")
@@ -2350,6 +2334,12 @@ def select_tests(changed_files: list[str], *, baseline: str | None = None) -> Se
 
     unowned_runtime_code = _unowned_runtime_code_paths(paths)
     if unowned_runtime_code:
+        # Deleting unowned runtime code (for example a package nothing imports)
+        # has no owner suite that could show no importer broke; only the broad
+        # lane can. Unowned paths that still exist keep failing closed (#6859).
+        deleted = {_normalize(path) for path in deleted_files}
+        if all(path in deleted for path in unowned_runtime_code):
+            return _defer_heavy(Selection(True, (), (), FULL_SUITE_REASONS[3]), paths)
         return Selection(
             False,
             ("unowned",),
@@ -2526,16 +2516,29 @@ def _locked_diff_baseline(base_ref: str, head_ref: str) -> tuple[str, str] | Non
     return (bases[0], commits[1]) if len(bases) == 1 else None
 
 
-def changed_files_from_git(base_ref: str, head_ref: str) -> list[str]:
+def _diff_name_status(base_ref: str, head_ref: str) -> list[tuple[str, str]]:
     result = subprocess.run(
         # Keep both old and new paths for renames. The missing old module must
         # disqualify test-only selection rather than hiding broken import users.
-        ["git", "diff", "--no-renames", "--name-only", f"{base_ref}...{head_ref}"],
+        ["git", "diff", "--no-renames", "--name-status", f"{base_ref}...{head_ref}"],
         check=True,
         capture_output=True,
         text=True,
     )
-    return [line for line in result.stdout.splitlines() if line.strip()]
+    entries: list[tuple[str, str]] = []
+    for line in result.stdout.splitlines():
+        status, _, path = line.partition("\t")
+        if path.strip():
+            entries.append((status.strip(), path))
+    return entries
+
+
+def changed_files_from_git(base_ref: str, head_ref: str) -> list[str]:
+    return [path for _, path in _diff_name_status(base_ref, head_ref)]
+
+
+def deleted_files_from_git(base_ref: str, head_ref: str) -> list[str]:
+    return [path for status, path in _diff_name_status(base_ref, head_ref) if status == "D"]
 
 
 def _existing_test_targets(targets: tuple[str, ...]) -> tuple[str, ...]:
@@ -2625,15 +2628,19 @@ def main() -> int:
         return 0
 
     changed = args.changed_file
+    deleted: frozenset[str] = frozenset()
     locked = _locked_diff_baseline(args.base_ref, args.head_ref) if args.base_ref else None
     if not changed and args.base_ref:
         try:
-            changed = changed_files_from_git(*(locked or (args.base_ref, args.head_ref)))
+            entries = _diff_name_status(*(locked or (args.base_ref, args.head_ref)))
+            changed = [path for _, path in entries]
+            deleted = frozenset(path for status, path in entries if status == "D")
         except (OSError, subprocess.SubprocessError):
             changed = []  # Unknown diff requires the full suite, never a partial plan.
+            deleted = frozenset()
             locked = None
 
-    selection = select_tests(changed, baseline=locked[0] if locked else None)
+    selection = select_tests(changed, baseline=locked[0] if locked else None, deleted_files=deleted)
     if not selection.full_suite:
         selection = Selection(
             selection.full_suite,

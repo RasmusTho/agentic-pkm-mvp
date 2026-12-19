@@ -668,15 +668,6 @@ def test_quality_wave_tests_have_ci_owner() -> None:
     assert path in selection.targets
 
 
-def test_proxmox_inventory_boundary_has_builder_system_ci_owner() -> None:
-    selection = select_tests(["app/proxmox/inventory.py"])
-
-    assert selection.full_suite is False
-    assert selection.subsystems == ("builder_system",)
-    assert selection.unowned_paths == ()
-    assert "tests/proxmox" in selection.targets
-
-
 def test_model_access_kernel_change_selects_contract_and_boundary_coverage() -> None:
     selection = select_tests(["llm_contract/__init__.py"])
 
@@ -1070,21 +1061,6 @@ def test_premortem_admission_change_selects_decision_calibration_coverage() -> N
     assert "tests/calibration" in selection.targets
     assert "tests/services/test_outcome_receipt_log.py" in selection.targets
     assert "tests/agent_memory/test_ask_synthesis_gate.py" in selection.targets
-
-
-def test_temporal_posture_change_selects_semantic_noncollapse_coverage() -> None:
-    selection = select_tests(
-        [
-            "app/temporal/posture.py",
-            "config/temporal_posture.v1.json",
-            "tests/temporal/test_temporal_posture.py",
-        ]
-    )
-
-    assert selection.full_suite is False
-    assert selection.subsystems == ("temporal_posture",)
-    assert "tests/temporal" in selection.targets
-    assert "tests/retrieval/test_view_freshness_metadata.py" in selection.targets
 
 
 def test_journaling_change_has_a_ci_owner() -> None:
@@ -2770,6 +2746,54 @@ def test_test_module_shared_configuration_mixed_and_unknown_paths_keep_existing_
 ) -> None:
     test_module_repository({"tests/deploy/test_seed.py": "def test_seed(): pass\n", extra: ""})
     assert select_tests(["tests/deploy/test_seed.py", extra]).reason != "test modules and their static consumers"
+
+
+def test_deleted_unowned_runtime_paths_select_full_suite() -> None:
+    gone = ["app/retired_pkg/__init__.py", "app/retired_pkg/module.py"]
+    assert selector._unowned_runtime_code_paths(tuple(gone)) == tuple(gone)
+
+    selection = select_tests([*gone, "mypy.ini"], deleted_files=frozenset(gone))
+    assert selection.full_suite is True
+    assert selection.reason == "unowned runtime code was deleted"
+    assert selection.unowned_paths == ()
+
+    # An unowned runtime path that still exists at head keeps failing closed.
+    mixed = select_tests([*gone, "app/retired_pkg_sibling/new.py"], deleted_files=frozenset(gone))
+    assert mixed.full_suite is False
+    assert mixed.subsystems == ("unowned",)
+    assert "app/retired_pkg_sibling/new.py" in mixed.unowned_paths
+
+    # Without deletion evidence the same paths still fail closed.
+    assert select_tests(gone).unowned_paths == tuple(gone)
+
+    # Deleting an owned path keeps its owner's selection.
+    owned = "app/builderops/__init__.py"
+    assert select_tests([owned], deleted_files=frozenset({owned})) == select_tests([owned])
+
+
+def test_selector_cli_selects_full_suite_for_deleted_unowned_package(
+    test_module_repository, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    root = test_module_repository({
+        "app/retired_pkg/__init__.py": "",
+        "app/retired_pkg/module.py": "VALUE = 1\n",
+    })
+    monkeypatch.chdir(root)
+    def git(*args: str) -> None:
+        subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                        "-c", "commit.gpgsign=false", *args], check=True, capture_output=True)
+    git("commit", "-qm", "initial")
+    git("rm", "-rq", "app/retired_pkg")
+    git("commit", "-qm", "delete package")
+
+    assert selector.deleted_files_from_git("HEAD^", "HEAD") == [
+        "app/retired_pkg/__init__.py", "app/retired_pkg/module.py",
+    ]
+    monkeypatch.setattr(sys, "argv", ["select_pr_tests.py", "--base-ref", "HEAD^", "--head-ref", "HEAD"])
+    assert selector.main() == 0
+    output = capsys.readouterr().out
+    assert "full_suite=true" in output
+    assert "reason=unowned runtime code was deleted" in output
 
 
 def test_test_module_deleted_and_renamed_paths_keep_broad_ownership(

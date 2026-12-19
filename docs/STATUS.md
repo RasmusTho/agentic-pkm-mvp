@@ -1273,7 +1273,8 @@ building blocks are now wired into production runtime, delivered by the #1559 wa
   (`GET /api/resurfacing/bundle/{id}`) consumers that preserve provenance/exclusions and reject
   mis-scoped bundles — #1563 (PR #1571);
 - bundle linkage through the governed write-proposal path with WriteGuard kept independent and
-  authoritative — #1564 (PR #1572);
+  authoritative — #1564 (PR #1572); removed on 2026-12-19 by #6859 because `app/writeback/`
+  never gained a production caller;
 - a read-only bundle receipt projection over creation/consumption/stale traces — #1565 (PR #1574).
 
 Across every surface, Context Bundles remain inspectable bridge objects, not canonical truth:
