@@ -67,7 +67,7 @@ binding identity. The quarantine identity is evidence-only and never authorizes 
 ### Binding/context envelope (MVR-05D, shipped)
 
 Every DB-outbox row is written by the one choke point,
-`app/services/outbox.py::write_outbox_event`, with the versioned binding/context envelope
+`app/outbox/durable.py::write_outbox_event`, with the versioned binding/context envelope
 `mvr05.outbox-envelope.v1` in the serialized event `meta`. No call site can write a row without
 it:
 
@@ -91,7 +91,7 @@ it:
   `legacy_key` column) and the row `id` derived from `(topic, vault_binding_id, legacy_key)`.
 - `meta.outbox_producer` — the registered producer id of the emitting call site.
 
-Producers are a closed, registered set. `app/services/outbox_producers.py::PRODUCERS` enumerates
+Producers are a closed, registered set. `app/outbox/producers.py::PRODUCERS` enumerates
 every production call site of `write_outbox_event` / `insert_object_and_outbox` (watcher, API,
 ingest, capture, Heimdal, shared services, and worker re-emissions) with its family and routing
 class: `vault_bound`, `global`, or `inherited` for worker retry/dead-letter/consumer-signal
@@ -101,6 +101,16 @@ registered routing class is refused before insert.
 `tests/architecture/test_multi_vault_context_boundaries.py::test_vault_bound_outbox_producers_cannot_emit_legacy_envelopes`
 fails on an unregistered call site, an id registered for another location, a stale registry
 entry, or a seam alias that would hide a call site.
+
+### Event/delivery module ownership (#6872)
+
+The public migration paths are deliberately narrow: `app.events.schema` owns event envelopes;
+`app.outbox.producers` owns the producer registry; `app.outbox.durable` owns transactional DB
+publish, polling, acknowledgement, idempotency and binding checks; `app.outbox.claims` owns
+recoverable claim/effect/acknowledgement state; and `app.outbox.diagnostics` owns JSONL audit
+append/read operations. The older `app.services.outbox*` and `app.events.outbox` paths remain
+thin compatibility exports for callers not yet migrated. A successful diagnostic append is
+evidence only: it never acknowledges a DB row or authorizes replay of a committed effect.
 
 Compatibility posture: existing single-binding producers that omit `vault_binding_id` keep the
 MVR-05A choke-point translation to the live scalar binding and now stamp the complete envelope. A
@@ -113,7 +123,7 @@ below; this contract does not remove the compatibility translator.
 ### Recoverable claims, routing, and acknowledgement (MVR-06D, shipped)
 
 Once the registry records `minimumRuntimeSchema=mvr-06d` (`background-many-binding-activate`),
-every worker consumes the outbox through `app/services/outbox_claims.py` and
+every worker consumes the outbox through `app/outbox/claims.py` and
 `app/workers/many_binding_dispatch.py` instead of the singleton poll. Before activation the
 singleton poll/ack path is unchanged and writes no claim field.
 
@@ -190,9 +200,9 @@ path.
 - Every event MUST carry a unique `event_id`.
 - Consumers MUST deduplicate by `event_id` and treat duplicates as no-ops.
 - Every DB outbox insert MUST carry a deterministic idempotency key (KERNEL-02, #2764):
-  `app/services/outbox.py::write_outbox_event` requires `idempotency_key` (a keyless call is a
+  `app/outbox/durable.py::write_outbox_event` requires `idempotency_key` (a keyless call is a
   `TypeError`), and producers MUST derive the unchanged legacy key through the single shared helper
-  `app/services/outbox.py::derive_idempotency_key(topic, source_id, content_fingerprint)`
+  `app/outbox/durable.py::derive_idempotency_key(topic, source_id, content_fingerprint)`
   (`uuid5(namespace, sha256(topic ‖ source_id ‖ fingerprint))`). Ad-hoc key schemes are forbidden;
   `tests/architecture/test_outbox_producer_idempotency.py` gates every callsite.
 - During the multi-vault compatibility window, `write_outbox_event` is the sole binding-aware choke
@@ -271,7 +281,7 @@ claim about other event families.
   `event_id` into the payload before dispatch, and retries carry it), and the worker retry fields
   `_worker_retry_count` (integer ≥ 1), `_worker_retry_reason` (non-empty string), and
   `_worker_retry_enqueued_at` (non-empty UTC ISO-8601 string).
-- **Version selection at write**: `app/services/outbox.py::write_outbox_event` validates a new payload
+- **Version selection at write**: `app/outbox/durable.py::write_outbox_event` validates a new payload
   against the topic's current version (`current_schema_ref`: `<topic>.v2` for the seven, `<topic>.v1`
   otherwise) before the DB insert and stamps `meta.payload_schema` with that ref. A violation raises
   `app.events.topic_schema_registry.TopicSchemaViolation` — the write does not happen.
@@ -1473,7 +1483,7 @@ Durable accountability record for every settings write (#2787, #3162). The share
 apply, compiler auto-heal writeback, and the pre-vault app-local store. Receipts observe writes and
 never authorize or gate them. They preserve the existing best-effort dual-sink posture: JSONL audit
 surface plus DB outbox, keyed via the shared `derive_idempotency_key` helper
-(`app/services/outbox.py`, KERNEL-02) as an event-id-keyed emission (`EVENT_ID_FINGERPRINT`). A sink
+(`app/outbox/durable.py`, KERNEL-02) as an event-id-keyed emission (`EVENT_ID_FINGERPRINT`). A sink
 failure cannot turn a successful settings write into a failed write.
 
 Payload:

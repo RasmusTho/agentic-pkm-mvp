@@ -33,7 +33,7 @@ PRODUCER_NAMES = {"write_outbox_event", "insert_object_and_outbox"}
 
 # The defining module: `insert_object_and_outbox` forwards `required_db` to
 # `write_outbox_event` over a caller-owned `conn`, so it is not a producer.
-DEFINING_MODULE = APP_ROOT / "services" / "outbox.py"
+DEFINING_MODULE = APP_ROOT / "outbox" / "durable.py"
 
 # Reviewed exemptions. Every entry must state WHY a silent skip is survivable —
 # in practice: the call site has a compensating sink that outlives the skip, so
@@ -176,7 +176,7 @@ def test_every_outbox_producer_routes_through_the_binding_aware_choke_point() ->
                 if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
                     if "insert into outbox" in " ".join(arg.value.lower().split()):
                         direct_inserts.append(str(path.relative_to(APP_ROOT.parent)))
-    assert direct_inserts == ["app/services/outbox.py"]
+    assert direct_inserts == ["app/outbox/durable.py"]
 
     outbox_source = DEFINING_MODULE.read_text(encoding="utf-8")
     assert "derive_binding_scoped_idempotency_key" in outbox_source

@@ -18,6 +18,7 @@ import pytest
 
 from app.events.models import new_event
 from app.events.types import INGEST_VAULT_CHANGED, PANEL_SCAN_REQUESTED
+from app.outbox import durable as durable_outbox
 from app.services import outbox as outbox_service
 from app.services.outbox import write_outbox_event
 from app.workers import outbox_worker
@@ -115,6 +116,7 @@ def table(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> _OutboxTable:
     monkeypatch.setenv("INDEX_OUTBOX_PATH", str(tmp_path / "index-outbox.jsonl"))
     conn = _OutboxTable()
     monkeypatch.setattr(outbox_service, "_open_conn", lambda: conn)
+    monkeypatch.setattr(durable_outbox, "_open_conn", lambda: conn)
     monkeypatch.setattr(outbox_worker, "open_outbox_txn_conn", lambda: None)
     monkeypatch.setattr(outbox_worker, "_draft_schema_violation_case", lambda **_: None)
     monkeypatch.setattr(outbox_worker, "resolve_scalar_binding_runtime", lambda **_: None)

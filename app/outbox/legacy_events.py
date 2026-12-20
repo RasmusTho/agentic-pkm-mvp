@@ -5,8 +5,7 @@ from typing import Any, Dict
 from uuid import UUID
 
 from app.events.schema import make_outbox_event
-from app.outbox.events import INDEX_OUTBOX_PATH
-from app.services.outbox import append_jsonl_record
+from app.outbox.diagnostics import INDEX_OUTBOX_PATH, append_jsonl_record
 
 
 def emit_index_object_embedded_with_vector(event: Dict[str, Any]) -> None:

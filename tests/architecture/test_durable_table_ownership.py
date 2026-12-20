@@ -888,7 +888,7 @@ def test_the_pr_path_pg_lane_is_triggered_by_the_sources_it_guards() -> None:
         "app/db/db.py",
         "app/memory_kv/store.py",
         "app/services/vault_sync.py",
-        "app/services/outbox.py",
+        "app/outbox/durable.py",
         "app/workers/outbox_worker.py",
         "app/alembic/versions/f6a05a7b0001_mvr05a7_outbox_binding_dual_key.py",
         "app/alembic/versions/e6c4a2b8d1f3_mvr05a3_store_object_binding_keys.py",

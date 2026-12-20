@@ -5,7 +5,7 @@ consumers parse raw dicts (audit invariants I-E5, CW-4,
 ``docs/RUNTIME_CORRECTNESS_KERNEL/EVENT_TOPIC_SCHEMA_REGISTRY.md``). This module
 is the single registry mapping a dispatched outbox topic to its versioned JSON
 Schema file under ``schemas/events/``, plus the validation choke point used at
-write (``app/services/outbox.py::write_outbox_event``) and dispatch
+write (``app/outbox/durable.py::write_outbox_event``) and dispatch
 (``app/workers/outbox_worker.py::_dispatch_topic``).
 
 Design notes:

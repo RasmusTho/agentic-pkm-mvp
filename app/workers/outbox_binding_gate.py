@@ -21,7 +21,7 @@ from app.instance.scalar_binding_runtime import (
     validate_frozen_binding_runtime,
 )
 from app.instance.vault_registry import RegistryError
-from app.services.outbox import binding_envelope_is_dispatchable
+from app.outbox.durable import binding_envelope_is_dispatchable
 
 
 class OutboxBindingDeferred(RegistryError):

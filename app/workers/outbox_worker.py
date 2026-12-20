@@ -80,9 +80,8 @@ from app.services.companion_note import (
 )
 from app.settings.runtime import get_settings_bundle
 from app.services.note_uuid import ensure_note_uuid, is_read_only_derived_artifact
-from app.services.outbox import (
+from app.outbox.durable import (
     ack_outbox,
-    append_jsonl_outbox_event,
     bootstrap,
     bump_outbox_attempts,
     count_deferred_outbox_rows,
@@ -92,6 +91,7 @@ from app.services.outbox import (
     poll_outbox_one,
     write_outbox_event,
 )
+from app.outbox.diagnostics import append_jsonl_outbox_event
 from app.vault.paths import NoVaultSelectedError
 from app.events.models import new_event
 from scripts.yaml_roundtrip import load_frontmatter
@@ -608,8 +608,8 @@ def _require_drainable_under_claims(runtime: Any, binding_id: str) -> None:
     """
 
     from app.instance.vault_registry import many_binding_dispatch_enabled
-    from app.services.outbox import _open_conn
-    from app.services.outbox_claims import drain_blockers, require_claim_schema
+    from app.outbox.durable import _open_conn
+    from app.outbox.claims import drain_blockers, require_claim_schema
     from app.workers.many_binding_dispatch import queue_configured
 
     if not many_binding_dispatch_enabled(runtime.registry_store.load()):
@@ -648,8 +648,8 @@ def _drain_one_under_claims(
     inside a non-atomic handler leaves an unprovable ``effect_pending`` that blocks.
     """
 
-    from app.services import outbox_claims as claims
-    from app.services.outbox import _open_conn, open_outbox_txn_conn
+    from app.outbox import claims
+    from app.outbox.durable import _open_conn, open_outbox_txn_conn
     from app.workers.many_binding_dispatch import _lease_seconds
 
     owner = f"singleton-drain:{binding_id}"
@@ -724,7 +724,7 @@ def _drain_one_under_claims(
 def drain_binding_outbox(*, vault_root: Path, binding_id: str, include_compatibility: bool = False) -> dict[str, Any]:
     """Settle source work through real dispatch/receipt/ack under its original ID."""
     from app.instance.settings_rebind import SettingsRebindStore
-    from app.services.outbox import pending_transfer_rows
+    from app.outbox.durable import pending_transfer_rows
     runtime = resolve_scalar_binding_runtime(requested_binding_id=binding_id, vault_root=vault_root)
     if runtime is None or runtime.vault_binding_id != binding_id:
         raise RuntimeError("transfer drain requires the source binding runtime")
