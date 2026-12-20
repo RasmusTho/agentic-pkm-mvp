@@ -99,7 +99,7 @@ SOURCE_RESOLVER_CALLERS = {
     ("app/mcp/vault_tools.py", "append_note"),
     ("app/ops/karakeep_runtime.py", "child_preflight"),
     ("app/ops/native_operator_identity_restoration.py", "run_worker"),
-    ("app/services/artifact_identity.py", "_is_create_once"),
+    ("app/knowledge/artifact_identity.py", "_is_create_once"),
     ("app/settings/mimer_scaffolder.py", "MimerScaffolder.scaffold"),
     ("app/vault/paths.py", "get_vault_sources_dir_rel"),
 }
@@ -109,7 +109,7 @@ SOURCE_RESOLVER_CALLERS = {
 SOURCE_CLASSIFICATION_FORWARDING_CALLERS = {
     ("app/knowledge/adapters.py", "FsVaultAdapter._classify_target"): "self.sources_root_rel",
     ("app/knowledge/adapters.py", "ObsidianCliAdapter.write_note"): "self.sources_root_rel",
-    ("app/services/artifact_identity.py", "_is_create_once"): "sources_root_rel",
+    ("app/knowledge/artifact_identity.py", "_is_create_once"): "sources_root_rel",
     ("app/knowledge/placement.py", "KnowledgePlacementOwner._path"): "get_vault_sources_dir_rel(self.root)",
     ("app/knowledge/semantic.py", "KnowledgeSemanticOwner._path"): "get_vault_sources_dir_rel(self.root)",
     (
@@ -166,7 +166,7 @@ SOURCE_DEFAULT_ROOT_FORWARDING_CALLERS = {
         "app.knowledge.multiwriter.classify_note_in_vault",
     ): ("self.sources_root_rel",),
     (
-        "app/services/artifact_identity.py",
+        "app/knowledge/artifact_identity.py",
         "_is_create_once",
         "app.knowledge.multiwriter.classify_note_in_vault",
     ): ("sources_root_rel",),
@@ -1344,7 +1344,7 @@ def test_classifier_callsite_inventory_rejects_missing_or_default_sources_root()
             "app/knowledge/placement.py",
             "app/knowledge/semantic.py",
             "app/ops/native_operator_identity_restoration.py",
-            "app/services/artifact_identity.py",
+            "app/knowledge/artifact_identity.py",
         )
     }
     expected = {

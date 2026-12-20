@@ -77,7 +77,6 @@ from app.text.helpers import (
     split_frontmatter as _split_frontmatter,
 )
 from app.config.environment import active_environment
-from app.config.activation_scope import runtime_activation_scope
 from app.config.paths import (
     VaultRootMisconfiguredError,
     resolve_optional_vault_root,
@@ -150,7 +149,7 @@ from app.panel.confirmation import StagedProposal
 from app.receipts.artifact_receipts import ArtifactReceiptTarget, receipts_for_artifacts
 from app.relevance import collect_now_moments
 from app.resurfacing.runtime import evaluate_resurfacing_candidates
-from app.services.artifact_identity import resolve_note_artifact_identity
+from app.knowledge.artifact_identity import inspect_note_artifact_identity
 from app.services.commitment_persistence import load_commitments
 from app.services.llm import LLMError
 from app.tts.cache import TTSUnsafeCacheRootError, audio_path
@@ -5355,21 +5354,13 @@ def read_companion_workspace(
         )
 
     body = artifact_path.read_text(encoding="utf-8")
-    identity = resolve_note_artifact_identity(
+    identity = inspect_note_artifact_identity(
         artifact_path=artifact_path,
         vault_root=vault_root,
         safe_note_path=safe_note_path,
         body=body,
-        # Scoped and text-only reads report unresolved identity rather than
-        # healing a missing UUID into the original source.
-        heal_missing_uuid=(
-            _SCOPED_COMPANION_READ.get() is None
-            and runtime_activation_scope() == 'full'
-        ),
         allow_recovered_identity=True,
     )
-    if identity.identity_state == "healed":
-        body = artifact_path.read_text(encoding="utf-8")
     canvas_enabled = _truthy_env("CANVAS_ENABLED")
     writeguard_status = _writeguard_status()
     workspace_update = _workspace_update_capability(

@@ -47,7 +47,7 @@ from app.knowledge.multiwriter import (
     is_conflict_artifact,
 )
 from app.knowledge.write_ops import read_note_text_with_version, write_note_from_absolute
-from app.services.artifact_identity import resolve_note_artifact_identity
+from app.knowledge.artifact_identity import inspect_note_artifact_identity
 from app.services.outbox import append_jsonl_outbox_event
 from app.vault.active_context_v1 import ActiveContextError, ActiveContextSetV1
 from app.vault.manager import nearest_enclosing_vault_root
@@ -486,14 +486,17 @@ class KnowledgeSemanticOwner:
                 metadata, _ = _metadata(text)
                 identity = _uuid(metadata.get("uuid"))
                 if identity in artifact_ids:
-                    resolved = resolve_note_artifact_identity(
+                    resolved = inspect_note_artifact_identity(
                         artifact_path=path,
                         vault_root=self.root,
                         safe_note_path=relative,
                         body=text,
-                        heal_missing_uuid=False,
                     )
-                    if not resolved.owns_identity or resolved.artifact_kind != "human_note":
+                    if (
+                        not resolved.owns_identity
+                        or resolved.artifact_kind != "human_note"
+                        or resolved.artifact_id != identity
+                    ):
                         raise SemanticValidationError("member identity is not a human note")
                     if identity in matches:
                         raise SemanticValidationError(

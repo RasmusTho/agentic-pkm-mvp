@@ -48,6 +48,10 @@ from app.vault.paths import get_vault_system_dir_rel
 from app.vault.manager import iter_vault_markdown_files
 from app.write_guard import SOURCE_BACKED_REBUILD_ACTION
 from app.rebuildability.product_total_loss import capture_source_frontmatter
+from app.knowledge.artifact_identity import (
+    find_recovered_companion_uuid,
+    resolve_recovered_note_identity,
+)
 
 #: Sentinel written to created_by_instance when runtime identity is unavailable.
 _UNKNOWN_INSTANCE = "unknown"
@@ -335,17 +339,7 @@ def _find_companion_by_fingerprint(
     """
     if not text_sha256:
         return ""
-    from app.services.companion_note import find_companion_by_content_hash
-
-    found = find_companion_by_content_hash(vault_root, text_sha256)
-    if found is None:
-        return ""
-    if title:
-        expected_title = _normalize_title(title)
-        companion_title = _normalize_title(found.title) if found.title else None
-        if companion_title != expected_title:
-            return ""
-    return found.uuid
+    return find_recovered_companion_uuid(vault_root, text_sha256, title)
 
 
 def _sanitize_uuid(raw: str) -> tuple[str, bool]:
@@ -433,12 +427,17 @@ def resolve_vault_note_identity(
             companion = read_companion(root, fingerprint_uuid)
             companion_uuid = companion.uuid if companion else ""
 
-    if frontmatter_invalid:
-        note_uuid = _derive_note_uuid(
-            frontmatter_uuid, companion_uuid, rel_path, invalid_frontmatter=True
-        )
+    if frontmatter_uuid:
+        note_uuid = frontmatter_uuid
     else:
-        note_uuid = _derive_note_uuid(frontmatter_uuid, companion_uuid or fingerprint_uuid, rel_path)
+        note_uuid = resolve_recovered_note_identity(
+            resolved_path,
+            vault_root=root,
+            frontmatter=frontmatter,
+            body=body,
+            companion_uuid=companion_uuid or fingerprint_uuid,
+            invalid_frontmatter=frontmatter_invalid,
+        )
     return VaultNoteIdentity(
         note_uuid=note_uuid,
         frontmatter_uuid_raw=frontmatter_uuid_raw,

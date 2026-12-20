@@ -8,7 +8,7 @@ import pytest
 
 from app.ingest import vault_alpha
 from app.ingest.vault_alpha import VaultAlphaSummary, run_vault_alpha_ingest_paths
-from app.services import note_uuid
+import app.knowledge.note_uuid as note_uuid
 from app.write_guard import SOURCE_BACKED_REBUILD_ACTION, WriteGuard, WritesBlockedError
 from app.stores import reset_store_backends
 from scripts.yaml_roundtrip import load_frontmatter

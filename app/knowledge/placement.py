@@ -40,7 +40,7 @@ from app.knowledge.write_ops import (
 from app.knowledge.contracts import WriteReceipt
 from app.knowledge.errors import KnowledgeCapabilityError, KnowledgeWriteConflict
 from app.knowledge.multiwriter import NoteClass, WriteOperation, classify_note_in_vault
-from app.services.artifact_identity import resolve_note_artifact_identity
+from app.knowledge.artifact_identity import inspect_note_artifact_identity
 from app.vault.manager import nearest_enclosing_vault_root
 from app.vault.active_context_v1 import ActiveContextError, ActiveContextSetV1
 from app.vault.path_overlap import (
@@ -417,12 +417,11 @@ class KnowledgePlacementOwner:
             raise KnowledgeCapabilityError(
                 "Canvas session placement remains with its existing authority owner"
             )
-        identity = resolve_note_artifact_identity(
+        identity = inspect_note_artifact_identity(
             artifact_path=self.root / source,
             vault_root=self.root,
             safe_note_path=source,
             body=raw.decode("utf-8"),
-            heal_missing_uuid=False,
         )
         if (
             not identity.owns_identity

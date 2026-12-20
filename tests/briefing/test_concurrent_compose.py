@@ -30,7 +30,7 @@ from app.briefing.trigger import first_contact_briefing, scheduled_briefing_tick
 from app.knowledge.errors import KnowledgeWriteConflict
 from app.knowledge.profile_authority import ProfileIdentityRecord
 from app.knowledge.profile_authority_store import ProfileAuthorityStore
-from app.services import note_uuid as note_uuid_module
+import app.knowledge.note_uuid as note_uuid_module
 from app.vault.manager import VaultContext
 from app.workers.outbox_worker import _ensure_uuid_with_backoff
 from app.write_guard import WriteGuard
