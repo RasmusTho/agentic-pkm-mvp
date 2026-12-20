@@ -2333,7 +2333,9 @@ def test_pending_rows_survive_compatible_restart_generation(_pg_many, monkeypatc
         _capability=STORAGE_MUTATION_CAPABILITY,
     )
     # Dispatch only the first row under the rotated generation.
-    from app.services import outbox_claims
+    # ManyBindingDispatcher resolves this module inside tick(); observe the
+    # production lookup rather than the legacy compatibility re-export.
+    from app.outbox import claims as outbox_claims
 
     real_claim = outbox_claims.claim_next
 
@@ -2365,10 +2367,33 @@ def test_pending_rows_survive_compatible_restart_generation(_pg_many, monkeypatc
         "binding_revision"
     ]
 
+    # The first worker released the second row without selecting it; prove it
+    # remains pending before the compatible restart takes over.
+    pending_before_restart = _queue_row(dsn, producer_rows["before-restart"])
+    assert (
+        not pending_before_restart["delivered"]
+        and not pending_before_restart["quarantined"]
+        and pending_before_restart["consumer"] is None
+    )
+
     # -- routine supervisor restart: a new process re-derives generation 1 -------------
-    monkeypatch.setattr(outbox_claims, "claim_next", real_claim)
+    restart_claims: list[tuple[str, str | None]] = []
+
+    def observe_restart_claim(conn, **kwargs):
+        claim = real_claim(conn, **kwargs)
+        if (
+            kwargs.get("vault_binding_id") == a.vault_binding_id
+            and not kwargs.get("recovery_only")
+        ):
+            restart_claims.append(
+                (kwargs["owner"], None if claim is None else claim.row_id)
+            )
+        return claim
+
+    monkeypatch.setattr(outbox_claims, "claim_next", observe_restart_claim)
     restarted = dispatch.ManyBindingDispatcher(supervisor_for(runtime, "worker"), owner="w2")
     _drain(restarted)
+    assert restart_claims[0] == (f"w2:{a.vault_binding_id}", producer_rows["before-restart"])
     survived = _queue_row(dsn, producer_rows["before-restart"])
     assert survived["delivered"] and not survived["quarantined"]
     assert survived["binding"] == a.vault_binding_id
