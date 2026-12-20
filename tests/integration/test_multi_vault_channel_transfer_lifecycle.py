@@ -416,7 +416,7 @@ def test_transfer_refuses_incomplete_source_proof_without_moving_ownership(
     tmp_path, monkeypatch, blocker
 ):
     from app.instance import principal_fence
-    from app.services import outbox
+    from app.outbox import durable as outbox
     from app.workers import outbox_worker as worker
 
     source, destination, original, stop = transfer_pair(tmp_path, monkeypatch)
