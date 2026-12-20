@@ -9,6 +9,7 @@ import app.knowledge.artifact_identity as artifact_identity_module
 import app.knowledge.note_uuid as note_uuid_module
 from app.knowledge.errors import KnowledgeWriteConflict
 from app.knowledge.semantic import KnowledgeSemanticOwner, SemanticValidationError
+from app.rebuildability.product_total_loss import canonical_product_body_text
 
 
 def _note(path: Path, frontmatter: str = "", body: str = "Body\n") -> bytes:
@@ -25,6 +26,7 @@ def test_identity_lookup_and_explicit_repair(
     vault = tmp_path / "vault"
     vault.mkdir()
     monkeypatch.setenv("VAULT_SOURCES_DIR_REL", "Sources")
+    monkeypatch.setenv("VAULT_SYSTEM_DIR_REL", "System")
 
     missing = vault / "notes" / "missing.md"
     missing_bytes = _note(missing, "title: Missing\n")
@@ -32,6 +34,12 @@ def test_identity_lookup_and_explicit_repair(
     legacy_bytes = _note(legacy, "id: legacy-id\n")
     recovered = vault / "Sources" / "retained.md"
     recovered_bytes = _note(recovered, "title: Retained\n")
+    companion_uuid = "00000000-0000-0000-0000-000000000689"
+    content_hash = hashlib.sha256(canonical_product_body_text("Body\n").encode()).hexdigest()
+    _note(
+        vault / "System" / "companions" / f"{companion_uuid}.md",
+        f"uuid: {companion_uuid}\ntitle: Retained\ncontent_hash: {content_hash}\n",
+    )
     conflicting = vault / "notes" / "conflicting.md"
     conflict_uuid = "00000000-0000-0000-0000-000000000688"
     conflicting_bytes = _note(conflicting, f"uuid: {conflict_uuid}\nid: legacy-b\n")
@@ -61,7 +69,7 @@ def test_identity_lookup_and_explicit_repair(
         "legacy-id",
         "legacy_resolved",
     )
-    assert recovered_identity.artifact_id
+    assert recovered_identity.artifact_id == companion_uuid
     assert recovered_identity.identity_state == "recovered"
     conflicting_identity = artifact_identity_module.inspect_note_artifact_identity(
         artifact_path=conflicting,

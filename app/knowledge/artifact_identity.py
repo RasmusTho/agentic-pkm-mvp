@@ -2,12 +2,19 @@
 
 from __future__ import annotations
 
+import hashlib
+import uuid
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
 from app.knowledge.errors import KnowledgeAtomicExchangeNotApplied, KnowledgeWriteConflict
 from app.knowledge.multiwriter import NoteClass, WriteOperation, classify_note_in_vault
-from app.knowledge.note_uuid import ensure_note_uuid, resolve_read_only_derived_uuid
+from app.knowledge.note_uuid import (
+    VAULT_NOTE_UUID_NAMESPACE,
+    ensure_note_uuid,
+    resolve_read_only_derived_uuid,
+)
+from app.rebuildability.product_total_loss import canonical_product_body_text
 from app.vault.paths import get_vault_sources_dir_rel, get_vault_system_dir_rel
 from scripts.yaml_roundtrip import load_frontmatter
 
@@ -38,9 +45,10 @@ def inspect_note_artifact_identity(
 
     resolved_root = Path(vault_root).expanduser().resolve()
     contained_artifact_path = _contained_artifact_path(resolved_root, safe_note_path)
-    frontmatter = _frontmatter(
-        body if body is not None else contained_artifact_path.read_text(encoding="utf-8")
-    )
+    raw_text = body if body is not None else contained_artifact_path.read_text(encoding="utf-8")
+    frontmatter, recovery_body = load_frontmatter(raw_text)
+    if not isinstance(frontmatter, dict):
+        frontmatter = {}
     frontmatter_uuid = str(frontmatter.get("uuid") or "").strip()
     legacy_id = str(frontmatter.get("id") or "").strip()
     if frontmatter_uuid and legacy_id and frontmatter_uuid != legacy_id:
@@ -76,7 +84,8 @@ def inspect_note_artifact_identity(
                 artifact_path=contained_artifact_path,
                 vault_root=resolved_root,
                 safe_note_path=safe_note_path,
-                body=body,
+                body=recovery_body,
+                frontmatter=frontmatter,
             )
         return _unresolved_identity(safe_note_path)
 
@@ -173,12 +182,15 @@ def _recovery_identity(
     artifact_path: Path,
     vault_root: Path,
     safe_note_path: str,
-    body: str | None,
+    body: str,
+    frontmatter: dict,
 ) -> ArtifactIdentity:
     return ArtifactIdentity(
-        artifact_id=resolve_read_only_derived_uuid(
+        artifact_id=resolve_recovered_note_identity(
             artifact_path,
             vault_root=vault_root,
+            frontmatter=frontmatter,
+            body=body,
         ),
         artifact_kind="human_note",
         note_path=safe_note_path,
@@ -187,9 +199,104 @@ def _recovery_identity(
     )
 
 
-def _frontmatter(markdown: str) -> dict:
-    frontmatter, _ = load_frontmatter(markdown)
-    return frontmatter if isinstance(frontmatter, dict) else {}
+def resolve_recovered_note_identity(
+    artifact_path: Path,
+    *,
+    vault_root: Path,
+    frontmatter: dict,
+    body: str,
+    companion_uuid: str | None = None,
+    invalid_frontmatter: bool = False,
+) -> str:
+    """Return the shared, read-only identity candidate for a retained note.
+
+    A content-matched companion is preferred so a UUID-less retained source
+    preserves continuity with the prior ingest.  The path-derived candidate is
+    only the fallback; neither branch writes the source or authorizes repair.
+    ``companion_uuid`` lets the ingest compatibility seam pass its already
+    inspected result without changing its test and caller contract.
+    """
+    resolved_root = Path(vault_root).expanduser().resolve()
+    title = _frontmatter_title(frontmatter) or _derive_title(body, artifact_path)
+    recovered_companion_uuid = (
+        find_recovered_companion_uuid(
+            resolved_root,
+            hashlib.sha256(canonical_product_body_text(body).encode("utf-8")).hexdigest(),
+            title,
+        )
+        if companion_uuid is None
+        else str(companion_uuid).strip()
+    )
+    if recovered_companion_uuid:
+        return recovered_companion_uuid
+    relative = artifact_path.resolve().relative_to(resolved_root).as_posix()
+    if invalid_frontmatter:
+        return str(uuid.uuid5(VAULT_NOTE_UUID_NAMESPACE, f"invalid-frontmatter:{relative}"))
+    return resolve_read_only_derived_uuid(artifact_path, vault_root=resolved_root)
+
+
+def find_recovered_companion_uuid(vault_root: Path, text_sha256: str, title: str | None) -> str:
+    """Find a canonical companion UUID by retained-body fingerprint and title."""
+    if not text_sha256:
+        return ""
+    companions_dir = vault_root / Path(get_vault_system_dir_rel(vault_root)) / "companions"
+    if not companions_dir.exists():
+        return ""
+    for candidate in companions_dir.glob("*.md"):
+        try:
+            frontmatter, _ = load_frontmatter(candidate.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(frontmatter, dict) or frontmatter.get("content_hash") != text_sha256:
+            continue
+        note_uuid = str(frontmatter.get("uuid", "")).strip()
+        if not note_uuid:
+            continue
+        if title:
+            companion_title = _normalize_title(str(frontmatter.get("title", "")))
+            if companion_title != _normalize_title(title):
+                continue
+        return note_uuid
+    return ""
+
+
+def _normalize_title(value: str) -> str | None:
+    cleaned = " ".join(value.split())
+    return cleaned or None
+
+
+def _coerce_to_str(value: object) -> str | None:
+    if isinstance(value, str):
+        return value
+    if isinstance(value, (list, tuple)) and len(value) == 1:
+        return _coerce_to_str(value[0])
+    return None
+
+
+def _frontmatter_title(frontmatter: dict) -> str | None:
+    value = _coerce_to_str(frontmatter.get("title"))
+    return _normalize_title(value) if value is not None else None
+
+
+def _derive_title(body: str, path: Path) -> str:
+    first_non_empty: str | None = None
+    for line in body.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if stripped.startswith("#"):
+            hashes = len(stripped) - len(stripped.lstrip("#"))
+            if hashes == 1:
+                candidate = _normalize_title(stripped[1:])
+                if candidate:
+                    return candidate
+        if first_non_empty is None:
+            first_non_empty = stripped
+    if first_non_empty:
+        candidate = _normalize_title(first_non_empty)
+        if candidate:
+            return candidate
+    return _normalize_title(path.stem) or "Untitled"
 
 
 def _contained_artifact_path(vault_root: Path, safe_note_path: str) -> Path:
@@ -244,6 +351,8 @@ def _companion_identity(*, vault_root: Path, safe_note_path: str) -> ArtifactIde
 
 __all__ = [
     "ArtifactIdentity",
+    "find_recovered_companion_uuid",
     "inspect_note_artifact_identity",
+    "resolve_recovered_note_identity",
     "resolve_note_artifact_identity",
 ]
