@@ -38,9 +38,11 @@ Steps 1–3 are automatic. Steps 4–5 are logged and flagged. Step 6 is never a
 
 `artifact_id` is the canonical runtime field for a resolved human vault-note
 identity. For normal human-authored vault notes, `artifact_id` must resolve to
-the note's frontmatter `uuid`; when an eligible note is missing `uuid`, the
-runtime should use the approved UUID assignment/healing path before returning
-active workspace state.
+the note's frontmatter `uuid`. Read-only inspection and grant/admission paths
+do not assign or heal a missing `uuid`; they return an unresolved identity until
+an explicitly authorized repair uses the guarded, version-checked write path.
+A recovered identity is evidence for inspection only and never authorizes that
+mutation.
 
 Paths and hashes are not artifact identity:
 

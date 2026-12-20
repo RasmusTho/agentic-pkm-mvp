@@ -1356,18 +1356,6 @@
     },
     {
       "rule": "memory-forward-only",
-      "importer": "app.knowledge.placement",
-      "imported": "app.services.artifact_identity",
-      "tracking": "#6846"
-    },
-    {
-      "rule": "memory-forward-only",
-      "importer": "app.knowledge.semantic",
-      "imported": "app.services.artifact_identity",
-      "tracking": "#6846"
-    },
-    {
-      "rule": "memory-forward-only",
       "importer": "app.knowledge.semantic",
       "imported": "app.services.outbox",
       "tracking": "#6846"

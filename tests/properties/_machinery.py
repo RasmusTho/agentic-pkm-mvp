@@ -655,7 +655,7 @@ def spy_on_durable_writes(monkeypatch: pytest.MonkeyPatch, spy: WriteSpy) -> Ite
     monkeypatch.setattr(write_ops_mod, "write_note_from_absolute", traced_write_note_from_absolute)
     # note_uuid.py imported write_note_from_absolute directly into its module
     # namespace, so patch the reference actually called from ensure_note_uuid.
-    import app.services.note_uuid as note_uuid_mod
+    import app.knowledge.note_uuid as note_uuid_mod
 
     monkeypatch.setattr(note_uuid_mod, "write_note_from_absolute", traced_write_note_from_absolute)
     yield spy

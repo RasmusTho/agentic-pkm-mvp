@@ -2458,7 +2458,7 @@ def test_separate_candidate_helper_reaches_real_worker_and_ordinary_producer(
             guard_actions.append(action)
 
     guard = HealthyGuard()
-    monkeypatch.setattr("app.services.note_uuid.DEFAULT_WRITE_GUARD", guard)
+    monkeypatch.setattr("app.knowledge.note_uuid.DEFAULT_WRITE_GUARD", guard)
     monkeypatch.setattr("app.write_guard.DEFAULT_WRITE_GUARD", guard)
     monkeypatch.setattr("app.services.companion_note.DEFAULT_WRITE_GUARD", guard)
     state_root, ownership_root = _instance_authority(tmp_path, channel, root)

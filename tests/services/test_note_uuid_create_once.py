@@ -1,8 +1,8 @@
 """Read-path identity for create-once notes without a frontmatter uuid (#5660).
 
 A workspace read must never rewrite a create-once note (ADR-0055 note class) and
-must not fail because the identity backfill write would be refused. Rewritable
-notes keep the existing uuid backfill.
+must not fail because an identity backfill write would be refused. Rewritable
+notes are healed only by explicit repair.
 """
 
 from __future__ import annotations
@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-import app.services.note_uuid as note_uuid_module
+import app.knowledge.note_uuid as note_uuid_module
 from app.api.app import app
 from app.ingest.vault_alpha import resolve_vault_note_identity
 from app.rebuildability.product_total_loss import parse_bounded_frontmatter
@@ -67,7 +67,7 @@ def test_workspace_read_of_create_once_note_without_uuid_succeeds_without_write(
     assert second.json()["artifact"]["artifact_id"] == expected
 
 
-def test_rewritable_note_still_gets_uuid_backfill(
+def test_workspace_read_of_rewritable_note_does_not_heal_uuid(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     bind_initialized_vault(monkeypatch, tmp_path)
@@ -80,11 +80,11 @@ def test_rewritable_note_still_gets_uuid_backfill(
 
     assert resp.status_code == 200, resp.text
     artifact = resp.json()["artifact"]
-    assert artifact["identity_source"] == "uuid_healing"
-    assert artifact["identity_state"] == "healed"
-    assert artifact["artifact_id"]
-    assert len(writes) == 1
-    assert f"uuid: {artifact['artifact_id']}" in note.read_text(encoding="utf-8")
+    assert artifact["identity_source"] == "missing"
+    assert artifact["identity_state"] == "unresolved_missing_uuid"
+    assert artifact["artifact_id"] is None
+    assert writes == []
+    assert note.read_text(encoding="utf-8") == "---\ntitle: UUIDless\n---\n\n# UUIDless\n\nBody.\n"
 
 
 _PANEL_SOURCE = (

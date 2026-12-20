@@ -275,7 +275,7 @@ def _effective_producer_collision(monkeypatch, root, source, raw, original, prod
     effective = producer.resolve_vault_note_identity(other, vault_root=root, frontmatter=parsed, body=body).note_uuid
     if producer_kind.startswith("registry-") or producer_kind == "filesystem-integer":
         from app.ingest.producer_policy import registry_producer_policy
-        from app.services.note_uuid import ensure_note_uuid
+        from app.knowledge.note_uuid import ensure_note_uuid
         # Prove the real read-only derived branch, not alpha's applicability.
         if producer_kind == "registry-derived":
             effective = ensure_note_uuid(other, vault_root=root)
@@ -685,7 +685,7 @@ def test_enabled_entrypoint_consumes_shared_inventory(monkeypatch, tmp_path, fil
 
 @pytest.mark.parametrize("inbox, id_only", [(True, True), (False, True), (True, False)])
 def test_native_registry_requires_identity_preserved_by_actual_inbox_healer(monkeypatch, tmp_path, inbox, id_only):
-    from app.services import note_uuid
+    import app.knowledge.note_uuid as note_uuid
     from app.workers import outbox_worker
     recovery, state, root, source, raw, original, binding, index, factory = _legacy_source_fixture(monkeypatch, tmp_path)
     _enable_registry(monkeypatch, root)

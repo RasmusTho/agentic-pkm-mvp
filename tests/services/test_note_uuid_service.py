@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 
 from app.knowledge.errors import KnowledgeWriteConflict
-from app.services import note_uuid
+import app.knowledge.note_uuid as note_uuid
 
 
 def test_worker_inbox_uuid_selector_preserves_configuration_failure(monkeypatch, tmp_path):
