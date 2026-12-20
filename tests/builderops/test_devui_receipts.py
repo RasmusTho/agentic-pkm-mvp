@@ -5,7 +5,10 @@ from __future__ import annotations
 import json
 import hashlib
 from datetime import datetime, timezone
+import os
 from pathlib import Path
+import subprocess
+import sys
 
 import pytest
 
@@ -77,6 +80,91 @@ def _write_chain(root: Path, *, observed_at: str = "2026-09-10T11:00:00Z") -> No
         (root / f"{index}-{payload['receipt_type']}.json").write_text(
             json.dumps(payload) + "\n", encoding="utf-8"
         )
+
+
+def test_receipt_validation_is_platform_independent(tmp_path: Path) -> None:
+    _write_chain(tmp_path)
+    code = """
+import json
+import shutil
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+from app.builderops.devui_receipts import read_vm102_receipt_evidence
+
+root = Path(sys.argv[1])
+now = datetime(2026, 9, 10, 12, 0, tzinfo=timezone.utc)
+valid = read_vm102_receipt_evidence(root, now=now)
+
+broken = root.parent / "broken-receipts"
+shutil.copytree(root, broken)
+path = broken / "2-devsystem_vm102_health.v1.json"
+payload = json.loads(path.read_text(encoding="utf-8"))
+payload["verdict"] = "healthy"
+path.write_text(json.dumps(payload), encoding="utf-8")
+try:
+    read_vm102_receipt_evidence(broken, now=now)
+except Exception as exc:
+    rejected = type(exc).__name__
+else:
+    raise AssertionError("tampered receipt was accepted")
+
+print(json.dumps({
+    "candidate_source_sha": valid["candidate_source_sha"],
+    "rejected": rejected,
+    "platform_probe_loaded": "app.ops.devui_vm102_runtime_receipts" in sys.modules,
+}))
+"""
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[2])
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    result = subprocess.run(
+        [sys.executable, "-c", code, str(tmp_path)],
+        cwd=Path(__file__).resolve().parents[2],
+        env=env,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+
+    assert result.returncode == 0, result.stderr
+    payload = json.loads(result.stdout)
+    assert payload == {
+        "candidate_source_sha": SOURCE_SHA,
+        "rejected": "ReceiptValidationError",
+        "platform_probe_loaded": False,
+    }
+
+
+def test_raw_receipt_validation_honors_configured_freshness_bound(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _write_chain(tmp_path, observed_at="2026-09-09T11:00:00Z")
+    monkeypatch.setenv("DEVUI_VM102_RECEIPT_MAX_AGE_SECONDS", "172800")
+
+    evidence = read_vm102_receipt_evidence(tmp_path, now=NOW)
+
+    assert evidence["candidate_source_sha"] == SOURCE_SHA
+
+
+def test_shared_prerequisite_contract_rejects_semantic_engine_collision() -> None:
+    import copy
+
+    from app.builderops.devui_receipt_contract import (
+        canonical_digest,
+        validate_activation_receipt,
+    )
+    from tests.ops.test_devui_vm102_runtime_receipts import _bundle
+
+    activation = copy.deepcopy(_bundle()["prerequisites"]["activation"])
+    activation["product_engine"]["engine_id"] = activation["dedicated_engine"]["engine_id"]
+    activation["evidence_fingerprint"] = canonical_digest(
+        {key: value for key, value in activation.items() if key != "evidence_fingerprint"}
+    )
+
+    with pytest.raises(Exception, match="distinct"):
+        validate_activation_receipt(activation)
 
 
 def test_reads_valid_vm102_qualification_deploy_health_chain(tmp_path: Path) -> None:
