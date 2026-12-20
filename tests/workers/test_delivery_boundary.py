@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 import time
 from pathlib import Path
 
@@ -18,8 +17,9 @@ from tests._mvr06d_many_binding_harness import (
     emit_stage,
     many_binding_instance,
     rows,
+    scratch_database,
     supervisor_for,
-    upgrade,
+    use_database,
 )
 
 
@@ -32,20 +32,16 @@ class _Crash(BaseException):
 
 @pytest.fixture
 def pg_delivery(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    dsn = os.getenv("DATABASE_URL")
-    if not dsn:
-        pytest.fail("#6872 delivery proof requires DATABASE_URL from the isolated PostgreSQL harness")
-    with psycopg.connect(dsn, autocommit=True) as conn:
-        conn.execute("create extension if not exists vector")
-    upgrade(dsn, "head")
-    stub_settings_reload(monkeypatch)
-    monkeypatch.delenv("VAULT_ROOT", raising=False)
-    monkeypatch.delenv("VAULT_ROOT_PROD", raising=False)
-    monkeypatch.delenv("WATCHER_VAULT_PATH", raising=False)
-    monkeypatch.setenv("WORKER_CLAIM_LEASE_SECONDS", "1")
-    monkeypatch.setenv("INDEX_OUTBOX_PATH", str(tmp_path / "index-outbox.jsonl"))
-    runtime, a, b, _rest = many_binding_instance(tmp_path, monkeypatch, dsn=dsn)
-    return runtime, a.vault_binding_id, b.vault_binding_id, dsn
+    with scratch_database() as dsn:
+        use_database(monkeypatch, dsn)
+        stub_settings_reload(monkeypatch)
+        monkeypatch.delenv("VAULT_ROOT", raising=False)
+        monkeypatch.delenv("VAULT_ROOT_PROD", raising=False)
+        monkeypatch.delenv("WATCHER_VAULT_PATH", raising=False)
+        monkeypatch.setenv("WORKER_CLAIM_LEASE_SECONDS", "1")
+        monkeypatch.setenv("INDEX_OUTBOX_PATH", str(tmp_path / "index-outbox.jsonl"))
+        runtime, a, b, _rest = many_binding_instance(tmp_path, monkeypatch, dsn=dsn)
+        yield runtime, a.vault_binding_id, b.vault_binding_id, dsn
 
 
 def _row(dsn: str, row_id: str) -> dict[str, object]:

@@ -6,12 +6,23 @@ policy; it keeps existing callers source-compatible while the migration is
 completed in bounded slices.
 """
 
+from contextlib import contextmanager
 import os
 
 from app.outbox import durable as _durable
 from app.outbox.durable import *  # noqa: F401,F403
 
 _ORIGINAL_DURABLE_LOADS_JSON = _durable.loads_json_without_duplicate_keys
+
+_LEGACY_SYNC_NAMES = (
+    "conn_rw",
+    "ensure_schema",
+    "resolve_scalar_binding_runtime",
+    "_self_owned_outbox_write_policy",
+    "_append_jsonl_outbox_event_unlocked",
+    "is_registered_topic",
+)
+_LEGACY_BINDING_NAMES = (*_LEGACY_SYNC_NAMES, "loads_json_without_duplicate_keys")
 
 # Private names are retained for existing diagnostics and fixture seams. They
 # are aliases, not a second implementation.
@@ -36,14 +47,7 @@ _ORIGINAL_OPEN_CONN = None
 def _sync_legacy_bindings() -> None:
     """Reflect legacy monkeypatch seams into the owner module before delegation."""
 
-    for name in (
-        "conn_rw",
-        "ensure_schema",
-        "resolve_scalar_binding_runtime",
-        "_self_owned_outbox_write_policy",
-        "_append_jsonl_outbox_event_unlocked",
-        "is_registered_topic",
-    ):
+    for name in _LEGACY_SYNC_NAMES:
         setattr(_durable, name, globals()[name])
     legacy_decoder = globals()["loads_json_without_duplicate_keys"]
     setattr(
@@ -55,9 +59,20 @@ def _sync_legacy_bindings() -> None:
     )
 
 
-def _delegate(name: str, *args, **kwargs):
+@contextmanager
+def _legacy_binding_scope():
+    previous = {name: getattr(_durable, name) for name in _LEGACY_BINDING_NAMES}
     _sync_legacy_bindings()
-    return getattr(_durable, name)(*args, **kwargs)
+    try:
+        yield
+    finally:
+        for name, value in previous.items():
+            setattr(_durable, name, value)
+
+
+def _delegate(name: str, *args, **kwargs):
+    with _legacy_binding_scope():
+        return getattr(_durable, name)(*args, **kwargs)
 
 
 def bootstrap(*args, **kwargs):
@@ -74,23 +89,23 @@ def write_outbox_event(
     payload_schema: str | None = None,
     producer: str | None = None,
 ) -> str:
-    _sync_legacy_bindings()
-    if conn is None and globals()["_open_conn"] is not _ORIGINAL_OPEN_CONN:
-        if _durable._self_owned_outbox_write_policy(
-            backend=os.environ.get("STORE_BACKEND"),
-            dsn_configured=_durable._self_owned_database_is_named(),
+    with _legacy_binding_scope():
+        if conn is None and globals()["_open_conn"] is not _ORIGINAL_OPEN_CONN:
+            if _durable._self_owned_outbox_write_policy(
+                backend=os.environ.get("STORE_BACKEND"),
+                dsn_configured=_durable._self_owned_database_is_named(),
+                required_db=required_db,
+            ) == "connect":
+                conn = globals()["_open_conn"]()
+        return _durable.write_outbox_event(
+            event,
+            conn,
+            idempotency_key=idempotency_key,
+            vault_binding_id=vault_binding_id,
             required_db=required_db,
-        ) == "connect":
-            conn = globals()["_open_conn"]()
-    return _durable.write_outbox_event(
-        event,
-        conn,
-        idempotency_key=idempotency_key,
-        vault_binding_id=vault_binding_id,
-        required_db=required_db,
-        payload_schema=payload_schema,
-        producer=producer,
-    )
+            payload_schema=payload_schema,
+            producer=producer,
+        )
 
 
 def insert_object_and_outbox(
@@ -106,26 +121,26 @@ def insert_object_and_outbox(
     vault_binding_id=None,
     producer=None,
 ):
-    _sync_legacy_bindings()
-    if conn is None and globals()["_open_conn"] is not _ORIGINAL_OPEN_CONN:
-        if _durable._self_owned_outbox_write_policy(
-            backend=os.environ.get("STORE_BACKEND"),
-            dsn_configured=_durable._self_owned_database_is_named(),
+    with _legacy_binding_scope():
+        if conn is None and globals()["_open_conn"] is not _ORIGINAL_OPEN_CONN:
+            if _durable._self_owned_outbox_write_policy(
+                backend=os.environ.get("STORE_BACKEND"),
+                dsn_configured=_durable._self_owned_database_is_named(),
+                required_db=required_db,
+            ) == "connect":
+                conn = globals()["_open_conn"]()
+        return _durable.insert_object_and_outbox(
+            payload,
+            topic,
+            trace_id,
+            object_id=object_id,
+            source=source,
+            conn=conn,
+            observation=observation,
             required_db=required_db,
-        ) == "connect":
-            conn = globals()["_open_conn"]()
-    return _durable.insert_object_and_outbox(
-        payload,
-        topic,
-        trace_id,
-        object_id=object_id,
-        source=source,
-        conn=conn,
-        observation=observation,
-        required_db=required_db,
-        vault_binding_id=vault_binding_id,
-        producer=producer,
-    )
+            vault_binding_id=vault_binding_id,
+            producer=producer,
+        )
 
 
 def open_outbox_txn_conn(*args, **kwargs):
@@ -161,7 +176,8 @@ def read_jsonl_outbox_records(*args, **kwargs):
 
 
 def iter_jsonl_outbox_records(*args, **kwargs):
-    return _delegate("iter_jsonl_outbox_records", *args, **kwargs)
+    with _legacy_binding_scope():
+        yield from _durable.iter_jsonl_outbox_records(*args, **kwargs)
 
 
 def loads_json_without_duplicate_keys(*args, **kwargs):
