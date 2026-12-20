@@ -10,7 +10,26 @@ from contextlib import contextmanager
 import os
 
 from app.outbox import durable as _durable
-from app.outbox.durable import *  # noqa: F401,F403
+
+# Explicit compatibility aliases for owner exports that are not local wrappers.
+EVENT_ID_FINGERPRINT = _durable.EVENT_ID_FINGERPRINT
+binding_envelope_is_dispatchable = _durable.binding_envelope_is_dispatchable
+OUTBOX_DEAD_LETTER_TOPIC = _durable.OUTBOX_DEAD_LETTER_TOPIC
+OUTBOX_IDEMPOTENCY_NAMESPACE = _durable.OUTBOX_IDEMPOTENCY_NAMESPACE
+dead_letter_stats = _durable.dead_letter_stats
+derive_binding_scoped_idempotency_key = _durable.derive_binding_scoped_idempotency_key
+derive_idempotency_key = _durable.derive_idempotency_key
+payload_fingerprint = _durable.payload_fingerprint
+poll_outbox_one = _durable.poll_outbox_one
+ack_outbox = _durable.ack_outbox
+bump_outbox_attempts = _durable.bump_outbox_attempts
+event_source_name = _durable.event_source_name
+event_payload_dict = _durable.event_payload_dict
+coerce_outbox_event = _durable.coerce_outbox_event
+serialize_outbox_record = _durable.serialize_outbox_record
+JsonlOutboxEventIdConflictError = _durable.JsonlOutboxEventIdConflictError
+JsonlOutboxCorruptionError = _durable.JsonlOutboxCorruptionError
+jsonl_outbox_append_lock = _durable.jsonl_outbox_append_lock
 
 _ORIGINAL_DURABLE_LOADS_JSON = _durable.loads_json_without_duplicate_keys
 
