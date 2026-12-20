@@ -11,7 +11,9 @@ import os
 from pathlib import Path
 
 import pytest
+from fastapi.testclient import TestClient
 
+from app.api.app import app
 from app.api.read_operation_owners import build_read_operation_adapter
 from app.api.routes import active_context_selection as selection_routes
 from app.instance.active_context_service import (
@@ -34,6 +36,7 @@ from app.operations.read_operations import (
 )
 from app.retrieval.hybrid import get_store, reset_durable_rebuild_state
 from tests._mvr03_principal_harness import provisioned_instance
+from tests.api._vault_test_helpers import bind_selected_vault
 
 ALPHA_ID = "8f6d2c1e-0000-4000-8000-00000000a1fa"
 BETA_ID = "8f6d2c1e-0000-4000-8000-00000000be7a"
@@ -124,6 +127,51 @@ def _all_requests(context) -> dict[str, OperationRequest]:
     }
 
 
+def test_list_matches_vault_browser_contract(bound, monkeypatch) -> None:
+    """The HTTP browser and direct owner share identity, paging and partial reads."""
+
+    adapter, carrier, context, root, first = bound
+    unreadable = root / "unreadable.md"
+    unreadable.write_text(
+        "---\nuuid: unreadable-id\nkind: note\n---\nPrivate body.\n",
+        encoding="utf-8",
+    )
+    original_read_text = Path.read_text
+
+    def failing_read(candidate, *args, **kwargs):
+        if candidate == unreadable:
+            raise PermissionError(13, "private failure detail", str(candidate))
+        return original_read_text(candidate, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", failing_read)
+    outcome = adapter.invoke(
+        _request(LIST_OPERATION_ID, context, arguments={"limit": 1}), carrier
+    )
+    assert outcome.status is OperationStatus.DEGRADED_READ
+    assert outcome.extensions["read_state"] == "partial"
+    assert outcome.extensions["freshness"]["listing"]["has_next"] is True
+    assert outcome.extensions["freshness"]["listing"]["total_filtered_notes"] == 2
+
+    bind_selected_vault(monkeypatch, root)
+    browser = TestClient(app).get(
+        "/api/companion/vault-browser",
+        params={"limit": 1},
+    )
+    assert browser.status_code == 200
+    browser_data = browser.json()
+    assert browser_data["state"] == "partial"
+    assert browser_data["unreadable_notes"] == 1
+    assert browser_data["identity_available"] is True
+    assert [item.payload["current_locator"] for item in outcome.items] == [
+        note["note_path"] for note in browser_data["notes"]
+    ]
+    assert [item.resource_id for item in outcome.items] == [
+        note["uuid"] for note in browser_data["notes"]
+    ]
+    assert "Private body" not in browser.text
+    assert "unreadable.md" not in browser.text
+
+
 def test_read_operations_delegate_to_canonical_production_services(bound, monkeypatch) -> None:
     adapter, carrier, context, root, first = bound
     import app.api.read_operation_owners as owners
@@ -140,8 +188,8 @@ def test_read_operations_delegate_to_canonical_production_services(bound, monkey
 
         monkeypatch.setattr(module, name, wrapper)
 
-    spy(owners, "_select_vault_notes", "list", lambda vault_root, **_: Path(vault_root))
-    spy(owners, "_resolve_and_validate", "read", lambda locator, vault_root: (locator, Path(vault_root)))
+    spy(owners, "list_notes", "list", lambda vault_root, **_: Path(vault_root))
+    spy(owners, "_resolve_note_path", "read", lambda locator, vault_root: (locator, Path(vault_root)))
     spy(capability, "retrieve", "search", lambda request: request.active_context)
     spy(owners, "_rank_related_notes", "related", lambda target, notes, **_: target["artifact_uuid"])
     seam_calls: list[dict] = []
@@ -264,7 +312,7 @@ def test_read_failures_are_typed_and_never_ambiguous_empty_success(bound, monkey
     locked.chmod(0)
     import app.api.read_operation_owners as owners
 
-    monkeypatch.setattr(owners, "_resolve_and_validate", lambda locator, vault_root: locked)
+    monkeypatch.setattr(owners, "_resolve_note_path", lambda locator, vault_root: locked)
     try:
         assert state(adapter.invoke(read, carrier)) == (OperationStatus.REJECTED, "artifact_inaccessible")
     finally:

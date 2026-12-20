@@ -10,16 +10,13 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+from pathlib import Path
 
-from app.api.routes.artifacts import _extract_title, _resolve_and_validate
-from app.api.routes.companion import (
-    _collect_relation_notes,
-    _rank_related_notes,
-    _resolve_human_uuid_scope,
-    _select_vault_notes,
-)
+import yaml
+
 from app.instance.context_bound_read import ContextBoundReadRoot
 from app.instance.vault_registry import VaultRegistryStore
+from app.knowledge.listing import KnowledgeNote, list_notes
 from app.knowledge.write_ops import read_note_text_with_version
 from app.retrieval import capability as retrieval_capability
 from app.operations.contracts import OperationItemOutcome
@@ -39,6 +36,7 @@ from app.operations.read_operations import (
     target_identity,
 )
 from app.services.companion_note import is_companion_path
+from app.text.helpers import extract_title, split_frontmatter
 
 
 def build_read_operation_handlers() -> dict[str, ReadOwner]:
@@ -78,6 +76,8 @@ def _locate_identity(
     (companion files never own a UUID; nested child vaults are pruned).  A
     locator is never accepted as identity.
     """
+    from app.api.routes.companion import _collect_relation_notes, _resolve_human_uuid_scope
+
     found: list[_LocatedArtifact] = []
     for root in roots:
         notes = _collect_relation_notes(root.root)
@@ -94,31 +94,96 @@ def _locate_identity(
 def _list_owner(request, context, roots, registry_store) -> ReadResult:  # type: ignore[no-untyped-def]
     limit = bounded_limit(request, 250, 1000)
     query = request.arguments.get("query", "")
-    if limit is None or not isinstance(query, str):
+    cursor = request.arguments.get("cursor")
+    if limit is None or not isinstance(query, str) or (cursor is not None and not isinstance(cursor, str)):
         return ReadResult("invalid_arguments", warning="limit must be 1..1000 and query a string")
     items: list[OperationItemOutcome] = []
     unreadable = 0
+    total_notes = 0
+    filtered_notes = 0
+    has_next = False
+    previous_cursor: str | None = None
     freshness = source_freshness(context)
     for root in roots:
-        notes, _total, _filtered, _next, _prev, failed = _select_vault_notes(
-            root.root, query=query, limit=limit
-        )
-        unreadable += failed
-        for note in notes:
+        page = list_notes(root.root, query=query, limit=limit, cursor=cursor)
+        unreadable += page.unreadable_notes
+        total_notes += page.total_notes
+        filtered_notes += page.filtered_notes
+        has_next = has_next or page.has_next
+        if previous_cursor is None:
+            previous_cursor = page.previous_cursor
+        for note in page.notes:
             # A companion retains its source UUID for continuity but never owns it.
             owns_identity = not is_companion_path(root.root / note.note_path, root.root)
+            uuid_value, title, kind = _list_note_fields(note)
             items.append(
                 read_item(
-                    note.uuid if owns_identity else None, note.note_path, context, root.vault_binding_id,
+                    uuid_value if owns_identity else None, note.note_path, context, root.vault_binding_id,
                     owner=READ_OWNERS[LIST_OPERATION_ID], freshness=freshness,
-                    title=note.title, kind=note.kind,
+                    title=title, kind=kind,
                 )
             )
+    listing = {
+        "cursor": cursor,
+        "next_cursor": items[-1].payload["current_locator"] if has_next and items else None,
+        "previous_cursor": previous_cursor,
+        "page_size": limit,
+        "returned_notes": len(items[:limit]),
+        "total_notes": total_notes,
+        "total_filtered_notes": filtered_notes,
+        "has_next": has_next,
+        "has_previous": bool(cursor),
+    }
+    freshness = {**freshness, "listing": listing}
     if unreadable:
-        return ReadResult(
-            "partial", tuple(items[:limit]), freshness, f"{unreadable} note(s) could not be read"
-        )
+        return ReadResult("partial", tuple(items[:limit]), freshness, f"{unreadable} note(s) could not be read")
     return ReadResult("succeeded", tuple(items[:limit]), freshness)
+
+
+def _list_note_fields(note: KnowledgeNote) -> tuple[str | None, str, str | None]:
+    """Extract only list-item identity fields for the non-HTTP operation client."""
+
+    frontmatter, _ = split_frontmatter(note.body)
+    values: dict[str, object] = {}
+    if frontmatter is not None:
+        try:
+            loaded = yaml.safe_load(frontmatter) or {}
+        except Exception:
+            loaded = {}
+        if isinstance(loaded, dict):
+            values = loaded
+    uuid_value = _list_string(values.get("uuid"))
+    title = _list_string(values.get("title")) or extract_title(
+        note.body, fallback=note.note_path.rsplit("/", 1)[-1].removesuffix(".md")
+    )
+    return uuid_value, title, _list_string(values.get("kind"))
+
+
+def _list_string(value: object) -> str | None:
+    if value is None:
+        return None
+    value = str(value).strip()
+    return value or None
+
+
+def _resolve_note_path(note_path: str, vault_root: Path) -> Path:
+    """Resolve an owner-enumerated relative path without importing an HTTP route."""
+
+    root = vault_root.resolve()
+    resolved = (root / note_path).resolve()
+    try:
+        resolved.relative_to(root)
+    except ValueError as exc:
+        raise FileNotFoundError(note_path) from exc
+    return resolved
+
+
+def _rank_related_notes(*args, **kwargs):  # type: ignore[no-untyped-def]
+    """Late-bind the Companion relation projection only for related reads."""
+
+    from app.api.routes.companion import _rank_related_notes as rank_related_notes
+
+    return rank_related_notes(*args, **kwargs)
 
 
 def _read_owner(request, context, roots, registry_store) -> ReadResult:  # type: ignore[no-untyped-def]
@@ -131,7 +196,7 @@ def _read_owner(request, context, roots, registry_store) -> ReadResult:  # type:
     root = located.root
     locator = str(located.note["note_path"])
     try:
-        resolved = _resolve_and_validate(locator, root.root)
+        resolved = _resolve_note_path(locator, root.root)
         body, version = read_note_text_with_version(resolved)
     except FileNotFoundError:
         return ReadResult("artifact_not_found")
@@ -144,7 +209,7 @@ def _read_owner(request, context, roots, registry_store) -> ReadResult:  # type:
             read_item(
                 stable_id, locator, context, root.vault_binding_id,
                 owner=READ_OWNERS[READ_OPERATION_ID], freshness=freshness, version=version,
-                title=_extract_title(body, fallback=resolved.stem), body=body,
+                title=extract_title(body, fallback=resolved.stem), body=body,
             ),
         ),
         freshness,

@@ -30,8 +30,8 @@ from app.api.routes.companion import (
     _iter_nested_vault_roots,
     _orientation_recents_anchor,
     _owning_vault_root,
-    _select_vault_notes,
 )
+from app.knowledge.listing import list_notes
 from app.vault.manager import is_vault_root, nearest_enclosing_vault_root
 from tests.api._vault_test_helpers import bind_selected_vault
 
@@ -114,14 +114,12 @@ def test_parent_enumeration_excludes_child_vault_notes(
     assert not any("private-child" in p for p in list_paths), list_paths
 
     # Direct helper coverage (independent of route plumbing).
-    selected, total, _filtered, _has_next, _prev, unreadable = _select_vault_notes(
-        tmp_path, query="", limit=1000
-    )
-    helper_paths = {note.note_path for note in selected}
+    page = list_notes(tmp_path, query="", limit=1000)
+    helper_paths = {note.note_path for note in page.notes}
     assert not any("private-child" in p for p in helper_paths), helper_paths
     # total_notes must also exclude the child's notes (no leak in counts).
-    assert total == 2
-    assert unreadable == 0
+    assert page.total_notes == 2
+    assert page.unreadable_notes == 0
 
     collected, _truncated = _collect_vault_note_paths(tmp_path, limit=5000)
     assert not any("private-child" in p for p in collected), collected
