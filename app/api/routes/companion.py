@@ -5014,11 +5014,8 @@ def read_companion_vault_browser(
         active_filters["review_state"] = list(review_state)
     if trust:
         active_filters["trust"] = list(trust)
-    enriched: dict[str, VaultBrowserNoteState] = {}
-
     def include_note(note: KnowledgeNote) -> bool:
         state = _browser_note_state(note)
-        enriched[note.note_path] = state
         return _note_matches_filters(state, active_filters)
 
     page = list_notes(
@@ -5028,10 +5025,7 @@ def read_companion_vault_browser(
         cursor=cursor,
         include=include_note if active_filters else None,
     )
-    selected = [
-        enriched.get(note.note_path) or _browser_note_state(note)
-        for note in page.notes
-    ]
+    selected = [_browser_note_state(note) for note in page.notes]
     pagination = _vault_browser_pagination(
         notes=selected,
         cursor=cursor,

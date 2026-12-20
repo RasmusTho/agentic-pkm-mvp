@@ -172,6 +172,65 @@ def test_list_matches_vault_browser_contract(bound, monkeypatch) -> None:
     assert "unreadable.md" not in browser.text
 
 
+def test_list_paginates_multiple_selected_roots_without_skipping(tmp_path, monkeypatch) -> None:
+    runtime, first, extra, record = provisioned_instance(tmp_path, extra_roots=("two",))
+    monkeypatch.setenv("INSTANCE_VAULT_REGISTRY_PATH", str(runtime.layout.registry_path))
+    monkeypatch.setenv("INSTANCE_OWNERSHIP_ROOT", str(runtime.ledger.root))
+    selection_routes.reset_selection_store_for_tests()
+    first_root = Path(first.path)
+    second = extra[0]
+    second_root = Path(second.path)
+    for root, relative in (
+        (first_root, "a.md"),
+        (first_root, "b.md"),
+        (second_root, "y.md"),
+        (second_root, "z.md"),
+    ):
+        (root / relative).write_text(f"# {relative}\n", encoding="utf-8")
+
+    service = ActiveContextSelectionService(
+        registry_store=runtime.registry,
+        principal_record=record,
+        selection_store=ContextSelectionStore(),
+    )
+    derived = service.derive("trusted_loopback")
+    bearer, _ = service.create(
+        derived=derived, binding_ids=[first.vault_binding_id, second.vault_binding_id]
+    )
+    carrier = RequestContextCarrier(service, derived, bearer)
+    context = carrier.resolve()
+    adapter = build_read_operation_adapter(runtime.registry)
+
+    rows: list[tuple[str | None, str]] = []
+    cursor = None
+    while True:
+        arguments = {"limit": 1}
+        if cursor is not None:
+            arguments["cursor"] = cursor
+        outcome = adapter.invoke(
+            _request(LIST_OPERATION_ID, context, arguments=arguments), carrier
+        )
+        assert outcome.status is OperationStatus.SUCCEEDED
+        rows.extend(
+            (
+                item.payload["vault_context"]["vault_binding_id"],
+                item.payload["current_locator"],
+            )
+            for item in outcome.items
+        )
+        listing = outcome.extensions["freshness"]["listing"]
+        cursor = listing["next_cursor"]
+        if not listing["has_next"]:
+            break
+
+    assert rows == [
+        (first.vault_binding_id, "a.md"),
+        (first.vault_binding_id, "b.md"),
+        (second.vault_binding_id, "y.md"),
+        (second.vault_binding_id, "z.md"),
+    ]
+
+
 def test_read_operations_delegate_to_canonical_production_services(bound, monkeypatch) -> None:
     adapter, carrier, context, root, first = bound
     import app.api.read_operation_owners as owners
