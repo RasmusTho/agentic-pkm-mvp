@@ -242,6 +242,7 @@ def find_recovered_companion_uuid(vault_root: Path, text_sha256: str, title: str
     companions_dir = vault_root / Path(get_vault_system_dir_rel(vault_root)) / "companions"
     if not companions_dir.exists():
         return ""
+    matches: list[str] = []
     for candidate in companions_dir.glob("*.md"):
         try:
             frontmatter, _ = load_frontmatter(candidate.read_text(encoding="utf-8"))
@@ -256,8 +257,8 @@ def find_recovered_companion_uuid(vault_root: Path, text_sha256: str, title: str
             companion_title = _normalize_title(str(frontmatter.get("title", "")))
             if companion_title != _normalize_title(title):
                 continue
-        return note_uuid
-    return ""
+        matches.append(note_uuid)
+    return matches[0] if len(matches) == 1 else ""
 
 
 def _normalize_title(value: str) -> str | None:

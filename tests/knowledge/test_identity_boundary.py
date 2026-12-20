@@ -71,6 +71,21 @@ def test_identity_lookup_and_explicit_repair(
     )
     assert recovered_identity.artifact_id == companion_uuid
     assert recovered_identity.identity_state == "recovered"
+    duplicate_uuid = "00000000-0000-0000-0000-000000000690"
+    _note(
+        vault / "System" / "companions" / f"{duplicate_uuid}.md",
+        f"uuid: {duplicate_uuid}\ntitle: Retained\ncontent_hash: {content_hash}\n",
+    )
+    ambiguous_identity = artifact_identity_module.inspect_note_artifact_identity(
+        artifact_path=recovered,
+        vault_root=vault,
+        safe_note_path="Sources/retained.md",
+        allow_recovered_identity=True,
+    )
+    assert ambiguous_identity.artifact_id == artifact_identity_module.resolve_read_only_derived_uuid(
+        recovered, vault_root=vault
+    )
+    assert ambiguous_identity.identity_state == "recovered"
     conflicting_identity = artifact_identity_module.inspect_note_artifact_identity(
         artifact_path=conflicting,
         vault_root=vault,
