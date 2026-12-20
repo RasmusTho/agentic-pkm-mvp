@@ -1569,7 +1569,7 @@ def test_transfer_repairs_source_default_and_dimensions_before_retirement(tmp_pa
 def test_transfer_drains_source_bound_rows_before_destination_id_activation(tmp_path, monkeypatch):
     from tests._mvr05c_transfer_harness import transfer_pair
     from app.workers import outbox_worker as worker
-    from app.services import outbox
+    from app.outbox import durable as outbox
     from app.instance.scalar_binding_runtime import resolve_scalar_binding_runtime
     from app.workers.outbox_binding_gate import required_worker_binding_stamp
     from app.events.models import new_event
