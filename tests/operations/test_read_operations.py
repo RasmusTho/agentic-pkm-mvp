@@ -130,7 +130,7 @@ def _all_requests(context) -> dict[str, OperationRequest]:
 def test_list_matches_vault_browser_contract(bound, monkeypatch) -> None:
     """The HTTP browser and direct owner share identity, paging and partial reads."""
 
-    adapter, carrier, context, root, first = bound
+    adapter, carrier, context, root, _first = bound
     unreadable = root / "unreadable.md"
     unreadable.write_text(
         "---\nuuid: unreadable-id\nkind: note\n---\nPrivate body.\n",
@@ -232,7 +232,7 @@ def test_list_paginates_multiple_selected_roots_without_skipping(tmp_path, monke
 
 
 def test_read_operations_delegate_to_canonical_production_services(bound, monkeypatch) -> None:
-    adapter, carrier, context, root, first = bound
+    adapter, carrier, context, root, _first = bound
     import app.api.read_operation_owners as owners
     import app.retrieval.capability as capability
 
@@ -383,6 +383,71 @@ def test_read_failures_are_typed_and_never_ambiguous_empty_success(bound, monkey
     assert state(adapter.invoke(by_path, carrier)) == (OperationStatus.INVALID, "invalid_arguments")
     assert state(adapter.invoke(_request("artifact.unknown", context), carrier)) == (
         OperationStatus.NOT_SUPPORTED, "capability_unavailable")
+
+
+def test_surface_independent_identity_and_relations(bound, monkeypatch) -> None:
+    """Moved identity, related ranking, and partial scans share the owner seam."""
+
+    adapter, carrier, context, root, _first = bound
+    moved = root / "moved" / "alpha.md"
+    moved.parent.mkdir()
+    (root / "alpha.md").rename(moved)
+
+    moved_read = adapter.invoke(_request(READ_OPERATION_ID, context, targets=_TARGET), carrier)
+    assert moved_read.status is OperationStatus.SUCCEEDED
+    assert moved_read.items[0].payload["current_locator"] == "moved/alpha.md"
+    version = moved_read.items[0].resulting_version
+    assert version
+
+    related = adapter.invoke(_request(RELATED_OPERATION_ID, context, targets=_TARGET), carrier)
+    assert related.status is OperationStatus.SUCCEEDED
+    assert [item.resource_id for item in related.items] == [BETA_ID]
+    assert related.items[0].payload["provenance"]["signals"]
+
+    missing = adapter.invoke(
+        _request(READ_OPERATION_ID, context, targets=({"artifact_id": "missing-id"},)), carrier
+    )
+    assert missing.status is OperationStatus.NOT_FOUND
+    assert missing.extensions["read_state"] == "artifact_not_found"
+
+    (root / "duplicate.md").write_text(
+        f"---\nuuid: {ALPHA_ID}\nkind: note\n---\nDuplicate.\n",
+        encoding="utf-8",
+    )
+    duplicate = adapter.invoke(_request(READ_OPERATION_ID, context, targets=_TARGET), carrier)
+    assert duplicate.status is OperationStatus.CONFLICTED
+    assert duplicate.extensions["read_state"] == "identity_conflict"
+    (root / "duplicate.md").unlink()
+
+    unreadable = root / "unreadable.md"
+    unreadable.write_text("---\nuuid: unreadable-id\n---\nPrivate.\n", encoding="utf-8")
+    original_read_text = Path.read_text
+
+    def failing_read(candidate, *args, **kwargs):
+        if candidate == unreadable:
+            raise PermissionError(13, "private failure detail", str(candidate))
+        return original_read_text(candidate, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", failing_read)
+    partial = adapter.invoke(
+        _request(LIST_OPERATION_ID, context, arguments={"limit": 20}), carrier
+    )
+    assert partial.status is OperationStatus.DEGRADED_READ
+    assert partial.extensions["read_state"] == "partial"
+    bind_selected_vault(monkeypatch, root)
+    browser = TestClient(app).get("/api/companion/vault-browser")
+    assert browser.status_code == 200, browser.text
+    assert browser.json()["state"] == "partial"
+    assert browser.json()["unreadable_notes"] == 1
+    assert version == moved_read.items[0].resulting_version
+
+    bind_selected_vault(monkeypatch, root)
+    browser_related = TestClient(app).get(
+        "/api/companion/vault-related",
+        params={"artifact_uuid": ALPHA_ID},
+    )
+    assert browser_related.status_code == 200, browser_related.text
+    assert [item["artifact_uuid"] for item in browser_related.json()["results"]] == [BETA_ID]
 
 
 def test_search_backend_substitution(bound, monkeypatch) -> None:
