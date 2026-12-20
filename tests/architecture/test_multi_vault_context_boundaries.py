@@ -355,7 +355,7 @@ def test_gate_fails_on_stale_route_classification(monkeypatch: pytest.MonkeyPatc
 # --- MVR-05D: closed production outbox producer registry (#3862) ---------------
 
 _OUTBOX_PRODUCER_CALLS = frozenset({"write_outbox_event", "insert_object_and_outbox"})
-_OUTBOX_DEFINING_MODULE = "app/services/outbox.py"
+_OUTBOX_DEFINING_MODULES = frozenset({"app/outbox/durable.py", "app/services/outbox.py"})
 
 
 def _outbox_call_name(node: ast.AST) -> str | None:
@@ -373,7 +373,7 @@ def _discover_outbox_call_sites() -> tuple[list[tuple[str, str, int, str | None]
     aliases: list[str] = []
     for path in sorted((ROOT / "app").rglob("*.py")):
         relative = str(path.relative_to(ROOT))
-        if relative == _OUTBOX_DEFINING_MODULE:
+        if relative in _OUTBOX_DEFINING_MODULES:
             continue
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=relative)
         parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
@@ -530,7 +530,7 @@ _BACKGROUND_CONSUMER_MODULES = (
     "app/instance/background_supervisor.py",
     "app/instance/scalar_binding_runtime.py",
     "app/instance/many_binding_activation.py",
-    "app/services/outbox_claims.py",
+    "app/outbox/claims.py",
 )
 _PRE_HANDOFF_BOOTSTRAP = (
     "pre-handoff bootstrap adapter: before the MVR-06B handoff (or with no instance "
@@ -561,7 +561,7 @@ _LIFECYCLE_ONLY_MODULES = (
     "app/workers/many_binding_dispatch.py",
     "app/instance/many_binding_activation.py",
     "app/instance/background_supervisor.py",
-    "app/services/outbox_claims.py",
+    "app/outbox/claims.py",
 )
 #: Background types carrying a binding and a generation. Only the supervisor's lifecycle
 #: (which holds the full ActiveContextSetV1), its redacted cross-process projection, and
@@ -634,7 +634,7 @@ def test_background_consumers_use_lifecycle_seam() -> None:
         "app/instance/scalar_binding_runtime.py",
         "app/instance/binding_effect_lease.py",
         "app/instance/many_binding_activation.py",
-        "app/services/outbox_claims.py",
+        "app/outbox/claims.py",
     }
     paths = {p for root in background_roots for p in (ROOT / root).rglob("*.py")}
     paths |= {ROOT / item for item in background_files}

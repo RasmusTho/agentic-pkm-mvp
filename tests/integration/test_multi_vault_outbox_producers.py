@@ -28,6 +28,7 @@ from app.api.app import app
 from app.api.routes import active_context_selection as selections
 from app.api.routes import capture as capture_routes
 from app.events.schema import OutboxEvent
+from app.outbox import durable as durable_outbox
 from app.services import outbox as outbox_service
 from app.services.outbox_producers import OUTBOX_ENVELOPE_VERSION, vault_bound_producers
 from app.write_guard import DEFAULT_WRITE_GUARD
@@ -132,8 +133,11 @@ def harness(tmp_path, monkeypatch) -> Harness:
     monkeypatch.setattr(outbox_service, "_open_conn", lambda: recorder)
     monkeypatch.setattr(outbox_service, "_self_owned_outbox_write_policy", lambda **_: "connect")
     monkeypatch.setattr(outbox_service, "self_owned_write_would_skip", lambda **_: False)
+    monkeypatch.setattr(durable_outbox, "_open_conn", lambda: recorder)
+    monkeypatch.setattr(durable_outbox, "_self_owned_outbox_write_policy", lambda **_: "connect")
     # Payload schemas are not the subject here; the envelope is.
     monkeypatch.setattr(outbox_service, "is_registered_topic", lambda _topic: False)
+    monkeypatch.setattr(durable_outbox, "is_registered_topic", lambda _topic: False)
     monkeypatch.setattr(DEFAULT_WRITE_GUARD, "snapshot_fn", lambda: {"state": "ok"})
     return Harness(
         root=root,

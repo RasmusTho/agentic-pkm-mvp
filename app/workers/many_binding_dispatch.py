@@ -127,7 +127,7 @@ def revalidate_vault_bound_claim(claim: Any, runtime: Any) -> str | None:
     old-root locator incompatible, while a relative one follows the binding.
     """
 
-    from app.services.outbox import binding_envelope_is_dispatchable
+    from app.outbox.durable import binding_envelope_is_dispatchable
 
     meta = claim.meta
     if claim.vault_binding_id != runtime.vault_binding_id or (
@@ -259,7 +259,7 @@ def _max_attempts() -> int:
 def queue_configured() -> bool:
     """The DB outbox exists for this process (absent memory store is not an error)."""
 
-    from app.services.outbox import _self_owned_database_is_named
+    from app.outbox.durable import _self_owned_database_is_named
 
     return (
         _self_owned_database_is_named()
@@ -278,13 +278,13 @@ class ManyBindingDispatcher:
 
     @staticmethod
     def _conn() -> Any:
-        from app.services.outbox import _open_conn
+        from app.outbox.durable import _open_conn
 
         return _open_conn()
 
     @staticmethod
     def _txn_conn() -> Any:
-        from app.services.outbox import open_outbox_txn_conn
+        from app.outbox.durable import open_outbox_txn_conn
 
         conn = open_outbox_txn_conn()
         if conn is None:
@@ -303,7 +303,7 @@ class ManyBindingDispatcher:
     ) -> str | None:
         """Resolve a reclaimed ``effect_pending`` row; ``None`` means proceed to dispatch."""
 
-        from app.services import outbox_claims as claims
+        from app.outbox import claims
 
         if claim.effect_outcome is not None:
             context = consumer_context_for(claim, lifecycle, owner=self.owner)
@@ -323,7 +323,7 @@ class ManyBindingDispatcher:
         return None
 
     def _recover_and_quarantine(self, conn: Any, scope: str, reason: str) -> ScopeOutcome:
-        from app.services import outbox_claims as claims
+        from app.outbox import claims
 
         resolved = 0
         for _ in range(_RECOVERY_BUDGET):
@@ -368,7 +368,7 @@ class ManyBindingDispatcher:
     # -- dispatch ------------------------------------------------------------------------
 
     def _dispatch_claim(self, conn: Any, claim: Any, *, lifecycle: Any | None, runtime: Any) -> str:
-        from app.services import outbox_claims as claims
+        from app.outbox import claims
         from app.workers.outbox_worker import (
             SchemaViolationDispatchError,
             _validate_dispatch_payload,
@@ -467,7 +467,7 @@ class ManyBindingDispatcher:
             frozen_binding_effect,
         )
         from app.instance.vault_registry import RegistryError
-        from app.services import outbox_claims as claims
+        from app.outbox import claims
 
         lifecycles = self.supervisor.reconcile_all()
         by_binding = {item.binding_id: item for item in lifecycles if item.binding_id}
@@ -602,8 +602,8 @@ def _admin_supervisor(supervisor: Any | None) -> Any:
 def list_quarantined(*, vault_binding_id: str | None = None) -> list[dict[str, Any]]:
     """Redacted quarantine inspection (ids, topic, binding, reason; never the payload)."""
 
-    from app.services.outbox import _open_conn
-    from app.services.outbox_claims import quarantined_rows, require_claim_schema
+    from app.outbox.durable import _open_conn
+    from app.outbox.claims import quarantined_rows, require_claim_schema
 
     conn = _open_conn()
     try:
@@ -623,8 +623,8 @@ def reissue_quarantined_row(
     naming any other binding is refused: quarantine can never retarget work.
     """
 
-    from app.services.outbox import _open_conn
-    from app.services.outbox_claims import reissue_quarantined, require_claim_schema
+    from app.outbox.durable import _open_conn
+    from app.outbox.claims import reissue_quarantined, require_claim_schema
 
     resolved = _admin_supervisor(supervisor)
     lifecycles = {item.binding_id: item for item in resolved.reconcile_all()}
@@ -658,8 +658,8 @@ def reissue_quarantined_row(
 
 
 def drop_quarantined_row(row_id: str, *, reason: str) -> dict[str, Any]:
-    from app.services.outbox import _open_conn
-    from app.services.outbox_claims import drop_quarantined, require_claim_schema
+    from app.outbox.durable import _open_conn
+    from app.outbox.claims import drop_quarantined, require_claim_schema
 
     conn = _open_conn()
     try:

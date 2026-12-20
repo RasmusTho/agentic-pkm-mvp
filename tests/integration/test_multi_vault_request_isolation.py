@@ -488,6 +488,7 @@ def test_parent_request_context_acceptance(tmp_path, monkeypatch) -> None:
     from app.instance.runtime import open_default_vault_service
     from app.retrieval import hybrid
     from app.retrieval.capability import RetrievalRequest, retrieve
+    from app.outbox import durable as durable_outbox
     from app.services import outbox as outbox_service
     from app.services.outbox_producers import OUTBOX_ENVELOPE_VERSION
     from tests.helpers.vault_settings import initialize_test_vault
@@ -644,6 +645,8 @@ def test_parent_request_context_acceptance(tmp_path, monkeypatch) -> None:
     monkeypatch.setenv("DATABASE_URL", "postgresql://recorder.invalid:5432/mvr05d")
     monkeypatch.setattr(outbox_service, "_open_conn", lambda: _Recorder())
     monkeypatch.setattr(outbox_service, "_self_owned_outbox_write_policy", lambda **_: "connect")
+    monkeypatch.setattr(durable_outbox, "_open_conn", lambda: _Recorder())
+    monkeypatch.setattr(durable_outbox, "_self_owned_outbox_write_policy", lambda **_: "connect")
     monkeypatch.setattr(capture_routes, "_offer_question_registration_proposal", lambda **_: None)
     written = client.post(
         "/api/companion/capture/scoped",

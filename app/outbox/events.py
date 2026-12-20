@@ -1,8 +1,6 @@
 from __future__ import annotations
 
 import logging
-import os
-from pathlib import Path
 from typing import Any, Dict
 from uuid import UUID
 
@@ -10,14 +8,14 @@ from app.components.concurrency import EventDedupStore
 from app.embedding_config import get_embed_dim
 from app.events.schema import make_outbox_event
 from app.llm.embeddings import EMBED_MODEL
-from app.services.outbox import (
+from app.outbox.diagnostics import INDEX_OUTBOX_PATH, get_index_outbox_path
+from app.outbox.durable import (
     EVENT_ID_FINGERPRINT,
-    append_jsonl_record,
     derive_idempotency_key,
     payload_fingerprint,
     write_outbox_event,
 )
-from app.settings.watcher_settings import load_watcher_settings
+from app.outbox.diagnostics import append_jsonl_record
 
 logger = logging.getLogger(__name__)
 
@@ -55,75 +53,11 @@ def _audit_record_fingerprint_key(record: Dict[str, Any], *, event_name: str, ob
     return derive_idempotency_key(event_name, object_id, fingerprint)
 
 
-def _try_writable_path(path: Path) -> bool:
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-    except OSError:
-        return False
-    try:
-        with path.open("a", encoding="utf-8"):
-            pass
-        return True
-    except OSError:
-        return False
-
-
-def _build_candidate_list(env_value: str | None) -> list[Path]:
-    values: list[Path] = []
-    if env_value and env_value.strip():
-        values.append(Path(env_value).expanduser())
-    values.append(load_watcher_settings().paths.index_outbox)
-    return values
-
-
-class _DynamicIndexOutboxPath:
-    def __init__(self) -> None:
-        self._cache_env: str | None = None
-        self._cache_path: Path | None = None
-
-    def _resolve(self, env_value: str | None) -> Path:
-        for candidate in _build_candidate_list(env_value):
-            if _try_writable_path(candidate):
-                return candidate
-        raise RuntimeError("Could not resolve a writable INDEX_OUTBOX_PATH")
-
-    def current(self) -> Path:
-        env_value = os.environ.get("INDEX_OUTBOX_PATH")
-        env_key = env_value.strip() if env_value else ""
-        if env_key == self._cache_env and self._cache_path is not None:
-            return self._cache_path
-        path = self._resolve(env_value)
-        self._cache_env = env_key
-        self._cache_path = path
-        return path
-
-    def peek(self) -> Path:
-        """Resolve the configured path without creating or opening anything."""
-        env_value = os.environ.get("INDEX_OUTBOX_PATH")
-        if env_value and env_value.strip():
-            return Path(env_value).expanduser()
-        return load_watcher_settings().paths.index_outbox
-
-    def __getattr__(self, name: str):
-        return getattr(self.current(), name)
-
-    def __fspath__(self) -> str:
-        return str(self.current())
-
-    def __str__(self) -> str:
-        return str(self.current())
-
-
-INDEX_OUTBOX_PATH = _DynamicIndexOutboxPath()
 INDEX_EMBEDDING_REQUESTED = "index.embedding.requested"
 INDEX_EMBEDDING_CREATED = "index.embedding.created"
 INDEX_EMBEDDING_FAILED = "index.embedding.failed"
 INDEX_OBJECT_EMBEDDED = "index.object.embedded"
 DEFAULT_EMBEDDING_VIEW = "markdown.semantic"
-
-
-def get_index_outbox_path() -> Path:
-    return Path(INDEX_OUTBOX_PATH)
 
 
 def _coerce_uuid(value: object) -> str:

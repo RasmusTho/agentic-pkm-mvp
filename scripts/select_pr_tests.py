@@ -1232,6 +1232,7 @@ SUBSYSTEMS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
         "outbox_worker",
         (
             "app/workers/outbox_worker.py",
+            "app/workers/many_binding_dispatch.py",
             # The binding gate is the worker's admission/effect-window seam;
             # keep its rebind regressions on the same worker-owned test lane.
             "app/workers/outbox_binding_gate.py",
@@ -1241,7 +1242,14 @@ SUBSYSTEMS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
             # The outbox service owns the queue's DB access (connection
             # binding, idempotent writes, ack/bump) that the worker consumes
             # (#3930); its regressions live in tests/services and tests/workers.
+            "app/outbox/durable.py",
+            "app/outbox/claims.py",
+            "app/outbox/diagnostics.py",
+            "app/outbox/producers.py",
+            # Compatibility exports remain in the selector because their
+            # monkeypatch seams and legacy callers are part of the migration.
             "app/services/outbox.py",
+            "app/services/outbox_claims.py",
             "app/services/outbox_producers.py",
             # Index embedding events are durable outbox producers; run both
             # delivery-worker and memory/indexing coverage for this exact seam.

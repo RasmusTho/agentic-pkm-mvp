@@ -650,7 +650,7 @@ class _ModuleResolver:
 
         A statement passed *through* a thin executor helper is attributed to
         the call site that supplied it, not to the helper. Both
-        `app/services/outbox.py` and `app/heimdal/entity_review_operation_journal.py`
+        `app/outbox/durable.py` and `app/heimdal/entity_review_operation_journal.py`
         route their DDL through a two-line ``_exec(conn, sql)``, and that helper
         also carries every ordinary ``INSERT``. Attributing to the helper would
         report the outbox bootstrap DDL as ungated while the branch that

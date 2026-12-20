@@ -15,6 +15,7 @@ from app.episodes.closure import EpisodeCloseCandidate
 from app.episodes.notes import episode_note_rel_path
 from app.episodes.store import write_episode_note
 from app.events.schema import make_outbox_event
+from app.outbox import durable as durable_outbox
 from app.objects import DomainObject, ObjectStore
 from app.outbox import events as outbox_events
 from app.promotion.consumer import (
@@ -38,6 +39,7 @@ def required_db_unavailable(monkeypatch: pytest.MonkeyPatch) -> None:
         raise RuntimeError("required outbox unavailable")
 
     monkeypatch.setattr(outbox_service, "_open_conn", _raise)
+    monkeypatch.setattr(durable_outbox, "_open_conn", _raise)
 
 
 def _allow_guard() -> WriteGuard:

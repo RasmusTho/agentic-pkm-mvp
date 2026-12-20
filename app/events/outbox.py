@@ -1,108 +1,32 @@
-from __future__ import annotations
+"""Lazy compatibility exports for the diagnostic outbox reader.
 
-from pathlib import Path
-from typing import Any
+New callers use :mod:`app.outbox.diagnostics`; this module remains so older
+health, CLI and receipt callers do not accidentally become a second source of
+JSONL semantics during the migration. The lazy lookup preserves the foundation
+package's import boundary while keeping the legacy names source-compatible.
+"""
 
-from app.outbox.events import INDEX_OUTBOX_PATH
-from app.services.outbox import read_jsonl_outbox_records
-
-
-def default_outbox_path() -> Path:
-    peek = getattr(INDEX_OUTBOX_PATH, "peek", None)
-    if callable(peek):
-        return peek()
-    return Path(INDEX_OUTBOX_PATH)
+from importlib import import_module
 
 
-def read_jsonl(path: Path) -> list[dict[str, Any]]:
-    return read_jsonl_outbox_records(path, read_only=True)
-
-
-def read_outbox(path: Path | None = None) -> list[dict[str, Any]]:
-    target = path or default_outbox_path()
-    return read_jsonl(target.expanduser())
-
-
-def _timestamp(rec: dict[str, Any]) -> str:
-    return str(rec.get("timestamp") or rec.get("created_at") or "").strip()
-
-
-def _trace_id(rec: dict[str, Any]) -> str:
-    return str(rec.get("trace_id") or "").strip()
-
-
-def _event_name(rec: dict[str, Any]) -> str:
-    return str(rec.get("event") or rec.get("event_type") or "").strip()
-
-
-def _stage(event: str) -> str:
-    if not event:
-        return "unknown"
-    return event.split(".", 1)[0]
-
-
-def _pick_trace_id(rows: list[dict[str, Any]], trace_id: str, latest: bool) -> str:
-    if trace_id:
-        return trace_id
-    if not latest:
-        return ""
-    for rec in reversed(rows):
-        tid = _trace_id(rec)
-        if tid:
-            return tid
-    return ""
-
-
-def _build_story(rows: list[dict[str, Any]], trace_id: str) -> dict[str, Any]:
-    filtered = [r for r in rows if _trace_id(r) == trace_id] if trace_id else []
-    events: list[dict[str, Any]] = []
-    stages: list[str] = []
-    for r in filtered:
-        ev = _event_name(r)
-        st = _stage(ev)
-        if st not in stages:
-            stages.append(st)
-        events.append(
-            {
-                "event": ev,
-                "timestamp": _timestamp(r),
-                "source": r.get("source"),
-                "event_id": r.get("event_id"),
-                "stage": st,
-            }
-        )
-    first_ts = events[0]["timestamp"] if events else ""
-    last_ts = events[-1]["timestamp"] if events else ""
-    return {
-        "trace_id": trace_id,
-        "count": len(events),
-        "stages": stages,
-        "first_timestamp": first_ts,
-        "last_timestamp": last_ts,
-        "events": events,
-    }
-
-
-def latest_trace_story(rows: list[dict[str, Any]]) -> dict[str, Any]:
-    trace_id = _pick_trace_id(rows, trace_id="", latest=True)
-    if not trace_id:
-        return {}
-    return _build_story(rows, trace_id)
-
-
-def normalize_timestamp(record: dict[str, Any]) -> str:
-    return _timestamp(record)
-
-
-def event_name(record: dict[str, Any]) -> str:
-    return _event_name(record)
-
-
-__all__ = [
+_EXPORTS = (
+    "INDEX_OUTBOX_PATH",
+    "append_diagnostic_record",
     "default_outbox_path",
-    "read_jsonl",
-    "read_outbox",
+    "diagnostic_records",
+    "event_name",
     "latest_trace_story",
     "normalize_timestamp",
-    "event_name",
+    "read_jsonl",
+    "read_outbox",
+)
+
+
+def __getattr__(name: str):
+    if name not in _EXPORTS:
+        raise AttributeError(name)
+    return getattr(import_module("app.outbox.diagnostics"), name)
+
+__all__ = [
+    *_EXPORTS,
 ]

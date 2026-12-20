@@ -870,18 +870,6 @@
     },
     {
       "rule": "foundation-leaf",
-      "importer": "app.events.outbox",
-      "imported": "app.outbox.events",
-      "tracking": "#6846"
-    },
-    {
-      "rule": "foundation-leaf",
-      "importer": "app.events.outbox",
-      "imported": "app.services.outbox",
-      "tracking": "#6846"
-    },
-    {
-      "rule": "foundation-leaf",
       "importer": "app.llm.embed_queue",
       "imported": "app.workers.outbox_worker",
       "tracking": "#6846"
@@ -1363,18 +1351,6 @@
     {
       "rule": "memory-forward-only",
       "importer": "app.objects",
-      "imported": "app.services.outbox",
-      "tracking": "#6846"
-    },
-    {
-      "rule": "memory-forward-only",
-      "importer": "app.outbox.events",
-      "imported": "app.services.outbox",
-      "tracking": "#6846"
-    },
-    {
-      "rule": "memory-forward-only",
-      "importer": "app.outbox.legacy_events",
       "imported": "app.services.outbox",
       "tracking": "#6846"
     },
