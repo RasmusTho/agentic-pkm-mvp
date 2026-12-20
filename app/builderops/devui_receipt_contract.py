@@ -18,6 +18,9 @@ from typing import Any
 
 from jsonschema import Draft202012Validator, FormatChecker
 
+from app.builderops.devui_receipt_activation import validate_activation_receipt
+from app.builderops.devui_receipt_inventory import validate_component_inventory_receipt
+
 
 ROOT = Path(__file__).resolve().parents[2]
 TYPES = {
@@ -95,6 +98,17 @@ def _time(value: Any, now: datetime) -> datetime:
         ) from exc
 
 
+def _raw_time(value: Any) -> datetime:
+    """Parse a raw receipt timestamp without imposing the configurable age bound."""
+    try:
+        stamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if stamp.tzinfo is None:
+            raise ValueError
+        return stamp
+    except (AttributeError, TypeError, ValueError) as exc:
+        raise ReceiptValidationError("receipt observed_at is invalid") from exc
+
+
 def _ref(receipt: Mapping[str, Any]) -> str:
     return f"receipt:{receipt['receipt_type']}:{canonical_digest(receipt)}"
 
@@ -164,7 +178,7 @@ def validate_receipt_evidence(
         raise ReceiptValidationError("receipt secret-material posture is not absent")
     if receipt.get("target_vm") != TARGET:
         raise ReceiptValidationError("receipt target does not match VM 102 builder-system")
-    observed_at = _time(receipt.get("observed_at"), now).astimezone(timezone.utc)
+    observed_at = _raw_time(receipt.get("observed_at")).astimezone(timezone.utc)
     age = now - observed_at
     if age < timedelta(0) or age > max_age:
         raise ReceiptValidationError(f"receipt {expected_type} is stale or future-dated")
@@ -252,12 +266,8 @@ def _dependencies(
     validate_inventory: Callable[[Mapping[str, Any]], None] | None = None,
     validate_activation: Callable[[Mapping[str, Any]], None] | None = None,
 ) -> tuple[Mapping[str, Any], list[str]]:
-    validate_inventory = validate_inventory or _schema_validator(
-        "devsystem_vm102_component_inventory.v1.schema.json"
-    )
-    validate_activation = validate_activation or _schema_validator(
-        "builderops_vm_rebuild_activation.v1.schema.json"
-    )
+    validate_inventory = validate_inventory or validate_component_inventory_receipt
+    validate_activation = validate_activation or validate_activation_receipt
     try:
         inventory = prerequisites["inventory"]
         validate_inventory(inventory)
@@ -658,10 +668,6 @@ def _first_source_documents(section: str) -> set[str]:
     return documents
 
 
-def _first_prerequisite_validator(filename: str) -> Callable[[Mapping[str, Any]], None]:
-    return _schema_validator(filename)
-
-
 def first_read_record(
     evidence: Mapping[str, Any],
     prerequisites: Mapping[str, Any],
@@ -680,12 +686,8 @@ def first_read_record(
     from app.builderops.devui_assets import ASSET_SHA256
     from scripts.validate_issue_readiness import extract_sections
 
-    validate_inventory = validate_inventory or _first_prerequisite_validator(
-        "devsystem_vm102_component_inventory.v1.schema.json"
-    )
-    validate_activation = validate_activation or _first_prerequisite_validator(
-        "builderops_vm_rebuild_activation.v1.schema.json"
-    )
+    validate_inventory = validate_inventory or validate_component_inventory_receipt
+    validate_activation = validate_activation or validate_activation_receipt
     _first_require(set(prerequisites) == {"inventory", "activation"}, "first-read prerequisites are incomplete")
     _first_require(set(evidence) == set(_FIRST_FIELDS) and not _contains_secret([evidence, prerequisites]), "first-read packets are incomplete or secret-bearing")
     inventory, activation = prerequisites["inventory"], prerequisites["activation"]

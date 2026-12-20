@@ -137,6 +137,36 @@ print(json.dumps({
     }
 
 
+def test_raw_receipt_validation_honors_configured_freshness_bound(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _write_chain(tmp_path, observed_at="2026-09-09T11:00:00Z")
+    monkeypatch.setenv("DEVUI_VM102_RECEIPT_MAX_AGE_SECONDS", "172800")
+
+    evidence = read_vm102_receipt_evidence(tmp_path, now=NOW)
+
+    assert evidence["candidate_source_sha"] == SOURCE_SHA
+
+
+def test_shared_prerequisite_contract_rejects_semantic_engine_collision() -> None:
+    import copy
+
+    from app.builderops.devui_receipt_contract import (
+        canonical_digest,
+        validate_activation_receipt,
+    )
+    from tests.ops.test_devui_vm102_runtime_receipts import _bundle
+
+    activation = copy.deepcopy(_bundle()["prerequisites"]["activation"])
+    activation["product_engine"]["engine_id"] = activation["dedicated_engine"]["engine_id"]
+    activation["evidence_fingerprint"] = canonical_digest(
+        {key: value for key, value in activation.items() if key != "evidence_fingerprint"}
+    )
+
+    with pytest.raises(Exception, match="distinct"):
+        validate_activation_receipt(activation)
+
+
 def test_reads_valid_vm102_qualification_deploy_health_chain(tmp_path: Path) -> None:
     _write_chain(tmp_path)
 
