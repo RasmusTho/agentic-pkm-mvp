@@ -22,6 +22,9 @@ ALLOW_FILES = (
     # required before supervised channel activation; no Product data writes.
     'app/config/database.py',
     'app/ops/postgres_deploy.py',
+    # #6872: the durable outbox owner is the bounded DB delivery adapter after
+    # event-contract extraction; compatibility callers remain thin facades.
+    'app/outbox/durable.py',
     # Issue #6289: the DEV-only operator identity worker is a bounded,
     # read-only proof adapter.  It owns the existing PGOPTIONS preflight and
     # uses the public DSN seam; keep this exact exception finite so unknown
