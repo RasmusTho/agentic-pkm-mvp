@@ -117,6 +117,8 @@ def collect_relation_notes(vault_root: Path) -> list[dict[str, object]]:
     if not root.exists():
         return notes
     for candidate, note_path in iter_note_files(root):
+        if not candidate.is_file():
+            continue
         try:
             body = candidate.read_text(encoding="utf-8")
         except (OSError, UnicodeError):
