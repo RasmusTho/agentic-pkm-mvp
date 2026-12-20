@@ -75,3 +75,61 @@ def test_production_rename_preserves_identity_and_owner_receipt(tmp_path, monkey
     assert response.json()["status"] in {"succeeded", "convergence_pending"}, response.text
     assert not host.note.exists()
     assert host.artifact_id in (host.root / "Notes/renamed.md").read_text()
+
+
+def test_read_identity_precondition_parity(tmp_path, monkeypatch):
+    """Public reads and write preconditions observe the same source version."""
+
+    host = production_operation_host(tmp_path, monkeypatch)
+    read_command = {
+        "operation_id": "artifact.read",
+        "request_id": "parity-read",
+        "active_context_ref": host.selection["context"]["context_id"],
+        "vault_generation": str(host.selection["context"]["generation"]),
+        "target_binding_id": host.binding_id,
+        "targets": [{"artifact_id": host.artifact_id}],
+        "arguments": {},
+    }
+    read_response = host.client.post(
+        "/api/operations", headers=host.headers, json=read_command
+    )
+    assert read_response.status_code == 200, read_response.text
+    assert read_response.json()["status"] == "succeeded", read_response.text
+    read_version = read_response.json()["items"][0]["resulting_version"]
+    assert read_version
+
+    precondition = {
+        **read_command,
+        "operation_id": "artifact.update",
+        "request_id": "parity-precondition",
+        "arguments": {"body": "Updated after parity check.\n"},
+    }
+    precondition_response = host.client.post(
+        "/api/operations/preconditions",
+        headers=host.headers,
+        json=precondition,
+    )
+    assert precondition_response.status_code == 200, precondition_response.text
+    assert precondition_response.json()["status"] == "observed", precondition_response.text
+    assert precondition_response.json()["expected_version"] == read_version
+
+    moved = host.root / "Notes" / "moved.md"
+    host.note.rename(moved)
+    host.note = moved
+    moved_read = host.client.post(
+        "/api/operations",
+        headers=host.headers,
+        json={**read_command, "request_id": "parity-read-after-move"},
+    )
+    assert moved_read.status_code == 200, moved_read.text
+    assert moved_read.json()["status"] == "succeeded", moved_read.text
+    assert moved_read.json()["items"][0]["payload"]["current_locator"] == "Notes/moved.md"
+
+    moved_precondition = host.client.post(
+        "/api/operations/preconditions",
+        headers=host.headers,
+        json={**precondition, "request_id": "parity-precondition-after-move"},
+    )
+    assert moved_precondition.status_code == 200, moved_precondition.text
+    assert moved_precondition.json()["status"] == "observed", moved_precondition.text
+    assert moved_precondition.json()["expected_version"] == moved_read.json()["items"][0]["resulting_version"]

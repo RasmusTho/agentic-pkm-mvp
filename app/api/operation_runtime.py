@@ -16,7 +16,7 @@ from typing import Any, Callable, Iterator, Mapping
 
 from fastapi import HTTPException, Request
 
-from app.api.read_operation_owners import _locate_identity, build_read_operation_adapter
+from app.api.read_operation_owners import build_read_operation_adapter, locate_identity
 from app.api.operation_schemas import operation_transport_schemas
 from app.api.routes import capture
 from app.api.routes.active_context_selection import build_selection_service, get_selection_store
@@ -326,7 +326,7 @@ def build_production_operation_runtime(
                     raise HTTPException(422, "one_artifact_identity_required")
                 artifact_id = str(operation.targets[0]["artifact_id"])
                 if original_admission is None:
-                    located = _locate_identity(artifact_id, roots)
+                    located = locate_identity(artifact_id, roots)
                     if isinstance(located, str):
                         raise HTTPException(409, located)
                     if located.root.vault_binding_id != target_binding_id:

@@ -133,6 +133,11 @@ from app.knowledge.errors import KnowledgeWriteConflict
 from app.knowledge.listing import KnowledgeNote, iter_note_files, list_notes
 from app.knowledge.note_body import UnsafeBodyEdit, replace_note_body
 from app.knowledge.write_ops import read_note_text_with_version, write_note_from_absolute
+from app.api.read_operation_owners import (
+    collect_relation_notes,
+    rank_related_notes,
+    resolve_human_uuid_scope,
+)
 from app.journaling.day_context import assemble_day_context
 from app.observability.status_service import OrientationSignals, get_orientation_signals
 from app.orientation.leave_point_cursor import latest_leave_point_projection
@@ -146,7 +151,6 @@ from app.receipts.artifact_receipts import ArtifactReceiptTarget, receipts_for_a
 from app.relevance import collect_now_moments
 from app.resurfacing.runtime import evaluate_resurfacing_candidates
 from app.services.artifact_identity import resolve_note_artifact_identity
-from app.services.companion_note import is_companion_path
 from app.services.commitment_persistence import load_commitments
 from app.services.llm import LLMError
 from app.tts.cache import TTSUnsafeCacheRootError, audio_path
@@ -4483,134 +4487,17 @@ def _browser_title(body: str, *, fallback: str) -> str:
     return _extract_title(body, fallback=fallback)
 
 
-_WIKILINK_RE = re.compile(r"\[\[([^\]]+)\]\]")
-
-
-def _normalize_relation_token(value: str) -> str:
-    token = str(value or "").strip()
-    if "|" in token:
-        token = token.split("|", 1)[0]
-    if "#" in token:
-        token = token.split("#", 1)[0]
-    token = token.strip()
-    if token.endswith(".md"):
-        token = token[:-3]
-    return token.lower()
-
-
-def _wikilink_targets(body: str) -> set[str]:
-    targets: set[str] = set()
-    for match in _WIKILINK_RE.finditer(body):
-        token = _normalize_relation_token(match.group(1))
-        if token:
-            targets.add(token)
-    return targets
-
-
-def _coerce_relation_tags(raw: object) -> set[str]:
-    if raw is None:
-        return set()
-    values: list[object]
-    if isinstance(raw, list):
-        values = raw
-    elif isinstance(raw, tuple | set):
-        values = list(raw)
-    elif isinstance(raw, str):
-        stripped = raw.strip()
-        if stripped.startswith("[") and stripped.endswith("]"):
-            values = [part.strip().strip('"').strip("'") for part in stripped[1:-1].split(",")]
-        elif "," in stripped:
-            values = [part.strip() for part in stripped.split(",")]
-        else:
-            values = [stripped]
-    else:
-        values = [raw]
-    return {
-        str(value).strip().lstrip("#").lower()
-        for value in values
-        if str(value).strip()
-    }
-
-
-def _frontmatter_dict(body: str) -> dict:
-    fm_inner, _ = _split_frontmatter(body)
-    if fm_inner is None:
-        return {}
-    try:
-        raw = yaml.safe_load(fm_inner) or {}
-    except Exception:
-        return {}
-    return raw if isinstance(raw, dict) else {}
-
-
 def _collect_relation_notes(vault_root: Path) -> list[dict[str, object]]:
-    notes: list[dict[str, object]] = []
-    if not vault_root.exists():
-        return notes
-    for candidate, safe_path in _iter_vault_note_files(vault_root):
-        if not candidate.is_file():
-            continue
-        if _is_hidden_browser_path(safe_path):
-            continue
-        try:
-            body = candidate.read_text(encoding="utf-8")
-        except Exception:
-            continue
-        path_zone = _zone_for_path(safe_path)
-        metadata = _parse_note_artifact_metadata(body, path_derived_zone=path_zone)
-        # Companions retain the source UUID for continuity; they do not own
-        # that human identity. Keep their path rows for read-only inspection,
-        # including aliases, without admitting them as UUID-scoped targets.
-        owns_identity = not is_companion_path(candidate, vault_root)
-        artifact_uuid = metadata["uuid"] if owns_identity else None
-        source_note_path = _vault_relative(candidate.resolve(), vault_root.resolve())
-        if source_note_path is None:
-            continue
-        frontmatter = _frontmatter_dict(body)
-        tags = _coerce_relation_tags(frontmatter.get("tags") or frontmatter.get("tag"))
-        title = _browser_title(body, fallback=candidate.stem)
-        notes.append(
-            {
-                "note_path": safe_path,
-                "title": title,
-                "artifact_uuid": artifact_uuid,
-                "owns_identity": owns_identity,
-                "source_note_path": source_note_path,
-                "kind": metadata["kind"],
-                "zone": metadata["zone"],
-                "source_ref": metadata["source_ref"],
-                "tags": tags,
-                "wikilink_targets": _wikilink_targets(body),
-            }
-        )
-    return notes
+    """Project the public relation owner input used by the HTTP surfaces."""
 
-
-def _relation_link_keys(note: dict[str, object]) -> set[str]:
-    note_path = str(note.get("note_path") or "")
-    title = str(note.get("title") or "")
-    uuid = str(note.get("artifact_uuid") or "")
-    path = PurePosixPath(note_path)
-    candidates = {
-        note_path,
-        note_path.removesuffix(".md"),
-        path.name,
-        path.name.removesuffix(".md"),
-        title,
-        uuid,
-    }
-    return {
-        _normalize_relation_token(value)
-        for value in candidates
-        if str(value).strip()
-    }
+    return collect_relation_notes(vault_root)
 
 
 def _resolve_human_uuid_scope(
     notes: list[dict[str, object]], *, artifact_uuid: str
 ) -> dict[str, object]:
-    matches = [note for note in notes if note.get("artifact_uuid") == artifact_uuid]
-    if not matches:
+    resolved = resolve_human_uuid_scope(notes, artifact_uuid=artifact_uuid)
+    if resolved == "artifact_not_found":
         raise HTTPException(
             status_code=404,
             detail={
@@ -4619,10 +4506,7 @@ def _resolve_human_uuid_scope(
                 "artifact_uuid": artifact_uuid,
             },
         )
-    source_paths = {
-        str(note.get("source_note_path") or note.get("note_path")) for note in matches
-    }
-    if len(source_paths) > 1:
+    if resolved == "identity_conflict":
         raise HTTPException(
             status_code=409,
             detail={
@@ -4631,12 +4515,8 @@ def _resolve_human_uuid_scope(
                 "artifact_uuid": artifact_uuid,
             },
         )
-    # A human symlink is another locator for the same source, not a second
-    # human artifact. Prefer the genuine source's row when it is enumerated.
-    return next(
-        (note for note in matches if note.get("note_path") == note.get("source_note_path")),
-        matches[0],
-    )
+    assert isinstance(resolved, dict)
+    return resolved
 
 
 def _resolve_related_scope(
@@ -4792,133 +4672,29 @@ def _stage_queue_review_panel_proposal(target: dict[str, object]) -> str:
     return proposal_id
 
 
-def _signal(signal: str, value: str, *, weight: int, provenance: str) -> dict[str, object]:
-    return {
-        "signal": signal,
-        "value": value,
-        "weight": weight,
-        "provenance": provenance,
-    }
-
-
-def _related_signals(
-    target: dict[str, object],
-    candidate: dict[str, object],
-) -> list[dict[str, object]]:
-    target_path = str(target.get("note_path") or "")
-    candidate_path = str(candidate.get("note_path") or "")
-    target_keys = _relation_link_keys(target)
-    candidate_keys = _relation_link_keys(candidate)
-    target_links = target.get("wikilink_targets") or set()
-    candidate_links = candidate.get("wikilink_targets") or set()
-    target_tags = target.get("tags") or set()
-    candidate_tags = candidate.get("tags") or set()
-    signals: list[dict[str, object]] = []
-
-    if isinstance(target_links, set) and target_links.intersection(candidate_keys):
-        signals.append(
-            _signal(
-                "wikilink_outlink",
-                candidate_path,
-                weight=100,
-                provenance=f"{target_path} wikilinks to candidate",
-            )
-        )
-    if isinstance(candidate_links, set) and candidate_links.intersection(target_keys):
-        signals.append(
-            _signal(
-                "wikilink_backlink",
-                target_path,
-                weight=100,
-                provenance=f"{candidate_path} wikilinks to scope artifact",
-            )
-        )
-    if isinstance(target_tags, set) and isinstance(candidate_tags, set):
-        for tag in sorted(target_tags.intersection(candidate_tags)):
-            signals.append(
-                _signal(
-                    "shared_tag",
-                    tag,
-                    weight=30,
-                    provenance="frontmatter.tags",
-                )
-            )
-    target_source = str(target.get("source_ref") or "")
-    candidate_source = str(candidate.get("source_ref") or "")
-    target_uuid = str(target.get("artifact_uuid") or "")
-    candidate_uuid = str(candidate.get("artifact_uuid") or "")
-    if candidate_source and candidate_source in {target_path, target_uuid}:
-        signals.append(
-            _signal(
-                "source_ref_points_to_scope",
-                candidate_source,
-                weight=80,
-                provenance=f"{candidate_path} frontmatter.source_ref",
-            )
-        )
-    if target_source and target_source in {candidate_path, candidate_uuid}:
-        signals.append(
-            _signal(
-                "scope_source_ref_points_to_candidate",
-                target_source,
-                weight=80,
-                provenance=f"{target_path} frontmatter.source_ref",
-            )
-        )
-    if target_source and candidate_source and target_source == candidate_source:
-        signals.append(
-            _signal(
-                "shared_source_ref",
-                target_source,
-                weight=60,
-                provenance="frontmatter.source_ref",
-            )
-        )
-    target_zone = str(target.get("zone") or "")
-    candidate_zone = str(candidate.get("zone") or "")
-    if target_zone and candidate_zone and target_zone == candidate_zone:
-        signals.append(
-            _signal(
-                "shared_zone",
-                target_zone,
-                weight=10,
-                provenance="frontmatter.zone/path zone",
-            )
-        )
-    return signals
-
-
 def _rank_related_notes(
     target: dict[str, object],
     notes: list[dict[str, object]],
     *,
     limit: int,
 ) -> list[VaultRelatedResultState]:
-    results: list[VaultRelatedResultState] = []
-    target_path = target.get("note_path")
-    for candidate in notes:
-        if candidate.get("note_path") == target_path:
-            continue
-        signals = _related_signals(target, candidate)
-        if not signals:
-            continue
-        ranking_score = sum(int(signal["weight"]) for signal in signals)
-        results.append(
-            VaultRelatedResultState(
-                note_path=str(candidate.get("note_path") or ""),
-                title=str(candidate.get("title") or ""),
-                artifact_uuid=_str_or_none(candidate.get("artifact_uuid")),
-                kind=_str_or_none(candidate.get("kind")),
-                zone=_str_or_none(candidate.get("zone")),
-                ranking_score=ranking_score,
-                ranking_signals=[
-                    VaultRelatedSignalState.model_validate(signal)
-                    for signal in signals
-                ],
-            )
+    """Project owner-neutral relation ranking into the HTTP response model."""
+
+    return [
+        VaultRelatedResultState(
+            note_path=result.note_path,
+            title=result.title,
+            artifact_uuid=result.artifact_uuid,
+            kind=result.kind,
+            zone=result.zone,
+            ranking_score=result.ranking_score,
+            ranking_signals=[
+                VaultRelatedSignalState.model_validate(signal.to_dict())
+                for signal in result.ranking_signals
+            ],
         )
-    results.sort(key=lambda result: (-result.ranking_score, result.note_path))
-    return results[:limit]
+        for result in rank_related_notes(target, notes, limit=limit)
+    ]
 
 
 def _workspace_content_hash(raw: str) -> str:
