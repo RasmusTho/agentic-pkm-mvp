@@ -16,10 +16,11 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import ast
 import json
 import re
 import sys
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -107,6 +108,92 @@ class Registry:
 
     def layer_members(self, layer: str) -> list[str]:
         return sorted(p.name for p in self.packages.values() if p.layer == layer)
+
+
+@dataclass(frozen=True)
+class PublicInterfaceContract:
+    """One migrated package boundary and the modules it exposes to consumers."""
+
+    name: str
+    root: str
+    allowed_modules: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class ImportReference:
+    """One import recovered from the Python AST, including local imports."""
+
+    source: str
+    target: str
+    line: int
+    kind: str
+    alias: str | None = None
+
+
+@dataclass(frozen=True)
+class PublicInterfaceViolation:
+    """A consumer import that bypasses a migrated public interface."""
+
+    contract: str
+    source: str
+    target: str
+    line: int
+    kind: str
+    alias: str | None = None
+
+
+# These are the already-migrated entrypoints protected by issue #6873.  This is
+# deliberately code-level contract data, not another package registry: the
+# package registry remains the sole source for package layers and baselines.
+MIGRATED_PUBLIC_INTERFACE_CONTRACTS = (
+    PublicInterfaceContract(
+        "note",
+        "app.knowledge",
+        (
+            "app.knowledge",
+            "app.knowledge.artifact_identity",
+            "app.knowledge.listing",
+            "app.knowledge.note_uuid",
+        ),
+    ),
+    PublicInterfaceContract(
+        "search",
+        "app.search",
+        ("app.search", "app.search.service"),
+    ),
+    PublicInterfaceContract(
+        "orientation",
+        "app.orientation",
+        ("app.orientation", "app.orientation.bundle_consumer"),
+    ),
+    PublicInterfaceContract(
+        "evidence",
+        "app.retrieval",
+        (
+            "app.retrieval",
+            "app.retrieval.capability",
+            "app.retrieval.evidence_reader",
+            "app.retrieval.hybrid",
+        ),
+    ),
+    PublicInterfaceContract(
+        "event-schema",
+        "app.events",
+        ("app.events", "app.events.schema"),
+    ),
+    PublicInterfaceContract(
+        "delivery",
+        "app.outbox",
+        (
+            "app.outbox",
+            "app.outbox.claims",
+            "app.outbox.diagnostics",
+            "app.outbox.durable",
+            "app.outbox.events",
+            "app.outbox.producers",
+        ),
+    ),
+)
 
 
 def _reject_duplicate_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
@@ -201,6 +288,117 @@ def current_violations(
             if rule is not None:
                 found.add((rule, importer, imported))
     return found
+
+
+def _module_name(path: Path, repo_root: Path) -> tuple[str, bool]:
+    relative = path.resolve().relative_to(repo_root.resolve())
+    if relative.suffix != ".py":
+        raise ValueError(f"import contract source must be a Python file: {path}")
+    parts = list(relative.with_suffix("").parts)
+    is_package = parts[-1] == "__init__"
+    if is_package:
+        parts.pop()
+    return ".".join(parts), is_package
+
+
+def _module_exists(module: str, repo_root: Path) -> bool:
+    module_path = repo_root.joinpath(*module.split("."))
+    return module_path.with_suffix(".py").is_file() or (module_path / "__init__.py").is_file()
+
+
+def _resolve_from_module(
+    source_module: str,
+    source_is_package: bool,
+    imported_module: str | None,
+    level: int,
+) -> str:
+    if level == 0:
+        return imported_module or ""
+    source_parts = source_module.split(".")
+    package_parts = source_parts if source_is_package else source_parts[:-1]
+    if level > len(package_parts) + 1:
+        return imported_module or ""
+    if level > 1:
+        package_parts = package_parts[: -(level - 1)]
+    suffix = imported_module.split(".") if imported_module else []
+    return ".".join([*package_parts, *suffix])
+
+
+def _iter_import_references(path: Path, repo_root: Path) -> Iterator[ImportReference]:
+    source_module, source_is_package = _module_name(path, repo_root)
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                yield ImportReference(
+                    source=source_module,
+                    target=alias.name,
+                    line=node.lineno,
+                    kind="import",
+                    alias=alias.asname,
+                )
+        elif isinstance(node, ast.ImportFrom):
+            base = _resolve_from_module(
+                source_module, source_is_package, node.module, node.level
+            )
+            if not base:
+                continue
+            for alias in node.names:
+                # ``from app.boundary import private_impl`` is a private
+                # submodule import when that submodule exists.  Otherwise it
+                # is a symbol import from the public package itself.
+                candidate = f"{base}.{alias.name}"
+                target = candidate if _module_exists(candidate, repo_root) else base
+                yield ImportReference(
+                    source=source_module,
+                    target=target,
+                    line=node.lineno,
+                    kind="from",
+                    alias=alias.asname or alias.name,
+                )
+
+
+def public_interface_violations(
+    source_paths: Iterable[Path],
+    *,
+    repo_root: Path = REPO_ROOT,
+    contracts: Iterable[PublicInterfaceContract] = MIGRATED_PUBLIC_INTERFACE_CONTRACTS,
+) -> tuple[PublicInterfaceViolation, ...]:
+    """Find imports that bypass migrated public modules.
+
+    The check resolves Python imports from the AST and the filesystem.  It
+    therefore covers top-level and function-local imports, aliases, and
+    ``from package import private_module`` without relying on string matching.
+    Implementation modules may import within their own boundary; consumers
+    must use one of the explicitly permitted public modules.
+    """
+    resolved_contracts = tuple(contracts)
+    violations: list[PublicInterfaceViolation] = []
+    for path in sorted((Path(item) for item in source_paths), key=str):
+        for reference in _iter_import_references(path, repo_root):
+            for contract in resolved_contracts:
+                if reference.target != contract.root and not reference.target.startswith(
+                    f"{contract.root}."
+                ):
+                    continue
+                if reference.source == contract.root or reference.source.startswith(
+                    f"{contract.root}."
+                ):
+                    continue
+                if reference.target in contract.allowed_modules:
+                    continue
+                violations.append(
+                    PublicInterfaceViolation(
+                        contract=contract.name,
+                        source=reference.source,
+                        target=reference.target,
+                        line=reference.line,
+                        kind=reference.kind,
+                        alias=reference.alias,
+                    )
+                )
+                break
+    return tuple(violations)
 
 
 def _module_lines(names: Iterable[str]) -> list[str]:
