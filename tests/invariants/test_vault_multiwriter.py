@@ -1038,7 +1038,7 @@ def test_expected_version_producers_hash_the_exact_filesystem_bytes() -> None:
         "app/ports/filesystem_vault_adapter.py": 1,
         "app/promotion/queue.py": 1,
         "app/services/note_update.py": 2,
-        "app/services/note_uuid.py": 1,
+        "app/knowledge/note_uuid.py": 1,
         # Ordinal 1 in this module is the existing-target CAS read; ordinal 2
         # is separately classified below as a create-once first-persist site.
         "app/services/commitment_persistence.py": 1,
