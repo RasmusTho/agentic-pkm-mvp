@@ -152,6 +152,7 @@ MIGRATED_PUBLIC_INTERFACE_CONTRACTS = (
         (
             "app.knowledge",
             "app.knowledge.artifact_identity",
+            "app.knowledge.contracts",
             "app.knowledge.listing",
             "app.knowledge.note_uuid",
         ),
@@ -164,7 +165,7 @@ MIGRATED_PUBLIC_INTERFACE_CONTRACTS = (
     PublicInterfaceContract(
         "orientation",
         "app.orientation",
-        ("app.orientation", "app.orientation.bundle_consumer"),
+        ("app.orientation", "app.orientation.bundle_consumer", "app.orientation.runtime"),
     ),
     PublicInterfaceContract(
         "evidence",
@@ -174,6 +175,7 @@ MIGRATED_PUBLIC_INTERFACE_CONTRACTS = (
             "app.retrieval.capability",
             "app.retrieval.evidence_reader",
             "app.retrieval.hybrid",
+            "app.retrieval.production_bundle",
         ),
     ),
     PublicInterfaceContract(
@@ -193,6 +195,19 @@ MIGRATED_PUBLIC_INTERFACE_CONTRACTS = (
             "app.outbox.producers",
         ),
     ),
+)
+
+# These are production consumers whose migrated boundary imports are currently
+# protected.  The list is intentionally explicit: it is a source projection
+# for this ratchet, not a second registry and not a repository-wide baseline.
+MIGRATED_CONSUMER_PATHS = (
+    "app/briefing/trigger.py",
+    "app/retrieval/capability.py",
+    "app/api/routes/orientation.py",
+    "app/api/routes/context_bundles.py",
+    "app/outbox/events.py",
+    "app/events/outbox.py",
+    "app/workers/many_binding_dispatch.py",
 )
 
 
@@ -399,6 +414,18 @@ def public_interface_violations(
                 )
                 break
     return tuple(violations)
+
+
+def production_public_interface_violations(
+    repo_root: Path = REPO_ROOT,
+) -> tuple[PublicInterfaceViolation, ...]:
+    """Check the explicit migrated consumer projection in the production tree."""
+    source_paths = tuple(repo_root / relative for relative in MIGRATED_CONSUMER_PATHS)
+    missing = tuple(path for path in source_paths if not path.is_file())
+    if missing:
+        missing_paths = ", ".join(str(path) for path in missing)
+        raise FileNotFoundError(f"migrated consumer source is missing: {missing_paths}")
+    return public_interface_violations(source_paths, repo_root=repo_root)
 
 
 def _module_lines(names: Iterable[str]) -> list[str]:

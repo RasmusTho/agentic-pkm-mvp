@@ -16,7 +16,11 @@ from app.context_bundles.schema import (
     ExpiryPosture,
 )
 from app.outbox.durable import payload_fingerprint
-from scripts.package_registry import public_interface_violations
+from scripts.package_registry import (
+    MIGRATED_CONSUMER_PATHS,
+    production_public_interface_violations,
+    public_interface_violations,
+)
 
 
 def _write(root: Path, relative: str, content: str) -> Path:
@@ -96,6 +100,9 @@ def consume():
         assert violation.line == (1 if name != "local" else 2)
         assert violation.kind in {"import", "from"}
         assert violation.alias == "implementation"
+
+    assert all(path.startswith("app/") and path.endswith(".py") for path in MIGRATED_CONSUMER_PATHS)
+    assert production_public_interface_violations() == ()
 
 
 def _load_consumer(path: Path, module_name: str):
