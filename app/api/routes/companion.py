@@ -9,12 +9,10 @@ from dataclasses import asdict, dataclass, replace
 import errno
 import functools
 import inspect
-import heapq
 import json
 import logging
 import os
 import re
-import stat
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Iterator, Literal
 from uuid import uuid4
@@ -132,6 +130,7 @@ from app.events.panel import (
 )
 from app.health_contract import DEFAULT_CONTRACT
 from app.knowledge.errors import KnowledgeWriteConflict
+from app.knowledge.listing import KnowledgeNote, iter_note_files, list_notes
 from app.knowledge.note_body import UnsafeBodyEdit, replace_note_body
 from app.knowledge.write_ops import read_note_text_with_version, write_note_from_absolute
 from app.journaling.day_context import assemble_day_context
@@ -3068,71 +3067,9 @@ def _iter_vault_note_files(
     *,
     on_file_error: Callable[[str], None] | None = None,
 ) -> "Iterator[tuple[Path, str]]":
-    """Yield ``(absolute_path, vault_relative_posix)`` for the SELECTED vault only.
+    """Compatibility iterator for other Companion read projections."""
 
-    Nested-vault boundary (#2313): the enumeration of a parent vault STOPS at any
-    nested initialized vault root strictly below ``vault_root``. A folder is a
-    vault root iff it carries the ``settings/vault.md`` marker
-    (``is_vault_root``); the selected ``vault_root`` itself carries the marker but
-    is never pruned (it is the floor). A private child vault's subtree is treated
-    as if it does not exist, so its notes never surface through the parent's read
-    surfaces (the primary confidentiality invariant).
-
-    Efficiency: this prunes during traversal with ``os.walk`` + in-place
-    ``dirs[:]`` pruning, so a pruned child-vault subtree is never descended into
-    (one ``stat`` per directory, no per-note ancestor rescan). This replaces a
-    full ``rglob('*.md')`` scan that ignored vault boundaries and would have
-    enumerated the entire tree before filtering.
-    """
-    root_str = str(vault_root)
-    for dirpath, dirnames, filenames in os.walk(root_str):
-        # Prune in place: do not descend into nested vault roots (deeper markers)
-        # or hidden/dot directories. Sorting keeps traversal deterministic.
-        kept: list[str] = []
-        for name in dirnames:
-            if name.startswith("."):
-                continue
-            child = Path(dirpath) / name
-            # Only DEEPER nested roots are boundaries; the selected root is the
-            # floor and is never itself a child dir encountered here.
-            if is_vault_root(child):
-                continue
-            kept.append(name)
-        dirnames[:] = sorted(kept)
-        for filename in sorted(filenames):
-            if not filename.endswith(".md"):
-                continue
-            candidate = Path(dirpath) / filename
-            # os.walk prunes nested-vault *directories*, but a .md *symlink* in the
-            # parent can point into a pruned child vault (or outside the selected
-            # vault) and read_text() would follow it — leaking the child note
-            # through the parent's enumeration even though the direct /workspace
-            # read now rejects the same real target. Gate symlinks on real-path
-            # ownership so only parent-owned notes are yielded (#2313). Non-symlink
-            # files are parent-owned by construction (child dirs already pruned).
-            if on_file_error is None:
-                candidate_is_symlink = candidate.is_symlink()
-            else:
-                try:
-                    candidate_is_symlink = stat.S_ISLNK(candidate.lstat().st_mode)
-                except (OSError, UnicodeError):
-                    # The browser must not read a candidate whose ownership
-                    # check is unavailable. Report it, then keep healthy peers.
-                    safe_path = _vault_relative(candidate, vault_root)
-                    if safe_path is not None:
-                        on_file_error(safe_path)
-                    continue
-            if candidate_is_symlink:
-                try:
-                    real = candidate.resolve()
-                except OSError:
-                    continue
-                if nearest_enclosing_vault_root(real, search_root=vault_root) != vault_root.resolve():
-                    continue
-            safe_path = _vault_relative(candidate, vault_root)
-            if safe_path is None:
-                continue
-            yield candidate, safe_path
+    yield from iter_note_files(vault_root, on_file_error=on_file_error)
 
 
 def _iter_nested_vault_roots(vault_root: Path) -> "Iterator[str]":
@@ -4389,96 +4326,31 @@ def _note_matches_filters(note: VaultBrowserNoteState, filters: dict[str, list[s
     return True
 
 
-def _select_vault_notes(
-    vault_root: Path,
-    *,
-    query: str,
-    limit: int,
-    cursor: str | None = None,
-    filters: dict[str, list[str]] | None = None,
-) -> tuple[list[VaultBrowserNoteState], int, int, bool, str | None, int]:
-    needle = query.strip().casefold()
-    cursor_path = str(cursor or "").strip() or None
-    active_filters = filters or {}
-    total_notes = 0
-    filtered_notes = 0
-    unreadable_notes = 0
-    page_window_limit = limit + 1
-    # Keep only the lexicographically-smallest page window without
-    # materializing the full sorted collection in memory.
-    selected_heap: list[tuple[str, VaultBrowserNoteState]] = []
-    previous_cursor_heap: list[str] = []
+def _browser_note_state(note: KnowledgeNote) -> VaultBrowserNoteState:
+    """Enrich one domain listing item for the Companion browser surface."""
 
-    def record_file_error(safe_path: str) -> None:
-        nonlocal total_notes, unreadable_notes
-        if not _is_hidden_browser_path(safe_path):
-            total_notes += 1
-            unreadable_notes += 1
-
-    for candidate, safe_path in _iter_vault_note_files(vault_root, on_file_error=record_file_error):
-        if _is_hidden_browser_path(safe_path):
-            continue
-        try:
-            if not stat.S_ISREG(candidate.stat().st_mode):
-                continue
-            body = candidate.read_text(encoding="utf-8")
-        except (OSError, UnicodeError):
-            # Count the failed Markdown candidate without exposing its path,
-            # body, or exception. Filtering/pagination only use readable notes;
-            # the response explicitly marks their projection as incomplete.
-            record_file_error(safe_path)
-            continue
-        total_notes += 1
-        title = _browser_title(body, fallback=candidate.stem)
-        _, parsed_body = _split_frontmatter(body)
-        if (
-            needle
-            and needle not in safe_path.casefold()
-            and needle not in title.casefold()
-            and needle not in parsed_body.casefold()
-        ):
-            continue
-        path_zone = _zone_for_path(safe_path)
-        metadata = _parse_note_artifact_metadata(body, path_derived_zone=path_zone)
-        note = VaultBrowserNoteState(
-            note_path=safe_path,
-            title=title,
-            zone=metadata["zone"],
-            zone_source=metadata["zone_source"],
-            zone_authority_role=metadata["zone_authority_role"],
-            zone_provenance=metadata["zone_provenance"],
-            zone_degradation=metadata["zone_degradation"],
-            uuid=metadata["uuid"],
-            kind=metadata["kind"],
-            review_state=metadata["review_state"],
-            trust=metadata["trust"],
-            origin=metadata["origin"],
-            source_ref=metadata["source_ref"],
-            created=metadata["created"],
-            updated=metadata["updated"],
-            frontmatter_valid=metadata["frontmatter_valid"],
-            missing_required_fields=metadata["missing_required_fields"],
-        )
-        if not _note_matches_filters(note, active_filters):
-            continue
-        filtered_notes += 1
-        if cursor_path is not None and note.note_path <= cursor_path:
-            heapq.heappush(previous_cursor_heap, note.note_path)
-            if len(previous_cursor_heap) > limit + 1:
-                heapq.heappop(previous_cursor_heap)
-            continue
-        key = note.note_path
-        if len(selected_heap) < page_window_limit:
-            heapq.heappush(selected_heap, (_invert_lex(key), note))
-        elif _invert_lex(key) > selected_heap[0][0]:
-            heapq.heapreplace(selected_heap, (_invert_lex(key), note))
-
-    selected = sorted((item[1] for item in selected_heap), key=lambda note: note.note_path)
-    previous_window = sorted(previous_cursor_heap)
-    previous_cursor = previous_window[0] if len(previous_window) > limit else None
-    return (
-        selected[:limit], total_notes, filtered_notes, len(selected) > limit,
-        previous_cursor, unreadable_notes,
+    metadata = _parse_note_artifact_metadata(
+        note.body,
+        path_derived_zone=_zone_for_path(note.note_path),
+    )
+    return VaultBrowserNoteState(
+        note_path=note.note_path,
+        title=_browser_title(note.body, fallback=Path(note.note_path).stem),
+        zone=metadata["zone"],
+        zone_source=metadata["zone_source"],
+        zone_authority_role=metadata["zone_authority_role"],
+        zone_provenance=metadata["zone_provenance"],
+        zone_degradation=metadata["zone_degradation"],
+        uuid=metadata["uuid"],
+        kind=metadata["kind"],
+        review_state=metadata["review_state"],
+        trust=metadata["trust"],
+        origin=metadata["origin"],
+        source_ref=metadata["source_ref"],
+        created=metadata["created"],
+        updated=metadata["updated"],
+        frontmatter_valid=metadata["frontmatter_valid"],
+        missing_required_fields=metadata["missing_required_fields"],
     )
 
 
@@ -4578,10 +4450,6 @@ def _attach_agent_memory_posture_to_notes(
         )
         for note in notes
     ]
-
-
-def _invert_lex(value: str) -> str:
-    return "".join(chr(0x10FFFF - ord(ch)) for ch in value)
 
 
 def _filter_notes(
@@ -5146,20 +5014,25 @@ def read_companion_vault_browser(
         active_filters["review_state"] = list(review_state)
     if trust:
         active_filters["trust"] = list(trust)
-    selected, total_notes, filtered_notes, has_next_page, previous_cursor, unreadable_notes = _select_vault_notes(
+    def include_note(note: KnowledgeNote) -> bool:
+        state = _browser_note_state(note)
+        return _note_matches_filters(state, active_filters)
+
+    page = list_notes(
         vault_root,
         query=q,
         limit=effective_limit,
         cursor=cursor,
-        filters=active_filters,
+        include=include_note if active_filters else None,
     )
+    selected = [_browser_note_state(note) for note in page.notes]
     pagination = _vault_browser_pagination(
         notes=selected,
         cursor=cursor,
         limit=effective_limit,
-        filtered_notes=filtered_notes,
-        has_next=has_next_page,
-        previous_cursor=previous_cursor,
+        filtered_notes=page.filtered_notes,
+        has_next=page.has_next,
+        previous_cursor=page.previous_cursor,
     )
     selected = _attach_receipts_to_notes(selected, vault_root=vault_root)
     selected = _attach_agent_memory_posture_to_notes(selected, vault_root=vault_root)
@@ -5182,12 +5055,12 @@ def read_companion_vault_browser(
     return VaultBrowserStateResponse(
         notes=selected,
         query=q,
-        total_notes=total_notes,
-        filtered_notes=filtered_notes,
+        total_notes=page.total_notes,
+        filtered_notes=page.filtered_notes,
         read_only=True,
-        state="partial" if unreadable_notes else "ready",
-        degraded_reason="note_read_failed" if unreadable_notes else None,
-        unreadable_notes=unreadable_notes,
+        state="partial" if page.unreadable_notes else "ready",
+        degraded_reason="note_read_failed" if page.unreadable_notes else None,
+        unreadable_notes=page.unreadable_notes,
         vault_identity=identity,
         identity_available=identity_available,
         active_filters=active_filters,
