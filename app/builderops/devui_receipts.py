@@ -7,16 +7,23 @@ replace the receipt contracts with a DevUI-owned schema.
 
 from __future__ import annotations
 
-import hashlib
-import hmac
 import json
 import logging
 import os
-import re
 from collections.abc import Callable, Mapping
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+
+from app.builderops.devui_receipt_contract import (
+    REQUIRED_RECEIPT_TYPES,
+    TARGET,
+    ReceiptValidationError,
+    SUBJECT_COMPONENT,
+    validate_first_read_observation,
+    validate_receipt_evidence,
+    validate_receipt,
+)
 
 
 LOGGER = logging.getLogger(__name__)
@@ -26,27 +33,8 @@ DEFAULT_RECEIPT_DIR = Path("/opt/builderops/receipts")
 RECEIPT_DIR_ENV = "DEVUI_VM102_RECEIPT_DIR"
 MAX_AGE_ENV = "DEVUI_VM102_RECEIPT_MAX_AGE_SECONDS"
 RUNTIME_PREREQUISITES_FILE = "devui-runtime-prerequisites.json"
-TARGET_VM = {"vmid": 102, "name": "builder-system"}
-SUBJECT_COMPONENT = "devui_projection"
-REQUIRED_RECEIPT_TYPES = (
-    "devui_vm102_runtime_qualification.v1",
-    "devsystem_vm102_deploy.v1",
-    "devsystem_vm102_health.v1",
-)
-_POSITIVE_VERDICTS = {
-    "pass",
-    "passed",
-    "qualified",
-    "deployed",
-    "healthy",
-    "success",
-    "succeeded",
-}
-_SOURCE_SHA = re.compile(r"[0-9a-f]{40}\Z")
-
-
-class Vm102ReceiptError(ValueError):
-    """Raised when the source cannot support a VM-102 evidence claim."""
+TARGET_VM = TARGET
+Vm102ReceiptError = ReceiptValidationError
 
 
 def _utc_now() -> datetime:
@@ -63,141 +51,6 @@ def _parse_timestamp(value: Any, *, label: str) -> datetime:
     if parsed.tzinfo is None or parsed.utcoffset() is None:
         raise Vm102ReceiptError(f"{label} must be timezone-aware")
     return parsed.astimezone(timezone.utc)
-
-
-def _digest(payload: Mapping[str, Any]) -> str:
-    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
-
-
-def _source_ref(receipt_type: str, digest: str) -> str:
-    return f"receipt:{receipt_type}:{digest}"
-
-
-def _has_previous_identity(receipt: Mapping[str, Any]) -> bool:
-    for key, value in receipt.items():
-        normalized = key.casefold().replace("-", "_")
-        if normalized.startswith("previous_") or normalized in {
-            "prior_identity",
-            "previous_identity",
-            "rollback_baseline",
-        }:
-            if value is not None:
-                return True
-    return False
-
-
-def _component_id(receipt: Mapping[str, Any]) -> str:
-    direct = receipt.get("component_id")
-    if isinstance(direct, str) and direct.strip():
-        return direct
-    subject = receipt.get("subject")
-    if isinstance(subject, Mapping):
-        component = subject.get("component_id") or subject.get("component")
-        if isinstance(component, str) and component.strip():
-            return component
-    subject_ref = receipt.get("subject_ref")
-    if isinstance(subject_ref, Mapping):
-        component = subject_ref.get("component_id") or subject_ref.get("source_id")
-        if isinstance(component, str) and component.strip():
-            return component
-    return ""
-
-
-def _source_sha(receipt: Mapping[str, Any]) -> str:
-    candidate = receipt.get("candidate_identity")
-    if isinstance(candidate, Mapping):
-        source_sha = candidate.get("source_sha") or candidate.get("candidate_source_sha")
-        if isinstance(source_sha, str) and source_sha.strip():
-            return source_sha
-    for key in ("source_sha", "candidate_source_sha", "candidate_sha"):
-        value = receipt.get(key)
-        if isinstance(value, str) and value.strip():
-            return value
-    return ""
-
-
-def _verdict(receipt: Mapping[str, Any]) -> str:
-    for key in ("verdict", "qualification_verdict", "deployment_verdict", "health_verdict", "status"):
-        value = receipt.get(key)
-        if isinstance(value, str) and value.strip():
-            return value.strip().lower()
-    return ""
-
-
-def _validate_receipt(
-    receipt: Mapping[str, Any],
-    *,
-    expected_type: str,
-    now: datetime,
-    max_age: timedelta,
-) -> dict[str, Any]:
-    if receipt.get("receipt_type") != expected_type:
-        raise Vm102ReceiptError(f"receipt type is not {expected_type}")
-    if receipt.get("receipt_version") != 1:
-        raise Vm102ReceiptError(f"receipt {expected_type} has an unsupported version")
-    if receipt.get("secret_material") != "absent":
-        raise Vm102ReceiptError("receipt secret-material posture is not absent")
-    if receipt.get("target_vm") != TARGET_VM:
-        raise Vm102ReceiptError("receipt target does not match VM 102 builder-system")
-    observed_at = _parse_timestamp(receipt.get("observed_at"), label=f"{expected_type}.observed_at")
-    age = now - observed_at
-    if age < timedelta(0) or age > max_age:
-        raise Vm102ReceiptError(f"receipt {expected_type} is stale or future-dated")
-    if _component_id(receipt) != SUBJECT_COMPONENT:
-        raise Vm102ReceiptError(f"receipt {expected_type} is not linked to {SUBJECT_COMPONENT}")
-    source_sha = _source_sha(receipt)
-    if not _SOURCE_SHA.fullmatch(source_sha):
-        raise Vm102ReceiptError(f"receipt {expected_type} has no candidate/source SHA")
-    source_refs = receipt.get("source_refs")
-    if not isinstance(source_refs, list) or not source_refs or any(
-        not isinstance(ref, str) or not ref.strip() for ref in source_refs
-    ):
-        raise Vm102ReceiptError(f"receipt {expected_type} has no source linkage")
-    evidence_fingerprint = receipt.get("evidence_fingerprint")
-    if not isinstance(evidence_fingerprint, str) or not re.fullmatch(
-        r"[0-9a-f]{64}", evidence_fingerprint
-    ):
-        raise Vm102ReceiptError(f"receipt {expected_type} has no evidence fingerprint")
-    unsigned = {
-        key: value for key, value in receipt.items() if key != "evidence_fingerprint"
-    }
-    if not hmac.compare_digest(evidence_fingerprint, _digest(unsigned)):
-        raise Vm102ReceiptError(f"receipt {expected_type} evidence fingerprint is invalid")
-    gaps = receipt.get("gaps")
-    refusals = receipt.get("refusals")
-    first_deployment_refusal = (
-        expected_type == "devsystem_vm102_deploy.v1"
-        and receipt.get("rollback_baseline_state") == "no_baseline"
-        and gaps == []
-        and refusals == ["no_compatible_baseline"]
-        and not _has_previous_identity(receipt)
-    )
-    if (gaps != [] or refusals != []) and not first_deployment_refusal:
-        raise Vm102ReceiptError(f"receipt {expected_type} contains blocking gaps or refusals")
-    verdict = _verdict(receipt)
-    if verdict not in _POSITIVE_VERDICTS:
-        raise Vm102ReceiptError(f"receipt {expected_type} has no positive verdict")
-    digest = _digest(receipt)
-    candidate_identity = {"source_sha": source_sha}
-    raw_identity = receipt.get("candidate_identity")
-    if isinstance(raw_identity, Mapping):
-        for field in ("devui_image_digest", "devui_config_fingerprint"):
-            value = raw_identity.get(field)
-            if isinstance(value, str) and re.fullmatch(r"sha256:[a-f0-9]{64}", value):
-                candidate_identity[field] = value
-    return {
-        "receipt_type": expected_type,
-        "receipt_version": receipt.get("receipt_version"),
-        "observed_at": observed_at.isoformat(),
-        "source_sha": source_sha,
-        "candidate_identity": candidate_identity,
-        "component_id": SUBJECT_COMPONENT,
-        "verdict": verdict,
-        "source_ref": _source_ref(expected_type, digest),
-        "source_refs": list(source_refs),
-        "evidence_fingerprint": evidence_fingerprint,
-    }
 
 
 def _max_age() -> timedelta:
@@ -261,10 +114,6 @@ def read_vm102_receipt_evidence(
     max_age = _max_age()
     receipts = _load_latest_by_type(_receipt_dir(receipt_dir))
     if require_typed_runtime:
-        # Use the owner's retained producer prerequisites and the same raw receipts
-        # that will be normalized below; never reread a second, unvalidated chain.
-        from app.ops.devui_vm102_runtime_receipts import validate_receipt
-
         path = _receipt_dir(receipt_dir) / RUNTIME_PREREQUISITES_FILE
         if path.is_symlink() or not path.is_file():
             raise Vm102ReceiptError("typed runtime verification prerequisites are unavailable")
@@ -274,7 +123,7 @@ def read_vm102_receipt_evidence(
         for receipt in receipts.values():
             validate_receipt(receipt, prerequisites, now=captured)
     normalized = {
-        kind: _validate_receipt(
+        kind: validate_receipt_evidence(
             receipts[kind], expected_type=kind, now=captured, max_age=max_age
         )
         for kind in REQUIRED_RECEIPT_TYPES
@@ -365,7 +214,6 @@ def read_first_read_observation_provider(
     """
     provider = {"provider": "devui_first_read_observation", "authority": "source_owner_observed_read_only"}
     try:
-        from app.ops.devui_vm102_runtime_receipts import validate_first_read_observation
         from app.builderops.control_plane.client_cli import issue_source_task, same_json_value, validate_import_readback
 
         captured = now or _utc_now()
