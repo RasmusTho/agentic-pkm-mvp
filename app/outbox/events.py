@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import logging
+from pathlib import Path
 from typing import Any, Dict
 from uuid import UUID
 
+from app.outbox import diagnostics as _diagnostics
 from app.components.concurrency import EventDedupStore
 from app.embedding_config import get_embed_dim
 from app.events.schema import make_outbox_event
@@ -67,7 +69,12 @@ def _coerce_uuid(value: object) -> str:
 
 
 def _append_record(record: Dict[str, Any]) -> None:
-    append_jsonl_record(get_index_outbox_path(), record, require_event_id=True)
+    configured_path = (
+        get_index_outbox_path()
+        if INDEX_OUTBOX_PATH is _diagnostics.INDEX_OUTBOX_PATH
+        else Path(INDEX_OUTBOX_PATH)
+    )
+    append_jsonl_record(configured_path, record, require_event_id=True)
 
 
 def _append_record_best_effort(record: Dict[str, Any], *, event_name: str) -> None:

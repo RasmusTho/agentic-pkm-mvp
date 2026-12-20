@@ -11,6 +11,8 @@ import os
 from app.outbox import durable as _durable
 from app.outbox.durable import *  # noqa: F401,F403
 
+_ORIGINAL_DURABLE_LOADS_JSON = _durable.loads_json_without_duplicate_keys
+
 # Private names are retained for existing diagnostics and fixture seams. They
 # are aliases, not a second implementation.
 conn_rw = _durable.conn_rw
@@ -43,6 +45,14 @@ def _sync_legacy_bindings() -> None:
         "is_registered_topic",
     ):
         setattr(_durable, name, globals()[name])
+    legacy_decoder = globals()["loads_json_without_duplicate_keys"]
+    setattr(
+        _durable,
+        "loads_json_without_duplicate_keys",
+        legacy_decoder
+        if legacy_decoder is not _ORIGINAL_LOADS_JSON_WRAPPER
+        else _ORIGINAL_DURABLE_LOADS_JSON,
+    )
 
 
 def _delegate(name: str, *args, **kwargs):
@@ -155,7 +165,7 @@ def iter_jsonl_outbox_records(*args, **kwargs):
 
 
 def loads_json_without_duplicate_keys(*args, **kwargs):
-    return _delegate("loads_json_without_duplicate_keys", *args, **kwargs)
+    return _ORIGINAL_DURABLE_LOADS_JSON(*args, **kwargs)
 
 
 def _open_conn(*args, **kwargs):
@@ -175,6 +185,7 @@ def _row_value(*args, **kwargs):
 
 
 _ORIGINAL_OPEN_CONN = _open_conn
+_ORIGINAL_LOADS_JSON_WRAPPER = loads_json_without_duplicate_keys
 
 __all__ = list(
     dict.fromkeys(
