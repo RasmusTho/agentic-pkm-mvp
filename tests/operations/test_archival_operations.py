@@ -9,9 +9,8 @@ from app.operations import InMemoryReceiptStore, OperationContext, OperationExec
 from app.operations.archival_operations import ARCHIVE_OPERATION_ID, RESTORE_OPERATION_ID, ArchivalOperationServerConfig, build_archival_operation_handlers
 from app.heimdal.raw_read_gate import OperationTargetProof
 from app.heimdal import local_archive
-from app.heimdal.local_archive import ArchiveDegradedError
+from app.heimdal.local_archive import ArchiveDegradedError, ArchiveVolumeRefusedError
 from app.heimdal.retention import RetentionWindowMissingError
-from app.ops.heimdal_cold_volume import ArchiveVolumeRefusedError
 
 
 def _request(operation_id: str, *, request_id: str = "request-1", version: object = 7, artifact_class: ArtifactClass = ArtifactClass.SOURCE) -> OperationRequest:
@@ -111,7 +110,7 @@ def test_definite_pre_effect_retention_refusal_is_rejected(monkeypatch) -> None:
 def test_pre_effect_provider_refusals_are_rejected_without_recovery(monkeypatch) -> None:
     monkeypatch.setattr("app.operations.archival_operations.resolve_operation_restore_target", lambda raw_ref, *, service_reader: SimpleNamespace(raw_ref=raw_ref, artifact_id="raw-1", generation=7, representation_id="representation-1"))
     config = ArchivalOperationServerConfig(Path("/config"), "dev", Path("/vault"))
-    monkeypatch.setattr("app.operations.archival_operations.run_single_record_archive_operation", lambda proof, **kwargs: (_ for _ in ()).throw(ArchiveVolumeRefusedError("redacted")))
+    monkeypatch.setattr("app.operations.archival_operations.run_single_record_archive_operation", lambda proof, **kwargs: (_ for _ in ()).throw(ArchiveVolumeRefusedError()))
     archive_outcome = _kernel(config).execute(_request(ARCHIVE_OPERATION_ID, request_id="volume"), _delegation(ARCHIVE_OPERATION_ID))
     assert archive_outcome.status is OperationStatus.REJECTED
     assert archive_outcome.warnings == ("archive_volume_refused",)
