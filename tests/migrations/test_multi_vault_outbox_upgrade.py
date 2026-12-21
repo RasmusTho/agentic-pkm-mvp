@@ -380,7 +380,9 @@ def test_mvr06d_floor_precedes_first_queue_state_write_and_blocks_older_runtime(
         RegistryError,
         VaultRegistryStore,
     )
-    from app.services import outbox_claims
+    # ManyBindingDispatcher resolves this module inside tick(); observe the
+    # production lookup rather than the legacy compatibility re-export.
+    from app.outbox import claims as outbox_claims
     from app.services.outbox import ack_outbox
     from app.workers import outbox_worker
     from app.workers.many_binding_dispatch import ManyBindingDispatcher
