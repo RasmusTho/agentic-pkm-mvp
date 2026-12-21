@@ -1005,8 +1005,8 @@ def run_single_record_archive_operation(
         active = [] if record is None else [item for item in raw_store.all_raw_representations(record.id) if item.active]
         if record is None or len(active) != 1 or active[0].id != proof.representation_id or active[0].raw_generation != proof.generation:
             raise OperationTargetRefused("operation_target_changed")
-        metadata = load_channel_archive_metadata(config_root=config_root, channel=channel)
         try:
+            metadata = load_channel_archive_metadata(config_root=config_root, channel=channel)
             require_archive_volume_ready(metadata, expected_channel=channel)
         except _PlatformArchiveVolumeRefusedError:
             raise ArchiveVolumeRefusedError from None
