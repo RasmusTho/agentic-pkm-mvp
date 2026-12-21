@@ -12,10 +12,10 @@ from typing import Any
 
 from app.archival.contracts import ArtifactClass, LivenessState, TransitionStage
 from app.heimdal.retention import RetentionWindowMissingError
-from app.ops.heimdal_cold_volume import ArchiveVolumeRefusedError
 from app.heimdal.local_archive import (
     OPERATION_RESTORE_SERVICE,
     ArchiveDegradedError,
+    ArchiveVolumeRefusedError,
     OperationTargetRefused,
     run_single_record_archive_operation,
     run_single_record_restore_operation,
@@ -73,12 +73,12 @@ def _execute(request: OperationRequest, config: ArchivalOperationServerConfig) -
             result = run_single_record_restore_operation(proof, service_reader=config.restore_service, request_id=request.request_id, effect_check=config.effect_check)
     except OperationTargetRefused as exc:
         return OwnerExecutionResult(OperationStatus.REJECTED, warnings=(str(exc),))
+    except ArchiveVolumeRefusedError:
+        return OwnerExecutionResult(OperationStatus.REJECTED, warnings=("archive_volume_refused",))
     except ArchiveDegradedError as exc:
         if exc.reason in {"record_outside_archive_window", "retention_policy_unavailable"}:
             return OwnerExecutionResult(OperationStatus.REJECTED, warnings=(exc.reason,))
         return OwnerExecutionResult.ambiguous()
-    except ArchiveVolumeRefusedError:
-        return OwnerExecutionResult(OperationStatus.REJECTED, warnings=("archive_volume_refused",))
     except RetentionWindowMissingError:
         return OwnerExecutionResult(OperationStatus.REJECTED, warnings=("retention_window_unavailable",))
     except Exception:

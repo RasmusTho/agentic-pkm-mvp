@@ -24,7 +24,7 @@ from app.heimdal.raw_store import RawRecord, RawRepresentation
 from app.heimdal.retention import RetentionWindowMissingError, resolve_retention_window_days
 from app.ops.heimdal_cold_volume import (
     ArchiveVolumeReady,
-    ArchiveVolumeRefusedError,
+    ArchiveVolumeRefusedError as _PlatformArchiveVolumeRefusedError,
     load_channel_archive_metadata,
     require_archive_volume_ready,
 )
@@ -43,6 +43,13 @@ class ArchiveDegradedError(RuntimeError):
     def __init__(self, reason: str) -> None:
         self.reason = reason
         super().__init__(f"Heimdal local archive degraded: {reason}")
+
+
+class ArchiveVolumeRefusedError(ArchiveDegradedError):
+    """The archive boundary refused a volume before any archive effect."""
+
+    def __init__(self) -> None:
+        super().__init__("archive_volume_refused")
 
 
 class OperationTargetRefused(RuntimeError):
@@ -999,7 +1006,10 @@ def run_single_record_archive_operation(
         if record is None or len(active) != 1 or active[0].id != proof.representation_id or active[0].raw_generation != proof.generation:
             raise OperationTargetRefused("operation_target_changed")
         metadata = load_channel_archive_metadata(config_root=config_root, channel=channel)
-        require_archive_volume_ready(metadata, expected_channel=channel)
+        try:
+            require_archive_volume_ready(metadata, expected_channel=channel)
+        except _PlatformArchiveVolumeRefusedError:
+            raise ArchiveVolumeRefusedError from None
         retention_window_days = resolve_retention_window_days(vault_root)
         transition: list[object] = []
         result = relocate_raw_record(
@@ -1213,7 +1223,7 @@ def run_archive_pass(
                     channel=channel,
                 )
                 require_archive_volume_ready(metadata, expected_channel=channel)
-            except ArchiveVolumeRefusedError:
+            except _PlatformArchiveVolumeRefusedError:
                 return _pass_receipt(
                     ran=True,
                     healthy=False,
@@ -1297,6 +1307,7 @@ __all__ = [
     "ARCHIVE_STORAGE_KIND",
     "DEFAULT_ARCHIVE_PASS_LIMIT",
     "ArchiveDegradedError",
+    "ArchiveVolumeRefusedError",
     "ArchiveHealth",
     "ArchivePassReceipt",
     "ArchiveReceipt",
