@@ -1,6 +1,7 @@
 from pathlib import Path
 from types import SimpleNamespace
 from dataclasses import fields
+from contextlib import nullcontext
 
 import pytest
 
@@ -70,6 +71,63 @@ def test_archival_failures_are_typed_and_recoverable(monkeypatch) -> None:
     assert kernel.execute(_request(ARCHIVE_OPERATION_ID, request_id="stale", version=6), _delegation(ARCHIVE_OPERATION_ID)).status is OperationStatus.CONFLICTED
     monkeypatch.setattr("app.operations.archival_operations.resolve_operation_restore_target", lambda raw_ref, *, service_reader: (_ for _ in ()).throw(RuntimeError()))
     assert kernel.execute(_request(ARCHIVE_OPERATION_ID, request_id="unknown"), _delegation(ARCHIVE_OPERATION_ID)).status is OperationStatus.RECOVERY_REQUIRED
+
+
+@pytest.mark.parametrize("metadata_case", ["missing", "invalid"])
+def test_metadata_refusal_is_rejected_before_archive_effects(
+    monkeypatch, tmp_path: Path, metadata_case: str
+) -> None:
+    config_root = tmp_path / "config"
+    config_root.mkdir()
+    monkeypatch.delenv("HEIMDAL_ARCHIVE_METADATA_FILE", raising=False)
+    if metadata_case == "invalid":
+        metadata_path = tmp_path / "archive-metadata.json"
+        metadata_path.write_text("{}\n", encoding="utf-8")
+        metadata_path.chmod(0o600)
+        config_path = config_root / ".env.dev.local"
+        config_path.write_text(
+            f"HEIMDAL_ARCHIVE_METADATA_FILE={metadata_path}\n",
+            encoding="utf-8",
+        )
+
+    monkeypatch.setattr(
+        "app.operations.archival_operations.resolve_operation_restore_target",
+        lambda raw_ref, *, service_reader: SimpleNamespace(
+            raw_ref=raw_ref,
+            artifact_id="raw-1",
+            generation=7,
+            representation_id="representation-1",
+        ),
+    )
+    monkeypatch.setattr(local_archive.raw_store, "archive_relocation_lease", lambda: nullcontext())
+    monkeypatch.setattr(local_archive.raw_read_gate, "revalidate_operation_target", lambda current, **_: current)
+    monkeypatch.setattr(
+        local_archive.raw_store,
+        "resolve_active_raw_record",
+        lambda _record_id: SimpleNamespace(id="raw-1"),
+    )
+    monkeypatch.setattr(
+        local_archive.raw_store,
+        "all_raw_representations",
+        lambda _record_id: [SimpleNamespace(active=True, id="representation-1", raw_generation=7)],
+    )
+    monkeypatch.setattr(
+        local_archive,
+        "relocate_raw_record",
+        lambda *args, **kwargs: pytest.fail("archive relocation started before metadata refusal"),
+    )
+
+    config = ArchivalOperationServerConfig(config_root, "dev", tmp_path / "vault")
+    outcome = _kernel(config).execute(
+        _request(ARCHIVE_OPERATION_ID, request_id=f"metadata-{metadata_case}"),
+        _delegation(ARCHIVE_OPERATION_ID),
+    )
+
+    assert outcome.status is OperationStatus.REJECTED
+    assert outcome.warnings == ("archive_volume_refused",)
+    assert outcome.receipt is not None
+    assert outcome.receipt.payload["recovery"] is None
+    assert str(config_root) not in repr(outcome)
 
 
 def test_operation_target_proof_has_only_safe_metadata() -> None:
