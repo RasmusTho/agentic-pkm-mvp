@@ -52,6 +52,8 @@ def _candidate(
     worktree: str | None = None,
     issue_local_helper_budget: int = 0,
     issue_local_helper_rationale: str | None = None,
+    module: str | None = None,
+    context_expansion: dict[str, object] | None = None,
 ) -> dict[str, object]:
     payload: dict[str, object] = {
         "issue_number": issue_number,
@@ -89,6 +91,10 @@ def _candidate(
         payload["scriptable"] = True
     if worktree is not None:
         payload["worktree"] = worktree
+    if module is not None:
+        payload["module"] = module
+    if context_expansion is not None:
+        payload["context_expansion"] = context_expansion
     return payload
 
 
@@ -719,6 +725,239 @@ def test_fast_lane_context_pack_is_minimal_and_receipted() -> None:
         "sole_writer": "issue_agent",
     }
     assert {"child_queue", "dispatch_decisions", "compact_receipts"}.isdisjoint(pack)
+
+
+def test_module_local_context_selection() -> None:
+    """Normal Knowledge/Retrieval issue inputs get bounded local context without a marker."""
+
+    knowledge = _candidate(
+        6871,
+        risk="high",
+        files=[
+            "app/services/artifact_identity.py",
+            "app/services/note_uuid.py",
+            "app/knowledge/placement.py",
+            "app/knowledge/semantic.py",
+            "tests/knowledge/test_identity_boundary.py",
+            "tests/architecture/test_identity_boundary.py",
+        ],
+        owner_docs=["docs/contracts/ARTIFACT_CONTRACT.md"],
+        validation_resources=["knowledge-boundary"],
+    )
+    knowledge["title"] = "refactor: move note identity ownership into Knowledge"
+    knowledge["source_anchors"] = [
+        "docs/contracts/ARTIFACT_CONTRACT.md :: Invariants",
+        "app/services/artifact_identity.py :: resolve_note_artifact_identity",
+        "app/services/note_uuid.py :: ensure_note_uuid",
+        "app/knowledge/placement.py :: resolve_note_artifact_identity",
+        "app/knowledge/semantic.py :: resolve_note_artifact_identity",
+    ]
+    knowledge["contract_surfaces"] = [
+        "app.knowledge",
+        "app.knowledge.artifact_identity",
+        "app.knowledge.note_uuid",
+    ]
+    knowledge["validation"] = [
+        "tests/knowledge/test_identity_boundary.py::test_identity_lookup_and_explicit_repair",
+        "tests/architecture/test_identity_boundary.py::test_knowledge_owns_document_identity",
+    ]
+
+    retrieval = _candidate(
+        6867,
+        risk="high",
+        files=[
+            "app/operations/read_operations.py",
+            "app/api/read_operation_owners.py",
+            "app/api/routes/ask.py",
+            "tests/operations/test_read_operations.py",
+            "tests/api/test_ask_index_boundary.py",
+            "tests/architecture/test_package_registry.py",
+        ],
+        owner_docs=["docs/RETRIEVAL.md"],
+        validation_resources=["retrieval-boundary"],
+    )
+    retrieval["title"] = "refactor: route scoped index readiness through Retrieval"
+    retrieval["source_anchors"] = [
+        "docs/RETRIEVAL.md :: Hybrid Search (Current)",
+        "app/operations/read_operations.py :: _search_owner",
+        "app/api/read_operation_owners.py :: build_read_operation_handlers",
+        "app/api/routes/ask.py :: get_hybrid_store",
+        "docs/adr/ADR-0071-package-registry-and-layer-ratchet.md :: Decision",
+    ]
+    retrieval["contract_surfaces"] = [
+        "app.retrieval.capability",
+        "app.retrieval.hybrid",
+    ]
+    retrieval["validation"] = [
+        "tests/operations/test_read_operations.py::test_search_backend_substitution",
+        "tests/api/test_ask_index_boundary.py::test_ask_uses_retrieval_readiness",
+        "tests/architecture/test_package_registry.py::test_baseline_entries_are_live_and_annotated",
+        "tests/architecture/test_package_registry.py::test_import_contracts_match_registry_layers",
+    ]
+
+    plan = build_dispatch_plan(
+        independent_issue_numbers=[6871, 6867],
+        run_id="module-local-defaults",
+        candidates=[knowledge, retrieval],
+    )
+    packs = {pack["issue_contract"]["number"]: pack for pack in plan["context_packs"]}
+
+    knowledge_context = packs[6871]["module_context"]
+    assert knowledge_context["module"] == "knowledge"
+    assert knowledge_context["allowed_edit_paths"] == sorted(knowledge["likely_touched_files"])
+    assert all("*" not in path for path in knowledge_context["allowed_edit_paths"])
+    assert "docs/contracts/ARTIFACT_CONTRACT.md" not in knowledge_context[
+        "allowed_edit_paths"
+    ]
+    assert knowledge_context["owner_files"] == ["docs/contracts/ARTIFACT_CONTRACT.md"]
+    assert "app.knowledge" in knowledge_context["public_contracts"]
+    assert knowledge_context["focused_tests"] == knowledge["validation"]
+
+    retrieval_context = packs[6867]["module_context"]
+    assert retrieval_context["module"] == "retrieval"
+    assert retrieval_context["allowed_edit_paths"] == sorted(retrieval["likely_touched_files"])
+    assert "docs/RETRIEVAL.md" not in retrieval_context["allowed_edit_paths"]
+    assert retrieval_context["owner_files"] == ["docs/RETRIEVAL.md"]
+    assert "app.retrieval.capability" in retrieval_context["public_contracts"]
+    assert retrieval_context["focused_tests"] == retrieval["validation"]
+
+    prompt = CodexIssueSessionLauncher(repo_root=Path(__file__).resolve().parents[2]).prompt(
+        packs[6871]
+    )
+    assert "allowed_edit_paths are the complete, exact-file edit aperture" in prompt
+    assert ".codex/skills/_shared/READ_SCOPE.md :: The protocol" in prompt
+
+    negative = dict(knowledge)
+    negative["unrelated_implementation"] = ["app/retrieval/hybrid.py"]
+    negative["backlog"] = ["#9999"]
+    negative["module_context"] = {
+        "unrelated_guidance": ["app/retrieval/hybrid.py"],
+        "sibling_transcript": "do not include",
+    }
+    negative_plan = build_dispatch_plan(
+        independent_issue_numbers=[6871],
+        run_id="module-local-negative-fixture",
+        candidates=[negative],
+    )
+    negative_pack = negative_plan["context_packs"][0]
+    serialized = json.dumps(negative_pack, sort_keys=True)
+    assert "unrelated_implementation" not in serialized
+    assert "app/retrieval/hybrid.py" not in serialized
+    assert "#9999" not in serialized
+    assert "unrelated_guidance" not in serialized
+    assert "sibling_transcript" not in serialized
+
+    legacy = _candidate(
+        6991,
+        risk="medium",
+        files=["app/knowledge_acquisition/stage_events.py"],
+    )
+    legacy["title"] = "task: preserve acknowledgement staging"
+    legacy["validation"] = ["tests/builderops/test_epic_dispatch.py"]
+    legacy_plan = build_dispatch_plan(
+        independent_issue_numbers=[6991],
+        run_id="module-local-legacy-negative",
+        candidates=[legacy],
+    )
+    legacy_pack = legacy_plan["context_packs"][0]
+    assert "module_context" not in legacy_pack
+    assert legacy_pack["validation_ledger"] == legacy["validation"]
+
+
+
+def test_context_expansion_preserves_mandatory_checks() -> None:
+    candidate = _candidate(
+        6867,
+        risk="high",
+        files=[
+            "app/retrieval/capability.py",
+            "tests/retrieval/test_retrieval_capability.py",
+        ],
+        owner_docs=["docs/RETRIEVAL.md"],
+        validation_resources=["retrieval-boundary"],
+        context_expansion={
+            "trigger": "cross-module-contract-change",
+            "reason": "the owning API route now consumes Retrieval index readiness",
+            "allowed_edit_paths": ["app/retrieval/capability.py"],
+            "owner_sections": ["docs/contracts/CONTEXT_BUNDLE.md :: Invariants"],
+            "public_contracts": ["app.retrieval.envelope"],
+            "focused_tests": [
+                "tests/retrieval/test_envelope_consumption.py"
+            ],
+        },
+    )
+    candidate["title"] = "refactor: route scoped index readiness through Retrieval"
+    candidate["source_anchors"] = ["docs/RETRIEVAL.md :: Hybrid Search (Current)"]
+    candidate["contract_surfaces"] = ["app.retrieval.capability"]
+    candidate["validation"] = ["tests/retrieval/test_retrieval_capability.py"]
+
+    plan = build_dispatch_plan(
+        independent_issue_numbers=[6867],
+        run_id="module-local-expansion",
+        candidates=[candidate],
+    )
+    pack = plan["context_packs"][0]
+    module_context = pack["module_context"]
+    assert module_context["expansion_request"]["trigger"] == "cross_module_contract_change"
+    assert module_context["expansion_request"]["reason"]
+    assert set(module_context["mandatory_shared_instructions"]) >= {
+        "AGENTS.md",
+        ".codex/skills/_shared/READ_SCOPE.md :: The protocol",
+        ".codex/skills/issue-to-code/SKILL.md :: Issue Context Ownership And Bounded Delegation",
+    }
+    assert "tests/retrieval/test_retrieval_capability.py" in pack["validation_ledger"]
+    assert (
+        "tests/retrieval/test_envelope_consumption.py"
+        in pack["validation_ledger"]
+    )
+    assert "app.retrieval.envelope" in module_context["public_contracts"]
+    assert "tests/retrieval/test_envelope_consumption.py" in module_context["focused_tests"]
+
+    prompt = CodexIssueSessionLauncher(repo_root=Path(__file__).resolve().parents[2]).prompt(pack)
+    assert "preserving mandatory_shared_instructions" in prompt
+    assert "cross_module_contract_change" in prompt
+
+
+def test_issue_declared_new_verify_target_is_not_checked_against_dispatch_checkout() -> None:
+    candidate = _candidate(
+        6871,
+        risk="high",
+        files=[
+            "app/knowledge/placement.py",
+            "tests/knowledge/test_new_identity_boundary.py",
+        ],
+        owner_docs=["docs/contracts/ARTIFACT_CONTRACT.md"],
+    )
+    candidate["title"] = "refactor: move note identity ownership into Knowledge"
+    candidate["source_anchors"] = ["docs/contracts/ARTIFACT_CONTRACT.md :: Invariants"]
+    candidate["contract_surfaces"] = ["app.knowledge"]
+    candidate["validation"] = [
+        "tests/knowledge/test_new_identity_boundary.py::test_new_identity_contract"
+    ]
+
+    plan = build_dispatch_plan(
+        independent_issue_numbers=[6871],
+        run_id="module-local-new-verify-target",
+        candidates=[candidate],
+    )
+    pack = plan["context_packs"][0]
+    assert pack["module_context"]["focused_tests"] == candidate["validation"]
+    assert pack["validation_ledger"] == candidate["validation"]
+
+    candidate["context_expansion"] = {
+        "trigger": "missing-contract-evidence",
+        "reason": "the new contract needs an independent consumer probe",
+        "public_contracts": ["app.knowledge"],
+        "focused_tests": [
+            "tests/knowledge/test_not_yet_planned_in_expansion.py::test_probe"
+        ],
+    }
+    with pytest.raises(EpicDispatchError, match="expansion focused target"):
+        build_dispatch_plan(
+            independent_issue_numbers=[6871],
+            run_id="module-local-unbacked-expansion",
+            candidates=[candidate],
+        )
 
 
 def test_dispatch_sessions_stops_at_the_first_nonterminal_worker_handoff() -> None:
