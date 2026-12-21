@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import tomllib
 from datetime import datetime, timezone
@@ -132,6 +133,32 @@ _SELECTION_INTENT_FOR_MODEL_CLASS: dict[str, SelectionIntent] = {
 _SELECTION_INTENTS = set(_SELECTION_INTENT_FOR_MODEL_CLASS.values()) | {"verification"}
 ACTIVE_WORKER_RUNTIME = "codex"
 
+# These are the shared instructions that every module-local pack must expose.
+# They are paths/anchors rather than copied prose so a worker reads the current
+# authority in its own checkout and the pack cannot smuggle a sibling transcript
+# or other unbounded context into the launch prompt.
+_MANDATORY_SHARED_CONTEXT = (
+    "AGENTS.md",
+    ".codex/skills/README.md :: Workflow continuation",
+    ".codex/skills/_shared/READ_SCOPE.md :: The protocol",
+    ".codex/skills/issue-to-code/SKILL.md :: Issue Context Ownership And Bounded Delegation",
+    "docs/development/DEV_WORKFLOW.md :: Validation baseline",
+)
+
+_DEFAULT_CONTEXT_EXCLUSIONS = (
+    "sibling issue instructions or transcripts",
+    "unrelated implementations",
+    "backlog and Project projections",
+    "vault material and secret inputs",
+)
+
+_PILOT_MODULES = {"knowledge", "retrieval"}
+
+_CONTEXT_EXPANSION_TRIGGERS = {
+    "missing_contract_evidence",
+    "cross_module_contract_change",
+}
+
 
 class CodexIssueSessionLauncher:
     """Run one issue context pack to terminal in a fresh local Codex session."""
@@ -239,6 +266,19 @@ class CodexIssueSessionLauncher:
             )
         except (TypeError, ValueError) as exc:
             raise EpicDispatchError("context pack must be JSON serializable") from exc
+        module_context = context_pack.get("module_context")
+        module_boundary = ""
+        if isinstance(module_context, Mapping):
+            module_boundary = (
+                "Apply the module-local context contract exactly. The listed "
+                "allowed_edit_paths are the complete, exact-file edit aperture; owner_sections, "
+                "public_contracts, and focused_tests are read/validation inputs and do not "
+                "grant additional write scope. Do not broaden into recursive directories, "
+                "sibling implementations, vault material, secrets, or backlog. If the "
+                "expansion_path is triggered, name the reason and add only the named evidence "
+                "while preserving mandatory_shared_instructions and the existing validation "
+                "ledger.\n"
+            )
         return (
             "Use the registered slice_implementer execution role.\n"
             f"{self.developer_instructions}\n"
@@ -250,6 +290,7 @@ class CodexIssueSessionLauncher:
             "worktree, and return only one JSON object matching the requested "
             "subagent_handoff_receipt; final_state=done is valid only after terminal delivery. "
             "This invocation is a fresh session; do not resume or reuse another Issue's session.\n"
+            f"{module_boundary}"
             f"{serialized}\n"
         )
 
@@ -1383,6 +1424,7 @@ def validate_issue_delivery_plan(
         raise EpicDispatchError("Issue delivery context pack constraints are required")
     if not isinstance(context_pack.get("validation_ledger"), list) or not context_pack["validation_ledger"]:
         raise EpicDispatchError("Issue delivery context pack validation ledger is required")
+    _validate_module_context(context_pack)
     branch_worktree_plan = context_pack.get("branch_worktree_plan")
     if not isinstance(branch_worktree_plan, Mapping):
         raise EpicDispatchError("Issue delivery branch/worktree plan is required")
@@ -1816,6 +1858,17 @@ def _build_context_pack(
     dispatch_slot: int,
     discovered_overlap_policy: str,
 ) -> dict[str, Any]:
+    module_context = _build_module_context(candidate)
+    validation_ledger = candidate["validation"]
+    if module_context is not None:
+        validation_ledger = _append_unique_json(
+            validation_ledger, module_context["focused_tests"]
+        )
+        expansion_request = module_context.get("expansion_request")
+        if isinstance(expansion_request, Mapping):
+            validation_ledger = _append_unique_json(
+                validation_ledger, expansion_request.get("focused_tests", [])
+            )
     pack = {
         "schema_version": SCHEMA_VERSION,
         "context_pack_id": context_pack_id,
@@ -1838,7 +1891,7 @@ def _build_context_pack(
             "worker_self_claim": True,
             "coordinator_preclaim": False,
         },
-        "validation_ledger": candidate["validation"],
+        "validation_ledger": validation_ledger,
         "publication_closure_expectations": {
             "publish_skill": ".codex/skills/publish-pr/SKILL.md",
             "verification_skill": ".codex/skills/verification-and-closure/SKILL.md",
@@ -1858,6 +1911,8 @@ def _build_context_pack(
         },
         "return_schema": HANDOFF_RECEIPT_SCHEMA,
     }
+    if module_context is not None:
+        pack["module_context"] = module_context
     if candidate.get("delivery_sources") is not None:
         pack["delivery_sources"] = dict(candidate["delivery_sources"])
     pack["context_cost_baseline"] = {
@@ -1867,6 +1922,312 @@ def _build_context_pack(
         ),
     }
     return pack
+
+
+def _append_unique_json(values: Iterable[Any], additions: Iterable[Any]) -> list[Any]:
+    """Append JSON values without changing the order of the existing ledger."""
+
+    result = list(values)
+    for item in additions:
+        if item not in result:
+            result.append(item)
+    return result
+
+
+def _normalize_context_items(value: Any, field: str) -> list[str]:
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        raise EpicDispatchError(f"{field} must be a list")
+    return list(dict.fromkeys(_normalize_string(item, field) for item in value))
+
+
+def _normalize_context_expansion(value: Any) -> dict[str, Any] | None:
+    if value is None:
+        return None
+    if not isinstance(value, Mapping):
+        raise EpicDispatchError("context_expansion must be an object")
+    raw_trigger = _normalize_string(value.get("trigger"), "context_expansion.trigger")
+    trigger = raw_trigger.lower().replace("-", "_").replace(" ", "_")
+    trigger_aliases = {
+        "missing_contract": "missing_contract_evidence",
+        "missing_evidence": "missing_contract_evidence",
+        "cross_module": "cross_module_contract_change",
+    }
+    trigger = trigger_aliases.get(trigger, trigger)
+    if trigger not in _CONTEXT_EXPANSION_TRIGGERS:
+        raise EpicDispatchError(
+            "context_expansion.trigger must name missing_contract_evidence or "
+            "cross_module_contract_change"
+        )
+    normalized: dict[str, Any] = {
+        "trigger": trigger,
+        "reason": _normalize_string(value.get("reason"), "context_expansion.reason"),
+    }
+    for name in (
+        "allowed_edit_paths",
+        "owner_sections",
+        "public_contracts",
+        "focused_tests",
+    ):
+        if name in value:
+            normalized[name] = _normalize_context_items(
+                value[name], f"context_expansion.{name}"
+            )
+    return normalized
+
+
+def _merge_context_items(*groups: Iterable[str]) -> list[str]:
+    result: list[str] = []
+    for group in groups:
+        for item in group:
+            if item not in result:
+                result.append(item)
+    return result
+
+
+def _app_module_path(value: str, module: str) -> bool:
+    parts = Path(value).parts
+    return any(
+        parts[index : index + 2] == ("app", module)
+        for index in range(max(0, len(parts) - 1))
+    )
+
+
+def _module_word(value: str, module: str) -> bool:
+    return re.search(rf"(?<![A-Za-z]){re.escape(module)}(?![A-Za-z])", value, re.I) is not None
+
+
+def _strong_module_evidence(candidate: Mapping[str, Any], module: str) -> bool:
+    if any(
+        _app_module_path(str(path), module)
+        for path in candidate.get("likely_touched_files", ())
+    ):
+        return True
+    values = [
+        str(candidate.get("title", "")),
+        *[str(item) for item in candidate.get("source_anchors", ())],
+        *[str(item) for item in candidate.get("owner_docs", ())],
+        *[str(item) for item in candidate.get("contract_surfaces", ())],
+    ]
+    owner_docs = {
+        "knowledge": {"docs/contracts/ARTIFACT_CONTRACT.md"},
+        "retrieval": {"docs/RETRIEVAL.md"},
+    }
+    owner_hit = any(item in owner_docs[module] for item in candidate.get("owner_docs", ()))
+    contract_hit = any(
+        str(item) == f"app.{module}" or str(item).startswith(f"app.{module}.")
+        for item in candidate.get("contract_surfaces", ())
+    )
+    return _module_word(str(candidate.get("title", "")), module) and (
+        owner_hit or contract_hit or any(_app_module_path(item, module) for item in values)
+    )
+
+
+def _infer_module(candidate: Mapping[str, Any]) -> str | None:
+    raw_module = candidate.get("module")
+    if raw_module is not None:
+        normalized_module = _normalize_optional_string(raw_module)
+        if normalized_module is not None and normalized_module.lower() in _PILOT_MODULES:
+            return normalized_module.lower()
+        return None
+    matches = [
+        module
+        for module in sorted(_PILOT_MODULES)
+        if _strong_module_evidence(candidate, module)
+    ]
+    return matches[0] if len(matches) == 1 else None
+
+
+def _narrow_edit_paths(candidate: Mapping[str, Any]) -> list[str]:
+    """Return only exact issue paths; module guidance never grants edit authority."""
+
+    issue_paths = sorted(candidate.get("likely_touched_files", set()))
+    for path in issue_paths:
+        if any(marker in path for marker in ("*", "?")) or path.endswith("/"):
+            raise EpicDispatchError(
+                "module-local allowed_edit_paths must contain exact files, not recursive patterns"
+            )
+    return issue_paths
+
+
+def _module_contract_path(contract: str) -> Path | None:
+    if not contract.startswith("app."):
+        return None
+    root = Path(__file__).resolve().parents[2]
+    relative = Path(*contract.split("."))
+    module_path = root / relative.with_suffix(".py")
+    package_path = root / relative / "__init__.py"
+    if module_path.is_file():
+        return module_path
+    if package_path.is_file():
+        return package_path
+    return None
+
+
+def _focused_test_path(target: str) -> Path | None:
+    path_text = target.split("::", 1)[0].strip()
+    if not path_text.startswith("tests/"):
+        return None
+    path = Path(__file__).resolve().parents[2] / path_text
+    return path if path.is_file() else None
+
+
+def _require_pilot_context_resolves(
+    public_contracts: Iterable[str], focused_tests: Iterable[str]
+) -> None:
+    for contract in public_contracts:
+        if contract.startswith("app.") and _module_contract_path(contract) is None:
+            raise EpicDispatchError(
+                f"pilot public contract does not resolve on disk: {contract}"
+            )
+    for target in focused_tests:
+        if target.startswith("tests/") and _focused_test_path(target) is None:
+            raise EpicDispatchError(
+                f"pilot focused target does not resolve on disk: {target}"
+            )
+
+
+def _build_module_context(candidate: Mapping[str, Any]) -> dict[str, Any] | None:
+    module = _infer_module(candidate)
+    sources = candidate.get("delivery_sources")
+    if module is None or (
+        isinstance(sources, Mapping)
+        and sources.get("contract_version") in {"fca-issue-delivery.v2", "fca-issue-delivery.v3"}
+    ):
+        return None
+    allowed_edit_paths = _narrow_edit_paths(candidate)
+    owner_sections = _merge_context_items(
+        sorted(candidate.get("source_anchors", [])),
+        sorted(candidate.get("owner_docs", set())),
+    )
+    expansion_request = candidate.get("context_expansion")
+    if isinstance(expansion_request, Mapping):
+        owner_sections = _merge_context_items(
+            owner_sections, expansion_request.get("owner_sections", [])
+        )
+    candidate_contracts = [
+        item
+        for item in sorted(candidate.get("contract_surfaces", set()))
+        if isinstance(item, str)
+    ]
+    public_contracts = _merge_context_items(
+        candidate_contracts,
+    )
+    if isinstance(expansion_request, Mapping):
+        public_contracts = _merge_context_items(
+            public_contracts, expansion_request.get("public_contracts", [])
+        )
+    candidate_tests = [
+        item
+        for item in candidate.get("validation", [])
+        if isinstance(item, str) and item.startswith("tests/")
+    ]
+    focused_tests = _merge_context_items(
+        candidate_tests,
+    )
+    if isinstance(expansion_request, Mapping):
+        focused_tests = _merge_context_items(
+            focused_tests, expansion_request.get("focused_tests", [])
+        )
+    _require_pilot_context_resolves(public_contracts, focused_tests)
+
+    expansion_path = {
+        "triggers": sorted(_CONTEXT_EXPANSION_TRIGGERS),
+        "requires": [
+            "a named reason for the missing contract or cross-module boundary",
+            "the exact added owner section and public contract",
+            "a focused Verify target for the expanded surface",
+        ],
+        "preserves": [
+            "mandatory_shared_instructions",
+            "the existing validation ledger",
+            "the selected module's edit aperture",
+        ],
+        "next": (
+            "Pause, name the missing contract or cross-module boundary, add only the named "
+            "owner section/public contract/focused Verify target, then rerun mandatory checks."
+        ),
+    }
+    module_context: dict[str, Any] = {
+        "module": module,
+        "allowed_edit_paths": allowed_edit_paths,
+        "owner_files": sorted(candidate.get("owner_docs", set())),
+        "owner_sections": owner_sections,
+        "public_contracts": public_contracts,
+        "focused_tests": focused_tests,
+        "mandatory_shared_instructions": list(_MANDATORY_SHARED_CONTEXT),
+        "excluded_context": list(_DEFAULT_CONTEXT_EXCLUSIONS),
+        "expansion_path": expansion_path,
+        "expansion_request": expansion_request,
+    }
+    return module_context
+
+
+def _validate_module_context(context_pack: Mapping[str, Any]) -> None:
+    """Validate the optional module-local contract without changing legacy packs."""
+
+    raw_context = context_pack.get("module_context")
+    if raw_context is None:
+        return
+    if not isinstance(raw_context, Mapping):
+        raise EpicDispatchError("module_context must be an object")
+    required = {
+        "module",
+        "allowed_edit_paths",
+        "owner_files",
+        "owner_sections",
+        "public_contracts",
+        "focused_tests",
+        "mandatory_shared_instructions",
+        "excluded_context",
+        "expansion_path",
+        "expansion_request",
+    }
+    if not required.issubset(raw_context):
+        raise EpicDispatchError("module-local context contract is incomplete")
+    for path in raw_context["allowed_edit_paths"]:
+        if not isinstance(path, str) or any(marker in path for marker in ("*", "?")):
+            raise EpicDispatchError(
+                "module-local context edit aperture must contain exact paths only"
+            )
+    if not isinstance(raw_context["owner_files"], list):
+        raise EpicDispatchError("module-local owner files must be a list")
+    issue_owner_files = context_pack.get("owner_docs")
+    if not isinstance(issue_owner_files, list) or any(
+        owner not in issue_owner_files for owner in raw_context["owner_files"]
+    ):
+        raise EpicDispatchError(
+            "module-local owner files must remain within the issue owner-doc set"
+        )
+    mandatory = raw_context["mandatory_shared_instructions"]
+    if not isinstance(mandatory, list) or not set(_MANDATORY_SHARED_CONTEXT).issubset(mandatory):
+        raise EpicDispatchError(
+            "module-local context must preserve mandatory shared instructions"
+        )
+    validation = context_pack.get("validation_ledger")
+    focused_tests = raw_context["focused_tests"]
+    if not isinstance(validation, list) or not isinstance(focused_tests, list):
+        raise EpicDispatchError("module-local focused validation is incomplete")
+    if any(target not in validation for target in focused_tests):
+        raise EpicDispatchError(
+            "module-local focused tests must remain active in the validation ledger"
+        )
+    expansion_request = raw_context["expansion_request"]
+    if expansion_request is not None:
+        if not isinstance(expansion_request, Mapping):
+            raise EpicDispatchError("module-local expansion request must be an object")
+        request_tests = expansion_request.get("focused_tests", [])
+        if not isinstance(request_tests, list) or any(
+            target not in validation for target in request_tests
+        ):
+            raise EpicDispatchError(
+                "module-local expansion tests must remain active in the validation ledger"
+            )
+    if raw_context["module"] in _PILOT_MODULES:
+        _require_pilot_context_resolves(
+            raw_context["public_contracts"], raw_context["focused_tests"]
+        )
 
 
 def _parallel_skip_reason(
@@ -2051,6 +2412,12 @@ def _normalize_candidate(candidate: Mapping[str, Any]) -> dict[str, Any]:
         "scriptable": bool(candidate.get("scriptable", False)),
         "issue_local_helper_budget": issue_local_helper_budget,
         "issue_local_helper_rationale": helper_rationale,
+        "module": _normalize_optional_string(
+            candidate.get("module", candidate.get("owning_module"))
+        ),
+        "context_expansion": _normalize_context_expansion(
+            candidate.get("context_expansion")
+        ),
         "stop_condition": _normalize_optional_string(candidate.get("stop_condition")),
         "dependencies": [
             _normalize_positive_int(value, "dependencies")
