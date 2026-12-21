@@ -918,6 +918,48 @@ def test_context_expansion_preserves_mandatory_checks() -> None:
     assert "cross_module_contract_change" in prompt
 
 
+def test_issue_declared_new_verify_target_is_not_checked_against_dispatch_checkout() -> None:
+    candidate = _candidate(
+        6871,
+        risk="high",
+        files=[
+            "app/knowledge/placement.py",
+            "tests/knowledge/test_new_identity_boundary.py",
+        ],
+        owner_docs=["docs/contracts/ARTIFACT_CONTRACT.md"],
+    )
+    candidate["title"] = "refactor: move note identity ownership into Knowledge"
+    candidate["source_anchors"] = ["docs/contracts/ARTIFACT_CONTRACT.md :: Invariants"]
+    candidate["contract_surfaces"] = ["app.knowledge"]
+    candidate["validation"] = [
+        "tests/knowledge/test_new_identity_boundary.py::test_new_identity_contract"
+    ]
+
+    plan = build_dispatch_plan(
+        independent_issue_numbers=[6871],
+        run_id="module-local-new-verify-target",
+        candidates=[candidate],
+    )
+    pack = plan["context_packs"][0]
+    assert pack["module_context"]["focused_tests"] == candidate["validation"]
+    assert pack["validation_ledger"] == candidate["validation"]
+
+    candidate["context_expansion"] = {
+        "trigger": "missing-contract-evidence",
+        "reason": "the new contract needs an independent consumer probe",
+        "public_contracts": ["app.knowledge"],
+        "focused_tests": [
+            "tests/knowledge/test_not_yet_planned_in_expansion.py::test_probe"
+        ],
+    }
+    with pytest.raises(EpicDispatchError, match="expansion focused target"):
+        build_dispatch_plan(
+            independent_issue_numbers=[6871],
+            run_id="module-local-unbacked-expansion",
+            candidates=[candidate],
+        )
+
+
 def test_dispatch_sessions_stops_at_the_first_nonterminal_worker_handoff() -> None:
     plan = build_dispatch_plan(
         independent_issue_numbers=[5401, 5402],

@@ -2074,17 +2074,17 @@ def _focused_test_path(target: str) -> Path | None:
 
 
 def _require_pilot_context_resolves(
-    public_contracts: Iterable[str], focused_tests: Iterable[str]
+    public_contracts: Iterable[str], expansion_tests: Iterable[str]
 ) -> None:
     for contract in public_contracts:
         if contract.startswith("app.") and _module_contract_path(contract) is None:
             raise EpicDispatchError(
                 f"pilot public contract does not resolve on disk: {contract}"
             )
-    for target in focused_tests:
+    for target in expansion_tests:
         if target.startswith("tests/") and _focused_test_path(target) is None:
             raise EpicDispatchError(
-                f"pilot focused target does not resolve on disk: {target}"
+                f"pilot expansion focused target does not resolve on disk: {target}"
             )
 
 
@@ -2126,11 +2126,11 @@ def _build_module_context(candidate: Mapping[str, Any]) -> dict[str, Any] | None
     focused_tests = _merge_context_items(
         candidate_tests,
     )
+    expansion_tests: list[str] = []
     if isinstance(expansion_request, Mapping):
-        focused_tests = _merge_context_items(
-            focused_tests, expansion_request.get("focused_tests", [])
-        )
-    _require_pilot_context_resolves(public_contracts, focused_tests)
+        expansion_tests = list(expansion_request.get("focused_tests", []))
+        focused_tests = _merge_context_items(focused_tests, expansion_tests)
+    _require_pilot_context_resolves(public_contracts, expansion_tests)
 
     expansion_path = {
         "triggers": sorted(_CONTEXT_EXPANSION_TRIGGERS),
@@ -2225,9 +2225,12 @@ def _validate_module_context(context_pack: Mapping[str, Any]) -> None:
                 "module-local expansion tests must remain active in the validation ledger"
             )
     if raw_context["module"] in _PILOT_MODULES:
-        _require_pilot_context_resolves(
-            raw_context["public_contracts"], raw_context["focused_tests"]
+        expansion_tests = (
+            raw_context["expansion_request"].get("focused_tests", [])
+            if isinstance(raw_context["expansion_request"], Mapping)
+            else []
         )
+        _require_pilot_context_resolves(raw_context["public_contracts"], expansion_tests)
 
 
 def _parallel_skip_reason(
