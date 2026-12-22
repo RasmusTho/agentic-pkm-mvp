@@ -11,15 +11,21 @@ Usage:
   python3 scripts/package_registry.py check           # fail if anything is out of sync
   python3 scripts/package_registry.py write           # regenerate importlinter.ini + CODE_INVENTORY
   python3 scripts/package_registry.py prune-baseline  # drop baseline entries that no longer occur
+  python3 scripts/package_registry.py cycle-report    # report package and module cycles
 """
 
 from __future__ import annotations
 
 import argparse
 import ast
+import io
 import json
 import re
+import subprocess
 import sys
+import tarfile
+import tempfile
+from collections import deque
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -305,6 +311,304 @@ def current_violations(
     return found
 
 
+def _strongly_connected_components(
+    nodes: Iterable[str], edges: Iterable[tuple[str, str]]
+) -> list[tuple[str, ...]]:
+    """Return cyclic strongly connected components in deterministic order."""
+    adjacency = {node: set() for node in nodes}
+    reverse = {node: set() for node in adjacency}
+    for source, target in edges:
+        if source in adjacency and target in adjacency:
+            adjacency[source].add(target)
+            reverse[target].add(source)
+
+    visited: set[str] = set()
+    finished: list[str] = []
+    for start in sorted(adjacency):
+        if start in visited:
+            continue
+        visited.add(start)
+        pending = [(start, iter(sorted(adjacency[start])))]
+        while pending:
+            node, children = pending[-1]
+            child = next(children, None)
+            if child is None:
+                finished.append(node)
+                pending.pop()
+            elif child not in visited:
+                visited.add(child)
+                pending.append((child, iter(sorted(adjacency[child]))))
+
+    visited.clear()
+    components: list[tuple[str, ...]] = []
+    for start in reversed(finished):
+        if start in visited:
+            continue
+        component: list[str] = []
+        pending = [start]
+        visited.add(start)
+        while pending:
+            node = pending.pop()
+            component.append(node)
+            for parent in sorted(reverse[node], reverse=True):
+                if parent not in visited:
+                    visited.add(parent)
+                    pending.append(parent)
+        if len(component) > 1 or start in adjacency[start]:
+            components.append(tuple(sorted(component)))
+    return sorted(components, key=lambda members: (-len(members), members))
+
+
+def _shortest_path(
+    adjacency: dict[str, set[str]], start: str, goal: str, allowed: set[str]
+) -> tuple[str, ...] | None:
+    """Return a deterministic shortest directed path from start to goal."""
+    if start == goal:
+        return (start,)
+    previous: dict[str, str | None] = {start: None}
+    pending = deque([start])
+    while pending:
+        node = pending.popleft()
+        for child in sorted(adjacency[node]):
+            if child not in allowed or child in previous:
+                continue
+            previous[child] = node
+            if child == goal:
+                path = []
+                cursor: str | None = goal
+                while cursor is not None:
+                    path.append(cursor)
+                    cursor = previous[cursor]
+                return tuple(reversed(path))
+            pending.append(child)
+    return None
+
+
+def _projection_report(
+    nodes: Iterable[str],
+    edge_locations: dict[tuple[str, str], tuple[dict[str, object], ...]],
+) -> dict[str, object]:
+    node_list = sorted(set(nodes))
+    edges = sorted(edge_locations)
+    adjacency = {node: set() for node in node_list}
+    for source, target in edges:
+        adjacency[source].add(target)
+    components = _strongly_connected_components(node_list, edges)
+    component_records = []
+    for members in components:
+        member_set = set(members)
+        return_paths = []
+        for source, target in edges:
+            if source not in member_set or target not in member_set:
+                continue
+            return_path = _shortest_path(adjacency, target, source, member_set)
+            if return_path is None:
+                continue
+            cycle_path = (source, *return_path)
+            path_edges = [
+                {
+                    "from": cycle_source,
+                    "to": cycle_target,
+                    "source_locations": list(edge_locations[(cycle_source, cycle_target)]),
+                }
+                for cycle_source, cycle_target in zip(cycle_path, cycle_path[1:])
+            ]
+            return_paths.append(
+                {
+                    "edge": [source, target],
+                    "return_path": list(return_path),
+                    "cycle_path": list(cycle_path),
+                    "path_edges": path_edges,
+                }
+            )
+        component_records.append(
+            {"members": list(members), "shortest_return_paths": return_paths}
+        )
+    return {
+        "node_count": len(node_list),
+        "edge_count": len(edges),
+        "edges": [list(edge) for edge in edges],
+        "largest_component_size": len(components[0]) if components else 0,
+        "components": component_records,
+    }
+
+
+def _grimp_import_data(repo_root: Path) -> dict[str, object]:
+    """Build Grimp's graph in an isolated interpreter for the requested checkout."""
+    builder = """
+import json
+import sys
+import grimp
+
+sys.path.insert(0, sys.argv[1])
+graph = grimp.build_graph("app", include_external_packages=False, cache_dir=None)
+edges = []
+for importer in sorted(graph.modules):
+    for imported in sorted(graph.find_modules_directly_imported_by(importer)):
+        details = graph.get_import_details(importer=importer, imported=imported)
+        edges.append({
+            "importer": importer,
+            "imported": imported,
+            "lines": sorted({detail["line_number"] for detail in details}),
+        })
+print(json.dumps({"modules": sorted(graph.modules), "edges": edges}))
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", builder, str(repo_root)],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(f"Grimp could not scan {repo_root}: {result.stderr.strip()}")
+    return json.loads(result.stdout)
+
+
+def cycle_report(registry: Registry, repo_root: Path = REPO_ROOT) -> dict[str, object]:
+    """Report package and registered-module cycles plus unregistered-module routes.
+
+    Package edges collapse each registered ``app/<name>`` package once and discard
+    intra-package imports. The module projection keeps original module edges inside
+    registered packages. A separate diagnostic reports all-app cycles that pass
+    through modules outside the registry so a shim cannot hide a return path.
+    """
+    repo_root = repo_root.resolve()
+    graph_data = _grimp_import_data(repo_root)
+
+    roots = {f"app.{name}" for name in registry.packages}
+
+    def package_for(module: str) -> str | None:
+        for root in sorted(roots, key=len, reverse=True):
+            if module == root or module.startswith(f"{root}."):
+                return root
+        return None
+
+    all_modules = set(graph_data["modules"])
+    registered_modules = {module for module in all_modules if package_for(module) is not None}
+    module_edge_locations: dict[tuple[str, str], tuple[dict[str, object], ...]] = {}
+    package_sites: dict[tuple[str, str], list[dict[str, object]]] = {}
+    all_module_edges: set[tuple[str, str]] = set()
+    registered_module_edges: set[tuple[str, str]] = set()
+
+    for item in graph_data["edges"]:
+        importer = item["importer"]
+        imported = item["imported"]
+        edge = (importer, imported)
+        all_module_edges.add(edge)
+        source_package = package_for(importer)
+        target_package = package_for(imported)
+        locations = tuple(
+            {"importer": importer, "imported": imported, "line": line}
+            for line in item["lines"]
+        )
+        if importer in registered_modules and imported in registered_modules:
+            registered_module_edges.add(edge)
+            module_edge_locations[edge] = locations
+        if source_package is not None and target_package is not None and source_package != target_package:
+            package_sites.setdefault((source_package, target_package), []).extend(locations)
+
+    package_locations = {
+        edge: tuple(
+            sorted(
+                sites,
+                key=lambda site: (site["importer"], site["imported"], site["line"]),
+            )
+        )
+        for edge, sites in package_sites.items()
+    }
+    package_projection = _projection_report(roots, package_locations)
+    module_projection = _projection_report(registered_modules, module_edge_locations)
+    all_module_locations = {
+        (item["importer"], item["imported"]): tuple(
+            {"importer": item["importer"], "imported": item["imported"], "line": line}
+            for line in item["lines"]
+        )
+        for item in graph_data["edges"]
+    }
+    all_module_components = _projection_report(all_modules, all_module_locations)["components"]
+    unregistered_modules = sorted(
+        module for module in all_modules - registered_modules if module != "app"
+    )
+    unregistered_module_cycles = [
+        component
+        for component in all_module_components
+        if set(component["members"]) & set(unregistered_modules)
+    ]
+    return {
+        "contract": "package_cycle_report.v1",
+        "registered_package_count": len(roots),
+        "cross_package_module_edge_count": sum(
+            1
+            for importer, imported in registered_module_edges
+            if package_for(importer) != package_for(imported)
+        ),
+        "all_app_module_edge_count": len(all_module_edges),
+        "package_graph": package_projection,
+        "module_graph": module_projection,
+        "all_app_module_edges": [list(edge) for edge in sorted(all_module_edges)],
+        "unregistered_modules": unregistered_modules,
+        "unregistered_module_cycles": unregistered_module_cycles,
+    }
+
+
+def compare_cycle_reports(previous: dict[str, object], current: dict[str, object]) -> dict[str, object]:
+    """Reconcile edge additions and removals between two saved cycle reports."""
+    if previous.get("contract") != "package_cycle_report.v1" or current.get("contract") != "package_cycle_report.v1":
+        raise ValueError("cycle report comparison requires package_cycle_report.v1 inputs")
+    changes: dict[str, object] = {}
+    for projection in ("package_graph", "module_graph"):
+        old_graph = previous.get(projection)
+        new_graph = current.get(projection)
+        if not isinstance(old_graph, dict) or not isinstance(new_graph, dict):
+            raise ValueError(f"cycle report is missing {projection}")
+        old_edges = {tuple(edge) for edge in old_graph.get("edges", [])}
+        new_edges = {tuple(edge) for edge in new_graph.get("edges", [])}
+        changes[projection] = {
+            "added": [list(edge) for edge in sorted(new_edges - old_edges)],
+            "removed": [list(edge) for edge in sorted(old_edges - new_edges)],
+            "added_count": len(new_edges - old_edges),
+            "removed_count": len(old_edges - new_edges),
+        }
+    old_all_edges = {tuple(edge) for edge in previous.get("all_app_module_edges", [])}
+    new_all_edges = {tuple(edge) for edge in current.get("all_app_module_edges", [])}
+    changes["all_app_module_graph"] = {
+        "added": [list(edge) for edge in sorted(new_all_edges - old_all_edges)],
+        "removed": [list(edge) for edge in sorted(old_all_edges - new_all_edges)],
+        "added_count": len(new_all_edges - old_all_edges),
+        "removed_count": len(old_all_edges - new_all_edges),
+    }
+    return changes
+
+
+def cycle_report_at_revision(revision: str, repo_root: Path = REPO_ROOT) -> dict[str, object]:
+    """Build a cycle report from a committed source tree without changing the worktree."""
+    repo_root = repo_root.resolve()
+    archived = subprocess.run(
+        [
+            "git",
+            "archive",
+            "--format=tar",
+            revision,
+            "app",
+            "docs/architecture/package_registry.json",
+        ],
+        cwd=repo_root,
+        capture_output=True,
+        check=False,
+    )
+    if archived.returncode != 0:
+        raise ValueError(f"cannot read cycle report source revision {revision!r}")
+    with tempfile.TemporaryDirectory(prefix="package-cycle-report-") as temporary:
+        snapshot_root = Path(temporary)
+        with tarfile.open(fileobj=io.BytesIO(archived.stdout), mode="r:") as source_archive:
+            source_archive.extractall(snapshot_root, filter="data")
+        snapshot_registry = load_registry(
+            snapshot_root / "docs" / "architecture" / "package_registry.json"
+        )
+        return cycle_report(snapshot_registry, snapshot_root)
+
+
 def _module_name(path: Path, repo_root: Path) -> tuple[str, bool]:
     relative = path.resolve().relative_to(repo_root.resolve())
     if relative.suffix != ".py":
@@ -555,9 +859,29 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    parser.add_argument("command", choices=("check", "write", "prune-baseline"))
+    parser.add_argument("command", choices=("check", "write", "prune-baseline", "cycle-report"))
+    comparison = parser.add_mutually_exclusive_group()
+    comparison.add_argument(
+        "--compare-to",
+        type=Path,
+        help="previous cycle-report JSON file for reconciling edge additions and removals",
+    )
+    comparison.add_argument(
+        "--compare-revision",
+        help="committed Git revision for reconciling edge additions and removals",
+    )
     args = parser.parse_args(argv)
     registry = load_registry()
+    if args.command == "cycle-report":
+        report = cycle_report(registry)
+        if args.compare_to is not None:
+            previous = json.loads(args.compare_to.read_text(encoding="utf-8"))
+            report["comparison"] = compare_cycle_reports(previous, report)
+        elif args.compare_revision is not None:
+            previous = cycle_report_at_revision(args.compare_revision)
+            report["comparison"] = compare_cycle_reports(previous, report)
+        print(json.dumps(report, indent=2, ensure_ascii=False, sort_keys=True))
+        return 0
     if args.command == "write":
         write(registry)
         return 0
