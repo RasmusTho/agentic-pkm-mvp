@@ -30,6 +30,7 @@ serialize_outbox_record = _durable.serialize_outbox_record
 JsonlOutboxEventIdConflictError = _durable.JsonlOutboxEventIdConflictError
 JsonlOutboxCorruptionError = _durable.JsonlOutboxCorruptionError
 jsonl_outbox_append_lock = _durable.jsonl_outbox_append_lock
+queue_configured = _durable.queue_configured
 
 _ORIGINAL_DURABLE_LOADS_JSON = _durable.loads_json_without_duplicate_keys
 
