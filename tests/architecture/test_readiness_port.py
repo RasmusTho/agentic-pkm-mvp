@@ -195,6 +195,9 @@ def test_readiness_port_contract(monkeypatch, tmp_path: Path) -> None:
             return 0
 
     assert index_readiness(index_port=EmptyIndex()).state == "empty"
+    empty_bound = index_readiness(binding_ids=(), index_port=EmptyIndex())
+    assert empty_bound.state == "empty"
+    assert empty_bound.indexed_documents_total == 0
 
     for freshness, expected in (("stale", "stale"), ("partial", "partial")):
         response = retrieve(
@@ -228,9 +231,15 @@ def test_readiness_port_failure_boundary(monkeypatch) -> None:
 
     _seed_memory_index(monkeypatch, include_local=False)
     wrong_scope = index_readiness(active_context=context)
+    explicit_wrong_scope = index_readiness(binding_ids=("binding-a",))
+    empty_binding_wrong_scope = index_readiness(binding_ids=())
     assert wrong_scope.state == "wrong_scope"
+    assert explicit_wrong_scope == wrong_scope
+    assert empty_binding_wrong_scope.state == "wrong_scope"
     assert wrong_scope.indexed_documents_for_context == 0
     assert wrong_scope.indexed_documents_total == 0
+    assert explicit_wrong_scope.indexed_documents_total == 0
+    assert empty_binding_wrong_scope.indexed_documents_total == 0
     assert _FOREIGN_ID not in json.dumps(wrong_scope.to_dict())
     foreign_only = retrieve(
         RetrievalRequest(
