@@ -92,15 +92,19 @@ def _upsert(
     connection=None,
 ) -> object:
     oid = object_id or uuid4()
+    kwargs = {
+        "kind": "note",
+        "source_ref": f"synthetic://{text.replace(' ', '-')}",
+        "payload": {"text": text, "content": text},
+        "embedding": QUERY_VECTOR,
+        "model": identity.model,
+        "identity": identity,
+    }
+    if connection is not None:
+        kwargs["_connection"] = connection
     index.upsert(
         object_id=oid,
-        kind="note",
-        source_ref=f"synthetic://{text.replace(' ', '-')}",
-        payload={"text": text, "content": text},
-        embedding=QUERY_VECTOR,
-        model=identity.model,
-        identity=identity,
-        _connection=connection,
+        **kwargs,
     )
     return oid
 
@@ -131,12 +135,13 @@ def _assert_overlapping_rebuilds_are_serialized(monkeypatch: pytest.MonkeyPatch)
     release_first = threading.Event()
     second_started = threading.Event()
     second_finished = threading.Event()
-    calls = {"count": 0}
+    calls = {"count": 0, "pause_next": True}
 
     def pause_first_forced_snapshot():
         calls["count"] += 1
         rows = real_loader()
-        if calls["count"] == 2:
+        if calls["pause_next"]:
+            calls["pause_next"] = False
             paused_snapshot.set()
             if not release_first.wait(timeout=3):
                 raise RuntimeError("overlap test failed to release first snapshot")
@@ -354,6 +359,7 @@ def test_vector_generation_failure_boundary(monkeypatch: pytest.MonkeyPatch, iso
     assert str(raced) in {hit["doc_id"] for hit in _search("concurrent write during rebuild")}
 
     index.purge_vectors(row_a, view="note")
+    index.purge_vectors(row_beta, view="note")
     index_b.purge_vectors(row_b, view="note")
     index.purge_vectors(trigger, view="note")
     index.purge_vectors(raced, view="note")
