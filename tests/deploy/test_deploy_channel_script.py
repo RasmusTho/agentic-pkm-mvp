@@ -10518,11 +10518,11 @@ time.sleep(30)
         sys.executable, str(child), str(pid_file),
     ], cwd=REPO_ROOT)
     try:
+        # The child creates the file before it writes the PID; wait for the PID.
         deadline = time.monotonic() + 10
-        while not pid_file.is_file() and time.monotonic() < deadline:
+        while not (pid_file.is_file() and pid_file.read_text().strip()) and time.monotonic() < deadline:
             assert runner.poll() is None
             time.sleep(0.05)
-        assert pid_file.is_file()
         pid = int(pid_file.read_text())
         runner.send_signal(signum)
         assert runner.wait(timeout=10) == 128 + signum
