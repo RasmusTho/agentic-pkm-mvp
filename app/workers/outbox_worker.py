@@ -92,6 +92,7 @@ from app.outbox.durable import (
     poll_outbox_one,
     write_outbox_event,
 )
+from app.outbox.claims import STORE_ATOMIC_DISPATCH_TOPICS
 from app.outbox.diagnostics import append_jsonl_outbox_event
 from app.vault.paths import NoVaultSelectedError
 from app.events.models import new_event
@@ -620,7 +621,7 @@ def _require_drainable_under_claims(runtime: Any, binding_id: str) -> None:
     from app.instance.vault_registry import many_binding_dispatch_enabled
     from app.outbox.durable import _open_conn
     from app.outbox.claims import drain_blockers, require_claim_schema
-    from app.workers.many_binding_dispatch import queue_configured
+    from app.outbox.durable import queue_configured
 
     if not many_binding_dispatch_enabled(runtime.registry_store.load()):
         return
@@ -743,7 +744,7 @@ def drain_binding_outbox(*, vault_root: Path, binding_id: str, include_compatibi
     compatibility = include_compatibility or (rebind is not None and SettingsRebindStore(runtime.registry_store).read().candidate_binding_id == binding_id)
     eligible = (binding_id, COMPATIBILITY_BINDING_ID) if compatibility else (binding_id,)
     from app.instance.vault_registry import many_binding_dispatch_enabled
-    from app.workers.many_binding_dispatch import queue_configured
+    from app.outbox.durable import queue_configured
 
     claim_aware = queue_configured() and many_binding_dispatch_enabled(runtime.registry_store.load())
     settled: list[str] = []
@@ -912,28 +913,6 @@ def _dispatch_topic(
         )
     else:
         logger.debug("worker skipping unsupported topic=%s trace_id=%s", topic, trace_id)
-
-
-#: Every topic :func:`_dispatch_topic` runs a handler for; any other topic is a no-effect skip.
-HANDLED_DISPATCH_TOPICS = frozenset(
-    {
-        INGEST_OBJECT_CREATED,
-        INGEST_VAULT_CHANGED,
-        INGEST_OBJECT_DELETED,
-        PANEL_SCAN_REQUESTED,
-        PROMOTE_INTENT_CREATED,
-        "debrief.trigger.created",
-        NOTE_MOVE_WORKBENCH,
-        INDEX_EMBEDDING_REQUESTED,
-        KNOWLEDGE_ACQUISITION_STAGE_COMPLETED,
-        KNOWLEDGE_ACQUISITION_STAGE_DEAD_LETTERED,
-    }
-)
-#: MVR-06D: handlers whose entire durable effect is a store write on a passed connection,
-#: so it commits atomically with the claim's effect outcome under the fencing token.
-STORE_ATOMIC_DISPATCH_TOPICS = frozenset(
-    {KNOWLEDGE_ACQUISITION_STAGE_COMPLETED, KNOWLEDGE_ACQUISITION_STAGE_DEAD_LETTERED}
-)
 
 
 def dispatch_store_atomic_effect(

@@ -65,6 +65,7 @@ from app.instance.background_intent import (
     BackgroundBindingIntent,
     BackgroundSupervisorRecord,
 )
+from app.outbox.claims import QueueAdmissionPort, default_queue_admission
 from app.instance.vault_registry import RegistrySnapshot, VaultRegistryStore
 
 if TYPE_CHECKING:
@@ -1510,7 +1511,9 @@ def process_background_supervisor(consumer: str) -> BackgroundLifecycleSuperviso
     return supervisor
 
 
-def aggregate_background_health() -> dict[str, Any] | None:
+def aggregate_background_health(
+    *, queue_admission: QueueAdmissionPort | None = None
+) -> dict[str, Any] | None:
     """MVR-06D ``/api/health`` projection: zero/one/many lifecycles plus queue readiness.
 
     Read-only: a fresh supervisor re-resolves every binding from durable truth (no drain,
@@ -1536,35 +1539,21 @@ def aggregate_background_health() -> dict[str, Any] | None:
     )
     supervisor.start_all()
     health = supervisor.health()
-    from app.workers.many_binding_dispatch import queue_configured, unadmitted_topics
-
     queue: dict[str, Any] = {"backend": "absent"}
     blocked = degraded = False
-    if queue_configured():
-        try:
-            from app.services.outbox import _open_conn
-            from app.services.outbox_claims import (
-                disposition_counts,
-                pending_topic_count,
-                require_claim_schema,
-            )
-
-            conn = _open_conn()
-            try:
-                if supervisor.production_many_binding:
-                    require_claim_schema(conn)
-                    scopes = disposition_counts(conn)
-                    unadmitted = pending_topic_count(conn, unadmitted_topics())
-                else:
-                    scopes, unadmitted = {}, 0
-            finally:
-                conn.close()
-            queue = {"backend": "postgres", "scopes": scopes, "unadmitted_pending": unadmitted}
-            blocked = any(item["reconciliation_required"] for item in scopes.values())
-            degraded = unadmitted > 0 or any(item["quarantined"] for item in scopes.values())
-        except Exception:
-            queue = {"backend": "postgres", "status": "unavailable"}
-            degraded = True
+    port = queue_admission or default_queue_admission()
+    try:
+        queue = port.read_health(production_many_binding=supervisor.production_many_binding)
+        scopes = queue.get("scopes", {})
+        if not isinstance(scopes, dict):
+            raise TypeError("queue health scopes must be a mapping")
+        blocked = any(item["reconciliation_required"] for item in scopes.values())
+        degraded = bool(queue.get("unadmitted_pending", 0)) or any(
+            item["quarantined"] for item in scopes.values()
+        )
+    except Exception:
+        queue = {"backend": "postgres", "status": "unavailable"}
+        degraded = True
     if blocked:
         readiness = "blocked"
     elif degraded or health["status"] == "degraded":

@@ -1230,18 +1230,6 @@
     },
     {
       "rule": "memory-forward-only",
-      "importer": "app.instance.background_supervisor",
-      "imported": "app.services.outbox_claims",
-      "tracking": "#6846"
-    },
-    {
-      "rule": "memory-forward-only",
-      "importer": "app.instance.background_supervisor",
-      "imported": "app.workers.many_binding_dispatch",
-      "tracking": "#6846"
-    },
-    {
-      "rule": "memory-forward-only",
       "importer": "app.instance.binding_removal",
       "imported": "app.jobs.episodes_projection",
       "tracking": "#6846"
@@ -1286,30 +1274,6 @@
       "rule": "memory-forward-only",
       "importer": "app.instance.default_vault",
       "imported": "app.services.outbox",
-      "tracking": "#6846"
-    },
-    {
-      "rule": "memory-forward-only",
-      "importer": "app.instance.many_binding_activation",
-      "imported": "app.services.outbox",
-      "tracking": "#6846"
-    },
-    {
-      "rule": "memory-forward-only",
-      "importer": "app.instance.many_binding_activation",
-      "imported": "app.services.outbox_claims",
-      "tracking": "#6846"
-    },
-    {
-      "rule": "memory-forward-only",
-      "importer": "app.instance.many_binding_activation",
-      "imported": "app.workers.many_binding_dispatch",
-      "tracking": "#6846"
-    },
-    {
-      "rule": "memory-forward-only",
-      "importer": "app.instance.runtime",
-      "imported": "app.workers.many_binding_dispatch",
       "tracking": "#6846"
     },
     {

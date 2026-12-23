@@ -34,14 +34,25 @@ import json
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
-from typing import Any
+from typing import Any, Protocol
 
 from app.instance.binding_ids import (
     COMPATIBILITY_BINDING_ID,
     OUTBOX_GLOBAL_BINDING_ID,
     OUTBOX_QUARANTINE_BINDING_ID,
 )
-from app.outbox.durable import _coerce_event_from_db, _exec, _row_value
+from app.outbox.dispatch_topics import (
+    HANDLED_DISPATCH_TOPICS,
+    STORE_ATOMIC_DISPATCH_TOPICS,
+    unadmitted_topics,
+)
+from app.outbox.durable import (
+    _coerce_event_from_db,
+    _exec,
+    _open_conn,
+    _row_value,
+    queue_configured,
+)
 
 CLAIM_COLUMNS = (
     "claim_token",
@@ -603,9 +614,196 @@ def classify_for_activation(conn: Any) -> dict[str, Any]:
     return counts
 
 
+class QueueAdmissionPort(Protocol):
+    """The queue facts needed by lifecycle consumers and operator commands."""
+
+    def configured(self) -> bool:
+        """Return whether this process names a durable queue backend."""
+
+    def unadmitted_topics(self) -> tuple[str, ...]:
+        """Return handled topics that cannot safely run under MVR-06D claims."""
+
+    def read_health(self, *, production_many_binding: bool) -> dict[str, Any]:
+        """Return the bounded, redacted queue health projection."""
+
+    def activation_census(self, conn: Any) -> dict[str, Any]:
+        """Read the MVR-05 classification census without changing queue state."""
+
+    def require_available(self) -> None:
+        """Refuse queue administration unless the durable claim schema is readable."""
+
+
+class QueueAdmissionUnavailable(RuntimeError):
+    """Queue state is absent or inconclusive for an operation that needs it."""
+
+
+class OutboxQueueAdmission:
+    """Concrete read interface over the durable outbox and MVR-06D claim schema."""
+
+    def configured(self) -> bool:
+        return queue_configured()
+
+    def unadmitted_topics(self) -> tuple[str, ...]:
+        return unadmitted_topics()
+
+    def read_health(self, *, production_many_binding: bool) -> dict[str, Any]:
+        if not self.configured():
+            return {"backend": "absent"}
+
+        scopes: dict[str, dict[str, int]] = {}
+        unadmitted = 0
+        if production_many_binding:
+            conn = _open_conn()
+            try:
+                require_claim_schema(conn)
+                scopes = disposition_counts(conn)
+                unadmitted = pending_topic_count(conn, self.unadmitted_topics())
+            finally:
+                conn.close()
+        return {
+            "backend": "postgres",
+            "scopes": scopes,
+            "unadmitted_pending": unadmitted,
+        }
+
+    def activation_census(self, conn: Any) -> dict[str, Any]:
+        return classify_for_activation(conn)
+
+    def require_available(self) -> None:
+        """Require configured queue state and the claim schema before admin effects."""
+
+        if not self.configured():
+            raise QueueAdmissionUnavailable(
+                "queued-work administration requires a configured queue"
+            )
+        try:
+            conn = _open_conn()
+            try:
+                require_claim_schema(conn)
+            finally:
+                conn.close()
+        except Exception as exc:
+            raise QueueAdmissionUnavailable(
+                "queued-work administration requires a readable claim schema"
+            ) from exc
+
+
+def default_queue_admission() -> QueueAdmissionPort:
+    """Bind the current durable outbox implementation at the caller's composition point."""
+
+    return OutboxQueueAdmission()
+
+
+class QueuedWorkAdminError(ValueError):
+    """A governed quarantine command was refused (typed, redacted)."""
+
+
+def _require_queue_admin_admission(queue_admission: QueueAdmissionPort | None) -> None:
+    port = queue_admission or default_queue_admission()
+    try:
+        port.require_available()
+    except QueueAdmissionUnavailable as exc:
+        raise QueuedWorkAdminError(str(exc)) from exc
+    except Exception as exc:
+        raise QueuedWorkAdminError(
+            "queued-work administration admission is unavailable; refusing the command"
+        ) from exc
+
+
+def list_quarantined(
+    *,
+    vault_binding_id: str | None = None,
+    queue_admission: QueueAdmissionPort | None = None,
+) -> list[dict[str, Any]]:
+    """Redacted quarantine inspection (ids, topic, binding, reason; never the payload)."""
+
+    _require_queue_admin_admission(queue_admission)
+    conn = _open_conn()
+    try:
+        require_claim_schema(conn)
+        return quarantined_rows(conn, vault_binding_id)
+    finally:
+        conn.close()
+
+
+def reissue_quarantined_row(
+    row_id: str,
+    *,
+    vault_binding_id: str,
+    supervisor: Any | None,
+    queue_admission: QueueAdmissionPort | None = None,
+) -> dict[str, Any]:
+    """Reissue to the original binding only after fresh lifecycle authority is proven."""
+
+    _require_queue_admin_admission(queue_admission)
+    if supervisor is None:
+        raise QueuedWorkAdminError(
+            "queued-work administration requires the completed MVR-06B handoff"
+        )
+    try:
+        lifecycles = {item.binding_id: item for item in supervisor.reconcile_all()}
+    except Exception as exc:
+        raise QueuedWorkAdminError(
+            "current binding authority is unavailable; refusing to reissue queued work"
+        ) from exc
+    lifecycle = lifecycles.get(vault_binding_id)
+    if lifecycle is None or lifecycle.status != "running" or lifecycle.context is None:
+        raise QueuedWorkAdminError(
+            f"binding {vault_binding_id} is not running under current authority; "
+            "re-authorize it before reissuing its work"
+        )
+
+    conn = _open_conn()
+    try:
+        require_claim_schema(conn)
+        reissued = reissue_quarantined(
+            conn,
+            row_id,
+            vault_binding_id=vault_binding_id,
+            consumer_context={
+                "context_id": lifecycle.context.context_id,
+                "generation": lifecycle.generation,
+                "binding_revision": lifecycle.binding_revision,
+            },
+        )
+    finally:
+        conn.close()
+    if not reissued:
+        raise QueuedWorkAdminError(
+            "no quarantined row with that id belongs to that binding; quarantined work is "
+            "reissued only to its original binding"
+        )
+    return {"row_id": row_id, "vault_binding_id": vault_binding_id, "state": "reissued"}
+
+
+def drop_quarantined_row(
+    row_id: str,
+    *,
+    reason: str,
+    queue_admission: QueueAdmissionPort | None = None,
+) -> dict[str, Any]:
+    """Record an operator drop for one quarantined row without dispatching it."""
+
+    _require_queue_admin_admission(queue_admission)
+    conn = _open_conn()
+    try:
+        require_claim_schema(conn)
+        dropped = drop_quarantined(conn, row_id, reason=reason)
+    finally:
+        conn.close()
+    if not dropped:
+        raise QueuedWorkAdminError("no undelivered quarantined row has that id")
+    return {"row_id": row_id, "state": "dropped"}
+
+
 __all__ = [
     "CLAIM_COLUMNS",
     "EffectAlreadyRecorded",
+    "HANDLED_DISPATCH_TOPICS",
+    "OutboxQueueAdmission",
+    "QueueAdmissionPort",
+    "QueueAdmissionUnavailable",
+    "QueuedWorkAdminError",
     "OUTCOME_APPLIED",
     "OUTCOME_NO_EFFECT",
     "OutboxClaim",
@@ -614,21 +812,27 @@ __all__ = [
     "PHASE_EFFECT_PENDING",
     "PHASE_RECONCILIATION_REQUIRED",
     "StaleClaimToken",
+    "STORE_ATOMIC_DISPATCH_TOPICS",
+    "unadmitted_topics",
     "ack_claim",
     "claim_next",
     "claimable_scopes",
     "classify_for_activation",
     "disposition_counts",
     "drain_blockers",
+    "default_queue_admission",
     "drop_quarantined",
+    "drop_quarantined_row",
     "fenced_effect",
     "mark_effect_pending",
     "mark_reconciliation_required",
     "pending_topic_count",
+    "list_quarantined",
     "quarantine_claim",
     "quarantine_unclaimed_rows",
     "quarantined_rows",
     "reissue_quarantined",
     "release_claim",
     "require_claim_schema",
+    "reissue_quarantined_row",
 ]

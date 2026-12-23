@@ -5542,6 +5542,7 @@ def _background_command(args: argparse.Namespace) -> int:
             from app.instance.many_binding_activation import (
                 activate_many_binding_dispatch,
             )
+            from app.outbox.claims import OutboxQueueAdmission
 
             layout = InstanceStateLayout(
                 root=registry_path.parent,
@@ -5562,23 +5563,40 @@ def _background_command(args: argparse.Namespace) -> int:
                         nonce=proof.get("nonce"),
                     )
                     payload = activate_many_binding_dispatch(
-                        registry, _capability=local_operator_storage_capability()
+                        registry,
+                        queue_admission=OutboxQueueAdmission(),
+                        _capability=local_operator_storage_capability(),
                     )
         elif args.command in {
             "background-queue-list",
             "background-queue-reissue",
             "background-queue-drop",
         }:
-            from app.workers import many_binding_dispatch as queue_admin
+            from app.instance.background_supervisor import process_background_supervisor
+            from app.outbox import claims as queue_admin
+            from app.outbox.claims import OutboxQueueAdmission
+
+            queue_admission = OutboxQueueAdmission()
 
             if args.command == "background-queue-list":
-                payload = {"quarantined": queue_admin.list_quarantined()}
+                payload = {
+                    "quarantined": queue_admin.list_quarantined(
+                        queue_admission=queue_admission
+                    )
+                }
             elif args.command == "background-queue-reissue":
                 payload = queue_admin.reissue_quarantined_row(
-                    args.row_id, vault_binding_id=args.vault_binding_id
+                    args.row_id,
+                    vault_binding_id=args.vault_binding_id,
+                    supervisor=process_background_supervisor("queue-admin"),
+                    queue_admission=queue_admission,
                 )
             else:
-                payload = queue_admin.drop_quarantined_row(args.row_id, reason=args.reason)
+                payload = queue_admin.drop_quarantined_row(
+                    args.row_id,
+                    reason=args.reason,
+                    queue_admission=queue_admission,
+                )
         elif args.command in _BINDING_LIFECYCLE_COMMANDS:
             payload = _binding_lifecycle_command(args, registry_path)
         elif args.command == "background-authority-show":

@@ -35,6 +35,12 @@ from pathlib import Path
 from typing import Any, Literal
 
 from app.instance.binding_ids import OUTBOX_GLOBAL_BINDING_ID
+from app.outbox.claims import (
+    HANDLED_DISPATCH_TOPICS,
+    STORE_ATOMIC_DISPATCH_TOPICS,
+    unadmitted_topics as _unadmitted_topics,
+)
+from app.outbox.durable import queue_configured as _queue_configured
 
 logger = logging.getLogger(__name__)
 
@@ -73,32 +79,14 @@ class EffectContract:
         }
 
 
-def _handled_topics() -> frozenset[str]:
-    from app.workers.outbox_worker import HANDLED_DISPATCH_TOPICS
-
-    return HANDLED_DISPATCH_TOPICS
-
-
-def _store_atomic_topics() -> frozenset[str]:
-    from app.workers.outbox_worker import STORE_ATOMIC_DISPATCH_TOPICS
-
-    return STORE_ATOMIC_DISPATCH_TOPICS
-
-
 def effect_contract(topic: str) -> EffectContract | None:
     """The admitted effect contract of ``topic``, or ``None`` when it is not admitted."""
 
-    if topic in _store_atomic_topics():
+    if topic in STORE_ATOMIC_DISPATCH_TOPICS:
         return EffectContract(topic=topic, kind="store_atomic")
-    if topic not in _handled_topics():
+    if topic not in HANDLED_DISPATCH_TOPICS:
         return EffectContract(topic=topic, kind="no_effect")
     return None
-
-
-def unadmitted_topics() -> tuple[str, ...]:
-    """Handled topics without a reconcilable effect contract (never claimed here)."""
-
-    return tuple(sorted(_handled_topics() - _store_atomic_topics()))
 
 
 def _proves_no_effect(descriptor: Mapping[str, Any] | None, topic: str) -> bool:
@@ -254,17 +242,6 @@ def _max_attempts() -> int:
     from app.workers.outbox_worker import _resolve_max_dispatch_attempts
 
     return _resolve_max_dispatch_attempts()
-
-
-def queue_configured() -> bool:
-    """The DB outbox exists for this process (absent memory store is not an error)."""
-
-    from app.outbox.durable import _self_owned_database_is_named
-
-    return (
-        _self_owned_database_is_named()
-        or (os.getenv("STORE_BACKEND") or "").strip().lower() == "pg"
-    )
 
 
 class ManyBindingDispatcher:
@@ -472,7 +449,7 @@ class ManyBindingDispatcher:
         lifecycles = self.supervisor.reconcile_all()
         by_binding = {item.binding_id: item for item in lifecycles if item.binding_id}
         result = ManyBindingTick()
-        if not queue_configured():
+        if not _queue_configured():
             result.queue = "absent"
             result.outcomes = [
                 ScopeOutcome(
@@ -491,7 +468,7 @@ class ManyBindingDispatcher:
         conn = self._conn()
         try:
             claims.require_claim_schema(conn)
-            excluded = unadmitted_topics()
+            excluded = _unadmitted_topics()
             for scope in claims.claimable_scopes(conn):
                 if scope == OUTBOX_GLOBAL_BINDING_ID or scope in running:
                     continue
@@ -581,97 +558,6 @@ class ManyBindingDispatcher:
         return result
 
 
-# -- governed quarantine administration -------------------------------------------------
-
-
-class QueuedWorkAdminError(ValueError):
-    """A governed quarantine command was refused (typed, redacted)."""
-
-
-def _admin_supervisor(supervisor: Any | None) -> Any:
-    if supervisor is not None:
-        return supervisor
-    from app.instance.background_supervisor import process_background_supervisor
-
-    resolved = process_background_supervisor("queue-admin")
-    if resolved is None:
-        raise QueuedWorkAdminError("queued-work administration requires the completed MVR-06B handoff")
-    return resolved
-
-
-def list_quarantined(*, vault_binding_id: str | None = None) -> list[dict[str, Any]]:
-    """Redacted quarantine inspection (ids, topic, binding, reason; never the payload)."""
-
-    from app.outbox.durable import _open_conn
-    from app.outbox.claims import quarantined_rows, require_claim_schema
-
-    conn = _open_conn()
-    try:
-        require_claim_schema(conn)
-        return quarantined_rows(conn, vault_binding_id)
-    finally:
-        conn.close()
-
-
-def reissue_quarantined_row(
-    row_id: str, *, vault_binding_id: str, supervisor: Any | None = None
-) -> dict[str, Any]:
-    """Reissue a quarantined row only to its *same* stable binding, freshly re-authorized.
-
-    The binding must have a running lifecycle (registered, enrolled, owned, GOV-allowed)
-    under a fresh context; the row keeps its id, legacy key, and binding. A request
-    naming any other binding is refused: quarantine can never retarget work.
-    """
-
-    from app.outbox.durable import _open_conn
-    from app.outbox.claims import reissue_quarantined, require_claim_schema
-
-    resolved = _admin_supervisor(supervisor)
-    lifecycles = {item.binding_id: item for item in resolved.reconcile_all()}
-    lifecycle = lifecycles.get(vault_binding_id)
-    if lifecycle is None or lifecycle.status != "running" or lifecycle.context is None:
-        raise QueuedWorkAdminError(
-            f"binding {vault_binding_id} is not running under current authority; "
-            "re-authorize it before reissuing its work"
-        )
-    conn = _open_conn()
-    try:
-        require_claim_schema(conn)
-        reissued = reissue_quarantined(
-            conn,
-            row_id,
-            vault_binding_id=vault_binding_id,
-            consumer_context={
-                "context_id": lifecycle.context.context_id,
-                "generation": lifecycle.generation,
-                "binding_revision": lifecycle.binding_revision,
-            },
-        )
-    finally:
-        conn.close()
-    if not reissued:
-        raise QueuedWorkAdminError(
-            "no quarantined row with that id belongs to that binding; quarantined work is "
-            "reissued only to its original binding"
-        )
-    return {"row_id": row_id, "vault_binding_id": vault_binding_id, "state": "reissued"}
-
-
-def drop_quarantined_row(row_id: str, *, reason: str) -> dict[str, Any]:
-    from app.outbox.durable import _open_conn
-    from app.outbox.claims import drop_quarantined, require_claim_schema
-
-    conn = _open_conn()
-    try:
-        require_claim_schema(conn)
-        dropped = drop_quarantined(conn, row_id, reason=reason)
-    finally:
-        conn.close()
-    if not dropped:
-        raise QueuedWorkAdminError("no undelivered quarantined row has that id")
-    return {"row_id": row_id, "state": "dropped"}
-
-
 _PROCESS_DISPATCHERS: dict[int, ManyBindingDispatcher] = {}
 
 
@@ -691,15 +577,9 @@ __all__ = [
     "EffectContract",
     "ManyBindingDispatcher",
     "ManyBindingTick",
-    "QueuedWorkAdminError",
     "ScopeOutcome",
     "consumer_context_for",
-    "drop_quarantined_row",
     "effect_contract",
-    "list_quarantined",
     "process_many_binding_dispatcher",
-    "queue_configured",
-    "reissue_quarantined_row",
     "revalidate_vault_bound_claim",
-    "unadmitted_topics",
 ]
