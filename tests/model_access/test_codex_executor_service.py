@@ -753,25 +753,17 @@ def test_ollama_endpoint_rejects_an_explicit_zero_port() -> None:
         OllamaHttpAdapter(base_url="http://127.0.0.1:0")
 
 
-def test_provider_credential_resolver_reads_bootstrap_runtime_file(tmp_path, monkeypatch) -> None:
+def test_provider_credential_resolver_uses_injected_runtime_values_then_ambient(monkeypatch) -> None:
     from app.model_access import codex_executor_service
     from app.model_access.provider_api import ProviderApiError
-    from app.ops.host_secret_bootstrap import HOST_SECRET_RUNTIME_ENV_FILE
 
-    runtime = tmp_path / "runtime"
-    runtime.mkdir(mode=0o700)
-    env_file = runtime / "secrets.env"
-    env_file.write_text("OPENAI_API_KEY=runtime-file-value\n")
-    env_file.chmod(0o600)
-    monkeypatch.setenv(HOST_SECRET_RUNTIME_ENV_FILE, str(env_file))
     monkeypatch.setenv("OPENAI_API_KEY", "ambient-value")
-    resolver = codex_executor_service.ProviderCredentialResolver()
-    # Resolved once at startup: later file changes do not re-read the surface.
-    env_file.unlink()
+    resolver = codex_executor_service.ProviderCredentialResolver(
+        {"OPENAI_API_KEY": "runtime-file-value"}
+    )
     assert resolver("OPENAI_API_KEY") == "runtime-file-value"
 
-    # Without a bootstrap file the previous ambient lookup still applies.
-    monkeypatch.delenv(HOST_SECRET_RUNTIME_ENV_FILE)
+    # Without an injected bootstrap value the previous ambient lookup still applies.
     assert codex_executor_service.ProviderCredentialResolver()("OPENAI_API_KEY") == "ambient-value"
 
     # Neither source: the production adapter reports a typed, value-free refusal.
@@ -784,6 +776,6 @@ def test_provider_credential_resolver_reads_bootstrap_runtime_file(tmp_path, mon
     with pytest.raises(ProviderApiError) as refused:
         adapter._api_key("openai")
     assert str(refused.value) == "credential_unavailable"
-    assert "credential_resolver=ProviderCredentialResolver()" in inspect.getsource(
+    assert "credential_resolver=ProviderCredentialResolver(runtime_secret_values)" in inspect.getsource(
         codex_executor_service.main
     )

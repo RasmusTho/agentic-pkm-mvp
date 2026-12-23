@@ -906,54 +906,6 @@
     },
     {
       "rule": "foundation-leaf",
-      "importer": "app.model_access.ckm_judgment_executor",
-      "imported": "app.ops.bws_secret_reader",
-      "tracking": "#6846"
-    },
-    {
-      "rule": "foundation-leaf",
-      "importer": "app.model_access.ckm_judgment_executor",
-      "imported": "app.ops.host_secret_bootstrap",
-      "tracking": "#6846"
-    },
-    {
-      "rule": "foundation-leaf",
-      "importer": "app.model_access.ckm_judgment_executor",
-      "imported": "app.ops.host_secret_controller",
-      "tracking": "#6846"
-    },
-    {
-      "rule": "foundation-leaf",
-      "importer": "app.model_access.codex_executor_service",
-      "imported": "app.ops.host_secret_bootstrap",
-      "tracking": "#6846"
-    },
-    {
-      "rule": "foundation-leaf",
-      "importer": "app.model_access.typesafe_acceptance_marker",
-      "imported": "app.ops.host_secret_controller",
-      "tracking": "#6846"
-    },
-    {
-      "rule": "foundation-leaf",
-      "importer": "app.model_access.typesafe_judgment_executor",
-      "imported": "app.ops.bws_secret_reader",
-      "tracking": "#6846"
-    },
-    {
-      "rule": "foundation-leaf",
-      "importer": "app.model_access.typesafe_judgment_executor",
-      "imported": "app.ops.host_secret_bootstrap",
-      "tracking": "#6846"
-    },
-    {
-      "rule": "foundation-leaf",
-      "importer": "app.model_access.typesafe_judgment_executor",
-      "imported": "app.ops.host_secret_controller",
-      "tracking": "#6846"
-    },
-    {
-      "rule": "foundation-leaf",
       "importer": "app.observability.ingest_meta",
       "imported": "app.instance.compatibility_binding",
       "tracking": "#6846"

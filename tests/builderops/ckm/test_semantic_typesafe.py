@@ -24,6 +24,7 @@ from app.model_access.ckm_judgment_executor import BUILDER_TYPESAFE_PROFILE_PATH
 from app.model_access.codex_executor_service import create_codex_executor_app
 from app.model_access.typesafe_adapter import TypeSafeAdapter
 from app.ops.host_secret_bootstrap import create_marr_typesafe_bws_reader
+from app.ops.model_access_executor import ModelAccessHostSecretOperations
 
 
 FAKE_KEY = "synthetic-server-only-key-5768"
@@ -134,8 +135,11 @@ def _rig(monkeypatch, tmp_path, *, provider=None, mode="accepted_dev", key=FAKE_
             return key
 
     executor = BuilderTypeSafeExecutor(
-        mode=mode, profile_path=profile_path, bws_reader=Reader(),
-        secret_controller=_FakeSecretController(),
+        mode=mode,
+        profile_path=profile_path,
+        host_secret_operations=ModelAccessHostSecretOperations(
+            bws_reader=Reader(), controller=_FakeSecretController()
+        ),
         acceptance_state_directory=tmp_path / "typesafe-acceptance",
         adapter=TypeSafeAdapter(transport_factory=lambda: httpx2.MockTransport(provider.send),
                                 max_request_bytes=CKM_JUDGMENT_REQUEST_BYTES),
@@ -326,8 +330,10 @@ def test_exact_marr_reader_malformed_keychain_token_stops_builder_adapter(
     })
     executor = BuilderTypeSafeExecutor(
         mode="accepted_dev",
-        bws_reader=reader,
-        secret_controller=_FakeSecretController(),
+        host_secret_operations=ModelAccessHostSecretOperations(
+            bws_reader=reader,
+            controller=_FakeSecretController(),
+        ),
         acceptance_state_directory=tmp_path / "typesafe-acceptance",
         adapter=TypeSafeAdapter(
             transport_factory=lambda: httpx2.MockTransport(provider.send),
@@ -444,8 +450,10 @@ def test_acceptance_once_refuses_a_new_executor_after_restart(monkeypatch, tmp_p
         second_provider = Provider()
         second_executor = BuilderTypeSafeExecutor(
             mode="acceptance_once",
-            bws_reader=Reader(),
-            secret_controller=_FakeSecretController(),
+            host_secret_operations=ModelAccessHostSecretOperations(
+                bws_reader=Reader(),
+                controller=_FakeSecretController(),
+            ),
             acceptance_state_directory=state,
             adapter=TypeSafeAdapter(
                 transport_factory=lambda: httpx2.MockTransport(second_provider.send),

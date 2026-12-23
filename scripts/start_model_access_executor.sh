@@ -18,4 +18,4 @@ exec "$PYTHON" -m app.ops.host_secret_bootstrap \
     --consumer model-access-executor \
     --run-on-credential-unavailable \
     -- \
-    "$PYTHON" -m app.model_access.codex_executor_service
+    "$PYTHON" -m app.ops.model_access_executor

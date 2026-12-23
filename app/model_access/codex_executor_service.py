@@ -34,10 +34,10 @@ from app.model_access.product_judgment_contract import (
 )
 from app.model_access.typesafe_judgment_executor import ProductTypeSafeExecutor
 from app.model_access.ckm_judgment_executor import BuilderTypeSafeExecutor
+from app.model_access.typesafe_host_secret_port import TypeSafeHostSecretOperations
 from app.model_access.ckm_judgment_contract import (
     CKM_JUDGMENT_REQUEST_BYTES, BuilderJudgmentResult, validate_ckm_request,
 )
-from app.ops.host_secret_bootstrap import load_runtime_secret_values
 from llm_contract import ModelCapabilities, SystemOneJudgmentRequest
 from app.model_access.remote_contract import (
     CompletionCapabilityIntent,
@@ -1096,16 +1096,14 @@ def serve_executor(app: FastAPI, *, host: str = "127.0.0.1", port: int = 8787) -
 
 
 class ProviderCredentialResolver:
-    """Resolve provider bindings from the host-secret bootstrap, then ambient env.
+    """Resolve injected host bindings first, then the existing ambient fallback.
 
-    The bootstrap hands declared bindings over through its runtime file only, so
-    the file is read once at startup and the launcher's consumer grant wins; an
-    unbootstrapped process keeps the previous ambient lookup. No value is logged
-    or returned in errors.
+    The process composition reads the bootstrap runtime surface once and supplies
+    its mapping here. No value is logged or returned in errors.
     """
 
     def __init__(self, runtime_values: Mapping[str, str] | None = None) -> None:
-        values = load_runtime_secret_values() if runtime_values is None else runtime_values
+        values = {} if runtime_values is None else runtime_values
         self._runtime_values = {k: v for k, v in values.items() if v and v.strip()}
 
     def __call__(self, name: str) -> str | None:
@@ -1116,8 +1114,12 @@ def _repository_root() -> Path:
     return Path(__file__).resolve().parents[2]
 
 
-def main() -> None:
-    """Host-local entry point. All deployment configuration stays outside Git."""
+def main(
+    *,
+    host_secret_operations: TypeSafeHostSecretOperations | None = None,
+    runtime_secret_values: Mapping[str, str] | None = None,
+) -> None:
+    """Start the executor from injected host operations and runtime values."""
 
     root = _repository_root()
     factory = ModelAccessAdapterFactory.from_declared_sources(
@@ -1150,7 +1152,7 @@ def main() -> None:
     )
     provider_api_adapter = ProductProviderApiAdapter(
         adapter_factory=factory,
-        credential_resolver=ProviderCredentialResolver(),
+        credential_resolver=ProviderCredentialResolver(runtime_secret_values),
         timeout_seconds=120,
     )
     app = create_codex_executor_app(
@@ -1158,8 +1160,12 @@ def main() -> None:
         ollama_adapter=ollama_adapter,
         provider_api_adapter=provider_api_adapter,
         adapter_factory=factory,
-        product_judgment_executor=ProductTypeSafeExecutor.from_host_environment(),
-        builder_judgment_executor=BuilderTypeSafeExecutor.from_host_environment(),
+        product_judgment_executor=ProductTypeSafeExecutor.from_host_environment(
+            host_secret_operations=host_secret_operations
+        ),
+        builder_judgment_executor=BuilderTypeSafeExecutor.from_host_environment(
+            host_secret_operations=host_secret_operations
+        ),
     )
     serve_executor(app, host="127.0.0.1", port=port)
 
