@@ -185,12 +185,9 @@ def _reload_after_external_signal() -> None:
 
 def reload_settings_bundle(*, notify: bool = True) -> SettingsBundle:
     bundle = _build_bundle()
-    # Retrieval tuning is derived from this bundle and memoized on its hot
-    # path.  A new compiled generation must not leave that cache serving the
-    # prior generation after a cross-process reload.
-    from app.retrieval.tuning import reset_retrieval_tuning_cache
-
-    reset_retrieval_tuning_cache()
+    # Retrieval tuning is cached against this exact bundle identity by the
+    # settings owner. Publishing a new bundle makes the next read resolve its
+    # effective tuning without calling back into retrieval during reload.
     with _LOCK:
         global _CURRENT
         _CURRENT = bundle

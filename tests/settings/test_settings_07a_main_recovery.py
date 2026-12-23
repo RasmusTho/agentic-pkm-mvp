@@ -26,7 +26,7 @@ def _bundle(*, rerank: str = "off", top_k: int = 100) -> SettingsBundle:
 def test_vault_settings_reach_model_reasoning_and_rerank_consumers_with_one_generation(monkeypatch) -> None:
     bundle = _bundle(rerank="always", top_k=7)
     monkeypatch.setattr("app.components.llm.router.get_settings_bundle", lambda: bundle)
-    monkeypatch.setattr("app.retrieval.tuning.get_settings_bundle", lambda: bundle)
+    monkeypatch.setattr(runtime, "get_settings_bundle", lambda: bundle)
     monkeypatch.delenv("LLM_FORCE_PROVIDER", raising=False)
     monkeypatch.delenv("LLM_FORCE_MODEL", raising=False)
     monkeypatch.delenv("LLM_PROVIDER", raising=False)
@@ -44,7 +44,7 @@ def test_vault_settings_reach_model_reasoning_and_rerank_consumers_with_one_gene
 def test_empty_settings_and_legacy_env_preserve_behavior_without_provider_flip(monkeypatch) -> None:
     bundle = SettingsBundle()
     monkeypatch.setattr("app.components.llm.router.get_settings_bundle", lambda: bundle)
-    monkeypatch.setattr("app.retrieval.tuning.get_settings_bundle", lambda: bundle)
+    monkeypatch.setattr(runtime, "get_settings_bundle", lambda: bundle)
     monkeypatch.delenv("LLM_FORCE_PROVIDER", raising=False)
     monkeypatch.delenv("LLM_FORCE_MODEL", raising=False)
     monkeypatch.delenv("LLM_PROVIDER", raising=False)
