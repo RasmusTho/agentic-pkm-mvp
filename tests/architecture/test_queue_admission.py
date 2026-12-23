@@ -16,6 +16,13 @@ from app.outbox.claims import QueueAdmissionUnavailable
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 BLOCKED_WORKER_MODULE = "app.workers.many_binding_dispatch"
+VALID_SCOPE_COUNTS = {
+    "pending": 0,
+    "claimed": 0,
+    "effect_pending": 0,
+    "reconciliation_required": 0,
+    "quarantined": 0,
+}
 VALID_CENSUS = {
     "unscoped": 0,
     "unprovable": 0,
@@ -76,7 +83,7 @@ class ReplacementQueueAdmission:
         self.census = VALID_CENSUS if census is None else census
         self.status = status or {
             "backend": "postgres",
-            "scopes": {"binding-a": {"reconciliation_required": 0, "quarantined": 0}},
+            "scopes": {"binding-a": dict(VALID_SCOPE_COUNTS)},
             "unadmitted_pending": 0,
         }
         self.configured_calls = 0
@@ -179,7 +186,7 @@ def test_queue_admission_contract(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     substitute = ReplacementQueueAdmission(
         status={
             "backend": "postgres",
-            "scopes": {"binding-a": {"reconciliation_required": 0, "quarantined": 0}},
+            "scopes": {"binding-a": dict(VALID_SCOPE_COUNTS)},
             "unadmitted_pending": 2,
         }
     )
@@ -230,10 +237,58 @@ def test_queue_admission_contract(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     assert singleton_connection.closed
 
     monkeypatch.setattr(Supervisor, "production_many_binding", True)
+    many_binding_connection = ReadOnlyConnection()
+    monkeypatch.setattr(outbox_claims, "_open_conn", lambda: many_binding_connection)
+    monkeypatch.setattr(outbox_claims, "require_claim_schema", lambda _conn: None)
+    monkeypatch.setattr(
+        outbox_claims,
+        "disposition_counts",
+        lambda _conn: {"binding-a": dict(VALID_SCOPE_COUNTS)},
+    )
+    monkeypatch.setattr(outbox_claims, "pending_topic_count", lambda _conn, _topics: 0)
+    healthy_postgres = health_route._background_lifecycle_health()
+    assert healthy_postgres is not None
+    assert healthy_postgres["queue"] == {
+        "backend": "postgres",
+        "scopes": {"binding-a": dict(VALID_SCOPE_COUNTS)},
+        "unadmitted_pending": 0,
+    }
+    assert healthy_postgres["readiness"] == "healthy"
+    assert many_binding_connection.closed
+
+    incomplete_counts = dict(VALID_SCOPE_COUNTS)
+    incomplete_counts.pop("pending")
+    negative_counts = dict(VALID_SCOPE_COUNTS)
+    negative_counts["pending"] = -1
+    boolean_counts = dict(VALID_SCOPE_COUNTS)
+    boolean_counts["claimed"] = True
     unavailable_statuses = (
         {"backend": "postgres", "status": "unavailable"},
         {"backend": "postgres", "status": "indeterminate"},
         {"backend": "unknown", "scopes": {}, "unadmitted_pending": 0},
+        {"backend": "postgres"},
+        {"backend": "postgres", "scopes": {}},
+        {"backend": "postgres", "unadmitted_pending": 0},
+        {
+            "backend": "postgres",
+            "scopes": {"binding-a": incomplete_counts},
+            "unadmitted_pending": 0,
+        },
+        {
+            "backend": "postgres",
+            "scopes": {"binding-a": negative_counts},
+            "unadmitted_pending": 0,
+        },
+        {
+            "backend": "postgres",
+            "scopes": {"binding-a": boolean_counts},
+            "unadmitted_pending": 0,
+        },
+        {
+            "backend": "postgres",
+            "scopes": {"binding-a": dict(VALID_SCOPE_COUNTS)},
+            "unadmitted_pending": -1,
+        },
     )
     for status in unavailable_statuses:
         unavailable_provider = ReplacementQueueAdmission(status=status)
