@@ -11,7 +11,9 @@ from __future__ import annotations
 
 import json
 import os
+from collections.abc import Callable
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -40,6 +42,19 @@ def _outbox_lines(path: Path) -> list[dict[str, Any]]:
     if not path.exists():
         return []
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
+def _patch_registry_sleep(
+    monkeypatch: pytest.MonkeyPatch,
+    sleep: Callable[[float], None],
+) -> None:
+    """Record registry sleeps without patching process-global ``time.sleep``."""
+    real_time = registry.time
+    monkeypatch.setattr(
+        registry,
+        "time",
+        SimpleNamespace(time=real_time.time, monotonic=real_time.monotonic, sleep=sleep),
+    )
 
 
 def test_idle_watcher_blocks_between_polls(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -82,8 +97,10 @@ def test_idle_watcher_blocks_between_polls(tmp_path: Path, monkeypatch: pytest.M
             stat = note.stat()
             os.utime(note, (stat.st_atime, stat.st_mtime + 5))
 
-    monkeypatch.setattr(registry.time, "sleep", _record_sleep)
-
+    _patch_registry_sleep(monkeypatch, _record_sleep)
+    # The independent daily briefing tick writes today's briefing after the
+    # initial watcher scan; keep it outside this watcher-backoff scenario.
+    monkeypatch.setattr(registry, "_run_briefing_tick", lambda *_a, **_k: {})
     registry.run_registry_forever(config_path, max_ticks=10)
 
     # Every cycle blocks: no zero or sub-base sleep, the idle sleep grows and is
@@ -128,7 +145,7 @@ def test_many_binding_watcher_backs_off_while_idle(
     monkeypatch.setattr(registry, "_many_binding_watcher_supervisor", lambda: object())
     monkeypatch.setattr(registry, "_run_many_binding_watcher_cycle", _cycle)
     monkeypatch.setattr(registry, "_write_many_binding_heartbeat", lambda *_a, **_k: None)
-    monkeypatch.setattr(registry.time, "sleep", lambda seconds: sleeps.append(seconds))
+    _patch_registry_sleep(monkeypatch, lambda seconds: sleeps.append(seconds))
 
     registry.run_registry_forever(config_path, max_ticks=7)
 
