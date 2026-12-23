@@ -6,7 +6,10 @@ from pathlib import Path
 
 import click
 
+from app.briefing.trigger import scheduled_briefing_tick
 from app.heimdal.screen_control import legacy_screen_retention, revoke_screen_control_grants
+from app.journaling.review import process_journal_reviews_tick
+from app.knowledge_acquisition.sync_runtime import run_scheduled_sync_tick
 from app.observability.logging_setup import configure_json_logging
 from app.runtime.runtime_loop import OutboxPathError, _resolve_watcher_run_log, resolve_outbox_path
 from app.settings.tiering import require_lab_profile
@@ -14,7 +17,12 @@ from app.settings.validate import validate_settings
 from app.vault.manager import VaultManager
 from app.watcher.config import WatcherConfig
 from app.watcher.events import emit_watcher_run_event
-from app.watcher.registry import DEFAULT_REGISTRY_CONFIG_PATH, load_registry_config, run_registry_forever
+from app.watcher.registry import (
+    DEFAULT_REGISTRY_CONFIG_PATH,
+    ScheduledFeatureOperations,
+    load_registry_config,
+    run_registry_forever,
+)
 from app.watcher.vault_watcher import run_watcher_daemon, run_watcher_tick
 from app.watcher.watcher import run_once as watcher_run_once
 
@@ -178,6 +186,11 @@ def watcher_run(config: Path, max_ticks: int | None) -> None:
             max_ticks=max_ticks,
             legacy_screen_retention_reader=legacy_screen_retention,
             screen_control_grant_revoker=revoke_screen_control_grants,
+            scheduled_feature_operations=ScheduledFeatureOperations(
+                briefing_tick=scheduled_briefing_tick,
+                youtube_sync_tick=run_scheduled_sync_tick,
+                journal_review_tick=process_journal_reviews_tick,
+            ),
         )
     except KeyboardInterrupt:
         click.echo("watcher: stopped via keyboard interrupt")
