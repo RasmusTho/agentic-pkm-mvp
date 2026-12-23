@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import pytest
+
 from app.retrieval.capability import (
     RetrievalRequest,
     RetrievalSignalPayload,
@@ -13,6 +15,16 @@ from app.vault.active_context_v1 import (
     PrincipalContext,
     WorkspaceState,
 )
+
+
+@pytest.fixture(autouse=True)
+def _isolated_memory_index_owner(monkeypatch):
+    from app.stores import reset_memory_store_backend
+
+    monkeypatch.setenv("STORE_BACKEND", "memory")
+    reset_memory_store_backend()
+    yield
+    reset_memory_store_backend()
 
 
 def _scoped_context() -> ActiveContextSetV1:

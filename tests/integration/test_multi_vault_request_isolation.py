@@ -599,6 +599,13 @@ def test_parent_request_context_acceptance(tmp_path, monkeypatch) -> None:
     _patch_embeddings(monkeypatch)
 
     class DurableIndex:
+        def count_vectors_for_bindings(self, binding_ids=None):
+            rows = self.all_rows_for_bindings(binding_ids)
+            if binding_ids is None:
+                return len(rows)
+            allowed = set(binding_ids)
+            return sum(1 for row in rows if row.get("vault_binding_id") in allowed)
+
         def generation_for_bindings(self, _binding_ids=None):
             return "durable-generation-1"
 

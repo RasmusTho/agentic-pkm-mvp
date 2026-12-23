@@ -111,6 +111,84 @@ def test_bound_evidence_reader_contract(monkeypatch) -> None:
         ))
 
 
+def test_exact_source_reader_survives_foreign_only_index_readiness(monkeypatch) -> None:
+    """An exact bound reader remains authoritative when vectors are foreign-only/unavailable."""
+    monkeypatch.setattr(hybrid, "_STORE", hybrid.MemoryHybridStore())
+    monkeypatch.setattr(hybrid, "_revalidate_cache_generation", lambda: None)
+    row = _published_row()
+    ref, reader = _reader_for(monkeypatch, row, episode_id="episode-a")
+    hybrid._STORE.add_document(
+        doc_id="foreign-projection",
+        text="foreign projection",
+        source_ref="foreign-projection",
+        payload={"domain": "work", "vault_binding_id": "binding-b", "provenance_ref": ref},
+    )
+
+    class UnavailableIndex:
+        def count_vectors_for_bindings(self, binding_ids=None) -> int:
+            raise RuntimeError("vector index unavailable")
+
+    response = retrieve(
+        RetrievalRequest(
+            query="episode-a",
+            scope="work",
+            artifact_ids=(ref,),
+            artifact_binding_ids=("binding-a",),
+            evidence_reader=reader,
+        ),
+        index_port=UnavailableIndex(),
+    )
+
+    assert [hit.object_id for hit in response.hits] == [ref]
+    assert response.hits[0].text == "published observation"
+    assert response.index_readiness is not None
+    assert response.index_readiness.state == "ready"
+    assert response.index_readiness.indexed_documents_for_context == 0
+    assert response.index_readiness.indexed_documents_total == 0
+    assert "foreign-projection" not in str(response.metadata)
+
+
+def test_unowned_cached_source_is_not_fallback_when_index_unavailable(monkeypatch) -> None:
+    """An exact reader result survives; an unowned cache hit does not."""
+    monkeypatch.setattr(hybrid, "_STORE", hybrid.MemoryHybridStore())
+    monkeypatch.setattr(hybrid, "_revalidate_cache_generation", lambda: None)
+    row = _published_row()
+    ref, reader = _reader_for(monkeypatch, row, episode_id="episode-a")
+    assert reader.owns(ref)
+    assert not reader.owns("cached-note")
+    hybrid._STORE.add_document(
+        doc_id="cached-note",
+        text="same-binding cached note",
+        source_ref="cached-note",
+        payload={"domain": "work", "vault_binding_id": "binding-a"},
+    )
+
+    class UnavailableIndex:
+        calls = 0
+
+        def count_vectors_for_bindings(self, binding_ids=None) -> int:
+            self.calls += 1
+            raise RuntimeError("vector index unavailable")
+
+    index = UnavailableIndex()
+    response = retrieve(
+        RetrievalRequest(
+            query="episode-a",
+            scope="work",
+            artifact_ids=(ref, "cached-note"),
+            artifact_binding_ids=("binding-a",),
+            evidence_reader=reader,
+        ),
+        index_port=index,
+    )
+
+    assert index.calls == 1
+    assert response.index_readiness is not None
+    assert response.index_readiness.state == "unavailable"
+    assert [hit.object_id for hit in response.hits] == [ref]
+    assert all(hit.object_id != "cached-note" for hit in response.hits)
+
+
 def test_retrieval_consumer_accepts_a_different_bound_reader(monkeypatch) -> None:
     monkeypatch.setattr(hybrid, "_STORE", hybrid.MemoryHybridStore())
     monkeypatch.setattr(hybrid, "_revalidate_cache_generation", lambda: None)

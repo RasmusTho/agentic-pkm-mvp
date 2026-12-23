@@ -3,7 +3,9 @@ from __future__ import annotations
 from dataclasses import dataclass, field, replace
 from typing import Any, Literal
 
+from app.index.readiness_adapter import IndexReadinessPort, get_index_readiness_port
 from app.retrieval.hybrid import (
+    _BOUND_SOURCE_READER_MARKER,
     ScopeDenial,
     _clamp_in_context,
     _intrinsic_evidence_role,
@@ -177,22 +179,27 @@ class RetrievalResponse:
 
 
 def index_readiness(
-    *, active_context: ActiveContextSetV1 | None = None
+    *,
+    active_context: ActiveContextSetV1 | None = None,
+    binding_ids: tuple[str, ...] | None = None,
+    index_port: IndexReadinessPort | None = None,
 ) -> RetrievalIndexReadiness:
     """Read scoped index readiness through the durable index owner port."""
 
-    # Keep the deprecated ``app.stores`` package behind the existing index/search
-    # facade. Retrieval owns the readiness contract; it does not become another
-    # direct caller of the transitional store package.
-    from app.search.service import get_vector_index
-
-    binding_ids = tuple(active_context.binding_ids) if active_context is not None else None
+    if active_context is not None and binding_ids is not None:
+        raise ValueError("readiness accepts either an active context or explicit binding ids")
+    scoped_binding_ids = (
+        tuple(active_context.binding_ids)
+        if active_context is not None
+        else tuple(binding_ids) if binding_ids is not None else None
+    )
+    has_binding_scope = active_context is not None or binding_ids is not None
     try:
-        index = get_vector_index()
+        index = index_port if index_port is not None else get_index_readiness_port()
         total = index.count_vectors_for_bindings()
         scoped = (
-            index.count_vectors_for_bindings(binding_ids)
-            if active_context is not None
+            index.count_vectors_for_bindings(scoped_binding_ids)
+            if scoped_binding_ids is not None
             else total
         )
     except Exception as exc:
@@ -201,7 +208,7 @@ def index_readiness(
             reason=f"index owner unavailable: {type(exc).__name__}",
         )
 
-    if active_context is not None and total > 0 and scoped == 0:
+    if has_binding_scope and total > 0 and scoped == 0:
         state: IndexReadinessState = "wrong_scope"
     elif scoped == 0:
         state = "empty"
@@ -210,7 +217,7 @@ def index_readiness(
     # A bound consumer may learn only its own count. Keep the unscoped total as
     # an internal readiness signal for wrong-scope classification, never as a
     # cross-vault projection in the returned contract.
-    visible_total = scoped if active_context is not None else total
+    visible_total = scoped if has_binding_scope else total
     return RetrievalIndexReadiness(
         state,
         indexed_documents_for_context=scoped,
@@ -234,7 +241,9 @@ def warm_retrieval_cache() -> RetrievalIndexReadiness:
 
 
 def _readiness_from_scoped(
-    request: RetrievalRequest, scoped: Any
+    request: RetrievalRequest,
+    scoped: Any,
+    owner_readiness: RetrievalIndexReadiness | None = None,
 ) -> RetrievalIndexReadiness:
     freshness_state = (
         request.view_freshness.state if request.view_freshness is not None else "unknown"
@@ -246,15 +255,34 @@ def _readiness_from_scoped(
         or request.artifact_binding_ids is not None
         or bool(getattr(scoped, "active_scope", None))
     )
+    exact_source_admitted = (
+        request.artifact_ids is not None
+        and request.evidence_reader is not None
+        and owner_readiness is None
+        and any(
+            raw.get(_BOUND_SOURCE_READER_MARKER) is True
+            for raw in getattr(scoped, "results", ())
+        )
+    )
+    if owner_readiness is not None and owner_readiness.state == "unavailable":
+        return owner_readiness
     if freshness_state == "partial":
         state: IndexReadinessState = "partial"
     elif freshness_state == "stale":
         state = "stale"
-    elif total > 0 and scoped_count == 0 and (
-        request.active_context is not None or getattr(scoped, "active_scope", None)
+    elif (
+        owner_readiness is not None
+        and owner_readiness.state == "wrong_scope"
+        and not exact_source_admitted
     ):
+        return owner_readiness
+    elif total > 0 and scoped_count == 0 and (
+        request.active_context is not None
+        or request.artifact_binding_ids is not None
+        or getattr(scoped, "active_scope", None)
+    ) and not exact_source_admitted:
         state = "wrong_scope"
-    elif scoped_count == 0 and total == 0:
+    elif scoped_count == 0 and total == 0 and not exact_source_admitted:
         state = "empty"
     else:
         state = "ready"
@@ -355,7 +383,11 @@ def _apply_closure_decay(hits: list["RetrievalHit"]) -> list["RetrievalHit"]:
     return dampened
 
 
-def retrieve(request: RetrievalRequest) -> RetrievalResponse:
+def retrieve(
+    request: RetrievalRequest,
+    *,
+    index_port: IndexReadinessPort | None = None,
+) -> RetrievalResponse:
     if request.artifact_ids is not None:
         scoped = scoped_artifact_lookup(
             request.artifact_ids, scope=request.scope,
@@ -379,8 +411,34 @@ def retrieve(request: RetrievalRequest) -> RetrievalResponse:
             ),
             tuning=request.retrieval_tuning,
         )
-    readiness = _readiness_from_scoped(request, scoped)
+    exact_source_reader = (
+        request.artifact_ids is not None
+        and request.evidence_reader is not None
+        and bool(request.artifact_ids)
+        and all(request.evidence_reader.owns(artifact_id) for artifact_id in request.artifact_ids)
+    )
+    owner_readiness = (
+        None
+        if exact_source_reader
+        else index_readiness(
+            active_context=request.active_context,
+            binding_ids=(
+                request.artifact_binding_ids
+                if request.active_context is None
+                else None
+            ),
+            index_port=index_port,
+        )
+    )
+    readiness = _readiness_from_scoped(request, scoped, owner_readiness)
     raw_hits = scoped.results
+    if owner_readiness is not None and owner_readiness.state in {"unavailable", "wrong_scope"}:
+        # A cached projection cannot stand in for unavailable or out-of-scope
+        # durable truth, even when it still contains a previously ranked hit.
+        # Keep only records that the exact-source owner admitted itself.
+        raw_hits = [
+            raw for raw in raw_hits if raw.get(_BOUND_SOURCE_READER_MARKER) is True
+        ]
     diagnostics: dict[str, Any] = {
         "query": request.query,
         "scope": request.scope,

@@ -11,6 +11,13 @@ from app.vault.active_context_v1 import ActiveContextBinding
 def test_production_retrieval_preserves_binding_provenance(monkeypatch) -> None:
     _patch_embeddings(monkeypatch)
     class DurableIndex:
+        def count_vectors_for_bindings(self, binding_ids=None):
+            rows = self.all_rows_for_bindings(binding_ids)
+            if binding_ids is None:
+                return len(rows)
+            allowed = set(binding_ids)
+            return sum(1 for row in rows if row.get("vault_binding_id") in allowed)
+
         def generation_for_bindings(self, _binding_ids=None):
             return "durable-generation-1"
 
@@ -155,6 +162,13 @@ def test_multi_binding_cache_filters_before_scoring_and_keeps_legacy_unbound(mon
     _patch_embeddings(monkeypatch)
 
     class DurableIndex:
+        def count_vectors_for_bindings(self, binding_ids=None):
+            rows = self.all_rows_for_bindings(binding_ids)
+            if binding_ids is None:
+                return len(rows)
+            allowed = set(binding_ids)
+            return sum(1 for row in rows if row.get("vault_binding_id") in allowed)
+
         def generation_for_bindings(self, _binding_ids=None):
             return "durable-generation-2"
 
