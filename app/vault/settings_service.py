@@ -802,7 +802,10 @@ class SettingsService:
                     # Failure leaves the desired pause pending or consent off;
                     # no retry or compensation is allowed to re-grant consent.
                     screen_precondition()
-                    screen_control_grant_revoker(actor=actor, context=context)
+                    cast(Callable[..., None], screen_control_grant_revoker)(
+                        actor=actor,
+                        context=context,
+                    )
                     screen_precondition()
                 except Exception as exc:
                     raise SettingsWriteError("screen pause consent revocation is not complete") from exc

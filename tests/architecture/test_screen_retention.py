@@ -21,9 +21,13 @@ from app.settings.models import ScreenControlSettings
 from app.vault.manager import VaultManager
 from app.vault.settings_service import SettingsService, SettingsWriteError
 from app.write_guard import DEFAULT_WRITE_GUARD
+from tests.heimdal._screen_control_fixtures import screen_env as _screen_env_fixture
 from scripts import package_registry
 
-pytest_plugins = ("tests.heimdal._screen_control_fixtures",)
+
+@pytest.fixture
+def screen_env(tmp_path, monkeypatch):
+    yield from _screen_env_fixture.__wrapped__(tmp_path, monkeypatch)
 
 
 def test_screen_retention_contract(screen_env, tmp_path: Path) -> None:
