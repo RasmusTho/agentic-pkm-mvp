@@ -6,6 +6,7 @@ from pathlib import Path
 
 import click
 
+from app.heimdal.screen_control import legacy_screen_retention, revoke_screen_control_grants
 from app.observability.logging_setup import configure_json_logging
 from app.runtime.runtime_loop import OutboxPathError, _resolve_watcher_run_log, resolve_outbox_path
 from app.settings.tiering import require_lab_profile
@@ -111,7 +112,11 @@ def watcher_once() -> None:
         f"vault_path={cfg.vault_path} scope_glob={cfg.scope_glob} provenance={provenance} inbox_source="
     )
 
-    summary = watcher_run_once(cfg)
+    summary = watcher_run_once(
+        cfg,
+        legacy_screen_retention_reader=legacy_screen_retention,
+        screen_control_grant_revoker=revoke_screen_control_grants,
+    )
     click.echo(json.dumps(summary, ensure_ascii=False, indent=2))
     if summary.get("kill_switch") or summary.get("backoff_active") or summary.get("errors"):
         raise SystemExit(1)
@@ -168,7 +173,12 @@ def watcher_run(config: Path, max_ticks: int | None) -> None:
     )
 
     try:
-        run_registry_forever(cfg.config_path, max_ticks=max_ticks)
+        run_registry_forever(
+            cfg.config_path,
+            max_ticks=max_ticks,
+            legacy_screen_retention_reader=legacy_screen_retention,
+            screen_control_grant_revoker=revoke_screen_control_grants,
+        )
     except KeyboardInterrupt:
         click.echo("watcher: stopped via keyboard interrupt")
 

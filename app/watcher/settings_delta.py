@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 import subprocess
@@ -12,6 +13,7 @@ from app.receipts.settings_write import (
     settings_receipt_old_value,
 )
 from app.settings.locations import CANONICAL_SETTINGS_DIR_NAME, LEGACY_COMPILED_DIR
+from app.settings.models import SCREEN_CONTROL_KEYS
 from app.vault.markdown_settings import (
     MarkdownSettingsDocument,
     MarkdownSettingsError,
@@ -328,6 +330,8 @@ def handle_settings_local_delta(
     surface: str = "file",
     actor: str = "human",
     _verified_snapshot: _ObservedSettingsSnapshot | None = None,
+    legacy_screen_retention_reader: Callable[[VaultContext], tuple[bool, Any]] | None = None,
+    screen_control_grant_revoker: Callable[..., None] | None = None,
 ) -> SettingsDeltaResult:
     """Route watcher-detected runtime-gating file deltas through the governed seam.
 
@@ -542,14 +546,26 @@ def handle_settings_local_delta(
                     else None
                 ),
             ):
-                _effective, receipt = service.update_setting(
-                    context,
-                    key,
-                    value,
-                    surface=surface,
-                    actor=actor,
-                    persist=persist,
-                )
+                if key in SCREEN_CONTROL_KEYS:
+                    _effective, receipt = service.update_setting(
+                        context,
+                        key,
+                        value,
+                        surface=surface,
+                        actor=actor,
+                        persist=persist,
+                        legacy_screen_retention_reader=legacy_screen_retention_reader,
+                        screen_control_grant_revoker=screen_control_grant_revoker,
+                    )
+                else:
+                    _effective, receipt = service.update_setting(
+                        context,
+                        key,
+                        value,
+                        surface=surface,
+                        actor=actor,
+                        persist=persist,
+                    )
         except SettingsWriteError as exc:
             errors.append(str(exc))
             acceptance_failed = True
@@ -602,6 +618,8 @@ def handle_settings_sync_arrival(
     settings_service: SettingsService | None = None,
     markdown_store: MarkdownSettingsStore | None = None,
     _verified_snapshot: _ObservedSettingsSnapshot | None = None,
+    legacy_screen_retention_reader: Callable[[VaultContext], tuple[bool, Any]] | None = None,
+    screen_control_grant_revoker: Callable[..., None] | None = None,
 ) -> SettingsDeltaResult:
     """Replay a git-synced settings arrival without misattributing its actor.
 
@@ -619,6 +637,8 @@ def handle_settings_sync_arrival(
         surface="sync",
         actor="sync",
         _verified_snapshot=_verified_snapshot,
+        legacy_screen_retention_reader=legacy_screen_retention_reader,
+        screen_control_grant_revoker=screen_control_grant_revoker,
     )
 
 
@@ -762,6 +782,8 @@ def handle_settings_detected_delta(
     previous_values: Mapping[str, Any] | None,
     observed_digest: str | None = None,
     observed_missing: bool | None = None,
+    legacy_screen_retention_reader: Callable[[VaultContext], tuple[bool, Any]] | None = None,
+    screen_control_grant_revoker: Callable[..., None] | None = None,
 ) -> SettingsDeltaResult:
     """Dispatch a production watcher delta with its real local/sync provenance."""
 
@@ -817,12 +839,16 @@ def handle_settings_detected_delta(
             rel_path=rel_path,
             previous_values=previous_values,
             _verified_snapshot=after,
+            legacy_screen_retention_reader=legacy_screen_retention_reader,
+            screen_control_grant_revoker=screen_control_grant_revoker,
         )
     return handle_settings_local_delta(
         vault_root=vault_root,
         rel_path=rel_path,
         previous_values=previous_values,
         _verified_snapshot=after,
+        legacy_screen_retention_reader=legacy_screen_retention_reader,
+        screen_control_grant_revoker=screen_control_grant_revoker,
     )
 
 

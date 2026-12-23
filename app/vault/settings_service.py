@@ -6,7 +6,7 @@ import fcntl
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterator, Literal, Mapping, NamedTuple, TypeAlias, cast
+from typing import Any, Callable, Iterator, Literal, Mapping, NamedTuple, TypeAlias, cast
 from uuid import uuid4
 
 from app.instance.vault_registry import AppLocalSettingsStore
@@ -586,16 +586,36 @@ class SettingsService:
         surface: str = "api",
         actor: str = "human",
         persist: bool = True,
+        legacy_screen_retention_reader: Callable[[VaultContext], tuple[bool, Any]] | None = None,
+        screen_control_grant_revoker: Callable[..., None] | None = None,
     ) -> tuple[EffectiveSetting, SettingsWriteReceipt | None]:
         if key in SCREEN_CONTROL_KEYS:
             from app.services.outbox import JsonlOutboxCorruptionError
 
             try:
                 with _screen_control_write_lock(context):
-                    return self._update_setting(context, key, value, surface=surface, actor=actor, persist=persist)
+                    return self._update_setting(
+                        context,
+                        key,
+                        value,
+                        surface=surface,
+                        actor=actor,
+                        persist=persist,
+                        legacy_screen_retention_reader=legacy_screen_retention_reader,
+                        screen_control_grant_revoker=screen_control_grant_revoker,
+                    )
             except (OSError, JsonlOutboxCorruptionError) as exc:
                 raise SettingsWriteError("screen control storage unavailable") from exc
-        return self._update_setting(context, key, value, surface=surface, actor=actor, persist=persist)
+        return self._update_setting(
+            context,
+            key,
+            value,
+            surface=surface,
+            actor=actor,
+            persist=persist,
+            legacy_screen_retention_reader=legacy_screen_retention_reader,
+            screen_control_grant_revoker=screen_control_grant_revoker,
+        )
 
     def _update_setting(
         self,
@@ -606,6 +626,8 @@ class SettingsService:
         surface: str = "api",
         actor: str = "human",
         persist: bool = True,
+        legacy_screen_retention_reader: Callable[[VaultContext], tuple[bool, Any]] | None = None,
+        screen_control_grant_revoker: Callable[..., None] | None = None,
     ) -> tuple[EffectiveSetting, SettingsWriteReceipt | None]:
         """Write a single setting and return (effective_setting, receipt).
 
@@ -717,10 +739,12 @@ class SettingsService:
             # its cache. Compare with durable acceptance, never watcher memory.
             accepted = self.resolve_accepted_runtime_gating(context)[key]
             old_value = accepted.value
-            if key == "screen_frame_retention_minutes" and accepted.source == "accepted-runtime-gating-default":
-                from app.heimdal.screen_control import legacy_screen_retention
-
-                migrating_legacy_screen_retention, legacy_value = legacy_screen_retention(context)
+            if (
+                key == "screen_frame_retention_minutes"
+                and accepted.source == "accepted-runtime-gating-default"
+                and legacy_screen_retention_reader is not None
+            ):
+                migrating_legacy_screen_retention, legacy_value = legacy_screen_retention_reader(context)
                 if migrating_legacy_screen_retention:
                     old_value = legacy_value
         frontmatter[key] = value
@@ -765,15 +789,15 @@ class SettingsService:
 
             acceptance_precondition = screen_precondition
             if key == "screen_paused" and value is True:
-                from app.heimdal.screen_control import revoke_screen_control_grants
-
+                if screen_control_grant_revoker is None:
+                    raise SettingsWriteError("screen pause consent revocation adapter is unavailable")
                 try:
                     # Revocation/erasure can outlive the source snapshot.
                     # Validate on both sides, then recheck at receipt append.
                     # Failure leaves the desired pause pending or consent off;
                     # no retry or compensation is allowed to re-grant consent.
                     screen_precondition()
-                    revoke_screen_control_grants(actor=actor, context=context)
+                    screen_control_grant_revoker(actor=actor, context=context)
                     screen_precondition()
                 except Exception as exc:
                     raise SettingsWriteError("screen pause consent revocation is not complete") from exc

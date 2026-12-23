@@ -4,7 +4,11 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from app.heimdal.screen_control import screen_control_status
+from app.heimdal.screen_control import (
+    legacy_screen_retention,
+    revoke_screen_control_grants,
+    screen_control_status,
+)
 from app.heimdal.consent_ledger import grant_consent, resolve_active_grant
 from app.heimdal.screen_capture import SCREEN_CAPTURE_SCOPE
 from app.heimdal.retention import RetentionWindowMissingError, resolve_screen_frame_retention_minutes
@@ -20,6 +24,8 @@ pytestmark = pytest.mark.not_pg
 def ingest_edit(env):
     return handle_settings_detected_delta(
         vault_root=env.root, rel_path=Path("settings/screen_control.md"), previous_values=None,
+        legacy_screen_retention_reader=legacy_screen_retention,
+        screen_control_grant_revoker=revoke_screen_control_grants,
     )
 
 

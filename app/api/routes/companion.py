@@ -1980,9 +1980,25 @@ def update_companion_vault_setting(
         if blocked_reason:
             raise HTTPException(status_code=403, detail=blocked_reason)
         try:
-            updated, _receipt = service.update_setting(
-                context, req.key, req.value, surface="api", actor=actor
-            )
+            if req.key in SCREEN_CONTROL_KEYS:
+                from app.heimdal.screen_control import (
+                    legacy_screen_retention,
+                    revoke_screen_control_grants,
+                )
+
+                updated, _receipt = service.update_setting(
+                    context,
+                    req.key,
+                    req.value,
+                    surface="api",
+                    actor=actor,
+                    legacy_screen_retention_reader=legacy_screen_retention,
+                    screen_control_grant_revoker=revoke_screen_control_grants,
+                )
+            else:
+                updated, _receipt = service.update_setting(
+                    context, req.key, req.value, surface="api", actor=actor
+                )
         except SettingsWriteError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
     refreshed = manager.select_vault(Path(context.active_vault_path), remember=False)

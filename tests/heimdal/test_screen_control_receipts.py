@@ -5,6 +5,7 @@ from pathlib import Path
 import pytest
 
 from app.auth import SUBJECT_TRUSTED_LOOPBACK
+from app.heimdal.screen_control import legacy_screen_retention, revoke_screen_control_grants
 from app.vault.settings_service import SettingsService, SettingsWriteError
 from app.vault.markdown_settings import MarkdownSettingsStore
 from app.watcher.settings_delta import handle_settings_detected_delta
@@ -37,11 +38,25 @@ def test_every_control_change_receipted(screen_env, writer, key, values):
             assert response.status_code == 200, response.text
             actor = SUBJECT_TRUSTED_LOOPBACK
         elif writer == "service":
-            screen_env.service.update_setting(screen_env.context, key, value, surface="agent", actor="operator-authorized-agent")
+            screen_env.service.update_setting(
+                screen_env.context,
+                key,
+                value,
+                surface="agent",
+                actor="operator-authorized-agent",
+                legacy_screen_retention_reader=legacy_screen_retention,
+                screen_control_grant_revoker=revoke_screen_control_grants,
+            )
             actor = "operator-authorized-agent"
         else:
             edit_controls(screen_env, **{key: value})
-            delta = handle_settings_detected_delta(vault_root=screen_env.root, rel_path=Path("settings/screen_control.md"), previous_values=None)
+            delta = handle_settings_detected_delta(
+                vault_root=screen_env.root,
+                rel_path=Path("settings/screen_control.md"),
+                previous_values=None,
+                legacy_screen_retention_reader=legacy_screen_retention,
+                screen_control_grant_revoker=revoke_screen_control_grants,
+            )
             assert not delta.errors
             assert len(delta.receipts) == 1
         rows = screen_rows(screen_env)
@@ -59,6 +74,8 @@ def test_api_write_then_watcher_replay_does_not_duplicate_receipt(screen_env):
     for previous in ({"screen_paused": True}, None):
         result = handle_settings_detected_delta(
             vault_root=screen_env.root, rel_path=Path("settings/screen_control.md"), previous_values=previous,
+            legacy_screen_retention_reader=legacy_screen_retention,
+            screen_control_grant_revoker=revoke_screen_control_grants,
         )
         assert not result.errors
         assert not result.receipts
@@ -172,11 +189,24 @@ def test_pause_revokes_screen_grant_and_resume_requires_explicit_grant(screen_en
         assert response.status_code == 200, response.text
     elif writer == "service":
         actor = "authorized-operator"
-        screen_env.service.update_setting(screen_env.context, "screen_paused", True, actor=actor)
+        screen_env.service.update_setting(
+            screen_env.context,
+            "screen_paused",
+            True,
+            actor=actor,
+            legacy_screen_retention_reader=legacy_screen_retention,
+            screen_control_grant_revoker=revoke_screen_control_grants,
+        )
     else:
         actor = "human"
         edit_controls(screen_env, screen_paused=True)
-        result = handle_settings_detected_delta(vault_root=screen_env.root, rel_path=Path("settings/screen_control.md"), previous_values=None)
+        result = handle_settings_detected_delta(
+            vault_root=screen_env.root,
+            rel_path=Path("settings/screen_control.md"),
+            previous_values=None,
+            legacy_screen_retention_reader=legacy_screen_retention,
+            screen_control_grant_revoker=revoke_screen_control_grants,
+        )
         assert not result.errors and len(result.receipts) == 1
     assert consent_ledger.resolve_active_grant(scope=SCREEN_CAPTURE_SCOPE) is None
     revocations = [row for row in consent_ledger._backend().all_rows() if row.revokes_grant_ref == "controls-test"]

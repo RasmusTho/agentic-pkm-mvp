@@ -18,7 +18,11 @@ from app.api.request_active_context import (
 from app.api.routes.vault_resolution import compatibility_vault_root_or_selection_required
 from app.auth import api_key_header, resolve_auth_subject
 from app.heimdal.screen_capture import ingest_screen_bundle
-from app.heimdal.screen_control import screen_control_status
+from app.heimdal.screen_control import (
+    legacy_screen_retention,
+    revoke_screen_control_grants,
+    screen_control_status,
+)
 from app.settings.models import SCREEN_CONTROL_KEYS
 from app.vault.manager import VaultManager
 from app.vault.settings_service import SettingsService, SettingsWriteError
@@ -82,7 +86,13 @@ def write_screen_control(
         raise HTTPException(status_code=403, detail="screen control writes require shared-settings authority")
     try:
         _, receipt = SettingsService().update_setting(
-            context, change.key, change.value, surface="api", actor=actor,
+            context,
+            change.key,
+            change.value,
+            surface="api",
+            actor=actor,
+            legacy_screen_retention_reader=legacy_screen_retention,
+            screen_control_grant_revoker=revoke_screen_control_grants,
         )
     except SettingsWriteError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc

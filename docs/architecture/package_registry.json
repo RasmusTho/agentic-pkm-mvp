@@ -1411,12 +1411,6 @@
     {
       "rule": "memory-forward-only",
       "importer": "app.vault.settings_service",
-      "imported": "app.heimdal.screen_control",
-      "tracking": "#6846"
-    },
-    {
-      "rule": "memory-forward-only",
-      "importer": "app.vault.settings_service",
       "imported": "app.services.outbox",
       "tracking": "#6846"
     }

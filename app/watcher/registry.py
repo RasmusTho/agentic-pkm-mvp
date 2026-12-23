@@ -52,7 +52,7 @@ from app.settings.locations import LEGACY_COMPILED_DIR
 from app.settings.panel_actions import PanelActionMapping, load_panel_action_mappings
 from app.settings.tiering import resolve_dev_lab_env_typed, resolve_dev_lab_env_value
 from app.settings.watcher_settings import load_watcher_settings, resolve_auto_exec_enabled
-from app.vault.manager import VaultManager, nearest_enclosing_vault_root
+from app.vault.manager import VaultContext, VaultManager, nearest_enclosing_vault_root
 from app.vault.manager import iter_vault_markdown_files
 from app.vault.paths import resolve_vault_system_dir_rel_or_default
 from app.vault.layout import load_layout
@@ -1845,6 +1845,8 @@ def _collect_changed_entries(
     handled_settings_sources: set[Path] | None = None,
     settings_source_reload_results: dict[str, object] | None = None,
     observation_only: bool = False,
+    legacy_screen_retention_reader: Callable[[VaultContext], tuple[bool, Any]] | None = None,
+    screen_control_grant_revoker: Callable[..., None] | None = None,
 ) -> tuple[list[ChangedEntry], list[str]]:
     changed_entries: list[ChangedEntry] = []
     scanned_paths: list[str] = []
@@ -1963,6 +1965,8 @@ def _collect_changed_entries(
             ),
             observed_digest=digest,
             observed_missing=False,
+            legacy_screen_retention_reader=legacy_screen_retention_reader,
+            screen_control_grant_revoker=screen_control_grant_revoker,
         )
         if settings_delta.errors:
             _record_scan_error(state, len(settings_delta.errors))
@@ -2450,6 +2454,8 @@ def _run_spec_tick(
     settings_source_reload_results: dict[str, object] | None = None,
     retain_unemitted_observations: int | None = None,
     observation_only: bool = False,
+    legacy_screen_retention_reader: Callable[[VaultContext], tuple[bool, Any]] | None = None,
+    screen_control_grant_revoker: Callable[..., None] | None = None,
 ) -> dict[str, object]:
     tick_start = now
     handled_settings_sources = handled_settings_sources if handled_settings_sources is not None else set()
@@ -2554,6 +2560,8 @@ def _run_spec_tick(
             handled_settings_sources=handled_settings_sources,
             settings_source_reload_results=settings_source_reload_results,
             observation_only=observation_only,
+            legacy_screen_retention_reader=legacy_screen_retention_reader,
+            screen_control_grant_revoker=screen_control_grant_revoker,
         )
     if (state.scan_generation_had_error and not state.scan_in_progress
         and state.throttle_priority is not None
@@ -2616,6 +2624,8 @@ def _run_spec_tick(
                 rel_path=rel_path,
                 previous_values=state.last_settings_runtime_values(rel_str),
                 observed_missing=True,
+                legacy_screen_retention_reader=legacy_screen_retention_reader,
+                screen_control_grant_revoker=screen_control_grant_revoker,
             )
             if settings_delta.errors:
                 state.errors += len(settings_delta.errors)
@@ -2961,6 +2971,8 @@ def _run_many_binding_watcher_cycle(
     *,
     now: float,
     process_panel_notes_inline: bool,
+    legacy_screen_retention_reader: Callable[[VaultContext], tuple[bool, Any]] | None = None,
+    screen_control_grant_revoker: Callable[..., None] | None = None,
 ) -> dict[str, dict[str, object]]:
     """MVR-06D: one independent watcher cycle per running binding lifecycle.
 
@@ -3001,6 +3013,8 @@ def _run_many_binding_watcher_cycle(
                 briefing_cadence=memory.briefing.setdefault(binding, BriefingTickCadence()),
                 process_panel_notes_inline=process_panel_notes_inline,
                 sync_cadence=memory.sync.setdefault(binding, SyncTickCadence()),
+                legacy_screen_retention_reader=legacy_screen_retention_reader,
+                screen_control_grant_revoker=screen_control_grant_revoker,
             )
         finally:
             _MANY_BINDING_TARGET.reset(token)
@@ -3049,6 +3063,8 @@ def _run_registry_cycle(
     briefing_cadence: BriefingTickCadence,
     process_panel_notes_inline: bool,
     sync_cadence: SyncTickCadence | None = None,
+    legacy_screen_retention_reader: Callable[[VaultContext], tuple[bool, Any]] | None = None,
+    screen_control_grant_revoker: Callable[..., None] | None = None,
 ) -> dict[str, dict[str, object]]:
     """Run one complete compatibility-aware watcher cycle under the ingress fence."""
 
@@ -3127,6 +3143,8 @@ def _run_registry_cycle(
                 handled_settings_sources=handled_settings_sources,
                 settings_source_reload_results=settings_source_reload_results,
                 retain_unemitted_observations=rebind_observation_revision,
+                legacy_screen_retention_reader=legacy_screen_retention_reader,
+                screen_control_grant_revoker=screen_control_grant_revoker,
             )
             for spec in cfg.specs
         }
@@ -3193,6 +3211,8 @@ def run_registry_once(
     config_path: Path,
     *,
     _loaded_config: RegistryConfig | None = None,
+    legacy_screen_retention_reader: Callable[[VaultContext], tuple[bool, Any]] | None = None,
+    screen_control_grant_revoker: Callable[..., None] | None = None,
 ) -> dict[str, dict[str, object]]:
     cfg = _loaded_config or load_registry_config(config_path)
     many = _many_binding_watcher_supervisor()
@@ -3200,7 +3220,13 @@ def run_registry_once(
         memory = _ManyBindingWatcherState()
         now = time.time()
         many_summaries = _run_many_binding_watcher_cycle(
-            cfg, many, memory, now=now, process_panel_notes_inline=True
+            cfg,
+            many,
+            memory,
+            now=now,
+            process_panel_notes_inline=True,
+            legacy_screen_retention_reader=legacy_screen_retention_reader,
+            screen_control_grant_revoker=screen_control_grant_revoker,
         )
         _write_many_binding_heartbeat(cfg, memory, now=now)
         return many_summaries
@@ -3217,6 +3243,8 @@ def run_registry_once(
         now=now,
         briefing_cadence=BriefingTickCadence(),
         process_panel_notes_inline=True,
+        legacy_screen_retention_reader=legacy_screen_retention_reader,
+        screen_control_grant_revoker=screen_control_grant_revoker,
     )
     enqueue_failures_total = sum(state.enqueue_failures_total for state in states.values())
     write_registry_heartbeat(
@@ -3273,6 +3301,8 @@ def run_registry_forever(
     *,
     max_ticks: int | None = None,
     _loaded_config: RegistryConfig | None = None,
+    legacy_screen_retention_reader: Callable[[VaultContext], tuple[bool, Any]] | None = None,
+    screen_control_grant_revoker: Callable[..., None] | None = None,
 ) -> None:
     cfg = _loaded_config or load_registry_config(config_path)
     many = _many_binding_watcher_supervisor()
@@ -3286,7 +3316,13 @@ def run_registry_forever(
         while True:
             now = time.time()
             binding_summaries = _run_many_binding_watcher_cycle(
-                cfg, many, memory, now=now, process_panel_notes_inline=False
+                cfg,
+                many,
+                memory,
+                now=now,
+                process_panel_notes_inline=False,
+                legacy_screen_retention_reader=legacy_screen_retention_reader,
+                screen_control_grant_revoker=screen_control_grant_revoker,
             )
             _write_many_binding_heartbeat(cfg, memory, now=now)
             tick += 1
@@ -3373,6 +3409,8 @@ def run_registry_forever(
             briefing_cadence=briefing_cadence,
             process_panel_notes_inline=False,
             sync_cadence=sync_cadence,
+            legacy_screen_retention_reader=legacy_screen_retention_reader,
+            screen_control_grant_revoker=screen_control_grant_revoker,
         )
         enqueue_failures_total = sum(state.enqueue_failures_total for state in states.values())
         write_registry_heartbeat(
