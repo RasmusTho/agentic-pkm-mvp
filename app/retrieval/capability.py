@@ -5,6 +5,7 @@ from typing import Any, Literal
 
 from app.index.readiness_adapter import IndexReadinessPort, get_index_readiness_port
 from app.retrieval.hybrid import (
+    _BOUND_SOURCE_READER_MARKER,
     ScopeDenial,
     _clamp_in_context,
     _intrinsic_evidence_role,
@@ -257,7 +258,11 @@ def _readiness_from_scoped(
     exact_source_admitted = (
         request.artifact_ids is not None
         and request.evidence_reader is not None
-        and bool(getattr(scoped, "results", ()))
+        and owner_readiness is None
+        and any(
+            raw.get(_BOUND_SOURCE_READER_MARKER) is True
+            for raw in getattr(scoped, "results", ())
+        )
     )
     if owner_readiness is not None and owner_readiness.state == "unavailable":
         return owner_readiness
@@ -406,7 +411,12 @@ def retrieve(
             ),
             tuning=request.retrieval_tuning,
         )
-    exact_source_reader = request.artifact_ids is not None and request.evidence_reader is not None
+    exact_source_reader = (
+        request.artifact_ids is not None
+        and request.evidence_reader is not None
+        and bool(request.artifact_ids)
+        and all(request.evidence_reader.owns(artifact_id) for artifact_id in request.artifact_ids)
+    )
     owner_readiness = (
         None
         if exact_source_reader
@@ -425,7 +435,10 @@ def retrieve(
     if owner_readiness is not None and owner_readiness.state in {"unavailable", "wrong_scope"}:
         # A cached projection cannot stand in for unavailable or out-of-scope
         # durable truth, even when it still contains a previously ranked hit.
-        raw_hits = []
+        # Keep only records that the exact-source owner admitted itself.
+        raw_hits = [
+            raw for raw in raw_hits if raw.get(_BOUND_SOURCE_READER_MARKER) is True
+        ]
     diagnostics: dict[str, Any] = {
         "query": request.query,
         "scope": request.scope,

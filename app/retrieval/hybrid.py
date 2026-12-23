@@ -24,6 +24,7 @@ from app.retrieval.tuning import get_retrieval_tuning
 from app.settings.models import RetrievalTuning
 
 _logger = logging.getLogger(__name__)
+_BOUND_SOURCE_READER_MARKER = "_retrieval_bound_source_admitted"
 
 _CACHE_REBUILD_LOCK = RLock()
 _P = ParamSpec("_P")
@@ -928,6 +929,7 @@ def scoped_artifact_lookup(
                 "snippet": None,
                 "payload": dict(record.payload),
                 "evidence_role_in_context": _clamp_in_context(record.evidence_role),
+                _BOUND_SOURCE_READER_MARKER: True,
             })
             resolved_refs.add(record.artifact_ref)
     return ScopedRetrieval(
