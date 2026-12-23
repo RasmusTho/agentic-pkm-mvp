@@ -87,10 +87,12 @@ def _run_cycle(
 
 def test_scheduled_features_contract(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     graph = grimp.build_graph("app", include_external_packages=False, cache_dir=None)
+    registry_source = Path(registry.__file__).read_text(encoding="utf-8")
     for provider in _FEATURE_PROVIDERS:
         assert graph.get_import_details(
             importer="app.watcher.registry", imported=provider
         ) == []
+        assert provider not in registry_source, f"registry retained a hidden reference to {provider}"
 
     fixture_root = tmp_path / "import-fixture"
     fixture = fixture_root / "scheduled_fixture"
