@@ -1256,6 +1256,34 @@ def test_outbox_worker_change_selects_worker_regressions() -> None:
     assert "tests/workers/test_outbox_worker.py" in selection.targets
 
 
+def test_outbox_dispatch_topic_leaf_selects_worker_and_admission_contracts() -> None:
+    """The shared topic leaf is owned by the queue/worker test lane."""
+    path = "app/outbox/dispatch_topics.py"
+    selection = select_tests([path])
+
+    assert selection.full_suite is False
+    assert selection.subsystems == ("outbox_worker",)
+    assert selection.unowned_paths == ()
+    assert "tests/workers" in selection.targets
+    assert "tests/events" in selection.targets
+    assert "tests/architecture/test_queue_admission.py" in selection.targets
+
+    result = subprocess.run(
+        [sys.executable, "scripts/select_pr_tests.py", "--changed-file", path],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "subsystems=outbox_worker" in result.stdout
+    assert "tests/architecture/test_queue_admission.py" in result.stdout
+    assert "unowned_paths=" not in result.stdout
+
+    for sibling in ("app/outbox/dispatch_topics.py.backup", "app/outbox/dispatch_topics_extra.py"):
+        assert select_tests([sibling]).unowned_paths == (sibling,)
+
+
 def test_outbox_preflight_module_selects_its_complete_regression_coverage() -> None:
     path = "tests/services/test_outbox_envelope_preflight.py"
     selection = select_tests([path])
