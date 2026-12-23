@@ -1776,10 +1776,12 @@ class PgVectorIndex(VectorIndex):
         """Return an opaque token for the exact multi-binding cache row scope.
 
         The all-binding retrieval cache loads ``store_vector_index`` rows for
-        every vault binding, so its token includes those rows' count and
-        latest update plus the corresponding primary identities. A repin that
-        changes ``vector_index_meta.identity_json`` without touching a vector
-        row must invalidate the same cache as an upsert or purge.
+        every vault binding, so its token includes a fingerprint of every
+        selected row revision plus the corresponding primary identities. The
+        per-row fingerprint catches an older transaction that commits after a
+        newer one and therefore cannot be detected by ``max(updated_at)``.
+        An identity-only repin must invalidate the same cache as an upsert or
+        purge.
         """
         _ensure_tables()
         ids = tuple(binding_ids) if binding_ids is not None else None
@@ -1792,6 +1794,9 @@ class PgVectorIndex(VectorIndex):
                         "E'\\n' ORDER BY vault_binding_id), '') FROM vector_index_meta "
                         "WHERE id = 1 AND vault_binding_id IN "
                         "(SELECT DISTINCT vault_binding_id FROM store_vector_index)) AS identities, "
+                        "COALESCE(md5(string_agg(vault_binding_id || ':' || object_id::text || ':' || "
+                        "updated_at::text, E'\\n' ORDER BY vault_binding_id, object_id)), '0') "
+                        "AS row_revision, "
                         "count(*) AS total, "
                         "COALESCE(max(updated_at)::text, '') AS latest "
                         "FROM store_vector_index"
@@ -1799,7 +1804,7 @@ class PgVectorIndex(VectorIndex):
                 else:
                     if not ids:
                         identity_hash = hashlib.sha256(b"").hexdigest()[:_IDENTITY_HASH_LEN]
-                        return f"multi:{identity_hash}:0:"
+                        return f"multi:{identity_hash}:0:0:"
                     cur.execute(
                         "SELECT "
                         "(SELECT COALESCE(string_agg(vault_binding_id || ':' || identity_json, "
@@ -1807,6 +1812,9 @@ class PgVectorIndex(VectorIndex):
                         "WHERE id = 1 AND vault_binding_id = ANY(%s) AND vault_binding_id IN "
                         "(SELECT DISTINCT vault_binding_id FROM store_vector_index "
                         "WHERE vault_binding_id = ANY(%s))) AS identities, "
+                        "COALESCE(md5(string_agg(vault_binding_id || ':' || object_id::text || ':' || "
+                        "updated_at::text, E'\\n' ORDER BY vault_binding_id, object_id)), '0') "
+                        "AS row_revision, "
                         "count(*) AS total, "
                         "COALESCE(max(updated_at)::text, '') AS latest "
                         "FROM store_vector_index WHERE vault_binding_id = ANY(%s)",
@@ -1814,13 +1822,14 @@ class PgVectorIndex(VectorIndex):
                     )
                 row = cur.fetchone()
         if not row:
-            identities, total, latest = "", 0, ""
+            identities, row_revision, total, latest = "", "0", 0, ""
         else:
             identities = row["identities"] or ""
+            row_revision = row["row_revision"] or "0"
             total = int(row["total"] or 0)
             latest = row["latest"] or ""
         identity_hash = hashlib.sha256(identities.encode("utf-8")).hexdigest()[:_IDENTITY_HASH_LEN]
-        return f"multi:{identity_hash}:{total}:{latest}"
+        return f"multi:{identity_hash}:{row_revision}:{total}:{latest}"
 
 
 class PgRelationIndex(RelationIndex):
