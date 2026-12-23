@@ -69,6 +69,7 @@ from app.agents.panel.integration import commit_panel_update, prepare_panel_upda
 from app.services.note_update import NoteUpdateResult, process_note_update
 from app.services.note_watcher import NoteWatcherService
 from app.events.models import new_event
+from app.events.provenance import EventProvenance
 from app.events.types import ASK_QUERY_RECEIVED, INGEST_OBJECT_CREATED
 from app.agents.normalizer.agent import run as normalize_run
 from app.index.outbox import append_jsonl
@@ -96,6 +97,13 @@ from app.llm.trace_inspect import (
 )
 from app.settings.runtime import get_settings_bundle
 from app.settings.mimer_scaffolder import MimerScaffolder
+
+
+def _configured_event_provenance() -> EventProvenance | None:
+    try:
+        return EventProvenance.from_instance(get_settings_bundle().instance)
+    except Exception:
+        return None
 
 _AUDIO_EXTS = {".mp3", ".wav", ".m4a", ".aac", ".flac", ".ogg"}
 _DOWNLOAD_DIR = Path("tmp/normalize")
@@ -769,6 +777,7 @@ def pipe(source: str, as_json: bool, trace_id: Optional[str]) -> None:
             payload=db_payload,
             trace_id=trace_id,
             source=str(path),
+            event_provenance=_configured_event_provenance(),
         )
         try:
             write_outbox_event(
@@ -1175,7 +1184,12 @@ def ask(question: str, vault_root: Path | None, enable_mcp_vault: bool) -> None:
     if not question_text:
         raise click.BadParameter("Question must not be empty.")
 
-    event = new_event(event_type=ASK_QUERY_RECEIVED, payload={"question": question_text}, source="cli")
+    event = new_event(
+        event_type=ASK_QUERY_RECEIVED,
+        payload={"question": question_text},
+        source="cli",
+        event_provenance=_configured_event_provenance(),
+    )
     env_flag = os.getenv("MCP_VAULT_ENABLE")
     writes_enabled = enable_mcp_vault or _truthy_flag(env_flag)
     # One explicit vault context for this invocation (MVR-05B4a). The MCP tools

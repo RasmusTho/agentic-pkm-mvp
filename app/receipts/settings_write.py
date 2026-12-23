@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from app.events.types import SETTINGS_WRITE_RECEIPT
+from app.events.provenance import EventProvenance
 
 
 logger = logging.getLogger(__name__)
@@ -29,6 +30,15 @@ _acceptance_precondition_override: ContextVar[Callable[[], None] | None] = (
         default=None,
     )
 )
+
+
+def _configured_event_provenance() -> EventProvenance | None:
+    try:
+        from app.settings.runtime import get_settings_bundle
+
+        return EventProvenance.from_instance(get_settings_bundle().instance)
+    except Exception:
+        return None
 
 
 class ReceiptDurabilityUncertainError(RuntimeError):
@@ -103,8 +113,7 @@ def emit_settings_write_receipt(
 ) -> None:
     """Append one receipt to both sinks, optionally requiring the JSONL sink."""
 
-    # Deferred to keep the settings compiler import graph acyclic:
-    # events.schema -> settings.runtime -> settings.compiler -> settings.writeback.
+    # Deferred to keep the settings compiler import graph acyclic.
     from app.events.schema import make_outbox_event  # noqa: PLC0415
 
     try:
@@ -126,6 +135,7 @@ def emit_settings_write_receipt(
                 "is_runtime_gating": receipt.is_runtime_gating,
                 "receipt_type": receipt.receipt_type,
             },
+            event_provenance=_configured_event_provenance(),
         )
         record = envelope.model_dump(mode="json")
     except Exception as exc:

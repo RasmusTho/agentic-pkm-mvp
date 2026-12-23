@@ -5,7 +5,17 @@ from typing import Any, Dict
 from uuid import UUID
 
 from app.events.schema import make_outbox_event
+from app.events.provenance import EventProvenance
 from app.outbox.diagnostics import INDEX_OUTBOX_PATH, append_jsonl_record
+
+
+def _configured_event_provenance() -> EventProvenance | None:
+    try:
+        from app.settings.runtime import get_settings_bundle
+
+        return EventProvenance.from_instance(get_settings_bundle().instance)
+    except Exception:
+        return None
 
 
 def emit_index_object_embedded_with_vector(event: Dict[str, Any]) -> None:
@@ -31,6 +41,7 @@ def emit_index_object_embedded_with_vector(event: Dict[str, Any]) -> None:
         source=str(payload.get("source") or "indexer"),
         trace_id=str(trace_val) if trace_val else None,
         payload=payload,
+        event_provenance=_configured_event_provenance(),
     )
 
     record = dict(payload)

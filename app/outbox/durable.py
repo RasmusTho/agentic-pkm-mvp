@@ -14,6 +14,7 @@ from typing import Any, Callable, Dict, Generator, Iterator, Literal, Mapping, O
 from app.config.database import DatabaseCredentialError, explicit_runtime_database_url
 from app.db.errors import OutboxSchemaMissingError
 from app.events.models import Event, new_event
+from app.events.provenance import EventProvenance
 from app.events.schema import OutboxEvent
 from app.events.topic_schema_registry import (
     LEGACY_UNTAGGED_V0,
@@ -45,6 +46,12 @@ from app.outbox.producers import (
 )
 
 _LOGGER = logging.getLogger(__name__)
+
+
+def _configured_event_provenance() -> EventProvenance | None:
+    from app.settings.runtime import get_settings_bundle
+
+    return EventProvenance.from_bundle_getter(get_settings_bundle)
 
 
 class JsonlOutboxEventIdConflictError(RuntimeError):
@@ -769,6 +776,8 @@ def _coerce_event(event: Event | OutboxEvent) -> Event:
         return event
     payload = event_payload_dict(getattr(event, "payload", None))
     meta = getattr(event, "meta", None)
+    provenance = meta.get("instance_provenance") if isinstance(meta, dict) else None
+    instance_id = provenance.get("instance_id") if isinstance(provenance, dict) else None
     return new_event(
         event_type=event.event,
         payload=dict(payload),
@@ -778,6 +787,8 @@ def _coerce_event(event: Event | OutboxEvent) -> Event:
         event_id=event.event_id,
         created_at=event.timestamp,
         meta=dict(meta) if isinstance(meta, dict) else None,
+        instance_id=str(instance_id) if instance_id is not None else None,
+        event_provenance=_configured_event_provenance(),
     )
 
 
@@ -1299,7 +1310,13 @@ def insert_object_and_outbox(
         or fingerprint
     )
     key = derive_idempotency_key(topic, source_id, fingerprint)
-    event = new_event(event_type=topic, payload=data, trace_id=trace_id, source=source)
+    event = new_event(
+        event_type=topic,
+        payload=data,
+        trace_id=trace_id,
+        source=source,
+        event_provenance=_configured_event_provenance(),
+    )
     return write_outbox_event(
         event,
         conn=conn,
@@ -1326,7 +1343,13 @@ def _coerce_event_from_db(raw_payload: Any, topic: str) -> Event:
     event_type = payload.get("event") or topic
     trace_id = payload.get("trace_id")
     source = payload.get("agent")
-    return new_event(event_type=event_type, payload=payload, trace_id=trace_id, source=source)
+    return new_event(
+        event_type=event_type,
+        payload=payload,
+        trace_id=trace_id,
+        source=source,
+        event_provenance=_configured_event_provenance(),
+    )
 
 
 # MVR-05D: a current-binding row is dispatchable only with the complete

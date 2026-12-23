@@ -19,6 +19,7 @@ from fastapi.responses import JSONResponse
 from pydantic import ValidationError
 
 from app.events.schema import make_outbox_event
+from app.events.provenance import EventProvenance
 from app.governance.governed_write import (
     GovernedWriteAdapter,
     GovernedWriteGrant,
@@ -43,6 +44,8 @@ from app.panel.confirmation import (
 from app.planner.provider import build_vault_append_steps
 from app.planner.schema import PlanMetadata
 from app.services.outbox import append_jsonl_outbox_event
+
+
 from app.services.artifact_identity import resolve_note_artifact_identity
 from app.text.helpers import body_contains_frontmatter, split_frontmatter
 from app.write_guard import DEFAULT_WRITE_GUARD, WritesBlockedError
@@ -57,6 +60,12 @@ from .contracts import (
     SourceEffectStatus,
 )
 from .execution_kernel import OwnerExecutionResult
+
+
+def _configured_event_provenance() -> EventProvenance | None:
+    from app.settings.runtime import get_settings_bundle
+
+    return EventProvenance.from_bundle_getter(get_settings_bundle)
 
 CAPTURE_OPERATION_ID = "artifact.capture"
 CREATE_OPERATION_ID = "artifact.create"
@@ -536,6 +545,7 @@ def _record_and_complete(
             source="operations.write",
             trace_id=request.request_id,
             payload=dict(result.effect_receipt or {}),
+            event_provenance=_configured_event_provenance(),
         )
         if not append_jsonl_outbox_event(
             Path(os.getenv("INDEX_OUTBOX_PATH") or INDEX_OUTBOX_PATH),

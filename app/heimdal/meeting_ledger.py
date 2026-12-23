@@ -59,6 +59,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional
 
 from app.events.schema import make_outbox_event
+from app.events.provenance import EventProvenance
 from app.events.types import HEIMDAL_MEETING_SEGMENT_LATE_ADMITTED
 from app.heimdal import media_receipts
 from app.heimdal._backend import resolve_heimdal_backend
@@ -67,6 +68,12 @@ from app.outbox.events import INDEX_OUTBOX_PATH
 from app.services import outbox as outbox_service
 
 logger = logging.getLogger(__name__)
+
+
+def _configured_event_provenance() -> EventProvenance | None:
+    from app.settings.runtime import get_settings_bundle
+
+    return EventProvenance.from_bundle_getter(get_settings_bundle)
 
 _EVENT_SOURCE = "heimdal.meeting.ledger"
 LATE_ADMITTED_EVENT = HEIMDAL_MEETING_SEGMENT_LATE_ADMITTED
@@ -961,6 +968,7 @@ def _emit_late_admitted_event(payload: Dict[str, Any], *, trace_id: str) -> None
         source=_EVENT_SOURCE,
         payload=payload,
         trace_id=trace_id,
+        event_provenance=_configured_event_provenance(),
     )
     try:
         outbox_service.append_jsonl_outbox_event(

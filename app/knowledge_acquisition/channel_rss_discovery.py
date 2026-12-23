@@ -28,6 +28,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from app.config.database import explicit_runtime_database_url
 from app.events.models import new_event
+from app.events.provenance import EventProvenance
 from app.events.types import YOUTUBE_SYNC_COMPLETED, YOUTUBE_SYNC_DEGRADED
 from app.knowledge_acquisition.acquisition_requests import (
     AcquisitionRequests,
@@ -45,6 +46,12 @@ from app.knowledge_acquisition.sync_state import SyncLeaseLostError
 from app.knowledge_acquisition.youtube_plugin import MetadataAcquisitionError, yt_dlp_extract_metadata
 from app.services.outbox import derive_idempotency_key, write_outbox_event
 from app.source_egress import assert_source_egress_allowed
+
+
+def _configured_event_provenance() -> EventProvenance | None:
+    from app.settings.runtime import get_settings_bundle
+
+    return EventProvenance.from_bundle_getter(get_settings_bundle)
 
 ATOM = "{http://www.w3.org/2005/Atom}"
 YOUTUBE = "{http://www.youtube.com/xml/schemas/2015}"
@@ -279,6 +286,7 @@ def _write_sync_event(topic: str, payload: dict[str, Any], *, run_id: str, bindi
         payload=payload,
         trace_id=run_id,
         source="knowledge_acquisition.source_sync",
+        event_provenance=_configured_event_provenance(),
     )
     write_outbox_event(
         event,

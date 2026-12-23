@@ -6,7 +6,7 @@ from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from app.settings.runtime import get_settings_bundle
+from app.events.provenance import EventProvenance
 
 
 def _now_iso() -> str:
@@ -21,17 +21,6 @@ def new_trace_id() -> str:
     return uuid4().hex
 
 
-def _default_instance_id() -> str:
-    try:
-        bundle = get_settings_bundle()
-        instance_id = getattr(getattr(bundle, "instance", None), "id", None)
-        if instance_id:
-            return str(instance_id)
-    except Exception:
-        pass
-    return "home"
-
-
 class Event(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 
@@ -42,7 +31,7 @@ class Event(BaseModel):
     context_dimensions: Dict[str, Any] | None = None
     created_at: str = Field(default_factory=_now_iso)
     source: str | None = None
-    instance_id: str = Field(default_factory=_default_instance_id)
+    instance_id: str = "home"
     # Non-semantic metadata, e.g. the KERNEL-08 (#2770) event-topic schema-registry
     # tag `{"payload_schema": "<topic>.v1"}`. Optional and absent by default so
     # existing DB-outbox rows (no meta at all) stay valid; absence at dispatch
@@ -61,6 +50,7 @@ def new_event(
     created_at: str | None = None,
     instance_id: str | None = None,
     meta: Dict[str, Any] | None = None,
+    event_provenance: EventProvenance | None = None,
 ) -> Event:
     data = dict(payload or {})
     event_kwargs: Dict[str, Any] = dict(
@@ -75,6 +65,8 @@ def new_event(
     )
     if instance_id is not None:
         event_kwargs["instance_id"] = instance_id
+    elif event_provenance is not None:
+        event_kwargs["instance_id"] = event_provenance.instance_id
     return Event(**event_kwargs)
 
 

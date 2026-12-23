@@ -71,6 +71,7 @@ from typing import Any, Callable, Iterator
 
 from app.db.dsn import resolve_dsn
 from app.events.models import new_event
+from app.events.provenance import EventProvenance
 from app.events.types import (
     ACQUISITION_COMPLETED,
     ACQUISITION_FAILED,
@@ -92,6 +93,12 @@ YOUTUBE_SOURCE_DISCOVERED_TOPIC = YOUTUBE_SOURCE_DISCOVERED
 
 # Envelope attribution per SOURCE_SYNC_CONTRACT.md :: Event topics.
 EVENT_SOURCE = "knowledge_acquisition.source_sync"
+
+
+def _configured_event_provenance() -> EventProvenance | None:
+    from app.settings.runtime import get_settings_bundle
+
+    return EventProvenance.from_bundle_getter(get_settings_bundle)
 
 VALID_STATUSES: frozenset[str] = frozenset({"pending", "in_progress", "completed", "dead_lettered"})
 TERMINAL_STATUSES: frozenset[str] = frozenset({"completed", "dead_lettered"})
@@ -1550,7 +1557,13 @@ class AcquisitionRequests:
     def _emit(
         self, topic: str, payload: dict[str, Any], *, key: str, trace_id: str | None, conn: Any
     ) -> None:
-        event = new_event(event_type=topic, payload=payload, trace_id=trace_id, source=EVENT_SOURCE)
+        event = new_event(
+            event_type=topic,
+            payload=payload,
+            trace_id=trace_id,
+            source=EVENT_SOURCE,
+            event_provenance=_configured_event_provenance(),
+        )
         write_outbox_event(
             event,
             conn=conn,

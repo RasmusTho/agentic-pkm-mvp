@@ -5,7 +5,8 @@ from typing import Any, Dict, Optional
 from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field
-from app.settings.runtime import get_settings_bundle
+
+from app.events.provenance import EventProvenance
 
 
 def _now_iso() -> str:
@@ -16,27 +17,16 @@ def _default_meta() -> Dict[str, Any]:
     return {"version": "1.0"}
 
 
-def _instance_provenance() -> Dict[str, str] | None:
-    try:
-        bundle = get_settings_bundle()
-        instance = getattr(bundle, "instance", None)
-        if instance is None:
-            return None
-        return {
-            "instance_id": str(getattr(instance, "id", "home")),
-            "instance_role": str(getattr(instance, "role", "master")),
-            "environment": str(getattr(instance, "environment", "prod")),
-        }
-    except Exception:
-        return None
-
-
-def _build_meta(meta: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+def _build_meta(
+    meta: Optional[Dict[str, Any]],
+    event_provenance: EventProvenance | None,
+) -> Dict[str, Any]:
     resolved = dict(meta or _default_meta())
     resolved.setdefault("version", "1.0")
-    instance = _instance_provenance()
-    if instance is not None:
-        resolved["instance_provenance"] = instance
+    if event_provenance is not None:
+        instance_meta = event_provenance.as_metadata()
+        if instance_meta is not None:
+            resolved.setdefault("instance_provenance", instance_meta)
     return resolved
 
 
@@ -87,6 +77,7 @@ def make_outbox_event(
     trace_id: Optional[str] = None,
     timestamp: Optional[str] = None,
     meta: Optional[Dict[str, Any]] = None,
+    event_provenance: EventProvenance | None = None,
 ) -> OutboxEvent:
     resolved_payload = payload or {}
     resolved_context = _normalize_context_dimensions(context_dimensions)
@@ -99,7 +90,7 @@ def make_outbox_event(
         timestamp=timestamp or _now_iso(),
         payload=resolved_payload,
         context_dimensions=resolved_context,
-        meta=_build_meta(meta),
+        meta=_build_meta(meta, event_provenance),
     )
 
 

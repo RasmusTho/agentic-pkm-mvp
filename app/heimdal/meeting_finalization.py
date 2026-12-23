@@ -61,6 +61,7 @@ from typing import Any, Dict, Iterator, List, Optional
 import yaml
 
 from app.events.schema import make_outbox_event
+from app.events.provenance import EventProvenance
 from app.events.types import HEIMDAL_MEETING_FINALIZED
 from app.heimdal import meeting_blocks, meeting_ledger, meeting_projection
 from app.heimdal._backend import resolve_heimdal_backend
@@ -74,6 +75,12 @@ from app.vault.path_overlap import assert_targets_do_not_overlap_capture_note
 from app.vault.paths import get_vault_sources_dir_rel
 
 logger = logging.getLogger(__name__)
+
+
+def _configured_event_provenance() -> EventProvenance | None:
+    from app.settings.runtime import get_settings_bundle
+
+    return EventProvenance.from_bundle_getter(get_settings_bundle)
 
 _RECEIPT_TABLE = "heimdal_meeting_finalization_receipt"
 _MIGRATION_HINT = (
@@ -664,6 +671,7 @@ def _emit_finalized_event(
         source=_EVENT_SOURCE,
         payload=payload,
         trace_id=trace_id,
+        event_provenance=_configured_event_provenance(),
     )
     emitted = False
     if connection is None:

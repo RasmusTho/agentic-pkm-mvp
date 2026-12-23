@@ -50,6 +50,7 @@ import re
 from dataclasses import dataclass
 from typing import Any, Iterable, Mapping, Sequence
 
+from app.events.provenance import EventProvenance
 from app.governance.binding_authority import (
     DENY_BINDING_UNKNOWN,
     BindingAuthorizationRequest,
@@ -68,6 +69,12 @@ from app.vault.active_context_v1 import DimensionFilter, PrincipalContext
 #: reserved that slot as opaque mechanical state; MVR-04 promotes it to a validated
 #: first-class shape with its own producer, exactly as MVR-02 promoted the default.
 DIMENSION_SCHEMA = "agentic-pkm.instance-vault-dimensions.v1"
+
+
+def _configured_event_provenance() -> EventProvenance | None:
+    from app.settings.runtime import get_settings_bundle
+
+    return EventProvenance.from_bundle_getter(get_settings_bundle)
 
 #: Bounded so a dimension id can never look like a path, a host name, or a secret, and can
 #: be echoed into an error or receipt without redaction.
@@ -822,6 +829,7 @@ def emit_dimension_mutation_event(receipt: DimensionReceipt) -> str:
         event_type=INSTANCE_VAULT_DIMENSION_CHANGED,
         payload=payload,
         source="instance.vault_dimensions",
+        event_provenance=_configured_event_provenance(),
     )
     return write_outbox_event(
         event,

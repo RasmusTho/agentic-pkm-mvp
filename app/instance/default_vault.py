@@ -31,6 +31,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping
 
+from app.events.provenance import EventProvenance
 from app.events.types import INSTANCE_DEFAULT_VAULT_CHANGED
 from app.instance.filesystem_identity import (
     FilesystemIdentityError,
@@ -58,6 +59,12 @@ SELECTION_NO_VAULT = "no_vault"
 
 DEFAULT_VAULT_MUTATION_EVENT_VERSION = 1
 _DEFAULT_MUTATION_FINGERPRINT = "instance-default-vault-changed-v1"
+
+
+def _configured_event_provenance() -> EventProvenance | None:
+    from app.settings.runtime import get_settings_bundle
+
+    return EventProvenance.from_bundle_getter(get_settings_bundle)
 
 
 class VaultSelectionError(RegistryError):
@@ -240,6 +247,7 @@ def _emit_default_mutation_event(receipt: DefaultVaultReceipt) -> str:
         event_type=INSTANCE_DEFAULT_VAULT_CHANGED,
         payload=payload,
         source="instance.default_vault",
+        event_provenance=_configured_event_provenance(),
     )
     # Durability classification (#4214 D5): `required_db=False` is deliberate.
     # The durable registry revision written just above is the authority — the

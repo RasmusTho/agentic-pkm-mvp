@@ -18,8 +18,18 @@ from app.outbox.durable import (
     write_outbox_event,
 )
 from app.outbox.diagnostics import append_jsonl_record
+from app.events.provenance import EventProvenance
 
 logger = logging.getLogger(__name__)
+
+
+def _configured_event_provenance() -> EventProvenance | None:
+    try:
+        from app.settings.runtime import get_settings_bundle
+
+        return EventProvenance.from_instance(get_settings_bundle().instance)
+    except Exception:
+        return None
 
 # In-process dedup for the JSONL audit/notification sink (#2881). Unlike
 # `write_outbox_event`'s DB-backed dedup (KERNEL-02, `id` primary key + ON
@@ -96,7 +106,9 @@ def _append_record_best_effort(record: Dict[str, Any], *, event_name: str) -> No
         logger.warning("outbox audit append failed event=%s path=%s", event_name, INDEX_OUTBOX_PATH, exc_info=True)
 
 
-def emit_index_embedding_requested(event: Dict[str, Any]) -> None:
+def emit_index_embedding_requested(
+    event: Dict[str, Any], *, event_provenance: EventProvenance | None = None
+) -> None:
     if "object_id" not in event:
         raise ValueError("index.embedding.requested missing field: object_id")
 
@@ -111,6 +123,7 @@ def emit_index_embedding_requested(event: Dict[str, Any]) -> None:
         trace_id=str(trace_val) if trace_val else None,
         payload={"object_id": payload["object_id"]},
         meta={k: v for k, v in payload.items() if k not in {"object_id", "trace_id", "source"}},
+        event_provenance=event_provenance or _configured_event_provenance(),
     )
 
     record: Dict[str, Any] = dict(envelope.model_dump())
@@ -148,6 +161,7 @@ def emit_index_embedding_created(
     model: str | None = None,
     dim: int | None = None,
     meta: Dict[str, Any] | None = None,
+    event_provenance: EventProvenance | None = None,
 ) -> None:
     envelope = make_outbox_event(
         INDEX_EMBEDDING_CREATED,
@@ -155,6 +169,7 @@ def emit_index_embedding_created(
         trace_id=trace_id,
         payload={"object_id": str(object_id)},
         meta=meta or {},
+        event_provenance=event_provenance or _configured_event_provenance(),
     )
 
     metrics = {"vectors": 1, "dim": dim or get_embed_dim(), "view": DEFAULT_EMBEDDING_VIEW}
@@ -174,6 +189,7 @@ def emit_index_object_embedded(
     dim: int | None = None,
     view: str = DEFAULT_EMBEDDING_VIEW,
     meta: Dict[str, Any] | None = None,
+    event_provenance: EventProvenance | None = None,
 ) -> None:
     envelope = make_outbox_event(
         INDEX_OBJECT_EMBEDDED,
@@ -181,6 +197,7 @@ def emit_index_object_embedded(
         trace_id=trace_id,
         payload={"object_id": _coerce_uuid(object_id)},
         meta=meta or {},
+        event_provenance=event_provenance or _configured_event_provenance(),
     )
 
     metrics = {"vectors": 1, "dim": dim or get_embed_dim(), "view": view}
@@ -207,6 +224,7 @@ def emit_index_embedding_failed(
     expected_dim: int | None = None,
     actual_dim: int | None = None,
     error: str | None = None,
+    event_provenance: EventProvenance | None = None,
 ) -> None:
     meta: Dict[str, Any] = {k: v for k, v in {
         "provider": provider,
@@ -223,6 +241,7 @@ def emit_index_embedding_failed(
         trace_id=trace_id,
         payload={"object_id": _coerce_uuid(object_id)},
         meta=meta,
+        event_provenance=event_provenance or _configured_event_provenance(),
     )
 
     record = _build_index_record(
