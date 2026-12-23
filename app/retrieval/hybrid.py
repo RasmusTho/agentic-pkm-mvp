@@ -304,6 +304,19 @@ def _generation_check_min_interval() -> float:
     return _DEFAULT_GENERATION_MIN_CHECK_INTERVAL_S
 
 
+def _durable_rebuild_generation(index: Any) -> str:
+    """Return the opaque token for the exact row scope used by cache rebuilds.
+
+    Multi-binding stores may provide a token for the all-binding row set used
+    by ``rebuild_from_durable_index``. Stores without that optional capability
+    retain the single-store ``generation()`` contract.
+    """
+    generation_for_bindings = getattr(index, "generation_for_bindings", None)
+    if callable(generation_for_bindings):
+        return generation_for_bindings(None)
+    return index.generation()
+
+
 def _revalidate_cache_generation() -> None:
     """Serving-path freshness check (G1res-1, #2981).
 
@@ -324,12 +337,16 @@ def _revalidate_cache_generation() -> None:
         and (now - _LAST_GENERATION_CHECK_MONOTONIC) < _generation_check_min_interval()
     ):
         return
-    _LAST_GENERATION_CHECK_MONOTONIC = now
-
     from app.stores import get_vector_index
 
-    if get_vector_index().generation() != _REBUILD_GENERATION:
+    # Read the same all-binding token as the rebuild. Leave the check due if
+    # generation lookup fails: unavailable state must remain a visible error,
+    # not briefly permit serving a stale cache as though it were empty.
+    generation = _durable_rebuild_generation(get_vector_index())
+    if generation != _REBUILD_GENERATION:
         rebuild_from_durable_index(force=True)
+        return
+    _LAST_GENERATION_CHECK_MONOTONIC = now
 
 
 def _row_text(payload: dict[str, Any]) -> str | None:
@@ -377,12 +394,7 @@ def rebuild_from_durable_index(*, force: bool = False) -> int:
     # Capture the generation BEFORE reading rows: a write racing the rebuild
     # then triggers the next generation check instead of being missed.
     all_rows_for_bindings = getattr(index, "all_rows_for_bindings", None)
-    generation_for_bindings = getattr(index, "generation_for_bindings", None)
-    generation = (
-        generation_for_bindings(None)
-        if callable(generation_for_bindings)
-        else index.generation()
-    )
+    generation = _durable_rebuild_generation(index)
     active_identity = get_embedding_identity()
 
     docs: list[dict] = []
