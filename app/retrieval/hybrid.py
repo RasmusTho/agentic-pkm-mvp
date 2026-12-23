@@ -5,7 +5,9 @@ import math
 import os
 import time
 from dataclasses import dataclass
-from typing import Any, Iterable, Iterator, List, Optional
+from functools import wraps
+from threading import RLock
+from typing import Any, Callable, Iterable, Iterator, List, Optional, ParamSpec, TypeVar
 
 import numpy as np
 from rank_bm25 import BM25Okapi
@@ -22,6 +24,21 @@ from app.retrieval.tuning import get_retrieval_tuning
 from app.settings.models import RetrievalTuning
 
 _logger = logging.getLogger(__name__)
+
+_CACHE_REBUILD_LOCK = RLock()
+_P = ParamSpec("_P")
+_R = TypeVar("_R")
+
+
+def _serialize_cache_access(function: Callable[_P, _R]) -> Callable[_P, _R]:
+    """Keep a rebuild's document snapshot and generation visible as one cache state."""
+
+    @wraps(function)
+    def wrapped(*args: _P.args, **kwargs: _P.kwargs) -> _R:
+        with _CACHE_REBUILD_LOCK:
+            return function(*args, **kwargs)
+
+    return wrapped
 
 # Conservative -> permissive ordering of evidence roles (semantic-dimensions.md). Mirrors
 # mimer_runtime/retrieval.py::_EVIDENCE_ORDER — the reference for the invariant SHAPE. The
@@ -304,6 +321,20 @@ def _generation_check_min_interval() -> float:
     return _DEFAULT_GENERATION_MIN_CHECK_INTERVAL_S
 
 
+def _durable_rebuild_generation(index: Any) -> str:
+    """Return the opaque token for the exact row scope used by cache rebuilds.
+
+    Multi-binding stores may provide a token for the all-binding row set used
+    by ``rebuild_from_durable_index``. Stores without that optional capability
+    retain the single-store ``generation()`` contract.
+    """
+    generation_for_bindings = getattr(index, "generation_for_bindings", None)
+    if callable(generation_for_bindings):
+        return generation_for_bindings(None)
+    return index.generation()
+
+
+@_serialize_cache_access
 def _revalidate_cache_generation() -> None:
     """Serving-path freshness check (G1res-1, #2981).
 
@@ -324,12 +355,16 @@ def _revalidate_cache_generation() -> None:
         and (now - _LAST_GENERATION_CHECK_MONOTONIC) < _generation_check_min_interval()
     ):
         return
-    _LAST_GENERATION_CHECK_MONOTONIC = now
-
     from app.stores import get_vector_index
 
-    if get_vector_index().generation() != _REBUILD_GENERATION:
+    # Read the same all-binding token as the rebuild. Leave the check due if
+    # generation lookup fails: unavailable state must remain a visible error,
+    # not briefly permit serving a stale cache as though it were empty.
+    generation = _durable_rebuild_generation(get_vector_index())
+    if generation != _REBUILD_GENERATION:
         rebuild_from_durable_index(force=True)
+        return
+    _LAST_GENERATION_CHECK_MONOTONIC = now
 
 
 def _row_text(payload: dict[str, Any]) -> str | None:
@@ -337,6 +372,7 @@ def _row_text(payload: dict[str, Any]) -> str | None:
     return str(text) if text else None
 
 
+@_serialize_cache_access
 def rebuild_from_durable_index(*, force: bool = False) -> int:
     """Load every row from the durable ``store_vector_index`` into the in-process cache.
 
@@ -377,12 +413,7 @@ def rebuild_from_durable_index(*, force: bool = False) -> int:
     # Capture the generation BEFORE reading rows: a write racing the rebuild
     # then triggers the next generation check instead of being missed.
     all_rows_for_bindings = getattr(index, "all_rows_for_bindings", None)
-    generation_for_bindings = getattr(index, "generation_for_bindings", None)
-    generation = (
-        generation_for_bindings(None)
-        if callable(generation_for_bindings)
-        else index.generation()
-    )
+    generation = _durable_rebuild_generation(index)
     active_identity = get_embedding_identity()
 
     docs: list[dict] = []
@@ -466,9 +497,10 @@ def reset_durable_rebuild_state() -> None:
     discarding the durable index.
     """
     global _REBUILT_FROM_DURABLE_INDEX, _REBUILD_GENERATION, _LAST_GENERATION_CHECK_MONOTONIC
-    _REBUILT_FROM_DURABLE_INDEX = False
-    _REBUILD_GENERATION = None
-    _LAST_GENERATION_CHECK_MONOTONIC = None
+    with _CACHE_REBUILD_LOCK:
+        _REBUILT_FROM_DURABLE_INDEX = False
+        _REBUILD_GENERATION = None
+        _LAST_GENERATION_CHECK_MONOTONIC = None
 
 
 def _resolve_domain_scope() -> str | None:
@@ -823,10 +855,11 @@ def scoped_artifact_lookup(
     """
     if not isinstance(scope, str) or not scope:
         raise ValueError("bound artifact retrieval requires an explicit scope")
-    if not _REBUILT_FROM_DURABLE_INDEX and not _STORE.all():
-        rebuild_from_durable_index()
-    _revalidate_cache_generation()
-    docs = _STORE.all()
+    with _CACHE_REBUILD_LOCK:
+        if not _REBUILT_FROM_DURABLE_INDEX and not _STORE.all():
+            rebuild_from_durable_index()
+        _revalidate_cache_generation()
+        docs = _STORE.all()
     eligible, excluded = _partition_by_scope(docs, scope, allowed_binding_ids)
     wanted = set(artifact_ids)
     results = []
@@ -918,6 +951,7 @@ def scoped_artifact_lookup(
     )
 
 
+@_serialize_cache_access
 def scoped_hybrid_search(
     query: str,
     *,

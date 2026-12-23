@@ -128,6 +128,7 @@ NIGHTLY_SELECTORS = (
     'tests/stores/test_pg_vector_index.py',
     'tests/stores/test_store_contract_pg.py',
     'tests/stores/test_vector_generation_identity.py',
+    'tests/retrieval/test_pg_generation_contract.py',
     'tests/services/test_audit_writer.py',
     'tests/migrations/test_outbox_schema_parity.py',
     'tests/migrations/test_multi_vault_outbox_upgrade.py',
