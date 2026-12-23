@@ -5,7 +5,7 @@ import re
 import uuid as _uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Mapping
+from typing import Any, Dict, Iterable, Mapping
 
 from app.components.embeddings import EmbeddingClientProtocol
 from app.components.llm.fabric import get_product_embedding_client
@@ -526,3 +526,15 @@ def handle_ingest_object_created(
                 actual_dim=actual_dim,
                 error=str(exc),
             )
+
+
+def count_vectors_for_bindings(binding_ids: Iterable[str] | None = None) -> int:
+    """Count durable index rows through the established indexer owner seam.
+
+    Retrieval's readiness contract is read-only and count-only. Keep the
+    operation here, beside the existing durable-index service calls, so new
+    readiness callers do not extend the deprecated ``app.stores`` caller set.
+    The binding scope is passed through unchanged to the index owner.
+    """
+
+    return get_vector_index().count_vectors_for_bindings(binding_ids)
