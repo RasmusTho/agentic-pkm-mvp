@@ -94,13 +94,13 @@ def test_package_cycle_report_contract(tmp_path: Path) -> None:
 def test_package_cycle_report_failure_boundary(tmp_path: Path) -> None:
     """New protected edges fail, while injected implementations keep one consumer."""
     protected_root = tmp_path / "protected"
-    protected_registry = _registry(("foundation", "foundation"), ("memory", "memory"))
-    for package in ("foundation", "memory"):
+    protected_registry = _registry(("foundation", "foundation"), ("memory_kv", "memory"))
+    for package in ("foundation", "memory_kv"):
         _write(protected_root, f"app/{package}/__init__.py", "")
-    _write(protected_root, "app/foundation/alpha.py", "import app.memory.beta\n")
-    _write(protected_root, "app/memory/beta.py", "import app.foundation.gamma\n")
-    _write(protected_root, "app/foundation/gamma.py", "import app.memory.delta\n")
-    _write(protected_root, "app/memory/delta.py", "import app.foundation.alpha\n")
+    _write(protected_root, "app/foundation/alpha.py", "import app.memory_kv.beta\n")
+    _write(protected_root, "app/memory_kv/beta.py", "import app.foundation.gamma\n")
+    _write(protected_root, "app/foundation/gamma.py", "import app.memory_kv.delta\n")
+    _write(protected_root, "app/memory_kv/delta.py", "import app.foundation.alpha\n")
 
     before = pr.cycle_report(protected_registry, protected_root)
     before_violations = {
@@ -111,7 +111,7 @@ def test_package_cycle_report_failure_boundary(tmp_path: Path) -> None:
     _write(
         protected_root,
         "app/foundation/alpha.py",
-        "import app.memory.beta\nimport app.memory.delta\n",
+        "import app.memory_kv.beta\nimport app.memory_kv.delta\n",
     )
     after = pr.cycle_report(protected_registry, protected_root)
     after_violations = {
@@ -124,7 +124,7 @@ def test_package_cycle_report_failure_boundary(tmp_path: Path) -> None:
     assert before["module_graph"]["largest_component_size"] == 4
     assert after["module_graph"]["largest_component_size"] == 4
     assert after_violations - before_violations == {
-        ("foundation-leaf", "app.foundation.alpha", "app.memory.delta")
+        ("foundation-leaf", "app.foundation.alpha", "app.memory_kv.delta")
     }
 
     shim_root = tmp_path / "shim"

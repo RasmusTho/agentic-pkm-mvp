@@ -94,4 +94,4 @@ def make_outbox_event(
     )
 
 
-__all__ = ["OutboxEvent", "make_outbox_event"]
+__all__ = ["EventProvenance", "OutboxEvent", "make_outbox_event"]

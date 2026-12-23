@@ -8,7 +8,7 @@ from uuid import UUID
 from app.outbox import diagnostics as _diagnostics
 from app.components.concurrency import EventDedupStore
 from app.embedding_config import get_embed_dim
-from app.events.schema import make_outbox_event
+from app.events.schema import EventProvenance, make_outbox_event
 from app.llm.embeddings import EMBED_MODEL
 from app.outbox.diagnostics import INDEX_OUTBOX_PATH, get_index_outbox_path
 from app.outbox.durable import (
@@ -18,7 +18,6 @@ from app.outbox.durable import (
     write_outbox_event,
 )
 from app.outbox.diagnostics import append_jsonl_record
-from app.events.provenance import EventProvenance
 
 logger = logging.getLogger(__name__)
 
