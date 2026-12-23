@@ -110,7 +110,7 @@ def test_scoped_readiness_hides_foreign_index_total(monkeypatch) -> None:
         def count_vectors_for_bindings(self, binding_ids=None) -> int:
             return 3 if binding_ids is None else 0
 
-    monkeypatch.setattr("app.stores.get_vector_index", lambda: IndexOwner())
+    monkeypatch.setattr("app.services.indexer.get_vector_index", lambda: IndexOwner())
 
     readiness = index_readiness(active_context=_scoped_context())
 
