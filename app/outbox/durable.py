@@ -220,6 +220,12 @@ def _self_owned_database_is_named() -> bool:
     return explicit_runtime_database_url(os.environ) is not None
 
 
+def queue_configured() -> bool:
+    """Whether this process names a durable outbox backend without probing it."""
+
+    return _self_owned_database_is_named() or (os.getenv("STORE_BACKEND") or "").strip().lower() == "pg"
+
+
 def _self_owned_outbox_write_policy(
     *,
     backend: str | None,
@@ -1612,6 +1618,7 @@ __all__ = [
     "serialize_outbox_record",
     "JsonlOutboxEventIdConflictError",
     "JsonlOutboxCorruptionError",
+    "queue_configured",
     "jsonl_outbox_append_lock",
     "read_jsonl_outbox_records",
     "iter_jsonl_outbox_records",

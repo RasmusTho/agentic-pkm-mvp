@@ -65,6 +65,7 @@ from app.instance.background_intent import (
     BackgroundBindingIntent,
     BackgroundSupervisorRecord,
 )
+from app.outbox.claims import QueueAdmissionPort, default_queue_admission
 from app.instance.vault_registry import RegistrySnapshot, VaultRegistryStore
 
 if TYPE_CHECKING:
@@ -1510,7 +1511,9 @@ def process_background_supervisor(consumer: str) -> BackgroundLifecycleSuperviso
     return supervisor
 
 
-def aggregate_background_health() -> dict[str, Any] | None:
+def aggregate_background_health(
+    *, queue_admission: QueueAdmissionPort | None = None
+) -> dict[str, Any] | None:
     """MVR-06D ``/api/health`` projection: zero/one/many lifecycles plus queue readiness.
 
     Read-only: a fresh supervisor re-resolves every binding from durable truth (no drain,
@@ -1536,35 +1539,60 @@ def aggregate_background_health() -> dict[str, Any] | None:
     )
     supervisor.start_all()
     health = supervisor.health()
-    from app.workers.many_binding_dispatch import queue_configured, unadmitted_topics
-
     queue: dict[str, Any] = {"backend": "absent"}
     blocked = degraded = False
-    if queue_configured():
-        try:
-            from app.services.outbox import _open_conn
-            from app.services.outbox_claims import (
-                disposition_counts,
-                pending_topic_count,
-                require_claim_schema,
-            )
-
-            conn = _open_conn()
-            try:
-                if supervisor.production_many_binding:
-                    require_claim_schema(conn)
-                    scopes = disposition_counts(conn)
-                    unadmitted = pending_topic_count(conn, unadmitted_topics())
-                else:
-                    scopes, unadmitted = {}, 0
-            finally:
-                conn.close()
-            queue = {"backend": "postgres", "scopes": scopes, "unadmitted_pending": unadmitted}
-            blocked = any(item["reconciliation_required"] for item in scopes.values())
-            degraded = unadmitted > 0 or any(item["quarantined"] for item in scopes.values())
-        except Exception:
-            queue = {"backend": "postgres", "status": "unavailable"}
-            degraded = True
+    port = queue_admission or default_queue_admission()
+    try:
+        queue = port.read_health(production_many_binding=supervisor.production_many_binding)
+        if not isinstance(queue, dict):
+            raise TypeError("queue health provider must return a mapping")
+        if "status" in queue:
+            raise RuntimeError("queue health provider reported unavailable or indeterminate state")
+        backend = queue.get("backend")
+        if backend == "absent":
+            if set(queue) != {"backend"}:
+                raise TypeError("absent queue health must contain only the backend")
+            scopes: dict[str, dict[str, int]] = {}
+            unadmitted_pending = 0
+        elif backend == "postgres":
+            required_fields = {"backend", "scopes", "unadmitted_pending"}
+            if not required_fields.issubset(queue):
+                raise TypeError("configured queue health is missing required fields")
+            raw_scopes = queue["scopes"]
+            if not isinstance(raw_scopes, dict):
+                raise TypeError("queue health scopes must be a mapping")
+            raw_unadmitted_pending = queue["unadmitted_pending"]
+            if (
+                not isinstance(raw_unadmitted_pending, int)
+                or isinstance(raw_unadmitted_pending, bool)
+                or raw_unadmitted_pending < 0
+            ):
+                raise TypeError("queue health unadmitted count must be a non-negative integer")
+            required_counts = {
+                "pending",
+                "claimed",
+                "effect_pending",
+                "reconciliation_required",
+                "quarantined",
+            }
+            for binding_id, raw_counts in raw_scopes.items():
+                if not isinstance(binding_id, str) or not binding_id:
+                    raise TypeError("queue health scope ids must be non-empty strings")
+                if not isinstance(raw_counts, dict) or not required_counts.issubset(raw_counts):
+                    raise TypeError("queue health scope counts are incomplete")
+                for count_name in required_counts:
+                    count = raw_counts[count_name]
+                    if not isinstance(count, int) or isinstance(count, bool) or count < 0:
+                        raise TypeError("queue health scope counts must be non-negative integers")
+            scopes = raw_scopes
+            unadmitted_pending = raw_unadmitted_pending
+        else:
+            raise TypeError("queue health provider returned an unsupported backend")
+        blocked = any(item["reconciliation_required"] for item in scopes.values())
+        degraded = bool(unadmitted_pending) or any(item["quarantined"] for item in scopes.values())
+    except Exception:
+        queue = {"backend": "postgres", "status": "unavailable"}
+        degraded = True
     if blocked:
         readiness = "blocked"
     elif degraded or health["status"] == "degraded":

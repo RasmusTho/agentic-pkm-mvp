@@ -1265,6 +1265,7 @@ SUBSYSTEMS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
             "tests/services/test_outbox_idempotency.py",
             "tests/services/test_outbox_conn_binding.py",
             "tests/events",
+            "tests/architecture/test_queue_admission.py",
             "tests/services/test_outbox_envelope_preflight.py",
             "tests/services/test_companion_note.py",
             "tests/services/test_companion_note_write_guard.py",
@@ -1536,6 +1537,9 @@ EXACT_SUBSYSTEM_FILES: dict[str, frozenset[str]] = {
     "outbox_worker": frozenset(
         {
             "app/services/companion_note.py",
+            # The dependency-free topic contract is shared by queue admission
+            # and worker execution; route only this exact leaf to both proofs.
+            "app/outbox/dispatch_topics.py",
             # The upgrade preflight protects worker activation; own only its
             # exact regression module, not unrelated service-test siblings.
             "tests/services/test_outbox_envelope_preflight.py",

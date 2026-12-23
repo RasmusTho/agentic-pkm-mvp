@@ -23,6 +23,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from typing import Any
 
+from app.outbox.claims import QueueAdmissionPort, default_queue_admission
 from app.instance.vault_registry import (
     CapabilityNotReadyError,
     RegistryError,
@@ -52,6 +53,7 @@ def validate_mvr05_classification(
     snapshot: RegistrySnapshot,
     *,
     conn_factory: Callable[[], Any] | None = None,
+    queue_admission: QueueAdmissionPort | None = None,
 ) -> dict[str, object]:
     """Validate MVR-05's classification receipt; return the bounded census (counts only)."""
 
@@ -62,16 +64,14 @@ def validate_mvr05_classification(
         raise CapabilityNotReadyError(
             "capability_not_ready: MVR-06D requires the completed MVR-06B supervisor handoff"
         )
-    from app.workers.many_binding_dispatch import queue_configured
-
-    if not queue_configured():
+    queue = queue_admission or default_queue_admission()
+    if not queue.configured():
         return {"mvr05_receipt": "valid", "outbox": "absent"}
-    from app.services.outbox import _open_conn
-    from app.services.outbox_claims import classify_for_activation
+    from app.outbox.durable import _open_conn
 
     conn = (conn_factory or _open_conn)()
     try:
-        census = classify_for_activation(conn)
+        census = queue.activation_census(conn)
     finally:
         try:
             conn.close()
@@ -104,6 +104,7 @@ def activate_many_binding_dispatch(
     registry: VaultRegistryStore,
     *,
     conn_factory: Callable[[], Any] | None = None,
+    queue_admission: QueueAdmissionPort | None = None,
     _capability: Any = None,
 ) -> dict[str, object]:
     """Validate, then commit the MVR-06D floor in one generation. Idempotent.
@@ -120,7 +121,9 @@ def activate_many_binding_dispatch(
             "registry_revision": snapshot.revision,
             "classification": dict(floors["mvr06dFloorCutover"]["classification"]),
         }
-    classification = validate_mvr05_classification(snapshot, conn_factory=conn_factory)
+    classification = validate_mvr05_classification(
+        snapshot, conn_factory=conn_factory, queue_admission=queue_admission
+    )
     committed = registry.advance_mvr06d_runtime_floor(
         classification=classification, _capability=_capability
     )

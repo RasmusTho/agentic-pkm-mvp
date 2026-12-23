@@ -2217,6 +2217,7 @@ def _drain(dispatcher, ticks: int = 4) -> None:
 @pytest.mark.pg
 def test_pending_rows_quarantine_across_removal_and_rebind(_pg_many, tmp_path, monkeypatch) -> None:
     from app.workers import many_binding_dispatch as dispatch
+    from app.outbox import claims as queue_admin
     from tests._mvr06c_relocation_harness import copy_vault
     from tests._mvr06d_many_binding_harness import emit_stage, ready_signals, supervisor_for
 
@@ -2231,15 +2232,28 @@ def test_pending_rows_quarantine_across_removal_and_rebind(_pg_many, tmp_path, m
     assert held["quarantined"] and not held["delivered"]
     assert held["reason"] == "lifecycle_not_enrolled" and held["binding"] == a.vault_binding_id
     assert ready_signals(dsn, "after-lifecycle-removal") == []
-    assert {item["id"] for item in dispatch.list_quarantined()} >= {removed_row}
+    queue_admin_supervisor = supervisor_for(runtime, "queue-admin")
+    assert {item["id"] for item in queue_admin.list_quarantined()} >= {removed_row}
 
     # -- governed reissue can never retarget, and needs the same re-authorized binding ----
-    with pytest.raises(dispatch.QueuedWorkAdminError, match="original binding"):
-        dispatch.reissue_quarantined_row(removed_row, vault_binding_id=b.vault_binding_id)
-    with pytest.raises(dispatch.QueuedWorkAdminError, match="not running"):
-        dispatch.reissue_quarantined_row(removed_row, vault_binding_id=a.vault_binding_id)
+    with pytest.raises(queue_admin.QueuedWorkAdminError, match="original binding"):
+        queue_admin.reissue_quarantined_row(
+            removed_row,
+            vault_binding_id=b.vault_binding_id,
+            supervisor=queue_admin_supervisor,
+        )
+    with pytest.raises(queue_admin.QueuedWorkAdminError, match="not running"):
+        queue_admin.reissue_quarantined_row(
+            removed_row,
+            vault_binding_id=a.vault_binding_id,
+            supervisor=queue_admin_supervisor,
+        )
     admin(runtime).add(a.vault_binding_id)
-    reissued = dispatch.reissue_quarantined_row(removed_row, vault_binding_id=a.vault_binding_id)
+    reissued = queue_admin.reissue_quarantined_row(
+        removed_row,
+        vault_binding_id=a.vault_binding_id,
+        supervisor=queue_admin_supervisor,
+    )
     assert reissued["state"] == "reissued"
     _drain(worker)
     settled = _queue_row(dsn, removed_row)
