@@ -166,6 +166,7 @@ def test_scoped_daemon_updates_heartbeat(tmp_path: Path, monkeypatch: pytest.Mon
 
     times = iter([100.0, 101.0])
     heartbeat_calls: list[float | None] = []
+    forwarded_callbacks: list[tuple[object, object]] = []
 
     monkeypatch.setattr(registry.time, "time", lambda: next(times))
     monkeypatch.setattr(registry.time, "sleep", lambda _: None)
@@ -190,7 +191,10 @@ def test_scoped_daemon_updates_heartbeat(tmp_path: Path, monkeypatch: pytest.Mon
         settings_source_reload_results: dict[str, object] | None = None,
         retain_unemitted_observations: bool = False,
         observation_only: bool = False,
+        legacy_screen_retention_reader=None,
+        screen_control_grant_revoker=None,
     ) -> dict[str, object]:
+        forwarded_callbacks.append((legacy_screen_retention_reader, screen_control_grant_revoker))
         del (
             cfg_arg,
             spec_arg,
@@ -199,6 +203,8 @@ def test_scoped_daemon_updates_heartbeat(tmp_path: Path, monkeypatch: pytest.Mon
             handled_settings_sources,
             settings_source_reload_results,
             retain_unemitted_observations,
+            legacy_screen_retention_reader,
+            screen_control_grant_revoker,
         )
         assert allow_source_writeback is True
         assert observation_only is False
@@ -209,9 +215,22 @@ def test_scoped_daemon_updates_heartbeat(tmp_path: Path, monkeypatch: pytest.Mon
     monkeypatch.setattr(registry, "write_registry_heartbeat", capture_write_registry_heartbeat)
     monkeypatch.setattr(registry, "_run_spec_tick", fake_run_spec_tick)
 
-    registry.run_registry_forever(cfg.config_path, max_ticks=2)
+    def legacy_reader(_context):
+        return False, None
+
+    def grant_revoker(**_kwargs):
+        return None
+
+    registry.run_registry_forever(
+        cfg.config_path,
+        max_ticks=2,
+        legacy_screen_retention_reader=legacy_reader,
+        screen_control_grant_revoker=grant_revoker,
+    )
 
     assert heartbeat_calls == [100.0, 101.0]
+    assert len(forwarded_callbacks) == 2
+    assert all(reader is legacy_reader and revoker is grant_revoker for reader, revoker in forwarded_callbacks)
     heartbeat = json.loads(cfg.heartbeat_path.read_text(encoding="utf-8"))
     assert heartbeat["ts"] == 101.0
     assert heartbeat["status"] == "healthy-idle"
