@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import re
 import uuid as _uuid
+from collections.abc import Iterable
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Mapping
@@ -65,6 +66,18 @@ def purge_object_vectors(object_id: _uuid.UUID) -> int:
             object_id,
         )
         return 0
+
+
+def count_vectors_for_bindings(binding_ids: Iterable[str] | None = None) -> int:
+    """Count durable index rows through the established indexer owner seam.
+
+    Retrieval's readiness contract is read-only and count-only. Keep the
+    operation here, beside the existing durable-index service calls, so new
+    readiness callers do not extend the deprecated ``app.stores`` caller set.
+    The binding scope is passed through unchanged to the index owner.
+    """
+
+    return get_vector_index().count_vectors_for_bindings(binding_ids)
 
 
 def _is_valid_uuid(value: str | None) -> bool:
