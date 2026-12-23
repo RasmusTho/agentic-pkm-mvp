@@ -414,6 +414,11 @@ and exact-context GOV token under the shared binding effect lease. Other vault-b
 presented through a scoped carrier remain sealed with `capability_not_ready`; MVR-06 owns retirement
 of the remaining single-watcher and global-resolution adapters.
 
+The protected `settings_rebind.v1` transaction shares its durable receipt contract through
+`app.instance.rebind_contract`: instance activation consumes the contract directly, and the registry
+watcher remains the receipt producer. This boundary extraction preserves the existing receipt bytes
+and lifecycle authority.
+
 ### Architecture Statement: Bounded Agents on Shared Foundations
 - The architecture is expected to include multiple bounded agents with narrow responsibilities rather than one central general agent.
 - Shared scaffolding such as `AgentState`, LangGraph control patterns, common prompts, policies, and capabilities should provide the reusable foundation for those agents.

@@ -1284,12 +1284,6 @@
     },
     {
       "rule": "memory-forward-only",
-      "importer": "app.instance.settings_rebind",
-      "imported": "app.watcher.settings_rebind",
-      "tracking": "#6846"
-    },
-    {
-      "rule": "memory-forward-only",
       "importer": "app.instance.vault_dimensions",
       "imported": "app.services.outbox",
       "tracking": "#6846"

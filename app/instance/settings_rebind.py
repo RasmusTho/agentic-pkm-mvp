@@ -17,6 +17,10 @@ from app.instance._storage_boundary import (
     RegistryError,
     _StorageMutationCapability,
 )
+from app.instance.rebind_contract import (
+    load_settings_rebind_watcher_receipt,
+    settings_rebind_watcher_receipt_path,
+)
 
 if TYPE_CHECKING:
     from app.instance.background_intent import BackgroundBindingIntent
@@ -1074,11 +1078,6 @@ class SettingsRebindActivation:
     ) -> None:
         if self._watcher_state_dir is None:
             raise RegistryError("enabled settings rebind watcher has no state directory")
-        from app.watcher.settings_rebind import (
-            load_settings_rebind_watcher_receipt,
-            settings_rebind_watcher_receipt_path,
-        )
-
         receipt_path = settings_rebind_watcher_receipt_path(
             self._watcher_state_dir,
             record.desired_revision,
