@@ -55,6 +55,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from app.events.schema import make_outbox_event
+from app.events.provenance import EventProvenance
 from app.instance.binding_ids import OUTBOX_GLOBAL_BINDING_ID
 from app.events.types import HEIMDAL_CAPTURE_MEDIA_ADMITTED
 from app.heimdal import (
@@ -78,6 +79,12 @@ from app.outbox.events import INDEX_OUTBOX_PATH
 from app.services import outbox as outbox_service
 
 logger = logging.getLogger(__name__)
+
+
+def _configured_event_provenance() -> EventProvenance | None:
+    from app.settings.runtime import get_settings_bundle
+
+    return EventProvenance.from_bundle_getter(get_settings_bundle)
 
 MEDIA_ADMITTED_EVENT = HEIMDAL_CAPTURE_MEDIA_ADMITTED
 _EVENT_SOURCE = "heimdal.capture.media"
@@ -325,6 +332,7 @@ def _emit_admission_event(
         source=_EVENT_SOURCE,
         payload=payload,
         trace_id=trace_id,
+        event_provenance=_configured_event_provenance(),
     )
     emitted = False
     if conn is None:

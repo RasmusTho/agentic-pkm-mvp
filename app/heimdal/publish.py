@@ -49,6 +49,7 @@ import json
 from dataclasses import dataclass
 from typing import Any, Dict, List, Mapping, Optional, Sequence
 
+from app.events.provenance import EventProvenance
 from app.events.schema import make_outbox_event
 from app.events.topic_schema_registry import validate_topic_payload
 from app.services.outbox import derive_idempotency_key, payload_fingerprint
@@ -57,6 +58,12 @@ from .cursor_store import advance_cursor, get_cursor
 from .observation_log import ObservationRow, append_observation, read_observations_from
 
 _TOPIC_FAMILY_PREFIX = "heimdal.observation."
+
+
+def _configured_event_provenance() -> EventProvenance | None:
+    from app.settings.runtime import get_settings_bundle
+
+    return EventProvenance.from_bundle_getter(get_settings_bundle)
 
 
 def _validate_topic(topic: str) -> None:
@@ -157,6 +164,7 @@ def publish_observation(
         trace_id=trace_id,
         payload=dict(payload),
         meta=dict(meta or {}),
+        event_provenance=_configured_event_provenance(),
     )
     return append_observation(envelope, idempotency_key=idempotency_key)
 

@@ -71,6 +71,7 @@ from app.api.compatibility_mutation import (
 )
 from app.api.routes.vault_resolution import compatibility_vault_root_or_selection_required
 from app.events.models import new_trace_id
+from app.events.provenance import EventProvenance
 from app.events.schema import make_outbox_event
 from app.governance.governed_write import (
     AuthorityReceipt,
@@ -87,10 +88,18 @@ from app.services.outbox import (
     derive_idempotency_key,
     write_outbox_event,
 )
+
+
 from app.vault import path_overlap
 from app.vault.paths import get_vault_capture_note_rel, get_vault_sources_dir_rel
 from app.write_guard import DEFAULT_WRITE_GUARD, WritesBlockedError
 from app.standing_questions.registration import RegistrationProposalResult, propose_question_registration
+
+
+def _configured_event_provenance() -> EventProvenance | None:
+    from app.settings.runtime import get_settings_bundle
+
+    return EventProvenance.from_bundle_getter(get_settings_bundle)
 
 logger = logging.getLogger(__name__)
 # MVR-05B3: every capture mutation carries the pre-05C seal. The legacy route's
@@ -281,6 +290,7 @@ def _emit_capture_event(payload: dict[str, Any], trace_id: str) -> list[str]:
         source=_EVENT_SOURCE,
         payload=payload,
         trace_id=trace_id,
+        event_provenance=_configured_event_provenance(),
     )
     emitted = False
     try:

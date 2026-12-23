@@ -46,6 +46,7 @@ from app.api.request_active_context import (
     scoped_route_read,
 )
 from app.api.routes.heimdal_capture import _assert_lan_posture, _trace_id
+from app.events.provenance import EventProvenance
 from app.events.schema import make_outbox_event
 from app.events.types import HEIMDAL_MEETING_USER_NOTE_WRITTEN
 from app.outbox.events import INDEX_OUTBOX_PATH
@@ -59,6 +60,12 @@ from app.heimdal.meeting_ledger import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _configured_event_provenance() -> EventProvenance | None:
+    from app.settings.runtime import get_settings_bundle
+
+    return EventProvenance.from_bundle_getter(get_settings_bundle)
 
 # MVR-05B3: meeting writes carry the pre-05C mutation seal. The session, segment
 # and projection reads stay on the explicitly-global meeting ledger (MVR-05B4c6);
@@ -473,6 +480,7 @@ def _emit_user_note_event(payload: Dict[str, Any], *, trace_id: str) -> bool:
         source="heimdal.meeting.blocks",
         payload=payload,
         trace_id=trace_id,
+        event_provenance=_configured_event_provenance(),
     )
     emitted = False
     try:

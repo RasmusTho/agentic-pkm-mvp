@@ -8,10 +8,20 @@ from app.events.types import PLANNER_PLAN_CREATED
 from app.planner.schema import Plan, PlanMetadata, PlanStep, PlanTrigger, new_plan_id
 from app.stores.plan_store import get_plan_store
 from app.events.models import new_event
+from app.events.provenance import EventProvenance
 
 
 _PANEL_AGENT_ID = "panel_agent.v5"
 _PANEL_PLAN_CONTRACT_VERSION = "panel.ordered.v1"
+
+
+def _configured_event_provenance() -> EventProvenance | None:
+    try:
+        from app.settings.runtime import get_settings_bundle
+
+        return EventProvenance.from_instance(get_settings_bundle().instance)
+    except Exception:
+        return None
 
 
 def _is_promotion(action_id: str, action: PanelIntentAction | None) -> bool:
@@ -104,7 +114,11 @@ def plan_panel_actions(intent: PanelActionIntent, *, event_id: str | None = None
     store = get_plan_store()
     store.save(plan)
     # Emit a lightweight event for observability; planners/orchestrators can consume as needed.
-    new_event(event_type=PLANNER_PLAN_CREATED, payload={"plan_id": plan.id, "note_uuid": intent.note.uuid})
+    new_event(
+        event_type=PLANNER_PLAN_CREATED,
+        payload={"plan_id": plan.id, "note_uuid": intent.note.uuid},
+        event_provenance=_configured_event_provenance(),
+    )
     return plan
 
 

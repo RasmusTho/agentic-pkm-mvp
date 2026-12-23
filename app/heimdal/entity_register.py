@@ -66,6 +66,7 @@ from uuid import uuid4
 import yaml
 
 from app.events.models import new_event
+from app.events.provenance import EventProvenance
 from app.events.types import (
     HEIMDAL_REGISTER_ENTITY_MERGED,
     HEIMDAL_REGISTER_ENTITY_MINTED,
@@ -79,6 +80,12 @@ from app.services.outbox import derive_idempotency_key, write_outbox_event
 from app.vault.markdown_settings import MarkdownSettingsError, MarkdownSettingsStore
 from app.vault.manager import VaultContext
 from app.write_guard import DEFAULT_WRITE_GUARD, WriteGuard
+
+
+def _configured_event_provenance() -> EventProvenance | None:
+    from app.settings.runtime import get_settings_bundle
+
+    return EventProvenance.from_bundle_getter(get_settings_bundle)
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -701,7 +708,12 @@ class EntityRegister:
 
     def _emit(self, topic: str, *, entity_id: str, fingerprint_scope: str, payload: Mapping[str, Any]) -> str:
         key = derive_idempotency_key(topic, entity_id, fingerprint_scope)
-        event = new_event(event_type=topic, payload=dict(payload), source=REGISTER_EVENT_SOURCE)
+        event = new_event(
+            event_type=topic,
+            payload=dict(payload),
+            source=REGISTER_EVENT_SOURCE,
+            event_provenance=_configured_event_provenance(),
+        )
         return write_outbox_event(
             event,
             conn=self._conn,

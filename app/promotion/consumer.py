@@ -9,6 +9,7 @@ from app.domain.state_axes import normalize_promotion_payload, resolve_promotion
 from app.events.schema import OutboxEvent, make_outbox_event
 from app.events.types import PROMOTE_DONE, PROMOTE_ERROR, PROMOTE_INTENT_CREATED, PROMOTION_TRANSITION_APPLIED
 from app.events.models import new_event
+from app.events.provenance import EventProvenance
 from app.outbox.events import INDEX_OUTBOX_PATH
 from app.services.note_update import apply_promotion_frontmatter
 from app.components.concurrency import EventDedupStore
@@ -20,6 +21,15 @@ from app.services.outbox import (
     read_jsonl_outbox_records,
     write_outbox_event,
 )
+
+
+def _configured_event_provenance() -> EventProvenance | None:
+    try:
+        from app.settings.runtime import get_settings_bundle
+
+        return EventProvenance.from_instance(get_settings_bundle().instance)
+    except Exception:
+        return None
 
 
 def _read_outbox(path: Path, start: int = 0) -> Iterable[dict]:
@@ -99,11 +109,25 @@ def _apply_promotion_to_store(
 
 
 def _emit_jsonl_event(events: list[OutboxEvent], event_type: str, payload: dict, trace_id: str | None) -> None:
-    events.append(make_outbox_event(event_type, source="promotion.consumer", payload=payload, trace_id=trace_id))
+    events.append(
+        make_outbox_event(
+            event_type,
+            source="promotion.consumer",
+            payload=payload,
+            trace_id=trace_id,
+            event_provenance=_configured_event_provenance(),
+        )
+    )
 
 
 def _emit_db_event(event_type: str, payload: dict, trace_id: str | None) -> None:
-    event = new_event(event_type=event_type, payload=payload, trace_id=trace_id, source="promotion.consumer")
+    event = new_event(
+        event_type=event_type,
+        payload=payload,
+        trace_id=trace_id,
+        source="promotion.consumer",
+        event_provenance=_configured_event_provenance(),
+    )
     # Promotion emissions dedup on the originating intent: replaying the same
     # intent (same source_event + payload) is a no-op at the log layer (I-E1).
     source_id = str(

@@ -79,6 +79,7 @@ from dataclasses import dataclass
 from typing import Any, Literal, Mapping, Sequence
 
 from app.events.models import new_event
+from app.events.provenance import EventProvenance
 from app.events.types import (
     KNOWLEDGE_ACQUISITION_STAGE_COMPLETED,
     KNOWLEDGE_ACQUISITION_STAGE_DEAD_LETTERED,
@@ -97,6 +98,12 @@ STAGE_DEAD_LETTERED_TOPIC = KNOWLEDGE_ACQUISITION_STAGE_DEAD_LETTERED
 
 # Stable attribution label for the envelope `source` field (docs/EVENTS.md § envelope).
 STAGE_EVENT_SOURCE = "knowledge_acquisition.pipeline"
+
+
+def _configured_event_provenance() -> EventProvenance | None:
+    from app.settings.runtime import get_settings_bundle
+
+    return EventProvenance.from_bundle_getter(get_settings_bundle)
 
 
 def _stage_scope(*, stage: str, extractor_id: str | None) -> str:
@@ -188,6 +195,7 @@ def emit_stage_completed(
         payload=payload,
         trace_id=trace_id,
         source=STAGE_EVENT_SOURCE,
+        event_provenance=_configured_event_provenance(),
     )
     # required_db=True (#4214): `conn` is an OPTIONAL parameter here and the
     # acquisition entrypoints forward their own `conn=None` default, so this is a
@@ -253,6 +261,7 @@ def emit_stage_dead_letter(
         payload=payload,
         trace_id=trace_id,
         source=STAGE_EVENT_SOURCE,
+        event_provenance=_configured_event_provenance(),
     )
     # required_db=True (#4214): `conn` is an OPTIONAL parameter here and the
     # acquisition entrypoints forward their own `conn=None` default, so this is a

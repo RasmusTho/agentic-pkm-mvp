@@ -28,6 +28,7 @@ from app.agents.panel.writeback import (
     write_receipts,
 )
 from app.events.panel import PanelIntentEvent
+from app.events.provenance import EventProvenance
 from app.events.schema import make_outbox_event
 from app.instance.binding_ids import COMPATIBILITY_BINDING_ID
 from app.instance.compatibility_binding import legacy_view_bindings, live_compatibility_binding_id
@@ -44,6 +45,12 @@ from app.services.outbox import (
 from app.write_guard import DEFAULT_WRITE_GUARD, WriteGuard, WritesBlockedError
 
 logger = logging.getLogger(__name__)
+
+
+def _configured_event_provenance() -> EventProvenance | None:
+    from app.settings.runtime import get_settings_bundle
+
+    return EventProvenance.from_bundle_getter(get_settings_bundle)
 
 SAME_TURN_TTL_SECONDS = 5.0
 PANEL_STAGING_SCHEMA_VERSION = 1
@@ -759,6 +766,7 @@ def _emit_projection_event(
         # receipt it emits is stamped with the sealed compatibility binding.
         payload=stamp_producing_binding(payload),
         trace_id=trace_id,
+        event_provenance=_configured_event_provenance(),
     )
     # Receipt-before-ack (P-5, T-panel-confirm): the JSONL audit log is the
     # required local accountability sink; the DB outbox is mirrored when a pg

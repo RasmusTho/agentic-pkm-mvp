@@ -59,6 +59,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
+from app.events.provenance import EventProvenance
 from app.instance._storage_boundary import (
     _STORAGE_MUTATION_CAPABILITY,
     CapabilityNotReadyError,
@@ -91,8 +92,15 @@ from app.instance.vault_registry import (
     VaultRegistration,
 )
 
+
 if TYPE_CHECKING:
     from app.instance.runtime import InstanceRegistryRuntime
+
+
+def _configured_event_provenance() -> EventProvenance | None:
+    from app.settings.runtime import get_settings_bundle
+
+    return EventProvenance.from_bundle_getter(get_settings_bundle)
 
 logger = logging.getLogger(__name__)
 
@@ -784,6 +792,7 @@ def _production_rebuild(
                     event_type=INGEST_VAULT_CHANGED,
                     payload=payload,
                     source="instance.binding_reactivation",
+                    event_provenance=_configured_event_provenance(),
                 ),
                 idempotency_key=derive_idempotency_key(
                     INGEST_VAULT_CHANGED,

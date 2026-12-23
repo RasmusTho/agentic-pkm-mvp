@@ -86,6 +86,9 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Mapping
 from uuid import uuid4
 
+import yaml
+
+from app.events.provenance import EventProvenance
 from app.events.schema import make_outbox_event
 from app.governance.governed_write import (
     AuthorityReceipt,
@@ -107,9 +110,6 @@ from app.services.outbox import (
     derive_idempotency_key,
     write_outbox_event,
 )
-
-import yaml
-
 from app.knowledge.write_ops import (
     make_note_locator,
     read_note_text_with_version,
@@ -118,6 +118,12 @@ from app.knowledge.write_ops import (
 from app.receipts.outbox_sources import read_receipt_source_snapshot
 from app.vault.paths import get_vault_system_dir_rel
 from app.write_guard import DEFAULT_WRITE_GUARD, WriteGuard
+
+
+def _configured_event_provenance() -> EventProvenance | None:
+    from app.settings.runtime import get_settings_bundle
+
+    return EventProvenance.from_bundle_getter(get_settings_bundle)
 
 #: WriteGuard action name for a draft eval-case write. Mirrors the naming
 #: convention of MEMORY_MATERIALIZATION_ACTION in app/agent_memory/materialization.py.
@@ -844,6 +850,7 @@ def _persist_disposition_authority_receipt(
         payload=payload,
         trace_id=trace_id or disposition_id,
         timestamp=authority_receipt.recorded_at,
+        event_provenance=_configured_event_provenance(),
     )
     event = event.model_copy(update={"event_id": disposition_id})
     emitted = False

@@ -57,6 +57,7 @@ from app.episodes.notes import parse_episode_note
 from app.episodes.segmenter import TIME_GAP_MINUTES
 from app.episodes.store import write_episode_note
 from app.events.models import new_event
+from app.events.provenance import EventProvenance
 from app.events.types import EPISODE_CLOSED
 from app.jobs.episodes_projection import EPISODES_TABLE
 from app.services.outbox import derive_idempotency_key, write_outbox_event
@@ -77,6 +78,12 @@ _QUIESCENCE: Final[timedelta] = timedelta(minutes=EPISODE_CLOSURE_QUIESCENCE_MIN
 #: a varying fingerprint would defeat the whole point of the idempotency key. One episode closes
 #: (in the decay-triggering sense) exactly once, so one fixed fingerprint per episode is correct.
 _CONTENT_FINGERPRINT: Final[str] = "episode-closed-v1"
+
+
+def _configured_event_provenance() -> EventProvenance | None:
+    from app.settings.runtime import get_settings_bundle
+
+    return EventProvenance.from_bundle_getter(get_settings_bundle)
 
 #: Distinct action string (round-3 review fix) for the reconciliation branch's own DB writes
 #: (outbox insert, projection UPDATE) -- deliberately NOT ``app.episodes.store.EPISODE_WRITE_ACTION``
@@ -330,6 +337,7 @@ def close_episode(
         payload=payload,
         context_dimensions=context_dimensions,
         source="episodes.closure",
+        event_provenance=_configured_event_provenance(),
     )
     # Outbox BEFORE projection sync (deliberate ordering, #3181 review fix): the projection
     # UPDATE is what stops `find_closable_episodes` from re-offering this candidate, so it must be

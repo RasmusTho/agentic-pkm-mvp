@@ -21,6 +21,7 @@ from uuid import UUID
 import yaml
 from yaml.nodes import MappingNode, Node, ScalarNode, SequenceNode
 
+from app.events.provenance import EventProvenance
 from app.events.schema import make_outbox_event
 from app.governance.governed_write import (
     GovernedWriteAdapter,
@@ -56,8 +57,16 @@ from app.vault.path_overlap import (
     assert_targets_do_not_overlap_capture_note,
     vault_path_is_within,
 )
+
+
 from app.vault.paths import get_vault_sources_dir_rel, get_vault_system_dir_rel
 from app.write_guard import DEFAULT_WRITE_GUARD, WriteGuard, WritesBlockedError
+
+
+def _configured_event_provenance() -> EventProvenance | None:
+    from app.settings.runtime import get_settings_bundle
+
+    return EventProvenance.from_bundle_getter(get_settings_bundle)
 
 CLASSIFY = "artifact.classify"
 TAGS_ADD = "artifact.tags.add"
@@ -744,6 +753,7 @@ class KnowledgeSemanticOwner:
                     source="operations.semantic",
                     trace_id=request_id,
                     payload=receipt,
+                    event_provenance=_configured_event_provenance(),
                 )
                 if not append_jsonl_outbox_event(
                     self.receipt_path, event, default_source="operations.semantic"

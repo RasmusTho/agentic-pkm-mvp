@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, Final
 
 from app.events.models import new_event
+from app.events.provenance import EventProvenance
 from app.events.types import DEBRIEF_TRIGGER_CREATED
 from app.events.topic_schema_registry import TopicSchemaViolation
 from app.instance.binding_ids import COMPATIBILITY_BINDING_ID
@@ -28,6 +29,11 @@ EPISODE_DEBRIEF_MIN_ARTIFACT_COUNT: Final[int] = 3
 TRIGGER_WRITE_ACTION: Final[str] = "episode_debrief.trigger"
 _CONTENT_FINGERPRINT: Final[str] = "episode-debrief-trigger-v1"
 
+
+def _configured_event_provenance() -> EventProvenance | None:
+    from app.settings.runtime import get_settings_bundle
+
+    return EventProvenance.from_bundle_getter(get_settings_bundle)
 
 class DebriefReconciliationError(RuntimeError):
     """The canonical episode could not be reconciled; its cursor stays unread."""
@@ -219,6 +225,7 @@ def _reconcile(
                 # SSI-01: the same extractor the episode.closed producer uses,
                 # so the trigger is never less restricted than its episode.
                 context_dimensions={**extract_context_dimensions_for_note(fields), "scope": scope},
+                event_provenance=_configured_event_provenance(),
             )
             inserted = write_outbox_event(
                 event, idempotency_key=derive_idempotency_key(

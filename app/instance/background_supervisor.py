@@ -47,6 +47,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, Literal
 
+from app.events.provenance import EventProvenance
 from app.instance._storage_boundary import (
     CapabilityNotReadyError,
     RegistryError,
@@ -73,6 +74,12 @@ if TYPE_CHECKING:
     from app.vault.active_context_v1 import ActiveContextSetV1
 
 logger = logging.getLogger(__name__)
+
+
+def _configured_event_provenance() -> EventProvenance | None:
+    from app.settings.runtime import get_settings_bundle
+
+    return EventProvenance.from_bundle_getter(get_settings_bundle)
 
 #: Registration lifecycle reservations owned by the MVR-06B removal/reactivation engine.
 LIFECYCLE_STATE_KEY: Final = "lifecycleState"
@@ -405,6 +412,7 @@ def emit_background_intent_event(snapshot: RegistrySnapshot, *, reason: str) -> 
                 event_type=INSTANCE_BACKGROUND_INTENT_CHANGED,
                 payload=payload,
                 source="instance.background_supervisor",
+                event_provenance=_configured_event_provenance(),
             ),
             idempotency_key=derive_idempotency_key(
                 INSTANCE_BACKGROUND_INTENT_CHANGED,

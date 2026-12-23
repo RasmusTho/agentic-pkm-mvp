@@ -70,9 +70,16 @@ from dataclasses import dataclass, replace
 from typing import Any, Callable, Mapping, Protocol
 
 from app.events.models import new_event
+from app.events.provenance import EventProvenance
 from app.events.types import HEIMDAL_REGISTER_ENTITY_MERGED, HEIMDAL_REGISTER_ENTITY_SPLIT
 from app.instance.binding_ids import OUTBOX_QUARANTINE_BINDING_ID
 from app.services.outbox import write_outbox_event
+
+
+def _configured_event_provenance() -> EventProvenance | None:
+    from app.settings.runtime import get_settings_bundle
+
+    return EventProvenance.from_bundle_getter(get_settings_bundle)
 
 # ---------------------------------------------------------------------------
 # Identity derivation (INV-EROJ-2)
@@ -736,6 +743,7 @@ class EntityReviewOperationJournal:
                 event_type=HEIMDAL_REGISTER_ENTITY_MERGED,
                 payload=payload,
                 source=OPERATION_EVENT_SOURCE,
+                event_provenance=_configured_event_provenance(),
             )
             write_outbox_event(
                 event,
@@ -1032,7 +1040,12 @@ class EntityRegisterSplitJournal(EntityReviewOperationJournal):
             if loaded is None or loaded.plan != record.plan or loaded.checkpoints != split_checkpoint_keys(loaded.plan):
                 raise EntityReviewOperationJournalError("split cannot complete before every checkpoint")
             for payload in loaded.plan["events"]:
-                event = new_event(event_type=HEIMDAL_REGISTER_ENTITY_SPLIT, payload=payload, source=OPERATION_EVENT_SOURCE)
+                event = new_event(
+                    event_type=HEIMDAL_REGISTER_ENTITY_SPLIT,
+                    payload=payload,
+                    source=OPERATION_EVENT_SOURCE,
+                    event_provenance=_configured_event_provenance(),
+                )
                 event_id = split_event_id(loaded, payload)
                 write_outbox_event(
                     event,

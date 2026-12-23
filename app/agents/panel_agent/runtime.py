@@ -29,6 +29,7 @@ from app.agents.panel_agent.wiring import get_default_action_wiring
 from app.components.settings.panel_actions_loader import load_panel_action_catalog
 from app.config.paths import VaultRootMisconfiguredError, resolve_optional_vault_root
 from app.events.panel import NoteRef, PanelIntentEvent, PanelLogEntry, PanelRuntimeActionResult
+from app.events.provenance import EventProvenance
 from app.events.schema import make_outbox_event
 from app.outbox.events import INDEX_OUTBOX_PATH
 from app.services.outbox import (
@@ -45,6 +46,12 @@ from app.knowledge.write_ops import read_note_text_with_version, write_note_from
 from app.write_guard import DEFAULT_WRITE_GUARD, WritesBlockedError
 
 logger = logging.getLogger(__name__)
+
+
+def _configured_event_provenance() -> EventProvenance | None:
+    from app.settings.runtime import get_settings_bundle
+
+    return EventProvenance.from_bundle_getter(get_settings_bundle)
 
 # No-match dedup marker (issue #1012). Char class follows #979 pattern: [A-Za-z0-9_.-]+
 _NO_MATCH_MARKER_TPL = "<!--ai:no-match={hash}-->"
@@ -338,6 +345,7 @@ def execute_panel_intent(
                 },
                 trace_id=intent_event.trace_id,
                 source="panel_agent.runtime",
+                event_provenance=_configured_event_provenance(),
             )
         )
     if not emitted_events:
@@ -359,6 +367,7 @@ def execute_panel_intent(
                     },
                     trace_id=intent_event.trace_id,
                     source="panel_agent.runtime",
+                    event_provenance=_configured_event_provenance(),
                 )
             )
     # Suppress duplicate no-match events when the instruction is unchanged (#1012).

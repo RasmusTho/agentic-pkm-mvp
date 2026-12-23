@@ -27,6 +27,7 @@ from app.events.types import (
     PROMOTE_INTENT_CREATED,
 )
 from app.events.schema import make_outbox_event
+from app.events.provenance import EventProvenance
 from app.events.topic_schema_registry import (
     LEGACY_UNTAGGED_V0,
     TopicSchemaViolation,
@@ -178,6 +179,15 @@ def _resolve_instance_id() -> str:
         return resolved if resolved else _UNKNOWN_INSTANCE
     except Exception:
         return _UNKNOWN_INSTANCE
+
+
+def _configured_event_provenance() -> EventProvenance | None:
+    try:
+        return EventProvenance.from_instance(get_settings_bundle().instance)
+    except Exception:
+        return None
+
+
 _MAX_TRANSIENT_RETRY_ATTEMPTS = 3
 
 # Upper bound on how many times the worker will crash-and-retry a single outbox row
@@ -1110,6 +1120,7 @@ def _emit_ka_consumer_signal(
         source="worker",
         trace_id=trace_id,
         payload=dict(payload),
+        event_provenance=_configured_event_provenance(),
     )
     try:
         if conn is None:
@@ -1551,6 +1562,7 @@ def _emit_retry_dead_letter(
             "reason": reason,
             "retry_count": retry_count,
         },
+        event_provenance=_configured_event_provenance(),
     )
     append_jsonl_outbox_event(_outbox_audit_path(), event, default_source="worker")
     if _use_db_outbox():
@@ -1606,6 +1618,7 @@ def _dead_letter_outbox_message(
                 "attempts": attempts,
                 "error": error,
             },
+            event_provenance=_configured_event_provenance(),
         )
         append_jsonl_outbox_event(_outbox_audit_path(), event, default_source="worker")
         if _use_db_outbox():
@@ -1951,6 +1964,7 @@ def _queue_transient_retry(
         payload=retry_payload,
         trace_id=trace_id or str(payload.get("trace_id") or "") or None,
         source="worker",
+        event_provenance=_configured_event_provenance(),
     )
 
     try:
