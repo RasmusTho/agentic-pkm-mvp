@@ -1544,6 +1544,10 @@ def aggregate_background_health(
     port = queue_admission or default_queue_admission()
     try:
         queue = port.read_health(production_many_binding=supervisor.production_many_binding)
+        if "status" in queue:
+            raise RuntimeError("queue health provider reported unavailable or indeterminate state")
+        if queue.get("backend") not in {"absent", "postgres"}:
+            raise TypeError("queue health provider returned an unsupported backend")
         scopes = queue.get("scopes", {})
         if not isinstance(scopes, dict):
             raise TypeError("queue health scopes must be a mapping")

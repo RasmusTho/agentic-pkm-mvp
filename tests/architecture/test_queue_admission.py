@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -14,6 +15,7 @@ import pytest
 from app.outbox.claims import QueueAdmissionUnavailable
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+BLOCKED_WORKER_MODULE = "app.workers.many_binding_dispatch"
 VALID_CENSUS = {
     "unscoped": 0,
     "unprovable": 0,
@@ -22,6 +24,48 @@ VALID_CENSUS = {
     "queue_state": 0,
     "scoped_bindings": [],
 }
+
+
+def _literal_fromlist(node: ast.AST | None) -> set[str]:
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return {node.value}
+    if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+        return {
+            item.value
+            for item in node.elts
+            if isinstance(item, ast.Constant) and isinstance(item.value, str)
+        }
+    return set()
+
+
+def _is_blocked_dynamic_import(node: ast.Call, dynamic_names: set[str]) -> bool:
+    if not node.args:
+        return False
+    call_name = (
+        node.func.id
+        if isinstance(node.func, ast.Name)
+        else node.func.attr
+        if isinstance(node.func, ast.Attribute)
+        else None
+    )
+    if call_name not in dynamic_names:
+        return False
+    module_arg = node.args[0]
+    if not isinstance(module_arg, ast.Constant) or not isinstance(module_arg.value, str):
+        return False
+    module_name = module_arg.value
+    fromlist_node = next(
+        (keyword.value for keyword in node.keywords if keyword.arg == "fromlist"), None
+    )
+    if fromlist_node is None and call_name == "__import__" and len(node.args) > 3:
+        fromlist_node = node.args[3]
+    fromlist = _literal_fromlist(fromlist_node)
+    if module_name == BLOCKED_WORKER_MODULE or module_name.startswith(f"{BLOCKED_WORKER_MODULE}."):
+        return True
+    if BLOCKED_WORKER_MODULE.startswith(f"{module_name}."):
+        next_module = BLOCKED_WORKER_MODULE[len(module_name) + 1 :].split(".", 1)[0]
+        return next_module in fromlist
+    return False
 
 
 class ReplacementQueueAdmission:
@@ -86,7 +130,9 @@ def snapshot(*, floor: bool = True):
     return SimpleNamespace(revision=4, registrations={}, extensions={"runtimeFloors": floors})
 
 
-def activate(registry, queue, monkeypatch, *, conn_factory=lambda: SimpleNamespace(close=lambda: None)):
+def activate(
+    registry, queue, monkeypatch, *, conn_factory=lambda: SimpleNamespace(close=lambda: None)
+):
     import app.instance.background_supervisor as supervisor_module
     import app.instance.many_binding_activation as activation
 
@@ -105,6 +151,7 @@ def test_queue_admission_contract(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
 
     import app.api.routes.health as health_route
     import app.instance.background_supervisor as supervisor_module
+    import app.outbox.claims as outbox_claims
     from app.outbox.claims import OutboxQueueAdmission
 
     registry_path = tmp_path / "instance-registry.json"
@@ -141,6 +188,65 @@ def test_queue_admission_contract(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     assert real_entrypoint is not None
     assert real_entrypoint["queue"] == {"backend": "absent"}
     assert real_entrypoint["readiness"] == "healthy"
+
+    # Before many-binding activation, the singleton path still proves a configured
+    # database connection exists but does not require the MVR-06D claim schema yet.
+    monkeypatch.setattr(Supervisor, "production_many_binding", False)
+    monkeypatch.setattr(OutboxQueueAdmission, "configured", lambda _self: True)
+    monkeypatch.setattr(
+        outbox_claims,
+        "_open_conn",
+        lambda: (_ for _ in ()).throw(RuntimeError("queue database unavailable")),
+    )
+    unavailable_singleton = health_route._background_lifecycle_health()
+    assert unavailable_singleton is not None
+    assert unavailable_singleton["queue"] == {
+        "backend": "postgres",
+        "status": "unavailable",
+    }
+    assert unavailable_singleton["readiness"] == "degraded"
+
+    class ReadOnlyConnection:
+        closed = False
+
+        def close(self):
+            self.closed = True
+
+    singleton_connection = ReadOnlyConnection()
+    monkeypatch.setattr(outbox_claims, "_open_conn", lambda: singleton_connection)
+    monkeypatch.setattr(
+        outbox_claims,
+        "require_claim_schema",
+        lambda _conn: pytest.fail("singleton readiness must not require MVR-06D columns"),
+    )
+    available_singleton = health_route._background_lifecycle_health()
+    assert available_singleton is not None
+    assert available_singleton["queue"] == {
+        "backend": "postgres",
+        "scopes": {},
+        "unadmitted_pending": 0,
+    }
+    assert available_singleton["readiness"] == "healthy"
+    assert singleton_connection.closed
+
+    monkeypatch.setattr(Supervisor, "production_many_binding", True)
+    unavailable_statuses = (
+        {"backend": "postgres", "status": "unavailable"},
+        {"backend": "postgres", "status": "indeterminate"},
+        {"backend": "unknown", "scopes": {}, "unadmitted_pending": 0},
+    )
+    for status in unavailable_statuses:
+        unavailable_provider = ReplacementQueueAdmission(status=status)
+        monkeypatch.setattr(
+            health_route, "OutboxQueueAdmission", lambda provider=unavailable_provider: provider
+        )
+        unhealthy_replacement = health_route._background_lifecycle_health()
+        assert unhealthy_replacement is not None
+        assert unhealthy_replacement["queue"] == {
+            "backend": "postgres",
+            "status": "unavailable",
+        }
+        assert unhealthy_replacement["readiness"] == "degraded"
 
     monkeypatch.setattr(health_route, "OutboxQueueAdmission", lambda: substitute)
     health = health_route._background_lifecycle_health()
@@ -225,15 +331,21 @@ def test_queue_admission_failure_boundary(
     )
     supervisor = SimpleNamespace(reconcile_all=lambda: [lifecycle])
     assert queue_admin.list_quarantined(queue_admission=admitted) == []
-    assert queue_admin.reissue_quarantined_row(
-        "row-a",
-        vault_binding_id="binding-a",
-        supervisor=supervisor,
-        queue_admission=admitted,
-    )["state"] == "reissued"
-    assert queue_admin.drop_quarantined_row(
-        "row-a", reason="operator decision", queue_admission=admitted
-    )["state"] == "dropped"
+    assert (
+        queue_admin.reissue_quarantined_row(
+            "row-a",
+            vault_binding_id="binding-a",
+            supervisor=supervisor,
+            queue_admission=admitted,
+        )["state"]
+        == "reissued"
+    )
+    assert (
+        queue_admin.drop_quarantined_row(
+            "row-a", reason="operator decision", queue_admission=admitted
+        )["state"]
+        == "dropped"
+    )
     assert admitted.available_calls == 3
     assert len(opened) == 3
 
@@ -289,38 +401,72 @@ def test_queue_admission_failure_boundary(
     assert "inconclusive" in cli_receipt["error"]
     assert len(opened) == before_opened
 
-    blocked_module = "app.workers.many_binding_dispatch"
+    # Grimp resolves qualified, fromlist, and relative imports to the actual imported
+    # submodule. The temporary source fixture proves all three forms are visible.
+    from scripts import package_registry
+
+    report = package_registry.cycle_report(package_registry.load_registry(), REPO_ROOT)
+    module_edges = {tuple(edge) for edge in report["all_app_module_edges"]}
+    assert not any(
+        source == "app.instance" or source.startswith("app.instance.")
+        for source, target in module_edges
+        if target == BLOCKED_WORKER_MODULE
+    )
+
+    fixture_root = tmp_path / "reverse-import-graph"
+    fixture_sources = {
+        "app/__init__.py": "",
+        "app/instance/__init__.py": "",
+        "app/workers/__init__.py": "",
+        "app/workers/many_binding_dispatch.py": "class ManyBindingDispatcher: pass\n",
+        "app/instance/fromlist_import.py": "from app.workers import many_binding_dispatch\n",
+        "app/instance/relative_import.py": "from ..workers import many_binding_dispatch\n",
+        "app/instance/qualified_import.py": (
+            "import app.workers.many_binding_dispatch as many_binding_dispatch\n"
+        ),
+    }
+    for relative, content in fixture_sources.items():
+        path = fixture_root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+    fixture_report = package_registry.cycle_report(package_registry.load_registry(), fixture_root)
+    fixture_edges = {tuple(edge) for edge in fixture_report["all_app_module_edges"]}
+    assert {
+        ("app.instance.fromlist_import", BLOCKED_WORKER_MODULE),
+        ("app.instance.relative_import", BLOCKED_WORKER_MODULE),
+        ("app.instance.qualified_import", BLOCKED_WORKER_MODULE),
+    } <= fixture_edges
+
+    dynamic_import_names = {"__import__", "import_module"}
     for path in (REPO_ROOT / "app" / "instance").rglob("*.py"):
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
         for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                assert all(alias.name != blocked_module for alias in node.names), path
-            elif isinstance(node, ast.ImportFrom):
-                assert node.module != blocked_module, path
-            elif isinstance(node, ast.Call) and node.args:
-                call_name = (
-                    node.func.id
-                    if isinstance(node.func, ast.Name)
-                    else node.func.attr
-                    if isinstance(node.func, ast.Attribute)
-                    else None
-                )
-                if call_name in {"import_module", "__import__"}:
-                    argument = node.args[0]
-                    assert not (
-                        isinstance(argument, ast.Constant)
-                        and argument.value == blocked_module
-                    ), path
+            if isinstance(node, ast.ImportFrom):
+                for alias in node.names:
+                    if node.module == "importlib" and alias.name == "import_module":
+                        dynamic_import_names.add(alias.asname or alias.name)
+                    elif node.module == "builtins" and alias.name == "__import__":
+                        dynamic_import_names.add(alias.asname or alias.name)
+            elif isinstance(node, ast.Call):
+                assert not _is_blocked_dynamic_import(node, dynamic_import_names), path
 
+    guard_lines = (
+        "import builtins",
+        "real_import = builtins.__import__",
+        "def guarded(name, *args, **kwargs):",
+        "    fromlist = kwargs.get('fromlist')",
+        "    if len(args) > 2:",
+        "        fromlist = args[2]",
+        f"    blocked = {BLOCKED_WORKER_MODULE!r}",
+        "    suffix = blocked[len(name) + 1:].split('.', 1)[0] if blocked.startswith(name + '.') else None",
+        "    if name == blocked or name.startswith(blocked + '.') or (suffix and suffix in (fromlist or ())):",
+        "        raise AssertionError('instance reached worker dispatcher')",
+        "    return real_import(name, *args, **kwargs)",
+        "builtins.__import__ = guarded",
+    )
     script = "\n".join(
         (
-            "import builtins",
-            "real_import = builtins.__import__",
-            "def guarded(name, *args, **kwargs):",
-            f"    if name == {blocked_module!r} or name.startswith({(blocked_module + '.')!r}):",
-            "        raise AssertionError('instance reached worker dispatcher')",
-            "    return real_import(name, *args, **kwargs)",
-            "builtins.__import__ = guarded",
+            *guard_lines,
             "import app.instance.background_supervisor",
             "import app.instance.many_binding_activation",
             "import app.instance.runtime",
@@ -334,3 +480,18 @@ def test_queue_admission_failure_boundary(
         check=False,
     )
     assert result.returncode == 0, result.stderr
+
+    negative_result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "\n".join((*guard_lines, "from app.workers import many_binding_dispatch")),
+        ],
+        cwd=fixture_root,
+        env={**os.environ, "PYTHONPATH": str(fixture_root)},
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert negative_result.returncode != 0
+    assert "instance reached worker dispatcher" in negative_result.stderr

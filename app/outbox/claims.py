@@ -652,14 +652,14 @@ class OutboxQueueAdmission:
 
         scopes: dict[str, dict[str, int]] = {}
         unadmitted = 0
-        if production_many_binding:
-            conn = _open_conn()
-            try:
+        conn = _open_conn()
+        try:
+            if production_many_binding:
                 require_claim_schema(conn)
                 scopes = disposition_counts(conn)
                 unadmitted = pending_topic_count(conn, self.unadmitted_topics())
-            finally:
-                conn.close()
+        finally:
+            conn.close()
         return {
             "backend": "postgres",
             "scopes": scopes,
