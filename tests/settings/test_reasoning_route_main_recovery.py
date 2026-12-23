@@ -80,6 +80,7 @@ def test_yggdrasil_reasoning_can_select_gpt_6_astra_through_model_registry(
 
 def test_model_override_trace_and_reload_generation_remain_consistent(monkeypatch) -> None:
     bundle = _compiled_openai_bundle()
+    original_settings_getter = runtime.get_settings_bundle
     monkeypatch.setattr(runtime, "get_settings_bundle", lambda: bundle)
     monkeypatch.setattr("app.components.llm.router.get_settings_bundle", lambda: bundle)
     monkeypatch.setenv("REASONING_MODEL", "gpt-4.1-mini")
@@ -96,6 +97,7 @@ def test_model_override_trace_and_reload_generation_remain_consistent(monkeypatc
     assert payload["provider"] == "openai"
     assert payload["model"] == "gpt-4.1-mini"
 
+    monkeypatch.setattr(runtime, "get_settings_bundle", original_settings_getter)
     first = SettingsBundle(retrieval_tuning=RetrievalTuning(rerank_top_k=3))
     second = SettingsBundle(retrieval_tuning=RetrievalTuning(rerank_top_k=9))
     bundles = iter((first, second))
@@ -143,7 +145,7 @@ def test_retrieval_cache_rechecks_bundle_identity_after_reload_race(monkeypatch)
     first = SettingsBundle(retrieval_tuning=RetrievalTuning(rerank_top_k=3))
     second = SettingsBundle(retrieval_tuning=RetrievalTuning(rerank_top_k=9))
     current = [first]
-    monkeypatch.setattr("app.retrieval.tuning.get_settings_bundle", lambda: current[0])
+    monkeypatch.setattr(runtime, "get_settings_bundle", lambda: current[0])
     tuning.reset_retrieval_tuning_cache()
 
     assert tuning.get_retrieval_tuning().rerank_top_k == 3

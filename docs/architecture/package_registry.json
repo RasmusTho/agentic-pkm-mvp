@@ -1158,12 +1158,6 @@
     },
     {
       "rule": "foundation-leaf",
-      "importer": "app.settings.runtime",
-      "imported": "app.retrieval.tuning",
-      "tracking": "#6846"
-    },
-    {
-      "rule": "foundation-leaf",
       "importer": "app.settings.validate",
       "imported": "app.agents.panel_agent.wiring",
       "tracking": "#6846"
@@ -1286,12 +1280,6 @@
       "rule": "memory-forward-only",
       "importer": "app.instance.context_bound_write",
       "imported": "app.services.outbox_producers",
-      "tracking": "#6846"
-    },
-    {
-      "rule": "memory-forward-only",
-      "importer": "app.instance.context_settings",
-      "imported": "app.retrieval.tuning",
       "tracking": "#6846"
     },
     {

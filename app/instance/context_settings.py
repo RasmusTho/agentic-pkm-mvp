@@ -19,8 +19,8 @@ from app.settings.models import (
     RetrievalTuning,
     SettingsBundle,
 )
-from app.retrieval.tuning import resolve_retrieval_tuning
 from app.instance.vault_registry import VaultRegistryStore
+from app.settings.retrieval_tuning import resolve_retrieval_tuning
 from app.vault.manager import VaultManager, is_vault_root
 from app.vault.paths import resolve_vault_system_dir_rel
 from app.vault.settings_service import RUNTIME_GATING_SETTINGS, SettingsService
