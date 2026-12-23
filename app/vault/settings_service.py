@@ -687,6 +687,13 @@ class SettingsService:
                     f"runtime-gating setting write blocked by health gate: {exc}"
                 ) from exc
 
+        if (
+            key == "screen_paused"
+            and value is True
+            and screen_control_grant_revoker is None
+        ):
+            raise SettingsWriteError("screen pause consent revocation adapter is unavailable")
+
         path = Path(context.settings_path) / definition.file
         document: MarkdownSettingsDocument | None
         screen_source_text: str | None = None
@@ -789,8 +796,6 @@ class SettingsService:
 
             acceptance_precondition = screen_precondition
             if key == "screen_paused" and value is True:
-                if screen_control_grant_revoker is None:
-                    raise SettingsWriteError("screen pause consent revocation adapter is unavailable")
                 try:
                     # Revocation/erasure can outlive the source snapshot.
                     # Validate on both sides, then recheck at receipt append.

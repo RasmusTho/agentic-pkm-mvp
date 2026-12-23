@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 import app.vault.settings_service as settings_service
 from app.auth import SUBJECT_TRUSTED_LOOPBACK
 from app.heimdal import settings_notes
@@ -17,7 +19,7 @@ from app.heimdal.settings_notes import (
 )
 from app.settings.models import ScreenControlSettings
 from app.vault.manager import VaultManager
-from app.vault.settings_service import SettingsService
+from app.vault.settings_service import SettingsService, SettingsWriteError
 from app.write_guard import DEFAULT_WRITE_GUARD
 from scripts import package_registry
 
@@ -98,16 +100,42 @@ def test_screen_retention_contract(screen_env, tmp_path: Path) -> None:
     assert settings_service_path.read_bytes() == service_source_before_swap
 
 
-def test_screen_retention_failure_boundary(screen_env, monkeypatch) -> None:
+def test_screen_retention_failure_boundary(screen_env, tmp_path: Path, monkeypatch) -> None:
     """Absent, unreadable, stale, and guarded cases preserve the migration note."""
-    from tests.heimdal._screen_control_fixtures import screen_rows
+    from tests.heimdal._screen_control_fixtures import screen_rows, set_control
 
-    registry = package_registry.load_registry()
-    assert package_registry.violated_rule(
-        registry,
+    source_registry = package_registry.load_registry()
+    injected_registry = package_registry.Registry(
+        packages={name: source_registry.packages[name] for name in ("vault", "heimdal")},
+        baseline=(),
+    )
+    injected_root = tmp_path / "injected-reverse-import"
+    for package in ("vault", "heimdal"):
+        package_root = injected_root / "app" / package
+        package_root.mkdir(parents=True, exist_ok=True)
+        (package_root / "__init__.py").write_text("", encoding="utf-8")
+    (injected_root / "app" / "__init__.py").write_text("", encoding="utf-8")
+    (injected_root / "app" / "vault" / "settings_service.py").write_text(
+        "from app.heimdal.screen_control import legacy_screen_retention\n",
+        encoding="utf-8",
+    )
+    (injected_root / "app" / "heimdal" / "screen_control.py").write_text(
+        "def legacy_screen_retention():\n    return False, None\n",
+        encoding="utf-8",
+    )
+    injected_report = package_registry.cycle_report(injected_registry, injected_root)
+    injected_violations = {
+        (rule, source, target)
+        for source, target in injected_report["module_graph"]["edges"]
+        if (
+            rule := package_registry.violated_rule(injected_registry, source, target)
+        ) is not None
+    }
+    assert (
+        "memory-forward-only",
         "app.vault.settings_service",
         "app.heimdal.screen_control",
-    ) == "memory-forward-only"
+    ) in injected_violations
 
     assert legacy_screen_retention(screen_env.context) == (False, None)
     write_settings_note(
@@ -139,6 +167,22 @@ def test_screen_retention_failure_boundary(screen_env, monkeypatch) -> None:
     assert legacy_path.read_bytes() == legacy_bytes
     assert not screen_rows(screen_env)
 
+    set_control(screen_env, "screen_paused", False)
+    source_bytes = screen_env.path.read_bytes()
+    receipts_before = screen_rows(screen_env)
+    with pytest.raises(SettingsWriteError, match="revocation adapter is unavailable"):
+        screen_env.service.update_setting(
+            screen_env.context,
+            "screen_paused",
+            True,
+            surface="service",
+            actor="synthetic-operator",
+        )
+    assert screen_env.path.read_bytes() == source_bytes
+    assert screen_rows(screen_env) == receipts_before
+    status = screen_env.client.get("/api/heimdal/screen/control").json()
+    assert status["controls"]["screen_paused"] is False
+
     from app.knowledge import write_ops
 
     original_write = write_ops.write_note_from_absolute
@@ -157,4 +201,4 @@ def test_screen_retention_failure_boundary(screen_env, monkeypatch) -> None:
     )
     assert response.status_code == 409
     assert legacy_path.read_bytes() == legacy_bytes
-    assert not screen_rows(screen_env)
+    assert screen_rows(screen_env) == receipts_before
