@@ -112,8 +112,9 @@ small overlap bonus — not an arbitrary tuning artifact.
 **Tuning config surface (ADR-0059 D3, #3404):** the fusion weights above, and the rerank gate
 described in *Optional Rerank*, are no longer literals/inline env reads — they come from a single
 typed `RetrievalTuning` config (`app/settings/models.py::RetrievalTuning`), settings-backed like
-`EmbeddingProfiles`, resolved once per process (never a per-query `os.getenv`) by
-`app.retrieval.tuning.get_retrieval_tuning()`. `app/retrieval/hybrid.py::_rank_eligible` reads
+`EmbeddingProfiles`. `app.retrieval.tuning.get_retrieval_tuning()` resolves it from the active
+settings bundle, caches it by bundle generation, and refreshes it on settings reload (never a
+per-query `os.getenv`). `app/retrieval/hybrid.py::_rank_eligible` reads
 `linear_weights` from it instead of the literal; `app/retrieval/hook_adapter.py` and
 `app/retrieval/hybrid_rerank_hook.py` read the `rerank`/`rerank_top_k` gate from it. With no
 override set anywhere, every field reproduces today's behavior exactly (parity-tested:
