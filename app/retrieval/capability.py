@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
-from app.index.readiness_adapter import IndexReadinessPort, get_index_readiness_port
+from app.index.readiness_port import IndexReadinessPort
 from app.retrieval.hybrid import (
     _BOUND_SOURCE_READER_MARKER,
     ScopeDenial,
@@ -195,7 +195,15 @@ def index_readiness(
     )
     has_binding_scope = active_context is not None or binding_ids is not None
     try:
-        index = index_port if index_port is not None else get_index_readiness_port()
+        if index_port is not None:
+            index = index_port
+        else:
+            # The existing indexer service already owns this durable-index
+            # composition seam. It exposes the count-only readiness operation
+            # directly, without adding another caller of deprecated stores.
+            from app.services import indexer as indexer_service
+
+            index = cast(IndexReadinessPort, indexer_service)
         total = index.count_vectors_for_bindings()
         scoped = (
             index.count_vectors_for_bindings(scoped_binding_ids)

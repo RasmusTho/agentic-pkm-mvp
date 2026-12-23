@@ -118,22 +118,30 @@ def test_readiness_port_contract(monkeypatch, tmp_path: Path) -> None:
     report = pr.cycle_report(pr.load_registry(), REPO_ROOT)
     edges = {tuple(edge) for edge in report["module_graph"]["edges"]}
     assert ("app.retrieval.capability", "app.search.service") not in edges
-    assert ("app.retrieval.capability", "app.index.readiness_adapter") in edges
-    assert ("app.index.readiness_adapter", "app.stores") in edges
+    assert ("app.retrieval.capability", "app.index.readiness_adapter") not in edges
+    assert ("app.retrieval.capability", "app.services.indexer") in edges
+    assert ("app.services.indexer", "app.stores") in edges
 
     injected_root = tmp_path / "reverse_import"
-    registry = _registry(("index", "memory"), ("retrieval", "cognition"))
-    _write(injected_root, "app/index/__init__.py", "")
+    registry = _registry(("services", "execution"), ("retrieval", "cognition"))
+    _write(injected_root, "app/services/__init__.py", "")
     _write(injected_root, "app/retrieval/__init__.py", "")
-    _write(injected_root, "app/index/readiness_port.py", "class IndexReadinessPort: ...\n")
-    _write(injected_root, "app/index/readiness_adapter.py", "from app.index.readiness_port import IndexReadinessPort\n")
-    _write(injected_root, "app/retrieval/capability.py", "from app.index.readiness_adapter import get_port\n")
+    _write(
+        injected_root,
+        "app/services/indexer.py",
+        "def count_vectors_for_bindings(binding_ids=None): ...\n",
+    )
+    _write(
+        injected_root,
+        "app/retrieval/capability.py",
+        "from app.services.indexer import count_vectors_for_bindings\n",
+    )
     before = pr.cycle_report(registry, injected_root)
     _write(
         injected_root,
-        "app/index/readiness_adapter.py",
-        "from app.index.readiness_port import IndexReadinessPort\n"
-        "from app.retrieval.capability import retrieve\n",
+        "app/services/indexer.py",
+        "from app.retrieval.capability import retrieve\n"
+        "def count_vectors_for_bindings(binding_ids=None): ...\n",
     )
     after = pr.cycle_report(registry, injected_root)
     before_violations = {
@@ -147,7 +155,7 @@ def test_readiness_port_contract(monkeypatch, tmp_path: Path) -> None:
         if (rule := pr.violated_rule(registry, source, target)) is not None
     }
     assert after_violations - before_violations == {
-        ("memory-forward-only", "app.index.readiness_adapter", "app.retrieval.capability")
+        ("execution-forward-only", "app.services.indexer", "app.retrieval.capability")
     }
 
     _seed_memory_index(monkeypatch)
