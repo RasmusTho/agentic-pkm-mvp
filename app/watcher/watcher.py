@@ -4,9 +4,10 @@ from app.watcher.scope import derive_scope_roots, matches_scope
 import hashlib
 import logging
 import time
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from datetime import timezone, datetime
 from pathlib import Path
+from typing import Any
 from uuid import uuid4
 
 from app.settings.ingestion import ingest_settings
@@ -24,7 +25,7 @@ from app.watcher.settings_delta import (
 )
 from app.settings.locations import CANONICAL_SETTINGS_DIR_NAME, LEGACY_COMPILED_DIR
 from app.watcher.state import WatcherState
-from app.vault.manager import iter_vault_markdown_files
+from app.vault.manager import VaultContext, iter_vault_markdown_files
 from app.vault.paths import resolve_vault_system_dir_rel_or_default
 from app.services.outbox import append_jsonl_record
 
@@ -233,6 +234,8 @@ def run_tick(
     state: WatcherState,
     *,
     now: float | None = None,
+    legacy_screen_retention_reader: Callable[[VaultContext], tuple[bool, Any]] | None = None,
+    screen_control_grant_revoker: Callable[..., None] | None = None,
 ) -> dict[str, object]:
     cfg.reload_tunables_from_settings()
     now = now if now is not None else time.time()
@@ -321,6 +324,8 @@ def run_tick(
             rel_path=rel_path,
             previous_values=state.last_settings_runtime_values(rel_str),
             observed_missing=True,
+            legacy_screen_retention_reader=legacy_screen_retention_reader,
+            screen_control_grant_revoker=screen_control_grant_revoker,
         )
         if settings_delta.errors:
             state.errors += len(settings_delta.errors)
@@ -379,6 +384,8 @@ def run_tick(
             previous_values=state.last_settings_runtime_values(rel_str),
             observed_digest=digest,
             observed_missing=False,
+            legacy_screen_retention_reader=legacy_screen_retention_reader,
+            screen_control_grant_revoker=screen_control_grant_revoker,
         )
         if settings_delta.errors:
             state.errors += len(settings_delta.errors)
@@ -514,7 +521,13 @@ def run_tick(
     return _finalize_tick(cfg, state, summary, tick_start, scan_roots[0] if scan_roots else None)
 
 
-def run_forever(cfg: WatcherConfig, state: WatcherState | None = None) -> None:
+def run_forever(
+    cfg: WatcherConfig,
+    state: WatcherState | None = None,
+    *,
+    legacy_screen_retention_reader: Callable[[VaultContext], tuple[bool, Any]] | None = None,
+    screen_control_grant_revoker: Callable[..., None] | None = None,
+) -> None:
     state = state or WatcherState.load(cfg.state_path)
     # Resolve vault-authored settings at watcher startup (SETTINGS-01 / F1) so the
     # watcher's own tiering/scope settings honor the vault instead of code defaults.
@@ -524,17 +537,35 @@ def run_forever(cfg: WatcherConfig, state: WatcherState | None = None) -> None:
         _WATCHER_LOG.warning("Settings ingestion at watcher startup failed: %s", exc)
     while True:
         now = time.time()
-        summary = run_tick(cfg, state, now=now)
+        summary = run_tick(
+            cfg,
+            state,
+            now=now,
+            legacy_screen_retention_reader=legacy_screen_retention_reader,
+            screen_control_grant_revoker=screen_control_grant_revoker,
+        )
         _write_heartbeat(cfg, state, now=now)
         _maybe_log_summary(cfg, state, summary, now=now)
         sleep_seconds = state.dynamic_sleep_seconds or cfg.tick_sleep_seconds
         time.sleep(sleep_seconds)
 
 
-def run_once(cfg: WatcherConfig, state: WatcherState | None = None) -> dict[str, object]:
+def run_once(
+    cfg: WatcherConfig,
+    state: WatcherState | None = None,
+    *,
+    legacy_screen_retention_reader: Callable[[VaultContext], tuple[bool, Any]] | None = None,
+    screen_control_grant_revoker: Callable[..., None] | None = None,
+) -> dict[str, object]:
     state = state or WatcherState.load(cfg.state_path)
     now = time.time()
-    summary = run_tick(cfg, state, now=now)
+    summary = run_tick(
+        cfg,
+        state,
+        now=now,
+        legacy_screen_retention_reader=legacy_screen_retention_reader,
+        screen_control_grant_revoker=screen_control_grant_revoker,
+    )
     _write_heartbeat(cfg, state, now=now)
     _maybe_log_summary(cfg, state, summary, now=now)
     return summary
