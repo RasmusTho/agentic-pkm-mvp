@@ -8,7 +8,6 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
-import grimp
 import pytest
 
 from app.watcher import registry
@@ -86,6 +85,8 @@ def _run_cycle(
 
 
 def test_scheduled_features_contract(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import grimp
+
     graph = grimp.build_graph("app", include_external_packages=False, cache_dir=None)
     registry_source = Path(registry.__file__).read_text(encoding="utf-8")
     for provider in _FEATURE_PROVIDERS:
