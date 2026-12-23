@@ -1174,7 +1174,9 @@ the [runtime receipt](https://github.com/RasmusTho/agentic-pkm-mvp/issues/6347#i
   `scripts/start_model_access_executor.sh` as the dev-only `model-access-executor` Keychain consumer
   of `openai.api-key` (#6386). Switching the launchd job to that launcher and the owner's one-time
   Keychain store are separate operator steps; until both happen that transport reports
-  `credential_unavailable`.
+  `credential_unavailable`. The launcher keeps host bootstrap in front of executor composition via
+  `app.ops.model_access_executor`; launch the documented wrapper instead of the internal model-access
+  service module.
 - The repository resolves the MARR-only `typesafe.api-key` binding from the exact
   `dev/typesafe.api-key` identity in the existing `non-prod` BWS project through the existing
   read-only `non-prod-reader` account (#5801 / #5808). Its BWS reader token remains a

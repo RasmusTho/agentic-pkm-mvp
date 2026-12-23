@@ -1171,7 +1171,10 @@ def main(
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(
+        "Direct module startup is unsupported because it has no host-secret composition; "
+        "use scripts/start_model_access_executor.sh."
+    )
 
 
 __all__ = [

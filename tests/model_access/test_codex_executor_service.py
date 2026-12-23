@@ -169,6 +169,19 @@ def test_main_starts_without_ollama_or_tailscale_configuration(
     captured["provider_api_adapter"].close()
 
 
+def test_module_entrypoint_refuses_to_start_without_host_composition() -> None:
+    import runpy
+
+    module_path = (
+        Path(__file__).resolve().parents[2]
+        / "app"
+        / "model_access"
+        / "codex_executor_service.py"
+    )
+    with pytest.raises(SystemExit, match="scripts/start_model_access_executor\\.sh"):
+        runpy.run_path(str(module_path), run_name="__main__")
+
+
 def test_main_aligns_ollama_timeout_with_product_execution_window(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
