@@ -78,8 +78,17 @@ def test_audit_emission_contract(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     from app.stores import relation_candidates
 
     assert audit_log is owner.audit_log and _audit_ring_snapshot is owner._audit_ring_snapshot
+    from app.services.audit import AuditEmitter, audit_log as public_audit_log
+
     assert audit_event is owner.audit_event
+    assert AuditEmitter is owner.AuditEmitter and public_audit_log is owner.audit_log
     assert events.audit_log is relation_candidates.audit_log is owner.audit_log
+    for path in ("app/db/audit.py", "app/db/store_backend_hint.py"):
+        imports = _imports((ROOT / path).read_text())
+        assert not any(
+            name == prefix or name.startswith(prefix + ".")
+            for name in imports for prefix in ("app.stores", "app.agents", "app.services")
+        )
     for path, importer in (("app/a2a/events.py", "app.a2a.events"),
                            ("app/stores/relation_candidates.py", "app.stores.relation_candidates")):
         source = (ROOT / path).read_text()

@@ -61,7 +61,8 @@ Current contract:
 - Audit emission mirrors both values into the logged details payload.
 - `trace_id` is also passed as the top-level audit trace when available.
 - A2A and relation producers use the shared `app.db.audit.audit_log` owner by default.
-  An explicit `AuditEmitter` can replace it or `None` can disable output. The owner retains
+  The execution contract is also exported by `app.services.audit`. An explicit
+  `AuditEmitter` can replace it or `None` can disable output. The owner retains
   the existing process cache, optional JSONL append and best-effort database audit behavior.
   Relation linking remains owned by the relation store. A failed audit does not retry a link.
 
