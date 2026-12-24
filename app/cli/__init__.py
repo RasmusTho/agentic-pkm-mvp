@@ -1463,7 +1463,9 @@ def health_status(as_json: bool) -> None:
 
 @cli.command(help="Print a system status snapshot (Reality-MVP observability).")
 def status() -> None:
-    status = get_system_status()
+    from app.ops.host_secret_bootstrap import load_runtime_secret_values
+
+    status = get_system_status(runtime_secret_lookup=load_runtime_secret_values)
     baseline = getattr(status, "sot_baseline_version", status.sot_version)
     forward_line = getattr(status, "feature_line_version", None) or getattr(status, "sot_forward_line_version", None)
     label = getattr(status, "sot_label", "")

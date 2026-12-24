@@ -7,7 +7,7 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Callable, Iterable, Optional
+from typing import Callable, Iterable, Mapping, Optional
 
 from app.config.environment import active_environment
 from app.events.types import PROMOTE_INTENT_CREATED, PROMOTE_DONE
@@ -1296,7 +1296,9 @@ def _get_heimdal_ingress_status():
     )
 
 
-def _get_youtube_sync_status() -> YouTubeSyncStatus:
+def _get_youtube_sync_status(
+    runtime_secret_lookup: Callable[[Mapping[str, str]], Mapping[str, str]] | None = None,
+) -> YouTubeSyncStatus:
     """Project YSS-09 signals without making status depend on sync runtime.
 
     The shared read is non-mutating and never raises; the guard below only
@@ -1308,12 +1310,14 @@ def _get_youtube_sync_status() -> YouTubeSyncStatus:
     )
 
     try:
-        return YouTubeSyncStatus(**read_youtube_sync_status())
+        if runtime_secret_lookup is None:
+            return YouTubeSyncStatus(**read_youtube_sync_status())
+        return YouTubeSyncStatus(**read_youtube_sync_status(runtime_secret_lookup=runtime_secret_lookup))
     except Exception:
         return YouTubeSyncStatus(**unavailable_youtube_sync_status())
 
 
-def get_system_status() -> SystemStatus:
+def get_system_status(*, runtime_secret_lookup: Callable[[Mapping[str, str]], Mapping[str, str]] | None = None) -> SystemStatus:
     sot_meta = get_sot_metadata()
     ingestion = get_ingestion_status()
     queue_mode = _worker_queue_mode()
@@ -1362,7 +1366,10 @@ def get_system_status() -> SystemStatus:
         context_dimensions=_status_context_dimensions(_status_outbox_path()),
         v6_0_seams=_get_v6_seams(),
         heimdal_ingress=heimdal_ingress,
-        youtube_sync=_get_youtube_sync_status(),
+        youtube_sync=(
+            _get_youtube_sync_status() if runtime_secret_lookup is None
+            else _get_youtube_sync_status(runtime_secret_lookup)
+        ),
         integrated_runtime_v1=_integrated_runtime_v1_matrix(
             write_guard=write_guard,
             worker_queue=worker_queue,

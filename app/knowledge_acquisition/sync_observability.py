@@ -11,7 +11,10 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Mapping
+from typing import TYPE_CHECKING, Any, Mapping
+
+if TYPE_CHECKING:
+    from app.knowledge_acquisition.youtube_token_store import RuntimeSecretLookup
 
 from app.config.environment import active_environment
 
@@ -152,7 +155,9 @@ def _auth_unavailable(reason_code: str = "auth_unavailable") -> dict[str, Any]:
     }
 
 
-def _auth_projection(account_store: Any, token_store: Any) -> dict[str, Any]:
+def _auth_projection(
+    account_store: Any, token_store: Any, runtime_secret_lookup: RuntimeSecretLookup | None = None
+) -> dict[str, Any]:
     # An unreadable binding store or token state (malformed, or legacy state
     # awaiting migration) is reported as unavailable, never as "no account".
     bindings = _list_rows(account_store)
@@ -176,7 +181,7 @@ def _auth_projection(account_store: Any, token_store: Any) -> dict[str, Any]:
     try:
         from app.knowledge_acquisition.youtube_token_store import resolve_token_store_key
 
-        resolve_token_store_key()
+        resolve_token_store_key(runtime_secret_lookup=runtime_secret_lookup)
         key_present = True
     except Exception:
         pass
@@ -282,6 +287,7 @@ def collect_youtube_sync_status(
     sync_state: Any = None,
     runner_stale_seconds: int = RUNNER_STALE_SECONDS,
     gates: Mapping[str, Any] | None = None,
+    runtime_secret_lookup: RuntimeSecretLookup | None = None,
 ) -> dict[str, Any]:
     """Return one bounded, secret-free, read-only sync projection.
 
@@ -326,7 +332,9 @@ def collect_youtube_sync_status(
         try:
             from app.knowledge_acquisition.youtube_token_store import YouTubeTokenStore
 
-            token_store = YouTubeTokenStore(read_only=True)
+            token_store = YouTubeTokenStore(
+                read_only=True, runtime_secret_lookup=runtime_secret_lookup
+            )
         except Exception:
             token_store = None
     if quota_store is None:
@@ -360,7 +368,7 @@ def collect_youtube_sync_status(
     dead_lettered = tuple(row for row in requests if getattr(row, "status", None) == "dead_lettered")
     queue_depth = len(pending) + len(in_progress)
 
-    auth = _auth_projection(account_store, token_store)
+    auth = _auth_projection(account_store, token_store, runtime_secret_lookup)
     quota = _quota_projection(quota_store) if quota_store is not None else {
         "spent_today": None,
         "budget": None,
@@ -545,7 +553,9 @@ def unavailable_youtube_sync_status() -> dict[str, Any]:
     }
 
 
-def read_youtube_sync_status() -> dict[str, Any]:
+def read_youtube_sync_status(
+    *, runtime_secret_lookup: RuntimeSecretLookup | None = None
+) -> dict[str, Any]:
     """The one production read of the YSS-09 projection (status API and CLI).
 
     Resolves the vault context without selecting one and never raises: an
@@ -553,7 +563,9 @@ def read_youtube_sync_status() -> dict[str, Any]:
     """
 
     try:
-        return collect_youtube_sync_status(vault_context=resolve_active_vault_context())
+        return collect_youtube_sync_status(
+            vault_context=resolve_active_vault_context(), runtime_secret_lookup=runtime_secret_lookup
+        )
     except Exception:
         return unavailable_youtube_sync_status()
 
