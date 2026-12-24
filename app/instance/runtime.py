@@ -1418,7 +1418,7 @@ class _ChannelTransferCoordinator:
                 intent = self._load()
                 if intent["source_binding_id"] != binding_id:
                     raise RegistryError("another source transfer requires reconciliation")
-                self.source.require_binding_lifecycle_operations()
+                self._require_operations_after_read_only_checks(intent)
             else:
                 if (
                     self.lifecycle.stop_and_prove is None
@@ -1427,7 +1427,6 @@ class _ChannelTransferCoordinator:
                     raise CapabilityNotReadyError(
                         "source stopped-window lifecycle is required before transfer"
                     )
-                self.source.require_binding_lifecycle_operations()
                 source = self.source.require_initialized(binding_id)
                 destination_binding_id = f"binding-{uuid4()}"
                 self.source.ledger.require_transfer_destination(
@@ -1438,6 +1437,7 @@ class _ChannelTransferCoordinator:
                 snapshot = self.source.registry.load()
                 if snapshot.registrations.get(binding_id) != source:
                     raise RegistryError("source changed while preparing transfer")
+                self.source.require_binding_lifecycle_operations()
                 with self.source.ledger.active_binding_fence(
                     binding_id, channel_id=self.source.layout.channel_id, root=Path(source.path)
                 ):
@@ -1473,8 +1473,21 @@ class _ChannelTransferCoordinator:
         self._validate_participants()
         with self._locked():
             intent = self._load()
-            self.source.require_binding_lifecycle_operations()
+            self._require_operations_after_read_only_checks(intent)
             return self._resume(intent)
+
+    def _require_operations_after_read_only_checks(self, intent: dict[str, Any]) -> None:
+        # `_resume` historically refused changed source identity before its first
+        # durable transition. Preserve that read-only error order when composition
+        # is missing, then fail closed before mutation or any drain effect.
+        if _channel_transfer.PHASES.index(intent["phase"]) < _channel_transfer.PHASES.index(
+            "ingress_closed"
+        ):
+            source = VaultRegistration(**intent["source"])
+            snapshot = self.source.registry.load()
+            if snapshot.registrations.get(source.vault_binding_id) != source:
+                raise RegistryError("source identity or provenance changed after transfer intent")
+        self.source.require_binding_lifecycle_operations()
 
     def _load(self) -> dict[str, Any]:
         from app.instance.instance_state import _read_private_json

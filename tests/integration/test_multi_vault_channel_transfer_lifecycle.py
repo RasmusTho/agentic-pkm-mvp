@@ -215,8 +215,10 @@ def test_transfer_refuses_source_drift_without_reinstalling_old_registration(tmp
     )
     source.registry.update_registration(changed, _capability=STORAGE_MUTATION_CAPABILITY)
     monkeypatch.setattr(transfers, "_fault_point", lambda _: None)
+    restarted_source = reopen(source)
+    restarted_source.binding_lifecycle_operations = None
     with pytest.raises(RuntimeError, match="source identity or provenance changed"):
-        reopen(source).recover_transfer(reopen(destination), stop_and_prove=lifecycle)
+        restarted_source.recover_transfer(reopen(destination), stop_and_prove=lifecycle)
     assert source.registry.lookup(original.vault_binding_id) == changed
     assert source.ledger.active_owner(original.vault_binding_id) is not None
     assert not destination.registry.load().transfer_lineage
@@ -336,6 +338,7 @@ def test_transfer_refuses_cross_channel_nested_live_owner_before_any_registry_ef
     source_before = source.registry.path.read_bytes()
     destination_before = destination.registry.path.read_bytes()
     ledger_before = source.ledger.load()
+    source.binding_lifecycle_operations = None
     with pytest.raises(RuntimeError, match="overlap"):
         source.transfer_to(destination, selected.vault_binding_id, stop_and_prove=stop)
     assert source.registry.path.read_bytes() == source_before

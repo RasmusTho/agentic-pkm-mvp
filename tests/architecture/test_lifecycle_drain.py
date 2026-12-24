@@ -564,15 +564,43 @@ print(json.dumps(sorted([
 
 
 class _SyntheticLifecycleQueue:
-    """Crashable claim receipt sink for the unchanged reactivation consumer."""
+    """File-backed claim receipt sink that survives a fresh runtime/provider process."""
 
-    def __init__(self, mode: str) -> None:
+    def __init__(self, mode: str, state_path: Path) -> None:
         self.mode = mode
-        self.rows: dict[str, dict[str, Any]] = {}
-        self.write_attempts: list[str] = []
-        self.effects: list[str] = []
-        self.drain_calls = 0
-        self.injected = False
+        self.state_path = state_path
+        if self.state_path.exists():
+            state = json.loads(self.state_path.read_text(encoding="utf-8"))
+        else:
+            state = {
+                "rows": {},
+                "write_attempts": [],
+                "effects": [],
+                "drain_calls": 0,
+                "injected": False,
+            }
+        self.rows: dict[str, dict[str, Any]] = state["rows"]
+        self.write_attempts: list[str] = state["write_attempts"]
+        self.effects: list[str] = state["effects"]
+        self.drain_calls = int(state["drain_calls"])
+        self.injected = bool(state["injected"])
+        self._persist()
+
+    def _persist(self) -> None:
+        self.state_path.parent.mkdir(parents=True, exist_ok=True)
+        self.state_path.write_text(
+            json.dumps(
+                {
+                    "rows": self.rows,
+                    "write_attempts": self.write_attempts,
+                    "effects": self.effects,
+                    "drain_calls": self.drain_calls,
+                    "injected": self.injected,
+                },
+                sort_keys=True,
+            ),
+            encoding="utf-8",
+        )
 
     def write(
         self,
@@ -596,17 +624,22 @@ class _SyntheticLifecycleQueue:
                 "phase": "pending",
             },
         )
+        self._persist()
         return idempotency_key
 
-    def _effect_once(self, row: dict[str, Any]) -> None:
-        if row["id"] not in self.effects:
-            self.effects.append(str(row["id"]))
+    def _apply_effect_and_receipt(self, row: dict[str, Any], phase: str) -> None:
+        # This is an append-only effect log: a second invocation is recorded again
+        # and the test fails. Receipt state, not provider process memory, prevents replay.
+        self.effects.append(str(row["id"]))
+        row["phase"] = phase
+        self._persist()
 
     def drain(
         self, *, vault_root: Path, binding_id: str, include_compatibility: bool = False
     ) -> dict[str, Any]:
         del vault_root
         self.drain_calls += 1
+        self._persist()
         if include_compatibility:
             raise AssertionError("reactivation drain must remain binding scoped")
         rows = [
@@ -619,14 +652,13 @@ class _SyntheticLifecycleQueue:
             first = rows[0]
             if self.mode == "claimed-timeout":
                 first["phase"] = "claimed"
+                self._persist()
                 raise TimeoutError("synthetic claim holder timed out before effect")
             if self.mode == "effect-outcome-timeout":
-                self._effect_once(first)
-                first["phase"] = "effect_outcome_durable"
+                self._apply_effect_and_receipt(first, "effect_outcome_durable")
                 raise TimeoutError("synthetic reply lost after durable effect receipt")
             if self.mode == "indeterminate":
-                self._effect_once(first)
-                first["phase"] = "effect_reconciliation_required"
+                self._apply_effect_and_receipt(first, "effect_reconciliation_required")
                 raise RuntimeError("synthetic effect outcome is indeterminate")
             raise AssertionError(f"unknown synthetic failure mode: {self.mode}")
 
@@ -637,9 +669,12 @@ class _SyntheticLifecycleQueue:
         terminal: list[str] = []
         for row in rows:
             if row["phase"] in {"pending", "claimed"}:
-                self._effect_once(row)
+                self._apply_effect_and_receipt(row, "effect_outcome_durable")
+            if row["phase"] != "effect_outcome_durable":
+                raise AssertionError(f"cannot acknowledge synthetic row in {row['phase']}")
             row["phase"] = "terminal"
             terminal.append(str(row["id"]))
+            self._persist()
         return {
             "schema": "binding-transfer-drain.v1",
             "source_binding_id": binding_id,
@@ -653,6 +688,7 @@ class _SyntheticLifecycleQueue:
                 # Test authority supplies the exact durable outcome; the provider
                 # resumes receipt acknowledgement without applying the effect again.
                 row["phase"] = "effect_outcome_durable"
+        self._persist()
 
 
 def test_lifecycle_drain_failure_boundary(
@@ -717,6 +753,7 @@ def test_lifecycle_drain_partial_claim_timeout_and_indeterminate_recovery(
 ) -> None:
     from app.cli.binding_lifecycle import production_binding_lifecycle_operations
     from app.services import outbox as outbox_service
+    from tests._mvr_default_vault_harness import reopen_runtime
     from tests._mvr06b_handoff_harness import mvr06b_instance, stub_settings_reload
 
     runtime, _first, (second,) = mvr06b_instance(tmp_path, monkeypatch)
@@ -728,41 +765,62 @@ def test_lifecycle_drain_partial_claim_timeout_and_indeterminate_recovery(
     runtime.remove(binding_id)
 
     real = production_binding_lifecycle_operations()
-    queue = _SyntheticLifecycleQueue(mode)
-    runtime.binding_lifecycle_operations = BindingLifecycleOperations(
-        scan_markdown_files=real.scan_markdown_files,
-        ingest_changed_payload=real.ingest_changed_payload,
-        drain_outbox=queue.drain,
-    )
-    monkeypatch.setattr(outbox_service, "write_outbox_event", queue.write)
+    state_path = tmp_path / "synthetic-outbox-state.json"
+    queue = _SyntheticLifecycleQueue(mode, state_path)
 
+    def install_provider(
+        candidate: Any, provider_queue: _SyntheticLifecycleQueue
+    ) -> None:
+        candidate.binding_lifecycle_operations = BindingLifecycleOperations(
+            scan_markdown_files=real.scan_markdown_files,
+            ingest_changed_payload=real.ingest_changed_payload,
+            drain_outbox=provider_queue.drain,
+        )
+
+    install_provider(runtime, queue)
+    monkeypatch.setattr(outbox_service, "write_outbox_event", queue.write)
     with pytest.raises(first_error):
         runtime.reactivate_removed(root)
-    registration = runtime.registry.load().registrations[binding_id]
+
     journal_path = runtime.layout.root / "binding-reactivation.json"
+    registration = runtime.registry.load().registrations[binding_id]
     assert registration.extensions.get("lifecycleState") == "reactivating"
     assert json.loads(journal_path.read_text(encoding="utf-8"))["phase"] == "derived_invalidated"
 
+    restarted_runtime = reopen_runtime(runtime, tmp_path, channel=runtime.layout.channel_id)
+    restarted_queue = _SyntheticLifecycleQueue(mode, state_path)
+    install_provider(restarted_runtime, restarted_queue)
+    monkeypatch.setattr(outbox_service, "write_outbox_event", restarted_queue.write)
+
     if mode == "indeterminate":
         with pytest.raises(RuntimeError, match="reconciliation-required"):
-            runtime.recover_reactivation()
-        assert runtime.registry.load().registrations[binding_id].extensions.get(
+            restarted_runtime.recover_reactivation()
+        assert restarted_runtime.registry.load().registrations[binding_id].extensions.get(
             "lifecycleState"
         ) == "reactivating"
         assert json.loads(journal_path.read_text(encoding="utf-8"))["phase"] == "derived_invalidated"
-        assert len(queue.effects) == 1
-        queue.reconcile_indeterminate()
+        assert len(restarted_queue.effects) == 1
+        restarted_queue.reconcile_indeterminate()
 
-    recovered = runtime.recover_reactivation()
+        # Reconciliation itself is durable; the next process resumes only receipt
+        # acknowledgement and cannot call the already completed external effect again.
+        restarted_runtime = reopen_runtime(
+            restarted_runtime, tmp_path, channel=runtime.layout.channel_id
+        )
+        restarted_queue = _SyntheticLifecycleQueue(mode, state_path)
+        install_provider(restarted_runtime, restarted_queue)
+        monkeypatch.setattr(outbox_service, "write_outbox_event", restarted_queue.write)
+
+    recovered = restarted_runtime.recover_reactivation()
     assert recovered is not None and recovered.vault_binding_id == binding_id
     assert recovered.extensions.get("lifecycleState") is None
-    assert runtime.recover_reactivation() is None
+    assert restarted_runtime.recover_reactivation() is None
     assert json.loads(journal_path.read_text(encoding="utf-8"))["phase"] == "complete"
 
-    row_ids = set(queue.rows)
+    row_ids = set(restarted_queue.rows)
     assert row_ids
-    assert set(queue.effects) == row_ids
-    assert len(queue.effects) == len(row_ids), "a completed or uncertain effect was replayed"
-    assert set(queue.write_attempts) == row_ids, "restart changed a durable idempotency key"
-    assert all(row["phase"] == "terminal" for row in queue.rows.values())
-    assert queue.drain_calls == (3 if mode == "indeterminate" else 2)
+    assert set(restarted_queue.effects) == row_ids
+    assert len(restarted_queue.effects) == len(row_ids), "a completed effect was invoked again"
+    assert set(restarted_queue.write_attempts) == row_ids, "restart changed a durable idempotency key"
+    assert all(row["phase"] == "terminal" for row in restarted_queue.rows.values())
+    assert restarted_queue.drain_calls == (3 if mode == "indeterminate" else 2)

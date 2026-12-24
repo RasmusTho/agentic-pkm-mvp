@@ -580,6 +580,31 @@ def test_transfer_refuses_without_source_stopped_window(tmp_path) -> None:
     assert source.ledger.active_owner(registration.vault_binding_id).channel_id == "dev"
 
 
+def test_transfer_preserves_unknown_binding_refusal_before_missing_operations(tmp_path) -> None:
+    host_global = tmp_path / "host-global"
+    source = _runtime(tmp_path, "dev", host_global)
+    destination = _runtime(tmp_path, "test", host_global)
+    root = tmp_path / "vault"
+    root.mkdir()
+    source.bootstrap_env_binding(vault_root=root, watcher_vault_path=root)
+    source.binding_lifecycle_operations = None
+    before_source_registry = source.registry.load()
+    before_destination_registry = destination.registry.load()
+    before_ledger = source.ledger.load()
+
+    with pytest.raises(RegistryError, match="unknown vault_binding_id: binding-missing"):
+        source.transfer_to(
+            destination,
+            "binding-missing",
+            stop_and_prove=lambda: None,
+        )
+
+    assert source.registry.load() == before_source_registry
+    assert destination.registry.load() == before_destination_registry
+    assert source.ledger.load() == before_ledger
+    assert not (source.layout.root / "channel-transfer.json").exists()
+
+
 def test_direct_or_forged_transfer_call_cannot_skip_source_stopped_window(tmp_path) -> None:
     host_global = tmp_path / "host-global"
     source = _runtime(tmp_path, "dev", host_global)
