@@ -829,6 +829,9 @@ effort improved before adopting further changes.
 - Run level 1.
 - Run level 2 if the change affects skills or agent entrypoints.
 - Run level 4 for the touched runtime surface. In PR CI, the touched System of Interest is selected from changed paths and mapped to focused pytest targets; cross-subsystem paths union their owners' targets, while unknown runtime code fails selection until an owner is declared.
+- The vault selector includes the binding lifecycle and reactivation projection contract tests,
+  including the provider substitution and sealed-recovery failure cases in
+  `tests/architecture/test_reactivation_projections.py`.
 - Run level 5 after merge when the touched runtime surface is the thing smoke is meant to prove.
 - Use level 6 for promotion or release validation.
 
