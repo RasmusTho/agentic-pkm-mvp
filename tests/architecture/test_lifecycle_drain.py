@@ -695,6 +695,7 @@ def test_lifecycle_drain_failure_boundary(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from app.cli.binding_lifecycle import production_binding_lifecycle_operations
+    from tests._mvr_default_vault_harness import reopen_runtime
     from tests._mvr06b_handoff_harness import mvr06b_instance, stub_settings_reload
 
     runtime, _first, (second,) = mvr06b_instance(tmp_path, monkeypatch)
@@ -729,12 +730,13 @@ def test_lifecycle_drain_failure_boundary(
     intent = json.loads((runtime.layout.root / "binding-reactivation.json").read_text())
     assert intent["phase"] == "derived_invalidated"
 
-    runtime.binding_lifecycle_operations = production
-    recovered = runtime.recover_reactivation()
+    restarted_runtime = reopen_runtime(runtime, tmp_path, channel=runtime.layout.channel_id)
+    restarted_runtime.binding_lifecycle_operations = production
+    recovered = restarted_runtime.recover_reactivation()
     assert recovered is not None
     assert recovered.vault_binding_id == binding_id
     assert recovered.extensions.get("lifecycleState") is None
-    assert runtime.recover_reactivation() is None
+    assert restarted_runtime.recover_reactivation() is None
 
 
 @pytest.mark.parametrize(
