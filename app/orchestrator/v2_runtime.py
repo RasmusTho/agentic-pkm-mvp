@@ -676,7 +676,7 @@ class OrchestratorV2:
     ) -> Dict[str, Any] | None:
         """Save a checkpoint for recovery."""
         if not self._checkpoint_store:
-            return
+            return None
 
         checkpoint_key = f"checkpoint-{plan.id}"
         checkpoint_data = {
