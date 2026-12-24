@@ -156,6 +156,12 @@ class BuilderOpsMCPBinding:
     def recognizes(self, tool_name: str) -> bool:
         return is_builderops_mcp_tool(tool_name)
 
+    def is_read_only(self, tool_name: str) -> bool:
+        return tool_name in (
+            f"{BUILDEROPS_MCP_TOOL_PREFIX}list_records",
+            f"{BUILDEROPS_MCP_TOOL_PREFIX}read_record",
+        )
+
     def execute(
         self, *, tool_name: str, tool_args: Mapping[str, Any] | None,
         settings: Mapping[str, Any] | None = None,

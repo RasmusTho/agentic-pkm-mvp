@@ -299,6 +299,7 @@ class OrchestratorV2:
                         scope=scope,
                         sphere_memberships=sphere_memberships,
                         situated_identity=situated_identity,
+                        resumed_from_checkpoint=checkpoint is not None,
                     )
 
                     future = executor.submit(self._execute_step_safe, step, context)

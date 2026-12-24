@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import inspect
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -16,7 +17,7 @@ from app.builderops.boundary import BuilderOpsMCPBinding
 from app.builderops.store import SqliteBuilderOpsStore
 from app.orchestrator.executor import MockPlanExecutor
 from app.orchestrator.runtime import Orchestrator
-from app.orchestrator.v2_runtime import OrchestratorV2
+from app.orchestrator.v2_runtime import CheckpointStore, OrchestratorV2
 from app.planner.schema import Plan, PlanMetadata, PlanStep
 from app.stores.plan_store import MemoryPlanStore
 from scripts.package_registry import PublicInterfaceContract, public_interface_violations
@@ -125,6 +126,9 @@ assert not any(n == "app.builderops" or n.startswith("app.builderops.") for n in
         def recognizes(self, tool_name: str) -> bool:
             return tool_name == TOOL
 
+        def is_read_only(self, tool_name: str) -> bool:
+            return False
+
         def execute(self, **kwargs: Any) -> dict[str, Any]:
             self.calls.append(kwargs)
             return {"status": "ok", "record": {"id": "substitute"}}
@@ -185,3 +189,128 @@ def test_builder_tool_binding_failure_boundary(tmp_path: Path, monkeypatch: pyte
     assert "outcome unknown" in result["error"]
     assert binding.calls == 1
     assert len(SqliteBuilderOpsStore(db).list_records("AgentWorklog")) == 1
+
+    _check_checkpoint_recovery(tmp_path, monkeypatch)
+
+
+class _SerializedCheckpoints(CheckpointStore):
+    """Retain the same serialized checkpoint across independent V2 instances."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+
+    def save_checkpoint(self, checkpoint_key: str, checkpoint_data: dict[str, Any]) -> None:
+        data = json.loads(self.path.read_text()) if self.path.exists() else {}
+        data[checkpoint_key] = checkpoint_data
+        self.path.write_text(json.dumps(data))
+
+    def load_checkpoint(self, checkpoint_key: str) -> dict[str, Any] | None:
+        data = json.loads(self.path.read_text()) if self.path.exists() else {}
+        return data.get(checkpoint_key)
+
+
+def _check_checkpoint_recovery(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    db = tmp_path / "checkpoint-builder.sqlite3"
+    plan = _plan(db, retries=2)
+    plan.steps.insert(0, PlanStep(id="prepare", kind="note", description="Prepare"))
+    plan.steps[1].depends_on = ["prepare"]
+    serialized_plan = plan.model_dump_json()
+    checkpoint_path = tmp_path / "checkpoints.json"
+    checkpoints = _SerializedCheckpoints(checkpoint_path)
+
+    class LostResponse(BuilderOpsMCPBinding):
+        calls = 0
+
+        def execute(self, **kwargs: Any) -> dict[str, Any]:
+            self.calls += 1
+            super().execute(**kwargs)
+            raise RuntimeError("response lost after commit")
+
+    class ObservedBinding(BuilderOpsMCPBinding):
+        calls = 0
+
+        def execute(self, **kwargs: Any) -> dict[str, Any]:
+            self.calls += 1
+            return super().execute(**kwargs)
+
+    lost = LostResponse()
+    first = OrchestratorV2(
+        executor=MockPlanExecutor(mcp_tool_binding=lost),
+        checkpoint_store=checkpoints, checkpoint_interval=1,
+    ).run_plan(Plan.model_validate_json(serialized_plan))
+    assert next(r for r in first if r["step_id"] == "write")["error_type"] == "mcp_tool_error"
+    assert lost.calls == 1
+    snapshot = checkpoints.load_checkpoint("checkpoint-" + plan.id)
+    assert snapshot is not None and snapshot["completed_steps"] == ["prepare"]
+    assert len(SqliteBuilderOpsStore(db).list_records("AgentWorklog")) == 1
+
+    observed = ObservedBinding()
+    for _ in range(2):
+        checkpoints = _SerializedCheckpoints(checkpoint_path)
+        result = OrchestratorV2(
+            executor=MockPlanExecutor(mcp_tool_binding=observed),
+            checkpoint_store=checkpoints, checkpoint_interval=1,
+        ).run_plan(Plan.model_validate_json(serialized_plan))
+        failure = next(r for r in result if r["step_id"] == "write")
+        assert failure["error_type"] == "mcp_tool_error"
+        assert "reconcile before resuming" in failure["error"]
+        assert checkpoints.load_checkpoint("checkpoint-" + plan.id) == snapshot
+    assert observed.calls == 0
+    assert len(SqliteBuilderOpsStore(db).list_records("AgentWorklog")) == 1
+
+    # Admission and binding/enablement checks still precede the resume refusal.
+    denied = Plan.model_validate_json(serialized_plan)
+    denied.steps[1].agent_id = "unknown-test-agent"
+    monkeypatch.setenv("POLICY_ENFORCE", "1")
+    result = OrchestratorV2(
+        executor=MockPlanExecutor(mcp_tool_binding=observed), checkpoint_store=checkpoints,
+    ).run_plan(denied)
+    assert next(r for r in result if r["step_id"] == "write")["error_type"] == "policy_denied"
+    monkeypatch.setenv("POLICY_ENFORCE", "0")
+    for executor, settings, expected in (
+        (MockPlanExecutor(), {}, "binding unavailable"),
+        (MockPlanExecutor(mcp_tool_binding=observed), {"mcp_builderops_enable": False}, "disabled"),
+    ):
+        denied = Plan.model_validate_json(serialized_plan)
+        denied.context["tool_settings"].update(settings)
+        result = OrchestratorV2(executor=executor, checkpoint_store=checkpoints).run_plan(denied)
+        assert expected in next(r for r in result if r["step_id"] == "write")["error"]
+    assert observed.calls == 0
+
+    # Read-only Builder tools and Product tools can execute after a checkpoint.
+    for tool in ("mcp.builderops.list_records", "mcp.search.objects"):
+        read = Plan.model_validate_json(serialized_plan)
+        read.id = "read-" + tool
+        read.steps[1].tool = tool
+        read.steps[1].tool_args = {} if tool.startswith("mcp.builderops.") else {"query": "synthetic"}
+        read.context["tool_settings"]["allowed_mcp_tools"] = [tool]
+        checkpoints.save_checkpoint("checkpoint-" + read.id, {
+            "completed_steps": ["prepare"], "step_results": {"prepare": {"note": "Prepare"}},
+        })
+        result = OrchestratorV2(
+            executor=MockPlanExecutor(mcp_tool_binding=observed), checkpoint_store=checkpoints,
+        ).run_plan(read)
+        assert next(r for r in result if r["step_id"] == "write")["status"] == "ok"
+    assert observed.calls == 1
+
+    # An acknowledged mutation is restored from the checkpoint and never invoked again.
+    complete = _plan(tmp_path / "acknowledged.sqlite3")
+    completed_path = tmp_path / "completed-checkpoints.json"
+    counted = ObservedBinding()
+    for _ in range(2):
+        result = OrchestratorV2(
+            executor=MockPlanExecutor(mcp_tool_binding=counted),
+            checkpoint_store=_SerializedCheckpoints(completed_path), checkpoint_interval=1,
+        ).run_plan(Plan.model_validate_json(complete.model_dump_json()))
+        assert next(r for r in result if r["step_id"] == "write")["status"] == "ok"
+    assert counted.calls == 1
+    assert len(SqliteBuilderOpsStore(tmp_path / "acknowledged.sqlite3").list_records()) == 1
+
+    # An existing empty checkpoint is still a resume, even after its contents were emptied.
+    empty = _SerializedCheckpoints(tmp_path / "empty-checkpoint.json")
+    empty.save_checkpoint("checkpoint-" + complete.id, {})
+    result = OrchestratorV2(
+        executor=MockPlanExecutor(mcp_tool_binding=counted), checkpoint_store=empty,
+    ).run_plan(complete)
+    assert next(r for r in result if r["step_id"] == "write")["error_type"] == "mcp_tool_error"
+    assert counted.calls == 1

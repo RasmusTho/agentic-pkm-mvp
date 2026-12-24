@@ -70,8 +70,10 @@ settings, the boundary uses that database. Otherwise normal BuilderOps path reso
 
 An unavailable binding, disabled tool, or missing or disallowed allowlist entry produces an
 `mcp_tool_error` before execution. BuilderOps validation errors retain their typed tool error.
-An uncertain outcome is not automatically retried. Product-only orchestration can run without
-loading the BuilderOps implementation.
+An uncertain Builder outcome is not automatically retried. On checkpoint resume, an uncompleted
+Builder mutation requires reconciliation before a new invocation. Read-only operations can resume.
+Existing compensation of completed predecessor steps remains governed by the orchestrator.
+Product-only orchestration can run without loading the BuilderOps implementation.
 
 ## Authority Boundary
 
