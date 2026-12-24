@@ -212,11 +212,11 @@ def watcher_run(config: Path, max_ticks: int | None) -> None:
             max_ticks=max_ticks,
             legacy_screen_retention_reader=legacy_screen_retention,
             screen_control_grant_revoker=revoke_screen_control_grants,
+            ingest_changed_payload=observed_ingest_payload(),
             scheduled_feature_operations=ScheduledFeatureOperations(
                 briefing_tick=scheduled_briefing_tick,
                 youtube_sync_tick=run_scheduled_sync_tick,
                 journal_review_tick=process_journal_reviews_tick,
-                ingest_changed_payload=observed_ingest_payload(),
             ),
         )
     except KeyboardInterrupt:

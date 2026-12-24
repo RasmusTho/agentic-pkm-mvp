@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from app.cli.watcher import observed_ingest_payload
+
 from app.cli.watcher import question_observation_operations
 
 import importlib
@@ -171,8 +173,8 @@ def _run_registry_variant(
     for key, value in env.items():
         monkeypatch.setenv(key, value)
 
-    registry.run_registry_forever(config_path, max_ticks=2)
-    summaries = registry.run_registry_once(config_path)
+    registry.run_registry_forever(config_path, max_ticks=2, ingest_changed_payload=observed_ingest_payload())
+    summaries = registry.run_registry_once(config_path, ingest_changed_payload=observed_ingest_payload())
     no_uuid_frontmatter, _ = load_frontmatter(paths["no_uuid"].read_text(encoding="utf-8"))
 
     return {

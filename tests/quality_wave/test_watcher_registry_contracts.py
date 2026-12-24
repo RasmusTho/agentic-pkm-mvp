@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from app.cli.watcher import observed_ingest_payload
+
 import os
 from pathlib import Path
 from uuid import uuid4
@@ -82,7 +84,7 @@ def _run_tick(
     now: float,
 ) -> dict[str, object]:
     monkeypatch.setattr(registry.time, "time", lambda: now)
-    return registry._run_spec_tick(cfg, spec, state, now=now)
+    return registry._run_spec_tick(cfg, spec, state, now=now, ingest_changed_payload=observed_ingest_payload())
 
 
 def test_tick_summary_tracks_state_accumulation_and_rate_limit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -112,7 +114,10 @@ def test_backoff_tick_short_circuits_scanning_until_expiry(tmp_path: Path, monke
     cfg, spec = _make_cfg(tmp_path, backoff_seconds=30)
     _write_note(cfg.vault_path / "Inbox" / "note.md", "payload", mtime=1_700_002_000)
 
+    attempts = []
+
     def boom(**kwargs) -> str:
+        attempts.append(kwargs["rel_path"])
         raise RuntimeError("emit failed")
 
     monkeypatch.setattr(registry, "_emit_watch_event", boom)
@@ -129,6 +134,7 @@ def test_backoff_tick_short_circuits_scanning_until_expiry(tmp_path: Path, monke
     assert second["changed_in_tick"] == 0
     assert second["emitted_in_tick"] == 0
     assert state.intents_emitted == 0
+    assert len(attempts) == 1
 
 
 def test_bad_tick_resets_after_following_healthy_tick(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -136,7 +142,10 @@ def test_bad_tick_resets_after_following_healthy_tick(tmp_path: Path, monkeypatc
     note = cfg.vault_path / "Inbox" / "note.md"
     _write_note(note, "payload", mtime=1_700_003_000)
 
+    attempts = []
+
     def boom(**kwargs: object) -> str:
+        attempts.append(kwargs["rel_path"])
         raise RuntimeError("emit failed")
 
     monkeypatch.setattr(registry, "_emit_watch_event", boom)
@@ -147,9 +156,11 @@ def test_bad_tick_resets_after_following_healthy_tick(tmp_path: Path, monkeypatc
     assert bad["bad_tick_reason"] == "errors"
     assert bad["observation_status"] == "degraded"
     assert state.bad_ticks == 1
+    assert len(attempts) == 1
 
     _install_fake_emit(monkeypatch)
     healthy = _run_tick(monkeypatch, cfg, spec, state, now=1_700_003_200.0)
+    assert healthy["emitted_in_tick"] == 1
 
     assert healthy["bad_tick"] is False
     assert healthy["bad_tick_reason"] is None

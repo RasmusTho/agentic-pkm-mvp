@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from app.cli.watcher import observed_ingest_payload
+
 import hashlib
 import os
 import subprocess
@@ -366,12 +368,12 @@ def test_multiple_watcher_specs_emit_one_settings_receipt_per_delta(
     monkeypatch.setenv("PKM_SETTINGS_PROFILE", "lab")
     monkeypatch.setenv("STORE_BACKEND", "memory")
 
-    registry.run_registry_once(config_path)
+    registry.run_registry_once(config_path, ingest_changed_payload=observed_ingest_payload())
 
     local_md = _write_local_settings(vault_root, {"enableAutoIndexing": False})
     _touch(local_md, 1_700_000_050.0)
 
-    summaries = registry.run_registry_once(config_path)
+    summaries = registry.run_registry_once(config_path, ingest_changed_payload=observed_ingest_payload())
     total_receipts = sum(int(summary.get("settings_receipts_in_tick", 0)) for summary in summaries.values())
 
     assert total_receipts == 1
@@ -481,11 +483,11 @@ def test_owner_file_deletion_routes_runtime_gating_reset_through_governed_seam(
     monkeypatch.setenv("PKM_SETTINGS_PROFILE", "lab")
     monkeypatch.setenv("STORE_BACKEND", "memory")
 
-    registry.run_registry_once(config_path)
+    registry.run_registry_once(config_path, ingest_changed_payload=observed_ingest_payload())
 
     youtube_md = _write_youtube_settings(vault_root, {"youtubeSync.enabled": True})
     _touch(youtube_md, 1_700_000_100.0)
-    registry.run_registry_once(config_path)
+    registry.run_registry_once(config_path, ingest_changed_payload=observed_ingest_payload())
 
     youtube_md.unlink()
     # Exercise the production race window: a compiler-source delta in the
@@ -494,7 +496,7 @@ def test_owner_file_deletion_routes_runtime_gating_reset_through_governed_seam(
     source_md.write_text("---\n{}\n---\n", encoding="utf-8")
     _touch(source_md, 1_700_000_101.0)
 
-    summaries = registry.run_registry_once(config_path)
+    summaries = registry.run_registry_once(config_path, ingest_changed_payload=observed_ingest_payload())
     total_deletions = sum(
         int(summary.get("runtime_gating_owner_file_deletions_in_tick", 0))
         for summary in summaries.values()
@@ -578,11 +580,11 @@ def test_registry_retries_blocked_owner_file_deletion_until_receipted(
     monkeypatch.setenv("INDEX_OUTBOX_PATH", str(outbox_path))
     monkeypatch.setenv("PKM_SETTINGS_PROFILE", "lab")
     monkeypatch.setenv("STORE_BACKEND", "memory")
-    registry.run_registry_once(config_path)
+    registry.run_registry_once(config_path, ingest_changed_payload=observed_ingest_payload())
 
     youtube_md = _write_youtube_settings(vault_root, {"youtubeSync.enabled": True})
     _touch(youtube_md, 1_700_000_300.0)
-    registry.run_registry_once(config_path)
+    registry.run_registry_once(config_path, ingest_changed_payload=observed_ingest_payload())
     youtube_md.unlink()
 
     with patch.object(
@@ -590,7 +592,7 @@ def test_registry_retries_blocked_owner_file_deletion_until_receipted(
         "snapshot_fn",
         return_value={"state": "safe_mode", "reason": "maintenance"},
     ):
-        blocked = registry.run_registry_once(config_path)
+        blocked = registry.run_registry_once(config_path, ingest_changed_payload=observed_ingest_payload())
     assert sum(
         int(summary.get("settings_write_errors_in_tick", 0))
         for summary in blocked.values()
@@ -601,7 +603,7 @@ def test_registry_retries_blocked_owner_file_deletion_until_receipted(
         "snapshot_fn",
         return_value={"state": "healthy", "reason": None},
     ):
-        recovered = registry.run_registry_once(config_path)
+        recovered = registry.run_registry_once(config_path, ingest_changed_payload=observed_ingest_payload())
     assert sum(
         int(summary.get("settings_receipts_in_tick", 0))
         for summary in recovered.values()
@@ -724,14 +726,14 @@ def test_runtime_gating_sync_arrival_unwired_uses_production_dispatch(
     monkeypatch.setenv("INDEX_OUTBOX_PATH", str(outbox_path))
     monkeypatch.setenv("PKM_SETTINGS_PROFILE", "lab")
     monkeypatch.setenv("STORE_BACKEND", "memory")
-    registry.run_registry_once(config_path)
+    registry.run_registry_once(config_path, ingest_changed_payload=observed_ingest_payload())
 
     youtube_md = _write_youtube_settings(vault_root, {"youtubeSync.enabled": True})
     _touch(youtube_md, 1_700_000_200.0)
     subprocess.run(["git", "add", "settings/youtube.md"], cwd=vault_root, check=True)
     subprocess.run(["git", "commit", "-qm", "sync arrival"], cwd=vault_root, check=True)
 
-    registry.run_registry_once(config_path)
+    registry.run_registry_once(config_path, ingest_changed_payload=observed_ingest_payload())
 
     rows = [
         row
@@ -1003,7 +1005,7 @@ def test_registry_generation_race_after_processing_snapshot_is_not_stranded(
     monkeypatch.setenv("INDEX_OUTBOX_PATH", str(outbox_path))
     monkeypatch.setenv("PKM_SETTINGS_PROFILE", "lab")
     monkeypatch.setenv("STORE_BACKEND", "memory")
-    registry.run_registry_once(config_path)
+    registry.run_registry_once(config_path, ingest_changed_payload=observed_ingest_payload())
 
     youtube_md = _write_youtube_settings(
         vault_root, {"youtubeSync.enabled": True}
@@ -1036,7 +1038,7 @@ def test_registry_generation_race_after_processing_snapshot_is_not_stranded(
         "update_setting",
         _update_after_processing_snapshot,
     ):
-        raced_summaries = registry.run_registry_once(config_path)
+        raced_summaries = registry.run_registry_once(config_path, ingest_changed_payload=observed_ingest_payload())
 
     assert raced is True
     assert sum(
@@ -1058,7 +1060,7 @@ def test_registry_generation_race_after_processing_snapshot_is_not_stranded(
     )
     assert panel_state.last_hash(str(SETTINGS_YOUTUBE_REL)) != newer_digest
 
-    recovered_summaries = registry.run_registry_once(config_path)
+    recovered_summaries = registry.run_registry_once(config_path, ingest_changed_payload=observed_ingest_payload())
     assert sum(
         int(summary.get("settings_receipts_in_tick", 0))
         for summary in recovered_summaries.values()
@@ -1101,7 +1103,7 @@ def test_registry_retries_non_deletion_receipt_failure_without_marking_seen(
     monkeypatch.setenv("INDEX_OUTBOX_PATH", str(outbox_path))
     monkeypatch.setenv("PKM_SETTINGS_PROFILE", "lab")
     monkeypatch.setenv("STORE_BACKEND", "memory")
-    registry.run_registry_once(config_path)
+    registry.run_registry_once(config_path, ingest_changed_payload=observed_ingest_payload())
 
     youtube_md = _write_youtube_settings(
         vault_root, {"youtubeSync.enabled": True}
@@ -1111,7 +1113,7 @@ def test_registry_retries_non_deletion_receipt_failure_without_marking_seen(
         "app.vault.settings_service.emit_durable_settings_write_receipt_once",
         side_effect=RuntimeError("synthetic durable sink failure"),
     ):
-        failed_summaries = registry.run_registry_once(config_path)
+        failed_summaries = registry.run_registry_once(config_path, ingest_changed_payload=observed_ingest_payload())
 
     assert sum(
         int(summary.get("settings_write_errors_in_tick", 0))
@@ -1119,7 +1121,7 @@ def test_registry_retries_non_deletion_receipt_failure_without_marking_seen(
     ) >= 1
     assert not query_settings_receipts(outbox_path=outbox_path).rows
 
-    recovered_summaries = registry.run_registry_once(config_path)
+    recovered_summaries = registry.run_registry_once(config_path, ingest_changed_payload=observed_ingest_payload())
     assert sum(
         int(summary.get("settings_receipts_in_tick", 0))
         for summary in recovered_summaries.values()

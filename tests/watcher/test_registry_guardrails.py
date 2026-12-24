@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from app.cli.watcher import observed_ingest_payload
+
 from pathlib import Path
 from uuid import uuid4
 
@@ -62,18 +64,24 @@ def test_registry_scan_root_and_mtime_caching(tmp_path: Path, monkeypatch) -> No
 
     monkeypatch.setattr(registry, "_hash_file", fake_hash)
 
+    emissions = []
+
     def fake_emit_watch_event(**kwargs) -> str:
+        emissions.append(kwargs["rel_path"])
         return uuid4().hex
 
     monkeypatch.setattr(registry, "_emit_watch_event", fake_emit_watch_event)
 
     state = WatcherState()
-    first = registry._run_spec_tick(cfg, spec, state, now=0.0)
+    first = registry._run_spec_tick(cfg, spec, state, now=0.0, ingest_changed_payload=observed_ingest_payload())
     assert first["scanned_files"] == 1
+    assert first["emitted_in_tick"] == 1
     assert len(calls) == 1
 
-    second = registry._run_spec_tick(cfg, spec, state, now=1.0)
+    second = registry._run_spec_tick(cfg, spec, state, now=1.0, ingest_changed_payload=observed_ingest_payload())
     assert second["scanned_files"] == 1
+    assert second["emitted_in_tick"] == 0
+    assert len(emissions) == 1
     assert len(calls) == 1
 
 
@@ -127,7 +135,7 @@ def test_registry_layoutless_initialized_vault_ordinary_note_tick_does_not_crash
         specs=[spec],
     )
 
-    summary = registry._run_spec_tick(cfg, spec, WatcherState(), now=0.0)
+    summary = registry._run_spec_tick(cfg, spec, WatcherState(), now=0.0, ingest_changed_payload=observed_ingest_payload())
 
     assert summary["emitted_in_tick"] == 1
     records = [

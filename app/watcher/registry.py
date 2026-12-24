@@ -151,19 +151,6 @@ class RegistryIngestObservation:
     watcher: str
 
 
-def _vault_changed_payload_fields(
-    *, vault_root: Path, relative_path: Path, mtime: float,
-    content_hash: str | None, watcher: str,
-) -> dict[str, object]:
-    return {
-        "vault_path": str(vault_root / relative_path),
-        "relative_path": str(relative_path),
-        "mtime": mtime,
-        "hash": content_hash,
-        "watcher": watcher,
-    }
-
-
 def ingest_vault_changed_payload(
     *, vault_root: Path, relative_path: Path, mtime: float,
     content_hash: str | None, watcher: str,
@@ -172,10 +159,13 @@ def ingest_vault_changed_payload(
     """Build the canonical registry watcher payload without emitting it."""
     if fingerprint is None:
         raise RuntimeError("Watcher commitment fingerprint interpretation is required.")
-    payload = _vault_changed_payload_fields(
-        vault_root=vault_root, relative_path=relative_path, mtime=mtime,
-        content_hash=content_hash, watcher=watcher,
-    )
+    payload: dict[str, object] = {
+        "vault_path": str(vault_root / relative_path),
+        "relative_path": str(relative_path),
+        "mtime": mtime,
+        "hash": content_hash,
+        "watcher": watcher,
+    }
     # Bind the semantic state to the exact observed bytes. A concurrent edit
     # leaves legacy hash evidence only; it must never stamp another version's state.
     try:
@@ -876,7 +866,6 @@ class ScheduledFeatureOperations:
     briefing_tick: Callable[..., Any]
     youtube_sync_tick: Callable[..., Any]
     journal_review_tick: Callable[..., Any]
-    ingest_changed_payload: Callable[..., dict[str, object]] | None = None
 
 
 @dataclass
@@ -2158,8 +2147,6 @@ def _emit_changed_entry(
     allow_source_writeback: bool = True,
     ingest_changed_payload: Callable[..., dict[str, object]] | None = None,
 ) -> str | None:
-    if spec.emit_event == INGEST_VAULT_CHANGED and ingest_changed_payload is None:
-        raise RuntimeError("Watcher ingest payload interpretation is required before delivery.")
     rel_path = str(entry.rel_path)
     previous_file_state = state.file_entry(rel_path)
     previous = previous_file_state or {}
@@ -2214,6 +2201,8 @@ def _emit_changed_entry(
         if state.throttle_priority == rel_path:
             state.clear_throttle_priority()
         return None
+    if spec.emit_event != PANEL_SCAN_REQUESTED and ingest_changed_payload is None:
+        raise RuntimeError("Watcher ingest payload interpretation is required before delivery.")
     current_mtime = entry.mtime
     current_digest = entry.digest
     if spec.emit_event == INGEST_VAULT_CHANGED and allow_source_writeback:
@@ -2342,9 +2331,9 @@ def _emit_watch_event(
         return trace_id
 
     trace_id = uuid4().hex
-    if spec.emit_event == INGEST_VAULT_CHANGED and ingest_changed_payload is None:
+    if ingest_changed_payload is None:
         raise RuntimeError("Watcher ingest payload interpretation is required before delivery.")
-    payload = (ingest_changed_payload or _vault_changed_payload_fields)(
+    payload = ingest_changed_payload(
         vault_root=vault_root,
         relative_path=rel_path,
         mtime=mtime,
@@ -3001,6 +2990,7 @@ def _run_many_binding_watcher_cycle(
     legacy_screen_retention_reader: Callable[[VaultContext], tuple[bool, Any]] | None = None,
     screen_control_grant_revoker: Callable[..., None] | None = None,
     scheduled_feature_operations: ScheduledFeatureOperations | None = None,
+    ingest_changed_payload: Callable[..., dict[str, object]] | None = None,
 ) -> dict[str, dict[str, object]]:
     """MVR-06D: one independent watcher cycle per running binding lifecycle.
 
@@ -3044,6 +3034,7 @@ def _run_many_binding_watcher_cycle(
                 legacy_screen_retention_reader=legacy_screen_retention_reader,
                 screen_control_grant_revoker=screen_control_grant_revoker,
                 scheduled_feature_operations=scheduled_feature_operations,
+                ingest_changed_payload=ingest_changed_payload,
             )
         finally:
             _MANY_BINDING_TARGET.reset(token)
@@ -3095,6 +3086,7 @@ def _run_registry_cycle(
     legacy_screen_retention_reader: Callable[[VaultContext], tuple[bool, Any]] | None = None,
     screen_control_grant_revoker: Callable[..., None] | None = None,
     scheduled_feature_operations: ScheduledFeatureOperations | None = None,
+    ingest_changed_payload: Callable[..., dict[str, object]] | None = None,
 ) -> dict[str, dict[str, object]]:
     """Run one complete compatibility-aware watcher cycle under the ingress fence."""
 
@@ -3175,10 +3167,7 @@ def _run_registry_cycle(
                 retain_unemitted_observations=rebind_observation_revision,
                 legacy_screen_retention_reader=legacy_screen_retention_reader,
                 screen_control_grant_revoker=screen_control_grant_revoker,
-                ingest_changed_payload=(
-                    scheduled_feature_operations.ingest_changed_payload
-                    if scheduled_feature_operations is not None else None
-                ),
+                ingest_changed_payload=ingest_changed_payload,
             )
             for spec in cfg.specs
         }
@@ -3265,6 +3254,7 @@ def run_registry_once(
     legacy_screen_retention_reader: Callable[[VaultContext], tuple[bool, Any]] | None = None,
     screen_control_grant_revoker: Callable[..., None] | None = None,
     scheduled_feature_operations: ScheduledFeatureOperations | None = None,
+    ingest_changed_payload: Callable[..., dict[str, object]] | None = None,
 ) -> dict[str, dict[str, object]]:
     cfg = _loaded_config or load_registry_config(config_path)
     many = _many_binding_watcher_supervisor()
@@ -3280,6 +3270,7 @@ def run_registry_once(
             legacy_screen_retention_reader=legacy_screen_retention_reader,
             screen_control_grant_revoker=screen_control_grant_revoker,
             scheduled_feature_operations=scheduled_feature_operations,
+            ingest_changed_payload=ingest_changed_payload,
         )
         _write_many_binding_heartbeat(cfg, memory, now=now)
         return many_summaries
@@ -3299,6 +3290,7 @@ def run_registry_once(
         legacy_screen_retention_reader=legacy_screen_retention_reader,
         screen_control_grant_revoker=screen_control_grant_revoker,
         scheduled_feature_operations=scheduled_feature_operations,
+        ingest_changed_payload=ingest_changed_payload,
     )
     enqueue_failures_total = sum(state.enqueue_failures_total for state in states.values())
     write_registry_heartbeat(
@@ -3358,6 +3350,7 @@ def run_registry_forever(
     legacy_screen_retention_reader: Callable[[VaultContext], tuple[bool, Any]] | None = None,
     screen_control_grant_revoker: Callable[..., None] | None = None,
     scheduled_feature_operations: ScheduledFeatureOperations | None = None,
+    ingest_changed_payload: Callable[..., dict[str, object]] | None = None,
 ) -> None:
     cfg = _loaded_config or load_registry_config(config_path)
     many = _many_binding_watcher_supervisor()
@@ -3379,6 +3372,7 @@ def run_registry_forever(
                 legacy_screen_retention_reader=legacy_screen_retention_reader,
                 screen_control_grant_revoker=screen_control_grant_revoker,
                 scheduled_feature_operations=scheduled_feature_operations,
+                ingest_changed_payload=ingest_changed_payload,
             )
             _write_many_binding_heartbeat(cfg, memory, now=now)
             tick += 1
@@ -3468,6 +3462,7 @@ def run_registry_forever(
             legacy_screen_retention_reader=legacy_screen_retention_reader,
             screen_control_grant_revoker=screen_control_grant_revoker,
             scheduled_feature_operations=scheduled_feature_operations,
+            ingest_changed_payload=ingest_changed_payload,
         )
         enqueue_failures_total = sum(state.enqueue_failures_total for state in states.values())
         write_registry_heartbeat(

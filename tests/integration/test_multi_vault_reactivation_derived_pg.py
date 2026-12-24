@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from app.cli.watcher import observed_ingest_payload
+
 import uuid
 from pathlib import Path
 
@@ -146,13 +148,13 @@ def test_watcher_db_rows_carry_the_durable_binding_after_rebind_and_after_remova
     monkeypatch.setenv("STORE_BACKEND", "pg")
     config = configure_watcher(monkeypatch, tmp_path, runtime, Path(first.path))
     stub_settings_reload(monkeypatch)
-    watcher_registry.run_registry_once(config)
+    watcher_registry.run_registry_once(config, ingest_changed_payload=observed_ingest_payload())
     assert handoff_through_cli(runtime)["_exit_code"] == 0
     drive_watcher_during_waits(monkeypatch, config)
     pick(runtime, second.vault_binding_id)  # the boot env root stays the first binding
     note = Path(second.path) / "row-under-second.md"
     note.write_text("after rebind\n", encoding="utf-8")
-    watcher_registry.run_registry_once(config)
+    watcher_registry.run_registry_once(config, ingest_changed_payload=observed_ingest_payload())
 
     def row_binding(name: str) -> set[str]:
         with psycopg.connect(dsn) as conn:

@@ -173,11 +173,26 @@ def test_watcher_observations_contract(tmp_path: Path, monkeypatch: pytest.Monke
     monkeypatch.setattr(registry, "append_jsonl_outbox_event",
                         lambda _path, event, **_kw: events.append(event))
     spec = registry.WatcherSpec("synthetic", "**/*.md", 0, 100, INGEST_VAULT_CHANGED)
+    from app.cli import watcher as watcher_cli
+
+    cfg = SimpleNamespace(
+        enable=True, vault_path=root, scope_glob="**/*.md", specs=[spec],
+        config_path=tmp_path / "watchers.yaml", outbox_path=tmp_path / "outbox",
+        stop_file=tmp_path / "stop", tick_sleep_seconds=1,
+    )
+    composed = {}
+    monkeypatch.setattr(watcher_cli, "configure_json_logging", lambda: None)
+    monkeypatch.setattr(watcher_cli, "_validate_settings_or_exit", lambda: None)
+    monkeypatch.setattr(watcher_cli, "load_registry_config", lambda _path: cfg)
+    monkeypatch.setattr(watcher_cli, "run_registry_forever", lambda _path, **kw: composed.update(kw))
+    assert watcher_cli.watcher_run.callback is not None
+    watcher_cli.watcher_run.callback(cfg.config_path, max_ticks=1)
+    assert composed["ingest_changed_payload"].func is observed_ingest_payload().func
     for _ in (baseline, replacement):
         registry._emit_watch_event(
             spec=spec, cfg=SimpleNamespace(), outbox_path=tmp_path / "outbox",
             vault_root=root, rel_path=Path("Inbox/source.md"), mtime=12.0, content_hash=digest,
-            state=WatcherState(), required_db=False, ingest_changed_payload=observed_ingest_payload(),
+            state=WatcherState(), required_db=False, ingest_changed_payload=composed["ingest_changed_payload"],
         )
     payload = events[0]["payload"]
     assert events[1]["payload"] == payload
@@ -286,6 +301,14 @@ def test_watcher_observations_failure_boundary(tmp_path: Path, monkeypatch: pyte
             entry=registry.ChangedEntry(Path("Inbox/source.md"), 1.0, digest), now=10.0,
             panel_auto_exec_enabled=False, action_mappings={}, process_panel_notes_inline=False,
         )
+    spec.emit_event = "custom.vault.changed"
+    with pytest.raises(RuntimeError, match="payload interpretation"):
+        registry._emit_changed_entry(
+            cfg=cfg, spec=spec, state=state, summary={},
+            entry=registry.ChangedEntry(Path("Inbox/source.md"), 1.0, digest), now=10.0,
+            panel_auto_exec_enabled=False, action_mappings={}, process_panel_notes_inline=False,
+        )
+    spec.emit_event = INGEST_VAULT_CHANGED
     assert state.file_entry("Inbox/source.md") is None and not events
     kwargs = dict(allow_source_writeback=False, ingest_changed_payload=fingerprint)
     first = registry._run_spec_tick(cfg, spec, state, now=10.0, **kwargs)

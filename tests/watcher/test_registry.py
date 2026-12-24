@@ -1,3 +1,5 @@
+
+from app.cli.watcher import observed_ingest_payload
 from pathlib import Path
 import os
 
@@ -19,9 +21,9 @@ def test_settings_rebind_rejects_traversal_error_before_acknowledgement(
 ) -> None:
     runtime, vault_a, _vault_b, config_path = _fixture(tmp_path, monkeypatch)
     if phase == "drained":
-        registry.run_registry_once(config_path)
+        registry.run_registry_once(config_path, ingest_changed_payload=observed_ingest_payload())
         _commit(runtime)
-        registry.run_registry_once(config_path)
+        registry.run_registry_once(config_path, ingest_changed_payload=observed_ingest_payload())
         assert load_settings_rebind_watcher_receipt(_revision_receipt_path(tmp_path, 1)).stage == "drained"
 
     blocked = vault_a / "unreadable"
@@ -38,7 +40,7 @@ def test_settings_rebind_rejects_traversal_error_before_acknowledgement(
     with monkeypatch.context() as failure:
         failure.setattr(Path, "iterdir", unavailable_iterdir)
         with pytest.raises(RegistryError, match="settings rebind watcher scan was incomplete"):
-            registry.run_registry_once(config_path)
+            registry.run_registry_once(config_path, ingest_changed_payload=observed_ingest_payload())
 
     receipt_path = _revision_receipt_path(tmp_path, 1)
     if phase == "prepared":
@@ -48,7 +50,7 @@ def test_settings_rebind_rejects_traversal_error_before_acknowledgement(
         assert load_settings_rebind_watcher_receipt(receipt_path).stage == "drained"
 
     # A retry traverses the formerly unavailable subtree before acknowledging.
-    registry.run_registry_once(config_path)
+    registry.run_registry_once(config_path, ingest_changed_payload=observed_ingest_payload())
     receipt = load_settings_rebind_watcher_receipt(receipt_path)
     assert receipt.stage == ("acknowledged" if phase == "prepared" else "completed")
     assert "unreadable/hidden.md" in {item.relative_path for item in receipt.buffer}

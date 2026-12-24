@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from app.cli.watcher import observed_ingest_payload
+
 from contextlib import contextmanager
 from pathlib import Path
 import threading
@@ -224,7 +226,7 @@ def test_direct_filesystem_write_between_scan_and_commit_is_receipted_under_old_
     """The watcher brackets a direct A write even when no event hint survives."""
 
     runtime, vault_a, vault_b, config_path = _fixture(tmp_path, monkeypatch)
-    watcher_registry.run_registry_forever(config_path, max_ticks=1)
+    watcher_registry.run_registry_forever(config_path, max_ticks=1, ingest_changed_payload=observed_ingest_payload())
     between = vault_a / "direct-between-scan-and-commit.md"
     between.write_text("old root remains authoritative\n", encoding="utf-8")
     activation = SettingsRebindActivation.from_environment(runtime.registry)
@@ -265,7 +267,7 @@ def test_direct_filesystem_write_between_scan_and_commit_is_receipted_under_old_
     def reconcile_after_commit() -> None:
         try:
             assert commit_done.wait(timeout=5)
-            watcher_registry.run_registry_forever(config_path, max_ticks=2)
+            watcher_registry.run_registry_forever(config_path, max_ticks=2, ingest_changed_payload=observed_ingest_payload())
         except BaseException as exc:  # pragma: no cover - asserted below
             watcher_errors.append(exc)
 
@@ -318,10 +320,10 @@ def test_picker_and_watcher_rebind_is_failure_atomic(
 
     def reconcile_retry() -> None:
         try:
-            watcher_registry.run_registry_once(config_path)
+            watcher_registry.run_registry_once(config_path, ingest_changed_payload=observed_ingest_payload())
             assert commit_done.wait(timeout=5)
-            watcher_registry.run_registry_once(config_path)
-            watcher_registry.run_registry_once(config_path)
+            watcher_registry.run_registry_once(config_path, ingest_changed_payload=observed_ingest_payload())
+            watcher_registry.run_registry_once(config_path, ingest_changed_payload=observed_ingest_payload())
         except BaseException as exc:  # pragma: no cover - asserted below
             watcher_errors.append(exc)
 
@@ -562,7 +564,7 @@ def _running_watcher(
                 if first_tick and first_tick_gate is not None:
                     assert first_tick_gate.wait(timeout=5)
                 if loaded is None:
-                    watcher_registry.run_registry_once(config_path)
+                    watcher_registry.run_registry_once(config_path, ingest_changed_payload=observed_ingest_payload())
                 else:
                     # The entrypoint decorator reloads config per call; keep the one
                     # in-memory config under the same single-writer lock instead.
@@ -719,7 +721,7 @@ def test_legacy_picker_bridge_preserves_single_watcher_until_mvr06(
     # The deployed long-lived watcher entrypoint (startup reconciliation plus its in-memory
     # loop) treats the completed no-target handoff as stable idle state, not a crash.
     reloads_before_restart = len(reloads)
-    watcher_registry.run_registry_forever(config_path, max_ticks=3)
+    watcher_registry.run_registry_forever(config_path, max_ticks=3, ingest_changed_payload=observed_ingest_payload())
     assert runtime.open_settings_rebind_store().read() == cleared
     # ...and its startup does not recompile the cleared vault's settings.
     assert reloads[reloads_before_restart:] == []
@@ -1387,7 +1389,7 @@ def test_activated_picker_receipts_direct_write_between_scan_and_commit(tmp_path
     config = _configure_watcher(monkeypatch, root=tmp_path, runtime=runtime, vault_a=roots[0])
     monkeypatch.setenv('PKM_ENVIRONMENT', runtime.layout.channel_id)
     monkeypatch.setenv('SETTINGS_REBIND_WAIT_TIMEOUT_SECONDS', '10')
-    watcher_registry.run_registry_once(config)
+    watcher_registry.run_registry_once(config, ingest_changed_payload=observed_ingest_payload())
     between = roots[0] / 'direct-during-picker-commit.md'
     original = SettingsRebindStore.commit_selection
 

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from app.cli.watcher import observed_ingest_payload
+
 import hashlib
 import json
 import os
@@ -230,7 +232,7 @@ def _fixture(
     # the dormant revision. The reconciliation tick must finish from this
     # already-running production cursor rather than treating startup as a
     # candidate-root activation.
-    registry.run_registry_once(config_path)
+    registry.run_registry_once(config_path, ingest_changed_payload=observed_ingest_payload())
     outbox_path = tmp_path / "index-outbox.jsonl"
     if outbox_path.exists():
         outbox_path.unlink()
@@ -473,8 +475,8 @@ def test_dormant_reconciler_failure_matrix_preserves_old_root_observation(
 
     if fault_stage == "acknowledge":
         with pytest.raises(RuntimeError, match="injected acknowledge fault"):
-            registry.run_registry_forever(config_path, max_ticks=1)
-    registry.run_registry_forever(config_path, max_ticks=1)
+            registry.run_registry_forever(config_path, max_ticks=1, ingest_changed_payload=observed_ingest_payload())
+    registry.run_registry_forever(config_path, max_ticks=1, ingest_changed_payload=observed_ingest_payload())
     acknowledged = load_settings_rebind_watcher_receipt(
         _revision_receipt_path(tmp_path, 1)
     )
@@ -484,14 +486,14 @@ def test_dormant_reconciler_failure_matrix_preserves_old_root_observation(
     _commit(runtime)
     if fault_stage != "acknowledge":
         with pytest.raises(RuntimeError, match=f"injected {fault_stage} fault"):
-            registry.run_registry_forever(config_path, max_ticks=1)
+            registry.run_registry_forever(config_path, max_ticks=1, ingest_changed_payload=observed_ingest_payload())
 
     resumed = vault_a / "after-drain-before-resume.md"
     if fault_stage == "resume":
         resumed.write_text("resume scan\n", encoding="utf-8")
 
-    registry.run_registry_forever(config_path, max_ticks=1)
-    registry.run_registry_forever(config_path, max_ticks=1)
+    registry.run_registry_forever(config_path, max_ticks=1, ingest_changed_payload=observed_ingest_payload())
+    registry.run_registry_forever(config_path, max_ticks=1, ingest_changed_payload=observed_ingest_payload())
     completed = load_settings_rebind_watcher_receipt(
         _revision_receipt_path(tmp_path, 1)
     )
@@ -526,7 +528,7 @@ def test_prepare_ack_requires_complete_successful_old_root_scan(
         monkeypatch.setenv("WATCHER_SCOPE_GLOB", "missing-scope/**/*.md")
 
     with pytest.raises(RegistryError, match="settings rebind watcher scan"):
-        registry.run_registry_once(config_path)
+        registry.run_registry_once(config_path, ingest_changed_payload=observed_ingest_payload())
 
     assert runtime.open_settings_rebind_store().read().phase == "prepared"
     assert not _revision_receipt_path(tmp_path, 1).exists()
@@ -569,7 +571,7 @@ def test_prepare_ack_refuses_incomplete_registry_scan(
         monkeypatch.setattr(registry, "_hash_file", fail_selected_hash)
 
     with pytest.raises(RegistryError, match="scan was incomplete"):
-        registry.run_registry_once(config_path)
+        registry.run_registry_once(config_path, ingest_changed_payload=observed_ingest_payload())
 
     assert runtime.open_settings_rebind_store().read().phase == "prepared"
     assert not _revision_receipt_path(tmp_path, 1).exists()
@@ -587,13 +589,13 @@ def test_drained_rebind_requires_resumed_old_root_scan_before_completion(
 
     monkeypatch.setenv("WATCHER_MAX_SCANNED_FILES_PER_TICK", "1")
     with pytest.raises(RegistryError, match="settings rebind watcher scan was incomplete"):
-        registry.run_registry_once(config_path)
+        registry.run_registry_once(config_path, ingest_changed_payload=observed_ingest_payload())
 
     assert runtime.open_settings_rebind_store().read().phase == "prepared"
     assert not _revision_receipt_path(tmp_path, 1).exists()
 
     monkeypatch.setenv("WATCHER_MAX_SCANNED_FILES_PER_TICK", "500")
-    registry.run_registry_once(config_path)
+    registry.run_registry_once(config_path, ingest_changed_payload=observed_ingest_payload())
     acknowledged = load_settings_rebind_watcher_receipt(
         _revision_receipt_path(tmp_path, 1)
     )
@@ -607,7 +609,7 @@ def test_drained_rebind_requires_resumed_old_root_scan_before_completion(
 
     monkeypatch.setenv("WATCHER_MAX_SCANNED_FILES_PER_TICK", "1")
     with pytest.raises(RegistryError, match="settings rebind watcher scan was incomplete"):
-        registry.run_registry_once(config_path)
+        registry.run_registry_once(config_path, ingest_changed_payload=observed_ingest_payload())
 
     assert runtime.open_settings_rebind_store().read().phase == "committed"
     still_acknowledged = load_settings_rebind_watcher_receipt(
@@ -616,7 +618,7 @@ def test_drained_rebind_requires_resumed_old_root_scan_before_completion(
     assert still_acknowledged.stage == "acknowledged"
 
     monkeypatch.setenv("WATCHER_MAX_SCANNED_FILES_PER_TICK", "500")
-    registry.run_registry_once(config_path)
+    registry.run_registry_once(config_path, ingest_changed_payload=observed_ingest_payload())
     drained = load_settings_rebind_watcher_receipt(
         _revision_receipt_path(tmp_path, 1)
     )
@@ -626,11 +628,11 @@ def test_drained_rebind_requires_resumed_old_root_scan_before_completion(
     resumed.write_text("resumed old-root work\n", encoding="utf-8")
     monkeypatch.setenv("WATCHER_MAX_SCANNED_FILES_PER_TICK", "1")
     with pytest.raises(RegistryError, match="settings rebind watcher scan was incomplete"):
-        registry.run_registry_once(config_path)
+        registry.run_registry_once(config_path, ingest_changed_payload=observed_ingest_payload())
     assert load_settings_rebind_watcher_receipt(_revision_receipt_path(tmp_path, 1)).stage == "drained"
 
     monkeypatch.setenv("WATCHER_MAX_SCANNED_FILES_PER_TICK", "500")
-    registry.run_registry_once(config_path)
+    registry.run_registry_once(config_path, ingest_changed_payload=observed_ingest_payload())
     completed = load_settings_rebind_watcher_receipt(_revision_receipt_path(tmp_path, 1))
     assert completed.stage == "completed"
     assert resumed.name in {item.relative_path for item in completed.buffer}
@@ -649,7 +651,7 @@ def test_partial_scan_cannot_acknowledge_prepare(
 
     monkeypatch.setenv("WATCHER_MAX_SCANNED_FILES_PER_TICK", "1")
     with pytest.raises(RegistryError, match="settings rebind watcher scan was incomplete"):
-        registry.run_registry_once(config_path)
+        registry.run_registry_once(config_path, ingest_changed_payload=observed_ingest_payload())
 
     assert runtime.open_settings_rebind_store().read().phase == "prepared"
     assert not _revision_receipt_path(tmp_path, 1).exists()
@@ -680,7 +682,7 @@ def test_rebind_receipt_buffer_is_bounded_to_current_revision_observation_window
 
     current = vault_a / "current-window.md"
     current.write_text("current revision\n", encoding="utf-8")
-    registry.run_registry_once(config_path)
+    registry.run_registry_once(config_path, ingest_changed_payload=observed_ingest_payload())
 
     receipt = load_settings_rebind_watcher_receipt(_revision_receipt_path(tmp_path, 1))
     assert [item.relative_path for item in receipt.buffer] == ["current-window.md"]
@@ -693,13 +695,13 @@ def test_reconciler_uses_revision_bound_receipts_for_monotonic_reconciliation(
 ) -> None:
     runtime, _vault_a, vault_b, config_path = _fixture(tmp_path, monkeypatch)
 
-    registry.run_registry_once(config_path)
+    registry.run_registry_once(config_path, ingest_changed_payload=observed_ingest_payload())
     _commit(runtime)
-    registry.run_registry_once(config_path)
-    registry.run_registry_once(config_path)
+    registry.run_registry_once(config_path, ingest_changed_payload=observed_ingest_payload())
+    registry.run_registry_once(config_path, ingest_changed_payload=observed_ingest_payload())
 
     _prepare(runtime, desired_revision=2, applied_revision=1)
-    registry.run_registry_once(config_path)
+    registry.run_registry_once(config_path, ingest_changed_payload=observed_ingest_payload())
 
     revision_one = load_settings_rebind_watcher_receipt(
         _revision_receipt_path(tmp_path, 1)
@@ -730,7 +732,7 @@ def test_reconciler_uses_revision_bound_receipts_for_monotonic_reconciliation(
         RegistryError,
         match="receipt does not match durable authority",
     ):
-        registry.run_registry_once(config_path)
+        registry.run_registry_once(config_path, ingest_changed_payload=observed_ingest_payload())
 
 
 def test_dormant_no_lifecycle_reconciles_without_unsealing_picker(
@@ -743,7 +745,7 @@ def test_dormant_no_lifecycle_reconciles_without_unsealing_picker(
         enabled=False,
     )
 
-    registry.run_registry_once(config_path)
+    registry.run_registry_once(config_path, ingest_changed_payload=observed_ingest_payload())
 
     no_lifecycle = runtime.open_settings_rebind_store().read()
     assert no_lifecycle.phase == "no_lifecycle"
@@ -761,7 +763,7 @@ def test_dormant_no_lifecycle_reconciles_without_unsealing_picker(
         enabled=False,
     )
     with pytest.raises(RegistryError, match="settings rebind record is not installed"):
-        registry.run_registry_once(missing_config)
+        registry.run_registry_once(missing_config, ingest_changed_payload=observed_ingest_payload())
 
     no_vault_root = tmp_path / "no-vault"
     no_vault_runtime = _runtime(no_vault_root)
@@ -785,7 +787,7 @@ def test_dormant_no_lifecycle_reconciles_without_unsealing_picker(
     )
     monkeypatch.delenv("WATCHER_VAULT_PATH")
 
-    registry.run_registry_once(no_vault_config)
+    registry.run_registry_once(no_vault_config, ingest_changed_payload=observed_ingest_payload())
 
     no_vault = no_vault_runtime.open_settings_rebind_store().read()
     assert no_vault.phase == "no_lifecycle"
@@ -809,12 +811,12 @@ def test_prepare_drains_and_final_scans_old_binding_writes(
     before = vault_a / "before-final-scan.md"
     between = vault_a / "between-final-scans.md"
     before.write_text("before\n", encoding="utf-8")
-    registry.run_registry_forever(config_path, max_ticks=1)
+    registry.run_registry_forever(config_path, max_ticks=1, ingest_changed_payload=observed_ingest_payload())
     _commit(runtime)
     between.write_text("between\n", encoding="utf-8")
 
-    registry.run_registry_forever(config_path, max_ticks=1)
-    registry.run_registry_forever(config_path, max_ticks=1)
+    registry.run_registry_forever(config_path, max_ticks=1, ingest_changed_payload=observed_ingest_payload())
+    registry.run_registry_forever(config_path, max_ticks=1, ingest_changed_payload=observed_ingest_payload())
 
     receipt = load_settings_rebind_watcher_receipt(_revision_receipt_path(tmp_path, 1))
     assert receipt.stage == "completed"
@@ -829,15 +831,15 @@ def test_direct_filesystem_write_between_scan_and_commit_is_receipted_under_old_
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     runtime, vault_a, vault_b, config_path = _fixture(tmp_path, monkeypatch)
-    registry.run_registry_forever(config_path, max_ticks=1)
+    registry.run_registry_forever(config_path, max_ticks=1, ingest_changed_payload=observed_ingest_payload())
     between = vault_a / "direct-between-scan-and-commit.md"
     between.write_text("old root remains authoritative\n", encoding="utf-8")
     _commit(runtime)
     candidate = vault_b / "must-not-be-seen.md"
     candidate.write_text("candidate\n", encoding="utf-8")
 
-    registry.run_registry_forever(config_path, max_ticks=1)
-    registry.run_registry_forever(config_path, max_ticks=1)
+    registry.run_registry_forever(config_path, max_ticks=1, ingest_changed_payload=observed_ingest_payload())
+    registry.run_registry_forever(config_path, max_ticks=1, ingest_changed_payload=observed_ingest_payload())
 
     receipt = load_settings_rebind_watcher_receipt(_revision_receipt_path(tmp_path, 1))
     assert receipt.stage == "completed"
@@ -1005,10 +1007,10 @@ def test_committed_revision_survives_event_loss_and_process_restart(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     runtime, vault_a, vault_b, config_path = _fixture(tmp_path, monkeypatch)
-    registry.run_registry_forever(config_path, max_ticks=1)
+    registry.run_registry_forever(config_path, max_ticks=1, ingest_changed_payload=observed_ingest_payload())
     _commit(runtime)
-    registry.run_registry_forever(config_path, max_ticks=1)
-    registry.run_registry_forever(config_path, max_ticks=1)
+    registry.run_registry_forever(config_path, max_ticks=1, ingest_changed_payload=observed_ingest_payload())
+    registry.run_registry_forever(config_path, max_ticks=1, ingest_changed_payload=observed_ingest_payload())
 
     restarted = _runtime(tmp_path)
     assert restarted.open_settings_rebind_store().read().phase == "committed"
@@ -1054,7 +1056,7 @@ def test_disabled_watcher_is_durable_no_lifecycle(
     runtime, _vault_a, _vault_b, config_path = _fixture(
         tmp_path, monkeypatch, enabled=False
     )
-    registry.run_registry_once(config_path)
+    registry.run_registry_once(config_path, ingest_changed_payload=observed_ingest_payload())
     record = runtime.open_settings_rebind_store().read()
     assert record.phase == "no_lifecycle"
     assert record.desired_revision == record.applied_revision == 1
@@ -1073,7 +1075,7 @@ def test_enabled_idle_watcher_adopts_first_durable_selection(
     monkeypatch.delenv("WATCHER_VAULT_PATH")
     VaultManager().select_vault(vault_b)
 
-    registry.run_registry_once(config_path)
+    registry.run_registry_once(config_path, ingest_changed_payload=observed_ingest_payload())
 
     heartbeat = json.loads(
         (tmp_path / "watcher-heartbeat.json").read_text(encoding="utf-8")
@@ -1161,7 +1163,7 @@ def test_disabled_candidate_cannot_complete_api_rebind(
         required_stage: str,
     ) -> None:
         assert required_stage == "acknowledged"
-        registry.run_registry_once(config_path)
+        registry.run_registry_once(config_path, ingest_changed_payload=observed_ingest_payload())
 
     monkeypatch.setattr(SettingsRebindActivation, "_wait_for_stage", run_watcher_for_ack)
     with pytest.raises(RegistryError, match="disabled by local settings"):
@@ -1413,7 +1415,7 @@ def _first_selection_fixture(
         vault_a=vault_a,
         enabled=True,
     )
-    registry.run_registry_once(config_path)
+    registry.run_registry_once(config_path, ingest_changed_payload=observed_ingest_payload())
     outbox_path = tmp_path / "index-outbox.jsonl"
     if outbox_path.exists():
         outbox_path.unlink()
@@ -1452,7 +1454,7 @@ def _run_watcher_while_waiting(
         required_stage: str,
     ) -> None:
         for _ in range(3):
-            registry.run_registry_once(config_path)
+            registry.run_registry_once(config_path, ingest_changed_payload=observed_ingest_payload())
         original_wait(activation, record, required_stage=required_stage)
 
     monkeypatch.setattr(SettingsRebindActivation, "_wait_for_stage", wait_for_stage)
@@ -1499,7 +1501,7 @@ def test_enabled_static_root_watcher_adopts_first_selection_of_its_own_root(
     # The watcher keeps scanning its root after the handoff.
     later = vault_a / "after-adoption.md"
     later.write_text("still watched\n", encoding="utf-8")
-    registry.run_registry_once(config_path)
+    registry.run_registry_once(config_path, ingest_changed_payload=observed_ingest_payload())
     event_paths = _event_paths(tmp_path)
     assert str(later) in event_paths
     assert all(path.startswith(str(vault_a)) for path in event_paths if path)
@@ -1536,7 +1538,7 @@ def test_committed_first_adoption_without_receipt_recovers_from_fresh_scan(
         "observed during first-adoption recovery\n", encoding="utf-8"
     )
 
-    registry.run_registry_once(config_path)
+    registry.run_registry_once(config_path, ingest_changed_payload=observed_ingest_payload())
 
     assert runtime.registry.path.read_bytes() == source_bytes
     assert inbox_note.read_bytes() == inbox_source_bytes
@@ -1552,7 +1554,7 @@ def test_committed_first_adoption_without_receipt_recovers_from_fresh_scan(
     # Recovery is observation-only: source bytes and delivery eligibility are
     # preserved until the first stable ordinary cycle.
     assert str(vault_a / "cold-recovery.md") not in _event_paths(tmp_path)
-    registry.run_registry_once(config_path)
+    registry.run_registry_once(config_path, ingest_changed_payload=observed_ingest_payload())
     assert str(vault_a / "cold-recovery.md") in _event_paths(tmp_path)
 
 
@@ -1607,11 +1609,13 @@ def test_first_adoption_recovery_once_and_forever_defer_source_effects(
 
     if entrypoint == "once":
         registry.run_registry_once(
-            config_path, scheduled_feature_operations=_scheduled_feature_operations()
+            config_path, scheduled_feature_operations=_scheduled_feature_operations(),
+            ingest_changed_payload=observed_ingest_payload(),
         )
     else:
         registry.run_registry_forever(
-            config_path, max_ticks=1, scheduled_feature_operations=_scheduled_feature_operations()
+            config_path, max_ticks=1, scheduled_feature_operations=_scheduled_feature_operations(),
+            ingest_changed_payload=observed_ingest_payload(),
         )
 
     assert _vault_file_bytes(vault_a) == before
@@ -1621,7 +1625,8 @@ def test_first_adoption_recovery_once_and_forever_defer_source_effects(
     assert not (tmp_path / "watcher-state/journal-review-outbox.jsonl").exists()
 
     registry.run_registry_forever(
-        config_path, max_ticks=1, scheduled_feature_operations=_scheduled_feature_operations()
+        config_path, max_ticks=1, scheduled_feature_operations=_scheduled_feature_operations(),
+        ingest_changed_payload=observed_ingest_payload(),
     )
 
     assert not candidate.exists()
@@ -1672,9 +1677,9 @@ def test_first_adoption_recovery_preserves_settings_identity_source(
     assert _vault_file_bytes(vault_a) == source_tree
 
     if entrypoint == "once":
-        registry.run_registry_once(config_path)
+        registry.run_registry_once(config_path, ingest_changed_payload=observed_ingest_payload())
     else:
-        registry.run_registry_forever(config_path, max_ticks=1)
+        registry.run_registry_forever(config_path, max_ticks=1, ingest_changed_payload=observed_ingest_payload())
 
     assert _vault_file_bytes(vault_a) == source_tree
     assert runtime.registry.path.read_bytes() == registry_bytes
@@ -1683,7 +1688,7 @@ def test_first_adoption_recovery_preserves_settings_identity_source(
     assert receipt.evidence_kind == "first_adoption_recovery"
     # Recovery changes no machine-role or producer-policy rule: ordinary
     # startup still performs its established, guarded identity-heal transition.
-    registry.run_registry_once(config_path)
+    registry.run_registry_once(config_path, ingest_changed_payload=observed_ingest_payload())
     assert settings_store.read(source).frontmatter.get("localInstanceId")
 
 
@@ -1715,7 +1720,7 @@ def test_first_adoption_recovery_preserves_pending_removals_until_ordinary_scan(
     removed_note_rel = Path("removed-before-recovery.md")
     removed_note = vault_a / removed_note_rel
     removed_note.write_text("previously delivered ordinary content\n", encoding="utf-8")
-    registry.run_registry_once(config_path)
+    registry.run_registry_once(config_path, ingest_changed_payload=observed_ingest_payload())
     context = VaultManager().validate_vault(vault_a)
     service = SettingsService()
     assert service.resolve_accepted_runtime_gating(context)["youtubeSync.enabled"].value is True
@@ -1752,9 +1757,9 @@ def test_first_adoption_recovery_preserves_pending_removals_until_ordinary_scan(
     for _ in range(100):
         try:
             if entrypoint == "once":
-                registry.run_registry_once(config_path)
+                registry.run_registry_once(config_path, ingest_changed_payload=observed_ingest_payload())
             else:
-                registry.run_registry_forever(config_path, max_ticks=1)
+                registry.run_registry_forever(config_path, max_ticks=1, ingest_changed_payload=observed_ingest_payload())
         except RegistryError as exc:
             assert "scan was incomplete" in str(exc)
             incomplete_ticks += 1
@@ -1780,12 +1785,12 @@ def test_first_adoption_recovery_preserves_pending_removals_until_ordinary_scan(
     # The next stable entrypoint starts a normal generation, observes the
     # retained absence, and applies its existing governed reset exactly once.
     monkeypatch.setenv("WATCHER_MAX_SCANNED_FILES_PER_TICK", "10000")
-    ordinary = registry.run_registry_once(config_path)["ingest"]
+    ordinary = registry.run_registry_once(config_path, ingest_changed_payload=observed_ingest_payload())["ingest"]
     assert ordinary["runtime_gating_owner_file_deletions_in_tick"] == 1
     assert service.resolve_accepted_runtime_gating(context)["youtubeSync.enabled"].value is False
     ordinary_state = registry._load_registry_state(state_path)
     assert all(ordinary_state.file_entry(rel) is None for rel in retained_entries)
-    registry.run_registry_forever(config_path, max_ticks=1)
+    registry.run_registry_forever(config_path, max_ticks=1, ingest_changed_payload=observed_ingest_payload())
     rows = query_settings_receipts(outbox_path=tmp_path / "index-outbox.jsonl").rows
     assert [
         (row.old_value, row.new_value)
@@ -1812,7 +1817,7 @@ def test_first_adoption_recovery_starts_a_new_scan_generation_after_partial_curs
     monkeypatch.setenv("WATCHER_MAX_SCANNED_FILES_PER_TICK", "1")
     partial_generation: int | None = None
     for _ in range(30):
-        summary = registry.run_registry_once(config_path)["ingest"]
+        summary = registry.run_registry_once(config_path, ingest_changed_payload=observed_ingest_payload())["ingest"]
         if summary.get("scan_in_progress") is True:
             partial_generation = int(summary["scan_generation"])
             break
@@ -1835,7 +1840,7 @@ def test_first_adoption_recovery_starts_a_new_scan_generation_after_partial_curs
     recovered_summary: dict[str, object] | None = None
     for _ in range(100):
         try:
-            recovered_summary = registry.run_registry_once(config_path)["ingest"]
+            recovered_summary = registry.run_registry_once(config_path, ingest_changed_payload=observed_ingest_payload())["ingest"]
             break
         except RegistryError as exc:
             assert "scan was incomplete" in str(exc)
@@ -1875,7 +1880,7 @@ def test_missing_receipt_recovery_refuses_non_first_adoption_or_wrong_root(
         (vault_b / f"{case}.md").write_text("must not be scanned\n", encoding="utf-8")
 
         with pytest.raises(RegistryError, match="settings rebind|prior binding"):
-            registry.run_registry_once(config_path)
+            registry.run_registry_once(config_path, ingest_changed_payload=observed_ingest_payload())
 
         assert not _revision_receipt_path(tmp_path, desired_revision).exists()
         assert not any(path.startswith(str(vault_b)) for path in _event_paths(tmp_path))
@@ -1905,7 +1910,7 @@ def test_missing_receipt_recovery_refuses_incomplete_reload(
     )
 
     with pytest.raises(RegistryError, match="reload completion"):
-        registry.run_registry_once(config_path)
+        registry.run_registry_once(config_path, ingest_changed_payload=observed_ingest_payload())
 
     assert not _revision_receipt_path(tmp_path, 1).exists()
 
@@ -1957,23 +1962,23 @@ def test_first_adoption_recovery_requires_successful_scan_and_is_restart_idempot
 
     if scan_blocker == "receipt_write":
         with pytest.raises(RuntimeError, match="injected receipt write fault"):
-            registry.run_registry_once(config_path)
+            registry.run_registry_once(config_path, ingest_changed_payload=observed_ingest_payload())
     else:
         with pytest.raises(RegistryError, match=expected_error):
-            registry.run_registry_once(config_path)
+            registry.run_registry_once(config_path, ingest_changed_payload=observed_ingest_payload())
     assert not _revision_receipt_path(tmp_path, 1).exists()
 
     if scan_blocker == "kill_switch":
         (tmp_path / "watcher.stop").unlink()
     elif scan_blocker == "zero_match":
         monkeypatch.delenv("WATCHER_SCOPE_GLOB")
-    registry.run_registry_once(config_path)
+    registry.run_registry_once(config_path, ingest_changed_payload=observed_ingest_payload())
     receipt_path = _revision_receipt_path(tmp_path, 1)
     assert str(vault_a / "recovery-retry.md") not in _event_paths(tmp_path)
-    registry.run_registry_once(config_path)
+    registry.run_registry_once(config_path, ingest_changed_payload=observed_ingest_payload())
     assert str(vault_a / "recovery-retry.md") in _event_paths(tmp_path)
     first_bytes = receipt_path.read_bytes()
-    registry.run_registry_once(config_path)
+    registry.run_registry_once(config_path, ingest_changed_payload=observed_ingest_payload())
 
     assert receipt_path.read_bytes() == first_bytes
     receipt = load_settings_rebind_watcher_receipt(receipt_path)
@@ -2029,7 +2034,7 @@ def test_first_adoption_recovery_refuses_authority_change_during_scan(
 
     monkeypatch.setattr(registry, "_run_spec_tick", run_spec_tick_with_authority_change)
     with pytest.raises(RegistryError, match="authority changed"):
-        registry.run_registry_once(config_path)
+        registry.run_registry_once(config_path, ingest_changed_payload=observed_ingest_payload())
 
     assert not _revision_receipt_path(tmp_path, 1).exists()
     assert runtime.open_settings_rebind_store().read().candidate_binding_id == "binding-b"
@@ -2218,7 +2223,7 @@ def test_enabled_static_root_watcher_refuses_first_selection_of_foreign_root(
     # env-root watcher keeps scanning A instead of disabling itself.
     note = vault_a / "after-refusal.md"
     note.write_text("still watched\n", encoding="utf-8")
-    registry.run_registry_once(config_path)
+    registry.run_registry_once(config_path, ingest_changed_payload=observed_ingest_payload())
     event_paths = _event_paths(tmp_path)
     assert str(note) in event_paths
     assert not any(path.startswith(str(vault_b)) for path in event_paths if path)
@@ -2296,7 +2301,7 @@ def test_first_adoption_stays_stable_when_env_root_changes_after_restart(
     monkeypatch.setenv("WATCHER_VAULT_PATH", str(vault_b))
     note = vault_a / "after-env-drift.md"
     note.write_text("durable candidate wins\n", encoding="utf-8")
-    registry.run_registry_once(config_path)
+    registry.run_registry_once(config_path, ingest_changed_payload=observed_ingest_payload())
 
     heartbeat = json.loads(
         (tmp_path / "watcher-heartbeat.json").read_text(encoding="utf-8")
@@ -2641,7 +2646,7 @@ def test_restart_during_post_clear_selection_keeps_cleared_root_idle(
     monkeypatch.setattr("app.settings.ingestion.ingest_settings", _record_reload(reloads))
     (vault_a / "edited-after-clear.md").write_text("# edited\n", encoding="utf-8")
 
-    registry.run_registry_forever(config_path, max_ticks=2)
+    registry.run_registry_forever(config_path, max_ticks=2, ingest_changed_payload=observed_ingest_payload())
 
     # Neither startup ingestion nor any refused cycle may observe the cleared root.
     assert reloads == []

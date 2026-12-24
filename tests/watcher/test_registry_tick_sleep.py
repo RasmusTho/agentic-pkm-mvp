@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from app.cli.watcher import observed_ingest_payload
+
 from pathlib import Path
 
 import pytest
@@ -56,7 +58,7 @@ def test_registry_tick_sleep_seconds_from_env(tmp_path: Path, monkeypatch: pytes
     monkeypatch.setattr(registry, "_summary_line", fake_summary)
     monkeypatch.setattr(registry, "_run_spec_tick", lambda *args, **kwargs: {"backoff_active": False})
 
-    registry.run_registry_forever(config_path, max_ticks=1)
+    registry.run_registry_forever(config_path, max_ticks=1, ingest_changed_payload=observed_ingest_payload())
 
     assert seen == [0.75]
 
@@ -92,7 +94,7 @@ def test_registry_tick_sleep_calls_sleep(tmp_path: Path, monkeypatch: pytest.Mon
     )
     monkeypatch.setattr(registry, "_summary_line", lambda *args, **kwargs: "summary")
 
-    registry.run_registry_forever(config_path, max_ticks=2)
+    registry.run_registry_forever(config_path, max_ticks=2, ingest_changed_payload=observed_ingest_payload())
 
     assert calls == [1.0]
 

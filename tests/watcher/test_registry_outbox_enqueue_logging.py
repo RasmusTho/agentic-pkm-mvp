@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from app.cli.watcher import observed_ingest_payload
+
 from pathlib import Path
 from textwrap import dedent
 
@@ -69,7 +71,7 @@ def test_registry_logs_db_outbox_enqueue_failures_with_context(
 
     caplog.set_level("ERROR")
 
-    summaries = registry.run_registry_once(config_path)
+    summaries = registry.run_registry_once(config_path, ingest_changed_payload=observed_ingest_payload())
     summary = summaries["ingest"]
     assert summary.get("enqueue_failures_total") == 1
 
