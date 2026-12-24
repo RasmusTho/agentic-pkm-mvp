@@ -18,8 +18,6 @@ import yaml
 
 from app.a2a.events import emit_agent_error_event, emit_agent_response_event, send_agent_request
 from app.a2a.schema import AgentRequest, AgentResponse, new_error, new_response
-from app.builderops.boundary import execute_builderops_mcp_tool, is_builderops_mcp_tool
-from app.builderops.models import BuilderOpsValidationError
 from app.domain.state_axes import normalize_promotion_payload
 from app.execution.execution_request import ExecutionRequest, ExecutionResult
 from app.governance.governed_write import (
@@ -802,9 +800,12 @@ def _write_outbox_events(outbox_path: Path, events: Iterable[Any]) -> None:
 class StepExecutionError(Exception):
     """Raised when a plan step cannot be executed."""
 
-    def __init__(self, message: str, *, error_type: str | None = None) -> None:
+    def __init__(
+        self, message: str, *, error_type: str | None = None, retryable: bool = True,
+    ) -> None:
         super().__init__(message)
         self.error_type = error_type
+        self.retryable = retryable
 
 
 @dataclass
@@ -830,6 +831,21 @@ class PlanExecutor(Protocol):
         ...
 
 
+class MCPToolBinding(Protocol):
+    """An explicitly composed owner for tools requiring an external binding."""
+
+    name: str
+    enable_setting: str
+    validation_error: type[Exception]
+
+    def recognizes(self, tool_name: str) -> bool: ...
+
+    def execute(
+        self, *, tool_name: str, tool_args: Mapping[str, Any] | None,
+        settings: Mapping[str, Any] | None = None,
+    ) -> Dict[str, Any]: ...
+
+
 class MockPlanExecutor(PlanExecutor):
     """Deterministic executor used in CI and development."""
 
@@ -842,8 +858,12 @@ class MockPlanExecutor(PlanExecutor):
         "object": (dict,),
     }
 
-    def __init__(self, handlers: Dict[str, AgentHandler] | None = None) -> None:
+    def __init__(
+        self, handlers: Dict[str, AgentHandler] | None = None, *,
+        mcp_tool_binding: MCPToolBinding | None = None,
+    ) -> None:
         self._handlers: Dict[str, AgentHandler] = dict(handlers or {})
+        self._mcp_tool_binding = mcp_tool_binding
 
     def register_handler(self, agent_name: str, handler: AgentHandler) -> None:
         """Register an in-process handler for a supported agent recipient."""
@@ -994,9 +1014,9 @@ class MockPlanExecutor(PlanExecutor):
         def call() -> Dict[str, Any]:
             if descriptor.kind == "internal":
                 return self._run_internal_tool(descriptor.name, args, context)
+            if descriptor.requires_binding:
+                return self._run_bound_mcp_tool(descriptor.name, args, context)
             if self._should_use_real_tool(descriptor.name, context):
-                if is_builderops_mcp_tool(descriptor.name):
-                    return self._run_builderops_tool(descriptor.name, args, context)
                 return self._run_vault_append(args, context, step_id=step_id)
             return dict(descriptor.mock_result or {"status": "ok"})
 
@@ -1041,16 +1061,13 @@ class MockPlanExecutor(PlanExecutor):
                 raise StepExecutionError(f"missing required argument '{arg}'", error_type="invalid_tool_args")
 
     def _should_use_real_tool(self, tool_name: str, context: StepContext) -> bool:
-        if tool_name != "mcp.vault.append_note" and not is_builderops_mcp_tool(tool_name):
+        if tool_name != "mcp.vault.append_note":
             return False
         settings = context.tool_settings or {}
         allowlist = settings.get("allowed_mcp_tools")
-        if is_builderops_mcp_tool(tool_name):
-            enable_flag = settings.get("mcp_builderops_enable")
-        else:
-            enable_flag = settings.get("mcp_vault_enable")
-            if enable_flag is None:
-                enable_flag = settings.get("mcp.enable")
+        enable_flag = settings.get("mcp_vault_enable")
+        if enable_flag is None:
+            enable_flag = settings.get("mcp.enable")
         if allowlist is None:
             return _flag_enabled(enable_flag)
         try:
@@ -1058,22 +1075,44 @@ class MockPlanExecutor(PlanExecutor):
         except Exception:
             return False
 
-    def _run_builderops_tool(
+    def _run_bound_mcp_tool(
         self,
         tool_name: str,
         args: Mapping[str, Any],
         context: StepContext,
     ) -> Dict[str, Any]:
+        binding = self._mcp_tool_binding
+        if binding is None or not binding.recognizes(tool_name):
+            raise StepExecutionError(
+                "MCP tool binding unavailable", error_type="mcp_tool_error", retryable=False,
+            )
+        settings = context.tool_settings or {}
+        allowlist = settings.get("allowed_mcp_tools")
+        if (
+            not _flag_enabled(settings.get(binding.enable_setting))
+            or not isinstance(allowlist, (list, tuple, set, frozenset))
+            or tool_name not in allowlist
+        ):
+            raise StepExecutionError(
+                f"{binding.name} tool disabled or disallowed",
+                error_type="mcp_tool_error", retryable=False,
+            )
         try:
-            return execute_builderops_mcp_tool(
+            return binding.execute(
                 tool_name=tool_name,
                 tool_args=args,
                 settings=context.tool_settings,
             )
-        except BuilderOpsValidationError as exc:
+        except binding.validation_error as exc:
             raise StepExecutionError(
-                f"BuilderOps tool failed: {exc}",
-                error_type="mcp_tool_error",
+                f"{binding.name} tool failed: {exc}",
+                error_type="mcp_tool_error", retryable=False,
+            ) from exc
+        except Exception as exc:
+            # The owner may have committed before the failure became visible.
+            raise StepExecutionError(
+                f"{binding.name} tool outcome unknown",
+                error_type="mcp_tool_error", retryable=False,
             ) from exc
 
     def _run_vault_append(

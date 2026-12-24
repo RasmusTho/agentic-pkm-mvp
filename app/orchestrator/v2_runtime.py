@@ -554,7 +554,7 @@ class OrchestratorV2:
 
                 # Timeout is non-retriable. Accept both "tool_timeout" (documented contract)
                 # and "timeout" (existing test discriminator) for backwards compatibility.
-                if last_error_type in ("tool_timeout", "timeout"):
+                if last_error_type in ("tool_timeout", "timeout") or not exc.retryable:
                     raise
 
                 # If we have retries left, emit observability and backoff
