@@ -189,10 +189,10 @@ ALLOWED_DIRECT_SIDE_EFFECTS: dict[SideEffectCall, AllowedSideEffect] = {
     SideEffectCall(
         "app/agents/panel_agent/runtime.py",
         "_apply_note_writeback",
-        "note_file.write_text",
+        "write_note_from_absolute",
     ): AllowedSideEffect(
         1,
-        "Legacy panel note writeback for checkbox removal and receipts.",
+        "AUTOOPS-04 replaces the direct filesystem write with HKA expected-version CAS; autonomous composition persists GOV accountability before downstream acknowledgement.",
     ),
     SideEffectCall(
         "app/agents/panel_agent/runtime.py",
@@ -253,6 +253,30 @@ ALLOWED_DIRECT_SIDE_EFFECTS: dict[SideEffectCall, AllowedSideEffect] = {
     SideEffectCall("app/agents/set_evaluator/agent.py", "evaluate_object", "audit_event"): AllowedSideEffect(
         1,
         "Legacy pipeline audit hook for set evaluation.",
+    ),
+    SideEffectCall(
+        "app/agents/profile_agent/runtime.py",
+        "ProfileAgent.propose_candidate",
+        "write_note_from_absolute",
+    ): AllowedSideEffect(
+        1,
+        "#4946 proposal projection writes an unchecked review block through Knowledge CAS with the profile writer identity.",
+    ),
+    SideEffectCall(
+        "app/agents/profile_agent/runtime.py",
+        "_execute_checked_profile_action",
+        "write_note_from_absolute",
+    ): AllowedSideEffect(
+        1,
+        "#4946 confirmed profile application uses the guarded Knowledge CAS writer after durable confirmation and write-attempt records.",
+    ),
+    SideEffectCall(
+        "app/agents/profile_agent/runtime.py",
+        "_best_effort_remove_completed_panel",
+        "write_note_from_absolute",
+    ): AllowedSideEffect(
+        1,
+        "#4946 removes only the completed proposal presentation under the written version's CAS; failure preserves the durable completion.",
     ),
 }
 

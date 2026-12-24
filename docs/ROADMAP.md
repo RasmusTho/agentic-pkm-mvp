@@ -5,8 +5,8 @@ Owner: Product / architecture forward line
 Temporal class: strategic
 Review cadence: biweekly
 Source of truth: mixed
-Last reviewed: 2026-07-08
-Last verified against: docs/STATUS.md, docs/ARCHITECTURE.md, docs/DOCS_INDEX.md, docs/OPERATIONS.md, docs/HUMAN-FLOWS.md, docs/CONTEXTUAL_RELEVANCE_ENGINE/README.md, docs/CONCEPTS/MOMENT_ARTIFACT_CONTRACT.md, docs/CONCEPTS/RELEVANCE_EVALUATOR_CONTRACT.md, docs/CONCEPTS/REACHOUT_AND_SCARCITY_GATE_CONTRACT.md, docs/plans/CONTEXTUAL_RELEVANCE_ENGINE.md, app/relevance/evaluator.py, app/relevance/materialization.py, app/relevance/now_surface.py, companion-ui/companion-app/companion_ui/workspace/now_surface.py, tests/relevance/test_vault_native_moments.py, merged PRs #1948/#1977/#2092/#2097/#2098/#2133/#2137/#2140/#2142, and current repo state at 8e19a275 on 2026-07-08
+Last reviewed: 2026-09-27
+Last verified against: docs/STATUS.md, docs/ARCHITECTURE.md, docs/DOCS_INDEX.md, docs/OPERATIONS.md, docs/HUMAN-FLOWS.md, docs/CONTEXTUAL_RELEVANCE_ENGINE/README.md, docs/CONCEPTS/MOMENT_ARTIFACT_CONTRACT.md, docs/CONCEPTS/RELEVANCE_EVALUATOR_CONTRACT.md, docs/CONCEPTS/REACHOUT_AND_SCARCITY_GATE_CONTRACT.md, docs/plans/CONTEXTUAL_RELEVANCE_ENGINE.md, app/relevance/evaluator.py, app/relevance/materialization.py, app/relevance/now_surface.py, companion-ui/companion-app/companion_ui/workspace/now_surface.py, tests/relevance/test_vault_native_moments.py, merged PRs #1948/#1977/#2092/#2097/#2098/#2133/#2137/#2140/#2142, and current repo baseline at 393ca4287a789ed5d9cdf2c10c9d0c9fd6a0b4b9 (2026-09-27); target-state review anchors: docs/CONCEPTS/ARTIFACT_RETENTION_POLICY_CONTRACT.md, docs/MEETING_CONTEXT_ASSISTANCE/README.md, docs/HUMAN-FLOWS.md, docs/HUMAN_FLOW_TO_RUNTIME_MAP.md, and docs/DOCS_INDEX.md
 
 # Roadmap — Strategic Control
 
@@ -50,15 +50,15 @@ inventoried in `docs/audits/APP_MCP_CONNECTIVITY_2026-07-07.md` (advisory snapsh
 directions are deliberately kept separate. **Direction A — assistant connectors** (Claude/agent
 sessions connecting to third-party MCP servers such as Home Assistant, Todoist, Drafts, Google
 Workspace) is operator configuration, not backlog work, and creates no roadmap claims.
-**Direction B — Mimer as an MCP client adapter** is the first build candidate: ADR-0061 now
-accepts MCP as an additional adapter under A2/B1/C1, so the next bounded slice may build a thin
-stdio-only sidecar over the existing ask, governed-capture, retrieve/search, read-note, and health
-endpoints. Capture's response already carries its governed receipt; no separate receipt read-back
-endpoint is claimed. The adapter preserves the authority envelope the `mimer-*` skills and
-`docs/contracts/MIMER_CLIENT_CONTRACT.md` encode; it enters the backlog only through
-feature-breakdown, and no MCP server exists today (`app/mcp/vault_tools.py` is internal plumbing,
-not a transport). The accepted contract still requires implementation-level dependency/filesystem
-isolation and a fixed route allowlist; process separation alone is not enforcement. A second build
+**Direction B — Mimer as an MCP client adapter** is delivered as the ADR-0061 A2/B1/C1
+`mimer-mcp` stdio sidecar over the existing ask, governed-capture, retrieve/search, read-note, and
+health endpoints. Capture's response already carries its governed receipt; no separate receipt
+read-back endpoint is exposed. The adapter preserves the authority envelope the `mimer-*` skills
+and `docs/contracts/MIMER_CLIENT_CONTRACT.md` encode; `app/mcp/vault_tools.py` remains internal
+plumbing, not a transport. Acceptance evidence currently covers the hermetic JSON-RPC stdio client
+journey recorded on parent #3366, not arbitrary third-party clients or a production activation. The
+accepted contract requires implementation-level dependency/filesystem isolation and a fixed route
+allowlist; process separation alone is not enforcement. A second build
 item joins it on the same footing: the audit's
 D1 owner decision (read-later consolidation) is ruled — self-host Karakeep on the mac mini as the
 free, local-first read-later/highlights source. Per ADR-0049, Heimdal owns Karakeep REST fetch,
@@ -130,13 +130,15 @@ configuration nor those unready items create implementation issues in this hando
     - Phase 1: single pilot agent behind a flag; AgentState + graph parity tests green.
     - Phase 2: two agents; planner/orchestrator integration stable; event/A2A contracts unchanged.
     - Phase 3: broader adoption; runtime metrics + rollback plan validated.
-  - A2A/MCP orchestration routing with deterministic adapters and audit; current in-process A2A routing is implemented and covered, and parent lifecycle issue #359 is closed. A local registry-backed MCP ToolProvider boundary is implemented, and a flagged remote MCP multiplex seam with deterministic local fallback now exists; dynamic discovery and broader remote server integration remain separate follow-ups.
+  - A2A/MCP orchestration routing with deterministic adapters and audit; current in-process A2A routing is implemented and covered, and parent lifecycle issue #359 is closed. A local registry-backed MCP ToolProvider boundary is implemented. The remote multiplex flag gates optional descriptor discovery/merging, with local descriptors retained when remote listing fails; direct provider execution is dormant and fails closed with `admission_required`. Broader remote server integration remains a separate follow-up.
   - Orchestrator V2 timeout retry discriminator cleanup shipped via #456 / PR #458; possible later work is plan-level timeout budgets or repo-wide A2A/runtime delivery SLA only if owner docs promote that scope.
   - Runtime health and docs-index validation hardening: #334/#365 shipped deterministic checks; #441/PR #439 restored the richer runtime verifier contract and made the docs-index guard compatible with repo-local v6 spec metadata.
   - Canvas-session scaffolding is shipped in bounded form through #598/#599/#600/#601, and owner-doc promotion has landed via subsequent docs work: session logs, body-scoped co-authoring, governance-intent routing, and a gated API/CLI surface now exist behind `CANVAS_ENABLED`. Broader hybrid Panel/Chat behavior and richer Chat cognition remain separate follow-up work.
 - **Later**
+  - **Shared value-aware artifact retention policy (target-state, docs first)** — combine periodic AI-assisted importance reassessment (every few weeks is a reasonable initial cadence) with deterministic storage inventory and more frequent pressure checks. High-priority artifacts stay hot and outside deletion review; only low-score artifacts enter a tracked candidate pool with estimated reclaimable bytes by storage pool. Cleanup begins when a pool needs space and selects the lowest-scoring eligible candidates. No fixed expiry date is implied; holds and final notice govern deletion admission. If eligible candidates cannot meet the reclaim target, report the shortfall rather than lower the priority threshold. `data/context/retention.yaml` remains a relevance-ranking config, not a physical deletion policy. No retention agent, inventory, or garbage collector is shipped.
+  - **Context-aware meeting assistance (target-state, spec first)** — compose desktop meeting capture/transcription with vault-grounded, real-time participant/project context and a private, quiet sidecar. Sequence after the shared retention contract and depend on live desktop capture/streaming ASR, participant/project resolution, meeting-specific context refresh and low-latency routing, and governed note proposals. Build on the shipped production ContextBundle route without claiming that meeting-specific live orchestration exists. No live meeting-agent runtime is shipped.
   - Watcher auto-exec of panel plans with guardrails and rollback; richer panel actions (summary/reply) via tool/MCP boundary.
-  - External-connectivity (MCP) line: Mimer-as-MCP-server first build candidate (Direction B), then runtime consumption of external MCP signal sources (Direction C) — sequencing and governance invariant in `External-connectivity (MCP) sequencing` above; evidence base `docs/audits/APP_MCP_CONNECTIVITY_2026-07-07.md`.
+  - External-connectivity (MCP) line: the bounded Mimer-as-MCP-client-adapter delivery (Direction B) is complete; remaining work is runtime consumption of external MCP signal sources (Direction C), plus separately gated broader clients, listener, and production-activation follow-ons — sequencing and governance invariant in `External-connectivity (MCP) sequencing` above; evidence base `docs/audits/APP_MCP_CONNECTIVITY_2026-07-07.md`.
   - PanelAgent 2.0 expansion beyond the current slices remains bounded even after real-vault acceptance; break new behavior into smaller tracked slices first.
   - Reasoning/reflective layers with eval gates; expanded observability counters for orchestration/A2A.
   - Collaboration/multi-user after single-user flows are stable.

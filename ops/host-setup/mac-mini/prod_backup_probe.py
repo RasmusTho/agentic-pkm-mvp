@@ -24,8 +24,15 @@ Checks (all three run; every failure is reported):
      stale-but-OK status line; this is what catches it.
 
 Alerting is transition-based, mirroring `prod_probe.py`: one alert on entering
-a bad state, suppressed while it persists, one recovery signal on the first
-healthy run, then re-armed for a later distinct failure.
+a bad state, one recovery signal on the first healthy run, then re-armed for a
+later distinct failure. While the bad state persists the probe stays quiet
+except in two cases (issue #6786, where a standing "missing key" alert hid 40
+days of failed dumps):
+  - the set of failures changes (a new failure appears or one clears), and
+  - a standing failure reaches PROD_BACKUP_PROBE_REMIND_HOURS (default 24)
+    since the last alert that was actually delivered.
+Failures are compared by signature, with numbers masked, so a growing age
+("40.1h old" -> "41.1h old") is the same failure, not a new one.
 
 Channel selection
 -----------------
@@ -43,12 +50,21 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import sys
 import time
 from datetime import datetime, timezone
 from fnmatch import fnmatch
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any
+
+from notification_channels import (
+    NotificationChannel,
+    NullChannel as NullChannel,
+    NtfyChannel as NtfyChannel,
+    ascii_header as ascii_header,
+    build_channel,
+)
 
 # ---------------------------------------------------------------------------
 # Logging
@@ -99,118 +115,13 @@ ALERT_STATE_FILE = Path(
 
 PROD_BACKUP_PROBE_CHANNEL = os.environ.get("PROD_BACKUP_PROBE_CHANNEL", "ntfy")
 
+# A standing failure is repeated once this long has passed since the last
+# delivered alert, so a permanently red watcher cannot go unread for weeks.
+PROD_BACKUP_PROBE_REMIND_HOURS = float(
+    os.environ.get("PROD_BACKUP_PROBE_REMIND_HOURS", "24")
+)
+
 _HOUR = 3600.0
-
-
-# ---------------------------------------------------------------------------
-# Notification channel protocol + adapters
-# ---------------------------------------------------------------------------
-class NotificationChannel(Protocol):
-    def send(self, subject: str, body: str) -> None:
-        ...
-
-
-def ascii_header(value: str) -> str:
-    """Make a string safe for an HTTP header.
-
-    httplib encodes headers as latin-1, so a single em-dash in the title raises
-    UnicodeEncodeError and the alert is lost — the exact failure that kept this
-    channel from ever delivering. The body is a UTF-8 payload and is unaffected.
-    """
-    replacements = {"—": "-", "–": "-", "‘": "'", "’": "'", "…": "..."}
-    for bad, good in replacements.items():
-        value = value.replace(bad, good)
-    return value.encode("latin-1", "replace").decode("latin-1")
-
-
-class NtfyChannel:
-    """ntfy.sh push via HTTP POST."""
-
-    def __init__(self) -> None:
-        self.topic = os.environ.get("NTFY_TOPIC", "yggdrasil-prod-alerts")
-        self.server = os.environ.get("NTFY_SERVER", "https://ntfy.sh").rstrip("/")
-
-    def send(self, subject: str, body: str) -> None:
-        import urllib.request
-
-        url = f"{self.server}/{self.topic}"
-        req = urllib.request.Request(
-            url,
-            data=body.encode("utf-8"),
-            headers={
-                "Title": ascii_header(subject),
-                "Priority": "high",
-                "Tags": "floppy_disk,warning",
-                "Content-Type": "text/plain; charset=utf-8",
-            },
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            log.info("ntfy push sent: %s %s", resp.status, url)
-
-
-class TelegramChannel:
-    """Telegram Bot API push."""
-
-    def __init__(self) -> None:
-        self.token = os.environ.get("TELEGRAM_BOT_TOKEN", "")
-        self.chat_id = os.environ.get("TELEGRAM_CHAT_ID", "")
-
-    def send(self, subject: str, body: str) -> None:
-        import urllib.parse
-        import urllib.request
-
-        text = f"*{subject}*\n{body}"
-        url = f"https://api.telegram.org/bot{self.token}/sendMessage"
-        payload = urllib.parse.urlencode(
-            {"chat_id": self.chat_id, "text": text, "parse_mode": "Markdown"}
-        ).encode()
-        req = urllib.request.Request(url, data=payload, method="POST")
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            log.info("telegram push sent: %s", resp.status)
-
-
-class MailChannel:
-    """SMTP mail push."""
-
-    def send(self, subject: str, body: str) -> None:
-        import smtplib
-        from email.mime.text import MIMEText
-
-        smtp_host = os.environ.get("SMTP_HOST", "localhost")
-        smtp_port = int(os.environ.get("SMTP_PORT", "25"))
-        from_addr = os.environ.get("SMTP_FROM", "probe@yggdrasil.local")
-        to_addr = os.environ.get("SMTP_TO", "operator@yggdrasil.local")
-        msg = MIMEText(body)
-        msg["Subject"] = subject
-        msg["From"] = from_addr
-        msg["To"] = to_addr
-        with smtplib.SMTP(smtp_host, smtp_port, timeout=10) as s:
-            s.sendmail(from_addr, [to_addr], msg.as_string())
-        log.info("mail push sent to %s", to_addr)
-
-
-class NullChannel:
-    """Dry-run: log only."""
-
-    def send(self, subject: str, body: str) -> None:
-        log.info("[dry-run] would push: %s — %s", subject, body)
-
-
-def build_channel(name: str) -> NotificationChannel:
-    """Return the appropriate channel adapter by name (env-selected)."""
-    mapping: dict[str, type] = {
-        "ntfy": NtfyChannel,
-        "telegram": TelegramChannel,
-        "mail": MailChannel,
-        "none": NullChannel,
-    }
-    cls = mapping.get(name.lower())
-    if cls is None:
-        raise ValueError(
-            f"Unknown PROD_BACKUP_PROBE_CHANNEL={name!r}. Choose one of: {list(mapping)}"
-        )
-    return cls()
 
 
 # ---------------------------------------------------------------------------
@@ -231,12 +142,27 @@ def _alert_state_is_active(state: dict[str, Any] | None) -> bool:
     return bool(state and state.get("status") == "down")
 
 
-def _record_alert_state(failures: list[str]) -> None:
+_NUMBER = re.compile(r"\d+(?:\.\d+)?")
+
+
+def _failure_signature(failures: list[str]) -> list[str]:
+    """Return the identity of a failure set, ignoring numbers that drift per run.
+
+    Reasons embed ages and timestamps ("status file is 40.2h old"), which change
+    on every hourly run. Masking every number keeps a growing age the same
+    failure, while a different reason (a new FAIL verdict, a new blind state)
+    still changes the signature.
+    """
+    return sorted({_NUMBER.sub("#", failure) for failure in failures})
+
+
+def _record_alert_state(failures: list[str], now: float | None = None) -> None:
     """Persist the current bad state after a successful alert."""
+    ts = time.time() if now is None else now
     ALERT_STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
     ALERT_STATE_FILE.write_text(
         json.dumps(
-            {"status": "down", "ts": int(time.time()), "failures": failures},
+            {"status": "down", "ts": int(ts), "failures": failures},
             sort_keys=True,
         )
     )
@@ -249,10 +175,28 @@ def _clear_alert_state() -> None:
         pass
 
 
-def _send_down_alert(channel: NotificationChannel, failures: list[str]) -> bool:
-    subject = "Prod backup unhealthy - Yggdrasil"
+_DOWN_SUBJECTS = {
+    "new": "Prod backup unhealthy - Yggdrasil",
+    "changed": "Prod backup failures changed - Yggdrasil",
+    "reminder": "Prod backup still unhealthy - Yggdrasil",
+}
+_DOWN_LEADS = {
+    "new": "The nightly prod DB dump is failing or stale:",
+    "changed": "The prod DB backup failures changed since the last alert. Current failures:",
+    "reminder": "The prod DB backup is still failing or stale:",
+}
+
+
+def _send_down_alert(
+    channel: NotificationChannel,
+    failures: list[str],
+    kind: str = "new",
+    now: float | None = None,
+) -> bool:
+    subject = _DOWN_SUBJECTS[kind]
     body = (
-        "The nightly prod DB dump is failing or stale:\n"
+        _DOWN_LEADS[kind]
+        + "\n"
         + "\n".join(f"  - {f}" for f in failures)
         + f"\n\nLog: {BACKUP_STATUS_FILE.parent / 'prod-pgdump.log'}"
         + f"\nDumps: {BACKUP_DIR}"
@@ -262,8 +206,10 @@ def _send_down_alert(channel: NotificationChannel, failures: list[str]) -> bool:
     except Exception as exc:
         log.error("failed to send prod-backup alert: %s", exc)
         return False
-    _record_alert_state(failures)
-    log.warning("prod-backup alert sent and state recorded. failures=%s", failures)
+    _record_alert_state(failures, now=now)
+    log.warning(
+        "prod-backup alert (%s) sent and state recorded. failures=%s", kind, failures
+    )
     return True
 
 
@@ -519,6 +465,7 @@ def run_probe(
     status_max_age_hours: float = BACKUP_STATUS_MAX_AGE_HOURS,
     channel: NotificationChannel | None = None,
     now: float | None = None,
+    remind_hours: float = PROD_BACKUP_PROBE_REMIND_HOURS,
 ) -> bool:
     """Run the full backup probe. Return True if the backup is healthy.
 
@@ -526,7 +473,10 @@ def run_probe(
     temp backup dir, a temp status file, and an injected channel.
     """
     if channel is None:
-        channel = build_channel(PROD_BACKUP_PROBE_CHANNEL)
+        channel = build_channel(
+            PROD_BACKUP_PROBE_CHANNEL,
+            ntfy_tags="floppy_disk,warning",
+        )
 
     failures: list[str] = []
 
@@ -546,14 +496,31 @@ def run_probe(
         return True
 
     state = _load_alert_state()
-    if _alert_state_is_active(state):
-        log.info(
-            "backup unhealthy but alert already recorded; suppressing duplicate. failures=%s",
-            failures,
-        )
+    if state is None or not _alert_state_is_active(state):
+        _send_down_alert(channel, failures, kind="new", now=now)
         return False
 
-    _send_down_alert(channel, failures)
+    recorded = state.get("failures")
+    recorded_failures = (
+        [str(f) for f in recorded] if isinstance(recorded, list) else []
+    )
+    if _failure_signature(recorded_failures) != _failure_signature(failures):
+        _send_down_alert(channel, failures, kind="changed", now=now)
+        return False
+
+    current = time.time() if now is None else now
+    try:
+        last_alert = float(state.get("ts", 0))
+    except (TypeError, ValueError):
+        last_alert = 0.0
+    if current - last_alert >= remind_hours * _HOUR:
+        _send_down_alert(channel, failures, kind="reminder", now=now)
+        return False
+
+    log.info(
+        "backup unhealthy but alert already recorded; suppressing duplicate. failures=%s",
+        failures,
+    )
     return False
 
 

@@ -1,14 +1,15 @@
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field, replace
 import os
 from functools import lru_cache
 from typing import Any, Iterable
 
 from app.components.embeddings import EmbeddingIdentity, resolve_embedding_identity
 from app.components.settings.models_loader import load_models
-from app.settings.models import LLMRoutingSettings
+from app.settings.models import LLMRoutingSettings, SettingsBundle
 from app.settings.runtime import get_settings_bundle
+from llm_contract import ModelAccessRoute
 
 
 @dataclass(frozen=True)
@@ -19,6 +20,8 @@ class LLMTaskIntent:
     budget: str | None = None
     determinism_required: bool = False
     json_schema_required: bool = False
+    native_tools_required: bool = False
+    literal_system_role_required: bool = False
     latency_target_ms: int | None = None
     strict_identity_required: bool = False
 
@@ -33,6 +36,43 @@ class LLMRoute:
     embedding_identity: EmbeddingIdentity | None = None
     timeout_seconds: float | None = None
     temperature: float | None = None
+    transport_id: str | None = field(default=None, compare=False, repr=False)
+    reasoning_effort: str | None = field(default=None, compare=False, repr=False)
+
+    @classmethod
+    def from_model_access_route(
+        cls,
+        route: ModelAccessRoute,
+        *,
+        mode: str,
+        reason: str,
+        embedding_identity: EmbeddingIdentity | None = None,
+        timeout_seconds: float | None = None,
+        temperature: float | None = None,
+        reasoning_effort: str | None = None,
+    ) -> "LLMRoute":
+        """Project a neutral route into the legacy Product route shape.
+
+        Product-only explanation and tuning fields remain caller-owned during
+        migration; target identity and degradation come from the neutral route.
+        """
+
+        return cls(
+            provider=route.provider,
+            model=route.model,
+            mode=mode,
+            reason=reason,
+            degraded=route.degraded,
+            embedding_identity=embedding_identity,
+            timeout_seconds=timeout_seconds,
+            temperature=temperature,
+            transport_id=route.transport_id,
+            reasoning_effort=(
+                reasoning_effort
+                if reasoning_effort is not None
+                else route.request.intent.reasoning_effort
+            ),
+        )
 
 
 def _normalize(value: str | None) -> str:
@@ -42,6 +82,22 @@ def _normalize(value: str | None) -> str:
 
 
 _KNOWN_PROVIDERS = {"mock", "ollama", "openai", "deepseek"}
+
+# These task contracts have live callers that require schema-backed output.
+# Capability health uses the same workload contract when it builds its route
+# inventory; provider/model choice remains entirely separate.
+_STRUCTURED_OUTPUT_TASK_KINDS = frozenset(
+    {
+        "decide",
+        "plan",
+        "tool",
+        "extract.claims",
+        "extract.ontology",
+        "extract.summary",
+        "extract.synthesis",
+        "heimdal.attribute.mentions",
+    }
+)
 
 
 def _normalize_provider(value: str | None) -> str:
@@ -133,39 +189,89 @@ def _is_shipped_default_embedding_target(
 
 
 class LLMRouter:
-    def __init__(self) -> None:
+    def __init__(self, *, settings: SettingsBundle | None = None) -> None:
         self._llm_provider_env = os.getenv("LLM_PROVIDER") if "LLM_PROVIDER" in os.environ else None
         provider, degraded, reason = _resolve_provider(self._llm_provider_env)
         self._default_provider = provider
         self._default_degraded = degraded
         self._default_reason = reason
-        try:
-            self._settings = get_settings_bundle()
-        except Exception:
-            self._settings = None
+        if settings is not None:
+            self._settings = settings
+        else:
+            try:
+                self._settings = get_settings_bundle()
+            except Exception:
+                self._settings = None
+        instance_settings = getattr(self._settings, "instance", None)
+        self._routing_profile_id = (
+            getattr(instance_settings, "llm_routing_profile", None) or "default"
+        )
+
+    def _profile_id_for(self, intent: LLMTaskIntent) -> str:
+        return self._routing_profile_id
+
+    @staticmethod
+    def _profile_target(
+        routing: LLMRoutingSettings | None,
+        intent: LLMTaskIntent,
+        profile_id: str,
+    ) -> LLMRoutingSettings.RouteTarget | None:
+        if profile_id == "default":
+            return None
+        if routing is None:
+            raise LLMRouteError(
+                f"Product routing profile {profile_id!r} is selected but no compiled LLM routing settings are available"
+            )
+        profile = routing.profiles.get(profile_id)
+        if profile is None:
+            raise LLMRouteError(f"Unknown Product routing profile selected in settings: {profile_id!r}")
+        task_target = profile.tasks.get(intent.task_kind)
+        if task_target is not None:
+            return task_target
+        if intent.task_kind == "embed":
+            return profile.default_embedding
+        if intent.task_kind in {"eval", "deepeval", "ragas"}:
+            return profile.default_eval
+        if "reason" in intent.task_kind or intent.task_kind == "plan":
+            return profile.default_reasoning or profile.default_chat
+        return profile.default_chat
 
     def _task_policy(self, intent: LLMTaskIntent) -> LLMRoutingSettings.TaskPolicy | None:
+        profile_id = self._profile_id_for(intent)
         if self._settings is None:
+            self._profile_target(None, intent, profile_id)
             return None
         routing = getattr(self._settings, "llm_routing", None)
         if routing is None:
+            self._profile_target(None, intent, profile_id)
             return None
         explicit = routing.tasks.get(intent.task_kind)
-        if explicit is not None:
-            return explicit
         if intent.task_kind == "embed":
-            return routing.default_embedding
-        if intent.task_kind in {"eval", "deepeval", "ragas"}:
-            return routing.default_eval
-        if "reason" in intent.task_kind or intent.task_kind in {"plan"}:
-            return routing.default_reasoning
-        return routing.default_chat
+            policy = explicit or routing.default_embedding
+            profile_target = self._profile_target(routing, intent, profile_id)
+            if profile_target is not None:
+                return policy.model_copy(update={"primary": profile_target})
+            return policy
+        if explicit is not None:
+            policy = explicit
+        elif intent.task_kind in {"eval", "deepeval", "ragas"}:
+            policy = routing.default_eval
+        elif "reason" in intent.task_kind or intent.task_kind in {"plan"}:
+            policy = routing.default_reasoning
+        else:
+            policy = routing.default_chat
+        profile_target = self._profile_target(routing, intent, profile_id)
+        if profile_target is not None:
+            return policy.model_copy(update={"primary": profile_target})
+        return policy
 
     @staticmethod
     def _route_to_dict(route: LLMRoute) -> dict[str, Any]:
         return {
             "provider": route.provider,
             "model": route.model,
+            "transport_id": route.transport_id,
+            "reasoning_effort": route.reasoning_effort or "",
             "mode": route.mode,
             "reason": route.reason,
             "degraded": route.degraded,
@@ -180,6 +286,8 @@ class LLMRouter:
             "provider": target.provider or "",
             "model": target.model or "",
             "profile": target.profile or "",
+            "transport_id": target.transport_id or "",
+            "reasoning_effort": target.reasoning_effort or "",
         }
 
     @staticmethod
@@ -192,6 +300,8 @@ class LLMRouter:
             "provider": fallback.provider or "",
             "model": fallback.model or "",
             "profile": fallback.profile or "",
+            "transport_id": fallback.transport_id or "",
+            "reasoning_effort": fallback.reasoning_effort or "",
         }
 
     def _resolve_chat_route(
@@ -201,6 +311,12 @@ class LLMRouter:
         degraded: bool,
         reason: str,
     ) -> LLMRoute:
+        if target is not None and target.model_id:
+            descriptor = _model_registry().get(target.model_id)
+            if descriptor is None or descriptor.kind != "chat":
+                raise LLMRouteError(
+                    f"Product chat target {target.model_id!r} is not a registered chat model"
+                )
         target_provider, target_model = _resolve_target_model_id(target, expected_kind="chat")
         provider_source = None
         model_source = None
@@ -223,6 +339,8 @@ class LLMRouter:
             degraded=degraded or provider_degraded,
             timeout_seconds=getattr(routing, "timeout_seconds", None),
             temperature=getattr(routing, "temperature", None),
+            transport_id=target.transport_id if target is not None else None,
+            reasoning_effort=target.reasoning_effort if target is not None else None,
         )
 
     def _resolve_embedding_route(
@@ -236,7 +354,21 @@ class LLMRouter:
         profile = None
         override_provider = None
         override_model = None
-        target_provider, target_model = _resolve_target_model_id(target, expected_kind="embedding")
+        target_descriptor = None
+        if target is not None and target.model_id:
+            target_descriptor = _model_registry().get(target.model_id)
+            if target_descriptor is None or target_descriptor.kind != "embedding":
+                raise LLMRouteError(
+                    f"Product embedding target {target.model_id!r} is not a registered embedding model"
+                )
+            target_provider, target_model = (
+                target_descriptor.provider,
+                target_descriptor.model,
+            )
+        else:
+            target_provider, target_model = _resolve_target_model_id(
+                target, expected_kind="embedding"
+            )
         env_profile = (os.getenv("EMBED_PROFILE") or "").strip() or None
         configured_default_profile = None
         embedding_profiles = (
@@ -287,6 +419,12 @@ class LLMRouter:
             override_provider=override_provider,
             use_implicit_profiles=not target_is_explicit,
         )
+        if target_descriptor is not None and target_descriptor.dims is not None:
+            if profile is not None and identity.dim != target_descriptor.dims:
+                raise LLMRouteError(
+                    "selected embedding model dimensions conflict with its identity profile"
+                )
+            identity = replace(identity, dim=target_descriptor.dims)
         return (
             LLMRoute(
                 provider=identity.provider,
@@ -324,6 +462,8 @@ class LLMRouter:
                 provider=fallback.provider,
                 model=fallback.model,
                 profile=fallback.profile,
+                transport_id=fallback.transport_id,
+                reasoning_effort=fallback.reasoning_effort,
             )
         if intent.task_kind == "embed":
             return None
@@ -337,7 +477,17 @@ class LLMRouter:
             primary_route, primary_identity = self._resolve_embedding_route(
                 getattr(policy, "primary", None),
                 degraded=self._default_degraded,
-                reason="settings" if policy is not None else self._default_reason,
+                reason=(
+                    f"settings-profile:{self._profile_id_for(intent)}"
+                    if self._profile_target(
+                        getattr(self._settings, "llm_routing", None)
+                        if self._settings is not None
+                        else None,
+                        intent,
+                        self._profile_id_for(intent),
+                    ) is not None
+                    else "settings" if policy is not None else self._default_reason
+                ),
             )
             candidates = [primary_route]
             fallback_target = self._default_fallback_target(intent, policy)
@@ -354,10 +504,18 @@ class LLMRouter:
                     candidates.append(fallback_route)
             return candidates
 
+        routing = getattr(self._settings, "llm_routing", None) if self._settings is not None else None
+        profile_id = self._profile_id_for(intent)
+        profile_target = self._profile_target(routing, intent, profile_id)
+        route_reason = (
+            f"settings-profile:{profile_id}"
+            if profile_target is not None
+            else "settings" if policy is not None else self._default_reason
+        )
         primary_route = self._resolve_chat_route(
             getattr(policy, "primary", None),
             degraded=self._default_degraded,
-            reason="settings" if policy is not None else self._default_reason,
+            reason=route_reason,
         )
         candidates = [primary_route]
         fallback_target = self._default_fallback_target(intent, policy)
@@ -411,6 +569,8 @@ class LLMRouter:
                     degraded=cand.degraded or degraded,
                     timeout_seconds=cand.timeout_seconds,
                     temperature=cand.temperature,
+                    transport_id=cand.transport_id,
+                    reasoning_effort=cand.reasoning_effort,
                 )
         if provider == "mock":
             # mock ignores the model entirely; a self-consistent deterministic route.
@@ -436,6 +596,9 @@ class LLMRouter:
     def route(self, intent: LLMTaskIntent) -> LLMRoute:
         if not isinstance(intent, LLMTaskIntent):
             raise TypeError("intent must be an LLMTaskIntent")
+        if intent.task_kind != "embed":
+            routing = getattr(self._settings, "llm_routing", None) if self._settings is not None else None
+            self._profile_target(routing, intent, self._profile_id_for(intent))
         forced_provider = os.getenv("LLM_FORCE_PROVIDER")
         forced_model = os.getenv("LLM_FORCE_MODEL")
         if forced_provider or forced_model:
@@ -488,7 +651,18 @@ class LLMRouter:
                         degraded=cand.degraded,
                     )
         routing = getattr(self._settings, "llm_routing", None) if self._settings is not None else None
-        has_explicit_task_policy = bool(routing and intent.task_kind in routing.tasks)
+        profile_target = self._profile_target(routing, intent, self._profile_id_for(intent))
+        policy = self._task_policy(intent)
+        default_target = policy.primary if policy is not None else None
+        has_configured_default_target = bool(
+            default_target
+            and (default_target.model_id or default_target.provider or default_target.model)
+        )
+        has_explicit_task_policy = bool(
+            (routing and intent.task_kind in routing.tasks)
+            or profile_target is not None
+            or has_configured_default_target
+        )
         if self._llm_provider_env is not None and intent.task_kind != "embed":
             enforce = _provider_enforced()
             # When a provider is set it must run the call. Under enforcement this
@@ -507,6 +681,27 @@ class LLMRouter:
                     enforce=enforce,
                 )
         return candidates[0]
+
+    def candidate_routes(self, intent: LLMTaskIntent) -> list[LLMRoute]:
+        """Return the selected route and owner-configured alternatives in policy order.
+
+        This is a read-only projection for a downstream no-inference preflight.
+        It does not authorize trying an alternative after a model call begins.
+        """
+        selected = self.route(intent)
+        if (
+            os.getenv("LLM_FORCE_PROVIDER")
+            or os.getenv("LLM_FORCE_MODEL")
+            or _provider_enforced()
+        ):
+            return [selected]
+        configured = self._route_candidates(intent)
+        if not configured or (selected.provider, selected.model) != (
+            configured[0].provider,
+            configured[0].model,
+        ):
+            return [selected]
+        return [selected, *configured[1:]]
 
     def default_routes(self, intents: Iterable[LLMTaskIntent]) -> dict[str, LLMRoute]:
         routes: dict[str, LLMRoute] = {}
@@ -539,14 +734,35 @@ class LLMRouter:
             )
         return intents
 
+    def capability_health_intents(self) -> list[LLMTaskIntent]:
+        """Describe active routes with their caller-required capabilities."""
+        return [
+            replace(
+                intent,
+                json_schema_required=(
+                    intent.json_schema_required
+                    or intent.task_kind in _STRUCTURED_OUTPUT_TASK_KINDS
+                ),
+            )
+            for intent in self.verification_intents()
+        ]
+
     def describe_intent(self, intent: LLMTaskIntent) -> dict[str, Any]:
         policy = self._task_policy(intent)
         effective = self.route(intent)
+        routing = getattr(self._settings, "llm_routing", None) if self._settings is not None else None
+        profile_id = self._profile_id_for(intent)
+        profile_target = self._profile_target(routing, intent, profile_id)
         payload: dict[str, Any] = {
             "task_kind": intent.task_kind,
             "intent": asdict(intent),
             "effective": self._route_to_dict(effective),
-            "configured_via": "settings" if policy is not None else "env",
+            "configured_via": (
+                f"settings-profile:{profile_id}"
+                if profile_target is not None
+                else "settings" if policy is not None else "env"
+            ),
+            "routing_profile": profile_id,
         }
 
         if policy is None:

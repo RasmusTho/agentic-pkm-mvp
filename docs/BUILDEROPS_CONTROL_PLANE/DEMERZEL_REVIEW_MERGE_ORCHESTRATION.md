@@ -13,24 +13,35 @@ existing_pr: 3620
 existing_pr_status: merged
 ---
 
+State: Target-state BCP-05 contract. The historical “Demerzel” name and filename remain for
+traceability, but the current candidate runtime target is TARS VM `bob-1` (VM ID `102`, formerly
+`vm102`), running guest/system `builder-system`. This
+document does not claim VM residency, host qualification, deployment, or activation.
+
 # Demerzel Review And Merge Orchestration
 
 ## Purpose
 
-Issue #3603 owns Demerzel review/repair/verification/merge orchestration. PR #3620 merged on
-2026-07-15 and delivers the repo-side consumer, retries, recovery, idempotent ingest, attempt ledger,
-and verification-gated merge baseline; later correctness repairs are also on `main`. That baseline
-extends dispatcher SQLite, which ADR-0062 retires as production authority. This task is the migration
-delta for delivered work, not a duplicate orchestrator and not a request to reopen the merged PR.
-The repo-side API/PostgreSQL/outbox adapter and privileged merge-effect fence are now implemented;
-the installed-main Demerzel cycle and its parent-hub receipt remain the final acceptance gate.
+Issue #3603 owns the BuilderOps review/repair/verification/merge orchestration historically named
+Demerzel. PR #3620 merged on 2026-07-15 and delivers the repo-side consumer, retries, recovery,
+idempotent ingest, attempt ledger, and verification-gated merge baseline; later correctness repairs
+are also on `main`. That baseline extends dispatcher SQLite, which ADR-0062 retires as production
+authority. This task is the migration delta for delivered work, not a duplicate orchestrator and not
+a request to reopen the merged PR. The repo-side API/PostgreSQL/outbox adapter and privileged
+merge-effect fence are now implemented. #3603 closed after read-only topology reconciliation and
+remains historical implementation evidence. The remaining installed-main cycle and parent acceptance
+are owned by the active VM-102 chain (#5052/#5056 and #5181), with FCA parent #5399 tracking the
+cross-contract acceptance; the target placement is TARS VM `bob-1` (VM ID `102`), running
+guest/system `builder-system`. Historical
+Demerzel observations are evidence only.
 
 ## What This Task Does
 
 - migrate the delivered #3603 / PR #3620 orchestration so claims and attempt/result/receipt state
   pass through the BCP-02 API and BCP-01 PostgreSQL/outbox;
-- run the privileged executor on Demerzel with host-local model sessions and the narrowest practical
-  repo-scoped GitHub credential;
+- run the privileged executor only on a separately qualified target host, currently TARS VM `bob-1`
+  (VM ID `102`, guest/system `builder-system`), with host-local model sessions and the narrowest practical repo-scoped
+  GitHub credential; this repository contract does not perform that host operation;
 - bind every attempt to `RepoRef`, governing Issue, PR, exact head SHA, workflow/model identity,
   lease/fencing token, and deterministic operation key;
 - independently load the delivery manifest from the target repository's protected default branch/
@@ -126,6 +137,46 @@ weaken them and does not enter Product Runtime.
   completes or an authorized head takeover establishes a new frontier.
 - Rate limiting/backoff follows the shared API-budget contract; no tight GraphQL polling.
 
+The fixed Linux executor native-authentication installer is
+`scripts/install_builder_executor_keyring.py`. Its default is a value-free plan over the existing
+`bob-1-builder-system` SSH route. Repository delivery under #6245 supplies the installer, service and
+sanitized-environment integration; it does not establish production activation, personal login or
+the installed-main qualification under #6146. The API and GitHub bootstrap identities remain separate.
+Every installer action, including plan/status, authenticates clean source against freshly read
+`origin/main` before privileged SSH execution.
+
+An explicitly approved apply uses an existing private systemd host key to encrypt a newly generated
+native-keyring master on the VM. `LoadCredential` transports ciphertext only. A short root bootstrap
+inside the service's already-applied read-only mount namespace decrypts through descriptors, clears
+supplementary groups, permanently drops user/group identity to `ygg`, and execs the foreground GNOME
+secrets daemon with the master on an anonymous stdin pipe. No master value crosses SSH, enters
+argv/environment/Git, or becomes a BWS reader/DevUI identity. Missing or wrong-custody host keys,
+foreign state, a competing native owner, source/plan drift and unknown startup outcomes fail closed.
+Encryption and validation use finite transient services with read-only host-key file/parent mounts,
+preventing implicit generation or replacement of shared OS custody. Automatic native restart/boot
+also decrypts only after those mounts are active; PID1 never decrypts this credential. Ciphertext
+input admits only systemd's exact root-owned ACL granting `ygg` read access. The UID-owned `0400`
+fallback is refused because the capability-bounded root bootstrap cannot read it. The long-running
+native process has no root identity or supplementary groups.
+An existing encrypted keyring never causes automatic master regeneration. The actual auth-preflight
+and model-child environment admit only the current UID's validated private local bus/runtime pair;
+ambient provider/GitHub credentials and `CODEX_HOME` remain excluded.
+
+Activation explicitly enables lingering for this user as well as the one fixed root-managed service;
+its existing enabled user units therefore also retain their normal lifetime beyond SSH logout.
+The four packaged GNOME/GCR user-unit masks remain in place. Readiness binds the actual foreground
+owner and unlocked collection, then stores, reads and removes only a bounded synthetic item. It
+does not inspect saved provider-login material. Host-key encryption provides no TPM/offline-image
+guarantee: root can decrypt, and same-UID applications can access the unlocked user-bus keyring.
+Those residuals and the current enabled-user-unit fingerprint belong in the concrete operator plan.
+
+Stopping/disabling affects only the owned native service and requires terminal state plus an
+empty/reclaimed owned cgroup. It retains encrypted master/keyring state and lingering, so it cannot
+stop unrelated user services or pretend to revoke provider sessions. Production activation, personal
+device login and any reboot proof remain separately authorized steps; neither a unit file nor green
+CI proves unattended operation or completes #6146.
+Status and owned withdrawal do not require the shared host key to exist or decrypt successfully.
+
 ## Acceptance Criteria
 
 - [x] The existing verification consumer ingests, claims, heartbeats, records attempts, and resumes
@@ -157,8 +208,10 @@ weaken them and does not enter Product Runtime.
   material.
   Verify: `tests/security/test_builderops_executor_credentials.py::test_executor_secrets_are_referenced_not_persisted`.
 - [ ] The delivered flow runs one real/dry-run-safe review→repair/verify→merge-or-no-merge cycle on
-  Demerzel and posts its receipt to the parent validation hub.
-  Verify: runtime receipt on the BuilderOps control-plane parent issue, bound to issue/PR/SHA.
+  the target host once it is qualified and posts its receipt to the active validation owner. Until the
+  VM-102 qualification and executor-placement gates are evidenced, this criterion remains open.
+  Verify: runtime receipt on the active VM-102 validation owner, bound to issue/PR/SHA and target
+  identity.
 
 ## Out of Scope
 
@@ -172,7 +225,8 @@ weaken them and does not enter Product Runtime.
 - retain and migrate the existing #3603/#3620 test suite instead of replacing it;
 - test crashes before/after attempt commit, provider result, GitHub call, and readback;
 - verify REST-vs-GraphQL budget behavior; and
-- run one Demerzel acceptance receipt before BCP-06.
+- run one target-host BCP-05 acceptance receipt before BCP-06; the historical
+  `bcp05_demerzel_cycle.v1` identifier may remain in older receipts for traceability.
 
 The installed-main composition root is:
 
@@ -220,10 +274,14 @@ Linux recovery uses the same explicit
 `linux-systemd-cgroup-v2-scope-v1` profile. There is no platform-derived or
 best-effort fallback between the Linux and Darwin profiles.
 
-Both forms are dry-run-safe and API/PostgreSQL-only. A successful command emits the existing
-`bcp05_demerzel_cycle.v1` receipt; repository delivery is not accepted until a real installed-main
-Demerzel invocation posts that receipt to #3603. The command itself does not satisfy that parent
-gate or activate BCP-06. Before constructing any client or effect adapter, the command requires the
+Both forms are dry-run-safe and API/PostgreSQL-only. A successful command emits the BCP-05 cycle
+receipt; older receipts may use the historical `bcp05_demerzel_cycle.v1` identifier. Repository
+delivery is not accepted until a real installed-main target-host invocation posts a target-bound
+receipt to the active VM-102 validation owner (#5052/#5181); #3603's topology receipt is already
+complete. The command itself does not satisfy that parent gate or activate BCP-06. BuilderOps
+backup/restore is deferred and non-gating under #5056; this cycle must not
+introduce a WAL, restore, or recovery-target prerequisite. Before constructing any client or effect
+adapter, the command requires the
 selected worktree to be clean `main` at the exact locally fetched `origin/main`; a detached, dirty,
 stale, or feature-branch checkout fails closed. It also requires the explicit
 containment profile matching the host. On Darwin this remains the unchanged

@@ -5,7 +5,7 @@ Owner: Companion UI / interaction model
 Temporal class: stable
 Review cadence: event-driven
 Source of truth: authoritative for the handoff chain
-Last reviewed: 2026-08-12
+Last reviewed: 2026-09-23
 Last verified against: companion-ui/design_handoff/, companion-ui/prompts/claude-design/README.md, companion-ui/prompts/claude-design/YGGDRASIL_HANDOFF_TEMPLATE.md, companion-ui/companion-app/colors_and_type.css, .codex/skills/yggdrasil-design-handoff/SKILL.md, docs/COMPANION_UI_PRODUCT_SPEC.md, docs/SYSTEM_OF_SYSTEMS_ARCHITECTURE.md, docs/INTEGRATION_FABRIC_CONTRACT.md, docs/CAPABILITY_CONTRACT_MODEL.md, companion-ui/design_handoff/2026-05-14-claude-design-package/README.md, companion-ui/design_handoff/2026-05-14-handoff-governance-pack/, companion-ui/design_handoff/2026-06-09-system-entry-point/, issue #901
 
 # Design Handoff Governance
@@ -203,6 +203,12 @@ a Crossing-B cleanup task.
 
 - Resolve the live Claude Design system by exact name through `list_design_systems`; the currently
   verified ID is `f2b13410-af14-4875-8029-445352123f57`.
+- Current reconciled state (#5673, after YDS-02 #5628, #5652 and #5662): system version `2.2.1`
+  (`design-system/yggdrasil/VERSION`), token SHA-256
+  `edbc81c77209b5274b26b5e827191f95595f20d6bc5a97a17f7dd8751a774ba2`, reconciled 2026-09-25 by
+  reading the live `colors_and_type.css` back after a targeted upload of the Shell "(trial)" label
+  removal. The owner confirmed on 2026-09-25 that the live project no longer shows as Legacy. A live
+  or repo sheet with any other hash fails this gate until the next reconciliation records it here.
 - Select it at project creation. For an existing project that cannot express selection, attach its
   `SKILL.md`, `README.md`, exact `colors_and_type.css`, and relevant component/reference previews
   under `design-system/`, and include the binding prompt preamble.
@@ -231,7 +237,7 @@ B when all of the following are true:
 
 - [ ] The package README names the surface it covers and declares its authority status ("Visual guidance only" or equivalent).
 - [ ] The package README contains a passing Yggdrasil design-system receipt: exact live name and ID,
-      selection/attachment mechanism, binding repo token path, matching token SHA-256, and relevant
+      selection/attachment mechanism, binding repo token path, token `VERSION`, matching token SHA-256, and relevant
       component/preview inputs.
 - [ ] `authority-boundaries.md` is present and distinguishes: design guidance / normalized spec / architecture contract / runtime truth.
 - [ ] `implementation-contracts.md` is present and lists the state enum, allowed transitions, and data attributes.

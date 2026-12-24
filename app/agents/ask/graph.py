@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import logging
 import os
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterable, List, Optional
+from typing import Any, Iterable, List, Optional, Sequence
 
 from langgraph.graph import END, START, StateGraph
 
@@ -36,7 +37,15 @@ from app.agents.ask.utils import build_ask_context, get_ask_settings, llm_answer
 from app.config.environment import active_environment
 from app.config.paths import VaultRootMisconfiguredError, resolve_optional_vault_root
 from app.components.rerankers import get_reranker
+from app.agents.ask.orientation import (
+    derive_orientation_signals,
+    is_return_orientation_question,
+)
 from app.retrieval.capability import RetrievalRequest, retrieve
+from app.instance.context_bound_read import resolve_context_read_roots
+from app.instance.vault_registry import VaultRegistryStore
+from app.settings.models import LLMRoutingSettings, RetrievalTuning
+from app.vault.active_context_v1 import ActiveContextSetV1
 from app.vault.manager import get_vault_manager
 
 logger = logging.getLogger(__name__)
@@ -83,7 +92,13 @@ def _to_retrieved_hit(hit: dict[str, Any], ask_score: float | None = None) -> Re
     )
 
 
-def _retrieve_node(state: AgentState, *, k: int, ask_settings) -> AgentState:
+def _retrieve_node(
+    state: AgentState,
+    *,
+    k: int,
+    ask_settings,
+    retrieval_tuning: RetrievalTuning | None = None,
+) -> AgentState:
     response = retrieve(
         RetrievalRequest(
             query=state.query,
@@ -92,6 +107,9 @@ def _retrieve_node(state: AgentState, *, k: int, ask_settings) -> AgentState:
             # #2921: bind this turn's active scope so `_partition_by_scope` actually partitions on
             # the production path instead of relying on an ambient env var nothing ever sets.
             scope=_active_scope(state),
+            active_context=state.active_context,
+            settings_bundle_digest=state.settings_bundle_digest,
+            retrieval_tuning=retrieval_tuning,
         )
     )
     enriched: list[RetrievedHit] = []
@@ -105,6 +123,32 @@ def _retrieve_node(state: AgentState, *, k: int, ask_settings) -> AgentState:
     # scope-level, so later rerank/truncation of hits must never drop them. getattr keeps
     # compatibility with test fakes that return a hits-only response.
     state.denials = [d.to_dict() for d in (getattr(response, "denials", ()) or ())]
+    return state
+
+
+def _orientation_node(state: AgentState) -> AgentState:
+    """Attach request-time signals and filter background before ranking/context limits."""
+
+    candidates = [hit.model_dump() for hit in state.hits]
+    signals = derive_orientation_signals(candidates)
+    annotated: list[RetrievedHit] = []
+    for hit in state.hits:
+        signal = signals.get(hit.object_id) or signals.get(hit.path or "")
+        if signal is None:
+            annotated.append(hit)
+            continue
+        projected = hit.model_copy(
+            update={
+                "orientation": signal.state,
+                "orientation_provenance": signal.provenance,
+                "orientation_degradation": signal.degradation,
+            }
+        )
+        annotated.append(projected)
+    if is_return_orientation_question(state.query):
+        priority = {"active": 0, "waiting": 1, "supporting": 2, "unknown": 3, "background": 4}
+        annotated.sort(key=lambda hit: priority.get(hit.orientation, priority["unknown"]))
+    state.hits = annotated
     return state
 
 
@@ -122,6 +166,8 @@ def _rerank_node(state: AgentState, *, ask_settings) -> AgentState:
             self.id = id
             self.text = text
 
+    orientation_query = is_return_orientation_question(state.query)
+    orientation_priority = {"active": 0, "waiting": 1, "supporting": 2, "unknown": 3, "background": 4}
     if reranker:
         rr_items = [
             _RRItem(
@@ -133,7 +179,15 @@ def _rerank_node(state: AgentState, *, ask_settings) -> AgentState:
         try:
             results = reranker.rerank(state.query, rr_items, top_k=None)  # type: ignore[arg-type]
             order = {res.id: idx for idx, res in enumerate(results)}
-            sorted_hits = sorted(sorted_hits, key=lambda h: order.get(h.object_id, len(order)))
+            sorted_hits = sorted(
+                sorted_hits,
+                key=lambda h: (
+                    orientation_priority.get(h.orientation, orientation_priority["unknown"])
+                    if orientation_query
+                    else 0,
+                    order.get(h.object_id, len(order)),
+                ),
+            )
         except Exception:
             pass
 
@@ -156,7 +210,62 @@ def _provisional_recall_receipt_path() -> Path:
     return DEFAULT_PROVISIONAL_RECALL_RECEIPTS_PATH
 
 
-def _active_recall_vault_root() -> Path | None:
+@dataclass(frozen=True)
+class RecallSource:
+    """One vault the recall node reads, fixed before the graph runs (MVR-05B4a).
+
+    The recall node never resolves a vault itself: ``run_ask_graph`` resolves the
+    turn's sources exactly once, from the request's immutable ActiveContextSet
+    when one is carried, and only for a carrier-free turn from the named
+    compatibility adapters below. A selection change while the graph runs can
+    therefore not move recall to another binding.
+    """
+
+    root: Path | None
+    vault_id: str | None
+    vault_binding_id: str | None = None
+    context_generation: int | None = None
+
+
+def context_recall_sources(active_context: ActiveContextSetV1) -> tuple[RecallSource, ...]:
+    """Resolve a scoped turn's recall sources from its own immutable context only."""
+
+    registry_path = os.getenv("INSTANCE_VAULT_REGISTRY_PATH", "").strip()
+    if not registry_path:
+        raise RuntimeError("instance registry is not bound for scoped ASK recall")
+    roots = resolve_context_read_roots(
+        active_context,
+        registry_store=VaultRegistryStore(Path(registry_path).expanduser().resolve(strict=False)),
+    )
+    binding_by_id = {binding.vault_binding_id: binding for binding in active_context.source_bindings}
+    return tuple(
+        RecallSource(
+            root=source.root,
+            vault_id=binding_by_id[source.vault_binding_id].vault_id,
+            vault_binding_id=source.vault_binding_id,
+            context_generation=source.context_generation,
+        )
+        for source in roots
+        if source.vault_binding_id in binding_by_id
+    )
+
+
+def compatibility_recall_sources(active_scope: str | None) -> tuple[RecallSource, ...]:
+    """Carrier-free compatibility journey: the process selection's recall vault.
+
+    Only a turn without an ActiveContextSet (legacy ``/api/ask``, voice, the smoke
+    CLI) reaches this, and only once per turn. It retires with the single-binding
+    compatibility selector (MVR-06).
+    """
+
+    vault_root = _compatibility_recall_vault_root()
+    vault_id = _compatibility_recall_vault_id(vault_root) if active_scope is not None else None
+    # Preserve the legacy unbound seam: the retrieval helper may be replaced by
+    # an in-memory/test provider even when no filesystem vault is configured.
+    return (RecallSource(root=vault_root, vault_id=vault_id),)
+
+
+def _compatibility_recall_vault_root() -> Path | None:
     manager = get_vault_manager()
     context = manager.context
     try:
@@ -184,6 +293,34 @@ def _active_recall_vault_root() -> Path | None:
     return None
 
 
+def _compatibility_recall_vault_id(vault_root: Path | None) -> str | None:
+    if vault_root is None:
+        return None
+    resolved_root = vault_root.expanduser().resolve()
+    manager = get_vault_manager()
+    context = manager.context
+    if (
+        context.status == "selected"
+        and context.active_vault_id
+        and context.active_vault_path
+        and Path(context.active_vault_path).expanduser().resolve() == resolved_root
+    ):
+        return context.active_vault_id
+    if context.status != "selected" and not getattr(
+        manager, _ASK_LAST_ACTIVE_LOADED_ATTR, False
+    ):
+        context = manager.load_last_active()
+        setattr(manager, _ASK_LAST_ACTIVE_LOADED_ATTR, context.status == "selected")
+        if (
+            context.status == "selected"
+            and context.active_vault_id
+            and context.active_vault_path
+            and Path(context.active_vault_path).expanduser().resolve() == resolved_root
+        ):
+            return context.active_vault_id
+    return f"path:{resolved_root}"
+
+
 def _source_artifact_path(candidate: RecallCandidate, vault_root: Path | None) -> Path | None:
     if not candidate.artifact_path:
         return None
@@ -198,23 +335,49 @@ def _recall_node(
     ask_settings,
     consuming_authority: ConsumingAuthority = ConsumingAuthority.READ_ONLY,
     citation_reference: str | None = None,
+    recall_sources: Sequence[RecallSource] | None = None,
 ) -> AgentState:
-    vault_root = _active_recall_vault_root()
-    candidates = retrieve_relevant_promoted(state.query, k=RECALL_TOP_K, vault_root=vault_root)
     # The same scope retrieval used for this turn (#2921), under the same precedence rule.
     active_scope = _active_scope(state)
-    provisional = (
-        retrieve_relevant_provisional(
-            state.query,
-            k=RECALL_TOP_K,
-            vault_root=vault_root,
-            receipt_store=ProvisionalReceiptStore(),
-            active_scope_id=active_scope,
+    if recall_sources is None:
+        # A direct node call (tests, tooling) resolves exactly as run_ask_graph
+        # would; the production graph always passes the turn's fixed sources.
+        recall_sources = (
+            context_recall_sources(state.active_context)
+            if state.active_context is not None
+            else compatibility_recall_sources(active_scope)
         )
-        if vault_root is not None and active_scope is not None
-        else None
-    )
-    if not candidates and (provisional is None or not provisional.candidates):
+    sources = [(source.root, source.vault_id) for source in recall_sources]
+
+    candidate_sources: list[tuple[RecallCandidate, Path | None]] = []
+    provisional_sources: list[tuple[Any, Path | None]] = []
+    for vault_root, active_vault_id in sources:
+        candidate_sources.extend(
+            (candidate, vault_root)
+            for candidate in retrieve_relevant_promoted(
+                state.query,
+                k=RECALL_TOP_K,
+                vault_root=vault_root,
+                active_scope_id=active_scope,
+                active_vault_id=active_vault_id,
+            )
+        )
+        if active_scope is not None and vault_root is not None:
+            provisional = retrieve_relevant_provisional(
+                state.query,
+                k=RECALL_TOP_K,
+                vault_root=vault_root,
+                receipt_store=ProvisionalReceiptStore(),
+                active_scope_id=active_scope,
+            )
+            if provisional is not None:
+                provisional_sources.extend(
+                    (candidate, vault_root) for candidate in provisional.candidates
+                )
+    candidate_sources.sort(key=lambda item: item[0].score, reverse=True)
+    candidate_sources = candidate_sources[:RECALL_TOP_K]
+    provisional_sources = provisional_sources[:RECALL_TOP_K]
+    if not candidate_sources and not provisional_sources:
         state.recalled = []
         state.recalled_content = {}
         state.recalled_context_items = []
@@ -231,14 +394,15 @@ def _recall_node(
     proposal_context_items: list[dict[str, Any]] = []
     reasoning = list(state.reasoning or [])
     receipt_path = _recall_receipt_path()
-    for candidate in candidates:
+    for candidate, candidate_root in candidate_sources:
         guarded = activate_guarded_recall(
             candidate.promoted,
             use_right=RecallUseRight.ACTIVATABLE,
             activation_reason=ActivationReason.CONTEXTUAL_RELEVANCE,
             why_now=candidate.reason,
             receipt_path=receipt_path,
-            source_artifact_path=_source_artifact_path(candidate, vault_root),
+            source_artifact_path=_source_artifact_path(candidate, candidate_root),
+            applied_scope_id=candidate.applied_scope_id,
         )
         if guarded.may_answer:
             recalled.append(guarded.explanation)
@@ -249,7 +413,7 @@ def _recall_node(
                 f"recall:{guarded.memory_id}:{guarded.explanation.title}:{candidate.reason}"
             )
 
-    for candidate in provisional.candidates if provisional is not None else ():
+    for candidate, _candidate_root in provisional_sources:
         use_right = {
             ConsumingAuthority.READ_ONLY: RecallUseRight.ACTIVATABLE,
             ConsumingAuthority.PROPOSAL: RecallUseRight.CITED_PROPOSAL,
@@ -354,7 +518,14 @@ def _hits_as_scoped_retrieval(state: AgentState) -> ScopedRetrieval:
                 "score": hit.score,
                 "snippet": hit.snippet,
                 "source_ref": hit.path,
-                "payload": dict(hit.payload or {}),
+                "payload": {
+                    **dict(hit.payload or {}),
+                    "_orientation_projection": {
+                        "state": hit.orientation,
+                        "provenance": dict(hit.orientation_provenance),
+                        "degradation": hit.orientation_degradation,
+                    },
+                },
                 "evidence_role_in_context": hit.evidence_role_in_context,
             }
         )
@@ -472,7 +643,12 @@ def _capture_provenance_shadow(
     )
 
 
-def _answer_node(state: AgentState, *, ask_settings) -> AgentState:
+def _answer_node(
+    state: AgentState,
+    *,
+    ask_settings,
+    llm_routing: LLMRoutingSettings | None = None,
+) -> AgentState:
     if not state.hits and not state.recalled:
         # Preserve the fallback only when neither retrieval nor recall produced context.
         state.answer = "No results found."
@@ -515,7 +691,18 @@ def _answer_node(state: AgentState, *, ask_settings) -> AgentState:
             recalled=state.recalled,
             recalled_content=state.recalled_content,
         )
-        llm, route = llm_answer(state.query, context, ask_settings)
+        if llm_routing is None:
+            # Keep the long-standing seam compatible with callers/tests that replace
+            # ``llm_answer`` with the original three-argument callable. Scoped
+            # production requests provide an explicit route and use the branch below.
+            llm, route = llm_answer(state.query, context, ask_settings)
+        else:
+            llm, route = llm_answer(
+                state.query,
+                context,
+                ask_settings,
+                llm_routing=llm_routing,
+            )
         if route:
             state.llm_route = route
         if llm:
@@ -557,18 +744,41 @@ def _answer_node(state: AgentState, *, ask_settings) -> AgentState:
     return state
 
 
-def build_ask_graph(ask_settings=None):
+def build_ask_graph(
+    ask_settings=None,
+    *,
+    retrieval_tuning: RetrievalTuning | None = None,
+    llm_routing: LLMRoutingSettings | None = None,
+    recall_sources: Sequence[RecallSource] | None = None,
+):
     ask_settings = ask_settings or get_ask_settings()
     graph = StateGraph(AgentState)
     graph.add_node(
-        "retrieve", lambda s: _retrieve_node(s, k=TOP_K_INITIAL, ask_settings=ask_settings)
+        "retrieve",
+        lambda s: _retrieve_node(
+            s,
+            k=TOP_K_INITIAL,
+            ask_settings=ask_settings,
+            retrieval_tuning=retrieval_tuning,
+        ),
     )
+    graph.add_node("orientation", _orientation_node)
     graph.add_node("rerank", lambda s: _rerank_node(s, ask_settings=ask_settings))
-    graph.add_node("recall", lambda s: _recall_node(s, ask_settings=ask_settings))
-    graph.add_node("answer", lambda s: _answer_node(s, ask_settings=ask_settings))
+    graph.add_node(
+        "recall",
+        lambda s: _recall_node(s, ask_settings=ask_settings, recall_sources=recall_sources),
+    )
+    graph.add_node(
+        "answer", lambda s: _answer_node(
+            s,
+            ask_settings=ask_settings,
+            llm_routing=llm_routing,
+        )
+    )
 
     graph.add_edge(START, "retrieve")
-    graph.add_edge("retrieve", "rerank")
+    graph.add_edge("retrieve", "orientation")
+    graph.add_edge("orientation", "rerank")
     graph.add_edge("rerank", "recall")
     graph.add_edge("recall", "answer")
     graph.add_edge("answer", END)
@@ -580,6 +790,10 @@ def run_ask_graph(
     trace_id: Optional[str] = None,
     ask_settings=None,
     active_scope: Optional[str] = None,
+    active_context=None,
+    settings_bundle_digest: Optional[str] = None,
+    retrieval_tuning: RetrievalTuning | None = None,
+    llm_routing: LLMRoutingSettings | None = None,
 ) -> AgentState:
     """Run one ASK turn.
 
@@ -587,11 +801,33 @@ def run_ask_graph(
     ONCE here — request binding first, ambient ``ASK_DOMAIN_SCOPE`` as the process-level default —
     and then carried on the state, so retrieval, recall, and envelope assembly all speak about the
     same scope.
+
+    ``active_context`` is the request's immutable ActiveContextSet (MVR-05B4a). The vaults recall
+    reads are resolved ONCE here as well: from that context when it is carried, and only for a
+    carrier-free turn from the named compatibility adapter. No graph node resolves a vault, so a
+    selection change while the turn runs cannot rebind it.
     """
     ask_settings = ask_settings or get_ask_settings()
-    compiled = build_ask_graph(ask_settings)
     resolved_scope = (active_scope or "").strip() or _resolve_domain_scope()
-    initial = AgentState(trace_id=trace_id, query=query, active_scope=resolved_scope, hits=[])
+    recall_sources = (
+        context_recall_sources(active_context)
+        if active_context is not None
+        else compatibility_recall_sources(resolved_scope)
+    )
+    compiled = build_ask_graph(
+        ask_settings,
+        retrieval_tuning=retrieval_tuning,
+        llm_routing=llm_routing,
+        recall_sources=recall_sources,
+    )
+    initial = AgentState(
+        trace_id=trace_id,
+        query=query,
+        active_scope=resolved_scope,
+        active_context=active_context,
+        settings_bundle_digest=settings_bundle_digest,
+        hits=[],
+    )
     result = compiled.invoke(initial)
     if isinstance(result, AgentState):
         return result
@@ -600,8 +836,21 @@ def run_ask_graph(
     except Exception:
         # Best-effort fallback if graph returned a plain dict
         return AgentState(
-            trace_id=trace_id, query=query, active_scope=resolved_scope, hits=[], answer=None
+            trace_id=trace_id,
+            query=query,
+            active_scope=resolved_scope,
+            active_context=active_context,
+            settings_bundle_digest=settings_bundle_digest,
+            hits=[],
+            answer=None,
         )
 
 
-__all__ = ["run_ask_graph", "build_ask_graph", "TOP_K_INITIAL"]
+__all__ = [
+    "RecallSource",
+    "TOP_K_INITIAL",
+    "build_ask_graph",
+    "compatibility_recall_sources",
+    "context_recall_sources",
+    "run_ask_graph",
+]

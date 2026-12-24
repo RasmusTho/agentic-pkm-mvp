@@ -8,49 +8,130 @@ services:
   ollama:
     ports: !override []
 
-  api:
+  migrate:
     environment:
+      # Production migration authority is bound to this overlay rather than
+      # the shared generated runtime.env file. Compose environment values win
+      # over service env_file values, so stale cross-channel control values
+      # cannot disable or accidentally activate this gate.
+      PKM_ENVIRONMENT: prod
+      # Keep the migration authority on the same effective production database
+      # binding as the runtime services. The deploy pin/ambient shell may
+      # intentionally select an approved production endpoint; otherwise this
+      # falls back to the canonical Compose database.
+      DATABASE_URL: ${DATABASE_URL:-${DB_DSN:-postgresql+psycopg://app:app@db:5432/app}}
+      DB_DSN: ${DATABASE_URL:-${DB_DSN:-postgresql+psycopg://app:app@db:5432/app}}
+      MIGRATION_PRODUCTION_GATE: "1"
+      MIGRATION_TARGET_IDENTITY: pkm-prod/app
+      PROD_MIGRATION_FORWARD_ONLY_ACK: ${PROD_MIGRATION_FORWARD_ONLY_ACK:-}
+      # Ordinary production startup is always full migration mode. The deploy
+      # wrapper passes the private token-only selector explicitly on its
+      # read-only pre-cutover `compose run`; no ambient host variable can
+      # change this service's normal startup mode.
+      MIGRATION_GATE_TOKEN_ONLY: "0"
+
+  api:
+    # Replace the base env-file list so a shell or prod.env cannot inject the
+    # non-production YouTube handles into a production service.
+    env_file: !override
+      - ./config/runtime.defaults.env
+      - path: ${WATCHER_RUNTIME_ENV_FILE:-./tmp/runtime.env}
+        required: false
+      - path: ${HOST_SECRET_RUNTIME_ENV_FILE_API:-/dev/null}
+        required: false
+    environment:
+      # Product task policy selects the route (Luna for chat/planning and
+      # Ollama for embeddings). Keep a harmless import-time default while
+      # allowing those explicit per-task routes to cross providers.
+      LLM_PROVIDER: mock
+      LLM_PROVIDER_ENFORCE: "0"
       API_HEALTHCHECK_URL: http://host.docker.internal:18000/readyz
       PKM_ENVIRONMENT: prod
+      MIGRATION_GATE_TOKEN_ONLY: "0"
       COCKPIT_GITHUB_REPO: RasmusTho/agentic-pkm-mvp
-      DATABASE_URL: ${DATABASE_URL:-postgresql+psycopg://app:app@db:5432/app}
-      DB_DSN: ${DB_DSN:-postgresql+psycopg://app:app@db:5432/app}
+      DATABASE_URL: ${DATABASE_URL:-${DB_DSN:-postgresql+psycopg://app:app@db:5432/app}}
+      DB_DSN: ${DATABASE_URL:-${DB_DSN:-postgresql+psycopg://app:app@db:5432/app}}
       OLLAMA_BASE_URL: http://ollama:11434
       # The screen-derivation stage refuses to send a raw frame to any
       # endpoint it cannot prove is host-local. This compose network's
       # `ollama` service is inside the host trust boundary, and this line
       # is the operator declaring exactly that (HEIM-12).
       HEIMDAL_SCREEN_VISION_HOST_LOCAL_HOSTS: ollama
+      MODEL_ACCESS_CODEX_VLAN_ENDPOINT: ${MODEL_ACCESS_CODEX_VLAN_ENDPOINT:-}
+      MODEL_ACCESS_CODEX_VLAN_CA_BUNDLE: ${MODEL_ACCESS_CODEX_VLAN_CA_BUNDLE:-}
+      MODEL_ACCESS_CODEX_VLAN_CLIENT_CERT: ${MODEL_ACCESS_CODEX_VLAN_CLIENT_CERT:-}
+      MODEL_ACCESS_CODEX_VLAN_CLIENT_KEY: ${MODEL_ACCESS_CODEX_VLAN_CLIENT_KEY:-}
+    volumes:
+      - type: bind
+        source: /etc/yggdrasil/model-access/codex-client
+        target: /run/model-access/codex-client
+        read_only: true
+        bind:
+          create_host_path: true
     depends_on:
       ollama:
         condition: service_healthy
 
   worker:
+    env_file: !override
+      - ./config/runtime.defaults.env
+      - path: ${WATCHER_RUNTIME_ENV_FILE:-./tmp/runtime.env}
+        required: false
     environment:
+      LLM_PROVIDER: mock
+      LLM_PROVIDER_ENFORCE: "0"
       PKM_ENVIRONMENT: prod
-      DATABASE_URL: ${DATABASE_URL:-postgresql+psycopg://app:app@db:5432/app}
-      DB_DSN: ${DB_DSN:-postgresql+psycopg://app:app@db:5432/app}
+      DATABASE_URL: ${DATABASE_URL:-${DB_DSN:-postgresql+psycopg://app:app@db:5432/app}}
+      DB_DSN: ${DATABASE_URL:-${DB_DSN:-postgresql+psycopg://app:app@db:5432/app}}
       OLLAMA_BASE_URL: http://ollama:11434
       # The screen-derivation stage refuses to send a raw frame to any
       # endpoint it cannot prove is host-local. This compose network's
       # `ollama` service is inside the host trust boundary, and this line
       # is the operator declaring exactly that (HEIM-12).
       HEIMDAL_SCREEN_VISION_HOST_LOCAL_HOSTS: ollama
+      MODEL_ACCESS_CODEX_VLAN_ENDPOINT: ${MODEL_ACCESS_CODEX_VLAN_ENDPOINT:-}
+      MODEL_ACCESS_CODEX_VLAN_CA_BUNDLE: ${MODEL_ACCESS_CODEX_VLAN_CA_BUNDLE:-}
+      MODEL_ACCESS_CODEX_VLAN_CLIENT_CERT: ${MODEL_ACCESS_CODEX_VLAN_CLIENT_CERT:-}
+      MODEL_ACCESS_CODEX_VLAN_CLIENT_KEY: ${MODEL_ACCESS_CODEX_VLAN_CLIENT_KEY:-}
+    volumes:
+      - type: bind
+        source: /etc/yggdrasil/model-access/codex-client
+        target: /run/model-access/codex-client
+        read_only: true
+        bind:
+          create_host_path: true
     depends_on:
       ollama:
         condition: service_healthy
 
   watcher:
+    env_file: !override
+      - ./config/runtime.defaults.env
+      - path: ${WATCHER_RUNTIME_ENV_FILE:-./tmp/runtime.env}
+        required: false
     environment:
+      LLM_PROVIDER: mock
+      LLM_PROVIDER_ENFORCE: "0"
       PKM_ENVIRONMENT: prod
-      DATABASE_URL: ${DATABASE_URL:-postgresql+psycopg://app:app@db:5432/app}
-      DB_DSN: ${DB_DSN:-postgresql+psycopg://app:app@db:5432/app}
+      DATABASE_URL: ${DATABASE_URL:-${DB_DSN:-postgresql+psycopg://app:app@db:5432/app}}
+      DB_DSN: ${DATABASE_URL:-${DB_DSN:-postgresql+psycopg://app:app@db:5432/app}}
+      MODEL_ACCESS_CODEX_VLAN_ENDPOINT: ${MODEL_ACCESS_CODEX_VLAN_ENDPOINT:-}
+      MODEL_ACCESS_CODEX_VLAN_CA_BUNDLE: ${MODEL_ACCESS_CODEX_VLAN_CA_BUNDLE:-}
+      MODEL_ACCESS_CODEX_VLAN_CLIENT_CERT: ${MODEL_ACCESS_CODEX_VLAN_CLIENT_CERT:-}
+      MODEL_ACCESS_CODEX_VLAN_CLIENT_KEY: ${MODEL_ACCESS_CODEX_VLAN_CLIENT_KEY:-}
+    volumes:
+      - type: bind
+        source: /etc/yggdrasil/model-access/codex-client
+        target: /run/model-access/codex-client
+        read_only: true
+        bind:
+          create_host_path: true
 
   heimdal-capture-watch:
     environment:
       PKM_ENVIRONMENT: prod
-      DATABASE_URL: ${DATABASE_URL:-postgresql+psycopg://app:app@db:5432/app}
-      DB_DSN: ${DB_DSN:-postgresql+psycopg://app:app@db:5432/app}
+      DATABASE_URL: ${DATABASE_URL:-${DB_DSN:-postgresql+psycopg://app:app@db:5432/app}}
+      DB_DSN: ${DATABASE_URL:-${DB_DSN:-postgresql+psycopg://app:app@db:5432/app}}
 
   companion-ui:
     ports: !override

@@ -11,12 +11,16 @@ Spec: docs/RUNTIME_CORRECTNESS_KERNEL/FAILURE_TO_EVAL_CAPTURE_LOOP.md :: Reviewe
 
 from __future__ import annotations
 
+import hashlib
 from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
 
+import app.api.routes.eval_drafts as eval_drafts_module
 from app.api.app import app
+from app.knowledge.contracts import NoteLocator, WriteReceipt
+from app.knowledge.errors import KnowledgeWriteConflict
 from app.eval.failure_capture import (
     DRAFT_KIND_SCHEMA_VIOLATION,
     DRAFT_STATUS_PENDING,
@@ -25,6 +29,7 @@ from app.eval.failure_capture import (
     draft_unknown_classification_case,
     list_pending_drafts,
     read_draft,
+    reject_draft,
 )
 
 from tests.api._vault_test_helpers import bind_initialized_vault
@@ -46,6 +51,11 @@ def _draft_schema_violation(vault_root: Path, *, trace_id: str, event_id: str):
 @pytest.fixture()
 def vault(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     bind_initialized_vault(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        eval_drafts_module,
+        "_authenticated_principal_id",
+        lambda request, api_key: "principal:test",
+    )
     return tmp_path
 
 
@@ -133,13 +143,13 @@ def test_decide_removes_from_pending(vault: Path) -> None:
 
     resp = client.post(
         f"/api/eval-drafts/{draft.draft_id}/decision",
-        json={"action": "promote", "decided_by": "rasmus:reviewer", "notes": "confirmed"},
+        json={"action": "promote", "decided_by": "principal:test", "notes": "confirmed"},
     )
     assert resp.status_code == 200, resp.text
     body = resp.json()
     assert body["draft_id"] == draft.draft_id
     assert body["decision"] == "promote"
-    assert body["decided_by"] == "rasmus:reviewer"
+    assert body["decided_by"] == "principal:test"
 
     # After decision: draft is no longer pending.
     resp = client.get("/api/eval-drafts")
@@ -153,7 +163,7 @@ def test_decide_removes_from_pending(vault: Path) -> None:
     # A second decision on an already-decided draft is refused.
     resp = client.post(
         f"/api/eval-drafts/{draft.draft_id}/decision",
-        json={"action": "reject", "decided_by": "rasmus:reviewer"},
+        json={"action": "reject", "decided_by": "principal:test"},
     )
     assert resp.status_code == 409
 
@@ -167,7 +177,7 @@ def test_reject_removes_from_pending(vault: Path) -> None:
     client = TestClient(app)
     resp = client.post(
         f"/api/eval-drafts/{draft.draft_id}/decision",
-        json={"action": "reject", "decided_by": "rasmus:reviewer"},
+        json={"action": "reject", "decided_by": "principal:test"},
     )
     assert resp.status_code == 200, resp.text
     assert resp.json()["decision"] == "reject"
@@ -180,9 +190,177 @@ def test_decision_on_unknown_draft_is_404(vault: Path) -> None:
     client = TestClient(app)
     resp = client.post(
         "/api/eval-drafts/does-not-exist/decision",
-        json={"action": "promote", "decided_by": "rasmus:reviewer"},
+        json={"action": "promote", "decided_by": "principal:test"},
     )
     assert resp.status_code == 409
+
+
+def test_decision_refuses_concurrent_draft_edit(
+    vault: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    draft = _draft_schema_violation(vault, trace_id="trace-race", event_id="evt-race")
+    assert draft is not None and draft.draft_path is not None
+    draft_path = vault / draft.draft_path
+    edited = draft_path.read_bytes() + b"\nconcurrent owner edit\n"
+
+    import app.eval.failure_capture as failure_capture
+
+    original_write = failure_capture.write_note_relative
+
+    def edit_before_write(*args, **kwargs):  # type: ignore[no-untyped-def]
+        draft_path.write_bytes(edited)
+        return original_write(*args, **kwargs)
+
+    monkeypatch.setattr(failure_capture, "write_note_relative", edit_before_write)
+
+    with pytest.raises(KnowledgeWriteConflict):
+        reject_draft(vault, draft.draft_id, decided_by="rasmus:reviewer")
+
+    assert draft_path.read_bytes() == edited
+
+
+def test_decision_uses_observed_draft_version(
+    vault: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    draft = _draft_schema_violation(vault, trace_id="trace-version", event_id="evt-version")
+    assert draft is not None and draft.draft_path is not None
+    draft_path = vault / draft.draft_path
+    original_bytes = draft_path.read_bytes()
+    captured: dict[str, object] = {}
+
+    import app.eval.failure_capture as failure_capture
+
+    original_write = failure_capture.write_note_relative
+
+    def capture_write(*args, **kwargs):  # type: ignore[no-untyped-def]
+        captured.update(kwargs)
+        return original_write(*args, **kwargs)
+
+    monkeypatch.setattr(failure_capture, "write_note_relative", capture_write)
+    decision = reject_draft(vault, draft.draft_id, decided_by="rasmus:reviewer")
+
+    assert decision.decision == "reject"
+    assert captured["expected_version"] == hashlib.sha256(original_bytes).hexdigest()
+    assert captured["action"] == failure_capture.FAILURE_CAPTURE_DRAFT_ACTION
+    assert captured["writer_identity"] == "eval.failure_capture.decision"
+    updated = draft_path.read_text(encoding="utf-8")
+    assert "status: rejected" in updated
+    assert '"event_id": "evt-version"' in updated
+    assert "trace_id: trace-version" in updated
+
+
+def test_decision_uses_same_observed_draft_snapshot(
+    vault: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The rendered decision must use the bytes whose version is passed to CAS."""
+    draft = _draft_schema_violation(vault, trace_id="trace-snapshot", event_id="evt-snapshot")
+    assert draft is not None and draft.draft_path is not None
+    draft_path = (vault / draft.draft_path).resolve()
+    original_bytes = draft_path.read_bytes()
+    observed_bytes = original_bytes.replace(b"evt-snapshot", b"evt-owner-edit")
+    assert observed_bytes != original_bytes
+
+    import app.eval.failure_capture as failure_capture
+
+    def read_observed_snapshot(path: Path):  # type: ignore[no-untyped-def]
+        assert path == draft_path
+        draft_path.write_bytes(observed_bytes)
+        return observed_bytes.decode("utf-8"), hashlib.sha256(observed_bytes).hexdigest()
+
+    monkeypatch.setattr(failure_capture, "read_note_text_with_version", read_observed_snapshot)
+
+    decision = reject_draft(vault, draft.draft_id, decided_by="rasmus:reviewer")
+
+    assert decision.decision == "reject"
+    updated = draft_path.read_text(encoding="utf-8")
+    assert "status: rejected" in updated
+    assert "evt-owner-edit" in updated
+    assert "evt-snapshot" not in updated
+
+
+def test_crlf_draft_remains_readable_after_raw_snapshot_read(vault: Path) -> None:
+    """Raw-byte versioning must not make the tolerant draft reader reject CRLF."""
+    draft = _draft_schema_violation(vault, trace_id="trace-crlf", event_id="evt-crlf")
+    assert draft is not None and draft.draft_path is not None
+    draft_path = vault / draft.draft_path
+    draft_path.write_bytes(draft_path.read_bytes().replace(b"\n", b"\r\n"))
+
+    parsed = read_draft(vault, draft.draft_id)
+
+    assert parsed is not None
+    assert parsed.status == DRAFT_STATUS_PENDING
+    assert list_pending_drafts(vault)[0].draft_id == draft.draft_id
+
+
+def test_api_translates_eval_draft_write_conflict(
+    vault: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A CAS refusal from the production route is a documented 409 response."""
+    import app.api.routes.eval_drafts as eval_drafts
+
+    def raise_conflict(*args, **kwargs):  # type: ignore[no-untyped-def]
+        raise KnowledgeWriteConflict(
+            "concurrent owner edit",
+            receipt=WriteReceipt(
+                operation="write_note",
+                locator=NoteLocator(vault="Vault", path="eval_drafts/schema-violation-missing.md"),
+                adapter="fs_vault",
+                outcome="conflict_staged",
+                conflict_artifact="eval_drafts/schema-violation-missing.concurrent.md",
+            ),
+        )
+
+    monkeypatch.setattr(eval_drafts, "reject_draft", raise_conflict)
+
+    client = TestClient(app, raise_server_exceptions=False)
+    resp = client.post(
+        "/api/eval-drafts/schema-violation-missing/decision",
+        json={"action": "reject", "decided_by": "principal:test"},
+    )
+
+    assert resp.status_code == 409, resp.text
+    assert resp.json() == {
+        "detail": {
+            "error": "eval_draft_decision_refused",
+            "message": "concurrent owner edit",
+        }
+    }
+
+
+def test_api_preserves_receiptless_eval_draft_write_conflict(
+    vault: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Receiptless conflicts stay indeterminate instead of becoming stale 409s."""
+    import app.api.routes.eval_drafts as eval_drafts
+
+    def raise_conflict(*args, **kwargs):  # type: ignore[no-untyped-def]
+        raise KnowledgeWriteConflict("canonical outcome is indeterminate")
+
+    monkeypatch.setattr(eval_drafts, "reject_draft", raise_conflict)
+
+    client = TestClient(app)
+    with pytest.raises(KnowledgeWriteConflict, match="canonical outcome is indeterminate"):
+        client.post(
+            "/api/eval-drafts/schema-violation-missing/decision",
+            json={"action": "reject", "decided_by": "principal:test"},
+        )
+
+
+def test_write_draft_is_create_once(vault: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import app.eval.failure_capture as failure_capture
+
+    fixed_id = "schema-violation-fixed"
+    monkeypatch.setattr(failure_capture, "uuid4", lambda: type("UUID", (), {"hex": "fixed"})())
+    first = _draft_schema_violation(vault, trace_id="trace-first", event_id="evt-first")
+    assert first is not None and first.draft_path is not None
+    draft_path = vault / first.draft_path
+    original_bytes = draft_path.read_bytes()
+
+    with pytest.raises(KnowledgeWriteConflict):
+        _draft_schema_violation(vault, trace_id="trace-second", event_id="evt-second")
+
+    assert first.draft_id == fixed_id
+    assert draft_path.read_bytes() == original_bytes
 
 
 # ---------------------------------------------------------------------------
@@ -283,7 +461,7 @@ def test_traversal_draft_id_is_refused_via_api(vault: Path) -> None:
     client = TestClient(app)
     resp = client.post(
         "/api/eval-drafts/..%2F..%2FInbox%2Fvictim/decision",
-        json={"action": "promote", "decided_by": "rasmus:reviewer"},
+        json={"action": "promote", "decided_by": "principal:test"},
     )
     # Route-level outcome may be 404 (no route match for the encoded
     # separator) or 409 (refused at the domain seam) -- either way the

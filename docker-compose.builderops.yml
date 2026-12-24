@@ -9,16 +9,16 @@ x-builderops-image: &builderops-image
 
 services:
   db:
-    # This separately built pin is PostgreSQL 16 plus WAL-G. It is not the
-    # Product pgvector image and must be immutable for the same reason as the
-    # API pin.
+    # This separately built PostgreSQL pin is not the Product pgvector image
+    # and must be immutable for the same reason as the API pin. Rebuildable
+    # local BuilderOps does not include a backup client or recovery egress.
     image: ${BUILDEROPS_POSTGRES_IMAGE_REPOSITORY:?BuilderOps PostgreSQL image repository is required}@${BUILDEROPS_POSTGRES_IMAGE_DIGEST:?BuilderOps PostgreSQL immutable image digest is required}
     restart: unless-stopped
     environment:
       POSTGRES_DB: builderops
       POSTGRES_USER: builderops_owner
       POSTGRES_PASSWORD_FILE: /run/secrets/builderops_database_owner_password
-      BUILDEROPS_DATABASE_APP_PASSWORD_FILE: /run/secrets/builderops_database_app_password
+      BUILDEROPS_DATABASE_APP_PASSWORD_FILE: /run/builderops-init/app-password
     command:
       - postgres
       - -c
@@ -31,6 +31,8 @@ services:
     secrets:
       - builderops_database_owner_password
       - builderops_database_app_password
+    tmpfs:
+      - /run/builderops-init:uid=999,gid=999,mode=0700
     networks: [builderops-internal]
     healthcheck:
       # Probing 127.0.0.1 would pass even under the buggy listen_addresses=localhost
@@ -59,6 +61,10 @@ services:
     command: ["uvicorn", "app.builderops.control_plane.service:production_app", "--factory", "--host", "0.0.0.0", "--port", "8000"]
     environment:
       BUILDEROPS_DATABASE_URL_FILE: /run/secrets/builderops_database_url
+      BUILDEROPS_SOURCE_SHA: ${BUILDEROPS_SOURCE_SHA:?BuilderOps source pin is required}
+      BUILDEROPS_IMAGE_DIGEST: ${BUILDEROPS_IMAGE_DIGEST:?BuilderOps image pin is required}
+      BUILDEROPS_DEPLOYMENT_RECEIPT_FILE: /run/builderops-deployment/latest.json
+      BUILDEROPS_SELECTED_PIN_FILE: /run/builderops-pins/${BUILDEROPS_PIN_BASENAME:-builderops.env}
       BUILDEROPS_CREDENTIAL_MANIFEST_FILE: /run/secrets/builderops_api_credentials
       BUILDEROPS_LOCAL_DURABILITY_MODE: ${BUILDEROPS_LOCAL_DURABILITY_MODE:?Local BuilderOps durability mode is required}
       BUILDEROPS_PROBE_TOKEN_FILE: /run/secrets/builderops_probe_token
@@ -66,6 +72,9 @@ services:
       - builderops_database_url
       - builderops_api_credentials
       - builderops_probe_token
+    volumes:
+      - ${BUILDEROPS_RECEIPT_DIR:-./ops/deployments/builderops}:/run/builderops-deployment:ro
+      - ${BUILDEROPS_PIN_DIRECTORY:-./config/deploy}:/run/builderops-pins:ro
     ports:
       - "127.0.0.1:${BUILDEROPS_API_PORT:-18100}:8000"
     depends_on:

@@ -8,11 +8,13 @@ prerequisites: [CONTEXT-BUNDLES-01, CONTEXT-BUNDLES-02]
 depends_on: [DEFINE_CONTEXT_BUNDLE_SCHEMA.md, EMIT_CONTEXT_BUNDLE_FROM_RETRIEVAL.md]
 can_parallelize_with: []
 status: implemented
-implementation: app/writeback/bundle_proposal.py
+implementation: removed by #6859 on 2026-12-19 (was app/writeback/bundle_proposal.py, never called in production)
 github_issue: "https://github.com/RasmusTho/agentic-pkm-mvp/issues/948"
 ---
 
 # CONNECT_CONTEXT_BUNDLE_TO_WRITE_PROPOSALS
+
+Removed on 2026-12-19 by #6859: `app/writeback/` and its tests were deleted because nothing in production called them. The `Verify:` targets below are historical.
 
 ## Purpose
 

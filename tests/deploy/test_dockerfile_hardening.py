@@ -22,10 +22,11 @@ docs, .git, ops). Contracts guarded here:
    the one docs/ subtree read at runtime (settings registries: model/tool/
    agent/graph/event/prompt loaders in app/components/settings/, plus
    app/settings/ fallbacks and panel-action wiring).
-6. scripts/ is NOT dev-only wholesale: app/** imports scripts.<module>
+6. scripts/ is NOT dev-only wholesale: product-runtime app/** imports scripts.<module>
    Python modules at module top level (scripts.yaml_roundtrip in
    app/services/companion_note.py, app/chat/session_log.py,
-   app/promotion/queue.py, ...; scripts.validate_* in app/builderops/).
+   app/promotion/queue.py, ...). BuilderOps has a separate image and is
+   excluded from this Product-runtime closure.
    Every such module (plus scripts/__init__.py, so `scripts` resolves as a
    package) must be re-included in .dockerignore and COPYed by the runtime
    stage or the worker/watcher/heimdal compose services crash at boot with
@@ -38,7 +39,12 @@ from __future__ import annotations
 
 import ast
 import re
+import shutil
+import subprocess
+import sys
 from pathlib import Path
+
+import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DOCKERFILE_PATH = REPO_ROOT / "Dockerfile"
@@ -53,10 +59,15 @@ COMPOSE_RUNTIME_SCRIPTS = ("scripts/start_api.sh", "scripts/run_migrations.sh")
 # importing service crashes at boot (contract 6 in the module docstring).
 RUNTIME_PACKAGE_DIRS = ("app", "mimer_runtime", "companion-ui/companion-app")
 
-_SCRIPTS_IMPORT_RE = re.compile(
-    r"^\s*(?:from\s+scripts\.([A-Za-z0-9_]+)\s+import\b|import\s+scripts\.([A-Za-z0-9_]+))",
-    flags=re.MULTILINE,
-)
+# BuilderOps has an independent image and Dockerfile.  Its controller modules
+# are intentionally absent from the Product runtime closure; keep this guard
+# aligned with that ownership boundary instead of requiring BuilderOps-only
+# scripts in the Product image.
+PRODUCT_RUNTIME_EXCLUDED_DIRS = (REPO_ROOT / "app" / "builderops",)
+
+
+def _is_product_runtime_path(path: Path) -> bool:
+    return not any(path.is_relative_to(excluded) for excluded in PRODUCT_RUNTIME_EXCLUDED_DIRS)
 
 
 def _runtime_imported_repo_packages() -> set[str]:
@@ -195,22 +206,46 @@ def test_dockerignore_reincludes_compose_runtime_scripts() -> None:
 
 
 def _runtime_imported_scripts_modules() -> set[str]:
-    """scripts.<module> names imported (top-level or lazily) anywhere in the
-    package trees the runtime stage bakes into the image."""
+    """Return curated flat scripts modules and their transitive module imports."""
     modules: set[str] = set()
-    for package_dir in RUNTIME_PACKAGE_DIRS:
-        for path in sorted((REPO_ROOT / package_dir).rglob("*.py")):
-            for from_mod, import_mod in _SCRIPTS_IMPORT_RE.findall(
-                path.read_text(encoding="utf-8")
-            ):
-                modules.add(from_mod or import_mod)
+    pending = [
+        path
+        for package_dir in RUNTIME_PACKAGE_DIRS
+        for path in sorted((REPO_ROOT / package_dir).rglob("*.py"))
+        if _is_product_runtime_path(path)
+    ]
+    while pending:
+        path = pending.pop()
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        imported: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                imported.update(
+                    alias.name.split(".")[1]
+                    for alias in node.names
+                    if alias.name.startswith("scripts.") and alias.name.count(".") == 1
+                )
+            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                if node.module == "scripts":
+                    imported.update(alias.name for alias in node.names)
+                elif node.module.startswith("scripts.") and node.module.count(".") == 1:
+                    # Preserve this guard's existing flat-module boundary;
+                    # nested script packages have separate image ownership.
+                    imported.add(node.module.split(".")[1])
+        for module in imported - modules:
+            modules.add(module)
+            dependency = REPO_ROOT / "scripts" / f"{module}.py"
+            if dependency.is_file():
+                pending.append(dependency)
     return modules
 
 
 def test_runtime_imported_scripts_modules_are_baked_into_image() -> None:
-    """app/** imports scripts.yaml_roundtrip and scripts.validate_* at module
+    """Product runtime code imports scripts.yaml_roundtrip and scripts.validate_* at module
     top level (app/services/companion_note.py, app/chat/session_log.py,
-    app/promotion/queue.py, app/builderops/model_inquiry_promotion.py, ...).
+    app/promotion/queue.py, ...). BuilderOps controller imports are owned by
+    Dockerfile.builderops and are intentionally outside this Product image
+    closure.
     If the image bakes only the two .sh entrypoints, the worker
     (`python -m app.workers.outbox_worker`), watcher (`python -m app.cli
     watcher run`) and heimdal-capture-watch compose services all die at boot
@@ -219,7 +254,7 @@ def test_runtime_imported_scripts_modules_are_baked_into_image() -> None:
     a future scripts.<module> import cannot silently reopen the gap."""
     modules = _runtime_imported_scripts_modules()
     assert modules, (
-        f"expected runtime packages {RUNTIME_PACKAGE_DIRS} to import "
+        f"expected Product runtime packages {RUNTIME_PACKAGE_DIRS} to import "
         "scripts.<module>; if that is no longer true this guard (and the "
         "scripts/*.py COPY in the Dockerfile) can be retired"
     )
@@ -236,16 +271,90 @@ def test_runtime_imported_scripts_modules_are_baked_into_image() -> None:
         )
         assert f"!{needed}" in patterns, (
             f".dockerignore must re-include {needed} (negation pattern under "
-            f"the scripts/ exclusion) — app/** imports it at runtime"
+            f"the scripts/ exclusion) — Product runtime code imports it"
         )
         assert re.search(
             rf"^\s*COPY\s[^\n]*{re.escape(needed)}(\s|$)",
             final_stage,
             flags=re.MULTILINE,
         ), (
-            f"runtime stage must COPY {needed} — app/** imports it at runtime "
+            f"runtime stage must COPY {needed} — Product runtime code imports it "
             "(worker/watcher/heimdal services crash at boot without it)"
         )
+
+
+@pytest.mark.parametrize(
+    "missing_modules",
+    [
+        (),
+        ("postmerge_controller",),
+        ("postmerge_channel_bug", "postmerge_dev_test", "postmerge_controller"),
+    ],
+    ids=["qualified", "missing-transitive-controller", "pre-repair-payload"],
+)
+def test_curated_image_scripts_import_production_promotion(
+    tmp_path: Path, missing_modules: tuple[str, ...]
+) -> None:
+    """Exercise the real promotion import with only the image's scripts payload.
+
+    Stage the actual copied runtime packages and scripts. Isolated Python gets
+    no source-checkout path or inherited PYTHONPATH, so missing direct or
+    transitive controller imports cannot fall back to developer files.
+    """
+    for package in ("app", "mimer_runtime", "llm_contract"):
+        shutil.copytree(
+            REPO_ROOT / package,
+            tmp_path / package,
+            ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+        )
+    text = _dockerfile_text().replace("\\\n", " ")
+    final_stage = text[text.rindex("FROM ") :]
+    copied = re.search(r"^\s*COPY\s+([^\n]+)\s+\./scripts/\s*$", final_stage, re.MULTILINE)
+    assert copied, "runtime scripts COPY must remain explicit"
+    staged_scripts = tmp_path / "scripts"
+    staged_scripts.mkdir()
+    for source in copied.group(1).split():
+        source_path = REPO_ROOT / source
+        assert source_path.parent == REPO_ROOT / "scripts"
+        shutil.copyfile(source_path, staged_scripts / source_path.name)
+    for missing_module in missing_modules:
+        (staged_scripts / f"{missing_module}.py").unlink()
+    code = """
+import importlib
+from pathlib import Path
+import sys
+stage = Path(sys.argv[1])
+sys.path.insert(0, str(stage))
+import app.release_channels.stable_promotion
+for name in (
+    "scripts.postmerge_channel_bug",
+    "scripts.postmerge_dev_test",
+    "scripts.postmerge_controller",
+):
+    importlib.import_module(name)
+for name, module in list(sys.modules.items()):
+    if name.split(".", 1)[0] in {"app", "mimer_runtime", "llm_contract", "scripts"}:
+        if getattr(module, "__file__", None):
+            assert Path(module.__file__).resolve().is_relative_to(stage), name
+print("promotion_runtime_import_closure_pass")
+"""
+    result = subprocess.run(
+        [sys.executable, "-I", "-c", code, str(tmp_path)],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    if missing_modules:
+        assert result.returncode != 0
+        if missing_modules == ("postmerge_controller",):
+            assert "No module named 'scripts.postmerge_controller'" in result.stderr
+        else:
+            assert "cannot import name 'postmerge_channel_bug'" in result.stderr
+    else:
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.strip() == "promotion_runtime_import_closure_pass"
 
 
 def test_runtime_imported_repo_packages_are_baked_into_image() -> None:

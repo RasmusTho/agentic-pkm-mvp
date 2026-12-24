@@ -1395,6 +1395,36 @@ def test_resolve_effective_dsn_honors_environ_override_against_real_prod_compose
     assert value == ambient
 
 
+def test_resolve_effective_dsn_honors_db_dsn_only_against_real_prod_compose() -> None:
+    """DB_DSN-only configuration must survive the shared nested Compose fallback."""
+    external = "postgresql+psycopg://app:app@external-prod:5432/app"
+
+    for key in ("DATABASE_URL", "DB_DSN"):
+        value = resolve_effective_dsn(
+            PROD_COMPOSE,
+            "worker",
+            key,
+            environ={"DB_DSN": external},
+            load_dotenv=False,
+        )
+        assert value == external
+
+
+def test_resolve_effective_dsn_treats_lookup_values_as_opaque() -> None:
+    """A DSN supplied by the environment is not recursively interpolated."""
+    external = "postgresql+psycopg://app:pa$$word@external-prod:5432/app"
+
+    value = resolve_effective_dsn(
+        PROD_COMPOSE,
+        "worker",
+        "DATABASE_URL",
+        environ={"DATABASE_URL": external},
+        load_dotenv=False,
+    )
+
+    assert value == external
+
+
 def test_resolve_effective_dsn_ignores_ambient_runtime_env_file_against_real_prod_compose() -> None:
     """Mirrors test_real_prod_compose_ignores_runtime_layer_test_dsn_when_overlay_is_explicit:
     an ambient WATCHER_RUNTIME_ENV_FILE pointing at a wrong-channel layer has
@@ -1600,11 +1630,18 @@ def test_blank_override_with_no_env_file_value_is_not_flagged(tmp_path: Path) ->
     )
 
 
-def test_real_dev_compose_passes_environment_clobber_preflight() -> None:
-    """Regression guard: the committed docker-compose.dev.yml must never
-    reintroduce the pre-f95a6811 heimdal-capture-watch clobber shape (or any
-    analogous shape for another CHANNEL_SERVICES key)."""
-    result = check_environment_env_file_clobber(DEV_COMPOSE, "dev", environ={})
+def test_real_dev_compose_passes_environment_clobber_preflight(tmp_path: Path) -> None:
+    """The real dev model preserves a generated layout-note selector."""
+    runtime_env = tmp_path / "runtime.env"
+    runtime_env.write_text(
+        "VAULT_LAYOUT_NOTE_REL=custom/vault.layout.md\n", encoding="utf-8"
+    )
+    result = check_environment_env_file_clobber(
+        DEV_COMPOSE,
+        "dev",
+        environ={"WATCHER_RUNTIME_ENV_FILE": str(runtime_env)},
+        load_dotenv=False,
+    )
 
     assert result.ok, (
         f"docker-compose.dev.yml has a blank environment: override shadowing "
@@ -1612,10 +1649,18 @@ def test_real_dev_compose_passes_environment_clobber_preflight() -> None:
     )
 
 
-def test_real_test_compose_passes_environment_clobber_preflight() -> None:
-    """Regression guard mirroring the dev-channel check above, for the test
-    channel's committed docker-compose.test.yml."""
-    result = check_environment_env_file_clobber(TEST_COMPOSE, "test", environ={})
+def test_real_test_compose_passes_environment_clobber_preflight(tmp_path: Path) -> None:
+    """The real test model preserves a generated layout-note selector."""
+    runtime_env = tmp_path / "runtime.env"
+    runtime_env.write_text(
+        "VAULT_LAYOUT_NOTE_REL=custom/vault.layout.md\n", encoding="utf-8"
+    )
+    result = check_environment_env_file_clobber(
+        TEST_COMPOSE,
+        "test",
+        environ={"WATCHER_RUNTIME_ENV_FILE": str(runtime_env)},
+        load_dotenv=False,
+    )
 
     assert result.ok, (
         f"docker-compose.test.yml has a blank environment: override shadowing "

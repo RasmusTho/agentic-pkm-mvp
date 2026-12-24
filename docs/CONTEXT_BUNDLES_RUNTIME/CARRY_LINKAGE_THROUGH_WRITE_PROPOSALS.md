@@ -23,6 +23,9 @@ Wires bundle linkage through the production governed write-proposal path using
 `app/writeback/bundle_proposal.py`, keeping propose / stage / apply / log distinct and ensuring
 WriteGuard (`app/write_guard.py`) runs independently and remains authoritative.
 
+Removed on 2026-12-19 by #6859: `app/writeback/` never gained a production caller, so it was
+deleted with its tests. No production write-proposal path carries bundle linkage today.
+
 ## Concretely
 
 A production write proposal should carry a stable bundle reference plus explicit authority posture
@@ -61,7 +64,6 @@ authority if the boundary is vague.
 
 - `docs/CONTEXT_BUNDLES/CONNECT_CONTEXT_BUNDLE_TO_WRITE_PROPOSALS.md`
 - `docs/CONCEPTS/TRUST_SEMANTICS_CONTRACT.md`
-- `app/writeback/bundle_proposal.py`
 - `app/write_guard.py`
 
 ## Related GitHub Issues

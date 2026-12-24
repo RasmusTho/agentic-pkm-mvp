@@ -195,9 +195,7 @@ def test_missing_model_provider_secret_fails_consumer_closed(
 ) -> None:
     launched = False
 
-    def lookup(_service: str, account: str) -> str:
-        if account.endswith(":anthropic.api-key"):
-            return _ANTHROPIC_KEY
+    def lookup(_service: str, _account: str) -> str:
         if missing_or_malformed is None:
             raise OSError("keychain item is absent")
         return missing_or_malformed
@@ -229,9 +227,7 @@ def test_model_provider_failure_can_reach_typed_receipt_consumer(
 ) -> None:
     observed_env: dict[str, str] = {}
 
-    def lookup(_service: str, account: str) -> str:
-        if account.endswith(":anthropic.api-key"):
-            return _ANTHROPIC_KEY
+    def lookup(_service: str, _account: str) -> str:
         raise OSError("keychain item is absent")
 
     def runner(_command: list[str], env: dict[str, str]) -> int:
@@ -343,6 +339,7 @@ def test_unknown_secret_kind_still_fails_closed(tmp_path: Path) -> None:
             for logical_id, binding, kind in contract.secret_definitions
         ),
         role_requirements=contract.role_requirements,
+        keychain_only_secrets=contract.keychain_only_secrets,
     )
 
     with pytest.raises(
@@ -369,8 +366,6 @@ def test_model_consumer_gets_only_allowlisted_values(tmp_path: Path) -> None:
         requested_accounts.append(account)
         if account.endswith(":openai.api-key"):
             return _OPENAI_KEY
-        if account.endswith(":anthropic.api-key"):
-            return _ANTHROPIC_KEY
         pytest.fail(f"unexpected account lookup: {account}")
 
     observed_path: Path | None = None
@@ -380,7 +375,6 @@ def test_model_consumer_gets_only_allowlisted_values(tmp_path: Path) -> None:
         observed_path = Path(env["HOST_SECRET_RUNTIME_ENV_FILE"])
         assert set(env).isdisjoint({"OPENAI_API_KEY", "ANTHROPIC_API_KEY", "HEIMDAL_RAW_STORE_KEY"})
         assert observed_path.read_text(encoding="utf-8") == (
-            f"ANTHROPIC_API_KEY={_ANTHROPIC_KEY}\n"
             f"OPENAI_API_KEY={_OPENAI_KEY}\n"
         )
         return 0
@@ -397,7 +391,6 @@ def test_model_consumer_gets_only_allowlisted_values(tmp_path: Path) -> None:
         == 0
     )
     assert requested_accounts == [
-        "dev:builderops-model-inquiry:anthropic.api-key",
         "dev:builderops-model-inquiry:openai.api-key",
     ]
     assert observed_path is not None and not observed_path.exists()
@@ -406,9 +399,7 @@ def test_model_consumer_gets_only_allowlisted_values(tmp_path: Path) -> None:
 def test_model_provider_secret_is_never_disclosed(tmp_path: Path) -> None:
     leaked_value = "model-provider-secret-" + ("z" * 32)
 
-    def lookup(_service: str, account: str) -> str:
-        if account.endswith(":anthropic.api-key"):
-            return _ANTHROPIC_KEY
+    def lookup(_service: str, _account: str) -> str:
         raise OSError(f"lookup denied for {leaked_value}")
 
     with pytest.raises(HostSecretBootstrapError) as error:
@@ -547,6 +538,8 @@ printf '%s\\n' '{_RAW_KEY}'
             sys.executable,
             "-m",
             "app.ops.host_secret_bootstrap",
+            "--provider",
+            "keychain",
             "--channel",
             "dev",
             "--consumer",
@@ -838,6 +831,8 @@ printf '%s\\n' '{_RAW_KEY}'
             sys.executable,
             "-m",
             "app.ops.host_secret_bootstrap",
+            "--provider",
+            "keychain",
             "--channel",
             "dev",
             "--consumer",
@@ -933,6 +928,7 @@ deploy_channel_compose \\
 """
     env = os.environ.copy()
     env["PATH"] = f"{bin_dir}:{env['PATH']}"
+    env["HOST_SECRET_PROVIDER"] = "keychain"
     env["HEIMDAL_RAW_STORE_KEY"] = "ambient-value-must-not-win"
     result = subprocess.run(
         ["bash", "-c", command],
@@ -1072,12 +1068,44 @@ def test_optional_secret_failure_never_unlocks_the_run_anyway_handoff(
     )
 
 
-def test_absent_required_secret_still_fails_closed(tmp_path: Path) -> None:
-    """#4489 must not weaken the guarantee protecting the ingress lanes."""
+def test_absent_api_raw_key_degrades_only_declared_optional_consumers(tmp_path: Path) -> None:
+    """The API and empty-table migration tolerate absence; capture-watch does not."""
+    contract = host_secret_bootstrap.load_host_secret_contract()
+    assert contract.is_optional("heimdal.raw-store-key") is False
+    assert contract.is_optional_for_consumer(
+        channel="dev", consumer="heimdal-api-ingress", secret="heimdal.raw-store-key"
+    ) is True
+    assert contract.is_optional_for_consumer(
+        channel="dev", consumer="heimdal-raw-migrate", secret="heimdal.raw-store-key"
+    ) is True
+    assert contract.is_optional_for_consumer(
+        channel="dev", consumer="heimdal-capture-watch", secret="heimdal.raw-store-key"
+    ) is False
+
+    with materialize_consumer_environment(
+        channel="dev",
+        consumer="heimdal-api-ingress",
+        keychain_lookup=_absent(":heimdal.raw-store-key"),
+        directory=tmp_path,
+    ) as env_file:
+        assert env_file.read_text(encoding="utf-8") == f"GITHUB_TOKEN={_GITHUB_TOKEN}\n"
+
+def test_absent_raw_key_materializes_no_migration_secret(tmp_path: Path) -> None:
+    with materialize_consumer_environment(
+        channel="dev",
+        consumer="heimdal-raw-migrate",
+        keychain_lookup=_absent(":heimdal-raw-migrate:heimdal.raw-store-key"),
+        directory=tmp_path,
+    ) as env_file:
+        assert env_file.read_text(encoding="utf-8") == ""
+
+
+def test_absent_capture_watch_raw_key_still_fails_closed(tmp_path: Path) -> None:
+    """A configured encryption consumer remains blocked without its key."""
     with pytest.raises(HostSecretBootstrapError):
         with materialize_consumer_environment(
             channel="dev",
-            consumer="heimdal-api-ingress",
+            consumer="heimdal-capture-watch",
             keychain_lookup=_absent(":heimdal.raw-store-key"),
             directory=tmp_path,
         ):
@@ -1097,6 +1125,12 @@ def test_every_committed_secret_declares_its_optionality_explicitly() -> None:
     for logical_id in ("heimdal.raw-store-key", "openai.api-key", "anthropic.api-key"):
         assert contract.is_optional(logical_id) is False
     assert contract.is_optional("github.token") is True
+    assert contract.is_optional_for_consumer(
+        channel="prod", consumer="heimdal-api-ingress", secret="heimdal.raw-store-key"
+    ) is True
+    assert contract.is_optional_for_consumer(
+        channel="prod", consumer="heimdal-raw-migrate", secret="heimdal.raw-store-key"
+    ) is True
 
 
 @pytest.mark.parametrize(
@@ -1205,21 +1239,19 @@ def test_migration_consumer_bootstraps_shared_key_for_every_channel(
 
 
 @pytest.mark.parametrize("channel", ["dev", "test", "prod"])
-@pytest.mark.parametrize("failure", ["missing", "malformed", "divergent"])
+@pytest.mark.parametrize("failure", ["malformed", "divergent"])
 def test_migration_consumer_refuses_secret_failure_without_launch_or_disclosure(
     tmp_path: Path,
     channel: str,
     failure: str,
 ) -> None:
-    """Every governed lane fails before migration on unusable key authority."""
+    """Present malformed or domain-divergent key material fails closed."""
     launched = False
     unavailable_detail = "private-lookup-detail"
     malformed_value = "private-malformed-material"
 
     def lookup(_service: str, account: str) -> str:
         if account.endswith(":heimdal-raw-migrate:heimdal.raw-store-key"):
-            if failure == "missing":
-                raise OSError(unavailable_detail)
             if failure == "malformed":
                 return malformed_value
             return _RAW_KEY
@@ -1452,7 +1484,7 @@ def test_shared_domain_check_never_logs_key_material(
     monkeypatch.setattr(host_secret_bootstrap.subprocess, "run", fake_run)
 
     exit_code = host_secret_bootstrap.main(
-        ["--channel", "dev", "--consumer", "heimdal-capture-watch", "--", "never-start"]
+        ["--provider", "keychain", "--channel", "dev", "--consumer", "heimdal-capture-watch", "--", "never-start"]
     )
 
     assert exit_code == 78
@@ -1464,3 +1496,1483 @@ def test_shared_domain_check_never_logs_key_material(
         assert "heimdal-api-ingress:heimdal.raw-store-key" not in stream
         assert "heimdal-raw-migrate:heimdal.raw-store-key" not in stream
     assert "heimdal.raw-store-key" in captured.err
+
+
+# BWS fake transport reaches the real SDK-shaped reader and shared controller.
+from types import SimpleNamespace
+from app.ops.bws_secret_reader import BwsReaderConfig, BwsSecretReader
+from app.ops.host_secret_controller import (
+    HostSecretAdmissionError,
+    HostSecretController,
+    TerminalEvidence,
+)
+from app.ops.host_secret_bootstrap import resolve_host_secret_values
+
+_BWS_NON_PROD_PROJECT = "00000000-0000-4000-8000-000000000001"
+_BWS_ORG = "00000000-0000-4000-8000-000000000002"
+_BWS_ITEM = "00000000-0000-4000-8000-000000000003"
+_BWS_PROD_PROJECT = "00000000-0000-4000-8000-000000000004"
+_BWS_PEER_ITEM = "00000000-0000-4000-8000-000000000005"
+_BWS_NONCANONICAL_PROJECT_ID = "ABCDEFAB-CDEF-4ABC-8ABC-ABCDEFABCDEF"
+_BWS_PROJECT_IDS = {
+    "non-prod": _BWS_NON_PROD_PROJECT,
+    "prod": _BWS_PROD_PROJECT,
+}
+
+
+class _BwsClient:
+    def __init__(
+        self,
+        project: str = "non-prod",
+        identity: str = "shared/openai.api-key",
+        value: str = _OPENAI_KEY,
+    ) -> None:
+        self.project, self.identity, self.value = project, identity, value
+        self.calls: list[tuple[str, str | None]] = []
+        self.missing = False
+        self.wrong_response_project = False
+        self.failure = False
+        self.wrong_project_organization = False
+        self.wrong_project_id = False
+        self.wrong_peer_project_organization = False
+        self.missing_selected_project = False
+        self.missing_peer_project = False
+        self.unexpected_project = False
+        self.duplicate_project_name = False
+        self.duplicate_project_id = False
+        self.peer_project_id_fault: str | None = None
+        self.include_peer_project_item = False
+        self.peer_project_item_identity: str | None = None
+        self.duplicate_item = False
+        self.wrong_item_organization = False
+        self.wrong_item_project_ids = False
+        self.wrong_item_key = False
+        self.wrong_response_id = False
+        self.wrong_response_key = False
+
+    def auth(self):
+        return self
+
+    def login_access_token(self, token, state_file):
+        assert token == "fixture-machine-token"
+        assert state_file is None
+        self.calls.append(("login", None))
+        if self.failure:
+            raise RuntimeError(self.value)
+        return SimpleNamespace(success=True, data=SimpleNamespace(authenticated=True))
+
+    def projects(self):
+        return SimpleNamespace(list=self.list_projects)
+
+    def list_projects(self, organization_id):
+        self.calls.append(("projects", organization_id))
+        peer_project = "prod" if self.project == "non-prod" else "non-prod"
+        selected_project_id = _BWS_PROJECT_IDS[self.project]
+        if self.wrong_project_id:
+            selected_project_id = "00000000-0000-4000-8000-000000000099"
+        selected_organization = (
+            "00000000-0000-4000-8000-000000000098"
+            if self.wrong_project_organization else _BWS_ORG
+        )
+        peer_organization = (
+            "00000000-0000-4000-8000-000000000098"
+            if self.wrong_peer_project_organization else _BWS_ORG
+        )
+        peer_project_id = _BWS_PROJECT_IDS[peer_project]
+        if self.peer_project_id_fault == "malformed":
+            peer_project_id = "not-a-uuid"
+        elif self.peer_project_id_fault == "noncanonical":
+            peer_project_id = _BWS_NONCANONICAL_PROJECT_ID
+        peer_name = self.project if self.duplicate_project_name else peer_project
+        if self.duplicate_project_id:
+            peer_project_id = selected_project_id
+        records = [
+            SimpleNamespace(
+                id=selected_project_id,
+                name=self.project,
+                organization_id=selected_organization,
+            ),
+            SimpleNamespace(
+                id=peer_project_id,
+                name=peer_name,
+                organization_id=peer_organization,
+            ),
+        ]
+        if self.missing_selected_project:
+            records = [records[1]]
+        elif self.missing_peer_project:
+            records = [records[0]]
+        if self.unexpected_project:
+            records.append(
+                SimpleNamespace(
+                    id="00000000-0000-4000-8000-000000000099",
+                    name="unexpected",
+                    organization_id=_BWS_ORG,
+                )
+            )
+        self.listed_project_count = len(records)
+        return SimpleNamespace(
+            success=True,
+            data=SimpleNamespace(data=records),
+        )
+
+    def secrets(self):
+        return SimpleNamespace(list=self.list_secrets, get=self.get)
+
+    def list_secrets(self, organization_id):
+        self.calls.append(("list", organization_id))
+        item = SimpleNamespace(
+            id=_BWS_ITEM,
+            key="wrong/key" if self.wrong_item_key else self.identity,
+            organization_id=(
+                "00000000-0000-4000-8000-000000000097"
+                if self.wrong_item_organization else _BWS_ORG
+            ),
+            project_ids=(
+                ["00000000-0000-4000-8000-000000000096"]
+                if self.wrong_item_project_ids else [_BWS_PROJECT_IDS[self.project]]
+            ),
+        )
+        items = [] if self.missing else [item]
+        if self.include_peer_project_item:
+            peer_project = "prod" if self.project == "non-prod" else "non-prod"
+            peer_identity = self.peer_project_item_identity
+            if peer_identity is None:
+                peer_identity = (
+                    "prod/heimdal.raw-store-key"
+                    if peer_project == "prod" else "dev/postgres.password"
+                )
+            items.append(
+                SimpleNamespace(
+                    id=_BWS_PEER_ITEM,
+                    key=peer_identity,
+                    organization_id=_BWS_ORG,
+                    project_ids=[_BWS_PROJECT_IDS[peer_project]],
+                )
+            )
+        if self.duplicate_item:
+            items.append(item)
+        return SimpleNamespace(
+            success=True,
+            data=SimpleNamespace(data=items),
+        )
+
+    def get(self, identity):
+        self.calls.append(("get", identity))
+        return SimpleNamespace(
+            success=True,
+            data=SimpleNamespace(
+                id=("00000000-0000-4000-8000-000000000095" if self.wrong_response_id else _BWS_ITEM),
+                key=("wrong/key" if self.wrong_response_key else self.identity),
+                organization_id=_BWS_ORG,
+                project_id=(
+                    "wrong" if self.wrong_response_project
+                    else _BWS_PROJECT_IDS[self.project]
+                ),
+                value=self.value,
+            ),
+        )
+
+
+def _bws_fixture(
+    tmp_path, *, project="non-prod", identity="shared/openai.api-key", value=_OPENAI_KEY
+):
+    credentials = tmp_path / "credentials"
+    credentials.mkdir()
+    token = credentials / "bws-machine-account-token"
+    token.write_text("fixture-machine-token")
+    token.chmod(0o400)
+    client = _BwsClient(project, identity, value)
+    reader = BwsSecretReader(
+        BwsReaderConfig(project, _BWS_PROJECT_IDS[project], _BWS_ORG, credentials, token),
+        client_factory=lambda: client,
+    )
+    return reader, client, HostSecretController(tmp_path / "controller")
+
+
+@pytest.mark.parametrize(
+    "channel,consumer,project,identity,value",
+    [
+        ("dev", "builderops-model-inquiry", "non-prod", "shared/openai.api-key", _OPENAI_KEY),
+        ("test", "builderops-model-inquiry", "non-prod", "shared/openai.api-key", _OPENAI_KEY),
+        ("prod", "heimdal-capture-watch", "prod", "prod/heimdal.raw-store-key", _RAW_KEY),
+        ("dev", "postgres-api", "non-prod", "dev/postgres.password", "fixture-postgres-password"),
+    ],
+)
+def test_bws_lookup_uses_scoped_active_identity(
+    tmp_path, capsys, caplog, channel, consumer, project, identity, value
+):
+    reader, client, controller = _bws_fixture(
+        tmp_path, project=project, identity=identity, value=value
+    )
+    resolved = resolve_host_secret_values(
+        channel=channel, consumer=consumer, provider="bws", bws_reader=reader, controller=controller
+    )
+    assert resolved == {identity.split("/", 1)[1]: value}
+    assert client.calls == [
+        ("login", None),
+        ("projects", _BWS_ORG),
+        ("list", _BWS_ORG),
+        ("get", _BWS_ITEM),
+    ]
+    assert value not in capsys.readouterr().out + caplog.text
+    assert value not in (controller.directory / "operations.jsonl").read_text()
+    assert "fixture-machine-token" not in (controller.directory / "operations.jsonl").read_text()
+
+
+def test_interrupted_same_channel_probe_bws_check_is_reconciled_before_retry(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(host_secret_bootstrap.sys, "platform", "linux")
+    webhook = "https://discord.com/api/webhooks/123456789/fixtureWebhookToken_123456"
+    reader, _client, controller = _bws_fixture(
+        tmp_path,
+        project="prod",
+        identity="shared/discord.webhook",
+        value=webhook,
+    )
+    with controller.admit("check", "prod") as interrupted:
+        interrupted_id = interrupted.operation_id
+
+    environment = {
+        "PROBE_ENVIRONMENT": "prod",
+        "PROBE_ALERT_CHANNEL": "discord",
+        "HOST_SECRET_RUNTIME_DIRECTORY": str(tmp_path),
+    }
+    assert host_secret_bootstrap.run_probe_with_bws(
+        channel="prod",
+        consumer="heimdal-external-alerts",
+        environment=environment,
+        bws_reader=reader,
+        controller=controller,
+        runner=lambda _command, _environment: 0,
+    ) == 0
+
+    records = [
+        json.loads(line)
+        for line in (controller.directory / "operations.jsonl").read_text().splitlines()
+    ]
+    assert records[0]["operation_id"] == interrupted_id
+    assert records[0]["stage"] == "prepared"
+    assert records[1] == {
+        "operation_id": interrupted_id,
+        "kind": "check",
+        "target": "prod",
+        "stage": "aborted",
+        "source": "read-complete",
+    }
+    assert records[2]["kind"] == "check"
+    assert records[2]["target"] == "prod"
+    assert records[2]["stage"] == "prepared"
+    assert records[2]["operation_id"] != interrupted_id
+    assert records[3]["stage"] == "committed"
+    assert records[3]["source"] == "read-complete"
+
+
+def test_standalone_bws_check_does_not_reconcile_interrupted_probe_check(tmp_path):
+    reader, client, controller = _bws_fixture(
+        tmp_path,
+        project="prod",
+        identity="shared/discord.webhook",
+        value="https://discord.com/api/webhooks/123456789/fixtureWebhookToken_123456",
+    )
+    with controller.admit("check", "prod"):
+        pass
+
+    with pytest.raises(HostSecretBootstrapError):
+        resolve_host_secret_values(
+            channel="prod",
+            consumer="heimdal-external-alerts",
+            provider="bws",
+            bws_reader=reader,
+            controller=controller,
+        )
+
+    assert client.calls == []
+    records = [
+        json.loads(line)
+        for line in (controller.directory / "operations.jsonl").read_text().splitlines()
+    ]
+    assert len(records) == 1
+    assert records[0]["kind"] == "check"
+    assert records[0]["target"] == "prod"
+    assert records[0]["stage"] == "prepared"
+
+
+@pytest.mark.parametrize(
+    ("pending_kind", "pending_target"),
+    [("deploy", "prod"), ("check", "test")],
+)
+def test_interrupted_bws_check_reconciliation_preserves_other_pending_operation(
+    tmp_path, pending_kind, pending_target, monkeypatch
+):
+    monkeypatch.setattr(host_secret_bootstrap.sys, "platform", "linux")
+    reader, client, controller = _bws_fixture(
+        tmp_path,
+        project="prod",
+        identity="shared/discord.webhook",
+        value="https://discord.com/api/webhooks/123456789/fixtureWebhookToken_123456",
+    )
+    with controller.admit(pending_kind, pending_target):
+        pass
+
+    environment = {
+        "PROBE_ENVIRONMENT": "prod",
+        "PROBE_ALERT_CHANNEL": "discord",
+        "HOST_SECRET_RUNTIME_DIRECTORY": str(tmp_path),
+    }
+    with pytest.raises(HostSecretBootstrapError):
+        host_secret_bootstrap.run_probe_with_bws(
+            channel="prod",
+            consumer="heimdal-external-alerts",
+            environment=environment,
+            bws_reader=reader,
+            controller=controller,
+            runner=lambda _command, _environment: 0,
+        )
+
+    assert client.calls == []
+    records = [
+        json.loads(line)
+        for line in (controller.directory / "operations.jsonl").read_text().splitlines()
+    ]
+    assert len(records) == 1
+    assert records[0]["kind"] == pending_kind
+    assert records[0]["target"] == pending_target
+    assert records[0]["stage"] == "prepared"
+
+
+def test_bws_lookup_accepts_both_projects_and_fetches_only_selected_item(
+    tmp_path, capsys, caplog
+):
+    value = "fixture-selected-project-password"
+    reader, client, controller = _bws_fixture(
+        tmp_path,
+        project="non-prod",
+        identity="shared/openai.api-key",
+        value=value,
+    )
+    client.include_peer_project_item = True
+    client.peer_project_item_identity = "shared/openai.api-key"
+
+    resolved = resolve_host_secret_values(
+        channel="dev",
+        consumer="builderops-model-inquiry",
+        provider="bws",
+        bws_reader=reader,
+        controller=controller,
+    )
+
+    assert resolved == {"openai.api-key": value}
+    assert client.listed_project_count == 2
+    assert client.calls == [
+        ("login", None),
+        ("projects", _BWS_ORG),
+        ("list", _BWS_ORG),
+        ("get", _BWS_ITEM),
+    ]
+    assert not any(call == ("get", _BWS_PEER_ITEM) for call in client.calls)
+    diagnostics = capsys.readouterr().out + caplog.text
+    assert value not in diagnostics
+    journal = (controller.directory / "operations.jsonl").read_text()
+    assert value not in journal and "fixture-machine-token" not in journal
+
+
+def test_bws_lookup_accepts_single_selected_project_and_fetches_only_selected_item(
+    tmp_path, capsys, caplog
+):
+    value = "fixture-selected-project-password"
+    reader, client, controller = _bws_fixture(
+        tmp_path,
+        project="non-prod",
+        identity="shared/openai.api-key",
+        value=value,
+    )
+    client.missing_peer_project = True
+    client.include_peer_project_item = True
+    client.peer_project_item_identity = "shared/openai.api-key"
+
+    resolved = resolve_host_secret_values(
+        channel="dev",
+        consumer="builderops-model-inquiry",
+        provider="bws",
+        bws_reader=reader,
+        controller=controller,
+    )
+
+    assert resolved == {"openai.api-key": value}
+    assert client.listed_project_count == 1
+    assert client.calls == [
+        ("login", None),
+        ("projects", _BWS_ORG),
+        ("list", _BWS_ORG),
+        ("get", _BWS_ITEM),
+    ]
+    assert not any(call == ("get", _BWS_PEER_ITEM) for call in client.calls)
+    diagnostics = capsys.readouterr().out + caplog.text
+    assert value not in diagnostics
+    journal = (controller.directory / "operations.jsonl").read_text()
+    assert value not in journal and "fixture-machine-token" not in journal
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "missing-selected-project",
+        "wrong-selected-project-organization",
+        "wrong-peer-project-organization",
+        "wrong-selected-project-id",
+        "malformed-peer-project-id",
+        "noncanonical-peer-project-id",
+        "unexpected-project",
+        "duplicate-project-name",
+        "duplicate-project-id",
+    ],
+)
+def test_bws_lookup_rejects_invalid_multi_project_scope(
+    tmp_path, capsys, caplog, fault
+):
+    reader, client, controller = _bws_fixture(tmp_path)
+    client.missing_selected_project = fault == "missing-selected-project"
+    client.missing_peer_project = fault == "missing-peer-project"
+    client.wrong_project_organization = (
+        fault == "wrong-selected-project-organization"
+    )
+    client.wrong_peer_project_organization = (
+        fault == "wrong-peer-project-organization"
+    )
+    client.wrong_project_id = fault == "wrong-selected-project-id"
+    if fault == "malformed-peer-project-id":
+        client.peer_project_id_fault = "malformed"
+    elif fault == "noncanonical-peer-project-id":
+        client.peer_project_id_fault = "noncanonical"
+    client.unexpected_project = fault == "unexpected-project"
+    client.duplicate_project_name = fault == "duplicate-project-name"
+    client.duplicate_project_id = fault == "duplicate-project-id"
+
+    with pytest.raises(HostSecretBootstrapError):
+        resolve_host_secret_values(
+            channel="dev",
+            consumer="builderops-model-inquiry",
+            provider="bws",
+            bws_reader=reader,
+            controller=controller,
+        )
+
+    assert client.calls == [("login", None), ("projects", _BWS_ORG)]
+    diagnostics = capsys.readouterr().out + caplog.text
+    assert _OPENAI_KEY not in diagnostics
+    assert "fixture-machine-token" not in diagnostics
+    journal = (controller.directory / "operations.jsonl").read_text()
+    assert _OPENAI_KEY not in journal and "fixture-machine-token" not in journal
+
+
+def test_typesafe_bws_lookup_uses_non_prod_project_and_reader_token(
+    tmp_path, monkeypatch, capsys, caplog
+):
+    monkeypatch.setattr(host_secret_bootstrap.sys, "platform", "darwin")
+    provider_key = "fixture-typesafe-provider-key"
+    client = _BwsClient("non-prod", "dev/typesafe.api-key", provider_key)
+    token_calls = []
+
+    def keychain_lookup(service, account):
+        token_calls.append((service, account))
+        return "fixture-machine-token"
+
+    reader = host_secret_bootstrap.create_marr_typesafe_bws_reader(
+        environment={
+            "BWS_READER_PROJECT": "non-prod",
+            "BWS_PROJECT_ID": _BWS_NON_PROD_PROJECT,
+            "BWS_ORGANIZATION_ID": _BWS_ORG,
+        },
+        keychain_lookup=keychain_lookup,
+        client_factory=lambda: client,
+    )
+    controller = HostSecretController(tmp_path / "controller")
+    assert resolve_host_secret_values(
+        channel="dev",
+        consumer="marr-server-dev",
+        provider="bws",
+        bws_reader=reader,
+        controller=controller,
+    ) == {"typesafe.api-key": provider_key}
+
+    assert token_calls == [
+        ("yggdrasil.bws-reader", "non-prod-reader.token")
+    ]
+    assert client.calls == [
+        ("login", None),
+        ("projects", _BWS_ORG),
+        ("list", _BWS_ORG),
+        ("get", _BWS_ITEM),
+    ]
+    journal = (controller.directory / "operations.jsonl").read_text()
+    assert provider_key not in journal and "fixture-machine-token" not in journal
+    diagnostics = capsys.readouterr().out + caplog.text
+    assert provider_key not in diagnostics and "fixture-machine-token" not in diagnostics
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "malformed-token",
+        "wrong-project-organization",
+        "wrong-project-id",
+        "missing-item",
+        "duplicate-item",
+        "wrong-item-organization",
+        "wrong-item-project-ids",
+        "wrong-item-key",
+        "wrong-response-id",
+        "wrong-response-key",
+        "wrong-response-project",
+    ],
+)
+def test_marr_typesafe_reader_rejects_exact_binding_adverse_cases_without_disclosure(
+    tmp_path, monkeypatch, capsys, caplog, fault
+):
+    monkeypatch.setattr(host_secret_bootstrap.sys, "platform", "darwin")
+    provider_key = "fixture-typesafe-provider-key"
+    client = _BwsClient("non-prod", "dev/typesafe.api-key", provider_key)
+    if fault == "wrong-project-organization":
+        client.wrong_project_organization = True
+    elif fault == "wrong-project-id":
+        client.wrong_project_id = True
+    elif fault == "missing-item":
+        client.missing = True
+    elif fault == "duplicate-item":
+        client.duplicate_item = True
+    elif fault == "wrong-item-organization":
+        client.wrong_item_organization = True
+    elif fault == "wrong-item-project-ids":
+        client.wrong_item_project_ids = True
+    elif fault == "wrong-item-key":
+        client.wrong_item_key = True
+    elif fault == "wrong-response-id":
+        client.wrong_response_id = True
+    elif fault == "wrong-response-key":
+        client.wrong_response_key = True
+    elif fault == "wrong-response-project":
+        client.wrong_response_project = True
+    token_calls = []
+    client_factory_calls = []
+
+    def keychain_lookup(service, account):
+        token_calls.append((service, account))
+        return "malformed token" if fault == "malformed-token" else "fixture-machine-token"
+
+    def client_factory():
+        client_factory_calls.append(True)
+        return client
+
+    with pytest.raises(host_secret_bootstrap.HostSecretBootstrapError):
+        reader = host_secret_bootstrap.create_marr_typesafe_bws_reader(
+            environment={
+                "BWS_READER_PROJECT": "non-prod",
+                "BWS_PROJECT_ID": _BWS_NON_PROD_PROJECT,
+                "BWS_ORGANIZATION_ID": _BWS_ORG,
+            },
+            keychain_lookup=keychain_lookup,
+            client_factory=client_factory,
+        )
+        resolve_host_secret_values(
+            channel="dev",
+            consumer="marr-server-dev",
+            provider="bws",
+            bws_reader=reader,
+            controller=HostSecretController(tmp_path / "controller"),
+        )
+    assert token_calls == [("yggdrasil.bws-reader", "non-prod-reader.token")]
+    assert bool(client_factory_calls) is (fault != "malformed-token")
+    diagnostics = capsys.readouterr().out + caplog.text
+    assert provider_key not in diagnostics and "malformed token" not in diagnostics
+
+
+@pytest.mark.parametrize(
+    "environment",
+    [
+        {},
+        {
+            "BWS_READER_PROJECT": "non-prod",
+            "BWS_PROJECT_ID": _BWS_NON_PROD_PROJECT,
+            "BWS_ORGANIZATION_ID": _BWS_ORG,
+            "BWS_ACCESS_TOKEN_FILE": "/forbidden/token-file",
+        },
+        {
+            "BWS_READER_PROJECT": "prod",
+            "BWS_PROJECT_ID": _BWS_PROD_PROJECT,
+            "BWS_ORGANIZATION_ID": _BWS_ORG,
+        },
+    ],
+)
+def test_typesafe_bws_lookup_fails_closed_before_provider_dispatch(
+    tmp_path, monkeypatch, environment
+):
+    monkeypatch.setattr(host_secret_bootstrap.sys, "platform", "darwin")
+    client_factory_calls = []
+    token_calls = []
+
+    def keychain_lookup(service, account):
+        token_calls.append((service, account))
+        return "fixture-machine-token"
+
+    def client_factory():
+        client_factory_calls.append(True)
+        return _BwsClient("non-prod", "dev/typesafe.api-key", "fixture-provider-key")
+
+    with pytest.raises(host_secret_bootstrap.HostSecretBootstrapError):
+        reader = host_secret_bootstrap.create_marr_typesafe_bws_reader(
+            environment=environment,
+            keychain_lookup=keychain_lookup,
+            client_factory=client_factory,
+        )
+        resolve_host_secret_values(
+            channel="dev",
+            consumer="marr-server-dev",
+            provider="bws",
+            bws_reader=reader,
+            controller=HostSecretController(tmp_path / "controller"),
+        )
+    assert token_calls == []
+    assert client_factory_calls == []
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "provider",
+        "scope",
+        "missing",
+        "malformed",
+        "failure",
+        "response-project",
+        "undeclared",
+        "bad-channel",
+    ],
+)
+def test_bws_backend_failure_is_redacted_and_fail_closed(tmp_path, capsys, caplog, fault):
+    canary = "canary-value-never-in-diagnostics"
+    reader, client, controller = _bws_fixture(tmp_path, value=canary)
+    client.missing = fault == "missing"
+    client.failure = fault == "failure"
+    client.wrong_response_project = fault == "response-project"
+    if fault == "malformed":
+        client.value = "malformed\n" + canary
+    with pytest.raises(HostSecretBootstrapError) as error:
+        resolve_host_secret_values(
+            channel="prod" if fault == "scope" else "other" if fault == "bad-channel" else "dev",
+            consumer="heimdal-capture-watch"
+            if fault == "undeclared"
+            else "builderops-model-inquiry",
+            provider="wrong" if fault == "provider" else "bws",
+            bws_reader=reader,
+            controller=controller,
+        )
+    import traceback
+
+    assert (
+        canary
+        not in "".join(traceback.format_exception(error.value))
+        + capsys.readouterr().out
+        + caplog.text
+    )
+    if fault in {"provider", "scope", "bad-channel"}:
+        assert client.calls == []
+
+
+def test_keychain_backend_remains_available_and_backend_failure_is_redacted():
+    calls = []
+
+    def lookup(service, account):
+        calls.append((service, account))
+        return _OPENAI_KEY
+
+    assert resolve_host_secret_values(
+        channel="dev",
+        consumer="builderops-model-inquiry",
+        provider="keychain",
+        keychain_lookup=lookup,
+    ) == {"openai.api-key": _OPENAI_KEY}
+    assert calls == [("yggdrasil.host-secrets", "dev:builderops-model-inquiry:openai.api-key")]
+
+    def failure(*args):
+        raise RuntimeError("canary-provider-secret")
+
+    with pytest.raises(HostSecretBootstrapError) as error:
+        resolve_host_secret_values(
+            channel="dev",
+            consumer="builderops-model-inquiry",
+            provider="keychain",
+            keychain_lookup=failure,
+        )
+    import traceback
+
+    assert "canary-provider-secret" not in "".join(traceback.format_exception(error.value))
+
+
+@pytest.mark.parametrize("fault", ["missing", "unreadable", "symlink", "wrong-path", "directory"])
+def test_missing_bws_access_token_file_fails_before_provider_request(tmp_path, monkeypatch, fault):
+    reader, client, controller = _bws_fixture(tmp_path)
+    token = reader.config.token_file
+    if fault == "unreadable":
+        token.chmod(0)
+    else:
+        token.unlink()
+        if fault == "symlink":
+            (tmp_path / "token").write_text("fixture-machine-token")
+            token.symlink_to(tmp_path / "token")
+        elif fault == "directory":
+            token.mkdir()
+        elif fault == "wrong-path":
+            reader.config = BwsReaderConfig(
+                "non-prod", _BWS_NON_PROD_PROJECT, _BWS_ORG, tmp_path, token
+            )
+    monkeypatch.setenv("BWS_ACCESS_TOKEN", "fixture-token-env-is-never-read")
+    with pytest.raises(HostSecretBootstrapError):
+        resolve_host_secret_values(
+            channel="dev",
+            consumer="builderops-model-inquiry",
+            provider="bws",
+            bws_reader=reader,
+            controller=controller,
+        )
+    assert client.calls == []
+
+
+def test_agent_host_operation_lock_serializes_bws_and_deploy_entrypoints(tmp_path):
+    reader, client, controller = _bws_fixture(tmp_path)
+    for kind in ("import", "deploy", "bootstrap"):
+        with controller.admit(kind, "dev") as operation:
+            with pytest.raises(HostSecretBootstrapError):
+                resolve_host_secret_values(
+                    channel="dev",
+                    consumer="builderops-model-inquiry",
+                    provider="bws",
+                    bws_reader=reader,
+                    controller=HostSecretController(controller.directory),
+                )
+            assert client.calls == []
+            source = "provider-terminal" if kind in {"import", "bootstrap"} else "remote-terminal"
+            operation.finish(
+                TerminalEvidence(operation.operation_id, kind, "dev", "aborted", source)
+            )
+    with controller.token_push_operation("dev") as (operation, pending):
+        assert pending is None
+        operation.prepare_token_push(None)
+        with pytest.raises(HostSecretBootstrapError):
+            resolve_host_secret_values(
+                channel="dev",
+                consumer="builderops-model-inquiry",
+                provider="bws",
+                bws_reader=reader,
+                controller=HostSecretController(controller.directory),
+            )
+        assert client.calls == []
+        operation.finish(
+            TerminalEvidence(
+                operation.operation_id, "token-push", "dev", "aborted", "host-preflight"
+            )
+        )
+    assert stat.S_IMODE(controller.directory.stat().st_mode) == 0o700
+    assert all(
+        stat.S_IMODE(path.stat().st_mode) == 0o600 for path in controller.directory.iterdir()
+    )
+
+
+def test_pending_operation_journal_blocks_after_process_interruption(tmp_path):
+    directory = tmp_path / "controller"
+    script = """from pathlib import Path
+import os, sys
+from app.ops.host_secret_controller import HostSecretController
+with HostSecretController(Path(sys.argv[1])).admit("deploy", "dev") as operation:
+    operation.prepare_mutation()
+    os._exit(19)
+"""
+    result = subprocess.run([sys.executable, "-c", script, str(directory)], capture_output=True)
+    assert result.returncode == 19
+    journal = (directory / "operations.jsonl").read_text()
+    assert '"stage": "sent"' in journal
+    for kind in ("check", "import", "token-push", "deploy", "bootstrap"):
+        with pytest.raises(HostSecretAdmissionError):
+            with HostSecretController(directory).admit(kind, "dev"):
+                pytest.fail("pending work must block admission")
+
+
+def test_pending_operation_requires_matching_operation_id_readback(tmp_path):
+    controller = HostSecretController(tmp_path / "controller")
+    with controller.token_push_operation("dev") as (operation, pending):
+        assert pending is None
+        operation.prepare_token_push(None)
+        operation.prepare_mutation()
+    for evidence in [
+        TerminalEvidence("wrong", "token-push", "dev", "committed", "remote-terminal"),
+        TerminalEvidence(
+            operation.operation_id, "token-push", "prod", "committed", "remote-terminal"
+        ),
+        TerminalEvidence(
+            operation.operation_id, "token-push", "dev", "committed", "pointer-snapshot"
+        ),
+        TerminalEvidence(operation.operation_id, "token-push", "dev", "unknown", "remote-terminal"),
+    ]:
+        with pytest.raises(HostSecretAdmissionError):
+            controller.reconcile(lambda *args: evidence)
+    controller.reconcile(
+        lambda operation_id, kind, target: TerminalEvidence(
+            operation_id, kind, target, "committed", "remote-terminal"
+        )
+    )
+    with controller.admit("check", "dev") as new:
+        new.finish(TerminalEvidence(new.operation_id, "check", "dev", "committed", "read-complete"))
+
+
+def test_linux_cli_requires_explicit_provider_and_never_falls_back(monkeypatch, capsys):
+    monkeypatch.setattr(host_secret_bootstrap.sys, "platform", "linux")
+    monkeypatch.delenv("HOST_SECRET_PROVIDER", raising=False)
+    monkeypatch.setattr(
+        host_secret_bootstrap,
+        "run_with_host_secrets",
+        lambda **kwargs: pytest.fail("implicit Keychain fallback"),
+    )
+    assert (
+        host_secret_bootstrap.main(
+            ["--channel", "dev", "--consumer", "heimdal-capture-watch", "--", "never-run"]
+        )
+        == 78
+    )
+    assert "explicit host secret provider required" in capsys.readouterr().err
+
+
+def test_bws_cli_check_uses_file_token_and_memory_only_reader(tmp_path, monkeypatch, capsys):
+    reader, client, controller = _bws_fixture(tmp_path)
+    monkeypatch.setattr(
+        host_secret_bootstrap.BwsReaderConfig, "from_environment", lambda env: reader.config
+    )
+    monkeypatch.setattr(host_secret_bootstrap, "BwsSecretReader", lambda config: reader)
+    monkeypatch.setattr(host_secret_bootstrap, "HostSecretController", lambda: controller)
+    assert (
+        host_secret_bootstrap.main(
+            [
+                "--provider",
+                "bws",
+                "--check",
+                "--channel",
+                "dev",
+                "--consumer",
+                "builderops-model-inquiry",
+            ]
+        )
+        == 0
+    )
+    assert client.calls[-1] == ("get", _BWS_ITEM)
+    assert capsys.readouterr() == ("", "")
+    assert set(tmp_path.iterdir()) == {reader.config.credentials_directory, controller.directory}
+
+
+def test_bws_real_sdk_schema_is_used_without_live_network(tmp_path):
+    """Exercise pinned SDK decoding through the real adapter; transport alone is fake."""
+    from bitwarden_sdk import BitwardenClient
+
+    reader, fixture, controller = _bws_fixture(tmp_path)
+    client = BitwardenClient()
+
+    class Transport:
+        def run_command(self, command):
+            request = json.loads(command)
+            date = "2026-09-28T00:00:00Z"
+            if request.get("loginAccessToken"):
+                data = {
+                    "authenticated": True,
+                    "forcePasswordReset": False,
+                    "resetMasterPassword": False,
+                }
+            elif request.get("projects", {}).get("list"):
+                data = {
+                    "data": [
+                        {
+                            "id": _BWS_NON_PROD_PROJECT,
+                            "name": "non-prod",
+                            "organizationId": _BWS_ORG,
+                            "creationDate": date,
+                            "revisionDate": date,
+                        },
+                        {
+                            "id": _BWS_PROD_PROJECT,
+                            "name": "prod",
+                            "organizationId": _BWS_ORG,
+                            "creationDate": date,
+                            "revisionDate": date,
+                        },
+                    ]
+                }
+            elif request.get("secrets", {}).get("list"):
+                data = {
+                    "data": [
+                        {
+                            "id": _BWS_ITEM,
+                            "key": "shared/openai.api-key",
+                            "organizationId": _BWS_ORG,
+                            "projectIds": [_BWS_NON_PROD_PROJECT],
+                        }
+                    ]
+                }
+            else:
+                assert request["secrets"]["get"]["id"] == _BWS_ITEM
+                data = {
+                    "id": _BWS_ITEM,
+                    "key": "shared/openai.api-key",
+                    "organizationId": _BWS_ORG,
+                    "projectId": _BWS_NON_PROD_PROJECT,
+                    "value": _OPENAI_KEY,
+                    "note": "",
+                    "creationDate": date,
+                    "revisionDate": date,
+                }
+            return json.dumps({"success": True, "data": data})
+
+    client.inner = Transport()
+    reader = BwsSecretReader(reader.config, client_factory=lambda: client)
+    assert resolve_host_secret_values(
+        channel="dev",
+        consumer="builderops-model-inquiry",
+        provider="bws",
+        bws_reader=reader,
+        controller=controller,
+    ) == {"openai.api-key": _OPENAI_KEY}
+
+
+def test_legacy_child_does_not_inherit_bws_credentials(monkeypatch):
+    for name in ("BWS_ACCESS_TOKEN", "BWS_ACCESS_TOKEN_FILE", "CREDENTIALS_DIRECTORY", "TYPESAFE_API_KEY"):
+        monkeypatch.setenv(name, "fixture-sensitive-surface")
+    env = host_secret_bootstrap._clean_child_environment(host_secret_bootstrap.load_host_secret_contract())
+    assert all(name not in env for name in ("BWS_ACCESS_TOKEN", "BWS_ACCESS_TOKEN_FILE", "CREDENTIALS_DIRECTORY", "TYPESAFE_API_KEY"))
+
+
+def test_typesafe_server_bootstrap_attests_identity_without_materializing_provider_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(host_secret_bootstrap.sys, "platform", "darwin")
+    monkeypatch.setenv("TYPESAFE_API_KEY", "fixture-ambient-key-must-not-be-inherited")
+    environment = {
+        "BWS_READER_PROJECT": "non-prod",
+        "BWS_PROJECT_ID": _BWS_NON_PROD_PROJECT,
+        "BWS_ORGANIZATION_ID": _BWS_ORG,
+    }
+    observed = []
+
+    def runner(command: list[str], env: dict[str, str]) -> int:
+        assert command == ["fixture-marr-server"]
+        assert env[HOST_SECRET_BOOTSTRAP_CHANNEL] == "dev"
+        assert env[HOST_SECRET_BOOTSTRAP_CONSUMER] == "marr-server-dev"
+        assert HOST_SECRET_RUNTIME_ENV_FILE not in env
+        assert "TYPESAFE_API_KEY" not in env
+        assert "BWS_ACCESS_TOKEN" not in env
+        assert "BWS_ACCESS_TOKEN_FILE" not in env
+        assert "CREDENTIALS_DIRECTORY" not in env
+        observed.append(env)
+        return 0
+
+    assert host_secret_bootstrap.run_marr_server_without_provider_key(
+        command=["fixture-marr-server"], runner=runner, environment=environment
+    ) == 0
+    assert len(observed) == 1
+
+
+@pytest.mark.parametrize(
+    ("platform", "channel"), [("linux", "dev"), ("darwin", "test"), ("darwin", "prod")]
+)
+@pytest.mark.parametrize("run_on_credential_unavailable", [False, True])
+def test_typesafe_server_bootstrap_refuses_before_lookup_or_launch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, platform: str, channel: str,
+    run_on_credential_unavailable: bool,
+) -> None:
+    monkeypatch.setattr(host_secret_bootstrap.sys, "platform", platform)
+
+    def lookup(_service: str, _account: str) -> str:
+        pytest.fail("unauthorized bootstrap must not read a secret")
+
+    def runner(_command: list[str], _env: dict[str, str]) -> int:
+        pytest.fail("unauthorized bootstrap must not launch a consumer")
+
+    with pytest.raises(HostSecretBootstrapError):
+        run_with_host_secrets(
+            channel=channel, consumer="marr-server-dev", command=["fixture-marr-server"],
+            keychain_lookup=lookup, runner=runner, directory=tmp_path,
+            run_on_credential_unavailable=run_on_credential_unavailable,
+        )
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    "environment",
+    [
+        {},
+        {
+            "BWS_READER_PROJECT": "prod",
+            "BWS_PROJECT_ID": _BWS_PROD_PROJECT,
+            "BWS_ORGANIZATION_ID": _BWS_ORG,
+        },
+        {
+            "BWS_READER_PROJECT": "non-prod",
+            "BWS_PROJECT_ID": _BWS_NON_PROD_PROJECT,
+            "BWS_ORGANIZATION_ID": _BWS_ORG,
+            "BWS_ACCESS_TOKEN": "forbidden-token-source",
+        },
+    ],
+)
+def test_typesafe_server_launch_refuses_ambient_or_wrong_bws_scope(environment, monkeypatch):
+    monkeypatch.setattr(host_secret_bootstrap.sys, "platform", "darwin")
+    launched = []
+    with pytest.raises(HostSecretBootstrapError):
+        host_secret_bootstrap.run_marr_server_without_provider_key(
+            command=["fixture-marr-server"],
+            environment=environment,
+            runner=lambda command, _env: launched.append(command) or 0,
+        )
+    assert launched == []
+
+
+def test_malformed_journal_never_reopens_admission(tmp_path):
+    controller = HostSecretController(tmp_path / "controller")
+    with controller.admit("deploy", "dev"):
+        pass
+    journal = controller.directory / "operations.jsonl"
+    with journal.open("a") as stream:
+        stream.write('{"operation_id":')
+    with pytest.raises(HostSecretAdmissionError):
+        with controller.admit("check", "dev"):
+            pytest.fail("partial journal cannot mean no pending operation")
+
+
+def test_deployment_read_retains_host_admission_through_activation(tmp_path):
+    reader, client, controller = _bws_fixture(tmp_path)
+    with controller.admit("deploy", "dev") as operation:
+        result = resolve_host_secret_values(channel="dev", consumer="builderops-model-inquiry", provider="bws", bws_reader=reader, operation=operation)
+        assert result == {"openai.api-key": _OPENAI_KEY}
+        with pytest.raises(HostSecretAdmissionError):
+            with HostSecretController(controller.directory).admit("import", "shared"):
+                pytest.fail("writer must not enter between deployment preflight and activation")
+        operation.prepare_mutation()
+        operation.finish(TerminalEvidence(operation.operation_id, "deploy", "dev", "committed", "remote-terminal"))
+    calls = list(client.calls)
+    with pytest.raises(HostSecretBootstrapError):
+        resolve_host_secret_values(channel="dev", consumer="builderops-model-inquiry", provider="bws", bws_reader=reader, operation=operation)
+    assert client.calls == calls
+
+
+@pytest.mark.parametrize("password", ["app", "a b", " existing ", "ö", "x" * 2048, "ö" * 1024])
+def test_bws_existing_postgres_password_does_not_require_rotation(tmp_path, password):
+    reader, client, controller = _bws_fixture(tmp_path, identity="dev/postgres.password", value=password)
+    assert resolve_host_secret_values(channel="dev", consumer="postgres-api", provider="bws", bws_reader=reader, controller=controller) == {"postgres.password": password}
+
+
+@pytest.mark.parametrize("password", ["", "a\nb", "a\rb", "a\x00b", "a\tb", "\ud800"])
+def test_bws_malformed_postgres_password_is_refused(tmp_path, password):
+    reader, client, controller = _bws_fixture(tmp_path, identity="dev/postgres.password", value=password)
+    with pytest.raises(HostSecretBootstrapError):
+        resolve_host_secret_values(channel="dev", consumer="postgres-api", provider="bws", bws_reader=reader, controller=controller)
+
+
+def test_youtube_nonprod_consumer_is_scoped_and_redacted(tmp_path: Path) -> None:
+    contract = host_secret_bootstrap.load_host_secret_contract()
+    values = {
+        "youtube.oauth-client-id": "fixture-client-id",
+        "youtube.oauth-client-secret": "fixture-client-secret",
+        "youtube.token-store-key": "0" * 64,
+    }
+    requested: list[str] = []
+
+    def lookup(_service: str, account: str) -> str:
+        requested.append(account)
+        secret = account.rsplit(":", 1)[-1]
+        if account.startswith("dev:youtube-auth-cli:"):
+            return values[secret]
+        raise HostSecretBootstrapError()
+
+    with materialize_consumer_environment(
+        channel="dev",
+        consumer="youtube-auth-cli",
+        contract=contract,
+        keychain_lookup=lookup,
+        directory=tmp_path,
+    ) as env_file:
+        content = env_file.read_text(encoding="utf-8")
+        assert "YOUTUBE_OAUTH_CLIENT_ID=fixture-client-id" in content
+        assert "YOUTUBE_OAUTH_CLIENT_SECRET=fixture-client-secret" in content
+        assert "YOUTUBE_TOKEN_STORE_KEY=" + values["youtube.token-store-key"] in content
+        assert stat.S_IMODE(env_file.stat().st_mode) == 0o600
+    assert not env_file.exists()
+    assert all("prod:" not in account for account in requested)
+    assert all(secret not in "".join(requested) for secret in values.values())
+
+    runtime_accounts = {
+        "dev:youtube-runtime-api:youtube.oauth-client-id": values["youtube.oauth-client-id"],
+    }
+
+    def partial_lookup(_service: str, account: str) -> str:
+        if account in runtime_accounts:
+            return runtime_accounts[account]
+        raise HostSecretBootstrapError()
+
+    with pytest.raises(HostSecretBootstrapError):
+        with materialize_consumer_environment(
+            channel="dev",
+            consumer="youtube-runtime-api",
+            contract=contract,
+            keychain_lookup=partial_lookup,
+            directory=tmp_path,
+        ):
+            pytest.fail("partial YouTube declarations must fail closed")
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_youtube_optional_provider_failure_fails_closed(tmp_path: Path) -> None:
+    """Unexpected Keychain failures cannot masquerade as absent YouTube bindings."""
+
+    def lookup(_service: str, _account: str) -> str:
+        raise UnicodeDecodeError("utf-8", bytes([0xFF]), 0, 1, "synthetic provider failure")
+
+    with pytest.raises(HostSecretBootstrapError):
+        with materialize_consumer_environment(
+            channel="dev",
+            consumer="youtube-runtime-api",
+            contract=host_secret_bootstrap.load_host_secret_contract(),
+            keychain_lookup=lookup,
+            directory=tmp_path,
+        ):
+            pytest.fail("an unexpected provider failure must not materialize a layer")
+
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_youtube_shared_token_key_agreement_decodes_hex_case(tmp_path: Path) -> None:
+    """Runtime siblings compare token-store keys by decoded key bytes."""
+    values = {
+        "youtube.oauth-client-id": "fixture-client-id",
+        "youtube.oauth-client-secret": "fixture-client-secret",
+        "youtube.token-store-key": "a" * 64,
+    }
+
+    def lookup(_service: str, account: str) -> str:
+        _channel, _consumer, secret = account.split(":", 2)
+        value = values[secret]
+        if secret == "youtube.token-store-key" and _consumer != "youtube-runtime-api":
+            return value.upper()
+        return value
+
+    with materialize_consumer_environment(
+        channel="dev",
+        consumer="youtube-runtime-api",
+        keychain_lookup=lookup,
+        directory=tmp_path,
+    ) as env_file:
+        assert "YOUTUBE_TOKEN_STORE_KEY=" + values["youtube.token-store-key"] in env_file.read_text()
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_first_use_controller_directory_chain_is_durable_before_admission(tmp_path, monkeypatch):
+    path = tmp_path / "new-state" / "yggdrasil" / "secret-controller"
+    observed = set()
+    real_fsync = os.fsync
+    def record_fsync(descriptor):
+        details = os.fstat(descriptor)
+        observed.add((details.st_dev, details.st_ino))
+        real_fsync(descriptor)
+    monkeypatch.setattr(os, "fsync", record_fsync)
+    with HostSecretController(path).admit("deploy", "dev") as operation:
+        # Every new directory AND the existing parent of the new subtree is
+        # fsynced before a callback can perform any remote effect.
+        for directory in (tmp_path, tmp_path / "new-state", path.parent, path):
+            details = directory.stat()
+            assert (details.st_dev, details.st_ino) in observed
+        operation.finish(TerminalEvidence(operation.operation_id, "deploy", "dev", "aborted", "remote-terminal"))
+
+
+def test_first_use_parent_fsync_failure_prevents_admission(tmp_path, monkeypatch):
+    details = tmp_path.stat()
+    parent_identity = (details.st_dev, details.st_ino)
+    real_fsync = os.fsync
+    def fail_parent_fsync(descriptor):
+        item = os.fstat(descriptor)
+        if (item.st_dev, item.st_ino) == parent_identity:
+            raise OSError("fixture durability failure")
+        real_fsync(descriptor)
+    monkeypatch.setattr(os, "fsync", fail_parent_fsync)
+    with pytest.raises(HostSecretAdmissionError):
+        with HostSecretController(tmp_path / "new-state" / "controller").admit("deploy", "dev"):
+            pytest.fail("no effect may precede durable directory creation")
+
+
+@pytest.mark.parametrize("channel", ["dev", "test", "prod"])
+def test_bws_probe_launch_is_narrowly_scoped(monkeypatch, capsys, channel):
+    monkeypatch.setattr(host_secret_bootstrap.sys, "platform", "linux")
+    launched: list[dict[str, str]] = []
+    monkeypatch.setattr(
+        host_secret_bootstrap,
+        "run_probe_with_bws",
+        lambda **kwargs: launched.append(kwargs) or 0,
+    )
+
+    result = host_secret_bootstrap.main(
+        [
+            "--provider",
+            "bws",
+            "--channel",
+            channel,
+            "--consumer",
+            "heimdal-external-alerts",
+            "--run-probe",
+        ]
+    )
+
+    assert result == 0
+    assert launched == [{"channel": channel, "consumer": "heimdal-external-alerts"}]
+    assert capsys.readouterr().out == ""
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        ["--provider", "bws", "--channel", "staging", "--consumer", "heimdal-external-alerts", "--run-probe"],
+        ["--provider", "bws", "--channel", "prod", "--consumer", "heimdal-api-ingress", "--run-probe"],
+        ["--provider", "keychain", "--channel", "prod", "--consumer", "heimdal-external-alerts", "--run-probe"],
+        ["--provider", "bws", "--channel", "prod", "--consumer", "heimdal-external-alerts", "--run-probe", "--", "arbitrary-command"],
+    ],
+)
+def test_bws_probe_launch_rejects_other_scopes_and_commands(arguments, monkeypatch, capsys):
+    monkeypatch.setattr(host_secret_bootstrap.sys, "platform", "linux")
+
+    assert host_secret_bootstrap.main(arguments) == 78
+    error = capsys.readouterr().err.lower()
+    assert "host secret" in error or "bws" in error
+
+
+def _probe_cli_fixture(tmp_path, monkeypatch, *, channel="dev"):
+    """Keep CLI/config/contract/reader/controller real; fake only SDK and child ports."""
+    project = "prod" if channel == "prod" else "non-prod"
+    webhook = "https://discord.com/api/webhooks/123456789/fixtureWebhookToken_123456"
+    reader, client, controller = _bws_fixture(
+        tmp_path, project=project, identity="shared/discord.webhook", value=webhook
+    )
+    environment = {
+        "PROBE_ENVIRONMENT": channel,
+        "PROBE_ALERT_CHANNEL": "discord",
+        "BWS_READER_PROJECT": project,
+        "BWS_PROJECT_ID": _BWS_PROJECT_IDS[project],
+        "BWS_ORGANIZATION_ID": _BWS_ORG,
+        "BWS_ACCESS_TOKEN": "ambient-token-must-not-reach-child",
+        "BWS_ACCESS_TOKEN_FILE": str(reader.config.token_file),
+        "CREDENTIALS_DIRECTORY": str(reader.config.credentials_directory),
+        "HOST_SECRET_RUNTIME_DIRECTORY": str(tmp_path),
+    }
+    monkeypatch.setattr(host_secret_bootstrap.sys, "platform", "linux")
+    monkeypatch.setattr(host_secret_bootstrap.os, "environ", environment)
+    monkeypatch.setattr(
+        host_secret_bootstrap, "BwsSecretReader",
+        lambda config: BwsSecretReader(config, client_factory=lambda: client),
+    )
+    monkeypatch.setattr(host_secret_bootstrap, "HostSecretController", lambda: controller)
+    launched = []
+
+    def popen(command, *, env):
+        assert command == [sys.executable, str(_REPO_ROOT / "ops/host-setup/mac-mini/prod_probe.py"), "--loop"]
+        secret_file = Path(env[HOST_SECRET_RUNTIME_ENV_FILE])
+        assert stat.S_IMODE(secret_file.stat().st_mode) == 0o600
+        assert secret_file.read_text() == f"DISCORD_WEBHOOK={webhook}\n"
+        assert env[HOST_SECRET_BOOTSTRAP_CHANNEL] == channel
+        assert env[HOST_SECRET_BOOTSTRAP_CONSUMER] == "heimdal-external-alerts"
+        for name in ("BWS_ACCESS_TOKEN", "BWS_ACCESS_TOKEN_FILE", "CREDENTIALS_DIRECTORY",
+                     "BWS_READER_PROJECT", "BWS_PROJECT_ID", "BWS_ORGANIZATION_ID", "DISCORD_WEBHOOK"):
+            assert name not in env
+        assert "fixture-machine-token" not in repr(env)
+        assert "ambient-token-must-not-reach-child" not in repr(env)
+        launched.append(secret_file)
+        return SimpleNamespace(wait=lambda timeout: 0)
+
+    monkeypatch.setattr(host_secret_bootstrap.subprocess, "Popen", popen)
+    return environment, client, launched
+
+
+@pytest.mark.parametrize("channel", ["dev", "test", "prod"])
+def test_dev_bws_probe_uses_non_prod_temporary_webhook_only(tmp_path, monkeypatch, capsys, channel):
+    _, client, launched = _probe_cli_fixture(tmp_path, monkeypatch, channel=channel)
+    assert host_secret_bootstrap.main([
+        "--provider", "bws", "--channel", channel,
+        "--consumer", "heimdal-external-alerts", "--run-probe",
+    ]) == 0
+    assert client.project == ("prod" if channel == "prod" else "non-prod")
+    assert client.calls == [("login", None), ("projects", _BWS_ORG),
+                            ("list", _BWS_ORG), ("get", _BWS_ITEM)]
+    assert len(launched) == 1 and not launched[0].exists()
+    assert capsys.readouterr() == ("", "")
+
+
+@pytest.mark.parametrize("fault", [
+    "environment", "alert-channel", "project-name", "project-id", "platform",
+    "consumer", "provider", "command", "unsupported-environment",
+])
+def test_dev_bws_probe_refuses_scope_mismatch_before_child_launch(tmp_path, monkeypatch, capsys, fault):
+    environment, _client, launched = _probe_cli_fixture(tmp_path, monkeypatch)
+    channel, consumer, provider, command = "dev", "heimdal-external-alerts", "bws", []
+    if fault == "environment":
+        environment["PROBE_ENVIRONMENT"] = "test"
+    elif fault == "alert-channel":
+        environment["PROBE_ALERT_CHANNEL"] = "none"
+    elif fault == "project-name":
+        environment["BWS_READER_PROJECT"] = "prod"
+    elif fault == "project-id":
+        environment["BWS_PROJECT_ID"] = _BWS_PROD_PROJECT
+    elif fault == "platform":
+        monkeypatch.setattr(host_secret_bootstrap.sys, "platform", "darwin")
+    elif fault == "consumer":
+        consumer = "heimdal-api-ingress"
+    elif fault == "provider":
+        provider = "keychain"
+    elif fault == "command":
+        command = ["--", "arbitrary-command"]
+    else:
+        channel = environment["PROBE_ENVIRONMENT"] = "staging"
+    assert host_secret_bootstrap.main([
+        "--provider", provider, "--channel", channel, "--consumer", consumer,
+        "--run-probe", *command,
+    ]) == 78
+    assert launched == []
+    assert list(tmp_path.glob("*.env")) == []
+    output = capsys.readouterr()
+    assert output.out == "" and output.err
+    assert "fixture-machine-token" not in output.err
+    assert "fixtureWebhookToken" not in output.err
+
+
+def test_bws_probe_child_receives_only_temporary_webhook_binding(tmp_path, monkeypatch):
+    monkeypatch.setattr(host_secret_bootstrap.sys, "platform", "linux")
+    webhook_value = "https://discord.com/api/webhooks/123456789/fixtureWebhookToken_123456"
+    environment = {
+        "PROBE_ENVIRONMENT": "prod",
+        "PROBE_ALERT_CHANNEL": "discord",
+        "BWS_READER_PROJECT": "prod",
+        "BWS_PROJECT_ID": "9b0e8400-e29b-41d4-a716-446655440000",
+        "BWS_ORGANIZATION_ID": "9b0e8400-e29b-41d4-a716-446655440001",
+        "BWS_ACCESS_TOKEN": "ambient-token-must-not-reach-child",
+        "BWS_ACCESS_TOKEN_FILE": "/run/credentials/bws-token",
+        "CREDENTIALS_DIRECTORY": "/run/credentials",
+        "TELEGRAM_BOT_TOKEN": "unrelated-provider-token-must-not-reach-child",
+        "HOST_SECRET_RUNTIME_DIRECTORY": str(tmp_path),
+    }
+
+    class Reader:
+        def lookup(self, project: str, identity: str) -> str:
+            assert project == "prod"
+            assert identity == "shared/discord.webhook"
+            return webhook_value
+
+    launched: dict[str, object] = {}
+
+    def runner(command: list[str], child_environment: dict[str, str]) -> int:
+        launched["command"] = command
+        launched["environment"] = child_environment
+        secret_file = Path(child_environment[HOST_SECRET_RUNTIME_ENV_FILE])
+        assert stat.S_IMODE(secret_file.stat().st_mode) == 0o600
+        assert secret_file.read_text(encoding="utf-8") == f"DISCORD_WEBHOOK={webhook_value}\n"
+        return 0
+
+    assert host_secret_bootstrap.run_probe_with_bws(
+        channel="prod",
+        consumer="heimdal-external-alerts",
+        environment=environment,
+        bws_reader=Reader(),
+        controller=HostSecretController(tmp_path / "controller"),
+        runner=runner,
+    ) == 0
+
+    command = launched["command"]
+    assert isinstance(command, list)
+    assert command[-1] == "--loop"
+    assert command[1].endswith("/ops/host-setup/mac-mini/prod_probe.py")
+    child_environment = launched["environment"]
+    assert isinstance(child_environment, dict)
+    assert "BWS_ACCESS_TOKEN" not in child_environment
+    assert "BWS_ACCESS_TOKEN_FILE" not in child_environment
+    assert "CREDENTIALS_DIRECTORY" not in child_environment
+    assert "BWS_PROJECT_ID" not in child_environment
+    assert "TELEGRAM_BOT_TOKEN" not in child_environment
+    assert "DISCORD_WEBHOOK" not in child_environment
+    assert "ambient-token-must-not-reach-child" not in repr(child_environment)
+    assert "unrelated-provider-token-must-not-reach-child" not in repr(child_environment)
+    assert not Path(child_environment[HOST_SECRET_RUNTIME_ENV_FILE]).exists()
+
+
+def test_model_access_executor_launcher_uses_declared_consumer(tmp_path: Path) -> None:
+    recorder = tmp_path / "python"
+    argv_log = tmp_path / "argv.json"
+    recorder.write_text(
+        "#!/bin/sh\n"
+        f'{sys.executable} -c "import json,sys; json.dump(sys.argv[1:], open(\'{argv_log}\', \'w\'))" "$@"\n'
+    )
+    recorder.chmod(0o700)
+    completed = subprocess.run(
+        ["/bin/bash", str(_REPO_ROOT / "scripts" / "start_model_access_executor.sh")],
+        env={"PATH": os.environ.get("PATH", ""), "MODEL_ACCESS_EXECUTOR_PYTHON": str(recorder)},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+
+    unset = subprocess.run(
+        ["/bin/bash", str(_REPO_ROOT / "scripts" / "start_model_access_executor.sh")],
+        env={"PATH": os.environ.get("PATH", "")}, capture_output=True, text=True, check=False,
+    )
+    assert unset.returncode != 0 and "MODEL_ACCESS_EXECUTOR_PYTHON" in unset.stderr
+    assert json.loads(argv_log.read_text()) == [
+        "-m", "app.ops.host_secret_bootstrap",
+        "--provider", "keychain",
+        "--channel", "dev",
+        "--consumer", "model-access-executor",
+        "--run-on-credential-unavailable",
+        "--",
+        str(recorder), "-m", "app.model_access.codex_executor_service",
+    ]
+
+    # The same consumer through the production bootstrap reaches the executor resolver.
+    accounts: list[str] = []
+    resolved: dict[str, str | None] = {}
+
+    def lookup(_service: str, account: str) -> str:
+        accounts.append(account)
+        return _OPENAI_KEY
+
+    def runner(command: list[str], env: dict[str, str]) -> int:
+        assert _OPENAI_KEY not in " ".join(command)
+        assert "OPENAI_API_KEY" not in env
+        values = load_runtime_secret_values(env)
+        resolved["key"] = values.get("OPENAI_API_KEY")
+        return 0
+
+    assert run_with_host_secrets(
+        channel="dev", consumer="model-access-executor",
+        command=["executor"], keychain_lookup=lookup, runner=runner, directory=tmp_path,
+        run_on_credential_unavailable=True,
+    ) == 0
+    assert accounts == ["dev:model-access-executor:openai.api-key"]
+    assert resolved["key"] == _OPENAI_KEY
+
+    # A missing item still launches the executor, with only a value-free failure reference.
+    def absent(_service: str, _account: str) -> str:
+        raise OSError("keychain item is absent")
+
+    observed: dict[str, str] = {}
+    assert run_with_host_secrets(
+        channel="dev", consumer="model-access-executor",
+        command=["executor"], keychain_lookup=absent,
+        runner=lambda _command, env: observed.update(env) or 0,
+        directory=tmp_path, run_on_credential_unavailable=True,
+    ) == 0
+    assert observed[HOST_SECRET_BOOTSTRAP_FAILURE_REF] == "openai.api-key"
+    assert HOST_SECRET_RUNTIME_ENV_FILE not in observed
+
+    for channel in ("test", "prod"):
+        with pytest.raises(HostSecretBootstrapError):
+            run_with_host_secrets(
+                channel=channel, consumer="model-access-executor", command=["executor"],
+                keychain_lookup=lookup, runner=lambda _c, _e: 0, directory=tmp_path,
+            )

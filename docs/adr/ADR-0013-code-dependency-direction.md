@@ -1,15 +1,15 @@
-State: Accepted and enforced (blocking). Flipped from advisory to blocking 2026-06-24 via #2481: all known violations cleared before flip, no allowlist required, contract exits 0 whenever a PR changes the import graph or its contract. Defines code import-dependency direction as a directional, contract-based projection of DESIGN_PRINCIPLES §3 system layers onto `app.*` packages. The v1 contract set enforces the interaction invariant plus issue-scoped protected stateful boundaries via module-level import-linter contracts, run BLOCKING on relevant PRs.
+State: Superseded by `docs/adr/ADR-0071-package-registry-and-layer-ratchet.md` — withdrawn by the owner on 2026-12-18 (issue #6846) because it no longer provided value. Kept for history only; none of its rules is authoritative. ADR-0071 carries forward only the layer order, interaction protection and the foundation-leaf rule.
 Doc role: Decision record (ADR)
-Authority: Authoritative for code import-dependency direction; the governing rule for `importlinter.ini`.
+Authority: None (superseded). Code import-dependency direction is governed by ADR-0071.
 Owner: Architecture
 Temporal class: Durable decision (supersede via a new ADR, do not edit in place)
 Review cadence: On change to the layer model or the enforced contract
-Source of truth: This ADR (with `importlinter.ini` as the machine projection)
+Source of truth: ADR-0071 and `docs/architecture/package_registry.json`
 
 # ADR-0013: Code Dependency Direction
 
 **Date:** 2026-06-16
-**Status:** Accepted and enforced (blocking) — merged via #2070; enforcement posture flipped to blocking via #2481 (2026-06-24)
+**Status:** Superseded by [ADR-0071](./ADR-0071-package-registry-and-layer-ratchet.md) (withdrawn by the owner 2026-12-18, #6846). Previously accepted and enforced (blocking) — merged via #2070; enforcement posture flipped to blocking via #2481 (2026-06-24)
 
 ---
 
@@ -100,7 +100,7 @@ The blocking gate is clean. No `ignore_imports` section was added to `importlint
 - Fixing the known violations or breaking the `observability ↔ cli.health` cycle (→ follow-up FIX issue).
 - Making the 15 namespace packages regular (`__init__.py`) so the contract and mypy fully cover them (→ completed in #2085).
 - ~~Making the import-linter check a required PR gate (deferred).~~ **Done** — flipped to blocking in #2481 (2026-06-24).
-- A fuller `layered`/`independence` contract set across all layers.
+- A fuller `layered`/`independence` contract set across all layers. **Superseded:** ADR-0071 enforces forward-only layer direction and the foundation-leaf rule for every package from `docs/architecture/package_registry.json`, with a shrinking baseline.
 - De-coupling or re-homing the `events` / `settings` hubs beyond documenting the leaf obligation.
 - Any change under `companion-ui/`.
 - Splitting subsystems into separate packages or repositories (rejected for a single-developer, single-user product).

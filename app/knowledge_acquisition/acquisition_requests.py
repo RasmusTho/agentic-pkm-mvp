@@ -17,9 +17,10 @@ Shape and discipline:
   "{source_kind}:{item_ref}:{policy_version}")`` — one request per
   ``(source_kind, item_ref, policy_version)``. The same video saved in N
   playlists is ONE request whose ``discovery_triggers`` records all N bindings;
-  a duplicate discovery appends its trigger (identity-novel triggers only — an
-  identical ``(binding_id, trigger, playlist_item_id)`` re-discovery converges
-  without unbounded growth) and touches nothing else.
+  equal policy snapshots may append their identity-novel triggers (an identical
+  ``(binding_id, trigger, playlist_item_id)`` re-discovery converges without
+  unbounded growth). A different policy snapshot for the same deterministic
+  identity fails closed with :class:`AcquisitionRequestPolicyConflictError`.
 - **Dual backend** (the ``app/heimdal/cursor_store.py`` /
   ``source_registry.py`` shape): memory for ``not_pg`` tests, Postgres for a
   configured runtime with fail-loud resolution (never a silent volatile
@@ -56,17 +57,21 @@ The drain adapter :func:`drain_one` owns *what happens* when a request runs
 from __future__ import annotations
 
 import json
+import logging
+import math
 import os
 import random
 import threading
 import uuid
+from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 from app.db.dsn import resolve_dsn
 from app.events.models import new_event
+from app.events.provenance import EventProvenance
 from app.events.types import (
     ACQUISITION_COMPLETED,
     ACQUISITION_FAILED,
@@ -89,6 +94,12 @@ YOUTUBE_SOURCE_DISCOVERED_TOPIC = YOUTUBE_SOURCE_DISCOVERED
 # Envelope attribution per SOURCE_SYNC_CONTRACT.md :: Event topics.
 EVENT_SOURCE = "knowledge_acquisition.source_sync"
 
+
+def _configured_event_provenance() -> EventProvenance | None:
+    from app.settings.runtime import get_settings_bundle
+
+    return EventProvenance.from_bundle_getter(get_settings_bundle)
+
 VALID_STATUSES: frozenset[str] = frozenset({"pending", "in_progress", "completed", "dead_lettered"})
 TERMINAL_STATUSES: frozenset[str] = frozenset({"completed", "dead_lettered"})
 VALID_TRIGGER_KINDS: frozenset[str] = frozenset({"poll", "backfill", "manual"})
@@ -105,6 +116,8 @@ YOUTUBE_SOURCE_KIND = "youtube_url"
 
 DEFAULT_MAX_ATTEMPTS = 8
 DEFAULT_STALE_IN_PROGRESS_SECONDS = 900
+# Active drains refresh well inside the queue and scheduler stale thresholds.
+CLAIM_HEARTBEAT_INTERVAL_SECONDS = 300
 
 BACKOFF_BASE_SECONDS = 60
 BACKOFF_FACTOR = 4
@@ -122,6 +135,7 @@ _MIGRATION_HINT = (
     "app/alembic/versions/b5c6d7e8f9a0_yss04_acquisition_requests.py."
 )
 _ALLOWED_BACKENDS = {"memory", "pg"}
+logger = logging.getLogger(__name__)
 
 
 class AcquisitionRequestsSchemaMissingError(RuntimeError):
@@ -130,6 +144,12 @@ class AcquisitionRequestsSchemaMissingError(RuntimeError):
 
 class AcquisitionRequestValidationError(ValueError):
     """Raised for malformed enqueue/transition inputs (fail-loud, never coerced)."""
+
+
+class AcquisitionRequestPolicyConflictError(ValueError):
+    """Raised when one deterministic request identity carries different policies."""
+
+    reason_code = "policy_conflict"
 
 
 def request_identity(source_kind: str, item_ref: str, policy_version: int) -> str:
@@ -375,13 +395,17 @@ class _MemoryAcquisitionRequestsBackend:
         self._rows: dict[str, AcquisitionRequest] = {}
 
     def insert_or_append(
-        self, row: AcquisitionRequest, trigger: DiscoveryTrigger
+        self, row: AcquisitionRequest, trigger: DiscoveryTrigger, *, transaction_conn: Any = None
     ) -> tuple[AcquisitionRequest, bool]:
         with self._lock:
             existing = self._rows.get(row.request_id)
             if existing is None:
                 self._rows[row.request_id] = _copy_request(row)
                 return _copy_request(row), True
+            if existing.policy_snapshot != row.policy_snapshot:
+                raise AcquisitionRequestPolicyConflictError(
+                    "the video already has a request with a different acquisition policy"
+                )
             probe = trigger.identity_dict()
             if _trigger_is_novel(existing.discovery_triggers, probe):
                 # Contract: "appends the new discovery trigger ... and touches
@@ -425,6 +449,14 @@ class _MemoryAcquisitionRequestsBackend:
                 self._rows[row.request_id] = updated
                 claimed.append(_copy_request(updated))
             return tuple(claimed)
+
+    def heartbeat(self, request_id: str, expected_attempt: int, now: datetime) -> bool:
+        with self._lock:
+            row = self._rows.get(request_id)
+            if row is None or row.status != "in_progress" or row.attempts != expected_attempt:
+                return False
+            self._rows[request_id] = replace(row, updated_at=_iso(now))
+            return True
 
     def _mutate(
         self,
@@ -518,7 +550,7 @@ class _MemoryAcquisitionRequestsBackend:
                 updated_at=_iso(now),
             )
 
-    def reset_stale(self, older_than_seconds: int, now: datetime) -> int:
+    def reset_stale(self, older_than_seconds: int, now: datetime, *, transaction_conn: Any = None) -> int:
         with self._lock:
             threshold = now - timedelta(seconds=older_than_seconds)
             count = 0
@@ -687,17 +719,22 @@ def _row_to_request(row: tuple[Any, ...]) -> AcquisitionRequest:
 
 
 class _PgAcquisitionRequestsBackend:
-    def __init__(self) -> None:
+    def __init__(self, *, read_only: bool = False) -> None:
+        # ``read_only`` asserts the migration-owned schema and never runs the
+        # opt-in ``STORE_SCHEMA_AUTOCREATE`` DDL (status/diagnostic readers).
         conn = _pg_connect()
         try:
-            _bootstrap_pg(conn)
+            if read_only:
+                _assert_pg_schema(conn)
+            else:
+                _bootstrap_pg(conn)
         finally:
             conn.close()
 
     def insert_or_append(
-        self, row: AcquisitionRequest, trigger: DiscoveryTrigger
+        self, row: AcquisitionRequest, trigger: DiscoveryTrigger, *, transaction_conn: Any = None
     ) -> tuple[AcquisitionRequest, bool]:
-        conn = _pg_connect()
+        conn = transaction_conn if transaction_conn is not None else _pg_connect()
         try:
             _assert_pg_schema(conn)
             cur = conn.cursor()
@@ -750,12 +787,14 @@ class _PgAcquisitionRequestsBackend:
                 UPDATE {_TABLE}
                 SET discovery_triggers = discovery_triggers || %s::jsonb
                 WHERE request_id = %s
+                  AND policy_snapshot = %s::jsonb
                   AND NOT (discovery_triggers @> %s::jsonb)
                 RETURNING {_COLUMNS_SQL}
                 """,
                 (
                     json.dumps([trigger.stored_dict(discovered_at=row.requested_at)]),
                     row.request_id,
+                    json.dumps(row.policy_snapshot),
                     json.dumps([probe]),
                 ),
             )
@@ -765,9 +804,14 @@ class _PgAcquisitionRequestsBackend:
             # Exact-duplicate trigger: nothing changed; read the existing row.
             fetched = self.get(row.request_id, conn=conn)
             assert fetched is not None  # conflicted on an existing row
+            if fetched.policy_snapshot != row.policy_snapshot:
+                raise AcquisitionRequestPolicyConflictError(
+                    "the video already has a request with a different acquisition policy"
+                )
             return fetched, False
         finally:
-            conn.close()
+            if transaction_conn is None:
+                conn.close()
 
     def get(self, request_id: str, conn: Any = None) -> AcquisitionRequest | None:
         own = conn is None
@@ -823,6 +867,23 @@ class _PgAcquisitionRequestsBackend:
             # the pick ('high' < 'normal' lexicographically, then FIFO).
             rows.sort(key=lambda r: (r.priority, r.requested_at))
             return tuple(rows)
+        finally:
+            conn.close()
+
+    def heartbeat(self, request_id: str, expected_attempt: int, now: datetime) -> bool:
+        conn = _pg_connect()
+        try:
+            _assert_pg_schema(conn)
+            cur = conn.cursor()
+            cur.execute(
+                f"""
+                UPDATE {_TABLE}
+                SET updated_at = %s::timestamptz
+                WHERE request_id = %s AND status = 'in_progress' AND attempts = %s
+                """,
+                (_iso(now), request_id, expected_attempt),
+            )
+            return cur.rowcount == 1
         finally:
             conn.close()
 
@@ -919,8 +980,8 @@ class _PgAcquisitionRequestsBackend:
             expected_attempt=expected_attempt,
         )
 
-    def reset_stale(self, older_than_seconds: int, now: datetime) -> int:
-        conn = _pg_connect()
+    def reset_stale(self, older_than_seconds: int, now: datetime, *, transaction_conn: Any = None) -> int:
+        conn = transaction_conn if transaction_conn is not None else _pg_connect()
         try:
             _assert_pg_schema(conn)
             cur = conn.cursor()
@@ -934,7 +995,8 @@ class _PgAcquisitionRequestsBackend:
             )
             return cur.rowcount
         finally:
-            conn.close()
+            if transaction_conn is None:
+                conn.close()
 
 
 # --- Service layer ------------------------------------------------------------
@@ -953,9 +1015,11 @@ class AcquisitionRequests:
         self._max_attempts = max_attempts
 
     @classmethod
-    def for_runtime(cls, *, max_attempts: int = DEFAULT_MAX_ATTEMPTS) -> "AcquisitionRequests":
+    def for_runtime(
+        cls, *, max_attempts: int = DEFAULT_MAX_ATTEMPTS, read_only: bool = False
+    ) -> "AcquisitionRequests":
         if _resolve_backend() == "pg":
-            return cls(_PgAcquisitionRequestsBackend(), max_attempts=max_attempts)
+            return cls(_PgAcquisitionRequestsBackend(read_only=read_only), max_attempts=max_attempts)
         return cls(_MEMORY_REQUESTS, max_attempts=max_attempts)
 
     # -- enqueue ---------------------------------------------------------------
@@ -972,12 +1036,47 @@ class AcquisitionRequests:
         trace_id: str | None = None,
         now: datetime | None = None,
         conn: Any = None,
+        transaction_conn: Any = None,
     ) -> AcquisitionRequest:
+        """Idempotently enqueue a request, preserving the original return contract."""
+        stored, _created = self.enqueue_with_outcome(
+            source_kind=source_kind,
+            item_ref=item_ref,
+            source_ref=source_ref,
+            trigger=trigger,
+            priority=priority,
+            policy_snapshot=policy_snapshot,
+            trace_id=trace_id,
+            now=now,
+            conn=conn,
+            transaction_conn=transaction_conn,
+        )
+        return stored
+
+    def enqueue_with_outcome(
+        self,
+        *,
+        source_kind: str,
+        item_ref: str,
+        source_ref: str,
+        trigger: DiscoveryTrigger,
+        priority: str = "normal",
+        policy_snapshot: dict[str, Any] | None = None,
+        trace_id: str | None = None,
+        now: datetime | None = None,
+        conn: Any = None,
+        transaction_conn: Any = None,
+    ) -> tuple[AcquisitionRequest, bool]:
         """Idempotent enqueue (INV-YSS-2). Emits ``youtube.source.discovered``
         (key-deduped per ``(binding_id, item_ref)``) and, on first insert only,
-        ``acquisition.requested``. On conflict the identity-novel trigger is
-        appended and nothing else is touched — a completed/dead-lettered request
-        is never reopened by a late duplicate discovery.
+        ``acquisition.requested``. On conflict, an equal policy snapshot lets an
+        identity-novel trigger append without reopening a completed/dead-lettered
+        request. A different snapshot raises
+        :class:`AcquisitionRequestPolicyConflictError` and leaves the row intact.
+
+        The returned boolean is the atomic queue insert result: true only when
+        this call created the request, false when it deduplicated against an
+        existing request.
         """
         for name, value in (("source_kind", source_kind), ("item_ref", item_ref), ("source_ref", source_ref)):
             if not isinstance(value, str) or not value.strip() or "\x00" in value:
@@ -1001,6 +1100,7 @@ class AcquisitionRequests:
         # Normalize: the stored snapshot always mirrors the authoritative
         # policy_version column, so no later reader can see the two disagree.
         snapshot["policy_version"] = policy_version
+        metadata_only = snapshot.get("mode") == "candidate_metadata_only"
         extractor_ids = snapshot.get("extractor_ids")
         if extractor_ids is not None:
             if not isinstance(extractor_ids, list) or not all(
@@ -1027,9 +1127,12 @@ class AcquisitionRequests:
                     "policy_snapshot.extractor_requirements must map non-empty extractor ids "
                     "to a required/optional materialization classification"
                 )
-            selected = resolve_extractor_ids(
-                tuple(extractor_ids or DEFAULT_EXTRACTOR_IDS), extractor_requirements
+            selected_ids = (
+                tuple(extractor_ids or ())
+                if metadata_only
+                else tuple(extractor_ids or DEFAULT_EXTRACTOR_IDS)
             )
+            selected = resolve_extractor_ids(selected_ids, extractor_requirements)
             if set(extractor_requirements) != set(selected):
                 raise AcquisitionRequestValidationError(
                     "policy_snapshot.extractor_requirements must classify every selected "
@@ -1059,27 +1162,14 @@ class AcquisitionRequests:
             artifact_path=None,
             updated_at=stamp,
         )
-        stored, created = self._backend.insert_or_append(row, trigger)
+        if transaction_conn is not None:
+            conn = transaction_conn
+        stored, created = self._backend.insert_or_append(row, trigger, transaction_conn=transaction_conn)
 
         # Discovery lineage: youtube-shaped sources only (the queue itself is
         # source-agnostic; the topic is not).
         if source_kind == YOUTUBE_SOURCE_KIND:
-            payload: dict[str, Any] = {
-                "binding_id": trigger.binding_id,
-                "collection_kind": trigger.collection_kind,
-                "collection_ref": trigger.collection_ref,
-                "item_ref": item_ref,
-                "trigger": trigger.trigger,
-            }
-            if trigger.playlist_item_id is not None:
-                payload["playlist_item_id"] = trigger.playlist_item_id
-            self._emit(
-                YOUTUBE_SOURCE_DISCOVERED_TOPIC,
-                payload,
-                key=discovered_event_key(trigger.binding_id, item_ref),
-                trace_id=trace_id,
-                conn=conn,
-            )
+            self.record_discovery(item_ref=item_ref, trigger=trigger, trace_id=trace_id, conn=conn)
         # Emitted unconditionally with the deterministic (request_id,
         # policy_version) key: the FIRST emission wins and duplicates dedup, so
         # a crash between the row insert and the emit self-heals on the next
@@ -1098,8 +1188,42 @@ class AcquisitionRequests:
             trace_id=trace_id,
             conn=conn,
         )
-        del created  # identity/dedup outcome is visible via discovery_triggers
-        return stored
+        return stored, created
+
+    def record_discovery(
+        self,
+        *,
+        item_ref: str,
+        trigger: DiscoveryTrigger,
+        trace_id: str | None = None,
+        conn: Any = None,
+    ) -> None:
+        """Record a traced discovery that has no acquisition request.
+
+        Used by conservative discovery and proven filter nonmatches. The
+        canonical `youtube.source.discovered` key makes retries idempotent.
+        """
+        if not isinstance(item_ref, str) or not item_ref.strip() or "\x00" in item_ref:
+            raise AcquisitionRequestValidationError("item_ref must be a non-empty NUL-free string")
+        if not isinstance(trigger, DiscoveryTrigger):
+            raise AcquisitionRequestValidationError("trigger must be a DiscoveryTrigger")
+        trigger.validate()
+        payload: dict[str, Any] = {
+            "binding_id": trigger.binding_id,
+            "collection_kind": trigger.collection_kind,
+            "collection_ref": trigger.collection_ref,
+            "item_ref": item_ref,
+            "trigger": trigger.trigger,
+        }
+        if trigger.playlist_item_id is not None:
+            payload["playlist_item_id"] = trigger.playlist_item_id
+        self._emit(
+            YOUTUBE_SOURCE_DISCOVERED_TOPIC,
+            payload,
+            key=discovered_event_key(trigger.binding_id, item_ref),
+            trace_id=trace_id,
+            conn=conn,
+        )
 
     # -- drain lifecycle -------------------------------------------------------
 
@@ -1121,6 +1245,71 @@ class AcquisitionRequests:
                 conn=conn,
             )
         return list(claimed)
+
+    def heartbeat_in_progress(
+        self,
+        request_id: str,
+        *,
+        expected_attempt: int,
+        now: datetime | None = None,
+    ) -> bool:
+        """Refresh the stale-recovery clock only for the current claimed attempt."""
+        _validate_expected_attempt(expected_attempt)
+        return self._backend.heartbeat(request_id, expected_attempt, _now(now))
+
+    @contextmanager
+    def keep_claim_alive(
+        self,
+        request: AcquisitionRequest,
+        *,
+        interval_seconds: float = CLAIM_HEARTBEAT_INTERVAL_SECONDS,
+    ) -> Iterator[None]:
+        """Heartbeat a claimed row while a synchronous drain is still running.
+
+        A failed heartbeat is retried on the next interval; losing the attempt
+        stops the heartbeat because a newer claimant owns the row. The worker is
+        daemonized and joined briefly so a stalled database call cannot prevent
+        the operator command from exiting.
+        """
+        if (
+            isinstance(interval_seconds, bool)
+            or not isinstance(interval_seconds, (int, float))
+            or not math.isfinite(interval_seconds)
+            or interval_seconds <= 0
+        ):
+            raise ValueError("interval_seconds must be a finite positive number")
+
+        stop = threading.Event()
+
+        def heartbeat_loop() -> None:
+            while not stop.wait(interval_seconds):
+                try:
+                    still_owned = self.heartbeat_in_progress(
+                        request.request_id, expected_attempt=request.attempts
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "acquisition request heartbeat failed; will retry (%s)",
+                        type(exc).__name__,
+                    )
+                    continue
+                if not still_owned:
+                    logger.warning(
+                        "acquisition request heartbeat stopped after attempt ownership changed"
+                    )
+                    return
+
+        thread = threading.Thread(
+            target=heartbeat_loop,
+            name=f"acq-heartbeat-{request.request_id[:8]}-{request.attempts}",
+            daemon=True,
+        )
+        thread.start()
+        try:
+            yield
+        finally:
+            stop.set()
+            thread.join(timeout=min(5.0, interval_seconds))
 
     def complete(
         self,
@@ -1187,7 +1376,8 @@ class AcquisitionRequests:
 
         Retryable: back to ``pending`` with a contract backoff gate. Attempts
         exhausted (``>= max_attempts``): explicit item-scoped ``dead_lettered``
-        with ``terminal: true``. Applies only to a claimed (``in_progress``)
+        with ``terminal: true``, except a WriteGuard refusal, which remains retryable
+        because the write has not been authorized. Applies only to a claimed (``in_progress``)
         request generation: a late fail from a stale drainer on an already-terminal row is
         an idempotent no-op (INV-YSS-3 — terminal is terminal), and failing a
         never-claimed row is a loud caller error.
@@ -1215,7 +1405,7 @@ class AcquisitionRequests:
             "error": sanitize_error(error),
             "at": _iso(moment),
         }
-        if attempt >= self._max_attempts:
+        if attempt >= self._max_attempts and reason_code != "writeguard_blocked":
             row = self._backend.set_dead_lettered(
                 request_id,
                 last_failure=last_failure,
@@ -1320,12 +1510,13 @@ class AcquisitionRequests:
         *,
         older_than_seconds: int = DEFAULT_STALE_IN_PROGRESS_SECONDS,
         now: datetime | None = None,
+        transaction_conn: Any = None,
     ) -> int:
         """Restart recovery: rows stuck ``in_progress`` past the threshold go back
         to ``pending`` (attempts untouched, no event — the next claim emits its
         own attempt-scoped ``acquisition.started``). Returns the reset count.
         """
-        return self._backend.reset_stale(older_than_seconds, _now(now))
+        return self._backend.reset_stale(older_than_seconds, _now(now), transaction_conn=transaction_conn)
 
     # -- reads ----------------------------------------------------------------
 
@@ -1366,8 +1557,19 @@ class AcquisitionRequests:
     def _emit(
         self, topic: str, payload: dict[str, Any], *, key: str, trace_id: str | None, conn: Any
     ) -> None:
-        event = new_event(event_type=topic, payload=payload, trace_id=trace_id, source=EVENT_SOURCE)
-        write_outbox_event(event, conn=conn, idempotency_key=key)
+        event = new_event(
+            event_type=topic,
+            payload=payload,
+            trace_id=trace_id,
+            source=EVENT_SOURCE,
+            event_provenance=_configured_event_provenance(),
+        )
+        write_outbox_event(
+            event,
+            conn=conn,
+            idempotency_key=key,
+            producer="ingest.knowledge_acquisition.request",
+        )
 
 
 # --- Drain adapter ------------------------------------------------------------
@@ -1401,13 +1603,11 @@ def drain_one(
       converge to ``dead_lettered`` through attempts exhaustion).
 
     A queue row carries the effective acquisition policy at enqueue time, so
-    the drain is its enforcement boundary.  The current ``acquire_youtube``
-    entrypoint is a full transcript/caption pipeline: it cannot truthfully
-    service ``candidate_metadata_only``, ``captions: false``, or enabled media
-    archival. Those modes therefore produce an explicit terminal policy
-    disposition before any external acquisition occurs; a future metadata-only
-    or media pipeline must replace the corresponding guarded branch rather
-    than bypass it.
+    the drain is its enforcement boundary.  ``candidate_metadata_only`` selects
+    the metadata producer and rejects transcript extractor inputs before egress.
+    ``captions: false`` remains unsupported for the full transcript producer,
+    and enabled media archival remains terminal because its engine is not
+    delivered.
 
     The scheduler slice (YSS-06) owns *when* this runs; unexpected exceptions
     (config errors such as ``DatabaseNotConfiguredError`` included) propagate
@@ -1418,7 +1618,10 @@ def drain_one(
         RetryableSourceAcquisitionError,
         TerminalAcquisitionError,
         acquire_youtube,
+        acquire_metadata_only,
     )
+    from app.knowledge_acquisition.interest_overlay import bind_active_scope
+    from app.vault.manager import VaultContext
     from app.write_guard import DEFAULT_WRITE_GUARD
 
     if request.source_kind != YOUTUBE_SOURCE_KIND:
@@ -1451,10 +1654,19 @@ def drain_one(
             conn=conn,
         )
     elif mode == "candidate_metadata_only":
-        unsupported_policy = (
-            "policy mode 'candidate_metadata_only' requires a metadata-only candidate "
-            "pipeline, which is not available at this drain boundary"
-        )
+        # Metadata-only accepts either captions setting because the producer never requests
+        # captions.  Transcript extractor selections are incompatible and must be rejected
+        # before source egress below.
+        raw_metadata_extractors = policy.get("extractor_ids")
+        raw_metadata_requirements = policy.get("extractor_requirements")
+        if raw_metadata_extractors not in (None, (), []):
+            unsupported_policy = (
+                "metadata-only policy cannot select transcript extractors"
+            )
+        elif raw_metadata_requirements not in (None, {}):
+            unsupported_policy = (
+                "metadata-only policy cannot carry extractor_requirements"
+            )
     elif captions is False:
         unsupported_policy = (
             "policy captions=false cannot be honored by the current full transcript "
@@ -1502,7 +1714,20 @@ def drain_one(
         else None
     )
     guard = write_guard if write_guard is not None else DEFAULT_WRITE_GUARD
-    fn = acquire_fn or acquire_youtube
+    if isinstance(vault_context, VaultContext):
+        # #5749: the request's policy snapshot is the drain's only active-scope source; an unset
+        # or invalid value binds no scope (explicit no-profile overlay), and any scope already on
+        # the caller's context is not carried over into this request.
+        vault_context = bind_active_scope(vault_context, policy.get("active_scope_id"))
+    if mode == "candidate_metadata_only":
+        # A valid metadata-only snapshot has no extractor inputs and therefore cannot enter the
+        # transcript producer.  Keep an injected function usable for production-seam tests while
+        # selecting the real metadata producer by default.
+        fn = acquire_fn or acquire_metadata_only
+        extractor_ids = ()
+        extractor_requirements = None
+    else:
+        fn = acquire_fn or acquire_youtube
 
     try:
         receipt = fn(
@@ -1592,6 +1817,7 @@ __all__ = [
     "ACQUISITION_REQUEST_NAMESPACE",
     "ACQUISITION_STARTED_TOPIC",
     "AcquisitionRequest",
+    "AcquisitionRequestPolicyConflictError",
     "AcquisitionRequestValidationError",
     "AcquisitionRequests",
     "AcquisitionRequestsSchemaMissingError",

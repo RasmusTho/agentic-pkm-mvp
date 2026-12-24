@@ -24,10 +24,13 @@ from app.cli.health_contract import emit_health_contract_status
 from app.cli.watcher import vault_watcher_run, vault_watcher_daemon, watcher_group
 from app.cli.heimdal import heimdal_group
 from app.cli.episodes import episodes_group
+from app.cli.episode_debrief import episode_debrief_group
+from app.cli.retention import retention_group
 from app.cli.index_rebuild import index as index_cli
 from app.cli.llm_doctor import llm as llm_cli
 from app.cli import index_doctor  # noqa: F401 -- register index doctor command
 from app.cli.events_doctor import events_doctor
+from app.cli.rebuildability_doctor import rebuildability_doctor
 from app.cli.smoke import smoke as smoke_cli
 from app.cli.settings_validate import run_settings_validate
 from app.cli.settings_explain import build_settings_explain_payload, emit_settings_explain
@@ -39,9 +42,15 @@ from app.cli.calibration import calibration as calibration_cli
 from app.cli.briefing import briefing_group
 from app.cli.journaling import journaling_group
 from app.cli.youtube_inbox_dev import youtube_inbox_dev
+from app.cli.youtube_auth import youtube_auth
+from app.cli.youtube_sources import youtube_sources
+from app.cli.youtube_sync import youtube_sync
 
 
-from app.config.paths import VaultRootMisconfiguredError, resolve_optional_vault_root, resolve_system_settings_path
+from app.config.paths import resolve_system_settings_path
+from app.cli.vault_context import CliEnvPolicy, CliVaultContextError, resolve_cli_vault_context
+from app.instance.vault_carrier import VaultCarrier
+from app.mcp.vault_tools import VAULT_CARRIER_SETTING
 from app.services import settings as settings_service
 from app.watcher.vault_watcher import OutboxPathError as WatcherOutboxPathError, run_watcher_tick
 from app.runtime.runtime_loop import OutboxPathError, RuntimeLoopConfig, resolve_outbox_path, run_forever, run_once
@@ -60,6 +69,7 @@ from app.agents.panel.integration import commit_panel_update, prepare_panel_upda
 from app.services.note_update import NoteUpdateResult, process_note_update
 from app.services.note_watcher import NoteWatcherService
 from app.events.models import new_event
+from app.events.provenance import EventProvenance
 from app.events.types import ASK_QUERY_RECEIVED, INGEST_OBJECT_CREATED
 from app.agents.normalizer.agent import run as normalize_run
 from app.index.outbox import append_jsonl
@@ -87,6 +97,13 @@ from app.llm.trace_inspect import (
 )
 from app.settings.runtime import get_settings_bundle
 from app.settings.mimer_scaffolder import MimerScaffolder
+
+
+def _configured_event_provenance() -> EventProvenance | None:
+    try:
+        return EventProvenance.from_instance(get_settings_bundle().instance)
+    except Exception:
+        return None
 
 _AUDIO_EXTS = {".mp3", ".wav", ".m4a", ".aac", ".flac", ".ogg"}
 _DOWNLOAD_DIR = Path("tmp/normalize")
@@ -147,19 +164,31 @@ def _write_note_via_knowledge_port(note_path: Path, content: str) -> None:
 def _resolve_vault_root_path(
     value: Path | None, *, allow_env: bool = True, fallback_to_default: bool = False
 ) -> Path | None:
-    """Resolve vault root, defaulting to the alpha vault path when requested."""
-    if value is not None:
-        return value
-    if allow_env:
-        try:
-            resolved = resolve_optional_vault_root()
-        except VaultRootMisconfiguredError as exc:
-            raise click.ClickException(str(exc)) from exc
-        if resolved is not None:
-            return resolved
-    if fallback_to_default:
-        return DEFAULT_VAULT_ROOT
-    return None
+    """Resolve this invocation's vault root once, defaulting to the alpha vault path when requested.
+
+    ``allow_env`` commands resolve through the CLI's one-context resolver
+    (explicit option, instance default, named compatibility env, no-vault);
+    the others only ever use the explicit option or the documented default.
+    """
+    default_path = DEFAULT_VAULT_ROOT if fallback_to_default else None
+    if value is not None or not allow_env:
+        explicit = value if value is not None else default_path
+        if explicit is None:
+            return None
+        return _cli_vault_carrier(explicit, env_policy="none").root
+    return _cli_vault_carrier(value, env_policy="channel", default_path=default_path).root
+
+
+def _cli_vault_carrier(
+    value: Path | None,
+    *,
+    env_policy: CliEnvPolicy,
+    default_path: Path | None = None,
+) -> VaultCarrier:
+    try:
+        return resolve_cli_vault_context(value, env_policy=env_policy, default_path=default_path)
+    except CliVaultContextError as exc:
+        raise click.ClickException(str(exc)) from exc
 
 
 def _require_vault_root_path(value: Path | None, *, purpose: str) -> Path:
@@ -169,21 +198,6 @@ def _require_vault_root_path(value: Path | None, *, purpose: str) -> Path:
             f"Vault root is required for {purpose}; pass --vault-root or configure VAULT_ROOT."
         )
     return resolved.expanduser().resolve()
-
-
-def _resolve_mcp_vault_root_path(value: Path | None) -> Path | None:
-    if value is not None:
-        return value
-    for env_var in ("MCP_VAULT_ROOT", "VAULT_DIR"):
-        env_root = os.getenv(env_var)
-        if not env_root or not env_root.strip():
-            continue
-        resolved = Path(env_root).expanduser()
-        if not resolved.exists():
-            exc = VaultRootMisconfiguredError(env_var, resolved)
-            raise click.ClickException(str(exc)) from exc
-        return resolved.resolve()
-    return _resolve_vault_root_path(None, allow_env=True, fallback_to_default=False)
 
 
 def _resolve_yggdrasil_root(path_override: Path | None) -> Path:
@@ -320,6 +334,7 @@ def cli() -> None:
 cli.add_command(index_cli, name="index")
 cli.add_command(llm_cli)
 cli.add_command(events_doctor)
+cli.add_command(rebuildability_doctor)
 cli.add_command(smoke_cli, name="smoke")
 cli.add_command(builderops_cli, name="builderops")
 cli.add_command(vault_cli, name="vault")
@@ -327,6 +342,9 @@ cli.add_command(ops_cli, name="ops")
 cli.add_command(decisions_cli, name="decisions")
 cli.add_command(calibration_cli, name="calibration")
 cli.add_command(youtube_inbox_dev)
+cli.add_command(youtube_auth)
+cli.add_command(youtube_sources)
+cli.add_command(youtube_sync)
 
 # ---------------------------------------------------------------------------
 # Canvas CLI group
@@ -534,6 +552,19 @@ def transcribe(source: str, as_json: bool, trace_id: Optional[str]) -> None:
     _dump(res, as_json)
 
 
+def _bind_cli_scope(vault_context: Any, scope_id: Optional[str]) -> Any:
+    """Bind the operator's explicit ``--scope`` (#5749); invalid values bind no scope."""
+    from app.knowledge_acquisition.interest_overlay import bind_active_scope
+
+    bound = bind_active_scope(vault_context, scope_id)
+    if scope_id is not None and bound.active_scope_id is None:
+        click.echo(
+            f"warning: ignoring invalid --scope {scope_id!r}; the interest overlay renders no-profile",
+            err=True,
+        )
+    return bound
+
+
 @cli.command(
     name="acquire-replay",
     help="Replay a KA raw record's derived levels (normalize -> extract -> candidate) with "
@@ -554,6 +585,14 @@ def transcribe(source: str, as_json: bool, trace_id: Optional[str]) -> None:
     is_flag=True,
     help="Assert zero source egress (always enforced; the flag makes the guarantee explicit).",
 )
+@click.option(
+    "--scope",
+    "scope_id",
+    default=None,
+    help="Explicit active consumer scope (e.g. scope:work/project-alpha) for the governed "
+    "interest overlay. Never inferred from the vault; unset or invalid renders the overlay's "
+    "no-profile line.",
+)
 @click.option("--json", "as_json", is_flag=True, help="Also print the JSON receipt to stdout.")
 @click.option("--trace-id", default=None, help="Attach a trace id to the run.")
 def acquire_replay(
@@ -562,6 +601,7 @@ def acquire_replay(
     assert_no_source_egress: bool,
     as_json: bool,
     trace_id: Optional[str],
+    scope_id: Optional[str],
 ) -> None:
     """Thin wrapper over `app.knowledge_acquisition.replay.run_replay` (the testable core).
 
@@ -579,6 +619,7 @@ def acquire_replay(
         active_vault_name="CLI Replay Vault",
         active_vault_path=str(vault_root),
     )
+    vault_context = _bind_cli_scope(vault_context, scope_id)
     try:
         receipt = run_replay(
             raw_record_id,
@@ -612,6 +653,14 @@ def acquire_replay(
     required=True,
     help="Vault root the candidate note is written to (first-write-wins).",
 )
+@click.option(
+    "--scope",
+    "scope_id",
+    default=None,
+    help="Explicit active consumer scope (e.g. scope:work/project-alpha) for the governed "
+    "interest overlay. Never inferred from the vault; unset or invalid renders the overlay's "
+    "no-profile line.",
+)
 @click.option("--json", "as_json", is_flag=True, help="Also print the JSON receipt to stdout.")
 @click.option("--trace-id", default=None, help="Attach a trace id to the run.")
 def acquire_youtube_cmd(
@@ -619,6 +668,7 @@ def acquire_youtube_cmd(
     vault_root: str,
     as_json: bool,
     trace_id: Optional[str],
+    scope_id: Optional[str],
 ) -> None:
     """Thin wrapper over `app.knowledge_acquisition.acquire.acquire_youtube` (the testable core).
 
@@ -635,6 +685,7 @@ def acquire_youtube_cmd(
         active_vault_name="CLI Acquire Vault",
         active_vault_path=str(vault_root),
     )
+    vault_context = _bind_cli_scope(vault_context, scope_id)
     try:
         receipt = acquire_youtube(url_or_id, vault_context=vault_context, trace_id=trace_id)
     except DatabaseNotConfiguredError as exc:
@@ -666,6 +717,28 @@ def acquire_youtube_cmd(
                 err=True,
             )
         raise SystemExit(1)
+
+
+@cli.command(
+    name="youtube-onboard",
+    help="Bootstrap YouTube subscriptions and playlists from a Google Takeout export.",
+)
+@click.argument("takeout_root", type=click.Path(exists=True, file_okay=False, path_type=Path))
+@click.option("--output", "output_path", required=True, type=click.Path(dir_okay=False, path_type=Path))
+@click.option("--json", "as_json", is_flag=True, help="Print the registry receipt as JSON.")
+def youtube_onboard(takeout_root: Path, output_path: Path, as_json: bool) -> None:
+    """Create a source registry without contacting YouTube or writing vault notes."""
+    from app.knowledge_acquisition.youtube_onboarding import parse_takeout, save_registry
+
+    registry = parse_takeout(takeout_root)
+    save_registry(output_path, registry)
+    receipt = {
+        "output": str(output_path),
+        "subscriptions": sum(source.kind == "subscription" for source in registry.sources),
+        "playlists": sum(source.kind == "playlist" for source in registry.sources),
+        "source_count": len(registry.sources),
+    }
+    click.echo(json.dumps(receipt if as_json else {**receipt, "status": "written"}, ensure_ascii=False))
 
 
 @cli.command(
@@ -704,6 +777,7 @@ def pipe(source: str, as_json: bool, trace_id: Optional[str]) -> None:
             payload=db_payload,
             trace_id=trace_id,
             source=str(path),
+            event_provenance=_configured_event_provenance(),
         )
         try:
             write_outbox_event(
@@ -713,6 +787,7 @@ def pipe(source: str, as_json: bool, trace_id: Optional[str]) -> None:
                     str(normalize_res["object_id"]),
                     payload_fingerprint(db_payload),
                 ),
+                producer="ingest.cli.pipe",
             )
         except Exception as exc:
             click.echo(f"WARNING: pipe DB outbox emit failed: {exc}", err=True)
@@ -790,17 +865,38 @@ def pkm_alpha_ingest(limit: int | None) -> None:
 @click.option("--include-test-note", is_flag=True, help="Include Test/Alpha-HumanFlows.md in this run.")
 @click.option("--force", is_flag=True, help="Re-ingest notes even if they appear already ingested or mirrored.")
 @click.option("--locked-only", is_flag=True, help="Retry only files previously skipped due to locked errors (errno=35).")
+@click.option(
+    "--source-backed-rebuild",
+    is_flag=True,
+    help="Use the named Product recovery admission for retained-source UUID repair.",
+)
 @click.option("--json", "as_json", is_flag=True, help="Output JSON summary.")
 def vault_alpha_ingest(
-    vault_root: Path | None, max_notes: int, include_test_note: bool, force: bool, locked_only: bool, as_json: bool
+    vault_root: Path | None,
+    max_notes: int,
+    include_test_note: bool,
+    force: bool,
+    locked_only: bool,
+    source_backed_rebuild: bool,
+    as_json: bool,
 ) -> None:
     resolved = _resolve_vault_root_path(vault_root, allow_env=True, fallback_to_default=True)
     if resolved is None:
         raise click.BadParameter("Vault root could not be resolved.")
     if locked_only:
-        summary = run_vault_alpha_ingest_locked_only(resolved, force=force)
+        summary = run_vault_alpha_ingest_locked_only(
+            resolved,
+            force=force,
+            source_backed_rebuild=source_backed_rebuild,
+        )
     else:
-        summary = run_vault_alpha_ingest(resolved, max_notes=max_notes, include_test_note=include_test_note, force=force)
+        summary = run_vault_alpha_ingest(
+            resolved,
+            max_notes=max_notes,
+            include_test_note=include_test_note,
+            force=force,
+            source_backed_rebuild=source_backed_rebuild,
+        )
     if as_json:
         payload = {
             "scanned": summary.scanned,
@@ -815,8 +911,18 @@ def vault_alpha_ingest(
             "invalid_examples": summary.invalid_examples,
             "invalid_report_path": summary.invalid_report_path,
         }
+        if source_backed_rebuild:
+            payload = {key: payload[key] for key in (
+                "scanned", "ingested", "errors", "malformed", "skipped_locked", "skipped_invalid",
+            )}
+            payload["vector_projection_errors"] = summary.vector_projection_errors
+            payload["vector_projection_failure_counts"] = summary.vector_projection_failure_counts
         _dump(payload, True)
+        if source_backed_rebuild and summary.vector_projection_errors:
+            raise click.exceptions.Exit(79)
         return
+    if source_backed_rebuild and summary.vector_projection_errors:
+        raise click.ClickException("vector_projection_failed")
     if summary.ingested == 0 and not summary.force:
         click.echo(
             f"Scanned {summary.scanned} files; ingested {summary.ingested} notes (already up to date; run with --force to resync if the store is empty)"
@@ -1078,17 +1184,24 @@ def ask(question: str, vault_root: Path | None, enable_mcp_vault: bool) -> None:
     if not question_text:
         raise click.BadParameter("Question must not be empty.")
 
-    event = new_event(event_type=ASK_QUERY_RECEIVED, payload={"question": question_text}, source="cli")
+    event = new_event(
+        event_type=ASK_QUERY_RECEIVED,
+        payload={"question": question_text},
+        source="cli",
+        event_provenance=_configured_event_provenance(),
+    )
     env_flag = os.getenv("MCP_VAULT_ENABLE")
     writes_enabled = enable_mcp_vault or _truthy_flag(env_flag)
-    resolved_root = (
-        _resolve_mcp_vault_root_path(vault_root)
+    # One explicit vault context for this invocation (MVR-05B4a). The MCP tools
+    # receive it as a carrier and never re-read the vault environment.
+    carrier = (
+        _cli_vault_carrier(vault_root, env_policy="mcp")
         if writes_enabled or vault_root is not None
         else None
     )
     tool_settings: Dict[str, Any] = {}
-    if resolved_root is not None:
-        tool_settings["vault_root"] = str(resolved_root)
+    if carrier is not None and carrier.root is not None:
+        tool_settings[VAULT_CARRIER_SETTING] = carrier
     elif writes_enabled:
         raise click.ClickException(
             "Vault root is required for MCP vault writes; pass --vault-root or configure VAULT_ROOT."
@@ -1987,6 +2100,8 @@ cli.add_command(vault_watcher_run)
 cli.add_command(vault_watcher_daemon)
 cli.add_command(heimdal_group, name="heimdal")
 cli.add_command(episodes_group, name="episodes")
+cli.add_command(episode_debrief_group, name="episode-debrief")
+cli.add_command(retention_group, name="retention")
 cli.add_command(briefing_group, name="briefing")
 cli.add_command(journaling_group, name="journaling")
 

@@ -5,7 +5,7 @@ Owner: Builder System governance
 Temporal class: operational
 Review cadence: event-driven
 Source of truth: observed repo files and read-only GitHub command output cited inline
-Last reviewed: 2026-08-15
+Last reviewed: 2026-09-14
 
 # Builder System Process Map
 
@@ -39,6 +39,112 @@ evidence returns to planning or process governance. Product operation remains Pr
 authority. The Builder System observes it and may propose or deliver changes through the normal
 repo path; it cannot silently convert observations, BuilderOps records, chat, or projections into
 Product truth.
+
+### Current active Builder carrier
+
+Codex is the only active Builder worker carrier. The executable instruction and adapter path is
+`AGENTS.md` → `.codex/skills/README.md :: Skill routing` → the selected `.codex/skills/**`
+workflow and active `.codex/agents/**` role adapter.
+
+For local observation and control of an existing OpenHands conversation, the owner can launch the
+official Agent Canvas static server with `scripts/openhands_canvas.py`. This is a local interface,
+not qualification of OpenHands as a Builder carrier. It requires Node.js, an installed
+`@openhands/agent-canvas` package with its built frontend, an already-running compatible loopback
+agent-server, and that server's session key in an owner-only regular file.
+The state directory must be owner-only; it is created if its parent exists. For example:
+
+```bash
+python3 scripts/openhands_canvas.py start --package-dir /path/to/node_modules/@openhands/agent-canvas \
+  --backend http://127.0.0.1:8000 --key-file /private/path/session-key \
+  --state-dir /private/path/canvas-state --port 3001
+python3 scripts/openhands_canvas.py status --state-dir /private/path/canvas-state
+python3 scripts/openhands_canvas.py stop --state-dir /private/path/canvas-state
+```
+
+Start prints the Canvas loopback URL; `--open` also opens it in the browser. The backend URL must
+use a numeric loopback address, HTTP, and an explicit port. The Canvas listener is restricted to
+`127.0.0.1`. Its official reverse proxy may send forwarded headers; the backend must not grant them
+authentication or identity authority. The session key authenticates the backend, is passed to the
+static server through its environment, and is not saved in launcher state or logs. Before start
+succeeds, the launcher checks the key against the backend's `/api/conversations/search` endpoint
+and confirms that an unauthenticated request is rejected. The private state stores a key fingerprint
+so a repeated start refuses a changed key; stop and start to apply it.
+Canvas runs with its upstream `--auth-required` option: the owner enters the session key in the
+browser's Canvas prompt, which may retain it in browser storage. Enter the same key supplied in the
+private file. The served page does not embed the key. Stop asks a private local supervisor to
+terminate only its own unreaped Canvas child; it
+does not stop the backend. If the supervisor is unavailable or identity does not match, the launcher
+retains state and refuses to guess or signal a PID.
+If startup is interrupted before the process identity is recorded, status reports an unknown
+outcome and start and stop refuse. The owner must reconcile the recorded marker and server process;
+after confirming no such Canvas process remains, remove `server.json` from the state directory before
+starting again. State from the older unsupervised launcher is also refused; the owner must reconcile
+that process and remove its state before starting the supervised version. A previously running older
+Canvas can still expose the key in its local page until the owner stops it.
+
+The repository also contains a dormant Claude native CLI implementation for the protected
+one-Issue path. A versioned approval binds its target, executable and isolation profile; the
+existing host-owned verifier port has no default implementation. Without a separately installed
+verifier backed by current qualification and revocation evidence, the path refuses before
+destination preparation and process entry. Injected tests do not establish Linux-host
+qualification, activation, a live owner trial, or owner acceptance. Every received stream event
+must identify the approved session; a native event without that identity remains unknown, even if
+a provider version permits it. Stop remains unsupported.
+
+`CLAUDE.md` and retained Claude execution-role references are non-operational compatibility and
+provenance material only. They do not authorize launching Claude, reading Anthropic credentials,
+or selecting a provider/model target. The owner has directed the Builder System toward two real
+agent families; that direction and isolated CLI/session experiments do not qualify a carrier or
+change the current operating path.
+
+**Prospective shared carrier contract.** Codex and a separately qualified second family, such as
+Claude, must be replaceable execution carriers behind the same governed operation, not separate
+workflow or effect authorities. This target revises #5205's blanket future-carrier restriction only
+to permit a separately qualified transition; Codex remains the only active carrier. The existing
+`ClaudeCarrierAdapter` remains compatibility metadata; the dormant protected launcher is not an admission grant.
+Any operation using either carrier must satisfy all of these boundaries:
+
+- **Admission and identity.** The existing authenticated owner-admission and immutable approval
+  manifest must bind the selected carrier family, executable identity (including verified content
+  or digest), resolved target and execution/isolation profile to one operation key and run. The
+  approval also binds the repository, Issue and its contract, source and base, exact checkout,
+  worktree and branch, frozen one-Issue plan/hash, workflow version, verification profile and
+  permitted effects. Approval, source and live bindings are read back at their owning gates. A
+  changed carrier, executable, target, profile, plan or other bound fact invalidates fresh execution
+  and requires the applicable new preview and approval; it cannot be substituted by a prompt,
+  model response, UI projection or automatic fallback. Existing stored manifest versions remain
+  immutable; a future binding extension requires an explicitly versioned approval contract.
+- **Execution and effects.** `IssueDeliveryOperationAdapter` retains destination reservation,
+  attempt and entry fences. The existing #5558 protected host executor, least-privilege OS
+  isolation, content-only worker, scoped effect gates and authenticated source readback remain
+  mandatory for either carrier. The worker/session receives neither GitHub effect credentials nor
+  lifecycle authority and cannot write Git control metadata; its output can propose only effects
+  admitted by the host. Claim, publication, review/merge and closure stay with their existing
+  owners and permissions. A prompt or carrier sandbox alone is not the security boundary. The
+  carrier must not introduce another dispatcher, queue, journal or effect authority.
+- **Evidence and recovery.** Persist the existing immutable approval and reservation, then the
+  unique attempt before entry. Observe actual session entry with its attempt/operation identity;
+  retain bounded, sanitized output and provenance as observations, not proof of an effect. Record a
+  typed terminal outcome or explicit unknown, then use independent authenticated source readback
+  for Issue, PR, head, checks, review, merge and closure as applicable. An ambiguous start or result
+  must be reconciled against the owning authoritative records and sources before any retry. An
+  unavailable, contradictory or negative readback that cannot rule out an in-flight effect remains
+  unknown; it cannot authorize a second attempt or a different carrier. Recovery continues only
+  separately authorized missing effects and never infers success from worker text.
+- **Controls.** Report stop or pause as unsupported unless the selected carrier and host prove a
+  bound control, acknowledgment and resulting state. Withdrawing permission for future effects is
+  distinct from stopping an in-flight process; neither a disconnect nor a request proves termination,
+  pause, rollback or absence of effects. Unknown stays visible until authoritative reconciliation.
+
+**Qualification and delivery split.** A bounded dormant adapter may first define and test the
+shared invocation, output and receipt contract without credentials, host activation or live launch.
+Separate follow-on work must prove Linux isolation and protected effect boundaries for that carrier;
+then qualify the actual host, executable, profile and live operation under the applicable operator
+and source gates. Real owner controls require their own proved semantics and acceptance, and a real
+owner trial and outcome remain separate from repository tests or an isolated pilot. No stage alone
+implicitly authorizes the next. Full DDO completion is not a prerequisite for an independently
+admitted safe owner workflow: #4168 and #3604 retain their own effects and reconciliation scope.
+Normal user-facing operation and host activation retain their separate design and acceptance gates.
 
 ### L0 root — Governed Builder System Delivery & Operations System
 
@@ -201,10 +307,10 @@ Shortcuts are proportionate, not authority bypasses:
 
 | L2 ID | Child subprocess | Required output and boundary |
 | --- | --- | --- |
-| **V3.1 Claim and execute the bounded change** | Acquire the one active claim, register isolated worktree identity, load bounded context, implement within scope, and maintain lease/receipts. | Local change and focused validation evidence bound to the Issue and worktree. |
+| **V3.1 Claim and execute the bounded change** | Acquire the one active claim, register isolated worktree identity, load bounded context, implement within scope, and maintain lease/receipts. The #5551 repository adapter separates the distinct-principal content worker from a protected host executor for Git/GitHub lifecycle effects. | Local change and focused validation evidence bound to the Issue and worktree. The candidate integrates reservation, attempt, entry, replay, and effect calls; independent FCA-ID-C outcome readback and live acceptance remain separate work. |
 | **V3.2 Reconstruct, resume, and revalidate interrupted work** | On interruption, read resumable orchestration state first, then reconstruct Issue/claim/worktree/branch/HEAD/PR/evidence state; revalidate stale anchors and leases; resume only unchanged authority or perform governed stale-lease takeover/release. | A refreshed, generation-safe execution context or a truthful technical/authority block; chat continuity never authorizes resume. |
-| **V3.3 Publish and integrate the proposed change** | Apply branch-truth and publication gates, open/update the PR, run CI, and repair contract, drift, or integration failures while respecting shared-resource and review/CI backpressure. | Current-head PR that is ready for the applicable verification path or truthfully blocked. |
-| **V3.4 Verify, accept, merge, and close** | Resolve delivery tier, prove exact-head ACs/checks, run full-path independent review when required, perform the current governed explicit merge/readback, close Issue/claim, and classify owner-doc impact. | Accepted merge and closure evidence; technical verification remains distinct from owner/product validation. Disabled GitHub auto-merge is not the merge mechanism. |
+| **V3.3 Publish and integrate the proposed change** | Apply branch-truth and publication gates, open/update the PR, run CI, and repair contract, drift, or integration failures while respecting shared-resource and review/CI backpressure. The normal new single-Issue Tier 1/2 `main` path may use the local hash-bound `scripts/publication.py plan/apply` adapter: it binds strict fetch/push repository identity and live base authority, then advances `absent -> base-reserved -> exact-commit -> exact-PR` without force. Every unsupported or high-risk case routes through `.codex/skills/publish-pr/FULL_PATH.md :: Procedure`. | Current-head PR that is ready for the applicable verification path or truthfully blocked. `builder.publication-plan.v1` and `builder.publication-receipt.v1` are reconstructable exact-readback evidence, not a durable run journal, merge/closure authority, or DDO child. |
+| **V3.4 Verify, accept, merge, and close** | Resolve delivery tier, prove exact-head ACs/checks, run full-path independent review when required, perform the current governed explicit merge/readback, close Issue/claim, and classify owner-doc impact. The ordinary new single-Issue Tier 1/2 light path may use `scripts/closure.py plan/apply`: a hash-bound read-only plan and exact-head merge/readback adapter that refuses all exception routes. | Accepted merge and closure evidence; `builder.closure-plan.v1` / receipt are reconstructable effect evidence, not durable orchestration or UI control. Technical verification remains distinct from owner/product validation. Disabled GitHub auto-merge is not the merge mechanism. |
 | **V3.5 Release, deploy, verify, or roll back** | Resolve the current channel model, authorize the candidate, prepare risk/migration/config delta, obtain only required operator authority, deploy the authorized SHA, prove live identity/health, run feature/owner acceptance when required, and accept or roll back with rollback verification. | Live-channel receipt or safe rollback/block; current `main`-tracking production and target gated-`stable` promotion remain distinct. |
 
 #### Delivery reconciliation
@@ -330,6 +436,63 @@ These are real controls but do not constitute uniform containment or repository-
 receipt-backed, with stronger sandbox/RBAC and egress controls where the risk justifies them. The
 target is not claimed as shipped.
 
+**Issue-delivery worker and protected-effect prerequisites:** repository support now includes the
+fail-closed `LinuxSystemdCodexIssueSessionLauncher` adapter for an already provisioned host profile
+and the host-only `IssueDeliveryHostExecutor`.
+The `epic-run-state dispatch-sessions` CLI now authenticates the approved #5551 operation before
+destination preparation and either replays its durable observation or routes a fresh,
+destination-owned reservation/attempt/entry through the protected adapter. #5558 remains the
+protected-executor repository prerequisite; #5551 supplies the repository-only FCA-ID-B adapter
+support, not independent FCA-ID-C outcome readback or live delivery acceptance.
+It re-resolves the exact executor and distinct unprivileged worker UID/GID with no supplementary
+groups, clean frozen worktree, its exact linked per-worktree and common Git administration
+directories, private worker-owned `0700` model-auth
+identity, content-/mode-/owner-pinned Git/Codex/system executables, direct Codex command, and fixed
+systemd properties; then forked children drop supplementary groups, GID, and UID and prove both
+that the executor-owned GitHub effect credential cannot be opened and that the worker has effective
+POSIX/ACL access to edit every existing regular worktree/model-state file and traverse/write every
+directory while Git control, index, `HEAD`, common refs, and objects remain non-writable immediately
+before a no-shell transient systemd entry.
+The unit has `NoNewPrivileges`, a closed environment, one exact working directory, and explicit
+worktree-content and model-state write apertures; the nested Git control file plus per-worktree and
+common Git directories are explicit read-only paths, so it grants no Git-metadata aperture. Its receipt
+binds both Git-directory identities, the typed metadata-denial fact, and executable
+content/mode/ownership identities using only hashes and typed live facts;
+the GitHub credential path and bytes never enter worker argv, environment, prompt, logs, or receipt.
+Unsupported or drifted hosts stop without a same-user fallback. The worker is a distinct UID/GID
+with no supplementary groups, ambient repository effect identity, or Git-metadata write path; its
+closed prompt is an additional contract, not the security boundary. Before child entry the
+owner/release path supplies the pre-created exact destination and the host freezes/verifies it;
+this freeze performs no mkdir, branch, or worktree mutation. The protected executor's explicit
+host-configured live-binding reader supplies current source/profile facts; the systemd boundary
+receives PATH from the approved worker profile rather than the coordinator's ambient shell. A
+missing reader is a hard refusal, never an echo of immutable approval. Strict typed lifecycle-effect requests are then admitted
+only by the host executor after fresh approval/destination/source/profile/target/protected-manifest
+checks. It resolves the opaque repository credential last, writes intent through the existing
+authenticated BuilderOps PostgreSQL task/transaction/outbox, then revalidates the exact live
+worker/fence/LSN/receipt/expiry/task/effect identity against the database clock immediately before
+transport. One approval/run and semantic effect target owns one unresolved slot. The executor
+atomically consumes the exact live fence into durable `unknown` before transport and requires the
+matching commit receipt, closing the eligibility-to-call recovery race without a process-local
+lock. It requires the separate Issue-delivery read grant before authoritative readback. Expired or
+process-lost attempts recover under a distinct readback-only fence with `effect_eligible: false`;
+positive readback may settle a committed dispatch, while negative or ambiguous readback remains
+`unknown` and cannot authorize retry because an admitted transport may still complete. Only an
+explicit pre-transport refusal may reconcile `not_applied` to pending. Worker diagnostics cannot
+carry host effect receipts or references. Terminal observations retain only bounded
+operation/request/effect-slot hash references from real executor receipts, revalidated against the
+existing outbox and exact approval/run/repository/Issue binding; the references make no
+applied-outcome claim. All lifecycle writes require `issue_delivery:execute`, while the narrow read
+grant only reads; entry/terminal preserve their immutable predecessor evidence after a started
+approval's mutable facts later invalidate. Non-secret receipts contain hash identities, never raw
+credentials or local paths.
+
+This is repository-only enabling support: #5551 now supplies dispatch reservation, attempt/entry,
+effect integration, and durable replay in the candidate; #5552/FCA-ID-C still owns independent
+outcome readback. Activation/profile and credential provisioning, deployment, candidate trial, and
+owner outcome remain pending. No account, credential, ACL, service, or deployment is provisioned
+here, and the worker receives no Git/common/worktree-parent aperture.
+
 ### Exception and human-decision model
 
 The default response to a deviation is autonomous classification, repair, backoff, replan, or a
@@ -353,6 +516,11 @@ recommendation, and safe default if no decision is made. The decision returns wo
 L2 subprocess; it does not waive CI, review, verification, release, or safety gates. If none of the
 canonical authority conditions applies, use `agent:blocked` or the workflow's technical recovery
 state rather than `agent:needs-human`.
+
+Every non-active lifecycle state also names exactly one canonical `action:*` next-action subtype
+and a `blocker_action.v1` receipt. The subtype routes maintenance, dependency, environment,
+external, review-trigger, and human queues without claiming implementation work; it never replaces
+the Human Exception authority classifier.
 
 ### View 3 — information, evidence, and representation architecture
 
@@ -494,6 +662,38 @@ evidence; this statement is a planning hypothesis, not measured proof.
 
 ### Future measurement posture
 
+The finite #5857 evaluation is now recorded in
+[`GOVERNANCE_PROPORTIONALITY.md :: Implementation and evaluation`](GOVERNANCE_PROPORTIONALITY.md#implementation-and-evaluation).
+It compares the first twenty ordinary accepted deliveries whose final-head CI follows #5862's
+2026-10-09T05:47:04Z core cutoff with twenty prior deliveries matched by risk/artifact/proof
+environment. The pre-core cohort is partially already improved, including first-wave #5833;
+this is an observational comparison, not an untreated control or causal estimate.
+
+The post/pre medians are 40.05/33.93 minutes from the observed ready label (17/14 rows available),
+19.89/10.35 minutes from PR open, and 5.14/4.28 minutes of accepted CI Smoke attempt feedback.
+CI Smoke has 32/29 observed attempts, five/two failed attempts followed by documented corrections,
+and 329.00/279.90 deduplicated runner-job minutes. These exclude other workflows and local checks;
+job duration is not billing or CPU usage, and scheduling delay does not isolate pure runner queue.
+The test/CI stratum has lower integration time and no post-core failed attempt, while text-governance
+repairs and implementation/browser proof increase other measures. The <=10-minute CI Smoke goal
+holds for 15/20 post-core and 18/20 prior rows; a 50% lead-time or cost saving is not established.
+
+A common 24-hour window has no observed governing-Issue reopen (17/15 Issues), but pre-core
+#5827's remaining host-controller fixture dependence required #5830/#5833 after its accepted
+host-independence claim. No corresponding post-core defect is identified in the inspected receipts;
+a complete incident/escaped-defect count remains unknown. Total delivery tokens, billing, active
+human labour, owner-intervention count, context reloads and coordination/control calls also remain
+unknown. #6009 exposes only partial advisory telemetry (3,259 input / 667 output tokens), not total
+PR cost. Review declarations, commit/run counts, quota notices and wall-clock time are named proxies
+or recovery evidence and cannot fill those unknowns.
+
+Continue native delivery and affected proof; #5836 already separates native review rounds 0/1
+from automatic executor dispatch. Use the finite inventory for #5858 to retire only proven-unused
+legacy branches/references, retaining explicit executor/in-flight/release and native post-merge
+consumers. If none is safely removable, record the concrete retention/migration evidence. The evaluation adds no meter, dashboard, ledger or permanent evidence
+schema. Its source PR/run identities, exclusions, formulas and recommendation live in the existing
+proportionality owner above; the architecture's future measurement policy below remains in force.
+
 Total Cost of Development (TCD) is the north-star decision model: minimize expected cost per
 accepted delivery, including human attention, rework, defects, delay, coordination, context, tools,
 and model capability. This architecture does **not** require token metering, human-time tracking, a
@@ -550,6 +750,30 @@ The supporting implementation inventory spans these non-hierarchical concerns:
    contaminating Product/Runtime memory [docs/architecture/SBS_OPERATING_MODEL.md:194-261],
    [docs/development/DELIVERY_FEEDBACK_LOOP.md:1-220].
 9. Exception layer: `agent:needs-human`, blocker receipts, release operator acknowledgements, and Human Exception packets stop autonomous continuation when authority is missing; CI/review/merge gates remain non-waivable [`.codex/skills/_shared/LABEL_TAXONOMY.md`:18-27], [docs/architecture/SBS_OPERATING_MODEL.md §12].
+
+### devUI projection of the nine process layers
+
+devUI reduces reconstruction cost by projecting these layers through Overview, one stable-subject
+Focus, its contextual Command/Receipt region, and the separate Builder System Control sibling lens.
+The projection does not copy process state or authority into devUI; every fact retains its source
+owner, freshness, limitation, and next legal workflow step.
+
+| Process layer | Overview / Focus representation | Command/Receipt representation | Builder System Control representation | Existing authority and next legal step |
+| --- | --- | --- | --- | --- |
+| **Intent** | Why-now orientation plus exact need/outcome/constraints for the stable subject; absent and superseded intent stays explicit. | Current source-bound disposition or preview; source change invalidates the preview and affected proof. | Coverage of source-owned intent and missing/superseded links. | Owner docs, ADRs, decisions, and Issue context; discovery/docs/Issue route. |
+| **Docs/spec authority** | Governing source, role, owner, lifecycle, freshness, and subordinate references. | Existing docs/design promotion and PR route only. | Governance-document map and authority gaps. | Repo owner docs/ADRs; docs governance/authoring or a source-anchored Issue. |
+| **Contract/backlog** | Bounded Issue scope, dependencies, readiness, exclusions, and `Verify:` ledger. | Existing claim/delivery workflow and receipt only. | Contract coverage and malformed/missing contracts, never a parallel backlog. | GitHub Issue plus contract validator; readiness repair, claim, or deferral. |
+| **Routing/claim** | Owner-language continuation, lease, collision, or system block; technical detail stays deeper. | Only lifecycle transitions admitted by the owning workflow. | Versioned adapters, bounded capabilities, route coverage, and deviations. | Dispatcher lease plus GitHub labels/receipts; `issue-to-code` or the named route. |
+| **Execution** | Explicitly correlated work/run observations subordinate to the selected subject. | Authenticated legal control and existing effect/receipt contract. | Capability and observed-route orientation; sessions remain provenance. | Git/worktree, DDO, BuilderOps, and workflow receipts; existing reducer/workflow step. |
+| **Verification/evidence** | Exact AC/`Verify:` proof, SHA, CI/review, freshness, refusals, and limitations. | Terminal proof or repair/re-review/merge outcome, never inferred completion. | Assurance coverage and source-correlated deviations without invented severity. | Tests, CI, review, Git/GitHub, receipts; repair, re-review, merge, or block. |
+| **Closure/spec feedback** | Separate merged, delivered, available, **Ready to try**, tried, accepted, owner-doc, and parent-validation facts. | Closure/writeback receipt returned to the same subject. | Delivery-route closure and transition-debt coverage. | GitHub/dispatcher/parent/post-merge owners; close or return feedback to its source. |
+| **Learning/improvement** | Source-linked divergence or improvement affecting the subject, not a generic score. | Existing LearningSignal, retrospective, promotion, Issue, or discard route. | Learning/TCD coverage and undispositioned signals. | BuilderOps learning and governed repo writeback; capture and disposition. |
+| **Human Exception** | **Needs you** only with a named authority category; technical uncertainty stays a system block. | One exact decision brief/choice and the owning workflow's receipt. | Exception coverage and unresolved authority gaps, not an owner inbox. | Owner-decision or operator-gate contract; answer, remain safely blocked, or resume. |
+
+Cross-root links are typed navigation only. Focus keeps one Issue/capability identity through its
+read-only evidence and contextual receipt; Builder System Control replaces it with the explicit
+`builder_system` identity. Returning restores the prior subject without importing a control-lens
+classification, correlation, command, or source state.
 
 ### Authority-crossing rule for research and design
 
@@ -610,16 +834,27 @@ reversible technical choices stay in Issue, Git, PR, review and test evidence. V
 **Ready to try**, owner tried, and owner accepted remain separate. See
 `docs/audits/BUILDER_SYSTEM_INTENT_EVIDENCE_GOVERNANCE_2026-08-10.md`.
 
+### Current active Builder carrier
+
+Codex is the only active Builder worker carrier in the current operating path. Concrete model,
+provider, and generation identity is resolved by the declared capability census and host/session
+configuration at invocation time; an explicit selectable model remains behind that same
+provider-neutral resolver seam and is validated against the capability profile. TCD chooses the
+lowest adequate capability first and may select deeper reasoning when expected avoided cost warrants
+it. It is not selected by skills, scripts, prompts, or worker-role prose. Claude/Anthropic references
+remain historical, compatibility-only, or prospective design provenance. The prospective shared
+carrier contract above supplies qualification requirements; it does not activate a second carrier.
+
 ### Execution-control composition
 
 The stable work identity is the existing repository, Issue, claim, worktree, PR, and evidence chain.
 Where the governed DDO worker seam is used, `WorkerContextPack` and `WorkerInvocation` bind execution
 to its run, plan, effect, Issue, base-head, context-pack, and runtime-target authority; durable binding
-through worktree, PR, and terminal evidence remains target work. Codex or Claude threads, host
-processes, provider sessions, and runtime observations are provenance and operational evidence only,
-not work or delivery authority. A missing or unread execution source remains explicit `unknown` and
-cannot create, select, advance, duplicate, or close work. This constraint does not claim that global
-multi-host session ingestion is delivered today or that the Builder System is one monolithic service.
+through worktree, PR, and terminal evidence remains target work. Codex sessions, host processes,
+provider sessions, and runtime observations are provenance and operational evidence only, not work or
+delivery authority. A missing or unread execution source remains explicit `unknown` and cannot create,
+select, advance, duplicate, or close work. This constraint does not claim that global multi-host
+session ingestion is delivered today or that the Builder System is one monolithic service.
 
 ## Evidence Legend
 
@@ -671,7 +906,7 @@ Read-only GitHub evidence used:
 | dispatcher | implemented | `app/dispatcher/**`, `docs/AGENT_ISSUE_DISPATCHER.md`, Makefile targets | Queue, claim, lease, heartbeat, completion | GitHub `agent:ready` issues | Local tasks/leases/events | Local dispatcher DB only | [docs/AGENT_ISSUE_DISPATCHER.md:21-36], [Makefile:356-361], [app/dispatcher/cli.py:31-32] |
 | model router | implicit | `AGENTS.md` TCD policy, `.codex/agents/*.toml` | Choose model/reasoning by risk | Task risk/TCD | Model/effort choice | Agent/session config | [AGENTS.md :: Total Cost of Development], [`.codex/agents/slice-implementer.toml`:1-20] |
 | skill router | partially_implemented | `AGENTS.md`, `.codex/skills/README.md` | Route work to workflow skill | Task class | Skill path | Agent behavior | [AGENTS.md :: Repo-local skill routing], [`.codex/skills/README.md`:64-128] |
-| context builder | implemented (dry-run helper) | `docs/DOCS_INDEX.md`, skill first-context sections, `app/builderops/epic_dispatch.py` | Select source docs and owner docs, then emit minimal worker packet | Issue source anchors, docs index, candidate issue facts | Runtime-neutral Codex/Claude context packet | Local JSON output; optional run-state evidence | [AGENTS.md :: Reading order], [`.codex/skills/issue-to-code/SKILL.md`:236-256], [app/builderops/epic_dispatch.py:1] |
+| context builder | implemented (dry-run helper) | `docs/DOCS_INDEX.md`, skill first-context sections, `app/builderops/epic_dispatch.py` | Select source docs and owner docs, then emit minimal worker packet | Issue source anchors, docs index, candidate issue facts | Codex worker packet with carrier-neutral evidence fields | Local JSON output; optional run-state evidence | [AGENTS.md :: Reading order], [`.codex/skills/issue-to-code/SKILL.md`:236-256], [app/builderops/epic_dispatch.py:1] |
 | worktree/branch allocator | partially_implemented | `scripts/agent_workspace_preflight.sh`, branch-truth gate | Detect worktree/branch drift; refuse shared root by default | Branch/worktree | Preflight pass/fail | Local script | [`.codex/skills/_shared/BRANCH_TRUTH_GATE.md`:9-77], [scripts/agent_workspace_preflight.sh:55-61] |
 | claim coordinator | implemented | dispatcher claim + `scripts/issue_pickup_claim.sh` | Claim issue and remove ready label | Ready issue | Lease plus label mutation | Dispatcher + `gh issue edit` | [`.codex/skills/issue-to-code/SKILL.md`:129-175], [scripts/issue_pickup_claim.sh:39-59] |
 | implementation agent | implemented | `issue-to-code`, `slice_implementer` adapter | Execute bounded issue | Ready issue, owner docs | Diff, validation, PR | Local files/PR | [`.codex/skills/issue-to-code/SKILL.md`:236-260], [`.codex/agents/slice-implementer.toml`:1-20] |
@@ -679,14 +914,15 @@ Read-only GitHub evidence used:
 | CI workflows | implemented | `.github/workflows/**` | Automated checks and projections | PR/push/schedule/manual | Check runs/artifacts/comments | GitHub Actions | `gh workflow list`; [`.github/workflows/ci-smoke.yaml`:4-13], [`.github/workflows/import-linter.yaml`:14-33] |
 | CI failure context collector | implemented (artifact-only) | `.github/workflows/pr-ci-failure-context.yml`, `scripts/collect_ci_failure_context.py` | Build a bounded context pack for failed PR-triggered runs from CI Smoke, Issue and PR Governance, import-linter, architecture-ci, settings-ci, harness-selfverify, Companion UI Browser Runtime, and App Image Build | Failed allow-listed workflow-run metadata and downloaded logs | JSON/Markdown context artifact; no rerun or repair | GitHub Actions artifact upload only | [PR #3222](https://github.com/RasmusTho/agentic-pkm-mvp/pull/3222), [`.github/workflows/pr-ci-failure-context.yml`:1-62], [scripts/collect_ci_failure_context.py:1-537] |
 | verification dispatch producer | implemented (artifact-only) | `.github/workflows/verification-dispatch-request.yml`, `scripts/build_verification_dispatch_request.py` | Emit one versioned, idempotent request after successful `CI Smoke` for the current PR head | Completed `CI Smoke` workflow run plus live PR snapshot carrying exactly one explicit `Governing-Issue`, exact closing identities, authenticated `Final-Review-Rounds`, then that issue's live snapshot; non-governing references remain supporting evidence | `verification_dispatch_request.v3` JSON/Markdown artifact | GitHub Actions artifact upload only; ambiguous or mismatched governing/closing authority emits no request; no agent, merge, issue, label, comment, or dispatcher mutation | [issue #3602](https://github.com/RasmusTho/agentic-pkm-mvp/issues/3602), [`.github/workflows/verification-dispatch-request.yml`], [scripts/build_verification_dispatch_request.py] |
+| post-merge closure request producer | implemented (artifact-only) | `.github/workflows/post-merge-closure-dispatch.yml`, `.github/workflows/post-merge-closure-reconcile.yml`, `scripts/build_closure_dispatch_request.py`, `scripts/reconcile_post_merge_closure.py` | Emit one bounded, idempotent closure request for a merged PR and recover missed merge events from a finite read-only window | Exact repository, PR number, merge SHA, existing post-merge classification link, and bounded recovery cursor/window | `closure_dispatch_request.v1` JSON/Markdown plus pending/continuation recovery artifact | GitHub Actions read permissions and artifact upload only; malformed, foreign, unmerged, or ambiguous evidence emits no terminal claim; no issue, label, project, comment, branch, agent, model, host, or consumer mutation | [issue #6113](https://github.com/RasmusTho/agentic-pkm-mvp/issues/6113), [#3604](https://github.com/RasmusTho/agentic-pkm-mvp/issues/3604), [`docs/AUTONOMOUS_PR_CLOSURE/DISPATCH_AND_RECONCILE_POST_MERGE_CLOSURE.md`] |
 | Demerzel verification consumer / merge executor | implemented in repo; installed-main acceptance pending | `app/dispatcher/verification_consumer.py`, `app/dispatcher/verification_api.py`, `app/dispatcher/verification_merge.py` | Consume authenticated current-head requests through BuilderOps API/PostgreSQL/outbox; separate uncredentialed review-only `verified` authority from host-fenced merge or safe no-merge | Current request, API task lease, exact issue sets/head, clean-review anchor/round count/repair budget, protected-base manifest, host credential generation, authenticated PR-workflow check suites | `builderops_merge_ready.v1`, task-bound outbox operation binding the fixed non-closing merge text, exact GitHub commit readback | Review child has no ambient GitHub mutation path; only the host executor may resolve the scoped credential and invoke an injected conditional/merge-queue transport; push/manual suites cannot mask failed PR checks, and missing API, fence, manifest, fixed merge text, transport, or readback fails closed | [issue #3603](https://github.com/RasmusTho/agentic-pkm-mvp/issues/3603), [`docs/BUILDEROPS_CONTROL_PLANE/DEMERZEL_REVIEW_MERGE_ORCHESTRATION.md`], [`app/dispatcher/verification_api.py`], [`app/dispatcher/verification_merge.py`] |
 | CI repair orchestrator | implicit | `pr-integration`, escalation docs | Repair CI when triggered | CI failure | Fix or block | Agent PR commits | [`.codex/skills/pr-integration/SKILL.md`:50-67] |
 | PR publisher | implemented | `publish-pr` skill | Branch, commit, push, PR | Local validated diff | PR | Git/GitHub | [`.codex/skills/publish-pr/SKILL.md`:29-37], [`.codex/skills/publish-pr/SKILL.md`:53-159] |
 | PR contract validator | implemented | `issue-pr-governance.yml` | Check PR body lane/issue/paths/BuilderOps routing | PR body/files | Failed or passed check | GitHub Action | [`.github/workflows/issue-pr-governance.yml`:79-218] |
 | review gate | partially_implemented | Local convergence review through `review_before_ci_gate.py`, final `/code-review` skill in `verification-and-closure`, optional Codex verdict resolver | Review high-risk mechanisms before expensive proof and independently review current PR head before merge | Local publishable diff plus convergence packet; current PR diff | Findings/pass | Local receipt, agent comments, or blocked-technical receipt | [scripts/review_before_ci_gate.py], [`.codex/skills/verification-and-closure/SKILL.md`:116-225], [app/dispatcher/poll_backoff.py:21] |
-| merge gate | implemented light path / partially_implemented full path | `verification-and-closure`, `scripts/await_pr_checks.sh`; full path also uses `scripts/prepare_verified_issue_set_merge.py`, `scripts/build_verified_issue_set_merge_phase.py`; live `main` protection plus workflow-enforced gates | Decide merge eligibility with tier-selected depth; fence mutable PR-body closure authority only on the full path | Light: current-SHA CI + exact single-issue ACs. Full: CI/review/exact closing-issue ACs plus governing issue-set contract | Light: governed explicit merge + native closure readback. Full: exact-head explicit merge or block with trusted authority and durable prepared/merged/reconciled/restored phase receipts plus exact closure attribution | REST merge plus explicit issue mutations against the authorized target; GitHub auto-merge remains disabled | [`.codex/skills/verification-and-closure/SKILL.md`], [`app/dispatcher/verified_merge.py`], [`app/dispatcher/verification_consumer.py`], live `main` protection readback dated 2026-08-11 |
+| merge gate | implemented light path / partially_implemented full path | `verification-and-closure`, `scripts/await_pr_checks.sh`; full path also uses `scripts/prepare_verified_issue_set_merge.py`, `scripts/await_verified_merge_projection_convergence.py`, `scripts/build_verified_issue_set_merge_phase.py`; live `main` protection plus workflow-enforced gates | Decide merge eligibility with tier-selected depth; fence mutable PR-body closure authority only on the full path | Light: current-SHA CI + exact single-issue ACs. Full: CI/review/exact closing-issue ACs plus governing issue-set contract, post-edit `pr-contract`, authenticated empty-read quorum, a fresh final empty read, and one trusted durable convergence comment | Light: governed explicit merge + native closure readback. Full: exact-head explicit merge or block with one reusable trusted authority, durable convergence proof, prepared/merged/reconciled/restored phase receipts, and exact closure attribution | REST merge plus explicit issue mutations against the authorized target; the convergence helper performs only its one content-addressed receipt-comment write and GitHub auto-merge remains disabled | [`.codex/skills/verification-and-closure/SKILL.md`], [`app/dispatcher/verified_merge.py`], [`app/dispatcher/verification_consumer.py`], live `main` protection readback dated 2026-08-11 |
 | issue closure worker | partially_implemented | `verification-and-closure` | Close issues and set Done | Merged PR | Closed issue, labels removed, receipts | GitHub | [`.codex/skills/verification-and-closure/SKILL.md`:194-208] |
-| post-merge docs/spec classifier | partially_implemented | `post-merge-owner-doc` skill, classifier and watchdog workflows | Decide owner-doc update/follow-up/no-change | Merged PR diff plus canonical body authority or one unique trusted same-head merge-authority receipt during neutralization | Docs PR, follow-up issue, or PR-specific receipt on every closed child and distinct open governing parent; issue-free receipt on PR | Agent/GitHub Action nudge | [`.codex/skills/post-merge-owner-doc/SKILL.md`], [`.github/workflows/post-merge-docs-classifier.yml`], [`.github/workflows/post-merge-owner-doc-watchdog.yml`] |
+| post-merge docs/spec classifier | partially_implemented | `post-merge-owner-doc` skill, classifier and watchdog workflows | Decide owner-doc update/follow-up/already-updated/no-change | Merged PR diff plus canonical body authority or one unique trusted same-head merge-authority receipt during neutralization | Docs PR, follow-up issue, or PR-specific receipt on every closed child and distinct open governing parent; issue-free receipt on PR | Agent/GitHub Action nudge | [`.codex/skills/post-merge-owner-doc/SKILL.md`], [`.github/workflows/post-merge-docs-classifier.yml`], [`.github/workflows/post-merge-owner-doc-watchdog.yml`] |
 | autonomous closure gate | implicit | `verification-and-closure` prerequisites | Ensure closure is safe | ACs, CI, review, owner-doc receipt | Delivery receipt | Agent | [`.codex/skills/verification-and-closure/SKILL.md`:103-115], [`.codex/skills/verification-and-closure/SKILL.md`:194-208] |
 | release/deployment gate | current main-tracking operations; target stable promotion partially_implemented/deferred | Current `docs/RELEASE_CHANNELS/README.md`, deployment/operations runbooks; target promotion skills and `stable` protection | Apply the current authorized candidate to production and verify it; retain gated `stable` as target only | Current: authorized `main` candidate plus current channel/operator contract. Target: test receipt, promotion plan, and required operator acknowledgement | Current deploy/live identity/health/acceptance or rollback verification receipt. Target only: governed `stable` update/verify/rollback | Current deployment/operator path; target promotion skills may not mutate current production by claiming `stable` is active | `docs/RELEASE_CHANNELS/README.md :: Promotion model`, [`.codex/skills/promote-test-to-prod/SKILL.md`:1-20] |
 | Mimer/product-lane workflow | implemented | Product docs, `mimer-*` skills | Runtime client operations separate from Builder workflow | Vault/user requests | Governed Mimer actions | Product authority paths | [`.codex/skills/README.md`:220-250] |
@@ -724,7 +960,7 @@ Observed code-to-doc feedback:
 
 - PR template requires owner-doc writeback resolution [`.github/pull_request_template.md`:34-39].
 - Verification checks owner-doc writeback and roadmap cleanup before closure [`.codex/skills/verification-and-closure/SKILL.md`:46-77].
-- Post-merge owner-doc skill chooses exactly: docs PR, follow-up issue, or no-change receipt [`.codex/skills/post-merge-owner-doc/SKILL.md`:44-68].
+- Post-merge owner-doc skill chooses: docs PR, follow-up issue, already-updated receipt, or no-change receipt [`.codex/skills/post-merge-owner-doc/SKILL.md`:44-68].
 
 Observed contradiction handling:
 
@@ -780,7 +1016,7 @@ flowchart TD
 | machine review (full path only) | Full-path PR reaches review gate | Agent/subagent | PR diff | verification-and-closure | code-review via verification | local subagent | findings/pass | comments | review gate | blocking finding? | review repair | stop after repeated failure | blocked-technical/capability triage | [`.codex/skills/verification-and-closure/SKILL.md`:116-163] |
 | merge gate | Verification complete | Agent | PR + issue + CI; full path also consumes v2 closer context | verification-and-closure | verification-and-closure | `await_pr_checks.sh`; full path adds verified merge preparer/phase writer and REST/GraphQL attribution | light plain merge/readback or full exact-head merge/block with trusted phase ledger | GitHub | tier-selected CI/AC/review/closure gate | eligible? full-path race/crash? | repair or idempotent full-path recovery | no merge before the selected path's prerequisites | non-waivable selected path | [`.codex/skills/verification-and-closure/SKILL.md`], [`app/dispatcher/verified_merge.py`] |
 | issue closure | After merge | Agent + automation | merged PR | Issue/PR truth; optional projection matrix | verification-and-closure | gh; optional Project ops | closed issue; optional Done projection | GitHub | readback | partial? | closure loop | follow-up issue | closure ambiguity | [`.codex/skills/verification-and-closure/SKILL.md`:194-208] |
-| post-merge docs/spec feedback | After merge | Agent + watchdog | merged diff + authenticated issue targets | post-merge-owner-doc | post-merge-owner-doc | watchdog workflow | docs PR/follow-up/no-change plus PR-specific receipts | closed children + distinct open governing parent, or PR for issue-free lane | receipt exists for this PR on every target | owner doc changed? | docs loop | nudge | wording judgment | [`.codex/skills/post-merge-owner-doc/SKILL.md`], [`.github/workflows/post-merge-owner-doc-watchdog.yml`] |
+| post-merge docs/spec feedback | After merge | Agent + watchdog | merged diff + authenticated issue targets | post-merge-owner-doc | post-merge-owner-doc | watchdog workflow | docs PR/follow-up/already-updated/no-change plus PR-specific receipts | closed children + distinct open governing parent, or PR for issue-free lane | receipt exists for this PR on every target | owner doc changed? | docs loop | nudge | wording judgment | [`.codex/skills/post-merge-owner-doc/SKILL.md`], [`.github/workflows/post-merge-owner-doc-watchdog.yml`] |
 | release/deployment | Accepted candidate under the current channel contract | Agent + operator | authorized `main` candidate today; target test receipt/plan only after gated-`stable` activation | current release-channel owner docs; target promotion skills are subordinate | current deployment/operations instructions; target `promote-*` only in target mode | deployed identity/health/acceptance receipt or verified rollback; target promotion receipt only after activation | current operator/deployment authority; target PR to `stable` is not today's prod path | live identity + health/smoke + required feature/owner acceptance | current or target channel model? reversible? protected effect? | verify/rollback/operate loop | rollback/block/Human Exception only for canonical authority category | `docs/RELEASE_CHANNELS/README.md :: Promotion model`, target [`.codex/skills/promote-test-to-prod/SKILL.md`] |
 | Mimer/product-lane work | Runtime client task | App agent/human | vault/runtime request | Mimer contracts | `mimer-*` | product APIs/files | governed runtime action | Product authority | Mimer receipts | user/runtime authority | Product loops | human gate | durable knowledge mutation | [`.codex/skills/README.md`:220-250] |
 | BuilderOps/governance work | Workflow/governance change | Agent | learning/worklog/docs | BuilderOps docs | capture-learning, learning-retrospective | BuilderOps CLI/API | records, proposals, PRs | BuilderOps + PR | receipt/projection | promote? | learning loop | fallback log | authority crossing | [docs/builderops/BUILDEROPS_VAULT_BOUNDARY.md:40-81] |
@@ -816,6 +1052,8 @@ Mechanism classification:
 | failed work returns to queue | partially implemented | Dispatcher release/block; GitHub labels for blocked; no automated failed-work requeue from CI | [docs/AGENT_ISSUE_DISPATCHER.md:142-150], [`.codex/skills/issue-to-code/SKILL.md`:176-195] |
 | human exception removed from normal queue | deterministic in labels | `agent:needs-human` normally Backlog and not ready | [`.codex/skills/_shared/LABEL_TAXONOMY.md`:18-27] |
 | epic context-budget observation | deterministic + advisory | At slice boundaries, a versioned run-state receipt records explicit context measurement or `unknown`, checkpoint/digest data, cost inputs, and independent lifecycle/execution/model-tier recommendations. It performs no dispatch, spawn, acceptance, CI, review, merge, or closure mutation. | [`app/builderops/epic_run_context_budget.py`], [`tests/builderops/test_epic_run_context_budget.py`], [docs/AGENT_ISSUE_DISPATCHER.md :: Epic-runner context-budget observation] |
+| manual shadow rehydration probe | deterministic + manual + advisory | One fresh agent receives a strictly raw-byte/source-object-bound packet and explicit live-read instructions, then returns one provenance-bearing observation. Every consumer, including standalone receipt deserialization, reconstructs and cross-binds the retained source/pack/observation/comparison chain; every CLI output is create-only and rejects existing, aliased, direct, or transitive evidence targets. A pure comparison records match/mismatch/unknown and external refresh evidence; sparse live external fields never inherit checkpoint values. No score, threshold, launch, dispatch, lease, CI, review, acceptance, merge, or closure effect is available. | [`app/builderops/epic_rehydration_probe.py`], [`tests/builderops/test_epic_rehydration_probe.py`], [docs/AGENT_ISSUE_DISPATCHER.md :: Manual shadow rehydration probe] |
+| manual read-only coordinator-role experiment | manual + pure evidence replay | An explicit operator decision/quiescence/acknowledgment/activation precedes same-successor live terminal continuation. The pure verifier cannot perform those actions. The observed #6236 result is NONCONFORMING for narrative metadata copying; an explicit result preserves that violation and strict refusal, never qualifying the frozen producer protocol or transferring writer/lifecycle authority. | [`app/builderops/manual_coordinator_rotation.py`], [`tests/builderops/test_manual_coordinator_rotation.py`], [docs/AGENT_ISSUE_DISPATCHER.md :: Manual shadow rehydration probe] |
 
 The context-budget evaluator is measurement infrastructure, not a routing authority. Its
 `checkpoint_rotate` and `thin_worker` values are recommendations on separate axes: delegating a
@@ -836,15 +1074,257 @@ coordinator nor starts workers or parallel execution. Dispatcher lease state, li
 truth, exact branch/SHA, CI, and review state must still be refreshed and acted on through their
 existing owning workflows.
 
+The manual rehydration probe is a read-only consumer of one accepted evaluator receipt. Its packet
+is evidence, not a coordinator context or dispatch plan: a fresh agent must re-read live Issue/PR/CI,
+repository, and dispatcher surfaces, preserve stale-source refresh needs, and return only the strict
+observation schema. Receipt digests bind exact retained JSON bytes (after strict parse equality), and
+external refresh compares one normalized marker projection on both source and live sides. The resulting
+comparison and probe receipt are rebuildable evidence; they cannot
+start another agent or alter any delivery authority. Current readiness is therefore operationally
+limited to a manually launched single probe with durable source, packet, response, and comparison
+artifacts; it does not demonstrate automatic coordinator rotation or production adoption.
+
+The explicit v2 manual probe adds a packet-carried closed response contract and retains v1 without
+reinterpretation. Checkpoint decision delta, gate invariants and evaluator recommendations are
+separate typed fields; live slice next action is independently observed and explicitly
+`not_comparable` to the recommendation. Issue/PR/CI, repository and dispatcher custody is raw-byte
+bound, with separate external-state dimension results and refresh needs. Missing observations stay
+unknown. Only a separately retained independent auditor attestation with fact evidence can establish
+fabrication for comparison; drift and agent self-report cannot. Standalone comparison/receipt
+consumers rederive semantics as well as verifying the complete retained evidence chain.
+Source repository custody and independent repository reads both require the exact `origin` /
+`refs/heads/main` identity and strict head SHA; a self-consistent foreign source is refused.
+The shared field-aware provenance boundary admits exact retained local live-read envelopes only,
+with target/time/domain checks and canonical-path plus inode exclusion of packet/source custody.
+Checkpoint pointers are confined to checkpoint fields, full v2 observations require packet context,
+and audit facts must agree with their own retained evidence. Reconstruction errors/unknowns stay
+visible alongside independent live facts; custody is not authenticated fetch or upstream truth.
+The original response's exact raw packet binding constrains file-aware replay and byte telemetry;
+equivalent JSON in a differently serialized file is not interchangeable. Probe live reads occur
+after successful admission; independent audit reads have their separate source-to-fact interval.
+Optional-audit joins also require the same exact raw response binding as file-aware comparison,
+telemetry and receipt evidence; equal parsed response objects do not establish that identity.
+Receipt CLI ingestion also binds all three explicit packet/response/comparison file inputs to
+their retained refs unconditionally, including the no-audit path.
+
+Its manual telemetry helper measures exact packet/response bytes, a named UTC wall-clock interval,
+and recorder-attested complete-scope native events. Successful starts, packet/response handoffs,
+admission retries and implementation/review/CI repairs have distinct definitions. Every measurement
+names availability, source, unit and scope; bytes do not estimate tokens, wall time does not estimate
+effort, and absent authoritative carrier tokens/cost or attested human minutes remain unknown.
+Admitted invocation configuration is not engine introspection. The retained
+`shadow_rehydration_3798_field_contract.v2` experiment supports only the bounded manual measurement
+path: no overall score, readiness threshold, automatic rotation, compression, policy, takeover,
+worker launch, or Product/runtime memory change follows from its results. Field, telemetry and
+manual artifact details remain in `docs/AGENT_ISSUE_DISPATCHER.md :: Manual shadow rehydration probe`.
+
+The retained `shadow_rehydration_3798_live_access.v2` repeat now qualifies the observer's own
+successful GitHub Issue/PR/complete review-thread, direct `origin` / `refs/heads/main`, and
+dispatcher reads through the unchanged manual v2 consumers. The packet carries exact semantic
+provenance and sanctioned read-only invocation instructions; parent/source access is not borrowed
+as observer proof. A first response with invalid agent-reporting provenance remains refused and
+immutable; a separately admitted fresh retry supplies the qualifying receipt. Its comparable
+fields matched and required no refresh at capture, while fabrication remained unknown and the live
+next action remained not comparable. Historical CI-rollup classification is not a current merge
+gate. Exact byte, wall-clock, event and limitation evidence remains in the manual owner passage
+and retained artifacts, with failed-attempt, between-attempt and delivery counts kept separate.
+This empirical qualification adds no rotation, dispatch, takeover, launch or Product-memory authority.
+
+The later #6236 manual role experiment actually exercised one distinct operator decision,
+incumbent experimental-role quiescence, acknowledgment, activation and same-successor post-activation
+live terminal plan for closed #6195 / merged #6200. The operator was `/root`; the outer delivery
+writer, lease and worktree remained unchanged. Fresh repository drift outranked the checkpoint and
+the successor recommended no external change. This is an observed read-only role boundary, not
+runtime-enforced exclusion or whole-session/active-epic replacement.
+
+Its result is explicitly NONCONFORMING because admission/response engine-source explanation text
+differs. Both original strings and the unknown engine value remain unchanged; the frozen strict
+path still refuses. The opt-in result consumer retains that refusal and historical verifier bytes
+while enforcing all hard identity, custody, phase, live-fidelity and no-effect predicates. It is
+not an automatic fallback or a successful frozen capture. Exact byte/time/event scopes and the
+three in-interval repairs, extra invalid metadata transfer and later reporting repair remain in
+`evidence/manual_coordinator_rotation_6195_retry1_v1/README.md`. No universal score, automatic
+adoption, worker start, writer takeover, dispatch change, process fence or Product-memory claim
+follows from this observed experiment.
+
+Issue #6244 subsequently delivered exact admission-metadata transport on the existing manual
+seam: the finite `manual_coordinator_rotation metadata` producer copies the retained admitted v2
+invocation object, and its optional original-response preflight preserves strict equality rather
+than repairing explanation text. The new `manual_coordinator_rotation_6195_conformant.v1` actual
+experiment passed unchanged v2 consumers and separate-process strict build/verify. A distinct
+operator decision/quiescence/acknowledgment/activation chain led the same packet-only successor to
+fresh live terminal reconciliation and a no-change recommendation, with no Project proposals
+executed. Its 685-second recorder interval and exact byte/event/unknown scopes are retained in
+`evidence/manual_coordinator_rotation_6195_conformant_v1/README.md`; the earlier NONCONFORMING
+originals and refusal remain intact. This is evidence for one manual read-only role boundary, not
+active-epic or whole-session replacement, writer/lease takeover, runtime fencing, changed dispatch,
+worker starts, automatic rotation/compression/adoption or Product-memory authority.
+
 ### Run-state authority
 
 Persisted and dry-run epic run-state is evidence only. It cannot authorize parent closure, GitHub
 mutation, dispatcher lifecycle changes, CI, review, merge, or worker execution. Fast-lane Verify
-evidence must exercise the production dispatch-plan and dispatch-sessions paths with persisted
-state, proving that they emit no GitHub mutations or coordinator claims and that a worker cannot
-self-attest terminal delivery. Persisted run-state, including reusable constraints, is excluded
-from worker context entirely; the production session validator also rejects an injected run-state
-key before launch. Those actions remain with their live owning workflows.
+evidence must exercise the production dispatch-plan and fail-closed dispatch-sessions paths with
+persisted state, proving that they emit no GitHub mutations, coordinator claims, or child entry.
+Persisted run-state, including reusable constraints, is excluded from worker context entirely; the
+future production session validator also rejects an injected run-state key before launch. Those
+actions remain with their live owning workflows.
+
+### Execution Routing target contract
+
+**Status: target architecture with the Phase 1 shadow seam and a bounded Phase 2 canary enabling slice shipped.** Execution Routing is the Builder System policy that selects an
+adequate execution capability for one already-authorized unit of work. It is a policy/decision seam
+inside the existing Builder control plane, not another orchestrator, lifecycle authority, task
+store, or verification authority. The shipped seam is intentionally evidence-only; the current
+TCD policy, agent adapters, and general-delivery launcher defaults remain operative.
+
+The canonical policy owner is this Builder System process architecture. A future versioned,
+provider-neutral execution-routing contract and pure resolver should be implemented adjacent to the
+Deterministic Delivery Orchestration plan/compiler contracts. Consumers may expose or persist the
+decision, but must not independently redefine it:
+
+| Surface | Target responsibility | Explicit non-responsibility |
+|---|---|---|
+| TCD policy | Define proportional cost, risk, and evidence principles | Model inventory, capacity detection, or per-run lifecycle |
+| Execution Routing resolver | Validate inputs and authorize work class, capability tier, fallback, or escalation | Issue/PR authority, worker execution, or verification waiver |
+| Dispatcher/control plane | Preserve task, claim, lease, limit, retry, and legal-transition state; execute an authorized route | Choosing policy independently |
+| Model-access substrate and launcher | Resolve an authorized capability tier to configured provider/model/reasoning and invoke it | Work classification or commercial allocation policy |
+| BuilderOps | Persist observations, attempts, outcomes, and receipts | Route authorization or GitHub lifecycle truth |
+| Epic run-state | Index compact routing evidence for resume and reconciliation | Mutation or worker-start authority |
+| Skills | Gather required inputs and call the owner contract at the governed workflow seam | Hard-coded model or allocation ladders |
+| Verification and closure | Enforce the Issue contract, current-head evidence, CI, review, merge, and writeback gates | Trusting a capability choice as acceptance evidence |
+
+Execution Routing must keep these dimensions separate:
+
+- **work class**: `deterministic`, `bounded_fast`, `general_delivery`, `complex_delivery`, or
+  `frontier_high_risk`;
+- **capability tier**: `spark`, `luna`, `terra`, or `sol` (stable policy names, not provider/model
+  identifiers);
+- **allocation observation**: scoped, timestamped `bonus_available`, `economically_unavailable`, or
+  `unknown`; and
+- **transition kind**: `initial`, `fallback`, or `escalation`.
+
+The pure resolver's minimum input is the immutable task/Issue authority reference, work class,
+risk, ambiguity, protected-surface flags, prior attempt summaries, allocation observations,
+requested verification profile, and policy version. Its output is one immutable route decision:
+selected capability tier and reasoning class; decision kind and reason code; preserved authority,
+context-pack, attempt-lineage, and verification-profile references; applicable budget/retry limits;
+and an explicit stop or escalation condition. Provider/model IDs and credentials are resolved only
+by configured execution adapters after policy authorization.
+
+A cheap coordinator may propose classification, context selection, decomposition, capability, and
+next action. The proposal must be schema-valid, bounded to the current Issue/run, and contain no
+effect authority. Deterministic policy validates eligibility, leases, caps, protected surfaces,
+legal transitions, attempt lineage, and verification invariants before accepting any proposal. A
+coordinator restart reuses the durable run identity and compact evidence; it does not copy an epic
+or prior-agent transcript into the worker.
+
+Spark is opportunistic capacity, never a dependency. `bounded_fast` may select Spark only from an
+existing supported, explicit, fresh `bonus_available` observation. `economically_unavailable` and
+`unknown` both fall back safely to Luna in the same workflow, with the same authority, bounded
+context pack, constraints, attempt lineage, and verification profile. No quota oracle is implied.
+Fallback means an adequate alternative capability for the same work class; escalation means the
+current capability proved inadequate or risk/ambiguity increased. These are distinct, receipted
+state transitions. The normal `general_delivery` intent binds to Luna/xhigh; `strong_reasoning` and
+`verification` bind to Sol 6.1/max through the stable `sol` capability key, including the highest
+task difficulty. Astra is an explicit model override only under
+`docs/development/TOTAL_COST_OF_DEVELOPMENT.md :: Capability selection`; Terra and older Sol models
+remain explicit compatibility/fallback choices, never capacity-exhaustion defaults.
+
+The worker context must be hash-bound and carry only authority, bounded goal, relevant sources and
+tests, constraints, prior-attempt result, verification targets, and stop/escalation conditions. A
+route decision references that stable context-pack hash; changing route metadata stays in the
+invocation/attempt/result/receipt chain so fallback creates a new attempt identity without changing
+the context pack. Product Context Bundles are not the Builder worker-packet substrate.
+
+Capability selection cannot reduce or replace acceptance evidence. Test requirements, independent
+review, exact-head CI, branch protection, merge authorization, Human Exception classification,
+owner-doc/writeback, and live closure readback derive from the governing task and verification
+profile before routing and remain invariant across every fallback or escalation. A route decision
+grants no repository or external effect by itself.
+
+The economic measure is expected Total Cost of Development per accepted delivery. Attempt receipts
+should minimally record work class, coordinator capability, requested and actual capability,
+provider/model/reasoning observation, allocation class, fallback/escalation reason, attempt count,
+latency, verification/review/CI outcome, rework, human steering, and post-merge repair. Utilization
+of one model and cheapest invocation cost are not success metrics. The current TCD intent policy makes
+Luna the normal delivery model and Sol 6.1 the strong-reasoning/verification default, with Astra
+reserved for an evidenced TCD escalation. Future rebinding still requires accepted-delivery evidence; routing
+does not change the capability keys or verification contract.
+
+### Execution Routing shipped Phase 1 seam
+
+Phase 1 ships the provider-neutral `builderops.execution-route-*.v1`, allocation-observation,
+configured-target, and attempt-observation contracts in `app/builderops/execution_routing.py`. The
+pure resolver accepts only low-risk, low-ambiguity, unprotected `bounded_fast` work. A fresh,
+explicit `bonus_available` Spark observation selects the Spark capability; missing, unknown, stale,
+or economically unavailable evidence selects Luna with a typed capacity-fallback reason and never
+blocks the delivery. The resolver contains no provider/model inventory.
+
+`docs/settings/models/providers.yaml :: runtime_channels.builder_execution` late-binds the stable
+Spark/Luna/Terra/Sol capability names to provider, model, and reasoning configuration. The existing
+`epic_dispatch` issue-worker path can opt one candidate into `mode: shadow`: its dispatch decision
+then carries the route request/decision, configured proposed target, incumbent comparison, and a
+truthful `not_invoked` attempt observation. That evidence stays outside the worker context pack and
+may be indexed by evidence-only epic run-state. The incumbent launch still runs, and the launcher
+now resolves that incumbent tier through the same declared configuration rather than a hard-coded
+model table.
+
+The authenticated #5551 repository adapter permits a frozen shadow-routed plan to reach
+`dispatch-sessions` only when its canonical plan hash is observed and preserved outside the plan
+JSON and supplied as `--expected-plan-hash`. Dispatch then
+checks that independent freeze root before replaying request -> pure route decision -> configured
+target -> canonical shadow attempt against the frozen Issue, incumbent runtime, context, authority,
+and verification hashes. Missing or changed freeze evidence refuses the routed launch; a consumer
+must never recompute the expected value from the persisted plan at dispatch time. Non-routed
+general delivery keeps its compatibility path through the same adapter; this does not add a
+shadow/canary invocation, independent outcome readback, or live acceptance claim.
+
+Fallback/canary attempt contracts preserve the exact context-pack, authority, and verification
+hashes while deriving a new attempt identity and binding the triggering attempt. A Spark capacity
+failure may therefore produce one typed Luna fallback without being misreported as a capability
+escalation. Phase 1 adds no automatic Luna/Terra/Sol escalation, coordinator proposal authority,
+general-delivery policy change, quota polling, worker-start authority, or verification/merge/closure
+change.
+
+### Execution Routing partial Phase 2 canary enabling seam
+
+Phase 2 admits only an explicitly opted-in single-candidate canary through the same existing
+`epic_dispatch` and configured-provider seams. Admission replay rejects every non-`bounded_fast`,
+non-low-risk, ambiguous, protected, missing-opt-in, or out-of-sample candidate before launch. A
+fresh `bonus_available` observation can select Spark; missing, unknown, stale, or unavailable
+allocation selects Luna without blocking delivery. If a selected Spark attempt reports allocation
+unavailable, its only permitted continuation is one typed Luna fallback for that identical bounded
+work unit; it preserves the exact context-pack, authority, verification-profile, and route-lineage
+hashes. No retry loop, quota oracle, second orchestrator, or model-specific workflow is introduced.
+
+The canary dispatch result carries redaction-safe, non-authoritative
+`builder_execution_routing_canary.v1` launch/session evidence. It records candidate identity,
+requested and actual capability, route lineage, semantic hashes, bounded attempt outcomes, and
+`accepted_delivery_verification: not_run`; that value is explicitly not acceptance evidence. The
+existing `BuilderOpsReceipt` store now records the pre-launch attempt intent and terminal outcome
+as append-only children, refuses a relaunch after an indeterminate restart, and accepts a later
+current-head verifier result only through the verification-and-closure boundary. Verified or
+delivered results become one idempotent `passed` observation; absent, stale, mismatched, or
+non-success verification becomes typed `not_accepted` evidence. The full verifier receipt is
+hashed into the observation and is never copied into BuilderOps. The canary does not alter the
+general-delivery default, configured capability ladder, independent review, exact-head CI,
+owner-doc, merge, or closure gates. Any sample widening, active-policy change, or default
+promotion remains separately governed work.
+
+The accepted-delivery observation is valid only when the originating repository is carried through
+the canary candidate, durable intent/outcome, and an explicitly canary-bound verification request,
+with the exact PR/head and runtime identity. The owner-controlled request-builder/CLI handoff binds
+that request; the GitHub Actions artifact workflow intentionally emits only an ordinary verifier
+request and never invents canary identity from CI metadata. After restart, the runtime resolves the
+bound identity back to the existing durable BuilderOps intent/outcome chain rather than requiring a
+second mutable receipt copy. The consumer validates the canonical primary-to-fallback attempt order
+and the final attempt outcome, and the runtime terminalizes and reads back the verification cycle
+before recording the observation. Cross-repository, non-canonical, non-delivery-eligible, or
+pre-terminalization evidence remains non-accepted or fails closed; this evidence-only repair adds
+no lifecycle, merge, closure, or Product/Runtime authority. The canary request/run identity uses one
+shared derivation across the API and SQLite dispatcher consumers, so a bound request cannot be
+accepted under a different durable run id.
 
 ```mermaid
 flowchart TD
@@ -1073,7 +1553,7 @@ Human Exception merely because a retry budget is exhausted. The only route to
 | Is review finding blocking? | review gate rules | no | yes | no | findings | fix/block | unresolved finding merged | [`.codex/skills/verification-and-closure/SKILL.md`:131-163] |
 | CURRENT: PR eligible for unattended governed explicit merge? | `verification-and-closure` exact-head prerequisites; GitHub auto-merge is disabled and is not the mechanism | partial | yes | only when the canonical authority classifier requires it | CI/review/ACs and current head | explicit merge/block | a skill gate is bypassed or current-head evidence is stale | [`.codex/skills/verification-and-closure/SKILL.md`:103-115], live `main` protection and `allow_auto_merge=false` readback dated 2026-08-11 |
 | Can issue be closed? | verification/closure | partial | yes | if partial/ambiguous | merge/ACs | close/follow-up | false done | [`.codex/skills/verification-and-closure/SKILL.md`:209-217] |
-| Owner doc/spec update needed? | PR template + post-merge skill | partial | yes | if wording judgment | diff | docs PR/follow-up/no-change | drift | [`.github/pull_request_template.md`:34-39], [`.codex/skills/post-merge-owner-doc/SKILL.md`:76-85] |
+| Owner doc/spec update needed? | PR template + post-merge skill | partial | yes | if wording judgment | diff | docs PR/follow-up/already-updated/no-change | drift | [`.github/pull_request_template.md`:34-39], [`.codex/skills/post-merge-owner-doc/SKILL.md`:76-85] |
 | CURRENT main-tracking deployment needs operator authority? | current release-channel owner doc and deployment/operator runbooks | yes | yes | as reserved by the current channel contract | authorized `main` candidate and deployment plan | deploy/stop | production mutation outside current operator authority | [`docs/RELEASE_CHANNELS/README.md :: Promotion model`] |
 | TARGET/DEFERRED gated-`stable` promotion needs operator authority? | target `promote-*` skills, executable for production only after owner-doc activation | yes | yes | yes where the target contract reserves it | target test receipt and promotion plan | target execute/stop | dormant `stable` mutated as though it were current production | [`.codex/skills/promote-test-to-prod/SKILL.md`:109-113] |
 | Learning signal promotion? | capture-learning/retro | partial | yes | default retro review | divergence | record/proposal/issue | learning lost or product memory contamination | [`.codex/skills/capture-learning/SKILL.md`:19-90], [docs/architecture/SBS_OPERATING_MODEL.md:235-261] |
@@ -1161,7 +1641,10 @@ names an explicit authority category; evidence is a blocker receipt or follow-up
 
 Closure loop: triggered after merge/verification; actor is verification-and-closure; authoritative
 state is Issue/PR/dispatcher, with Project optional. A crash in the open neutralized window resumes
-only from exact receipt/body/budget truth plus a continuous `prepared` phase; a crash after merge
+only from exact receipt/body/budget truth, authenticated projection convergence, and a continuous
+`prepared` phase. A restored canonical PR with exactly one trusted same-head authority and zero
+phase receipts reuses that immutable authority and resumes at convergence; it never posts a duplicate.
+A crash after merge
 resumes from the same trusted authority plus the continuous durable phase ledger. It returns to done
 only after the restored phase, exact live authorized closure attribution with no unauthorized
 closure, labels removed, owner-doc receipt, and dispatcher complete/release when applicable.
@@ -1174,22 +1657,61 @@ The neutralized-body `pr-contract` window is receipt-authenticated: `Refs` plus
 `Verified-Closing-Issues` pass only when one trusted, non-conflicting exact-head authority receipt
 matches the live body digest and its exact governing, closing, and cumulative supporting sets. The
 verification-dispatch producer reads at most `closingIssuesReferences(first: 11)` in one GraphQL call
-and fails before pagination when the ten-closing-issue contract is exceeded.
+and fails before pagination when the ten-closing-issue contract is exceeded. After the authenticated
+body edit, `verified-merge-closing-projection-convergence.v1` requires a newly created successful
+same-head `pr-contract`, two complete empty same-identity GraphQL observations separated by bounded
+backoff, and one fresh final empty read before `prepared`. The helper posts exactly one trusted,
+content-addressed convergence comment containing the quorum and final observation; retries reuse
+that same receipt after crash, and current-schema phase recovery plus the owner-doc watchdog locate,
+authenticate, and recompute it instead of trusting a phase-carried digest. Any regression, stale edit/check,
+head/body/title/default-branch drift, incomplete pagination, API/rate-limit ambiguity, or timeout
+fails closed. Failure restores only the authority-authenticated canonical body with no phase, merge, Issue, dispatcher, or lifecycle effect;
+it also performs no post-merge effect. Repeated reads do not replace the unchanged
+post-merge event enumeration and exact closure-attribution reconciliation.
+
+Prepared construction consumes the exact `final_projection_observation` embedded in that
+authenticated convergence receipt. The production CLI and builder reject a later empty observation
+with otherwise identical identity before emitting a phase receipt or output file. This producer
+binding preserves the independent resolver's exact digest requirement and does not authorize
+recovery of rejected phase history; the separate recovery boundary below still applies.
+
+After a repaired head, preserve earlier authority, convergence, and phase comments and the repair
+accounting. The shared convergence classifier authenticates each prior candidate against its own
+unique trusted same-repository/PR authority and complete frozen convergence proof before treating
+it as audit history. Historical head SHAs must be valid, and prepared phases must reconstruct
+exactly from their own authenticated convergence; earlier candidates cannot carry another merged
+chain for the same PR. A claimed different head or run is insufficient: missing, malformed, forged,
+duplicate, or conflicting historical proof refuses the gate. Only the current authority's exact
+body-edit/check receipt can satisfy convergence and phase recovery; the watchdog selects only its
+continuous chain reaching a complete, valid, exact merged identity in every live-body mode.
+Authenticate retained same-authority body-edit phases and their continuity before excluding them
+from current selection. Provenance-qualified legacy terminal-LF authority remains eligible through
+its own convergence and final observation; the no-history compatibility path stays unchanged.
+Earlier proof cannot grant current merge or closure authority, and no recovery step deletes or
+rewrites the audit trail.
+
+When a current-schema `prepared` marker is rejected by the independent resolver before any merge
+request is accepted, apply the [Rejected Prepared-History Recovery Contract](REJECTED_PREPARED_HISTORY_RECOVERY_CONTRACT.md).
+The v1 route is `supersede_and_restart`: freeze the old attempt, verify the producer-prevention fix,
+create a fresh attempt from current `main`, and supersede the old PR only after fresh authority and
+current-head gates exist. In-place resume, phase quarantine, Issue closure, or receipt rewriting is
+not authorized by the existing contract.
 
 Same-head deployed-v1 recovery preserves historical attempts and repair budget only when the fresh
 v2 artifact retains the exact legacy supporting set and its authenticated closing set stays within
 the governing issue plus that set. A changed or unknowable legacy issue authority remains inert.
 
 Post-merge docs/spec loop: triggered after merged PR; actor is post-merge skill plus watchdog nudge;
-outputs a docs PR, follow-up issue, or no-change result, then records the same PR-specific result on
+outputs a docs PR, follow-up issue, already-updated result, or no-change result, then records the same PR-specific result on
 every closed child and any distinct open governing parent. Only an OWNER, MEMBER, or COLLABORATOR
 receipt suppresses the watchdog nudge; issue-free lanes use the PR thread. The
 classifier and watchdog trust the same unique collaborator-authored same-head authority receipt during
 the temporary neutralized-body window. The watchdog requires the receipt's governing, closing, and
 live supporting sets to exactly match the canonically parsed live original or neutralized body. After
 an authenticated merge, mutable-body drift may instead recover the same durable authority only when
-the exact merged identity and a non-conflicting continuous prepared-through-merged phase chain bind
-that receipt. A present but invalid trusted receipt fails target selection closed; it never falls back
+the exact merged identity, one authenticated durable convergence receipt, and a non-conflicting
+continuous prepared-through-merged phase chain bind that receipt. A present but invalid trusted
+receipt fails target selection closed; it never falls back
 to the mutable body or `closingIssuesReferences`. Forged, stale, conflicting, generic, different-PR,
 or unphased body-mismatched receipts cannot select a watchdog target
 [`.codex/skills/post-merge-owner-doc/SKILL.md`], [`.github/workflows/post-merge-docs-classifier.yml`],
@@ -1296,7 +1818,7 @@ Evidence: workflow triggers are observed in `.github/workflows/issue-pr-governan
 | CI repair agent | workflow_run failure | failure classifier/patch proposer | logs, PR diff | gh read, checkout, tests | merge, force-push, prod | failure context + candidate patch | bad patch | artifact-only then patch-branch with guardrails |
 | PR review agent | PR opened/synchronize after CI green | semantic reviewer | PR diff, issue, docs | code-review comments | merge/labels except comments | inline findings | noisy findings | auto-review/comment-only |
 | verification dispatch producer | completed successful `CI Smoke` run | deterministic request builder | workflow run, current PR head, linked issue, evidence-pack identity | GitHub read APIs, artifact upload | model/agent invocation, dispatcher call, merge, branch/issue/label/comment mutation | versioned JSON/Markdown request with stable idempotency key | stale or replayed event | artifact-only producer delivered; Mac mini consumer remains #3603 and autonomous closure remains #3604 |
-| post-merge docs agent | PR merged | owner-doc classifier | merge diff, issue, DOCS_INDEX | gh read/comment, docs PR only after guardrails | product/runtime mutation | docs PR/follow-up/no-change receipt | wrong owner-doc wording | artifact-only then comment-only |
+| post-merge docs agent | PR merged | owner-doc classifier | merge diff, issue, DOCS_INDEX | gh read/comment, docs PR only after guardrails | product/runtime mutation | docs PR/follow-up/already-updated/no-change receipt | wrong owner-doc wording | artifact-only then comment-only |
 | evidence pack builder | PR opened/sync/check complete | evidence collector | issue, PR, checks, files | gh read, artifact upload | state mutation | markdown/JSON evidence pack | stale evidence | artifact-only |
 | continuous improvement evaluator | cadence/epic close/projection refresh | signal classifier and closure-router | LearningSignals, evidence packs, review findings, TCD signals, CKM projections | gh read/comment, BuilderOps records, docs/governance PRs, issue creation through normal contract | product/runtime mutation, silent owner-doc writes, unreviewed promotion | terminal outcome ledger and bounded follow-up issues/PRs | over-promoting noisy signals | artifact-only report, then governance-lane PR/issue creation |
 | human exception packet generator | stop condition/blocker | packet compiler | failures, tried actions, evidence | gh comment/issue label with confirmation | autonomous merge/production action | Human Exception packet | over-escalation | comment-only |
@@ -1414,6 +1936,7 @@ Where to store/post:
 | hook layer | Local safety/token reduction | `.claude` search | no hooks | branch/root/prod mistakes | SessionStart/PreToolUse hooks that call existing scripts |
 | incomplete required-check coverage on `main` | Platform guardrails do not yet enforce every Builder System gate | `gh api main protection`, governance setup, verification skill | `Unit tests (not pg)` is protected; other applicable gates remain skill-enforced | unsafe automation if skill gates are bypassed | reconcile required checks with the proportional delivery contract before widening merge automation |
 | auto-merge policy | Closure automation | repo settings | disabled | unclear authority | document eligibility after branch protection |
+| unified Builder owner journey and governed visual evidence | Reduce reconstruction across all nine process layers without merging authority | `docs/DEVUI.md`, BSC/FCP/Stage-A specs, live #4693/#4695/#4697/#4741/#4746/#4980 | Delivered read-only Overview/Focus shell and nonvisual providers/composers; #4982 adds illustrative design evidence, not a unified shipped journey | Subsystem switching, unstable context, misleading command/read separation, or fabricated visual acceptance | Preserve #4693/#4695 Focus design and #4741 pilot, closed #4746 connected-shell design evidence, #4697 nonvisual first-command boundary, and the separate #4980 health model; validate BSC fixtures and use bounded follow-ups for remaining route/interaction gaps |
 
 ## 16. Mermaid Diagrams Required
 

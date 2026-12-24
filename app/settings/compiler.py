@@ -36,6 +36,7 @@ from .models import (
     ReviewerSettings,
     SettingsBundle,
     TTSSettings,
+    WatcherAndTuningSettings,
     YggdrasilPaths,
     EmbeddingProfiles,
 )
@@ -376,7 +377,101 @@ def _resolve_llm_routing_model_ids(payload: Dict[str, Any]) -> Dict[str, Any]:
             )
         resolved["tasks"] = task_resolved
 
+    profiles = resolved.get("profiles")
+    if isinstance(profiles, dict):
+        resolved_profiles: Dict[str, Any] = {}
+        for profile_id, profile_payload in profiles.items():
+            if not isinstance(profile_payload, dict):
+                raise ValueError(f"llm_routing profile {profile_id!r} must be a mapping")
+            profile = dict(profile_payload)
+            unknown_profile_keys = set(profile) - {
+                "default_chat",
+                "default_reasoning",
+                "default_eval",
+                "default_embedding",
+                "tasks",
+            }
+            if unknown_profile_keys:
+                unknown = ", ".join(sorted(str(key) for key in unknown_profile_keys))
+                raise ValueError(
+                    f"llm_routing profile {profile_id!r} has unsupported fields: {unknown}"
+                )
+            for key in ("default_chat", "default_reasoning", "default_eval"):
+                target = profile.get(key)
+                if target is not None:
+                    if not isinstance(target, dict) or not target.get("model_id"):
+                        raise ValueError(
+                            f"llm_routing profile {profile_id!r}.{key} must select a registry model_id"
+                        )
+                    profile[key] = _resolve_route_target_model_ids(
+                        target,
+                        models_by_id=models_by_id,
+                        expected_kind="chat",
+                    )
+            target = profile.get("default_embedding")
+            if target is not None:
+                if not isinstance(target, dict) or not target.get("model_id"):
+                    raise ValueError(
+                        f"llm_routing profile {profile_id!r}.default_embedding "
+                        "must select a registry model_id"
+                    )
+                profile["default_embedding"] = _resolve_route_target_model_ids(
+                    target,
+                    models_by_id=models_by_id,
+                    expected_kind="embedding",
+                )
+            profile_tasks = profile.get("tasks")
+            if profile_tasks is not None:
+                if not isinstance(profile_tasks, dict):
+                    raise ValueError(f"llm_routing profile {profile_id!r}.tasks must be a mapping")
+                resolved_tasks: Dict[str, Any] = {}
+                for task_kind, target in profile_tasks.items():
+                    if not isinstance(target, dict) or not target.get("model_id"):
+                        raise ValueError(
+                            f"llm_routing profile {profile_id!r}.tasks.{task_kind} "
+                            "must select a registry model_id"
+                        )
+                    resolved_tasks[task_kind] = _resolve_route_target_model_ids(
+                        target,
+                        models_by_id=models_by_id,
+                        expected_kind=(
+                            "embedding"
+                            if str(task_kind).strip().lower() == "embed"
+                            else "chat"
+                        ),
+                    )
+                profile["tasks"] = resolved_tasks
+            resolved_profiles[str(profile_id)] = profile
+        resolved["profiles"] = resolved_profiles
+
     return resolved
+
+
+def _resolve_local_llm_routing_profile(*, vault_root: Path, settings_dir: Path) -> str:
+    """Resolve the clone-local selector through the scoped Settings Spine."""
+    from app.vault.manager import VaultContext
+    from app.vault.settings_service import SettingsService
+
+    context = VaultContext(
+        status="selected",
+        active_vault_path=str(vault_root),
+        settings_path=str(settings_dir),
+    )
+    resolution = SettingsService().resolve(context)
+    local_path = str(settings_dir / "local.md")
+    profile_errors = [
+        error
+        for error in resolution.validation_errors
+        if error.source_file == local_path
+        and (error.key == "llmRoutingProfile" or error.key is None)
+    ]
+    if profile_errors:
+        raise ValueError("invalid clone-local Product model profile in settings/local.md")
+    setting = resolution.settings.get("llmRoutingProfile")
+    profile_id = setting.value if setting is not None else "default"
+    if not isinstance(profile_id, str) or not profile_id.strip():
+        raise ValueError("llmRoutingProfile in settings/local.md must be a non-empty string")
+    return profile_id.strip()
 
 
 def _update_reference(path: Path, title: str, model: Any, auto_heal: bool, *, vault_root: Path) -> None:
@@ -413,6 +508,7 @@ def compile_all(
     auto_heal: bool | None = None,
     vault_dir: Path | None = None,
     vault_root: Path | None = None,
+    publish: bool = True,
 ) -> SettingsBundle:
     if vault_dir is not None and vault_root is not None:
         raise ValueError("pass vault_dir or vault_root, not both")
@@ -525,6 +621,27 @@ def compile_all(
     if "tts" in file_paths:
         _update_reference(file_paths["tts"], "TTS", bundle.tts, writeback_allowed(file_paths["tts"]), vault_root=resolved_vault_root)
 
+    watcher_and_tuning_payload = _merge_sections(file_sections.get("watcher_and_tuning", {}))
+    watcher_and_tuning_model, watcher_and_tuning_canonical, watcher_and_tuning_fixed = _hydrate_model(
+        payload=watcher_and_tuning_payload, model_cls=WatcherAndTuningSettings
+    )
+    bundle.watcher_and_tuning = watcher_and_tuning_model
+    if watcher_and_tuning_fixed and "watcher_and_tuning" in file_paths and writeback_allowed(file_paths["watcher_and_tuning"]):
+        writeback_settings_block(
+            file_paths["watcher_and_tuning"],
+            watcher_and_tuning_canonical,
+            previous=watcher_and_tuning_payload,
+            vault_root=resolved_vault_root,
+        )
+    if "watcher_and_tuning" in file_paths:
+        _update_reference(
+            file_paths["watcher_and_tuning"],
+            "Watcher and tuning",
+            bundle.watcher_and_tuning,
+            writeback_allowed(file_paths["watcher_and_tuning"]),
+            vault_root=resolved_vault_root,
+        )
+
     yggdrasil_payload = _merge_sections(file_sections.get("yggdrasil", {}))
     if yggdrasil_payload:
         ygg_model, ygg_canonical, ygg_fixed = _hydrate_model(
@@ -543,7 +660,13 @@ def compile_all(
             _update_reference(file_paths["yggdrasil"], "Yggdrasil", ygg_model, writeback_allowed(file_paths["yggdrasil"]), vault_root=resolved_vault_root)
 
     instance_payload = _merge_sections(file_sections.get("instance", {}))
-    bundle.instance = InstanceSettings(**instance_payload) if instance_payload else InstanceSettings()
+    local_routing_profile = _resolve_local_llm_routing_profile(
+        vault_root=resolved_vault_root,
+        settings_dir=settings_dir,
+    )
+    bundle.instance = InstanceSettings(
+        **{**instance_payload, "llm_routing_profile": local_routing_profile}
+    )
 
     agents_cfg: Dict[str, Any] = {}
     for agent_name, sections in agent_sections.items():
@@ -592,12 +715,16 @@ def compile_all(
     # auto-exec policy while the rest of the bundle came from this vault.
     watcher_settings = load_watcher_settings(vault_root=resolved_vault_root)
 
+    if not publish:
+        return bundle
+
     staged_runtime = _new_staged_runtime_dir()
     try:
         dump(staged_runtime, "global.yaml", bundle.global_.model_dump())
         dump(staged_runtime, "providers.yaml", bundle.providers.model_dump())
         dump(staged_runtime, "llm_routing.yaml", bundle.llm_routing.model_dump())
         dump(staged_runtime, "tts.yaml", bundle.tts.model_dump())
+        dump(staged_runtime, "watcher_and_tuning.yaml", bundle.watcher_and_tuning.model_dump())
         dump(staged_runtime, "instance.yaml", bundle.instance.model_dump())
         if bundle.yggdrasil_paths is not None:
             dump(staged_runtime, "yggdrasil.yaml", bundle.yggdrasil_paths.model_dump())

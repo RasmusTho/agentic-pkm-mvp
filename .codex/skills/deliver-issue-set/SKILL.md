@@ -1,15 +1,25 @@
 ---
 name: deliver-issue-set
-description: "Review, plan, make ready, and deliver an epic, parent feature issue, Kanban/Project lane, or larger ready-issue set in agentic-pkm-mvp; build a pickup order and verification ledger, repair readiness when needed, and execute issues through the repo delivery chain, including rational parallel sub-agent delivery."
+description: "Review, plan, make ready, and deliver an epic, parent feature issue, Kanban/Project lane, or larger ready-issue set in agentic-pkm-mvp; build a pickup order and verification ledger, repair readiness when needed, and execute issues through the repo delivery chain. When delivery scope is omitted, automatically choose a bounded set: high-priority bugs first, then work that unblocks other work, then executable epics unless current evidence makes other work more important. Do not ask the owner to choose the set."
 ---
 
 # Deliver Issue Set
 
+Blocked and needs-human candidates must carry the compatible `action:*` subtype and
+`blocker_action.v1` receipt defined in `_shared/BLOCKER_ACTION_CONTRACT.md`; they remain non-pickup.
+
 Use this skill when asked to review, plan, make ready, or deliver an epic, parent feature issue, Kanban/Project lane, or larger set of issues that should move through agent pickup.
 
-The goal is to produce an executable implementation plan and, when requested, deliver the full epic or all in-scope Kanban/Project issues that can truthfully be delivered. When the ready pool is too small, repair or create bounded ready issues using the repo's existing backlog workflows.
+The goal is to produce an executable implementation plan and, when requested, deliver the full epic or all in-scope Kanban/Project issues that can truthfully be delivered. When a delivery request leaves scope implicit, automatically select a bounded set of one or more issues/epics from the current repository using the rule below; do not pause to ask which issue set the owner means. When the ready pool is too small, repair or create bounded ready issues using the repo's existing backlog workflows.
 
 This skill is a coordinator. It does not replace `issue-to-code`, `verification-and-closure`, `issue-maintenance-change-control`, `docs-to-issue`, or `feature-breakdown`.
+
+## Explicit execution selection intent
+
+This skill declares `execution_selection_intent: coordination` for deterministic intake, readiness,
+dispatch planning, and receipt reconciliation. It passes only that provider-neutral intent into the
+shared resolver; it never branches on a Codex/Claude model ID. Worker skills declare their own intent
+and remain responsible for their issue-local implementation or verification route.
 
 For larger `type:bug` sets, the coordinator capability, session isolation, serial default, and
 independent-wave exception are canonical in `AGENTS.md :: Transition-period bug-delivery policy`.
@@ -47,17 +57,43 @@ Load secondary skills only when the work needs them:
 The root delivery session is the coordinator. Its active buffer may retain only the issue-set scope,
 dependency/authority graph, readiness and priority, anticipated write/validation/owner-doc overlap,
 claims/worktrees, current Issue/PR/SHA/CI/review state, shared constraints, typed blockers/decisions,
-slot and TCD summaries, and compact handoff receipts.
+slot and TCD summaries, compact handoff receipts, and the current event cursor plus identified
+worker/operation while a wait is active.
 
 Do not retain full issue transcripts, sibling implementation reasoning, full diffs, raw test/CI logs,
 or complete worker-loaded docs in the coordinator. Keep them issue-local and return durable artifact
 refs when evidence may need inspection. Reopen raw worker context only when a compact receipt is
 missing, contradictory, or fails live authority readback. Run-state is a discardable index into this
-evidence, not a transcript store.
+evidence, not a transcript store. Suppress unchanged reads and narration; before waiting, re-read the
+identified worker/operation against live Issue/PR/SHA/worktree authority and use the existing native
+event/cursor wait surface. Do not add a polling helper or copy a worker contract into the coordinator.
 
 Every independent non-trivial Issue gets a fresh issue agent even when the queue is serial. Reuse or
 resume that agent only for the same Issue while its authority remains current. Deterministic scripts
 and existing inline-local-cheaper classifications are the only coordinator-inline execution paths.
+
+## Bounded Jev assistance
+
+Use an available Jev development call when a repeated or ambiguous semantic judgment would help the
+coordinator choose a useful next step within the current mandate. Read
+[JEV_ASSISTANCE.md](JEV_ASSISTANCE.md) only when using this optional support. It provides the tested
+Choice questions in [jev-questions.json](jev-questions.json) for three existing workflow points:
+
+- **No-progress final gate:** `blocker_route` distinguishes an in-scope repair, temporary backoff,
+  technical hold, unresolved owner requirement, or insufficient evidence.
+- **Ready Pool Rule / Issue Review Procedure:** `workflow_route` suggests the existing skill for
+  source-supported contract repair, a bounded new issue, feature breakdown, or an owner brief.
+- **Verification Ledger:** `proof_relation` checks whether a specific source supports, contradicts,
+  or fails to establish a claimed outcome.
+
+Codex reviews each answer against current sources and the mandate, connects the evidence, and owns
+the readiness diagnosis, pickup plan, and next authorized action. Jev probabilities never establish
+permission, `agent:ready`, merge, closure, or delivery. Exact lifecycle/CI/head/lease checks, Verify
+syntax and target execution, dependency ordering, slot arithmetic, and file/contract overlap stay
+with the existing tools. If Jev is unavailable, does not answer, is indeterminate, or gives an
+unusable judgment, continue immediately with the ordinary configured LLM and the same permitted
+evidence in the owning workflow. Preserve uncertainty and source disagreements; this adds no owner
+approval gate or separate evaluation campaign.
 
 ## Modes
 
@@ -116,6 +152,30 @@ Use this mode when the user asks to deliver the epic, finish all ready issues, w
 
 Delivery mode may claim, implement, publish, verify, merge, and close issues only through the repo's existing skills and only when each step's prerequisites are satisfied.
 
+#### Full-set completion invariant
+
+When the user requests delivery, the outcome is the entire explicitly resolved in-scope set—not
+one issue, one worker wave, or only the issues that were ready at the start. Efficiency and
+proportionality rules may change context size, batch size, scheduling, and verification depth; they
+must not silently narrow the requested scope or turn delivery into best-effort execution.
+
+Keep coordinating until every in-scope issue has completed the repo delivery chain through
+`verification-and-closure`. After each issue, worker return, PR, or wave, reconcile the complete set
+against live authority and resume the Delivery Procedure:
+
+- finish published or pending work through its required review, verification, merge, and closure;
+- for every blocker, run the no-progress final gate and carry out any source-authorized repair or
+  remediation before returning to delivery; and
+- while a genuine human decision is pending for one issue, continue every independent authorized
+  issue and any other work that can safely proceed.
+
+A blocked issue is not a reason to stop the whole set while another authorized next action exists.
+Do not end delivery after planning, dispatch, one merged child, a queued verifier, a blocker report,
+or a stop-loss on one issue. Stop the run early only when the canonical workflow verifies that no
+authorized work can proceed without a genuine human/external action, or the user explicitly stops
+the run. In either case, report the set as incomplete, identify every remaining issue and its next
+action/owner, and never describe the partial set as delivered.
+
 Delivery rules:
 
 - Use epic run-state v0 as coordination evidence for any delivery-mode epic or parent-feature run
@@ -144,16 +204,32 @@ Delivery rules:
 - Dispatcher status in run-state is snapshot-only. Recording `{"db_exists": false}` or similar does
   not start, stop, claim, heartbeat, release, or complete dispatcher work. Keep dispatcher behavior
   governed by the existing dispatcher flow until a separate child issue changes it.
-- Before launching any multi-issue worker wave, use the runtime-neutral dry-run dispatch helper when candidate
+- Before launching any multi-issue worker wave, use the Codex-only dry-run dispatch helper when candidate
   data is available:
   `python3 -m app.builderops builderops epic-run-state dispatch-plan --epic-issue-number <N> --run-id <safe-id> --candidates-file <file> --json`.
-  The helper emits TCD launch decisions, capped batch selection, minimal Codex/Claude worker context
+  The helper emits TCD launch decisions, capped batch selection, minimal Codex worker context
   packs, and an `epic_run_state_update.dispatch_decisions` payload. It performs no GitHub label,
   Project, PR, branch/worktree, dispatcher lease, or agent-spawn mutation. Persist its
   `dispatch_decisions` only through the existing `epic-run-state record` path when the coordinator
   needs local coordination evidence.
-  When run-state contains reusable constraints, the helper includes those constraints in worker
-  context packs so later workers consume prior learning without rereading the full epic history.
+  Persisted run-state reusable constraints are evidence only and remain excluded from worker context
+  packs. If a later worker should reuse a constraint, verify it freshly against the current live source
+  authority and pass it as an explicit candidate constraint; never copy persisted state automatically or
+  waive context validation. See `docs/development/BUILDER_SYSTEM_PROCESS_MAP.md :: Run-state authority`.
+- For an explicitly classified low-risk, low-ambiguity, unprotected `bounded_fast` candidate, the
+  dispatch input may include the Phase 1 `execution_routing` shadow preflight. Supply only an
+  explicit scoped allocation observation with its observation and expiry times; absence, unknown,
+  stale, or economically unavailable evidence resolves safely to Luna and never blocks delivery.
+  The resulting route request, decision, configured target, comparison, and attempt observation are
+  evidence-only fields on the dispatch decision and run-state summary. They remain outside the
+  worker context pack and do not change the incumbent launch, Verify targets, claim/lifecycle
+  authority, verification depth, or merge/closure path. Skills never infer quota state or encode
+  provider/model identifiers; the canonical resolver and declared model census own those seams.
+  Before persisting or handing off a shadow-routed plan, compute its canonical
+  `frozen_dispatch_plan_hash`, preserve that value outside the plan JSON, and supply it to
+  `dispatch-sessions --expected-plan-hash`. Never recompute the expected hash from the persisted
+  plan at dispatch time; the separate earlier observation is the freeze root that rejects coherent
+  rewrites while leaving non-routed general delivery compatible.
 - When coordinating claim, review-handoff, or terminal projection decisions, use the dry-run
   lifecycle planner before issuing live mutations:
   `python3 -m app.builderops builderops epic-run-state lifecycle-plan --transition <claim|review|done> --issue-file <file> [--pr-file <file>] --json`.
@@ -177,7 +253,7 @@ Delivery rules:
   Product/Runtime issues must route SBS impact through the Product owner docs and SBS operating
   procedure; Builder System issues route through the Builder System boundary/artifact map; boundary
   issues name both sides.
-- Route the serial-vs-parallel dispatch and slot-count decision through `AGENTS.md :: Total Cost of Development` (parallelization and coordination are TCD cost terms); per-issue model and reasoning routing is owned by `issue-to-code`. Run every parallel sub-agent under `AGENTS.md :: Parallel-agent execution` — isolated worktree per issue, never the shared root; reconcile claim races on evidence rather than re-implementing.
+- Route the serial-vs-parallel dispatch and slot-count decision through `AGENTS.md :: Total Cost of Development` (parallelization and coordination are TCD cost terms); per-issue model and reasoning routing is owned by `issue-to-code`. When a capability profile exposes selectable models, carry only a provider-neutral selection intent into the shared census/resolver: choose the lowest adequate intelligence for the task and use deeper capability only when expected avoided cost justifies it. Internal Yggdrasil reasoning and external Codex harnesses consume the same binding, and skills must not create model-specific workflow branches. Run every parallel sub-agent under `AGENTS.md :: Parallel-agent execution` — isolated worktree per issue, never the shared root; reconcile claim races on evidence rather than re-implementing.
 - Per-issue budgets and stop-loss follow `AGENTS.md :: Proportional delivery`: each dispatched issue carries its own 2-CI-repair-round budget, never rebound to reset accounting; prefer the fewest slices that ship the value. Tier 1/2 light-path work has issue-local helper budget zero; complex work may receive budget one only under `AGENTS.md :: Parallel-agent execution`.
 - Do not claim the whole epic or entire Kanban pool up front.
 - Do not claim more issues than there are ready sub-agent execution slots.
@@ -191,11 +267,14 @@ Delivery rules:
   post-merge owner-doc routing, and optional terminal Project repair when that projection is in scope.
 - When coordinating autonomous delivery, do not treat an unprotected branch or absent required-status-check rule as permission to skip the process gate. `verification-and-closure` still owns the current CI/checks plus local-review-gate prerequisites before merge.
 - A coordinator waits on many PRs at once — the worst case for the shared API budget. Poll per `_shared/CI_WAIT_CONTRACT.md` (REST check-runs only, ≥60–120s backoff, `scripts/await_pr_checks.sh`); never run concurrent `gh pr checks` loops, which drain the shared GraphQL bucket to zero and stall every sub-agent.
+- A coordinator wakes diagnosis immediately when a known required check is failed, cancelled, or
+  timed out, even if unrelated checks remain pending. Do not wait for unrelated pending jobs before
+  classifying the failure; keep the existing capped CI backoff for checks whose state is still unknown.
 - After every delivered issue, re-read the parent feature issue and live Issue/PR state, then
   recompute the next pickup target. Inspect Project state only for an explicitly Project-scoped run.
   As part of that parent upkeep, refresh the parent's structured child ledger
   (`builderops:epic-delivery-ledger v1`) per
-  `verification-and-closure :: Parent Issue Closure :: Structured child ledger (epic delivery ledger v1)`
+  `.codex/skills/verification-and-closure/FULL_PATH.md :: Structured child ledger (epic delivery ledger v1)`
   instead of hand-editing prose child tables.
 - Stop forcing the current issue when it is blocked, malformed, stale, already delivered, missing `Verify:` targets, missing authority, or needs human input. Apply the [no-progress final gate](#no-progress-final-gate) before treating that stop as a delivery conclusion.
 
@@ -229,12 +308,14 @@ claim, stop and report the collision instead of implementing. If the dispatcher 
 collision checks against the live issue/project state and explicit lease signal; when live evidence
 conflicts, the coordinator must reconcile, release, or choose a different issue before work continues.
 
-Delivery mode is complete only when every in-scope issue is either:
+Delivery is complete only when every in-scope issue is delivered and verified through
+`verification-and-closure`.
 
-- delivered and verified through `verification-and-closure`, or
-- explicitly classified as non-executable only after the no-progress final gate establishes that no small, source-authorized remediation can be created, repaired, claimed, or continued; the maintenance receipt must name the blocker, next action, and verified human-authority need when one remains
-
-Do not report the whole epic or Kanban scope as delivered while blocked or non-executable issues are silently left behind.
+If the no-progress final gate proves that an issue is non-executable, the run may pause or stop under
+the canonical workflow, but the requested delivery remains incomplete. The maintenance receipt must
+name the blocker, next action, and verified human-authority need when one remains. Continue all other
+authorized work before pausing the run. Never report the whole epic or Kanban scope as delivered while
+any in-scope issue remains blocked or non-executable.
 
 ### No-progress final gate
 
@@ -246,6 +327,12 @@ Before a final delivery update, determine from the current issue, owner docs, So
 live repository/GitHub state whether a small, source-authorized remediation can be created, repaired,
 claimed, or continued. Typical examples include a malformed configuration issue, an omitted channel
 binding, or a validation precondition whose owning source already identifies the intended repair.
+
+Include overly restrictive engineering plans, stale `Verify:` pointers, and unsupported dependency
+edges in that diagnosis. Apply `.codex/skills/_shared/ISSUE_CONTRACT.md :: Outcome and implementation discretion`
+and execute `issue-maintenance-change-control :: Repair technical constraints and resume`; do not
+leave an agent-fixable item parked merely because a worker reported it blocked. Retain the current
+write owner and continue independent authorized slices while an actual prerequisite is unavailable.
 
 For any vault-binding remediation, run `owner-decision-brief :: Local vault-binding preflight` before
 creating, repairing, claiming, or continuing that remediation — even when no owner question is yet
@@ -279,6 +366,27 @@ human-authority stop. Do not use this gate to invent scope: if source authority 
 bounded remediation, record that fact and follow the normal maintenance or Human Exception route.
 
 ## Scope Resolution
+
+### Automatic default scope
+
+When a request names no issue IDs, parent/epic, Project, or lane, automatically select a bounded issue set from this repository's live GitHub state. A bare `deliver-issue-set` invocation is a delivery request. Do not ask the owner to choose the set or confirm the selection; state the chosen issues/epics and rationale, then execute the requested mode. An explicit selection-only, planning, or review request stops at that requested outcome. Explicit scope always overrides this default. Never search or combine unrelated repositories; inspect Project state only for an explicitly Project/Kanban-scoped request.
+
+Inspect high-priority bugs, dependency chains, and open epic/feature parents, not just the current `agent:ready` pool. Check current `main`, issue contracts, linked PRs, and live claims before ranking work. A candidate has an autonomous next action when it is strictly ready or its owning workflow can repair readiness or a blocker from clear source authority. A blocked parent may still have independent executable children. Preserve live foreign claims and existing operator gates.
+
+Use this default priority order:
+
+1. **High-priority bugs first:** confirmed open `type:bug` issues with `prio:high`, including active failures of runtime or delivery infrastructure. Within this group, use established severity and current impact; never invent severity. Keep the existing P0/P1/protected repair, valid deferred P2 Known Defects, and P3 informational routes from `bug-to-issue`.
+2. **Work that unblocks other work next:** prioritize a source-backed prerequisite or remediation with verified downstream dependencies. Prefer the work that unlocks the most important blocked outcomes; do not rank by raw reference count or a speculative dependency.
+3. **Epics/parent features next:** when nothing else is more important, prefer a coherent epic with executable children and useful delivered value. Compare actionable priority and executable child coverage rather than raw epic size. Keep the parent as the validation hub.
+4. **Other bounded work:** use `issue-to-code` priority, clear Source Anchors, bounded scope, and the smallest safe complete outcome. Within otherwise equal choices, prefer greater executable coverage, then the lowest issue number.
+
+An evidence-backed urgent incident, deadline, or explicit owner priority may override the default order. State the concrete consequence that justifies the exception; convenience or the size of the ready pool alone does not. `type:bug` without high priority or established urgency does not automatically outrank every other candidate.
+
+Address blockers before abandoning a higher-ranked candidate: apply the Ready Pool Rule and No-progress final gate, repair stale contracts or dependency state through `issue-maintenance-change-control`, and include bounded source-authorized remediation when needed. A live foreign claim is not permission to duplicate its implementation. For a genuine human/external hold, record the exact blocker and next action, preserve the affected gate, and continue independent authorized work. Do not ask the owner to choose a different set.
+
+The selected set may contain one or more bounded issues, one or more epics, or their source-backed prerequisites. Combine scopes only when their dependency/value relationship or proven independence makes the set executable and lowers TCD; do not sweep the whole backlog into scope. Record the exact selected members, parent/child boundaries, pickup order, and blockers before claims. Do not silently drop a selected blocked member or add unrelated work after selection. For an epic, keep its complete in-scope child set and the full-set completion invariant; dispatch only executable slices and continue independent children while another is blocked.
+
+If no candidate has an authorized next action after blocker remediation, report the verified blockers and their next action/owner. Request input through `owner-decision-brief` only for an actual human decision or action, never merely because no issue set was named.
 
 For an epic or parent feature issue:
 
@@ -326,7 +434,7 @@ An issue may be made ready only when all are true:
 - non-behavioral ACs name concrete doc anchors, roadmap diffs, runtime receipts, or closure evidence
 - `Suggested Validation` executes the `Verify:` targets
 - its `## SBS Impact` block is present, complete, and consistent with the issue's Product/Runtime vs Builder System vs boundary classification, per `docs/architecture/SBS_OPERATING_MODEL.md` §5 (Definition of Ready) — every field resolved, with "none"/"unaffected" stated explicitly rather than left blank or as a template placeholder (see [SBS classification and impact gate](#sbs-classification-and-impact-gate))
-- no dependency, human decision, or authority ambiguity remains
+- no unsatisfied hard prerequisite, genuinely reserved human decision, or unresolved authority ambiguity remains
 - repo reality does not already satisfy the issue
 
 Parent feature issues remain validation hubs unless explicitly scoped as one executable slice.
@@ -358,7 +466,7 @@ Classify each candidate as exactly one:
 - `needs docs-to-issue`
 - `needs human decision`
 
-When classifying priority, follow `issue-to-code`: `prio:high` before `prio:med` before `prio:low`, then prefer clear source anchors, bounded scope, dependency-unlocking work, smallest safe implementation surface, and reduced rollout drift.
+For automatic set selection, apply the default order above first. When ordering executable slices within the selected set, follow `issue-to-code`: `prio:high` before `prio:med` before `prio:low`, then prefer clear source anchors, bounded scope, dependency-unlocking work, smallest safe implementation surface, and reduced rollout drift.
 
 ### SBS classification and impact gate
 
@@ -424,25 +532,20 @@ When delivery mode is active:
 8. Run `pr-integration` only if readiness/repair triggers apply.
 9. Run `verification-and-closure` to verify every `Verify:` target, merge when prerequisites are met, close/update lifecycle state, and invoke post-merge owner-doc routing.
 10. Record the delivery receipt on the issue and parent validation hub when relevant.
-11. Recompute remaining scope and repeat until the epic/Kanban scope is delivered or blocked.
+11. Recompute the complete remaining scope and repeat. A blocker routes through the full-set
+    completion invariant above; it is not itself a delivery stopping point.
 
 If the work spans multiple sub-agents:
 
 - assign one bounded ready issue per issue agent; never reuse that agent for a sibling Issue
 - state the token/quality rationale for the parallel batch before claiming
 - claim only after the sub-agent handoff is ready
-- build sub-agent handoffs from the same runtime-neutral context-pack schema for Codex and Claude;
-  runtime differences are invocation hints only, not duplicate workflow contracts
-- include the relevant owner docs, `Verify:` ledger, validation commands, and required skills in each handoff
-- pass owner docs and Source Anchors as exact references for the worker to load, not copied full-doc
-  content or the full parent narrative
-- include a publication preflight in each handoff: verify the eventual PR can satisfy the `publish-pr` lane classifier and closing keyword, the exact `## BuilderOps Routing` shape (`Records/projections/receipts:` and `Reason:`) when that section is required, and the repo-standard validation that applies to the touched files
-- if the handoff touches `app/` or `tests/` files, require `ruff check app tests` in the validation plan up front
-- if the handoff adds or changes tests, require robust guard coverage up front: name the intended success path and the relevant negative or completeness path, and make enforcement tests exercise the production call site rather than a helper in isolation
-- require each sub-agent to report lifecycle actions, PR link, validation, doc writeback, and closure state
-- require each issue agent to report the canonical `context_cost` values when the runtime exposes
-  them; otherwise use a named proxy/unknown reason instead of inventing token counts
-- reference `.codex/skills/publish-pr/SKILL.md` as the canonical publication boundary instead of duplicating its full PR-body contract here
+- pass exact owner-doc references, the `Verify:` ledger, validation commands, required skills,
+  branch/worktree identity, and the compact receipt schema; workers load their own canonical contracts
+  from `issue-to-code`, `publish-pr`, and `verification-and-closure`.
+- Require lifecycle actions, validation, doc writeback, closure state, and a named context-cost
+  proxy when runtime token data is unavailable. The coordinator does not duplicate those worker
+  contracts or output blocks.
 - never let sub-agents work from parent feature issues unless the parent is explicitly one executable slice
 
 The coordinator never decomposes one Issue into several writing agents. The claiming issue agent
@@ -461,7 +564,12 @@ For every issue, map each AC to:
 - whether proof is pre-merge slice verification or post-merge feature validation
 - owner-doc promotion condition, if any
 
-Do not mark an issue ready if any `Verify:` target is missing, unresolvable, skipped, xfailed, excluded from relevant CI, or disconnected from `Suggested Validation`.
+At readiness, require each AC to declare a grammar-resolvable `Verify:` target and connected
+`Suggested Validation`; the supported new behavioral-test form may name a file/test the builder will
+add, per `.codex/skills/_shared/ISSUE_CONTRACT.md :: Verify: marker rule`. Do not demand completed implementation
+as a pickup prerequisite. At closure, every required target must exist and its proof must pass;
+skipped, xfailed, disconnected, or excluded required coverage does not count. Repair stale target
+names through maintenance without weakening the outcome or applicable production-path/CI proof.
 
 ## Output Format
 
@@ -475,8 +583,8 @@ Lead with the human summary, then include a section only when it has content —
 6. Blockers And Non-Executable Items (reason and next action per item, stop conditions)
 7. Maintenance And Follow-Ups (issues needing maintenance or breakdown, owner-doc and source-anchor notes)
 
-For any non-trivial set, include one `tcd_plan` using the canonical fields in `AGENTS.md :: Total
-Cost of Development`. Record each child's execution context (`inline_deterministic` or
+For any non-trivial set, include one `tcd_plan` using the canonical fields in
+`docs/development/TOTAL_COST_OF_DEVELOPMENT.md :: Output blocks`. Record each child's execution context (`inline_deterministic` or
 `fresh_issue_agent`), helper budget, estimated/proxy context cost, and the separate serial-vs-
 concurrent scheduling decision. Do not restate the model ladder or duplicate the full block schema in
 this skill.
@@ -488,3 +596,16 @@ mutated.
 ## Capturing Learning
 
 On a plan divergence (you did something unexpected, or discovered an earlier artifact was wrong), route it through `capture-learning` — it owns the invocation timing and the "name an upstream artifact or don't log" gate.
+
+## Workflow continuation
+
+Apply `.codex/skills/README.md :: Workflow continuation`.
+
+In delivery mode, require each issue owner to execute publication, conditional integration, and
+`verification-and-closure`. Resume a worker that returns only a published PR, pending checks, or a
+verification queue entry; do not treat its handoff as delivery. Follow any required executor to
+reconciled delivery or documented stop-loss before relinquishing ownership. After every worker return,
+reconcile the full issue set and resume the Delivery Procedure until it is delivered or the verified
+early-stop conditions in the full-set completion invariant apply. A per-issue stop-loss never closes
+the set. Continue other independent authorized work when one slice is blocked; plan-only mode ends at
+its requested verified plan.

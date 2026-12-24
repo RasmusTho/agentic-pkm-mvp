@@ -25,7 +25,11 @@ This capability is the highest-leverage, lowest-regret remediation set: make the
 ## Owner decisions baked in (audit §1b)
 
 - **DB = disposable operational working-set; vault/notes = durable system-of-record.** No scheduled prod-DR backup. Durable audit-of-record moves to note-backed storage under a **separate Storage-lifecycle epic**. Therefore `AUDIT_WRITER_STOPS_LYING` fixes only the *silent failure* — it does **not** invest in the DB audit table as the durable system-of-record.
-- **Notification channel + single-point-of-failure stance are deferred** owner decisions — the push path is built regardless of which channel is chosen.
+- **Notification channel decision (2026-09-12):** the shared operational delivery capability is a
+  private Discord channel managed by Heimdal. Channel/account/webhook provisioning and the live
+  outage/recovery drill remain external delivery work; the notification is never health,
+  deployment, acknowledgement, or semantic authority. This target-state decision does not change
+  the currently delivered OBSSTAB-04 provider implementation until that external work is accepted.
 - `DEV_DB_SNAPSHOT_RESTORE` is **dev/test ergonomics + on-demand forensic dump**, explicitly **not** scheduled disaster-recovery backup.
 
 ## Tasks (execution order)
@@ -35,7 +39,7 @@ This capability is the highest-leverage, lowest-regret remediation set: make the
 | 1 | [READINESS_REFLECTS_DEPENDENCIES](READINESS_REFLECTS_DEPENDENCIES.md) | OBSSTAB-01 | Fold a live DB ping into `HealthContract.evaluate()` (forcing `unhealthy`, not `degraded` — `degraded` is a ready state) so `/readyz` flips on a Postgres outage; repoint the container healthcheck from `/healthz` to `/readyz` across all three URL sources. Active-LLM-as-readiness-gate deferred to #2621. | R1,R5 | P0 |
 | 2 | [CONTAINER_HEALTH_SIGNALS](CONTAINER_HEALTH_SIGNALS.md) | OBSSTAB-02 | Freshness-based worker/watcher healthchecks; add an `ollama` healthcheck; gate db-dependents on `condition: service_healthy`. | R4,R10 | P0 |
 | 3 | [AUDIT_WRITER_STOPS_LYING](AUDIT_WRITER_STOPS_LYING.md) | OBSSTAB-03 | Align the audit INSERT to the table schema, supply the NOT-NULL id, and remove the bare `except` so failures log at ERROR. | R2 | P0 |
-| 4 | [SCHEDULED_PROBE_AND_PUSH_ALERT](SCHEDULED_PROBE_AND_PUSH_ALERT.md) | OBSSTAB-04 | A host launchd job that probes `/readyz` + `/api/health required_ok` and emits one down alert on the outage transition, then one recovery signal on the first healthy run; relabel `verify-*-channel`. | R3,R20 | P0 |
+| 4 | [SCHEDULED_PROBE_AND_PUSH_ALERT](SCHEDULED_PROBE_AND_PUSH_ALERT.md) | OBSSTAB-04 | A TARS Linux systemd host service probes `/readyz` + `/api/health required_ok`, reads worker-heartbeat staleness, and emits one correlated down/recovery alert; relabel `verify-*-channel`. | R3,R20 | P0 |
 | 5 | [RUNTIME_VERSION_MARKER](RUNTIME_VERSION_MARKER.md) | OBSSTAB-05 | Bake git SHA + build time into the image; expose `/version` and a `version` field in `/api/health`. | R7 | P0 |
 | 6 | [FALSE_GREEN_REGISTER_AND_DOC_TRUTH](FALSE_GREEN_REGISTER_AND_DOC_TRUTH.md) | OBSSTAB-06 | Add a false-green register to `docs/HEALTH.md`; correct over-claiming doc statements (migration-gate, JSON-logs, stale module path). | R12 | P1 |
 | 7 | [DEV_DB_SNAPSHOT_RESTORE](DEV_DB_SNAPSHOT_RESTORE.md) | OBSSTAB-07 | `make db-snapshot` / `db-restore` for dev/test bug reproduction + on-demand `db-dump-prod` forensic snapshot. | backup decision | P1 |
@@ -44,7 +48,7 @@ This capability is the highest-leverage, lowest-regret remediation set: make the
 | 10 | [OPERATOR_DRAWER_SHOWS_BACKLOG](OPERATOR_DRAWER_SHOWS_BACKLOG.md) | OBSSTAB-10 | Status panel surfaces `worker_queue` pending/processed so a growing backlog / stalled worker is visible. | UI gap | P1 |
 | 11 | [UI_HEALTHZ_NOT_FALSE_GREEN](UI_HEALTHZ_NOT_FALSE_GREEN.md) | OBSSTAB-11 | Companion-UI `/healthz` probes upstream and returns 503 when the runtime is down (same in prod). | R11 | P1 |
 
-> **Operator-facing half (08–11) — added 2026-06-28.** The human diagnoses through the Companion UI as a *user*, not via the CLI; the CLI-centric "deep health is available, just run the command" posture is insufficient for the operator. These slices make the honest signals that 01–03 produce **legible where the operator actually looks**. The exact failures the backend slices fix (worker stall, write-blocked/degraded) are currently *fetched by the UI but not rendered*. **08** (ambient glyph) is the primary in-flow signal; the launchd push (**04**) is the hard-down backstop (owner decision: "both"). **09/10** are the drill-in detail in the operator drawer; **11** fixes the UI false-green. `OBSSTAB-06`'s false-green register must enumerate the UI surfaces too. The ergonomics + information architecture for 08–10 — the glanceable 3-level hierarchy, the four states (Frisk / Uppmärksamhet / Pausad / Nere), and the four human-question groups (Inflöde / Skrivningar / Minne / Version), all plain-language — is the binding design contract in [HEALTH_ERGONOMICS.md](HEALTH_ERGONOMICS.md).
+> **Operator-facing half (08–11) — added 2026-06-28.** The human diagnoses through the Companion UI as a *user*, not via the CLI; the CLI-centric "deep health is available, just run the command" posture is insufficient for the operator. These slices make the honest signals that 01–03 produce **legible where the operator actually looks**. The exact failures the backend slices fix (worker stall, write-blocked/degraded) are currently *fetched by the UI but not rendered*. **08** (ambient glyph) is the primary in-flow signal; the scheduled push (**04**) is the hard-down backstop (owner decision: "both"). **09/10** are the drill-in detail in the operator drawer; **11** fixes the UI false-green. `OBSSTAB-06`'s false-green register must enumerate the UI surfaces too. The ergonomics + information architecture for 08–10 — the glanceable 3-level hierarchy, the four states (Frisk / Uppmärksamhet / Pausad / Nere), and the four human-question groups (Inflöde / Skrivningar / Minne / Version), all plain-language — is the binding design contract in [HEALTH_ERGONOMICS.md](HEALTH_ERGONOMICS.md).
 
 **Parallelization:** `OBSSTAB-03`, `-05`, `-07` are fully independent and may run in parallel; `-06` (docs) may run anytime but must be reconciled against `-01`/`-02` if it lands first. `OBSSTAB-01 → OBSSTAB-02` are serialized (both edit `docker-compose.yaml`). `OBSSTAB-04` depends on `OBSSTAB-01`.
 
@@ -94,5 +98,6 @@ These invariants hold *across* tasks; a breakdown whose tasks are each locally c
 - `docs/HEALTH.md` — health CLI & contract owner doc (false-green register lands here)
 - `docs/OBSERVABILITY.md` — telemetry interpretation owner doc
 - `docs/OPERATIONS.md` — operational runbook owner doc
+- `docs/HEIMDAL/EXTERNAL_SYSTEMS_CONTROL_PLANE.md` — owner of external helper systems and the shared Discord alert capability
 - `docs/runbooks/RUNBOOK_GO_LIVE.md`, `docs/runbooks/RUNBOOK_AGENTOPS_INCIDENT_TRIAGE.md`
 - Audit deliverable (assessment + decisions): scratchpad `observability-health-telemetri-audit.sv.md`

@@ -23,7 +23,7 @@ import pytest
 from click.testing import CliRunner
 
 from app.cli import cli
-from app.components.llm.fabric import LLMTaskIntent, get_embeddings_client
+from app.components.llm.fabric import get_product_embedding_client
 from app.index import doctor as doctor_mod
 from app.retrieval import hybrid
 from app.stores import reset_store_backends
@@ -46,9 +46,11 @@ def mixed_identity_doctor_env(monkeypatch: pytest.MonkeyPatch):
     hybrid.get_store().set_documents([])
     doctor_mod.reset_diagnose_cache()
 
-    primary = get_embeddings_client(
-        LLMTaskIntent(task_kind="embed", determinism_required=False)
-    ).identity
+    # Keep the offline diagnostic fixture on the canonical deterministic client.
+    # The real diagnosis still compares every recorded identity tuple.
+    client = get_product_embedding_client(profile="deterministic")
+    monkeypatch.setattr(doctor_mod, "get_embeddings_client", lambda _intent: client)
+    primary = client.identity
 
     identity_tuples = [
         {
@@ -109,3 +111,18 @@ def test_doctor_reports_mixed_identity_count(mixed_identity_doctor_env) -> None:
     text_result = runner.invoke(cli, ["index", "doctor"])
     assert text_result.exit_code == 0, text_result.output
     assert f"Mixed-identity rows (reconcile signal, ADR-0059): {_MIXED_ROW_COUNT}" in text_result.output
+
+
+def test_json_reports_unembedded_object_count(
+    mixed_identity_doctor_env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        doctor_mod, "inspect_unembedded_pg_objects", lambda **_kwargs: (1, ["object-id"])
+    )
+
+    result = CliRunner().invoke(cli, ["index", "doctor", "--json"])
+
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.output)
+    assert payload["unembedded_object_count"] == 1
+    assert payload["non_vector_issue_count"] == len(payload["issues"]) - 1

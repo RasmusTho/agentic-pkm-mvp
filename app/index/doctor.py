@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import os
+from dataclasses import asdict
 import threading
 import time
 from typing import Any, Dict
+from uuid import UUID
 
 from app.components.embeddings import EmbeddingIdentity
 from app.components.llm.fabric import LLMTaskIntent, get_embeddings_client
@@ -15,6 +17,54 @@ except Exception:  # pragma: no cover - memory backend optional in some contexts
     MemoryVectorIndex = None  # type: ignore
 
 _RECONCILE_HINT = "python -m app.cli index reconcile"
+
+
+def inspect_source_projections(
+    object_ids: tuple[UUID, ...], *, vault_binding_id: str
+) -> dict[str, dict[str, Any]]:
+    """Read selected committed object/vector/relation facts without repairing them.
+
+    This is the diagnostic service boundary for consumers that need actual
+    projection observations, rather than Store handles or the legacy contract
+    shims. PostgreSQL reads use the selected binding on every provider. The
+    explicitly configured memory backend keeps its existing process-local
+    semantics. Missing projections remain missing; provider failures propagate.
+    This query neither warms the retrieval cache nor invokes embedding/repair.
+    """
+    from app.index.artifact_metadata import canonicalize_indexable_text, compute_payload_content_hash
+    from app.objects import resolve_object_store_port
+    from app.stores import get_relation_index
+
+    binding = resolve_object_store_port(vault_binding_id=vault_binding_id)
+    vectors: Any
+    links: Any
+    if binding.backend == "pg":
+        from app.stores.pg import PgRelationIndex, PgVectorIndex
+
+        vectors = PgVectorIndex(vault_binding_id=vault_binding_id)
+        links = PgRelationIndex(vault_binding_id=vault_binding_id)
+    else:
+        vectors, links = get_vector_index(), get_relation_index()
+    requested = {str(object_id) for object_id in object_ids}
+    vector_rows = {str(row["object_id"]): row for row in vectors.all_rows()
+                   if str(row["object_id"]) in requested}
+    result = {}
+    for object_id in object_ids:
+        obj = binding.store.get(object_id)
+        payload = obj.get("payload", {}) if obj is not None else {}
+        vector = vector_rows.get(str(object_id), {})
+        memberships = links.memberships(object_id)
+        result[str(object_id)] = {
+            "object_text": canonicalize_indexable_text(payload),
+            "store_content_hash": compute_payload_content_hash(payload) if obj is not None else None,
+            "store_source_ref": obj.get("source_ref") if obj is not None else None,
+            "index_content_hash": vector.get("payload", {}).get("provenance", {}).get("content_hash"),
+            "index_source_ref": vector.get("source_ref"),
+            "memberships": [asdict(row) | {"object_id": str(row.object_id)} for row in memberships],
+            "neighbors": {kind: sorted(str(value) for value in links.neighbors(object_id, rel=kind, k=100))
+                          for kind in ("supports", "extends", "contradicts", "derived_from")},
+        }
+    return result
 
 
 def _load_pg_diagnostics() -> tuple[Any, Any, Any, Any, Any] | None:
@@ -159,6 +209,8 @@ def diagnose_index(*, use_cache: bool = False, include_vault_coverage: bool = Fa
     mixed_identity_count = 0
     metadata_completeness: Dict[str, Any] | None = None
     content_hash_staleness: Dict[str, Any] | None = None
+    unembedded_object_count: int | None = None
+    unembedded_issue_added = False
 
     if stored_identity is None:
         warnings.append("VectorIndex has no recorded embedding identity (empty index or legacy backend).")
@@ -203,6 +255,7 @@ def diagnose_index(*, use_cache: bool = False, include_vault_coverage: bool = Fa
             if isinstance(wrong_rows, int) and wrong_rows > 0:
                 issues.append(f"{wrong_rows} rows have embeddings not matching the recorded dimension.")
             unembedded_count, unembedded_samples = inspect_unembedded_pg_objects()
+            unembedded_object_count = unembedded_count
             if unembedded_count:
                 sample_text = ", ".join(unembedded_samples)
                 if unembedded_count > len(unembedded_samples):
@@ -211,6 +264,7 @@ def diagnose_index(*, use_cache: bool = False, include_vault_coverage: bool = Fa
                     f"{unembedded_count} store_objects rows have no embedded "
                     f"store_vector_index row: {sample_text}"
                 )
+                unembedded_issue_added = True
             # Mixed-identity detection (CTI-1). Key on the full
             # (provider, model, dim, normalize) tuple, not provider alone: a
             # same-provider model swap at the same dim is still a semantically
@@ -332,6 +386,8 @@ def diagnose_index(*, use_cache: bool = False, include_vault_coverage: bool = Fa
         "pg_state": pg_state,
         "mixed_identities": mixed_identities,
         "mixed_identity_count": mixed_identity_count,
+        "unembedded_object_count": unembedded_object_count,
+        "non_vector_issue_count": len(issues) - int(unembedded_issue_added),
         "metadata_completeness": metadata_completeness,
         "content_hash_staleness": content_hash_staleness,
         "vault_coverage": vault_coverage,

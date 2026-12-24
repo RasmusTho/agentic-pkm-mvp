@@ -24,6 +24,7 @@ import pytest
 
 from app.events.types import INGEST_VAULT_CHANGED
 from app import stores as stores_module
+from app.outbox import durable as durable_outbox
 from app.services import outbox as outbox_service
 from app.services.outbox import write_outbox_event
 from app import objects as object_store_module
@@ -133,6 +134,7 @@ def fake_conn(monkeypatch: pytest.MonkeyPatch) -> FakeOutboxConn:
     # the durable outbox path rather than memory-mode's intentional no-op.
     monkeypatch.setenv("STORE_BACKEND", "pg")
     monkeypatch.setattr(outbox_service, "_open_conn", lambda: conn)
+    monkeypatch.setattr(durable_outbox, "_open_conn", lambda: conn)
     # This worker harness models only the outbox as Postgres; its domain-store
     # and vector assertions remain intentionally in-memory.
     monkeypatch.setattr(stores_module, "_resolve_backend", lambda: "memory")
@@ -152,6 +154,12 @@ def _stub_embedding(monkeypatch: pytest.MonkeyPatch) -> None:
         dim = 8
         normalize = False
 
+    class _FakeProductEmbedder:
+        identity = _Identity()
+
+        def close(self) -> None:
+            return None
+
     class _VectorIndex:
         def purge_vectors(self, *_a, **_k) -> None:
             return None
@@ -159,7 +167,9 @@ def _stub_embedding(monkeypatch: pytest.MonkeyPatch) -> None:
         def upsert(self, *_a, **_k) -> None:
             return None
 
-    monkeypatch.setattr(indexer_module, "get_embedding_identity", lambda: _Identity())
+    monkeypatch.setattr(
+        indexer_module, "get_product_embedding_client", lambda: _FakeProductEmbedder()
+    )
     monkeypatch.setattr(indexer_module, "get_vector_index", lambda: _VectorIndex())
     # The fake outbox intentionally selects its Postgres path, but this worker
     # test is not an integration test of the separate runtime-health guard.

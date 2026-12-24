@@ -72,6 +72,97 @@ Then read the two context hints, if they exist:
 - The linked Issue/PR, only if the branch maps to one and the network is up
   (`gh pr view`, `gh issue view`). Never block recovery on network.
 
+For a legacy local agent, the existing lifecycle CLI can produce an observational candidate report:
+
+```bash
+python3 -B scripts/agent_worktree.py --cwd <trusted-checkout> recovery-report \
+  --worktree <exact-absolute-path> --owner <recorded-session> --branch <recorded-branch> \
+  --generation <recorded-generation> --expected-head <observed-full-HEAD> \
+  --snapshot-root <already-mounted-APFS-snapshot-root>
+```
+
+Supply the original absolute repository and worktree paths and the expected selectors for the
+snapshot. The command opens the supplied mount root and requires macOS to identify it as a
+read-only APFS snapshot before reading the registry or any Git inputs. Unsupported platforms,
+mounted subdirectories, ordinary read-only volumes and writable worktrees refuse. Each input path
+is resolved relative to the verified snapshot root. Capture the original absolute path layout on
+one volume, including the repository, worktree, registry, Git objects, and Git's configuration and
+ignore files. Include the platform-selected Apple toolchain's shared configuration directory,
+`/private/etc`, the home directory and any relocated XDG configuration directory. An explicitly
+configured excludes file must have an absolute path within the snapshot and be present.
+The linked worktree's Git directory must use an absolute path. Symlinks, ambiguous parent
+components, filesystem crossings and aliases of the candidate worktree used as control input
+refuse. The output binds the snapshot identity, registry and candidate and reports paths, metadata
+and digests.
+
+The raw walk includes tracked and non-ignored untracked files. The installed Apple developer
+toolchain runs Git against disposable metadata in the system temporary directory and a bounded
+copy of the snapshot index. The observer bounds committed Git metadata separately, including
+packed delta bases, and verifies the object IDs of materialized commits and trees.
+Global, repository and tracked root ignore files retain their per-file Git parsing and precedence.
+The tracked root policy is checked before reading it and counts towards the candidate budget.
+The command verifies path spellings, object types and declared sizes before reading other candidate
+files, with at most 8192 paths and 128 MiB per observation. Tracked bytes are compared directly.
+
+Nested or untracked ignore policies, nested repositories, redirected or bare worktrees, Git config
+includes, alternate object stores, split or sparse indexes, intent-to-add, assume-unchanged and
+skip-worktree are unsupported.
+Directory discovery reads metadata only. Candidate paths that differ from their discovered
+spellings refuse before content is read.
+
+The report describes the snapshot at capture time. Preservation backups, authenticated handoffs,
+ownership recovery and proof of process, child or remote-operation closure require separate
+evidence. The existing transfer sequence below governs renewal, reclaim and replacement.
+
+Before another session replaces an Issue's lifecycle owner, authenticate the live claim and the
+latest durable `lifecycle_handoff_receipt.v1` from the Issue or PR. The receipt must name the current
+lifecycle owner and session, the sole writable worktree, branch and base, the unpublished candidate
+head (or `none`), changed files, current validation plus current review/receipt evidence, blockers and
+residual risk, the successor, and exactly one next authorized action. Re-read the live Issue labels
+and claim receipt, worktree registration, branch/PR head, and review/receipt timestamps or head
+bindings; local scratch and a former owner's assertion are context only.
+
+After those readbacks agree, a dispatcher-backed handoff first transfers the exact dispatcher task.
+The current owner releases it with
+`python3 -m app.dispatcher release <task-id> --agent <current-agent> --expected-lease-id <observed-lease-id> --json` and re-reads the task
+as unleased (`claimed_by: null`, `lease_id: null`) and ready or blocked. Only then may the Issue be
+returned to `agent:ready`; the named successor runs the normal `scripts/issue_pickup_claim.sh`
+dispatcher-backed pickup for that same task and re-reads task id, Issue number, status, holder, lease
+id/resource, future expiry, `released_at: null`, and the exact Builder session in the claim event. The dispatcher release → successor
+claim/readback must finish before acknowledgment. A label-only fallback authenticates only its
+fallback receipt and never fabricates a dispatcher lease.
+
+After those dispatcher readbacks agree, transfer any registered writable worktree before
+acknowledging the successor. The current owner releases its active registration with
+`python3 scripts/agent_worktree.py --cwd <repo> release --worktree <absolute-worktree> --owner <current-session>`
+and re-reads it as non-active. The named successor then registers the sole receipt-named worktree
+(or the receipt-named replacement path) with
+`python3 scripts/agent_worktree.py --cwd <repo> register --worktree <absolute-worktree> --owner <successor-session>`
+and re-reads the owner, branch, and generation. Immediately after registration, the successor
+re-reads the receipt-bound branch, base, unpublished candidate HEAD, and changed-file set and
+compares them with the registered worktree; a changed HEAD or file set requires a new receipt and
+fresh validation before acknowledgment. A connector-only handoff may instead declare and
+re-authenticate `writable_worktree: none`; it must not fabricate a local registration.
+
+A handoff becomes effective only after the dispatcher release → successor claim/readback → worktree
+release → successor registration/readback → candidate revalidation sequence (or the authenticated
+connector-only `none` case) and when the named successor then records its acknowledgment. From that
+acknowledgment onward the former lifecycle owner is read-only: it may
+report evidence, but it must not edit, push, publish, merge, close, or mutate lifecycle state. If the
+release succeeds but successor registration, readback, or acknowledgment fails, authority does not
+transfer: the current owner remains the lifecycle owner but has no writable worktree and may only
+restore its own registration or route reconciliation; neither side may publish or close. If two
+owners or writable worktrees are asserted, or the unpublished candidate head is omitted or disagrees,
+fail closed on transfer, publication, and closure until the current owner or the normal
+issue-maintenance path reconciles one owner and one current head. Apply
+`docs/development/AUTONOMOUS_REVIEW_REPAIR_GATE_CONTRACTS.md :: Escalation Classifier`; ask the owner
+only if a genuine authority conflict remains after the permitted evidence recovery.
+
+Newer blocking review evidence alone is technical supersession: the current owner repairs and
+revalidates through `pr-integration` and `verification-and-closure`. It does not transfer lifecycle
+authority or require a new owner decision. Retain the merge/closure block until current-head evidence
+passes; never use technical recovery to acknowledge a stale handoff.
+
 From that, classify into one of the four situations and act.
 
 ### Rescue-stash contract gate
@@ -163,9 +254,14 @@ while work is unfinished. Progressive and opportunistic — not a report after e
   Last test:  <command + pass/fail/last result>
   ```
 
+- This scratch note never replaces or authorizes a lifecycle-owner change. A replacement still
+  requires the durable authenticated `lifecycle_handoff_receipt.v1` above.
 - Do this without asking the user. It is cheap insurance, not a checkpoint system.
-- BuilderOps Vault is available and this is `AgentWorklog` material (`app/builderops/cli.py ::
-  create-worklog`). The file stays the always-on default; never block recovery on the Vault.
+- BuilderOps Vault is optional recovery evidence (`app/builderops/cli.py :: create-worklog`); never
+  block recovery on it. Prefer the existing Issue, PR, or reviewed working artifact for substantial
+  findings. If the service is unavailable and no such authority exists, use the explicit compatibility
+  fallback owned by `capture-learning` and report the limitation once. Never fake a write, invent a
+  store, or leave material findings only in this scratch note.
 
 ## Stay in bounds
 
@@ -181,3 +277,28 @@ while work is unfinished. Progressive and opportunistic — not a report after e
 - One line naming the situation (1–4) and the chosen action.
 - Then either continue, or the single decision brief per
   `.codex/skills/owner-decision-brief` when escalating.
+
+## Workflow continuation
+
+Apply `.codex/skills/README.md :: Workflow continuation`.
+
+Before continuing, reconstruct the latest effective mandate from the originating user
+request, every explicit intervening user revision, and the governing contract. Carry forward
+its requested outcome, scope, authorized effects, explicit prohibitions, and stopping point.
+An explicit revision may change or withdraw an earlier authorization; a later “continue” or
+“resume” authorizes progress within the latest mandate and does not itself broaden it.
+Review-only and planning-only tasks remain within their current bounds unless the user
+explicitly revises them. Do not enter delivery, publication, closure, or lifecycle steps
+unless those effects remain authorized by the latest mandate or are explicitly authorized
+by the user later.
+
+Treat handoff summaries and CI summaries as leads, not evidence. Read the relevant source
+state before acting on them: inspect the exact failed logs and current diff, and verify the
+worktree root, branch, and HEAD. When claiming that a candidate reflects current `main`,
+fetch `origin/main` and compare the candidate with that current ref.
+
+Execute the recovered owning workflow at its next incomplete step. An open delivery PR proceeds
+through `pr-integration` when repair is needed and then `verification-and-closure`; a scratch
+handoff or queued verifier is not completion. Preserve the authenticated lifecycle-owner transfer
+procedure above. Recovery ends only when the requested outcome is verified or the documented
+stop-loss still applies.

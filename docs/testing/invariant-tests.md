@@ -5,8 +5,8 @@ Owner: OEF — Observability, Evaluation & Fitness (registry); CES practice (rul
 Temporal class: strategic
 Review cadence: event-driven
 Source of truth: canonical (invariant → probe mapping); subordinate to the doctrine, ontology, semantic dimensions, contracts, and boundary charters it maps
-Last reviewed: 2026-07-11
-Last verified against: docs/architecture/traceability-matrix.md, docs/foundation/00-yggdrasil-doctrine.md, docs/architecture/semantic-dimensions.md, docs/architecture/cross-scope-flow.md, docs/architecture/metadata-bundle.md, docs/architecture/context-envelope.md, docs/architecture/memory-model.md, docs/architecture/authority-transition-flow.md, docs/architecture/retrieval-contract.md, docs/boundaries/README.md, schemas/README.md
+Last reviewed: 2026-09-01
+Last verified against: docs/architecture/traceability-matrix.md, docs/foundation/00-yggdrasil-doctrine.md, docs/architecture/semantic-dimensions.md, docs/architecture/cross-scope-flow.md, docs/architecture/metadata-bundle.md, docs/architecture/context-envelope.md, docs/architecture/memory-model.md, docs/architecture/authority-transition-flow.md, docs/architecture/retrieval-contract.md, docs/architecture/SBS_FITNESS_RULES.md, docs/contracts/STORE_PORT.md, docs/contracts/EXECUTION_REQUEST.md, docs/boundaries/README.md, schemas/README.md
 
 # Mimer Invariant Test Registry
 
@@ -67,6 +67,47 @@ blocks the structurally-expressible part, the skeleton holds the cross-field or 
 [schemas/README §Known JSON Schema limits](../../schemas/README.md) lists exactly which checks are
 declarative-schema-impossible and therefore live here as the source of truth.
 
+## Design principle routing
+
+The canonical principle kernel is `docs/DESIGN_PRINCIPLES.md :: System Design Principles`. Each
+principle owns one stable ID plus applicability, owner, required-reading, and enforcement metadata
+beside its normative prose. `docs/PROJECT_KERNEL.md` and `docs/MODULAR_ARCHITECTURE.md` are compact
+projections only; neither owns a second registry. The static checks live in
+`tests/architecture/test_design_principle_routing.py`.
+
+The routing posture is intentionally separate from the invariant enforcement categories above:
+
+| Routing posture | Meaning |
+| --- | --- |
+| `blocking` | A named current gate in the principle's required reading blocks an applicable violation. It does not claim broader mechanical coverage than that gate. |
+| `advisory` | A named decision record or structured review signal identifies applicable drift, but the signal does not itself block merge. |
+| `manual-review` | The principle and its required reading must be evaluated during review; no mechanical or advisory coverage is claimed. |
+
+The static routing test is blocking for metadata integrity and projection drift. It verifies that a
+posture is declared and resolvable; it does not upgrade a principle's substantive enforcement.
+
+### design_boundary_drift_report
+
+- **Purpose:** Make stale principle references, duplicate routing ownership, packet drift, and
+  unclassified effect declarations visible in one deterministic read-only report.
+- **Protected principle:** boundary-first design, explicit mutation authority, and the OEF rule that
+  observability reports evidence without becoming policy or repair authority.
+- **Affected boundaries:** Architecture / CES practice, OEF, GOV, and the Builder System boundary.
+- **Required fixture / data:** canonical principle routing metadata, fitness/invariant registrations,
+  the owned-effect declaration document, and an optional `design_packet.v1` snapshot.
+- **Expected failure mode:** the doctor returns a stable typed state — `healthy`,
+  `stale-reference`, `duplicate-authority`, `packet-drift`, or `unclassified-effect` — and refuses
+  invalid metadata without a partial report.
+- **Current enforcement:** `static_test` — the bounded command is exercised over healthy and
+  intentionally drifted Git fixtures and its output is compared byte-for-byte.
+- **Test path:** `tests/governance/test_design_boundary_doctor.py::test_doctor_reports_typed_boundary_drift`;
+  `tests/governance/test_design_boundary_doctor.py::test_doctor_is_read_only`;
+  `tests/governance/test_design_boundary_doctor.py::test_doctor_output_is_evidence_not_authority`.
+- **Related docs / contracts / ADRs:** `docs/architecture/SBS_FITNESS_RULES.md`;
+  `docs/DESIGN_PRINCIPLES.md`; `docs/WHOLE_SYSTEM_DESIGN_PRINCIPLES/REPORT_DESIGN_BOUNDARY_DRIFT.md`;
+  `docs/architecture/owned-effect-boundaries.json`.
+- **Related issues:** #5277; #5258 remains the parent epic.
+
 ## Registry
 
 ### one_vault_settings_location
@@ -89,6 +130,24 @@ declarative-schema-impossible and therefore live here as the source of truth.
 - **Related docs / contracts / ADRs:** `docs/SETTINGS.md`;
   `docs/SETTINGS_SPINE/CANONICALIZE_SETTINGS_LOCATION.md`.
 - **Related issues:** #3156, #3161.
+
+### vault_selection_rebinds_consumers
+
+- **Purpose:** The legacy compatibility picker and separately deployed watcher follow one
+  protected `settings_rebind.v1` prepare/acknowledge/commit/drain/resume transaction.
+- **Protected principle:** No candidate-root effect before commit; no success before the
+  durable commit; the watcher changes roots only after its post-commit receipt.
+- **Expected failure mode:** stale or malformed phase/revision, unhealthy A scan, lost watcher
+  receipt, or a reload failure is visible and never silently redirects work to B.
+- **Current enforcement:** runtime tests in
+  `tests/watcher/test_ingest_binding_follows_selection.py` and
+  `tests/integration/test_watcher_cross_process_rebind.py`; health exposes phase and revisions.
+- **Runtime test path:** `tests/watcher/test_ingest_binding_follows_selection.py`;
+  `tests/integration/test_watcher_cross_process_rebind.py`.
+- **Related docs / contracts / ADRs:** `docs/SETTINGS.md :: Authority`;
+  `docs/SETTINGS_SPINE/REBIND_ON_VAULT_SELECTION.md`;
+  `docs/MULTI_VAULT_RUNTIME/BIND_BACKGROUND_LIFECYCLES.md :: Compatibility lifecycle`.
+- **Related issues:** #3156, #3163, #4969.
 
 ### inv_ef1_public_private_seam
 
@@ -303,6 +362,26 @@ declarative-schema-impossible and therefore live here as the source of truth.
 - **Eventual test path:** `tests/invariants/test_authority_transition.py::test_execution_cannot_authorize_itself` (xfail).
 - **Related docs / contracts / ADRs:** [authority-transition-flow](../architecture/authority-transition-flow.md) §4, [EXE charter](../boundaries/EXE.md), [EXECUTION_REQUEST](../contracts/EXECUTION_REQUEST.md); ADR-0019, ADR-0031.
 - **Related issues:** #2547, #2550, #2552.
+
+### owned_effect_boundaries
+
+- **Purpose:** Durable and external capability effects remain visible at a named owner contract and
+  port, while pure internal computation does not acquire generic wrapper overhead.
+- **Protected principle:** explicit mutation authority and the SBS rule that effects belong to the
+  boundary that owns their semantics/mechanics.
+- **Affected boundaries:** PDM, GOV, EBF, EXE, OEF, and CES practice.
+- **Required fixture / data:** one compliant StorePort declaration, one compliant external effect
+  declaration, one hidden direct-effect declaration, and one pure computation declaration.
+- **Expected failure mode:** a capability performs or declares a durable/external effect without a
+  named owner contract/port, or a pure helper is rejected merely because it has no wrapper.
+- **Current enforcement:** `static_test` — the bounded declaration validator fails hidden direct
+  effects and missing ownership while accepting pure computation.
+- **Test path:** `tests/architecture/test_owned_effect_boundaries.py::test_durable_and_external_effects_require_named_owner_ports`;
+  `tests/architecture/test_owned_effect_boundaries.py::test_pure_internal_functions_do_not_require_generic_wrappers`.
+- **Related docs / contracts / ADRs:** `docs/architecture/SBS_FITNESS_RULES.md`;
+  `docs/contracts/STORE_PORT.md`; `docs/contracts/EXECUTION_REQUEST.md`;
+  `docs/architecture/SBS_OPERATING_MODEL.md` §4.
+- **Related issues:** #5275; #3553 remains the Governed Knowledge Effect Spine authority.
 
 ## Governed knowledge effect spine invariants
 
@@ -750,6 +829,58 @@ retrievable; a blind ingester says so).
   `test_declined_contradiction_suppressed`), `tests/curation/test_semantic_never_autowrites.py`.
 - **Related issues:** #2999 (G2-4), #2980 (parent).
 
+## Standing Questions invariants
+
+These rows are the executable registry for the SQ-04 cross-task invariants. They remain subordinate
+to the Standing Questions capability contracts; the registry makes the named obligations and their
+current runtime probes discoverable without claiming that SQ-05's review/acceptance surface exists.
+
+### standing_questions_pending_review_not_clobbered
+
+- **Purpose:** A pending candidate answer is never silently replaced by a later evidence-delta refresh,
+  and a retry after a stale Question write converges on one logical staged proposal.
+- **Protected principle:** INV-SQ-D — pending review is never clobbered; INV-SQ-A — Question notes
+  remain human-terminal.
+- **Affected boundaries:** HKA, CAO/Create, GOV/guarded QuestionStore write seam, EBF/watcher.
+- **Required fixture / data:** An open Question with a pending staged candidate, a changed evidence
+  log, a controlled QuestionStore CAS conflict, and a watcher snapshot.
+- **Expected failure mode:** A second draft is emitted, a stale draft is published, or a blocked/failed
+  refresh advances the watcher cursor and loses the retry.
+- **Current enforcement:** `runtime_test` — the refresh derives pending state, serializes the
+  question-local operation, snapshots exact bytes before cognition, uses deterministic draft/receipt
+  identities per refresh generation, and the watcher preserves changed paths for both exception and
+  structured-blocked outcomes.
+- **Runtime test path:** `tests/standing_questions/test_answer_refresh.py::test_pending_review_not_clobbered_by_new_delta`,
+  `tests/standing_questions/test_answer_refresh.py::test_refresh_cas_snapshot_is_taken_before_drafting`,
+  `tests/watcher/test_vault_watcher_core.py::test_watcher_retries_standing_questions_failure_before_advancing_snapshot`,
+  `tests/watcher/test_vault_watcher_core.py::test_watcher_retries_blocked_standing_questions_before_advancing_snapshot`.
+- **Related docs / contracts / ADRs:** [REFRESH_ANSWER_ON_EVIDENCE_DELTA](../STANDING_QUESTIONS/REFRESH_ANSWER_ON_EVIDENCE_DELTA.md);
+  [Standing Questions README](../STANDING_QUESTIONS/README.md).
+- **Related issues:** #3327 (SQ-04), #3325 (validation hub).
+
+### standing_questions_contradiction_is_grounded
+
+- **Purpose:** A contradiction marker is either grounded by an exact quote from the standing answer
+  or candidate, or remains explicitly `unknown`; invalid model prose can never assert a contradiction.
+- **Protected principle:** INV-SQ-E — contradiction is surfaced, never silently resolved; the
+  structured-UNKNOWN correctness pattern.
+- **Affected boundaries:** CAO constrained cognition, HKA candidate staging, GOV human review, SIP
+  provenance/evidence identity.
+- **Required fixture / data:** A standing answer, a candidate draft, schema-constrained model output,
+  and exact source content hashes for the evidence inputs.
+- **Expected failure mode:** A paraphrase, invented basis, or stale path-backed source is persisted as
+  a contradiction claim, or a changed source is replayed as historical evidence.
+- **Current enforcement:** `runtime_test` — contradiction basis is checked against the supplied texts,
+  evidence inputs are bound to SHA-256 content identity, and changed bytes degrade to blocked rather
+  than silently replaying an old observation.
+- **Runtime test path:** `tests/standing_questions/test_answer_refresh.py::test_invalid_contradiction_basis_degrades_to_unknown`,
+  `tests/standing_questions/test_answer_refresh.py::test_changed_source_bytes_cannot_replay_historical_evidence`,
+  `tests/standing_questions/test_answer_refresh.py::test_contradiction_surfaced_not_silently_rewritten`.
+- **Related docs / contracts / ADRs:** [REFRESH_ANSWER_ON_EVIDENCE_DELTA](../STANDING_QUESTIONS/REFRESH_ANSWER_ON_EVIDENCE_DELTA.md);
+  [MATCH_EVIDENCE_TO_OPEN_QUESTIONS](../STANDING_QUESTIONS/MATCH_EVIDENCE_TO_OPEN_QUESTIONS.md);
+  [structured UNKNOWN](../RUNTIME_CORRECTNESS_KERNEL/STRUCTURED_INTENT_OUTPUT_WITH_UNKNOWN.md).
+- **Related issues:** #3327 (SQ-04), #3325 (validation hub).
+
 ## Schema-batch deferred invariants
 
 ### mirrors_declare_and_check_drift
@@ -957,9 +1088,10 @@ captured here with the structurally-enforced part marked `schema_enforced` and t
   `tests/invariants/test_vault_multiwriter.py`.
 - **Expected failure mode:** an opted-in writer races another writer and either silently replaces the
   newer canonical bytes, loses its own proposal, or acknowledges a non-canonical outcome as success.
-- **Current enforcement:** `runtime_test` — enforcement is intentionally opt-in during the progressive
-  migration decided on 2026-07-13. A versionless rewritten write still writes and reports its
-  `note_class`; #3570 tracks migration of those remaining callers. When `expected_version` is supplied,
+- **Current enforcement:** `runtime_test` — enforcement is intentionally opt-in under the owner decision
+  from 2026-07-13. A versionless rewritten write still writes and reports its `note_class`; #3570
+  delivered the bounded migration for registered in-repository existing-target rewrite producers.
+  Versionless callers outside that registered scope remain possible. When `expected_version` is supplied,
   a matching write uses the atomic rewritten-note seam, while an initially stale proposal leaves the
   canonical note unchanged and is durably staged with writer provenance. Receiptless post-linearization
   races fail without a success acknowledgement and retain scanner-inert recovery evidence.
@@ -968,7 +1100,7 @@ captured here with the structurally-enforced part marked `schema_enforced` and t
   `tests/invariants/test_vault_multiwriter.py::test_rewritten_write_uses_atomic_replace_at_filesystem_seam`,
   `tests/invariants/test_vault_multiwriter.py::test_stale_rewritten_write_stages_conflict_artifact_at_filesystem_seam`.
 - **Related docs / contracts / ADRs:** ADR-0055, ADR-0053 (superseded); `docs/audits/YGGDRASIL_ECOSYSTEM_2026-07-06.md` §2/§7 (INV-VW1).
-- **Related issues:** #3132, #3450, #3451; progressive caller migration #3570 remains open.
+- **Related issues:** #3132, #3450, #3451; registered in-repository writer follow-ups delivered under #3570.
 
 ### write_guard_asserted_at_every_write_seam
 
@@ -1013,6 +1145,46 @@ captured here with the structurally-enforced part marked `schema_enforced` and t
 - **Related docs / contracts / ADRs:** ADR-0055; `docs/audits/YGGDRASIL_ECOSYSTEM_2026-07-06.md` §2/§7 (INV-VW3).
 - **Related issues:** #3132, #3450, #3452.
 
+### sources_zone_single_writer (proposed)
+
+- **Purpose:** Keep the selected vault's Sources zone settings-resolved, restricted to the
+  registered sensor/acquisition writers, and disjoint from capture and app-agent destinations.
+- **Protected principle:** One registered writer class per zone; configured vault paths determine
+  destinations, while capture and app-agent paths remain excluded.
+- **Affected boundaries:** OEF, HKA, EBF.
+- **Required fixture / data:** A vault with a non-default `paths.sources_dir_rel`, production
+  fixtures for every shipped sensor/acquisition producer, and capture, MCP, and app-agent
+  exclusion paths.
+- **Expected failure mode:** A new literal or resolver callsite drifts without review, a shipped
+  producer writes outside the configured root, an unregistered producer targets Sources, or capture
+  / app-agent content crosses the Sources boundary.
+- **Current enforcement:** `static_test + runtime_test` (proposed) — an exact source inventory
+  rejects unreviewed literal/resolver drift and resolves absolute and relative app imports,
+  visible package re-exports, and possible aliases across module, immediate class-body,
+  function-local class-body, function, and enclosing lexical scopes. Function-local class bodies
+  use enclosing function bindings; class-local bindings do not leak into methods. Helper identities
+  retain their full lexical path, and the census follows one value-carrying path-helper/write-helper
+  boundary; star imports fail closed. Focused callsite proofs require the production
+  `app.knowledge.service._build_adapter` to pass its resolved `sources_root_rel` into both
+  `FsVaultAdapter` and `ObsidianCliAdapter`. One alias-aware inventory covers all eight current
+  default-bearing helper/constructor identities, including candidate projection paths, the YouTube
+  attachment root validator, and the meeting path helper. A source census compares that finite set
+  with default-bearing identities found in the current AST, so a new root default cannot silently
+  escape caller proof. Every current caller must pass its resolved root by keyword or positional
+  argument; missing/defaulted forwarding and new callers fail closed. The same enclosing-scope
+  collector records calls in eagerly evaluated function defaults at module, function, and class-body
+  definition sites. Writer census keys retain every lexical scope name so
+  same-leaf writers under different enclosing factories cannot deduplicate. Synthetic positive and
+  negative cases cover aliases, class-body calls, forwarding removal/defaulting, new-caller drift,
+  and unrelated writes.
+  Production producer tests verify selected-root writes and capture-note overlap refusal, while
+  capture, MCP, and panel-agent paths verify exclusion with existing vault notes.
+- **Eventual test path:** `tests/architecture/test_sources_zone_writers.py`.
+- **Related docs / contracts / ADRs:** `docs/contracts/MIMER_CLIENT_CONTRACT.md` §5;
+  `docs/testing/invariant-synthesis-2026-07.md` P-1 registered-list conventions and P-6
+  `single_writer_per_table`.
+- **Related issues:** #3414, #3413, #5700, #6034.
+
 ## Coverage map (invariant → principle → test)
 
 | Invariant | Matrix principle(s) | Primary boundary | Enforcement | Test path |
@@ -1031,6 +1203,8 @@ captured here with the structurally-enforced part marked `schema_enforced` and t
 | projection_not_evidence | #8 | DRI/OEF/GOV | schema + xfail | `tests/invariants/test_projection_not_evidence.py` (xfail) |
 | authority_transition_required_for_durable_mutation | #9,#15 | GOV/HKA | schema + xfail | `tests/invariants/test_authority_transition.py` (xfail) |
 | execution_cannot_authorize_itself | #10 | CAO/GOV/EXE | schema + xfail | `tests/invariants/test_authority_transition.py` (xfail) |
+| owned_effect_boundaries | #9,#10,#12 | PDM/GOV/EBF/EXE/OEF | static | `tests/architecture/test_owned_effect_boundaries.py` |
+| design_boundary_drift_report | #1,#4,#9,#13 | Architecture/CES/OEF/GOV/Builder System | static | `tests/governance/test_design_boundary_doctor.py` |
 | parent_aggregation_not_sibling_sharing | #11 | SFC/WSP | doc + static + xfail | `tests/invariants/test_cross_scope_flow.py` (xfail) |
 | sync_preserves_boundaries | #14 | SFC/WSP/GOV | schema + xfail | `tests/invariants/test_cross_scope_flow.py` (xfail) |
 | observability_not_policy | #13 | OEF/GOV | doc + xfail | `tests/invariants/test_projection_not_evidence.py` (xfail) |
@@ -1057,6 +1231,7 @@ captured here with the structurally-enforced part marked `schema_enforced` and t
 | stale_write_rejected_for_rewritten_notes (INV-VW1) | vault canonical + fail-loud | WSP/HKA | runtime (opt-in expected-version seam) | `tests/invariants/test_vault_multiwriter.py::test_rewritten_write_enforces_only_on_opt_in_expected_version_at_filesystem_seam`, `tests/invariants/test_vault_multiwriter.py::test_stale_rewritten_write_stages_conflict_artifact_at_filesystem_seam` |
 | write_guard_asserted_at_every_write_seam (INV-VW2) | vault canonical + fail-loud | WSP | gate + runtime | `tests/knowledge/test_write_ops.py::test_append_note_relative_rejects_unhealthy_write_guard`, `tests/knowledge/test_write_ops.py::test_append_note_relative_allows_healthy_write_guard` |
 | icloud_conflict_artifacts_never_silently_ingested (INV-VW3) | vault canonical + fail-loud | SIP/WSP | runtime | `tests/watcher/test_vault_conflict_quarantine.py` |
+| sources_zone_single_writer (proposed) | registered writer + selected-vault path | OEF/HKA/EBF | static + runtime | `tests/architecture/test_sources_zone_writers.py` |
 
 ## Heimdal invariants (HEIM-1..14) — sibling registry
 
@@ -1095,6 +1270,38 @@ GAF-01 (#5063) adds the common vocabulary only. These are shared fitness entries
 | ARCHIVE-DOCTOR-01 | DOCTOR | Read-only doctor detects orphan, missing, and identity-mismatched representations. | `future_runtime` | GAF-07 doctor tests |
 | ARCHIVE-DOCTOR-02 | DOCTOR | Read-only doctor detects stale generation, unresolved cleanup, missing tombstone, and resolver mismatch. | `future_runtime` | GAF-07 doctor tests |
 | ARCHIVE-DOCTOR-03 | DOCTOR | Read-only doctor detects derivatives treated as source authority and human identity/provenance held only in a projection. | `future_runtime` | GAF-06 and GAF-07 tests |
+
+## Autonomous operations and cross-surface parity
+
+These rows are the OEF probe registry for the target-state
+`docs/contracts/YGGDRASIL_AUTONOMOUS_OPERATIONS_CONTRACT.md`. They create no second operation,
+policy, receipt, or lifecycle authority and claim no current MCP/GUI parity. The operation's owning
+subsystem remains normative; this section classifies the cross-surface probes.
+
+| ID | Category | Purpose | Current enforcement | Eventual test path |
+| --- | --- | --- | --- | --- |
+| AUTOOPS-MUST-01 | MUST | Durable resource identity is stable across move/rename and is never reconstructed from path, title, UI position, URL, or tool-call position. | `doc_only` | operation identity conformance tests |
+| AUTOOPS-MUST-02 | MUST | Every path resolves from an immutable selected context/vault generation to a canonical portable relative path; absolute, traversal, symlink-escape, cross-vault, and ambiguous targets fail before effects. | `partial_runtime` | hostile path and context-generation tests |
+| AUTOOPS-MUST-03 | MUST | Actor, client, delegation, policy version, target scope, limits, and expiry are resolved before execution; GUI/MCP connectivity or discovery never grants authority. | `doc_only` | delegation and production-call-site policy tests |
+| AUTOOPS-MUST-04 | MUST | Every mutation declares CAS, create-once/no-clobber, atomic append, or an equivalent owner-native transaction; mediated autonomous callers have no force-save bypass. | `partial_runtime` | operation concurrency and collision tests |
+| AUTOOPS-MUST-05 | MUST | A governed effect is successful only after the required source effect and durable receipt reach their terminal state; projection lag remains explicit. | `partial_runtime` | mutation-before-receipt and convergence tests |
+| AUTOOPS-MUST-06 | MUST | Stable request identity makes retry idempotent; ambiguous effects enter verify-before-retry recovery rather than blind replay. | `doc_only` | duplicate, timeout, crash, and recovery tests |
+| AUTOOPS-MUST-07 | MUST | Batch target sets are bounded and frozen before confirmation; atomicity or partial-success policy is explicit, with durable per-item outcomes and restart recovery. | `future_runtime` | batch interruption and restart tests |
+| AUTOOPS-MUST-08 | MUST | Source mutation durably records required Store, index, backlink, relation, and link-projection convergence without making a derivative authoritative. | `doc_only` | operation projection-convergence tests |
+| AUTOOPS-MUST-09 | MUST | Operation provenance preserves operation/request version, actor/client/surface, delegation/policy, context, targets, versions, effects, trust/boundary changes, receipts, and recovery posture. | `doc_only` | receipt and provenance conformance tests |
+| AUTOOPS-MUST-10 | MUST | Recovery reconciles partial batches, orphan effects/receipts, conflicts, pending outbox work, identity/path drift, and projection mismatch without guessing identity or upgrading trust. | `future_runtime` | operation doctor and recovery tests |
+| AUTOOPS-GATE-01 | GATE | Direct operation, GUI/API, and MCP adapters pass one conformance corpus with equivalent domain outcomes, authority, effects, receipts, conflicts, idempotency, and recovery. | `future_runtime` | cross-surface operation conformance suite |
+| AUTOOPS-GATE-02 | GATE | A production call-site census rejects GUI/API/MCP mutation paths that bypass the owning operation. | `future_runtime` | operation-boundary architecture tests |
+| AUTOOPS-GATE-03 | GATE | Hostile path, symlink, collision, no-clobber, CAS, and multi-process races fail closed. | `partial_runtime` | adversarial filesystem/concurrency suite |
+| AUTOOPS-GATE-04 | GATE | Batch interruption, process restart, duplicate request, and mutation-before-receipt scenarios converge to a typed terminal or recovery-required result. | `future_runtime` | operation liveness/recovery suite |
+| AUTOOPS-GATE-05 | GATE | Operation and MCP descriptors are versioned, reject unknown fields, match executable schemas, and expose authority/side-effect/maturity posture. | `future_runtime` | descriptor/schema parity tests |
+| AUTOOPS-GATE-06 | GATE | Move, rename, archive, and restore preserve stable identity and prove Store/search/link convergence. | `future_runtime` | lifecycle convergence suite |
+| AUTOOPS-GATE-07 | GATE | Human-flow scenarios prove bounded delegation, one batch confirmation, legible progress/receipts, conflict handling, and recovery. | `future_runtime` | Companion browser/UAT operation scenarios |
+| AUTOOPS-GATE-08 | GATE | Agent-flow scenarios prove discovery, preflight, bounded autonomous execution, per-item outcomes, verified retry, and a real external MCP client journey. | `future_runtime` | external MCP composed acceptance suite |
+| AUTOOPS-DOCTOR-01 | DOCTOR | Report operation descriptor/implementation/adapter drift and presentation-only controls exposed as domain tools. | `future_runtime` | autonomous-operations doctor tests |
+| AUTOOPS-DOCTOR-02 | DOCTOR | Report identity/path/Store/index/link drift, unresolved UUID-to-path mappings, and stale context generations. | `future_runtime` | autonomous-operations doctor tests |
+| AUTOOPS-DOCTOR-03 | DOCTOR | Report orphan effects/receipts, stuck convergence work, incomplete batches, staged conflicts, and recovery-required operations. | `future_runtime` | autonomous-operations doctor tests |
+| AUTOOPS-DOCTOR-04 | DOCTOR | Report remaining versionless writers and any GUI/API/MCP call site that bypasses an admitted operation. | `future_runtime` | writer/bypass census tests |
 
 ## Settings Spine invariants (SET-1..7)
 
@@ -1163,6 +1370,75 @@ added as their child slices land.
   `docs/EVENTS.md :: settings.write.receipt`,
   `docs/audits/SETTINGS_ARCHITECTURE_2026-07-07.md :: F5`.
 - **Related issues:** #3162; parent #3156.
+
+## SLER proposal evaluation (#4906)
+
+**Proposed evaluation v1; owner acceptance pending.** SLER here abbreviates source lineage,
+evidence independence, and family-aware retrieval; it names this evaluation scope, not a new
+subsystem or capability. The following targets are `doc_only` / `future_runtime`: no SLER corpus,
+runner, measurements, passing enforcement, or owner annotations are claimed by this docs change.
+Existing metadata, prefilter, provenance, and citation probes remain applicable baselines.
+
+### Minimum corpus and reproducible procedure
+
+Before implementation acceptance, seal a versioned manifest with at least 24 origin objects,
+72 artifacts/representations and 120 citable segments, spanning video/transcript, document,
+dataset/observation and human synthesis. Include at least six origins with multiple content
+versions; byte-identical separately published sources; title/URL/path changes; malformed, missing,
+cyclic and multi-parent lineage; duplicate summaries; contradictory spans; a shared study reported
+by different publishers; partial overlap; distinct assessed bases; and unknown/disputed bases.
+Include two vault bindings and two scopes, suppressed/sensitive siblings, retrieve-without-cite
+flows, expired contexts, and one unavailable binding. Synthetic fixtures establish mechanics only;
+owner-approved, legally usable real-source annotations are required for empirical quality claims.
+
+The manifest records exact source/content/artifact/segment identities and hashes, lineage edges,
+scope/sensitivity/binding and standing, assessment target versions/purpose/method/reviewer, expected
+shared/distinct/unknown bases, permitted citation ranges, and expected refusal/degradation. Seal at
+least 100 labeled same-family pairs, 100 different-family pairs and 40 unknown/overlap assessments.
+Keep unknowns out of positive/negative pair denominators and report their count. Split by complete
+source/evidence groups into development and held-out halves; no derivatives or shared bases cross
+the split. Ambiguous gold labels remain unknown, never invented to fill a quota.
+
+Use at least 24 queries across orientation, quotation/verification, analysis and version/audit
+intents, each with explicit eligible relevance/coverage gold, preferred representations and allowed
+citations. Run the same immutable corpus/context/query set through the baseline and candidate's
+real production retrieval and consuming citation paths. Record repository head, manifest digest,
+annotation version, executable entrypoint/command, seed, effective settings/model identities,
+hardware/network profile, context generations and policy, candidate window, k, and context budget.
+The implementation supplies the replay command before its acceptance; no helper-only grouping
+test substitutes for production call-site proof. Fix k=8, candidate window=256 eligible segments
+and context budget=4,096 tokens for v1 comparison; report truncation and queries with fewer eligible
+items. A later budget change needs a newly bound evaluation version.
+
+Run cold-start cases five times and warm cases 30 times per query with baseline/candidate order
+alternated. Capture per-query outputs, citations, unknowns, selection/collapse reasons and timings;
+compute denominators and per-stratum results before aggregates. Repeat from the sealed inputs after
+deleting/rebuilding only disposable projections. Preserve durable identities, assessment content,
+receipts, and eligible citations. Performance profiles and operational trials are separately bound
+to the [proposed budgets](../REQUIREMENTS_INDEX.md#source-lineage-operating-budget-proposal-4906).
+
+### Proposed targets and owner routing
+
+| Invariant / metric | Calculation and proposed v1 target | Owners / credible failure |
+| --- | --- | --- |
+| `sler_source_family_precision` | False merge = merged different-family pairs / labeled different pairs: 0. False split = separated same-family pairs / labeled same pairs: at most 5%, with every error shown. | SIP/DRI; hash/URL similarity joins distinct origin objects or splits a moved/versioned one. |
+| `sler_duplicate_top_k` | Redundant source contributions after collapse / returned slots: 0 in deterministic duplicate fixtures; at most 10% on annotated held-out queries. Complementary spans and requested version comparisons are not duplicates. | RCA; a summary/transcript/original fills all slots and hides other relevant sources. |
+| `sler_task_representative` | Exact matches to gold permitted representative/coverage sets / eligible query cases: 100% deterministic, at least 95% annotated held-out. Report each intent separately. | RCA/HIX; a summary replaces an exact quote or collapse removes a relevant contradiction. |
+| `sler_citation_preservation` | Every admitted citation resolves to the exact used source/version/segment and required provenance; 100%, zero wrong-source/range citations, including rebuild. | SIP/RCA/GOV; a family label or stale version replaces the cited source. |
+| `sler_independence_unknown` | 100% unknown, stale, conflicting and unconfirmed assessments stay visible and add zero confirmed-independent count; no transitive merge through partial overlap. | SIP/GOV/HIX; separate URLs or a high confidence score manufacture independence. |
+| `sler_known_basis_diversity` | Cover at least min(k, gold required distinct assessed bases) among eligible candidates meeting the query's declared relevance floor and context budget. Report achieved/available/required bases and budget-limited cases. Zero double-counting of derivatives. | RCA/SIP; shared evidence is counted several times or irrelevant evidence is added to meet a quota. |
+| `sler_cross_vault_provenance` | 100% admitted members retain their own identity, version, scope, sensitivity, binding and provenance; zero denied identifiers/count leakage; retrieve-without-cite never cites. | WSP/GOV/RCA/SFC; a representative imports a sibling's permission or overwrites its binding. |
+| `sler_latency_and_rebuild` | Report warm/cold p50/p95 and peak resources against the named operating profile; meet the proposed latency/freshness/rebuild budgets after owner acceptance. | OEF/DRI/PDM; unbounded family traversal or stale rebuild is hidden by an aggregate latency. |
+
+**Protected principles:** existing `retrieve_scope_prefilter`, `similarity_not_permission`,
+`provenance_survives_derivation`, `projection_not_evidence`, and candidate identity/evidence-role
+invariants. **Current enforcement:** proposal `doc_only`, later `future_runtime`; these targets
+cannot be represented as passing tests. **Eventual test path:** owner-routed production retrieval,
+acquisition adapters, context/citation consumers and corpus evaluator; exact paths are selected in
+the accepted implementation breakdown, not created by #4906. The source-specific #4119 harness
+can contribute anchor/derivation checks but does not evaluate cross-source independence. Acceptance
+must bind this evaluation v1, owner sections, unresolved-budget treatment and actual corpus plan
+before implementation issues are filed.
 
 ## Related documents
 

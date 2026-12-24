@@ -4,8 +4,36 @@ State: SoT v5.5 baseline (details align with ARCHITECTURE/STATUS).
 Lightweight policy for local and CI runs.
 
 <!-- SECTION:SECURITY:BEGIN -->
+## System-wide credential access
+
+Every credential has one owner contract that declares its consumer, execution host and channel,
+approved store, scope, binding, lifecycle, and qualification evidence. That contract and its owner
+documents decide access; an agent's model, task, or repository identity does not grant access by
+itself. Agents use the approved consumer or tool path and receive only the result needed for the
+task. Keep raw values in the approved store and inside the authorized process boundary. Never place
+them in model context, chat, command arguments, unapproved environment variables, logs, screenshots,
+receipts, Git, CI output, Builder Vault, issues, pull requests, or memory.
+
+Use `.codex/skills/secret-routing/SKILL.md` to find the existing owner path and
+`.codex/skills/secret-management/SKILL.md` for cross-owner policy or access changes. Fail closed
+when ownership, consumer binding, or authority is absent; do not add broad fallback access or a
+parallel secret store. Prefer existing stores and interfaces. Security work must not add a service,
+account, subscription, credential copy, or recurring human step unless the owner contract shows it
+is required and an authorized decision accepts that cost. Keep verification to evidence that can
+change the decision; never weaken a boundary to save tokens or operator time.
+
+`scripts/secrets route <channel> --consumer <consumer>` (#6241) prints only local declared BWS
+metadata for declared environment consumers and PostgreSQL file consumers. It does not read secret
+values, contact BWS, grant access, or verify live access. An undeclared channel/consumer or an
+unsupported command stops at that metadata refusal; it does not authorize a value-reading substitute.
+
+The [2026-10-18 credential-route review](audits/SYSTEM_WIDE_CREDENTIAL_ROUTES_2026-10-18.md)
+records the inspected repositories, per-consumer routes, evidence limits, and exact remaining gaps.
+It is an advisory snapshot. Its tables confer no grants, establish no new store, and do not replace
+credential owners. A service being active proves neither BWS access nor integrated acceptance.
+
 ## API keys & endpoints
-- Store keys (`OPENAI_API_KEY`, `DEEPSEEK_API_KEY`) only in local `.env` files or a secrets manager. Never commit them to Git, CI logs, or docs.
+- Store keys (`OPENAI_API_KEY`, `DEEPSEEK_API_KEY`) only in a local `.env` file where the owner contract permits it, or in the approved secrets manager. Never commit them to Git, CI logs, or docs.
 - `LLM_PROVIDER=mock` is the CI default, so no external keys are needed for tests.
 - Integrated Runtime v1 still exposes non-UI local services on trusted interfaces by default: the FastAPI runtime starts `uvicorn` on `0.0.0.0:8000`, Compose publishes the API host port to container port `8000`, and Ollama sets `OLLAMA_HOST=0.0.0.0:11434`. Dev/test Companion UI launchers bind the browser UI to `127.0.0.1` by default and require `CUI_BIND_LAN=1` for LAN/Tailscale UAT; the production launcher rejects that flag and publishes only loopback. This is not an internet-ready security boundary.
 - For Companion UI non-loopback UAT, set `CUI_BIND_LAN=1` deliberately on dev/test only. API and Ollama host binding changes are runtime/config changes and should be made deliberately outside the Companion UI launcher default.
@@ -26,20 +54,25 @@ Shipped mapping — `app/instance/local_operator_principal.py`, `app/auth.py`:
   monotonic revision, and migration provenance.
 - `local_operator_role_id` is CSPRNG-minted and opaque. It is **not derived** from the
   credential, from its fingerprint, from `appInstallId`, or from any path.
-- Three **server-derived** subjects map to that one role: `trusted_loopback` (bindable when
+- Four **server-derived** subjects can map to that one role: `trusted_loopback` (bindable when
   the operator declares a loopback-local listener at bootstrap, and re-proved on **every
   request** from the effective client host before it is ever used — the request-path proof is
   what enforces it, the bootstrap flag only decides whether the subject exists),
   `trusted_companion_proxy` (the immediate peer is the server-configured,
   middleware-validated Companion UI container), and
   `api_key_credential` (the configured #2223 key, matched by non-reversible fingerprint —
-  the raw key never reaches durable state, a log, a receipt, or a cache key). A proxy,
+  the raw key never reaches durable state, a log, a receipt, or a cache key), and
+  `remote_mcp_grant` (ADR-0070: established only by the separate remote MCP ingress after it
+  verified the host grant; bound only by the governed `principal-add-subject` command, never by
+  bootstrap or cutover). A proxy,
   forwarding, or client header can claim none of them; `resolve_auth_subject` and
   `require_loopback_or_api_key` share one decision path so the admitting subject and the
   admission decision cannot diverge.
 - Configuring or rotating an API key binds the credential fingerprint to the **same** role id
   and does not disable the already-supported loopback/proxy subjects. Only an explicit
-  governed posture change (`revoke_subject`) may drop one, and it is atomic.
+  governed posture change (`revoke_subject`) may drop one, and it is atomic. The only subject a
+  governed `add_subject` may bind afterwards is `remote_mcp_grant`; revoking it refuses the next
+  remote request, while revoking the host grant remains the authoritative remote kill.
 - An explicitly added human or agent role receives a **distinct** principal id; roles never
   merge or alias.
 - **Fail-closed principal resolution.** A governed operation with no resolved
@@ -91,8 +124,30 @@ browser mode; presentation consumer #4836 must reuse this boundary unchanged.
 - CLI smoke commands append to the JSONL audit log (`INDEX_OUTBOX_PATH`). Runtime watcher/worker flows use the DB outbox; keep database permissions minimal and scoped to the outbox/index tables.
 
 ## Secrets in CI
-- GitHub Actions workflow does not require secrets today. If future jobs do, add them through `secrets.*` and never hardcode fallbacks.
+- GitHub Actions jobs use ephemeral job tokens and, for the optional Project projection, the
+  existing App private-key/installation-token path. `PROJECT_TOKEN` is a legacy reference, not an
+  active grant. Provider keys are not required for the synthetic BWS tests below. Follow
+  `docs/development/GITHUB_GOVERNANCE_SETUP.md :: token-isolation` for the separate token scopes.
 - `requirements.txt` lists public packages; no private indexes are used.
+- BWS deployment tests use fake provider/transport adapters and synthetic canaries. CI does not
+  contact BWS, install VM tokens, start a database, or qualify a live channel. Compose checks render
+  configuration only; the PostgreSQL entrypoint fixture exercises upstream startup branches with
+  fake binaries and verifies both `POSTGRES_PASSWORD` and `PGPASSWORD` are absent from server
+  process environments. The upstream fixture requires Bash 4.2+; hosted Linux CI supplies that proof.
+- Governed Linux database DSNs are credential-free. The only PostgreSQL password source is the
+  authorized tmpfs Compose secret, read by the shared resolver in process memory. Raw provider or
+  driver failures are not output. Durable deployment journals and request bindings contain identifiers
+  and stages only. The admin credential stays on the designated agent host; VM readers use encrypted
+  systemd credentials through a file handle. See `docs/CLOUD_SECRET_PROVISIONING/README.md` for
+  the accepted normal-writer model and remaining broader live qualification on #5667.
+- The [2026-10-11 owner receipt](https://github.com/RasmusTho/agentic-pkm-mvp/issues/5667#issuecomment-6114787299) accepts Demerzel login Keychain custody
+  of the only active admin machine-account token and `scripts/secrets` as the sole supported normal
+  writer. VM accounts remain read-only; the human Organization Owner is break-glass. Deliberate
+  same-user code can retrieve the bearer and write outside the controller: this is an accepted
+  residual, not process isolation or externally fenced parity. No separate writer daemon or shared
+  fencing is required for this one-owner setup. Reassess before extra operators/controllers or prod
+  secrets requiring confidentiality. Locks, parity/history checks, unknown-outcome pending state,
+  and terminal receipts still govern supported operations; broader live qualification remains open.
 
 ## Logs & PII
 - See `docs/PRIVACY.md` for masking policy. Default rule: no raw customer/note text in `extra`.
@@ -134,6 +189,42 @@ Operational stance:
   intentional trusted proxy boundary
 - rate limiting should protect public API surfaces without blocking internal trusted automation
 
+Delegated background-runtime role (MVR-06A, #3863, shipped):
+- Producer: `python -m app.instance.runtime background-authority-cutover` is the only producer of
+  background identity. It runs inside the proved MVR-01B stopped deployment window, after the
+  MVR-03 principal and MVR-05 floor exist, and is opted into by `MVR06_BACKGROUND_CUTOVER=1`
+  (`scripts/lib/instance_state_deployment.sh`, which always passes `--bootstrap-kind
+  existing-install`). Channel and native bootstrap are, for now, operator-run invocations of the
+  same command with `--bootstrap-kind channel|native`; a fresh channel or native install without
+  that run stays on the pre-floor legacy path. The `tests/_mvr06_background_harness.py` fixtures
+  drive that command rather than seeding state. The lifecycle supervisor never mints an identity of its own.
+- Durable authority state: one CSPRNG-minted opaque `background_runtime_role_id` in the private,
+  versioned, mode-`0600` record `background-runtime-role.json` beside the MVR-03 principal record
+  (`app/instance/background_authority.py`). It records schema, revision, `delegator_role_id` (the
+  MVR-03 `local_operator_role_id`), scopes, `auth_epoch`, status, and delegation provenance. It is
+  never derived from `appInstallId`, a credential, a human identity, or a path; the delegator's role
+  id, not its credential revision, is pinned, so API-key rotation does not invalidate it.
+- Least privilege: the scopes are exactly `queue.claim_ack`, `receipt.write`, `settings.reload`,
+  `watcher.ingest`, and `worker.dispatch`. A scope outside the operator's delegable set exceeds the
+  delegator; an operator-only scope (for example `instance.admin` or `content.governed_write`) is
+  over-broad; a missing scope is partial. The role grants no content-write, intent-administration,
+  or principal-management authority.
+- Startup preflight: once `minimumRuntimeSchema=mvr-06` is recorded, the `watcher` and `worker`
+  consumer preflight (`python -m app.instance.runtime preflight`, run by compose before each
+  process) requires one complete role and intent lineage and refuses a missing, stale (delegator is
+  not the current operator role), ambiguous (role id equals a foreground principal), over-broad,
+  partial, unsafe-mode, or revoked delegation, so no background process starts or dispatches under
+  it. The foreground `api` preflight does not depend on the background role. Before the floor the
+  legacy path is unchanged.
+- Auth-epoch revocation: `background-role-revoke` is the GOV revocation producer; it advances
+  `auth_epoch` and marks the role revoked, so the next background start fails preflight.
+  `background-role-redelegate` is the governed recovery and mints a new role id at the next epoch
+  under the current operator; it never replaces an active, valid delegation. MVR-06A has no
+  running-lifecycle supervisor, so a revocation takes effect at the next background start; draining
+  running lifecycles on an epoch change is the MVR-06B continuous-reconciliation contract.
+- Receipts carry opaque role ids, scopes, epoch, revisions, and provenance only, never a host path,
+  credential, or binding payload.
+
 BuilderOps independent control-plane contract (#3790):
 - BuilderOps does not inherit Product `API_KEY`, loopback bypass, or Companion proxy trust. Its
   independent service requires a bearer credential on health, status, metrics, record, and lease
@@ -163,14 +254,13 @@ BuilderOps independent control-plane contract (#3790):
   their bounded canonical forms. Credential IDs and verifier fingerprints are unique, and malformed
   manifest metadata fails closed before status is rendered. Credential-like spelling variants such
   as `APIKey` and credential-shaped values embedded in ordinary text remain denied.
-- Candidate control-plane and PostgreSQL/WAL-G images must pass a real encrypted backup plus
-  archived-WAL restore gate. The gate uses independent recovery-key material, binds verification to
-  the restored PostgreSQL data directory, validates the recovery fence, and scans recovery material
-  and restored state for raw credentials. Main CI then emits and GitHub-attests one candidate-pair
-  receipt binding the source SHA to both exact `linux/amd64` digests; deployment rejects independent
-  digest arguments or an unattested/mismatched receipt. Verification enforces the certificate's
-  `refs/heads/main` source ref and exact receipt source SHA. Only the push-only successor job receives
-  OIDC/attestation permissions, never the pull-request image job.
+- Candidate control-plane and PostgreSQL images are rebuildable operational state, not a backup or
+  restore capability. Main CI emits and GitHub-attests one candidate-pair receipt binding the source
+  SHA to both exact `linux/amd64` digests; deployment rejects independent digest arguments or an
+  unattested/mismatched receipt. Verification enforces the certificate's `refs/heads/main` source ref
+  and exact receipt source SHA. Backup/restore and recovery-egress tooling are deferred and are not
+  candidate-attestation, deployment, readiness, or rollout gates. Only the push-only successor job
+  receives OIDC/attestation permissions, never the pull-request image job.
 
 Remaining gaps:
 - ensure all externally exposed routers apply auth consistently

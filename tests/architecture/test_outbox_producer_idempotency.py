@@ -20,7 +20,8 @@ APP_ROOT = Path(__file__).resolve().parents[2] / "app"
 # The defining module: write_outbox_event/derive_idempotency_key live here and
 # insert_object_and_outbox derives its key inline, so the helper reference is
 # the definition itself.
-DEFINING_MODULE = APP_ROOT / "services" / "outbox.py"
+DEFINING_MODULE = APP_ROOT / "outbox" / "durable.py"
+COMPATIBILITY_MODULES = {DEFINING_MODULE, APP_ROOT / "services" / "outbox.py"}
 
 
 def _call_name(node: ast.Call) -> str | None:
@@ -49,7 +50,7 @@ def test_no_keyless_callsites() -> None:
         for call in calls:
             if not any(kw.arg == "idempotency_key" for kw in call.keywords):
                 keyless.append(f"{path.relative_to(APP_ROOT.parent)}:{call.lineno}")
-        if calls and path != DEFINING_MODULE and "derive_idempotency_key" not in source:
+        if calls and path not in COMPATIBILITY_MODULES and "derive_idempotency_key" not in source:
             missing_helper.append(str(path.relative_to(APP_ROOT.parent)))
 
     assert not keyless, (
@@ -71,4 +72,4 @@ def test_write_outbox_event_signature_requires_key() -> None:
             assert "idempotency_key" in kwonly, "idempotency_key must be keyword-only"
             assert kwonly["idempotency_key"] is None, "idempotency_key must have no default"
             return
-    raise AssertionError("write_outbox_event definition not found in app/services/outbox.py")
+    raise AssertionError("write_outbox_event definition not found in app/outbox/durable.py")

@@ -185,12 +185,15 @@ def route_admitted_memory_to_review_queue(
     queue: MemoryCandidateReviewQueue,
     *,
     memory_type: MemoryType,
+    scope_id: str,
     title: Optional[str] = None,
     content: Optional[str] = None,
+    binding: Optional[str] = None,
 ) -> ReviewEntry:
     """Enqueue admitted memory-like material for existing review-queue semantics.
 
     This is a handoff only: the returned entry is pending review, not durable memory.
+    ``binding`` stamps the producing vault binding on the enqueued entry (MVR-05B4c1).
     """
 
     record = handoff.decision_record
@@ -215,7 +218,8 @@ def route_admitted_memory_to_review_queue(
         source_refs=_source_ids(artifact.source_refs),
         derived_from=artifact.artifact_id,
         generated_by=artifact.generated_by,
+        scope_id=scope_id,
         content=content if content is not None else _artifact_content(artifact),
         inferred=artifact.inferred,
     )
-    return queue.enqueue(candidate)
+    return queue.enqueue(candidate, binding=binding)

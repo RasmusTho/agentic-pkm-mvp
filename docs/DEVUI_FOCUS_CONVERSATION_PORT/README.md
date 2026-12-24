@@ -1,7 +1,7 @@
-State: Accepted target-state specification with blocked parent #4693; FCP-01 #4694 and FCP-03 #4696
-delivered; FCP-02 #4695 and FCP-04 #4697 blocked; separate Builder System Control specification
-issue #4698 active. No visual or command implementation claimed. Delivered inputs are listed
-separately under Current-to-target truth.
+State: FCP-01 #4694, FCP-03 #4696 and the nonvisual FCP-04 #4697 implementation are delivered.
+Parent #4693 retains capability acceptance; FCP-02 #4695 retains the visual handoff. Live inquiry
+activation requires the separately configured service/destination permissions and conforming host
+wrapper. Builder System Control specification #4698 remains separate.
 Doc role: Capability specification and implementation boundary for the first subject-centred devUI
 Focus slice, its external Conversation Port, the Start Model Inquiry command preview, and the
 separate Builder System Control lens.
@@ -13,7 +13,7 @@ Temporal class: Strategic target state with an explicit delivered-input ledger
 Review cadence: Event-driven
 Source of truth: Owner documents and accepted specifications own intended behavior; live source
 artifacts and receipts own observations; GitHub and repository evidence own delivery truth.
-Last reviewed: 2026-08-09
+Last reviewed: 2026-09-14 for bounded Issue source-text projection #5527.
 
 # devUI Focus + Conversation Port
 
@@ -23,7 +23,9 @@ This slice gives the owner one stable place to understand a single Issue or capa
 that subject into an external Codex or Claude conversation without pretending that a provider
 session is work. It admits one governed command only: a fresh, exact **Start Model Inquiry** preview
 with **Start/Hold**, executed through the existing artifact-first workflow and followed by its
-existing terminal receipt.
+existing terminal receipt. The source-linked LLM-assisted overview delivered separately by #5402 is a
+read-only owner projection; it does not make this Focus/Conversation Port delivered or grant action
+authority.
 
 Builder System Control is specified here only as a hard neighboring boundary and minimal read
 contract. It is a separate system-governance lens and a separate follow-up, not part of the first
@@ -37,9 +39,9 @@ Focus flow.
 | BuilderOps Cockpit | Fresh read-time work register | Explicitly correlated subject observations, not a copied work store |
 | `devui.composition.v1` | Local, read-only, per-request CKM/Cockpit composition with typed source degradation | Input to a subject composer; it does not already provide Focus |
 | Builder System process map | Governs pre-Issue routes, `PromotionIntent`, delivery correlation, and session provenance | Source for next-legal-step and limitation rendering |
-| Model Inquiry | Durable artifact-first launcher and terminal receipt contract | One devUI preview and confirmation adapter over that unchanged route |
+| Model Inquiry | Durable artifact-first launcher and terminal receipt contract | Nonvisual exact preview and authenticated confirmation through the one skill-owned facade |
 | Codex/Claude conversations | External provider interactions with no global authoritative session source | Export/open of one hash-bound context pack; no session inventory |
-| `focus-view.v1` composer | Delivered by PR #4703 as a pure read-only subject projection | Input to the future Focus UI; no route, UI, store, or effect implied |
+| `focus-view.v1` composer | Delivered by PR #4703 as a pure read-only subject projection; #5527 enriches the addressed Issue read with bounded Context/Scope, Acceptance Criteria/Verify, Source Anchors, and Source Docs text in the existing fields, bound to the Issue update version and body hash | Input to the future Focus UI; declared text remains source-only, with document applicability, per-criterion result mapping, visual/pilot acceptance, and the M2 owner action/trial loop incomplete |
 | Conversation pack/export composer | Delivered by PR #4704 with strict source freshness and non-authoritative dispositions | Nonvisual fixtures and adapter boundary; no embedded conversation runtime or command admission |
 | Focus UI | Not delivered | Subject-centred read view and external Conversation Port |
 | Builder System Control | Not delivered | Separate future read-oriented governance lens |
@@ -226,9 +228,9 @@ creation instead of being hidden behind a newly created pack timestamp.
 4. devUI exports/opens the immutable pack. It does not require or discover an existing provider
    session and does not ingest a global session list.
 5. The provider may reason and return `ConversationDisposition.v1`: one allowed dialogue outcome,
-   rationale, source references, limitations, and optionally a proposed command payload. Until
-   FCP-04 supplies the complete `TypedCommandProposal.v1` validator, a non-null command payload is
-   refused rather than partially accepted.
+   rationale, source references and limitations. The generic disposition validator accepts no
+   command authority. A proposed inquiry question and its exact pack go through the separate
+   authenticated FCP-04 preview boundary, which supplies the complete `TypedCommandProposal.v1`.
 6. Without a typed command proposal, the conversation ends with no durable effect.
 7. With a typed proposal, devUI validates it against the exact pack and renders a new preview. The
    provider transcript is only provenance for why it was proposed.
@@ -254,9 +256,9 @@ source-owned attention claim attached to a stable subject, never a devUI backlog
 - Missing, stale, unread, unsupported, unavailable, or unlinked question evidence withdraws the
   attention claim rather than producing an inferred owner request.
 
-This is deferred interaction-design input, not current delivered behavior. Claude Design access is
-currently unavailable, so the handoff remains blocked without blocking the nonvisual contracts and
-adapters below.
+This remains target interaction guidance, not a delivered owner decision or runtime behavior.
+The [FCP-02 design handoff](VALIDATE_FOCUS_CONVERSATION_DESIGN.md#normalized-interaction-handoff)
+records its fixture-bound treatment and evidence limits; parent acceptance remains separate.
 
 ### Typed command preview
 
@@ -315,17 +317,29 @@ The preview shows:
 - owner approval: **Start** binds the exact preview; **Hold** invokes nothing; and
 - expected terminal receipt fields and ambiguous-outcome behavior.
 
-The loopback-only read admission of `/api/devui` is not approval authentication. **Start** remains
-unavailable until it can cross the separately authenticated action boundary owned by #4169 (or a
-later explicitly accepted replacement) and bind the authenticated principal to the proposal.
+The loopback-only read admission of `/api/devui` is not approval authentication. FCP-04 implements
+the first operation of the accepted [FCA-08 bounded admission contract](../BUILDER_FACTORY_ACCEPTANCE/README.md#bounded-action-admission)
+in the existing authenticated BuilderOps service and sanctioned inquiry destination. The nonvisual
+implementation binds the current authenticated principal to the exact proposal and provides
+destination reservation/readback. **Start** remains unavailable without current source/permission
+and matching live destination protocol support. The inquiry record endpoint is not a launcher.
+#4169 retains the DDO-specific bridge; full DDO completion is not an inquiry prerequisite.
 
-The current Model Inquiry launcher is single-flight but does not accept a durable operation key or
-support proposal readback after the lock is released. Therefore this specification does not claim
-refresh-safe or process-restart-safe at-most-once behavior from the current launcher. FCP-04 must
-extend the existing artifact-first flow with one proposal-scoped `operation_key` recorded in its
-existing inquiry artifacts. Replaying that key returns the existing inquiry/receipt or an honest
-active/ambiguous state; it never launches a second inquiry. This is destination-owned idempotency,
-not a devUI task store.
+The current manual launch contract alone supplies neither a service-callable workflow nor durable
+operation-key propagation/readback. FCP-04 implements the bounded
+[approved inquiry operation interface](../BUILDEROPS_MODEL_INQUIRY/README.md#approved-inquiry-operation-interface):
+one skill-owned executable facade, finite authenticated host control verbs and destination artifacts.
+This supersedes the earlier assumption that an unchanged question-file-only invocation can carry a
+reserved inquiry identity. It preserves host selection, single-flight, exact question bytes,
+configured provider/auth custody and ambiguous-outcome recovery. The existing manual skill delegates
+to that same implementation; the only changed cleanup mechanism is the exact-path runtime helper
+explicitly bounded in the owner contract. No generic agent executor or parallel launcher is admitted.
+
+The destination reserves one proposal-scoped `operation_key` and inquiry ID before the attempt,
+then consumes that attempt once before a runner effect. Replaying the binding returns its existing
+receipt or an honest reserved/ambiguous state without relaunch. This is destination-owned idempotency,
+not a devUI task store. A live wrapper without the explicit capabilities/version support refuses
+before reservation; repo implementation tests never install or change that host-owned wrapper.
 
 ### Confirmation and receipt
 
@@ -407,12 +421,12 @@ policy. A deviation is evidence for an existing repair route, not a new workflow
 | Dependency | Why it is needed | Current posture / next safe path |
 | --- | --- | --- |
 | Subject composer over CKM/Cockpit sources | Builds `FocusView.v1` without copying authority | Extend the delivered read-only composition seam through FCP-01. |
-| Canonical pack/proposal hashing and expiry policy | Makes preview and confirmation exact | Specify and test in FCP-03/FCP-04 before visual integration. |
+| Canonical pack/proposal hashing and expiry policy | Makes preview and confirmation exact | Delivered and tested in FCP-03/FCP-04; available for the later visual handoff. |
 | External Codex/Claude adapter boundary | Opens/exports a pack without session discovery or credentials in devUI | FCP-03; nonvisual core follows FCP-01 and starts with explicit availability/unsupported states. |
-| Model Inquiry invocation adapter | Submits one authenticated proposal operation key through the existing skill and maps destination readback/receipt/failure states | FCP-04; nonvisual core follows FCP-03 and does not duplicate route, artifact, or launcher logic. |
-| Authenticated Start admission | Proves that the caller approving a durable/cost-bearing effect is the admitted owner | Reuse the separately authenticated action boundary in #4169; loopback read admission is insufficient. FCP-04 remains blocked until this boundary is delivered or explicitly replaced. |
-| Destination-owned operation key and readback | Prevents refresh/restart from launching the same proposal twice without a devUI store | FCP-04 adds bounded operation-key support to the existing Model Inquiry artifact flow; current single-flight locking alone is insufficient. |
-| Governed Yggdrasil visual handoff | Resolves layout, accessibility, unresolved-question treatment, external-port affordance, and command salience | FCP-02 follows the stable FCP-01/FCP-03/FCP-04 fixtures. External design access blocks this handoff and later visual implementation only. |
+| Model Inquiry invocation adapter | Submits one authenticated proposal operation key through the existing skill and maps destination readback/receipt/failure states | Delivered by FCP-04 through one concrete skill facade, including manual delegation and nonvisual fixtures. |
+| Authenticated Start admission | Proves that the caller approving a durable/cost-bearing effect is the admitted owner | FCP-04 implements exact immutable approval and current per-verb permissions in the existing service; live scoped credential/service activation remains separate. Loopback read admission is insufficient. |
+| Destination-owned operation key and readback | Prevents refresh/restart from launching the same proposal twice without a devUI store | FCP-04 implements reservation, one-time entry and authenticated lookup in existing Model Inquiry artifacts. Runtime use requires a conforming operator-owned wrapper; unsupported protocol refuses before reservation. |
+| Governed Yggdrasil visual handoff | Resolves layout, accessibility, unresolved-question treatment, external-port affordance, and command salience | FCP-02 normalizes a governed static handoff over the delivered FCP-01/FCP-03/FCP-04 fixtures. Live activation, visual implementation and parent/owner acceptance remain separate. |
 | Local audience/auth policy | Current CKM/devUI read seam is single-operator local | Keep first slice local; route any audience expansion through the existing access-policy path. |
 | Builder System source registry/coverage composition | Required for a truthful control lens | Separate BSC specification issue after this boundary lands. Reuse DOCS_INDEX, skill contracts, process map, BuilderOps records, and live evidence. |
 | General devUI delivery command chain | Required for later GitHub/repository delivery commands | Remains governed and blocked through #3603, #4168–#4170, #3793, and related acceptance; not a dependency of Start Model Inquiry. |
@@ -430,9 +444,10 @@ future authority questions and must not be answered implicitly by implementation
 3. Which future command types, if any, may use **Apply/Hold**? Each needs separate workflow and
    authority approval; none is assumed here.
 
-These questions do not block FCP-01 or FCP-03. FCP-04 is instead technically blocked by the named
-authenticated-action and destination-idempotency dependencies above; local loopback admission does
-not waive them.
+These questions do not block the delivered nonvisual FCP-01/FCP-03/FCP-04 implementation.
+Runtime Start still requires current permission/source checks and conforming destination support;
+local loopback admission does not waive them. No live activation or owner acceptance is inferred
+from implementation tests.
 
 ## Sequenced follow-up breakdown
 
@@ -440,15 +455,14 @@ not waive them.
 | --- | --- | --- | --- |
 | 1 | [FCP-01 — Compose Subject-Centred Focus (#4694)](https://github.com/RasmusTho/agentic-pkm-mvp/issues/4694) | Target contracts and read-only subject composition with explicit correlation | Delivered by PR #4703 |
 | 2 | [FCP-03 — Open External Conversation Port (#4696)](https://github.com/RasmusTho/agentic-pkm-mvp/issues/4696) | Nonvisual canonical pack/export adapter and non-authoritative disposition contract | Delivered by PR #4704 |
-| 3 | [FCP-04 — Start Model Inquiry from Exact Preview (#4697)](https://github.com/RasmusTho/agentic-pkm-mvp/issues/4697) | Authenticated proposal validation, destination-owned operation-key admission, Start/Hold, and honest receipt/readback/ambiguity | Depends on delivered FCP-03, authenticated action boundary #4169, and bounded Model Inquiry operation-key support; no design receipt required |
-| 4 | [FCP-02 — Validate Focus and Conversation Design (#4695)](https://github.com/RasmusTho/agentic-pkm-mvp/issues/4695) | Governed Yggdrasil handoff over stable fixtures, including unresolved-owner-question treatment and accessibility/degraded-state receipts | Depends on FCP-01/FCP-03/FCP-04 fixtures; technically blocked while external handoff is unavailable |
+| 3 | [FCP-04 — Start Model Inquiry from Exact Preview (#4697)](https://github.com/RasmusTho/agentic-pkm-mvp/issues/4697) | Authenticated proposal validation, destination-owned operation-key admission, Start/Hold, and honest receipt/readback/ambiguity | Nonvisual implementation and production-seam fixtures delivered; live host/service activation and visual acceptance remain separate |
+| 4 | [FCP-02 — Validate Focus and Conversation Design (#4695)](https://github.com/RasmusTho/agentic-pkm-mvp/issues/4695) | Governed Yggdrasil handoff over stable fixtures, including unresolved-owner-question treatment and accessibility/degraded-state receipts | Fixture-bound governed design evidence recorded in FCP-02; no runtime or parent acceptance implied |
 | Separate | [Builder System Control lens specification (#4698)](https://github.com/RasmusTho/agentic-pkm-mvp/issues/4698) | Detailed source/state contract, coverage/deviation semantics, visual boundary, and later task split | Active separate docs line; not a Focus child |
 
-The specification is merged and FCP-01/FCP-03 are delivered. FCP-04 remains blocked by its
-authenticated-action and destination-idempotency dependencies; FCP-02 remains blocked by FCP-04
-fixtures and external design availability. The parent remains a validation hub and never becomes
-ready work. Builder System Control is filed separately so its meta-governance context cannot leak
-into the Focus capability flow.
+The nonvisual FCP-01/FCP-03/FCP-04 implementations and fixtures are delivered. FCP-02 records
+a separate static design handoff and its own source and accessibility evidence. The parent remains a validation hub
+and never becomes ready work. Builder System Control is filed separately so its meta-governance
+context cannot leak into the Focus capability flow.
 
 FCP-01, FCP-03, and FCP-04 are independently mergeable nonvisual slices. FCP-02 owns the later
 governed visual acceptance; after that handoff, visual implementation is derived as a separate

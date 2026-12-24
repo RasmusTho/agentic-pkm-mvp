@@ -22,7 +22,9 @@ from app.knowledge_acquisition import youtube_plugin as plugin
 from app.knowledge_acquisition.acquisition_requests import (
     YOUTUBE_SOURCE_DISCOVERED_TOPIC,
     AcquisitionRequests,
+    DiscoveryTrigger,
     drain_one,
+    request_identity,
     reset_memory_acquisition_requests,
 )
 from app.knowledge_acquisition.extraction_registry import clear_registry
@@ -71,6 +73,7 @@ class StubApiClient:
         *,
         etag: str | None = None,
         page_token: str | None = None,
+        **kwargs: Any,
     ) -> PlaylistItemsPage | NotModified:
         self.calls.append(
             {"playlist_id": playlist_id, "etag": etag, "page_token": page_token}
@@ -185,6 +188,9 @@ def _memory_backends(monkeypatch: pytest.MonkeyPatch):
     reset_memory_source_registry()
     reset_memory_acquisition_requests()
     object_store_module._MEMORY_STORE.clear()
+    from app.knowledge_acquisition import sync_state
+    state = sync_state.MemorySyncStateStore()
+    monkeypatch.setattr(sync_state, "for_runtime", lambda: state)
     clear_registry()
     synthesis_extractor.register(
         complete=lambda **_kwargs: json.dumps({
@@ -219,9 +225,13 @@ def _memory_backends(monkeypatch: pytest.MonkeyPatch):
 def outbox(monkeypatch: pytest.MonkeyPatch) -> FakeOutboxConn:
     conn = FakeOutboxConn()
 
-    def emit(event: Any, conn: Any = None, *, idempotency_key: str) -> str:
+    def emit(
+        event: Any, conn: Any = None, *, idempotency_key: str, producer: str | None = None
+    ) -> str:
         del conn
-        return write_outbox_event(event, conn=outbox_conn, idempotency_key=idempotency_key)
+        return write_outbox_event(
+            event, conn=outbox_conn, idempotency_key=idempotency_key, producer=producer
+        )
 
     outbox_conn = conn
     monkeypatch.setattr(request_module, "write_outbox_event", emit)
@@ -254,6 +264,7 @@ def _service(
             "reason_code": None,
             "refresh_token": "must-not-escape",
         },
+        global_sync_enabled=lambda: True,
     )
 
 
@@ -393,6 +404,83 @@ def test_new_inbox_item_enqueues_once_at_production_call_site(
     assert len(outbox.rows_for(YOUTUBE_SOURCE_DISCOVERED_TOPIC)) == 1
 
 
+def test_shared_request_policy_conflict_is_sanitized_and_traced_for_inbox(
+    outbox: FakeOutboxConn,
+) -> None:
+    account = str(uuid.uuid4())
+    registry = SourceRegistry.for_runtime()
+    requests = AcquisitionRequests.for_runtime()
+    binding = _register_inbox(registry, account)
+    subscription = registry.register(
+        collection_kind="subscription_feed",
+        collection_ref="UC" + "c" * 22,
+        title="Synthetic metadata source",
+        acquisition_policy={"mode": "candidate_metadata_only"},
+    )
+    requests.enqueue(
+        source_kind="youtube_url",
+        item_ref=VIDEO_A,
+        source_ref=f"https://www.youtube.com/watch?v={VIDEO_A}",
+        trigger=DiscoveryTrigger(
+            binding_id=subscription.binding_id,
+            collection_kind=subscription.collection_kind,
+            collection_ref=subscription.collection_ref,
+            trigger="poll",
+        ),
+        policy_snapshot=subscription.acquisition_policy,
+    )
+
+    service = _service(
+        account,
+        registry,
+        requests,
+        StubApiClient(_page(_item("pli-conflict", VIDEO_A))),
+    )
+    result = service.sync_now()
+
+    assert result == {
+        "status": "degraded",
+        "discovered": 0,
+        "enqueued": 0,
+        "deduped": 0,
+        "not_modified": False,
+        "reason_code": "policy_conflict",
+    }
+    latest_error = service.status()["latest_error"]
+    assert latest_error["reason_code"] == "policy_conflict"
+    assert latest_error["detail"] == (
+        "This video was discovered with a different acquisition policy; "
+        "resolve the source policies before retrying."
+    )
+    assert isinstance(latest_error["at"], str)
+    stored = registry.get(binding.binding_id)
+    assert stored is not None
+    assert stored.cursor == {}
+    assert stored.last_success_at is None
+    assert stored.last_error["reason_code"] == "policy_conflict"
+    existing = requests.get(request_identity("youtube_url", VIDEO_A, 1))
+    assert existing is not None
+    assert existing.policy_snapshot["mode"] == "candidate_metadata_only"
+    assert [trigger["binding_id"] for trigger in existing.discovery_triggers] == [
+        subscription.binding_id
+    ]
+    inbox_discoveries = [
+        payload
+        for payload in outbox.payloads_for(YOUTUBE_SOURCE_DISCOVERED_TOPIC)
+        if payload["binding_id"] == binding.binding_id
+    ]
+    assert inbox_discoveries == [
+        {
+            "binding_id": binding.binding_id,
+            "collection_kind": "inbox_playlist",
+            "collection_ref": PLAYLIST_A,
+            "item_ref": VIDEO_A,
+            "trigger": "poll",
+            "playlist_item_id": "pli-conflict",
+        }
+    ]
+
+
 def test_registry_materialization_policy_survives_discovery_into_queue(
     outbox: FakeOutboxConn,
 ) -> None:
@@ -515,6 +603,7 @@ def test_manual_service_registry_failure_is_sanitized(outbox: FakeOutboxConn) ->
         requests=AcquisitionRequests.for_runtime(),
         api_client=StubApiClient(_page()),
         oauth_status=lambda _account: {"status": "connected", "reason_code": None},
+        global_sync_enabled=lambda: True,
     )
 
     for operation in (
@@ -549,6 +638,7 @@ def test_manual_service_registry_failure_is_sanitized(outbox: FakeOutboxConn) ->
         oauth_status=lambda _account: (_ for _ in ()).throw(
             RuntimeError("PRIVATE_DIAGNOSTIC from OAuth status")
         ),
+        global_sync_enabled=lambda: True,
     )
     oauth_failure_status = oauth_failure_service.status()
     assert oauth_failure_status["status"] == "degraded"

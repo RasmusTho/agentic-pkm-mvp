@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import errno
+import os
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -10,6 +12,7 @@ from fastapi.testclient import TestClient
 
 import app.api.routes.canvas as canvas_module
 import app.api.routes.companion as companion_module
+import app.knowledge.adapters as adapters_module
 import app.panel.confirmation as confirm_module
 from app.api.app import app
 from app.chat.session_log import SessionLog
@@ -233,7 +236,7 @@ def test_workspace_artifact_id_uses_frontmatter_uuid(client: TestClient, vault_n
     assert artifact["identity_state"] == "resolved"
 
 
-def test_workspace_missing_uuid_heals_eligible_note_without_hash_identity(
+def test_workspace_missing_uuid_stays_unresolved_without_source_repair(
     client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     note = tmp_path / "notes" / "uuidless.md"
@@ -245,11 +248,10 @@ def test_workspace_missing_uuid_heals_eligible_note_without_hash_identity(
 
     assert resp.status_code == 200
     artifact = resp.json()["artifact"]
-    assert artifact["artifact_id"]
-    assert artifact["artifact_id"] != companion_module._content_hash("notes/uuidless.md")
-    assert artifact["identity_source"] == "uuid_healing"
-    assert artifact["identity_state"] == "healed"
-    assert f"uuid: {artifact['artifact_id']}" in note.read_text(encoding="utf-8")
+    assert artifact["artifact_id"] is None
+    assert artifact["identity_source"] == "missing"
+    assert artifact["identity_state"] == "unresolved_missing_uuid"
+    assert note.read_text(encoding="utf-8") == "---\ntitle: UUIDless\n---\n\n# UUIDless\n\nBody.\n"
 
 
 def test_workspace_missing_uuid_unresolved_state_has_no_hash_artifact_id(
@@ -260,12 +262,6 @@ def test_workspace_missing_uuid_unresolved_state_has_no_hash_artifact_id(
     note.write_text("# Blocked\n\nBody.\n", encoding="utf-8")
     bind_selected_vault(monkeypatch, tmp_path)
 
-    def _blocked(_path: Path, *, vault_root: Path) -> str:
-        raise WritesBlockedError("blocked", "write guard active", "ensure uuid")
-
-    monkeypatch.setattr(companion_module, "ensure_note_uuid", _blocked, raising=False)
-    monkeypatch.setattr("app.services.artifact_identity.ensure_note_uuid", _blocked)
-
     resp = _workspace(client, "notes/blocked.md")
 
     assert resp.status_code == 200
@@ -273,7 +269,83 @@ def test_workspace_missing_uuid_unresolved_state_has_no_hash_artifact_id(
     assert artifact["artifact_id"] is None
     assert artifact["identity_source"] == "missing"
     assert artifact["identity_state"] == "unresolved_missing_uuid"
-    assert artifact["artifact_id"] != companion_module._content_hash("notes/blocked.md")
+    assert note.read_text(encoding="utf-8") == "# Blocked\n\nBody.\n"
+
+
+def test_workspace_missing_uuid_exchange_failure_reads_with_unresolved_identity(
+    client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    note = tmp_path / "notes" / "exchange-refused.md"
+    note.parent.mkdir(parents=True, exist_ok=True)
+    original = "---\ntitle: Exchange refused\n---\n\n# Note\n"
+    note.write_text(original, encoding="utf-8")
+    bind_initialized_vault(monkeypatch, tmp_path)
+
+    def refuse_exchange(*_args: object) -> None:
+        raise OSError(errno.EINVAL, "operation not supported")
+
+    monkeypatch.setattr(adapters_module, "_atomic_exchange_at", refuse_exchange)
+
+    resp = _workspace(client, "notes/exchange-refused.md")
+
+    assert resp.status_code == 200
+    artifact = resp.json()["artifact"]
+    assert artifact["artifact_id"] is None
+    assert artifact["identity_state"] == "unresolved_missing_uuid"
+    assert note.read_text(encoding="utf-8") == original
+
+
+def test_workspace_missing_uuid_ignores_unneeded_exchange_failure(
+    client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    note = tmp_path / "notes" / "exchange-io-error.md"
+    note.parent.mkdir(parents=True, exist_ok=True)
+    note.write_text("# Note\n", encoding="utf-8")
+    bind_initialized_vault(monkeypatch, tmp_path)
+
+    def indeterminate_exchange(*_args: object) -> None:
+        raise OSError(errno.EIO, "I/O error")
+
+    monkeypatch.setattr(adapters_module, "_atomic_exchange_at", indeterminate_exchange)
+
+    resp = _workspace(client, "notes/exchange-io-error.md")
+
+    assert resp.status_code == 200
+    assert resp.json()["artifact"]["identity_state"] == "unresolved_missing_uuid"
+    assert note.read_text(encoding="utf-8") == "# Note\n"
+
+
+def test_workspace_missing_uuid_ignores_unneeded_post_exchange_failure(
+    client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    note = tmp_path / "notes" / "post-exchange-error.md"
+    note.parent.mkdir(parents=True, exist_ok=True)
+    note.write_text("# Note\n", encoding="utf-8")
+    bind_initialized_vault(monkeypatch, tmp_path)
+
+    real_exchange = adapters_module._atomic_exchange_at
+
+    def competing_post_exchange_write(
+        first_dir_fd: int,
+        first_name: str,
+        second_dir_fd: int,
+        second_name: str,
+    ) -> None:
+        real_exchange(first_dir_fd, first_name, second_dir_fd, second_name)
+        fd = os.open(first_name, os.O_WRONLY | os.O_TRUNC, dir_fd=first_dir_fd)
+        try:
+            os.write(fd, b"concurrent writer after exchange\n")
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+    monkeypatch.setattr(adapters_module, "_atomic_exchange_at", competing_post_exchange_write)
+
+    resp = _workspace(client, "notes/post-exchange-error.md")
+
+    assert resp.status_code == 200
+    assert resp.json()["artifact"]["identity_state"] == "unresolved_missing_uuid"
+    assert note.read_text(encoding="utf-8") == "# Note\n"
 
 
 def test_workspace_companion_note_has_no_path_hash_identity(

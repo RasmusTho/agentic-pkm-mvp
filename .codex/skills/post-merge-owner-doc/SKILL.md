@@ -10,13 +10,30 @@ You are invoked at the end of `verification-and-closure`, after a PR has merged.
 You act on the answer. You do not ask the user to classify, attest, or unblock.
 This is a cold-path maintenance check, not a hot-path implementation step.
 
+If a post-merge follow-up is ever classified as `agent:blocked` or `agent:needs-human`, apply
+`_shared/BLOCKER_ACTION_CONTRACT.md`: use one compatible canonical `action:*` label and a valid
+`blocker_action.v1` receipt. This skill does not assign either lifecycle by default.
+
+## Reuse an existing assessment
+
+Use the PR's pre-merge owner-doc assessment when it identifies the inspected claims/paths and the
+merged change matches that assessed candidate. Check merge identity and the relevant file delta;
+do not re-read every owner document. Record the appropriate existing PR-specific outcome below.
+A material merge-resolution change, missing assessment, changed acceptance claim, or newly observed
+contradiction triggers a fresh bounded assessment of only the affected claims. A stage transition
+alone does not. This reuses review work, not an unverified label or caller assertion.
+
+For native delivery, derive exact closing Issues and an open governing parent from the inspected
+canonical PR body, native closure attribution and merge readback. For executor/in-flight delivery,
+use its existing authenticated authority receipt. Never require an executor receipt on a native PR.
+
 ## The one question
 
 For the merged PR, read:
 
 1. The merge diff (files changed, with their before/after).
 2. The exact authenticated closing issue(s), plus any distinct open governing parent, including their
-   `Source Docs` lists. Recover these identities from the trusted
+   `Source Docs` lists. On the executor/in-flight path recover these identities from the trusted
    `verified_issue_set_merge_authority.v1` PR receipt; do not infer them from a temporarily
    neutralized body or from `closingIssuesReferences` alone.
 3. Every owner doc the diff could plausibly affect. Pick these by judgment from:
@@ -48,17 +65,18 @@ distinct open governing parent. Deduplicate the target when the governor is itse
 issue-free lane, post it on the PR instead. A generic receipt, a receipt for another PR, a watchdog
 reminder, or a stale notification does not satisfy this gate.
 
-After posting, read back every required target and verify the exact PR-specific prefix. The trusted
-authority receipt remains on the PR and binds the target set even while the body is neutralized.
+After posting, read back every required target and verify the exact PR-specific prefix. On the
+executor/in-flight path the trusted authority receipt remains on the PR and binds the target set
+even while the body is neutralized; native delivery keeps its canonical body and closure readback.
 [owner-doc-receipt-gate]
 
-## Three outcomes
+## Outcomes
 
-Classify the claim into one of three lanes: immediate action, queued follow-up, or no change.
+Check whether the merge already updated the affected claims before choosing follow-up work.
 
 **1. Yes, and the wording change is clear. Immediate action.**
 
-Open a docs-only PR via `docs-authoring` that updates the owner doc(s). Title: `docs: owner-doc promotion for #<closed-issue>`. Body links back to the closed issue and names the specific claim(s) being corrected. On every required receipt target, add: `post-merge owner-doc check: PR #<PR>; docs PR opened at #<docs-pr>`.
+Execute `docs-authoring` to correct the owner doc(s), then its publication and closure chain. Title: `docs: owner-doc promotion for #<closed-issue>`. Body links back to the closed issue and names the specific claim(s) being corrected. On every required receipt target, record the docs PR link and observed merge SHA. An opened PR is interim evidence only; if stop-loss prevents its merge, record the exact blocker instead of claiming the correction is complete.
 
 **2. Yes, but the right wording needs human judgment. Queue a follow-up.**
 
@@ -75,6 +93,12 @@ On every required receipt target, add: `post-merge owner-doc check: PR #<PR>; fo
 On every required receipt target, add one comment verbatim:
 `post-merge owner-doc check: PR #<PR>; no owner-doc change implied.` Nothing else.
 
+**4. Owner docs were already updated in the merged PR.**
+
+Verify the merged doc diff against the changed behavior. On every required receipt target, record:
+`post-merge owner-doc check: PR #<PR>; owner docs updated in this PR: <paths and corrected claims>.`
+Do not open another docs PR or describe this outcome as no owner-doc change implied.
+
 Those comments are the receipts. If one is missing on an exact closed issue or a distinct open
 governing parent, this skill did not run.
 
@@ -90,9 +114,8 @@ work with `Verify:` targets.
 - **Owner docs claim current-state truth.** If a shipped change makes an owner-doc sentence false, outdated, or misleading, the sentence needs to change. Stylistic preference is not a reason to open a PR.
 - **Target-state and plan docs are not owner docs.** `docs/plans/*`, `docs/{CAPABILITY}/*` specs, and v6.0 target docs describe intent, not current-state truth. Do not open promotion PRs against them unless the merge itself changes target-state intent, which is rare.
 - **Prefer the smallest correct change.** A single sentence fix in `STATUS.md` beats a chapter rewrite. If the wording gap is small, just fix it (outcome 1). Only escalate to outcome 2 when the correct phrasing genuinely needs the user's judgment.
-- **Split immediate action from queued repair.** If the owner-doc claim is clearly wrong, open the docs PR now. If the claim is only plausibly wrong or needs interpretation, queue one bounded follow-up issue instead of creating churn or guessing.
-- **When unsure between outcomes 1 and 2, pick 2.** A follow-up issue is cheaper than an incorrect owner-doc PR.
-- **When unsure between outcomes 2 and 3, pick 2.** A false negative (silent drift) is worse than a spurious follow-up issue the user can close in ten seconds.
+- **Split immediate action from queued repair.** Fix a concrete wording error directly; queue a bounded follow-up only when the evidenced gap needs a decision or work beyond the current scope.
+- **Resolve uncertainty with a bounded evidence check.** A follow-up needs a concrete false or incomplete claim, or a genuine owner decision. Uncertainty alone does not justify a new Issue; record the inspected scope and any material evidence limitation in the PR-specific receipt. Preserve known gaps rather than claiming they are resolved.
 - **Never open more than one PR or one issue per merge.** If multiple owner docs need changes, bundle them. If the bundle is too large to review, that is signal that the merge itself should have been split — file one follow-up issue noting the scope, not many.
 
 ## Inputs you can rely on
@@ -108,7 +131,7 @@ work with `Verify:` targets.
 
 - You write owner-doc PRs through `docs-authoring`. You do not write code.
 - You file follow-up issues following the canonical issue contract (`.codex/skills/_shared/ISSUE_CONTRACT.md`), with `Verify:` markers on every AC.
-- You do not add `agent:needs-human`. Follow-up issues are `agent:ready` when the wording is bounded; otherwise they stay `Backlog` with no agent label and wait for the user's next pass.
+- You do not add `agent:needs-human` yourself. Execute bounded authorized corrections now; invoke `owner-decision-brief` for genuine unresolved wording or authority decisions and let the owning lifecycle workflow record any resulting blocker. Do not defer executable corrections to the user's next pass.
 
 ## Backfill mode
 
@@ -120,7 +143,7 @@ When invoked against a batch of recent closed issues (not a single just-merged P
 - Do not ask the user to classify the merge or approve the check.
 - Do not edit owner docs in-place as part of this skill; always route through a docs-only PR.
 - Do not touch plan docs, spec directories, or target-state docs.
-- Do not block anything. Your only outputs are: a docs PR, a follow-up issue, or a receipt comment.
+- Do not retroactively invalidate a verified implementation merge for optional future work. Complete required correction PRs through closure, or record their stop-loss; return the PR-specific result to the calling verification workflow.
 
 
 ## Capturing learning
@@ -131,4 +154,15 @@ On a plan divergence (you did something unexpected, or discovered an earlier art
 
 One receipt line per invocation, printed to the orchestrator:
 
-- `POST-MERGE OWNER-DOC RECEIPT: PR #<n> targets #<m>[, #<parent>]. Outcome: docs-pr #<p> | follow-up #<f> | no-change. Evidence: <one-sentence justification>.`
+- `POST-MERGE OWNER-DOC RECEIPT: PR #<n> targets #<m>[, #<parent>]. Outcome: docs-pr #<p> | follow-up #<f> | already-updated | no-change. Evidence: <one-sentence justification>.`
+
+## Workflow continuation
+
+Apply `.codex/skills/README.md :: Workflow continuation`.
+
+For a clear correction, execute `docs-authoring` and its publication/verification/closure chain,
+then read back the merged correction and update the original PR-specific receipt targets. Return to
+the suspended closure caller. A docs correction PR gets its own owner-doc assessment; if no further
+claim changes are implied, record that result and return, rather than reopening the original
+assessment recursively. A genuine wording/authority decision uses `owner-decision-brief`; a bounded
+ready correction must not wait for a future human pass.

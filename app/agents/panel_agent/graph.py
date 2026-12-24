@@ -25,11 +25,25 @@ from app.events.panel import (
     PanelRuntimeActionResult,
 )
 from app.events.schema import OutboxEvent
+from app.receipts.artifact_receipts import stamp_producing_binding
 
 _IDEMPOTENCY_GUARD = IdempotencyGuard(ttl_seconds=86400.0)
 
 logger = logging.getLogger(__name__)
 _TRUST_VERBS = {"ASSERT", "SUGGEST", "APPLY"}
+
+
+def _mark_action(state: PanelAgentState, note_id: str, action_id: str) -> None:
+    # The runtime commits acknowledgement only after its source CAS succeeds.
+    # Direct graph consumers retain their existing in-memory dedup behavior.
+    if not state.policy_flags.get("defer_action_acknowledgement"):
+        _IDEMPOTENCY_GUARD.mark_action(note_id, action_id)
+
+
+def commit_action_acknowledgements(state: PanelAgentState) -> None:
+    for result in state.action_results:
+        if result.checked and result.status in {"triggered", "logged"}:
+            _IDEMPOTENCY_GUARD.mark_action(state.note.uuid, result.id)
 
 # Governance-bearing capability classes / authority classes per
 # docs/CAPABILITY_CONTRACT_MODEL.md (`Cognitive mediation capability
@@ -99,10 +113,13 @@ def _build_action_result(
     status: str,
     emitted: list[str],
     reason: str | None = None,
+    admitted_owner_handoff: bool = False,
 ) -> PanelRuntimeActionResult:
     details: dict[str, Any] = {}
     if reason:
         details["reason"] = reason
+    if admitted_owner_handoff:
+        details["admitted_owner_handoff"] = True
     return PanelRuntimeActionResult(
         id=action.id,
         label=action.label,
@@ -214,6 +231,7 @@ def _logged_event(
     reason: str,
     *,
     cognition_metadata: dict[str, Any] | None = None,
+    producing_binding_id: str | None = None,
 ) -> PanelActionLoggedEvent:
     payload = {
         "note": intent_event.payload.note.model_dump(mode="json"),
@@ -227,7 +245,12 @@ def _logged_event(
         # #984 attach bounded cognition-route observability so receipts surface
         # provider/model/fallback alongside the reason code.
         payload["cognition_metadata"] = dict(cognition_metadata)
-    return PanelActionLoggedEvent(trace_id=intent_event.trace_id, source=_build_panel_source(), payload=payload)
+    # MVR-05B4c2: stamp the dispatch's producing binding; a carrier-free run (None) stamps the live compatibility binding.
+    return PanelActionLoggedEvent(
+        trace_id=intent_event.trace_id,
+        source=_build_panel_source(),
+        payload=stamp_producing_binding(payload, producing_binding_id),
+    )
 
 
 def _handle_action(
@@ -257,6 +280,7 @@ def _handle_action(
                 action_to_use,
                 "proposal_offered",
                 cognition_metadata=cognition_metadata,
+                producing_binding_id=state.producing_binding_id,
             )
             emitted.append(logged)
             return _build_action_result(
@@ -298,10 +322,11 @@ def _handle_action(
             action_to_use,
             resolution_reason,
             cognition_metadata=cognition_metadata,
+            producing_binding_id=state.producing_binding_id,
         )
         emitted.append(logged)
         emitted_names.append(logged.event)
-        _IDEMPOTENCY_GUARD.mark_action(note_id, action_to_use.id)
+        _mark_action(state, note_id, action_to_use.id)
         return (
             _build_action_result(
                 action_to_use,
@@ -318,7 +343,7 @@ def _handle_action(
         triggered_event = _action_triggered_event(intent_event, action_to_use, target_event=target)
         emitted.extend([promote_event, triggered_event])
         emitted_names.extend([promote_event.event, triggered_event.event])
-        _IDEMPOTENCY_GUARD.mark_action(note_id, action_to_use.id)
+        _mark_action(state, note_id, action_to_use.id)
         return _build_action_result(action_to_use, status="triggered", emitted=emitted_names), emitted
 
     logged_reason = reason or "unhandled_action"
@@ -327,13 +352,15 @@ def _handle_action(
         action_to_use,
         logged_reason,
         cognition_metadata=cognition_metadata,
+        producing_binding_id=state.producing_binding_id,
     )
     emitted.append(logged)
     emitted_names.append(logged.event)
-    _IDEMPOTENCY_GUARD.mark_action(note_id, action_to_use.id)
+    _mark_action(state, note_id, action_to_use.id)
     return (
         _build_action_result(
-            action_to_use, status="logged", emitted=emitted_names, reason=logged.payload.get("reason")
+            action_to_use, status="logged", emitted=emitted_names, reason=logged.payload.get("reason"),
+            admitted_owner_handoff=mapping is not None,
         ),
         emitted,
     )
@@ -489,7 +516,7 @@ def _apply_actions(state: PanelAgentState, *, selected_ids: set[str] | None, rea
         no_match_event = PanelActionLoggedEvent(
             trace_id=intent_event.trace_id,
             source=_build_panel_source(),
-            payload=no_match_payload,
+            payload=stamp_producing_binding(no_match_payload, state.producing_binding_id),
         )
         emitted.append(no_match_event)
 

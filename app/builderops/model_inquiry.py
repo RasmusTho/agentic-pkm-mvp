@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import threading
@@ -15,7 +16,9 @@ from typing import Any, cast
 from uuid import uuid4
 
 from app.builderops.config import load_paths
+from app.builderops.devui_model_inquiry_command import validate_approval_identity
 from app.builderops.model_inquiry_contract import (
+    DiagnosticBudget,
     MODEL_TURN_SYSTEM_PROMPT,
     canonical_hash,
     github_issue_url_matches,
@@ -38,7 +41,8 @@ from app.builderops.vault_queue import (
     _trusted_vault_root,
 )
 
-INQUIRY_SCHEMA = "builderops.model-inquiry.v1"
+LEGACY_INQUIRY_SCHEMA = "builderops.model-inquiry.v1"
+INQUIRY_SCHEMA = "builderops.model-inquiry.v2"
 QUESTION_SCHEMA = "builderops.model-inquiry-question.v1"
 TURN_SCHEMA = "builderops.model-inquiry-turn.v1"
 SYNTHESIS_SCHEMA = "builderops.model-inquiry-synthesis.v1"
@@ -52,6 +56,7 @@ READINESS_OUTCOMES = frozenset({"issue_ready", "needs_input", "not_ready"})
 TERMINAL_TURN_OUTCOMES = frozenset({"accepted", "completed", "failed", "not_ready", "refused"})
 RUN_TERMINAL_OUTCOMES = frozenset(
     {
+        "single_target_acceptance",
         "consensus",
         "degraded_consensus",
         "max_rounds_exhausted",
@@ -60,6 +65,7 @@ RUN_TERMINAL_OUTCOMES = frozenset(
         "provider_unavailable",
         "provider_error",
         "persistence_failed",
+        "budget_exhausted",
     }
 )
 PROVIDER_TURN_FIELDS = frozenset(
@@ -113,12 +119,15 @@ class ModelInquiryService:
         *,
         question: str,
         workflow: str,
+        acceptance_mode: str | None = None,
         source_refs: list[dict[str, Any]],
         created_by: Mapping[str, Any] | str | None = None,
         inquiry_id: str | None = None,
         after_persist: Callable[[str], None] | None = None,
+        diagnostic_budget: DiagnosticBudget | None = None,
     ) -> dict[str, Any]:
-        question = _nonempty(question, "question")
+        if not isinstance(question, str) or not question.strip():
+            raise BuilderOpsValidationError("question must be non-empty UTF-8 text")
         workflow = _safe_id(workflow, "workflow")
         validate_source_refs(source_refs)
         actor = normalize_actor(created_by)
@@ -152,8 +161,24 @@ class ModelInquiryService:
         )
         manifest_path = directory / "manifest.json"
         manifest_existing = self._read_optional(manifest_path)
+        persisted_budget = _persisted_diagnostic_budget(manifest_existing)
+        if persisted_budget is not None:
+            if diagnostic_budget is not None and diagnostic_budget != persisted_budget:
+                raise BuilderOpsConflictError("diagnostic budget binding conflicts")
+            bound_budget = persisted_budget
+        elif manifest_existing is None:
+            bound_budget = diagnostic_budget or DiagnosticBudget()
+        else:
+            # Preserve exact retries of manifests written before this envelope
+            # existed. They cannot safely accept a new caller-selected budget
+            # because the old manifest is already immutable and unbound.
+            if diagnostic_budget is not None:
+                raise BuilderOpsConflictError("legacy inquiry has no persisted diagnostic budget")
+            bound_budget = None
+        if acceptance_mode not in {None, "single_target"}:
+            raise BuilderOpsValidationError("unsupported inquiry acceptance_mode")
         manifest = {
-            "schema": INQUIRY_SCHEMA,
+            "schema": INQUIRY_SCHEMA if acceptance_mode else LEGACY_INQUIRY_SCHEMA,
             "inquiry_id": inquiry_id,
             "workflow": workflow,
             "question_artifact_id": "question",
@@ -167,6 +192,16 @@ class ModelInquiryService:
                 fallback=question_payload["created_at"],
             ),
         }
+        if acceptance_mode:
+            manifest.update(
+                {
+                    "acceptance_mode": acceptance_mode,
+                    "perspectives": ["synthesis", "verification"],
+                    "independence": False,
+                }
+            )
+        if bound_budget is not None:
+            manifest["diagnostic_budget"] = bound_budget.to_dict()
         manifest["artifact_hash"] = _artifact_hash(manifest)
         self._write_immutable(
             manifest_path,
@@ -177,6 +212,164 @@ class ModelInquiryService:
         if after_persist is not None:
             after_persist(inquiry_id)
         return trace
+
+    def reserve_command_operation(
+        self, approval: Mapping[str, Any]
+    ) -> tuple[dict[str, Any], bool]:
+        """Reserve one inquiry identity in its existing artifact destination.
+
+        The atomic immutable artifact is the winner election on the bound
+        inquiry host. Shared-vault synchronization is not a distributed lock.
+        Creating this artifact neither starts an inquiry nor permits a replay
+        to continue a launch interrupted before its attempt was recorded.
+        """
+        reservation = _command_reservation(approval)
+        directory = self._inquiry_dir(reservation["inquiry_id"], create=True)
+        return self._write_immutable_status(
+            directory / "command-reservation.json", reservation,
+            label="inquiry command reservation",
+        )
+
+    def _read_command_reservation(self, approval: Mapping[str, Any]) -> dict[str, Any]:
+        expected = _command_reservation(approval)
+        directory = self._inquiry_dir(expected["inquiry_id"], create=False)
+        actual = self._read_required(directory / "command-reservation.json")
+        if actual != expected:
+            raise BuilderOpsConflictError("inquiry operation binding conflicts")
+        return actual
+
+    def record_command_launch_attempt(
+        self, approval: Mapping[str, Any]
+    ) -> tuple[dict[str, Any], bool]:
+        """Persist the exact attempt before crossing the sanctioned skill seam."""
+        reservation = self._read_command_reservation(approval)
+        directory = self._inquiry_dir(reservation["inquiry_id"], create=False)
+        attempt = {
+            "schema": "builderops.model-inquiry-command-attempt.v1",
+            "inquiry_id": reservation["inquiry_id"],
+            "reservation_hash": reservation["artifact_hash"],
+            "operation_key": reservation["operation_key"],
+        }
+        attempt["artifact_hash"] = _artifact_hash(attempt)
+        return self._write_immutable_status(
+            directory / "command-launch-attempt.json", attempt,
+            label="inquiry command launch attempt",
+        )
+
+    def record_command_response(
+        self, approval: Mapping[str, Any], *, returncode: int, stdout: str
+    ) -> dict[str, Any]:
+        """Retain only a valid, exact terminal response; ambiguity does no cleanup."""
+        reservation = self._read_command_reservation(approval)
+        inquiry_id = reservation["inquiry_id"]
+        directory = self._inquiry_dir(inquiry_id, create=False)
+        attempt = self._read_required(directory / "command-launch-attempt.json")
+        _validate_artifact_hash(attempt, label="command attempt")
+        if attempt.get("reservation_hash") != reservation["artifact_hash"]:
+            raise BuilderOpsConflictError("inquiry attempt binding conflicts")
+        try:
+            response = json.loads(stdout, object_pairs_hook=_unique_command_fields)
+            required = ("inquiry_id", "final_state", "terminal_receipt_id", "human_readable_report")
+            if type(returncode) is not int or returncode != 0 or not isinstance(response, dict):
+                raise ValueError
+            if not all(isinstance(response.get(key), str) and response[key].strip() for key in required):
+                raise ValueError
+            if response["inquiry_id"] != inquiry_id or response["final_state"] not in RUN_TERMINAL_OUTCOMES:
+                raise ValueError
+            if response["terminal_receipt_id"] != f"receipt_{inquiry_id}_run_terminal" or response["human_readable_report"] != str(directory / "report.md"):
+                raise ValueError
+            entry = self._read_required(directory / "command-invocation-entry.json")
+            _validate_artifact_hash(entry, label="command entry")
+            if entry.get("attempt_hash") != attempt["artifact_hash"] or entry.get("reservation_hash") != reservation["artifact_hash"]:
+                raise ValueError
+            trace = self.trace(inquiry_id)
+            receipt = next((item for item in trace["receipts"] if item["id"] == response["terminal_receipt_id"] and item.get("event_type") == "inquiry_run_terminal" and item.get("outcome") == response["final_state"]), None)
+            report = directory / "report.md"
+            if receipt is None or report.is_symlink() or not report.is_file() or trace["question"]["content"] != approval["proposal"]["exact_inputs"][0]["text"]:
+                raise ValueError
+            terminal = {
+                "schema": "builderops.model-inquiry-command-response.v1",
+                "reservation_hash": reservation["artifact_hash"],
+                "attempt_hash": attempt["artifact_hash"],
+                "terminal_receipt": {key: response[key] for key in required},
+                "inquiry_terminal_receipt_hash": canonical_hash(receipt),
+                "report_content_hash": hashlib.sha256(report.read_bytes()).hexdigest(),
+            }
+            terminal["artifact_hash"] = _artifact_hash(terminal)
+        except (ValueError, TypeError, KeyError):
+            return self.command_operation_readback(approval)
+        self._write_immutable(directory / "command-terminal-response.json", terminal, label="inquiry command terminal response")
+        return self.command_operation_readback(approval)
+
+    def enter_command_invocation(
+        self, approval: Mapping[str, Any], *, reservation_hash: str, attempt_hash: str
+    ) -> tuple[dict[str, Any], bool]:
+        """Consume one exact attempt atomically before any inquiry/provider effect.
+
+        An entry without a terminal response is deliberately ambiguous. Neither
+        a restart nor an authentication failure after entry can consume it again.
+        """
+        reservation = self._read_command_reservation(approval)
+        directory = self._inquiry_dir(reservation["inquiry_id"], create=False)
+        attempt = self._read_required(directory / "command-launch-attempt.json")
+        _validate_artifact_hash(attempt, label="command attempt")
+        if reservation_hash != reservation["artifact_hash"] or attempt_hash != attempt["artifact_hash"] or attempt["reservation_hash"] != reservation_hash:
+            raise BuilderOpsConflictError("inquiry invocation receipt binding conflicts")
+        entry = {
+            "schema": "builderops.model-inquiry-command-entry.v1",
+            "inquiry_id": reservation["inquiry_id"],
+            "reservation_hash": reservation_hash,
+            "attempt_hash": attempt_hash,
+        }
+        entry["artifact_hash"] = _artifact_hash(entry)
+        return self._write_immutable_status(directory / "command-invocation-entry.json", entry, label="inquiry command invocation entry")
+
+    def command_operation_readback(self, approval: Mapping[str, Any]) -> dict[str, Any]:
+        """Read this binding only; absent or damaged evidence cannot permit replay."""
+        reservation = self._read_command_reservation(approval)
+        directory = self._inquiry_dir(reservation["inquiry_id"], create=False)
+        attempt = self._read_optional(directory / "command-launch-attempt.json")
+        entry = self._read_optional(directory / "command-invocation-entry.json")
+        terminal = self._read_optional(directory / "command-terminal-response.json")
+        if attempt is not None:
+            _validate_artifact_hash(attempt, label="command attempt")
+            if attempt.get("reservation_hash") != reservation["artifact_hash"]:
+                raise BuilderOpsConflictError("inquiry attempt binding conflicts")
+        if terminal is not None:
+            _validate_artifact_hash(terminal, label="command response")
+            if attempt is None or terminal.get("reservation_hash") != reservation["artifact_hash"] or terminal.get("attempt_hash") != attempt["artifact_hash"]:
+                raise BuilderOpsConflictError("inquiry response binding conflicts")
+            receipt = next((item for item in self.trace(reservation["inquiry_id"])["receipts"] if item["id"] == terminal["terminal_receipt"]["terminal_receipt_id"]), None)
+            report = directory / "report.md"
+            if entry is None or receipt is None or canonical_hash(receipt) != terminal.get("inquiry_terminal_receipt_hash") or report.is_symlink() or hashlib.sha256(report.read_bytes()).hexdigest() != terminal.get("report_content_hash"):
+                raise BuilderOpsConflictError("inquiry terminal evidence changed")
+        if entry is not None:
+            _validate_artifact_hash(entry, label="command entry")
+            if attempt is None or entry.get("reservation_hash") != reservation["artifact_hash"] or entry.get("attempt_hash") != attempt["artifact_hash"] or entry.get("inquiry_id") != reservation["inquiry_id"]:
+                raise BuilderOpsConflictError("inquiry entry binding conflicts")
+        return {
+            "approval_id": approval["approval_id"],
+            "approval_manifest_hash": approval["approval_manifest_hash"],
+            "repository": reservation["repository"],
+            "subject_ref": approval["proposal"]["subject_ref"],
+            "operation_type": "start_model_inquiry",
+            "operation_key": reservation["operation_key"],
+            "destination": approval["proposal"]["destination"],
+            "admission_receipt_ref": approval["approval_receipt_ref"],
+            "inquiry_id": reservation["inquiry_id"],
+            "reservation_receipt_hash": reservation["artifact_hash"],
+            "launch_attempt_receipt_hash": attempt["artifact_hash"] if attempt else None,
+            "invocation_entry_receipt_hash": entry["artifact_hash"] if entry else None,
+            "launch_evidence": {"kind": "invocation_entry", "receipt_hash": entry["artifact_hash"]} if entry else None,
+            "terminal_receipt": terminal["terminal_receipt"] if terminal else None,
+            "terminal_response_hash": terminal["artifact_hash"] if terminal else None,
+            "state": "terminal" if terminal else "ambiguous" if attempt else "reserved",
+            "reason": None if terminal else "launch_attempt_without_terminal_response" if attempt else "reservation_is_not_launch",
+            "observed_at": utc_now(),
+            "source_epoch": approval["proposal"]["approval_rule"]["authority_epoch"],
+            "stop_support": "unsupported",
+            "stop_status": "unsupported",
+        }
 
     def commit_turn(
         self,
@@ -396,6 +589,22 @@ class ModelInquiryService:
             synthesis=trace["synthesis"],
             readiness=readiness,
         )
+        run_terminal = next(
+            (
+                receipt
+                for receipt in trace["receipts"]
+                if receipt.get("event_type") == "inquiry_run_terminal"
+            ),
+            None,
+        )
+        synthesis = trace.get("synthesis")
+        requires_linkage = trace["inquiry"].get("acceptance_mode") == "single_target"
+        if requires_linkage and outcome == "issue_ready" and (
+            not isinstance(run_terminal, dict) or not isinstance(synthesis, dict)
+        ):
+            raise BuilderOpsValidationError(
+                "readiness receipt requires terminal and synthesis evidence"
+            )
         path = directory / "receipts" / "readiness-terminal.json"
         existing = self._read_optional(path)
         occurred_at = _existing_timestamp(existing, fallback=readiness["created_at"])
@@ -426,6 +635,10 @@ class ModelInquiryService:
                 "updated_at": occurred_at,
             }
         )
+        if isinstance(run_terminal, dict):
+            receipt["run_terminal_receipt_hash"] = run_terminal["artifact_hash"]
+        if isinstance(synthesis, dict):
+            receipt["synthesis_artifact_hash"] = synthesis["artifact_hash"]
         receipt["artifact_hash"] = _artifact_hash(receipt)
         return self._write_immutable(path, receipt, label="immutable readiness receipt")
 
@@ -445,6 +658,9 @@ class ModelInquiryService:
         directory = self._require_inquiry(inquiry_id)
         readiness = self._read_required(directory / "readiness.json")
         synthesis = self._read_required(directory / "synthesis.json")
+        run_terminal = self._read_optional(
+            directory / "receipts" / "inquiry-run-terminal.json"
+        )
         path = directory / "promotion-intent.json"
         existing = self._read_optional(path)
         actor_ref = normalize_actor(actor)
@@ -465,12 +681,15 @@ class ModelInquiryService:
             "created_by": actor_ref,
             "created_at": _existing_timestamp(existing),
         }
+        if isinstance(run_terminal, dict):
+            payload["run_terminal_receipt_hash"] = run_terminal["artifact_hash"]
         payload["artifact_hash"] = _artifact_hash(payload)
         self._validate_promotion_intent(
             payload,
             inquiry_id=inquiry_id,
             readiness=readiness,
             synthesis=synthesis,
+            run_terminal=run_terminal,
         )
         return self._write_immutable(path, payload, label="immutable promotion intent")
 
@@ -538,6 +757,8 @@ class ModelInquiryService:
                 "source_refs": source_refs,
                 "created_by": actor_ref,
                 "promotion_intent_artifact_hash": intent["artifact_hash"],
+                "readiness_artifact_hash": intent["readiness_artifact_hash"],
+                "synthesis_artifact_hash": intent["synthesis_artifact_hash"],
                 "promotion_marker": intent["promotion_marker"],
                 "github_issue_number": issue_number,
                 "github_issue_url": issue_url,
@@ -545,6 +766,8 @@ class ModelInquiryService:
                 "updated_at": occurred_at,
             }
         )
+        if "run_terminal_receipt_hash" in intent:
+            receipt["run_terminal_receipt_hash"] = intent["run_terminal_receipt_hash"]
         receipt["artifact_hash"] = _artifact_hash(receipt)
         return self._write_immutable(path, receipt, label="immutable promotion receipt")
 
@@ -717,8 +940,21 @@ class ModelInquiryService:
         if outcome not in RUN_TERMINAL_OUTCOMES:
             raise BuilderOpsValidationError(f"unsupported inquiry run outcome: {outcome}")
         validate_source_refs(source_refs)
-        sanitized = _validate_receipt_details(details)
         directory = self._require_inquiry(inquiry_id)
+        manifest = self._read_required(directory / "manifest.json")
+        acceptance_mode = manifest.get("acceptance_mode")
+        if acceptance_mode == "single_target" and outcome in {
+            "consensus",
+            "degraded_consensus",
+        }:
+            raise BuilderOpsValidationError(
+                "single-target inquiry cannot persist a consensus terminal"
+            )
+        if acceptance_mode != "single_target" and outcome == "single_target_acceptance":
+            raise BuilderOpsValidationError(
+                "single-target acceptance requires a v2 inquiry manifest"
+            )
+        sanitized = _validate_receipt_details(details)
         path = directory / "receipts" / "inquiry-run-terminal.json"
         existing = self._read_optional(path)
         occurred_at = _existing_timestamp(existing)
@@ -776,6 +1012,7 @@ class ModelInquiryService:
         )
         receipts = self._read_receipts(
             directory,
+            manifest=manifest,
             readiness=readiness,
             readiness_input_artifacts=readiness_inputs,
             promotion_intent=promotion_intent,
@@ -788,8 +1025,16 @@ class ModelInquiryService:
                 inquiry_id=inquiry_id,
                 readiness=readiness,
                 synthesis=synthesis,
+                run_terminal=next(
+                    (
+                        receipt
+                        for receipt in receipts
+                        if receipt.get("event_type") == "inquiry_run_terminal"
+                    ),
+                    None,
+                ),
             )
-        self._validate_run_terminal_semantics(receipts, turns, synthesis)
+        self._validate_run_terminal_semantics(manifest, receipts, turns, synthesis)
         source_refs = _dedupe_source_refs(
             manifest.get("source_refs", []),
             question.get("source_refs", []),
@@ -838,6 +1083,7 @@ class ModelInquiryService:
         inquiry_id: str,
         readiness: dict[str, Any] | None,
         synthesis: dict[str, Any] | None,
+        run_terminal: dict[str, Any] | None,
     ) -> None:
         if (
             intent.get("schema") != PROMOTION_INTENT_SCHEMA
@@ -849,6 +1095,12 @@ class ModelInquiryService:
             or synthesis is None
             or intent.get("readiness_artifact_hash") != readiness.get("artifact_hash")
             or intent.get("synthesis_artifact_hash") != synthesis.get("artifact_hash")
+        ):
+            raise BuilderOpsValidationError("invalid inquiry promotion intent")
+        if "run_terminal_receipt_hash" in intent and (
+            run_terminal is None
+            or intent.get("run_terminal_receipt_hash")
+            != run_terminal.get("artifact_hash")
         ):
             raise BuilderOpsValidationError("invalid inquiry promotion intent")
         if not isinstance(intent.get("title"), str) or not intent["title"].strip():
@@ -1135,6 +1387,7 @@ class ModelInquiryService:
         self,
         directory: Path,
         *,
+        manifest: Mapping[str, Any] | None = None,
         readiness: Mapping[str, Any] | None = None,
         readiness_input_artifacts: list[dict[str, str]] | None = None,
         promotion_intent: Mapping[str, Any] | None = None,
@@ -1146,6 +1399,14 @@ class ModelInquiryService:
             (path, self._read_required(path)) for path in sorted(receipts_dir.glob("*.json"))
         ]
         receipts = [receipt for _, receipt in receipt_files]
+        run_terminal = next(
+            (
+                receipt
+                for receipt in receipts
+                if receipt.get("event_type") == "inquiry_run_terminal"
+            ),
+            None,
+        )
         seen_ids: set[str] = set()
         run_terminal_count = 0
         for path, receipt in receipt_files:
@@ -1170,14 +1431,17 @@ class ModelInquiryService:
                     directory.name,
                     path,
                     receipt,
+                    manifest,
                     readiness,
                     readiness_input_artifacts,
+                    run_terminal,
                 )
             elif receipt.get("event_type") == "inquiry_promotion_terminal":
                 _validate_promotion_terminal_receipt(
                     directory.name,
                     path,
                     receipt,
+                    manifest,
                     promotion_intent,
                 )
             elif receipt.get("event_type") == "inquiry_delivery_linked":
@@ -1193,8 +1457,16 @@ class ModelInquiryService:
         receipts: list[dict[str, Any]],
         inquiry_id: str,
     ) -> None:
-        if manifest.get("schema") != INQUIRY_SCHEMA or manifest.get("inquiry_id") != inquiry_id:
+        schema = manifest.get("schema")
+        if schema not in {LEGACY_INQUIRY_SCHEMA, INQUIRY_SCHEMA} or manifest.get("inquiry_id") != inquiry_id:
             raise BuilderOpsValidationError("invalid inquiry manifest")
+        _persisted_diagnostic_budget(manifest)
+        if schema == INQUIRY_SCHEMA and (
+            manifest.get("acceptance_mode") != "single_target"
+            or manifest.get("perspectives") != ["synthesis", "verification"]
+            or manifest.get("independence") is not False
+        ):
+            raise BuilderOpsValidationError("invalid single-target inquiry manifest")
         _validate_artifact_hash(manifest, label="manifest")
         if question.get("schema") != QUESTION_SCHEMA or question.get("inquiry_id") != inquiry_id:
             raise BuilderOpsValidationError("invalid inquiry question artifact")
@@ -1395,6 +1667,7 @@ class ModelInquiryService:
 
     def _validate_run_terminal_semantics(
         self,
+        manifest: dict[str, Any],
         receipts: list[dict[str, Any]],
         turns: list[dict[str, Any]],
         synthesis: dict[str, Any] | None,
@@ -1411,6 +1684,29 @@ class ModelInquiryService:
             return
         outcome = terminal["outcome"]
         details = terminal["details"]
+        acceptance_mode = manifest.get("acceptance_mode")
+        if acceptance_mode == "single_target" and outcome in {
+            "consensus",
+            "degraded_consensus",
+        }:
+            raise BuilderOpsValidationError(
+                "single-target inquiry cannot contain a consensus terminal"
+            )
+        if acceptance_mode != "single_target" and outcome == "single_target_acceptance":
+            raise BuilderOpsValidationError(
+                "single-target acceptance requires a v2 inquiry manifest"
+            )
+        if outcome == "budget_exhausted":
+            _validate_budget_terminal_details(details)
+            return
+        if outcome == "single_target_acceptance":
+            self._validate_single_target_acceptance(
+                manifest,
+                details,
+                turns,
+                synthesis,
+            )
+            return
         if outcome in {"consensus", "degraded_consensus"}:
             accepted_hash = details.get("accepted_artifact_hash")
             round_index = details.get("round_index")
@@ -1463,6 +1759,11 @@ class ModelInquiryService:
                 or max_rounds > 20
             ):
                 raise BuilderOpsValidationError("max-round terminal has invalid bound")
+            expected_roles = (
+                ("synthesis", "verification")
+                if acceptance_mode == "single_target"
+                else ("fable", "gpt_codex")
+            )
             review_pairs = {
                 (turn.get("round_index"), turn.get("role"))
                 for turn in turns
@@ -1471,7 +1772,7 @@ class ModelInquiryService:
             expected_pairs = {
                 (round_index, role)
                 for round_index in range(max_rounds)
-                for role in ("fable", "gpt_codex")
+                for role in expected_roles
             }
             draft_roles = {
                 turn.get("role") for turn in turns if turn.get("phase") == "draft"
@@ -1488,13 +1789,13 @@ class ModelInquiryService:
                 )
                 accepted_groups.setdefault(key, set()).add(str(turn["role"]))
             proven_consensus = any(
-                roles == {"fable", "gpt_codex"} for roles in accepted_groups.values()
+                roles == set(expected_roles) for roles in accepted_groups.values()
             )
             if (
                 review_pairs != expected_pairs
-                or draft_roles != {"fable", "gpt_codex"}
-                or len(review_turns) != 2 * max_rounds
-                or len(draft_turns) != 2
+                or draft_roles != set(expected_roles)
+                or len(review_turns) != len(expected_roles) * max_rounds
+                or len(draft_turns) != len(expected_roles)
                 or proven_consensus
             ):
                 raise BuilderOpsValidationError("max-round terminal has incomplete review graph")
@@ -1508,6 +1809,90 @@ class ModelInquiryService:
         ]
         if len(attempts) != 1:
             raise BuilderOpsValidationError("failure terminal is not linked to one provider attempt")
+
+    def _validate_single_target_acceptance(
+        self,
+        manifest: dict[str, Any],
+        details: dict[str, Any],
+        turns: list[dict[str, Any]],
+        synthesis: dict[str, Any] | None,
+    ) -> None:
+        if manifest.get("schema") != INQUIRY_SCHEMA:
+            raise BuilderOpsValidationError("single-target terminal requires a v2 manifest")
+        expected_fields = {
+            "acceptance_mode",
+            "independence",
+            "round_index",
+            "accepted_artifact_hash",
+            "target_fingerprints",
+            "effective_targets",
+            "context_hash",
+            "synthesis_artifact_hash",
+        }
+        round_index = details.get("round_index")
+        accepted_hash = details.get("accepted_artifact_hash")
+        accepted_turn = next(
+            (turn for turn in turns if turn.get("artifact_hash") == accepted_hash),
+            None,
+        )
+        accept_turns = [
+            turn
+            for turn in turns
+            if turn.get("phase") == "review"
+            and turn.get("round_index") == round_index
+            and turn.get("stance") == "accept"
+            and turn.get("accepted_artifact_hash") == accepted_hash
+        ]
+        target_fingerprints = {
+            canonical_hash(
+                {
+                    "adapter_id": turn.get("adapter_id"),
+                    "provider": turn.get("provider"),
+                    "model": turn.get("model"),
+                }
+            )
+            for turn in accept_turns
+        }
+        effective_targets = sorted(
+            {
+                (
+                    str(turn.get("adapter_id")),
+                    str(turn.get("provider")),
+                    str(turn.get("model")),
+                )
+                for turn in accept_turns
+            }
+        )
+        context_hashes = {turn.get("context_hash") for turn in turns}
+        if (
+            set(details) != expected_fields
+            or details.get("acceptance_mode") != "single_target"
+            or details.get("independence") is not False
+            or not isinstance(round_index, int)
+            or isinstance(round_index, bool)
+            or round_index < 0
+            or len(accept_turns) != 2
+            or {turn.get("role") for turn in accept_turns}
+            != {"synthesis", "verification"}
+            or len(target_fingerprints) != 1
+            or details.get("target_fingerprints") != sorted(target_fingerprints)
+            or details.get("effective_targets")
+            != [
+                {"adapter_id": item[0], "provider": item[1], "model": item[2]}
+                for item in effective_targets
+            ]
+            or len(effective_targets) != 1
+            or len(context_hashes) != 1
+            or details.get("context_hash") != next(iter(context_hashes), None)
+            or accepted_turn is None
+            or synthesis is None
+            or synthesis.get("input_artifact_refs") != [accepted_turn["turn_id"]]
+            or synthesis.get("content") != accepted_turn["content"]
+            or details.get("synthesis_artifact_hash") != synthesis.get("artifact_hash")
+        ):
+            raise BuilderOpsValidationError(
+                "single-target terminal is not linked to the accepted graph"
+            )
 
     def _require_within_vault(self, candidate: Path, *, label: str) -> None:
         try:
@@ -1652,6 +2037,50 @@ class ModelInquiryService:
         self._require_within_vault(path.parent.resolve(strict=False), label="inquiry artifact parent")
 
 
+def _unique_command_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate command response field")
+        result[key] = value
+    return result
+
+
+def _command_reservation(approval: Mapping[str, Any]) -> dict[str, Any]:
+    """Check content identity; authenticated permission belongs to the protocol."""
+    try:
+        approval = validate_approval_identity(approval)
+        proposal = approval["proposal"]
+        content = {key: value for key, value in proposal.items() if key != "proposal_hash"}
+        if canonical_hash(content) != proposal["proposal_hash"]:
+            raise ValueError
+        if proposal["proposal_id"] != approval["approval_id"] or proposal["approval_rule"]["authenticated_principal_ref"] != approval["owner_principal"]:
+            raise ValueError
+        key = canonical_hash({
+            "repository": proposal["repository"], "approval_id": approval["approval_id"],
+            "operation_type": "start_model_inquiry", "destination": "Tailscale_macmini",
+            "workflow_ref": ".codex/skills/start-model-inquiry/SKILL.md",
+        })
+        if proposal["command_type"] != "start_model_inquiry" or proposal["operation_key"] != key:
+            raise ValueError
+        if proposal["destination"]["identity"] != "Tailscale_macmini" or proposal["destination"]["workflow_ref"] != ".codex/skills/start-model-inquiry/SKILL.md":
+            raise ValueError
+        for field in ("approval_id", "owner_principal", "approved_at", "approval_receipt_ref"):
+            if not isinstance(approval[field], str) or not approval[field].strip():
+                raise ValueError
+        reservation = {
+            "schema": "builderops.model-inquiry-command-reservation.v1",
+            "repository": proposal["repository"],
+            "operation_key": key,
+            "inquiry_id": f"inq_operation_{key}",
+            "approval": json.loads(json.dumps(approval, allow_nan=False)),
+        }
+        reservation["artifact_hash"] = _artifact_hash(reservation)
+        return reservation
+    except (ValueError, TypeError, KeyError) as exc:
+        raise BuilderOpsValidationError("invalid inquiry command approval binding") from exc
+
+
 def _new_inquiry_id() -> str:
     return f"inq_{utc_now().replace('-', '').replace(':', '')}_{uuid4().hex[:8]}"
 
@@ -1747,7 +2176,11 @@ def _validate_provider_metadata(value: Mapping[str, Any] | None) -> dict[str, An
     if value is None:
         return {}
     payload = dict(value)
-    if set(payload) != PROVIDER_TURN_FIELDS:
+    optional_fields = {"elapsed_seconds", "usage", "cost_usd"}
+    if not PROVIDER_TURN_FIELDS <= set(payload) or not set(payload) <= {
+        *PROVIDER_TURN_FIELDS,
+        *optional_fields,
+    }:
         raise BuilderOpsValidationError("provider turn metadata fields do not match contract")
     for field in (
         "adapter_request_id",
@@ -1793,6 +2226,12 @@ def _validate_provider_metadata(value: Mapping[str, Any] | None) -> dict[str, An
         raise BuilderOpsValidationError("accept provider turn requires accepted artifact hash")
     if payload["stance"] != "accept" and accepted is not None:
         raise BuilderOpsValidationError("only accept provider turn may set accepted artifact hash")
+    if "elapsed_seconds" in payload:
+        _validate_elapsed_seconds(payload["elapsed_seconds"])
+    if "usage" in payload:
+        _validate_usage(payload["usage"])
+    if "cost_usd" in payload:
+        _validate_cost_usd(payload["cost_usd"])
     round_index = payload["round_index"]
     if isinstance(round_index, bool) or not isinstance(round_index, int) or round_index < 0:
         raise BuilderOpsValidationError("provider turn round_index must be non-negative")
@@ -1805,7 +2244,9 @@ def _validate_provider_metadata_from_turn(turn: Mapping[str, Any]) -> None:
         return
     if present != PROVIDER_TURN_FIELDS:
         raise BuilderOpsValidationError("persisted provider turn metadata is incomplete")
-    _validate_provider_metadata({field: turn[field] for field in PROVIDER_TURN_FIELDS})
+    _validate_provider_metadata(
+        {field: turn[field] for field in set(turn) & {*PROVIDER_TURN_FIELDS, "elapsed_seconds", "usage", "cost_usd"}}
+    )
     if turn["output_hash"] != turn.get("content_hash"):
         raise BuilderOpsValidationError("provider turn output hash does not match stored response")
 
@@ -1817,6 +2258,52 @@ def _validate_sha256(value: Any, field: str) -> None:
         or any(char not in "0123456789abcdef" for char in value)
     ):
         raise BuilderOpsValidationError(f"{field} must be lowercase sha256")
+
+
+def _validate_elapsed_seconds(value: Any, *, allow_unknown: bool = False) -> None:
+    if allow_unknown and value is None:
+        return
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(float(value))
+        or value < 0
+    ):
+        raise BuilderOpsValidationError("elapsed_seconds must be a finite non-negative number")
+
+
+def _validate_usage(value: Any) -> None:
+    if not isinstance(value, Mapping):
+        raise BuilderOpsValidationError("usage must be an object")
+    allowed = {"input_units", "output_units", "total_units", "state", "reason"}
+    if not {"state"} <= set(value) or not set(value) <= allowed:
+        raise BuilderOpsValidationError("usage fields do not match contract")
+    if value["state"] not in {"known", "unknown"}:
+        raise BuilderOpsValidationError("usage state must be known or unknown")
+    for field in ("input_units", "output_units", "total_units"):
+        if field in value and (
+            isinstance(value[field], bool)
+            or not isinstance(value[field], int)
+            or value[field] < 0
+        ):
+            raise BuilderOpsValidationError(f"usage {field} must be a non-negative integer")
+    if value["state"] == "known":
+        if "total_units" not in value or "reason" in value:
+            raise BuilderOpsValidationError("known usage requires total_units and no reason")
+    elif "reason" not in value or not isinstance(value["reason"], str) or not value["reason"].strip():
+        raise BuilderOpsValidationError("unknown usage requires a reason")
+
+
+def _validate_cost_usd(value: Any) -> None:
+    if value is None:
+        return
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(float(value))
+        or value < 0
+    ):
+        raise BuilderOpsValidationError("cost_usd must be a finite non-negative number or null")
 
 
 def _validate_receipt_details(value: Mapping[str, Any]) -> dict[str, Any]:
@@ -1868,16 +2355,87 @@ def _validate_run_terminal_receipt(
     _validate_receipt_details(cast(Mapping[str, Any], receipt["details"]))
 
 
+def _validate_budget_terminal_details(details: Mapping[str, Any]) -> None:
+    if set(details) != {"reason", "budget", "usage"}:
+        raise BuilderOpsValidationError("budget terminal details do not match contract")
+    if details["reason"] not in {
+        "call_limit",
+        "elapsed_limit",
+        "elapsed_unknown",
+        "unit_limit",
+        "cost_limit",
+        "usage_unknown",
+    }:
+        raise BuilderOpsValidationError("unsupported diagnostic budget exhaustion reason")
+    budget = details["budget"]
+    usage = details["usage"]
+    if not isinstance(budget, Mapping) or not isinstance(usage, Mapping):
+        raise BuilderOpsValidationError("budget terminal details require objects")
+    if set(budget) != {"max_calls", "max_elapsed_seconds", "max_units", "max_cost_usd", "authorized"}:
+        raise BuilderOpsValidationError("budget terminal budget fields do not match contract")
+    if set(usage) != {"calls", "elapsed_seconds", "units", "cost_usd"}:
+        raise BuilderOpsValidationError("budget terminal usage fields do not match contract")
+    if (
+        isinstance(budget["max_calls"], bool)
+        or not isinstance(budget["max_calls"], int)
+        or budget["max_calls"] < 1
+        or not isinstance(budget["authorized"], bool)
+    ):
+        raise BuilderOpsValidationError("invalid diagnostic budget call bound")
+    _validate_elapsed_seconds(budget["max_elapsed_seconds"])
+    if budget["max_units"] is not None and (
+        isinstance(budget["max_units"], bool)
+        or not isinstance(budget["max_units"], int)
+        or budget["max_units"] < 1
+    ):
+        raise BuilderOpsValidationError("invalid diagnostic budget unit bound")
+    _validate_cost_usd(budget["max_cost_usd"])
+    if (
+        budget["max_units"] is not None or budget["max_cost_usd"] is not None
+    ) and not budget["authorized"]:
+        raise BuilderOpsValidationError(
+            "token/cost diagnostic ceilings require explicit budget authority"
+        )
+    if (
+        isinstance(usage["calls"], bool)
+        or not isinstance(usage["calls"], int)
+        or usage["calls"] < 0
+    ):
+        raise BuilderOpsValidationError("invalid diagnostic budget call usage")
+    _validate_elapsed_seconds(usage["elapsed_seconds"], allow_unknown=True)
+    if usage["units"] is not None and (
+        isinstance(usage["units"], bool)
+        or not isinstance(usage["units"], int)
+        or usage["units"] < 0
+    ):
+        raise BuilderOpsValidationError("invalid diagnostic budget unit usage")
+    _validate_cost_usd(usage["cost_usd"])
+
+
 def _validate_readiness_terminal_receipt(
     inquiry_id: str,
     path: Path,
     receipt: Mapping[str, Any],
+    manifest: Mapping[str, Any] | None,
     readiness: Mapping[str, Any] | None,
     input_artifacts: list[dict[str, str]] | None,
+    run_terminal: Mapping[str, Any] | None,
 ) -> None:
     if readiness is None or input_artifacts is None:
         raise BuilderOpsValidationError("readiness receipt has no loaded readiness evidence")
+    synthesis_hash = next(
+        (
+            item.get("artifact_hash")
+            for item in input_artifacts
+            if item.get("artifact_id") == "synthesis"
+        ),
+        None,
+    )
     outcome = readiness.get("outcome")
+    requires_linkage = (
+        isinstance(manifest, Mapping)
+        and manifest.get("acceptance_mode") == "single_target"
+    )
     expected_target = [
         {
             "ref_type": "builderops_inquiry",
@@ -1897,12 +2455,32 @@ def _validate_readiness_terminal_receipt(
         or outcome not in READINESS_OUTCOMES
     ):
         raise BuilderOpsValidationError("invalid inquiry readiness terminal receipt")
+    if outcome == "issue_ready":
+        if requires_linkage:
+            if run_terminal is None:
+                raise BuilderOpsValidationError("invalid inquiry readiness terminal receipt")
+            if (
+                receipt.get("run_terminal_receipt_hash") != run_terminal.get("artifact_hash")
+                or receipt.get("synthesis_artifact_hash") != synthesis_hash
+            ):
+                raise BuilderOpsValidationError("invalid inquiry readiness terminal receipt")
+    else:
+        if "run_terminal_receipt_hash" in receipt and (
+            run_terminal is None
+            or receipt.get("run_terminal_receipt_hash") != run_terminal.get("artifact_hash")
+        ):
+            raise BuilderOpsValidationError("invalid inquiry readiness terminal receipt")
+        if "synthesis_artifact_hash" in receipt and receipt.get(
+            "synthesis_artifact_hash"
+        ) != synthesis_hash:
+            raise BuilderOpsValidationError("invalid inquiry readiness terminal receipt")
 
 
 def _validate_promotion_terminal_receipt(
     inquiry_id: str,
     path: Path,
     receipt: Mapping[str, Any],
+    manifest: Mapping[str, Any] | None,
     intent: Mapping[str, Any] | None,
 ) -> None:
     if intent is None:
@@ -1938,6 +2516,27 @@ def _validate_promotion_terminal_receipt(
             intent.get("target_repository"),
             issue_number,
         )
+    ):
+        raise BuilderOpsValidationError("invalid inquiry promotion terminal receipt")
+    if isinstance(manifest, Mapping) and manifest.get("schema") == INQUIRY_SCHEMA:
+        if (
+            receipt.get("readiness_artifact_hash")
+            != intent.get("readiness_artifact_hash")
+            or receipt.get("synthesis_artifact_hash")
+            != intent.get("synthesis_artifact_hash")
+        ):
+            raise BuilderOpsValidationError("invalid inquiry promotion terminal receipt")
+    else:
+        # Pre-v2 promotion receipts are immutable compatibility data and did
+        # not carry the v2 readiness/synthesis linkage. Validate those fields
+        # when an old record happens to contain them, but do not strand a
+        # legacy receipt merely because the fields were added later.
+        for field in ("readiness_artifact_hash", "synthesis_artifact_hash"):
+            if field in receipt and receipt.get(field) != intent.get(field):
+                raise BuilderOpsValidationError("invalid inquiry promotion terminal receipt")
+    if "run_terminal_receipt_hash" in intent and (
+        receipt.get("run_terminal_receipt_hash")
+        != intent.get("run_terminal_receipt_hash")
     ):
         raise BuilderOpsValidationError("invalid inquiry promotion terminal receipt")
 
@@ -2042,16 +2641,25 @@ def _validate_provider_attempt_receipt(
         raise BuilderOpsValidationError("invalid provider attempt terminal receipt")
     _validate_receipt_details(cast(Mapping[str, Any], details))
     if request_id == "adapter_req_configuration":
-        if (
-            outcome != "provider_unavailable"
-            or details
-            != {
-                "adapter_request_id": "adapter_req_configuration",
-                "classification": "explicit role adapter unavailable",
+        if outcome == "provider_unavailable" and details == {
+            "adapter_request_id": "adapter_req_configuration",
+            "classification": "explicit role adapter unavailable",
+        }:
+            return
+        if outcome == "provider_error":
+            expected_fields = {
+                "adapter_request_id",
+                "classification",
+                "diagnostic",
             }
-        ):
-            raise BuilderOpsValidationError("invalid configuration attempt receipt")
-        return
+            if (
+                set(details) == expected_fields
+                and details.get("adapter_request_id") == "adapter_req_configuration"
+                and details.get("classification") == "provider adapter execution failed"
+            ):
+                _validate_adapter_failure_diagnostic(details["diagnostic"])
+                return
+        raise BuilderOpsValidationError("invalid configuration attempt receipt")
     if request_id == CREDENTIAL_ATTEMPT_REQUEST_ID:
         # A declared credential that is absent or unusable fails closed before a
         # request packet exists, so this reserved attempt carries the classified
@@ -2089,13 +2697,22 @@ def _validate_provider_attempt_receipt(
     if outcome == "provider_error":
         allowed_fields.add(frozenset({*expected_fields, "diagnostic"}))
         allowed_fields.add(frozenset({*candidate_fields, "diagnostic"}))
+    optional_fields = {"elapsed_seconds", "usage", "cost_usd"}
+    detail_fields = frozenset(details)
+    base_detail_fields = frozenset(detail_fields - optional_fields)
     if (
-        frozenset(details) not in allowed_fields
+        base_detail_fields not in allowed_fields
         or details.get("classification") != expected_classifications.get(str(outcome))
     ):
         raise BuilderOpsValidationError("provider attempt details do not match outcome contract")
     if "diagnostic" in details:
         _validate_adapter_failure_diagnostic(details["diagnostic"])
+    if "elapsed_seconds" in details:
+        _validate_elapsed_seconds(details["elapsed_seconds"])
+    if "usage" in details:
+        _validate_usage(details["usage"])
+    if "cost_usd" in details:
+        _validate_cost_usd(details["cost_usd"])
     candidate_adapter_id = details.get("candidate_adapter_id")
     if candidate_adapter_id is not None:
         _safe_id(str(candidate_adapter_id), "candidate_adapter_id")
@@ -2192,6 +2809,18 @@ def _dedupe_source_refs(*groups: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 seen.add(key)
                 result.append(ref)
     return result
+
+
+def _persisted_diagnostic_budget(
+    manifest: Mapping[str, Any] | None,
+) -> DiagnosticBudget | None:
+    """Read the immutable inquiry envelope, preserving legacy manifests."""
+    if manifest is None or "diagnostic_budget" not in manifest:
+        return None
+    value = manifest["diagnostic_budget"]
+    if not isinstance(value, Mapping):
+        raise BuilderOpsValidationError("persisted diagnostic budget must be an object")
+    return DiagnosticBudget.from_dict(value)
 
 
 __all__ = ["ModelInquiryService"]

@@ -9,6 +9,7 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 
@@ -29,8 +30,8 @@ from app.instance.instance_state import (
     preflight_instance_state,
     validate_registry_disjoint_from_content,
 )
-from app.instance.ownership_ledger import LedgerCollisionError, LedgerError
-from app.instance.filesystem_identity import FilesystemRootIdentity
+from app.instance.ownership_ledger import LegacyOwner, LedgerCollisionError, LedgerError
+from app.instance.filesystem_identity import FilesystemIdentityError, FilesystemRootIdentity
 from app.instance.runtime import (
     InstanceRegistryRuntime,
     _begin_instance_state_deployment,
@@ -38,10 +39,13 @@ from app.instance.runtime import (
     _deployment_fence_path,
     _deployment_lease_path,
     _finish_instance_state_deployment,
+    _load_legacy_owner_inventory,
+    _materialize_authenticated_channel_registrations,
     _recover_lost_ownership_lease,
     _preflight_runtime,
     _prove_instance_state_quiescence,
 )
+from tests.helpers.runtime_identity import runtime_reachable_test_root
 from app.instance.vault_registry import (
     AppLocalSettingsStore,
     CapabilityNotReadyError,
@@ -67,6 +71,48 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 WRITER_INVENTORY_HELPER = REPO_ROOT / "scripts/instance_state_writer_inventory.py"
 
 
+def _compose_volume_source(volume: str | dict[str, object]) -> str:
+    if isinstance(volume, str):
+        return volume.split(":", 1)[0]
+    source = volume.get("source")
+    assert isinstance(source, str)
+    return source
+
+
+def _render_effective_instance_state_init_volumes(overlay_name: str) -> list[str | dict[str, object]]:
+    """Return the one-shot mount list after the deploy-selected overlay.
+
+    Compose adds service volumes from an overlay unless a later declaration
+    replaces the same target. This narrow renderer is sufficient for the two
+    vault overlays: it preserves base mounts and includes any overlay mounts
+    declared specifically for ``instance-state-init``.
+    """
+
+    base = _load_compose(REPO_ROOT / "docker-compose.yaml")
+    overlay = _load_compose(REPO_ROOT / overlay_name)
+    volumes = list(base["services"]["instance-state-init"]["volumes"])
+    init_overlay = overlay.get("services", {}).get("instance-state-init", {})
+    volumes.extend(init_overlay.get("volumes", []))
+    return volumes
+
+
+def test_instance_state_init_effective_compose_rejects_broad_and_selected_vault_mounts() -> None:
+    """#5249: deploy-selected overlays cannot widen the one-shot boundary."""
+
+    for overlay_name, selected_source in (
+        ("docker-compose.full-host-vault.yml", "DEPLOY_VAULT_CONTAINER_ROOT"),
+        ("docker-compose.legacy-vault.yml", "VAULT_HOST_ROOT"),
+    ):
+        sources = {
+            _compose_volume_source(volume)
+            for volume in _render_effective_instance_state_init_volumes(overlay_name)
+        }
+
+        assert "/Users" not in sources
+        assert "/Volumes" not in sources
+        assert not any(selected_source in source for source in sources)
+
+
 def _legacy_owner_inventory_payload(
     owners: list[dict[str, str]],
     *,
@@ -80,13 +126,18 @@ def _legacy_owner_inventory_payload(
         if root.is_dir():
             metadata = os.stat(root)
             identity = f"inode:{metadata.st_dev}:{metadata.st_ino}"
+            ancestor_identities = sorted(
+                f"path:{ancestor}" for ancestor in root.resolve().parents
+            )
         else:
             identity = f"missing:{hashlib.sha256(str(root).encode()).hexdigest()}"
+            ancestor_identities = []
         owner_identities.append(
             {
                 "channel_id": owner["channel_id"],
                 "root": owner["root"],
                 "identity": identity,
+                "ancestor_identities": ancestor_identities,
             }
         )
     source_evidence = {
@@ -125,6 +176,51 @@ def _empty_docker_path(tmp_path: Path) -> str:
     )
     docker.chmod(0o755)
     return f"{fake_bin}:{os.environ['PATH']}"
+
+
+def _isolated_native_inventory_helper(tmp_path: Path) -> tuple[Path, Path]:
+    """Run the production CLI with a finite test census of real process identities.
+
+    Docker already has a test census. This replaces only native enumeration,
+    retaining real PID/start/group reads, writer classification and both probes.
+    The declared PID file is reread each probe so actual fixture races remain visible.
+    No production flag or environment-based census bypass is introduced.
+    """
+    pids_path = tmp_path / "fixture-native-pids.json"
+    pids_path.write_text("[]", encoding="utf-8")
+    helper = tmp_path / "fixture_inventory_helper.py"
+    helper.write_text(
+        "import json, os, sys\n"
+        "from pathlib import Path\n"
+        f"sys.path.insert(0, {str(REPO_ROOT)!r})\n"
+        "from scripts import instance_state_writer_inventory as inventory\n"
+        "def fixture_processes(*, linux_boot_id=None):\n"
+        "    controller = int(sys.argv[sys.argv.index('--controller-pid') + 1])\n"
+        f"    declared = json.loads(Path({str(pids_path)!r}).read_text())\n"
+        "    pids = sorted({controller, os.getpid(), *declared})\n"
+        "    return [inventory._record_for_pid(pid, linux_boot_id=linux_boot_id) for pid in pids]\n"
+        "inventory._native_processes = fixture_processes\n"
+        "raise SystemExit(inventory.main(sys.argv[1:]))\n",
+        encoding="utf-8",
+    )
+    return helper, pids_path
+
+
+def _persistent_native_error_inventory_helper(tmp_path: Path) -> Path:
+    """Run the production CLI with a persistent native enumeration failure."""
+    helper = tmp_path / "persistent_native_error_inventory_helper.py"
+    helper.write_text(
+        "import sys\n"
+        f"sys.path.insert(0, {str(REPO_ROOT)!r})\n"
+        "from scripts import instance_state_writer_inventory as inventory\n"
+        "def fail_native(*, linux_boot_id=None):\n"
+        "    del linux_boot_id\n"
+        "    raise inventory.InventoryError('native process enumeration failed')\n"
+        "inventory._native_processes = fail_native\n"
+        "raise SystemExit(inventory.main(sys.argv[1:]))\n",
+        encoding="utf-8",
+    )
+    return helper
 
 
 def _controller_token(pid: int, *, env: dict[str, str] | None = None) -> str:
@@ -183,12 +279,13 @@ def _run_quiescence_helper(
     controller_pid: int,
     controller_token: str,
     env: dict[str, str] | None = None,
+    inventory_helper: Path = WRITER_INVENTORY_HELPER,
 ) -> tuple[subprocess.CompletedProcess[str], Path]:
     output = tmp_path / "inventory.json"
     result = subprocess.run(
         [
             sys.executable,
-            str(WRITER_INVENTORY_HELPER),
+            str(inventory_helper),
             "prove-quiescent",
             "--controller-pid",
             str(controller_pid),
@@ -209,6 +306,7 @@ def _write_empty_quiescence_inventory(*, host_global_root: Path) -> Path:
     lease = json.loads(
         _deployment_lease_path(host_global_root).read_text(encoding="utf-8")
     )
+    controller = lease["controller"]
     domains = {domain: [] for domain in ("dev", "native", "prod", "test")}
     digest = hashlib.sha256(
         json.dumps(domains, sort_keys=True, separators=(",", ":")).encode()
@@ -221,7 +319,8 @@ def _write_empty_quiescence_inventory(*, host_global_root: Path) -> Path:
                 "inventory_complete": True,
                 "all_consumers_stopped": True,
                 "probe_count": 2,
-                "controller": lease["controller"],
+                "controller": controller,
+                "controller_namespace_digest": "0" * 64,
                 "domains": domains,
                 "snapshot_digests": [digest, digest],
             }
@@ -461,6 +560,21 @@ def test_mvr01a_schema_activation_requires_rollback_capability(tmp_path) -> None
     manager.initialize_vault(vault_path, remember=True)
     assert AppLocalSettingsStore(legacy_path).load().known_vaults
     assert VaultRegistryStore(registry_path).load().revision == 1
+
+
+def test_deployment_finish_keeps_fence_through_mvr05_floor_and_backup() -> None:
+    """The stopped window carries authenticated convergence through finalization."""
+
+    deployment = (REPO_ROOT / "scripts/lib/instance_state_deployment.sh").read_text()
+    floor = deployment.index("python -m app.instance.runtime mvr05-record-floor")
+    assert '--inventory-path "${inventory_path}"' in deployment[floor : floor + 700]
+    assert '--inventory-sha256 "${owner_inventory_sha256}"' in deployment[
+        floor : floor + 700
+    ]
+    assert floor < deployment.index("settings-rebind-install-dormant", floor)
+    assert deployment.index("settings-rebind-install-dormant", floor) < deployment.index(
+        "python -m app.instance.runtime deployment-finish", floor
+    )
 
 
 def test_legacy_registry_export_happens_after_writer_quiescence(tmp_path) -> None:
@@ -1041,6 +1155,80 @@ def test_deployment_begin_preserves_root_only_claim_from_live_controller(
     assert not _deployment_lease_path(ownership).exists()
 
 
+def test_deployment_release_resumes_root_only_cleanup(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    ownership = tmp_path / "ownership"
+    public_root = ownership / "deployment-public"
+    public_root.mkdir(parents=True)
+    controller = {
+        "pid": 456,
+        "start_token": f"linux:{'2' * 64}",
+    }
+    cleanup_result = {
+        "channel": "test",
+        "restart_fence_cleared": True,
+        "aborted": True,
+    }
+    root_lease = ownership / "deployment-host-global-lease.json"
+    root_lease.write_text(
+        json.dumps(
+            {
+                "schema": (
+                    "agentic-pkm.host-deployment-compatibility-block.v1"
+                ),
+                "channel_id": "test",
+                "nonce": "n" * 32,
+                "compatibility_v3_nonce": "n" * 32,
+                "phase": "cleanup",
+                "controller": controller,
+                "legacy_path": str(tmp_path / "legacy.md"),
+                "result": cleanup_result,
+            }
+        ),
+        encoding="utf-8",
+    )
+    root_lease.chmod(0o600)
+
+    @contextmanager
+    def unlocked(_root):
+        yield
+
+    @contextmanager
+    def no_native_operation(_root):
+        yield lambda: None
+
+    monkeypatch.setattr(
+        runtime_module, "_assert_mount_root", lambda root, _label: root
+    )
+    monkeypatch.setattr(
+        runtime_module,
+        "_require_completed_dormant_ownership_preparation",
+        lambda _root: None,
+    )
+    monkeypatch.setattr(
+        runtime_module, "_deployment_admission_locked", unlocked
+    )
+    monkeypatch.setattr(
+        "app.instance.legacy_owner_recovery.native_operation_refusal",
+        no_native_operation,
+    )
+
+    receipt = runtime_module._release_instance_state_deployment_lease(
+        channel="test",
+        host_global_root=ownership,
+        controller_pid=controller["pid"],
+        controller_start_token=controller["start_token"],
+    )
+
+    assert receipt == cleanup_result | {
+        "released": True,
+        "reason": "already-in-cleanup",
+    }
+    assert not root_lease.exists()
+
+
 def test_deployment_begin_migrates_a_dead_legacy_claim_without_bypassing_it(
     tmp_path,
 ) -> None:
@@ -1466,7 +1654,47 @@ def test_quiescence_proof_recovers_publication_after_proved_lease(
     assert _deployment_lease_path(ownership).read_bytes() == proved_lease_bytes
 
 
-def test_quiescence_proof_rejects_a_claim_adopted_after_its_first_read(
+def test_quiescence_proof_retries_transient_truncated_inventory(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    state = tmp_path / "state"
+    ownership = tmp_path / "ownership"
+    state.mkdir()
+    ownership.mkdir()
+    _begin_instance_state_deployment(
+        channel="prod",
+        instance_state_root=state,
+        host_global_root=ownership,
+        legacy_path=tmp_path / "legacy.md",
+        controller_pid=os.getpid(),
+        controller_start_token=_controller_token(os.getpid()),
+    )
+    inventory = _write_empty_quiescence_inventory(host_global_root=ownership)
+    original_read_bytes = Path.read_bytes
+    truncated_reads = 0
+
+    def read_with_transient_projection(path: Path) -> bytes:
+        nonlocal truncated_reads
+        if path == inventory and truncated_reads == 0:
+            truncated_reads += 1
+            return b'{"schema":"agentic-pkm.host-deployment-quiescence.v2"'
+        return original_read_bytes(path)
+
+    monkeypatch.setattr(Path, "read_bytes", read_with_transient_projection)
+
+    proof = _prove_instance_state_quiescence(
+        channel="prod",
+        host_global_root=ownership,
+        inventory_path=inventory,
+    )
+
+    assert truncated_reads == 1
+    assert proof.channel_id == "prod"
+    assert json.loads(_deployment_lease_path(ownership).read_text())["phase"] == "proved"
+
+
+def test_quiescence_proof_serializes_claim_adoption_from_its_first_read(
     tmp_path,
     monkeypatch,
 ) -> None:
@@ -1498,6 +1726,7 @@ def test_quiescence_proof_rejects_a_claim_adopted_after_its_first_read(
                 "all_consumers_stopped": True,
                 "probe_count": 2,
                 "controller": first_lease["controller"],
+                "controller_namespace_digest": "0" * 64,
                 "domains": domains,
                 "snapshot_digests": [empty_digest, empty_digest],
             }
@@ -1507,7 +1736,11 @@ def test_quiescence_proof_rejects_a_claim_adopted_after_its_first_read(
     stale_inventory.chmod(0o600)
     entered_after_first_read = threading.Event()
     release_stale_prove = threading.Event()
+    adoption_started = threading.Event()
+    adoption_finished = threading.Event()
     failures: list[BaseException] = []
+    proofs: list[DeploymentQuiescenceProof] = []
+    adoptions: list[dict[str, object]] = []
     original_read = runtime_module._read_deployment_lease
     prove_thread: threading.Thread
     read_count = 0
@@ -1530,41 +1763,62 @@ def test_quiescence_proof_rejects_a_claim_adopted_after_its_first_read(
 
     def stale_prove() -> None:
         try:
-            _prove_instance_state_quiescence(
+            proofs.append(_prove_instance_state_quiescence(
                 channel="prod",
                 host_global_root=ownership,
                 inventory_path=stale_inventory,
-            )
+            ))
         except BaseException as exc:
             failures.append(exc)
 
+    def adopt() -> None:
+        adoption_started.set()
+        try:
+            adoptions.append(_begin_instance_state_deployment(
+                channel="prod",
+                instance_state_root=state,
+                host_global_root=ownership,
+                legacy_path=tmp_path / "legacy.md",
+                controller_pid=456,
+                controller_start_token=f"linux:{'2' * 64}",
+            ))
+        except BaseException as exc:
+            failures.append(exc)
+        finally:
+            adoption_finished.set()
+
     prove_thread = threading.Thread(target=stale_prove)
+    adopt_thread = threading.Thread(target=adopt)
     prove_thread.start()
-    assert entered_after_first_read.wait(timeout=5)
-    adopted = _begin_instance_state_deployment(
-        channel="prod",
-        instance_state_root=state,
-        host_global_root=ownership,
-        legacy_path=tmp_path / "legacy.md",
-        controller_pid=456,
-        controller_start_token=f"linux:{'2' * 64}",
-    )
-    release_stale_prove.set()
-    prove_thread.join(timeout=5)
+    try:
+        assert entered_after_first_read.wait(timeout=5)
+        # The publication owns admission already, not only at its final write.
+        # This real nonblocking probe deterministically proves the lock while
+        # an ordinary takeover queues behind the paused first read.
+        with (ownership / "deployment-admission.lock").open("rb") as handle:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        adopt_thread.start()
+        assert adoption_started.wait(timeout=5)
+        assert not adoption_finished.is_set()
+    finally:
+        release_stale_prove.set()
+        prove_thread.join(timeout=5)
+        if adopt_thread.ident is not None:
+            adopt_thread.join(timeout=5)
 
     assert not prove_thread.is_alive()
-    assert len(failures) == 1
+    assert not adopt_thread.is_alive()
+    assert len(failures) == len(proofs) == 1
     assert isinstance(failures[0], InstanceStatePreflightError)
-    assert (
-        "root deployment compatibility block does not match"
-        in str(failures[0])
-        or "lease changed before quiescence proof" in str(failures[0])
-    )
+    assert "another host-global deployment lease is active" in str(failures[0])
+    assert not adoptions
+    proofs[0].require_valid(channel_id="prod")
     adopted_lease = json.loads(
         _deployment_lease_path(ownership).read_text(encoding="utf-8")
     )
-    assert adopted_lease["phase"] == "claimed"
-    assert adopted_lease["nonce"] == adopted["deployment_nonce"]
+    assert adopted_lease["phase"] == "proved"
+    assert adopted_lease["nonce"] == first_lease["nonce"]
 
     monkeypatch.setattr(
         runtime_module,
@@ -1575,7 +1829,7 @@ def test_quiescence_proof_rejects_a_claim_adopted_after_its_first_read(
         channel="prod",
         host_global_root=ownership,
     )
-    assert proof.nonce == adopted["deployment_nonce"]
+    assert proof.nonce == first_lease["nonce"]
 
 
 def test_deployment_producer_rejects_inventory_not_revalidated_after_quiescence(
@@ -1645,11 +1899,13 @@ def test_finalizer_rejects_legacy_digest_only_owner_receipt_before_state_mutatio
         controller_pid=controller_pid,
         controller_start_token=controller_token,
     )
+    inventory_helper, _ = _isolated_native_inventory_helper(tmp_path)
     result, quiescence_inventory = _run_quiescence_helper(
         tmp_path,
         controller_pid=controller_pid,
         controller_token=controller_token,
         env=env,
+        inventory_helper=inventory_helper,
     )
     assert result.returncode == 0, result.stderr
     proof = _prove_instance_state_quiescence(
@@ -1988,23 +2244,48 @@ def test_real_deployment_wrapper_probes_all_domains_twice_before_proof() -> None
     assert "instance_state_writer_inventory.py" in producer
     assert "prove-quiescent" in producer
     assert "pgrep" not in producer
+    # Inspect the actual producer calls, not the earlier native facade's
+    # command whitelist containing the same command names.
+    producer = producer.split("prepare_instance_state_deployment() {", 1)[1]
     assert producer.index('stop "${mvr05_stop_service_args[@]}"') < producer.index(
         "deployment-prove"
     )
     assert producer.index("deployment-prove") < producer.index("deployment-finish")
 
 
-def test_real_deployment_wrapper_produces_owner_inventory_before_mutation_window(
+def test_root_deploy_handoffs_runtime_owned_fence_and_floor_receipts(
     tmp_path,
+    request: pytest.FixtureRequest,
 ) -> None:
     """A fresh rollout derives owners before init, lease, fence, or writer stop."""
 
-    event_log = tmp_path / "events.log"
-    fake_bin = tmp_path / "bin"
+    test_root = runtime_reachable_test_root(tmp_path, request)
+    actual_root = os.geteuid() == 0
+    runtime_uid = 65534 if actual_root else os.getuid()
+    runtime_gid = 65534 if actual_root else os.getgid()
+    event_log = test_root / "events.log"
+    fake_bin = test_root / "bin"
     fake_bin.mkdir()
+    runtime_reader = test_root / "read-runtime-receipt.py"
+    runtime_reader.write_text(
+        "import os, subprocess, sys\n"
+        "path, event_log = sys.argv[1:]\n"
+        "read = subprocess.run(\n"
+        "    [sys.executable, '-c', 'from pathlib import Path; import sys; print(Path(sys.argv[1]).read_text())', path],\n"
+        "    user=int(os.environ['LOCAL_UID']), group=int(os.environ['LOCAL_GID']),\n"
+        "    extra_groups=[], capture_output=True, text=True, check=False,\n"
+        ")\n"
+        "if read.returncode != 0 or not read.stdout.strip():\n"
+        "    sys.stderr.write(read.stderr)\n"
+        "    raise SystemExit(read.returncode or 1)\n"
+        "with open(event_log, 'a', encoding='utf-8') as output:\n"
+        "    output.write('fence-plan-readable-as-runtime\\n')\n",
+        encoding="utf-8",
+    )
     python = fake_bin / "python3"
     python.write_text(
         "#!/usr/bin/env bash\n"
+        'if [ "${1:-}" = - ]; then exec "$REAL_PYTHON" "$@"; fi\n'
         'printf \'python:%s\\n\' "$*" >> "$EVENT_LOG"\n'
         'case " $* " in\n'
         "  *' produce-legacy-owners '*)\n"
@@ -2020,7 +2301,12 @@ def test_real_deployment_wrapper_produces_owner_inventory_before_mutation_window
         "    done\n"
         "    exit 2 ;;\n"
         "  *' controller-token '*) printf 'linux:%064d\\n' 0; exit 0 ;;\n"
-        "  *' compose-fence-plan '*) printf 'api worker watcher heimdal-capture-watch\\n'; exit 0 ;;\n"
+        "  *' compose-fence-plan '*)\n"
+        '    while [ "$#" -gt 0 ]; do\n'
+        '      if [ "$1" = --receipt-output ]; then printf \'{"schema":"fixture"}\\n\' > "$2"; chmod 0600 "$2"; break; fi\n'
+        "      shift\n"
+        "    done\n"
+        "    printf 'api worker watcher heimdal-capture-watch\\n'; exit 0 ;;\n"
         "  *' prove-quiescent '*)\n"
         '    while [ "$#" -gt 0 ]; do\n'
         '      if [ "$1" = --output ]; then printf \'{}\\n\' > "$2"; exit 0; fi\n'
@@ -2033,18 +2319,28 @@ def test_real_deployment_wrapper_produces_owner_inventory_before_mutation_window
         "      shift\n"
         "    done\n"
         "    exit 2 ;;\n"
+        "  *settings-rebind-runtime-floor-*)\n"
+        "    printf '{\"schema\":\"fixture\"}\\n' > \"$2\"; chmod 0600 \"$2\"; exit 0 ;;\n"
         "esac\n"
-        "exit 2\n",
+        'exec "$REAL_PYTHON" "$@"\n',
         encoding="utf-8",
     )
     python.chmod(0o755)
-    harness = tmp_path / "run-wrapper.sh"
+    harness = test_root / "run-wrapper.sh"
     harness.write_text(
         "#!/usr/bin/env bash\n"
         "set -u\n"
         f"source '{REPO_ROOT / 'scripts/lib/instance_state_deployment.sh'}'\n"
         "fake_compose() {\n"
         "  printf 'compose:%s\\n' \"$*\" >> \"$EVENT_LOG\"\n"
+        '  case " $* " in\n'
+        '    *" mvr05-record-floor "*)\n'
+        '      for plan in "$INSTANCE_OWNERSHIP_HOST_STATE_DIR"/mvr05-fence-plan-*.json; do\n'
+        '        [ -f "$plan" ] || continue\n'
+        '        "$REAL_PYTHON" -c \'import os,stat,sys; s=os.stat(sys.argv[1]); print(f"fence-plan-owner:{s.st_uid}:{s.st_gid}:{stat.S_IMODE(s.st_mode):04o}")\' "$plan" >> "$EVENT_LOG"\n'
+        '        if [ "${CHECK_RUNTIME_RECEIPTS:-0}" = "1" ]; then "$REAL_PYTHON" "$RUNTIME_RECEIPT_READER" "$plan" "$EVENT_LOG"; fi\n'
+        '      done ;;\n'
+        '  esac\n'
         f"  if [ \"${{1:-}}\" = config ]; then cat '{REPO_ROOT / 'docker-compose.yaml'}'; fi\n"
         "  return 0\n"
         "}\n"
@@ -2052,8 +2348,10 @@ def test_real_deployment_wrapper_produces_owner_inventory_before_mutation_window
         encoding="utf-8",
     )
     harness.chmod(0o755)
-    ownership_root = tmp_path / "instance-ownership"
-    ownership_root.mkdir()
+    ownership_root = test_root / "instance-ownership"
+    ownership_root.mkdir(mode=0o700)
+    if actual_root:
+        os.chown(ownership_root, runtime_uid, runtime_gid)
     result = subprocess.run(
         ["bash", str(harness)],
         env={
@@ -2061,6 +2359,11 @@ def test_real_deployment_wrapper_produces_owner_inventory_before_mutation_window
             "EVENT_LOG": str(event_log),
             "PATH": f"{fake_bin}:{os.environ['PATH']}",
             "INSTANCE_OWNERSHIP_HOST_STATE_DIR": str(ownership_root),
+            "REAL_PYTHON": sys.executable,
+            "LOCAL_UID": str(runtime_uid),
+            "LOCAL_GID": str(runtime_gid),
+            "CHECK_RUNTIME_RECEIPTS": "1" if actual_root else "0",
+            "RUNTIME_RECEIPT_READER": str(runtime_reader),
         },
         capture_output=True,
         text=True,
@@ -2069,6 +2372,32 @@ def test_real_deployment_wrapper_produces_owner_inventory_before_mutation_window
 
     assert result.returncode == 0, result.stderr
     events = event_log.read_text(encoding="utf-8").splitlines()
+    assert f"fence-plan-owner:{runtime_uid}:{runtime_gid}:0600" in events
+    if actual_root:
+        assert "fence-plan-readable-as-runtime" in events
+    floor_receipt = ownership_root / "settings-rebind-runtime-floor-prod.json"
+    floor_metadata = floor_receipt.stat()
+    assert floor_metadata.st_uid == runtime_uid
+    assert floor_metadata.st_gid == runtime_gid
+    assert floor_metadata.st_mode & 0o777 == 0o600
+    assert json.loads(floor_receipt.read_text(encoding="utf-8"))["phase"] == "installed"
+    if actual_root:
+        runtime_read = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "from pathlib import Path; import sys; print(Path(sys.argv[1]).read_text())",
+                str(floor_receipt),
+            ],
+            user=runtime_uid,
+            group=runtime_gid,
+            extra_groups=[],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert runtime_read.returncode == 0, runtime_read.stderr
+        assert '"phase":"installed"' in runtime_read.stdout
     assert "produce-legacy-owners" in events[0]
     assert "instance-state-init" in events[1]
     produce_index = next(i for i, event in enumerate(events) if "produce-legacy-owners" in event)
@@ -2078,6 +2407,309 @@ def test_real_deployment_wrapper_produces_owner_inventory_before_mutation_window
     validate_index = next(i for i, event in enumerate(events) if "validate-legacy-owners" in event)
     finish_index = next(i for i, event in enumerate(events) if "deployment-finish" in event)
     assert produce_index < begin_index < stop_index < proof_index < validate_index < finish_index
+
+
+@pytest.mark.skipif(os.geteuid() != 0, reason="requires root to inject runtime handoff failure")
+def test_root_ledger_handoff_failure_stops_before_writer_stop_or_floor(
+    tmp_path,
+    request: pytest.FixtureRequest,
+) -> None:
+    test_root = runtime_reachable_test_root(tmp_path, request)
+    runtime_uid = 65534
+    runtime_gid = 65534
+    ownership_root = test_root / "ownership"
+    ownership_root.mkdir(mode=0o700)
+    vault = test_root / "vault"
+    vault.mkdir()
+
+    from app.instance.ownership_ledger import LegacyOwner, OwnershipLedger
+    from tests.helpers.instance_storage_capability import STORAGE_MUTATION_CAPABILITY
+
+    identity = writer_inventory._owner_identity_material(
+        vault, domain="dev", source="docker_env"
+    )
+    ledger = OwnershipLedger(ownership_root)
+    ledger.bootstrap_legacy_owners(
+        [LegacyOwner("dev", "binding-handoff", vault, *identity)],
+        inventory_complete=True,
+        writers_drained=True,
+        _capability=STORAGE_MUTATION_CAPABILITY,
+    )
+    before = {
+        path.name: path.read_bytes()
+        for path in ownership_root.iterdir()
+        if path.is_file()
+    }
+
+    fake_bin = test_root / "bin"
+    fake_bin.mkdir()
+    python = fake_bin / "python3"
+    python.write_text(
+        f"#!{sys.executable}\n"
+        "import os, sys\n"
+        f"sys.path.insert(0, {str(REPO_ROOT)!r})\n"
+        "from pathlib import Path\n"
+        "from scripts import instance_state_writer_inventory as writer\n"
+        "arguments = sys.argv[1:]\n"
+        "if len(arguments) > 1 and Path(arguments[0]).name == 'instance_state_writer_inventory.py' and arguments[1] == 'produce-legacy-owners':\n"
+        "    writer._docker_legacy_owner_sources = lambda: ([], ['docker:empty'])\n"
+        "    writer._config_legacy_owner_sources = lambda repo_root, *, active_channel: ([], ['config:empty'])\n"
+        "    real_run = writer.subprocess.run\n"
+        "    def fail_runtime_handoff(command, *args, **kwargs):\n"
+        "        if command and str(command[-1]) == '_ownership-ledger-runtime':\n"
+        "            raise PermissionError('injected runtime handoff failure')\n"
+        "        return real_run(command, *args, **kwargs)\n"
+        "    writer.subprocess.run = fail_runtime_handoff\n"
+        "    raise SystemExit(writer.main(arguments[1:]))\n"
+        "os.execv(os.environ['REAL_PYTHON'], [os.environ['REAL_PYTHON'], *sys.argv[1:]])\n",
+        encoding="utf-8",
+    )
+    python.chmod(0o755)
+    harness = test_root / "run-wrapper.sh"
+    harness.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -u\n"
+        f"source '{REPO_ROOT / 'scripts/lib/instance_state_deployment.sh'}'\n"
+        "fake_compose() { printf 'compose:%s\\n' \"$*\" >> \"$EVENT_LOG\"; }\n"
+        "prepare_instance_state_deployment fake_compose prod\n",
+        encoding="utf-8",
+    )
+    harness.chmod(0o755)
+    event_log = test_root / "events.log"
+    result = subprocess.run(
+        ["bash", str(harness)],
+        cwd=REPO_ROOT,
+        env={
+            **os.environ,
+            "PATH": f"{fake_bin}:{os.environ['PATH']}",
+            "REAL_PYTHON": sys.executable,
+            "EVENT_LOG": str(event_log),
+            "INSTANCE_OWNERSHIP_HOST_STATE_DIR": str(ownership_root),
+            "LOCAL_UID": str(runtime_uid),
+            "LOCAL_GID": str(runtime_gid),
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode != 0
+    assert "ownership ledger runtime identity could not be entered" in result.stderr
+    assert not event_log.exists()
+    assert not (ownership_root / "settings-rebind-runtime-floor-prod.json").exists()
+    after = {
+        path.name: path.read_bytes()
+        for path in ownership_root.iterdir()
+        if path.is_file()
+    }
+    assert after == before
+
+
+@pytest.mark.parametrize(
+    "legacy_path",
+    (
+        "/Users/operator/agentic-pkm/app-local.md",
+        "/Volumes/legacy/agentic-pkm/app-local.md",
+        "/app/tmp/../tmp/agentic-pkm/app-local.md",
+        "/app/tmp/agentic-pkm/legacy/app-local.md",
+        "/app/tmp/legacy-link/app-local.md",
+    ),
+)
+def test_real_deployment_wrapper_rejects_host_legacy_settings_before_init(
+    tmp_path: Path, legacy_path: str
+) -> None:
+    """A host-side legacy override cannot be mistaken for an absent source."""
+
+    event_log = tmp_path / "events.log"
+    harness = tmp_path / "run-wrapper.sh"
+    harness.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -u\n"
+        f"source '{REPO_ROOT / 'scripts/lib/instance_state_deployment.sh'}'\n"
+        "fake_compose() { printf 'compose:%s\\n' \"$*\" >> \"$EVENT_LOG\"; }\n"
+        "prepare_instance_state_deployment fake_compose prod\n",
+        encoding="utf-8",
+    )
+    harness.chmod(0o755)
+    ownership_root = tmp_path / "instance-ownership"
+    ownership_root.mkdir(mode=0o700)
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if key not in {"DESIGN_HANDOFF_APP_LOCAL_SETTINGS", "MVR03_PRINCIPAL_CUTOVER"}
+    }
+    env.update(
+        {
+            "DESIGN_HANDOFF_APP_LOCAL_SETTINGS": legacy_path,
+            "EVENT_LOG": str(event_log),
+            "INSTANCE_OWNERSHIP_HOST_STATE_DIR": str(ownership_root),
+            "MVR03_PRINCIPAL_CUTOVER": "0",
+        }
+    )
+    result = subprocess.run(
+        ["bash", str(harness)],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 78, result.stderr
+    assert "configured DESIGN_HANDOFF_APP_LOCAL_SETTINGS" in result.stderr
+    assert "refusing before initialization" in result.stderr
+    assert not event_log.exists()
+    assert not any(ownership_root.iterdir())
+
+
+def test_real_deployment_wrapper_reads_channel_legacy_settings_before_init(
+    tmp_path: Path,
+) -> None:
+    """A configured channel-file override is guarded before the producer runs."""
+
+    event_log = tmp_path / "events.log"
+    channel_env = tmp_path / "prod.env"
+    host_path = "/Users/operator/agentic-pkm/app-local.md"
+    channel_env.write_text(
+        "APP_IMAGE_TAG=fixture\n"
+        f"  export DESIGN_HANDOFF_APP_LOCAL_SETTINGS = {host_path}\n",
+        encoding="utf-8",
+    )
+    harness = tmp_path / "run-wrapper.sh"
+    harness.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -u\n"
+        f"source '{REPO_ROOT / 'scripts/lib/instance_state_deployment.sh'}'\n"
+        "fake_compose() { printf 'compose:%s\\n' \"$*\" >> \"$EVENT_LOG\"; }\n"
+        f"prepare_instance_state_deployment fake_compose prod '{channel_env}'\n",
+        encoding="utf-8",
+    )
+    harness.chmod(0o755)
+    ownership_root = tmp_path / "instance-ownership"
+    ownership_root.mkdir(mode=0o700)
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if key not in {"DESIGN_HANDOFF_APP_LOCAL_SETTINGS", "MVR03_PRINCIPAL_CUTOVER"}
+    }
+    env.update(
+        {
+            "EVENT_LOG": str(event_log),
+            "INSTANCE_OWNERSHIP_HOST_STATE_DIR": str(ownership_root),
+            "MVR03_PRINCIPAL_CUTOVER": "0",
+        }
+    )
+    result = subprocess.run(
+        ["bash", str(harness)],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 78, result.stderr
+    assert "configured DESIGN_HANDOFF_APP_LOCAL_SETTINGS" in result.stderr
+    assert host_path not in result.stderr
+    assert not event_log.exists()
+    assert not any(ownership_root.iterdir())
+
+
+def test_effective_legacy_path_distinguishes_empty_shell_value_from_unset(
+    tmp_path: Path,
+) -> None:
+    """Compose's empty shell override selects the canonical default path."""
+
+    channel_env = tmp_path / "prod.env"
+    channel_env.write_text(
+        "DESIGN_HANDOFF_APP_LOCAL_SETTINGS=/Users/operator/app-local.md\n",
+        encoding="utf-8",
+    )
+    harness = tmp_path / "read-effective-path.sh"
+    harness.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -u\n"
+        f"source '{REPO_ROOT / 'scripts/lib/instance_state_deployment.sh'}'\n"
+        "_instance_state_deployment_effective_legacy_path prod \"$1\"\n",
+        encoding="utf-8",
+    )
+    harness.chmod(0o755)
+    base_env = {
+        key: value
+        for key, value in os.environ.items()
+        if key != "DESIGN_HANDOFF_APP_LOCAL_SETTINGS"
+    }
+
+    unset_result = subprocess.run(
+        ["bash", str(harness), str(channel_env)],
+        env=base_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    empty_env = {**base_env, "DESIGN_HANDOFF_APP_LOCAL_SETTINGS": ""}
+    empty_result = subprocess.run(
+        ["bash", str(harness), str(channel_env)],
+        env=empty_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert unset_result.returncode == 0, unset_result.stderr
+    assert empty_result.returncode == 0, empty_result.stderr
+    assert unset_result.stdout.strip() == "/Users/operator/app-local.md"
+    assert empty_result.stdout.strip() == "/app/tmp/agentic-pkm/app-local.md"
+
+
+def test_real_deployment_wrapper_rejects_duplicate_channel_legacy_settings(
+    tmp_path: Path,
+) -> None:
+    """A first safe declaration cannot mask a later unsafe effective value."""
+
+    event_log = tmp_path / "events.log"
+    channel_env = tmp_path / "prod.env"
+    host_path = "/Volumes/legacy/agentic-pkm/app-local.md"
+    channel_env.write_text(
+        "  DESIGN_HANDOFF_APP_LOCAL_SETTINGS=/app/tmp/agentic-pkm/app-local.md\n"
+        f"\t export DESIGN_HANDOFF_APP_LOCAL_SETTINGS = {host_path}\n",
+        encoding="utf-8",
+    )
+    harness = tmp_path / "run-wrapper.sh"
+    harness.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -u\n"
+        f"source '{REPO_ROOT / 'scripts/lib/instance_state_deployment.sh'}'\n"
+        "fake_compose() { printf 'compose:%s\\n' \"$*\" >> \"$EVENT_LOG\"; }\n"
+        f"prepare_instance_state_deployment fake_compose prod '{channel_env}'\n",
+        encoding="utf-8",
+    )
+    harness.chmod(0o755)
+    ownership_root = tmp_path / "instance-ownership"
+    ownership_root.mkdir(mode=0o700)
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if key not in {"DESIGN_HANDOFF_APP_LOCAL_SETTINGS", "MVR03_PRINCIPAL_CUTOVER"}
+    }
+    env.update(
+        {
+            "EVENT_LOG": str(event_log),
+            "INSTANCE_OWNERSHIP_HOST_STATE_DIR": str(ownership_root),
+            "MVR03_PRINCIPAL_CUTOVER": "0",
+        }
+    )
+    result = subprocess.run(
+        ["bash", str(harness)],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 78, result.stderr
+    assert "duplicate DESIGN_HANDOFF_APP_LOCAL_SETTINGS" in result.stderr
+    assert host_path not in result.stderr
+    assert not event_log.exists()
+    assert not any(ownership_root.iterdir())
 
 
 def test_real_deployment_wrapper_mounts_selected_root_at_cutover_alias(
@@ -2091,6 +2723,7 @@ def test_real_deployment_wrapper_mounts_selected_root_at_cutover_alias(
     python = fake_bin / "python3"
     python.write_text(
         "#!/usr/bin/env bash\n"
+        'if [ "${1:-}" = - ]; then exec "$REAL_PYTHON" "$@"; fi\n'
         'printf \'python:%s\\n\' "$*" >> "$EVENT_LOG"\n'
         'case " $* " in\n'
         "  *' produce-legacy-owners '*)\n"
@@ -2106,7 +2739,12 @@ def test_real_deployment_wrapper_mounts_selected_root_at_cutover_alias(
         "    done\n"
         "    exit 2 ;;\n"
         "  *' controller-token '*) printf 'linux:%064d\\n' 0; exit 0 ;;\n"
-        "  *' compose-fence-plan '*) printf 'api worker watcher heimdal-capture-watch\\n'; exit 0 ;;\n"
+        "  *' compose-fence-plan '*)\n"
+        '    while [ "$#" -gt 0 ]; do\n'
+        '      if [ "$1" = --receipt-output ]; then printf \'{"schema":"fixture"}\\n\' > "$2"; chmod 0600 "$2"; break; fi\n'
+        "      shift\n"
+        "    done\n"
+        "    printf 'api worker watcher heimdal-capture-watch\\n'; exit 0 ;;\n"
         "  *' prove-quiescent '*)\n"
         '    while [ "$#" -gt 0 ]; do\n'
         '      if [ "$1" = --output ]; then printf \'{}\\n\' > "$2"; exit 0; fi\n'
@@ -2120,7 +2758,7 @@ def test_real_deployment_wrapper_mounts_selected_root_at_cutover_alias(
         "    done\n"
         "    exit 2 ;;\n"
         "esac\n"
-        "exit 2\n",
+        'exec "$REAL_PYTHON" "$@"\n',
         encoding="utf-8",
     )
     python.chmod(0o755)
@@ -2140,7 +2778,7 @@ def test_real_deployment_wrapper_mounts_selected_root_at_cutover_alias(
     harness.chmod(0o755)
     selected_root = "/srv/operator/vault"
     ownership_root = tmp_path / "instance-ownership"
-    ownership_root.mkdir()
+    ownership_root.mkdir(mode=0o700)
     result = subprocess.run(
         ["bash", str(harness)],
         env={
@@ -2150,6 +2788,7 @@ def test_real_deployment_wrapper_mounts_selected_root_at_cutover_alias(
             "MVR01C_ROLLBACK_VAULT_BINDING_ID": "binding-selected",
             "MVR01C_ROLLBACK_VAULT_ROOT": selected_root,
             "INSTANCE_OWNERSHIP_HOST_STATE_DIR": str(ownership_root),
+            "REAL_PYTHON": sys.executable,
         },
         capture_output=True,
         text=True,
@@ -2546,6 +3185,7 @@ def test_legacy_owner_producer_parses_canonical_quoted_app_local_paths() -> None
 
 
 def test_foreground_controller_inventory_helper_passes_without_self_observation(tmp_path) -> None:
+    inventory_helper, _ = _isolated_native_inventory_helper(tmp_path)
     path = _empty_docker_path(tmp_path)
     controller = tmp_path / "deploy_channel.sh"
     output = tmp_path / "inventory.json"
@@ -2564,7 +3204,7 @@ def test_foreground_controller_inventory_helper_passes_without_self_observation(
             **os.environ,
             "PATH": path,
             "PYTHON": sys.executable,
-            "HELPER": str(WRITER_INVENTORY_HELPER),
+            "HELPER": str(inventory_helper),
             "OUTPUT": str(output),
         },
         capture_output=True,
@@ -2588,18 +3228,21 @@ def test_actual_native_launcher_in_foreign_process_group_blocks(tmp_path) -> Non
     unrelated deployment that does not share the controller's process tree.
     """
 
+    inventory_helper, pids_path = _isolated_native_inventory_helper(tmp_path)
     env = {**os.environ, "PATH": _empty_docker_path(tmp_path)}
     controller_pid = os.getpid()
     token = _controller_token(controller_pid, env=env)
     launcher = _start_blocking_launcher(
         _write_blocking_launcher(tmp_path), separate_session=True
     )
+    pids_path.write_text(json.dumps([launcher.pid]), encoding="utf-8")
     try:
         result, output = _run_quiescence_helper(
             tmp_path,
             controller_pid=controller_pid,
             controller_token=token,
             env=env,
+            inventory_helper=inventory_helper,
         )
     finally:
         _stop_blocking_launcher(launcher)
@@ -2616,18 +3259,21 @@ def test_actual_native_launcher_in_controllers_process_group_is_not_a_writer(
     a native writer (Issue #4538).
     """
 
+    inventory_helper, pids_path = _isolated_native_inventory_helper(tmp_path)
     env = {**os.environ, "PATH": _empty_docker_path(tmp_path)}
     controller_pid = os.getpid()
     token = _controller_token(controller_pid, env=env)
     launcher = _start_blocking_launcher(
         _write_blocking_launcher(tmp_path), separate_session=False
     )
+    pids_path.write_text(json.dumps([launcher.pid]), encoding="utf-8")
     try:
         result, output = _run_quiescence_helper(
             tmp_path,
             controller_pid=controller_pid,
             controller_token=token,
             env=env,
+            inventory_helper=inventory_helper,
         )
     finally:
         _stop_blocking_launcher(launcher)
@@ -2636,6 +3282,7 @@ def test_actual_native_launcher_in_controllers_process_group_is_not_a_writer(
 
 
 def test_actual_launcher_appearing_between_real_probes_blocks_without_sleep(tmp_path) -> None:
+    inventory_helper, pids_path = _isolated_native_inventory_helper(tmp_path)
     env = {**os.environ, "PATH": _empty_docker_path(tmp_path)}
     controller_pid = os.getpid()
     token = _controller_token(controller_pid, env=env)
@@ -2650,7 +3297,7 @@ def test_actual_launcher_appearing_between_real_probes_blocks_without_sleep(tmp_
     helper = subprocess.Popen(
         [
             sys.executable,
-            str(WRITER_INVENTORY_HELPER),
+            str(inventory_helper),
             "prove-quiescent",
             "--controller-pid",
             str(controller_pid),
@@ -2673,6 +3320,7 @@ def test_actual_launcher_appearing_between_real_probes_blocks_without_sleep(tmp_
         launcher = _start_blocking_launcher(
             _write_blocking_launcher(tmp_path), separate_session=True
         )
+        pids_path.write_text(json.dumps([launcher.pid]), encoding="utf-8")
         os.write(continue_w, b"C")
         _, stderr = helper.communicate(timeout=10)
     finally:
@@ -2686,6 +3334,37 @@ def test_actual_launcher_appearing_between_real_probes_blocks_without_sleep(tmp_
     assert helper.returncode != 0
     assert stderr == "host-wide writer inventory is live or racing\n"
     assert not output.exists()
+
+
+def test_isolated_native_inventory_preserves_foreign_writer_detection(tmp_path) -> None:
+    """An unrelated writer cannot contaminate the census; declaring it must refuse proof."""
+    inventory_helper, pids_path = _isolated_native_inventory_helper(tmp_path)
+    env = {**os.environ, "PATH": _empty_docker_path(tmp_path)}
+    controller_pid = os.getpid()
+    token = _controller_token(controller_pid, env=env)
+    launcher = _start_blocking_launcher(
+        _write_blocking_launcher(tmp_path), separate_session=True
+    )
+    try:
+        result, output = _run_quiescence_helper(
+            tmp_path, controller_pid=controller_pid, controller_token=token,
+            env=env, inventory_helper=inventory_helper,
+        )
+        assert result.returncode == 0, result.stderr
+        payload = json.loads(output.read_text(encoding="utf-8"))
+        assert payload["probe_count"] == 2
+        assert payload["domains"]["native"] == []
+        output.unlink()
+        pids_path.write_text(json.dumps([launcher.pid]), encoding="utf-8")
+        result, output = _run_quiescence_helper(
+            tmp_path, controller_pid=controller_pid, controller_token=token,
+            env=env, inventory_helper=inventory_helper,
+        )
+        assert result.returncode != 0
+        assert result.stderr == "host-wide writer inventory is live or racing\n"
+        assert not output.exists()
+    finally:
+        _stop_blocking_launcher(launcher)
 
 
 def test_docker_enumeration_error_fails_closed_without_proof(tmp_path) -> None:
@@ -2713,47 +3392,15 @@ def test_native_process_enumeration_error_fails_closed_without_proof(tmp_path) -
     output = tmp_path / "inventory.json"
     if sys.platform.startswith("linux"):
         env = {**os.environ, "PATH": _empty_docker_path(tmp_path)}
-        ready_r, ready_w = os.pipe()
-        continue_r, continue_w = os.pipe()
-        env |= {
-            "INSTANCE_STATE_INVENTORY_TEST_PROC_LIST_READY_FD": str(ready_w),
-            "INSTANCE_STATE_INVENTORY_TEST_PROC_LIST_CONTINUE_FD": str(continue_r),
-        }
-        launcher = _start_blocking_launcher(
-            _write_blocking_launcher(tmp_path), separate_session=True
-        )
-        helper = subprocess.Popen(
-            [
-                sys.executable,
-                str(WRITER_INVENTORY_HELPER),
-                "prove-quiescent",
-                "--controller-pid",
-                str(controller_pid),
-                "--controller-start-token",
-                controller_token,
-                "--output",
-                str(output),
-            ],
+        result, _ = _run_quiescence_helper(
+            tmp_path,
+            controller_pid=controller_pid,
+            controller_token=controller_token,
             env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            pass_fds=(ready_w, continue_r),
-            text=True,
+            inventory_helper=_persistent_native_error_inventory_helper(tmp_path),
         )
-        os.close(ready_w)
-        os.close(continue_r)
-        try:
-            assert os.read(ready_r, 1) == b"R"
-            _stop_blocking_launcher(launcher)
-            os.write(continue_w, b"C")
-            _, stderr = helper.communicate(timeout=10)
-        finally:
-            os.close(ready_r)
-            os.close(continue_w)
-            _stop_blocking_launcher(launcher)
-            if helper.poll() is None:
-                helper.kill()
-                helper.wait(timeout=5)
+        stderr = result.stderr
+        helper = None
     else:
         fake_bin = tmp_path / "native-bin"
         fake_bin.mkdir()
@@ -2781,6 +3428,285 @@ def test_native_process_enumeration_error_fails_closed_without_proof(tmp_path) -
     assert (helper.returncode if helper is not None else result.returncode) != 0
     assert "native process enumeration failed" in stderr
     assert not output.exists()
+
+
+def _install_fake_linux_proc_listing(
+    monkeypatch, pids: list[int], *, pids_by_read: list[list[int]] | None = None
+) -> list[int]:
+    real_path = writer_inventory.Path
+    proc_list_reads: list[int] = []
+
+    class FakeProcDirectory:
+        def iterdir(self):
+            read_index = len(proc_list_reads)
+            proc_list_reads.append(1)
+            listed_pids = (
+                pids_by_read[read_index]
+                if pids_by_read is not None and read_index < len(pids_by_read)
+                else pids
+            )
+            return [type("ProcEntry", (), {"name": str(pid)})() for pid in listed_pids]
+
+    def path_factory(value, *parts):
+        if str(value) == "/proc" and not parts:
+            return FakeProcDirectory()
+        return real_path(value, *parts)
+
+    monkeypatch.setattr(writer_inventory, "Path", path_factory)
+    return proc_list_reads
+
+
+def test_prove_quiescent_retries_disappearing_linux_pid_with_complete_new_census(
+    monkeypatch, tmp_path
+) -> None:
+    """A raced census is discarded before the shipped proof path retries it."""
+
+    controller = writer_inventory.ProcessRecord(
+        pid=900,
+        ppid=1,
+        pgid=900,
+        start_token="linux:" + "a" * 64,
+        argv=("deploy_channel.sh",),
+    )
+    proc_list_reads = _install_fake_linux_proc_listing(
+        monkeypatch, [901], pids_by_read=[[901], [], []]
+    )
+    stat = _linux_stat_fixture(901)
+    _install_linux_proc_fixture(
+        monkeypatch,
+        stats=[FileNotFoundError()] * 3 + [stat, stat, stat, stat],
+        cmdlines=[b"/usr/bin/sleep\0", b"/usr/bin/sleep\0"],
+        gone=True,
+    )
+    monkeypatch.setattr(writer_inventory.sys, "platform", "linux")
+    monkeypatch.setattr(writer_inventory, "_read_linux_boot_id", lambda: "boot-fixture")
+    monkeypatch.setattr(writer_inventory, "_record_for_pid", lambda *args, **kwargs: controller)
+    monkeypatch.setattr(writer_inventory, "_docker_writers", lambda: [])
+    monkeypatch.setattr(writer_inventory, "controller_namespace_digest", lambda *args: "b" * 64)
+    output = tmp_path / "inventory.json"
+
+    assert (
+        writer_inventory.main(
+            [
+                "prove-quiescent",
+                "--controller-pid",
+                str(controller.pid),
+                "--controller-start-token",
+                controller.start_token,
+                "--output",
+                str(output),
+            ]
+        )
+        == 0
+    )
+
+    payload = json.loads(output.read_text(encoding="utf-8"))
+    assert payload["probe_count"] == 2
+    assert payload["controller_namespace_digest"] == "b" * 64
+    assert payload["domains"] == {"dev": [], "native": [], "prod": [], "test": []}
+    assert payload["snapshot_digests"][0] == payload["snapshot_digests"][1]
+    assert len(proc_list_reads) == 3
+
+
+def test_prove_quiescent_cli_refuses_controller_loss_after_census_retry(
+    monkeypatch, tmp_path
+) -> None:
+    """A retried census cannot prove quiescence after its controller disappears."""
+
+    controller = writer_inventory.ProcessRecord(
+        pid=900,
+        ppid=1,
+        pgid=900,
+        start_token="linux:" + "a" * 64,
+        argv=("deploy_channel.sh",),
+    )
+    proc_list_reads = _install_fake_linux_proc_listing(
+        monkeypatch, [], pids_by_read=[[], [900], []]
+    )
+    _install_linux_proc_fixture(
+        monkeypatch,
+        stats=[FileNotFoundError()] * 3,
+        cmdlines=[],
+        gone=True,
+    )
+    monkeypatch.setattr(writer_inventory.sys, "platform", "linux")
+    monkeypatch.setattr(writer_inventory, "_read_linux_boot_id", lambda: "boot-fixture")
+    controller_reads: list[int] = []
+
+    def controller_record(pid, *, linux_boot_id):
+        del linux_boot_id
+        controller_reads.append(pid)
+        if len(controller_reads) == 4:
+            raise InventoryError("controller process identity is unavailable")
+        return controller
+
+    monkeypatch.setattr(writer_inventory, "_record_for_pid", controller_record)
+    monkeypatch.setattr(writer_inventory, "_docker_writers", lambda: [])
+    output = tmp_path / "inventory.json"
+
+    assert (
+        writer_inventory.main(
+            [
+                "prove-quiescent",
+                "--controller-pid",
+                str(controller.pid),
+                "--controller-start-token",
+                controller.start_token,
+                "--output",
+                str(output),
+            ]
+        )
+        == 1
+    )
+    assert len(controller_reads) == 4
+    assert len(proc_list_reads) == 3
+    assert not output.exists()
+
+
+def test_linux_record_permission_error_stays_terminal_when_pid_vanishes(monkeypatch) -> None:
+    _install_linux_proc_fixture(
+        monkeypatch,
+        stats=[PermissionError(), FileNotFoundError(), FileNotFoundError()],
+        cmdlines=[],
+        gone=True,
+    )
+
+    with pytest.raises(InventoryError) as exc_info:
+        writer_inventory._linux_record(
+            901,
+            "boot-fixture",
+            fail_closed_on_gone=True,
+        )
+
+    assert type(exc_info.value) is InventoryError
+    assert str(exc_info.value) == "native process enumeration failed"
+
+
+def test_linux_record_malformed_identity_stays_terminal_when_pid_vanishes(monkeypatch) -> None:
+    _install_linux_proc_fixture(
+        monkeypatch,
+        stats=[
+            "901 (fixture) malformed",
+            FileNotFoundError(),
+            FileNotFoundError(),
+        ],
+        cmdlines=[],
+        gone=True,
+    )
+
+    with pytest.raises(InventoryError) as exc_info:
+        writer_inventory._linux_record(
+            901,
+            "boot-fixture",
+            fail_closed_on_gone=True,
+        )
+
+    assert type(exc_info.value) is InventoryError
+    assert str(exc_info.value) == "native process identity is malformed"
+
+
+def test_prove_quiescent_exhausted_census_churn_writes_no_proof(monkeypatch, tmp_path) -> None:
+    proc_list_reads = _install_fake_linux_proc_listing(monkeypatch, [901])
+    monkeypatch.setattr(writer_inventory.sys, "platform", "linux")
+    monkeypatch.setattr(writer_inventory, "_read_linux_boot_id", lambda: "boot-fixture")
+    monkeypatch.setattr(
+        writer_inventory,
+        "_record_for_pid",
+        lambda *args, **kwargs: writer_inventory.ProcessRecord(
+            pid=900,
+            ppid=1,
+            pgid=900,
+            start_token="linux:" + "a" * 64,
+            argv=("deploy_channel.sh",),
+        ),
+    )
+    monkeypatch.setattr(writer_inventory, "_docker_writers", lambda: [])
+    calls: list[int] = []
+
+    def persistent_churn(pid, boot_id, *, fail_closed_on_gone=False):
+        del boot_id, fail_closed_on_gone
+        calls.append(pid)
+        raise writer_inventory._LinuxCensusIncomplete(
+            "native process enumeration failed"
+        )
+
+    monkeypatch.setattr(writer_inventory, "_linux_record", persistent_churn)
+    output = tmp_path / "inventory.json"
+
+    assert (
+        writer_inventory.main(
+            [
+                "prove-quiescent",
+                "--controller-pid",
+                "900",
+                "--controller-start-token",
+                "linux:" + "a" * 64,
+                "--output",
+                str(output),
+            ]
+        )
+        == 1
+    )
+    assert len(calls) == writer_inventory.LINUX_CENSUS_ATTEMPTS
+    assert len(proc_list_reads) == writer_inventory.LINUX_CENSUS_ATTEMPTS
+    assert not output.exists()
+
+
+@pytest.mark.parametrize("refusal", ["live", "unclassified", "permission", "controller"])
+def test_prove_quiescent_census_retry_preserves_refusal_matrix(
+    monkeypatch, tmp_path, refusal: str
+) -> None:
+    proc_list_reads = _install_fake_linux_proc_listing(monkeypatch, [901])
+    monkeypatch.setattr(writer_inventory.sys, "platform", "linux")
+    monkeypatch.setattr(writer_inventory, "_read_linux_boot_id", lambda: "boot-fixture")
+    controller = writer_inventory.ProcessRecord(
+        pid=900,
+        ppid=1,
+        pgid=900,
+        start_token="linux:" + "a" * 64,
+        argv=("deploy_channel.sh",),
+    )
+    if refusal == "controller":
+        def changed_controller(*args, **kwargs):
+            raise InventoryError("deployment controller identity changed")
+
+        monkeypatch.setattr(writer_inventory, "_record_for_pid", changed_controller)
+    else:
+        monkeypatch.setattr(writer_inventory, "_record_for_pid", lambda *args, **kwargs: controller)
+    monkeypatch.setattr(writer_inventory, "_docker_writers", lambda: [])
+    calls: list[int] = []
+
+    def refusal_record(pid, boot_id, *, fail_closed_on_gone=False):
+        del boot_id, fail_closed_on_gone
+        calls.append(pid)
+        if refusal == "permission":
+            raise InventoryError("native process enumeration failed")
+        argv = {
+            "live": ("uvicorn", "app.api.app:app"),
+            "unclassified": ("python", "-m", "app.future.writer"),
+        }[refusal]
+        return writer_inventory.ProcessRecord(
+            pid=pid,
+            ppid=1,
+            pgid=pid,
+            start_token="linux:" + "b" * 64,
+            argv=argv,
+        )
+
+    monkeypatch.setattr(writer_inventory, "_linux_record", refusal_record)
+    output = tmp_path / "inventory.json"
+
+    with pytest.raises(InventoryError):
+        writer_inventory.prove_quiescent(
+            controller_pid=controller.pid,
+            controller_start_token=controller.start_token,
+            output=output,
+        )
+
+    assert not output.exists()
+    expected_census_calls = 0 if refusal == "controller" else 1 if refusal == "permission" else 2
+    assert len(calls) == expected_census_calls
+    assert len(proc_list_reads) == expected_census_calls
 
 
 def test_linux_and_macos_process_identity_parsers_are_strict() -> None:
@@ -3227,8 +4153,15 @@ def test_linux_actual_harmless_process_with_empty_argv_is_enumerated(tmp_path) -
         executable=sys.executable,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
+        # Python 3.13's posix_spawn path rejects empty argv[0]. A new session
+        # uses the supported fork/exec path in a separate process group.
+        start_new_session=True,
     )
     try:
+        assert process.poll() is None
+        assert (Path("/proc") / str(process.pid) / "cmdline").read_bytes() == (
+            b"\0-c\0import time; time.sleep(30)\0\0tail\0\0"
+        )
         env = {**os.environ, "PATH": _empty_docker_path(tmp_path)}
         controller_pid = os.getpid()
         result, _ = _run_quiescence_helper(
@@ -3320,13 +4253,106 @@ def test_v2_inventory_proof_is_accepted_by_the_production_proof_consumer(tmp_pat
         controller_pid=controller_pid,
         controller_start_token=controller_token,
     )
-    inventory = _write_empty_quiescence_inventory(
+    host_only_root = tmp_path / "host-only-vault"
+    host_only_root.mkdir()
+    quiescence_inventory = _write_empty_quiescence_inventory(
         host_global_root=ownership
     )
     proof = _prove_instance_state_quiescence(
-        channel="prod", host_global_root=ownership, inventory_path=inventory
+        channel="prod",
+        host_global_root=ownership,
+        inventory_path=quiescence_inventory,
     )
-    proof.require_valid(channel_id="prod")
+    inventory = ownership / "legacy-owner-inventory.json"
+    inventory.write_text(
+        json.dumps(
+            _legacy_owner_inventory_payload(
+                [{"channel_id": "prod", "root": str(host_only_root)}]
+            )
+        ),
+        encoding="utf-8",
+    )
+    os.chmod(inventory, 0o600)
+    proof = _bind_legacy_owner_inventory_to_proof(
+        inventory_path=inventory,
+        quiescence_proof=proof,
+        channel="prod",
+        host_global_root=ownership,
+    )
+    host_only_root.rmdir()
+    layout = InstanceStateLayout.for_channel(state, "prod")
+    layout.ensure()
+    owners = _load_legacy_owner_inventory(
+        inventory,
+        registry=VaultRegistryStore(layout.registry_path).load(),
+        channel="prod",
+        quiescence_proof=proof,
+    )
+    assert [(owner.channel_id, owner.root) for owner in owners] == [
+        ("prod", host_only_root)
+    ]
+    assert owners[0].root_identity.startswith("inode:")
+    assert owners[0].ancestor_identities
+
+    before = {
+        path.relative_to(tmp_path): path.read_bytes()
+        for root in (state, ownership)
+        for path in root.rglob("*")
+        if path.is_file() and path != inventory
+    }
+    forged = json.loads(inventory.read_text(encoding="utf-8"))
+    forged["source_evidence"]["owner_identities"][0]["identity"] = "inode:1:2"
+    inventory.write_text(json.dumps(forged), encoding="utf-8")
+    os.chmod(inventory, 0o600)
+    with pytest.raises(
+        InstanceStatePreflightError,
+        match="complete drained legacy-owner inventory is required",
+    ):
+        _load_legacy_owner_inventory(
+            inventory,
+            registry=VaultRegistryStore(layout.registry_path).load(),
+            channel="prod",
+            quiescence_proof=proof,
+        )
+    after = {
+        path.relative_to(tmp_path): path.read_bytes()
+        for root in (state, ownership)
+        for path in root.rglob("*")
+        if path.is_file() and path != inventory
+    }
+    assert after == before
+
+
+def test_owner_inventory_reader_retries_transient_truncated_projection(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    inventory = tmp_path / "legacy-owner-inventory.json"
+    inventory.write_text(
+        json.dumps(
+            _legacy_owner_inventory_payload(
+                [{"channel_id": "prod", "root": str(tmp_path / "vault")}]
+            )
+        ),
+        encoding="utf-8",
+    )
+    inventory.chmod(0o600)
+    original_read_bytes = Path.read_bytes
+    truncated_reads = 0
+
+    def read_with_transient_projection(path: Path) -> bytes:
+        nonlocal truncated_reads
+        if path == inventory and truncated_reads == 0:
+            truncated_reads += 1
+            return b'{"schema":"agentic-pkm.legacy-owner-inventory.v1"'
+        return original_read_bytes(path)
+
+    monkeypatch.setattr(Path, "read_bytes", read_with_transient_projection)
+
+    payload = runtime_module._load_legacy_owner_inventory_payload(inventory)
+
+    assert truncated_reads == 1
+    assert payload["inventory_complete"] is True
 
 
 def test_registry_volume_and_preflight_cover_all_consumers(tmp_path) -> None:
@@ -3376,6 +4402,838 @@ def test_registry_volume_and_preflight_cover_all_consumers(tmp_path) -> None:
         assert "INSTANCE_STATE_LEGACY_ROLLBACK" in service["command"][2]
         assert f"--consumer {consumer}" in service["command"][2]
         assert service["depends_on"]["instance-state-init"]["condition"] == "service_completed_successfully"
+
+
+def test_recovery_resumes_tombstone_materialization_after_complete_registration(tmp_path) -> None:
+    """A crash after the live registration still commits expected tombstones."""
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    state_mount = tmp_path / "instance-state"
+    layout = InstanceStateLayout.for_channel(state_mount, "test")
+    layout.ensure()
+    registry = VaultRegistryStore(layout.registry_path)
+    registry.load()
+    live_root = tmp_path / "live-vault"
+    retired_root = tmp_path / "retired-vault"
+    live_root.mkdir()
+    retired_root.mkdir()
+    owner = LegacyOwner("test", "binding-live", live_root)
+
+    class Ledger:
+        def __init__(self) -> None:
+            self.root = tmp_path / "host-global"
+            self.root.mkdir(mode=0o700, exist_ok=True)
+
+        @contextmanager
+        def _locked(self, **_kwargs):
+            yield
+
+        def _load_or_create_key_locked(self, *, allow_create):
+            assert allow_create is False
+            return object()
+
+        def _load_or_create_ledger_locked(self, _key, *, allow_create, allow_legacy):
+            assert allow_create is False
+            assert allow_legacy is True
+            return SimpleNamespace(
+                tombstones={
+                    "binding-retired": SimpleNamespace(channel_id="test", sealed_root="retired"),
+                },
+                transfer_lineage=(),
+            )
+
+        def _open_root(self, sealed_root, _key):
+            assert sealed_root == "retired"
+            return retired_root
+
+    materialized = _materialize_authenticated_channel_registrations(
+        channel="test",
+        registry=registry,
+        ledger=Ledger(),
+        owners=(owner,),
+        owners_authenticated=True,
+    )
+    assert set(materialized.registrations) == {"binding-live"}
+    assert set(materialized.removal_tombstones) == {"binding-retired"}
+    assert materialized.removal_tombstones["binding-retired"].path == str(retired_root)
+
+    retry = _materialize_authenticated_channel_registrations(
+        channel="test",
+        registry=registry,
+        ledger=Ledger(),
+        owners=(owner,),
+        owners_authenticated=True,
+    )
+    assert retry == materialized
+
+
+def _completed_authenticated_registration_fixture(tmp_path):
+    layout = InstanceStateLayout.for_channel(tmp_path / "instance-state", "test")
+    runtime = InstanceRegistryRuntime.for_paths(layout, tmp_path / "host-global")
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    original = runtime.bootstrap_env_binding(vault_root=vault, watcher_vault_path=vault)
+    registration = replace(
+        original,
+        vault_id=original.vault_id or "vault-retained",
+        local_instance_id=original.local_instance_id or "local-retained",
+        vault_name="Retained vault",
+        last_opened_at="2026-10-18T08:58:55Z",
+        extensions={
+            "status": "initialized",
+            "contentEpoch": 1,
+            "provenance": "authenticated_legacy_owner_inventory",
+        },
+    )
+    runtime.registry.update_registration(
+        registration, _capability=STORAGE_MUTATION_CAPABILITY,
+    )
+    runtime.ledger.bootstrap_legacy_owners(
+        [], inventory_complete=True, writers_drained=True,
+        _capability=STORAGE_MUTATION_CAPABILITY,
+    )
+    return runtime, vault, registration
+
+
+def test_materializer_accepts_identity_completed_authenticated_registration(tmp_path) -> None:
+    """Normal finalization preserves identities completed after receipt recovery."""
+    runtime, vault, registration = _completed_authenticated_registration_fixture(tmp_path)
+    missing_legacy = tmp_path / "missing-legacy.md"
+    proof, receipt = _canonical_test_quiescence_authority(
+        layout=runtime.layout,
+        host_global_root=runtime.ledger.root,
+        legacy_path=missing_legacy,
+        owners=[{
+            "channel_id": "test",
+            "vault_binding_id": registration.vault_binding_id,
+            "root": str(vault),
+        }],
+    )
+    before = {
+        path: path.read_bytes()
+        for path in (
+            runtime.registry.path, runtime.registry.snapshot_path,
+            runtime.registry.snapshot_checksum_path, runtime.registry.rollback_export_path,
+        )
+    }
+    # Finalization consumes host-proven identity without a content-root mount.
+    vault.rename(tmp_path / "vault-unmounted")
+    result = _finish_instance_state_deployment(
+        channel="test",
+        instance_state_root=runtime.layout.root.parent,
+        host_global_root=runtime.ledger.root,
+        legacy_path=missing_legacy,
+        inventory_path=receipt,
+        backup_root=tmp_path / "backup",
+        restore_root=None,
+        quiescence_proof=proof,
+    )
+    assert result["restart_fence_cleared"] is True
+    assert runtime.registry.load().registrations[registration.vault_binding_id] == registration
+    assert {path: path.read_bytes() for path in before} == before
+    assert (tmp_path / "backup/vault-registry.md").read_bytes() == before[runtime.registry.path]
+    assert not _deployment_lease_path(runtime.ledger.root).exists()
+    assert not (runtime.ledger.root / "deployment-quiescence-proof.json").exists()
+
+
+@pytest.mark.parametrize("drift", [
+    "path", "ref", "status", "content_epoch", "extra_extension", "vault_id_only", "local_id_only",
+    "reconstruction_completion",
+])
+def test_materializer_rejects_divergent_authenticated_registration(tmp_path, drift) -> None:
+    """Metadata completion cannot conceal authority drift or a partial identity."""
+    runtime, vault, registration = _completed_authenticated_registration_fixture(tmp_path)
+    if drift == "path":
+        divergent = replace(registration, path=str(tmp_path / "foreign-vault"))
+    elif drift == "ref":
+        divergent = replace(registration, ref="path:/foreign-vault")
+    elif drift == "vault_id_only":
+        divergent = replace(registration, local_instance_id=None)
+    elif drift == "local_id_only":
+        divergent = replace(registration, vault_id=None)
+    elif drift == "reconstruction_completion":
+        divergent = registration
+    else:
+        key, value = {
+            "status": ("status", "provisional"),
+            "content_epoch": ("contentEpoch", 2),
+            "extra_extension": ("unproven", True),
+        }[drift]
+        divergent = replace(registration, extensions=registration.extensions | {key: value})
+    runtime.registry.commit_state(
+        registrations={registration.vault_binding_id: divergent},
+        _capability=STORAGE_MUTATION_CAPABILITY,
+    )
+    before = {
+        path.relative_to(tmp_path): path.read_bytes()
+        for path in tmp_path.rglob("*") if path.is_file()
+    }
+    with pytest.raises(InstanceStatePreflightError, match="registry entry does not match its binding"):
+        _materialize_authenticated_channel_registrations(
+            channel="test", registry=runtime.registry, ledger=runtime.ledger,
+            owners=(LegacyOwner("test", registration.vault_binding_id, vault),),
+            owners_authenticated=drift == "reconstruction_completion",
+        )
+    assert {
+        path.relative_to(tmp_path): path.read_bytes()
+        for path in tmp_path.rglob("*") if path.is_file()
+    } == before
+
+
+def test_recovery_rejects_complete_divergent_registration(tmp_path) -> None:
+    """A complete-looking generation must still match the owner receipt."""
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    layout = InstanceStateLayout.for_channel(tmp_path / "instance-state", "test")
+    layout.ensure()
+    registry = VaultRegistryStore(layout.registry_path)
+    registry.load()
+    expected_root = tmp_path / "expected-vault"
+    foreign_root = tmp_path / "foreign-vault"
+    expected_root.mkdir()
+    foreign_root.mkdir()
+    owner = LegacyOwner("test", "binding-live", expected_root)
+    registry.register(
+        VaultRegistration(
+            vault_binding_id="binding-live",
+            ref=f"path:{foreign_root}",
+            path=str(foreign_root),
+            extensions={
+                "status": "initialized",
+                "contentEpoch": 1,
+                "provenance": "authenticated_legacy_owner_inventory",
+            },
+        ),
+        _capability=STORAGE_MUTATION_CAPABILITY,
+    )
+    before = registry.load()
+
+    class Ledger:
+        def __init__(self) -> None:
+            self.root = tmp_path / "host-global"
+            self.root.mkdir(mode=0o700)
+
+        @contextmanager
+        def _locked(self, **_kwargs):
+            yield
+
+        def _load_or_create_key_locked(self, *, allow_create):
+            assert allow_create is False
+            return object()
+
+        def _load_or_create_ledger_locked(self, _key, *, allow_create, allow_legacy):
+            assert allow_create is False
+            assert allow_legacy is True
+            return SimpleNamespace(tombstones={}, transfer_lineage=())
+
+    with pytest.raises(
+        InstanceStatePreflightError,
+        match="registry entry does not match its binding",
+    ):
+        _materialize_authenticated_channel_registrations(
+            channel="test",
+            registry=registry,
+            ledger=Ledger(),
+            owners=(owner,),
+            owners_authenticated=True,
+        )
+
+    assert registry.load() == before
+
+
+def test_recovery_authenticates_explicit_owner_before_partial_registry_write(
+    tmp_path,
+) -> None:
+    """A divergent explicit binding refuses before materializing a registry."""
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    layout = InstanceStateLayout.for_channel(tmp_path / "instance-state", "test")
+    layout.ensure()
+    registry = VaultRegistryStore(layout.registry_path)
+    before = registry.load()
+    owner_root = tmp_path / "unproven-vault"
+    owner_root.mkdir()
+    owner = LegacyOwner("test", "binding-live", owner_root)
+
+    class Ledger:
+        def __init__(self) -> None:
+            self.root = tmp_path / "host-global"
+            self.root.mkdir(mode=0o700)
+
+        @contextmanager
+        def _locked(self, **_kwargs):
+            yield
+
+        def _load_or_create_key_locked(self, *, allow_create):
+            assert allow_create is False
+            return object()
+
+        def _load_or_create_ledger_locked(self, _key, *, allow_create, allow_legacy):
+            assert allow_create is False
+            assert allow_legacy is True
+            return SimpleNamespace(tombstones={}, transfer_lineage=())
+
+        def resolve_live_owner_bindings(self, *_args, **_kwargs):
+            raise LedgerError("owner root is not leased")
+
+        def recover_or_require_active_from_host_receipt(self, *_args, **_kwargs):
+            raise LedgerError("receipt does not match the bound root")
+
+    with pytest.raises(
+        InstanceStatePreflightError,
+        match="does not match an active ownership lease",
+    ):
+        _materialize_authenticated_channel_registrations(
+            channel="test",
+            registry=registry,
+            ledger=Ledger(),
+            owners=(owner,),
+        )
+
+    assert registry.load() == before
+
+
+def test_recovery_preserves_established_transfer_lineage(tmp_path) -> None:
+    """A missing TEST registry retains completed host-ledger transfer lineage."""
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    layout = InstanceStateLayout.for_channel(tmp_path / "instance-state", "test")
+    layout.ensure()
+    registry = VaultRegistryStore(layout.registry_path)
+    registry.load()
+    live_root = tmp_path / "transferred-vault"
+    live_root.mkdir()
+    owner = LegacyOwner("test", "binding-destination", live_root)
+
+    class Ledger:
+        def __init__(self) -> None:
+            self.root = tmp_path / "host-global"
+            self.root.mkdir(mode=0o700)
+
+        @contextmanager
+        def _locked(self, **_kwargs):
+            yield
+
+        def _load_or_create_key_locked(self, *, allow_create):
+            assert allow_create is False
+            return object()
+
+        def _load_or_create_ledger_locked(self, _key, *, allow_create, allow_legacy):
+            assert allow_create is False
+            assert allow_legacy is True
+            return SimpleNamespace(
+                tombstones={},
+                transfer_lineage=(SimpleNamespace(
+                    transfer_id="transfer-1",
+                    source_channel_id="dev",
+                    source_binding_id="binding-source",
+                    destination_channel_id="test",
+                    destination_binding_id="binding-destination",
+                ),),
+            )
+
+    materialized = _materialize_authenticated_channel_registrations(
+        channel="test",
+        registry=registry,
+        ledger=Ledger(),
+        owners=(owner,),
+        owners_authenticated=True,
+    )
+    assert len(materialized.transfer_lineage) == 1
+    lineage = materialized.transfer_lineage[0]
+    assert lineage.ownership_transfer_id == "transfer-1"
+    assert lineage.source_channel_id == "dev"
+    assert lineage.destination_channel_id == "test"
+    assert lineage.destination_binding_id == "binding-destination"
+
+
+def test_missing_established_registry_remains_fail_closed_after_recovery_support(tmp_path) -> None:
+    """The new TEST producer does not weaken ordinary consumer preflight."""
+    layout = InstanceStateLayout.for_channel(tmp_path / "instance-state", "test")
+    layout.ensure()
+    store = VaultRegistryStore(layout.registry_path)
+    store.load()
+    layout.registry_path.unlink()
+    store.snapshot_path.unlink()
+    store.snapshot_checksum_path.unlink()
+
+    with pytest.raises(InstanceStatePreflightError, match="producer has not initialized"):
+        preflight_instance_state(
+            layout,
+            consumer_paths={
+                "api": layout.registry_path,
+                "worker": layout.registry_path,
+                "watcher": layout.registry_path,
+                "heimdal-capture-watch": layout.registry_path,
+            },
+        )
+
+
+def test_missing_instance_state_recovery_rebuilds_dormant_registry_from_ledger(
+    tmp_path, monkeypatch,
+) -> None:
+    """The explicit TEST producer reconstructs only an existing dormant binding."""
+    import app.instance.legacy_owner_recovery as recovery_module
+
+    def refuse_native_observation(*_args, **_kwargs):
+        raise AssertionError("Compose producer attempted native controller observation")
+
+    monkeypatch.setattr(
+        recovery_module, "require_test_controller", refuse_native_observation,
+    )
+
+    state_mount = tmp_path / "instance-state"
+    host_global_root = tmp_path / "host-global"
+    host_ownership_source = tmp_path / "host-ownership-source"
+    layout = InstanceStateLayout.for_channel(state_mount, "test")
+    runtime = InstanceRegistryRuntime.for_paths(layout, host_global_root)
+    vault_root = tmp_path / "vault"
+    vault_root.mkdir()
+    registration = runtime.bootstrap_env_binding(
+        vault_root=vault_root,
+        watcher_vault_path=vault_root,
+    )
+    legacy_path = tmp_path / "missing-legacy.md"
+    proof, owner_receipt = _canonical_test_quiescence_authority(
+        layout=layout,
+        host_global_root=host_global_root,
+        legacy_path=legacy_path,
+        owners=[
+            {
+                "channel_id": "test",
+                "vault_binding_id": registration.vault_binding_id,
+                "root": str(vault_root.resolve()),
+            }
+        ],
+    )
+    # The mounted instance-state producer deliberately has no content-root
+    # mount. It must consume the proof-bound host identity instead of stat'ing
+    # the native path in its container namespace.
+    shutil.rmtree(vault_root)
+    # Simulate the source-recovery reset's lost volume while preserving the
+    # host-global ownership authority and its stopped-window proof.
+    shutil.rmtree(layout.root)
+    state_mount.chmod(0o700)
+    recovery_receipt = host_global_root / (
+        "test-instance-state-recovery-" + "11111111-1111-4111-8111-111111111111" + ".json"
+    )
+    candidate_revision = "a" * 40
+    candidate_digest = "sha256:" + "a" * 64
+    source_operation_id = "22222222-2222-4222-8222-222222222222"
+    ledger_sha256 = hashlib.sha256(runtime.ledger.path.read_bytes()).hexdigest()
+    request_payload = {
+        "schema": "test-instance-state-recovery.v2",
+        "channel": "test",
+        "source_operation_id": source_operation_id,
+        "failed_successor_operation_id": "11111111-1111-4111-8111-111111111111",
+        "candidate_revision": candidate_revision,
+        "candidate_image_digest": candidate_digest,
+        "authority_cutover": {
+            "binding_id": registration.vault_binding_id,
+            "root": str(vault_root.resolve()),
+            "ownership_root": str(host_ownership_source.resolve()),
+        },
+        "disposition": "complete",
+        "owner_receipt_sha256": hashlib.sha256(owner_receipt.read_bytes()).hexdigest(),
+        "quiescence_proof_sha256": hashlib.sha256(
+            (host_global_root / "deployment-quiescence-proof.json").read_bytes()
+        ).hexdigest(),
+        "ledger_sha256": ledger_sha256,
+    }
+    recovery_receipt.write_text(
+        json.dumps(request_payload, sort_keys=True, separators=(",", ":")) + "\n",
+        encoding="utf-8",
+    )
+    recovery_receipt.chmod(0o600)
+
+    # Simulate a crash before the registry's main file was published: the
+    # canonical transaction journal contains a valid prepared empty generation
+    # but no registry artifacts are visible yet.  Recovery must roll this back
+    # first, then continue the authenticated dormant materialization.
+    import app.instance.vault_registry as vault_registry_module
+
+    layout.root.mkdir(mode=0o700)
+    recovered_store = VaultRegistryStore(layout.registry_path)
+    empty_snapshot = recovered_store._empty_snapshot()
+    empty_payload = vault_registry_module._render_markdown_settings(
+        recovered_store._frontmatter_from_snapshot(empty_snapshot),
+        "# Instance Vault Registry\nMechanical instance-local state; registration does not grant vault authority.\n",
+    ).encode("utf-8")
+    empty_generation = {
+        recovered_store.path: empty_payload,
+        recovered_store.snapshot_path: empty_payload,
+        recovered_store.snapshot_checksum_path: (
+            hashlib.sha256(empty_payload).hexdigest() + "\n"
+        ).encode("ascii"),
+        recovered_store.rollback_export_path: recovered_store._rollback_export_payload(
+            empty_snapshot
+        ),
+        recovered_store.scalar_rollback_session_path: None,
+    }
+    empty_previous = {path: None for path in empty_generation}
+    vault_registry_module._atomic_private_write(
+        recovered_store.transaction_path,
+        recovered_store._transaction_manifest("prepared", empty_previous, empty_generation),
+    )
+
+    result = recovery_module.reconstruct_missing_test_instance_state(
+        channel="test",
+        failed_operation_id=request_payload["failed_successor_operation_id"],
+        source_operation_id=request_payload["source_operation_id"],
+        candidate_revision=candidate_revision,
+        candidate_image_digest=candidate_digest,
+        authority_binding_id=registration.vault_binding_id,
+        authority_root=str(vault_root.resolve()),
+        authority_ownership_root=str(host_ownership_source.resolve()),
+        instance_state_root=state_mount,
+        host_global_root=host_global_root,
+        recovery_receipt_path=recovery_receipt,
+        owner_receipt_path=owner_receipt,
+        expected_owner_receipt_sha256=request_payload["owner_receipt_sha256"],
+        quiescence_proof_path=host_global_root / "deployment-quiescence-proof.json",
+        expected_quiescence_proof_sha256=request_payload["quiescence_proof_sha256"],
+        expected_ledger_sha256=request_payload["ledger_sha256"],
+        authority_ownership_mount_root=str(host_global_root.resolve()),
+    )
+
+    assert result["activation"] == "inactive_fenced"
+    restored = VaultRegistryStore(layout.registry_path).load()
+    assert restored.authority == "dormant"
+    assert restored.revision == 1
+    assert set(restored.registrations) == {registration.vault_binding_id}
+    assert preflight_instance_state(
+        layout,
+        consumer_paths={
+            "api": layout.registry_path,
+            "worker": layout.registry_path,
+            "watcher": layout.registry_path,
+            "heimdal-capture-watch": layout.registry_path,
+        },
+    ).registry_path == str(layout.registry_path.resolve())
+    # Simulate a crash after the registry transaction became durable but before
+    # the recovery result marker was observed.  The retry must use the store's
+    # canonical journal recovery path instead of read_existing(), which is
+    # intentionally fail-closed for this crash window.
+    recovered_store = VaultRegistryStore(layout.registry_path)
+    generation = {
+        path: path.read_bytes() if path.exists() else None
+        for path in recovered_store._transaction_artifacts().values()
+    }
+    vault_registry_module._atomic_private_write(
+        recovered_store.transaction_path,
+        recovered_store._transaction_manifest("committed", generation, generation),
+    )
+    assert recovery_module.reconstruct_missing_test_instance_state(
+        channel="test",
+        failed_operation_id=request_payload["failed_successor_operation_id"],
+        source_operation_id=request_payload["source_operation_id"],
+        candidate_revision=candidate_revision,
+        candidate_image_digest=candidate_digest,
+        authority_binding_id=registration.vault_binding_id,
+        authority_root=str(vault_root.resolve()),
+        authority_ownership_root=str(host_ownership_source.resolve()),
+        instance_state_root=state_mount,
+        host_global_root=host_global_root,
+        recovery_receipt_path=recovery_receipt,
+        owner_receipt_path=owner_receipt,
+        expected_owner_receipt_sha256=request_payload["owner_receipt_sha256"],
+        quiescence_proof_path=host_global_root / "deployment-quiescence-proof.json",
+        expected_quiescence_proof_sha256=request_payload["quiescence_proof_sha256"],
+        expected_ledger_sha256=request_payload["ledger_sha256"],
+        authority_ownership_mount_root=str(host_global_root.resolve()),
+    ) == result
+
+    # Both marker-present and marker-lost retries must revalidate the durable
+    # generation before any write. Matching IDs and provenance cannot make a
+    # foreign path/ref acceptable.
+    result_marker = host_global_root / (
+        "test-instance-state-recovery-result-"
+        + request_payload["failed_successor_operation_id"]
+        + ".json"
+    )
+    foreign_root = tmp_path / "foreign-vault"
+    foreign_root.mkdir()
+    current = recovered_store.load()
+    binding_id = registration.vault_binding_id
+    divergent = replace(
+        current.registrations[binding_id],
+        ref=f"path:{foreign_root}",
+        path=str(foreign_root),
+    )
+    recovered_store.commit_state(
+        registrations=dict(current.registrations) | {binding_id: divergent},
+        expected_revision=current.revision,
+        _capability=STORAGE_MUTATION_CAPABILITY,
+    )
+
+    def retry_divergent_generation() -> dict[str, object]:
+        return recovery_module.reconstruct_missing_test_instance_state(
+            channel="test",
+            failed_operation_id=request_payload["failed_successor_operation_id"],
+            source_operation_id=request_payload["source_operation_id"],
+            candidate_revision=candidate_revision,
+            candidate_image_digest=candidate_digest,
+            authority_binding_id=registration.vault_binding_id,
+            authority_root=str(vault_root.resolve()),
+            authority_ownership_root=str(host_ownership_source.resolve()),
+            instance_state_root=state_mount,
+            host_global_root=host_global_root,
+            recovery_receipt_path=recovery_receipt,
+            owner_receipt_path=owner_receipt,
+            expected_owner_receipt_sha256=request_payload["owner_receipt_sha256"],
+            quiescence_proof_path=host_global_root
+            / "deployment-quiescence-proof.json",
+            expected_quiescence_proof_sha256=request_payload[
+                "quiescence_proof_sha256"
+            ],
+            expected_ledger_sha256=request_payload["ledger_sha256"],
+            authority_ownership_mount_root=str(host_global_root.resolve()),
+        )
+
+    protected_before = {
+        path: path.read_bytes()
+        for path in (
+            recovered_store.path,
+            recovered_store.snapshot_path,
+            recovered_store.snapshot_checksum_path,
+            recovered_store.rollback_export_path,
+        )
+    }
+    with pytest.raises(
+        InstanceStatePreflightError,
+        match="TEST dormant ownership preparation refused",
+    ):
+        retry_divergent_generation()
+    assert {
+        path: path.read_bytes() for path in protected_before
+    } == protected_before
+    assert result_marker.exists()
+
+    result_marker.unlink()
+    with pytest.raises(
+        InstanceStatePreflightError,
+        match="TEST dormant ownership preparation refused",
+    ):
+        retry_divergent_generation()
+    assert not result_marker.exists()
+
+
+def test_missing_instance_state_recovery_requires_complete_unchanged_test_ledger(
+    tmp_path,
+) -> None:
+    """Owner evidence must cover the exact active TEST ledger on every pass."""
+    from app.instance.legacy_owner_recovery import (
+        validate_missing_test_instance_state_recovery_authority,
+    )
+
+    state_mount = tmp_path / "instance-state"
+    host_global_root = tmp_path / "host-global"
+    layout = InstanceStateLayout.for_channel(state_mount, "test")
+    runtime = InstanceRegistryRuntime.for_paths(layout, host_global_root)
+    vault_root = tmp_path / "vault"
+    vault_root.mkdir()
+    registration = runtime.bootstrap_env_binding(
+        vault_root=vault_root, watcher_vault_path=vault_root,
+    )
+    _, owner_receipt = _canonical_test_quiescence_authority(
+        layout=layout,
+        host_global_root=host_global_root,
+        legacy_path=tmp_path / "missing-legacy.md",
+        owners=[{
+            "channel_id": "test",
+            "vault_binding_id": registration.vault_binding_id,
+            "root": str(vault_root.resolve()),
+        }],
+    )
+    proof_path = host_global_root / "deployment-quiescence-proof.json"
+    values = {
+        "host_global_root": host_global_root,
+        "authority_binding_id": registration.vault_binding_id,
+        "authority_root": str(vault_root.resolve()),
+        "owner_receipt_path": owner_receipt,
+        "expected_owner_receipt_sha256": hashlib.sha256(
+            owner_receipt.read_bytes()
+        ).hexdigest(),
+        "quiescence_proof_path": proof_path,
+        "expected_quiescence_proof_sha256": hashlib.sha256(
+            proof_path.read_bytes()
+        ).hexdigest(),
+    }
+    ledger_sha256 = validate_missing_test_instance_state_recovery_authority(
+        **values
+    )
+
+    extra_root = tmp_path / "unrepresented-vault"
+    extra_root.mkdir()
+    runtime.ledger.reserve(
+        channel_id="test", vault_binding_id="unrepresented-binding",
+        root=extra_root, _capability=STORAGE_MUTATION_CAPABILITY,
+    )
+    runtime.ledger.activate(
+        "unrepresented-binding", _capability=STORAGE_MUTATION_CAPABILITY,
+    )
+
+    with pytest.raises(
+        InstanceStatePreflightError,
+        match="TEST dormant ownership preparation refused",
+    ):
+        validate_missing_test_instance_state_recovery_authority(
+            **values, expected_ledger_sha256=ledger_sha256,
+        )
+
+
+def test_missing_instance_state_recovery_preflight_never_recovers_key_rotation(
+    tmp_path,
+) -> None:
+    """The advertised read-only proof refuses pending rotation byte-for-byte."""
+    from app.instance.legacy_owner_recovery import (
+        validate_missing_test_instance_state_recovery_authority,
+    )
+
+    state_mount = tmp_path / "instance-state"
+    host_global_root = tmp_path / "host-global"
+    layout = InstanceStateLayout.for_channel(state_mount, "test")
+    runtime = InstanceRegistryRuntime.for_paths(layout, host_global_root)
+    vault_root = tmp_path / "vault"
+    vault_root.mkdir()
+    registration = runtime.bootstrap_env_binding(
+        vault_root=vault_root, watcher_vault_path=vault_root,
+    )
+    _, owner_receipt = _canonical_test_quiescence_authority(
+        layout=layout,
+        host_global_root=host_global_root,
+        legacy_path=tmp_path / "missing-legacy.md",
+        owners=[{
+            "channel_id": "test",
+            "vault_binding_id": registration.vault_binding_id,
+            "root": str(vault_root.resolve()),
+        }],
+    )
+    proof_path = host_global_root / "deployment-quiescence-proof.json"
+    values = {
+        "host_global_root": host_global_root,
+        "authority_binding_id": registration.vault_binding_id,
+        "authority_root": str(vault_root.resolve()),
+        "owner_receipt_path": owner_receipt,
+        "expected_owner_receipt_sha256": hashlib.sha256(
+            owner_receipt.read_bytes()
+        ).hexdigest(),
+        "quiescence_proof_path": proof_path,
+        "expected_quiescence_proof_sha256": hashlib.sha256(
+            proof_path.read_bytes()
+        ).hexdigest(),
+    }
+    validate_missing_test_instance_state_recovery_authority(**values)
+    with pytest.raises(RuntimeError, match="injected crash after key_commit"):
+        runtime.ledger.rotate_key(
+            precondition=lambda _snapshot, _roots: None,
+            crash_after="key_commit",
+            _capability=STORAGE_MUTATION_CAPABILITY,
+        )
+    before = {
+        "key": runtime.ledger.key_path.read_bytes(),
+        "ledger": runtime.ledger.path.read_bytes(),
+        "rotation": runtime.ledger.rotation_path.read_bytes(),
+    }
+
+    with pytest.raises(
+        InstanceStatePreflightError,
+        match="TEST dormant ownership preparation refused",
+    ):
+        validate_missing_test_instance_state_recovery_authority(
+            **values,
+            expected_ledger_sha256=hashlib.sha256(before["ledger"]).hexdigest(),
+        )
+
+    assert runtime.ledger.key_path.read_bytes() == before["key"]
+    assert runtime.ledger.path.read_bytes() == before["ledger"]
+    assert runtime.ledger.rotation_path.read_bytes() == before["rotation"]
+
+
+def test_missing_instance_state_recovery_rejects_stale_controller_proof(
+    tmp_path, monkeypatch,
+) -> None:
+    """A stale native controller identity cannot authorize reconstruction."""
+    from app.instance.legacy_owner_recovery import (
+        validate_missing_test_instance_state_recovery_host_authority,
+    )
+
+    host_global_root = tmp_path / "host-global"
+    layout = InstanceStateLayout.for_channel(tmp_path / "instance-state", "test")
+    runtime = InstanceRegistryRuntime.for_paths(layout, host_global_root)
+    vault_root = tmp_path / "vault"
+    vault_root.mkdir()
+    registration = runtime.bootstrap_env_binding(
+        vault_root=vault_root, watcher_vault_path=vault_root,
+    )
+    proof, owner_receipt = _canonical_test_quiescence_authority(
+        layout=layout,
+        host_global_root=host_global_root,
+        legacy_path=tmp_path / "missing-legacy.md",
+        owners=[{
+            "channel_id": "test",
+            "vault_binding_id": registration.vault_binding_id,
+            "root": str(vault_root.resolve()),
+        }],
+    )
+    proof_path = host_global_root / "deployment-quiescence-proof.json"
+    values = {
+        "host_global_root": host_global_root,
+        "authority_binding_id": registration.vault_binding_id,
+        "authority_root": str(vault_root.resolve()),
+        "owner_receipt_path": owner_receipt,
+        "expected_owner_receipt_sha256": hashlib.sha256(
+            owner_receipt.read_bytes()
+        ).hexdigest(),
+        "quiescence_proof_path": proof_path,
+        "expected_quiescence_proof_sha256": hashlib.sha256(
+            proof_path.read_bytes()
+        ).hexdigest(),
+    }
+    monkeypatch.setattr(
+        writer_inventory,
+        "controller_token",
+        lambda _pid: "linux:" + "0" * 64,
+    )
+    monkeypatch.setattr(
+        writer_inventory,
+        "controller_namespace_digest",
+        lambda _pid, _roots=(): "0" * 64,
+    )
+    validate_missing_test_instance_state_recovery_host_authority(**values)
+    hidden_root = tmp_path / "vault-outside-host-view"
+    vault_root.rename(hidden_root)
+    with pytest.raises(
+        InstanceStatePreflightError,
+        match="TEST dormant ownership preparation refused",
+    ):
+        validate_missing_test_instance_state_recovery_host_authority(**values)
+    hidden_root.rename(vault_root)
+    before = {
+        path.relative_to(host_global_root): path.read_bytes()
+        for path in host_global_root.rglob("*") if path.is_file()
+    }
+    monkeypatch.setattr(
+        writer_inventory,
+        "controller_token",
+        lambda _pid: "darwin:" + "f" * 64,
+    )
+    with pytest.raises(
+        InstanceStatePreflightError,
+        match="TEST dormant ownership preparation refused",
+    ):
+        validate_missing_test_instance_state_recovery_host_authority(
+            **values,
+        )
+    after = {
+        path.relative_to(host_global_root): path.read_bytes()
+        for path in host_global_root.rglob("*") if path.is_file()
+    }
+    assert after == before
 
 
 def test_runtime_preflight_rejects_foreign_channel_host_global_lease_without_mutation(
@@ -3527,6 +5385,8 @@ def test_host_global_bind_source_resolves_identically_across_checkouts_and_chann
         # still derive the path from the subprocess' HOME when no explicit
         # value is supplied, so do not let the parent test runner pre-seed it.
         env.pop("INSTANCE_OWNERSHIP_HOST_STATE_DIR", None)
+        env.pop("LOCAL_UID", None)
+        env.pop("LOCAL_GID", None)
         result = subprocess.run(
             [
                 "/bin/bash",
@@ -3609,6 +5469,211 @@ def test_host_global_bind_source_resolves_identically_across_checkouts_and_chann
                 "bind": {"create_host_path": False},
             }
         ]
+
+
+def test_root_host_state_prepare_preserves_runtime_owner_and_private_mode(
+    tmp_path,
+) -> None:
+    """A root BWS caller may prepare host state owned by the container runtime."""
+
+    runtime_uid = os.getuid()
+    runtime_gid = os.getgid()
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    fake_id = fake_bin / "id"
+    fake_id.write_text(
+        "#!/bin/sh\n"
+        'case "$1" in\n'
+        "  -u) printf '0\\n' ;;\n"
+        f"  -g) printf '{runtime_gid}\\n' ;;\n"
+        "  *) exit 2 ;;\n"
+        "esac\n",
+        encoding="utf-8",
+    )
+    fake_id.chmod(0o755)
+    ownership = tmp_path / "runtime-owned-state"
+    resolver = REPO_ROOT / "scripts/lib/instance_ownership_host_state.sh"
+    result = subprocess.run(
+        [
+            "/bin/bash",
+            "-c",
+            f"source '{resolver}'; prepare_instance_ownership_host_state_dir",
+        ],
+        env={
+            **os.environ,
+            "PATH": f"{fake_bin}:{os.environ['PATH']}",
+            "INSTANCE_OWNERSHIP_HOST_STATE_DIR": str(ownership),
+            "LOCAL_UID": str(runtime_uid),
+            "LOCAL_GID": str(runtime_gid),
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stderr
+    metadata = ownership.stat()
+    assert metadata.st_uid == runtime_uid
+    assert metadata.st_gid == runtime_gid
+    assert metadata.st_mode & 0o777 == 0o700
+
+
+def test_host_state_prepare_rejects_mismatched_runtime_owner_before_chmod(
+    tmp_path,
+    request: pytest.FixtureRequest,
+) -> None:
+    test_root = runtime_reachable_test_root(tmp_path, request)
+    ownership = test_root / "runtime-owned-state"
+    ownership.mkdir(mode=0o711)
+    ownership.chmod(0o711)
+    before = ownership.stat()
+    resolver = REPO_ROOT / "scripts/lib/instance_ownership_host_state.sh"
+    result = subprocess.run(
+        [
+            "/bin/bash",
+            "-c",
+            f"source '{resolver}'; prepare_instance_ownership_host_state_dir",
+        ],
+        env={
+            **os.environ,
+            "INSTANCE_OWNERSHIP_HOST_STATE_DIR": str(ownership),
+            "LOCAL_UID": str(os.getuid() + 1),
+            "LOCAL_GID": str(os.getgid() + 1),
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    after = ownership.stat()
+    if os.geteuid() == 0:
+        assert result.returncode != 0
+        assert "unexpected owner" in result.stderr
+    else:
+        assert result.returncode == 64
+        assert "non-root host-state access must use the caller's runtime identity" in result.stderr
+    assert after.st_uid == before.st_uid
+    assert after.st_gid == before.st_gid
+    assert after.st_mode & 0o777 == 0o711
+
+
+@pytest.mark.parametrize(
+    ("runtime_uid", "runtime_gid"),
+    (("4294967295", "1001"), ("1000", "4294967296")),
+)
+def test_host_state_prepare_rejects_out_of_range_identity_before_creation(
+    tmp_path,
+    runtime_uid: str,
+    runtime_gid: str,
+) -> None:
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    fake_id = fake_bin / "id"
+    fake_id.write_text(
+        "#!/bin/sh\n"
+        'case "$1" in -u|-g) printf "0\\n" ;; *) exit 2 ;; esac\n',
+        encoding="utf-8",
+    )
+    fake_id.chmod(0o755)
+    ownership = tmp_path / "missing" / "ownership"
+    resolver = REPO_ROOT / "scripts/lib/instance_ownership_host_state.sh"
+    result = subprocess.run(
+        [
+            "/bin/bash",
+            "-c",
+            f"source '{resolver}'; prepare_instance_ownership_host_state_dir",
+        ],
+        env={
+            **os.environ,
+            "PATH": f"{fake_bin}:{os.environ['PATH']}",
+            "INSTANCE_OWNERSHIP_HOST_STATE_DIR": str(ownership),
+            "LOCAL_UID": runtime_uid,
+            "LOCAL_GID": runtime_gid,
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode != 0
+    assert "runtime identity is out of range" in result.stderr
+    assert not ownership.parent.exists()
+
+
+@pytest.mark.skipif(os.geteuid() != 0, reason="requires root to establish runtime ownership")
+def test_root_host_state_prepare_creates_missing_directory_for_runtime_owner(
+    tmp_path,
+    request: pytest.FixtureRequest,
+) -> None:
+    runtime_uid = 65534
+    runtime_gid = 65534
+    test_root = runtime_reachable_test_root(tmp_path, request)
+    ownership = test_root / "new" / "ownership"
+    resolver = REPO_ROOT / "scripts/lib/instance_ownership_host_state.sh"
+    result = subprocess.run(
+        [
+            "/bin/bash",
+            "-c",
+            f"source '{resolver}'; prepare_instance_ownership_host_state_dir",
+        ],
+        env={
+            **os.environ,
+            "INSTANCE_OWNERSHIP_HOST_STATE_DIR": str(ownership),
+            "LOCAL_UID": str(runtime_uid),
+            "LOCAL_GID": str(runtime_gid),
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stderr
+    for path in (test_root / "new", ownership):
+        metadata = path.stat()
+        assert metadata.st_uid == runtime_uid
+        assert metadata.st_gid == runtime_gid
+        assert metadata.st_mode & 0o777 == 0o700
+
+
+@pytest.mark.skipif(os.geteuid() != 0, reason="requires root to establish foreign ownership")
+def test_root_host_state_prepare_rejects_foreign_directory_without_chmod(
+    tmp_path,
+    request: pytest.FixtureRequest,
+) -> None:
+    runtime_uid = 65534
+    runtime_gid = 65534
+    foreign_uid = runtime_uid + 1
+    foreign_gid = runtime_gid + 1
+    test_root = runtime_reachable_test_root(tmp_path, request)
+    ownership = test_root / "foreign-owned"
+    ownership.mkdir(mode=0o711)
+    os.chown(ownership, foreign_uid, foreign_gid)
+    ownership.chmod(0o711)
+    before = ownership.stat()
+    resolver = REPO_ROOT / "scripts/lib/instance_ownership_host_state.sh"
+    result = subprocess.run(
+        [
+            "/bin/bash",
+            "-c",
+            f"source '{resolver}'; prepare_instance_ownership_host_state_dir",
+        ],
+        env={
+            **os.environ,
+            "INSTANCE_OWNERSHIP_HOST_STATE_DIR": str(ownership),
+            "LOCAL_UID": str(runtime_uid),
+            "LOCAL_GID": str(runtime_gid),
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    after = ownership.stat()
+    assert result.returncode != 0
+    assert "unexpected owner" in result.stderr
+    assert after.st_uid == before.st_uid == foreign_uid
+    assert after.st_gid == before.st_gid == foreign_gid
+    assert after.st_mode & 0o777 == before.st_mode & 0o777 == 0o711
 
 
 def test_runtime_preflight_rejects_missing_mounts_before_mutation(tmp_path) -> None:
@@ -4454,15 +6519,166 @@ def test_prod_volume_loss_restore_verifies_key_identity_before_api_or_worker_sta
     } == before
     deploy = (REPO_ROOT / "scripts/deploy_channel.sh").read_text(encoding="utf-8")
     start = (REPO_ROOT / "scripts/start_full_system.sh").read_text(encoding="utf-8")
+    assert deploy.index("preflight_instance_state_deployment_legacy_settings") < deploy.index(
+        'mkdir -p "$(dirname "${pin_file}")"'
+    )
     assert deploy.index("prepare_instance_state_deployment compose") < deploy.index(
         'run_postmutation_gate "service recreate/liveness gate failed"'
     )
+    selector = "${PKM_ENVIRONMENT:-${ENVIRONMENT:-${CHANNEL:-${PKM_CHANNEL:-dev}}}}"
+    assert start.index('source "scripts/lib/instance_state_deployment.sh"') < start.index(
+        "_pkm_resolved_channel="
+    )
+    preflight_marker = (
+        '\n    preflight_instance_state_deployment_legacy_settings \\\n'
+        '      "${_pkm_resolved_channel}" "${_pkm_deploy_pin_file}"'
+    )
+    preflight_position = start.index(preflight_marker)
+    assert preflight_position < start.index(
+        "\nrun_preflight\nensure_prod_instance_state_volume"
+    )
+    assert (
+        '  *)\n    preflight_instance_state_deployment_legacy_settings "${_pkm_resolved_channel}"'
+        in start
+    )
+    assert start.index('load_env_defaults_file "${_pkm_deploy_pin_file}"') > preflight_position
+    assert preflight_position < start.index("\nunset _pkm_deploy_pin_file")
+    for mutation_marker in (
+        'mkdir -p "$ROOT/tmp"',
+        "prepare_instance_ownership_host_state_dir",
+        "scripts/start_builderops_services.sh",
+        'flight_recorder_log_path="$ROOT/tmp/',
+        "runtime_env_path=",
+    ):
+        assert preflight_position < start.index(mutation_marker)
+    assert f'_pkm_resolved_channel="{selector}"' in start
+    assert preflight_marker in start
+    assert 'prepare_instance_state_deployment run_docker_compose "${_pkm_resolved_channel}"' in start
+    database_precondition = start.index(
+        "start_database_before_instance_state_deployment()"
+    )
+    assert database_precondition < start.index(
+        "prepare_instance_state_deployment run_docker_compose"
+    )
+    assert "run_docker_compose up -d db" in start
+    assert "pg_isready" in start
+    for selector_name in ("ENVIRONMENT", "CHANNEL", "PKM_CHANNEL"):
+        assert f"${{{selector_name}:-" in selector
+    assert "unset _pkm_resolved_channel" not in start
     assert start.index("prepare_instance_state_deployment run_docker_compose") < start.index(
         'start_startup_watchdog "$STARTUP_TIMEOUT_SECONDS"'
     )
     assert expected_key["key_id"] != json.loads(
         (backup_root / "ownership-key.json").read_text(encoding="utf-8")
     )["key_id"]
+
+
+def test_start_full_system_starts_database_before_instance_state_deployment(tmp_path) -> None:
+    start = (REPO_ROOT / "scripts/start_full_system.sh").read_text(encoding="utf-8")
+
+    database_precondition = start.index(
+        "start_database_before_instance_state_deployment()"
+    )
+    fence_call = start.index(
+        'prepare_instance_state_deployment run_docker_compose "${_pkm_resolved_channel}"'
+    )
+
+    assert database_precondition < fence_call
+    assert "check_compose_port_conflicts db" in start
+    assert "run_docker_compose up -d db" in start
+    assert "pg_isready" in start
+
+    caller_start = start.index(
+        "\nif start_database_before_instance_state_deployment; then"
+    )
+    caller_end = start.index("\nstart_startup_watchdog", caller_start)
+    caller_body = start[caller_start:caller_end]
+    trace_path = tmp_path / "trace.log"
+    harness = f"""
+set -eu
+TRACE={trace_path!s}
+_pkm_resolved_channel=test
+STARTUP_TIMEOUT_SECONDS=1
+run_preflight() {{ :; }}
+ensure_prod_instance_state_volume() {{ :; }}
+start_database_before_instance_state_deployment() {{ printf 'database-precondition\\n' >> "$TRACE"; }}
+prepare_instance_state_deployment() {{ printf 'mvr05-fence\\n' >> "$TRACE"; }}
+start_startup_watchdog() {{ :; }}
+{caller_body}
+"""
+    result = subprocess.run(
+        ["bash", "-c", harness],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert trace_path.read_text(encoding="utf-8").splitlines() == [
+        "database-precondition",
+        "mvr05-fence",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected_reason"),
+    (
+        ("ready", None),
+        ("start-failure", "instance_state_database_start_failed"),
+        ("not-ready", "instance_state_database_not_ready"),
+    ),
+)
+def test_start_full_system_database_precondition_executes_and_fails_closed(
+    tmp_path, mode: str, expected_reason: str | None
+) -> None:
+    """Exercise the extracted precondition seam, including failure propagation."""
+
+    start = (REPO_ROOT / "scripts/start_full_system.sh").read_text(encoding="utf-8")
+    function_start = start.index("start_database_before_instance_state_deployment() {")
+    function_end = start.index("\n}\n\nrun_preflight", function_start) + 2
+    function_body = start[function_start:function_end]
+    trace_path = tmp_path / "trace.log"
+    harness = f"""
+set -u
+TRACE={trace_path!s}
+MODE={mode!s}
+POSTGRES_USER=app
+POSTGRES_DB=app_test
+POSTGRES_HEALTHCHECK_HOST=localhost
+write_startup_status() {{ printf 'status %s %s\\n' "$1" "$2" >> "$TRACE"; }}
+check_compose_port_conflicts() {{ printf 'conflicts %s\\n' "$*" >> "$TRACE"; }}
+run_docker_compose() {{
+  printf 'compose %s\\n' "$*" >> "$TRACE"
+  case "$MODE:$*" in
+    "start-failure:up -d db") return 1 ;;
+    "not-ready:exec -T db"*) return 1 ;;
+  esac
+  return 0
+}}
+sleep() {{ :; }}
+{function_body}
+start_database_before_instance_state_deployment
+"""
+    result = subprocess.run(
+        ["bash", "-c", harness],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    trace = trace_path.read_text(encoding="utf-8")
+
+    if expected_reason is None:
+        assert result.returncode == 0, result.stderr
+        assert trace.index("conflicts db") < trace.index("compose up -d db")
+        assert "compose exec -T db" in trace
+        assert "status" not in trace
+    else:
+        assert result.returncode != 0
+        assert f"status 0 {expected_reason}" in trace
+        if mode == "start-failure":
+            assert "compose exec -T db" not in trace
+        else:
+            assert "compose up -d db" in trace
+            assert "compose exec -T db" in trace
 
 
 def test_prod_instance_state_and_ledger_survive_volume_loss_with_verified_restore(tmp_path) -> None:
@@ -5012,6 +7228,406 @@ def test_staged_backup_preserves_adopted_active_lease_across_mount_namespace(
     assert dev_registration.vault_binding_id in prod.ledger.load().leases
 
 
+def test_legacy_owner_inventory_resolves_foreign_binding_ids_before_collision_check(
+    tmp_path,
+) -> None:
+    """#5250 AC1: the bound host receipt resolves foreign blank IDs first."""
+
+    host_global_root = tmp_path / "host-global"
+    prod = InstanceRegistryRuntime.for_paths(
+        InstanceStateLayout.for_channel(tmp_path / "prod-state", "prod"),
+        host_global_root,
+    )
+    dev = InstanceRegistryRuntime.for_paths(
+        InstanceStateLayout.for_channel(tmp_path / "dev-state", "dev"),
+        host_global_root,
+    )
+    test = InstanceRegistryRuntime.for_paths(
+        InstanceStateLayout.for_channel(tmp_path / "test-state", "test"),
+        host_global_root,
+    )
+    prod_root = tmp_path / "prod-vault"
+    dev_root = tmp_path / "dev-vault"
+    test_root = tmp_path / "test-vault"
+    for root in (prod_root, dev_root, test_root):
+        root.mkdir()
+    prod_registration = prod.bootstrap_env_binding(
+        vault_root=prod_root, watcher_vault_path=prod_root
+    )
+    dev_registration = dev.bootstrap_env_binding(
+        vault_root=dev_root, watcher_vault_path=dev_root
+    )
+    test_registration = test.bootstrap_env_binding(
+        vault_root=test_root, watcher_vault_path=test_root
+    )
+    prod.ledger.bootstrap_legacy_owners(
+        [],
+        inventory_complete=True,
+        writers_drained=True,
+        _capability=STORAGE_MUTATION_CAPABILITY,
+    )
+
+    proof, owner_receipt = _canonical_test_quiescence_authority(
+        layout=prod.layout,
+        host_global_root=host_global_root,
+        legacy_path=tmp_path / "missing-legacy.md",
+        owners=[
+            {"channel_id": "dev", "root": str(dev_root)},
+            {"channel_id": "test", "root": str(test_root)},
+            {
+                "channel_id": "prod",
+                "vault_binding_id": prod_registration.vault_binding_id,
+                "root": str(prod_root),
+            },
+        ],
+    )
+
+    result = _finish_instance_state_deployment(
+        channel="prod",
+        instance_state_root=prod.layout.root.parent,
+        host_global_root=host_global_root,
+        legacy_path=tmp_path / "missing-legacy.md",
+        inventory_path=owner_receipt,
+        backup_root=tmp_path / "backup",
+        restore_root=None,
+        quiescence_proof=proof,
+    )
+
+    assert result["restart_fence_cleared"] is True
+    assert {
+        dev_registration.vault_binding_id,
+        test_registration.vault_binding_id,
+        prod_registration.vault_binding_id,
+    } == set(prod.ledger.load().leases)
+
+
+def test_deployment_finish_rejects_foreign_blank_binding_without_active_lease(
+    tmp_path,
+) -> None:
+    """#5250 AC1: every foreign receipt owner must resolve or fail closed."""
+
+    host_global_root = tmp_path / "host-global"
+    prod = InstanceRegistryRuntime.for_paths(
+        InstanceStateLayout.for_channel(tmp_path / "prod-state", "prod"),
+        host_global_root,
+    )
+    dev = InstanceRegistryRuntime.for_paths(
+        InstanceStateLayout.for_channel(tmp_path / "dev-state", "dev"),
+        host_global_root,
+    )
+    prod_root = tmp_path / "prod-vault"
+    dev_root = tmp_path / "dev-vault"
+    prod_root.mkdir()
+    dev_root.mkdir()
+    prod_registration = prod.bootstrap_env_binding(
+        vault_root=prod_root, watcher_vault_path=prod_root
+    )
+    dev_registration = dev.bootstrap_env_binding(
+        vault_root=dev_root, watcher_vault_path=dev_root
+    )
+    prod.ledger.bootstrap_legacy_owners(
+        [],
+        inventory_complete=True,
+        writers_drained=True,
+        _capability=STORAGE_MUTATION_CAPABILITY,
+    )
+    ledger_payload = json.loads(prod.ledger.path.read_text(encoding="utf-8"))
+    del ledger_payload["leases"][dev_registration.vault_binding_id]
+    prod.ledger.path.write_text(json.dumps(ledger_payload), encoding="utf-8")
+    os.chmod(prod.ledger.path, 0o600)
+
+    proof, owner_receipt = _canonical_test_quiescence_authority(
+        layout=prod.layout,
+        host_global_root=host_global_root,
+        legacy_path=tmp_path / "missing-legacy.md",
+        owners=[
+            {"channel_id": "dev", "root": str(dev_root)},
+            {
+                "channel_id": "prod",
+                "vault_binding_id": prod_registration.vault_binding_id,
+                "root": str(prod_root),
+            },
+        ],
+    )
+
+    with pytest.raises(
+        InstanceStatePreflightError,
+        match="host-validated legacy-owner binding or lease recovery is invalid",
+    ):
+        _finish_instance_state_deployment(
+            channel="prod",
+            instance_state_root=prod.layout.root.parent,
+            host_global_root=host_global_root,
+            legacy_path=tmp_path / "missing-legacy.md",
+            inventory_path=owner_receipt,
+            backup_root=tmp_path / "backup",
+            restore_root=None,
+            quiescence_proof=proof,
+        )
+
+
+def test_deployment_finish_recovers_pending_legacy_owner_lease_before_consistency(
+    tmp_path,
+) -> None:
+    """#5250 AC2: a committed registration recovers its pending lease first."""
+
+    host_global_root = tmp_path / "host-global"
+    runtime = InstanceRegistryRuntime.for_paths(
+        InstanceStateLayout.for_channel(tmp_path / "prod-state", "prod"),
+        host_global_root,
+    )
+    vault_root = tmp_path / "prod-vault"
+    vault_root.mkdir()
+    registration = runtime.bootstrap_env_binding(
+        vault_root=vault_root, watcher_vault_path=vault_root
+    )
+    runtime.ledger.bootstrap_legacy_owners(
+        [],
+        inventory_complete=True,
+        writers_drained=True,
+        _capability=STORAGE_MUTATION_CAPABILITY,
+    )
+    ledger_payload = json.loads(runtime.ledger.path.read_text(encoding="utf-8"))
+    ledger_payload["leases"][registration.vault_binding_id]["state"] = "pending"
+    runtime.ledger.path.write_text(json.dumps(ledger_payload), encoding="utf-8")
+    os.chmod(runtime.ledger.path, 0o600)
+
+    proof, owner_receipt = _canonical_test_quiescence_authority(
+        layout=runtime.layout,
+        host_global_root=host_global_root,
+        legacy_path=tmp_path / "missing-legacy.md",
+        owners=[
+            {
+                "channel_id": "prod",
+                "vault_binding_id": registration.vault_binding_id,
+                "root": str(vault_root),
+            }
+        ],
+    )
+    vault_root.rename(tmp_path / "prod-vault-unmounted")
+
+    result = _finish_instance_state_deployment(
+        channel="prod",
+        instance_state_root=runtime.layout.root.parent,
+        host_global_root=host_global_root,
+        legacy_path=tmp_path / "missing-legacy.md",
+        inventory_path=owner_receipt,
+        backup_root=tmp_path / "backup",
+        restore_root=None,
+        quiescence_proof=proof,
+    )
+
+    assert result["restart_fence_cleared"] is True
+    assert runtime.ledger.load().leases[registration.vault_binding_id].state == "active"
+
+
+def test_deployment_finish_recovers_pending_owner_before_missing_registration(
+    tmp_path,
+) -> None:
+    """A pending receipt owner reaches consistency with its new registration."""
+
+    host_global_root = tmp_path / "host-global"
+    runtime = InstanceRegistryRuntime.for_paths(
+        InstanceStateLayout.for_channel(tmp_path / "prod-state", "prod"),
+        host_global_root,
+    )
+    vault_root = tmp_path / "prod-vault"
+    vault_root.mkdir()
+    registration = runtime.bootstrap_env_binding(
+        vault_root=vault_root, watcher_vault_path=vault_root
+    )
+    runtime.ledger.bootstrap_legacy_owners(
+        [],
+        inventory_complete=True,
+        writers_drained=True,
+        _capability=STORAGE_MUTATION_CAPABILITY,
+    )
+    ledger_payload = json.loads(runtime.ledger.path.read_text(encoding="utf-8"))
+    ledger_payload["leases"][registration.vault_binding_id]["state"] = "pending"
+    runtime.ledger.path.write_text(json.dumps(ledger_payload), encoding="utf-8")
+    os.chmod(runtime.ledger.path, 0o600)
+    for path in (
+        runtime.layout.registry_path,
+        runtime.registry.snapshot_path,
+        runtime.registry.snapshot_checksum_path,
+        runtime.registry.rollback_export_path,
+    ):
+        path.unlink(missing_ok=True)
+
+    proof, owner_receipt = _canonical_test_quiescence_authority(
+        layout=runtime.layout,
+        host_global_root=host_global_root,
+        legacy_path=tmp_path / "missing-legacy.md",
+        owners=[
+            {
+                "channel_id": "prod",
+                "vault_binding_id": registration.vault_binding_id,
+                "root": str(vault_root),
+            }
+        ],
+    )
+
+    result = _finish_instance_state_deployment(
+        channel="prod",
+        instance_state_root=runtime.layout.root.parent,
+        host_global_root=host_global_root,
+        legacy_path=tmp_path / "missing-legacy.md",
+        inventory_path=owner_receipt,
+        backup_root=tmp_path / "backup",
+        restore_root=None,
+        quiescence_proof=proof,
+    )
+
+    assert result["restart_fence_cleared"] is True
+    assert set(runtime.registry.load().registrations) == {
+        registration.vault_binding_id
+    }
+    assert runtime.ledger.load().leases[registration.vault_binding_id].state == "active"
+
+
+def test_deployment_finish_redacts_pending_recovery_filesystem_identity_errors(
+    tmp_path, monkeypatch
+) -> None:
+    """Mount-blind pending recovery must expose only the governed diagnostic."""
+
+    host_global_root = tmp_path / "host-global"
+    runtime = InstanceRegistryRuntime.for_paths(
+        InstanceStateLayout.for_channel(tmp_path / "prod-state", "prod"),
+        host_global_root,
+    )
+    vault_root = tmp_path / "prod-vault"
+    vault_root.mkdir()
+    registration = runtime.bootstrap_env_binding(
+        vault_root=vault_root, watcher_vault_path=vault_root
+    )
+    runtime.ledger.bootstrap_legacy_owners(
+        [],
+        inventory_complete=True,
+        writers_drained=True,
+        _capability=STORAGE_MUTATION_CAPABILITY,
+    )
+    ledger_payload = json.loads(runtime.ledger.path.read_text(encoding="utf-8"))
+    ledger_payload["leases"][registration.vault_binding_id]["state"] = "pending"
+    runtime.ledger.path.write_text(json.dumps(ledger_payload), encoding="utf-8")
+    os.chmod(runtime.ledger.path, 0o600)
+    proof, owner_receipt = _canonical_test_quiescence_authority(
+        layout=runtime.layout,
+        host_global_root=host_global_root,
+        legacy_path=tmp_path / "missing-legacy.md",
+        owners=[
+            {
+                "channel_id": "prod",
+                "vault_binding_id": registration.vault_binding_id,
+                "root": str(vault_root),
+            }
+        ],
+    )
+    raw_path = str(vault_root)
+
+    def raise_raw_path_error(*args, **kwargs):
+        del args, kwargs
+        raise FilesystemIdentityError(
+            f"cannot resolve filesystem identity for {raw_path}"
+        )
+
+    monkeypatch.setattr(
+        ownership_ledger_module.OwnershipLedger,
+        "recover_or_require_active_from_host_receipt",
+        raise_raw_path_error,
+    )
+    with pytest.raises(
+        InstanceStatePreflightError,
+        match="host-validated legacy-owner binding or lease recovery is invalid",
+    ) as excinfo:
+        _finish_instance_state_deployment(
+            channel="prod",
+            instance_state_root=runtime.layout.root.parent,
+            host_global_root=host_global_root,
+            legacy_path=tmp_path / "missing-legacy.md",
+            inventory_path=owner_receipt,
+            backup_root=tmp_path / "backup",
+            restore_root=None,
+            quiescence_proof=proof,
+        )
+    assert raw_path not in str(excinfo.value)
+    assert excinfo.value.__cause__ is None
+    assert excinfo.value.__context__ is None
+
+
+def test_deployment_finish_keeps_pending_lease_when_consistency_rejects_missing_lease(
+    tmp_path,
+) -> None:
+    """A failed consistency check must not commit pending lease activation."""
+
+    host_global_root = tmp_path / "host-global"
+    runtime = InstanceRegistryRuntime.for_paths(
+        InstanceStateLayout.for_channel(tmp_path / "prod-state", "prod"),
+        host_global_root,
+    )
+    vault_root = tmp_path / "prod-vault"
+    vault_root.mkdir()
+    registration = runtime.bootstrap_env_binding(
+        vault_root=vault_root, watcher_vault_path=vault_root
+    )
+    runtime.ledger.bootstrap_legacy_owners(
+        [],
+        inventory_complete=True,
+        writers_drained=True,
+        _capability=STORAGE_MUTATION_CAPABILITY,
+    )
+    ledger_payload = json.loads(runtime.ledger.path.read_text(encoding="utf-8"))
+    ledger_payload["leases"][registration.vault_binding_id]["state"] = "pending"
+    runtime.ledger.path.write_text(json.dumps(ledger_payload), encoding="utf-8")
+    os.chmod(runtime.ledger.path, 0o600)
+
+    missing_root = tmp_path / "missing-registered-vault"
+    missing_root.mkdir()
+    runtime.registry.register(
+        VaultRegistration(
+            "missing-lease-binding",
+            f"path:{missing_root}",
+            str(missing_root),
+        ),
+        _capability=STORAGE_MUTATION_CAPABILITY,
+    )
+    proof, owner_receipt = _canonical_test_quiescence_authority(
+        layout=runtime.layout,
+        host_global_root=host_global_root,
+        legacy_path=tmp_path / "missing-legacy.md",
+        owners=[
+            {
+                "channel_id": "prod",
+                "vault_binding_id": registration.vault_binding_id,
+                "root": str(vault_root),
+            },
+            {
+                "channel_id": "prod",
+                "vault_binding_id": "missing-lease-binding",
+                "root": str(missing_root),
+            },
+        ],
+    )
+    missing_root.rename(tmp_path / "missing-registered-vault-unmounted")
+
+    with pytest.raises(
+        InstanceStatePreflightError,
+        match="backup registry/ledger consistency verification failed",
+    ):
+        _finish_instance_state_deployment(
+            channel="prod",
+            instance_state_root=runtime.layout.root.parent,
+            host_global_root=host_global_root,
+            legacy_path=tmp_path / "missing-legacy.md",
+            inventory_path=owner_receipt,
+            backup_root=tmp_path / "backup",
+            restore_root=None,
+            quiescence_proof=proof,
+        )
+
+    assert runtime.ledger.load().leases[registration.vault_binding_id].state == "pending"
+    assert "missing-lease-binding" not in runtime.ledger.load().leases
+
+
 def test_staged_backup_binds_materialized_owner_after_root_leaves_scratch_view(
     tmp_path,
 ) -> None:
@@ -5028,13 +7644,16 @@ def test_staged_backup_binds_materialized_owner_after_root_leaves_scratch_view(
     payloads = runtime.ledger.capture_backup_artifacts(
         capture_registry_artifacts=runtime.registry.capture_backup_artifacts,
     )
+    owner_payload = _legacy_owner_inventory_payload(
+        [{"channel_id": "prod", "root": str(vault_root)}]
+    )
     shutil.rmtree(vault_root)
 
     staged_ledger, owners = InstanceStateBackup(
         layout, runtime.ledger
     )._verify_staged_backup(
         payloads=payloads,
-        owner_payload={"owners": [{"channel_id": "prod", "root": str(vault_root)}]},
+        owner_payload=owner_payload,
         require_materialized_owner_roots=False,
     )
 
@@ -5162,9 +7781,7 @@ def test_staged_backup_failure_surfaces_underlying_cause(
             backup_root=host_global_root / "backups" / "dev" / "latest",
         )
     message = str(excinfo.value)
-    assert "backup registry/ledger consistency verification failed" in message
-    assert "canonical global live-owner inventory is invalid" in message
-    assert expected_field in message
+    assert message == "legacy-owner inventory entries are invalid"
     # The failure must keep the restart fence installed.
     assert _deployment_fence_path(host_global_root, "dev").is_file()
 

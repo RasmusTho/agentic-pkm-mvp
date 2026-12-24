@@ -155,6 +155,26 @@ _UNRESOLVED = "\x00unresolved\x00"
 #: exemption is not currently hiding one.
 SEPARATE_SCHEMA_PLANES = ("app/builderops", "app/dispatcher")
 
+# One precisely shaped model-executor invocation is not SQL. Keep this
+# exception narrower than a module/subtree exemption: the inventory below
+# binds it to the Product Codex completion helper, its receiver, and its full
+# keyword-only adapter signature. The companion architecture test asserts the
+# observed count stays at one.
+_CODEX_MODEL_EXECUTE_PATH = "app/model_access/codex_executor_service.py"
+_CODEX_MODEL_EXECUTE_FUNCTION = "_codex_complete"
+_CODEX_MODEL_EXECUTE_RECEIVER = "executor"
+_CODEX_MODEL_EXECUTE_KEYWORDS = frozenset(
+    {
+        "model",
+        "reasoning_effort",
+        "developer_instructions",
+        "user_prompt",
+        "output_schema_ref",
+        "output_schema",
+        "literal_system_role_required",
+    }
+)
+
 #: The one environment variable that turns create-on-demand on. Every
 #: autocreate gate in this repository reads it, and a "gate" that does not
 #: is not one.
@@ -630,7 +650,7 @@ class _ModuleResolver:
 
         A statement passed *through* a thin executor helper is attributed to
         the call site that supplied it, not to the helper. Both
-        `app/services/outbox.py` and `app/heimdal/entity_review_operation_journal.py`
+        `app/outbox/durable.py` and `app/heimdal/entity_review_operation_journal.py`
         route their DDL through a two-line ``_exec(conn, sql)``, and that helper
         also carries every ordinary ``INSERT``. Attributing to the helper would
         report the outbox bootstrap DDL as ungated while the branch that
@@ -1538,6 +1558,14 @@ def _statement_sites(*, durable_source: bool) -> tuple[str, ...]:
             if name not in {"execute", "executemany", "_exec", "execute_values"}:
                 continue
             func = resolver.enclosing_function(node)
+            if _is_bounded_codex_model_execute(relative, func, node):
+                continue
+            if _is_bounded_batch_kernel_execute(relative, resolver, func, node):
+                continue
+            if _is_bounded_production_kernel_execute(relative, resolver, func, node):
+                continue
+            if _is_bounded_production_batch_execute(relative, resolver, func, node):
+                continue
             if _reaches_durable_database(relative, resolver, func) is not durable_source:
                 continue
             resolved = False
@@ -1561,6 +1589,155 @@ def _statement_sites(*, durable_source: bool) -> tuple[str, ...]:
                 ) or "<no arguments>"
                 sites.append(f"{relative}:{node.lineno} {name}({rendered})")
     return tuple(sites)
+
+
+def _is_bounded_codex_model_execute(
+    relative_path: str,
+    func: ast.FunctionDef | ast.AsyncFunctionDef | None,
+    node: ast.Call,
+) -> bool:
+    """Whether this is the single declared non-SQL Codex model operation."""
+    called = node.func
+    return (
+        relative_path == _CODEX_MODEL_EXECUTE_PATH
+        and func is not None
+        and func.name == _CODEX_MODEL_EXECUTE_FUNCTION
+        and isinstance(called, ast.Attribute)
+        and called.attr == "execute"
+        and isinstance(called.value, ast.Name)
+        and called.value.id == _CODEX_MODEL_EXECUTE_RECEIVER
+        and not node.args
+        and {keyword.arg for keyword in node.keywords} == _CODEX_MODEL_EXECUTE_KEYWORDS
+    )
+
+
+def codex_model_execute_call_count() -> int:
+    """Observed count of the exact, bounded non-SQL Codex execution call."""
+    path = REPO_ROOT / _CODEX_MODEL_EXECUTE_PATH
+    resolver = _resolver(path)
+    return sum(
+        1
+        for node in ast.walk(resolver.tree)
+        if isinstance(node, ast.Call)
+        and _is_bounded_codex_model_execute(
+            _CODEX_MODEL_EXECUTE_PATH,
+            resolver.enclosing_function(node),
+            node,
+        )
+    )
+
+
+_BATCH_KERNEL_EXECUTE_PATH = "app/operations/batch_operations.py"
+_BATCH_KERNEL_EXECUTE_CALL = ast.dump(ast.parse(
+    "self.kernel.execute(request, delegation, "
+    "reconcile=self.reconcile_owner if recovering else None, "
+    "bind_owner_delegation=True)", mode="eval"
+).body, include_attributes=False)
+
+
+def _is_bounded_batch_kernel_execute(
+    relative_path: str,
+    resolver: _ModuleResolver,
+    func: ast.FunctionDef | ast.AsyncFunctionDef | None,
+    node: ast.Call,
+) -> bool:
+    """Recognize only the declared non-SQL batch-to-operation-kernel call.
+
+    This request/delegation/reconciliation API is not a SQL cursor API. Bind
+    the complete call shape and enclosing method rather than exempting the
+    module, receiver name, or every operation named execute. Other calls and
+    all resolved SQL strings still go through the ordinary inventory scans.
+    """
+    enclosing_class = resolver._parent.get(func) if func is not None else None
+    return (
+        relative_path == _BATCH_KERNEL_EXECUTE_PATH
+        and func is not None
+        and func.name == "execute"
+        and isinstance(enclosing_class, ast.ClassDef)
+        and enclosing_class.name == "BatchOperationCoordinator"
+        and ast.dump(node, include_attributes=False) == _BATCH_KERNEL_EXECUTE_CALL
+    )
+
+
+def batch_kernel_execute_call_count() -> int:
+    """Measured population of the precisely bound non-SQL operation call."""
+    resolver = _resolver(REPO_ROOT / _BATCH_KERNEL_EXECUTE_PATH)
+    return sum(
+        1 for node in ast.walk(resolver.tree)
+        if isinstance(node, ast.Call)
+        and _is_bounded_batch_kernel_execute(
+            _BATCH_KERNEL_EXECUTE_PATH, resolver, resolver.enclosing_function(node), node
+        )
+    )
+
+
+_PRODUCTION_KERNEL_EXECUTE_PATH = "app/api/operation_runtime.py"
+_PRODUCTION_KERNEL_EXECUTE_CALL = ast.dump(ast.parse(
+    "self.kernel.execute(request, delegation, bind_owner_delegation=True)", mode="eval"
+).body, include_attributes=False)
+
+
+def _is_bounded_production_kernel_execute(
+    relative_path: str,
+    resolver: _ModuleResolver,
+    func: ast.FunctionDef | ast.AsyncFunctionDef | None,
+    node: ast.Call,
+) -> bool:
+    """Recognize the sole typed HTTP-runtime operation call, never SQL."""
+    enclosing_class = resolver._parent.get(func) if func is not None else None
+    return (
+        relative_path == _PRODUCTION_KERNEL_EXECUTE_PATH
+        and func is not None
+        and func.name == "invoke"
+        and isinstance(enclosing_class, ast.ClassDef)
+        and enclosing_class.name == "ProductionOperationRuntime"
+        and ast.dump(node, include_attributes=False) == _PRODUCTION_KERNEL_EXECUTE_CALL
+    )
+
+
+def production_kernel_execute_call_count() -> int:
+    """Measured population of the precisely bound production operation call."""
+    resolver = _resolver(REPO_ROOT / _PRODUCTION_KERNEL_EXECUTE_PATH)
+    return sum(
+        1 for node in ast.walk(resolver.tree)
+        if isinstance(node, ast.Call)
+        and _is_bounded_production_kernel_execute(
+            _PRODUCTION_KERNEL_EXECUTE_PATH, resolver, resolver.enclosing_function(node), node
+        )
+    )
+
+
+_PRODUCTION_BATCH_EXECUTE_CALLS = {
+    ("app/api/batch_operation_runtime.py", "ProductionBatchRuntime", "execute"): ast.dump(ast.parse(
+        "coordinator.execute(batch_id, expected_digest=expected_digest)", mode="eval"
+    ).body, include_attributes=False),
+    ("app/api/routes/operations.py", None, "batch_execute"): ast.dump(ast.parse(
+        "runtime.execute(batch_id, expected_digest=command.expected_digest)", mode="eval"
+    ).body, include_attributes=False),
+}
+
+
+def _is_bounded_production_batch_execute(
+    relative_path: str, resolver: _ModuleResolver,
+    func: ast.FunctionDef | ast.AsyncFunctionDef | None, node: ast.Call,
+) -> bool:
+    """Two exact finite HTTP/coordinator calls, with no SQL-name exemption."""
+    enclosing = resolver._parent.get(func) if func is not None else None
+    if func is None or not isinstance(enclosing, (ast.Module, ast.ClassDef)):
+        return False
+    owner = enclosing.name if isinstance(enclosing, ast.ClassDef) else None
+    expected = _PRODUCTION_BATCH_EXECUTE_CALLS.get((relative_path, owner, func.name))
+    return expected is not None and ast.dump(node, include_attributes=False) == expected
+
+
+def production_batch_execute_call_count() -> int:
+    """Measure both exact call sites, rather than accepting a claimed population."""
+    count = 0
+    for relative in {key[0] for key in _PRODUCTION_BATCH_EXECUTE_CALLS}:
+        resolver = _resolver(REPO_ROOT / relative)
+        count += sum(1 for node in ast.walk(resolver.tree) if isinstance(node, ast.Call)
+            and _is_bounded_production_batch_execute(relative, resolver, resolver.enclosing_function(node), node))
+    return count
 
 
 # --------------------------------------------------------------------------- #

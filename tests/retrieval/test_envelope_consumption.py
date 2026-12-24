@@ -10,6 +10,8 @@ not imported).
 
 from __future__ import annotations
 
+import pytest
+
 from app.activation.ask_synthesis import build_retrieval_candidates_from_envelope
 from app.agents.ask import graph as ask_graph
 from app.agents.ask.graph import build_ask_envelope, run_ask_graph
@@ -19,6 +21,8 @@ from app.retrieval.envelope import (
     validate_envelope,
 )
 from app.retrieval.hybrid import ScopedRetrieval
+
+pytestmark = pytest.mark.usefixtures("product_model_access_gateway")
 
 # Any raw-access / storage-topology shaped field must never appear anywhere in the envelope payload.
 _RAW_ACCESS_KEYS = {"vault_id", "vault_root", "raw_index", "index", "vault", "store", "db"}
@@ -91,6 +95,7 @@ def test_ask_consumes_envelope(tmp_path, monkeypatch) -> None:
     envelope = captured["envelope"]
     assert envelope["access_mode"] == "bounded_context_only"
     validate_envelope(envelope)  # re-validate: fail loud if the seam ever emits a non-conforming one
+    assert envelope["retrieved_items"][0]["metadata_bundle"]["extensions"]["orientation"]["state"] == "unknown"
 
     # No raw vault/index/storage field anywhere — including the vault_id planted in the payload.
     _walk_assert_no_raw_access(envelope)

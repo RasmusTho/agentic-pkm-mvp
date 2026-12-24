@@ -15,14 +15,15 @@ import threading
 from pathlib import Path, PurePosixPath
 from typing import Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from app.agents.panel.parser import is_ai_fence, parse_panel
 from app.agents.panel.writeback import parse_action_line, stable_action_id
 from app.agents.panel_agent.execution import refresh_panel_note_object, run_panel_note_execution
 from app.config.paths import VaultRootMisconfiguredError, resolve_optional_vault_root
 from app.text.helpers import content_hash as _content_hash
-from app.knowledge.write_ops import write_note_from_absolute
+from app.knowledge.errors import KnowledgeWriteConflict
+from app.knowledge.write_ops import read_note_text_with_version, write_note_from_absolute
 from app.objects import resolve_canonical_object_id
 from app.services.artifact_identity import resolve_note_artifact_identity
 from app.write_guard import DEFAULT_WRITE_GUARD, WriteGuard, WritesBlockedError
@@ -72,6 +73,10 @@ class CheckboxProjectionRequest(BaseModel):
     expected_content_hash: str = Field(min_length=1)
     expected_source_hash: str = Field(min_length=1)
     idempotency_key: str = Field(min_length=1)
+    # Optional stale-observation binding for the SQ-05 review control. Ordinary
+    # Panel checkbox projections keep their existing request shape.
+    review_question_id: str | None = Field(default=None, min_length=1)
+    expected_question_version: str | None = Field(default=None, min_length=1)
 
     @field_validator(
         "artifact_id",
@@ -81,11 +86,21 @@ class CheckboxProjectionRequest(BaseModel):
         "expected_content_hash",
         "expected_source_hash",
         "idempotency_key",
+        "review_question_id",
+        "expected_question_version",
         mode="before",
     )
     @classmethod
     def _strip_value(cls, value: object) -> object:
         return value.strip() if isinstance(value, str) else value
+
+    @model_validator(mode="after")
+    def _review_binding_is_complete(self) -> CheckboxProjectionRequest:
+        if (self.review_question_id is None) != (self.expected_question_version is None):
+            raise ValueError(
+                "review_question_id and expected_question_version must be supplied together"
+            )
+        return self
 
 
 class CheckboxProjectionResponse(BaseModel):
@@ -99,6 +114,13 @@ class CheckboxProjectionResponse(BaseModel):
     receipt: dict | None = None
     block_reason: str | None = None
     idempotency_key: str
+
+
+def _same_vault_root(left: Path, right: Path) -> bool:
+    try:
+        return Path(left).expanduser().resolve() == Path(right).expanduser().resolve()
+    except (OSError, RuntimeError):
+        return False
 
 
 class CheckboxProjectionHTTPError(Exception):
@@ -128,6 +150,10 @@ def _source_line_hash(source_line: str) -> str:
 
 def _source_line_without_newline(raw_line: str) -> str:
     return raw_line.rstrip("\r\n")
+
+
+def _normalize_note_newlines(text: str) -> str:
+    return text.replace("\r\n", "\n").replace("\r", "\n")
 
 
 def _valid_note_path(note_path_raw: str) -> str | None:
@@ -183,10 +209,13 @@ def extract_panel_selectable_options(
     artifact_id: str,
     note_path: str,
     content_hash: str | None = None,
+    legacy_standing_question_acceptance: tuple[str, str] | None = None,
 ) -> list[PanelSelectableOption]:
     """Return source-backed Panel checkbox options eligible for UI projection.
 
-    Options without an explicit durable ``ai:option_id`` marker are omitted.
+    Options without an explicit durable ``ai:option_id`` marker are omitted,
+    except for an exact legacy Standing Questions acceptance control explicitly
+    identified by a caller that has already verified the linked answer draft.
     Ordinary Markdown tasks, code-block tasks, receipt checkboxes, and tasks
     outside a valid Panel ``AI-åtgärder`` section are not returned.
     """
@@ -220,16 +249,29 @@ def extract_panel_selectable_options(
             if current_section != "actions":
                 continue
             parsed = parse_action_line(raw_line)
-            if parsed is None or parsed.option_id is None:
+            if parsed is None:
+                continue
+            legacy_option_id: str | None = None
+            legacy_control = bool(
+                legacy_standing_question_acceptance is not None
+                and parsed.option_id is None
+                and parsed.proposal_marker is None
+                and parsed.label == legacy_standing_question_acceptance[1]
+            )
+            if legacy_control:
+                if legacy_standing_question_acceptance is not None:
+                    legacy_option_id = legacy_standing_question_acceptance[0]
+            option_id = parsed.option_id or legacy_option_id
+            if option_id is None:
                 continue
             action_id = parsed.action_id or stable_action_id(parsed.label)
-            proposal_pending = parsed.proposal_marker is not None
+            proposal_pending = parsed.proposal_marker is not None or legacy_control
             options.append(
                 PanelSelectableOption(
                     artifact_id=artifact_id,
                     note_path=note_path,
                     panel_id=panel_id,
-                    option_id=parsed.option_id,
+                    option_id=option_id,
                     action_id=action_id,
                     label=parsed.label,
                     checked=parsed.checked,
@@ -275,7 +317,14 @@ class CheckboxProjectionService:
                 self._locks[safe_note_path] = threading.Lock()
             return self._locks[safe_note_path]
 
-    def project(self, request: CheckboxProjectionRequest) -> CheckboxProjectionResponse:
+    def project(
+        self,
+        request: CheckboxProjectionRequest,
+        *,
+        sealed_root: Path | None = None,
+        execute_runtime: bool = True,
+        legacy_standing_question_acceptance: tuple[str, str] | None = None,
+    ) -> CheckboxProjectionResponse:
         cached = self._idempotency.get(request.idempotency_key)
         if cached is not None:
             return cached
@@ -297,12 +346,22 @@ class CheckboxProjectionService:
             cached = self._idempotency.get(request.idempotency_key)
             if cached is not None:
                 return cached
-            return self._project_locked(request, safe_note_path)
+            return self._project_locked(
+                request,
+                safe_note_path,
+                sealed_root=sealed_root,
+                execute_runtime=execute_runtime,
+                legacy_standing_question_acceptance=legacy_standing_question_acceptance,
+            )
 
     def _project_locked(
         self,
         request: CheckboxProjectionRequest,
         safe_note_path: str,
+        *,
+        sealed_root: Path | None = None,
+        execute_runtime: bool = True,
+        legacy_standing_question_acceptance: tuple[str, str] | None = None,
     ) -> CheckboxProjectionResponse:
         try:
             vault_root = resolve_optional_vault_root()
@@ -326,6 +385,18 @@ class CheckboxProjectionService:
                 block_reason="no_vault_bound",
             )
             raise CheckboxProjectionHTTPError(409, response)
+        if sealed_root is not None and not _same_vault_root(vault_root, sealed_root):
+            # The pre-05C seal: the projection's own root must be the sealed
+            # compatibility binding, or nothing is read or written.
+            response = self._response(
+                request,
+                status="blocked",
+                note_path=safe_note_path,
+                before="",
+                after="",
+                block_reason="capability_not_ready",
+            )
+            raise CheckboxProjectionHTTPError(409, response)
         note_path = _vault_contained_abs_path(vault_root, safe_note_path)
         if note_path is None or not note_path.is_file():
             response = self._response(
@@ -338,7 +409,8 @@ class CheckboxProjectionService:
             )
             raise CheckboxProjectionHTTPError(404, response)
 
-        current = note_path.read_text(encoding="utf-8")
+        raw_current, expected_version = read_note_text_with_version(note_path)
+        current = _normalize_note_newlines(raw_current)
         content_hash_before = _content_hash(current)
         if content_hash_before != request.expected_content_hash:
             response = self._response(
@@ -374,6 +446,7 @@ class CheckboxProjectionService:
             artifact_id=request.artifact_id,
             note_path=safe_note_path,
             content_hash=content_hash_before,
+            legacy_standing_question_acceptance=legacy_standing_question_acceptance,
         )
         matches = [
             option
@@ -439,7 +512,9 @@ class CheckboxProjectionService:
             self._idempotency.set(request.idempotency_key, response)
             return response
 
-        projected = _project_checked(current, line_index=option.source_range.start_line)
+        projected = _project_checked(
+            raw_current, line_index=option.source_range.start_line
+        )
         if projected is None:
             response = self._response(
                 request,
@@ -451,19 +526,102 @@ class CheckboxProjectionService:
             )
             raise CheckboxProjectionHTTPError(409, response)
 
-        write_note_from_absolute(note_path, projected, vault_root=vault_root)
-        written = note_path.read_text(encoding="utf-8")
-        content_hash_after = _content_hash(written)
+        try:
+            write_note_from_absolute(
+                note_path,
+                projected,
+                vault_root=vault_root,
+                expected_version=expected_version,
+            )
+        except KnowledgeWriteConflict as exc:
+            try:
+                latest, _ = read_note_text_with_version(note_path)
+                latest_hash = _content_hash(_normalize_note_newlines(latest))
+            except OSError:
+                latest_hash = content_hash_before
+            response = self._response(
+                request,
+                status="stale",
+                note_path=safe_note_path,
+                before=content_hash_before,
+                after=latest_hash,
+                block_reason="note_changed_during_projection",
+            )
+            raise CheckboxProjectionHTTPError(409, response) from exc
+        written_version = hashlib.sha256(projected.encode("utf-8")).hexdigest()
+        try:
+            written, observed_version = read_note_text_with_version(note_path)
+        except OSError as exc:
+            try:
+                write_note_from_absolute(
+                    note_path,
+                    raw_current,
+                    vault_root=vault_root,
+                    expected_version=written_version,
+                )
+            except KnowledgeWriteConflict:
+                try:
+                    latest, _ = read_note_text_with_version(note_path)
+                    latest_hash = _content_hash(_normalize_note_newlines(latest))
+                except OSError:
+                    latest_hash = content_hash_before
+                response = self._response(
+                    request,
+                    status="stale",
+                    note_path=safe_note_path,
+                    before=content_hash_before,
+                    after=latest_hash,
+                    block_reason="note_changed_after_projection_readback_failure",
+                )
+                self._idempotency.set(request.idempotency_key, response)
+                return response
+            except Exception as rollback_exc:
+                response = self._response(
+                    request,
+                    status="failed",
+                    note_path=safe_note_path,
+                    before=content_hash_before,
+                    after=content_hash_before,
+                    block_reason=(
+                        f"projection_readback_failed:{type(exc).__name__};"
+                        f"rollback_failed:{type(rollback_exc).__name__}"
+                    ),
+                )
+                self._idempotency.set(request.idempotency_key, response)
+                return response
+            response = self._response(
+                request,
+                status="failed",
+                note_path=safe_note_path,
+                before=content_hash_before,
+                after=content_hash_before,
+                block_reason=f"projection_readback_failed:{type(exc).__name__}",
+            )
+            self._idempotency.set(request.idempotency_key, response)
+            return response
+        if observed_version != written_version or written != projected:
+            response = self._response(
+                request,
+                status="stale",
+                note_path=safe_note_path,
+                before=content_hash_before,
+                after=_content_hash(_normalize_note_newlines(written)),
+                block_reason="note_changed_after_projection",
+            )
+            raise CheckboxProjectionHTTPError(409, response)
+        content_hash_after = _content_hash(_normalize_note_newlines(written))
 
         response = self._execute_or_projected(
             request,
             note_path=note_path,
             safe_note_path=safe_note_path,
-            rollback_text=current,
+            rollback_text=raw_current,
             raw_text=written,
             content_hash_before=content_hash_before,
             content_hash_after=content_hash_after,
+            projected_version=written_version,
             vault_root=vault_root,
+            execute_runtime=execute_runtime,
         )
         self._idempotency.set(request.idempotency_key, response)
         return response
@@ -478,8 +636,18 @@ class CheckboxProjectionService:
         raw_text: str,
         content_hash_before: str,
         content_hash_after: str,
+        projected_version: str,
         vault_root: Path,
+        execute_runtime: bool,
     ) -> CheckboxProjectionResponse:
+        if not execute_runtime:
+            return self._response(
+                request,
+                status="projected",
+                note_path=safe_note_path,
+                before=content_hash_before,
+                after=content_hash_after,
+            )
         try:
             canonical_artifact_id = resolve_canonical_object_id(request.artifact_id)
             refresh_panel_note_object(
@@ -487,6 +655,7 @@ class CheckboxProjectionService:
                 note_path=note_path,
                 raw_text=raw_text,
                 trace_id=request.idempotency_key,
+                vault_root=vault_root,
             )
             run_panel_note_execution(
                 canonical_artifact_id,
@@ -496,16 +665,69 @@ class CheckboxProjectionService:
                 trigger="companion",
             )
         except Exception as exc:
-            write_note_from_absolute(note_path, rollback_text, vault_root=vault_root)
-            rolled_back = note_path.read_text(encoding="utf-8")
+            try:
+                write_note_from_absolute(
+                    note_path,
+                    rollback_text,
+                    vault_root=vault_root,
+                    expected_version=projected_version,
+                )
+                rolled_back, _ = read_note_text_with_version(note_path)
+            except KnowledgeWriteConflict:
+                try:
+                    current_note, _ = read_note_text_with_version(note_path)
+                    current_hash = _content_hash(_normalize_note_newlines(current_note))
+                except OSError:
+                    current_hash = content_hash_after
+                return self._response(
+                    request,
+                    status="stale",
+                    note_path=safe_note_path,
+                    before=content_hash_before,
+                    after=current_hash,
+                    block_reason="note_changed_before_projection_rollback",
+                )
+            except Exception as rollback_exc:
+                try:
+                    current_note, _ = read_note_text_with_version(note_path)
+                    current_hash = _content_hash(_normalize_note_newlines(current_note))
+                except OSError:
+                    current_hash = content_hash_after
+                return self._response(
+                    request,
+                    status="failed",
+                    note_path=safe_note_path,
+                    before=content_hash_before,
+                    after=current_hash,
+                    block_reason=(
+                        f"runtime_execution_failed:{type(exc).__name__};"
+                        f"rollback_failed:{type(rollback_exc).__name__}"
+                    ),
+                )
             return self._response(
                 request,
                 status="failed",
                 note_path=safe_note_path,
                 before=content_hash_before,
-                after=_content_hash(rolled_back),
+                after=_content_hash(_normalize_note_newlines(rolled_back)),
                 block_reason=f"runtime_execution_failed:{type(exc).__name__}",
             )
+
+        try:
+            resolved_root = os.path.realpath(vault_root, strict=True)
+            resolved_note_path = os.path.realpath(note_path, strict=True)
+            root_prefix = (
+                resolved_root if resolved_root.endswith(os.sep) else resolved_root + os.sep
+            )
+            if resolved_note_path == resolved_root or not resolved_note_path.startswith(
+                root_prefix
+            ):
+                final_content_hash = content_hash_after
+            else:
+                final_note = Path(resolved_note_path).read_text(encoding="utf-8")
+                final_content_hash = _content_hash(_normalize_note_newlines(final_note))
+        except OSError:
+            final_content_hash = content_hash_after
 
         # Do not report execution without response-level receipt evidence.
         # The current runtime invocation may write its own durable callout, but
@@ -515,7 +737,7 @@ class CheckboxProjectionService:
             status="projected",
             note_path=safe_note_path,
             before=content_hash_before,
-            after=content_hash_after,
+            after=final_content_hash,
         )
 
     @staticmethod

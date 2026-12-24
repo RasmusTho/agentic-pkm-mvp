@@ -23,6 +23,7 @@ from .models import (
     EmbeddingProfiles,
     RetrievalTuning,
     TTSSettings,
+    WatcherAndTuningSettings,
     YggdrasilPaths,
 )
 from app.config.environment import active_environment
@@ -83,6 +84,9 @@ def _build_bundle() -> SettingsBundle:
             runtime_dir / "retrieval_tuning.yaml", setting_name="retrieval_tuning.yaml"
         )
         tts_yaml = _read_typed_mapping_yaml(runtime_dir / "tts.yaml", setting_name="tts.yaml")
+        watcher_and_tuning_yaml = _read_typed_mapping_yaml(
+            runtime_dir / "watcher_and_tuning.yaml", setting_name="watcher_and_tuning.yaml"
+        )
         instance_yaml = _read_yaml(runtime_dir / "instance.yaml")
         yggdrasil_yaml = _read_yaml(runtime_dir / "yggdrasil.yaml")
         agents_dir = runtime_dir / "agents"
@@ -133,6 +137,7 @@ def _build_bundle() -> SettingsBundle:
         embedding_profiles=embedding_profiles,
         retrieval_tuning=retrieval_tuning,
         tts=TTSSettings(**tts_yaml),
+        watcher_and_tuning=WatcherAndTuningSettings(**watcher_and_tuning_yaml),
         agents=agents,
         yggdrasil_paths=yggdrasil_paths,
         instance=instance_settings,
@@ -180,12 +185,9 @@ def _reload_after_external_signal() -> None:
 
 def reload_settings_bundle(*, notify: bool = True) -> SettingsBundle:
     bundle = _build_bundle()
-    # Retrieval tuning is derived from this bundle and memoized on its hot
-    # path.  A new compiled generation must not leave that cache serving the
-    # prior generation after a cross-process reload.
-    from app.retrieval.tuning import reset_retrieval_tuning_cache
-
-    reset_retrieval_tuning_cache()
+    # Retrieval tuning is cached against this exact bundle identity by the
+    # settings owner. Publishing a new bundle makes the next read resolve its
+    # effective tuning without calling back into retrieval during reload.
     with _LOCK:
         global _CURRENT
         _CURRENT = bundle

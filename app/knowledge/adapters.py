@@ -15,13 +15,13 @@ from pathlib import Path, PurePosixPath
 from typing import Callable, NamedTuple, Sequence
 
 from app.knowledge.contracts import NoteLocator, SearchHit, WriteReceipt
-from app.knowledge.errors import KnowledgeCapabilityError, KnowledgeDependencyError, KnowledgeTransportError, KnowledgeWriteConflict
+from app.knowledge.errors import KnowledgeAtomicExchangeNotApplied, KnowledgeCapabilityError, KnowledgeDependencyError, KnowledgeTransportError, KnowledgeWriteConflict
 from app.knowledge.locators import make_note_locator
 from app.knowledge.obsidian_cli_scope import scoped_cli_args
 from app.knowledge.multiwriter import (
     NoteClass,
     WriteOperation,
-    classify_note,
+    classify_note_in_vault,
     conflict_artifact_path,
 )
 
@@ -491,6 +491,7 @@ def _stage_initial_stale_proposal(
     staged_stat: os.stat_result,
     writer_identity: str,
     written_at: datetime,
+    publication_check: Callable[[], None] | None = None,
 ) -> tuple[PurePosixPath, os.stat_result]:
     """Publish a durable, no-clobber sibling artifact for an initially stale write."""
 
@@ -533,6 +534,11 @@ def _stage_initial_stale_proposal(
                 writer_identity=artifact_writer,
                 written_at=written_at,
             )
+            # Payload persistence and a collision retry can outlive admission.
+            # The state owner supplies its existing final guard; no arbitrary
+            # policy callback or new authority is introduced by this helper.
+            if publication_check is not None:
+                publication_check()
             try:
                 os.link(
                     candidate_name,
@@ -728,6 +734,11 @@ class FsVaultAdapter:
     def _absolute_path(self, locator: NoteLocator) -> Path:
         target = (self.vault_root / locator.path).resolve()
         root = self.vault_root.resolve()
+        from app.instance.channel_transfer import require_source_root_ingress
+        from app.vault.manager import nearest_enclosing_vault_root
+        require_source_root_ingress(root, allow_admitted_effect=True)
+        if nearest_enclosing_vault_root(target, search_root=root) != root:
+            raise KnowledgeCapabilityError("note locator belongs to another vault boundary")
         try:
             target.relative_to(root)
         except ValueError as exc:
@@ -744,7 +755,13 @@ class FsVaultAdapter:
         *,
         expected_version: str | None = None,
         writer_identity: str | None = None,
+        admission_deadline: float | None = None,
     ) -> WriteReceipt:
+        from app.governance.governed_write import require_authority_deadline
+
+        if admission_deadline is not None and expected_version is None:
+            raise KnowledgeCapabilityError("an original admission deadline requires versioned local CAS")
+        require_authority_deadline(admission_deadline)
         root = self.vault_root.resolve()
         lexical_target = root / locator.path
         try:
@@ -776,6 +793,10 @@ class FsVaultAdapter:
         # Races after this initial comparison retain the hardened atomic exchange,
         # rollback, displaced-inode, and fail-closed behavior.
         if expected_version is not None and note_class is NoteClass.REWRITTEN:
+            from app.instance.context_bound_write import require_effect_locator
+
+            require_effect_locator(root, locator.path)
+            require_authority_deadline(admission_deadline)
             root_fd = -1
             parent_fd = -1
             conflict_fd = -1
@@ -852,6 +873,16 @@ class FsVaultAdapter:
                             conflict_fd,
                             locator,
                         )
+                        require_effect_locator(root, locator.path)
+                        require_authority_deadline(admission_deadline)
+
+                        def check_conflict_publication() -> None:
+                            _require_anchored_directory_identity(
+                                root_fd, root, relative_parent, parent_fd, conflict_fd, locator
+                            )
+                            require_effect_locator(root, locator.path)
+                            require_authority_deadline(admission_deadline)
+
                         artifact_rel, artifact_stat = _stage_initial_stale_proposal(
                             parent_fd,
                             conflict_fd,
@@ -862,6 +893,7 @@ class FsVaultAdapter:
                             staged_stat=staged_stat,
                             writer_identity=effective_writer_identity,
                             written_at=written_at,
+                            publication_check=check_conflict_publication,
                         )
                         staged_name = artifact_rel.name
                         staged_dir_fd = parent_fd
@@ -975,9 +1007,26 @@ class FsVaultAdapter:
                     conflict_fd,
                     locator,
                 )
+                require_effect_locator(root, locator.path)
+                require_authority_deadline(admission_deadline)
                 try:
                     _atomic_exchange_at(parent_fd, target.name, parent_fd, staged_name)
+                except KnowledgeCapabilityError as exc:
+                    # This is the initial linearization attempt.  A capability
+                    # refusal here proves that no exchange occurred, unlike
+                    # any failure after this call returns.
+                    raise KnowledgeAtomicExchangeNotApplied(
+                        f"atomic exchange is unavailable for rewritten note {locator.path}"
+                    ) from exc
                 except OSError as exc:
+                    # Linux renameat2(RENAME_EXCHANGE) returns EINVAL on
+                    # mounts that reject this capability (for example sshfs).
+                    # The syscall did not exchange either name, so this one
+                    # proven refusal has a typed, safe read-path outcome.
+                    if exc.errno == errno.EINVAL:
+                        raise KnowledgeAtomicExchangeNotApplied(
+                            f"atomic exchange is unavailable for rewritten note {locator.path}"
+                        ) from exc
                     raise KnowledgeWriteConflict(
                         f"version mismatch for rewritten note {locator.path}: "
                         "atomic exchange failed"
@@ -1383,9 +1432,14 @@ class FsVaultAdapter:
         )
 
     def append_note(self, locator: NoteLocator, content: str) -> WriteReceipt:
+        from app.instance.context_bound_write import require_effect_locator
+
         target = self._absolute_path(locator)
+        require_effect_locator(self.vault_root, locator.path)
         target.parent.mkdir(parents=True, exist_ok=True)
+        require_effect_locator(self.vault_root, locator.path)
         with target.open("a", encoding="utf-8") as handle:
+            require_effect_locator(self.vault_root, locator.path)
             handle.write(content)
         return WriteReceipt(
             operation="append_note",
@@ -1412,19 +1466,18 @@ class FsVaultAdapter:
         canonical_relative = target.relative_to(self.vault_root.resolve()).as_posix()
         capture_note_rel = self.capture_note_rel
         if capture_note_rel is None:
-            capture_note_rel = (os.getenv("VAULT_CAPTURE_NOTE_REL") or "").strip() or None
-        if capture_note_rel is None:
             try:
-                from app.vault.paths import get_vault_inbox_dir_rel
+                from app.vault.paths import get_vault_capture_note_rel
 
-                capture_note_rel = f"{get_vault_inbox_dir_rel(self.vault_root).strip('/')}/inbox.md"
+                capture_note_rel = get_vault_capture_note_rel(self.vault_root)
             except (OSError, ValueError):
                 # Generic filesystem adapters are also used against temporary
                 # roots with no selected vault layout.
                 capture_note_rel = None
-        return classify_note(
+        return classify_note_in_vault(
             canonical_relative,
             operation,
+            vault_root=self.vault_root,
             capture_note_rel=capture_note_rel,
             sources_root_rel=self.sources_root_rel,
         )
@@ -1479,9 +1532,18 @@ def _is_transport_failure(detail: str) -> bool:
 
 
 class ObsidianCliAdapter:
-    def __init__(self, *, cli_bin: str = "obsidian", runner: RunnerFn = subprocess.run) -> None:
+    def __init__(
+        self,
+        *,
+        cli_bin: str = "obsidian",
+        runner: RunnerFn = subprocess.run,
+        sources_root_rel: str | None = None,
+        vault_root: Path | str | None = None,
+    ) -> None:
         self.cli_bin = cli_bin
         self.runner = runner
+        self.sources_root_rel = sources_root_rel
+        self.vault_root = Path(vault_root).expanduser() if vault_root is not None else None
 
     def _run(self, *, vault: str, args: Sequence[str], capture_output: bool = True) -> subprocess.CompletedProcess[str]:
         cmd = [self.cli_bin, *scoped_cli_args(vault, args)]
@@ -1508,13 +1570,26 @@ class ObsidianCliAdapter:
         *,
         expected_version: str | None = None,
         writer_identity: str | None = None,
+        admission_deadline: float | None = None,
     ) -> WriteReceipt:
+        if admission_deadline is not None:
+            raise KnowledgeCapabilityError("Obsidian CLI cannot enforce an original final-CAS deadline")
+        note_class = (
+            classify_note_in_vault(
+                locator.path,
+                WriteOperation.WRITE,
+                vault_root=self.vault_root,
+                sources_root_rel=self.sources_root_rel,
+            )
+            if self.sources_root_rel is not None
+            else None
+        )
         self._run(vault=locator.vault, args=["create", locator.path, content], capture_output=True)
         return WriteReceipt(
             operation="write_note",
             locator=locator,
             adapter="obsidian_cli",
-            note_class=classify_note(locator.path, WriteOperation.WRITE),
+            note_class=note_class,
             writer_identity=writer_identity or "obsidian-cli",
             written_at=datetime.now(UTC).isoformat(),
         )

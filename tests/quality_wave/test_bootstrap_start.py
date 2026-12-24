@@ -36,6 +36,8 @@ def _startup_env(**extra: str) -> dict[str, str]:
     env = {
         "PATH": _SUBPROCESS_PATH,
         "HOME": str(Path.home()),
+        "COLIMA_RESOURCE_PROFILE_FILE": os.devnull,
+        "DOCKER_CONTEXT": "default",
     }
     env.update(extra)
     return env
@@ -63,9 +65,9 @@ class TestBootstrapStartContract:
     def test_unset_vault_root_boots_idle_not_exit_2(self) -> None:
         """#2005: an unset VAULT_ROOT no longer exits 2 — it boots no-vault idle.
 
-        Hermetic (no Docker): a fake `docker` that fails loudly proves the
-        script reached the no-vault idle posture (no exit 2, idle banner) before
-        any real Docker interaction. Mirrors the fake-docker pattern in
+        Hermetic (no Docker): a fake `docker` accepts the readiness probe and
+        refuses subsequent effects after the no-vault idle posture (no exit 2,
+        idle banner). Mirrors the fake-docker pattern in
         tests/uat/test_negative_safety_integrated_runtime.py.
         """
         import tempfile
@@ -73,7 +75,9 @@ class TestBootstrapStartContract:
         with tempfile.TemporaryDirectory() as td:
             fake_docker = Path(td) / "docker"
             fake_docker.write_text(
-                "#!/usr/bin/env bash\necho fake docker should not run >&2\nexit 99\n",
+                "#!/usr/bin/env bash\n"
+                'if [ "${1:-}" = "info" ]; then exit 0; fi\n'
+                "echo fake docker effect refused >&2\nexit 99\n",
                 encoding="utf-8",
             )
             fake_docker.chmod(0o755)
@@ -294,6 +298,11 @@ class TestBootstrapStartContract:
                 **os.environ,
                 "PATH": f"{tmp_path}:{_SUBPROCESS_PATH}",
                 "VAULT_ROOT": "",
+                "COLIMA_RESOURCE_PROFILE_FILE": os.devnull,
+                "COLIMA_RUNTIME_PROVIDER": "external",
+                "COLIMA_READINESS_REQUIRED": "0",
+                "DOCKER_CONTEXT": "default",
+                "DOCKER_HOST": "",
             },
         )
         combined = result.stdout + result.stderr
@@ -492,3 +501,46 @@ wait_for_watcher_heartbeat
         assert "capture" in combined
         assert "debug" in combined
         assert "watcher heartbeat not detected at /app/tmp-test/watcher_heartbeat.json" in combined
+
+    def test_start_full_system_rebuilds_unready_product_with_existing_objects(self) -> None:
+        script = Path("scripts/start_full_system.sh").read_text(encoding="utf-8")
+        assert 'product_rebuild_required=0' in script
+        assert '*"product replay refused:"*) product_rebuild_required=1' in script
+        bootstrap_block = script.split('object_count="$objects_before"', 1)[1]
+        condition = bootstrap_block.split('then', 1)[0]
+        assert '[ "$objects_before" -le 0 ] || [ "$product_rebuild_required" -eq 1 ]' in condition
+        assert '"bootstrap_product_rebuild_incomplete"' in script
+        assert 'ingest_error_count' in script
+        assert 'ingest_malformed_count' in script
+        assert 'ingest_locked_count' in script
+        assert 'ingest_invalid_count' in script
+        assert '[ "$ingest_rebuilt_count" -ne "$ingest_scanned_count" ]' in script
+        assert 'probe_product_status' in script
+        assert '"bootstrap_product_readiness_failed"' in script
+        assert '[ "$product_readiness_ready" != "1" ]' in script
+
+    def test_product_rebuild_probe_accepts_ready_product_during_health_recovery(self) -> None:
+        script = Path("scripts/start_full_system.sh").read_text(encoding="utf-8")
+        function = _extract_shell_function(script, "probe_product_status")
+        result = subprocess.run(
+            [
+                "bash",
+                "-c",
+                function
+                + r'''
+API_BASE_URL=http://127.0.0.1:18000
+curl() {
+  printf '%s\n%s' '{"state":"recovery","product_readiness":{"ready":true,"state":"ready"}}' 200
+}
+probe_product_status
+printf '%s|%s|%s\n' \
+  "$product_status_http_status" "$product_readiness_ready" "$product_readiness_state"
+''',
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.strip() == "200|1|ready"

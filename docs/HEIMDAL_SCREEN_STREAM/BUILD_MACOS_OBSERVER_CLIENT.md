@@ -4,8 +4,8 @@ description: The reference macOS desktop observer — screen-capture cadence, fr
 task_id: SCREEN-03
 source_anchor: docs/HEIMDAL_SCREEN_STREAM/README.md :: Topology (the observer is a native/local client)
 parent_capability: Heimdal Screen Stream
-prerequisites: [SCREEN-01]
-depends_on: [DEFINE_SCREEN_OBSERVATION_CONTRACT.md]
+prerequisites: [SCREEN-01, SCREEN-06]
+depends_on: [DEFINE_SCREEN_OBSERVATION_CONTRACT.md, CONTROL_SURFACE_AND_EXCLUSIONS.md]
 can_parallelize_with: [DERIVE_ACTIVITY_OBSERVATIONS]
 ---
 
@@ -20,11 +20,12 @@ widget (menu-bar app vs launchd daemon is an implementation choice for the Bifro
 
 **Client home = Bifrost (ADR-0050).** A native macOS client is a constituent-surface client; per
 ADR-0050 its home is the governed **Bifrost** repo (topology C), built by the Builder System under
-ecosystem governance in the Swift/iOS toolchain. **This issue may be transferred to the `bifrost`
-repo** and delivered there; it is specified here because the capability spec lives here and the client
-builds against this repo's SCREEN-01 host contract. If delivered in Bifrost, its verification runs in
-the Bifrost CI (Swift build + test + lint per ADR-0050 §1), and its validation receipt is still posted
-to this capability's parent feature issue (single tracking source until Bifrost has its own board).
+ecosystem governance in the Swift/iOS toolchain. The native implementation is tracked by
+[Bifrost #72](https://github.com/RasmusTho/bifrost/issues/72); Heimdal #3341 remains its parent
+validation pointer. The client builds against this repo's SCREEN-01 host contract and consumes the
+governed pause/exclusion/retention settings from SCREEN-06. Verification runs in Bifrost CI (Swift
+build + test + lint per ADR-0050 §1), and its validation receipt is posted to #3341 and parent feature
+issue #3340.
 
 ## What This Task Does
 
@@ -36,29 +37,41 @@ to this capability's parent feature issue (single tracking source until Bifrost 
    provider #1 (SCREEN-02 consumes it).
 3. **Pause control (INV-SCREEN-C).** A visible pause/resume. **Paused = no sampling, no buffering, no
    shipping** — the client does not capture at all while paused. Pause state is **durable** (survives
-   restart, see Restart posture). The current state (observing / paused) is always visible at a glance
-   (the SCREEN-06 control surface owns the visible-state guarantee; this task honors it in the capture
-   loop).
+   restart, see Restart posture). The client renders the actual capture-loop state at a glance; it
+   shows `observing` only while capture is active and shows paused or degraded when capture is stopped
+   or its governed state is unavailable. SCREEN-06 supplies the governed setting but does not claim the
+   external client's actual capture state. If a governed-control read is missing, invalid, ambiguous, or
+   unavailable, fail paused: stop new sampling and shipping, preserve queued bundles unchanged, and do
+   not use cached settings as authority after the failed read. Resume only after a fresh valid control
+   response matches the same vault/instance binding and current exclusions have been reapplied.
 4. **Per-app exclusion list (INV-SCREEN-D).** Before sampling, check the frontmost app (and its scope,
    SCREEN-06) against the exclusion list. **An excluded app's pixels are never captured** — not
    sampled, not buffered, not shipped. Exclusion is enforced **at capture**, upstream of everything;
    there is no path by which an excluded app's frame reaches the host to be redacted there.
-5. **Durable offline buffer + backfill (INV-SCREEN-F).** When the host is unreachable, buffer raw
-   bundles in a **bounded, durable** local queue (`screen_client_buffer_max`); on reconnect, backfill
-   in order. Each bundle carries its `content_identity`, so a re-shipped bundle after a lost ack dedups
-   host-side (no duplicate observation). When the buffer is full while offline, the **oldest** bundles
-   age out (bounded loss, locally counted/legible — never unbounded growth that fills the disk).
+5. **Durable offline buffer + backfill (INV-SCREEN-F).** If the capture endpoint is unreachable while
+   valid governed controls remain available, retain captured raw bundles in a **bounded, durable** local
+   queue (`screen_client_buffer_max`). A failed or invalid control read instead pauses new sampling and
+   shipping while preserving the existing queue; it does not authorize more offline capture. Resume
+   ordered backfill only after a fresh valid control response matches the same vault/instance binding
+   and current exclusions have been reapplied. Each bundle carries its `content_identity`, so a
+   re-shipped bundle after a lost ack dedups host-side (no duplicate observation). When the buffer is
+   full, the **oldest** bundles age out (bounded loss, locally counted/legible — never unbounded growth
+   that fills the disk).
 6. **Ship per SCREEN-01.** POST `raw_capture_bundle`s to the host capture endpoint over the
-   loopback (co-located) or Tailscale-local (cross-machine) transport; register as a sensor on first
-   run; release a buffered bundle only on a durable host ack.
+   loopback (co-located) or Tailscale-local (cross-machine) transport. Send the fixed adapter identity
+   `heimdal_macos_screen_observer` / `v1`; the host pre-registers it in its built-in allow-list. This
+   identity check does not replace the host's independent `screen_always_on` consent admission. Release
+   a buffered bundle only on a durable host ack.
 
 ## Concretely
 
 ```
 # observer status (menu-bar or CLI surface)
 observing: on   machine: rasmus-macbook   cadence: 45s   buffered: 0   excluded apps: 3   scope: work
-# host unreachable -> buffering, still bounded
-observing: on   host: unreachable   buffered: 128/500 (oldest aging out)   backfill: pending
+# capture endpoint unreachable while fresh governed controls remain available
+observing: on   capture endpoint: unreachable   controls: valid   buffered: 128/500 (oldest aging out)   backfill: pending
+# governed-control read unavailable -> pause sampling/shipping and preserve the queue
+observing: PAUSED   controls: unavailable   buffered: 128/500 (queue preserved)
 # paused -> total stop
 observing: PAUSED   machine: rasmus-macbook   buffered: 0   (no capture, no buffering, no shipping)
 ```
@@ -77,14 +90,22 @@ day of observations.
       screensavered. Verify: `tests/heimdal/test_screen_client_capture.py::test_no_sample_when_idle_or_locked` (Bifrost: `ScreenObserverCaptureTests.testNoSampleWhenIdle`)
 - [ ] AC2 (enforcement): an excluded app being frontmost means **no capture** — asserted at the capture
       entrypoint, before any buffer write or network call. Verify: `tests/heimdal/test_screen_exclusion.py::test_excluded_app_never_captured` (asserts the exclusion check gates the capture call site, not a host-side filter)
-- [ ] AC3 (enforcement): pause stops sampling, buffering, and shipping entirely; resume restores
-      capture. Verify: `tests/heimdal/test_screen_pause.py::test_pause_is_durable_and_total` (asserts the capture loop no-ops while paused and the buffer does not grow)
+- [ ] AC3 (enforcement): the status indicator is derived from actual capture-loop state and never
+      reports `observing` while paused, idle/locked, or when governed settings are missing or invalid.
+      An unavailable, invalid, or ambiguous control read fails paused: stop new sampling/shipping,
+      preserve queued bundles, and resume only after a fresh valid control response for the same
+      vault/instance binding and current exclusions are reapplied. Pause stops sampling, buffering,
+      and shipping, and valid resume restores capture. Verify:
+      `tests/heimdal/test_screen_pause.py::test_visible_status_matches_capture_loop` (asserts visible status
+      agrees with the capture loop, the loop no-ops while paused, and the buffer does not grow)
 - [ ] AC4: the offline buffer is bounded and durable; a full buffer ages out oldest bundles with a
       local count, never grows unbounded. Verify: `tests/heimdal/test_screen_client_buffer.py::test_buffer_bounded_and_durable`
 - [ ] AC5: backfill after reconnect does not duplicate observations (re-shipped bundle dedups on
       `content_identity` host-side). Verify: `tests/heimdal/test_screen_client_buffer.py::test_backfill_idempotent_no_duplicates`
-- [ ] AC6: the client ships conforming `raw_capture_bundle`s and registers as a sensor before its first
-      admit. Verify: `tests/heimdal/test_screen_client_capture.py::test_ships_conforming_bundle_and_registers_sensor`
+- [ ] AC6: the client ships conforming `raw_capture_bundle`s using the fixed host-supported sensor
+      identity `heimdal_macos_screen_observer` / `v1`; the host allow-list check does not replace
+      `screen_always_on` consent admission. Verify:
+      `tests/heimdal/test_screen_client_capture.py::test_ships_conforming_bundle_and_registers_sensor`
 
 ## How to Verify (Pre-Merge)
 
@@ -109,10 +130,12 @@ still frames + app metadata only.
 Two durability-sensitive surfaces this task owns:
 
 - **Offline buffer.** Durable across client restart (bounded on-disk queue, not in-memory): bundles
-  captured while offline survive a client crash/restart and backfill when the host returns. Bounded by
-  `screen_client_buffer_max`; on overflow the **oldest** bundles are dropped with a local count (loss
-  is legible, disk is protected). The user experience on restart: buffered-but-unsent bundles resume
-  backfilling; nothing silently vanishes without the count reflecting it.
+  captured while the capture endpoint is unreachable and fresh governed controls remain available
+  survive a client crash/restart. Bounded by `screen_client_buffer_max`; on overflow the **oldest**
+  bundles are dropped with a local count (loss is legible, disk is protected). On restart, the client
+  begins paused and resumes ordered backfill only after a fresh valid control response matches the
+  same vault/instance binding and current exclusions have been reapplied. If controls are unavailable,
+  invalid, or ambiguous, the existing queue is preserved and no new sampling or shipping starts.
 - **Pause state.** Durable across client restart. A client paused when it crashed comes back **PAUSED**,
   never observing. The trust consequence of getting this wrong is severe: a pause that resets to
   "observing" on restart means the owner is captured without realizing — so the default on ambiguous
@@ -128,4 +151,4 @@ Two durability-sensitive surfaces this task owns:
 
 ## Related GitHub Issues
 
-One issue: `[Heimdal Screen Stream] macos-observer-client: cadence + metadata + pause + exclusions + durable offline buffer`. Ready after SCREEN-01 merges (∥ SCREEN-02). **May transfer to the `bifrost` repo.** External-boundary/client work; likely **opus-tier** (durable buffer + pause fail-safe + capture-time exclusion are correctness-critical at an external boundary). See scratchpad draft.
+Heimdal #3341 is the validation pointer for the native implementation tracked by [Bifrost #72](https://github.com/RasmusTho/bifrost/issues/72). Bifrost #72 depends on SCREEN-01 (#3343) and SCREEN-06 (#3342), and can proceed in parallel with SCREEN-02 after those contracts are delivered. External-boundary/client work; likely **opus-tier** (durable buffer + pause fail-safe + capture-time exclusion are correctness-critical at an external boundary). See scratchpad draft.

@@ -45,18 +45,33 @@ from __future__ import annotations
 
 import logging
 import os
+import re
+from contextlib import nullcontext
 from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Callable, Literal
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.api.routes.ingest_binding import ingest_binding_status
-from app.api.routes.vault_resolution import active_vault_root_or_selection_required
+from app.api.request_governed_write import governed_context_write, require_capture_context
+from app.instance.context_bound_write import context_bound_write_window, require_selected_targets
+from app.instance.context_bound_read import ContextBoundReadError, resolve_context_read_roots
+from app.instance.vault_registry import VaultRegistryStore
+from app.vault.active_context_v1 import ActiveContextSetV1
+from app.governance.governed_write import InvalidDecisionTokenError
+from app.api.compatibility_mutation import (
+    reject_scoped_vault_mutation,
+    require_compatibility_mutation,
+    require_compatibility_write_root,
+    seal_vault_mutation,
+)
+from app.api.routes.vault_resolution import compatibility_vault_root_or_selection_required
 from app.events.models import new_trace_id
+from app.events.provenance import EventProvenance
 from app.events.schema import make_outbox_event
 from app.governance.governed_write import (
     AuthorityReceipt,
@@ -64,6 +79,7 @@ from app.governance.governed_write import (
     GovernedWriteGrant,
 )
 from app.knowledge.write_ops import append_note_relative
+from app.model_access.catalog import CatalogError
 from app.outbox.events import INDEX_OUTBOX_PATH
 from app.services.outbox import (
     EVENT_ID_FINGERPRINT,
@@ -72,18 +88,32 @@ from app.services.outbox import (
     derive_idempotency_key,
     write_outbox_event,
 )
-from app.vault.paths import get_vault_inbox_dir_rel
+
+
+from app.vault import path_overlap
+from app.vault.paths import get_vault_capture_note_rel, get_vault_sources_dir_rel
 from app.write_guard import DEFAULT_WRITE_GUARD, WritesBlockedError
 from app.standing_questions.registration import RegistrationProposalResult, propose_question_registration
 
-logger = logging.getLogger(__name__)
 
-router = APIRouter(prefix="/companion", tags=["companion"])
+def _configured_event_provenance() -> EventProvenance | None:
+    from app.settings.runtime import get_settings_bundle
+
+    return EventProvenance.from_bundle_getter(get_settings_bundle)
+
+logger = logging.getLogger(__name__)
+# MVR-05B3: every capture mutation carries the pre-05C seal. The legacy route's
+# write target is proved to be the sole compatibility binding; the distinct
+# ``/capture/compatibility`` route revalidates its migrated precondition instead.
+router = APIRouter(
+    prefix="/companion",
+    tags=["companion"],
+    dependencies=[Depends(seal_vault_mutation)],
+)
 
 CAPTURE_APPENDED_EVENT = "capture.inbox.appended"
 _WRITE_GUARD_ACTION = "companion.capture.append"
 _WRITE_CLASS = "vault_capture_append"
-_DEFAULT_CAPTURE_NOTE_NAME = "inbox.md"
 _EVENT_SOURCE = "companion.capture"
 _STATE_OWNER = "knowledge"
 _GOVERNED_WRITE_ADAPTER = GovernedWriteAdapter()
@@ -103,6 +133,7 @@ class CaptureRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     text: str = Field(min_length=1)
+    target_binding_id: str | None = None
 
 
 class CaptureResponse(BaseModel):
@@ -132,20 +163,56 @@ class CaptureResponse(BaseModel):
     events_emitted: list[str] = Field(default_factory=list)
     governed_write: dict[str, Any] | None = None
     ingest_warning: str | None = None
-    registration_state: Literal["proposal_pending", "not_qualified", "degraded"] = "not_qualified"
+    registration_state: Literal["proposal_pending", "not_qualified", "degraded", "unavailable"] = "not_qualified"
     registration_proposal_id: str | None = None
 
 
 def _capture_note_rel(vault_root: Path) -> str:
-    override = (os.getenv("VAULT_CAPTURE_NOTE_REL") or "").strip()
-    if override:
-        return override
-    inbox_rel = get_vault_inbox_dir_rel(vault_root)
-    return (Path(inbox_rel) / _DEFAULT_CAPTURE_NOTE_NAME).as_posix()
+    return get_vault_capture_note_rel(vault_root)
+
+
+# Re-exported for route-level callers; path semantics are shared with runtime writers.
+_nearest_existing_directory = path_overlap._nearest_existing_directory
+_linux_mount_type = path_overlap._linux_mount_type
+_linux_ext4_casefolded = path_overlap._linux_ext4_casefolded
+_probe_case_insensitive_directory = path_overlap._probe_case_insensitive_directory
+_filesystem_name_semantics = path_overlap._filesystem_name_semantics
+_same_path_prefix = path_overlap._same_path_prefix
+_path_is_within = path_overlap._path_is_within
+
+
+def _capture_target_overlaps_sources(
+    note_rel: str, sources_dir_rel: str, *, vault_root: Path
+) -> bool:
+    """Compare normalized paths, following symlinks and filesystem aliases."""
+    return path_overlap.vault_paths_overlap(
+        note_rel,
+        sources_dir_rel,
+        vault_root=vault_root,
+    )
+
+# Captured text is plain intake (#6674): it must never form an AI panel or a
+# checked action that panel automation would read as a human confirmation.
+# Markdown backslash escapes keep the visible text and break only the syntax.
+_COMMENT_DELIMITER_RE = re.compile(r"%(?=%)")
+# Possessive quantifiers and the run-start anchor keep matching linear (no
+# backtracking over long ``#``/whitespace runs in caller-supplied text).
+_PANEL_HEADING_RE = re.compile(
+    r"(?<!#)#(#++)(?=\s*+ai-(?:instruktion|åtgärder|logg))", re.IGNORECASE
+)
+_CHECKBOX_RE = re.compile(r"(-\s*+)\[(?=[ xX]\])")
+
+
+def _inert_capture_line(line: str) -> str:
+    line = _COMMENT_DELIMITER_RE.sub(lambda _match: "%\\", line)
+    line = _PANEL_HEADING_RE.sub(
+        lambda match: "#" + "\\#" * len(match.group(1)), line
+    )
+    return _CHECKBOX_RE.sub(r"\1\\[", line)
 
 
 def _compose_entry(text: str, captured_at: str) -> str:
-    lines = text.splitlines() or [text]
+    lines = [_inert_capture_line(line) for line in (text.splitlines() or [text])]
     first = f"- [{captured_at}] {lines[0]}"
     continuation = [f"  {line}" for line in lines[1:]]
     return "\n".join([first, *continuation]) + "\n"
@@ -206,7 +273,7 @@ def _offer_question_registration_proposal(
             vault_root=vault_root,
             trace_id=trace_id,
         )
-    except (OSError, WritesBlockedError):
+    except (CatalogError, OSError, WritesBlockedError):
         logger.warning("standing-question proposal pass degraded trace_id=%s", trace_id, exc_info=True)
         return None
 
@@ -223,6 +290,7 @@ def _emit_capture_event(payload: dict[str, Any], trace_id: str) -> list[str]:
         source=_EVENT_SOURCE,
         payload=payload,
         trace_id=trace_id,
+        event_provenance=_configured_event_provenance(),
     )
     emitted = False
     try:
@@ -247,6 +315,7 @@ def _emit_capture_event(payload: dict[str, Any], trace_id: str) -> list[str]:
                     idempotency_key=derive_idempotency_key(
                         outbox_evt.event, outbox_evt.event_id, EVENT_ID_FINGERPRINT
                     ),
+                    producer="capture.appended",
                 )
                 emitted = emitted or bool(stored_id)
             except Exception as exc:
@@ -264,10 +333,16 @@ def _emit_capture_event(payload: dict[str, Any], trace_id: str) -> list[str]:
     return [CAPTURE_APPENDED_EVENT]
 
 
-@router.post("/capture", response_model=CaptureResponse)
-def capture_to_inbox(req: CaptureRequest, request: Request) -> CaptureResponse | JSONResponse:
+def _capture_to_inbox(
+    req: CaptureRequest, request: Request, context: ActiveContextSetV1 | None = None,
+    *, effect_check: Callable[[], None] | None = None,
+) -> CaptureResponse | JSONResponse:
     """Append a capture to the vault inbox note through the governed pipeline."""
     trace_id = getattr(request.state, "trace_id", None) or new_trace_id()
+    if context is None:
+        reject_scoped_vault_mutation(request)
+        if req.target_binding_id is not None:
+            raise HTTPException(status_code=409, detail="active_context_required")
 
     # Validation — never silently drop text: whitespace-only is an explicit,
     # named rejection (schema validation already rejected missing/empty text
@@ -297,9 +372,41 @@ def capture_to_inbox(req: CaptureRequest, request: Request) -> CaptureResponse |
 
     # vault-inbox note convention — resolution failures are explicit, the text is
     # never silently dropped.
-    vault_root = active_vault_root_or_selection_required(require_initialized=True)
-    if isinstance(vault_root, JSONResponse):
-        return vault_root
+    registry = None
+    if context is not None:
+        try:
+            require_selected_targets(context, (req.target_binding_id or "",))
+            registry = VaultRegistryStore(Path(os.environ["INSTANCE_VAULT_REGISTRY_PATH"]))
+            roots = resolve_context_read_roots(context, registry_store=registry)
+            vault_root = next(r.root for r in roots if r.vault_binding_id == req.target_binding_id)
+            registration = registry.load().registrations[req.target_binding_id or ""]
+            if registration.extensions.get("status") != "initialized":
+                raise InvalidDecisionTokenError("write target is not initialized")
+        except (InvalidDecisionTokenError, ContextBoundReadError) as exc:
+            raise HTTPException(status_code=409, detail="active_context_write_unavailable") from exc
+    else:
+        vault_root = compatibility_vault_root_or_selection_required(require_initialized=True)
+        if isinstance(vault_root, JSONResponse):
+            return vault_root
+        require_compatibility_write_root(request, vault_root)
+        registry_path = os.getenv("INSTANCE_VAULT_REGISTRY_PATH", "").strip()
+        if registry_path:
+            from app.api.routes.active_context_selection import build_selection_service, get_selection_store
+            from app.auth import resolve_auth_subject
+            registry = VaultRegistryStore(Path(registry_path))
+            from app.instance.filesystem_identity import resolve_filesystem_root_identity, same_filesystem_root
+            selected_identity = resolve_filesystem_root_identity(vault_root)
+            matches = [registration.vault_binding_id for registration in registry.load().registrations.values()
+                       if same_filesystem_root(resolve_filesystem_root_identity(registration.path), selected_identity)]
+            if len(matches) != 1:
+                raise HTTPException(status_code=409, detail="active_context_write_unavailable")
+            vault_root = Path(registry.load().registrations[matches[0]].path).resolve()
+            service = build_selection_service(get_selection_store())
+            credential = request.headers.get("X-API-Key")
+            derived = service.derive(resolve_auth_subject(request, credential), presented_credential=credential)
+            context = service.resolve_compatibility_write_context(derived=derived, binding_id=matches[0],
+                action=_WRITE_GUARD_ACTION, write_class=_WRITE_CLASS, required_permission="write").snapshot
+            req = req.model_copy(update={"target_binding_id": matches[0]})
     try:
         note_rel = _capture_note_rel(vault_root)
     except Exception as exc:
@@ -313,6 +420,37 @@ def capture_to_inbox(req: CaptureRequest, request: Request) -> CaptureResponse |
                 ),
             },
         ) from exc
+
+    # The governed capture inbox is outside the sensor/acquisition archive.
+    # Resolve the selected vault's configured Sources root before issuing any
+    # authorization token, and fail closed when that authority is malformed.
+    try:
+        sources_dir_rel = get_vault_sources_dir_rel(vault_root)
+        overlaps_sources = _capture_target_overlaps_sources(
+            note_rel, sources_dir_rel, vault_root=vault_root
+        )
+    except Exception as exc:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "error": "sources_zone_unresolved",
+                "message": (
+                    "The vault Sources zone could not be resolved; "
+                    f"nothing was written. {exc}"
+                ),
+            },
+        ) from exc
+    if overlaps_sources:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "error": "capture_sources_overlap",
+                "message": (
+                    "The capture target overlaps the vault Sources zone; "
+                    "nothing was written."
+                ),
+            },
+        )
 
     # Policy — the governed-write adapter maps WriteGuard approval to a
     # DecisionToken before the state-owning writer mutates the vault.
@@ -330,62 +468,93 @@ def capture_to_inbox(req: CaptureRequest, request: Request) -> CaptureResponse |
             detail=_writeguard_blocked_detail(exc),
         ) from exc
 
+    if context is not None:
+        grant = _GOVERNED_WRITE_ADAPTER.bind_context(
+            grant, context=context, target_binding_id=req.target_binding_id or "",
+        )
+
     # Deterministic writer — the governed append; its WriteReceipt is the
     # runtime acknowledgement.
-    captured_at = (
-        datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+    effect_window = (
+        context_bound_write_window(
+            context, target_binding_id=req.target_binding_id or "", token=grant.decision_token,
+            registry_store=registry, action=_WRITE_GUARD_ACTION, write_class=_WRITE_CLASS,
+            actor=_EVENT_SOURCE, resource=note_rel, effect_check=effect_check,
+        ) if context is not None and registry is not None else nullcontext(vault_root)
     )
-    receipt = append_note_relative(
-        note_rel,
-        _compose_append_entry(note_rel, text, captured_at, vault_root=vault_root),
-        vault_root=vault_root,
-    )
-    authority_receipt = _GOVERNED_WRITE_ADAPTER.record_authority_receipt(
-        decision_token=grant.decision_token,
-        mutation_receipt=receipt,
-        state_owner=_STATE_OWNER,
-        trace_id=trace_id,
-    )
-    governed_write = _governed_write_payload(grant, authority_receipt)
-
-    # Event pipeline — record the applied append (metadata only).
     try:
-        events_emitted = _emit_capture_event(
-            {
-                "note_path": receipt.locator.path,
-                "operation": receipt.operation,
-                "adapter": receipt.adapter,
-                "captured_at": captured_at,
-                "decision_token_id": grant.decision_token.token_id,
-                "authority_receipt_id": authority_receipt.receipt_id,
-                "governed_write": governed_write,
-            },
-            trace_id=trace_id,
-        )
-    except CaptureEventPersistenceError as exc:
-        raise HTTPException(
-            status_code=500,
-            detail={
-                "error": "authority_receipt_persistence_failed",
-                "state": "not_acknowledged",
-                "message": (
-                    "The capture was written, but its AuthorityReceipt could "
-                    "not be persisted; success acknowledgement was withheld."
-                ),
-                "trace_id": trace_id,
-            },
-        ) from exc
+        with effect_window:
+            captured_at = (
+                datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+            )
+            receipt = append_note_relative(
+                note_rel,
+                _compose_append_entry(note_rel, text, captured_at, vault_root=vault_root),
+                vault_root=vault_root,
+            )
+            authority_receipt = _GOVERNED_WRITE_ADAPTER.record_authority_receipt(
+                decision_token=grant.decision_token,
+                mutation_receipt=receipt,
+                state_owner=_STATE_OWNER,
+                trace_id=trace_id,
+            )
+            governed_write = _governed_write_payload(grant, authority_receipt)
 
-    registration = _offer_question_registration_proposal(
-        vault_root=vault_root, note_rel=note_rel, trace_id=trace_id
-    )
-    registration_state: Literal["proposal_pending", "not_qualified", "degraded"]
-    if registration is None or not registration.classification.classified:
-        registration_state = "degraded"
-    elif registration.proposal_id is not None:
-        registration_state = "proposal_pending"
-    else:
-        registration_state = "not_qualified"
+            # Event pipeline — record the applied append (metadata only).
+            try:
+                events_emitted = _emit_capture_event(
+                    {
+                        "note_path": receipt.locator.path,
+                        "operation": receipt.operation,
+                        "adapter": receipt.adapter,
+                        "captured_at": captured_at,
+                        "decision_token_id": grant.decision_token.token_id,
+                        "authority_receipt_id": authority_receipt.receipt_id,
+                        "governed_write": governed_write,
+                    },
+                    trace_id=trace_id,
+                )
+            except CaptureEventPersistenceError as exc:
+                raise HTTPException(
+                    status_code=500,
+                    detail={
+                        "error": "authority_receipt_persistence_failed",
+                        "state": "not_acknowledged",
+                        "message": (
+                            "The capture was written, but its AuthorityReceipt could "
+                            "not be persisted; success acknowledgement was withheld."
+                        ),
+                        "trace_id": trace_id,
+                    },
+                ) from exc
+
+            # Main append accountability is durable before optional cognition.
+            # Its failure must not erase an already applied capture's receipt;
+            # secondary same-note writes still hold this exact effect window.
+            # Legacy direct producer calls have no ASGI app and retain full behavior.
+            text_scope = getattr(getattr(request.scope.get('app'), 'state', None), 'activation_scope', 'full') == 'text-capture'
+            secondary_refused = False
+            try:
+                registration = None if text_scope else _offer_question_registration_proposal(
+                    vault_root=vault_root, note_rel=note_rel, trace_id=trace_id
+                )
+            except InvalidDecisionTokenError:
+                # The main capture and its accountability are already durable.
+                # A refused optional secondary effect cannot erase that truth.
+                registration = None
+                secondary_refused = True
+            registration_state: Literal["proposal_pending", "not_qualified", "degraded", "unavailable"]
+            if text_scope or secondary_refused:
+                registration_state = 'unavailable'
+            elif registration is None or not registration.classification.classified:
+                registration_state = "degraded"
+            elif registration.proposal_id is not None:
+                registration_state = "proposal_pending"
+            else:
+                registration_state = "not_qualified"
+
+    except (InvalidDecisionTokenError, ContextBoundReadError) as exc:
+        raise HTTPException(status_code=409, detail="active_context_write_unavailable") from exc
 
     # Ingest-binding visibility (#3119) — the write above already succeeded;
     # this only decides whether to accompany "written" with a warning that the
@@ -412,6 +581,31 @@ def capture_to_inbox(req: CaptureRequest, request: Request) -> CaptureResponse |
         registration_state=registration_state,
         registration_proposal_id=registration.proposal_id if registration else None,
     )
+
+
+@router.post("/capture", response_model=CaptureResponse)
+def capture_to_inbox(req: CaptureRequest, request: Request) -> CaptureResponse | JSONResponse:
+    return _capture_to_inbox(req, request)
+
+
+@router.post("/capture/scoped", response_model=CaptureResponse)
+@governed_context_write
+def capture_to_inbox_scoped(
+    req: CaptureRequest, request: Request,
+    context: ActiveContextSetV1 = Depends(require_capture_context),
+) -> CaptureResponse | JSONResponse:
+    return _capture_to_inbox(req, request, context)
+
+
+@router.post(
+    "/capture/compatibility",
+    response_model=CaptureResponse,
+    dependencies=[Depends(require_compatibility_mutation)],
+)
+def capture_to_inbox_compatibility(req: CaptureRequest, request: Request) -> CaptureResponse | JSONResponse:
+    """Callable migrated route; activation in shipped HTML remains deferred."""
+
+    return capture_to_inbox(req, request)
 
 
 __all__ = ["router", "CaptureRequest", "CaptureResponse", "CAPTURE_APPENDED_EVENT"]

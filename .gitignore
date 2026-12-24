@@ -19,6 +19,8 @@ env/
 .obsidian/
 vault/.obsidian/
 dist/
+# Yggdrasil token outputs are committed generated artifacts (design-system/yggdrasil/build.py --check).
+!design-system/yggdrasil/dist/
 build/
 .eggs/
 *.egg-info/
@@ -27,6 +29,7 @@ storage/
 checkpoints.sqlite
 provenance.jsonl
 *.txt
+!evidence/manual_coordinator_rotation_6195_retry1_v1/writer/frozen-verifier-5d657d8905f8f61ad24723fc55018bd1149a86d35345fe7cb4805cc59df8ff37.py.txt
 locate_search_backends.sh
 repo_tree.txt
 repo_counts.txt
@@ -35,7 +38,9 @@ scripts/codex_verify.sh
 scripts/export_objects.py
 scripts/ingest_real.sh
 !requirements-smoke.txt
+!requirements-builderops.txt
 !requirements-tts.txt
+!requirements-bws-deploy.txt
 .pytest_cache/
 .hypothesis/
 tmp/index-outbox.jsonl

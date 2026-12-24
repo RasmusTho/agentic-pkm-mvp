@@ -29,10 +29,9 @@ Default rule:
 - touching a skill does not itself escalate delivery depth; escalate only when the skill change
   alters high-risk runtime/release behavior or another trigger below applies
 - if any escalation trigger is true, use the escalation path instead of adding heavyweight checks here
-- an already-authenticated issue-free Tier 1 docs-authoring or governance PR with
-  `Final-Review-Rounds: 1` preserves that review decision through
-  `verification-and-closure :: Issue-free reviewed lane compatibility path`; it does not gain
-  Issue authority or a new review-round option
+- native session-owned delivery uses `verification-and-closure :: Routing`; independent review
+  and approved Issue batching do not by themselves require a phase-ledger merge
+- already-authenticated or executor-owned attempts retain their existing exception protocol
 
 ## Mandatory Hot-Path Gates
 
@@ -43,43 +42,80 @@ Default rule:
 - if they do not agree, stop and recover branch truth first
 
 2. Relevant checks for lane and risk
-- run the smallest checks that still cover the changed surface
+- resolve existing applicable results first; run only missing or invalidated checks covering the changed surface
 - do not expand into a full governance sweep for a low-risk PR
 - required checks must be known, current, and attached to the current head SHA
 - relevant repo-standard checks that cover the changed surface must be current, even when GitHub branch protection does not require them
 - failing checks that cover the changed surface are hard stops until fixed, rerun green, or explicitly classified as unrelated by evidence; `Unit tests (not pg)` is a hard stop when red on an app/test/runtime-affecting PR
+- a green `Unit tests (not pg)` does not cover heavy targets the selector reported as `deferred_targets`. Those run after merge on the ygg `dev` VM, with their verdict recorded by `.github/workflows/post-merge-heavy-tests.yml`, which alerts through a rolling `prio:high` Issue when red or missing. They are not a merge gate.
+
+## Publication Routing
+
+`.codex/skills/publish-pr/SKILL.md` owns the publication decision. Its native plan/apply command
+supports Tier 1/2 publication to `main`: issue-free docs/governance, bounded resumed linear
+candidates, exact explicitly named open-PR updates, and explicit batches of at most ten closing
+Issues. It binds strict credential-free fetch/push repository identity, live base SHA, the complete
+intended candidate file set, and exact governing/closing authority. New PRs require an absent head
+branch and empty all-state history; updates bind one exact open PR and retain scope revalidation.
+Native review rounds 0 and 1 do not automatically create executor requests or artifacts. Explicit
+executor round-1 construction and legacy round-2 requests remain supported; authenticated in-flight
+executor ownership never changes routes merely because an artifact exists.
+
+Resumed history retains the commit-message authority guard: every candidate commit after the
+bound base may use `Refs` but must not contain closing-keyword Issue references. This keeps prior
+commit messages from adding undeclared closing authority.
+
+Non-`main`, unbounded/merge history, conflicting or terminal PR history, Direct Repair, declared
+high-risk, and ambiguous readback cases route to `.codex/skills/publish-pr/FULL_PATH.md :: Procedure`.
+That file is the canonical full-path publication owner.
+Neither publication route owns merge, Issue closure, release, or deployment.
+
+For the qualified #6560 recovery, the native plan and apply path refuses the governing or closing
+Issue, existing PR #6565, or original worktree. Use the #6560 existing-PR proof in the full-path
+procedure before each effect. A reviewed intent comment binds account-attributed body bytes; the
+operator must separately preserve the ordered source of the actual attempt and its readback.
 
 ## PR Body Preparation
 
-`.codex/skills/publish-pr/SKILL.md :: Step 6` is the authoritative source of the four PR-body
-templates (implementation, docs-authoring, governance, direct-repair) actually used at publication
-time. Copy the template for the chosen lane directly from that step. Each template already carries
-the fields the `pr-contract` gate requires — a single `Final-Review-Rounds: 0` (light delivery path per `AGENTS.md :: Proportional delivery`), `1`, or `2` line, a
-filled `## BuilderOps Routing` section with no `<...>` placeholder, and, for direct repair, the
-complete `Type:` / `Reason:` / `Validation:` / `Issue required: no` block — so an agent that copies
-one of them and fills in the bracketed content satisfies the gate by construction.
+`scripts/pr_body_generator.py` is the authoritative body constructor for implementation,
+docs-authoring, governance, and direct-repair lanes. It accepts one explicit JSON mapping
+(`--input-json`) or equivalent explicit arguments and emits the complete body without writing to
+GitHub. The supported native path invokes it through
+`scripts/publication.py plan/apply` and binds the exact generated body digest into the plan.
+Unsupported publication paths still generate and inspect the body before their owning workflow
+opens or updates a PR. Required lane inputs must be concrete:
 
-`scripts/pr_body_generator.py` implements the same field contract as a standalone generator
-(`--input-json` in, a complete body out) and is available for ad hoc preflight or drift-checking
-against these templates, but no skill invokes it as part of the publication path. Wiring
-`publish-pr` to the generator is deliberately out of scope for now: the generator hard-enforces the
-full 16-field `SBS Impact` block (`docs/architecture/SBS_OPERATING_MODEL.md`), and that block's
-contract is under an open owner ruling tracked outside this doc — wiring the generator in before
-that ruling lands would cement a contract that may be about to change. Revisit this section once
-the ruling lands. Whichever source is used — skill template or generator — required lane inputs must
-be concrete before any PR is opened:
-
-- implementation lane requires a linked issue;
+- implementation lane requires a governing issue; an explicit `closing_issues` list may name up to
+  ten unique positive IDs independently of that governing parent; the generator does not infer a set;
+- native issue-backed intake may explicitly keep its governing Issue open for post-merge proof:
+  supply `non_closing: true` and `closing_issues: []` in body input, and `--non-closing` to
+  `publication.py plan` (or the standalone generator). The body carries exactly one
+  `Issue-Lifecycle: non-closing` declaration, one governing Issue and its exact pickup receipt,
+  with no closing keywords or `Verified-Closing-Issues` authority. An empty set without this
+  opt-in, a missing/foreign receipt, or mixed lifecycle declarations fails closed. Ordinary
+  omitted closing input still closes the governing Issue; explicit batches retain the one-to-ten
+  limit. This native intake shape does not authorize dispatched/fenced verification or final Issue
+  closure; the governing Issue stays open until its remaining acceptance is proved;
 - closing authority must be declared only on a dedicated `Fixes #<id>`, `Closes #<id>`, or
   `Resolves #<id>` line; narrative prose must never place a closing keyword directly adjacent to
   `#<id>`;
 - every body requires concrete SBS impact, validation, and owner-doc writeback resolution;
 - issue-backed and direct-repair bodies require concrete BuilderOps routing lines;
 - direct repair requires `Type`, `Reason`, `Validation`, and `Issue required: no`.
+- issue-backed bodies require the exact successful `pickup-claim-complete` line emitted by
+  `scripts/issue_pickup_claim.sh` under the `pickup_receipt` input. The generator validates the
+  dispatcher-backed or GitHub-label-only fallback form and binds its Issue to the declared
+  governing or explicit closing Issue before any staging, commit, branch reservation, push, or PR
+  creation. Free-text wrapper values, including spaces, are preserved unchanged. Capture the final
+  wrapper line or use `--pickup-receipt-file` with the captured stdout: the file must contain exactly
+  one success line, alongside any preflight output. Issue-free bodies omit the receipt; explicit
+  multi-Issue bodies may use a closing child's receipt without fabricating a claim on an open parent.
+  The receipt remains provenance, not checkout authentication or live lease authority. Native apply
+  checks the generated body and digest before effects and retains its later post-commit drift check.
 
-Neither the skill templates nor the generator weaken `pr-contract`, infer issues silently, open PRs,
-or write to GitHub. CI remains the authority for whether the final PR body satisfies the repository
-contract.
+Neither the generator nor a publication plan weakens `pr-contract`, infers issues silently, or
+becomes PR authority. CI remains the authority for whether the final live PR body satisfies the
+repository contract.
 
 ## Multi-Issue PR Scope
 
@@ -175,11 +211,20 @@ python3 scripts/ci_stall_classifier.py \
   --now "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 ```
 
+The merge wait, CI handoff resume, stall classifier, lifecycle plan, and authenticated merge
+authority all consume the canonical per-name replacement rule in
+[`CI_WAIT_CONTRACT.md` Rule 7](../../.codex/skills/_shared/CI_WAIT_CONTRACT.md). Keep this hot path
+operational: the shared contract prevents an event-inapplicable duplicate from producing
+false-green coordination evidence.
+
 Classifier output is advisory coordination evidence only:
 - `wait`: pending checks are still within the bounded threshold; keep waiting with the REST/backoff
   path.
-- `stalled`: queued or in-progress checks exceeded the threshold; record a CI-pending handoff or
-  consider an explicit rerun workflow if one owns that action.
+- `stalled`: a pending check exceeded its wait budget or lacks timing evidence; inspect job progress
+  and diagnostics. Defaults are 135 minutes for the running required unit gate and 30 minutes for
+  queued/other checks; an explicit caller threshold overrides both. Elapsed age alone justifies
+  neither a rerun nor a terminal CI-pending handoff;
+  apply `GOVERNANCE_PROPORTIONALITY.md :: Delivery budgets and stop-loss` before suspending delivery.
 - `flaky_or_external_failure`: latest failed conclusions point to infrastructure-style behavior
   such as timeout/cancel/stale; rerun guidance is advisory and does not make the check acceptable.
 - `actionable_failure`: latest failed checks need repair or failure-context collection, not waiting.
@@ -204,7 +249,7 @@ poll GitHub. GitHub check conclusions and the PR head SHA remain the authority.
 - incorrect or not applicable -> short response
 
 The protected severity floors and dispatcher receipt compatibility rule are normative in
-`.codex/skills/verification-and-closure/SKILL.md :: Severity routing`. There is no valid
+`.codex/skills/verification-and-closure/FULL_PATH.md :: Severity routing`. There is no valid
 `blocking P2`.
 
 Compatibility for the current `pr-integration` consumer: its legacy `cheap fix` bucket is not a
@@ -218,6 +263,8 @@ bucket list cannot override this canonical routing.
 - record PR number, issue number(s), current head SHA, lane, risk, checks run, review classification, and next handoff
 - record BuilderOps routing: records/projections/receipts created, or `none` with a short reason
 - include enough traceability to prove the current delivery state without replaying the full procedure
+- execute that next workflow under `.codex/skills/README.md :: Workflow continuation`; the receipt
+  is intermediate until verification-and-closure observes merge and reconciliation or records stop-loss
 
 5. Issue/PR lifecycle and post-merge proof placement
 - a closing slice Issue may require only `Verify:` evidence that is available before its PR merges;
@@ -288,14 +335,13 @@ Placement: prefer placing the `## Direct Repair` block first in the PR body (bef
 
 ## Governance Lane vs Direct Repair for Workflow Files
 
-The Governance lane checkbox (`- [x] Governance lane`) has a narrow allowed-file set in `issue-pr-governance.yml`. It covers `docs/`, `.codex/skills/`, and a small set of exact files. It does **not** cover `.github/workflows/*.yml` files broadly — only `issue-pr-governance.yml` itself is in the exact-file allowlist.
-
-Rule: any PR that changes `.github/workflows/` files other than `issue-pr-governance.yml` must use **Direct Repair** (not the Governance lane checkbox). Direct Repair bypasses the file restriction and is the correct path for bounded CI/workflow repairs.
-
-Summary:
-- `issue-pr-governance.yml` change → Governance lane or Direct Repair both work
-- Any other `.github/workflows/*.yml` change → Direct Repair required
-- `docs/**` or `.codex/skills/**` change → Governance lane or Direct Repair both work
+Select the lane from the current enforced `governanceAllowedExact` and
+`governanceAllowedPrefixes` in `.github/workflows/issue-pr-governance.yml`, mirrored by
+`DEV_WORKFLOW.md :: Governance lane`. Both `issue-pr-governance.yml` and `ci-smoke.yaml` are
+admitted governance surfaces. A bounded governance repair within that allowlist may use the
+Governance lane; it does not need a Direct Repair detour. Other workflow files still require
+an applicable lane, such as bounded Direct Repair. Judge the actual changed-file set rather than
+applying an outdated blanket prohibition to all workflow files.
 
 ## Escalation Triggers
 
@@ -314,8 +360,13 @@ Low-risk wording or reference-only skill edits may stay on the hot path if safet
 ## Safety Invariants
 
 - current SHA truth before merge
-- issue-backed merge neutralizes authenticated body closers immediately before the exact-head merge,
-  revalidates the neutralized live body/head/closing links and requires `pr-contract` to authenticate
+- executor/in-flight path only: before neutralization, derive and preserve the canonical case-sensitive repository identity from
+  live GitHub REST evidence and independently authenticate the just-posted exact receipt against the
+  original live body/head/issue sets/run/unchanged accounting. Failed readback permits no body effect
+- executor/in-flight issue-backed merge neutralizes authenticated body closers immediately before the exact-head merge,
+  publishes the neutralized body in the LF-less canonical transport form, revalidates the live
+  body/head/closing links with at most one stored terminal LF, rejects a second LF, CR/CRLF, or any
+  other whitespace drift, and requires `pr-contract` to authenticate
   its trusted exact-head authority receipt, uses a fixed non-closing merge message,
   persists trusted authority plus continuous prepared/merged/reconciled/restored phases, explicitly
   closes only the authenticated issue set, reconciles any body-race closure attributable to that PR,
@@ -327,7 +378,13 @@ Low-risk wording or reference-only skill edits may stay on the hot path if safet
 - a neutralized PR body may not outlive its merge attempt: neutralization requires a head-bound
   readiness statement that CI and review are green and no further commits are anticipated, and a head
   change while the body is still neutralized requires restoring the canonical body before further
-  repair work
+  repair work; an exact-head body stranded by the historical extra-LF transport is restoration-only
+  and requires the unique authenticated body/receipt proof before the original body may be restored
+- exact case-only repository metadata recovery is restoration-only: complete canonical live PR
+  identity, one trusted canonical receipt, exact run/accounting/body/issue binding and absence of
+  phase or extra authority evidence may name the unique original body. The malformed receipt remains
+  invalid merge authority; retain its history and accounting and authenticate a new canonical run
+  through every ordinary CI, review, body-edit/projection and phase gate before any merge
 - branch/worktree sanity before commit, push, or merge
 - required and relevant repo-standard checks must be known and non-stale
 - blocking review feedback must be addressed or explicitly classified

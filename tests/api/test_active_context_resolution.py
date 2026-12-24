@@ -7,12 +7,15 @@ requires -- the store is never seeded directly.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
 
 from app.api.app import app
+from app.api.routes import ask as ask_routes
 from app.api.routes import active_context_selection as selection_routes
 from app.governance.binding_authority import (
     BindingAuthorizationError,
@@ -23,6 +26,7 @@ from app.instance.active_context_service import (
     ACTION_SELECTION_INSPECT,
     PERMISSION_SELECTION_READ,
     WRITE_CLASS_READ,
+    ActiveContextSelectionService,
     binding_facts,
     build_authorizer,
     resolve_principal,
@@ -32,6 +36,7 @@ from app.instance.context_selection import (
     ContextSelectionStore,
     SelectionPrincipalMismatchError,
 )
+from app.instance.context_bound_read import ContextBoundReadError, resolve_context_read_roots
 from app.instance.local_operator_principal import AuthPosture, PrincipalPreflightError
 from app.vault.active_context_v1 import (
     ActiveContextSetV1,
@@ -40,6 +45,7 @@ from app.vault.active_context_v1 import (
     WorkspaceState,
 )
 from tests._mvr03_principal_harness import provisioned_instance
+from tests.helpers.instance_storage_capability import STORAGE_MUTATION_CAPABILITY
 from tests.helpers.revoked_binding_authorizer import RevokedBindingAuthorizer
 
 SELECTION_URL = "/api/companion/active-context/selection"
@@ -83,6 +89,14 @@ def _create(client: TestClient, binding_ids: list[str]) -> dict:
     return response.json()
 
 
+def build_selection_service_for(runtime, record) -> ActiveContextSelectionService:
+    return ActiveContextSelectionService(
+        registry_store=runtime.registry,
+        principal_record=record,
+        selection_store=ContextSelectionStore(),
+    )
+
+
 def _service_resolver(runtime, record):
     """A resolver over live registry truth, matching what the request path builds."""
 
@@ -93,6 +107,258 @@ def _service_resolver(runtime, record):
         authorizer=build_authorizer(snapshot),
         instance_identity=snapshot.app_install_id,
     )
+
+
+def test_request_resolution_prefers_override_without_global_fallback(instance) -> None:
+    """MVR-05B resolves one immutable request snapshot from the bearer carriers."""
+    runtime, first, second, record = instance
+    service = ActiveContextSelectionService(
+        registry_store=runtime.registry,
+        principal_record=record,
+        selection_store=ContextSelectionStore(),
+    )
+    derived = service.derive("trusted_loopback")
+    session_bearer, _ = service.create(derived=derived, binding_ids=[first.vault_binding_id])
+    override_bearer, _ = service.create(derived=derived, binding_ids=[second.vault_binding_id])
+
+    resolved = service.resolve_request_context(
+        derived=derived,
+        session_bearer=session_bearer,
+        override_bearer=override_bearer,
+        **_READ_GOV_INPUTS,
+    ).snapshot
+    assert resolved.binding_ids == (second.vault_binding_id,)
+    assert resolved.generation == 1
+
+
+def test_request_resolution_rotates_generation_on_live_registry_drift(instance) -> None:
+    """A later request sees a higher generation after its binding truth changes."""
+
+    runtime, first, _second, record = instance
+    service = ActiveContextSelectionService(
+        registry_store=runtime.registry,
+        principal_record=record,
+        selection_store=ContextSelectionStore(),
+    )
+    derived = service.derive("trusted_loopback")
+    bearer, _ = service.create(derived=derived, binding_ids=[first.vault_binding_id])
+
+    before = service.resolve_request_context(
+        derived=derived, session_bearer=bearer, override_bearer=None, **_READ_GOV_INPUTS
+    )
+    registration = runtime.registry.lookup(first.vault_binding_id)
+    assert registration is not None
+    runtime.registry.update_registration(
+        replace(
+            registration,
+            extensions={
+                **(registration.extensions or {}),
+                "bindingRevision": runtime.registry.load().revision + 1,
+            },
+        ),
+        _capability=STORAGE_MUTATION_CAPABILITY,
+    )
+    after = service.resolve_request_context(
+        derived=derived, session_bearer=bearer, override_bearer=None, **_READ_GOV_INPUTS
+    )
+
+    assert before.snapshot.generation == 1
+    assert after.snapshot.generation == 2
+    assert after.invalidation is not None
+    assert after.invalidation.previous_generation == 1
+
+
+def test_context_bound_read_roots_reject_a_stale_binding_revision(instance) -> None:
+    """Filesystem readers cannot rebind a frozen snapshot after registry drift."""
+
+    runtime, first, _second, record = instance
+    service = ActiveContextSelectionService(
+        registry_store=runtime.registry,
+        principal_record=record,
+        selection_store=ContextSelectionStore(),
+    )
+    derived = service.derive("trusted_loopback")
+    bearer, _ = service.create(derived=derived, binding_ids=[first.vault_binding_id])
+    context = service.resolve_request_context(
+        derived=derived, session_bearer=bearer, override_bearer=None, **_READ_GOV_INPUTS
+    ).snapshot
+
+    roots = resolve_context_read_roots(context, registry_store=runtime.registry)
+    assert [(root.vault_binding_id, root.context_generation) for root in roots] == [
+        (first.vault_binding_id, 1)
+    ]
+
+    registration = runtime.registry.lookup(first.vault_binding_id)
+    assert registration is not None
+    runtime.registry.update_registration(
+        replace(
+            registration,
+            extensions={
+                **(registration.extensions or {}),
+                "bindingRevision": runtime.registry.load().revision + 1,
+            },
+        ),
+        _capability=STORAGE_MUTATION_CAPABILITY,
+    )
+    with pytest.raises(ContextBoundReadError, match="binding revision changed"):
+        resolve_context_read_roots(context, registry_store=runtime.registry)
+
+
+def test_request_uses_one_context_generation_end_to_end(
+    instance, client, monkeypatch
+) -> None:
+    """MVR-05B seals the HTTP scope carrier behind one immutable snapshot."""
+
+    runtime, first, second, _record = instance
+    session = _create(client, [first.vault_binding_id])
+    override = _create(client, [second.vault_binding_id])
+    observed: dict[str, object] = {}
+
+    # Count every production resolution and capture the GOV inputs it receives.
+    resolutions: list[dict[str, object]] = []
+    real_resolve = ActiveContextSelectionService.resolve_request_context
+
+    def _spy_resolve(self, **kwargs):  # type: ignore[no-untyped-def]
+        result = real_resolve(self, **kwargs)
+        resolutions.append({**kwargs, "snapshot": result.snapshot})
+        return result
+
+    monkeypatch.setattr(ActiveContextSelectionService, "resolve_request_context", _spy_resolve)
+
+    # Mutable global selection is never consulted again once the request resolved.
+    import app.vault.manager as vault_manager_module
+
+    monkeypatch.setattr(
+        vault_manager_module,
+        "get_vault_manager",
+        lambda: pytest.fail("a scoped request consulted the process-global selection"),
+    )
+
+    from app.instance.binding_effect_lease import BindingEffectLeaseManager
+
+    leases = BindingEffectLeaseManager.for_runtime(
+        registry_store=runtime.registry,
+        state_root=runtime.registry.path.parent / "binding-effect-leases",
+        ownership_root=runtime.ledger.root,
+    )
+
+    def _fake_ask(*_args, **kwargs):  # type: ignore[no-untyped-def]
+        observed.update(kwargs)
+        # The request's own binding is held under its shared effect lease, by the
+        # binding's active ownership lease, for the whole graph run.
+        binding_id = kwargs["active_context"].binding_ids[0]
+        observed["shared_holders"] = len(leases.persisted_state(binding_id)["sharedHolders"])
+        observed["owner"] = leases.active_owner(binding_id)
+        return SimpleNamespace(answer="resolved", hits=[])
+
+    monkeypatch.setattr(ask_routes, "run_ask_graph", _fake_ask)
+    monkeypatch.setattr(ask_routes, "_ensure_hybrid_store_loaded", lambda: None)
+    ask_routes._HYBRID_WARMED = True
+    try:
+        response = client.post(
+            "/api/ask/scoped",
+            json={"question": "which context?", "scope": "client-authored-escape"},
+            headers={
+                "X-Active-Context-Session": session["context_selection_id"],
+                "X-Active-Context-Override": override["context_selection_id"],
+            },
+        )
+    finally:
+        ask_routes._HYBRID_WARMED = False
+
+    assert response.status_code == 200, response.text
+    # The supplied scope cannot reach retrieval. The override selection wins,
+    # and the current policy derives the canonical server scope.
+    assert observed["active_scope"] == "default"
+
+    # Exactly one resolution for the request, and the graph received that very object.
+    (resolution,) = resolutions
+    snapshot = resolution["snapshot"]
+    assert observed["active_context"] is snapshot
+    assert snapshot.binding_ids == (second.vault_binding_id,)
+    assert snapshot.generation == 1
+    # Cognitive dimensions are preserved on the propagated snapshot, server-derived.
+    derived = build_selection_service_for(runtime, _record).derive("trusted_loopback")
+    assert snapshot.workspace == derived.workspace
+    assert snapshot.scope == derived.scope
+    assert snapshot.sphere_memberships == derived.sphere_memberships
+    assert snapshot.situated_identity == derived.situated_identity
+    assert snapshot.principal_context == derived.principal
+    # Action / write class / permission travel separately to GOV, not on the context.
+    assert resolution["action"] == ACTION_SELECTION_INSPECT
+    assert resolution["write_class"] == WRITE_CLASS_READ
+    assert resolution["required_permission"] == PERMISSION_SELECTION_READ
+    assert not {"action", "write_class", "required_permission"} & set(vars(snapshot))
+    # Active ownership lease evidence: the binding was held while the graph ran.
+    assert observed["shared_holders"] == 1
+    assert observed["owner"] is not None
+    assert observed["owner"].vault_binding_id == second.vault_binding_id
+    assert len(leases.persisted_state(second.vault_binding_id)["sharedHolders"]) == 0
+
+
+def test_ask_route_refuses_invalid_override_without_falling_back_to_session(
+    instance, client, monkeypatch
+) -> None:
+    """An explicit but stale override is a fail-closed request, never a fallback."""
+
+    _runtime, first, _second, _record = instance
+    session = _create(client, [first.vault_binding_id])
+    monkeypatch.setattr(ask_routes, "run_ask_graph", lambda *_args, **_kwargs: pytest.fail("ASK ran"))
+
+    response = client.post(
+        "/api/ask/scoped",
+        json={"question": "which context?"},
+        headers={
+            "X-Active-Context-Session": session["context_selection_id"],
+            "X-Active-Context-Override": "unknown-override-bearer",
+        },
+    )
+
+    assert response.status_code == 401, response.text
+    assert "reselection_required" in response.json()["detail"]
+    assert "unknown-override-bearer" not in response.text
+
+
+def test_scoped_ask_refuses_a_stripped_carrier_before_legacy_default(instance, client, monkeypatch) -> None:
+    """Route identity prevents a migrated client from downgrading to `/ask`."""
+
+    monkeypatch.setattr(ask_routes, "run_ask_graph", lambda *_args, **_kwargs: pytest.fail("ASK ran"))
+    response = client.post("/api/ask/scoped", json={"question": "which context?"})
+
+    assert response.status_code == 401, response.text
+    assert response.json()["detail"] == "reselection_required"
+
+
+def test_scoped_note_reads_keep_sessions_and_source_bindings_isolated(instance, client) -> None:
+    """Two scoped requests enumerate only their own registry-bound roots."""
+
+    runtime, first, second, _record = instance
+    first_root = Path(runtime.registry.lookup(first.vault_binding_id).path)  # type: ignore[union-attr]
+    second_root = Path(runtime.registry.lookup(second.vault_binding_id).path)  # type: ignore[union-attr]
+    (first_root / "only-first.md").write_text("# First", encoding="utf-8")
+    (second_root / "only-second.md").write_text("# Second", encoding="utf-8")
+    first_session = _create(client, [first.vault_binding_id])
+    second_session = _create(client, [second.vault_binding_id])
+
+    first_response = client.get(
+        "/api/companion/vault/notes/scoped",
+        headers={"X-Active-Context-Session": first_session["context_selection_id"]},
+    )
+    second_response = client.get(
+        "/api/companion/vault/notes/scoped",
+        headers={"X-Active-Context-Session": second_session["context_selection_id"]},
+    )
+
+    assert first_response.status_code == 200, first_response.text
+    assert second_response.status_code == 200, second_response.text
+    first_notes = first_response.json()["notes"]
+    second_notes = second_response.json()["notes"]
+    assert [(note["path"], note["vault_binding_id"]) for note in first_notes] == [
+        ("only-first.md", first.vault_binding_id)
+    ]
+    assert [(note["path"], note["vault_binding_id"]) for note in second_notes] == [
+        ("only-second.md", second.vault_binding_id)
+    ]
 
 
 def _record_for(store: ContextSelectionStore, raw_id: str, principal, instance_identity):
@@ -642,3 +908,66 @@ def test_instance_identity_never_substitutes_for_principal_context(instance, cli
         companion_proxy_configured=False,
     )
     assert other_posture.subjects() == ("trusted_loopback",)
+def test_request_override_header_outranks_session_without_mutating_it(
+    instance, client, monkeypatch
+) -> None:
+    """Production `/api/ask/scoped`: the override wins for exactly one request.
+
+    The retained session is neither rebound nor advanced, the next session-only
+    request resolves the session's own binding, and an invalid (or blank)
+    explicit override fails closed instead of using the valid session.
+    """
+
+    _runtime, first, second, _record = instance
+    session = _create(client, [first.vault_binding_id])
+    override = _create(client, [second.vault_binding_id])
+    session_id = session["context_selection_id"]
+    seen: list[ActiveContextSetV1] = []
+
+    def _fake_ask(*_args, **kwargs):  # type: ignore[no-untyped-def]
+        seen.append(kwargs["active_context"])
+        return SimpleNamespace(answer="resolved", hits=[])
+
+    monkeypatch.setattr(ask_routes, "run_ask_graph", _fake_ask)
+    monkeypatch.setattr(ask_routes, "_ensure_hybrid_store_loaded", lambda: None)
+    ask_routes._HYBRID_WARMED = True
+    try:
+        overridden = client.post(
+            "/api/ask/scoped",
+            json={"question": "override?"},
+            headers={
+                "X-Active-Context-Session": session_id,
+                "X-Active-Context-Override": override["context_selection_id"],
+            },
+        )
+        assert overridden.status_code == 200, overridden.text
+        assert seen[-1].binding_ids == (second.vault_binding_id,)
+
+        # The retained session is unchanged by the one-request override.
+        retained = client.get(SELECTION_URL, headers={"X-Active-Context-Session": session_id})
+        assert retained.status_code == 200, retained.text
+        assert retained.json()["context"]["vault_binding_ids"] == [first.vault_binding_id]
+        assert retained.json()["context"]["generation"] == session["context"]["generation"]
+
+        # The next request without the override resolves the session's own binding.
+        plain = client.post(
+            "/api/ask/scoped",
+            json={"question": "session?"},
+            headers={"X-Active-Context-Session": session_id},
+        )
+        assert plain.status_code == 200, plain.text
+        assert seen[-1].binding_ids == (first.vault_binding_id,)
+
+        # An invalid or blank explicit override never falls back to the valid session.
+        calls = len(seen)
+        for bad in ("unknown-override-bearer", ""):
+            refused = client.post(
+                "/api/ask/scoped",
+                json={"question": "fallback?"},
+                headers={"X-Active-Context-Session": session_id, "X-Active-Context-Override": bad},
+            )
+            assert refused.status_code in {401, 409}, refused.text
+            assert "unknown-override-bearer" not in refused.text
+        assert len(seen) == calls
+    finally:
+        ask_routes._HYBRID_WARMED = False

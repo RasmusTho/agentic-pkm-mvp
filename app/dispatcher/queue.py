@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
+import logging
 import sqlite3
 import uuid
 from datetime import datetime, timezone
 from typing import Any
 
+from app.dispatcher.leases import reclaim_expired_leases
 from app.dispatcher.models import EventRecord, TaskRecord
 from app.dispatcher.store import SqliteStore
+
+
+logger = logging.getLogger(__name__)
 
 
 def _utc_now() -> str:
@@ -21,11 +26,28 @@ def _make_event_id() -> str:
     return f"evt-{uuid.uuid4().hex[:8]}"
 
 
-def next(store: SqliteStore, agent_id: str) -> TaskRecord | None:
-    """Return the next ready, unblocked, unleased task.
+def select_next(
+    store: SqliteStore,
+    agent_id: str,
+) -> tuple[TaskRecord | None, int]:
+    """Reclaim stale leases, then return the next eligible task and count.
 
-    Tasks are ordered by priority first, then by creation/update time (age).
+    Expired task-linked leases are reclaimed at the shared queue-selection
+    boundary, immediately before eligibility is evaluated. The existing
+    atomic lease reclaimer fences each mutation on its observed lease ID, so a
+    concurrent stale takeover cannot be erased by this sweep.
+
+    Returns the selected task and the number of leases reclaimed during this
+    selection. ``agent_id`` remains part of the selection API for callers that
+    identify the requesting agent; selection itself does not claim a task.
     """
+    reclaimed = reclaim_expired_leases(store)
+    reclaimed_count = len(reclaimed)
+    logger.info(
+        "dispatcher queue selection reclaimed %d expired lease(s)",
+        reclaimed_count,
+    )
+
     with store._connect() as conn:
         row = conn.execute(
             """
@@ -48,10 +70,18 @@ def next(store: SqliteStore, agent_id: str) -> TaskRecord | None:
             """
         ).fetchone()
 
-    if row is None:
-        return None
+    task = None if row is None else _row_to_task(row)
+    return task, reclaimed_count
 
-    return _row_to_task(row)
+
+def next(store: SqliteStore, agent_id: str) -> TaskRecord | None:
+    """Return the next ready, unblocked, unleased task.
+
+    Expired task-linked leases are reclaimed automatically before selection.
+    Tasks are ordered by priority first, then by creation/update time (age).
+    """
+    task, _ = select_next(store, agent_id)
+    return task
 
 
 def block(
@@ -121,50 +151,71 @@ def complete(
     store: SqliteStore,
     task_id: str,
     actor: str,
+    expected_lease_id: str | None = None,
 ) -> TaskRecord:
     """Mark a task as completed, releasing its lease.
 
     Only the current lease holder can complete the task.
     Emits a task.completed event.
     """
-    task = store.get_task(task_id)
-    if task is None:
-        raise ValueError(f"Task {task_id} not found")
-
-    if task.lease_id is None:
-        raise ValueError(f"Task {task_id} has no active lease")
-
-    lease = store.get_lease(task.lease_id)
-    if lease is None:
-        raise ValueError(f"Lease {task.lease_id} not found")
-
-    if lease.holder != actor:
-        raise ValueError(
-            f"Cannot complete task {task_id}: held by {lease.holder}, not {actor}"
-        )
-
     now = _utc_now()
-    lease.released_at = now
-    lease.release_reason = "completed"
-    store.upsert_lease(lease)
-
-    task.status = "completed"
-    task.lease_id = None
-    task.claimed_by = None
-    task.last_heartbeat_at = None
-    task.updated_at = now
-    store.upsert_task(task)
-
-    event = EventRecord(
-        event_id=_make_event_id(),
-        timestamp=now,
-        task_id=task_id,
-        event_type="task.completed",
-        actor=actor,
-        lease_id=lease.lease_id,
-    )
-    store.append_event(event)
-
+    with store._connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        task_row = conn.execute(
+            "SELECT * FROM dispatcher_tasks WHERE task_id = ?", (task_id,)
+        ).fetchone()
+        if task_row is None:
+            raise ValueError(f"Task {task_id} not found")
+        current_lease_id = task_row["lease_id"]
+        if current_lease_id is None:
+            raise ValueError(f"Task {task_id} has no active lease")
+        if expected_lease_id is not None and current_lease_id != expected_lease_id:
+            raise ValueError(
+                f"Cannot complete task {task_id}: lease changed from {expected_lease_id}"
+            )
+        lease_row = conn.execute(
+            "SELECT * FROM dispatcher_leases WHERE lease_id = ?", (current_lease_id,)
+        ).fetchone()
+        if lease_row is None:
+            raise ValueError(f"Lease {current_lease_id} not found")
+        if lease_row["holder"] != actor:
+            raise ValueError(
+                f"Cannot complete task {task_id}: held by {lease_row['holder']}, not {actor}"
+            )
+        released = conn.execute(
+            "UPDATE dispatcher_leases SET released_at = ?, release_reason = 'completed' "
+            "WHERE lease_id = ? AND holder = ? AND released_at IS NULL",
+            (now, current_lease_id, actor),
+        )
+        if released.rowcount != 1:
+            raise ValueError(f"Cannot complete task {task_id}: lease changed concurrently")
+        completed = conn.execute(
+            "UPDATE dispatcher_tasks SET status = 'completed', lease_id = NULL, "
+            "claimed_by = NULL, last_heartbeat_at = NULL, lease_expires_at = ?, "
+            "updated_at = ? WHERE task_id = ? AND lease_id = ? AND claimed_by = ?",
+            (lease_row["expires_at"], now, task_id, current_lease_id, actor),
+        )
+        if completed.rowcount != 1:
+            raise ValueError(f"Cannot complete task {task_id}: task changed concurrently")
+        event = EventRecord(
+            event_id=_make_event_id(),
+            timestamp=now,
+            task_id=task_id,
+            event_type="task.completed",
+            actor=actor,
+            lease_id=current_lease_id,
+        )
+        conn.execute(
+            "INSERT INTO dispatcher_events "
+            "(event_id, timestamp, task_id, event_type, actor, lease_id, payload) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (event.event_id, event.timestamp, event.task_id, event.event_type, event.actor, event.lease_id, None),
+        )
+        conn.commit()
+    if store._event_writer is not None:
+        store._event_writer.append(event)
+    task = store.get_task(task_id)
+    assert task is not None, f"task {task_id} missing after successful completion"
     return task
 
 

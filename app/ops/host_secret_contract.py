@@ -3,13 +3,20 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 import re
+from typing import cast
 from urllib.parse import quote
 
 
-DEFAULT_CONTRACT_PATH = Path("config/secrets/host_secret_contract.json")
+DEFAULT_CONTRACT_PATH = (
+    Path(__file__).resolve().parents[2]
+    / "config"
+    / "secrets"
+    / "host_secret_contract.json"
+)
 _CONTRACT_FIELDS = frozenset(
     {
         "version",
@@ -18,6 +25,9 @@ _CONTRACT_FIELDS = frozenset(
         "channels",
         "secrets",
         "consumers",
+        "bws",
+        "file_secrets",
+        "keychain_only_secrets",
     }
 )
 # `optional` is required on every declaration rather than defaulted (#4489):
@@ -27,23 +37,116 @@ _CONTRACT_FIELDS = frozenset(
 # consumer of a secret must resolve to identical material is a property of
 # the secret, and it must be stated explicitly rather than inferred from how
 # many consumers happen to declare it.
-_SECRET_FIELDS = frozenset(
-    {"logical_id", "child_binding", "kind", "optional", "shared_key_domain"}
+_SECRET_FIELDS = frozenset({"logical_id", "child_binding", "kind", "optional", "shared_key_domain"})
+_CONSUMER_FIELDS = frozenset(
+    {"consumer", "channels", "secrets", "optional_secrets", "role_requirements"}
 )
-_CONSUMER_FIELDS = frozenset({"consumer", "channels", "secrets", "role_requirements"})
 _KEYCHAIN_ACCOUNT_TEMPLATE = "{channel}:{consumer}:{secret}"
 _KEYCHAIN_SERVICE = "yggdrasil.host-secrets"
 _CHANNEL_PATTERN = re.compile(r"^[a-z][a-z0-9]{0,15}$")
-_CONSUMER_PATTERN = re.compile(
-    r"^[a-z][a-z0-9]{0,15}(?:-[a-z][a-z0-9]{0,15}){2,3}$"
-)
-_LOGICAL_SECRET_PATTERN = re.compile(
-    r"^[a-z][a-z0-9]{0,15}\.[a-z][a-z0-9-]{0,15}$"
-)
+_CONSUMER_PATTERN = re.compile(r"^[a-z][a-z0-9]{0,15}(?:-[a-z][a-z0-9]{0,15}){2,3}$")
+_LOGICAL_SECRET_PATTERN = re.compile(r"^[a-z][a-z0-9]{0,15}\.[a-z][a-z0-9-]{0,31}$")
 _CHILD_BINDING_PATTERN = re.compile(r"^[A-Z][A-Z0-9_]{0,127}$")
-_KIND_PATTERN = re.compile(r"^[a-z][a-z0-9-]{0,15}$")
+_KIND_PATTERN = re.compile(r"^[a-z][a-z0-9-]{0,31}$")
 _ROLE_PATTERN = re.compile(r"^[a-z][a-z0-9_]{0,15}$")
 _IDENTIFIER_MAX_LENGTH = 128
+CHANNEL_PROJECTS = {"dev": "non-prod", "test": "non-prod", "prod": "prod"}
+BWS_IDENTITIES = {
+    "heimdal.raw-store-key": "channel",
+    "heimdal.archive-pass": "channel",
+    "postgres.password": "channel",
+    "openai.api-key": "shared",
+    "anthropic.api-key": "shared",
+    "github.token": "shared",
+    "discord.webhook": "shared",
+    "typesafe.api-key": "channel",
+    "karakeep.session-token": "channel",
+    "karakeep.search-token": "channel",
+    "karakeep.api-key": "channel",
+    "karakeep.account-pass": "channel",
+    # The same OAuth client may be provisioned into both non-production
+    # channels, but the records stay channel-scoped so an unconfigured channel
+    # cannot inherit a sibling's optional group.
+    "youtube.oauth-client-id": "channel",
+    "youtube.oauth-client-secret": "channel",
+    "youtube.token-store-key": "channel",
+}
+BWS_MACHINE_ACCOUNTS = {
+    "admin": ["non-prod", "prod"],
+    "non-prod-reader": ["non-prod", "prod"],
+    "prod-reader": ["non-prod", "prod"],
+}
+BWS_ONLY_SECRETS = frozenset({"typesafe.api-key"})
+DATABASE_CONSUMERS = {
+    "postgres-db": "db",
+    "postgres-migrate": "migrate",
+    "postgres-api": "api",
+    "postgres-worker": "worker",
+    "postgres-watcher": "watcher",
+    "postgres-capture-watch": "heimdal-capture-watch",
+}
+YOUTUBE_SECRET_IDS = frozenset({
+    "youtube.oauth-client-id",
+    "youtube.oauth-client-secret",
+    "youtube.token-store-key",
+})
+YOUTUBE_BWS_CONSUMER_GRANTS = {
+    "youtube-runtime-api": YOUTUBE_SECRET_IDS,
+    "youtube-runtime-watcher": YOUTUBE_SECRET_IDS,
+}
+YOUTUBE_KEYCHAIN_CONSUMER = "youtube-auth-cli"
+_KEYCHAIN_ONLY_GRANTS = frozenset(
+    (channel, YOUTUBE_KEYCHAIN_CONSUMER, secret)
+    for channel in ("dev", "test")
+    for secret in YOUTUBE_SECRET_IDS
+)
+
+
+def youtube_runtime_consumers(channel: str) -> tuple[str, ...]:
+    return tuple(YOUTUBE_BWS_CONSUMER_GRANTS) if channel in {"dev", "test"} else ()
+
+
+def is_legacy_youtube_consumer_upgrade(
+    channel: str, historical: object, requested: object,
+) -> bool:
+    """Recognize only the bounded pre-YouTube non-production profile upgrade."""
+    if channel not in {"dev", "test"}:
+        return False
+    base = frozenset((*DATABASE_CONSUMERS, "heimdal-api-ingress"))
+    if (
+        isinstance(historical, (str, bytes))
+        or isinstance(requested, (str, bytes))
+        or not isinstance(historical, Iterable)
+        or not isinstance(requested, Iterable)
+    ):
+        return False
+    try:
+        return (
+            set(cast(Iterable[str], historical)) == base
+            and set(cast(Iterable[str], requested)) == base | set(youtube_runtime_consumers(channel))
+        )
+    except (TypeError, ValueError):
+        return False
+# The witness is not a deployment service and must never join a start/stop set.
+SOURCE_WITNESS_CONSUMER = "postgres-source-witness"
+SOURCE_WITNESS_SERVICE = "source-identity-db-witness"
+_ENVIRONMENT_GRANTS = {
+    "heimdal-api-ingress": {"heimdal.raw-store-key", "github.token"},
+    "heimdal-raw-migrate": {"heimdal.raw-store-key"},
+    "heimdal-capture-watch": {"heimdal.raw-store-key"},
+    "heimdal-cold-volume": {"heimdal.archive-pass"},
+    "builderops-model-inquiry": {"openai.api-key"},
+    "builderops-ckm-semantic": {"openai.api-key"},
+    "heimdal-external-alerts": {"discord.webhook"},
+}
+_KEYCHAIN_ONLY_SECRETS: frozenset[str] = frozenset()
+KARAKEEP_GRANTS = {
+    "karakeep-service-web": {"karakeep.session-token", "karakeep.search-token"},
+    "karakeep-service-search": {"karakeep.search-token"},
+    "heimdal-karakeep-fetch": {"karakeep.api-key"},
+    "karakeep-account-setup": {"karakeep.account-pass"},
+}
+KARAKEEP_SECRETS = frozenset(secret for secrets in KARAKEEP_GRANTS.values() for secret in secrets)
 
 
 class UndeclaredSecretConsumerError(ValueError):
@@ -70,10 +173,41 @@ class HostSecretContract:
     # unpack that tuple positionally, and optionality is a property of the
     # declaration, not of the identifier/binding/kind triple.
     optional_secrets: frozenset[str] = frozenset()
+    # A consumer can tolerate absence even when the secret remains globally
+    # required for other consumers. Present malformed values still fail closed.
+    optional_consumer_secrets: frozenset[tuple[str, str]] = frozenset()
     # Secrets every declared consumer must resolve to identical material for
     # (#4512). Kept beside `secret_definitions` for the same reason as
     # `optional_secrets`.
     shared_key_domain_secrets: frozenset[str] = frozenset()
+    # Local-only declarations never acquire a BWS identity or reader grant.
+    keychain_only_secrets: frozenset[str] = frozenset()
+
+    def bws_identity(self, *, channel: str, consumer: str, secret: str) -> tuple[str, str]:
+        if secret == "postgres.password":
+            self.file_binding(channel=channel, consumer=consumer, secret=secret)
+        else:
+            self.require_declared(channel=channel, consumer=consumer, secret=secret)
+        if (channel, consumer, secret) in _KEYCHAIN_ONLY_GRANTS:
+            raise UndeclaredSecretConsumerError("undeclared BWS consumer request")
+        if channel not in CHANNEL_PROJECTS or secret not in BWS_IDENTITIES:
+            raise UndeclaredSecretConsumerError("undeclared host secret request")
+        scope = BWS_IDENTITIES[secret]
+        prefix = "shared" if scope == "shared" else channel
+        return CHANNEL_PROJECTS[channel], f"{prefix}/{secret}"
+
+    def file_binding(self, *, channel: str, consumer: str, secret: str) -> tuple[str, str]:
+        if (channel in {"dev", "test"} and consumer == SOURCE_WITNESS_CONSUMER
+                and secret == "postgres.password"):
+            return SOURCE_WITNESS_SERVICE, "DATABASE_PASSWORD_FILE"
+        if (
+            channel not in CHANNEL_PROJECTS
+            or secret != "postgres.password"
+            or consumer not in DATABASE_CONSUMERS
+        ):
+            raise UndeclaredSecretConsumerError("undeclared host secret file request")
+        service = DATABASE_CONSUMERS[consumer]
+        return service, "POSTGRES_PASSWORD_FILE" if service == "db" else "DATABASE_PASSWORD_FILE"
 
     def require_declared(self, *, channel: str, consumer: str, secret: str) -> None:
         if (channel, consumer, secret) not in self.allowed:
@@ -101,16 +235,20 @@ class HostSecretContract:
         raise UndeclaredSecretConsumerError("undeclared host secret request")
 
     def is_optional(self, secret: str) -> bool:
-        """Whether an *absent* declaration may be skipped rather than fail closed.
+        """Whether absence is tolerated globally for this logical secret.
 
-        Optionality covers absence only. A declared secret that resolves to a
-        malformed value fails closed whether or not it is optional — see
-        ``host_secret_bootstrap._resolve_consumer_environment``.
+        Consumer exceptions are checked by ``is_optional_for_consumer``.
+        Optionality covers absence only; a present malformed value fails closed.
         """
         for logical_id, _child_binding, _kind in self.secret_definitions:
             if logical_id == secret:
                 return secret in self.optional_secrets
         raise UndeclaredSecretConsumerError("undeclared host secret request")
+
+    def is_optional_for_consumer(self, *, channel: str, consumer: str, secret: str) -> bool:
+        """Whether this declared consumer may proceed when *secret* is absent."""
+        self.require_declared(channel=channel, consumer=consumer, secret=secret)
+        return self.is_optional(secret) or (consumer, secret) in self.optional_consumer_secrets
 
     def is_shared_key_domain(self, secret: str) -> bool:
         """Whether every declared consumer of *secret* must hold identical material.
@@ -169,11 +307,20 @@ def _validated_unique_string_list(
 
 
 def _expected_child_binding(logical_id: str) -> str:
+    if logical_id == "karakeep.api-key":
+        return "KARAKEEP_API_TOKEN"
     return logical_id.replace(".", "_").replace("-", "_").upper()
 
 
 def load_host_secret_contract(path: Path = DEFAULT_CONTRACT_PATH) -> HostSecretContract:
-    payload = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_reject_duplicate_json_keys)
+    return load_host_secret_contract_bytes(path.read_bytes())
+
+
+def load_host_secret_contract_bytes(raw: bytes) -> HostSecretContract:
+    """Validate the independently loaded public JSON contract from exact bytes."""
+    if type(raw) is not bytes or not raw or len(raw) > 1024 * 1024:
+        raise ValueError("invalid host secret contract")
+    payload = json.loads(raw.decode("utf-8"), object_pairs_hook=_reject_duplicate_json_keys)
     if not isinstance(payload, dict) or set(payload) != _CONTRACT_FIELDS:
         raise ValueError("invalid host secret contract")
     if (
@@ -207,7 +354,8 @@ def load_host_secret_contract(path: Path = DEFAULT_CONTRACT_PATH) -> HostSecretC
             not _is_identifier(logical_id, _LOGICAL_SECRET_PATTERN)
             or not _is_identifier(child_binding, _CHILD_BINDING_PATTERN)
             or not _is_identifier(kind, _KIND_PATTERN)
-            or logical_id.rsplit(".", maxsplit=1)[1] != kind
+            or ("password" if logical_id == "karakeep.account-pass"
+                else logical_id.rsplit(".", maxsplit=1)[1]) != kind
             or child_binding != _expected_child_binding(logical_id)
             # `type(...) is not bool` rather than isinstance: bool is a subclass
             # of int, and a truthy 1 must not smuggle in an optional or
@@ -233,6 +381,7 @@ def load_host_secret_contract(path: Path = DEFAULT_CONTRACT_PATH) -> HostSecretC
     declared_channels = frozenset(channels)
     declared_secrets = frozenset(logical_ids)
     allowed: set[tuple[str, str, str]] = set()
+    optional_consumer_secrets: set[tuple[str, str]] = set()
     role_requirements: list[tuple[str, str, tuple[str, ...]]] = []
     declared_consumers: set[str] = set()
     for item in payload["consumers"]:
@@ -256,10 +405,17 @@ def load_host_secret_contract(path: Path = DEFAULT_CONTRACT_PATH) -> HostSecretC
             pattern=_LOGICAL_SECRET_PATTERN,
             error="invalid host secret identifier",
         )
-        if not set(consumer_channels).issubset(declared_channels) or not set(secrets).issubset(
-            declared_secrets
+        optional = item["optional_secrets"]
+        if (
+            not isinstance(optional, list)
+            or any(not _is_identifier(secret, _LOGICAL_SECRET_PATTERN) for secret in optional)
+            or len(set(optional)) != len(optional)
+            or not set(optional).issubset(secrets)
+            or not set(consumer_channels).issubset(declared_channels)
+            or not set(secrets).issubset(declared_secrets)
         ):
             raise ValueError("invalid host secret consumer declaration")
+        optional_consumer_secrets.update((consumer, secret) for secret in optional)
         for channel in consumer_channels:
             for secret in secrets:
                 allowed.add((channel, consumer, secret))
@@ -276,6 +432,10 @@ def load_host_secret_contract(path: Path = DEFAULT_CONTRACT_PATH) -> HostSecretC
             role_requirements.append((consumer, role, required_secrets))
     if not allowed:
         raise ValueError("host secret contract declares no consumers")
+    _validate_keychain_only_contract(payload, allowed)
+    _validate_bws_contract(
+        payload, allowed - _KEYCHAIN_ONLY_GRANTS, declared_secrets - _KEYCHAIN_ONLY_SECRETS
+    )
     return HostSecretContract(
         keychain_service=payload["keychain_service"],
         keychain_account_template=payload["keychain_account_template"],
@@ -283,5 +443,96 @@ def load_host_secret_contract(path: Path = DEFAULT_CONTRACT_PATH) -> HostSecretC
         secret_definitions=tuple(secret_definitions),
         role_requirements=tuple(role_requirements),
         optional_secrets=frozenset(optional_secrets),
+        optional_consumer_secrets=frozenset(optional_consumer_secrets),
         shared_key_domain_secrets=frozenset(shared_key_domain_secrets),
+        keychain_only_secrets=_KEYCHAIN_ONLY_SECRETS,
     )
+
+
+def _validate_keychain_only_contract(
+    payload: dict[str, object], allowed: set[tuple[str, str, str]]
+) -> None:
+    if (
+        payload["keychain_only_secrets"] != []
+        or not _KEYCHAIN_ONLY_GRANTS <= allowed
+        or any(grant[2] in _KEYCHAIN_ONLY_SECRETS for grant in allowed)
+    ):
+        raise ValueError("invalid host secret Keychain-only contract")
+
+
+def _validate_bws_contract(
+    payload: dict[str, object], allowed: set[tuple[str, str, str]], declared_secrets: frozenset[str]
+) -> None:
+    expected_allowed = {
+        (channel, consumer, secret)
+        for channel in CHANNEL_PROJECTS
+        for consumer, secrets in _ENVIRONMENT_GRANTS.items()
+        for secret in secrets
+    } | {("dev", "marr-server-dev", "typesafe.api-key")} | {
+        ("dev", "model-access-executor", "openai.api-key")
+    } | {
+        (channel, consumer, secret)
+        for channel in ("dev", "test")
+        for consumer, secrets in KARAKEEP_GRANTS.items()
+        for secret in secrets
+    } | {
+        (channel, consumer, secret)
+        for channel in ("dev", "test")
+        for consumer, secrets in YOUTUBE_BWS_CONSUMER_GRANTS.items()
+        for secret in secrets
+    }
+    expected_bws = {
+        "channel_projects": CHANNEL_PROJECTS,
+        "machine_accounts": BWS_MACHINE_ACCOUNTS,
+        "identities": [
+            {"logical_id": secret, "scope": scope} for secret, scope in BWS_IDENTITIES.items()
+        ],
+    }
+    bws = payload["bws"]
+    if not isinstance(bws, dict) or set(bws) != set(expected_bws):
+        raise ValueError("invalid host secret BWS contract")
+    identities = bws["identities"]
+    expected_ids = [
+        {"logical_id": secret, "scope": scope} for secret, scope in BWS_IDENTITIES.items()
+    ]
+    if (
+        bws["channel_projects"] != CHANNEL_PROJECTS
+        or bws["machine_accounts"] != expected_bws["machine_accounts"]
+        or not isinstance(identities, list)
+        or len(identities) != len(BWS_IDENTITIES)
+        or any(item not in identities for item in expected_ids)
+        or declared_secrets != frozenset(BWS_IDENTITIES) - {"postgres.password"}
+        or allowed != expected_allowed
+    ):
+        raise ValueError("invalid host secret BWS identity or consumer grant")
+    expected_file = [
+        {
+            "logical_id": "postgres.password",
+            "kind": "password",
+            "optional": False,
+            "delivery": "file",
+            "channels": ["dev", "test", "prod"],
+            "consumers": [
+                {
+                    "consumer": consumer,
+                    "service": service,
+                    "path_binding": "POSTGRES_PASSWORD_FILE"
+                    if service == "db"
+                    else "DATABASE_PASSWORD_FILE",
+                }
+                for consumer, service in DATABASE_CONSUMERS.items()
+            ] + [{
+                "consumer": SOURCE_WITNESS_CONSUMER,
+                "service": SOURCE_WITNESS_SERVICE,
+                "path_binding": "DATABASE_PASSWORD_FILE",
+                "channels": ["dev", "test"],
+            }],
+        }
+    ]
+    file_secrets = payload["file_secrets"]
+    if (
+        not isinstance(file_secrets, list)
+        or file_secrets != expected_file
+        or type(file_secrets[0]["optional"]) is not bool
+    ):
+        raise ValueError("invalid host secret file delivery contract")

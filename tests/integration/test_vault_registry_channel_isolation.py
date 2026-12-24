@@ -4,6 +4,9 @@ import hashlib
 import inspect
 import json
 import os
+import fcntl
+import traceback
+import shutil
 from dataclasses import replace
 from pathlib import Path
 from uuid import uuid4
@@ -11,8 +14,10 @@ from uuid import uuid4
 import pytest
 
 import app.instance.runtime as runtime_module
+import app.instance.ownership_ledger as ownership_module
 
 from app.instance.filesystem_identity import (
+    FilesystemRootIdentity,
     resolve_filesystem_root_identity,
     same_filesystem_root,
 )
@@ -39,13 +44,16 @@ from app.instance.runtime import (
     _prove_instance_state_quiescence,
 )
 from app.instance.vault_registry import (
+    AppLocalSettingsStore,
     CapabilityNotReadyError,
     RegistryError,
     RemovalTombstone,
     TransferLineage,
     VaultRegistration,
 )
-from app.vault.manager import iter_vault_markdown_files
+from app.vault.manager import REQUIRED_SETTINGS_FILES, VaultManager, _initial_settings_files, iter_vault_markdown_files
+from app.vault.markdown_settings import MarkdownSettingsStore
+from tests._mvr_default_vault_harness import activate
 from tests.helpers.instance_storage_capability import STORAGE_MUTATION_CAPABILITY
 
 
@@ -266,7 +274,7 @@ def _mechanically_reactivate_binding(
     return registration
 
 
-def test_dormant_runtime_api_exports_no_caller_constructible_activation_seam() -> None:
+def test_runtime_api_exports_only_coordinator_owned_transfer_activation() -> None:
     assert runtime_module.__all__ == ["InstanceRegistryRuntime"]
     assert not hasattr(runtime_module, "LifecycleActivationProof")
     assert not hasattr(runtime_module, "TransferActivationProof")
@@ -280,11 +288,7 @@ def test_dormant_runtime_api_exports_no_caller_constructible_activation_seam() -
         assert forbidden_primitive not in runtime_source
     for method_name in (
         "prepare_nested_registration",
-        "transfer_to",
-        "recover_transfer",
         "relocate",
-        "remove",
-        "reactivate_removed",
     ):
         parameters = inspect.signature(
             getattr(InstanceRegistryRuntime, method_name)
@@ -295,6 +299,29 @@ def test_dormant_runtime_api_exports_no_caller_constructible_activation_seam() -
         assert "CapabilityNotReadyError" in method_source
         assert "self.registry" not in method_source
         assert "self.ledger" not in method_source
+    # MVR-06B (#3864) activates removal/reactivation: both delegate to the floor-gated
+    # production coordinator and still accept no caller-authored proof or crash seam.
+    for method_name, coordinator in (
+        ("remove", "BindingRemovalCoordinator"),
+        ("reactivate_removed", "BindingReactivationCoordinator"),
+    ):
+        parameters = inspect.signature(
+            getattr(InstanceRegistryRuntime, method_name)
+        ).parameters
+        assert "proof" not in parameters
+        assert "crash_after" not in parameters
+        method_source = inspect.getsource(getattr(InstanceRegistryRuntime, method_name))
+        assert coordinator in method_source
+        assert "self.registry" not in method_source
+        assert "self.ledger" not in method_source
+    for method_name in ("transfer_to", "recover_transfer"):
+        method = getattr(InstanceRegistryRuntime, method_name)
+        parameters = inspect.signature(method).parameters
+        assert "proof" not in parameters and "crash_after" not in parameters
+        assert "lifecycle" not in parameters
+        method_source = inspect.getsource(method)
+        assert "ChannelTransferCoordinator" in method_source
+        assert "self.registry" not in method_source and "self.ledger" not in method_source
 
 
 def test_store_and_ledger_mutators_reject_uncapable_callers(tmp_path) -> None:
@@ -455,6 +482,9 @@ def _rotation_authority(
                 "channel_id": channel_id,
                 "root": str(root),
                 "identity": f"inode:{metadata.st_dev}:{metadata.st_ino}",
+                "ancestor_identities": sorted(
+                    f"path:{ancestor}" for ancestor in root.resolve().parents
+                ),
             }
         )
     source_evidence = {
@@ -534,7 +564,7 @@ def test_same_channel_nested_vaults_preserve_child_boundary(tmp_path) -> None:
         _mechanically_register_nested_binding(runtime, child.resolve())
 
 
-def test_transfer_is_dormant_until_foreground_ownership_floor(tmp_path) -> None:
+def test_transfer_refuses_without_source_stopped_window(tmp_path) -> None:
     host_global = tmp_path / "host-global"
     source = _runtime(tmp_path, "dev", host_global)
     destination = _runtime(tmp_path, "test", host_global)
@@ -545,12 +575,12 @@ def test_transfer_is_dormant_until_foreground_ownership_floor(tmp_path) -> None:
     )
     registration = source.bootstrap_env_binding(vault_root=root, watcher_vault_path=root)
 
-    with pytest.raises(CapabilityNotReadyError, match="MVR-05C foreground ownership floor"):
+    with pytest.raises(CapabilityNotReadyError, match="source stopped-window lifecycle is required before transfer"):
         source.transfer_to(destination, registration.vault_binding_id)
     assert source.ledger.active_owner(registration.vault_binding_id).channel_id == "dev"
 
 
-def test_direct_or_forged_transfer_call_cannot_mutate_dormant_protocol(tmp_path) -> None:
+def test_direct_or_forged_transfer_call_cannot_skip_source_stopped_window(tmp_path) -> None:
     host_global = tmp_path / "host-global"
     source = _runtime(tmp_path, "dev", host_global)
     destination = _runtime(tmp_path, "test", host_global)
@@ -558,10 +588,11 @@ def test_direct_or_forged_transfer_call_cannot_mutate_dormant_protocol(tmp_path)
     root.mkdir()
     registration = source.bootstrap_env_binding(vault_root=root, watcher_vault_path=root)
     destination.registry.load()
+    (source.layout.root / "channel-transfer.lock").touch(mode=0o600)
     before = _runtime_state_bytes(tmp_path, source, destination)
     ledger_before = source.ledger.load()
 
-    with pytest.raises(CapabilityNotReadyError, match="MVR-05C foreground ownership floor"):
+    with pytest.raises(CapabilityNotReadyError, match="source stopped-window lifecycle is required before transfer"):
         source.transfer_to(destination, registration.vault_binding_id)
 
     with pytest.raises(TypeError, match="unexpected keyword argument 'proof'"):
@@ -583,10 +614,12 @@ def test_direct_transfer_recovery_cannot_retire_source_or_activate_destination(t
         destination,
         registration.vault_binding_id,
     )
+    (source.layout.root / "channel-transfer.lock").touch(mode=0o600)
     before = _runtime_state_bytes(tmp_path, source, destination)
     ledger_before = source.ledger.load()
 
-    with pytest.raises(CapabilityNotReadyError, match="MVR-05C foreground ownership floor"):
+    # Storage-only fixtures cannot manufacture the source-owned coordinator intent.
+    with pytest.raises(FileNotFoundError, match="channel-transfer.json"):
         source.recover_transfer(destination)
 
     assert _runtime_state_bytes(tmp_path, source, destination) == before
@@ -1170,3 +1203,407 @@ def test_uninitialized_env_upgrade_preserves_read_only_binding_without_writes(tm
     )
     assert initialized.vault_binding_id == registration.vault_binding_id
     assert initialized.vault_id == "vault-personal"
+
+
+def _authenticated_legacy_identity_fixture(tmp_path, monkeypatch):
+    """Reproduce the real materializer's initialized, identity-less registration."""
+
+    root = tmp_path / "owned-source"
+    root.mkdir()
+    store = MarkdownSettingsStore()
+    for filename, frontmatter, body in _initial_settings_files(
+        vault_id="vault-retained-source",
+        vault_name="Retained source",
+        local_instance_id="local-retained-source",
+        machine_role="testNode",
+    ):
+        store.write_frontmatter(root / "settings" / filename, frontmatter, body=body)
+    (root / "retained-note.md").write_text("Existing human content\n", encoding="utf-8")
+    runtime = _runtime(tmp_path, "test", tmp_path / "host-global")
+    identity = resolve_filesystem_root_identity(root)
+    ancestors = tuple(f"path:{parent}" for parent in root.resolve().parents)
+    owner_row = {
+        "channel_id": "test", "vault_binding_id": "binding-retained", "root": str(root),
+    }
+    source_evidence = {
+        "docker": [], "config": [], "owners": [owner_row],
+        "owner_identities": [{
+            "channel_id": "test", "root": str(root),
+            "identity": f"inode:{identity.device}:{identity.inode}",
+            "ancestor_identities": sorted(ancestors),
+        }],
+    }
+    receipt = {
+        "schema": "agentic-pkm.legacy-owner-inventory.v1",
+        "inventory_complete": True, "writers_drained": True,
+        "source_probe_count": 2, "validated_after_quiescence": True,
+        "source_digest": runtime_module._canonical_json_digest(source_evidence),
+        "source_evidence": source_evidence, "owners": [owner_row],
+    }
+    receipt["receipt_digest"] = runtime_module._legacy_owner_receipt_digest(receipt)
+    owner = LegacyOwner(
+        "test", "binding-retained", root,
+        f"inode:{identity.device}:{identity.inode}", ancestors,
+        receipt_digest=receipt["receipt_digest"],
+    )
+    runtime.ledger.bootstrap_legacy_owners(
+        [owner], inventory_complete=True, writers_drained=True,
+        _capability=STORAGE_MUTATION_CAPABILITY,
+    )
+    receipt_path = runtime.ledger.root / "legacy-owner-inventory.json"
+    receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
+    receipt_path.chmod(0o600)
+    snapshot = runtime_module._materialize_authenticated_channel_registrations(
+        channel="test", registry=runtime.registry, ledger=runtime.ledger, owners=(owner,),
+    )
+    registration = snapshot.registrations["binding-retained"]
+    assert registration.vault_id is None and registration.local_instance_id is None
+    runtime.registry.set_instance_default(
+        registration.vault_binding_id, _capability=STORAGE_MUTATION_CAPABILITY,
+    )
+    with runtime.registry._locked():
+        snapshot = runtime.registry._read_current_locked(recover=True)
+        runtime.registry._write_locked(replace(
+            snapshot, last_active_vault_ref=registration.ref,
+            extensions={**snapshot.extensions, "runtimeFloors": {
+                "minimumRuntimeSchema": "mvr05-binding-keyed-v1",
+            }},
+        ))
+    monkeypatch.setenv("VAULT_ROOT", str(root))
+    monkeypatch.setenv("VAULT_ROOT_TEST", str(root))
+    monkeypatch.setenv("WATCHER_VAULT_PATH", str(root))
+    with runtime.first_vault_bootstrap_lock():
+        pass
+    return runtime, root, registration
+
+
+def _legacy_identity_preflight(runtime):
+    return runtime_module.main([
+        "preflight", "--channel", "test",
+        "--instance-state-root", str(runtime.layout.root.parent),
+        "--host-global-root", str(runtime.ledger.root), "--consumer", "api",
+    ])
+
+
+def _source_and_owner_bytes(runtime, root):
+    return {
+        **{path: path.read_bytes() for path in root.rglob("*") if path.is_file()},
+        **{path: path.read_bytes() for path in runtime.ledger.root.rglob("*") if path.is_file()},
+    }
+
+
+@pytest.mark.parametrize("established", ["neither", "vault", "local", "both"])
+def test_authenticated_legacy_identity_completion_preserves_binding_and_authority(
+    tmp_path, monkeypatch, established,
+) -> None:
+    runtime, root, registration = _authenticated_legacy_identity_fixture(tmp_path, monkeypatch)
+    registration = replace(
+        registration,
+        vault_id="vault-retained-source" if established in {"vault", "both"} else None,
+        local_instance_id="local-retained-source" if established in {"local", "both"} else None,
+    )
+    runtime.registry.update_registration(registration, _capability=STORAGE_MUTATION_CAPABILITY)
+    before = runtime.registry.load()
+    source_before = _source_and_owner_bytes(runtime, root)
+    context = VaultManager(app_local_store=AppLocalSettingsStore(tmp_path / "validator.md")).validate_vault(root)
+    assert context.status == "selected"
+    assert context.active_vault_id == "vault-retained-source"
+    assert context.local_instance_id == "local-retained-source"
+    assert _legacy_identity_preflight(runtime) == 0
+    expected = replace(registration, vault_id=context.active_vault_id, local_instance_id=context.local_instance_id)
+    after = runtime.registry.load()
+    assert after == replace(
+        before, revision=before.revision + (established != "both"),
+        registrations={registration.vault_binding_id: expected},
+    )
+    assert runtime.require_initialized(registration.vault_binding_id) == expected
+    assert _source_and_owner_bytes(runtime, root) == source_before
+    state_after = _runtime_state_bytes(tmp_path, runtime)
+    assert _legacy_identity_preflight(runtime) == 0
+    assert _runtime_state_bytes(tmp_path, runtime) == state_after
+
+
+@pytest.mark.parametrize("producer", ["remount", "active-existing-root"])
+def test_authenticated_legacy_identity_completion_covers_admitted_matching_producers(
+    tmp_path, monkeypatch, producer,
+) -> None:
+    runtime, root, registration = _authenticated_legacy_identity_fixture(tmp_path, monkeypatch)
+    if producer == "active-existing-root":
+        activate(runtime, registration, tmp_path)
+    else:
+        # Complete in the source's proved ownership view, then consume the
+        # retained identities through the receipt-authenticated namespace.
+        assert _legacy_identity_preflight(runtime) == 0
+        original = ownership_module.resolve_filesystem_root_identity
+
+        def remounted(value):
+            identity = original(value)
+            if Path(value).resolve() == root.resolve():
+                return FilesystemRootIdentity(identity.canonical_path, identity.device, identity.inode + 1)
+            return identity
+
+        monkeypatch.setattr(ownership_module, "resolve_filesystem_root_identity", remounted)
+        monkeypatch.setattr(runtime_module, "resolve_filesystem_root_identity", remounted)
+    before = runtime.registry.load()
+    source_before = _source_and_owner_bytes(runtime, root)
+    if producer == "remount":
+        assert _legacy_identity_preflight(runtime) == 0
+    else:
+        runtime.production_register(root, producer="api")
+    expected = replace(registration, vault_id="vault-retained-source", local_instance_id="local-retained-source")
+    after = runtime.registry.load()
+    extensions = before.extensions
+    if producer == "active-existing-root":
+        extensions = {**extensions, "scalarRollback": {
+            **extensions["scalarRollback"], "forkRegistryRevision": before.revision + 1,
+        }}
+    assert after == replace(before, revision=before.revision + (producer != "remount"),
+                            registrations={registration.vault_binding_id: expected}, extensions=extensions)
+    assert _source_and_owner_bytes(runtime, root) == source_before
+
+
+@pytest.mark.parametrize("failure", [
+    "foreign-owner", "missing-owner", "unproven-root", "vault-conflict", "local-conflict",
+    "settings-alias", "identity-alias", "stale-registry", "stale-owner",
+    *[f"required-alias:{filename}" for filename in REQUIRED_SETTINGS_FILES],
+])
+def test_authenticated_legacy_identity_completion_refuses_conflicts_and_stale_state(
+    tmp_path, monkeypatch, failure,
+) -> None:
+    runtime, root, registration = _authenticated_legacy_identity_fixture(tmp_path, monkeypatch)
+    if failure in {"foreign-owner", "missing-owner"}:
+        with runtime.ledger._locked():
+            key = runtime.ledger._load_or_create_key_locked(allow_create=False)
+            ledger = runtime.ledger._load_or_create_ledger_locked(key, allow_create=False)
+            leases = {} if failure == "missing-owner" else {
+                registration.vault_binding_id: replace(ledger.leases[registration.vault_binding_id], channel_id="dev"),
+            }
+            runtime.ledger._write_ledger_locked(replace(ledger, leases=leases), key)
+    elif failure == "unproven-root":
+        root.rename(tmp_path / "retained-source")
+        root.mkdir()
+    elif failure.endswith("-conflict"):
+        registration = replace(registration, **{
+            "vault_id" if failure == "vault-conflict" else "local_instance_id": "conflicting-retained-identity",
+        })
+        runtime.registry.update_registration(registration, _capability=STORAGE_MUTATION_CAPABILITY)
+    elif failure == "settings-alias":
+        (root / "settings").rename(tmp_path / "foreign-settings")
+        (root / "settings").symlink_to(tmp_path / "foreign-settings", target_is_directory=True)
+    elif failure == "identity-alias":
+        (root / "settings/local.md").rename(tmp_path / "foreign-local.md")
+        (root / "settings/local.md").symlink_to(tmp_path / "foreign-local.md")
+    elif failure.startswith("required-alias:"):
+        filename = failure.split(":", 1)[1]
+        path = root / "settings" / filename
+        foreign = tmp_path / f"foreign-{filename}"
+        path.rename(foreign)
+        path.symlink_to(foreign)
+    elif failure == "stale-owner":
+        original = runtime.ledger.recover_or_require_active
+
+        def retire_after_admission(*args, **kwargs):
+            lease = original(*args, **kwargs)
+            runtime.ledger.release_to_tombstone(registration.vault_binding_id, _capability=STORAGE_MUTATION_CAPABILITY)
+            return lease
+
+        monkeypatch.setattr(runtime.ledger, "recover_or_require_active", retire_after_admission)
+    before = runtime.registry.load()
+    source_before = _source_and_owner_bytes(runtime, root)
+    newer = None
+    if failure == "stale-registry":
+        original_update = runtime.registry.update_registration
+
+        def race_before_update(candidate, **kwargs):
+            nonlocal newer
+            newer = runtime.registry.set_instance_default(None, _capability=STORAGE_MUTATION_CAPABILITY)
+            return original_update(candidate, **kwargs)
+
+        monkeypatch.setattr(runtime.registry, "update_registration", race_before_update)
+    with pytest.raises((RegistryError, LedgerError)) as exc:
+        runtime.bootstrap_env_binding(vault_root=root, watcher_vault_path=root)
+    if failure.startswith("required-alias:"):
+        output = "".join(traceback.format_exception(exc.type, exc.value, exc.tb))
+        assert str(root) not in output and str(foreign) not in output
+        assert "vault-retained-source" not in output and "local-retained-source" not in output
+    assert runtime.registry.load() == (newer or before)
+    if failure == "stale-registry":
+        assert newer is not None
+        assert newer.registrations[registration.vault_binding_id] == registration
+    if failure != "stale-owner":
+        assert _source_and_owner_bytes(runtime, root) == source_before
+    else:
+        assert {path: path.read_bytes() for path in root.rglob("*") if path.is_file()} == {
+            path: content for path, content in source_before.items() if path.is_relative_to(root)
+        }
+        assert registration.vault_binding_id in runtime.ledger.require_existing().tombstones
+
+
+@pytest.mark.parametrize("shape", [
+    "missing-settings", "missing-vault-id", "missing-local-id",
+    "missing-identities-and-schema", "provisional", "ordinary",
+    "remount-namespace", "remount-replacement",
+])
+def test_authenticated_legacy_identity_completion_preserves_uninitialized_compatibility(
+    tmp_path, monkeypatch, shape,
+) -> None:
+    runtime, root, registration = _authenticated_legacy_identity_fixture(tmp_path, monkeypatch)
+    if shape == "remount-replacement":
+        retained = tmp_path / "original-source"
+        root.rename(retained)
+        shutil.copytree(retained, root)
+        for filename, field, schema in (("vault.md", "vaultId", "vault"), ("local.md", "localInstanceId", "local")):
+            MarkdownSettingsStore().write_frontmatter(root / "settings" / filename, {
+                "schema": f"design-handoff.{schema}.v1", field: "foreign-source-identity",
+            })
+        assert VaultManager(app_local_store=AppLocalSettingsStore(tmp_path / "validator.md")).validate_vault(root).status == "selected"
+    elif shape == "remount-namespace":
+        original = ownership_module.resolve_filesystem_root_identity
+
+        def remounted(value):
+            identity = original(value)
+            if Path(value).resolve() == root.resolve():
+                return FilesystemRootIdentity(identity.canonical_path, identity.device, identity.inode + 1)
+            return identity
+
+        monkeypatch.setattr(ownership_module, "resolve_filesystem_root_identity", remounted)
+        monkeypatch.setattr(runtime_module, "resolve_filesystem_root_identity", remounted)
+    elif shape == "missing-settings":
+        (root / "settings/paths.md").unlink()
+    elif shape == "missing-identities-and-schema":
+        for filename in ("vault.md", "local.md"):
+            MarkdownSettingsStore().write_frontmatter(root / "settings" / filename, {})
+    elif shape.startswith("missing-"):
+        filename, schema = ("vault.md", "vault") if shape == "missing-vault-id" else ("local.md", "local")
+        MarkdownSettingsStore().write_frontmatter(root / "settings" / filename, {"schema": f"design-handoff.{schema}.v1"})
+    else:
+        registration = replace(registration, local_instance_id="local-provisional", extensions={
+            **registration.extensions,
+            "status": "uninitialized" if shape == "provisional" else "initialized",
+            "provenance": "first_open_existing" if shape == "provisional" else "legacy_env_bootstrap",
+        })
+        runtime.registry.update_registration(registration, _capability=STORAGE_MUTATION_CAPABILITY)
+    if shape.startswith("remount-"):
+        def unproved_source_read(*args):
+            pytest.fail("receipt-only admission must not read unproved source identities")
+
+        monkeypatch.setattr(runtime_module, "_read_vault_identity", unproved_source_read)
+        monkeypatch.setattr("app.settings.locations.read_settings_mapping", unproved_source_read)
+    before = _runtime_state_bytes(tmp_path, runtime)
+    source_before = _source_and_owner_bytes(runtime, root)
+    assert _legacy_identity_preflight(runtime) == 0
+    assert _runtime_state_bytes(tmp_path, runtime) == before
+    assert _source_and_owner_bytes(runtime, root) == source_before
+    with pytest.raises(CapabilityNotReadyError, match="uninitialized"):
+        runtime.require_initialized(registration.vault_binding_id)
+
+
+@pytest.mark.parametrize("source_failure", ["parse", "schema", "identity-type"])
+def test_authenticated_legacy_identity_completion_is_value_free_and_metadata_only(
+    tmp_path, monkeypatch, source_failure,
+) -> None:
+    runtime, root, registration = _authenticated_legacy_identity_fixture(tmp_path, monkeypatch)
+    identity_read = runtime_module._read_vault_identity
+
+    def assert_ownership_lock():
+        with runtime.ledger.lock_path.open("a+b") as handle:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def locked_read(path):
+        assert_ownership_lock()
+        return identity_read(path)
+
+    monkeypatch.setattr(runtime_module, "_read_vault_identity", locked_read)
+    original_update = runtime.registry.update_registration
+
+    def locked_commit(candidate, **kwargs):
+        assert_ownership_lock()
+        return original_update(candidate, **kwargs)
+
+    monkeypatch.setattr(runtime.registry, "update_registration", locked_commit)
+    source_before = _source_and_owner_bytes(runtime, root)
+    runtime.bootstrap_env_binding(vault_root=root, watcher_vault_path=root)
+    assert runtime.registry.lookup(registration.vault_binding_id).vault_id == "vault-retained-source"
+    assert _source_and_owner_bytes(runtime, root) == source_before
+    # Another eligible placeholder is prepared entirely in fixtures to exercise refusal.
+    with runtime.registry._locked():
+        snapshot = runtime.registry._read_current_locked(recover=True)
+        runtime.registry._write_locked(replace(snapshot, registrations={registration.vault_binding_id: registration}))
+    marker = "PROTECTED_FIXTURE_PARSE_VALUE"
+    if source_failure == "parse":
+        (root / "settings/vault.md").write_text(f"---\nvaultId: [{marker}\n---\n", encoding="utf-8")
+    else:
+        MarkdownSettingsStore().write_frontmatter(root / "settings/vault.md", {
+            "schema": marker if source_failure == "schema" else "design-handoff.vault.v1",
+            "vaultId": {marker: True} if source_failure == "identity-type" else "vault-retained-source",
+        })
+    before = _runtime_state_bytes(tmp_path, runtime)
+    source_before = _source_and_owner_bytes(runtime, root)
+    with pytest.raises(RegistryError) as exc:
+        runtime.bootstrap_env_binding(vault_root=root, watcher_vault_path=root)
+    output = "".join(traceback.format_exception(exc.type, exc.value, exc.tb))
+    assert marker not in output and str(root) not in output
+    assert "vault-retained-source" not in str(exc.value)
+    assert _runtime_state_bytes(tmp_path, runtime) == before
+    assert _source_and_owner_bytes(runtime, root) == source_before
+
+
+def test_transfer_repairs_source_default_and_dimensions_before_retirement(tmp_path, monkeypatch):
+    from tests._mvr05c_transfer_harness import transfer_pair
+    from app.instance.vault_dimensions import VaultDimensionService
+    source, destination, original, lifecycle = transfer_pair(tmp_path, monkeypatch)
+    source.default_vault_service().set(original.vault_binding_id)
+    dimensions = VaultDimensionService(source.registry, capability=STORAGE_MUTATION_CAPABILITY)
+    dimensions.create("source-group", display_name="Source", members=(original.vault_binding_id,))
+    target = source.transfer_to(destination, original.vault_binding_id, stop_and_prove=lifecycle)
+    snapshot = source.registry.load()
+    assert snapshot.default_vault_binding_id is None
+    assert dimensions.inspect("source-group").members == ()
+    assert original.vault_binding_id in snapshot.removal_tombstones
+    assert destination.registry.load().default_vault_binding_id is None
+    assert destination.registry.load().extensions.get("dimensions", {}).get("source-group") is None
+    assert snapshot.transfer_lineage[-1].destination_binding_id == target
+
+
+def test_transfer_drains_source_bound_rows_before_destination_id_activation(tmp_path, monkeypatch):
+    from tests._mvr05c_transfer_harness import transfer_pair
+    from app.workers import outbox_worker as worker
+    from app.outbox import durable as outbox
+    from app.instance.scalar_binding_runtime import resolve_scalar_binding_runtime
+    from app.workers.outbox_binding_gate import required_worker_binding_stamp
+    from app.events.models import new_event
+    source, destination, original, lifecycle = transfer_pair(tmp_path, monkeypatch)
+    pending = [{"id": "source-row", "vault_binding_id": original.vault_binding_id,
+                "payload": {"idempotency_key": "original-operation"}}]
+    monkeypatch.setattr(outbox, "pending_transfer_rows", lambda *_args, **_kwargs: list(pending))
+    def poll(**kwargs):
+        if not pending:
+            return None
+        runtime = resolve_scalar_binding_runtime(vault_root=Path(original.path))
+        # MVR-05D: a source-bound row carries the complete binding/context envelope.
+        meta = {**dict(required_worker_binding_stamp(runtime)),
+                "outbox_envelope": "mvr05.outbox-envelope.v1", "routing_class": "vault_bound",
+                "outbox_producer": "ingest.vault_sync",
+                "producer_context": {"kind": "binding_runtime", "context_id": None,
+                                     "context_generation": None},
+                "idempotency": {"legacy_key": "original-operation",
+                                "binding_scoped_key": pending[0]["id"]}}
+        event = new_event(event_type="test.source.effect", payload=pending[0]["payload"],
+                          meta=meta)
+        return {**pending[0], "topic": "test.source.effect", "event": event}
+    monkeypatch.setattr(worker, "poll_outbox_one", poll)
+    effects = []
+    def effect(*args, **kwargs):
+        assert source.ledger.active_owner(original.vault_binding_id) is not None
+        message = kwargs["message"]
+        assert message["vault_binding_id"] == original.vault_binding_id
+        assert message["payload"]["idempotency_key"] == "original-operation"
+        effects.append(message["id"])
+    monkeypatch.setattr(worker, "_dispatch_topic", effect)
+    monkeypatch.setattr(worker, "ack_outbox", lambda row_id: pending.clear() or True)
+    target = source.transfer_to(destination, original.vault_binding_id, stop_and_prove=lifecycle)
+    intent = json.loads((source.layout.root / "channel-transfer.json").read_text())
+    assert intent["drain_receipt"]["terminal_row_ids"] == ["source-row"]
+    assert effects == ["source-row"] and not pending
+    assert source.ledger.active_owner(target).channel_id == destination.layout.channel_id

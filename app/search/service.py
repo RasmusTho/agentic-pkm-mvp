@@ -3,11 +3,19 @@ from uuid import UUID, uuid4
 from typing import Any, Iterable
 import logging
 
-from app.components.retrieval import embed_query
+from app.components.retrieval import embed_docs, embed_query
 from app.index.artifact_metadata import build_indexed_unit_payload, canonicalize_indexed_text
 from app.outbox.events import DEFAULT_EMBEDDING_VIEW
 
 logger = logging.getLogger(__name__)
+
+
+class VectorProjectionFailure(RuntimeError):
+    """Finite, content-free source recovery failure; no underlying diagnostics."""
+
+    def __init__(self, reason: str) -> None:
+        self.reason = reason if reason in {"embedding_generation_failed", "vector_index_write_failed"} else "vector_projection_failed"
+        super().__init__(self.reason)
 
 # --- Noops om stores/bm25 saknas i minimal miljö -----------------------------
 
@@ -222,35 +230,33 @@ def vector_search(query_vector: list[float], *, k: int) -> list:
 
 search_vector = vector_search  # legacy-alias
 
-# --- Hybrid (FT-first) ------------------------------------------------------
+# --- Hybrid (legacy compatibility adapter, #5707) -----------------------------
+
+class _LegacyHybridResult:
+    """Legacy result shape (``object_id``/``score``/``payload``) over a canonical hit."""
+
+    __slots__ = ("object_id", "score", "payload")
+
+    def __init__(self, object_id: str, score: float, payload: dict) -> None:
+        self.object_id = object_id
+        self.score = score
+        self.payload = payload
+
 
 def hybrid_search(query_text: str, query_vector: list[float], *, k: int) -> list:
-    """FT-prioriterad hybrid: FT[:k] om träffar; annars vektor, unika tills k."""
-    ft = search_full_text(query_text, k=k) or []
-    if ft:
-        def _oid(it): return getattr(it, "object_id", None) or getattr(it, "id", None)
-        def _pl(it):  return getattr(it, "payload", None) or {}
-        class _Result:
-            __slots__=("object_id","score","payload")
-            def __init__(self, object_id, score, payload):
-                self.object_id=object_id; self.score=score; self.payload=payload
-        top = ft[:k]
-        return [_Result(_oid(it), float(k-i), _pl(it)) for i, it in enumerate(top)]
-    # annars fyll på med vektor
-    vec = vector_search(query_vector, k=k) or []
-    seen, ordered = set(), []
-    def _oid(it): return getattr(it, "object_id", None) or getattr(it, "id", None)
-    def _pl(it):  return getattr(it, "payload", None) or {}
-    for it in vec:
-        oid = _oid(it)
-        if oid is None or oid in seen: continue
-        ordered.append((oid, _pl(it))); seen.add(oid)
-        if len(ordered) >= k: break
-    class _Result:
-        __slots__=("object_id","score","payload")
-        def __init__(self, object_id, score, payload):
-            self.object_id=object_id; self.score=score; self.payload=payload
-    return [_Result(oid, float(k-i), pl) for i, (oid, pl) in enumerate(ordered)]
+    """Legacy entrypoint: a compatibility adapter over ``app.retrieval.hybrid.hybrid_search``.
+
+    Ranking, scope filtering, eligibility, and durable-cache freshness are the canonical
+    implementation's; this adapter only projects each hit onto the legacy result shape
+    (``object_id`` = canonical ``doc_id``). See docs/RETRIEVAL.md :: Hybrid Search (Current).
+    """
+    from app.retrieval import hybrid as _canonical
+
+    hits = _canonical.hybrid_search(query_text, k=k, query_vector=query_vector)
+    return [
+        _LegacyHybridResult(hit["doc_id"], float(hit["score"]), dict(hit.get("payload") or {}))
+        for hit in hits
+    ]
 
 search_hybrid = hybrid_search  # legacy
 
@@ -259,26 +265,55 @@ search_hybrid = hybrid_search  # legacy
 def search(query_text: str, k: int = 5, *_a, **_k) -> list:
     return bm25_search(query_text, k=k)
 
-def ingest_object(object_id=None, *, kind: str, source_ref: str, payload: dict, text: str, **__):
+def ingest_object(object_id=None, *, kind: str, source_ref: str, payload: dict, text: str,
+                  source_backed_rebuild: bool = False, expected_vault_binding_id: str | None = None, **__):
     oid = object_id or uuid4()
     safe_text = canonicalize_indexed_text(text)
-    idx = get_vector_index()
+    if source_backed_rebuild:
+        try:
+            # Recovery cannot declare a durable projection via the compatibility
+            # resolver's no-op fallback. Resolve the same configured PDM store.
+            from app.stores import get_vector_index as strict_vector_index
+
+            idx = strict_vector_index()
+            if expected_vault_binding_id is not None and getattr(idx, "vault_binding_id", None) != expected_vault_binding_id:
+                raise ValueError("vector binding mismatch")
+        except Exception:
+            raise VectorProjectionFailure("vector_index_write_failed") from None
+    else:
+        idx = get_vector_index()
     if not safe_text:
-        purge = getattr(idx, "purge_vectors", None)
-        if purge is not None:
-            purge(oid, view=DEFAULT_EMBEDDING_VIEW)
+        try:
+            purge = getattr(idx, "purge_vectors", None)
+            if purge is not None:
+                purge(oid, view=DEFAULT_EMBEDDING_VIEW)
+        except Exception:
+            if source_backed_rebuild:
+                raise VectorProjectionFailure("vector_index_write_failed") from None
+            raise
         return (oid, 0)
 
-    embedding, identity = embed_query(safe_text)
-    payload_out = build_indexed_unit_payload(
-        object_id=oid,
-        kind=kind,
-        source_ref=source_ref,
-        payload=payload,
-        text=safe_text,
-        embedding_identity=identity,
-    )
+    if source_backed_rebuild:
+        try:
+            # A missing document vector is a write, not a retrieval query.
+            # The durable upsert below enforces its configured full identity.
+            vectors, identity = embed_docs([safe_text])
+            if len(vectors) != 1:
+                raise ValueError("embedding cardinality mismatch")
+            embedding = vectors[0]
+        except Exception:
+            raise VectorProjectionFailure("embedding_generation_failed") from None
+    else:
+        embedding, identity = embed_query(safe_text)
     try:
+        payload_out = build_indexed_unit_payload(
+            object_id=oid,
+            kind=kind,
+            source_ref=source_ref,
+            payload=payload,
+            text=safe_text,
+            embedding_identity=identity,
+        )
         idx.upsert(
             object_id=oid,
             kind=kind,
@@ -288,7 +323,11 @@ def ingest_object(object_id=None, *, kind: str, source_ref: str, payload: dict, 
             model=identity.model,
             identity=identity,
         )
-    except TypeError as exc:
+    except Exception as exc:
+        if source_backed_rebuild:
+            raise VectorProjectionFailure("vector_index_write_failed") from None
+        if not isinstance(exc, TypeError):
+            raise
         raise TypeError("VectorIndex upsert must accept identity to enforce embedding identity") from exc
 
     try:

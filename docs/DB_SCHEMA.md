@@ -3,7 +3,7 @@ Doc role: Reference
 Authority: Human-readable snapshot of the current database schema and DB outbox bootstrap; migrations and bootstrap code remain the executable source of truth.
 Temporal class: operational
 Source of truth: code
-Last verified against: app/stores/pg.py + app/alembic/versions/e6c4a2b8d1f3_mvr05a3_store_object_binding_keys.py + app/alembic/versions/f4a05a4b0001_mvr05a4_ingest_projection_binding_keys.py + app/alembic/versions/f7a05a4b0001_seed_membership_prerequisites.py + app/alembic/versions/f5a05a5b0001_mvr05a5_replay_projection_binding_keys.py + app/alembic/versions/f8a05a9b0001_mvr05a_residual_binding_keys.py + app/services/outbox.py + app/workers/outbox_binding_gate.py + app/instance/mvr05_cutover.py + app/alembic/versions/f3a1c9d2e4b7_kernel05_outbox_schema_in_migrations.py + app/heimdal/observation_log.py + app/heimdal/cursor_store.py + app/alembic/versions/8b21e6a1f0c4_heim_observation_log_and_cursor.py + app/services/vault_sync.py + app/alembic/versions/c7f4b1a83d29_mvr05a0_file_state_binding_key.py + app/alembic/versions/d1e8a0c5f37b_mvr05a1_objects_agent_memories_adoption.py + app/db/db.py + tests/architecture/durable_table_classification.json (2026-08-16)
+Last verified against: app/stores/pg.py + app/alembic/versions/e6c4a2b8d1f3_mvr05a3_store_object_binding_keys.py + app/alembic/versions/f4a05a4b0001_mvr05a4_ingest_projection_binding_keys.py + app/alembic/versions/f7a05a4b0001_seed_membership_prerequisites.py + app/alembic/versions/f5a05a5b0001_mvr05a5_replay_projection_binding_keys.py + app/alembic/versions/f8a05a9b0001_mvr05a_residual_binding_keys.py + app/services/outbox.py + app/workers/outbox_binding_gate.py + app/instance/mvr05_cutover.py + app/alembic/versions/f3a1c9d2e4b7_kernel05_outbox_schema_in_migrations.py + app/heimdal/observation_log.py + app/heimdal/cursor_store.py + app/alembic/versions/8b21e6a1f0c4_heim_observation_log_and_cursor.py + app/services/vault_sync.py + app/alembic/versions/c7f4b1a83d29_mvr05a0_file_state_binding_key.py + app/alembic/versions/d1e8a0c5f37b_mvr05a1_objects_agent_memories_adoption.py + app/db/db.py + tests/architecture/durable_table_classification.json (2026-08-16); outbox claim columns against app/alembic/versions/fa06d0c00001_mvr06d_outbox_recoverable_claims.py + app/services/outbox_claims.py (2026-11-08)
 
 ## v5.5 Baseline Delta (Current Reality)
 - Registry watcher is the runtime default; legacy snapshot watcher is dev-only.
@@ -70,8 +70,10 @@ Last verified against: app/stores/pg.py + app/alembic/versions/e6c4a2b8d1f3_mvr0
   `heimdal.register.entity.merged` outbox row, and a merge queue entry leaves
   `entities/review.md` `pending` only after a **fresh** connection observes both committed rows
   (INV-EROJ-3; see `docs/ENTITY_REVIEW_OPERATION_JOURNAL/README.md`). Operational coordination
-  evidence only — entity notes remain canonical identity truth. Target-evolution lineage recovery
-  (EROJ-02) and globally unique split complements (EROJ-03) are not delivered by this table.
+  evidence only — entity notes remain canonical identity truth. The narrow
+  `entity_register_split_operations` companion stores EROJ-03 preallocated split plans and ordered
+  note/complement checkpoints, owned by revision `b7e3c9d5a1f2`. Its completion and successor events
+  commit together; `ensure_split_schema()` is assert-only outside the same test flag.
 - **No durable DDL executes outside the Alembic revision chain** (MVR-05A1, #4560). Until this
   slice, `app/db/db.py::ensure_schema` replayed `app/db/migrations_obsidian.sql` on the first
   `conn_rw()` of **every process**. That file has been deleted, along with its second caller
@@ -153,13 +155,15 @@ Last verified against: app/stores/pg.py + app/alembic/versions/e6c4a2b8d1f3_mvr0
   its MVR-05A0 owner. Every adopted table is reachable by `alembic upgrade head`;
   the exact revision set allowed to reshape each surface is architecture-tested.
 - The adoption, row-survival, rekey, restart and single-vault-equivalence guards for both revisions
-  are `pg`-marked and run in **both** lanes that execute `-m "pg"`: `ci-smoke / index_pg` on the PR
-  path, and `integration-nightly / pg-contracts` nightly. Both select files by explicit allow-list
-  and `index_pg` is additionally paths-filtered, so
+  are `pg`-marked and remain enrolled in the shared native dev/test acceptance profile
+  (`app/ops/pg_acceptance.py::SELECTORS`) and `integration-nightly / pg-contracts`. The profile
+  replaces the PR PG lane after actual coverage handoff under #5675. Main image builds are not
+  paths-filtered; isolated native verification runs against each admitted immutable candidate. Thus
   `tests/architecture/test_durable_table_ownership.py::test_durable_ownership_pg_targets_run_in_both_pg_lanes`
-  pins the allow-lists and
-  `::test_the_pr_path_pg_lane_is_triggered_by_the_sources_it_guards` pins the paths filter — every
-  other lane runs `-m "not pg"`, so an unlisted `pg`-marked test would execute in no CI lane at all.
+  pins profile/nightly enrollment, and
+  `::test_the_pr_path_pg_lane_is_triggered_by_the_sources_it_guards` guards the unfiltered main
+  build and post-merge trigger. The profile requires successful selected PG results; non-PG CI
+  does not substitute for this execution.
   Test fixtures opt in to create-on-demand via `STORE_SCHEMA_AUTOCREATE=1`
   (`app/db/db.py::_autocreate_migration_owned_schema`); its shape parity with the revisions,
   adoption idempotency, existing-row survival, and bootstrap-origin/Alembic-origin convergence are
@@ -697,7 +701,33 @@ audited `app/services/outbox.py::bootstrap()` produced it; `bootstrap()` is asse
   - `attempts` (`int`, default `0`)
   - `vault_binding_id` (`text`, `NOT NULL`, compatibility default; MVR-05A7)
   - `legacy_key` (`uuid`, retained pre-cutover idempotency lineage; MVR-05A7)
-  - Indexes: `outbox_created_idx`, `outbox_delivered_idx`
+  - MVR-06D recoverable claim state (revision `fa06d0c00001`, forward-only, all nullable; written
+    only by `app/services/outbox_claims.py` after the registry's `minimumRuntimeSchema=mvr-06d`
+    floor commits):
+    - `claim_token` (`bigint`, database-monotonic fencing token from sequence
+      `outbox_claim_token_seq`; kept after acknowledgement), `claim_owner` (`text`),
+      `claim_expires_at` (`timestamptz`, lease expiry; a lease-expired claim is reclaimable)
+    - `claim_phase` (`text`: `claimed` | `effect_pending` | `effect_reconciliation_required`;
+      CHECK `outbox_claim_phase_check` requires token, owner, and expiry whenever it is set)
+    - `effect_descriptor` (`jsonb`, bounded descriptor persisted with `effect_pending`),
+      `effect_outcome` (`text`: `applied` | `no_effect`; CHECK `outbox_effect_outcome_check`) and
+      `effect_receipt` (`jsonb`), recorded in the same token-checked transaction as the admitted
+      handler's store effect
+    - `consumer_context` (`jsonb`, the dispatching ActiveContextSet generation linked to the
+      immutable producer context)
+    - `quarantined_at` (`timestamptz`), `quarantine_reason` (`text`): terminal, observable
+      quarantine of an unsafe vault-bound row, keeping its binding
+  - Indexes: `outbox_created_idx`, `outbox_delivered_idx`, partial `outbox_claimable_idx`
+    (`vault_binding_id, created_at` where undelivered and not quarantined)
+
+Claim semantics (MVR-06D): a claim leases one undelivered, unquarantined row of exactly one
+routing scope (`explicitly-global` or one vault binding) with `FOR UPDATE SKIP LOCKED`, so at most
+one concurrent claim owner exists per row; an expired lease is reclaimable and a reclaimed
+`effect_pending` row is reconciled from `effect_outcome` before anything else. Acknowledgement
+(`delivered_at`) requires a durable `effect_outcome`; a crash between effect and acknowledgement
+redelivers under the unchanged at-least-once and binding-scoped idempotency contract.
+`effect_reconciliation_required` rows are never reclaimed. The full protocol is
+`docs/EVENTS.md :: Recoverable claims, routing, and acknowledgement (MVR-06D, shipped)`.
 
 Interpretation:
 - the outbox is the canonical runtime queue,
@@ -769,14 +799,27 @@ gate also fails on a stale allowlist entry, so exemptions cannot accumulate.
 
 ### Watcher required-delivery cursor semantics
 
-Source: `app/watcher/registry.py::_emit_changed_entry` (#4203 / #4214).
+Source: `app/watcher/registry.py::_emit_changed_entry` (#4203 / #4214 / #6554).
 
 `app/watcher/registry.py::db_outbox_required()` is `True` when `WATCHER_REQUIRE_DB_OUTBOX` is set
 **or** when `STORE_BACKEND=pg` — the shipped production default (`config/runtime.defaults.env`). It
 reads like an opt-in switch; it is not, and production runs with required delivery on.
 
-Scope of the guarantee below: **the emission step only.** Once `_emit_changed_entry` reaches the
-emission, the emission and its durable observation cursor are one state transition:
+An eligible changed observation temporarily suppressed by debounce or rate limiting keeps its
+previous delivery cursor. A later ordinary scan can therefore deliver the latest stable observation
+after the window, including after a watcher restart. Existing sidecar entries remain marked present
+for scan reconciliation; a file never delivered does not acquire a delivered observation merely
+because it was throttled. One checkpointed priority path reserves the next available rate slot for
+an older deferred observation while ordinary bounded scanning and settings processing continue.
+It is a scheduling hint, never direct file-access or replay authority: current scope and policy are
+rechecked, and a vault, binding or relevant watcher-configuration change clears the old hint.
+The hint is released if its own file cannot be read, or if a scan completes with errors without
+reaching it; an unrelated error does not release a priority actually encountered in that generation.
+Errors remain visible and failed observations are not marked delivered. Intentional policy and
+settings-control skips retain their own semantics.
+
+Once `_emit_changed_entry` reaches the emission, the emission and its durable observation cursor
+are one state transition:
 
 - if the emission raises, the pre-observation `state.files` entry is restored (or removed when the
   file was previously unseen) and the exception propagates, so the next tick re-observes the
@@ -786,12 +829,8 @@ emission, the emission and its durable observation cursor are one state transiti
 - the cursor advances exactly once, after a successful emission; a subsequent tick over the same
   unchanged file emits nothing.
 
-**Known gap this guarantee does NOT cover.** `_emit_changed_entry` advances the `mtime`/`hash` cursor
-*before* the debounce/rate-limit check, and that check `return None`s without emitting and without
-rolling the cursor back; `_collect_changed_entries` then never re-detects the file. With the shipped
-`configs/watchers.yaml` (`rate_limit_per_min: 30`, `debounce_ms: 1500`) a bulk vault change
-permanently drops every observation past the limit. This drop is pre-existing and out of scope here —
-it is documented rather than claimed away.
+The fix does not reconstruct observations already dropped by older watcher versions or authorize
+replay of historical dead letters. Runtime adoption still depends on deployment of the new code.
 
 ### Vault-watcher delete tombstone durability
 
@@ -895,6 +934,29 @@ Interpretation:
   committed rows authorizes clearing the `entities/review.md` `pending` entry (INV-EROJ-3),
 - it never decides identity: `_heimdal/register/*.md` notes remain canonical identity truth and
   `entities/review.md` remains the human decision history.
+
+EROJ-03's `entity_register_split_operations` companion is migration-owned by forward-only revision
+`b7e3c9d5a1f2`; removing recovery evidence through downgrade is refused. It contains:
+
+- `(vault_identity, operation_id)` — composite primary key for one retry-stable split.
+- `plan` (`jsonb`) and `plan_digest` (`text`) — immutable ordered partition, preallocated successors,
+  exact before/after note effects, original complement ids, and successor event payloads. Implicit
+  requests also record `direct_request_key` and `direct_generation`; generation zero preserves the
+  original direct identity, and later generations use distinct deterministic operation ids.
+- `checkpoints` (`jsonb`, default `[]`) — an ordered prefix of note-effect keys followed by one key
+  per moved complement. A checkpoint requires the exact note effect to be observed first.
+- `completed` (`boolean`, default `false`) — advances only after every checkpoint and exact outbox
+  event is present in the journal-owned transaction.
+- `entity_register_split_active_idx` — partial unique index on `vault_identity WHERE NOT completed`;
+  direct splits are serial within the selected vault. No background executor consumes this table.
+
+The split API reads saved evidence on restart, validates all affected notes against the plan, and
+checks global uniqueness before continuing. Completed split evidence stays available for later
+lineage validation; neither labels nor `merged_from` membership substitute for its checkpoints.
+Historical EROJ-02 split lineage predates this table. Its narrowly validated copied-note evidence
+and deterministic legacy complement identity remain a separate compatibility path; recovery does
+not manufacture a historical plan, checkpoint, or split event.
+The journal never chooses a human partition or becomes canonical relation truth.
 
 ## Heimdal Observation Log (append-only, per-consumer cursor)
 

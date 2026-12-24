@@ -54,7 +54,7 @@ services:
       args:
         VCS_REF: ${VCS_REF:-unknown}
         BUILT_AT: ${BUILT_AT:-unknown}
-    image: ${APP_IMAGE_REPOSITORY:-ghcr.io/rasmustho/pkm-app}:${APP_IMAGE_TAG:-dev-local}
+    image: ${APP_IMAGE_REPOSITORY:-ghcr.io/rasmustho/pkm-app}:${APP_IMAGE_TAG:-dev-local}${APP_IMAGE_DIGEST_SUFFIX:-}
     working_dir: /app
     env_file:
       - ./config/runtime.defaults.env
@@ -83,6 +83,50 @@ services:
         condition: service_healthy
     restart: "no"
 
+  # Read-only Product database witness for the count-only source-identity
+  # diagnostic.  It deliberately has no volumes: source observation remains in
+  # a separate `--network none` actor, while this actor receives a bounded
+  # private request on stdin and returns only fixed aggregate counters.  The
+  # opt-in profile prevents ordinary stack startup from creating it.
+  source-identity-db-witness:
+    profiles: ["native-source-diagnostics"]
+    labels:
+      # This actor cannot emit outbox work or participate in the scalar-runtime
+      # cutover. It is a one-shot, transaction-read-only evidence reader.
+      com.agentic-pkm.mvr05.db-role: non-client
+    build:
+      context: .
+      args:
+        VCS_REF: ${VCS_REF:-unknown}
+        BUILT_AT: ${BUILT_AT:-unknown}
+    image: ${APP_IMAGE_REPOSITORY:-ghcr.io/rasmustho/pkm-app}:${APP_IMAGE_TAG:-dev-local}${APP_IMAGE_DIGEST_SUFFIX:-}
+    working_dir: /app
+    env_file:
+      - ./config/runtime.defaults.env
+      - path: ${WATCHER_RUNTIME_ENV_FILE:-./tmp/runtime.env}
+        required: false
+    user: "${LOCAL_UID:-0}:${LOCAL_GID:-0}"
+    command:
+      - python
+      - -m
+      - app.ops.native_source_identity_diagnostics
+      - database-witness
+      - ${PKM_ENVIRONMENT:-dev}
+      - ${VCS_REF:-unknown}
+    environment:
+      PGOPTIONS: "-c default_transaction_read_only=on"
+    depends_on:
+      db:
+        condition: service_healthy
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    restart: "no"
+
   # MVR-01B durable mechanical state producer. The channel registry uses a
   # project-scoped named volume; the ownership ledger uses one host bind shared
   # across dev/test/prod. Run as root only to establish private ownership, then
@@ -95,7 +139,7 @@ services:
       args:
         VCS_REF: ${VCS_REF:-unknown}
         BUILT_AT: ${BUILT_AT:-unknown}
-    image: ${APP_IMAGE_REPOSITORY:-ghcr.io/rasmustho/pkm-app}:${APP_IMAGE_TAG:-dev-local}
+    image: ${APP_IMAGE_REPOSITORY:-ghcr.io/rasmustho/pkm-app}:${APP_IMAGE_TAG:-dev-local}${APP_IMAGE_DIGEST_SUFFIX:-}
     user: "0:0"
     # MVR-03 runs current_auth_posture() in this one-shot before it records the
     # floor and role. Mirror the API's non-host-secret config layers so API_KEY,
@@ -130,15 +174,12 @@ services:
       - "./scripts/deploy_channel.sh:/run/principal-fence-native-producers/scripts/deploy_channel.sh:ro"
       - "./scripts/start_full_system.sh:/run/principal-fence-native-producers/scripts/start_full_system.sh:ro"
       - "./scripts/export_runtime_env.sh:/run/principal-fence-native-producers/scripts/export_runtime_env.sh:ro"
-      - "/Users:/Users"
-      - "/Volumes:/Volumes"
     command:
       - /bin/bash
       - -c
       - >-
-        test -d /app/instance-state -a -d /app/instance-ownership &&
-        chown -R "$${LOCAL_UID}:$${LOCAL_GID}" /app/instance-state /app/instance-ownership &&
-        chmod 0700 /app/instance-state /app/instance-ownership
+        bash /app/scripts/prepare_instance_state_permissions.sh
+        /app/instance-state /app/instance-ownership
     environment:
       LOCAL_UID: ${LOCAL_UID:-0}
       LOCAL_GID: ${LOCAL_GID:-0}
@@ -157,7 +198,7 @@ services:
       args:
         VCS_REF: ${VCS_REF:-unknown}
         BUILT_AT: ${BUILT_AT:-unknown}
-    image: ${APP_IMAGE_REPOSITORY:-ghcr.io/rasmustho/pkm-app}:${APP_IMAGE_TAG:-dev-local}
+    image: ${APP_IMAGE_REPOSITORY:-ghcr.io/rasmustho/pkm-app}:${APP_IMAGE_TAG:-dev-local}${APP_IMAGE_DIGEST_SUFFIX:-}
     working_dir: /app
     env_file:
       - ./config/runtime.defaults.env
@@ -181,6 +222,10 @@ services:
       # but malformed token still fails closed. A repo-scoped read-only token is
       # sufficient; the plane performs GET requests only and persists nothing.
       - path: ${HOST_SECRET_RUNTIME_ENV_FILE_API:-/dev/null}
+        required: false
+      # Optional non-production YouTube OAuth layer. The governed host
+      # boundary supplies the file handle; values never enter tracked config.
+      - path: ${YOUTUBE_RUNTIME_ENV_FILE_API:-/dev/null}
         required: false
     user: "${LOCAL_UID:-0}:${LOCAL_GID:-0}"
     volumes:
@@ -213,6 +258,16 @@ services:
       - type: bind
         source: ${TTS_HOST_ROOT:-./config/tts-disabled}
         target: /data/tts
+        bind:
+          create_host_path: false
+      # VM-102 evidence is an operator-produced, read-only source. The
+      # disabled fallback is tracked and empty, so an unconfigured consumer
+      # starts with evidence withdrawn; a configured source must already exist
+      # because Compose is forbidden from creating it.
+      - type: bind
+        source: ${DEVUI_VM102_RECEIPT_HOST_DIR:-./config/vm102-receipts-disabled}
+        target: /opt/builderops/receipts
+        read_only: true
         bind:
           create_host_path: false
       # Shared runtime-artifact volume (#2991): api/worker/watcher each did their
@@ -251,16 +306,32 @@ services:
         else
           echo 'instance-state preflight module is unavailable outside an explicit rollback' >&2; exit 75;
         fi &&
-        exec bash /app/scripts/start_api.sh
+        case "$${DEVUI_VM102_RECEIPT_HOST_DIR:-}" in
+          "") ;;
+          *)
+            canonical_receipt_host_dir="$$(cd -- "$${DEVUI_VM102_RECEIPT_HOST_DIR}" 2>/dev/null && pwd -P)" || { echo 'VM-102 receipt source cannot be canonicalized' >&2; exit 75; };
+            case "$${canonical_receipt_host_dir}" in
+              /Users|/Users/*|/Volumes|/Volumes/*) echo 'VM-102 receipt source overlaps writable host alias' >&2; exit 75;;
+            esac
+            ;;
+        esac &&
+        if [ -n "$${DEVUI_VM102_RECEIPT_DIR:-}" ]; then
+          test -d "$${DEVUI_VM102_RECEIPT_DIR}" && test -r "$${DEVUI_VM102_RECEIPT_DIR}" && test -x "$${DEVUI_VM102_RECEIPT_DIR}" || { echo 'VM-102 receipt source mount unavailable' >&2; exit 75; };
+        fi &&
+        if [ -n "$${NATIVE_SOURCE_BOOTSTRAP:-}" ]; then
+          python -m app.ops.native_source_bootstrap --preflight "$${NATIVE_SOURCE_BOOTSTRAP}" &&
+          exec bash /app/scripts/start_api.sh --source-bootstrap-only "$${NATIVE_SOURCE_BOOTSTRAP}";
+        else
+          exec bash /app/scripts/start_api.sh;
+        fi
     environment:
+      # Only the supervised native `compose run -e` selects the one-shot. Clear
+      # ambient/generated env-file values for every ordinary API container.
+      NATIVE_SOURCE_BOOTSTRAP: ""
       INSTANCE_STATE_LEGACY_ROLLBACK: ${INSTANCE_STATE_LEGACY_ROLLBACK:-0}
       INSTANCE_VAULT_REGISTRY_PATH: /app/instance-state/agentic-pkm/vault-registry.md
       INSTANCE_OWNERSHIP_ROOT: /app/instance-ownership
       DESIGN_HANDOFF_APP_LOCAL_SETTINGS: ${DESIGN_HANDOFF_APP_LOCAL_SETTINGS:-/app/tmp/agentic-pkm/app-local.md}
-      VAULT_LAYOUT_NOTE_REL: ${VAULT_LAYOUT_NOTE_REL:-}
-      VAULT_SYSTEM_DIR_REL: ${VAULT_SYSTEM_DIR_REL:-}
-      VAULT_INBOX_DIR_REL: ${VAULT_INBOX_DIR_REL:-}
-      VAULT_DESK_DIR_REL: ${VAULT_DESK_DIR_REL:-}
       LLM_PROVIDER: ${LLM_PROVIDER}
       # Trust the companion-ui container's own server-side proxy call to the
       # loopback/API-key-gated vault-selection routes (#3102). The browser never
@@ -282,6 +353,10 @@ services:
       # generated runtime env is populated by export_runtime_env.sh; governed deploys preflight
       # and pin its value so an operator's TTS_ENABLED=true reaches load_tts_config() (#2189/#4656).
       TTS_ENABLED: ${TTS_ENABLED:-false}
+      # Fixed in-container receipt path; only the host-side source is
+      # operator-configurable through DEVUI_VM102_RECEIPT_HOST_DIR.
+      DEVUI_VM102_RECEIPT_DIR: /opt/builderops/receipts
+      DEVUI_VM102_RECEIPT_HOST_DIR: ${DEVUI_VM102_RECEIPT_HOST_DIR:-}
     extra_hosts:
       - "host.docker.internal:host-gateway"
     ports:
@@ -297,9 +372,9 @@ services:
         condition: service_completed_successfully
     restart: unless-stopped
     healthcheck:
-      test: ["CMD-SHELL", "python - <<'PY'\nimport os, urllib.request, sys\ntry:\n    urllib.request.urlopen(os.environ['API_HEALTHCHECK_URL'], timeout=2)\n    sys.exit(0)\nexcept Exception:\n    sys.exit(1)\nPY"]
-      interval: 10s
-      timeout: 3s
+      test: ["CMD-SHELL", "python - <<'PY'\nimport os, urllib.request, sys\ntry:\n    urllib.request.urlopen(os.environ['API_HEALTHCHECK_URL'], timeout=10)\n    sys.exit(0)\nexcept Exception:\n    sys.exit(1)\nPY"]
+      interval: 15s
+      timeout: 12s
       retries: 3
 
   worker:
@@ -310,7 +385,7 @@ services:
       args:
         VCS_REF: ${VCS_REF:-unknown}
         BUILT_AT: ${BUILT_AT:-unknown}
-    image: ${APP_IMAGE_REPOSITORY:-ghcr.io/rasmustho/pkm-app}:${APP_IMAGE_TAG:-dev-local}
+    image: ${APP_IMAGE_REPOSITORY:-ghcr.io/rasmustho/pkm-app}:${APP_IMAGE_TAG:-dev-local}${APP_IMAGE_DIGEST_SUFFIX:-}
     working_dir: /app
     env_file:
       - ./config/runtime.defaults.env
@@ -359,10 +434,6 @@ services:
       INSTANCE_VAULT_REGISTRY_PATH: /app/instance-state/agentic-pkm/vault-registry.md
       INSTANCE_OWNERSHIP_ROOT: /app/instance-ownership
       DESIGN_HANDOFF_APP_LOCAL_SETTINGS: ${DESIGN_HANDOFF_APP_LOCAL_SETTINGS:-/app/tmp/agentic-pkm/app-local.md}
-      VAULT_LAYOUT_NOTE_REL: ${VAULT_LAYOUT_NOTE_REL:-}
-      VAULT_SYSTEM_DIR_REL: ${VAULT_SYSTEM_DIR_REL:-}
-      VAULT_INBOX_DIR_REL: ${VAULT_INBOX_DIR_REL:-}
-      VAULT_DESK_DIR_REL: ${VAULT_DESK_DIR_REL:-}
       LLM_PROVIDER: ${LLM_PROVIDER}
       # Opt-in worker /metrics endpoint (builder-ops-stability Issue 6):
       # empty/unset keeps it off; see ops/observability/prometheus.yml.
@@ -395,12 +466,14 @@ services:
       args:
         VCS_REF: ${VCS_REF:-unknown}
         BUILT_AT: ${BUILT_AT:-unknown}
-    image: ${APP_IMAGE_REPOSITORY:-ghcr.io/rasmustho/pkm-app}:${APP_IMAGE_TAG:-dev-local}
+    image: ${APP_IMAGE_REPOSITORY:-ghcr.io/rasmustho/pkm-app}:${APP_IMAGE_TAG:-dev-local}${APP_IMAGE_DIGEST_SUFFIX:-}
     working_dir: /app
     user: "${LOCAL_UID:-0}:${LOCAL_GID:-0}"
     env_file:
       - ./config/runtime.defaults.env
       - path: ${WATCHER_RUNTIME_ENV_FILE:-./tmp/runtime.env}
+        required: false
+      - path: ${YOUTUBE_RUNTIME_ENV_FILE_WATCHER:-/dev/null}
         required: false
     volumes:
       # Legacy /app/vault compatibility mount moved to docker-compose.legacy-vault.yml
@@ -444,12 +517,8 @@ services:
       - INSTANCE_VAULT_REGISTRY_PATH=/app/instance-state/agentic-pkm/vault-registry.md
       - INSTANCE_OWNERSHIP_ROOT=/app/instance-ownership
       - DESIGN_HANDOFF_APP_LOCAL_SETTINGS=${DESIGN_HANDOFF_APP_LOCAL_SETTINGS:-/app/tmp/agentic-pkm/app-local.md}
-      - VAULT_LAYOUT_NOTE_REL=${VAULT_LAYOUT_NOTE_REL:-}
-      - VAULT_SYSTEM_DIR_REL=${VAULT_SYSTEM_DIR_REL:-}
-      - VAULT_INBOX_DIR_REL=${VAULT_INBOX_DIR_REL:-}
-      - VAULT_DESK_DIR_REL=${VAULT_DESK_DIR_REL:-}
-      # Bare base-stack startup gets this non-secret selector from .env/the
-      # shell. deploy_channel_compose pins it from governed channel/runtime env.
+      # The generated runtime env file carries this non-secret selector. Keep
+      # it out of `environment:` so its governed env_file value survives.
       - LLM_PROVIDER=${LLM_PROVIDER}
       - WATCHER_AUTO_EXEC=${WATCHER_AUTO_EXEC-1}
     extra_hosts:
@@ -488,7 +557,7 @@ services:
       args:
         VCS_REF: ${VCS_REF:-unknown}
         BUILT_AT: ${BUILT_AT:-unknown}
-    image: ${APP_IMAGE_REPOSITORY:-ghcr.io/rasmustho/pkm-app}:${APP_IMAGE_TAG:-dev-local}
+    image: ${APP_IMAGE_REPOSITORY:-ghcr.io/rasmustho/pkm-app}:${APP_IMAGE_TAG:-dev-local}${APP_IMAGE_DIGEST_SUFFIX:-}
     working_dir: /app
     user: "${LOCAL_UID:-0}:${LOCAL_GID:-0}"
     env_file:
@@ -565,7 +634,7 @@ services:
       args:
         VCS_REF: ${VCS_REF:-unknown}
         BUILT_AT: ${BUILT_AT:-unknown}
-    image: ${APP_IMAGE_REPOSITORY:-ghcr.io/rasmustho/pkm-app}:${APP_IMAGE_TAG:-dev-local}
+    image: ${APP_IMAGE_REPOSITORY:-ghcr.io/rasmustho/pkm-app}:${APP_IMAGE_TAG:-dev-local}${APP_IMAGE_DIGEST_SUFFIX:-}
     working_dir: /app/companion-ui/companion-app
     user: "${LOCAL_UID:-0}:${LOCAL_GID:-0}"
     command:
@@ -576,6 +645,8 @@ services:
       HOST: 0.0.0.0
       PORT: ${COMPANION_UI_PORT:-8111}
       COMPANION_API_BASE_URL: ${COMPANION_UI_API_BASE_URL:-http://api:8000}
+      COMPANION_API_TIMEOUT_SECONDS: ${COMPANION_API_TIMEOUT_SECONDS:-2.0}
+      COMPANION_CAPTURE_TIMEOUT_SECONDS: ${COMPANION_CAPTURE_TIMEOUT_SECONDS:-}
       COMPANION_UI_SERVE_MODULE: ${COMPANION_UI_SERVE_MODULE:-companion_ui.workspace.serve_dev_page}
       PKM_ENVIRONMENT: ${PKM_ENVIRONMENT:-dev}
     ports:

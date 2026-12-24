@@ -5,8 +5,8 @@ Owner: Builder System governance
 Temporal class: strategic
 Review cadence: event-driven
 Source of truth: mixed
-Last reviewed: 2026-08-12
-Last verified against: 2026-08-12 current main, issue #3211, issue #3224, issue #3225, issue #3814, `docs/development/BUILDER_SYSTEM_PROCESS_MAP.md`, `.codex/skills/issue-to-code/SKILL.md`, `.codex/skills/publish-pr/SKILL.md`, `.codex/skills/verification-and-closure/SKILL.md`, `.codex/skills/bug-to-issue/SKILL.md`, `.codex/skills/pr-integration/SKILL.md`, `.codex/skills/_shared/CI_WAIT_CONTRACT.md`
+Last reviewed: 2026-08-29
+Last verified against: 2026-08-29 current main, issue #3211, issue #3224, issue #3225, issue #3814, issue #4028, `docs/development/BUILDER_SYSTEM_PROCESS_MAP.md`, `.codex/skills/issue-to-code/SKILL.md`, `.codex/skills/publish-pr/SKILL.md`, `.codex/skills/verification-and-closure/SKILL.md`, `.codex/skills/bug-to-issue/SKILL.md`, `.codex/skills/pr-integration/SKILL.md`, `.codex/skills/_shared/CI_WAIT_CONTRACT.md`
 
 # Autonomous Review and Repair Gate Contracts
 
@@ -323,6 +323,21 @@ The implementation agent must stop point-fixing and build one convergence packet
 - all prior findings and attempted fixes bound to the same mechanism key; and
 - a test matrix mapping each invariant, transition, crash point, and race to focused proof.
 
+The matrix is evidence for the bounded mechanism, not a request for more gates or hypothetical
+scope. For each applicable row, name the production entrypoint, relevant initial state, injected
+failure or transition, and observable postcondition. An existing test may cover several rows; a
+matching test name, header string, or mocked helper result alone does not prove the claimed path.
+For a repair, explain which property changed and which focused assertion would detect the prior
+failure before repeating expensive proof. Reuse unaffected rows.
+
+Choose cases from the actual lifecycle and deployment: fresh and retained schema/payload states,
+restart and compensation ordering, downstream consumers of changed identity, and replacement or
+replay races only where that mechanism supports them. State supported writer cardinality and trust
+assumptions before adding concurrency machinery. The personal deployment does not imply distributed
+writers or hostile in-process code. Do not invent a new test class or expand the Issue for an
+inapplicable case. This clarifies the existing matrix; it adds no new receipt, reviewer round,
+execution flag, or automatic full-suite requirement.
+
 ### Dormant-capability proof placement
 
 For a dormant capability, the slice that makes storage, schema, or sealing changes proves only
@@ -390,6 +405,101 @@ Record the triggering review round, mechanism key, packet location or concise re
 capability, verdict, and the expensive validation/CI cycles avoided or repeated. This is delivery evidence, not
 a new owner-doc authority surface.
 
+## PR-Level Scope Revalidation Gate
+
+After two rejected independent review rounds on one PR, the production review/publication gate
+fails closed before another expensive proof or publication cycle. This count is PR-level: changing a
+mechanism identifier, reviewer, model, branch, or head SHA does not reset it. The gate composes with
+and does not replace the existing per-mechanism repair accounting or the Mechanism Convergence Gate.
+Only a formal GitHub `CHANGES_REQUESTED` review by an author other than the PR author creates a
+rejected round. Approval text, repair/status conversation, severity-like prose, and comments outside
+such a rejected review cannot create or reset a round. Each counted round binds its exact reviewed
+head, reviewer, review-body digest, protected inline-finding digests, and the canonical
+`Governing-Contract-SHA256` recorded in that review. Before the two-round threshold, one legacy
+rejected review may omit the marker because scope revalidation is not yet active; a marker that is
+present must still be unique. Once two rejected rounds exist, every counted round requires exactly
+one marker, so incomplete lineage fails closed. Protected inline findings use a line-leading P0/P1 severity token, with ordinary Markdown
+heading, ordered/unordered list, bold, bracketed, and `Severity:` wrappers accepted. Severity-like
+prose elsewhere is not a finding.
+
+An authenticated receipt bound to the current PR number, head SHA, contract authority, and a canonical
+SHA-256 contract identity must select exactly one outcome: `continue_unchanged`, `split`,
+or `expanded_contract`. The local JSON is only a canonical working copy: the same receipt object must
+exist in a PR conversation comment beginning `<!-- pr-scope-revalidation-receipt:v1 -->`, authored
+by a GitHub `OWNER`, `MEMBER`, or `COLLABORATOR`; duplicate JSON keys are malformed and fail closed.
+Distinct trusted receipts for the same PR/candidate/Issue identity are conflicting authority and fail
+closed; byte-identical duplicates are idempotent.
+The executable gate
+fetches the current PR, complete paginated review summaries, inline review comments, PR conversation,
+and, for issue-backed work, the governing Issue itself. Native scope binding also accepts the
+explicit non-closing intake shape owned by `PR_HOT_PATH.md :: PR Body Preparation`: the governing
+Issue and its exact pickup receipt still bind the contract, while the closing set stays empty.
+This intake shape supplies no dispatched/fenced closure authority. Issue-free docs, governance, and direct-repair
+PRs instead authenticate one complete lane/direct-repair contract in the live PR body, require its
+canonical classification to match the publication invocation lane, and reject ordinary or
+neutralized Issue authority or lifecycle declarations plus unsupported line separators and indented lane markers. A Direct
+Repair contract has exactly one unindented `## Direct Repair` heading and exactly one canonical
+full-line occurrence of each required field; malformed, duplicate, or conflicting blocks and fields
+fail closed. Lane and Direct Repair classification use the explicit ECMAScript whitespace set: Python-only C0/U+0085
+forms are not whitespace, while hosted-valid U+FEFF is. The shared BuilderOps section twin applies
+the same mapping to bullet spacing and JavaScript `trim()`-equivalent concrete values. They may continue unchanged or split after revalidation,
+but scope expansion first requires promotion to an authenticated governing Issue. The gate binds the
+repository/base identity, exact candidate and live heads, contract digest, rejected-round IDs,
+protected finding IDs, and the content digest of that rejected-review history. Caller-supplied history, actors, URLs,
+labels, or finding subsets are never evidence. Omitted,
+foreign, stale, malformed, or partial evidence fails closed. The executable gate issues publication
+authority only against the canonical `origin/main...HEAD` selectors; workflow-risk analysis may use
+alternate selectors only when it is not issuing publication authority. Publication invokes the gate
+with an explicit `new` or `existing` mode, and scope revalidation is valid only in `existing` mode.
+For an issue-backed `new` publication, the governing Issue identity is valid publication authority,
+but it is not existing-PR scope-revalidation evidence. A new publication must reject a caller-supplied
+PR number or revalidation receipt.
+`existing` derives a unique open PR whose base repository
+and ref match the publication base and whose head repository and ref match the authenticated current
+branch, then requires the supplied PR identity and scope
+revalidation inputs to match it. `new` authenticates that the branch has no open PR and an omitted
+mode is rejected whenever the current branch already has an open PR. Before an existing PR is
+updated, the local candidate must either strictly descend from the authenticated live PR head or be
+a rebased candidate with the same stable patch identity and changed-path blob identities relative to
+the canonical publication base. The candidate must contain the current canonical publication base
+before either proof can authorize it. An identical authenticated live/candidate head is also
+admissible for metadata-only publication when the index, worktree, and untracked-file status are
+clean. This does not waive current-base containment, live PR/Issue/review authentication, or the
+publication plan's exact expected-head and expected-body readback. It requires no new commit or
+intended head change; the existing adapter retains its ordinary non-force same-SHA push before
+metadata PATCH, including its existing pre-effect/readback concurrency limitations. It grants no
+executor body-fence change or acceptance/closure transition. Body-dependent checks must be
+refreshed through `pr-integration`. A dirty or unavailable Git status refuses the unchanged-head
+route. `continue_unchanged` permits only governing-contract blockers and PR-introduced regressions.
+Every `split` receipt must name a positive, non-governing `follow_up_issue`; the executable gate fetches it and requires an
+existing, bounded canonical Issue contract before it routes affected work there. `expanded_contract`
+requires the current live governing-Issue digest to differ from at least one rejected round and an
+exact `expanded_from_rounds` lineage entry (round, reviewed head, prior contract digest) for every
+authenticated rejected round before repair continues. An arbitrary well-formed digest is rejected.
+The bounded follow-up contract must durably name its source governing Issue and PR plus each routed
+finding (`Source-Governing-Issue`, `Source-PR`, and `Routed-Finding` markers); generic ready-Issue
+shape is insufficient, and `split` requires at least one classified adjacent/pre-existing finding
+whose follow-up identity matches that route. The evaluator closes its snapshot by re-reading every PR, Issue, review,
+comment, and follow-up payload used for authority and fails if any changed during collection.
+For an existing PR before push, the receipt binds the local candidate head separately from the
+authenticated live PR head; Git ancestry or the byte-identical rebase proof must bind the candidate
+to that live delivery.
+This permits the gate to run before publication without treating the necessarily unpushed candidate
+as if it were already the live PR head.
+
+Classify every protected finding derived from each rejected round exactly once as one of:
+
+- `governing_contract_blocker`;
+- `pr_introduced_regression`;
+- `security_authority_scope_expansion`; or
+- `adjacent_pre_existing`.
+
+An `adjacent_pre_existing` finding must name a bounded follow-up Issue and cannot expand the current
+PR. A `security_authority_scope_expansion` finding requires `expanded_contract`; no receipt may use a
+new mechanism name, reviewer identity, or head change to evade this rule. The executable evaluator
+is `scripts/review_before_ci_gate.py`; `issue-to-code`, `publish-pr`, and
+`verification-and-closure` route here rather than duplicating its rules.
+
 ## Review Repair Loop
 
 The review repair loop connects blocking P0/P1 findings back to implementation.
@@ -424,8 +534,8 @@ Convergence policy:
   fresh re-review demonstrate measurable progress.
 - A repeated blocking finding or a round without progress triggers TCD-based capability escalation
   and a bounded replan with the complete prior evidence; it does not trigger an owner interruption
-  by count. A strongest-capability repair uses the configured strongest capability with high or
-  xhigh reasoning.
+  by count. A strongest-capability repair uses the configured strongest capability with high, xhigh,
+  or max reasoning.
 - P2/P3 findings do not enter this loop, consume attempts, trigger capability
   escalation, or require another review round.
 - One clean independent final review on the current head SHA is sufficient for every full-path PR,
@@ -466,7 +576,32 @@ repair counter is updated. A retry counter alone must never select
 | `auto_repair` | The failure is repo-local, reversible, inside the issue's declared scope, and has a deterministic validation target. | Create or continue the bounded repair path, then run fresh validation/review. |
 | `auto_backoff` | Authentication, rate limit, or an external tool is temporarily unavailable and no mutation has occurred. | Retain the request, record a receipt, and retry with bounded backoff. |
 | `blocked_technical` | The system failed closed, a dependency is unavailable, or the cause needs stronger diagnosis; no authority is missing. | Keep the affected service/merge path disabled or blocked, collect evidence, and create a linked bounded recovery slice when needed. |
-| `needs_owner` | Continuing needs an unapproved irreversible/external effect, a security/privacy/cost commitment, a production/release operator action, or resolution of contradictory source authority. | Emit one deduplicated Human Exception packet while preserving all CI/review/merge gates. |
+| `needs_owner` | Continuing needs new authority for an irreversible/external effect, a security/privacy/cost commitment, a reserved production/release operator action, or resolution of still-contradictory source authority. | Emit one deduplicated Human Exception packet while preserving all CI/review/merge gates. |
+
+Before selecting a route, apply `.codex/skills/decision-quality/SKILL.md :: Current mandate and
+delegated choices`. Distinguish missing technical evidence from missing authorization. An effect's
+production/external classification does not require another ask when valid authority for that exact
+effect already exists; independently required operator acknowledgments remain binding. A later
+same-owner instruction that validly revises an earlier restriction is not unresolved contradictory
+authority. Never infer that revision from a label, generated plan, silence, or technical convenience.
+
+The route governs the affected operation, not automatic session termination. Honor immediate-stop
+boundaries (including prohibited follow-on reads), continue other authorized evidence/recovery work,
+and return to the owning workflow after revalidation. Exhaust accessible technical preparation
+before a human ask; do not turn unresolved machine facts into owner choices or repeat an already
+answered request. Session suspension still follows
+`docs/development/GOVERNANCE_PROPORTIONALITY.md :: Delivery budgets and stop-loss`.
+
+Advisory readiness, CI failure context, PR evidence packs, and post-merge docs reports follow the
+same separation. `human_exception_required` and `human_exception_likely` are routing signals for
+fresh classification, not escalation or execution authority. Unknown or malformed input, a technical
+`agent:blocked` hold, missing logs, conflicting checkboxes, or shipped-vs-target drift retain their
+readiness/refusal and evidence gaps without asserting a human decision. Explicit human-only/operator
+requirements, CODEOWNER hints, human-labelled evidence, and unresolved authority requirements remain
+visible for the owning workflow to verify. Negated, resolved, or merely mentioned owner decisions
+do not establish an unresolved requirement; a separate unresolved requirement must not be hidden by
+settled text elsewhere. These advisory tools neither authenticate delegation nor waive a gate, and
+their false human flag never means the operation is safe or authorized.
 
 Repair history applies only to blocking failures and is partitioned by stable failure
 mechanism and failure domain. The closed domains are review/code correctness,

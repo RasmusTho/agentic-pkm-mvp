@@ -20,6 +20,8 @@ import requests  # type: ignore[import-untyped]  # third-party lib ships no type
 from app.builderops.model_access_resolver import (
     BuilderModelAccessResolver,
     DeclaredCredentialUnavailableError,
+    MODEL_INQUIRY_RESOLUTION_GROUP,
+    MODEL_INQUIRY_ROLE,
     ModelAccessResolutionError,
 )
 from app.builderops.model_inquiry_contract import canonical_hash, canonical_json
@@ -36,8 +38,10 @@ from llm_contract import (
 )
 
 INQUIRY_INTENT_CONFIG_ENV = "BUILDEROPS_INQUIRY_ROLE_INTENT_JSON"
-INQUIRY_INTENT_SCHEMA = "builderops.model-inquiry-role-intent.v1"
-ROLE_NAMES = ("fable", "gpt_codex")
+INQUIRY_INTENT_SCHEMA = "builderops.model-inquiry-intent.v2"
+PERSPECTIVE_NAMES = ("synthesis", "verification")
+LEGACY_ROLES = ("fable", "gpt_codex")
+ACCEPTANCE_MODES = frozenset({"single_target"})
 SUBSCRIPTION_ADAPTER_TIMEOUT_EXIT_CODE = 124
 SUBSCRIPTION_ADAPTER_SESSION_EXPIRED_EXIT_CODE = 125
 CLEANUP_TIMEOUT_SECONDS = 2.0
@@ -45,13 +49,31 @@ HTTP_ADAPTER_KIND = "http"
 MODEL_INQUIRY_XHIGH_TIMEOUT_SECONDS = 1200.0
 MODEL_INQUIRY_SUBSCRIPTION_TIMEOUT_SECONDS = 1500.0
 OPERATIONAL_SUBSCRIPTION_MODE_ENV = "BUILDEROPS_MODEL_INQUIRY_OPERATIONAL_SUBSCRIPTION"
+_OPERATIONAL_TRANSPORT_PROVIDERS = {
+    # The local bridge invokes the host's Codex subscription command.  Keep
+    # this compatibility registry separate from target selection so a future
+    # provider cannot be routed through an incompatible transport by profile
+    # metadata alone.
+    "codex_subscription": frozenset({"openai"}),
+}
 
-# Conventional exit codes the still-permitted interactive command path uses to
-# report the real cause. Without them an expired session and a genuine command
-# failure collapse into one indistinguishable class.
+# Conventional exit codes used by the shared Codex CLI compatibility bridge so
+# typed preflight, timeout, output, and schema failures survive the subprocess
+# boundary without carrying raw CLI output.
 _LOCAL_COMMAND_FAILURE_CLASSES = {
     SUBSCRIPTION_ADAPTER_TIMEOUT_EXIT_CODE: "command_timeout",
     SUBSCRIPTION_ADAPTER_SESSION_EXPIRED_EXIT_CODE: "session_expired",
+    126: "cli_missing",
+    127: "authentication_unavailable",
+    128: "unsupported_profile",
+    129: "cli_version_unsupported",
+    130: "tool_surface_unknown",
+    131: "command_exit_nonzero",
+    132: "stdout_oversize",
+    133: "stdout_empty",
+    134: "schema_violation",
+    135: "input_oversize",
+    136: "model_unavailable",
 }
 
 # The intent surface is provider-free by construction: any key that could carry
@@ -88,7 +110,14 @@ _INTENT_FIELDS = frozenset(
     }
 )
 _CONFIG_FIELDS = frozenset(
-    {"schema", "runtime", "channel", "consumer", "resolution_group_id", "roles"}
+    {
+        "schema",
+        "runtime",
+        "channel",
+        "consumer",
+        "acceptance_mode",
+        "perspectives",
+    }
 )
 
 
@@ -159,6 +188,10 @@ class LocalCommandAdapter:
     timeout_seconds: float = 60.0
     max_output_bytes: int = 1_000_000
     environment: Mapping[str, str] | None = None
+    reasoning_effort: str | None = None
+    output_schema_ref: str | None = None
+    # Used only by the subscription bridge to bind nested execution to its caller.
+    propagate_caller_liveness: bool = False
 
     def __post_init__(self) -> None:
         if self.timeout_seconds <= 0:
@@ -172,27 +205,63 @@ class LocalCommandAdapter:
         env = {"PATH": os.environ.get("PATH", "")}
         if self.environment:
             env.update({str(key): str(value) for key, value in self.environment.items()})
+        command = list(self.argv)
+        caller_liveness_read_fd = -1
+        caller_liveness_write_fd = -1
+        pass_fds: tuple[int, ...] = ()
+        if self.propagate_caller_liveness:
+            if os.name != "posix":
+                raise AdapterUnavailableError(
+                    f"local caller-liveness monitoring unavailable: {self.adapter_id}"
+                )
+            try:
+                caller_liveness_read_fd, caller_liveness_write_fd = os.pipe()
+            except OSError as exc:
+                raise AdapterUnavailableError(
+                    f"local caller-liveness monitoring unavailable: {self.adapter_id}"
+                ) from exc
+            command.extend(
+                ("--caller-liveness-fd", str(caller_liveness_read_fd))
+            )
+            pass_fds = (caller_liveness_read_fd,)
         try:
             with tempfile.TemporaryFile() as request_file:
                 request_file.write(canonical_json(request).encode("utf-8"))
                 request_file.seek(0)
                 process = subprocess.Popen(
-                    list(self.argv),
+                    command,
                     stdin=request_file,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.DEVNULL,
                     shell=False,
                     env=env,
                     start_new_session=True,
+                    pass_fds=pass_fds,
                 )
+                if caller_liveness_read_fd >= 0:
+                    os.close(caller_liveness_read_fd)
+                    caller_liveness_read_fd = -1
                 stdout = _read_bounded_process_output(
                     process,
                     timeout_seconds=self.timeout_seconds,
                     max_output_bytes=self.max_output_bytes,
                     adapter_id=self.adapter_id,
                 )
+                cleanup_denied = _kill_process_group(process)
+                if cleanup_denied:
+                    raise AdapterExecutionError(
+                        f"local command child cleanup denied: {self.adapter_id}",
+                        failure_class="command_exit_nonzero",
+                    )
         except FileNotFoundError as exc:
             raise AdapterUnavailableError(f"local command unavailable: {self.adapter_id}") from exc
+        finally:
+            for fd in (caller_liveness_read_fd, caller_liveness_write_fd):
+                if fd >= 0:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
         if process.returncode != 0:
             raise AdapterExecutionError(
                 f"local command failed with exit {process.returncode}: {self.adapter_id}",
@@ -343,13 +412,13 @@ class HttpModelAdapter:
 
 @dataclass(frozen=True)
 class InquiryRoleIntentConfig:
-    """One parsed, provider-free inquiry-role intent configuration."""
+    """One parsed, provider-free single-target inquiry configuration."""
 
     runtime: str
     channel: str
     consumer: str
-    resolution_group_id: str
-    requests: tuple[ModelResolutionRequest, ...]
+    acceptance_mode: str
+    perspectives: tuple[str, ...]
 
 
 def load_inquiry_intent(
@@ -357,8 +426,8 @@ def load_inquiry_intent(
 ) -> InquiryRoleIntentConfig | None:
     """Parse the value-free inquiry-role intent configuration, or return None.
 
-    The configuration declares only the seven neutral intent fields per role,
-    the role independence requirement, and channel/consumer references. Provider,
+    The configuration declares only one capability, acceptance mode, ordered
+    perspectives, one neutral target intent, and channel/consumer references. Provider,
     model, transport target, credential value, environment-variable name, and
     host references are structurally refused here, before any resolution runs.
     """
@@ -382,38 +451,22 @@ def parse_inquiry_intent(payload: Any) -> InquiryRoleIntentConfig:
         raise BuilderOpsValidationError("inquiry role intent fields are invalid")
     if payload["schema"] != INQUIRY_INTENT_SCHEMA:
         raise BuilderOpsValidationError("inquiry role intent schema is unsupported")
-    roles = payload["roles"]
-    if not isinstance(roles, dict) or set(roles) != set(ROLE_NAMES):
+    acceptance_mode = str(payload["acceptance_mode"])
+    if acceptance_mode not in ACCEPTANCE_MODES:
         raise BuilderOpsValidationError(
-            "inquiry role intent must declare exactly the independent review roles"
+            "inquiry intent must declare the supported explicit acceptance mode"
         )
-    group_id = str(payload["resolution_group_id"])
-    requests: list[ModelResolutionRequest] = []
-    for role in ROLE_NAMES:
-        intent_payload = roles[role]
-        if not isinstance(intent_payload, dict) or set(intent_payload) != _INTENT_FIELDS:
-            raise BuilderOpsValidationError(
-                f"inquiry role intent for {role} must declare exactly the neutral fields"
-            )
-        try:
-            intent = ModelAccessIntent(**intent_payload)
-            requests.append(
-                ModelResolutionRequest(
-                    intent=intent,
-                    role_profile=role,
-                    resolution_group_id=group_id,
-                )
-            )
-        except ValueError as exc:
-            raise BuilderOpsValidationError(
-                f"inquiry role intent for {role} is not a valid neutral intent"
-            ) from exc
+    perspectives = payload["perspectives"]
+    if perspectives != list(PERSPECTIVE_NAMES):
+        raise BuilderOpsValidationError(
+            "inquiry intent must bind the ordered neutral perspectives"
+        )
     return InquiryRoleIntentConfig(
         runtime=str(payload["runtime"]),
         channel=str(payload["channel"]),
         consumer=str(payload["consumer"]),
-        resolution_group_id=group_id,
-        requests=tuple(requests),
+        acceptance_mode=acceptance_mode,
+        perspectives=tuple(perspectives),
     )
 
 
@@ -432,24 +485,37 @@ def _reject_forbidden_intent_keys(value: Any) -> None:
             _reject_forbidden_intent_keys(nested)
 
 
-def resolve_inquiry_roles(
+def resolve_inquiry_target(
     env: Mapping[str, str] | None = None,
     *,
     resolver: BuilderModelAccessResolver | None = None,
-) -> tuple[BuilderModelAccessResolver, dict[str, ResolvedModelAccess]]:
-    """Resolve both inquiry roles as one group through Builder census policy."""
+) -> tuple[BuilderModelAccessResolver, InquiryRoleIntentConfig, ResolvedModelAccess]:
+    """Resolve the configured inquiry capability once through Builder census policy."""
     source = dict(os.environ if env is None else env)
     config = load_inquiry_intent(source)
     if config is None:
-        raise AdapterUnavailableError("inquiry role intent is not configured")
+        raise AdapterUnavailableError("inquiry intent is not configured")
     selected = resolver or BuilderModelAccessResolver.from_declared_sources(env=source)
-    resolutions = selected.resolve_group(
-        config.requests,
+    profile = selected.model_inquiry_profile(config.channel)
+    if (
+        profile.acceptance_mode != config.acceptance_mode
+        or tuple(profile.perspectives) != config.perspectives
+    ):
+        raise ModelAccessResolutionError(
+            "inquiry intent does not match the configured Model Inquiry profile"
+        )
+    request = ModelResolutionRequest(
+        intent=ModelAccessIntent(**profile.target_intent.model_dump()),
+        role_profile=MODEL_INQUIRY_ROLE,
+        resolution_group_id=MODEL_INQUIRY_RESOLUTION_GROUP,
+    )
+    resolution = selected.resolve(
+        request,
         runtime=config.runtime,
         channel=config.channel,
         consumer=config.consumer,
     )
-    return selected, {resolution.request.role_profile: resolution for resolution in resolutions}
+    return selected, config, resolution
 
 
 def load_adapter_descriptors(
@@ -459,27 +525,52 @@ def load_adapter_descriptors(
 ) -> dict[str, dict[str, Any]]:
     """Project the resolved role targets into sanitized, value-free descriptors."""
     source = dict(os.environ if env is None else env)
+    if load_inquiry_intent(source) is None:
+        return {
+            perspective: {
+                "role": perspective,
+                "available": False,
+                "reason": "inquiry intent not configured",
+            }
+            for perspective in PERSPECTIVE_NAMES
+        }
     try:
-        selected, resolutions = resolve_inquiry_roles(source, resolver=resolver)
+        selected, config, resolution = resolve_inquiry_target(source, resolver=resolver)
     except AdapterUnavailableError:
         return {
-            role: {"role": role, "available": False, "reason": "inquiry role intent not configured"}
-            for role in ROLE_NAMES
+            perspective: {
+                "role": perspective,
+                "available": False,
+                "reason": "inquiry intent not configured",
+            }
+            for perspective in PERSPECTIVE_NAMES
         }
     except ModelAccessResolutionError as exc:
-        return {role: {"role": role, "available": False, "reason": str(exc)} for role in ROLE_NAMES}
+        return {
+            perspective: {
+                "role": perspective,
+                "available": False,
+                "reason": str(exc),
+            }
+            for perspective in PERSPECTIVE_NAMES
+        }
     descriptors: dict[str, dict[str, Any]] = {}
-    for role in ROLE_NAMES:
-        resolution = resolutions[role]
+    for perspective in config.perspectives:
         try:
             endpoint = selected.endpoint_for(resolution)
         except ModelAccessResolutionError as exc:
-            descriptors[role] = {"role": role, "available": False, "reason": str(exc)}
+            descriptors[perspective] = {
+                "role": perspective,
+                "available": False,
+                "reason": str(exc),
+            }
             continue
-        descriptors[role] = {
-            "role": role,
+        descriptors[perspective] = {
+            "role": perspective,
             "available": True,
-            "role_identity": resolution.request.role_profile,
+            "role_identity": perspective,
+            "acceptance_mode": config.acceptance_mode,
+            "capability_tier": selected.model_inquiry_profile(config.channel).capability_tier,
             "kind": HTTP_ADAPTER_KIND,
             "adapter_id": resolution.adapter_id,
             "provider": resolution.provider,
@@ -494,30 +585,15 @@ def load_adapter_descriptors(
                 }
             ),
         }
-        if descriptors[role]["role_identity"] != role:
-            descriptors[role]["available"] = False
-            descriptors[role]["reason"] = f"role_identity must explicitly attest {role}"
-        if str(descriptors[role]["provider"]).lower() in {"mock", "fake", "deterministic"}:
-            descriptors[role]["available"] = False
-            descriptors[role]["reason"] = "provider-enabled roles cannot use a mock identity"
-    available_ids = [
-        str(descriptors[role].get("adapter_id"))
-        for role in ROLE_NAMES
-        if descriptors[role].get("available")
-    ]
-    if len(available_ids) != len(set(available_ids)):
-        for role in ROLE_NAMES:
-            descriptors[role]["available"] = False
-            descriptors[role]["reason"] = "role adapters must use distinct adapter_id values"
-    fingerprints = [
-        str(descriptors[role].get("target_fingerprint"))
-        for role in ROLE_NAMES
-        if descriptors[role].get("available")
-    ]
-    if len(fingerprints) != len(set(fingerprints)):
-        for role in ROLE_NAMES:
-            descriptors[role]["available"] = False
-            descriptors[role]["reason"] = "role adapters must use distinct runtime targets"
+        if str(descriptors[perspective]["provider"]).lower() in {
+            "mock",
+            "fake",
+            "deterministic",
+        }:
+            descriptors[perspective]["available"] = False
+            descriptors[perspective]["reason"] = (
+                "provider-enabled perspectives cannot use a mock identity"
+            )
     return descriptors
 
 
@@ -534,39 +610,33 @@ def load_adapters(
     subscription CLI, another provider, or a mock identity.
     """
     source = dict(os.environ if env is None else env)
-    selected, resolutions = resolve_inquiry_roles(source, resolver=resolver)
+    selected, config, resolution = resolve_inquiry_target(source, resolver=resolver)
     failure_ref = source.get(HOST_SECRET_BOOTSTRAP_FAILURE_REF, "").strip()
     if failure_ref:
-        matches = [
-            resolution
-            for resolution in resolutions.values()
-            if resolution.credential_identity_ref == failure_ref
-        ]
-        if len(matches) != 1:
+        if resolution.credential_identity_ref != failure_ref:
             raise AdapterUnavailableError(
-                "host secret bootstrap failure handoff does not name one resolved role"
+                "host secret bootstrap failure handoff does not name the resolved target"
             )
         raise CredentialUnavailableError(
-            adapter_id=matches[0].adapter_id,
+            adapter_id=resolution.adapter_id,
             credential_identity_ref=failure_ref,
         )
     descriptors = load_adapter_descriptors(source, resolver=selected)
     adapters: dict[str, ModelTurnAdapter] = {}
-    for role in ROLE_NAMES:
-        descriptor = descriptors[role]
+    try:
+        api_key = selected.credential_value(resolution)
+    except DeclaredCredentialUnavailableError as exc:
+        raise CredentialUnavailableError(
+            adapter_id=resolution.adapter_id,
+            credential_identity_ref=exc.credential_identity_ref,
+        ) from None
+    for perspective in config.perspectives:
+        descriptor = descriptors[perspective]
         if not descriptor.get("available"):
             raise AdapterUnavailableError(
-                f"{role}: {descriptor.get('reason', 'adapter unavailable')}"
+                f"{perspective}: {descriptor.get('reason', 'adapter unavailable')}"
             )
-        resolution = resolutions[role]
-        try:
-            api_key = selected.credential_value(resolution)
-        except DeclaredCredentialUnavailableError as exc:
-            raise CredentialUnavailableError(
-                adapter_id=resolution.adapter_id,
-                credential_identity_ref=exc.credential_identity_ref,
-            ) from None
-        adapters[role] = HttpModelAdapter(
+        adapters[perspective] = HttpModelAdapter(
             adapter_id=resolution.adapter_id,
             provider=resolution.provider,
             model=resolution.model,
@@ -592,8 +662,10 @@ def operational_subscription_requested(env: Mapping[str, str] | None = None) -> 
 
 def load_operational_subscription_adapters(
     env: Mapping[str, str] | None = None,
+    *,
+    resolver: BuilderModelAccessResolver | None = None,
 ) -> dict[str, ModelTurnAdapter]:
-    """Build the fixed Model Inquiry-only host subscription adapter pair."""
+    """Build both perspectives over the one resolved host subscription target."""
     source = dict(os.environ if env is None else env)
     if not operational_subscription_requested(source):
         raise BuilderOpsValidationError("operational subscription mode is not enabled")
@@ -603,29 +675,80 @@ def load_operational_subscription_adapters(
     bridge = Path(__file__).resolve().parents[2] / "scripts" / "model_inquiry_subscription_adapter.py"
     if not bridge.is_file():
         raise AdapterUnavailableError("operational subscription bridge is unavailable")
-    targets = {
-        "fable": ("anthropic", "claude-fable-5"),
-        "gpt_codex": ("openai", "gpt-5.6-sol"),
+    selected, config, resolution = resolve_inquiry_target(source, resolver=resolver)
+    target_intent = selected.model_inquiry_profile(config.channel).target_intent
+    if target_intent.output_schema_ref != "builderops.model-turn-response.v1":
+        raise ModelAccessResolutionError(
+            "subscription bridge does not support the declared response schema"
+        )
+    host_local_environment = {
+        name: source[name]
+        for name in ("CODEX_HOME", "CODEX_CLI_SAFE_PROFILE_PATH")
+        if source.get(name)
     }
     return {
-        role: LocalCommandAdapter(
-            adapter_id=f"{role}-subscription",
-            provider=provider,
-            model=model,
-            argv=(sys.executable, str(bridge), "--role", role),
+        perspective: LocalCommandAdapter(
+            adapter_id=f"{resolution.adapter_id}-subscription",
+            provider=resolution.provider,
+            model=resolution.model,
+                argv=(
+                    sys.executable,
+                    str(bridge),
+                    "--perspective",
+                    perspective,
+                    "--model",
+                    resolution.model,
+                    "--reasoning-effort",
+                    target_intent.reasoning_effort,
+                    "--output-schema-ref",
+                    target_intent.output_schema_ref,
+                ),
             timeout_seconds=MODEL_INQUIRY_SUBSCRIPTION_TIMEOUT_SECONDS,
-            environment={"HOME": home},
+            environment={"HOME": home, **host_local_environment},
+            reasoning_effort=target_intent.reasoning_effort,
+            output_schema_ref=target_intent.output_schema_ref,
+            propagate_caller_liveness=True,
         )
-        for role, (provider, model) in targets.items()
+        for perspective in config.perspectives
     }
+
+
+def load_operational_adapters(
+    env: Mapping[str, str] | None = None,
+    *,
+    resolver: BuilderModelAccessResolver | None = None,
+) -> dict[str, ModelTurnAdapter]:
+    """Load exactly the declared operational transport for the resolved capability.
+
+    Adding a future transport means registering an adapter loader here; a census
+    value alone cannot silently select the subscription bridge or an API path.
+    """
+    source = dict(os.environ if env is None else env)
+    selected, config, resolution = resolve_inquiry_target(source, resolver=resolver)
+    transport = selected.model_inquiry_profile(config.channel).operational_transport
+    loaders = {"codex_subscription": load_operational_subscription_adapters}
+    loader = loaders.get(transport)
+    if loader is None:
+        raise AdapterUnavailableError("declared Model Inquiry transport has no enabled adapter")
+    allowed_providers = _OPERATIONAL_TRANSPORT_PROVIDERS.get(transport)
+    if allowed_providers is not None and resolution.provider not in allowed_providers:
+        raise AdapterUnavailableError(
+            "declared Model Inquiry provider is incompatible with transport"
+        )
+    return loader(source, resolver=selected)
 
 
 def sanitized_adapter_identity(adapter: ModelTurnAdapter) -> dict[str, str]:
-    return {
+    identity = {
         "adapter_id": adapter.adapter_id,
         "provider": adapter.provider,
         "model": adapter.model,
     }
+    for field in ("reasoning_effort", "output_schema_ref"):
+        value = getattr(adapter, field, None)
+        if isinstance(value, str) and value:
+            identity[field] = value
+    return identity
 
 
 def sanitized_adapter_failure(error: Exception, *, adapter_id: str) -> dict[str, str | int]:
@@ -728,8 +851,6 @@ def _raise_local_command_failure(
 
 def _kill_process_group(process: subprocess.Popen[bytes]) -> bool:
     """Boundedly terminate a command tree; return whether group signaling was denied."""
-    if process.poll() is not None:
-        return False
     deadline = time.monotonic() + CLEANUP_TIMEOUT_SECONDS
     try:
         os.killpg(process.pid, signal.SIGKILL)
@@ -755,7 +876,8 @@ def _kill_process_group(process: subprocess.Popen[bytes]) -> bool:
             pass
         _bounded_wait(process, deadline=deadline)
         return True
-    _bounded_wait(process, deadline=deadline)
+    if process.poll() is None:
+        _bounded_wait(process, deadline=deadline)
     return False
 
 
@@ -882,6 +1004,7 @@ __all__ = [
     "ADAPTER_FAILURE_CLASSES",
     "INQUIRY_INTENT_CONFIG_ENV",
     "INQUIRY_INTENT_SCHEMA",
+    "PERSPECTIVE_NAMES",
     "AdapterExecutionError",
     "AdapterResult",
     "AdapterUnavailableError",
@@ -895,8 +1018,9 @@ __all__ = [
     "sanitized_adapter_failure",
     "load_adapter_descriptors",
     "load_adapters",
+    "load_operational_adapters",
     "load_inquiry_intent",
     "parse_inquiry_intent",
-    "resolve_inquiry_roles",
+    "resolve_inquiry_target",
     "sanitized_adapter_identity",
 ]

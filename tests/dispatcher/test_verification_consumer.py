@@ -32,23 +32,83 @@ from app.dispatcher.verification_consumer import (
     GhCliVerificationSource,
     LaunchConfig,
     VerificationConsumer,
+    sanitize_verification_closer_receipt,
     verification_attempt_idempotency_key,
 )
 from app.dispatcher.verification_agent_loop import (
     VerificationAgentLoop,
     valid_human_exception_packet,
 )
-from app.dispatcher.verification_dispatch import _authenticated_verification_request
+from app.dispatcher.verification_dispatch import (
+    _authenticated_verification_request,
+    build_repair_transition_evidence,
+)
 from app.dispatcher.verification_api import BuilderOpsVerificationLedger
 from app.dispatcher.verified_merge import (
     build_verified_merge_phase,
     prepare_verified_merge,
 )
-from tests.dispatcher.verification_helpers import HEAD, REPO, ledger, request
+from tests.dispatcher.verification_helpers import (
+    HEAD,
+    REPO,
+    admit_verification_receipt,
+    ledger,
+    request,
+    verified_attempt_receipt,
+)
+from tests.dispatcher.verified_merge_projection_helpers import (
+    projection_convergence_comment,
+    projection_phase_kwargs,
+)
 from tests.dispatcher.builderops_verification_fakes import (
     FakeBuilderOpsClient,
     FakeVerificationOutbox,
 )
+
+
+def _repair_transition(
+    base_head: str,
+    repaired_head: str,
+    *,
+    path: str = "app/dispatcher/verification_dispatch.py",
+) -> dict[str, object]:
+    return build_repair_transition_evidence(
+        base_head_sha=base_head,
+        repaired_head_sha=repaired_head,
+        commits=[repaired_head],
+        files=[
+            {
+                "path_sha256": hashlib.sha256(path.encode()).hexdigest(),
+                "previous_path_sha256": None,
+                "status": "modified",
+                "blob_sha": repaired_head,
+            }
+        ],
+    )
+
+
+def _repair_compare(
+    base_head: str,
+    repaired_head: str,
+    *,
+    path: str = "app/dispatcher/verification_dispatch.py",
+) -> dict[str, object]:
+    return {
+        "status": "ahead",
+        "ahead_by": 1,
+        "behind_by": 0,
+        "total_commits": 1,
+        "base_commit": {"sha": base_head},
+        "commits": [{"sha": repaired_head}],
+        "files": [
+            {
+                "filename": path,
+                "previous_filename": None,
+                "status": "modified",
+                "sha": repaired_head,
+            }
+        ],
+    }
 
 
 def test_consumer_uses_builderops_api_for_durable_state() -> None:
@@ -82,6 +142,115 @@ def test_consumer_uses_builderops_api_for_durable_state() -> None:
     assert all("sqlite" not in name for name in call_names)
 
 
+def test_repeated_nonconverging_repair_is_rejected_before_closer_launch() -> None:
+    api = FakeBuilderOpsClient()
+    durable = BuilderOpsVerificationLedger(api, repository=REPO)
+    run = durable.ingest(request())
+    claimed = durable.claim(run.run_id, "verification-host")
+    assert claimed.claimed_by is not None
+    assert claimed.lease_id is not None
+    loop = VerificationAgentLoop(
+        durable,
+        run.run_id,
+        holder=claimed.claimed_by,
+        lease_id=claimed.lease_id,
+    )
+    binding = {
+        "finding_id": "progress-admission",
+        "failure_domain": "review_code_correctness",
+        "mechanism_id": "verification-repair-progress",
+    }
+    loop.repair(
+        **binding,
+        session_id="repair-1",
+        capability="gpt-5.6-terra",
+        reasoning_effort="high",
+        context={"head": HEAD},
+        outcome="fixed",
+        transition_evidence=_repair_transition("0" * 40, HEAD),
+    )
+    loop.review(
+        **binding,
+        session_id="review-1",
+        capability="gpt-5.6-terra",
+        reasoning_effort="high",
+        context={"head": HEAD},
+        outcome="blocking",
+        mechanism_path_sha256=[
+            hashlib.sha256(
+                b"app/dispatcher/verification_dispatch.py"
+            ).hexdigest()
+        ],
+    )
+
+    malformed_repair_id = "vattempt-malformedrepair"
+    api.attempt_rows[run.run_id].extend(
+        [
+            {
+                "repository": REPO,
+                "task_id": run.run_id,
+                "attempt_id": malformed_repair_id,
+                "state": "standard_repair",
+                "payload": {
+                    "attempt_id": malformed_repair_id,
+                    "kind": "standard_repair",
+                    "ordinal": 2,
+                    "session_id": "repair-2",
+                    "capability": "gpt-5.6-terra",
+                    "reasoning_effort": "high",
+                    "context_hash": "1" * 64,
+                    "outcome": "fixed",
+                    **binding,
+                    "receipt": {**binding, "head_sha": HEAD},
+                },
+                "updated_at": "2026-08-30T10:00:00+00:00",
+            },
+            {
+                "repository": REPO,
+                "task_id": run.run_id,
+                "attempt_id": "vattempt-malformedreview",
+                "state": "review",
+                "payload": {
+                    "attempt_id": "vattempt-malformedreview",
+                    "kind": "review",
+                    "ordinal": 2,
+                    "session_id": "review-2",
+                    "capability": "gpt-5.6-terra",
+                    "reasoning_effort": "high",
+                    "context_hash": "2" * 64,
+                    "outcome": "blocking",
+                    **binding,
+                    "receipt": {
+                        **binding,
+                        "reviewed_attempt_id": malformed_repair_id,
+                        "head_sha": HEAD,
+                        "verdict": "blocking",
+                    },
+                },
+                "updated_at": "2026-08-30T10:00:01+00:00",
+            },
+        ]
+    )
+    launcher = Launcher()
+    consumer = VerificationConsumer(
+        durable,
+        Truth(eligible_pr(), GREEN),
+        Auth(),
+        launcher,
+        holder="verification-host",
+    )
+
+    result = consumer._launch_after_live_fence(claimed)
+
+    assert result.status == "backoff"
+    assert result.terminal_receipt == {
+        "outcome": "blocked",
+        "reason": "repair_progress_not_admitted",
+        "error_type": "ValueError",
+    }
+    assert launcher.calls == []
+
+
 @dataclass
 class Truth:
     pr: dict[str, object]
@@ -96,8 +265,19 @@ class Truth:
         self._last_pr = self.pr
         return self.pr
 
+    def current_body_edit(self, repository, pr_number):
+        return {
+            "node_id": f"UCE_fixture_{pr_number}",
+            "edited_at": "2026-08-12T05:00:00Z",
+            "editor_login": repository.split("/", 1)[0],
+            "editor_association": "OWNER",
+        }
+
     def checks(self, repository, head_sha):
         return self.check_rows
+
+    def compare(self, repository, base_head_sha, repaired_head_sha):
+        return _repair_compare(base_head_sha, repaired_head_sha)
 
     def pull_request_comments(self, repository, pr_number):
         return _merge_comments(
@@ -194,7 +374,14 @@ class PostMergeTerminalReadOutageTruth(Truth):
 
 
 class Launcher:
-    config = LaunchConfig("verification_closer", "gpt-5.6-terra", "high", "workspace-write", "instructions")
+    config = LaunchConfig(
+        "verification_closer",
+        "gpt-5.6-terra",
+        "high",
+        "workspace-write",
+        "instructions",
+        capability="terra",
+    )
     def __init__(self): self.calls = []
     def launch(self, context_pack, *, resume_session_id=None, on_thread_started=None, on_heartbeat=None):
         self.calls.append((context_pack, resume_session_id))
@@ -375,6 +562,14 @@ class TransitionTruth:
     def pull_request(self, repository, pr_number):
         self._last_pr = next(self.prs)
         return self._last_pr
+
+    def current_body_edit(self, repository, pr_number):
+        return {
+            "node_id": f"UCE_fixture_{pr_number}",
+            "edited_at": "2026-08-12T05:00:00Z",
+            "editor_login": repository.split("/", 1)[0],
+            "editor_association": "OWNER",
+        }
 
     def checks(self, repository, head_sha):
         return GREEN
@@ -741,6 +936,36 @@ def test_pending_delivered_receipt_replay_is_idempotent(tmp_path) -> None:
     ]
 
 
+def test_pending_delivered_replay_preserves_legacy_unknown_capability(
+    tmp_path,
+) -> None:
+    state = ledger(tmp_path)
+    launcher = DeliveredLauncher()
+    consumer = VerificationConsumer(
+        state, PostMergeTerminalReadOutageTruth(), Auth(), launcher, "host"
+    )
+    first = consumer.consume(request())
+    _corrupt_pending_delivered_receipt(
+        state,
+        first.run_id,
+        lambda pending: pending["review_events"][0].update(
+            {"capability": "unknown-capability"}
+        ),
+    )
+
+    final = consumer.consume(request())
+
+    assert final.status == "completed"
+    assert final.terminal_receipt["review_events"][0]["capability"] == (
+        "unknown-capability"
+    )
+    assert [row["kind"] for row in state.attempts(final.run_id)] == [
+        "verification",
+        "review",
+        "review",
+    ]
+
+
 def test_delivered_receipt_rejects_unattributed_unauthorized_issue_closure(
     tmp_path,
 ) -> None:
@@ -963,16 +1188,19 @@ def _open_neutralized_recovery_evidence(
         merged=False,
         merge_commit_sha=merge_commit_sha,
     )
+    convergence_kwargs = projection_phase_kwargs(authority, neutral_pr)
     prepared = build_verified_merge_phase(
         authority_receipt=authority,
         phase="prepared",
         pr=neutral_pr,
+        **convergence_kwargs,
     )
     comments = [
         {
             "author_association": "COLLABORATOR",
             "body": plan["authority_receipt_comment"],
         },
+        projection_convergence_comment(convergence_kwargs),
         {
             "author_association": "COLLABORATOR",
             "body": prepared["phase_receipt_comment"],
@@ -1036,6 +1264,62 @@ def test_open_neutralized_run_resumes_from_trusted_prepared_phase(
     assert state.repair_budget_projection(running.run_id) == budget_before
 
 
+def test_open_neutralized_recovery_resumes_current_replacement_prepared_chain(
+    tmp_path,
+) -> None:
+    plan, neutral_pr, comments = _open_neutralized_recovery_evidence()
+    authority = plan["authority_receipt"]
+    assert isinstance(authority, Mapping)
+    current_body_edit = {
+        "node_id": "UCE_fixture_3603_replacement",
+        "edited_at": "2026-08-12T05:00:00Z",
+        "editor_login": REPO.split("/", 1)[0],
+        "editor_association": "OWNER",
+    }
+    replacement_kwargs = projection_phase_kwargs(
+        authority, neutral_pr, body_edit=current_body_edit
+    )
+    replacement_prepared = build_verified_merge_phase(
+        authority_receipt=authority,
+        phase="prepared",
+        pr=neutral_pr,
+        **replacement_kwargs,
+    )
+    comments.extend(
+        [
+            projection_convergence_comment(replacement_kwargs),
+            {
+                "author_association": "COLLABORATOR",
+                "body": replacement_prepared["phase_receipt_comment"],
+            },
+        ]
+    )
+
+    class RecoveryTruth(Truth):
+        def pull_request_comments(self, repository, pr_number):
+            return comments
+
+        def current_body_edit(self, repository, pr_number):
+            return current_body_edit
+
+    state = ledger(tmp_path / "replacement")
+    running = _expired_running_verification(state)
+    consumer = VerificationConsumer(
+        state, RecoveryTruth(neutral_pr, GREEN), Auth(), Launcher(), "recovery-host"
+    )
+
+    pack, _ = consumer._open_neutralized_recovery_pack(
+        running, neutral_pr, GREEN
+    )
+
+    assert pack["merge_recovery"] == {
+        "body_state": "neutralized",
+        "merge_commit_sha": None,
+        "merged_at": None,
+        "phase": "prepared",
+    }
+
+
 @pytest.mark.parametrize(
     "corruption",
     [
@@ -1045,6 +1329,9 @@ def test_open_neutralized_run_resumes_from_trusted_prepared_phase(
         "missing_phase",
         "stale_phase",
         "conflicting_phase",
+        "null_projection_phase",
+        "discontinuous_projection_phase",
+        "final_observation_digest",
         "body_digest",
         "repair_budget",
     ],
@@ -1069,20 +1356,45 @@ def test_open_neutralized_recovery_fails_closed_on_untrusted_evidence(
             {"author_association": "MEMBER", "body": conflicting}
         )
     elif corruption == "missing_phase":
-        comments = comments[:1]
+        comments = comments[:2]
     elif corruption == "stale_phase":
-        comments[1]["body"] = str(comments[1]["body"]).replace(
+        comments[2]["body"] = str(comments[2]["body"]).replace(
             f'"head_sha":"{HEAD}"', f'"head_sha":"{"c" * 40}"'
         )
     elif corruption == "conflicting_phase":
-        conflicting_phase = str(comments[1]["body"]).replace(
+        conflicting_phase = str(comments[2]["body"]).replace(
             '"phase":"prepared"', '"phase":"merged"'
         )
         comments.append(
             {"author_association": "OWNER", "body": conflicting_phase}
         )
+    elif corruption == "null_projection_phase":
+        comments[2]["body"] = re.sub(
+            r'"projection_convergence_sha256":"[0-9a-f]{64}"',
+            '"projection_convergence_sha256":null',
+            str(comments[2]["body"]),
+        )
+    elif corruption == "discontinuous_projection_phase":
+        comments.append(
+            {
+                "author_association": "OWNER",
+                "body": re.sub(
+                    r'"projection_convergence_sha256":"[0-9a-f]{64}"',
+                    '"projection_convergence_sha256":"' + "f" * 64 + '"',
+                    str(comments[2]["body"]).replace(
+                        '"phase":"prepared"', '"phase":"merged"'
+                    ),
+                ),
+            }
+        )
+    elif corruption == "final_observation_digest":
+        comments[2]["body"] = re.sub(
+            r'"final_projection_observation_sha256":"[0-9a-f]{64}"',
+            '"final_projection_observation_sha256":"' + "f" * 64 + '"',
+            str(comments[2]["body"]),
+        )
     elif corruption == "body_digest":
-        neutral_pr = {**neutral_pr, "body": f"{neutral_pr['body']}\n"}
+        neutral_pr = {**neutral_pr, "body": f"{neutral_pr['body']}\n\n"}
     elif corruption == "repair_budget":
         comments[0]["body"] = str(comments[0]["body"]).replace(
             '"policy_version":"v2"', '"policy_version":"v1"'
@@ -1317,10 +1629,12 @@ def test_merged_incomplete_run_recovers_after_raced_body_edit_and_crash(
     authority = plan["authority_receipt"]
     assert isinstance(authority, dict)
     neutral_pr = eligible_pr(body=plan["neutralized_body"])
+    convergence_kwargs = projection_phase_kwargs(authority, neutral_pr)
     prepared = build_verified_merge_phase(
         authority_receipt=authority,
         phase="prepared",
         pr=neutral_pr,
+        **convergence_kwargs,
     )
     raced_body = (
         "Governing-Issue: #3603\n\nRefs #3603\nFixes #4999\n\n"
@@ -1341,6 +1655,7 @@ def test_merged_incomplete_run_recovers_after_raced_body_edit_and_crash(
                     "author_association": "COLLABORATOR",
                     "body": plan["authority_receipt_comment"],
                 },
+                projection_convergence_comment(convergence_kwargs),
                 {
                     "author_association": "COLLABORATOR",
                     "body": prepared["phase_receipt_comment"],
@@ -1395,10 +1710,12 @@ def test_merged_recovery_accepts_terminal_newline_canonical_body_without_budget_
     authority = plan["authority_receipt"]
     assert isinstance(authority, dict)
     neutral_pr = eligible_pr(body=plan["neutralized_body"])
+    convergence_kwargs = projection_phase_kwargs(authority, neutral_pr)
     prepared = build_verified_merge_phase(
         authority_receipt=authority,
         phase="prepared",
         pr=neutral_pr,
+        **convergence_kwargs,
     )
     crashed_pr = merged_pr(body=original_body[:-1])
 
@@ -1415,6 +1732,7 @@ def test_merged_recovery_accepts_terminal_newline_canonical_body_without_budget_
                     "author_association": "COLLABORATOR",
                     "body": plan["authority_receipt_comment"],
                 },
+                projection_convergence_comment(convergence_kwargs),
                 {
                     "author_association": "COLLABORATOR",
                     "body": prepared["phase_receipt_comment"],
@@ -1479,10 +1797,17 @@ def test_merged_recovery_classifies_pre_4010_legacy_lf_less_body_as_restored(
         + "\n```",
     }
     neutral_pr = eligible_pr(body=plan["neutralized_body"])
+    convergence_kwargs = projection_phase_kwargs(
+        authority,
+        neutral_pr,
+        authority_comment=authority_comment,
+    )
     prepared = build_verified_merge_phase(
         authority_receipt=authority,
+        authority_comment=authority_comment,
         phase="prepared",
         pr=neutral_pr,
+        **convergence_kwargs,
     )
     crashed_pr = merged_pr(body=original_body[:-1])
 
@@ -1496,6 +1821,7 @@ def test_merged_recovery_classifies_pre_4010_legacy_lf_less_body_as_restored(
                 return _merge_comments(self._last_pr)
             return [
                 authority_comment,
+                projection_convergence_comment(convergence_kwargs),
                 {
                     "author_association": "COLLABORATOR",
                     "body": prepared["phase_receipt_comment"],
@@ -1767,26 +2093,41 @@ def _merge_comments(
         **merged_neutral,
         "body": plan["original_body"],
     }
+    convergence_kwargs = projection_phase_kwargs(authority, neutral)
+    from tests.dispatcher.verified_merge_projection_helpers import post_effect_authority
+    proof = post_effect_authority(authority, merged_neutral["merge_commit_sha"])
     phases = [
         build_verified_merge_phase(
-            authority_receipt=authority, phase="prepared", pr=neutral
+            authority_receipt=authority,
+            phase="prepared",
+            phase_version=2,
+            pr=neutral,
+            **convergence_kwargs,
         ),
         build_verified_merge_phase(
-            authority_receipt=authority, phase="merged", pr=merged_neutral
+            authority_receipt=authority,
+            phase="merged",
+            phase_version=2,
+            pr=merged_neutral,
+            **convergence_kwargs,
         ),
         build_verified_merge_phase(
             authority_receipt=authority,
             phase="reconciled",
+            phase_version=2, post_effect_authority=proof,
             pr=merged_neutral,
             closed_issues=[3603],
             reopened_unauthorized_issues=list(reopened_unauthorized),
+            **convergence_kwargs,
         ),
         build_verified_merge_phase(
             authority_receipt=authority,
             phase="restored",
+            phase_version=2, post_effect_authority=proof,
             pr=restored,
             closed_issues=[3603],
             reopened_unauthorized_issues=list(reopened_unauthorized),
+            **convergence_kwargs,
         ),
     ]
     phase_index = {"prepared": 1, "merged": 2, "reconciled": 3, "restored": 4}[phase]
@@ -1795,6 +2136,7 @@ def _merge_comments(
             "author_association": "COLLABORATOR",
             "body": plan["authority_receipt_comment"],
         },
+        projection_convergence_comment(convergence_kwargs),
         *[
             {
                 "author_association": "COLLABORATOR",
@@ -2240,6 +2582,34 @@ def green_checks(head_sha: str = HEAD) -> list[dict[str, object]]:
 
 
 GREEN = green_checks()
+
+
+def test_progress_validation_requires_new_authenticated_check_execution() -> None:
+    repaired_head = "b" * 40
+    before = green_checks(HEAD)
+    relabelled = green_checks(repaired_head)
+
+    before_digest = verification_consumer._progress_validation_sha256(
+        HEAD, before
+    )
+    assert verification_consumer._progress_validation_sha256(
+        repaired_head, relabelled
+    ) == before_digest
+
+    rerun = green_checks(repaired_head)
+    rerun[0]["id"] = 2
+    rerun[0]["check_suite"] = {"id": 2}
+    workflow = rerun[0]["workflow_run"]
+    assert isinstance(workflow, dict)
+    workflow.update({"id": 1002, "check_suite_id": 2})
+    assert verification_consumer._progress_validation_sha256(
+        repaired_head, rerun
+    ) != before_digest
+
+    with pytest.raises(ValueError, match="check evidence is malformed"):
+        verification_consumer._progress_validation_sha256(
+            HEAD, rerun
+        )
 
 
 def artifact_request(**updates: object) -> dict[str, object]:
@@ -3496,6 +3866,41 @@ def test_production_terminal_evidence_rejects_removed_ref_merge_closure(
     )
 
 
+def test_terminal_consumer_rejects_forged_final_observation_digest(
+    tmp_path,
+) -> None:
+    state = ledger(tmp_path)
+    run = state.ingest(request())
+    budget = state.repair_budget_projection(run.run_id)
+    terminal_pr = merged_pr()
+    comments = _merge_comments(terminal_pr, repair_budget=budget)
+    comments[2]["body"] = re.sub(
+        r'"final_projection_observation_sha256":"[0-9a-f]{64}"',
+        '"final_projection_observation_sha256":"' + "f" * 64 + '"',
+        str(comments[2]["body"]),
+    )
+    evidence = {
+        "comments": comments,
+        "merge_commit": {
+            "repository": REPO,
+            "sha": "b" * 40,
+            "message": "Merge verified issue set",
+        },
+    }
+
+    assert (
+        verification_consumer.delivered_live_truth_rejection(
+            run,
+            terminal_pr,
+            GREEN,
+            evidence,
+            expected_head_sha=HEAD,
+            expected_repair_budget=budget,
+        )
+        == "merge_phase_incomplete"
+    )
+
+
 def test_gh_source_rejects_malformed_repository_event_commit() -> None:
     class Result:
         returncode = 0
@@ -4469,7 +4874,7 @@ def test_eligible_request_invokes_registered_verification_closer_with_minimal_co
     assert pack["agent_adapter"] == ".codex/agents/verification-closer.toml"
     assert pack["verification_skill"] == ".codex/skills/verification-and-closure/SKILL.md"
     assert pack["verified_merge_phase_contract"] == (
-        "verified_issue_set_merge_phase.v1"
+        "verified_issue_set_merge_phase.v2"
     )
     assert pack["verified_merge_phase_writer"] == (
         "scripts/build_verified_issue_set_merge_phase.py"
@@ -4674,7 +5079,7 @@ def test_pending_repair_checks_persist_repair_before_backoff(tmp_path) -> None:
         {
             "id": 2,
             "name": "Unit tests (not pg)",
-            "app": {"slug": "github-actions"},
+            "app": {"id": 7, "slug": "github-actions"},
             **_required_check_authority(new_head, suite_id=2),
             "status": "in_progress",
             "conclusion": None,
@@ -4732,7 +5137,7 @@ def test_supporting_issue_addition_allows_repair_head_rebind_without_budget_rese
         {
             "id": 2,
             "name": "Unit tests (not pg)",
-            "app": {"slug": "github-actions"},
+            "app": {"id": 7, "slug": "github-actions"},
             **_required_check_authority(new_head, suite_id=2),
             "status": "in_progress",
             "conclusion": None,
@@ -4807,7 +5212,7 @@ def test_invalid_pending_repair_event_batch_fails_before_backoff(tmp_path) -> No
         {
             "id": 2,
             "name": "Unit tests (not pg)",
-            "app": {"slug": "github-actions"},
+            "app": {"id": 7, "slug": "github-actions"},
             **_required_check_authority(new_head, suite_id=2),
             "status": "in_progress",
             "conclusion": None,
@@ -4920,7 +5325,7 @@ def test_pending_repair_replay_preserves_two_plus_two_accounting(tmp_path) -> No
         {
             "id": 2,
             "name": "Unit tests (not pg)",
-            "app": {"slug": "github-actions"},
+            "app": {"id": 7, "slug": "github-actions"},
             **_required_check_authority(new_head, suite_id=2),
             "status": "in_progress",
             "conclusion": None,
@@ -5010,7 +5415,7 @@ def test_exact_terminal_receipt_replay_preserves_closure_anchor(tmp_path) -> Non
     run = state.ingest(request())
     claimed = state.claim(run.run_id, "host")
     state.start(run.run_id, "host", claimed.lease_id, "01900000-0000-7000-8000-000000000009", {})
-    receipt = {"verdict": "delivered", "head_sha": HEAD, "summary": "clean"}
+    receipt = verified_attempt_receipt(verdict="delivered", summary="clean")
     key = verification_attempt_idempotency_key(
         "01900000-0000-7000-8000-000000000009", "gpt-5.6-sol", "xhigh", receipt
     )
@@ -5033,9 +5438,17 @@ def test_exact_terminal_receipt_replay_preserves_closure_anchor(tmp_path) -> Non
     )
 
     for context in ({"head_sha": HEAD}, {"head_sha": "b" * 40}):
+        admitted = admit_verification_receipt(
+            state,
+            run.run_id,
+            "01900000-0000-7000-8000-000000000009",
+            receipt,
+            holder="host",
+            lease_id=claimed.lease_id,
+        )
         state.record_attempt(
             run.run_id, "verification", "01900000-0000-7000-8000-000000000009", "gpt-5.6-sol", "xhigh",
-            context, "launched", receipt, holder="host", lease_id=claimed.lease_id,
+            context, "launched", admitted, holder="host", lease_id=claimed.lease_id,
             idempotency_key=key,
         )
         loop.apply_events(events, context={"head_sha": HEAD})
@@ -5050,15 +5463,30 @@ def test_changed_terminal_receipt_does_not_deduplicate_verification_anchor(tmp_p
     state = ledger(tmp_path)
     run = state.ingest(request())
     claimed = state.claim(run.run_id, "host")
-    first = {"verdict": "delivered", "head_sha": HEAD, "summary": "first"}
-    changed = {**first, "summary": "changed"}
+    first = verified_attempt_receipt(
+        verdict="delivered", summary="first", receipt_id="first-review"
+    )
+    changed = verified_attempt_receipt(
+        verdict="delivered", summary="changed", receipt_id="changed-review"
+    )
 
-    for receipt in (first, changed):
+    for session_id, receipt in (
+        ("01900000-0000-7000-8000-000000000009", first),
+        ("01900000-0000-7000-8000-000000000010", changed),
+    ):
+        admitted = admit_verification_receipt(
+            state,
+            run.run_id,
+            session_id,
+            receipt,
+            holder="host",
+            lease_id=claimed.lease_id,
+        )
         state.record_attempt(
-            run.run_id, "verification", "01900000-0000-7000-8000-000000000009", "gpt-5.6-sol", "xhigh",
-            {}, "launched", receipt, holder="host", lease_id=claimed.lease_id,
+            run.run_id, "verification", session_id, "gpt-5.6-sol", "xhigh",
+            {}, "launched", admitted, holder="host", lease_id=claimed.lease_id,
             idempotency_key=verification_attempt_idempotency_key(
-                "01900000-0000-7000-8000-000000000009", "gpt-5.6-sol", "xhigh", receipt
+                session_id, "gpt-5.6-sol", "xhigh", receipt
             ),
         )
 
@@ -5300,7 +5728,7 @@ def test_delivered_receipt_requires_successful_named_unit_typecheck_gate(
                 {
                     "id": 2,
                     "name": "Unit tests (not pg)",
-                    "app": {"slug": "github-actions"},
+                    "app": {"id": 7, "slug": "github-actions"},
                     **_required_check_authority(suite_id=2),
                     "status": status,
                     "conclusion": conclusion,
@@ -5621,6 +6049,11 @@ def test_host_fenced_coordinator_has_no_ambient_github_write_path(
 
 def test_coordinator_launch_uses_explicit_runtime_environment(tmp_path, monkeypatch) -> None:
     calls: list[dict[str, object]] = []
+    # This case models a host without a native backend. Keep the runner's real
+    # Linux user bus out; dedicated socket fixtures cover valid/invalid buses.
+    monkeypatch.setattr(verification_consumer, "_LINUX_USER_RUNTIME_BASE", tmp_path / "no-user-runtime")
+    monkeypatch.delenv("DBUS_SESSION_BUS_ADDRESS", raising=False)
+    monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
     runtime_environment = {
         "HOME": "/non-secret/home",
         "LANG": "sv_SE.UTF-8",
@@ -6722,6 +7155,7 @@ def _normal_parent_exit_with_descendant(
     )
     heartbeat_counts: list[int] = []
     outcome: dict[str, BaseException] = {}
+    launcher_finished = Event()
 
     def launch() -> None:
         try:
@@ -6731,20 +7165,31 @@ def _normal_parent_exit_with_descendant(
             )
         except BaseException as exc:  # noqa: BLE001 - asserted thread outcome
             outcome["error"] = exc
+        finally:
+            launcher_finished.set()
 
     worker = Thread(target=launch, daemon=True)
     worker.start()
-    try:
-        worker.join(timeout=0.5)
-        assert not worker.is_alive(), {
+
+    def blocked() -> dict[str, object]:
+        return {
             "launcher_still_blocked": True,
             "heartbeats": len(heartbeat_counts),
             "group_signals": process.group_signals,
         }
+
+    try:
+        # Observe launcher completion with the captured unpatched Event.wait
+        # (accelerated_wait caps timeouts at 0.01s) instead of a 0.5s
+        # wall-clock join that loses to scheduler delay under CI load. Only
+        # the launcher's own group SIGKILL releases the descendant-held
+        # stdout, so a regressed launcher still hits the finite backstop.
+        assert event_wait(launcher_finished, _LAUNCHER_FINISH_BACKSTOP), blocked()
+        worker.join(timeout=_LAUNCHER_FINISH_BACKSTOP)
+        assert not worker.is_alive(), blocked()
     finally:
-        if worker.is_alive():
-            process.release_stdout()
-            worker.join(timeout=1)
+        process.release_stdout()
+        worker.join(timeout=1)
     error = outcome.get("error")
     assert isinstance(error, CodexExecFailure), outcome
     return process, error, heartbeat_counts
@@ -7232,6 +7677,72 @@ def test_auth_preflight_requires_chatgpt_keyring_and_login_status(tmp_path) -> N
     assert calls[0][0] == ["codex", "login", "status"]
 
 
+@pytest.mark.parametrize("broken", [None, "address", "directory-mode", "socket-symlink", "root-mode"])
+def test_auth_preflight_and_coordinator_share_validated_linux_keyring_environment(
+    tmp_path, monkeypatch, broken, request
+) -> None:
+    import socket
+    import tempfile
+
+    # Unix-domain socket paths have a small OS limit; pytest's diagnostic root
+    # can exceed it. Keep this one fixture in a unique short owned directory.
+    short = tempfile.TemporaryDirectory(prefix="bk-", dir="/tmp")
+    request.addfinalizer(short.cleanup)
+    base = Path(short.name) / "user-runtime"
+    base.mkdir(mode=0o755)
+    runtime = base / str(os.geteuid())
+    runtime.mkdir(mode=0o700)
+    endpoint = socket.socket(socket.AF_UNIX)
+    endpoint.bind(str(runtime / "bus"))
+    monkeypatch.setattr(verification_consumer.sys, "platform", "linux")
+    monkeypatch.setattr(verification_consumer, "_LINUX_USER_RUNTIME_BASE", base)
+    monkeypatch.setattr(verification_consumer, "_LINUX_RUNTIME_ROOT_UID", os.geteuid())
+    monkeypatch.delenv("DBUS_SESSION_BUS_ADDRESS", raising=False)
+    monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
+    monkeypatch.setenv("GH_TOKEN", "synthetic-must-not-pass")
+    monkeypatch.setenv("OPENAI_API_KEY", "synthetic-must-not-pass")
+    config = tmp_path / "config.toml"
+    config.write_text('forced_login_method="chatgpt"\ncli_auth_credentials_store="keyring"\n')
+    calls = []
+
+    def auth_runner(command, **kwargs):
+        calls.append(kwargs["env"])
+        return type("Result", (), {"returncode": 0})()
+
+    if broken == "address":
+        monkeypatch.setenv("DBUS_SESSION_BUS_ADDRESS", "tcp:host=127.0.0.1,port=1")
+    elif broken == "directory-mode":
+        runtime.chmod(0o755)
+    elif broken == "socket-symlink":
+        (runtime / "bus").rename(runtime / "real-bus")
+        (runtime / "bus").symlink_to(runtime / "real-bus")
+    elif broken == "root-mode":
+        base.chmod(0o777)
+    try:
+        auth = CodexChatGPTAuthPreflight(config, runner=auth_runner).check()
+        launches: list[dict[str, object]] = []
+        launcher = _capturing_coordinator_launcher(tmp_path, launches)
+        if broken:
+            assert auth.ok is False
+            assert calls == []
+            with pytest.raises(RuntimeError, match="native keyring environment unavailable"):
+                launcher.launch({"head_sha": HEAD})
+            assert launches == []
+        else:
+            assert auth.ok is True
+            launcher.launch({"head_sha": HEAD})
+            selected = {"XDG_RUNTIME_DIR": str(runtime),
+                        "DBUS_SESSION_BUS_ADDRESS": f"unix:path={runtime}/bus"}
+            for env in (calls[0], launches[0]["env"]):
+                assert isinstance(env, dict)
+                assert {key: env[key] for key in selected} == selected
+                assert "GH_TOKEN" not in env
+                assert "OPENAI_API_KEY" not in env
+                assert "CODEX_HOME" not in env
+    finally:
+        endpoint.close()
+
+
 def test_process_runner_injection_preserves_falsey_callable(tmp_path) -> None:
     class FalseRunner:
         def __bool__(self) -> bool:
@@ -7593,6 +8104,74 @@ def test_receipt_preserves_diagnosable_outcome_for_known_capability() -> None:
     assert event["outcome"] in verification_consumer._SAFE_EVENT_OUTCOMES
 
 
+def test_receipt_projects_astra_model_to_sol_capability_before_ledger() -> None:
+    receipt = {
+        "verdict": "retry",
+        "head_sha": HEAD,
+        "summary": "strong verification review",
+        "receipt_ids": ["receipt-1"],
+        "retry_after": None,
+        "review_events": [
+            {
+                "kind": "review",
+                "session_id": "01900000-0000-7000-8000-000000000043",
+                "capability": "gpt-6-astra",
+                "reasoning_effort": "max",
+                "outcome": "clean",
+                "finding_id": None,
+                "failure_domain": None,
+                "mechanism_id": None,
+                "strongest": None,
+            }
+        ],
+        "human_exception": None,
+    }
+    schema = (
+        Path(__file__).resolve().parents[2]
+        / "app/dispatcher/schemas/verification_closer_receipt.schema.json"
+    )
+
+    sanitized = verification_consumer.load_and_validate_verification_closer_receipt(
+        receipt,
+        schema,
+        trusted_repository=REPO,
+        trusted_evidence_urls=frozenset(),
+        capability_aliases={"gpt-6-astra": "sol", "sol": "sol"},
+    )
+
+    assert sanitized["review_events"][0]["capability"] == "sol"
+
+
+def test_receipt_allowlist_preserves_declared_spark_capability() -> None:
+    receipt = verified_attempt_receipt()
+    receipt["review_events"][0]["capability"] = "spark"
+
+    sanitized = sanitize_verification_closer_receipt(
+        receipt,
+        capability_aliases={"spark": "spark"},
+    )
+
+    assert sanitized["review_events"][0]["capability"] == "spark"
+
+
+def test_new_unknown_capability_is_rejected_outside_persisted_replay() -> None:
+    receipt = verified_attempt_receipt()
+    receipt["review_events"][0]["capability"] = "unknown-capability"
+    schema = (
+        Path(__file__).resolve().parents[2]
+        / "app/dispatcher/schemas/verification_closer_receipt.schema.json"
+    )
+
+    with pytest.raises(verification_consumer.ReceiptContractError):
+        verification_consumer.load_and_validate_verification_closer_receipt(
+            receipt,
+            schema,
+            trusted_repository=REPO,
+            trusted_evidence_urls=frozenset(),
+            capability_aliases={"sol": "sol"},
+        )
+
+
 def test_retry_verdict_receipt_is_diagnosable_without_raw_logs(tmp_path) -> None:
     """A retry/backoff terminal receipt stays diagnosable through the normal
     operator surface (``dispatcher verification-status``), not only via raw
@@ -7621,7 +8200,7 @@ def test_retry_verdict_receipt_is_diagnosable_without_raw_logs(tmp_path) -> None
     terminal_receipt = status_view["terminal_receipt"]
     assert terminal_receipt["verdict"] == "retry"
     event = terminal_receipt["review_events"][0]
-    assert event["capability"] == "gpt-5.6-terra"
+    assert event["capability"] == "terra"
     assert event["outcome"] == "unrecognized-outcome"
     assert event["outcome"] not in {"blocking", "clean", "fixed", "repaired"}
     assert event["failure_domain"] == "review_code_correctness"
@@ -8655,3 +9234,22 @@ def test_unscoped_discovery_window_is_recent_not_merely_present() -> None:
         f"cutoff {cutoff.isoformat()} does not match the declared "
         f"{lookback} lookback"
     )
+
+
+def test_terminal_consumer_rejects_restored_v1_without_post_effect_authority(tmp_path):
+    state = ledger(tmp_path)
+    run = state.ingest(request())
+    budget = state.repair_budget_projection(run.run_id)
+    terminal_pr = merged_pr()
+    comments = _merge_comments(terminal_pr, repair_budget=budget, run_id=run.run_id)
+    for comment in comments:
+        body = str(comment["body"])
+        if body.startswith("verified issue-set merge phase:"):
+            phase = json.loads(body.split("```json\n", 1)[1].split("\n```", 1)[0])
+            phase["contract"] = "verified_issue_set_merge_phase.v1"
+            phase.pop("post_effect_authority")
+            comment["body"] = "verified issue-set merge phase:\n```json\n" + json.dumps(phase) + "\n```"
+    evidence = {"comments": comments, "merge_commit": {"repository": REPO, "sha": "b" * 40,
+                                                        "message": "Merge verified issue set"}}
+    assert verification_consumer.delivered_live_truth_rejection(run, terminal_pr, GREEN, evidence,
+        expected_head_sha=HEAD, expected_repair_budget=budget) == "merge_phase_incomplete"

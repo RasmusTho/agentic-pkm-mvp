@@ -58,7 +58,7 @@ Ownership here means architectural ownership (which side controls runtime behavi
 | `app/knowledge/*`, `app/ports/*` | Core Runtime | Obsidian/vault and write boundary contracts. |
 | `app/agents/panel*`, `app/promotion/*` | Core Runtime | Panel runtime baseline and promotion safety. |
 | `app/observability/*`, `app/health*`, `app/write_guard.py` | Core Runtime | Operational safety/health spine. |
-| `app/reasoning/*`, `app/langgraph/*` (beyond baseline-enabled paths) | Agentic Lab | Advanced reasoning/graph expansion remains opt-in. |
+| `app/reasoning/*` (beyond baseline-enabled paths) | Agentic Lab | Advanced reasoning/graph expansion remains opt-in. |
 | `app/orchestrator/*` advanced modes and V2 tracks | Agentic Lab | Experimental orchestration beyond baseline. |
 | `app/eval/*`, `docs/research/*` | Agentic Lab | Evaluation and research tracks are non-default. |
 | Legacy snapshot watcher flows (`vault-watcher-run`, daemon/runtime-loop paths) | Agentic Lab | Dev-only/historical; require `PKM_SETTINGS_PROFILE=lab`; not production startup path. |

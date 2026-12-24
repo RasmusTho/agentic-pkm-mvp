@@ -11,9 +11,57 @@ export PKM_EXPORT_OPERATOR_OLLAMA_URL="${OLLAMA_URL:-}"
 export PKM_EXPORT_OPERATOR_OLLAMA_HOST="${OLLAMA_HOST:-}"
 export PKM_EXPORT_OPERATOR_OPENAI_BASE_URL="${OPENAI_BASE_URL:-}"
 
+# Capture presence as well as value before loading defaults. An explicit empty
+# capture selector must stay empty, and inactive provider aliases remain owned
+# by the operator during an unrelated TTS regeneration (#6035).
+operator_runtime_context="$(python3 - <<'OPERATOR_CONTEXT'
+import json
+import os
+import sys
+
+keys = (
+    "EMBED_MAX_INPUT_CHARS", "EMBED_MODEL", "HEIMDAL_CAPTURE_WATCH_DIR",
+    "OLLAMA_EMBED_MODEL", "OLLAMA_HOST", "OLLAMA_MODEL", "OLLAMA_URL",
+)
+context = {key: os.environ[key] for key in keys if key in os.environ}
+for key, value in context.items():
+    if any(separator in value for separator in "\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029"):
+        print(f"Runtime operator context refused: multiline {key}", file=sys.stderr)
+        raise SystemExit(78)
+print(json.dumps(context))
+OPERATOR_CONTEXT
+)"
+
 source "scripts/lib/load_env_defaults.sh"
-load_env_defaults_file ".env"
-load_env_defaults_file "config/runtime.defaults.env"
+if [ "${HOST_SECRET_PROVIDER:-}" = "bws" ]; then
+  # Validate explicit inputs before loading them or creating an output file.
+  # The shared resolver owns DSN grammar; this producer never reads a password.
+  LLM_PROVIDER=mock LLM_PROVIDER_ENFORCE=0 python3 - <<'BWS_PREFLIGHT'
+import os
+from pathlib import Path
+from app.ops.postgres_deploy_linux import validate_database_inputs
+try:
+    validate_database_inputs(os.environ, [Path('.env')])
+except Exception:
+    raise SystemExit('BWS database environment refused') from None
+BWS_PREFLIGHT
+  load_env_defaults_file ".env"
+  case "${PKM_ENVIRONMENT:-${COMPOSE_PROJECT_NAME:-}}" in
+    dev|pkm-dev) bws_database_name=app_dev ;;
+    test|pkm-test) bws_database_name=app_test ;;
+    prod|pkm-prod) bws_database_name=app ;;
+    *) echo "BWS runtime export requires an explicit channel" >&2; exit 78 ;;
+  esac
+  export DATABASE_URL="${DATABASE_URL:-${DB_DSN:-postgresql+psycopg://app@db:5432/${bws_database_name}}}"
+  export DB_DSN="${DB_DSN:-${DATABASE_URL}}"
+  # Mask the legacy synthetic password default before it is loaded.
+  export POSTGRES_PASSWORD=""
+  load_env_defaults_file "config/runtime.defaults.env"
+  unset POSTGRES_PASSWORD PGPASSWORD
+else
+  load_env_defaults_file ".env"
+  load_env_defaults_file "config/runtime.defaults.env"
+fi
 
 # SIGNBOARD_ROOT is resolved by the launcher (start_full_system.sh) and only
 # forwarded here. This exporter deliberately runs no `app.*` import of its own:
@@ -65,6 +113,24 @@ runtime_env_output_path="$(mktemp "${runtime_env_dir}/.runtime.env.XXXXXX")"
 trap 'rm -f "$runtime_env_output_path"' EXIT
 
 publish_runtime_env() {
+  # Amend only this producer's private candidate. The selected target is still
+  # replaced solely by the existing atomic rename, after successful generation.
+  PKM_EXPORT_OPERATOR_CONTEXT="$operator_runtime_context" python3 - "$runtime_env_output_path" <<'OPERATOR_CONTEXT'
+import json
+import os
+from pathlib import Path
+import sys
+from scripts.compose_env import compose_env_literal
+
+context = json.loads(os.environ["PKM_EXPORT_OPERATOR_CONTEXT"])
+if context:
+    candidate = Path(sys.argv[1])
+    lines = candidate.read_text(encoding="utf-8").splitlines(keepends=True)
+    lines = [line for line in lines if line.partition("=")[0] not in context]
+    for key, value in context.items():
+        lines.append(f"{key}={compose_env_literal(value)}\n")
+    candidate.write_text("".join(lines), encoding="utf-8")
+OPERATOR_CONTEXT
   mv -f "$runtime_env_output_path" "$runtime_env_path"
   trap - EXIT
 }
@@ -109,6 +175,9 @@ ENV
   fi
   if [ -n "${TTS_HOST_ROOT:-}" ]; then
     printf "TTS_HOST_ROOT=%s\n" "$TTS_HOST_ROOT" >> "$runtime_env_output_path"
+  fi
+  if [ -n "${DEVUI_VM102_RECEIPT_HOST_DIR:-}" ]; then
+    printf "DEVUI_VM102_RECEIPT_HOST_DIR=%s\n" "$DEVUI_VM102_RECEIPT_HOST_DIR" >> "$runtime_env_output_path"
   fi
   if [ -n "${SIGNBOARD_ROOT:-}" ]; then
     printf "SIGNBOARD_ROOT=%s\n" "$SIGNBOARD_ROOT" >> "$runtime_env_output_path"
@@ -341,6 +410,9 @@ fi
 if [ -n "${TTS_HOST_ROOT:-}" ]; then
   printf "%s\n" "TTS_HOST_ROOT=${TTS_HOST_ROOT}" >> "$runtime_env_output_path"
 fi
+if [ -n "${DEVUI_VM102_RECEIPT_HOST_DIR:-}" ]; then
+  printf "%s\n" "DEVUI_VM102_RECEIPT_HOST_DIR=${DEVUI_VM102_RECEIPT_HOST_DIR}" >> "$runtime_env_output_path"
+fi
 
 # Determine whether we are generating a test-channel env file.
 # True when COMPOSE_PROJECT_NAME=pkm-test or the resolved runtime_env_path
@@ -373,9 +445,9 @@ if [ "$_is_test_channel" -eq 1 ]; then
   # an absent/empty HEIMDAL_CAPTURE_WATCH_DIR is a fail-loud config error
   # (app.heimdal.capture_runtime.CaptureRuntimeConfig.from_env) -- exactly
   # what crash-looped pkm-test-heimdal-capture-watch-1 for 72h+ (#4362).
-  # Hardcode a test-scoped folder under the same tmp-test artifact root the
-  # other test-channel paths above use, unconditionally, so the service
-  # always has somewhere valid to watch (it will simply stay empty).
+  # Default to the same tmp-test artifact root. publish_runtime_env restores
+  # explicitly supplied operator context, including an empty selector, rather
+  # than enabling or redirecting a watcher during unrelated regeneration.
   printf "%s\n" "HEIMDAL_CAPTURE_WATCH_DIR=/app/tmp-test/heimdal-capture-inbox" >> "$runtime_env_output_path"
 else
   if [ -n "${WATCHER_STATE_DIR:-}" ]; then
@@ -451,6 +523,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+from scripts.compose_env import compose_env_literal
 
 _operator_provider = os.environ.get("LLM_PROVIDER")
 if not (_operator_provider or "").strip():
@@ -542,14 +615,14 @@ base_url = base_url.rstrip("/")
 ollama_host = _strip_v1(base_url)
 
 if ollama_host:
-    print(f"OLLAMA_HOST={ollama_host}")
-    print(f"OLLAMA_URL={ollama_host}")
+    print(f"OLLAMA_HOST={compose_env_literal(ollama_host)}")
+    print(f"OLLAMA_URL={compose_env_literal(ollama_host)}")
 if model:
-    print(f"OLLAMA_MODEL={model}")
-    print(f"LLM_MODEL={model}")
+    print(f"OLLAMA_MODEL={compose_env_literal(model)}")
+    print(f"LLM_MODEL={compose_env_literal(model)}")
 if embed_model:
-    print(f"OLLAMA_EMBED_MODEL={embed_model}")
-    print(f"EMBED_MODEL={embed_model}")
+    print(f"OLLAMA_EMBED_MODEL={compose_env_literal(embed_model)}")
+    print(f"EMBED_MODEL={compose_env_literal(embed_model)}")
 PY
 fi
 

@@ -35,10 +35,37 @@ def use_db_outbox() -> bool:
     return backend == "pg" or bool(os.getenv("DATABASE_URL") or os.getenv("DB_DSN"))
 
 
-def refresh_panel_note_object(*, note_uuid: str, note_path: Path, raw_text: str, trace_id: str) -> None:
+def refresh_panel_note_object(
+    *,
+    note_uuid: str,
+    note_path: Path,
+    raw_text: str,
+    trace_id: str,
+    vault_root: Path,
+) -> None:
+    from app.knowledge.profile_authority_store import assert_profile_note_ingestible
+
+    resolved_root = os.path.realpath(vault_root.expanduser(), strict=True)
+    expanded_path = os.path.expanduser(os.fspath(note_path))
+    resolved_path = os.path.realpath(expanded_path, strict=True)
+    root_prefix = resolved_root if resolved_root.endswith(os.sep) else resolved_root + os.sep
+    if resolved_path == resolved_root or not resolved_path.startswith(root_prefix):
+        raise ValueError("Profile Note path is outside its vault")
+    frontmatter, _ = load_frontmatter(raw_text)
+    source_uuid = (
+        frontmatter.get("uuid") or frontmatter.get("id")
+        if isinstance(frontmatter, dict)
+        else None
+    )
+    assert_profile_note_ingestible(
+        Path(resolved_root),
+        Path(resolved_path).relative_to(Path(resolved_root)).as_posix(),
+        str(source_uuid) if source_uuid else None,
+        source_text=raw_text,
+    )
+
     store = ObjectStore()
     existing = store.get_object(note_uuid)
-    frontmatter, _ = load_frontmatter(raw_text)
     payload = dict(existing.payload or {}) if existing is not None else {}
     payload.update(
         {
@@ -71,6 +98,7 @@ def run_panel_note_execution(
     vault_uuid: str | None = None,
     persist_created_to_db: bool = False,
     trigger: str = "cli",
+    producing_binding_id: str | None = None,
 ) -> PanelNoteExecutionResult:
     intent_events = run_panel_intent_for_note(
         note_uuid,
@@ -101,16 +129,23 @@ def run_panel_note_execution(
                     payload_fingerprint(outbox_event.payload, exclude=("trace_id",)),
                 ),
                 required_db=True,
+                producer="shared.panel_agent.execution",
             )
     # Thread the caller's already-resolved vault (the watcher/outbox-worker path
     # resolves it through its own canonical resolver) into the runtime so writeback
     # targets the bound vault without the panel runtime re-reading the env (#2476).
+    # MVR-05B4c2: a dispatch that knows its producing binding stamps it on the
+    # receipts it emits; a carrier-free run omits it (live compatibility binding).
+    binding_kwargs = (
+        {"producing_binding_id": producing_binding_id} if producing_binding_id else {}
+    )
     runtime_results = [
         execute_panel_intent(
             event,
             outbox_path=outbox_path,
             vault_root=vault_root,
             vault_uuid=vault_uuid,
+            **binding_kwargs,
         )
         for event in intent_events
     ]

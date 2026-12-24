@@ -4,6 +4,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import shutil
 import stat
 import tempfile
@@ -32,6 +33,7 @@ _DEPLOYMENT_COMPATIBILITY_BLOCK_SCHEMA = (
     "agentic-pkm.host-deployment-compatibility-block.v1"
 )
 _LEGACY_INVENTORY_SCHEMA = "agentic-pkm.legacy-owner-inventory.v1"
+_LEGACY_OWNER_IDENTITY_RE = re.compile(r"^(?:inode:[0-9]+:[0-9]+|path:/.*)$")
 _QUIESCENCE_INVENTORY_SCHEMA = "agentic-pkm.host-deployment-quiescence.v2"
 _FINAL_EXPORT_SEAL = os.urandom(32)
 
@@ -55,6 +57,8 @@ class DeploymentQuiescenceProof:
     controller_pid: int | None = None
     controller_start_token: str | None = None
     owner_receipt_digest: str | None = None
+    controller_namespace_digest: str | None = None
+    native_execution_context: Mapping[str, object] | None = None
 
     def require_valid(self, *, channel_id: str | None = None) -> None:
         if channel_id is not None and self.channel_id != channel_id:
@@ -79,10 +83,15 @@ class DeploymentQuiescenceProof:
                 or payload.get("phase") != "proved"
                 or payload.get("inventory_digest") != self.inventory_digest
                 or payload.get("all_consumers_stopped") is not True
+                or payload.get("native_execution_context") != self.native_execution_context
                 or (expected_controller is not None and controller != expected_controller)
                 or (
                     self.owner_receipt_digest is not None
                     and payload.get("owner_receipt_digest") != self.owner_receipt_digest
+                )
+                or (
+                    self.controller_namespace_digest is not None
+                    and payload.get("controller_namespace_digest") != self.controller_namespace_digest
                 )
             ):
                 raise ValueError
@@ -143,6 +152,11 @@ class DeploymentQuiescenceProof:
             inventory_bytes = _read_private_bytes(canonical_inventory)
             inventory = json.loads(inventory_bytes)
             owner_payload = _read_private_json(canonical_receipt)
+            if any(item.get("native_execution_context") != self.native_execution_context
+                for item in (lease, compatibility_block, fence, inventory, owner_payload)):
+                raise ValueError
+            if self.native_execution_context is not None and inventory.get("deployment_nonce") != self.nonce:
+                raise ValueError
             controller = {
                 "pid": self.controller_pid,
                 "start_token": self.controller_start_token,
@@ -232,6 +246,11 @@ class DeploymentQuiescenceProof:
                 != self.inventory_digest
                 or owner_payload.get("receipt_digest") != self.owner_receipt_digest
                 or receipt_digest != self.owner_receipt_digest
+                or (
+                    self.controller_namespace_digest is not None
+                    and any(item.get("controller_namespace_digest") != self.controller_namespace_digest
+                        for item in (lease, compatibility_block, inventory, owner_payload))
+                )
             ):
                 raise ValueError
         except (
@@ -341,6 +360,7 @@ class LegacyRegistryFinalExport:
         quiescence_proof: DeploymentQuiescenceProof | None = None,
         host_global_root: Path | None = None,
         owner_receipt_path: Path | None = None,
+        binding_by_ref: Mapping[str, str] | None = None,
     ) -> RegistrySnapshot:
         self._require_final_authority(
             export,
@@ -371,7 +391,9 @@ class LegacyRegistryFinalExport:
         if self._capture(export.source_path).fingerprint != export.fingerprint:
             raise InstanceStatePreflightError("legacy registry changed after final export")
         _atomic_private_write(self.layout.registry_path, export.payload)
-        return VaultRegistryStore(self.layout.registry_path).load_or_migrate()
+        return VaultRegistryStore(self.layout.registry_path).load_or_migrate(
+            binding_by_ref=binding_by_ref
+        )
 
     def preserve_final_export(
         self,
@@ -722,7 +744,7 @@ class InstanceStateBackup:
         }
         try:
             manifest = json.loads((source / "manifest.json").read_text(encoding="utf-8"))
-            if manifest.get("schema") != _BACKUP_SCHEMA:
+            if manifest.get("schema") != _BACKUP_SCHEMA or "dormant_ownership" in manifest:
                 raise ValueError
         except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
             raise InstanceStatePreflightError("backup verification failed") from exc
@@ -934,6 +956,7 @@ class InstanceStateBackup:
         ledger: OwnershipLedger,
         global_live_owners: Sequence[LegacyOwner],
         require_materialized_owner_roots: bool = True,
+        pending_legacy_owners: Sequence[LegacyOwner] = (),
     ) -> LedgerSnapshot:
         try:
             return ledger.require_registry_consistency(
@@ -966,6 +989,7 @@ class InstanceStateBackup:
                 ),
                 global_live_owners=global_live_owners,
                 require_materialized_roots=require_materialized_owner_roots,
+                pending_legacy_owners=pending_legacy_owners,
             )
         except LedgerError as exc:
             raise InstanceStatePreflightError(
@@ -987,9 +1011,29 @@ class InstanceStateBackup:
                 "canonical global live-owner inventory is invalid: the drained "
                 "owner receipt carries no owners list"
             )
+        source_evidence = owner_payload.get("source_evidence")
+        identity_rows = (
+            source_evidence.get("owner_identities")
+            if isinstance(source_evidence, dict)
+            else None
+        )
+        if (
+            not require_materialized_owner_roots
+            and (not isinstance(identity_rows, list) or len(identity_rows) != len(raw_owners))
+        ):
+            raise InstanceStatePreflightError(
+                "canonical global live-owner inventory is invalid: "
+                "host identity evidence is incomplete"
+            )
+        if not isinstance(identity_rows, list):
+            identity_rows = [None] * len(raw_owners)
         owners: list[LegacyOwner] = []
-        for index, item in enumerate(raw_owners):
-            if not isinstance(item, dict):
+        for index, (item, identity_row) in enumerate(
+            zip(raw_owners, identity_rows, strict=True)
+        ):
+            if not isinstance(item, dict) or (
+                not require_materialized_owner_roots and not isinstance(identity_row, dict)
+            ):
                 raise InstanceStatePreflightError(
                     "canonical global live-owner inventory is invalid: "
                     f"owners[{index}] is not an owner entry"
@@ -1007,32 +1051,69 @@ class InstanceStateBackup:
                     "canonical global live-owner inventory is invalid: "
                     f"owners[{index}].root is missing or not absolute"
                 )
-            root = Path(raw_root).expanduser().resolve(strict=False)
+            root = (
+                Path(raw_root).expanduser().resolve(strict=False)
+                if require_materialized_owner_roots
+                else Path(raw_root)
+            )
+            root_identity: str | None = None
+            ancestor_identities: tuple[str, ...] = ()
+            if not require_materialized_owner_roots:
+                assert isinstance(identity_row, dict)
+                root_identity = str(identity_row.get("identity") or "").strip()
+                raw_ancestors = identity_row.get("ancestor_identities")
+                raw_legacy_ancestors = identity_row.get(
+                    "legacy_ancestor_identities", []
+                )
+                if (
+                    identity_row.get("channel_id") != channel_id
+                    or identity_row.get("root") != raw_root
+                    or _LEGACY_OWNER_IDENTITY_RE.fullmatch(root_identity) is None
+                    or not isinstance(raw_ancestors, list)
+                    or not raw_ancestors
+                    or any(
+                        not isinstance(value, str)
+                        or _LEGACY_OWNER_IDENTITY_RE.fullmatch(value) is None
+                        for value in raw_ancestors
+                    )
+                    or len(set(raw_ancestors)) != len(raw_ancestors)
+                    or root_identity in raw_ancestors
+                    or not isinstance(raw_legacy_ancestors, list)
+                    or any(
+                        not isinstance(value, str)
+                        or not value.startswith("inode:")
+                        or _LEGACY_OWNER_IDENTITY_RE.fullmatch(value) is None
+                        for value in raw_legacy_ancestors
+                    )
+                    or len(set(raw_legacy_ancestors)) != len(raw_legacy_ancestors)
+                ):
+                    raise InstanceStatePreflightError(
+                        "canonical global live-owner inventory is invalid: "
+                        f"owners[{index}] host identity evidence is invalid"
+                    )
+                ancestor_identities = tuple(raw_ancestors)
+                legacy_ancestor_identities = tuple(raw_legacy_ancestors)
+            else:
+                legacy_ancestor_identities = ()
             if not require_materialized_owner_roots and not binding_id:
                 # Deployment-finish verifies a host-produced receipt in a
-                # mount-blind scratch namespace. Recover a binding only from
-                # one exact normalized path match in the staged registry;
-                # aliases and ambiguity remain fail-closed.
-                normalized_root = str(root)
+                # mount-blind scratch namespace. Prefer an exact normalized
+                # path match in the staged registry, but leave a foreign
+                # owner blank for the authenticated ledger resolver below;
+                # the receipt's host identity proof is its authority there.
+                normalized_root = raw_root
                 matches = [
                     registration.vault_binding_id
                     for registration in registry.registrations.values()
-                    if str(Path(registration.path).expanduser().resolve(strict=False))
-                    == normalized_root
+                    if str(registration.path) == normalized_root
                 ]
-                if not matches and skip_unadopted_owners:
-                    # A fresh channel volume may be verified before its
-                    # config-derived root has been adopted into the staged
-                    # registry.  Keep that candidate out of the consistency
-                    # set; the host-side inventory and later bootstrap still
-                    # govern whether it can claim ownership.
-                    continue
-                if len(matches) != 1:
+                if len(matches) > 1:
                     raise InstanceStatePreflightError(
                         "canonical global live-owner inventory is invalid: "
-                        f"owners[{index}].vault_binding_id is missing or path is ambiguous"
+                        f"owners[{index}].vault_binding_id path is ambiguous"
                     )
-                binding_id = matches[0]
+                if matches:
+                    binding_id = matches[0]
             # Owner-root materialization is not re-checked here (#4371): the
             # host-side inventory producer proved every root twice and the
             # receipt is digest-bound to the deployment lease, while this
@@ -1054,20 +1135,27 @@ class InstanceStateBackup:
                     ):
                         binding_id = registration.vault_binding_id
                         break
-            owners.append(LegacyOwner(channel_id, binding_id, root))
+            owners.append(
+                LegacyOwner(
+                    channel_id,
+                    binding_id,
+                    root,
+                    root_identity,
+                    ancestor_identities,
+                    legacy_ancestor_identities,
+                )
+            )
         try:
-            # Config-derived inventories (materialized-roots mode) may name
-            # candidates the ledger never adopted after legacy bootstrap
-            # completed; when such a root is also invisible to this process,
-            # the verifier cannot adjudicate it and the ledger holds no lease
-            # for it, so it is excluded from lease consistency. A lease-less
-            # owner whose root is locally materialized stays fail-closed, and
-            # lease-only payloads always carry binding ids.
+            # Config-derived inventories may name candidates the ledger never
+            # adopted after legacy bootstrap completed. The resolver first
+            # binds every adopted owner using the host receipt evidence; only
+            # an unadopted, mount-blind candidate can be excluded from lease
+            # consistency. A lease-less owner whose root is locally
+            # materialized stays fail-closed, and lease-only payloads always
+            # carry binding ids.
             resolved = ledger.resolve_live_owner_bindings(
                 owners,
-                skip_unadopted=(
-                    skip_unadopted_owners and require_materialized_owner_roots
-                ),
+                skip_unadopted=skip_unadopted_owners,
             )
         except LedgerError as exc:
             raise InstanceStatePreflightError(

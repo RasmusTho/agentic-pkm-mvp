@@ -82,7 +82,9 @@ generation unknown. A process-global mutable manager cannot safely represent con
   regardless of whether an API key is also configured. Both subjects are server-derived; proxy,
   forwarding, or client headers cannot claim them. Provisioning or rotating API-key auth binds the
   credential fingerprint to the same role without disabling the already-supported loopback/proxy
-  subjects; only an explicit governed posture change may revoke one atomically.
+  subjects; only an explicit governed posture change may revoke one atomically. The ADR-0070
+  remote subject `remote_mcp_grant` is never bound by bootstrap: only the governed
+  `principal-add-subject` command binds it, and `principal-revoke-subject` drops it.
   Multiple ambiguous credentials, any other zero-credential non-loopback posture, unsafe
   ownership, missing durable storage, or a partial record fails preflight with an explicit
   provisioning action. A governed credential rotation preserves the role ID, while an explicitly
@@ -146,6 +148,25 @@ generation unknown. A process-global mutable manager cannot safely represent con
   permission remain separate GOV inputs/receipt fields rather than being written into WSP scope.
   Raw bearer IDs are never logged, receipted, or embedded in cache keys.
 - Enforce GOV authorization independently for every resolved binding.
+
+### Opt-in semantic current-selection window (AUTOOPS-06)
+
+Ordinary in-flight consumers keep their immutable snapshots after a session switch. Dormant
+semantic source operations additionally require the captured selection record to remain current
+through source publication. Their trusted producer uses
+`ContextSelectionStore.read_effect_window(raw_selection_id, principal, instance_identity,
+expected_record)` inside the existing GOV binding window and before the approval owner's lock.
+The method holds the existing store lock and yields a nonblocking owned record guard. Concurrent
+clear/replace/invalidate waits; same-thread reentrant changes are detected by the final guard
+before this semantic effect. A guard used outside its window or owning thread refuses.
+
+Capture/resolve before entry; never call the resolver while holding this store lock, because
+resolution can invalidate the selection in resolver-to-store lock order. The final guard performs
+no resolver, clock/prune, registry, filesystem, or arbitrary callback. GOV checks the frozen
+snapshot's expiry last at the source seam; the lock cannot extend its lifetime. The exact raw
+record is retained separately from the resolved snapshot, whose generation can include resolver
+drift rotations. The raw bearer remains private to the server closure. This adds no authority
+fields to selection records, no new selection store, and no global change to snapshot semantics.
 
 ## Concretely
 

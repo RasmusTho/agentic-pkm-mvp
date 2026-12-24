@@ -2,50 +2,81 @@ from __future__ import annotations
 
 import time
 import re
-from typing import Any
+import os
+from pathlib import Path
+from typing import Any, Literal
 
-from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import JSONResponse
 from pydantic import AliasChoices, BaseModel, Field
 
 from app.agents.ask.graph import run_ask_graph
+from app.api.request_active_context import (
+    reject_carrier_on_legacy_read,
+    require_scoped_read_context,
+)
+from app.api.compatibility_mutation import (
+    compatibility_write_target_window,
+    seal_vault_mutation,
+    seals_write_window_inside,
+)
+from app.api.routes.vault_resolution import (
+    NoSelectedVaultError,
+    SelectedVaultUninitializedError,
+    compatibility_selection_window,
+    compatibility_vault_root,
+)
+from app.config.paths import VaultRootMisconfiguredError
+from app.instance.context_bound_read import ContextBoundReadError, context_bound_effect_window
+from app.instance.context_settings import IncompatibleBindingSettingsError, resolve_context_settings
+from app.instance.vault_registry import VaultRegistryStore
 from app.agents.ask.utils import get_ask_settings
 from app.components.llm.fabric import LLMBackendTimeout
 from app.events.models import new_trace_id
 from app.observability.status_service import record_ask_error, record_ask_query
-from app.retrieval.hybrid import get_store as get_hybrid_store
-from app.retrieval.hybrid import rebuild_from_durable_index
+from app.agents.ask.orientation import is_return_orientation_question
+from app.retrieval.capability import RetrievalIndexReadiness, warm_retrieval_cache
 from app.tts.config import load_tts_config
 from app.tts.planning import build_tts_plan
 from app.tts.service import synthesize_tts
 from app.voice.transcription import transcribe_voice_audio
+from app.chat.voice_session import VoiceSessionContextLost, VoiceSessions
+from app.vault.active_context_v1 import ActiveContextSetV1
 
 _HYBRID_WARMED = False
+_VOICE_SESSIONS: dict[Path, VoiceSessions] = {}
 
 
-def _ensure_hybrid_store_loaded() -> None:
-    """Warm the in-process retrieval cache from the durable vector index.
+def _voice_sessions_for_selected_vault() -> VoiceSessions | None:
+    try:
+        root = compatibility_vault_root(require_initialized=True)
+    except (NoSelectedVaultError, SelectedVaultUninitializedError, VaultRootMisconfiguredError):
+        return None
+    service = _VOICE_SESSIONS.get(root)
+    if service is None:
+        service = VoiceSessions(root)
+        _VOICE_SESSIONS[root] = service
+    return service
 
-    The primary production init call site is the FastAPI lifespan warm in
-    ``app/api/app.py::_warm_retrieval_cache`` (audit F2 / #2900), which covers
-    every retrieval entrypoint sharing the module-level ``_STORE``, not just
-    ``/api/ask``. This per-request call is a defensive fallback for contexts
-    where the ASGI lifespan did not run (e.g. a route invoked directly in a
-    test without app startup) — the cache is populated ONLY by a load/rebuild
-    from ``store_vector_index`` (KERNEL-05, audit invariant I-D3), never by
-    scanning the object store or any other ad-hoc fan-in. Safe to call on
-    every request; the rebuild itself is a no-op once the process has already
-    warmed.
+
+def _ensure_retrieval_ready() -> RetrievalIndexReadiness:
+    """Warm retrieval through its public capability boundary.
+
+    The route does not inspect a cache-through store or decide readiness from
+    an unscoped row list. Retrieval owns both warm-up and the index-owner
+    readiness result.
     """
     global _HYBRID_WARMED
-    hybrid = get_hybrid_store()
-    if hybrid.all():
+    readiness = warm_retrieval_cache()
+    if readiness.state != "unavailable":
         _HYBRID_WARMED = True
-        return
+    return readiness
 
-    docs_added = rebuild_from_durable_index()
-    if docs_added > 0:
-        _HYBRID_WARMED = True
+
+def _ensure_hybrid_store_loaded() -> RetrievalIndexReadiness:
+    """Compatibility shim for callers that used the old helper name."""
+
+    return _ensure_retrieval_ready()
 
 router = APIRouter()
 
@@ -115,6 +146,10 @@ class AskSource(BaseModel):
     plane: str
     zone: str | None = None
     path: str | None = None
+    orientation: Literal["active", "waiting", "supporting", "background", "unknown"] = "unknown"
+    orientation_provenance: dict[str, str] = Field(default_factory=dict)
+    orientation_degradation: str | None = None
+    evidence_role: str | None = None
 
 
 class RecallAttribution(BaseModel):
@@ -154,6 +189,9 @@ class VoiceAskResponse(BaseModel):
     degraded: bool = False
     reason: str | None = None
     session_id: str | None = None
+    # Logging is best effort (INV-VOICE-A). This marker survives a simultaneous
+    # TTS degradation so an answer never implies an unobserved durable write.
+    session_error: str | None = None
     trace_id: str
 
 
@@ -204,20 +242,108 @@ def _to_source(hit: Any) -> AskSource:
         plane=plane,
         zone=zone,
         path=str(path) if path else None,
+        orientation=raw.get("orientation") or "unknown",
+        orientation_provenance=dict(raw.get("orientation_provenance") or {}),
+        orientation_degradation=raw.get("orientation_degradation"),
+        evidence_role=payload.get("evidence_role"),
     )
 
 
-@router.post("/ask", response_model=AskResponse)
-async def ask(req: AskRequest, request: Request) -> AskResponse:
-    if not _HYBRID_WARMED:
-        _ensure_hybrid_store_loaded()
-    start = time.perf_counter()
-    ask_settings = get_ask_settings()
-    trace_id = getattr(request.state, "trace_id", None) or request.headers.get("x-trace-id") or new_trace_id()
+_is_return_orientation_question = is_return_orientation_question
+
+
+@router.post(
+    "/ask",
+    response_model=AskResponse,
+    dependencies=[Depends(reject_carrier_on_legacy_read)],
+)
+def ask(
+    req: AskRequest,
+    request: Request,
+) -> AskResponse:
+    """Legacy compatibility read; migrated clients use ``/ask/scoped``."""
+
+    return _run_ask(req, request, active_scope=req.scope, active_context=None)
+
+
+@router.post("/ask/scoped", response_model=AskResponse)
+def ask_scoped(
+    req: AskRequest,
+    request: Request,
+    context: ActiveContextSetV1 = Depends(require_scoped_read_context),
+) -> AskResponse | JSONResponse:
+    """Carrier-bound ASK read for migrated multi-vault clients."""
+
+    registry_path = os.getenv("INSTANCE_VAULT_REGISTRY_PATH", "").strip()
+    if not registry_path:
+        raise HTTPException(status_code=503, detail="instance registry is not bound on this process")
     try:
-        state = run_ask_graph(
-            req.question, trace_id=trace_id, ask_settings=ask_settings, active_scope=req.scope
-        )
+        with context_bound_effect_window(
+            context,
+            registry_store=VaultRegistryStore(Path(registry_path).expanduser().resolve(strict=False)),
+        ):
+            settings = resolve_context_settings(
+                context,
+                registry_store=VaultRegistryStore(Path(registry_path).expanduser().resolve(strict=False)),
+            )
+            response = _run_ask(
+                req,
+                request,
+                active_scope=context.scope,
+                active_context=context,
+                settings_bundle_digest=settings.cache_bundle_digest,
+                ask_settings=settings.ask_settings,
+                retrieval_tuning=settings.retrieval_tuning,
+                llm_routing=settings.llm_routing,
+            )
+            # Serialize while the effect lease is still held. Response-model
+            # serialization after this block would create a stale-data
+            # publication gap during revoke/relocation.
+            return JSONResponse(content=response.model_dump(mode="json"))
+    except IncompatibleBindingSettingsError as exc:
+        # The whole request fails before any read, cache fill, model call or
+        # retrieval; no binding's settings are chosen by iteration order.
+        raise HTTPException(status_code=409, detail="incompatible_binding_settings") from exc
+    except ContextBoundReadError as exc:
+        raise HTTPException(status_code=409, detail="active_context_read_unavailable") from exc
+
+
+def _run_ask(
+    req: AskRequest,
+    request: Request,
+    *,
+    active_scope: str | None,
+    active_context: ActiveContextSetV1 | None,
+    settings_bundle_digest: str | None = None,
+    ask_settings=None,
+    retrieval_tuning=None,
+    llm_routing=None,
+) -> AskResponse:
+    start = time.perf_counter()
+    ask_settings = ask_settings or get_ask_settings()
+    trace_id = getattr(request.state, "trace_id", None) or request.headers.get("x-trace-id") or new_trace_id()
+    if not _HYBRID_WARMED:
+        readiness = _ensure_retrieval_ready()
+        if readiness.state == "unavailable":
+            record_ask_error()
+            raise HTTPException(
+                status_code=503,
+                detail={"error": "index_unavailable", "trace_id": trace_id},
+            )
+    try:
+        graph_kwargs = {
+            "ask_settings": ask_settings,
+            "active_scope": active_scope,
+        }
+        if active_context is not None:
+            graph_kwargs["active_context"] = active_context
+        if settings_bundle_digest is not None:
+            graph_kwargs["settings_bundle_digest"] = settings_bundle_digest
+        if retrieval_tuning is not None:
+            graph_kwargs["retrieval_tuning"] = retrieval_tuning
+        if llm_routing is not None:
+            graph_kwargs["llm_routing"] = llm_routing
+        state = run_ask_graph(req.question, trace_id=trace_id, **graph_kwargs)
     except LLMBackendTimeout as exc:
         record_ask_error()
         raise HTTPException(
@@ -260,7 +386,12 @@ async def ask(req: AskRequest, request: Request) -> AskResponse:
     )
 
 
-@router.post("/ask/voice", response_model=VoiceAskResponse)
+@router.post(
+    "/ask/voice",
+    response_model=VoiceAskResponse,
+    dependencies=[Depends(seal_vault_mutation)],
+)
+@seals_write_window_inside
 async def ask_voice(
     request: Request,
     audio: UploadFile = File(...),
@@ -269,11 +400,12 @@ async def ask_voice(
     # Same per-request active-scope binding as `/api/ask` (#2921); a voice turn must not be a
     # scope-isolation hole just because it arrives as form data.
     scope: str | None = Form(None),
+    end_session: bool = Form(False),
 ) -> VoiceAskResponse | JSONResponse:
     """Turn transient client audio into a grounded, optionally spoken answer.
 
-    The route is deliberately composed only from read-only seams: shared ASR,
-    ASK, and the derived TTS cache.  It must never become a capture shortcut.
+    Shared ASR, ASK, and the derived TTS cache retain their read-only seams.
+    Only the mechanical chat-session transcript may write the selected vault.
     """
 
     trace_id = getattr(request.state, "trace_id", None) or request.headers.get("x-trace-id") or new_trace_id()
@@ -315,31 +447,80 @@ async def ask_voice(
             reason="capture_intent_surfaced",
         )
 
-    try:
-        if not _HYBRID_WARMED:
-            _ensure_hybrid_store_loaded()
-        state = run_ask_graph(
-            transcript,
-            trace_id=trace_id,
-            ask_settings=get_ask_settings(),
-            active_scope=scope,
-        )
-    except Exception:
-        # The heard text is still useful, but no ungrounded substitute answer is.
-        return JSONResponse(
-            status_code=503,
-            content={
-                "error": "ask_unavailable",
-                "message": "Grounded ASK is temporarily unavailable.",
-                "transcript": transcript,
-                "detected_language": detected_language,
-                "session_id": session_id,
-                "trace_id": trace_id,
-            },
-        )
+    # Direct Python callers can omit FastAPI's Form defaults. A scope binds
+    # context only when it is an actual supplied string.
+    request_scope = scope.strip() if isinstance(scope, str) else None
+    voice_scope = request_scope or os.getenv("ASK_DOMAIN_SCOPE", "").strip() or None
+    # The synchronous selection endpoint runs in a worker thread. Pin its
+    # actual manager selection through retrieval and transcript publication.
+    # Release before derived TTS work so speech cannot hold the selector.
+    # Lock order matches /vault/select: selection lock first, then the shared
+    # compatibility write window (the router seal does not hold it here).
+    with compatibility_selection_window(), compatibility_write_target_window(request):
+        sessions = _voice_sessions_for_selected_vault()
+        question = transcript
+        if session_id is not None and sessions is None:
+            raise HTTPException(
+                status_code=409,
+                detail={"error": "voice_session_context_lost", "trace_id": trace_id},
+            )
+        if sessions is not None:
+            try:
+                question = sessions.question(transcript, session_id=session_id, scope=voice_scope)
+            except VoiceSessionContextLost as exc:
+                raise HTTPException(
+                    status_code=409,
+                    detail={"error": "voice_session_context_lost", "trace_id": trace_id},
+                ) from exc
 
-    answer_text = state.answer or "No results found."
-    sources = [_to_source(hit) for hit in state.hits]
+        try:
+            readiness = None
+            if not _HYBRID_WARMED:
+                readiness = _ensure_retrieval_ready()
+            if readiness is not None and readiness.state == "unavailable":
+                return JSONResponse(
+                    status_code=503,
+                    content={
+                        "error": "index_unavailable",
+                        "message": "Grounded ASK is temporarily unavailable.",
+                        "transcript": transcript,
+                        "detected_language": detected_language,
+                        "session_id": session_id,
+                        "trace_id": trace_id,
+                    },
+                )
+            state = run_ask_graph(
+                question,
+                trace_id=trace_id,
+                ask_settings=get_ask_settings(),
+                active_scope=voice_scope,
+            )
+        except Exception:
+            # The heard text is still useful, but no ungrounded substitute answer is.
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "error": "ask_unavailable",
+                    "message": "Grounded ASK is temporarily unavailable.",
+                    "transcript": transcript,
+                    "detected_language": detected_language,
+                    "session_id": session_id,
+                    "trace_id": trace_id,
+                },
+            )
+
+        answer_text = state.answer or "No results found."
+        sources = [_to_source(hit) for hit in state.hits]
+        session_error = "session_transcript_unavailable"
+        if sessions is not None:
+            session_id, session_error = sessions.record(
+                session_id=session_id,
+                scope=voice_scope,
+                question=transcript,
+                answer=answer_text,
+                citations=[source.model_dump(mode="json") for source in sources],
+                end_session=end_session is True,
+            )
     config = load_tts_config()
     plan = build_tts_plan(text=answer_text, config=config, language=detected_language)
     if not config.enabled:
@@ -350,6 +531,7 @@ async def ask_voice(
             sources=sources,
             speech_plan=plan,
             session_id=session_id,
+            session_error=session_error,
             trace_id=trace_id,
             degraded=True,
             reason="tts_unavailable",
@@ -363,6 +545,7 @@ async def ask_voice(
             sources=sources,
             speech_plan=plan,
             session_id=session_id,
+            session_error=session_error,
             trace_id=trace_id,
             degraded=True,
             reason="tts_unavailable",
@@ -375,7 +558,10 @@ async def ask_voice(
         speech_plan=plan,
         audio_url=str(result.get("audio_url") or plan["audio_url"]),
         session_id=session_id,
+        session_error=session_error,
         trace_id=trace_id,
+        degraded=session_error is not None,
+        reason=session_error,
     )
 
 

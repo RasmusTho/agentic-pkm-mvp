@@ -69,8 +69,14 @@ from app.heimdal.quarantine import (
     EVIDENCE_ROLE_OBSERVED,
     quarantine_observed_content,
 )
-from app.knowledge.write_ops import write_note_relative
+from app.knowledge.errors import KnowledgeWriteConflict
+from app.knowledge.write_ops import read_create_once_winner_relative, write_note_relative
 from app.vault.manager import VaultContext
+from app.vault.path_overlap import (
+    VaultPathOverlapError,
+    assert_targets_do_not_overlap_capture_note,
+)
+from app.vault.paths import get_vault_sources_dir_rel
 from app.write_guard import DEFAULT_WRITE_GUARD, WriteGuard, WritesBlockedError
 
 #: This module's OWN cursor identity in the A2 per-consumer cursor store --
@@ -359,7 +365,7 @@ def write_candidate_note(
     *,
     vault_context: VaultContext,
     write_guard: WriteGuard = DEFAULT_WRITE_GUARD,
-    candidates_dir: str = DEFAULT_CANDIDATES_DIR,
+    candidates_dir: str | None = None,
 ) -> CandidateWriteResult:
     """The governed vault-write call site for Heimdal candidates.
 
@@ -370,11 +376,21 @@ def write_candidate_note(
     a crash that loses the candidate.
     """
     vault_root = _vault_root(vault_context)
+    if candidates_dir is None:
+        candidates_dir = f"{get_vault_sources_dir_rel(vault_root)}/Heimdal"
     artifact_path = candidate_note_path(candidate, candidates_dir=candidates_dir)
+    overlap_reason = _capture_note_disjoint_reason([artifact_path], vault_root=vault_root)
+    if overlap_reason is not None:
+        return CandidateWriteResult(
+            status="blocked",
+            artifact_path=None,
+            observation_id=candidate.observation_id,
+            reason=overlap_reason,
+        )
 
     candidate_path = vault_root / artifact_path
     if candidate_path.exists() or candidate_path.is_symlink():
-        if _is_durable_candidate(candidate_path, candidate):
+        if _is_durable_candidate(artifact_path, vault_root=vault_root, candidate=candidate):
             return CandidateWriteResult(
                 status="already_exists",
                 artifact_path=artifact_path,
@@ -399,10 +415,28 @@ def write_candidate_note(
             reason=str(exc),
         )
 
-    write_note_relative(artifact_path, content, vault_root=vault_root, action=CANDIDATE_WRITE_ACTION)
+    receipt = write_note_relative(
+        artifact_path,
+        content,
+        vault_root=vault_root,
+        action=CANDIDATE_WRITE_ACTION,
+        write_guard=write_guard,
+        writer_identity=CANDIDATE_WRITE_ACTION,
+        create_once=True,
+    )
+
+    if receipt.outcome == "already_exists" and not _is_durable_candidate(
+        artifact_path, vault_root=vault_root, candidate=candidate
+    ):
+        return CandidateWriteResult(
+            status="blocked",
+            artifact_path=None,
+            observation_id=candidate.observation_id,
+            reason=f"candidate path is occupied by a non-durable artifact: {artifact_path}",
+        )
 
     return CandidateWriteResult(
-        status="written",
+        status="already_exists" if receipt.outcome == "already_exists" else "written",
         artifact_path=artifact_path,
         observation_id=candidate.observation_id,
     )
@@ -630,19 +664,22 @@ review and a governed authority transition before promotion (KMA-INV-1)._
     return f"---\n{yaml_block}\n---\n{body}"
 
 
-def _is_durable_reading_candidate(path: Path, candidate: ReadingSourceCandidate) -> bool:
+def _is_durable_reading_candidate(
+    artifact_path: str,
+    *,
+    vault_root: Path,
+    candidate: ReadingSourceCandidate,
+) -> bool:
     """Whether an existing path is this reading candidate's durable replay result."""
-    if not path.is_file() or path.is_symlink():
-        return False
     try:
-        raw = path.read_text(encoding="utf-8")
+        raw = read_create_once_winner_relative(artifact_path, vault_root=vault_root)
         if not raw.startswith("---\n"):
             return False
         frontmatter, separator, _ = raw.removeprefix("---\n").partition("\n---\n")
         if not separator:
             return False
         parsed = yaml.safe_load(frontmatter)
-    except (OSError, yaml.YAMLError):
+    except (OSError, UnicodeError, KnowledgeWriteConflict, yaml.YAMLError):
         return False
     if not isinstance(parsed, Mapping) or parsed.get("artifact_class") != READING_ARTIFACT_CLASS:
         return False
@@ -659,7 +696,7 @@ def write_reading_candidate_note(
     *,
     vault_context: VaultContext,
     write_guard: WriteGuard = DEFAULT_WRITE_GUARD,
-    candidates_dir: str = DEFAULT_READING_CANDIDATES_DIR,
+    candidates_dir: str | None = None,
 ) -> CandidateWriteResult:
     """Governed WriteGuard-gated write for a reading candidate (never companion capture).
 
@@ -669,11 +706,23 @@ def write_reading_candidate_note(
     overwrite of an existing (possibly human-reviewed) note at that path.
     """
     vault_root = _vault_root(vault_context)
+    if candidates_dir is None:
+        candidates_dir = f"{get_vault_sources_dir_rel(vault_root)}/Reading/Karakeep"
     artifact_path = reading_candidate_note_path(candidate, candidates_dir=candidates_dir)
+    overlap_reason = _capture_note_disjoint_reason([artifact_path], vault_root=vault_root)
+    if overlap_reason is not None:
+        return CandidateWriteResult(
+            status="blocked",
+            artifact_path=None,
+            observation_id=candidate.observation_id,
+            reason=overlap_reason,
+        )
     candidate_path = vault_root / artifact_path
 
     if candidate_path.exists() or candidate_path.is_symlink():
-        if _is_durable_reading_candidate(candidate_path, candidate):
+        if _is_durable_reading_candidate(
+            artifact_path, vault_root=vault_root, candidate=candidate
+        ):
             return CandidateWriteResult(
                 status="already_exists",
                 artifact_path=artifact_path,
@@ -697,9 +746,26 @@ def write_reading_candidate_note(
         )
 
     content = render_reading_candidate_note(candidate)
-    write_note_relative(artifact_path, content, vault_root=vault_root, action=READING_CANDIDATE_WRITE_ACTION)
+    receipt = write_note_relative(
+        artifact_path,
+        content,
+        vault_root=vault_root,
+        action=READING_CANDIDATE_WRITE_ACTION,
+        write_guard=write_guard,
+        writer_identity=READING_CANDIDATE_WRITE_ACTION,
+        create_once=True,
+    )
+    if receipt.outcome == "already_exists" and not _is_durable_reading_candidate(
+        artifact_path, vault_root=vault_root, candidate=candidate
+    ):
+        return CandidateWriteResult(
+            status="blocked",
+            artifact_path=None,
+            observation_id=candidate.observation_id,
+            reason=f"reading candidate path is occupied by a non-matching artifact: {artifact_path}",
+        )
     return CandidateWriteResult(
-        status="written",
+        status="already_exists" if receipt.outcome == "already_exists" else "written",
         artifact_path=artifact_path,
         observation_id=candidate.observation_id,
     )
@@ -804,8 +870,8 @@ def project_pending_candidates(
     vault_context: VaultContext,
     consumer_id: str = CANDIDATE_CONSUMER_ID,
     write_guard: WriteGuard = DEFAULT_WRITE_GUARD,
-    candidates_dir: str = DEFAULT_CANDIDATES_DIR,
-    reading_candidates_dir: str = DEFAULT_READING_CANDIDATES_DIR,
+    candidates_dir: str | None = None,
+    reading_candidates_dir: str | None = None,
     limit: Optional[int] = None,
     advance: bool = True,
 ) -> List[CandidateWriteResult]:
@@ -830,7 +896,12 @@ def project_pending_candidates(
     # The cursor is a durability acknowledgement: do not begin a batch unless a
     # selected, existing vault can hold its candidates. This happens before
     # writes so a restart can replay the complete unread batch safely.
-    _vault_root(vault_context)
+    vault_root = _vault_root(vault_context)
+    sources_dir = get_vault_sources_dir_rel(vault_root)
+    if candidates_dir is None:
+        candidates_dir = f"{sources_dir}/Heimdal"
+    if reading_candidates_dir is None:
+        reading_candidates_dir = f"{sources_dir}/Reading/Karakeep"
     rows = read_observations_for_consumer(consumer_id, limit=limit)
     planned = _plan_writes(rows)
 
@@ -875,19 +946,32 @@ def _vault_root(context: VaultContext) -> Path:
     return root
 
 
-def _is_durable_candidate(path: Path, candidate: HeimdalCandidate) -> bool:
-    """Return whether an existing path is this candidate's durable replay result."""
-    if not path.is_file() or path.is_symlink():
-        return False
+def _capture_note_disjoint_reason(
+    targets: list[str], *, vault_root: Path
+) -> str | None:
     try:
-        raw = path.read_text(encoding="utf-8")
+        assert_targets_do_not_overlap_capture_note(targets, vault_root=vault_root)
+    except VaultPathOverlapError as exc:
+        return str(exc)
+    return None
+
+
+def _is_durable_candidate(
+    artifact_path: str,
+    *,
+    vault_root: Path,
+    candidate: HeimdalCandidate,
+) -> bool:
+    """Return whether an existing path is this candidate's durable replay result."""
+    try:
+        raw = read_create_once_winner_relative(artifact_path, vault_root=vault_root)
         if not raw.startswith("---\n"):
             return False
         frontmatter, separator, body = raw.removeprefix("---\n").partition("\n---\n")
         if not separator:
             return False
         parsed = yaml.safe_load(frontmatter)
-    except (OSError, yaml.YAMLError):
+    except (OSError, UnicodeError, KnowledgeWriteConflict, yaml.YAMLError):
         return False
     if not isinstance(parsed, Mapping) or parsed.get("artifact_class") != ARTIFACT_CLASS:
         return False

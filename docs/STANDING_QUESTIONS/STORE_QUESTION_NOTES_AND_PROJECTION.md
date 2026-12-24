@@ -27,8 +27,11 @@ note-store+projection pattern (`docs/EPISODE_RESOLUTION_ENGINE/EPISODE_NOTE_STOR
    (pointer to the currently accepted answer note, null until first acceptance), `candidate_answer_ref`
    (pointer to a pending staged candidate-answer draft, null when none pending — system-owned bounded),
    `evidence` (system-owned, bounded, **append-only** list: `{artifact_ref, source_stream, matched_at,
-   confidence_class, provenance_ref, quoted_span}`), `last_matched_at` / `last_refreshed_at`
-   (system-owned bounded timestamps). Prose-mirror-of-schema section in this capability's README,
+   confidence_class, provenance_ref, quoted_span, `content_hash` (SHA-256 of the exact judged source
+   bytes)}`), `last_matched_at` / `last_refreshed_at` (system-owned bounded timestamps). A hashless
+   legacy evidence entry is rejected at the QuestionStore boundary until an explicit migration or
+   backfill can bind it to the exact historical bytes; the store never hashes whatever mutable path
+   happens to resolve today. Prose-mirror-of-schema section in this capability's README,
    consistent with `docs/architecture/*` contract style. `date-time` is the only `format` keyword in
    the schema. The production validation seam checks every non-null `format: date-time` value against
    a repo-local RFC 3339 grammar — four-digit proleptic Gregorian dates and numeric offsets through
@@ -56,7 +59,9 @@ note-store+projection pattern (`docs/EPISODE_RESOLUTION_ENGINE/EPISODE_NOTE_STOR
    proposal-class default, a **newly created** Question note is written only via an already-confirmed
    registration (explicit human action, or an accepted capture-intent proposal per SQ-02) — there is
    no "proposed" Question-note state; the note either exists as an `open` question or it does not yet
-   exist.
+   exist. Every existing-note system-field rewrite carries the exact-byte version observed with the
+   note to the shared write seam. A concurrent human edit therefore conflicts before replacement and
+   leaves the latest note bytes intact; system writers still cannot mutate `text` or `status`.
 4. **Projection**: a rebuildable PG `standing_questions` projection (Alembic migration, forward-only,
    following the `decisions`/`episodes` projection precedent at `app/jobs/decisions_projection.py`) —
    vault notes are the SoR; the projection exists for query (open-question list, evidence-trail
@@ -79,15 +84,20 @@ note-store+projection pattern (`docs/EPISODE_RESOLUTION_ENGINE/EPISODE_NOTE_STOR
    approximations, not a loss of canonical truth — the vault's canonical RFC 3339 strings remain
    unchanged and the projection fully rebuilds from them; `evidence[].matched_at` remains unchanged
    inside JSON rather than being adapted as a database timestamp.
+   **Projection freshness boundary:** API GETs read the projection without rebuilding it, then compare
+   its Question identities and query fields with the canonical notes. A mismatch or unavailable source
+   returns an explicit degraded response instead of serving stale rows. Registration, review writes,
+   and non-dry-run watcher ingestion rebuild the binding-scoped projection after the canonical note
+   write; this rebuild remains the only projection writer.
 5. **Id minting**: `question_id = sq-<uuid>`, distinct namespace from `ep-*` (episodes) and any other
    entity id space in the vault — the store rejects a caller-supplied id that does not match the
    `sq-` prefix.
 
 ## Concretely
 
-Not yet implemented (#3532 audit finding): this task (SQ-01) has not shipped, and no `questions`
-CLI group exists in `app/cli/` today — `python -m app.cli questions ...` does not currently run.
-The block below is the TARGET shape this task builds toward, mirroring the already-shipped
+The vault-canonical QuestionStore/schema and projection slice is delivered by #3329, but no
+`questions` CLI group exists in `app/cli/` today — `python -m app.cli questions ...` does not
+currently run. The block below is the remaining TARGET CLI shape, mirroring the already-shipped
 `episodes` CLI (`app/cli/episodes.py`), not a description of current behavior.
 
 ```

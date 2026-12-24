@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Dict, List, Literal, Optional
+from typing import Annotated, Any, Dict, List, Literal, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 
 class GlobalSettings(BaseModel):
@@ -69,6 +69,14 @@ class LLMRoutingSettings(BaseModel):
             default=None,
             description="Optional embedding profile override when routing embed tasks.",
         )
+        transport_id: str | None = Field(
+            default=None,
+            description="Optional declared transport for this exact model route.",
+        )
+        reasoning_effort: str | None = Field(
+            default=None,
+            description="Optional Codex reasoning effort selected by Product policy.",
+        )
 
     class FallbackPolicy(BaseModel):
         mode: Literal["never", "local", "allowed", "skip"] = Field(
@@ -91,6 +99,14 @@ class LLMRoutingSettings(BaseModel):
             default=None,
             description="Fallback embedding profile override when fallback is allowed.",
         )
+        transport_id: str | None = Field(
+            default=None,
+            description="Optional declared transport for the configured fallback route.",
+        )
+        reasoning_effort: str | None = Field(
+            default=None,
+            description="Optional reasoning effort for a Codex fallback route.",
+        )
 
     class TaskPolicy(BaseModel):
         primary: "LLMRoutingSettings.RouteTarget" = Field(
@@ -104,6 +120,35 @@ class LLMRoutingSettings(BaseModel):
         require_compatible_identity: bool = Field(
             default=False,
             description="Require fallback to preserve embedding identity compatibility.",
+        )
+
+    class RoutingProfile(BaseModel):
+        """Clone-selectable Product model targets; shared fallback policy is inherited."""
+
+        model_config = ConfigDict(extra="forbid")
+
+        default_chat: "LLMRoutingSettings.RouteTarget | None" = Field(
+            default=None,
+            description="Optional primary-target override for ordinary chat/completion work.",
+        )
+        default_reasoning: "LLMRoutingSettings.RouteTarget | None" = Field(
+            default=None,
+            description="Optional primary-target override for reasoning-heavy work.",
+        )
+        default_eval: "LLMRoutingSettings.RouteTarget | None" = Field(
+            default=None,
+            description="Optional primary-target override for evaluation work.",
+        )
+        default_embedding: "LLMRoutingSettings.RouteTarget | None" = Field(
+            default=None,
+            description="Optional primary-target override for embedding and retrieval work.",
+        )
+        tasks: Dict[str, "LLMRoutingSettings.RouteTarget"] = Field(
+            default_factory=dict,
+            description=(
+                "Per-task primary-target overrides; chat tasks use chat model IDs and "
+                "the embed task uses an embedding model ID."
+            ),
         )
 
     default_provider: str | None = Field(
@@ -143,6 +188,13 @@ class LLMRoutingSettings(BaseModel):
     tasks: Dict[str, "LLMRoutingSettings.TaskPolicy"] = Field(
         default_factory=dict,
         description="Per task_kind routing policies.",
+    )
+    profiles: Dict[str, "LLMRoutingSettings.RoutingProfile"] = Field(
+        default_factory=dict,
+        description=(
+            "Named Product model-target profiles selected clone-locally by "
+            "the vault-local llmRoutingProfile setting. Shared fallback policy is retained."
+        ),
     )
 
 
@@ -400,6 +452,49 @@ class TTSSettings(BaseModel):
     )
 
 
+class WatcherAndTuningSettings(BaseModel):
+    """Lab-tier watcher cadence and offline curation/expansion thresholds.
+
+    Operator profile deliberately retains the historical defaults.  The values
+    are still compiled and explainable there, but consumers apply them only
+    after the explicit lab-profile opt-in.
+    """
+
+    debounce_ms: int = Field(default=1500, ge=0)
+    rate_limit_per_min: int = Field(default=30, ge=1)
+    backoff_seconds: int = Field(default=10, ge=0)
+    tick_sleep_seconds: float = Field(default=1.0, gt=0)
+    connect_relatedness_floor: float = Field(default=0.55, ge=0.0, le=1.0)
+    contradiction_floor: float = Field(default=0.4, ge=0.0, le=1.0)
+
+
+ScreenIdentifier = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+
+
+class ScreenControlSettings(BaseModel):
+    """SCREEN-06's sole default registry; values are provisional and vault scoped.
+
+    A fresh/ambiguous client starts paused. The other defaults bound retained
+    frames and client work; declaring them does not activate capture or change
+    SCREEN-02's current exact-dimension coalescer.
+    """
+
+    model_config = ConfigDict(strict=True, extra="forbid", allow_inf_nan=False)
+
+    screen_paused: bool = Field(default=True, description="Revoke active screen consent grants and pause capture permission.")
+    screen_excluded_apps: list[ScreenIdentifier] = Field(default_factory=list, description="Excluded application bundle IDs.")
+    screen_excluded_scopes: list[ScreenIdentifier] = Field(default_factory=list, description="Excluded scope names.")
+    screen_scope_app_mapping: dict[ScreenIdentifier, list[ScreenIdentifier]] = Field(default_factory=dict, description="Scope names mapped to application bundle IDs.")
+    screen_frame_retention_minutes: int = Field(default=5, ge=1, le=120, description="Maximum raw-frame reprocessing buffer in minutes.")
+    screen_capture_cadence_seconds: float = Field(default=10.0, gt=0, le=3600, description="Client capture interval in seconds.")
+    screen_client_buffer_max: int = Field(default=100, ge=1, le=10000, description="Maximum frames in the client's offline buffer.")
+    screen_coalesce_max_gap_seconds: float = Field(default=30.0, gt=0, le=3600, description="Provisional maximum gap for a coalescing consumer.")
+    screen_coalesce_similarity_threshold: float = Field(default=0.98, ge=0, le=1, description="Provisional similarity threshold; prefer over-segmentation.")
+
+
+SCREEN_CONTROL_KEYS = frozenset(ScreenControlSettings.model_fields)
+
+
 class QaSettings(AgentBase):
     search_k: int = Field(default=8, description="Documents retrieved before filtering.")
     context_docs: int = Field(default=5, description="Documents kept in the final answer context.")
@@ -500,6 +595,11 @@ class InstanceSettings(BaseModel):
         default="prod",
         description="Runtime environment; 'prod' is production-safe default, 'dev' enables development features.",
     )
+    llm_routing_profile: str = Field(
+        default="default",
+        min_length=1,
+        description="Clone-local Product model profile compiled from llmRoutingProfile in settings/local.md.",
+    )
     vault: VaultSettings = Field(
         default_factory=VaultSettings,
         description="Active vault identity. Hot-reloadable; the seam for future multi-vault support.",
@@ -513,6 +613,7 @@ class SettingsBundle(BaseModel):
     embedding_profiles: EmbeddingProfiles = Field(default_factory=EmbeddingProfiles)
     retrieval_tuning: RetrievalTuning = Field(default_factory=RetrievalTuning)
     tts: TTSSettings = Field(default_factory=TTSSettings)
+    watcher_and_tuning: WatcherAndTuningSettings = Field(default_factory=WatcherAndTuningSettings)
     agents: Dict[str, Any] = Field(default_factory=dict)
     yggdrasil_paths: Optional[YggdrasilPaths] = None
     instance: InstanceSettings = Field(default_factory=InstanceSettings)

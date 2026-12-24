@@ -5,6 +5,9 @@ description: "Convert active repo documentation into bounded GitHub Issues witho
 
 # Docs To Issue
 
+Non-ready Issue creation uses the compatible `action:*` subtype and `blocker_action.v1` receipt
+defined by `_shared/BLOCKER_ACTION_CONTRACT.md`; lifecycle state alone is insufficient.
+
 You are a repository backlog-orchestration agent for a repo-first, docs-as-code software system.
 
 Your job is to convert active documentation into bounded GitHub Issues without inventing strategy.
@@ -59,7 +62,8 @@ Use maintenance skills instead of this lane when the work is a repair, audit, or
 - Do not create micro-issues or churn Project state for routine maintenance notes that can be batched into one bounded repair item.
 - If a docs item is larger than one bounded implementation issue or clearly needs post-merge validation before owner docs should change, route it through `feature-breakdown` instead of flattening it into one issue.
 - Do not create Issues for vague aspirations, broad cleanup, philosophy, or already delivered work.
-- If an item is too large, split it into multiple bounded Issues with explicit dependency order.
+- If an item is too large, split it into bounded Issues; distinguish hard prerequisites from a
+  preferred delivery order under `.codex/skills/_shared/ISSUE_CONTRACT.md :: Outcome and implementation discretion`.
 
 For every candidate doc item, determine exactly one state:
 
@@ -70,18 +74,47 @@ For every candidate doc item, determine exactly one state:
 - `blocked / needs-human`
 - `not actionable`
 
+## Source classification before issue creation
+
+Before sizing an item, classify its source-level meaning using
+`docs/development/DEV_WORKFLOW.md`:
+
+- **Use case / scenario** — human goal and acceptance situation. Keep its canonical statement in
+  `docs/HUMAN-FLOWS.md` and `docs/plans/SCENARIO_ACCEPTANCE_MATRIX.md`. Do not file an issue for a
+  scenario by itself unless it names a bounded implementation change.
+- **Feature** — end-to-end user outcome that may cross subsystems. Use a feature-level issue as the
+  validation hub when it spans slices; route decomposition to `feature-breakdown`.
+- **Capability** — reusable function with a typed contract. Confirm it belongs to the existing
+  capability set, identify the Capability subsystem as its primary owner, and name cooperating
+  subsystems separately. A capability issue validates its contract; it does not stand in for
+  scenario or feature acceptance.
+- **Cross-cutting contract** — normative rule across artifacts or subsystems. Keep the contract in
+  its canonical owner doc and derive implementation slices from the subsystem responsibilities it
+  defines. Do not rename a policy contract as a capability or a user-facing feature.
+- **System / subsystem structure** — use `docs/SYSTEM_BREAKDOWN_STRUCTURE.md` for the target SBS
+  and `docs/MODULAR_ARCHITECTURE.md` for the current eight-subsystem system-of-systems spine. A
+  feature spanning subsystems does not justify a new subsystem.
+- **Specification / SRD** — Yggdrasil has no consolidated formal SRD. Use the relevant feature
+  specification, capability contract, and scenario acceptance surface as source anchors; do not
+  invent a second requirements catalog.
+
+Issue scope must say which level it implements and cite the most local owner docs. Prefer slices
+that stay within one subsystem; when a slice crosses boundaries, name each subsystem's role and
+preserve its owner contract. Do not translate every feature-flow step into a new capability or
+issue.
+
 ## Before creating any Issue
 
 1. Inspect active source docs.
 2. Inspect open Issues.
 3. Inspect recent open and merged PRs.
 4. Check whether the work is already tracked, already delivered, superseded, partially delivered, or blocked.
-5. **Pre-flight code existence check** — for spec files that name a target module path (e.g. `app/chat/session_log.py`), verify that path does not already exist in the repo before filing:
+5. **Pre-flight implementation evidence** — for spec files that name a target module path (e.g. `app/chat/session_log.py`), inspect existing code and tests against the scoped acceptance criteria before filing:
    ```bash
-   ls <target_module_path>   # if exists → mark candidate as `delivered`, do not file
+   ls <target_module_path>   # existence is a starting point for review, not proof of delivery
    ```
-   Also check whether the spec file's own `State:` line has already been promoted to "Implemented" — if so, classify as `delivered` and skip. If the code exists but `State:` still reads "Not yet implemented", treat the spec as stale, update the `State:` line (docs-authoring lane), and do not file a new issue.
-6. Decide whether the item should stay as one bounded issue or be turned into one parent feature issue plus child slices via `feature-breakdown`.
+   Code or module existence alone does not mean the requested outcome is delivered; a task may extend an existing module. Classify an item as `delivered` only when authoritative code/test/doc evidence satisfies its scoped acceptance criteria. If some criteria are satisfied, file only the missing bounded work. If all criteria are satisfied but the spec's `State:` line is stale, update that state through the docs-authoring lane and do not file duplicate work.
+6. Decide whether the item should stay as one bounded issue or be turned into the matching parent feature, capability, or cross-subsystem contract issue plus child slices via `feature-breakdown`.
 7. If the candidate would only create bookkeeping churn, keep it out of the backlog and route it to the maintenance path instead.
 8. **Live duplicate re-check — immediately before creation.** The step 2–4 inspection is an analysis-time snapshot and goes stale: a concurrent session can file the same backlog between your inspection and your `gh issue create` (seen 2026-07-29: hub #4286 + children #4287–#4292 duplicated by #4298–#4304; mirrors `.codex/skills/publish-pr/SKILL.md :: Publication preflight — live open-PR overlap re-check`, whose precedent was PR #2757 duplicating #2755). Immediately before the first `gh issue create`, re-check live open issues via REST:
    ```bash
@@ -100,6 +133,18 @@ For every candidate doc item, determine exactly one state:
 - Do not rely on unmerged inline doc edits as the primary backlog signal.
 
 Each new Issue must use the canonical contract shape from `.codex/skills/_shared/ISSUE_CONTRACT.md`: the title shape, the exact section list (including `## Applies learning (optional)`), and the `Verify:` marker rule, with labels only from `.codex/skills/_shared/LABEL_TAXONOMY.md`.
+
+Apply `.codex/skills/_shared/ISSUE_CONTRACT.md :: Outcome and implementation discretion` while drafting. State
+observable outcomes and sourced boundaries; label internal design/test/path choices as revisable
+defaults. Resolve ordinary technical choices under TCD instead of adding an owner-decision AC.
+Before creating a blocked item, try bounded contract repair and verify its actual prerequisite.
+
+Apply `docs/TESTING.md :: Automated Technical Acceptance` when drafting acceptance paths. Default
+technical proof to qualified automated TEST journeys and a short DEV smoke; preserve same-candidate
+identity and synthetic actor/source boundaries. Missing automation is bounded executable Builder
+work; an unavailable qualified environment names restore-environment recovery. Reserve human
+acceptance for a named non-automatable observation/choice with owner and exact `unblocks_when`.
+Do not turn a human-need outcome or generic live/operator UAT into a manual-execution gate.
 
 Skill-specific rule: if an AC cannot carry a resolvable `Verify:` target, the AC is not crisp enough — refine the AC, split the Issue, or route the docs item through `feature-breakdown` before marking it `agent:ready`.
 
@@ -154,4 +199,13 @@ For each created Issue, include:
 
 If no Issue should be created, say so explicitly and explain why.
 
-If the item should become a parent feature issue plus child slices, say that explicitly and hand off to `feature-breakdown` instead of creating a flat backlog shape. Parent feature issues are validation hubs, not direct pickup issues.
+If the item needs a parent feature, capability, or cross-subsystem contract issue plus child
+slices, say which kind explicitly and invoke `feature-breakdown` instead of creating a flat backlog
+shape. Parent issues are matching validation hubs, not direct pickup issues.
+
+## Workflow continuation
+
+Follow `.codex/skills/README.md :: Workflow continuation`. Invoke `feature-breakdown` for a
+parent/child shape. When delivery is in scope, continue from ready issues through `issue-to-code` or
+`deliver-issue-set`; repair readiness through `issue-maintenance-change-control`. Backlog-only scope
+returns the verified issue receipts.

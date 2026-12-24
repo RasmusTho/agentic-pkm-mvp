@@ -7,7 +7,7 @@ import sys
 import time
 import traceback
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -24,11 +24,14 @@ from app.builderops.model_inquiry_adapters import (
     ScriptedAdapter,
     load_adapter_descriptors,
     load_adapters,
+    load_operational_adapters,
+    load_operational_subscription_adapters,
     sanitized_adapter_failure,
 )
 from app.builderops.models import BuilderOpsValidationError
 from app.ops.host_secret_bootstrap import HOST_SECRET_RUNTIME_ENV_FILE
 from app.ops.host_secret_contract import load_host_secret_contract
+from app.components.settings.providers_loader import load_provider_census
 from llm_contract import (
     ADAPTER_FAILURE_CLASSES as KERNEL_ADAPTER_FAILURE_CLASSES,
     AdapterResult as KernelAdapterResult,
@@ -62,6 +65,153 @@ def _response() -> dict[str, object]:
         "reviewed_artifact_refs": [],
         "accepted_artifact_hash": None,
     }
+
+
+def test_single_target_intent_uses_neutral_perspectives() -> None:
+    assert COMMITTED_INTENT_CONFIG["acceptance_mode"] == "single_target"
+    assert COMMITTED_INTENT_CONFIG["perspectives"] == ["synthesis", "verification"]
+    assert "capability_tier" not in COMMITTED_INTENT_CONFIG
+    assert "target_intent" not in COMMITTED_INTENT_CONFIG
+    assert "roles" not in COMMITTED_INTENT_CONFIG
+
+    descriptors = load_adapter_descriptors(intent_env())
+
+    assert set(descriptors) == {"synthesis", "verification"}
+    assert {item["role_identity"] for item in descriptors.values()} == {
+        "synthesis",
+        "verification",
+    }
+    assert {item["target_fingerprint"] for item in descriptors.values()}.__len__() == 1
+    assert {item["provider"] for item in descriptors.values()}.__len__() == 1
+    assert {item["model"] for item in descriptors.values()}.__len__() == 1
+    assert all(item["acceptance_mode"] == "single_target" for item in descriptors.values())
+
+
+def test_subscription_adapter_uses_resolved_target_profile() -> None:
+    env = {
+        **intent_env(),
+        "BUILDEROPS_MODEL_INQUIRY_OPERATIONAL_SUBSCRIPTION": "1",
+        "HOME": "/tmp/model-inquiry-home",
+    }
+    descriptors = load_adapter_descriptors(env)
+    adapters = load_operational_subscription_adapters(env)
+    resolver = adapters_module.BuilderModelAccessResolver.from_declared_sources(env=env)
+    profile = resolver.model_inquiry_profile("dev")
+
+    assert set(adapters) == {"synthesis", "verification"}
+    for perspective, adapter in adapters.items():
+        descriptor = descriptors[perspective]
+        assert (adapter.provider, adapter.model) == (
+            descriptor["provider"],
+            descriptor["model"],
+        )
+        assert adapter.propagate_caller_liveness is True
+        argv = list(adapter.argv)
+        assert argv[argv.index("--model") + 1] == descriptor["model"]
+        assert argv[argv.index("--perspective") + 1] == perspective
+        assert "--role" not in argv
+        assert not any(value in {"fable", "gpt_codex"} for value in argv)
+        assert "--reasoning-effort" in argv
+        assert "xhigh" in argv
+        assert "--output-schema-ref" in argv
+        assert "builderops.model-turn-response.v1" in argv
+
+    # The bridge receives the resolver-selected execution policy; it must not
+    # silently replace a declared reasoning effort or response schema.
+    resolver.census.runtime_channels.model_inquiry["dev"] = profile.model_copy(
+        update={
+            "target_intent": profile.target_intent.model_copy(
+                update={"reasoning_effort": "high"}
+            )
+        }
+    )
+    configured = load_operational_adapters(env, resolver=resolver)
+    configured_argv = configured["synthesis"].argv
+    assert configured_argv[configured_argv.index("--reasoning-effort") + 1] == "high"
+    assert configured["synthesis"].reasoning_effort == "high"
+
+    resolver.census.runtime_channels.model_inquiry["dev"] = profile.model_copy(
+        update={
+            "target_intent": profile.target_intent.model_copy(
+                update={"output_schema_ref": "builderops.future-response.v1"}
+            )
+        }
+    )
+    with pytest.raises(adapters_module.ModelAccessResolutionError, match="response schema"):
+        load_operational_adapters(env, resolver=resolver)
+
+    # A declared but unregistered future transport cannot silently reuse the
+    # current subscription bridge or the API adapter.
+    resolver.census.runtime_channels.model_inquiry["dev"] = profile.model_copy(
+        update={"operational_transport": "future_transport"}
+    )
+    with pytest.raises(adapters_module.AdapterUnavailableError, match="no enabled adapter"):
+        load_operational_adapters(env, resolver=resolver)
+
+
+def test_codex_subscription_alias_preserves_no_fallback_contract(tmp_path: Path) -> None:
+    env = {
+        **intent_env(),
+        "BUILDEROPS_MODEL_INQUIRY_OPERATIONAL_SUBSCRIPTION": "1",
+        "HOME": str(tmp_path),
+    }
+    env.pop("CODEX_CLI_SAFE_PROFILE_PATH", None)
+    resolver = adapters_module.BuilderModelAccessResolver.from_declared_sources(env=env)
+    selected, config, resolution = adapters_module.resolve_inquiry_target(
+        env, resolver=resolver
+    )
+    target_intent = selected.model_inquiry_profile(config.channel).target_intent
+    adapters = load_operational_adapters(env, resolver=resolver)
+
+    assert selected.model_inquiry_profile(config.channel).operational_transport == (
+        "codex_subscription"
+    )
+    assert target_intent.fallback_requirement == "fallback_forbidden"
+    assert set(adapters) == {"synthesis", "verification"}
+    assert all(adapter.model == resolution.model for adapter in adapters.values())
+    for adapter in adapters.values():
+        with pytest.raises(AdapterExecutionError) as error:
+            adapter.execute({"system_prompt": "trusted", "question": "user"})
+        assert error.value.failure_class == "unsupported_profile"
+
+
+def test_operational_transport_rejects_incompatible_provider() -> None:
+    env = {
+        **intent_env(),
+        "BUILDEROPS_MODEL_INQUIRY_OPERATIONAL_SUBSCRIPTION": "1",
+        "HOME": "/tmp/model-inquiry-home",
+    }
+    selected, config, resolution = adapters_module.resolve_inquiry_target(env)
+    mismatched = resolution.model_copy(update={"provider": "anthropic"})
+
+    with patch.object(
+        adapters_module,
+        "resolve_inquiry_target",
+        return_value=(selected, config, mismatched),
+    ):
+        with pytest.raises(adapters_module.AdapterUnavailableError, match="incompatible"):
+            load_operational_adapters(env)
+
+
+def test_model_inquiry_has_no_hardcoded_target_selection() -> None:
+    scoped = [
+        Path("app/builderops/model_inquiry_adapters.py"),
+        Path("app/builderops/model_inquiry_contract.py"),
+        Path("app/builderops/model_inquiry_runner.py"),
+        Path("app/builderops/model_inquiry_promotion.py"),
+        Path("scripts/model_inquiry_subscription_adapter.py"),
+        Path("scripts/start_model_inquiry.py"),
+        COMMITTED_INTENT_PATH,
+    ]
+    joined = "\n".join(path.read_text(encoding="utf-8") for path in scoped)
+
+    assert "claude-fable-5" not in joined
+    assert "gpt-5.6-sol" not in joined
+    bridge = Path("scripts/model_inquiry_subscription_adapter.py").read_text(
+        encoding="utf-8"
+    )
+    assert 'if role == "fable"' not in bridge
+    assert 'if role == "gpt_codex"' not in bridge
 
 
 def test_local_command_adapter_is_bounded_and_secret_safe(tmp_path: Path) -> None:
@@ -140,7 +290,7 @@ def test_local_command_adapter_is_bounded_and_secret_safe(tmp_path: Path) -> Non
         model="configured-model",
         endpoint="https://api.anthropic.com/v1/messages",
         api_key="credential-sentinel",
-        intent=ModelAccessIntent(**COMMITTED_INTENT_CONFIG["roles"]["fable"]),
+        intent=ModelAccessIntent(**load_provider_census().runtime_channels.model_inquiry["dev"].target_intent.model_dump()),
     )
     assert "credential-sentinel" not in json.dumps(
         adapters_module.sanitized_adapter_identity(http_adapter)
@@ -382,7 +532,7 @@ def test_local_command_adapter_maps_subscription_timeout_exit_to_timeout() -> No
     assert raised.value.exit_code == 124
 
 
-def test_provider_enabled_roles_require_distinct_non_mock_attestation(
+def test_single_target_requires_non_mock_attestation(
     tmp_path: Path,
 ) -> None:
     mock_resolver = resolver_for_targets(
@@ -393,25 +543,9 @@ def test_provider_enabled_roles_require_distinct_non_mock_attestation(
     assert [item["available"] for item in mocked.values()] == [False, False]
     assert all("mock" in item["reason"] for item in mocked.values())
 
-    collided_resolver = resolver_for_targets(
-        tmp_path / "collided",
-        {
-            "fable": ("anthropic", "claude-fable-5"),
-            "gpt_codex": ("anthropic", "claude-fable-5"),
-        },
-    )
-    collided = load_adapter_descriptors(intent_env(), resolver=collided_resolver)
-    assert [item["available"] for item in collided.values()] == [False, False]
-    assert all("distinct_effective_target" in item["reason"] for item in collided.values())
-    with pytest.raises(BuilderOpsValidationError, match="distinct_effective_target"):
-        load_adapters(intent_env(), resolver=collided_resolver)
-
     resolved = load_adapter_descriptors(intent_env())
-    assert resolved["fable"]["adapter_id"] != resolved["gpt_codex"]["adapter_id"]
-    assert (
-        resolved["fable"]["target_fingerprint"]
-        != resolved["gpt_codex"]["target_fingerprint"]
-    )
+    assert {item["adapter_id"] for item in resolved.values()}.__len__() == 1
+    assert {item["target_fingerprint"] for item in resolved.values()}.__len__() == 1
 
 
 def test_role_credentials_resolve_through_the_host_secret_contract(
@@ -419,25 +553,23 @@ def test_role_credentials_resolve_through_the_host_secret_contract(
 ) -> None:
     contract = load_host_secret_contract(CONTRACT_PATH)
     descriptors = load_adapter_descriptors(intent_env())
-    for role in ("fable", "gpt_codex"):
-        assert contract.required_secrets_for_role(
-            consumer="builderops-model-inquiry", role=role
-        ) == (descriptors[role]["credential_identity_ref"],)
+    assert contract.required_secrets_for_role(
+        consumer="builderops-model-inquiry", role="model_inquiry"
+    ) == (descriptors["synthesis"]["credential_identity_ref"],)
 
     secret_file = runtime_secret_file(tmp_path)
     adapters = load_adapters(
         {**intent_env(), HOST_SECRET_RUNTIME_ENV_FILE: str(secret_file)}
     )
-    assert set(adapters) == {"fable", "gpt_codex"}
-    for role, binding in (("fable", "ANTHROPIC_API_KEY"), ("gpt_codex", "OPENAI_API_KEY")):
-        adapter = adapters[role]
+    assert set(adapters) == {"synthesis", "verification"}
+    for adapter in adapters.values():
         assert isinstance(adapter, HttpModelAdapter)
-        assert adapter.api_key == DECLARED_TEST_CREDENTIALS[binding]
+        assert adapter.api_key == DECLARED_TEST_CREDENTIALS["OPENAI_API_KEY"]
 
     # The same values in ambient process environment are not a credential source.
     with pytest.raises(CredentialUnavailableError) as ambient:
         load_adapters({**intent_env(), **DECLARED_TEST_CREDENTIALS})
-    assert ambient.value.credential_identity_ref == "anthropic.api-key"
+    assert ambient.value.credential_identity_ref == "openai.api-key"
     assert ambient.value.failure_class == "credential_unavailable"
 
     # A malformed declared value fails closed rather than reaching a provider.
@@ -447,13 +579,13 @@ def test_role_credentials_resolve_through_the_host_secret_contract(
     )
     with pytest.raises(CredentialUnavailableError) as invalid:
         load_adapters({**intent_env(), HOST_SECRET_RUNTIME_ENV_FILE: str(malformed)})
-    assert invalid.value.credential_identity_ref == "anthropic.api-key"
+    assert invalid.value.credential_identity_ref == "openai.api-key"
 
     # Caller configuration may not name a credential, its environment binding,
     # a provider, a model, or a transport target.
     for forbidden in ("api_key_env", "provider", "model", "endpoint", "argv"):
         payload = intent_config()
-        payload["roles"]["fable"][forbidden] = "declared-elsewhere"
+        payload[forbidden] = "declared-elsewhere"
         with pytest.raises(BuilderOpsValidationError):
             load_adapter_descriptors(
                 {INQUIRY_INTENT_CONFIG_ENV: json.dumps(payload)}
@@ -491,13 +623,11 @@ def test_provider_payloads_preserve_declared_xhigh_effort(
     adapters = load_adapters(provisioned_env(tmp_path))
     request = {"system_prompt": "bounded", "phase": "draft"}
 
-    adapters["fable"].execute(request)
-    adapters["gpt_codex"].execute(request)
+    adapters["synthesis"].execute(request)
+    adapters["verification"].execute(request)
 
-    anthropic = next(body for body in posted if "output_config" in body)
-    openai = next(body for body in posted if "reasoning_effort" in body)
-    assert anthropic["output_config"] == {"effort": "xhigh"}
-    assert openai["reasoning_effort"] == "xhigh"
+    assert len(posted) == 2
+    assert all(body["reasoning_effort"] == "xhigh" for body in posted)
 
 
 @pytest.mark.parametrize(
@@ -515,14 +645,10 @@ def test_unsupported_model_inquiry_intent_is_refused_before_adapter_creation(
     reason: str,
 ) -> None:
     payload = intent_config()
-    payload["roles"]["fable"][field] = value
+    payload[field] = value
 
-    descriptors = load_adapter_descriptors(
-        {INQUIRY_INTENT_CONFIG_ENV: json.dumps(payload)}
-    )
-
-    assert not descriptors["fable"]["available"]
-    assert reason in descriptors["fable"]["reason"]
+    with pytest.raises(BuilderOpsValidationError, match="intent fields"):
+        load_adapter_descriptors({INQUIRY_INTENT_CONFIG_ENV: json.dumps(payload)})
 
 
 def test_production_resolver_ignores_ambient_census_override(
@@ -536,8 +662,7 @@ def test_production_resolver_ignores_ambient_census_override(
     monkeypatch.setenv("PROVIDER_CENSUS_PATH", str(ambient))
 
     production = load_adapter_descriptors(intent_env())
-    assert production["fable"]["provider"] == "anthropic"
-    assert production["gpt_codex"]["provider"] == "openai"
+    assert {item["provider"] for item in production.values()} == {"openai"}
 
     # Tests retain an explicit dependency-injection seam; ambient state is
     # never that seam.
@@ -571,32 +696,41 @@ def test_committed_inquiry_intent_config_is_provider_free_and_value_free() -> No
         "command",
     ):
         assert forbidden not in lowered, forbidden
-    assert set(COMMITTED_INTENT_CONFIG["roles"]) == {"fable", "gpt_codex"}
-    for intent in COMMITTED_INTENT_CONFIG["roles"].values():
-        assert set(intent) == {
-            "capability_tier",
-            "reasoning_effort",
-            "determinism_required",
-            "output_schema_ref",
-            "independence",
-            "fallback_requirement",
-            "side_effect_class",
-        }
-        assert intent["independence"] == "distinct_effective_target"
-        assert intent["fallback_requirement"] == "fallback_forbidden"
+    intent = load_provider_census().runtime_channels.model_inquiry["dev"].target_intent.model_dump()
+    assert set(intent) == {
+        "capability_tier", "reasoning_effort", "determinism_required",
+        "output_schema_ref", "independence", "fallback_requirement", "side_effect_class",
+    }
+    assert intent["independence"] == "none"
+    assert intent["fallback_requirement"] == "fallback_forbidden"
 
     # It validates through the production resolver path and yields the declared
     # census targets, which the committed document itself never names.
     descriptors = load_adapter_descriptors(intent_env())
-    assert [descriptors[role]["available"] for role in ("fable", "gpt_codex")] == [
-        True,
-        True,
-    ]
-    assert descriptors["fable"]["provider"] != descriptors["gpt_codex"]["provider"]
+    assert [descriptors[role]["available"] for role in ("synthesis", "verification")] == [True, True]
+    assert {descriptor["provider"] for descriptor in descriptors.values()} == {"openai"}
     assert all(
         descriptor["credential_identity_ref"].endswith(".api-key")
         for descriptor in descriptors.values()
     )
+
+
+
+def test_owner_docs_keep_capability_contract_separate_from_current_codex_profile() -> None:
+    """Parent acceptance must not turn today's profile into workflow authority."""
+    readme = Path("docs/BUILDEROPS_MODEL_INQUIRY/README.md").read_text(encoding="utf-8")
+    adapters = Path(
+        "docs/BUILDEROPS_MODEL_INQUIRY/MODEL_TURN_ADAPTERS.md"
+    ).read_text(encoding="utf-8")
+
+    for document in (readme, adapters):
+        normalized = " ".join(document.lower().split())
+        assert "provider-neutral" in normalized
+        assert "current codex-only operational profile" in normalized or "current operational" in normalized
+        assert "future provider/model changes require" in normalized
+        assert "explicitly registered compatible transport" in normalized
+        assert "compatibility/provenance only" in normalized
+        assert "permanently configured as a sol single-target" not in normalized
 
 
 def test_expired_interactive_session_is_not_a_generic_command_failure() -> None:
@@ -649,7 +783,7 @@ def test_production_http_adapters_use_extended_xhigh_deadline(
 ) -> None:
     adapters = load_adapters(provisioned_env(tmp_path / "secrets"))
 
-    assert set(adapters) == {"fable", "gpt_codex"}
+    assert set(adapters) == {"synthesis", "verification"}
     assert all(isinstance(adapter, HttpModelAdapter) for adapter in adapters.values())
     assert {
         adapter.timeout_seconds

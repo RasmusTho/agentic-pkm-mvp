@@ -1,9 +1,24 @@
 ---
 name: issue-maintenance-change-control
-description: "Keep GitHub Issues, PRs, labels, and optional Project projection truthful when backlog state drifts from repo reality, including high-risk change-control moves across Core Runtime <-> Agentic Lab."
+description: "Keep GitHub Issues, PRs, labels, and optional Project projection truthful when backlog state drifts from repo reality, including high-risk change-control moves between Core Runtime and Agentic Lab."
 ---
 
 # Issue Maintenance: Change Control
+
+## Explicit execution selection intent
+
+This skill declares `execution_selection_intent: general_delivery` as its provider-neutral default.
+The carrier may be Codex or Claude; the shared resolver binds the intent to the configured target.
+Stronger capability is an explicit TCD escalation, never a provider/model branch embedded in this
+skill.
+
+When setting or repairing `agent:blocked` / `agent:needs-human`, apply exactly one compatible
+`action:*` label and a `blocker_action.v1` receipt per `_shared/BLOCKER_ACTION_CONTRACT.md`; remove
+action labels on ready or terminal transitions.
+
+For an otherwise valid open blocker whose receipt alone is absent, invalid, or action-mismatched,
+use the bounded receipt-only recovery from that contract: re-read live Issue context, append and
+verify one successor receipt without changing labels, and fail closed on lifecycle/action drift.
 
 You are an Issue maintenance and lifecycle-correction agent for a repo-first, docs-as-code software system.
 
@@ -28,6 +43,7 @@ conditional path (`Issue maintenance -> Agent`), not the hot path.
 ## Use this skill when
 
 - an Issue is stale, malformed, or too large
+- an agent-authored implementation restriction, dependency, or proof pointer obstructs the same authorized outcome
 - `Source Anchors` are wrong, missing, or too broad
 - docs changed and the Issue no longer matches them
 - the work is partially delivered already
@@ -68,6 +84,15 @@ conditional path (`Issue maintenance -> Agent`), not the hot path.
 - Preserve traceability through `Source Anchors`.
 - Prefer batched maintenance actions for repeated drift patterns; reserve single-item churn for cases where the items genuinely differ.
 - Delivered, repo-verifiable parent scope should not stay open only for future adoption or retro observation.
+- Repair generic live/operator acceptance holds under `docs/TESTING.md :: Automated Technical Acceptance`.
+  Qualified TEST journeys own technical proof. Missing automation is a bounded Builder slice and
+  missing environment is concrete `action:restore-environment`; retain foreign claims, infrastructure
+  ownership and effect gates. A human acceptance exception must name the observable choice,
+  why it cannot be automated, owner and exact `unblocks_when`, rather than a manual test instruction.
+  Put the exception facts in the self-sufficient Issue body. Re-read the latest blocker receipt
+  before label/body repair; carry a genuine legacy comment-only exception into the body instead of
+  treating absent body facts as disproving the human hold. The readiness report grants no effect
+  or lifecycle authority.
 - Before adding or preserving `agent:ready`, run strict
   executable-contract validation on the exact Issue body:
   ```bash
@@ -84,7 +109,7 @@ conditional path (`Issue maintenance -> Agent`), not the hot path.
 
 - Open implementation Issues should normally carry exactly one truthful agent-state label.
 - Active implementation work should not remain `Ready`.
-- Closed Issues must not retain `agent:ready`, `agent:blocked`, or `agent:needs-human`.
+- Closed Issues must not retain any `agent:*` label, including `agent:in-progress`.
 - If repo reality satisfies the Issue, its Issue/PR state and labels must reflect that.
 - When Project repair is explicitly included, reconcile its projection after authoritative
   Issue/PR correction; missing Project cards are not lifecycle failures outside that scope.
@@ -92,6 +117,14 @@ conditional path (`Issue maintenance -> Agent`), not the hot path.
 ### Lifecycle truth matrix
 
 The canonical optional projection matrix lives at `.codex/skills/_shared/LIFECYCLE_TRUTH_MATRIX.md`. This skill owns Project reconciliation when a maintenance run explicitly includes that projection.
+
+For open Issue cards, retain an existing explicit `Review` projection. Otherwise apply the
+canonical precedence: the `state:known-defect` registry → `Backlog`; durable epic/parent evidence
+(`type:epic`, `type:feature`, or a non-empty GitHub sub-issue set) → `Epic / Parent`;
+`agent:needs-human` → `Needs Human`; `agent:blocked` → `Blocked`; valid `agent:ready` → `Ready`;
+`agent:in-progress` → `In Progress`. An otherwise unmapped open Issue retains its current Project
+status; new-Issue automation initially uses `Backlog`. Do not infer parenthood from title prose or
+infer a PR relationship to preserve Review.
 
 ### Drift patterns that must be flagged explicitly
 
@@ -140,12 +173,47 @@ If any of the above is missing or unclear, first try to resolve it from the SoT 
 - when Project repair is explicitly in scope, add missing cards and reconcile Status through
   `.codex/skills/_shared/PROJECT_STATUS_OPERATIONS.md`
 
+## Repair technical constraints and resume
+
+Apply `.codex/skills/_shared/ISSUE_CONTRACT.md :: Outcome and implementation discretion` before reporting a
+contract defect, technical choice, or dependency as a blocker. This is bounded maintenance within
+the current task mandate, not permission to override an accepted requirement.
+
+1. Read the live Issue, governing source passages, relevant decision history, and active owner/claim.
+   Identify the required outcome and the source/purpose of the disputed restriction. Resolve accessible
+   facts first; a planner's label or unsupported "owner must decide" sentence does not establish a gate.
+2. Choose a proportionate engineering resolution under TCD. Reuse existing coverage, adjust internal
+   paths/helpers, repair missing or stale proof pointers, or remove a disproven dependency when this
+   preserves the outcome, evidence strength, explicit exclusions, and authority/risk boundaries. Make
+   the technical choice as the delegated agent; do not ask the owner to repeat it. If no safe choice
+   is yet supported, investigate or escalate capability within the existing stop-loss budget.
+3. Record the old restriction, its source, evidence for the change, chosen replacement, and preserved
+   outcome/proof in the existing Issue/PR maintenance receipt. Keep this short; add no new schema,
+   approval round, tracking Issue, or decision registry for routine plan repair. Amend source specs
+   through their owning workflow when they carry the restriction; Issue wording cannot overrule them.
+4. Re-read immediately before writing, preserve unrelated edits, and stop a conflicting rewrite if
+   the live body or ownership changed. Respect foreign claims: coordinate through the current owner
+   or return a concrete amendment to that owner instead of taking over the work. Submit a file-backed
+   body update and verify it under `## Authoritative Issue body edits and verification`. Only add
+   `agent:ready` for unclaimed executable work after strict validation; retain a valid active claim
+   during its owner's repair and resume without re-claiming or ready-label churn.
+5. Resume the suspended implementation or issue-set step now. If a real prerequisite remains absent,
+   use the existing blocker/action receipt with its concrete next recovery action. Apply the canonical
+   escalation classifier only to the residual gap; human involvement requires an actual reserved
+   decision or missing authority, not an inconvenient plan or exhausted technical attempt count.
+
 ## Authoritative Issue body edits and verification
 
 Use a Markdown body file for every canonical Issue-body rewrite. Do not construct an edit by
 JSON-string replacement, shell-escaped `\\n` substitution, or an inline API payload: those paths
 can persist the two literal characters `\\` and `n`, leaving required headings such as `## SBS
 Impact` unparseable.
+
+When the Issue belongs to a constituent repository and this checkout contains the shared validator,
+pass that repository's local root with `--repo-root "$TARGET_REPO_ROOT"` during strict validation
+and `--readiness-repo-root "$TARGET_REPO_ROOT"` to `scripts/issue_pickup_claim.sh`. The pickup
+refresh applies that root only to the exact `--repo` target; keep GitHub repository identity and
+validator source imports rooted in their existing checkout.
 
 1. Read the live body into a file, edit the file as Markdown, and submit that file:
    ```bash
@@ -194,7 +262,7 @@ If an Issue is closed (already delivered):
 
 1. **Remove all agent labels:**
    ```bash
-   gh issue edit #<N> --repo "$REPO" --remove-label agent:ready --remove-label agent:blocked --remove-label agent:needs-human
+   gh issue edit #<N> --repo "$REPO" --remove-label agent:ready --remove-label agent:blocked --remove-label agent:needs-human --remove-label agent:in-progress
    ```
 
 2. **Verify authoritative state:**
@@ -221,7 +289,7 @@ If an open issue is no longer the truthful backlog item because an equivalent sl
 3. **Re-check terminal truth and strip lingering agent labels if needed:**
    ```bash
    gh issue view #<N> --repo "$REPO" --json state,labels
-   gh issue edit #<N> --repo "$REPO" --remove-label agent:ready --remove-label agent:blocked --remove-label agent:needs-human
+   gh issue edit #<N> --repo "$REPO" --remove-label agent:ready --remove-label agent:blocked --remove-label agent:needs-human --remove-label agent:in-progress
    gh issue view #<N> --repo "$REPO" --json state,labels
    ```
 
@@ -229,16 +297,20 @@ If an open issue is no longer the truthful backlog item because an equivalent sl
 
 ### Action: Malformed or Stale Open Issue
 
-If an open implementation Issue is malformed, stale, or no longer safely executable:
+If an open implementation Issue is malformed, stale, or no longer safely executable, technical incompleteness alone does not establish a human decision:
 
-1. **Add needs-human label:**
-   ```bash
-   gh issue edit #<N> --repo "$REPO" --add-label agent:needs-human --remove-label agent:ready --remove-label agent:blocked
-   ```
-
-2. **Post comment with the required action.**
-
-3. **Optional Project repair:** when explicitly in scope, apply and verify the `Backlog` projection.
+1. Re-read the live contract, delivery evidence, and current lifecycle owner. Apply
+   `docs/development/AUTONOMOUS_REVIEW_REPAIR_GATE_CONTRACTS.md :: Escalation Classifier` before
+   choosing an agent state. Recover accessible evidence and repair the bounded contract through
+   this skill; retain an active owner's valid claim while that authorized repair continues.
+2. Keep the Issue non-ready until strict post-write validation passes. If a technical blocker
+   remains, use `agent:blocked` with the compatible `action:*` and `blocker_action.v1` receipt.
+   Use `owner-decision-brief` and `agent:needs-human` only for an independent authority category
+   established by the classifier, not merely because a field, source, or delivery link is missing.
+   Do not remove or transfer a foreign active claim as part of metadata repair.
+3. Execute only the classified label corrections, post the exact next action, and verify readback
+   under `_shared/BLOCKER_ACTION_CONTRACT.md`. Project repair remains optional and follows the
+   verified lifecycle; never project `Needs Human` solely from malformed or stale metadata.
 
 ### Maintenance path versus hot path
 
@@ -252,7 +324,8 @@ If delivered work is still open and traceability is unclear, first try to resolv
 
 1. **Set `agent:needs-human`** rather than false `agent:ready` — but only when resolution genuinely requires human input, not on ambiguity alone (see `AGENTS.md` Agency default)
 2. **Execute label and status corrections** per "Malformed or Stale Open Issue" above
-3. **Leave a comment** explaining the specific blocking question
+3. **Leave a comment** explaining the specific blocking question. A missing delivery link that can
+   be recovered is technical evidence work; it does not by itself satisfy this human-input condition.
 
 ### Parent Feature Issues
 
@@ -260,17 +333,21 @@ Parent feature issues are validation hubs, not direct pickup issues. Unless expl
 
 1. **Keep them non-active:**
    ```bash
-   gh issue edit #<PARENT> --repo "$REPO" --add-label agent:blocked --remove-label agent:ready --remove-label agent:needs-human
+   gh issue edit #<PARENT> --repo "$REPO" --add-label agent:blocked --remove-label agent:ready --remove-label agent:needs-human --remove-label agent:in-progress
    ```
 
 2. **Use them to track child slice delivery** in comments and body updates, including validation receipts posted by each delivered child
-3. **When the parent is fully repo-verifiable and only future observation remains, close it and move that observation to a BuilderOps `LearningSignal`, `PromotionIntent`, discard/supersession receipt, or a follow-up GitHub Issue when it is executable work**
+3. **Optional Project repair:** when explicitly in scope, project durable parent evidence to
+   `Epic / Parent`; do not overwrite an existing explicit `Review` card.
+4. **Close only after every scoped AC is satisfied** under `docs/development/PARENT_ISSUE_CLOSURE.md`,
+   including qualified deployed acceptance and owner-doc writeback. Then move future observation
+   to an existing BuilderOps surface or executable follow-up; never hide unmet criteria as adoption.
 
 ### Child Slice Issues
 
 Child slice issues may become `agent:ready` only when their executable contract is concrete and available:
 
-1. **If contract lives in an open spec PR:** keep the child issue non-active (`agent:blocked` or `agent:needs-human`) until the spec merges or the issue is rewritten with required local contract sections
+1. **If contract lives in an open spec PR:** keep the child issue non-active (`agent:blocked`) until the spec merges or the issue is rewritten with required local contract sections. A separate unresolved authority conflict still routes through the Escalation Classifier; the unmerged spec alone is not a human decision.
 
 2. **If contract is concrete and merged:** can label as `agent:ready` only after strict readiness
    validation exits 0; optional Project repair may mirror it as `Ready` afterward
@@ -281,10 +358,10 @@ Child slice issues may become `agent:ready` only when their executable contract 
 | Condition | Action | Issue Labels | Issue Status | Notes |
 |-----------|--------|-------------|-------------|-------|
 | Issue closed | Execute Close Delivered | -agent:* | Done | Remove all agent labels |
-| Malformed/stale open | Execute Malformed/Stale | +agent:needs-human | Backlog | Non-active state |
-| Delivered but open | Execute Delivered Open | +agent:needs-human | Backlog | Comment explaining next step |
-| Parent feature | Keep non-active | +agent:blocked | Backlog | Validation hub, waiting on child chain |
-| Child with spec in PR | Keep non-active | +agent:blocked | Backlog | Wait for spec merge |
+| Malformed/stale open | Repair evidence/contract; classify remaining blocker | Technical: agent:blocked; human only after classifier | From verified lifecycle | Preserve current owner and explicit Review; no ready label before strict validation |
+| Delivered but open | Verify delivery and close, or recover missing proof | Terminal: -agent:*; human only after classifier | From verified lifecycle | Missing proof alone is technical; preserve parent and Review rules |
+| Parent feature | Keep non-active | +agent:blocked | Epic / Parent | Validation hub, waiting on child chain |
+| Child with spec in PR | Keep non-active | +agent:blocked | Blocked | Retain explicit Review; wait for spec merge |
 | Child with concrete contract | Can label ready | +agent:ready | Optional projection: Ready | Only when merged, clear, and strict readiness validation passes |
 
 ## When splitting
@@ -401,11 +478,11 @@ Use this when the user asks for a maintenance run across everything not done.
    - **Execute label corrections** from established issue/PR truth before any Project reconciliation:
      ```bash
      # Example: set to ready if criteria are concrete
-     gh issue edit #<N> --repo "$REPO" --add-label agent:ready --remove-label agent:blocked --remove-label agent:needs-human
-     # OR: set to needs-human if ambiguous or boundary move
-     gh issue edit #<N> --repo "$REPO" --add-label agent:needs-human --remove-label agent:ready --remove-label agent:blocked
+     gh issue edit #<N> --repo "$REPO" --add-label agent:ready --remove-label agent:blocked --remove-label agent:needs-human --remove-label agent:in-progress
+     # OR: set to needs-human only for a classifier-established independent authority category
+     gh issue edit #<N> --repo "$REPO" --add-label agent:needs-human --remove-label agent:ready --remove-label agent:blocked --remove-label agent:in-progress
      # OR: set to blocked if external dependency exists
-     gh issue edit #<N> --repo "$REPO" --add-label agent:blocked --remove-label agent:ready --remove-label agent:needs-human
+     gh issue edit #<N> --repo "$REPO" --add-label agent:blocked --remove-label agent:ready --remove-label agent:needs-human --remove-label agent:in-progress
      ```
      - Add `agent:ready` only if Scope/Constraints/Acceptance Criteria are concrete and no ambiguity remains.
      - Do not add or preserve `agent:ready` when any AC lacks a resolvable `Verify:` marker.
@@ -417,7 +494,9 @@ Use this when the user asks for a maintenance run across everything not done.
    - **Optionally execute Project state reconciliation** only when projection repair is in scope and after labels are corrected and
      strict validation has passed for any `Ready` target: run the Set Project Status mutation from
      `.codex/skills/_shared/PROJECT_STATUS_OPERATIONS.md` — validated `agent:ready` → `Ready`
-     option ID; `agent:blocked` or `agent:needs-human` → `Backlog` option ID.
+     option ID; open `state:known-defect` registry → `Backlog`; parent evidence → `Epic / Parent`;
+     `agent:needs-human` → `Needs Human`; and `agent:blocked` → `Blocked`, after preserving an
+     existing explicit open-Issue `Review`.
      - If the issue is missing from the Project or missing `Status`, add/reconcile it during the same run
 5. **Execute Deduplication:**
    - If duplicate issues have the same scope/contract:
@@ -427,7 +506,7 @@ Use this when the user asks for a maintenance run across everything not done.
      ```
    - Remove all agent labels from closed duplicate:
      ```bash
-     gh issue edit #<DUPLICATE> --repo "$REPO" --remove-label agent:ready --remove-label agent:blocked --remove-label agent:needs-human
+     gh issue edit #<DUPLICATE> --repo "$REPO" --remove-label agent:ready --remove-label agent:blocked --remove-label agent:needs-human --remove-label agent:in-progress
      ```
 
 6. **When Project repair is in scope, reconcile terminal work stuck in non-terminal status**:
@@ -474,3 +553,12 @@ Use this when the user asks for a maintenance run across everything not done.
 
 11. Output a receipt listing edited issues, label changes, Issue/PR state changes, verification
     reads, and optional Project before/after counts only when step 2 ran.
+
+## Workflow continuation
+
+Apply `.codex/skills/README.md :: Workflow continuation`.
+
+After validating and reading back the correction, resume the calling workflow at its blocked step.
+Invoke `issue-to-code` or `deliver-issue-set` only when delivery belongs to the authorized task;
+backlog maintenance alone does not authorize implementation. Publish any authorized repo governance
+correction through `publish-pr` and follow closure, rather than merely recommending that transition.

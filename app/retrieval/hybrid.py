@@ -5,7 +5,9 @@ import math
 import os
 import time
 from dataclasses import dataclass
-from typing import Any, Iterable, Iterator, List, Optional
+from functools import wraps
+from threading import RLock
+from typing import Any, Callable, Iterable, Iterator, List, Optional, ParamSpec, TypeVar
 
 import numpy as np
 from rank_bm25 import BM25Okapi
@@ -14,12 +16,30 @@ try:
 except ImportError:
     process = None
 
-from app.components.embeddings import get_embedding_identity
+from app.components.embeddings import EmbeddingIdentity, get_embedding_identity
 from app.components.retrieval import embed_docs, embed_query
+from app.retrieval.evidence_reader import EvidenceReader
 from app.retrieval.hook_adapter import maybe_rerank
 from app.retrieval.tuning import get_retrieval_tuning
+from app.settings.models import RetrievalTuning
 
 _logger = logging.getLogger(__name__)
+_BOUND_SOURCE_READER_MARKER = "_retrieval_bound_source_admitted"
+
+_CACHE_REBUILD_LOCK = RLock()
+_P = ParamSpec("_P")
+_R = TypeVar("_R")
+
+
+def _serialize_cache_access(function: Callable[_P, _R]) -> Callable[_P, _R]:
+    """Keep a rebuild's document snapshot and generation visible as one cache state."""
+
+    @wraps(function)
+    def wrapped(*args: _P.args, **kwargs: _P.kwargs) -> _R:
+        with _CACHE_REBUILD_LOCK:
+            return function(*args, **kwargs)
+
+    return wrapped
 
 # Conservative -> permissive ordering of evidence roles (semantic-dimensions.md). Mirrors
 # mimer_runtime/retrieval.py::_EVIDENCE_ORDER — the reference for the invariant SHAPE. The
@@ -97,6 +117,9 @@ class ScopedRetrieval:
     denials: tuple[ScopeDenial, ...] = ()
     scope_policy_prefiltered: bool = True
     active_scope: str | None = None
+    indexed_documents_total: int = 0
+    indexed_documents_for_context: int = 0
+    rejected_unbound_hits: int = 0
 
 
 def _normalize_embedding(raw: Any) -> list[float] | None:
@@ -299,6 +322,20 @@ def _generation_check_min_interval() -> float:
     return _DEFAULT_GENERATION_MIN_CHECK_INTERVAL_S
 
 
+def _durable_rebuild_generation(index: Any) -> str:
+    """Return the opaque token for the exact row scope used by cache rebuilds.
+
+    Multi-binding stores may provide a token for the all-binding row set used
+    by ``rebuild_from_durable_index``. Stores without that optional capability
+    retain the single-store ``generation()`` contract.
+    """
+    generation_for_bindings = getattr(index, "generation_for_bindings", None)
+    if callable(generation_for_bindings):
+        return generation_for_bindings(None)
+    return index.generation()
+
+
+@_serialize_cache_access
 def _revalidate_cache_generation() -> None:
     """Serving-path freshness check (G1res-1, #2981).
 
@@ -319,12 +356,16 @@ def _revalidate_cache_generation() -> None:
         and (now - _LAST_GENERATION_CHECK_MONOTONIC) < _generation_check_min_interval()
     ):
         return
-    _LAST_GENERATION_CHECK_MONOTONIC = now
-
     from app.stores import get_vector_index
 
-    if get_vector_index().generation() != _REBUILD_GENERATION:
+    # Read the same all-binding token as the rebuild. Leave the check due if
+    # generation lookup fails: unavailable state must remain a visible error,
+    # not briefly permit serving a stale cache as though it were empty.
+    generation = _durable_rebuild_generation(get_vector_index())
+    if generation != _REBUILD_GENERATION:
         rebuild_from_durable_index(force=True)
+        return
+    _LAST_GENERATION_CHECK_MONOTONIC = now
 
 
 def _row_text(payload: dict[str, Any]) -> str | None:
@@ -332,6 +373,7 @@ def _row_text(payload: dict[str, Any]) -> str | None:
     return str(text) if text else None
 
 
+@_serialize_cache_access
 def rebuild_from_durable_index(*, force: bool = False) -> int:
     """Load every row from the durable ``store_vector_index`` into the in-process cache.
 
@@ -371,14 +413,20 @@ def rebuild_from_durable_index(*, force: bool = False) -> int:
     index = get_vector_index()
     # Capture the generation BEFORE reading rows: a write racing the rebuild
     # then triggers the next generation check instead of being missed.
-    generation = index.generation()
+    all_rows_for_bindings = getattr(index, "all_rows_for_bindings", None)
+    generation = _durable_rebuild_generation(index)
     active_identity = get_embedding_identity()
 
     docs: list[dict] = []
     missing_embeddings = 0
     mixed_identity_count = 0
     mixed_identity_tuples: set[tuple[Any, Any, Any, Any]] = set()
-    for row in index.all_rows():
+    rows = (
+        all_rows_for_bindings(None)
+        if callable(all_rows_for_bindings)
+        else index.all_rows()
+    )
+    for row in rows:
         row_identity = (
             row.get("provider"),
             row.get("model"),
@@ -394,7 +442,13 @@ def rebuild_from_durable_index(*, force: bool = False) -> int:
         if any(value is not None for value in row_identity) and row_identity != active_identity_tuple:
             mixed_identity_count += 1
             mixed_identity_tuples.add(row_identity)
-        payload = row.get("payload") or {}
+        payload = dict(row.get("payload") or {})
+        # The durable column is the binding authority. A payload copy cannot
+        # manufacture provenance for a legacy row or override a moved row.
+        if "vault_binding_id" in row:
+            payload.pop("vault_binding_id", None)
+            if row.get("vault_binding_id"):
+                payload["vault_binding_id"] = row["vault_binding_id"]
         text = _row_text(payload)
         if not text:
             continue
@@ -444,9 +498,10 @@ def reset_durable_rebuild_state() -> None:
     discarding the durable index.
     """
     global _REBUILT_FROM_DURABLE_INDEX, _REBUILD_GENERATION, _LAST_GENERATION_CHECK_MONOTONIC
-    _REBUILT_FROM_DURABLE_INDEX = False
-    _REBUILD_GENERATION = None
-    _LAST_GENERATION_CHECK_MONOTONIC = None
+    with _CACHE_REBUILD_LOCK:
+        _REBUILT_FROM_DURABLE_INDEX = False
+        _REBUILD_GENERATION = None
+        _LAST_GENERATION_CHECK_MONOTONIC = None
 
 
 def _resolve_domain_scope() -> str | None:
@@ -491,6 +546,14 @@ def embed_text(text: str, language: Optional[str] = None) -> list[float]:
     """Backwards-compatible embedding helper for tests that patch this symbol."""
     vector, _ = embed_query(text)
     return vector
+
+
+def ensure_query_embedding_identity(identity: EmbeddingIdentity) -> None:
+    """Check query-embedding compatibility at the retrieval/store boundary."""
+    from app.index.embedding_identity import ensure_index_primary_identity
+    from app.stores import get_vector_index
+
+    ensure_index_primary_identity(get_vector_index(), identity)
 
 
 def embed_batches(texts: Iterable[str], batch_size: int = 32) -> Iterator[list[list[float]]]:
@@ -645,6 +708,7 @@ def _rank_eligible(
     k: int,
     language: Optional[str],
     query_vector: list[float] | None,
+    tuning: RetrievalTuning | None = None,
 ) -> List[dict]:
     """Score, normalize, and rank ONLY the eligible docs, then package result dicts.
 
@@ -691,7 +755,7 @@ def _rank_eligible(
     # ADR-0059 D3 (#3404/#3407): fusion strategy and weights come from the process-resolved
     # RetrievalTuning config instead of a literal. "linear" reproduces today's formula exactly
     # (parity-tested); "rrf" is the weighted-RRF alternative, dark by default.
-    tuning = get_retrieval_tuning()
+    tuning = tuning or get_retrieval_tuning()
     if tuning.fusion == "rrf":
         combined = _weighted_rrf_combined(bm25_raw, emb_raw, overlap_bonus, tuning)
     else:
@@ -723,34 +787,55 @@ def _rank_eligible(
 
 
 def _partition_by_scope(
-    docs: List[Document], scope: str | None
+    docs: List[Document],
+    scope: str | None,
+    allowed_binding_ids: set[str] | None = None,
 ) -> tuple[List[int], List[Document]]:
-    """Split docs into (eligible indices, excluded docs) by scope eligibility, BEFORE tokenize/score.
+    """Split docs into (eligible indices, excluded docs) by binding/scope BEFORE tokenize/score.
 
     Eligibility decides membership; similarity decides order. With no active scope every doc is
     eligible (unchanged behavior). With an active scope, membership is the same conservative domain
     decision as before (``_doc_in_scope``: explicit ``payload['domain']`` / ``bridge_domains``;
-    missing domain is ineligible) — only its POSITION moves ahead of scoring. Eligible items are
-    returned as store indices so scoring can reuse the store's cached vectors while excluding the
-    ineligible rows from the candidate set.
+    missing domain is ineligible). When binding ids are supplied, unattributed or other-binding
+    rows are excluded as well. Eligible items preserve their store indices so scoring can reuse the
+    store's cached vectors while excluding the ineligible rows from the candidate set.
     """
-    if not scope:
-        return list(range(len(docs))), []
     eligible_idx: List[int] = []
     excluded: List[Document] = []
     for idx, doc in enumerate(docs):
-        if _doc_in_scope(doc, scope):
+        payload = doc.payload or {}
+        binding_allowed = (
+            allowed_binding_ids is None
+            or (
+                isinstance(payload.get("vault_binding_id"), str)
+                and payload.get("vault_binding_id") in allowed_binding_ids
+            )
+        )
+        scope_allowed = not scope or _doc_in_scope(doc, scope)
+        if binding_allowed and scope_allowed:
             eligible_idx.append(idx)
         else:
             excluded.append(doc)
     return eligible_idx, excluded
 
 
-def _contain_rerank(query: str, admitted: List[dict]) -> List[dict]:
+def _contain_rerank(
+    query: str,
+    admitted: List[dict],
+    *,
+    tuning: RetrievalTuning | None = None,
+) -> List[dict]:
     """Apply the optional rerank hook, then enforce that it only reordered/dropped within the
     admitted set — reranking never reintroduces an excluded doc (spec AC1, second clause)."""
     admitted_ids = {item.get("doc_id") for item in admitted}
-    reranked = maybe_rerank(query, admitted)
+    # Preserve the legacy hook seam when no request-scoped tuning was resolved.
+    # Scoped requests take the explicit keyword so process-global tuning cannot
+    # override their immutable settings bundle.
+    reranked = (
+        maybe_rerank(query, admitted)
+        if tuning is None
+        else maybe_rerank(query, admitted, tuning=tuning)
+    )
     intruders = {item.get("doc_id") for item in reranked} - admitted_ids
     if intruders:
         raise AssertionError(
@@ -759,6 +844,116 @@ def _contain_rerank(query: str, admitted: List[dict]) -> List[dict]:
     return reranked
 
 
+def scoped_artifact_lookup(
+    artifact_ids: tuple[str, ...], *, scope: str | None,
+    allowed_binding_ids: set[str] | None = None,
+    evidence_reader: EvidenceReader | None = None,
+) -> ScopedRetrieval:
+    """Resolve explicit membership through the same scope/evidence prefilter.
+
+    No embedding, rank cutoff or reranker may substitute an unbound item. Missing
+    members remain absent for the consumer's fail-loud citation validation.
+    """
+    if not isinstance(scope, str) or not scope:
+        raise ValueError("bound artifact retrieval requires an explicit scope")
+    with _CACHE_REBUILD_LOCK:
+        if not _REBUILT_FROM_DURABLE_INDEX and not _STORE.all():
+            rebuild_from_durable_index()
+        _revalidate_cache_generation()
+        docs = _STORE.all()
+    eligible, excluded = _partition_by_scope(docs, scope, allowed_binding_ids)
+    wanted = set(artifact_ids)
+    results = []
+    for index in eligible:
+        doc = docs[index]
+        payload = dict(doc.payload or {})
+        identities = {value for value in (doc.doc_id, doc.source_ref, payload.get("provenance_ref")) if isinstance(value, str)}
+        if not wanted.intersection(identities):
+            continue
+        results.append({
+            "id": doc.doc_id, "doc_id": doc.doc_id, "text": doc.text,
+            "score": 1.0, "snippet": None, "source_ref": doc.source_ref,
+            "payload": payload,
+            "evidence_role_in_context": _clamp_in_context(_intrinsic_evidence_role(payload)),
+        })
+    if evidence_reader is not None:
+        owned_refs = {identity for identity in wanted if evidence_reader.owns(identity)}
+        if owned_refs:
+            # A missing bound source must remain missing.  Remove any indexed
+            # projection for ids owned by the reader before asking it to read;
+            # ranked or foreign material can never become an exact substitute.
+            results = [
+                result
+                for result in results
+                if not owned_refs.intersection(
+                    identity
+                    for identity in (
+                        result.get("id"),
+                        result.get("doc_id"),
+                        result.get("source_ref"),
+                        (result.get("payload") or {}).get("provenance_ref"),
+                    )
+                    if isinstance(identity, str)
+                )
+            ]
+        resolved_refs = {
+            identity
+            for result in results
+            for identity in (
+                result.get("id"),
+                result.get("doc_id"),
+                result.get("source_ref"),
+                (result.get("payload") or {}).get("provenance_ref"),
+            )
+            if isinstance(identity, str)
+        }
+        for record in evidence_reader.read(artifact_ids):
+            if record.artifact_ref not in wanted:
+                raise ValueError("evidence reader returned an unrequested source")
+            if record.artifact_ref in resolved_refs:
+                raise ValueError("evidence reader duplicated an indexed source")
+            if record.scope != scope:
+                raise ValueError("bound evidence source differs from the requested scope")
+            if not record.binding_id or (
+                allowed_binding_ids is not None and record.binding_id not in allowed_binding_ids
+            ):
+                raise ValueError("bound evidence source has a foreign binding")
+            if not isinstance(record.text, str) or not record.text.strip():
+                raise ValueError("bound evidence source has no admitted content")
+            results.append({
+                "id": record.object_id,
+                "doc_id": record.object_id,
+                "source_ref": record.source_ref or record.artifact_ref,
+                "text": record.text,
+                "score": 1.0,
+                "snippet": None,
+                "payload": dict(record.payload),
+                "evidence_role_in_context": _clamp_in_context(record.evidence_role),
+                _BOUND_SOURCE_READER_MARKER: True,
+            })
+            resolved_refs.add(record.artifact_ref)
+    return ScopedRetrieval(
+        results=results,
+        denials=_denials_for_excluded(excluded, scope, set()),
+        scope_policy_prefiltered=True,
+        active_scope=scope,
+        indexed_documents_total=len(docs),
+        indexed_documents_for_context=len(eligible),
+        rejected_unbound_hits=(
+            sum(
+                1
+                for document in docs
+                if allowed_binding_ids is not None
+                and (
+                    not isinstance((document.payload or {}).get("vault_binding_id"), str)
+                    or (document.payload or {}).get("vault_binding_id") not in allowed_binding_ids
+                )
+            )
+        ),
+    )
+
+
+@_serialize_cache_access
 def scoped_hybrid_search(
     query: str,
     *,
@@ -766,6 +961,8 @@ def scoped_hybrid_search(
     language: Optional[str] = None,
     query_vector: list[float] | None = None,
     scope: str | None = None,
+    allowed_binding_ids: set[str] | None = None,
+    tuning: RetrievalTuning | None = None,
 ) -> ScopedRetrieval:
     """Scope-prefiltered retrieval with content-free denials — the structured entrypoint.
 
@@ -790,10 +987,28 @@ def scoped_hybrid_search(
     docs = _STORE.all()
     scope = (scope or "").strip() or _resolve_domain_scope()
     if not docs:
-        return ScopedRetrieval(results=[], denials=(), scope_policy_prefiltered=True, active_scope=scope)
+        return ScopedRetrieval(
+            results=[],
+            denials=(),
+            scope_policy_prefiltered=True,
+            active_scope=scope,
+        )
 
     # 1) PREFILTER before ranking — eligibility decides membership, not similarity.
-    eligible_idx, excluded = _partition_by_scope(docs, scope)
+    if allowed_binding_ids is None:
+        # Keep the legacy two-argument seam for unbound callers and test spies.
+        eligible_idx, excluded = _partition_by_scope(docs, scope)
+    else:
+        eligible_idx, excluded = _partition_by_scope(docs, scope, allowed_binding_ids)
+
+    rejected_unbound = 0
+    if allowed_binding_ids is not None:
+        rejected_unbound = sum(
+            1
+            for document in docs
+            if not isinstance((document.payload or {}).get("vault_binding_id"), str)
+            or (document.payload or {}).get("vault_binding_id") not in allowed_binding_ids
+        )
 
     # Content-free denials for relevant-but-excluded material (never a silent drop). The empty
     # eligible set is likewise no longer a silent early-exit.
@@ -802,16 +1017,25 @@ def scoped_hybrid_search(
 
     # 2) RANK only the eligible set (candidate set + normalization restricted to eligible-only).
     results = _rank_eligible(
-        query, docs, eligible_idx, k=k, language=language, query_vector=query_vector
+        query,
+        docs,
+        eligible_idx,
+        k=k,
+        language=language,
+        query_vector=query_vector,
+        tuning=tuning,
     )
 
     # 3) Rerank within the admitted set only (never reintroduces an exclusion).
-    results = _contain_rerank(query, results)
+    results = _contain_rerank(query, results, tuning=tuning)
     return ScopedRetrieval(
         results=results,
         denials=denials,
         scope_policy_prefiltered=True,
         active_scope=scope,
+        indexed_documents_total=len(docs),
+        indexed_documents_for_context=len(eligible_idx),
+        rejected_unbound_hits=rejected_unbound,
     )
 
 
@@ -835,4 +1059,5 @@ __all__ = [
     "Document",
     "rebuild_from_durable_index",
     "reset_durable_rebuild_state",
+    "ensure_query_embedding_identity",
 ]

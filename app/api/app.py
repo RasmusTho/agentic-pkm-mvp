@@ -5,14 +5,18 @@ import os
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI
-from fastapi.responses import HTMLResponse
+from fastapi import FastAPI, Request
+from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
+from app.config.llm import ensure_provider
+from app.config.activation_scope import runtime_activation_scope
 from app.index.doctor import diagnose_index
 from app.middleware.trace import TraceIdMiddleware
 from app.observability import configure_metrics, setup_logging
 from app.observability.status_service import register_source_understanding_availability_provider
+from app.api.routes.operations import router as operations_router
+from app.api.native_operations_acceptance import router as operations_acceptance_router
 
 try:
     from app.api.routes.ingest import router as ingest_router
@@ -30,6 +34,13 @@ try:
     )
 except ImportError:
     instance_default_vault_router = None
+
+try:
+    from app.api.routes.instance_background_bindings import (
+        router as instance_background_bindings_router,
+    )
+except ImportError:
+    instance_background_bindings_router = None
 
 try:
     from app.api.routes.active_context_selection import (
@@ -99,6 +110,11 @@ except ImportError:
     panel_router = None
 
 try:
+    from app.api.routes.standing_questions import router as standing_questions_router
+except ImportError:
+    standing_questions_router = None
+
+try:
     from app.api.routes.artifacts import router as artifacts_router
 except ImportError:
     artifacts_router = None
@@ -107,6 +123,11 @@ try:
     from app.api.routes.companion import router as companion_router
 except ImportError:
     companion_router = None
+
+try:
+    from app.api.routes.meeting_capture import router as meeting_capture_router
+except ImportError:
+    meeting_capture_router = None
 
 try:
     from app.api.routes.builderops import router as builderops_router
@@ -241,10 +262,10 @@ def _warm_retrieval_cache() -> None:
     init, means no route-specific warm can be skipped or added without
     cold-start coverage — new routes cannot silently regress I-D3.
     """
-    from app.retrieval.hybrid import rebuild_from_durable_index
+    from app.retrieval.capability import warm_retrieval_cache
 
     try:
-        rebuild_from_durable_index()
+        warm_retrieval_cache()
     except Exception as exc:  # pragma: no cover - defensive logging
         logger.warning("Retrieval cache warm from durable index failed: %s", exc)
 
@@ -326,10 +347,15 @@ async def lifespan(app: FastAPI):
     start_ask_provenance_runtime()
     _run_ingress_key_preflight()
     _run_cold_volume_startup_binding()
-    await _run_index_preflight()
+    scope = runtime_activation_scope()
+    if scope != app.state.activation_scope:
+        raise ValueError('activation scope changed after app assembly')
+    if scope == 'full':
+        await _run_index_preflight()
     _log_v6_seam_status()
     _ingest_settings_at_startup()
-    _warm_retrieval_cache()
+    if scope == 'full':
+        _warm_retrieval_cache()
     yield
 
 
@@ -339,9 +365,42 @@ def _create_app() -> FastAPI:
     # call sites stay untouched.
     setup_logging()
     application = FastAPI(title="Agentic PKM API", lifespan=lifespan)
+    scope = runtime_activation_scope()
+    application.state.activation_scope = scope
+    if scope == 'text-capture':
+        # Deliberately finite: no prefix admission and no route dependency or
+        # handler executes before this request boundary.
+        allowed = {
+            ('GET', path) for path in (
+                '/api/companion/orientation', '/api/health', '/api/status',
+                '/api/companion/vault-browser', '/api/companion/workspace',
+                '/api/companion/vault-link-index', '/api/companion/vault/notes',
+                '/api/companion/vault/context',
+                '/api/companion/vault/notes/scoped', '/api/companion/active-context/selection',
+                '/api/companion/vault-related', '/api/companion/briefing/today',
+                '/healthz', '/readyz', '/status', '/version', '/metrics',
+            )
+        } | {('POST', path) for path in (
+            '/api/companion/capture', '/api/companion/capture/compatibility',
+            '/api/companion/capture/scoped',
+        )}
+
+        @application.middleware('http')
+        async def text_capture_boundary(request: Request, call_next):
+            if (request.method, request.url.path) not in allowed:
+                return JSONResponse(status_code=503, content={
+                    'detail': {'error': 'activation_scope_unavailable',
+                               'activation_scope': scope, 'full_channel_qualified': False},
+                })
+            response = await call_next(request)
+            response.headers['X-PKM-Activation-Scope'] = scope
+            response.headers['X-PKM-Full-Channel-Qualified'] = 'false'
+            return response
     application.add_middleware(TraceIdMiddleware)
     application.mount("/static", StaticFiles(directory=static_dir), name="static")
     configure_metrics(application)
+    application.include_router(operations_router, prefix="/api")
+    application.include_router(operations_acceptance_router, prefix="/api")
 
     if ingest_router is not None:
         application.include_router(ingest_router)
@@ -369,12 +428,18 @@ def _create_app() -> FastAPI:
         application.include_router(canvas_router, prefix="/api")
     if panel_router is not None:
         application.include_router(panel_router, prefix="/api")
+    if standing_questions_router is not None:
+        application.include_router(standing_questions_router, prefix="/api")
     if artifacts_router is not None:
         application.include_router(artifacts_router, prefix="/api")
     if companion_router is not None:
         application.include_router(companion_router, prefix="/api")
+    if meeting_capture_router is not None:
+        application.include_router(meeting_capture_router, prefix="/api")
     if instance_default_vault_router is not None:
         application.include_router(instance_default_vault_router, prefix="/api")
+    if instance_background_bindings_router is not None:
+        application.include_router(instance_background_bindings_router, prefix="/api")
     if active_context_selection_router is not None:
         application.include_router(active_context_selection_router, prefix="/api")
     if vault_dimensions_router is not None:
@@ -410,6 +475,11 @@ def _create_app() -> FastAPI:
     return application
 
 
+# Product owns its provider-policy preflight here rather than in ``app``'s
+# namespace initializer.  BuilderOps can therefore import its own entrypoints
+# from this source tree without resolving Product configuration.
+if runtime_activation_scope() == 'full':
+    ensure_provider()
 app = _create_app()
 
 

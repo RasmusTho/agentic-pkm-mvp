@@ -37,7 +37,8 @@ import secrets
 import threading
 import time
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 
 from app.governance.binding_authority import (
@@ -151,9 +152,7 @@ class ContextSelectionRecord:
                 None if self.dimension_filter is None else self.dimension_filter.dimension_id
             ),
             "dimension_revision": (
-                None
-                if self.dimension_filter is None
-                else self.dimension_filter.dimension_revision
+                None if self.dimension_filter is None else self.dimension_filter.dimension_revision
             ),
             "expires_at": self.expires_at,
         }
@@ -184,6 +183,12 @@ class ContextSelectionStore:
         #: replacement back -- resurrecting a bearer that was reported cleared. Two
         #: concurrent PUTs could likewise both publish the same generation.
         self._lock = threading.RLock()
+        # Resolver memory belongs to the same ephemeral process/session domain as
+        # selection records.  It is deliberately not a module-global fallback:
+        # it exists only to retain the prior identity needed to rotate a context
+        # generation when live registry or authorization facts drift between
+        # HTTP requests.  A store reset drops it together with every bearer.
+        self._request_resolvers: dict[str, ActiveContextSelectionResolver] = {}
         #: A fresh epoch per store instance. A process restart builds a new store, so a
         #: pre-restart bearer cannot resolve even if its raw value were replayed.
         self._process_epoch = uuid.uuid4().hex
@@ -257,6 +262,7 @@ class ContextSelectionStore:
             raise ReselectionRequiredError("selection is expired, unknown, or pre-restart")
         if (
             record.principal.principal_id != principal.principal_id
+            or record.principal.revision != principal.revision
             or record.instance_identity != instance_identity
         ):
             raise SelectionPrincipalMismatchError()
@@ -270,9 +276,47 @@ class ContextSelectionStore:
         instance_identity: str,
     ) -> ContextSelectionRecord:
         with self._lock:
-            return self._require(
-                raw_id, principal=principal, instance_identity=instance_identity
-            )
+            return self._require(raw_id, principal=principal, instance_identity=instance_identity)
+
+    @contextmanager
+    def read_effect_window(
+        self,
+        raw_id: str,
+        *,
+        principal: PrincipalContext,
+        instance_identity: str,
+        expected_record: ContextSelectionRecord,
+    ) -> Iterator[Callable[[], None]]:
+        """Opt-in current-selection fence for an admitted semantic effect.
+
+        Ordinary consumers retain frozen in-flight snapshots. This narrower
+        consumer holds the existing record lock and checks the captured record
+        again at publication, including same-thread reentrant clear/replace.
+        Resolve the ActiveContextSet before entering: resolver -> store is the
+        existing lock order, so resolving inside this window would invert it.
+        """
+        with self._lock:
+            record = self._require(raw_id, principal=principal, instance_identity=instance_identity)
+            if record is not expected_record:
+                raise ReselectionRequiredError("captured selection is no longer current")
+            owning_thread = threading.get_ident()
+            active = True
+
+            def require_current() -> None:
+                # No resolver, clock/prune, filesystem or port callback here.
+                # Caller already holds the lock; time expiry is checked by GOV
+                # after all owner work at the actual source publication seam.
+                if (
+                    not active
+                    or threading.get_ident() != owning_thread
+                    or self._records.get(raw_id) is not expected_record
+                ):
+                    raise ReselectionRequiredError("captured selection changed during effect")
+
+            try:
+                yield require_current
+            finally:
+                active = False
 
     def replace_bindings(
         self,
@@ -325,6 +369,26 @@ class ContextSelectionStore:
             for key, record in list(self._records.items()):
                 if record.selection_capability_digest == digest:
                     del self._records[key]
+
+    def request_resolver(
+        self,
+        *,
+        instance_identity: str,
+        factory: Callable[[], ActiveContextSelectionResolver],
+    ) -> ActiveContextSelectionResolver:
+        """Return the process-local resolver that owns drift generations.
+
+        The caller supplies live lookup closures, so retaining the resolver does
+        not retain registry or authorization truth.  The identity key prevents a
+        re-bound instance from inheriting another instance's generation history.
+        """
+
+        with self._lock:
+            resolver = self._request_resolvers.get(instance_identity)
+            if resolver is None:
+                resolver = factory()
+                self._request_resolvers[instance_identity] = resolver
+            return resolver
 
     def __len__(self) -> int:
         with self._lock:
@@ -388,6 +452,7 @@ class ActiveContextSelectionResolver:
         self._registry_revision = registry_revision
         self._authorizer = authorizer
         self._instance_identity = instance_identity
+        self._lock = threading.RLock()
         #: (context_id, generation) -> the underlying identity last seen at that generation.
         #: Keying on the generation as well as the context is what separates the two kinds
         #: of change: a deliberate session switch mints a new generation and therefore a new
@@ -410,6 +475,28 @@ class ActiveContextSelectionResolver:
         required_permission: str,
         default_binding_id: str | None = None,
     ) -> ResolutionResult:
+        """Resolve and publish one snapshot atomically with drift bookkeeping."""
+
+        with self._lock:
+            return self._resolve_unlocked(
+                selection=selection,
+                principal=principal,
+                action=action,
+                write_class=write_class,
+                required_permission=required_permission,
+                default_binding_id=default_binding_id,
+            )
+
+    def _resolve_unlocked(
+        self,
+        *,
+        selection: ContextSelectionRecord | None,
+        principal: PrincipalContext,
+        action: str,
+        write_class: str,
+        required_permission: str,
+        default_binding_id: str | None = None,
+    ) -> ResolutionResult:
         """Produce one snapshot for one request.
 
         `action`, `write_class`, and `required_permission` are the caller's separate GOV
@@ -422,6 +509,11 @@ class ActiveContextSelectionResolver:
         registry_revision = self._registry_revision()
 
         if selection is not None:
+            if selection.dimension_filter is not None and not selection.binding_ids:
+                # KD-0F9089B13719: a dimension selection that holds zero bindings is an
+                # invalid selection, never an empty or no-vault context. Creation already
+                # refuses it; this keeps the request path fail-closed on its own.
+                raise ReselectionRequiredError("dimension selection holds zero bindings")
             binding_ids = selection.binding_ids
             context_id = selection.context_id
             generation = selection.generation + self._rotations.get(selection.context_id, 0)
@@ -484,9 +576,7 @@ class ActiveContextSelectionResolver:
                     previous_generation=generation,
                     generation=generation,
                     reason=f"binding_denied:{verdict.reason}",
-                    invalidated_identity=self._last_identity.get(
-                        (context_id, generation), ""
-                    ),
+                    invalidated_identity=self._last_identity.get((context_id, generation), ""),
                 )
                 self._last_identity.pop((context_id, generation), None)
                 raise error

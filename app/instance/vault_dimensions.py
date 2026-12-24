@@ -50,6 +50,7 @@ import re
 from dataclasses import dataclass
 from typing import Any, Iterable, Mapping, Sequence
 
+from app.events.provenance import EventProvenance
 from app.governance.binding_authority import (
     DENY_BINDING_UNKNOWN,
     BindingAuthorizationRequest,
@@ -68,6 +69,12 @@ from app.vault.active_context_v1 import DimensionFilter, PrincipalContext
 #: reserved that slot as opaque mechanical state; MVR-04 promotes it to a validated
 #: first-class shape with its own producer, exactly as MVR-02 promoted the default.
 DIMENSION_SCHEMA = "agentic-pkm.instance-vault-dimensions.v1"
+
+
+def _configured_event_provenance() -> EventProvenance | None:
+    from app.settings.runtime import get_settings_bundle
+
+    return EventProvenance.from_bundle_getter(get_settings_bundle)
 
 #: Bounded so a dimension id can never look like a path, a host name, or a secret, and can
 #: be echoed into an error or receipt without redaction.
@@ -105,6 +112,9 @@ FORBIDDEN_DIMENSION_FIELDS = frozenset(
 REASON_DIMENSION_UNKNOWN = "dimension_unknown"
 REASON_MEMBER_UNREGISTERED = "dimension_member_unregistered"
 REASON_MEMBER_UNAUTHORIZED = "dimension_member_unauthorized"
+#: KD-0F9089B13719: a stored dimension whose membership is (or has been repaired down to)
+#: empty is an invalid selection, never an empty or no-vault context.
+REASON_DIMENSION_EMPTY = "dimension_empty"
 
 
 class VaultDimensionError(RegistryError):
@@ -491,6 +501,12 @@ class VaultDimensionService:
         dimension = dimensions.get(target)
         if dimension is None:
             raise DimensionResolutionError(REASON_DIMENSION_UNKNOWN, dimension_id=target)
+        if not dimension.members:
+            # KD-0F9089B13719 (standing ruling on #3859): resolving a zero-member dimension
+            # fails closed. Returning an empty set would hand the caller a context that is
+            # indistinguishable from ordinary no-vault, which is exactly the silent
+            # narrowing the invalid-selection contract forbids.
+            raise DimensionResolutionError(REASON_DIMENSION_EMPTY, dimension_id=target)
 
         members: list[ResolvedMember] = []
         verdicts: list[BindingVerdict] = []
@@ -813,12 +829,14 @@ def emit_dimension_mutation_event(receipt: DimensionReceipt) -> str:
         event_type=INSTANCE_VAULT_DIMENSION_CHANGED,
         payload=payload,
         source="instance.vault_dimensions",
+        event_provenance=_configured_event_provenance(),
     )
     return write_outbox_event(
         event,
         idempotency_key=idempotency_key,
         vault_binding_id=OUTBOX_GLOBAL_BINDING_ID,
         required_db=False,
+        producer="shared.instance.vault_dimensions",
     )
 
 
@@ -837,6 +855,7 @@ __all__ = [
     "MAX_DIMENSIONS",
     "MAX_DISPLAY_NAME_LENGTH",
     "MAX_MEMBERS",
+    "REASON_DIMENSION_EMPTY",
     "REASON_DIMENSION_UNKNOWN",
     "REASON_MEMBER_UNAUTHORIZED",
     "REASON_MEMBER_UNREGISTERED",

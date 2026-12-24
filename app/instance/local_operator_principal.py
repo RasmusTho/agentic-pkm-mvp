@@ -70,12 +70,20 @@ _ROLL_FORWARD_EXPORT_SCHEMA = f"{LOCAL_OPERATOR_PRINCIPAL_SCHEMA}.roll-forward-e
 SUBJECT_LOOPBACK: AuthSubject = "trusted_loopback"
 SUBJECT_COMPANION_PROXY: AuthSubject = "trusted_companion_proxy"
 SUBJECT_API_KEY: AuthSubject = "api_key_credential"
+#: ADR-0070: the remote MCP ingress subject. The host grant remains the authoritative kill;
+#: binding it here makes the role record a second governed control, like every other subject.
+SUBJECT_REMOTE_MCP_GRANT: AuthSubject = "remote_mcp_grant"
 
 ALL_SUBJECTS: tuple[AuthSubject, ...] = (
     SUBJECT_LOOPBACK,
     SUBJECT_COMPANION_PROXY,
     SUBJECT_API_KEY,
+    SUBJECT_REMOTE_MCP_GRANT,
 )
+
+#: Subjects the governed ``add_subject`` command may bind to an existing record. The others are
+#: deployment posture (bootstrap/cutover) or credential-bound (rotate-credential).
+ADDABLE_SUBJECTS: tuple[AuthSubject, ...] = (SUBJECT_REMOTE_MCP_GRANT,)
 
 PROVENANCE_EXISTING_CREDENTIAL = "existing_single_user_credential_migration"
 PROVENANCE_FRESH_BOOTSTRAP = "fresh_instance_bootstrap"
@@ -100,6 +108,21 @@ class PrincipalPreflightError(RegistryError):
     def __init__(self, message: str, *, provisioning_action: str) -> None:
         super().__init__(f"{message}; provisioning action: {provisioning_action}")
         self.provisioning_action = provisioning_action
+
+
+class PrincipalSubjectUnboundError(PrincipalPreflightError):
+    """A server-derived subject is not bound to the delegated role.
+
+    Carries the subject so a caller can tell an unbound *addable* subject (an operator binding
+    step, ADR-0070) from a stale selection, without exposing anything about the record.
+    """
+
+    def __init__(self, subject: AuthSubject, *, provisioning_action: str) -> None:
+        super().__init__(
+            f"subject {subject} is not bound to the local delegated role",
+            provisioning_action=provisioning_action,
+        )
+        self.subject = subject
 
 
 class PrincipalFloorNotRecordedError(CapabilityNotReadyError):
@@ -217,29 +240,52 @@ class LocalOperatorPrincipalRecord:
     updated_at: float
     additional_roles: tuple[AdditionalRole, ...] = ()
 
+    @property
+    def posture_subjects(self) -> tuple[AuthSubject, ...]:
+        """The deployment-posture subjects, without governed additions such as remote MCP."""
+
+        return tuple(subject for subject in self.subjects if subject not in ADDABLE_SUBJECTS)
+
+    @property
+    def added_subjects(self) -> tuple[AuthSubject, ...]:
+        return tuple(subject for subject in self.subjects if subject in ADDABLE_SUBJECTS)
+
     def as_payload(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "schema": self.schema,
             "revision": self.revision,
             "local_operator_role_id": self.local_operator_role_id,
-            "subjects": sorted(self.subjects),
+            # Posture subjects only: an image older than #6684 rejects an unknown subject in
+            # this list and would fail closed for every governed request after a rollback.
+            "subjects": sorted(self.posture_subjects),
             "credential_fingerprint": self.credential_fingerprint,
             "migration_provenance": self.migration_provenance,
             "created_at": self.created_at,
             "updated_at": self.updated_at,
             "additional_roles": [role.as_payload() for role in self.additional_roles],
         }
+        if self.added_subjects:
+            # Governed additions live in their own key. An older image ignores it, so after a
+            # rollback the remote subject is simply unbound (fail closed for remote only), and
+            # a write by that image drops it; re-bind with ``principal-add-subject``.
+            payload["added_subjects"] = sorted(self.added_subjects)
+        return payload
 
     def principal_for(self, subject: AuthSubject) -> PrincipalContext:
         if subject not in self.subjects:
-            raise PrincipalPreflightError(
-                f"subject {subject} is not bound to the local delegated role",
-                provisioning_action="run principal bootstrap for this deployment posture",
-            )
+            if subject in ADDABLE_SUBJECTS:
+                action = (
+                    "bind it with `python -m app.instance.runtime principal-add-subject "
+                    f"--subject {subject} --registry-path <path>`"
+                )
+            else:
+                action = "run principal bootstrap for this deployment posture"
+            raise PrincipalSubjectUnboundError(subject, provisioning_action=action)
         return PrincipalContext(
             principal_id=self.local_operator_role_id,
             principal_kind="delegated_operator_role",
             subject=subject,
+            revision=self.revision,
         )
 
     def additional_principal(self, role_id: str, subject: AuthSubject) -> PrincipalContext:
@@ -250,6 +296,7 @@ class LocalOperatorPrincipalRecord:
                     principal_id=role.role_id,
                     principal_kind=kind,
                     subject=subject,
+                    revision=self.revision,
                 )
         raise PrincipalPreflightError(
             "unknown principal role",
@@ -286,7 +333,7 @@ class LocalOperatorPrincipalStore:
     # -- private io ---------------------------------------------------------
 
     @contextmanager
-    def _locked(self) -> Iterator[None]:
+    def _locked(self, *, shared: bool = False) -> Iterator[None]:
         self._ensure_private_directory(self.path.parent)
         descriptor = os.open(
             self.lock_path,
@@ -299,11 +346,33 @@ class LocalOperatorPrincipalStore:
             os.close(descriptor)
             raise
         with os.fdopen(descriptor, "a+b", closefd=True) as handle:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            fcntl.flock(handle.fileno(), fcntl.LOCK_SH if shared else fcntl.LOCK_EX)
             try:
                 yield
             finally:
                 fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+    @contextmanager
+    def read_effect_window(
+        self, *, expected_revision: int | None = None
+    ) -> Iterator[LocalOperatorPrincipalRecord]:
+        """Hold the principal read fence through downstream publication.
+
+        Rotation and subject revocation use the same lock exclusively.  A scoped
+        request therefore cannot publish filesystem, retrieval, or response data
+        while an authority mutation is crossing its final revalidation.  The
+        revision check makes a snapshot captured before the mutation fail closed
+        instead of being silently rebound.
+        """
+
+        with self._locked(shared=True):
+            current = self.require()
+            if expected_revision is not None and current.revision != expected_revision:
+                raise PrincipalPreflightError(
+                    "active context principal revision changed",
+                    provisioning_action="reselect the active context before reading",
+                )
+            yield current
 
     @contextmanager
     def cutover_lock(self) -> Iterator[None]:
@@ -502,9 +571,12 @@ class LocalOperatorPrincipalStore:
                     if credential
                     else existing.credential_fingerprint is None
                 )
+                # Governed additions (``add_subject``) are not posture: a bootstrap re-run
+                # compares posture subjects only, so it stays idempotent once remote MCP is
+                # bound, and keeps the additions.
                 if (
                     credential_matches
-                    and existing.subjects == normalized
+                    and existing.posture_subjects == normalized
                     and existing.migration_provenance == migration_provenance
                 ):
                     return existing
@@ -617,6 +689,46 @@ class LocalOperatorPrincipalStore:
                 credential_fingerprint=(
                     None if subject == SUBJECT_API_KEY else current.credential_fingerprint
                 ),
+                migration_provenance=current.migration_provenance,
+                created_at=current.created_at,
+                updated_at=_now(),
+                additional_roles=current.additional_roles,
+            )
+            self._atomic_private_write(self.path, self._serialize(record.as_payload()))
+            return record
+
+    def add_subject(
+        self,
+        subject: AuthSubject,
+        *,
+        _capability: Any = None,
+    ) -> LocalOperatorPrincipalRecord:
+        """Explicit governed posture change: atomically bind one addable subject."""
+
+        _require_storage_mutation_capability(_capability)
+        if subject not in ADDABLE_SUBJECTS:
+            raise PrincipalPreflightError(
+                f"subject {subject} cannot be added to an existing role",
+                provisioning_action=(
+                    "bind deployment subjects through principal bootstrap/cutover and the API "
+                    "key through principal-rotate-credential"
+                ),
+            )
+        with self._locked():
+            current = self.require()
+            if subject in current.subjects:
+                # A second bind would bump the revision for no change and invalidate any
+                # roll-forward export taken at the current revision.
+                raise PrincipalPreflightError(
+                    f"subject {subject} is already bound to the local delegated role",
+                    provisioning_action="nothing to do",
+                )
+            record = LocalOperatorPrincipalRecord(
+                schema=current.schema,
+                revision=current.revision + 1,
+                local_operator_role_id=current.local_operator_role_id,
+                subjects=_normalize_subjects((*current.subjects, subject)),
+                credential_fingerprint=current.credential_fingerprint,
                 migration_provenance=current.migration_provenance,
                 created_at=current.created_at,
                 updated_at=_now(),
@@ -828,9 +940,15 @@ def _parse_record(payload: Mapping[str, Any]) -> LocalOperatorPrincipalRecord:
             provisioning_action="restore the principal record from backup, then re-run preflight",
         )
     raw_subjects = payload["subjects"]
-    if not isinstance(raw_subjects, list):
+    raw_added = payload.get("added_subjects", [])
+    if not isinstance(raw_subjects, list) or not isinstance(raw_added, list):
         raise PrincipalPreflightError(
             "principal record subjects are invalid",
+            provisioning_action="restore the principal record from backup, then re-run preflight",
+        )
+    if not set(raw_added) <= set(ADDABLE_SUBJECTS):
+        raise PrincipalPreflightError(
+            "principal record added subjects are invalid",
             provisioning_action="restore the principal record from backup, then re-run preflight",
         )
     fingerprint = payload.get("credential_fingerprint")
@@ -858,7 +976,9 @@ def _parse_record(payload: Mapping[str, Any]) -> LocalOperatorPrincipalRecord:
         schema=LOCAL_OPERATOR_PRINCIPAL_SCHEMA,
         revision=revision,
         local_operator_role_id=role_id,
-        subjects=_normalize_subjects(tuple(raw_subjects)),
+        # A record written by #6684 itself kept the addition in ``subjects``; both forms parse,
+        # and the next write moves it to ``added_subjects``.
+        subjects=_normalize_subjects((*raw_subjects, *raw_added)),
         credential_fingerprint=fingerprint,
         migration_provenance=str(payload["migration_provenance"]),
         created_at=float(payload["created_at"]),
@@ -927,6 +1047,8 @@ def preflight_auth_posture(posture: AuthPosture) -> tuple[AuthSubject, ...]:
 
 
 __all__ = [
+    "ADDABLE_SUBJECTS",
+    "PrincipalSubjectUnboundError",
     "ALL_SUBJECTS",
     "LOCAL_OPERATOR_PRINCIPAL_SCHEMA",
     "MIGRATION_PROVENANCES",

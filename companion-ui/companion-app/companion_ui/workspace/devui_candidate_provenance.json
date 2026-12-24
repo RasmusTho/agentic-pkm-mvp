@@ -1,0 +1,493 @@
+{
+  "schema": "yggdrasil-constrained-reuse.v1",
+  "issue": 4836,
+  "source": {
+    "commit": "339ec73ef93fb8af96a6dd7b1d739c147f5f69ea",
+    "tree": "ef95b6424f25b09eab0fc82fc248f44039a605f9",
+    "objects": {
+      "app/web/static/cockpit.html": "f908c9043d0c9361ffc5e43d9c475770bb2a2bc8",
+      "app/web/static/cockpit.css": "63a0f8ef81d3f6fbbabc8c2e85460716ed5a6ec2",
+      "app/web/static/cockpit.js": "6a51c15179e2b67779e9ea0e2f0615da2e81f9b8",
+      "app/web/static/colors_and_type.css": "17fe326b415aee53791fd8ddaf43f7312b199bb7"
+    }
+  },
+  "candidate": {
+    "subtree": "companion-ui/companion-app/companion_ui/workspace/devui_candidate",
+    "tree": "1fee7f1ac2641d40247de37fa0e90d3d7bd95a7f",
+    "inventory": {
+      "devui.css": "0a473a000bf9c15bb4ffbab93088c25e8f25d752",
+      "focus.html": "bcf5e547bd70a5ed159d51a68c37c6ea5ce9dbbc",
+      "focus.js": "2a11e4a04f204d1bca615a269757c06b380160e4",
+      "overview.html": "f47bd3f93c6f33afb702bcb693362d43f52d35bb",
+      "overview.js": "bf61c7f1bbe22b54f658f59886134ac892a3260b"
+    }
+  },
+  "transform_allowlist": [
+    "content_binding",
+    "interaction_binding",
+    "layout_reflow",
+    "local_system_font_no_egress_normalization"
+  ],
+  "bindings": [
+    {
+      "candidate_files": [
+        "overview.html",
+        "focus.html"
+      ],
+      "source_path": "app/web/static/cockpit.html",
+      "source_patterns": [
+        "<section class=\"claim\" id=\"claim\">",
+        "<section class=\"void refuse\">",
+        "<span class=\"btn btn-out\""
+      ],
+      "candidate_patterns": {
+        "overview.html": [
+          "class=\"claim\"",
+          "class=\"band primary\"",
+          "class=\"void refuse\""
+        ],
+        "focus.html": [
+          "class=\"claim\"",
+          "class=\"btn btn-out\"",
+          "class=\"void refuse\""
+        ]
+      },
+      "shared_patterns": {
+        "overview.html": [
+          "class=\"claim\"",
+          "class=\"void refuse\""
+        ],
+        "focus.html": [
+          "class=\"claim\"",
+          "class=\"btn btn-out\"",
+          "class=\"void refuse\""
+        ]
+      },
+      "transforms": [
+        "content_binding",
+        "layout_reflow"
+      ]
+    },
+    {
+      "candidate_files": [
+        "devui.css"
+      ],
+      "source_path": "app/web/static/cockpit.css",
+      "source_patterns": [
+        ".claim{",
+        ".band{",
+        ".card{",
+        ".body{",
+        ".rungs{",
+        ".btn-out{",
+        ".void.refuse{"
+      ],
+      "candidate_patterns": {
+        "devui.css": [
+          ".claim{",
+          ".band{",
+          ".card{",
+          ".body{",
+          ".rungs{",
+          ".btn-out{",
+          ".void.refuse{"
+        ]
+      },
+      "shared_patterns": {
+        "devui.css": [
+          ".claim{",
+          ".band{",
+          ".card{",
+          ".body{",
+          ".rungs{",
+          ".btn-out{",
+          ".void.refuse{"
+        ]
+      },
+      "transforms": [
+        "layout_reflow"
+      ]
+    },
+    {
+      "candidate_files": [
+        "devui.css"
+      ],
+      "source_path": "app/web/static/colors_and_type.css",
+      "source_patterns": [
+        "--bg-base:",
+        "--font-ui:",
+        "--space-4:",
+        "--radius-sm:"
+      ],
+      "candidate_patterns": {
+        "devui.css": [
+          "--bg-base:",
+          "--font-ui:",
+          "--space-4:",
+          "--radius-sm:"
+        ]
+      },
+      "shared_patterns": {
+        "devui.css": [
+          "--bg-base:",
+          "--font-ui:",
+          "--space-4:",
+          "--radius-sm:"
+        ]
+      },
+      "transforms": [
+        "local_system_font_no_egress_normalization"
+      ]
+    },
+    {
+      "candidate_files": [
+        "overview.js",
+        "focus.js"
+      ],
+      "source_path": "app/web/static/cockpit.js",
+      "source_patterns": [
+        "function esc(value) {",
+        "function cardMarkup(item) {",
+        "function bandMarkup(band) {",
+        "fetch(\"/api/cockpit/registry\", { cache: \"no-store\" })"
+      ],
+      "candidate_patterns": {
+        "overview.js": [
+          "function text(parent, tag, value, className) {",
+          "node.textContent =",
+          "function verifiedFocusHref(item) {",
+          "fetch(\"/api/devui/overview\", {method: \"GET\", cache: \"no-store\"})",
+          "rows(details, evidence, true);"
+        ],
+        "focus.js": [
+          "function text(parent, tag, value, className) {",
+          "node.textContent =",
+          "fetch(`/api/devui/focus?subject=${encodeURIComponent(subject)}`, {method: \"GET\", cache: \"no-store\"})"
+        ]
+      },
+      "shared_patterns": {
+        "overview.js": [
+          "document.createElement(",
+          "textContent =",
+          "fetch(",
+          "\"no-store\""
+        ],
+        "focus.js": [
+          "document.createElement(",
+          "textContent =",
+          "fetch(",
+          "\"no-store\""
+        ]
+      },
+      "transforms": [
+        "content_binding",
+        "interaction_binding"
+      ]
+    }
+  ],
+  "safety": {
+    "network_gets": [
+      "/api/devui/overview",
+      "/api/devui/focus?subject=<exact-subject>"
+    ],
+    "durable_state": [],
+    "mutating_methods": [],
+    "external_origins": []
+  },
+  "consumer_issue": 5599,
+  "candidate_baseline": {
+    "commit": "dd86e54221d04f9c730301ca734491b725c45be4",
+    "role": "pre-#5596 shipped candidate baseline",
+    "objects": {
+      "devui.css": {
+        "sha256": "sha256:9094a547edafcc6bff80f82ddae3b57975cb98890a7b5d2d3a79fac35f6bc8f3",
+        "path": "companion-ui/companion-app/companion_ui/workspace/devui_candidate/devui.css"
+      },
+      "focus.html": {
+        "sha256": "sha256:ea1dcbaf91a93c8016e22f80cf967e5eda5cb670ba04c0ab2b59fce5130c4361",
+        "path": "companion-ui/companion-app/companion_ui/workspace/devui_candidate/focus.html"
+      },
+      "focus.js": {
+        "sha256": "sha256:5c7e96a5786e46457919a8e2cb45322f7e2713a471ff42c0476d7f97941d2fc1",
+        "path": "companion-ui/companion-app/companion_ui/workspace/devui_candidate/focus.js"
+      },
+      "overview.html": {
+        "sha256": "sha256:71070fe77686d033502c983aac687a6a75997422ca3578c48a4797f9be27a8fb",
+        "path": "companion-ui/companion-app/companion_ui/workspace/devui_candidate/overview.html"
+      },
+      "overview.js": {
+        "sha256": "sha256:2304ea14485da1dadc1d3a2b30460196c080bb5350962caaedc3e3979e48b63b",
+        "path": "companion-ui/companion-app/companion_ui/workspace/devui_candidate/overview.js"
+      }
+    }
+  },
+  "bounded_issue_transformations": [
+    {
+      "issue": 5596,
+      "transformation_id": "issue-5596-axis-container-reflow",
+      "kind": "layout_reflow",
+      "source_path": "companion-ui/companion-app/companion_ui/workspace/devui_candidate/devui.css",
+      "source_commit": "dd86e54221d04f9c730301ca734491b725c45be4",
+      "source_sha256": "sha256:9094a547edafcc6bff80f82ddae3b57975cb98890a7b5d2d3a79fac35f6bc8f3",
+      "source_anchors": [
+        ".matrix{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:var(--space-2)}",
+        ".axis b,.axis span{display:block;overflow-wrap:anywhere}",
+        ".overview-rail{min-width:0}",
+        "@media (max-width:900px){.overview-grid,.focus-grid,.matrix{grid-template-columns:1fr}"
+      ],
+      "candidate_anchors": [
+        ".matrix{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:var(--space-2)}",
+        ".axis b,.axis span{display:block;overflow-wrap:normal;word-break:normal}",
+        ".overview-rail,.surface,.body{container-type:inline-size}",
+        "@container (max-width:40rem){.matrix{grid-template-columns:1fr}}"
+      ],
+      "exact_rule": "Preserve the existing matrix tokens and grid, replace only mid-word wrapping with normal word boundaries, establish inline-size containment on the existing overview/focus containers, and move the existing matrix single-column fallback from the viewport media rule to max-width:40rem container scope. No new token, component, interaction, or authority behavior."
+    },
+    {
+      "issue": 5596,
+      "transformation_id": "issue-5596-evidence-single-render",
+      "kind": "content_binding",
+      "source_path": "companion-ui/companion-app/companion_ui/workspace/devui_candidate/overview.js",
+      "source_commit": "dd86e54221d04f9c730301ca734491b725c45be4",
+      "source_sha256": "sha256:2304ea14485da1dadc1d3a2b30460196c080bb5350962caaedc3e3979e48b63b",
+      "source_anchors": [
+        "function renderItem(parent, item) {",
+        "matrix(body, evidence);",
+        "rows(body, evidence);"
+      ],
+      "candidate_anchors": [
+        "function renderItem(parent, item) {",
+        "matrix(body, evidence);",
+        "rows(body, evidence, true);"
+      ],
+      "exact_rule": "From the pre-#5596 shipped baseline at dd86e54221d04f9c730301ca734491b725c45be4, preserve each evidence object and its matrix(body, evidence) axis values; replace only the duplicate all-field rows(body, evidence) call with rows(body, evidence, true) so axis keys are omitted while evidence_id, claim, source_ref, captured_at, read_watermark and limitation remain rendered. No evidence field, computed value, fetch, navigation, or state behavior changes. Target anchors are authenticated against the immutable intermediate artifact at target_commit; current #5594 target bytes are bound separately by its own transformation.",
+      "target_role": "historical_intermediate",
+      "target_commit": "8056841cf7d060ba7c1cfcb4e46da14eb3206e62",
+      "target_path": "companion-ui/companion-app/companion_ui/workspace/devui_candidate/overview.js",
+      "target_content_sha256": "sha256:a578f24e0eecb431cdeb7e60f61483d89b20ab16289106ed881ba479703f7ea2",
+      "target_git_blob_oid": "f2f827b514b8df34a22d49ae632dc9971395c0e4"
+    },
+    {
+      "issue": 5594,
+      "transformation_id": "issue-5594-overview-owner-language-disclosure",
+      "kind": "interaction_binding",
+      "source_path": "companion-ui/companion-app/companion_ui/workspace/devui_candidate/overview.js",
+      "source_commit": "8056841cf7d060ba7c1cfcb4e46da14eb3206e62",
+      "source_sha256": "sha256:a578f24e0eecb431cdeb7e60f61483d89b20ab16289106ed881ba479703f7ea2",
+      "source_anchors": [
+        "function renderItem(parent, item) {",
+        "matrix(body, evidence);",
+        "rows(body, evidence, true);"
+      ],
+      "candidate_anchors": [
+        "function ownerRows(parent, value) {",
+        "function sourceWarning(value) {",
+        "value[key] == null",
+        "details.className = \"technical-disclosure\";"
+      ],
+      "exact_rule": "Retain every server field and the #5596 evidence matrix/non-axis binding; render finite owner-language labels and material source-state warnings, omit null optional owner rows without inventing Unavailable, and keep raw axes/null/unknown fields behind closed native details/summary controls. Preserve fixed GET, navigation validation, no-egress behavior, and data hooks."
+    },
+    {
+      "issue": 5594,
+      "transformation_id": "issue-5594-focus-owner-language-disclosure",
+      "kind": "interaction_binding",
+      "source_path": "companion-ui/companion-app/companion_ui/workspace/devui_candidate/focus.js",
+      "source_commit": "8056841cf7d060ba7c1cfcb4e46da14eb3206e62",
+      "source_sha256": "sha256:5c7e96a5786e46457919a8e2cb45322f7e2713a471ff42c0476d7f97941d2fc1",
+      "source_anchors": [
+        "function render(testid, value) {",
+        "fetch(`/api/devui/focus?subject=${encodeURIComponent(subject)}`, {method: \"GET\", cache: \"no-store\"})"
+      ],
+      "candidate_anchors": [
+        "function ownerRows(parent, value, {hideEvidenceAxes = false} = {}) {",
+        "function sourceWarning(value) {",
+        "value[key] == null"
+      ],
+      "exact_rule": "Render all eight Focus sections with finite owner-language labels and material source-state warnings at first paint; omit null optional owner rows without inventing Unavailable; retain every raw field, exact axis values, and unknown/new fields behind closed native details/summary controls. Preserve exact subject-bound GET, response-state handling, textContent rendering, navigation, and no-egress behavior."
+    },
+    {
+      "issue": 5594,
+      "transformation_id": "issue-5594-disclosure-source-style",
+      "kind": "layout_reflow",
+      "source_path": "app/web/static/cockpit.css",
+      "source_commit": "339ec73ef93fb8af96a6dd7b1d739c147f5f69ea",
+      "source_sha256": "sha256:d34fadfdd619534f6e0f9480a979b5caae52b65b9b05d8bb6db99fa8ae1d1d93",
+      "source_anchors": [
+        ".card>summary{list-style:none;cursor:pointer;padding:var(--space-3) var(--space-4);display:flex;flex-direction:column;gap:var(--space-2)}",
+        ".card>summary:focus-visible{outline:1px solid var(--cyan);outline-offset:-1px;box-shadow:var(--cyan-glow)}"
+      ],
+      "candidate_anchors": [
+        ".technical-disclosure>summary{list-style:none;cursor:pointer;padding:var(--space-2) var(--space-3);",
+        ".technical-disclosure>summary:focus-visible{outline:1px solid var(--cyan);outline-offset:-1px;box-shadow:var(--cyan-glow)}"
+      ],
+      "exact_rule": "Reuse the exact immutable Cockpit details/summary focus, hover, border, cursor and token grammar for finite technical disclosures; adapt only the bounded wrapper selector and content binding, with no new visual or interaction decision.",
+      "source_git_blob_oid": "63a0f8ef81d3f6fbbabc8c2e85460716ed5a6ec2"
+    },
+    {
+      "issue": 5594,
+      "transformation_id": "issue-5594-disclosure-source-behavior",
+      "kind": "interaction_binding",
+      "source_path": "app/web/static/cockpit.js",
+      "source_commit": "339ec73ef93fb8af96a6dd7b1d739c147f5f69ea",
+      "source_sha256": "sha256:8bfdc94692eb6d8038f0883b7cb7f7e9346acde357e6af9b515b4120a9164b78",
+      "source_git_blob_oid": "6a51c15179e2b67779e9ea0e2f0615da2e81f9b8",
+      "source_anchors": [
+        "function cardMarkup(item) {",
+        "`<details class=\"card ${CARD_CLASS[item.band] || \"\"}\">`",
+        "`<summary><div class=\"meta\">"
+      ],
+      "candidate_anchors": [
+        "function technicalDetails(parent, summary, value, omitAxes = false) {",
+        "details.className = \"technical-disclosure\";",
+        "summary.dataset.testid = \"devui-technical-disclosure\";"
+      ],
+      "exact_rule": "Reuse the immutable Cockpit cardMarkup details/summary disclosure structure and bound keyboard interaction; adapt only the owner-language content renderer and finite technical disclosure wrapper, preserving GET-only/no-egress behavior."
+    },
+    {
+      "issue": 5595,
+      "transformation_id": "issue-5595-trust-frame-compact-disclosure",
+      "kind": "interaction_binding",
+      "source_path": "companion-ui/companion-app/companion_ui/workspace/devui_candidate/overview.js",
+      "source_commit": "dd928a5746f9c841a214d2da45ec2bf603e017a0",
+      "source_sha256": "sha256:44dcc72f6ad26eb6f5eb802dfa3c8cb1b981d8f864e5b017af8d54f8995750f9",
+      "source_git_blob_oid": "0a5d29b7c4648576f70ae23e827483f3c0aa00c4",
+      "source_anchors": [
+        "function providerStates(parent, value) {",
+        "function matrix(parent, value) {",
+        "const trust = document.querySelector('[data-testid=\"overview-trust-matrix\"]');"
+      ],
+      "candidate_anchors": [
+        "function trustSummary(parent, value) {",
+        "function renderTrustFrame(parent, value) {",
+        "const label = text(details, \"summary\", \"Inspect trust frame\");"
+      ],
+      "exact_rule": "Preserve the existing trust_frame payload and provider-state vocabulary; bind the existing native details/summary disclosure to a compact source count and keep each source-declared refused provider visible at Glance. Defer complete provider fields only inside the disclosure, without reclassifying detached metadata, inferring freshness/degradation, changing source/API/schema behavior, or adding a visual or authority pattern."
+    },
+    {
+      "issue": 5599,
+      "transformation_id": "issue-5599-overview-source-projection",
+      "kind": "content_binding",
+      "source_path": "app/builderops/devui_overview_inputs.py",
+      "source_commit": "263c3de19837757e2c0265d7ebe94c092734454b",
+      "source_sha256": "sha256:1db8ff25fdecc6d54776a5167a4da0389545acb5ce13f5ff7ba0a2861a06916e",
+      "source_git_blob_oid": "a969b68c98cfafbbb429d7b03024cb3c82b914de",
+      "source_anchors": [
+        "def _capability_evidence(",
+        "def _work_context_evidence(",
+        "def _next_action_evidence(",
+        "def _flaw_evidence(",
+        "def _candidate("
+      ],
+      "candidate_paths": [
+        "companion-ui/companion-app/companion_ui/workspace/devui_candidate/overview.js"
+      ],
+      "candidate_anchors": [
+        "function renderItem(parent, item) {",
+        "matrix(details, evidence);",
+        "rows(details, evidence, true);"
+      ],
+      "candidate_git_blob_oids": {
+        "companion-ui/companion-app/companion_ui/workspace/devui_candidate/overview.js": "bf61c7f1bbe22b54f658f59886134ac892a3260b"
+      },
+      "exact_rule": "Preserve server candidate identity, source order, cardinality, display label, reason, and zones while projecting admitted source-linked capability and owner work context through existing evidence and limitation fields. Holder/status/next_action remain descriptive source facts; no execution permission, maturity, API, schema, reader, writer, or visual behavior is inferred."
+    },
+    {
+      "issue": 5599,
+      "transformation_id": "issue-5599-candidate-wrap-reflow",
+      "kind": "layout_reflow",
+      "source_path": "companion-ui/companion-app/companion_ui/workspace/devui_candidate/devui.css",
+      "source_commit": "dd86e54221d04f9c730301ca734491b725c45be4",
+      "source_sha256": "sha256:9094a547edafcc6bff80f82ddae3b57975cb98890a7b5d2d3a79fac35f6bc8f3",
+      "source_git_blob_oid": "2d6e19e1f427d186bed8fc4391739baeda724737",
+      "source_anchors": [
+        ".rungs code{color:var(--fg-1);overflow-wrap:anywhere}"
+      ],
+      "candidate_paths": [
+        "companion-ui/companion-app/companion_ui/workspace/devui_candidate/devui.css"
+      ],
+      "candidate_anchors": [
+        ".rungs b{color:var(--fg-2);font-weight:var(--weight-medium);overflow-wrap:anywhere}",
+        ".body>.empty{overflow-wrap:break-word}"
+      ],
+      "candidate_git_blob_oids": {
+        "companion-ui/companion-app/companion_ui/workspace/devui_candidate/devui.css": "0a473a000bf9c15bb4ffbab93088c25e8f25d752"
+      },
+      "exact_rule": "Extend the accepted source-value wrapping grammar to preserved technical labels and full limitation text; retain every text value and axis layout with no new token, visual, interaction, or authority behavior.",
+      "source_dependencies": [
+        {
+          "source_path": "companion-ui/companion-app/companion_ui/workspace/devui_candidate/devui.css",
+          "source_commit": "dd86e54221d04f9c730301ca734491b725c45be4",
+          "source_git_blob_oid": "2d6e19e1f427d186bed8fc4391739baeda724737",
+          "source_anchor": ".rungs code{color:var(--fg-1);overflow-wrap:anywhere}"
+        },
+        {
+          "source_path": "app/web/static/cockpit.css",
+          "source_commit": "339ec73ef93fb8af96a6dd7b1d739c147f5f69ea",
+          "source_git_blob_oid": "63a0f8ef81d3f6fbbabc8c2e85460716ed5a6ec2",
+          "source_anchor": ".rungs .r-val{font-family:var(--font-mono);font-size:var(--text-xs);color:var(--fg-2);overflow-wrap:break-word}"
+        }
+      ]
+    },
+    {
+      "issue": 5599,
+      "transformation_id": "issue-5599-managed-wrap-reflow",
+      "kind": "layout_reflow",
+      "source_path": "app/web/static/cockpit.css",
+      "source_commit": "339ec73ef93fb8af96a6dd7b1d739c147f5f69ea",
+      "source_sha256": "sha256:d34fadfdd619534f6e0f9480a979b5caae52b65b9b05d8bb6db99fa8ae1d1d93",
+      "source_git_blob_oid": "63a0f8ef81d3f6fbbabc8c2e85460716ed5a6ec2",
+      "source_anchors": [
+        ".rungs .r-val{font-family:var(--font-mono);font-size:var(--text-xs);color:var(--fg-2);overflow-wrap:break-word}"
+      ],
+      "target_path": "app/builderops/devui_managed.css",
+      "target_anchors": [
+        ".rungs b{color:var(--fg-2);font-weight:var(--weight-medium);overflow-wrap:anywhere}",
+        ".body>.empty{overflow-wrap:break-word}",
+        ".limitations li{overflow-wrap:break-word}"
+      ],
+      "target_git_blob_oid": "ab2f7a228d1284347d9d2b67ca3388a090244f6d",
+      "exact_rule": "Carry the existing source-value wrapping pattern into the managed copy for labels and complete limitation text, preserving the existing limitations overlay and all text, axis layout, tokens, interactions, and authority boundaries.",
+      "source_dependencies": [
+        {
+          "source_path": "companion-ui/companion-app/companion_ui/workspace/devui_candidate/devui.css",
+          "source_commit": "dd86e54221d04f9c730301ca734491b725c45be4",
+          "source_git_blob_oid": "2d6e19e1f427d186bed8fc4391739baeda724737",
+          "source_anchor": ".rungs code{color:var(--fg-1);overflow-wrap:anywhere}"
+        },
+        {
+          "source_path": "app/web/static/cockpit.css",
+          "source_commit": "339ec73ef93fb8af96a6dd7b1d739c147f5f69ea",
+          "source_git_blob_oid": "63a0f8ef81d3f6fbbabc8c2e85460716ed5a6ec2",
+          "source_anchor": ".rungs .r-val{font-family:var(--font-mono);font-size:var(--text-xs);color:var(--fg-2);overflow-wrap:break-word}"
+        }
+      ]
+    },
+    {
+      "issue": 5637,
+      "transformation_id": "issue-5637-generated-token-sheet-link",
+      "kind": "content_binding",
+      "source_path": "app/web/static/signboard.html",
+      "source_commit": "91cbb2bb43216e0ff0818b0685f9c6c76342b1ad",
+      "source_sha256": "sha256:cae1c56696ec6e26a14f5997a49544a52d050d9ad18ffc924d56892329c0b408",
+      "source_git_blob_oid": "21915fb136800650548b6fbbd601ecee50e3c7bf",
+      "source_anchors": [
+        "<link rel=\"stylesheet\" href=\"/static/yggdrasil-tokens.css\">\n  <link rel=\"stylesheet\" href=\"/static/signboard.css\">"
+      ],
+      "candidate_paths": [
+        "companion-ui/companion-app/companion_ui/workspace/devui_candidate/overview.html",
+        "companion-ui/companion-app/companion_ui/workspace/devui_candidate/focus.html"
+      ],
+      "candidate_anchors": [
+        "<link rel=\"stylesheet\" href=\"/devui/assets/yggdrasil.css\">\n  <link rel=\"stylesheet\" href=\"/devui/assets/devui.css\">"
+      ],
+      "candidate_git_blob_oids": {
+        "companion-ui/companion-app/companion_ui/workspace/devui_candidate/overview.html": "f47bd3f93c6f33afb702bcb693362d43f52d35bb",
+        "companion-ui/companion-app/companion_ui/workspace/devui_candidate/focus.html": "bcf5e547bd70a5ed159d51a68c37c6ea5ce9dbbc"
+      },
+      "exact_rule": "Load the generated Yggdrasil tokens-only sheet as a same-origin DevUI asset immediately before the page stylesheet, as the shipped YDS-04 Builder pages do; the sheet is the generator's CSP-compatible rendering with no web-font import. No text, landmark, route, script, interaction, or authority change; the rendered token values are the accepted declarations the managed stylesheet previously copied inline."
+    }
+  ],
+  "historical_consumer_issues": [
+    5596
+  ]
+}

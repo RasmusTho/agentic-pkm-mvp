@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import os
 import sys
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -148,15 +148,190 @@ def clean_llm_env(monkeypatch: pytest.MonkeyPatch):
     yield monkeypatch
 
 
+@pytest.fixture
+def product_model_access_gateway(monkeypatch: pytest.MonkeyPatch):
+    """Deterministic Mac-portal fake for Product tests that are not API tests."""
+    import os
+    from datetime import datetime, timedelta, timezone
+    from types import SimpleNamespace
+
+    from app.components.llm import fabric
+    from app.model_access.catalog import CatalogModelDescriptor, CatalogSnapshot
+    from app.model_access.codex_remote_transport import RemoteCatalogError
+    from app.model_access.remote_contract import (
+        CatalogResponse,
+        CompletionResponse,
+        CompletionRouteIdentity,
+        EmbeddingRouteIdentity,
+        PreflightResponse,
+        ProductCatalogRequest,
+        ProductEmbeddingResponse,
+    )
+    from llm_contract import ModelCapabilities
+
+    from app.components.llm.router import LLMRouter
+
+    original_router_route = LLMRouter.route
+
+    def _route_for_fixture(self, intent):
+        if intent.task_kind not in {"embed", "extract.summary"}:
+            return original_router_route(self, intent)
+        if os.getenv("LLM_FORCE_PROVIDER") or os.getenv("LLM_FORCE_MODEL"):
+            return original_router_route(self, intent)
+        with monkeypatch.context() as scoped:
+            scoped.setenv("LLM_FORCE_PROVIDER", "mock")
+            return original_router_route(self, intent)
+
+    monkeypatch.setattr(LLMRouter, "route", _route_for_fixture)
+
+    class _Gateway:
+        def __init__(self) -> None:
+            self.preflight_requests: list[object] = []
+            self.completion_requests: list[object] = []
+            self.embedding_requests: list[object] = []
+            self.completion_content: str | Callable[[object], str] = "fixture Product answer"
+            self.completion_usage = None
+            self.embedding_error: Exception | None = None
+            self._routes: dict[str, CompletionRouteIdentity] = {}
+
+        @staticmethod
+        def _completion_route(provider: str, model: str) -> CompletionRouteIdentity:
+            if provider == "openai":
+                transport_id = "codex_cli" if model.endswith("-luna") else "openai_api"
+            elif provider == "ollama":
+                transport_id = "ollama_http"
+            elif provider == "anthropic":
+                transport_id = "anthropic_api"
+            else:
+                transport_id = "deepseek_api"
+            return CompletionRouteIdentity(
+                provider=provider,
+                model=model,
+                transport_id=transport_id,
+                catalog_snapshot_ref=f"catalog.{provider}_{transport_id}",
+                catalog_snapshot_hash="sha256:" + "a" * 64,
+            )
+
+        def preflight_product(self, request):
+            self.preflight_requests.append(request)
+            route = self._completion_route(request.provider, request.model)
+            receipt = SimpleNamespace(
+                receipt_id=f"fixture-{len(self.preflight_requests)}",
+                failure_before_selection=None,
+            )
+            self._routes[receipt.receipt_id] = route
+            return SimpleNamespace(
+                response=PreflightResponse(route=route, preflight_status="passed"),
+                receipt=receipt,
+            )
+
+        def catalog(self, request):
+            if not isinstance(request, ProductCatalogRequest) or request.provider != "openai":
+                raise RemoteCatalogError("catalog_unavailable")
+            now = datetime.now(timezone.utc)
+            snapshot = CatalogSnapshot.create(
+                provider="openai",
+                transport_id="codex_cli",
+                source_id="fixture_model_catalog",
+                fetched_at=now,
+                models=(
+                    CatalogModelDescriptor(
+                        provider="openai",
+                        model="gpt-5.6-luna",
+                        transports=("codex_cli",),
+                        capabilities=ModelCapabilities(
+                            structured_output=True,
+                            system_prompt_channel=True,
+                        ),
+                        reasoning_efforts=("low", "xhigh"),
+                        release_at=now - timedelta(seconds=1),
+                    ),
+                    CatalogModelDescriptor(
+                        provider="openai",
+                        model="gpt-6-luna",
+                        transports=("codex_cli",),
+                        capabilities=ModelCapabilities(
+                            structured_output=True,
+                            system_prompt_channel=True,
+                        ),
+                        reasoning_efforts=("low", "xhigh"),
+                        release_at=now,
+                    ),
+                ),
+            )
+            return CatalogResponse(snapshot=snapshot)
+
+        def discard_product_path_receipt(self, receipt) -> None:
+            if receipt is not None:
+                self._routes.pop(receipt.receipt_id, None)
+
+        def complete_product_selected_path(self, request, *, receipt):
+            self.completion_requests.append(request)
+            route = self._routes.pop(receipt.receipt_id)
+            content = (
+                self.completion_content(request)
+                if callable(self.completion_content)
+                else self.completion_content
+            )
+            return CompletionResponse(
+                route=route,
+                content=content,
+                dispatched_reasoning_effort=request.reasoning_effort,
+                usage=self.completion_usage,
+            )
+
+        def embed_product(self, request):
+            self.embedding_requests.append(request)
+            if self.embedding_error is not None:
+                raise self.embedding_error
+            if request.provider == "gemini":
+                transport_id = "gemini_api"
+            elif request.provider == "ollama":
+                transport_id = "ollama_http"
+            else:
+                transport_id = "mock"
+            route = EmbeddingRouteIdentity(
+                provider=request.provider,
+                model=request.model,
+                transport_id=transport_id,
+                catalog_snapshot_ref=f"catalog.{request.provider}_{transport_id}",
+                catalog_snapshot_hash="sha256:" + "a" * 64,
+            )
+            return SimpleNamespace(
+                response=ProductEmbeddingResponse(
+                    route=route,
+                    dimensions=request.dimensions,
+                    vector=tuple([0.125] * request.dimensions),
+                ),
+                selected_path_profile="ygg_vlan_primary",
+            )
+
+        def close(self) -> None:
+            return None
+
+    gateway = _Gateway()
+    monkeypatch.setattr(fabric, "_new_executor_path_router", lambda **_kwargs: gateway)
+    return gateway
+
+
 @pytest.fixture(autouse=True)
 def force_memory_store_for_non_pg(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch):
-    """Keep non-pg tests independent of DATABASE_URL/DB_DSN."""
+    """Keep non-PG cases independent of persistent and prior in-memory stores."""
 
-    if request.node.get_closest_marker("pg") is None:
+    from app.stores import reset_memory_store_backend
+
+    non_pg = request.node.get_closest_marker("pg") is None
+    if non_pg:
         monkeypatch.setenv("STORE_BACKEND", "memory")
         monkeypatch.delenv("DATABASE_URL", raising=False)
         monkeypatch.delenv("DB_DSN", raising=False)
-    yield monkeypatch
+        reset_memory_store_backend()
+    try:
+        yield monkeypatch
+    finally:
+        if non_pg:
+            # This clears only memory singletons, never the PostgreSQL backend.
+            reset_memory_store_backend()
 
 
 @pytest.fixture(autouse=True)
@@ -212,6 +387,33 @@ def _reset_retrieval_tuning_cache():
     reset_retrieval_tuning_cache()
     yield
     reset_retrieval_tuning_cache()
+
+
+@pytest.fixture(autouse=True)
+def _uncached_default_health_diagnostics(monkeypatch: pytest.MonkeyPatch):
+    """Evaluate DEFAULT_CONTRACT diagnostics live in tests (#6737).
+
+    Production serves product readiness and the index doctor from a short cache;
+    tests monkeypatch those seams between /readyz calls and must see each change.
+    """
+
+    from app.health_contract import DEFAULT_CONTRACT
+
+    DEFAULT_CONTRACT.diagnostic_cache.clear()
+    monkeypatch.setattr(DEFAULT_CONTRACT.diagnostic_cache, "ttl_seconds", 0.0)
+    yield
+    DEFAULT_CONTRACT.diagnostic_cache.clear()
+
+
+@pytest.fixture(autouse=True)
+def _reset_decisions_schema_assertion_memo():
+    """Keep schema-mutating tests fail-loud across process-global preflight memoization."""
+
+    from app.db.decisions_schema import reset_decisions_schema_assertion_memo
+
+    reset_decisions_schema_assertion_memo()
+    yield
+    reset_decisions_schema_assertion_memo()
 
 
 def pytest_addoption(parser) -> None:
@@ -553,10 +755,7 @@ def _is_builderops_dsn_consumer(item: object) -> bool:
     try:
         resolved.relative_to(ROOT / "tests" / "builderops" / "control_plane")
     except ValueError:
-        return (
-            resolved == ROOT / "tests" / "ops" / "test_builderops_backup_restore.py"
-            and "recovery_store" in getattr(item, "fixturenames", ())
-        )
+        return False
     return True
 
 

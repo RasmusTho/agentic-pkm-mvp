@@ -41,6 +41,7 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from collections.abc import Mapping
 from typing import Any
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -83,7 +84,7 @@ class OAuthWriterAdmissionError(RuntimeError):
     """Another process owns the channel's one OAuth writer transition."""
 
 
-def resolve_token_store_key() -> bytes:
+def resolve_token_store_key(environment: Mapping[str, str] | None = None) -> bytes:
     """Resolve the AES-256-GCM key, fail-loud (mirrors ``resolve_raw_store_key``).
 
     The key is a 64-char hex string (32 bytes) in ``YOUTUBE_TOKEN_STORE_KEY``;
@@ -91,7 +92,14 @@ def resolve_token_store_key() -> bytes:
     A missing or malformed key raises rather than falling back to plaintext or
     a fixed default key.
     """
-    raw = os.environ.get(KEY_ENV_VAR)
+    source = os.environ if environment is None else environment
+    raw = source.get(KEY_ENV_VAR)
+    if not raw:
+        # The host-secret bootstrap owns the temporary file; the consumer
+        # receives only its path and resolves the declared binding here.
+        from app.ops.host_secret_bootstrap import load_runtime_secret_values
+
+        raw = load_runtime_secret_values(source).get(KEY_ENV_VAR)
     if not raw:
         raise TokenStoreKeyMissingError(
             f"{KEY_ENV_VAR} is not set: YouTube OAuth tokens are encrypted at rest and this "
@@ -324,6 +332,7 @@ class OAuthWriterAdmission:
 
     def __init__(self, descriptor: int) -> None:
         self._descriptor = descriptor
+        self._release_lock = threading.Lock()
         self._released = False
 
     @property
@@ -331,13 +340,33 @@ class OAuthWriterAdmission:
         return self._released
 
     def release(self) -> None:
-        if self._released:
-            return
-        self._released = True
+        with self._release_lock:
+            if self._released:
+                return
+            self._released = True
+            try:
+                fcntl.flock(self._descriptor, fcntl.LOCK_UN)
+            finally:
+                os.close(self._descriptor)
+
+    close = release
+    cancel = release
+
+    def __enter__(self) -> "OAuthWriterAdmission":
+        return self
+
+    def __exit__(self, _exc_type: Any, _exc: Any, _traceback: Any) -> None:
+        self.release()
+
+    def __del__(self) -> None:
+        # The explicit lifecycle owns normal cleanup.  This is the last-resort
+        # path for a dropped device connection; release() is idempotent and
+        # lock-guarded so finalization cannot close another admission's fd.
         try:
-            fcntl.flock(self._descriptor, fcntl.LOCK_UN)
-        finally:
-            os.close(self._descriptor)
+            self.release()
+        except BaseException:
+            # Destructors must never surface cleanup failures or leak details.
+            pass
 
     def __repr__(self) -> str:
         return "OAuthWriterAdmission(path=***)"
@@ -351,7 +380,15 @@ class YouTubeTokenStore:
     transitions across processes.
     """
 
-    def __init__(self, path: Path | str | None = None) -> None:
+    def __init__(
+        self,
+        path: Path | str | None = None,
+        *,
+        read_only: bool = False,
+        environment: Mapping[str, str] | None = None,
+    ) -> None:
+        self._read_only = read_only
+        self._environment = environment
         if path is None:
             configured_path = (os.environ.get(PATH_ENV_VAR) or "").strip()
             state_root = canonical_oauth_state_root()
@@ -380,7 +417,11 @@ class YouTubeTokenStore:
             migrate_legacy_default = False
         self._lock = threading.Lock()
         if migrate_legacy_default:
-            self._migrate_legacy_default()
+            if read_only:
+                if any(self._entry_exists(p, label="legacy") for p in _legacy_default_token_store_paths()):
+                    raise OAuthStateMigrationError("legacy YouTube OAuth state requires migration")
+            else:
+                self._migrate_legacy_default()
         if path is None and not configured_path:
             self._preflight_existing_default_target()
 
@@ -517,16 +558,18 @@ class YouTubeTokenStore:
                 raise
             descriptor = -1
             try:
-                try:
-                    os.mkdir(_STATE_DIRECTORY, mode=0o700, dir_fd=runtime_fd)
-                except FileExistsError:
-                    pass
+                if not self._read_only:
+                    try:
+                        os.mkdir(_STATE_DIRECTORY, mode=0o700, dir_fd=runtime_fd)
+                    except FileExistsError:
+                        pass
                 descriptor = os.open(_STATE_DIRECTORY, flags, dir_fd=runtime_fd)
                 # The credential file cannot become authoritative until the
                 # private directory's entry is durable in its parent.  Fsync
                 # even when the directory pre-existed so a retry after an
                 # indeterminate earlier fsync closes that crash window.
-                os.fsync(runtime_fd)
+                if not self._read_only:
+                    os.fsync(runtime_fd)
             except OSError:
                 if descriptor >= 0:
                     os.close(descriptor)
@@ -539,6 +582,8 @@ class YouTubeTokenStore:
             try:
                 metadata = parent.lstat()
             except FileNotFoundError:
+                if self._read_only:
+                    raise OAuthStateBoundaryError("private YouTube OAuth state directory is unavailable") from None
                 try:
                     parent.mkdir(mode=0o700)
                 except FileExistsError:
@@ -989,6 +1034,8 @@ class YouTubeTokenStore:
         return data
 
     def _write_file(self, data: dict[str, Any]) -> None:
+        if self._read_only:
+            raise OAuthStateBoundaryError("read-only YouTube token store cannot write")
         directory_fd = self._open_state_directory()
         temporary_name = f".{self._path.name}.{uuid.uuid4().hex}.tmp"
         descriptor: int | None = None
@@ -1035,6 +1082,8 @@ class YouTubeTokenStore:
     def acquire_writer_admission(self) -> OAuthWriterAdmission:
         """Acquire the channel's nonblocking cross-process OAuth writer lease."""
 
+        if self._read_only:
+            raise OAuthStateBoundaryError("read-only YouTube token store cannot acquire writer admission")
         directory_fd = self._open_state_directory()
         try:
             descriptor = os.open(
@@ -1085,7 +1134,7 @@ class YouTubeTokenStore:
 
     def put(self, binding_id: str, token: StoredToken) -> None:
         """Encrypt and persist ``token`` for ``binding_id`` (requires the key)."""
-        key = resolve_token_store_key()
+        key = resolve_token_store_key(self._environment)
         plaintext = json.dumps(token._to_plain(), sort_keys=True).encode("utf-8")
         nonce = os.urandom(_NONCE_BYTES)
         ciphertext = AESGCM(key).encrypt(nonce, plaintext, None)
@@ -1109,7 +1158,7 @@ class YouTubeTokenStore:
             record = self._load_file()["records"].get(binding_id)
         if record is None:
             return None
-        key = resolve_token_store_key()
+        key = resolve_token_store_key(self._environment)
         ciphertext = base64.b64decode(record["ciphertext"])
         nonce = base64.b64decode(record["nonce"])
         plaintext = AESGCM(key).decrypt(nonce, ciphertext, None)

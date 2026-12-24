@@ -23,8 +23,10 @@ converge") and #3119's closing fix (PR #3126, visible-warning-only, not self-hea
 chose not to make the watcher follow live selection. SETTINGS-05 implements the opposite ruling:
 the compatibility watcher follows the one committed compatibility binding.
 
-This is future-state specification, not shipped truth. GitHub issue #3163 is the blocked SETTINGS-05
-validation hub. It must not be claimed as one implementation issue.
+This is a future-state specification, not a substitute for live delivery evidence. GitHub issue
+#3163 was the blocked SETTINGS-05 validation hub; it is now delivered and closed after #4967,
+#4968, and #4969 plus the aggregate acceptance receipt. Parent #3156 remains open for final
+capability acceptance. This document must not be treated as the live lifecycle authority.
 
 ## Authority boundary and prerequisites
 
@@ -41,6 +43,12 @@ Those substrate and registry responsibilities are owned by MVR-01:
 - SETTINGS-05A owns the schema-specific `minimum_settings_rebind_runtime=1` floor. It records that
   floor before the first `settings_rebind.v1` record becomes authoritative, migrates every producer,
   and adds host/process preflight so an older writer cannot read or rewrite the new record.
+- The enabling child #5365 hardens the existing compatibility bridge without activating scoped
+  picker behavior: API/CLI default SET and CLEAR, legacy choose/open, the separately running watcher,
+  and the scalar worker share one cross-process ingress gate and durable handoff revision. A prepared
+  revision blocks stale compatibility effects until admitted A work is released; no-target CLEAR
+  preserves `last_active_vault_ref`, and pre-commit faults cancel back to A while post-commit faults
+  recover forward to B. #3860 remains the final MVR-05B integration and closure authority.
 
 ## What This Task Does
 
@@ -56,14 +64,40 @@ Those substrate and registry responsibilities are owned by MVR-01:
 - Activates the production compatibility picker transaction only after the durable record and watcher
   reconciler are proven. The picker closes and drains compatibility-mutation ingress, prepares the
   revision, waits for watcher quiescence (or durable `no_lifecycle`), commits selection and binding,
-  then resumes the watcher and invokes the SETTINGS-01 reload path exactly once. `VaultChangedEvent`
+  then resumes the watcher and invokes the SETTINGS-01 reload path exactly once after durable
+  completion. If a process dies after the idempotent reload callback but before the completion
+  marker is written, recovery may replay that same callback; the durable marker prevents a second
+  reload after completion. `VaultChangedEvent`
   remains an optional same-process wake-up hint, never cross-process delivery authority.
+- For a normal `remember=true` selection while registry authority is dormant, the existing legacy
+  app-local scalar producer runs only after that rebind commit succeeds, so the authoritative scalar
+  cannot advance on a failed rebind. `remember=false` does not add a scalar write. Once registry
+  authority is active, the registry commit remains authoritative and the legacy scalar is never
+  written; a required dormant scalar persistence failure is surfaced to the caller.
 - Recovers pre-commit failure by cancelling and resuming A before ingress reopens. Post-commit recovery
   rolls forward while ingress remains blocked until the old-root scan/buffer drain and resume finish.
   No candidate-root effect occurs before commit; no accepted or direct-filesystem A write in the
   handoff window is stranded.
 - Makes `ingest_binding` report binding, schema, phase, desired/applied revision, and failure posture
   truthfully. Display-only fields in `runtime/settings/instance.yaml` never decide a binding.
+- **Bridge retirement (shipped, MVR-06B / #3864).** The MVR-06B compatibility bridge handoff
+  (`background-supervisor-handoff`) retires this record as the watcher *binding authority* in one
+  atomic registry generation: the live candidate becomes durable background intent
+  `compatibility_binding_id` and the `backgroundSupervisor` receipt names `settings_rebind.v1` as
+  the retired bridge. The record itself, its watcher reconciler, and its SETTINGS-01 reload stay
+  the one production two-phase drain/rebind journal; nothing forks it. After the handoff:
+  - a compatibility-mode picker choose/open or MVR-02 default set/clear still runs this exact
+    prepare → watcher quiescent ack → commit → post-commit old-root drain → resume → reload
+    transaction, and its commit also writes the next background-intent revision (provenance
+    `compatibility_handoff` or `compatibility_default`) in the same generation, so the
+    supervisor never resolves, reloads, or effects the candidate before commit; pre-commit
+    failure resumes the old binding, post-commit failure rolls forward from durable phase and
+    revision truth even when every wake-up hint is lost;
+  - governed background add/remove, production registration removal, and the MVR-06 channel
+    transfer hook drive the same journal toward the new running binding without moving picker
+    history;
+  - once intent is `explicit`, picker choose/open is foreground selection only and default
+    changes never rebind the watcher.
 
 ## Concretely
 
@@ -74,6 +108,13 @@ GET  /api/health -> watcher.ingest_binding.status == "bound"
 # a new file under the committed binding is ingested without a container restart
 ```
 
+When the watcher is explicitly enabled but has no bootstrap path, it stays
+running-idle until the picker commits the first selection. That initial
+selection is allowed to use the durable `no_lifecycle` posture because there
+is no old root to bracket; the watcher then adopts the committed candidate
+from the protected registry and revalidates the candidate vault's local
+watcher permission at the adoption seam.
+
 ## Why This Matters
 
 Selection can be the compatibility source of truth only when the independently deployed watcher
@@ -81,8 +122,9 @@ follows it without losing old-root work or observing the candidate root prematur
 
 ## Bounded implementation issue decomposition
 
-This specification maps to three serial, independently mergeable GitHub child issues under blocked
-validation hub #3163. It must never be filed or claimed as one monolithic implementation issue.
+This specification maps to three serial, independently mergeable GitHub child issues under the
+delivered SETTINGS-05 validation hub #3163. It must never be filed or claimed as one monolithic
+implementation issue.
 Each extracted issue copies the shared Context, Source Anchors, SBS Impact, Constraints, Out of
 Scope, and only its mapped acceptance criteria and validation commands.
 
@@ -105,38 +147,45 @@ deliveries precisely because production initiation stays fail-closed until C.
 
 ## Acceptance Criteria
 
-- [ ] **SETTINGS-05A:** API and watcher startup use the production protected-store resolver to read
+- [x] **SETTINGS-05A:** API and watcher startup use the production protected-store resolver to read
       the same complete `settings_rebind.v1` revision; atomic write/restart preserves stable binding
       IDs, monotonic desired/applied revisions, phase, lifecycle posture, and checksum.
   - Verify: `tests/integration/test_settings_rebind_record.py::test_api_and_watcher_startup_share_one_dormant_rebind_revision`
-- [ ] **SETTINGS-05A:** Interrupted record writes and every persisted phase recover through the
+- [x] **SETTINGS-05A:** Interrupted record writes and every persisted phase recover through the
       production store/startup path to the last complete revision, never a guessed binding or partial
       record; invalid checksum/revision fails before watcher root resolution.
   - Verify: `tests/integration/test_settings_rebind_record.py::test_production_startup_recovers_every_dormant_record_phase_fail_closed`
-- [ ] **SETTINGS-05A:** Init/bootstrap, migration, no-lifecycle setup, and runtime fixtures produce the
+- [x] **SETTINGS-05A:** Init/bootstrap, migration, no-lifecycle setup, and runtime fixtures produce the
       same current schema, while production picker/API and direct initiation calls remain sealed and
       cannot change selection or watcher behavior before SETTINGS-05C.
   - Verify: `tests/architecture/test_settings_rebind_producers.py::test_all_producers_match_production_rebind_schema_and_activation_seal`
-- [ ] **SETTINGS-05A:** The rollout records `minimum_settings_rebind_runtime=1` before the first
+- [x] **SETTINGS-05A:** The rollout records `minimum_settings_rebind_runtime=1` before the first
       authoritative v1 record; host-side and process startup guards reject incompatible API/watcher
       capability before protected-state access or root resolution.
   - Verify: `tests/ops/test_settings_rebind_runtime_floor.py::test_rebind_floor_blocks_incompatible_api_and_watcher_before_start`
-- [ ] **SETTINGS-05A:** Every CLI, bootstrap/reconciliation, compiler/delta, fixture, and direct
+- [x] **SETTINGS-05A:** Every CLI, bootstrap/reconciliation, compiler/delta, fixture, and direct
       store/manager producer is migrated in the same slice and fails before protected-state mutation
       when it cannot preserve the v1 floor and revision.
   - Verify: `tests/ops/test_settings_rebind_runtime_floor.py::test_rebind_floor_blocks_every_legacy_writer_after_cutover`
 
 - [ ] **SETTINGS-05B:** The separately deployed production watcher loop consumes a prepared dormant
       revision, finishes the captured A tick, retains durable A event observation through commit,
-      acknowledges only after its pre-commit scan, and applies no candidate-root effect.
+      acknowledges only after a complete healthy pre-commit scan of A, and applies no candidate-root
+      effect. A kill switch, missing/unhealthy scope, backoff, error, rate limit, or retained unemitted
+      observation fails loud without acknowledgement.
   - Verify: `tests/integration/test_watcher_cross_process_rebind.py::test_production_watcher_reconciler_quiesces_old_binding_without_picker_activation`
 - [ ] **SETTINGS-05B:** The production watcher reconciler brackets commit with old-root scans, drains
       and receipts the A buffer before B, and fault injection at acknowledge/commit/drain/resume
-      converges after restart without stranded A work or premature B work.
+      converges after restart without stranded A work or premature B work. Watcher receipts are bound
+      to the desired revision so a completed revision cannot block the next monotonic revision and a
+      stale current-revision receipt still fails closed. A durable `drained` receipt remains
+      non-terminal until any resumed A scan is merged and receipted before `completed`.
   - Verify: `tests/integration/test_watcher_cross_process_rebind.py::test_dormant_reconciler_failure_matrix_preserves_old_root_observation`
 - [ ] **SETTINGS-05B:** An intentionally absent/disabled production watcher records and reconciles
       durable `no_lifecycle`; missing, invalid, and failed lifecycle states remain loud, while the
-      production picker initiation path is still capability-sealed.
+      production picker initiation path is still capability-sealed. Disabled/no-vault reconciliation
+      is selected before active-watcher binding validation, so the legitimate no-prior-binding posture
+      can record `no_lifecycle` without inventing A or requiring both binding IDs.
   - Verify: `tests/integration/test_watcher_cross_process_rebind.py::test_dormant_no_lifecycle_reconciles_without_unsealing_picker`
 
 - [ ] **SETTINGS-05C:** Production choose/open closes and drains compatibility-mutation ingress,
@@ -182,6 +231,8 @@ deliveries precisely because production initiation stays fail-closed until C.
 
 ### SETTINGS-05B validation
 
+- Fail-closed acknowledgement regressions: `tests/ops/test_start_full_runtime_health.py::test_no_vault_rebind_rejects_existing_watcher_before_acknowledgement`, `tests/watcher/test_registry.py`, and `tests/integration/test_watcher_cross_process_rebind.py::test_drained_rebind_requires_resumed_old_root_scan_before_completion` cover failed watcher stop, incomplete traversal, and retry after a resumed old-root scan. These are local contract proofs, not deployment or owner acceptance.
+
 - `RUN_INTEGRATED_RUNTIME_UAT=1 pytest -q tests/integration/test_watcher_cross_process_rebind.py -k "dormant or reconciler"`
 - Verify the production picker/API remains capability-sealed.
 
@@ -223,7 +274,8 @@ forward to B, and `no_lifecycle` is explicit rather than inferred from a missing
 
 ## Related GitHub Issues
 
-Issue #3163 is the blocked validation hub. Extract three serial child issues from the stable
-`Bounded implementation issue decomposition` anchor after this specification repair merges. Keep
-05A blocked on #3854/#3855; keep 05B blocked on 05A and 05C blocked on 05B. Use Sol/xhigh for
-architecture/concurrency review; downstream `issue-to-code` re-derives live capability per TCD.
+Issue #3163 is the delivered and closed validation hub. Its three serial child issues — #4967,
+#4968, and #4969 — were extracted from the stable `Bounded implementation issue decomposition`
+anchor and delivered in order; their aggregate acceptance receipt is recorded on #3163. Parent
+#3156 remains open for final capability acceptance. Use Sol/xhigh for architecture/concurrency
+review; downstream `issue-to-code` re-derives live capability per TCD.

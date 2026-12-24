@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import subprocess
 import sys
 import urllib.error
@@ -24,8 +25,8 @@ from typing import Any
 
 
 APP_CODE_SERVICES = ("api", "worker", "watcher", "heimdal-capture-watch")
+CORE_APP_CODE_SERVICES = ("api", "worker", "watcher")
 GATEWAY_SERVICE = "companion-ui"
-ALL_SERVICES = (*APP_CODE_SERVICES, GATEWAY_SERVICE)
 
 CHANNEL_SPECS = {
     "dev": {"compose_project": "pkm-dev", "api_port": 18001, "gateway_port": 8111},
@@ -50,6 +51,8 @@ class ServiceFitness:
     app_bind_mount_sources: tuple[str, ...] = ()
     state: str | None = None
     health: str | None = None
+    capture_watch_configured: bool | None = None
+    image_id: str | None = None
 
     @property
     def has_app_bind_mount(self) -> bool:
@@ -61,6 +64,7 @@ class ServiceFitness:
             "container_id": self.container_id,
             "image": self.image,
             "image_tag": self.image_tag,
+            "image_id": self.image_id,
             "app_bind_mount_sources": list(self.app_bind_mount_sources),
             "state": self.state,
             "health": self.health,
@@ -120,7 +124,9 @@ def _default_docker_runner(args: list[str]) -> str:
 
 def _default_http_get_json(url: str) -> dict[str, Any]:
     try:
-        with urllib.request.urlopen(url, timeout=5) as response:
+        # The health endpoints answer correctly but slowly on a loaded two-core
+        # host; match the per-request limit of scripts/deploy_channel.sh.
+        with urllib.request.urlopen(url, timeout=10) as response:
             payload = response.read().decode("utf-8")
     except (OSError, urllib.error.URLError) as exc:
         raise FleetModelInspectionError(f"GET {url} failed: {exc}") from exc
@@ -149,7 +155,7 @@ def _read_channel_pin(root: Path, channel: str) -> str:
 
 def _image_tag(image: str) -> str:
     # ghcr.io/org/name:tag -> tag; sha-only pins may also be passed directly.
-    tail = image.rsplit("/", 1)[-1]
+    tail = image.split('@', 1)[0].rsplit("/", 1)[-1]
     if ":" in tail:
         return tail.rsplit(":", 1)[1]
     return image
@@ -157,6 +163,29 @@ def _image_tag(image: str) -> str:
 
 def _matches_pin(image: str, pin: str) -> bool:
     return image == pin or _image_tag(image) == pin
+
+
+def _capture_watch_configured_from_env(raw_env: Any) -> bool:
+    if raw_env is None:
+        raise FleetModelInspectionError(
+            "API container environment could not be inspected for capture-watch configuration"
+        )
+    if not isinstance(raw_env, (list, tuple)):
+        raise FleetModelInspectionError(
+            "API container environment could not be inspected for capture-watch configuration"
+        )
+
+    key = "HEIMDAL_CAPTURE_WATCH_DIR"
+    values = [
+        entry.split("=", 1)[1]
+        for entry in raw_env
+        if isinstance(entry, str) and entry.startswith(f"{key}=")
+    ]
+    if len(values) > 1:
+        raise FleetModelInspectionError(
+            "API container has duplicate HEIMDAL_CAPTURE_WATCH_DIR entries"
+        )
+    return bool(values and values[0] != "")
 
 
 def _inspect_service(
@@ -184,7 +213,8 @@ def _inspect_service(
             f"docker inspect for service '{service}' returned no container data"
         )
     info = inspected[0]
-    image = str((info.get("Config") or {}).get("Image") or info.get("Image") or "")
+    config = info.get("Config") or {}
+    image = str(config.get("Image") or info.get("Image") or "")
     mounts = info.get("Mounts") or []
     app_bind_sources = tuple(
         str(mount.get("Source") or "")
@@ -198,11 +228,17 @@ def _inspect_service(
     return ServiceFitness(
         service=service,
         container_id=container_id,
+        image_id=str(info.get('Image') or ''),
         image=image,
         image_tag=_image_tag(image),
         app_bind_mount_sources=app_bind_sources,
         state=state.get("Status"),
         health=health.get("Status"),
+        capture_watch_configured=(
+            _capture_watch_configured_from_env(config.get("Env"))
+            if service == "api"
+            else None
+        ),
     )
 
 
@@ -228,6 +264,7 @@ def check_fleet_model_fitness(
     *,
     root: Path | str = Path.cwd(),
     require_pinned: bool = False,
+    capture_watch_configured: bool | None = None,
     docker_runner: DockerRunner = _default_docker_runner,
     http_get_json: HttpJsonGetter = _default_http_get_json,
 ) -> FleetModelFitnessResult:
@@ -238,20 +275,69 @@ def check_fleet_model_fitness(
     root_path = Path(root)
     spec = CHANNEL_SPECS[channel]
     pin = _read_channel_pin(root_path, channel)
-    services = tuple(
+    lines = (root_path / 'config/deploy' / (channel + '.env')).read_text().splitlines()
+    suffixes = [line.split('=', 1)[1] for line in lines if line.startswith('APP_IMAGE_DIGEST_SUFFIX=')]
+    repositories = [line.split('=', 1)[1] for line in lines if line.startswith('APP_IMAGE_REPOSITORY=')]
+    digest_ref = None
+    expected_image_id = None
+    if len(suffixes) > 1:
+        raise FleetModelInspectionError('invalid immutable channel image pin')
+    if suffixes and suffixes[0]:
+        if (len(suffixes) != 1 or re.fullmatch(r'@sha256:[0-9a-f]{64}', suffixes[0]) is None
+            or len(repositories) != 1):
+            raise FleetModelInspectionError('invalid immutable channel image pin')
+        digest_ref = repositories[0] + ':' + pin + suffixes[0]
+        try:
+            image_info = json.loads(docker_runner(['image', 'inspect', digest_ref]))
+            expected_image_id = image_info[0]['Id']
+            if re.fullmatch(r'sha256:[0-9a-f]{64}', expected_image_id) is None:
+                raise ValueError()
+        except (ValueError, KeyError, IndexError, TypeError):
+            raise FleetModelInspectionError('cannot verify immutable channel image') from None
+    core_services = tuple(
         _inspect_service(
             service,
             str(spec["compose_project"]),
             docker_runner=docker_runner,
         )
-        for service in ALL_SERVICES
+        for service in CORE_APP_CODE_SERVICES
     )
-    app_services = tuple(service for service in services if service.service in APP_CODE_SERVICES)
+    api_service = next(service for service in core_services if service.service == "api")
+    if capture_watch_configured is None:
+        if api_service.capture_watch_configured is None:
+            raise FleetModelInspectionError(
+                "cannot determine capture-watch configuration from API container"
+            )
+        capture_watch_configured = api_service.capture_watch_configured
+
+    selected_app_code_services = (
+        APP_CODE_SERVICES if capture_watch_configured else CORE_APP_CODE_SERVICES
+    )
+    optional_capture_service = (
+        (
+            _inspect_service(
+                "heimdal-capture-watch",
+                str(spec["compose_project"]),
+                docker_runner=docker_runner,
+            ),
+        )
+        if capture_watch_configured
+        else ()
+    )
+    gateway_service = _inspect_service(
+        GATEWAY_SERVICE,
+        str(spec["compose_project"]),
+        docker_runner=docker_runner,
+    )
+    services = (*core_services, *optional_capture_service, gateway_service)
+    app_services = tuple(
+        service for service in services if service.service in selected_app_code_services
+    )
     app_bind_services = tuple(service for service in app_services if service.has_app_bind_mount)
     bind_services = tuple(service for service in services if service.has_app_bind_mount)
     if not bind_services:
         model = "pinned-image"
-    elif len(app_bind_services) == len(APP_CODE_SERVICES):
+    elif len(app_bind_services) == len(selected_app_code_services):
         model = "checkout"
     else:
         model = "mixed"
@@ -288,14 +374,17 @@ def check_fleet_model_fitness(
             f"{sources}"
         )
     for service in app_services:
+        if digest_ref and (service.image != digest_ref or service.image_id != expected_image_id):
+            violations.append(f"service '{service.service}' differs from immutable channel image")
         if not _matches_pin(service.image, pin):
             violations.append(
                 f"service '{service.service}' runs image tag '{service.image_tag}', "
                 f"expected channel pin '{pin}'"
             )
 
-    gateway_service = next(service for service in services if service.service == GATEWAY_SERVICE)
     gateway_sha = gateway_service.image_tag
+    if digest_ref and (gateway_service.image != digest_ref or gateway_service.image_id != expected_image_id):
+        violations.append('gateway differs from immutable channel image')
     if not _matches_pin(gateway_service.image, pin):
         violations.append(
             f"gateway service '{GATEWAY_SERVICE}' runs image tag '{gateway_sha}', "
@@ -372,6 +461,20 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Fail when the observed fleet model is checkout. Used by deploy receipts.",
     )
+    capture_group = parser.add_mutually_exclusive_group()
+    capture_group.add_argument(
+        "--capture-watch-configured",
+        dest="capture_watch_configured",
+        action="store_true",
+        help="Require the capture watcher (deployment preflight result).",
+    )
+    capture_group.add_argument(
+        "--capture-watch-disabled",
+        dest="capture_watch_configured",
+        action="store_false",
+        help="Allow the capture watcher to be absent (deployment preflight result).",
+    )
+    parser.set_defaults(capture_watch_configured=None)
     return parser
 
 
@@ -382,6 +485,7 @@ def main(argv: list[str] | None = None) -> int:
             args.channel,
             root=args.root,
             require_pinned=args.require_pinned,
+            capture_watch_configured=args.capture_watch_configured,
         )
     except FleetModelInspectionError as exc:
         print(f"fleet-model-fitness: ERROR - {exc}", file=sys.stderr)

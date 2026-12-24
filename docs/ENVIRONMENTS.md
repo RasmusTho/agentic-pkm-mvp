@@ -5,9 +5,9 @@ Doc role: Core SoT
 Authority: Canonical environment contract for the current baseline and forward-line work; defines what `dev`, `test`, and `prod` mean, what must remain invariant, and what may vary. Architecture, operations, testing, status, and component docs should reference this document instead of restating environment policy. Release-channel semantics (channel identity, DB-per-channel, promotion, rollback) are owned by `docs/RELEASE_CHANNELS/README.md`.
 Temporal class: operational
 Review cadence: as environment/channel posture changes
-Last reviewed: 2026-08-22
-Last live runtime verification: 2026-08-22 (Tailscale hosts `ygg-dev` and `ygg-prod`; `ygg-test` was not present/reachable)
-Last verified against: docs/RELEASE_CHANNELS/README.md, docs/deployment/DEPLOYMENT_AND_ENVIRONMENTS.md, docker-compose.full-host-vault.yml, scripts/lib/deploy_channel_compose.sh, docs/STATUS.md (§Cognitive Expansion — activation status), ops/promotions/2026-06-13-cc3ce65d.md
+Last reviewed: 2026-10-21 (infrastructure-status routing only; environment policy unchanged)
+Current infrastructure observation reference: 2026-10-21, `yggdrasil-infra/CURRENT_STATUS.md`; earlier runtime/acceptance receipts retain their original scope and dates.
+Last verified against: docs/RELEASE_CHANNELS/README.md, docs/DEV_TEST_PROD_STARTUP_REDESIGN/README.md, app/release_channels/promotion_receipt.py, docs/deployment/DEPLOYMENT_AND_ENVIRONMENTS.md, docs/deployment/profiles/TARS_PROXMOX.md, config/platform/product_tars_channel_topology.v1.schema.json, app/ops/product_tars_channel_topology.py, docker-compose.full-host-vault.yml, scripts/lib/deploy_channel_compose.sh, docs/STATUS.md (§Cognitive Expansion — activation status), ops/promotions/2026-06-13-cc3ce65d.md; Builder Vault dated evidence `docs/handoffs/TARS_CHANNEL_ACCESS_MEMORY.md`, `docs/handoffs/TARS_CHANNEL_ACCESS_REPAIR_RECEIPT_2026-09-07.md`, and `docs/handoffs/TARS_DEV_WATCHER_UPGRADE_2026-09-07.md`; read-only live dev/test evidence in [MARR Issue #5618, 2026-10-03 addendum](https://github.com/RasmusTho/agentic-pkm-mvp/issues/5618#issuecomment-5973820903)
 
 ## Overview
 
@@ -19,22 +19,30 @@ Reading rule:
 - Use this document when a change touches environment-specific behavior, storage boundaries, runtime topology, write safety, rollout posture, or local bootstrap expectations.
 - Use `docs/ARCHITECTURE.md` for system structure, `docs/OPERATIONS.md` for operator procedure, `docs/TESTING.md` for verification layers, and `docs/STATUS.md` for current rollout posture.
 
-## Current live runtime topology
+## Current infrastructure status and environment ownership
 
-The live product runtime is now intended to run on the new Linux/Tailscale hosts. The Mac mini is an
-Ollama/model host only; its legacy `pkm-*` Compose stacks are not evidence that the product runtime is
-deployed there. The following is the verified live baseline as of 2026-08-22:
+The dated physical inventory is owned by [yggdrasil-infra — Current local infrastructure](https://github.com/RasmusTho/yggdrasil-infra/blob/main/CURRENT_STATUS.md).
+It records observed Macs, TARS guest roles, Docker engines, network, storage and services, with
+explicit gaps and a 2026-10-21 observation date. Builder Vault carries the sanitized operational
+handoff and protected host-local evidence locator. Private addresses and data bindings are not
+copied into this environment contract.
 
-| Environment | Live endpoint evidence | Current state | Artifact identity |
-| --- | --- | --- | --- |
-| `dev` (`ygg-dev`) | API `:18001` and Companion UI `:8111` respond | API required checks pass, but runtime is degraded: watcher paused and two dead-lettered events; LLM provider is `mock` | `/version` reports `git_sha=unknown`, `built_at` empty |
-| `test` | No `ygg-test` peer or reachable test API/UI endpoint was found | Not deployed/available for staged verification | No candidate identity available |
-| `prod` (`ygg-prod`) | API liveness `:18000` responds; UI `:8113` unavailable | Functional health is failing: stale/paused watcher and no worker heartbeat | `/version` reports `git_sha=unknown`, `built_at` empty |
+This document continues to own environment selection, path scoping and isolation. The
+[TARS profile](deployment/profiles/TARS_PROXMOX.md) retains placement/qualification requirements;
+[deployment](deployment/DEPLOYMENT_AND_ENVIRONMENTS.md) and
+[release channels](RELEASE_CHANNELS/README.md) retain deployment, promotion and acceptance authority.
+The observed status is descriptive and grants none of those operations.
 
-This table is runtime evidence, not a replacement for the environment contract below. Promotion is
-blocked until the new host deployment path is authoritative, the candidate has an exact immutable
-identity, `test` is reachable, and the test verification receipt is green. Until then, local Compose
-commands are a fallback for development/testing only and must not be reported as promotion evidence.
+The October 3 dev/test table and September prod summary formerly embedded here are dated history,
+not the current inventory. Earlier single-call Model Access and staged deployment receipts retain
+only the exact scope they proved. Current host liveness, Docker health or an installed executor
+does not replace candidate-bound functional or promotion evidence.
+
+The existing placement and access constraints remain: exact channel VM and Docker engine identities
+are fresh `product_tars_channel_topology.v1` qualification inputs, not environment-selection values.
+VM 102 (`bob-1`, guest/system `builder-system`) remains separate from Product channel placement.
+Channel SSH evidence does not authorize VM-102 access, and no channel key is to be copied to Builder
+System. Do not start VM 9000 or restore VM 103 without a new owner-authorized decision.
 
 ## Vault terminology
 
@@ -45,7 +53,7 @@ The four senses:
 - **Content vault** — the directory of Markdown notes the user authors and owns (the Obsidian-style sense: the folder a human opens).
   - *Invariants*: this is the human-first surface; writes to its tracked notes remain deterministic and guarded by write-safety and idempotency rules (see §Cross-Environment Invariants). `prod` operates on the operator's real content vault; `dev` and `test` use intentionally separate non-production content vaults (see §Vaults and Human-Facing Files). The continuity set that recovery must preserve is the content vault's notes plus their companion notes.
 
-- **Vault-settings** — the per-vault settings/config surface that lives *inside* a content vault at the single canonical root `<vault>/settings/` (see `app/settings/locations.py` and `docs/CONCEPTS/VAULT_AND_SETTINGS_CONTEXT.md`). Retired locations are one-release compatibility inputs only: reads warn loudly, canonical files shadow matching legacy files, and values are never merged.
+- **Vault-settings** — the per-vault settings/config surface that lives *inside* a content vault at the single canonical root `<vault>/settings/` (see `app/settings/locations.py` and `docs/SETTINGS.md`). Retired locations are one-release compatibility inputs only: reads warn loudly, canonical files shadow matching legacy files, and values are never merged. `docs/SETTINGS.md` owns the mechanism and resolution rules; this document owns the four vault senses and their environment invariants.
   - *Invariants*: settings and policy remain the control surface for runtime behavior; environment selection must not bypass policy, allowlists, or write guards. Vault-settings are scoped to a specific content vault, not global, and a content vault whose required settings are corrupt or missing is `invalid`/`uninitialized` rather than usable. Their presence/validity is what distinguishes a *selected and initialized* vault from a merely existing folder.
 
 - **`VAULT_ROOT` runtime binding** — the env/runtime binding that points the running process at a content vault at boot (resolved by `resolve_vault_root` / `resolve_optional_vault_root` in `app/config/paths.py`).
@@ -175,15 +183,15 @@ Writing the host path into the container's `VAULT_ROOT` is what made `resolve_va
 
 A **third** independent binding slot exists alongside the two above, and it is the one most likely to silently diverge from the human's expectation: the **watcher/worker's own boot-time binding**, governed by `WATCHER_VAULT_PATH` (`app/watcher/config.py`), not by `VAULT_ROOT` and not by the API process's in-process `VaultManager` selection.
 
-This split is **deliberate, documented architecture**, not a bug: the watcher is a background daemon with an independent lifecycle, and converging it onto the HTTP process's in-memory `VaultManager` singleton would couple a background daemon to an HTTP runtime boundary it must not own (`app/watcher/config.py` module docstring, #2476 — "document the split, do not converge"). Three binding slots, three sources:
+The watcher is still a separately deployed daemon and `WATCHER_VAULT_PATH` is still its bootstrap adapter. The former #2476 posture ("document the split, do not converge") is superseded for the one compatibility lifecycle by SETTINGS-05C: the picker and watcher do not share the HTTP process's in-memory `VaultManager`, but they do converge through the protected, checksummed `settings_rebind.v1` transaction. Three inputs remain distinct:
 
 - **API vault selection** — `VaultManager` in-process state (`app/vault/manager.py`), set by `POST /api/companion/vault/select` / `/vault/initialize`. This is what "vault selected through the Companion UI" means.
 - **`VAULT_ROOT` runtime binding** — the API process's own env/boot pointer (§Vault terminology above), read by `resolve_vault_root()` / `resolve_optional_vault_root()`.
-- **Watcher/worker ingest binding** — `WATCHER_VAULT_PATH`, read once at watcher boot (`RegistryConfig.from_env` / `WatcherConfig.from_env`) and frozen for the process lifetime; there is no live rebind on a later API-side selection.
+- **Watcher/worker ingest binding** — `WATCHER_VAULT_PATH` at boot, then the durable SETTINGS-05C candidate after prepare, old-root acknowledgement, commit, drain, and resume. The watcher changes its in-memory root only after the committed receipt; this is one compatibility lifecycle, not multi-active support.
 
-**The gap this creates.** A vault chosen or initialized entirely through the Companion UI picker (the primary new-user path, #3102) — with no prior `VAULT_HOST_ROOT`/`WATCHER_VAULT_PATH` binding — sets only the first of these three. The watcher/worker continue watching whatever (if anything) `WATCHER_VAULT_PATH` pointed to at container boot. A capture can therefore write successfully to disk while remaining permanently invisible to ingest/embed/retrieval, with no error surfaced anywhere (#3119).
+**The pre-SETTINGS-05C gap.** A vault chosen or initialized entirely through the Companion UI picker (the primary new-user path, #3102) could set only the first slot. That was the #3119 failure: capture could write successfully while remaining invisible to ingest/embed/retrieval. The activated path now holds compatibility mutation ingress closed during the handoff and returns success only after the durable commit.
 
-**Resolution: make the divergence visible, not silently self-healing.** Rather than restructuring the watcher's boot-time-frozen config/tick loop to support live rebind (a materially larger change to an intentionally independent daemon), the API compares its selected vault path against the path the watcher last self-reported via its heartbeat file (`app/watcher/heartbeat.py :: write_registry_heartbeat`, which already carries a `vault_path` field every tick). This comparison lives in `app.api.routes.ingest_binding.ingest_binding_status()` and reports one of four states:
+**Resolution: durable rebind plus visible phase truth.** The API writes the protected transaction; the separate watcher consumes it and reports its root through the heartbeat. `app.api.routes.ingest_binding.ingest_binding_status()` compares the heartbeat to the selected path and also exposes the rebind schema, phase, desired/applied revisions, lifecycle posture, and failure posture. It reports one of four binding states:
 
 - `"bound"` — the watcher's fresh heartbeat confirms the same vault path.
 - `"diverged"` — the watcher is alive but bound to a *different* vault.
@@ -192,7 +200,7 @@ This split is **deliberate, documented architecture**, not a bug: the watcher is
 
 This status is surfaced on two paths: `GET /api/companion/workspace`'s `runtime.ingest` block (consumed by the Companion UI shell as an `workspace-ingest-unbound-banner`, independent of the existing vault-unreachable banner), and `POST /api/companion/capture`'s `ingest_warning` field (an advisory string alongside the `written` acknowledgement — the write itself is never gated or delayed by this check). Both degrade to a visible warning rather than raising, so a heartbeat-read failure cannot itself become a new outage.
 
-Full live propagation (watcher automatically rebinding without restart) remains out of scope here — see #2143 (multi-vault registry) for where that would eventually live.
+The watcher may continue in its current process after a completed handoff, but only one compatibility root is active at a time. Generic multi-vault request/session selection and multi-active background lifecycle remain out of scope; MVR-06B owns the later supervisor handoff.
 
 ### Full-host access for in-process vault selection (#2310)
 
@@ -227,7 +235,7 @@ Two kinds of separation govern how `dev`, `test`, and `prod` stay isolated:
 
 **Source of truth: [`docs/deployment/DEPLOYMENT_AND_ENVIRONMENTS.md`](deployment/DEPLOYMENT_AND_ENVIRONMENTS.md).** That document is canonical for *how a deploy physically happens* — the build-once/promote model (CI builds a SHA-tagged image, each channel runs a pinned tag, promotion = tag bump + recreate), Companion UI gateways as managed units (retiring the ad-hoc `nohup` launch), the deploy/rollback/migration-gate/health-gate procedure, the live post-deploy UI smoke, and the auth↔topology (trusted-proxy `X-Forwarded-For`) decision. The current-reality vs target environment matrix (per-channel API ports, gateway ports, DB names, vault mounts, `.env.<env>` files) also lives there.
 
-This document (`ENVIRONMENTS.md`) continues to own environment **selection** and **path scoping** — what data and config each channel touches (`PKM_ENVIRONMENT`, vault roots, DB names, `tmp*` artifact dirs). `docs/RELEASE_CHANNELS/README.md` continues to own channel **identity**, per-channel DB isolation, the promotion-plan contract, migration reversibility classification, and rollback semantics. The deployment SoT implements the physical deploy beneath both and references them rather than restating them.
+This document (`ENVIRONMENTS.md`) continues to own environment **selection** and **path scoping** — what data and config each channel touches (`PKM_ENVIRONMENT`, vault roots, DB names, `tmp*` artifact dirs). `docs/RELEASE_CHANNELS/README.md` continues to own channel **identity**, per-channel DB isolation, the promotion-plan contract, migration reversibility classification, and rollback semantics. For the complete Builder System / Dev System target on TARS VM `bob-1` (VM ID `102`), where guest/system `builder-system` runs, the deployment SoT and its TARS profile own placement and receipt-bound admission; this document does not claim VM residency or deployment. The deployment SoT implements the physical deploy beneath both and references them rather than restating them.
 
 Reconciliation with #2527: #2527 ("prod runs dirty `main`, not `stable`") is the symptom-level reconciliation of the prod promotion ref and the dirty/diverged prod working tree. The deployment SoT is the systemic fix it pointed at — the shared bind-mounted-checkout model (which is *why* a "dirty prod tree" was possible at all) is replaced by pinned images. The promotion-ref decision recorded by #2527 is consumed by the deployment SoT and by `docs/RELEASE_CHANNELS/README.md`; it is not re-decided in either environments doc.
 
@@ -323,6 +331,10 @@ Environment separation MUST be explicit across the following surfaces.
   - `prod`: `app` (override: `PKM_DB_NAME_PROD`)
   - `dev`: `app_dev` (override: `PKM_DB_NAME_DEV`)
   - `test`: `app_test` (override: `PKM_DB_NAME_TEST`)
+- PostgreSQL data uses separate channel-scoped Docker volumes:
+  - `prod`: external volume `pkm-prod_pgdata`
+  - `dev`: project-scoped volume `pkm-dev_pgdata-dev`
+  - `test`: project-scoped volume `pkm-test_pgdata`
 - Explicit `DATABASE_URL` / `DB_DSN` still overrides environment-derived conventions.
 - File-based audit logs respect environment separation.
 
@@ -357,20 +369,47 @@ Environment separation MUST be explicit across the following surfaces.
 
 **Operational consequence**: production incidents, unsafe drift, or blocked write conditions should route through health/write-guard/operator workflows rather than ad hoc override behavior.
 
+The STARTUP-03 compatibility surface is available as
+`python -m app.release_channels.ordinary_boot doctor`. It resolves one exact prod
+`ChannelManifest`, classifies required versus `degraded_ok` dependencies, and appends exactly one
+terminal result for an operation id. The doctor has no build, pull, migration, pin, bootstrap,
+provisioning, ingest, index, vault-restructure, activation, or writer-start hook. Its
+`writers_permitted=true` result is read-only admission evidence for a separate caller; it is not a
+deployment, promotion receipt, live-host acceptance receipt, or replacement for the current
+canonical prod startup command.
+
+The STARTUP-04 receipt surface is available as `python -m
+app.release_channels.promotion_receipt`. Its promotion-test writer persists one signed,
+content-addressed PASS/FAIL terminal receipt outside resettable test roots and consumes migration
+classification through the existing release-channel reversibility module. It requires an
+independently provisioned issuer trust root and never enrolls its caller's key. Candidate identity,
+runner checks, and the complete baseline-to-candidate migration delta derived from immutable Git
+objects are bound before signing. The v2 receipt signs the migration baseline, migration-set
+identity, and canonical check-report identity; the writer and prod admission resolve the baseline
+from the fixed canonical repository's authoritative current promotion ref (`refs/heads/main`,
+exposed locally as `origin/main` in the current interim model), then compare all three against the
+supplied report and context. Its prod command is a
+pre-activation validator only: it rejects missing, stale, revoked, non-PASS, untrusted, or
+identity-mismatched evidence and has no activation, deployment, migration, restart, or bypass hook.
+Repository availability is not a live promotion-test or prod-activation receipt.
+
 <a id="prod-ollama-topology"></a>
 
-### Ollama topology
+### Ollama topology (embedding identity; separate from Model Access)
 
-The live host boundary reserves the Mac mini for Ollama/model serving only. The product runtime must
-reach that service through an explicitly configured Tailscale-reachable endpoint; it must not assume a
-co-resident Compose sidecar, `host.docker.internal`, or a local `ollama` service name on the Linux
-runtime host. The exact endpoint, authentication posture, model inventory, and embedding identity are
-deployment inputs that still require host-side qualification.
+The accepted Ollama-primary policy and dimension-matched Gemini fallback apply to embeddings, as
+specified by [ADR-0023](adr/ADR-0023-embedding-egress-gemini-fallback.md) and
+[`docs/EMBEDDINGS.md`](EMBEDDINGS.md). They do not make Ollama a prerequisite for the Product text
+route or its provider-neutral `llm_access` health. The Model Access Router's accepted Ygg path is the
+VLAN mTLS connection to the loopback-bound Mac mini Codex CLI executor; Tailscale is not a prerequisite
+for that route. The Mac mini is not reserved exclusively for Ollama.
 
-The local Compose overlays retain an Ollama sidecar as a fallback for local development/testing. That
-fallback is not the live production topology and its project-scoped cache is not evidence that the Mac
-mini or a new Linux host has the required models. Never change the provider/model/dimension identity or
-start a rebuild/download as part of a transport-only runtime repair.
+This section does not assert that an Ollama service or endpoint is currently running or reachable. If
+an embedding deployment selects a network Ollama endpoint, its exact endpoint, authentication, and
+private network path require separate host-side qualification; do not infer a Tailscale dependency
+from this document. Local Compose overlays retain an Ollama sidecar for development/testing, but that
+does not prove a remote service or model inventory is available. Never change embedding provider/model/
+dimension identity or start a rebuild/download as part of a transport-only runtime repair.
 
 ## Runtime Control Surface
 
@@ -411,6 +450,115 @@ The existing `PKM_SETTINGS_PROFILE` control mechanism continues to work without 
 - **No existing behavior changes silently.** Operators see the same control semantics; they now route through the explicit environment model internally.
 
 The settings profile is now understood as a **narrower control mechanism that lives beneath the environment model**, rather than the full environment specification. As the runtime evolves, new environment-specific behavior should be controlled via `PKM_ENVIRONMENT` rather than extending the settings profile approach. The legacy `PKM_SETTINGS_PROFILE` mechanism does not project to `test`; `test` is reachable only through the first-class `PKM_ENVIRONMENT=test` selector, which the local bootstrap workflow now uses.
+
+### Background lifecycle supervision (shipped, MVR-06B / #3864)
+
+Background watcher/worker/settings lifecycles no longer take their binding from the frozen
+`VAULT_ROOT`/`WATCHER_VAULT_PATH` env snapshot once the MVR-06B handoff has run; the env stays
+a bootstrap adapter only. Control surface:
+
+| Surface | Purpose |
+| --- | --- |
+| `python -m app.instance.runtime background-supervisor-handoff --channel <c> --registry-path <r> --host-global-root <h> --quiescence-proof-path <p> [--legacy-bootstrap-root <root>]` | One-time, inside the proved stopped deployment window: retire the #3163 picker bridge and seat the singleton/explicit-empty supervisor atomically. Idempotent after success. KD-A42F26A9AD87 applies: drain the outbox or stop writers before the MVR-06 opt-in on DEV/TEST. |
+| `GET/POST/DELETE /api/instance/background-bindings`, `background-binding-list|inspect|add|remove` | Governed singleton/explicit-empty intent (a second binding is `capability_not_ready` until `background-many-binding-activate` atomically enables its matching queue-dispatch contract, MVR-06D below). |
+| `background-role-revoke --channel <c> --host-global-root <h>` | After the handoff a GOV revocation must drain affected lifecycles through the ownership fence → exclusive binding-lease order; the unfenced form is refused. |
+| `binding-remove --vault-binding-id <id> [--replacement-default-binding-id <id>]`, `binding-reactivate --root <root>`, `binding-lifecycle-recover` (each with `--channel`, `--registry-path`, `--host-global-root`, `--watcher-posture running|absent`, and `--watcher-state-dir` when running) | Production registration removal (draining reservation → drain → final scan → tombstone commit → post-commit drain → ownership release) and same-channel tombstone reactivation (content epoch advance, derived-state invalidation, full rescan re-emitted and settled through worker dispatch, rebuild receipt), each crash-recoverable from its journal. The MVR-01C scalar rollback target is refused before any reservation. Cross-channel rehome (`InstanceRegistryRuntime.rehome_removed`) is reactivation followed by the governed transfer. |
+
+The supervisor (`app/instance/background_supervisor.py`) is ownership-checked: start/rebind
+requires the active MVR-01 ledger lease for this exact channel, binding, and canonical root
+fingerprint, so a binding leased in another release channel, pending, retired, or whose root
+changed is refused (also after restart). It reconciles the durable registry revision and the
+background-role auth epoch at start and on every effect; wake-up hints
+(`instance.background_intent.changed`) only accelerate that. Every background effect holds the
+shared per-binding effect lease from final validation through I/O and receipt: the outbox worker
+resolves the durable binding through its process supervisor and revalidates inside the lease, and
+an ordinary watcher cycle runs inside `supervisor.effect()` on the durable root, while its
+bracketing rebind scans stay the journal-bound reconciler. Pending queue rows of a removed or
+relocated binding stay undispatched and attributable; MVR-06D (below) revalidates or quarantines
+them.
+
+### Per-binding supervision and binding relocation (shipped dormant/activated, MVR-06C / #3865)
+
+MVR-06C generalizes the supervisor into a zero/one/many-capable per-binding supervisor and
+activates production relocation. **Until the MVR-06D activation below, many-binding supervision
+is dormant, not active:** production
+supervises only durable intent, which every producer (API, CLI, the registry's own snapshot
+validator, and the supervisor record's binding capacity of 1) keeps at zero or one binding until
+MVR-06D atomically enables many-binding enrollment/start together with its queue-dispatch
+contract. Only an internal capability-gated test harness can construct a many-binding supervisor
+over an explicit set; it never enrolls that set in durable intent or dispatches queued work.
+
+| Surface | Purpose |
+| --- | --- |
+| `binding-relocate --vault-binding-id <id> --destination <root>` (with `--channel`, `--registry-path`, `--host-global-root`, `--watcher-posture running\|absent`), also `InstanceRegistryRuntime.relocate`; `binding-lifecycle-recover` resumes an interrupted relocation | Production relocation of one registration to a new root holding the **same** vault. Journal `binding-relocation.json`: identity validation (the target's vault marker must name the binding's `vault_id` and `local_instance_id`) → `relocating` reservation (seals new foreground/background shared effects on both roots) → ownership fence + exclusive binding lease drain (waits for every authorized effect) → identity re-proof and ledger root-locator move → one registry commit (new root, advanced `bindingRevision`, path-free `bindingLineage` `relocated` entry) → registry/ledger/background convergence proof. A different initialized vault, a missing/incomplete/ambiguous marker, another local clone, an uninitialized binding, a missing target, an overlap with another registered root, and the MVR-01C scalar rollback target are refused before any mutation; a pre-move refusal compensates to the source. A moved (renamed) directory or a copy both relocate. Governed-lineage relocation to a different clone identity is not activated. Receipts carry no host path. |
+
+Consumer behaviour after a relocation: the next request on an existing session resolves a new
+ActiveContextSet generation (the binding revision changed), its context/cache identity changes,
+and a superseded snapshot can no longer name either root. Background lifecycles reconcile from
+the durable binding revision into a new generation on the new root; the worker recompiles
+vault-authored settings when its binding *or root* changes. A stale holder that captured the old
+root is refused at the ownership fence. Each lifecycle reconciles, drains, and fails on its own
+(one binding's revision, ownership, sealed state, or GOV verdict never rotates or fails another;
+the background-role auth epoch and the intent revision are instance-wide), and a running
+lifecycle whose root lost its ownership lease is reported `failed`. Cross-process binding state is
+handed between background processes as a versioned, redacted `BackgroundContextHandoff`
+projection that the receiver re-validates against its own durable resolution; it never shares an
+in-memory generation or env snapshot. Queued rows link their consumer context to the immutable
+producer context at dispatch (MVR-06D below). The
+legacy carrier-free compatibility selection held by an already-running API process is not rebound
+by a relocation: its compatibility writes fail `capability_not_ready` because the selected root no
+longer matches the registered compatibility root, but its carrier-free reads keep the process
+selection until the picker reselects (a residual of the transitional adapter, D13/D14).
+
+### Many-binding background lifecycles and queued-work convergence (shipped, MVR-06D / #3866)
+
+MVR-06D completes the zero/one/many background posture. Many-binding enrollment/start and its
+matching queue-dispatch contract activate together, in one registry generation, and only after
+MVR-05's classification receipt and current binding/authority checks pass:
+
+| Surface | Purpose |
+| --- | --- |
+| `python -m app.instance.runtime background-many-binding-activate --channel <c> --registry-path <r> --host-global-root <h> --quiescence-proof-path <p>` | One-time, inside the proved stopped deployment window (the all-process fence): validate MVR-05's complete cutover receipt, the MVR-06D outbox claim schema (`alembic upgrade head`, revision `fa06d0c00001`), that no undelivered unscoped `legacy-compatibility-binding` row remains (drain it through the singleton worker first — KD-A42F26A9AD87), and that no queue-state field predates the floor; then commit registry schema v4 with `minimumRuntimeSchema=mvr-06d` and a counts-only classification receipt. Idempotent. Before activation every second enrollment stays `capability_not_ready`. |
+| `GET/POST/DELETE /api/instance/background-bindings`, `background-binding-list|inspect|add|remove` | After activation `intent_mutations` is `many`: the explicit set is any deduplicated number of members (zero is durable idle). Adding a member starts its own lifecycle at generation 1; removing a running member drains it under the ownership fence → its exclusive effect lease before the commit. |
+| `background-queue-list`, `background-queue-reissue --row-id <id> --vault-binding-id <id>`, `background-queue-drop --row-id <id> --reason <r>` | Governed quarantine administration: inspect (ids, topic, binding, reason — never a payload), reissue only to the row's **same** stable binding once it runs under current authority (id and legacy-key lineage preserved; any other binding is refused), or drop terminally. |
+
+Runtime behaviour once `mvr-06d` is recorded:
+
+- **Zero / one / many.** Every watcher and worker process supervises one immutable background
+  `ActiveContextSet` lifecycle per enrolled binding. Zero members idle truthfully (the worker
+  reports `no_vault`, the watcher performs no effect, and restart never re-enrolls a default);
+  one member runs exactly as one per-binding lifecycle; with several, each binding is watched on
+  its own lifecycle root with its own watcher state directory and cadences, and each dispatches
+  only its own queued work. A failed member (unregistered, sealed, ownership lease lost, GOV
+  denial, undrained) is reported failed and performs no effect; it never redirects to another
+  binding, and the aggregate is `degraded`, never healthy. With several members no single
+  binding's settings are compiled process-globally; each lifecycle resolves its own context
+  settings.
+- **Recoverable claims.** The worker no longer polls with a plain select: it claims one row per
+  scope (`global` singleton, or exactly one binding) through an atomic `FOR UPDATE SKIP LOCKED`
+  lease with a database-monotonic fencing token, persists `effect_pending` before the effect, runs
+  the handler inside a token-checked store transaction that records the effect outcome, and then
+  acknowledges. `WORKER_CLAIM_LEASE_SECONDS` (default 300) bounds a lease. Only handlers whose
+  effect is atomic with that outcome are admitted (no-effect topics and the knowledge-acquisition
+  consumer signals); every vault-file or derived-projection handler topic (ingest, panel scan,
+  promotion, debrief, note move, embedding) has no post-effect reconciliation read yet, so its rows
+  stay pending, are counted as `unadmitted_pending`, and degrade readiness instead of dispatching.
+- **Queued-work convergence.** Before dispatch every vault-bound row is revalidated against the
+  current stable binding, a complete envelope, and payload locators that must resolve under the
+  binding's current root. A routine restart or generation rotation keeps valid rows and records a
+  new consumer context linked to the immutable producer context. Rows of a removed binding,
+  a binding no longer enrolled, a binding denied by GOV, or with an incompatible absolute/stale
+  locator (for example after a relocation) are durably quarantined without dispatch or
+  acknowledgement. A transient failure (sealed, ownership, role revocation, drain) blocks rows
+  rather than quarantining them. MVR-05's unprovable rows stay quarantined.
+- **Rollback.** Every MVR-06A–06C image refuses the v4 registry at its schema gate before any
+  registry, principal, or vault access. Recovery uses an MVR-06D-compatible roll-forward or
+  rollback image; nothing lowers or compensates the floor.
+
+Still out of scope: admitting the vault-file/derived-projection handlers to many-binding dispatch
+(they need production reconciliation reads), the channel-transfer and reactivation drains (they
+settle source rows through the reconciler-admitted singleton drain), and the D13/D14 residual
+adapters retired by MVR-07A.
 
 ## Canonical Local Test Bootstrap
 
@@ -472,6 +620,27 @@ Notes:
 - `make start-test-system` and `make test-bootstrap` remain the canonical **local** `test` verification workflow (resettable UAT). `start-test-system` leaves `VAULT_ROOT` empty in a fresh checkout with no `vault-test/`, so the runtime boots the no-vault idle posture (#2005 — the in-app picker, no exit) instead of failing on a missing scratch vault. If the caller explicitly supplies `TEST_VAULT_ROOT` / `VAULT_ROOT_TEST`, or if `make test-vault-init` has already created the repo-local `vault-test/`, `start-test-system` binds that test vault; an explicit missing path still fails loud. `make test-bootstrap` and `make test-up` keep the repo-local `vault-test` fallback because they seed/start the test vault. The companion-UI launcher itself (`make test-ui`, via `companion_ui_startup.sh`) idles without a vault regardless. This is distinct from `make test-start-full VAULT_ROOT=<path>`, the canonical **promotion-verification** test startup, which deliberately requires an explicit vault — see the startup-command table in `docs/runbooks/RUNBOOK_STARTUP_FULL_SYSTEM.md`.
 - The `test` compose override sets `PKM_ENVIRONMENT: test` (first-class as of Issue #848 / PR #940), gives the one-shot migration service the in-container `app_test` DSN, and binds runtime services to the existing mock provider. The universal test overlay remains vault-neutral for the no-vault idle/picker posture: it disables the watcher and clears `WATCHER_VAULT_PATH` as well as omitting `VAULT_ROOT` / `VAULT_ROOT_TEST` and the `/app/vault` mount. An explicit test-vault startup adds `docker-compose.legacy-vault.yml` followed by the TEST-only `docker-compose.test-vault.yml`: the first mounts the selected host vault and binds `VAULT_ROOT` / `VAULT_ROOT_TEST` to `/app/vault`; the second deterministically restores `WATCHER_ENABLE=1` and `WATCHER_VAULT_PATH=/app/vault` even when the parent shell carries conflicting values. Test-channel isolation comes from that matching scoped DB, explicit scoped vault (`vault-test/` or operator-selected `VAULT_ROOT_TEST`), scoped artifact paths (`tmp-test/`), and port separation.
 - Full parallel isolation still depends on DB separation work tracked by Issue #594.
+
+### Native source-identity database diagnostics
+
+The opt-in `native-source-diagnostics` profile provides a bounded diagnostic
+boundary for source-identity authority checks. The source observer remains in
+an immutable, `--network none` container and mounts the selected source at the
+same explicit container root used by the accepted runtime, so Product
+`source_ref` comparisons preserve their canonical locator. It carries forward
+only the closed non-database registry inputs (`WATCHER_SCOPE_GLOB`, settings
+profile, system directory, and inbox directory) needed to reproduce the
+canonical registry plan.
+
+A separate `source-identity-db-witness` service has no source mounts, requires
+PostgreSQL read-only mode, and returns only schema-closed aggregate counts. The
+private request is size-bounded and synchronously bound to the exact channel,
+revision, canonical body digest, source-version digest, immutable image, and
+unchanged before/after source snapshot. The coordinator refuses on malformed
+frames, topology drift, image mismatch, writable database state, timeout,
+overproduction, count incoherence, or temporary-container ownership conflict.
+This diagnostic does not mutate source, metadata, Product rows, controller
+state, deployment state, TEST, or PROD.
 
 ## Relation to Current Health, Write Guard, and Settings Direction
 

@@ -24,6 +24,8 @@ from app.components.embeddings import EmbeddingIdentity
 from app.retrieval import hybrid
 from app.stores import get_vector_index, reset_store_backends
 
+pytestmark = pytest.mark.usefixtures("product_model_access_gateway")
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 APP_ROOT = REPO_ROOT / "app"
 
@@ -37,6 +39,14 @@ def _isolate_stores(monkeypatch: pytest.MonkeyPatch):
     # match the dim the live query embedder resolves to (previously masked
     # by the read-path re-embed this ADR removes).
     monkeypatch.setenv("EMBED_DIM", "8")
+    query_identity = EmbeddingIdentity(
+        provider="mock", model="embed-test", dim=8, normalize=False
+    )
+    monkeypatch.setattr(
+        hybrid,
+        "embed_query",
+        lambda _text: ([0.1] * query_identity.dim, query_identity),
+    )
     reset_store_backends()
     hybrid.get_store().set_documents([])
     hybrid.reset_durable_rebuild_state()
@@ -90,8 +100,7 @@ def test_results_survive_restart() -> None:
 
 
 def test_rebuild_wired_at_init() -> None:
-    """The rebuild is invoked from the production ask-route init call site
-    (app/api/routes/ask.py), not only from a test."""
+    """ASK delegates warm-up to the Retrieval-owned readiness boundary."""
     _seed_durable_index()
 
     import app.api.routes.ask as ask_module
@@ -100,26 +109,27 @@ def test_rebuild_wired_at_init() -> None:
     hybrid.get_store().set_documents([])
     hybrid.reset_durable_rebuild_state()
 
-    ask_module._ensure_hybrid_store_loaded()
+    ask_module._ensure_retrieval_ready()
 
     assert ask_module._HYBRID_WARMED is True
     assert hybrid.get_store().all(), (
-        "expected _ensure_hybrid_store_loaded (the production init call site) to "
-        "populate the retrieval cache via rebuild_from_durable_index()"
+        "expected the Retrieval-owned readiness boundary to populate the "
+        "retrieval cache via its warm-up implementation"
     )
 
     # Confirm the wiring is source-level, not merely an accidental side effect:
-    # the production module must call rebuild_from_durable_index directly.
+    # ASK must call the Retrieval-owned boundary and must not reach the cache
+    # rebuild implementation directly.
     source = Path(ask_module.__file__).read_text(encoding="utf-8")
     tree = ast.parse(source)
     called_names: set[str] = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
             called_names.add(node.func.id)
-    assert "rebuild_from_durable_index" in called_names, (
-        "app/api/routes/ask.py must call rebuild_from_durable_index() at its "
-        "production init call site (KERNEL-05 enforcement AC)"
+    assert "_ensure_retrieval_ready" in called_names, (
+        "app/api/routes/ask.py must call the Retrieval-owned readiness boundary"
     )
+    assert "rebuild_from_durable_index" not in called_names
 
 
 # ---------------------------------------------------------------------------

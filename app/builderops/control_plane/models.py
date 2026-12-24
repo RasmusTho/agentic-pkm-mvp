@@ -5,7 +5,10 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, Mapping, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Callable, Mapping, Protocol, runtime_checkable
+
+if TYPE_CHECKING:
+    from app.builderops.owner_fact_producers import OwnerOutcomeAdmission
 
 
 class ControlPlaneError(RuntimeError):
@@ -193,6 +196,21 @@ class StorePort(Protocol):
 
     def get_task(self, repository: str, task_id: str) -> Mapping[str, Any]: ...
 
+    def correct_task_payload_status(
+        self,
+        *,
+        envelope: AuthorityEnvelope,
+        task_id: str,
+        lease: Lease,
+        idempotency_key: str,
+        expected_state: str,
+        expected_version: int,
+        expected_updated_at: datetime,
+        expected_payload_sha256: str,
+        proposal_sha256: str,
+        proposal_ref: str,
+    ) -> dict[str, Any]: ...
+
     def list_tasks(
         self, repository: str, *, task_prefix: str | None = None
     ) -> list[Mapping[str, Any]]: ...
@@ -300,7 +318,17 @@ class StorePort(Protocol):
         lease: Lease | None = None,
         expected_states: tuple[str, ...] | None = None,
         fault_at: str | None = None,
+        owner_outcome: OwnerOutcomeAdmission | None = None,
+        issue_delivery_admission: object | None = None,
+        owner_readiness_admission: object | None = None,
     ) -> AuthorityObjectResult: ...
+
+    def get_owner_outcomes(
+        self, repository: str, subject_ref: str, *, idempotency_key: str | None = None,
+        grant_reader: Callable[[str, str], bool],
+    ) -> dict[str, Any]: ...
+
+    def get_owner_asks(self, repository: str) -> list[dict[str, Any]]: ...
 
     def commit_attempt(
         self,
@@ -331,6 +359,26 @@ class StorePort(Protocol):
     ) -> AuthorityObjectResult: ...
 
     def get_record(self, repository: str, record_id: str) -> Mapping[str, Any]: ...
+
+    def commit_issue_delivery_operation_record(
+        self,
+        *,
+        envelope: AuthorityEnvelope,
+        record_id: str,
+        state: str,
+        payload: Mapping[str, Any],
+        idempotency_key: str,
+        operation_key: str,
+        approval_id: str,
+        approval_manifest_hash: str,
+        record_kind: str,
+        capability: object | None = None,
+        fault_at: str | None = None,
+    ) -> AuthorityObjectResult: ...
+
+    def get_issue_delivery_by_operation_key(
+        self, repository: str, operation_key: str
+    ) -> Mapping[str, Any] | None: ...
 
     def get_attempt(self, repository: str, task_id: str, attempt_id: str) -> Mapping[str, Any]: ...
 
@@ -366,7 +414,9 @@ class StorePort(Protocol):
         claim_ttl_seconds: int = 300,
     ) -> OutboxClaim: ...
 
-    def mark_effect_unknown(self, claim: OutboxClaim, *, detail: str) -> None: ...
+    def mark_effect_unknown(
+        self, claim: OutboxClaim, *, detail: str
+    ) -> dict[str, object]: ...
 
     def reconcile_outbox(
         self,

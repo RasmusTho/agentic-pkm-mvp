@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -73,6 +74,20 @@ def test_focus_route_returns_subject_matched_projection(monkeypatch) -> None:
     payload = response.json()
     assert payload["contract_version"] == "focus-view.v1"
     assert payload["subject"]["stable_id"] == subject
+
+
+def test_owner_synthesis_route_runs_blocking_model_work_off_event_loop(monkeypatch) -> None:
+    source_snapshot = {"repo": "RasmusTho/agentic-pkm-mvp"}
+    monkeypatch.setattr(
+        devui_route,
+        "synthesize_owner_overview",
+        lambda snapshot: {"source_snapshot": snapshot},
+    )
+
+    result = devui_route.overview_synthesis(source_snapshot)
+
+    assert not inspect.iscoroutinefunction(devui_route.overview_synthesis)
+    assert result == {"source_snapshot": source_snapshot}
 
 
 def test_focus_route_fails_closed_for_unadmitted_or_unsupported_subjects(monkeypatch) -> None:
@@ -327,7 +342,7 @@ def test_devui_admits_only_direct_loopback_or_server_derived_companion_proxy(
     monkeypatch.setattr(auth_module.settings, "api_key", "configured-key")
     monkeypatch.setattr(auth_module.settings, "companion_ui_proxy_hosts", proxy_ip)
     monkeypatch.setattr(auth_module, "_proxy_dns_cache", {})
-    monkeypatch.setattr(devui_route, "compose_owner_snapshot", lambda **_: {})
+    monkeypatch.setattr(devui_route, "compose_owner_snapshot", lambda **_: {"providers": {}, "captured_at": "2026-09-14T00:00:00Z"})
     monkeypatch.setattr(
         devui_route,
         "compose_overview_view",
@@ -385,7 +400,7 @@ def test_devui_proxy_admission_preserves_direct_loopback_contract(monkeypatch) -
     subject = "github:RasmusTho/agentic-pkm-mvp#4768"
     monkeypatch.setattr(auth_module.settings, "api_key", "configured-key")
     monkeypatch.setattr(auth_module.settings, "companion_ui_proxy_hosts", "172.19.0.7")
-    monkeypatch.setattr(devui_route, "compose_owner_snapshot", lambda **_: {})
+    monkeypatch.setattr(devui_route, "compose_owner_snapshot", lambda **_: {"providers": {}, "captured_at": "2026-09-14T00:00:00Z"})
     monkeypatch.setattr(devui_route, "compose_overview_view", lambda **_: {})
     monkeypatch.setattr(
         devui_route,
@@ -581,7 +596,7 @@ def test_devui_composition_isolates_non_utf8_provider_strings(monkeypatch) -> No
 
 
 def test_overview_route_reuses_local_admission_and_exact_contract(monkeypatch) -> None:
-    composition = {"contract_version": "devui.composition.v1"}
+    composition = {"contract_version": "devui.composition.v1", "providers": {}, "captured_at": "2026-09-14T00:00:00Z"}
     expected = {"contract_version": "devui-overview-view.v1", "now": []}
 
     monkeypatch.setattr(devui_route, "compose_owner_snapshot", lambda **_: composition)
@@ -600,7 +615,7 @@ def test_overview_route_reuses_local_admission_and_exact_contract(monkeypatch) -
 
 
 def test_overview_route_rejects_via_forwarded_identity(monkeypatch) -> None:
-    monkeypatch.setattr(devui_route, "compose_owner_snapshot", lambda **_: {})
+    monkeypatch.setattr(devui_route, "compose_owner_snapshot", lambda **_: {"providers": {}, "captured_at": "2026-09-14T00:00:00Z"})
     monkeypatch.setattr(devui_route, "compose_overview_view", lambda **_: {})
 
     response = TestClient(app).get(
@@ -649,7 +664,7 @@ def test_overview_route_is_get_only() -> None:
 
 
 def test_overview_route_uses_live_composition_and_delivered_composer(monkeypatch) -> None:
-    composition = {"contract_version": "devui.composition.v1"}
+    composition = {"contract_version": "devui.composition.v1", "providers": {}, "captured_at": "2026-09-14T00:00:00Z"}
     seen: dict[str, object] = {}
 
     def composition_reader(**kwargs: object) -> dict:
@@ -670,6 +685,7 @@ def test_overview_route_uses_live_composition_and_delivered_composer(monkeypatch
         "composition": {
             "cockpit_reader": devui_route.read_cockpit_registry,
             "ckm_reader": devui_route._read_ckm_capabilities,
+            "receipt_reader": devui_route.read_vm102_receipt_provider,
         },
         "overview": {"composition": composition, "candidates": {"now": []}},
     }
@@ -759,7 +775,127 @@ def test_overview_get_uses_live_working_threads_without_injected_candidates(monk
                     "limitation": None,
                 }
             ],
-            "navigation_refs": [],
+            "navigation_refs": [
+                {
+                    "kind": "focus",
+                    "navigation_ref": {
+                        "source_type": "devui_focus_route",
+                        "source_id": "github:RasmusTho/agentic-pkm-mvp#4834",
+                        "locator": "/devui/focus?subject=github%3ARasmusTho%2Fagentic-pkm-mvp%234834",
+                        "version": "focus-view.v1",
+                    },
+                    "status": "available",
+                    "limitation": None,
+                }
+            ],
             "limitations": [],
         }
     ]
+
+
+def _vm102_receipt_provider(*, status: str = "available") -> dict:
+    if status != "available":
+        return {
+            "provider": "builderops_vm102_receipts",
+            "status": "refused",
+            "authority": "builderops_vm102_receipt_source",
+            "captured_at": None,
+            "snapshot": None,
+            "completeness": None,
+            "refusal": {
+                "code": "evidence_unavailable",
+                "message": "VM-102 deployment evidence is unavailable or invalid",
+                "details": {"reason": "receipt-backed status withdrawn"},
+            },
+        }
+    refs = [
+        f"receipt:{kind}:{'a' * 64}"
+        for kind in (
+            "devui_vm102_runtime_qualification.v1",
+            "devsystem_vm102_deploy.v1",
+            "devsystem_vm102_health.v1",
+        )
+    ]
+    payload = {
+        "captured_at": "2026-09-10T11:00:00+00:00",
+        "target_vm": {"vmid": 102, "name": "builder-system"},
+        "component_id": "devui_projection",
+        "candidate_source_sha": "8914d51a6551e8ebfe132c3bf1bc22a8938d7872",
+        "receipt_refs": refs,
+        "observed_at": "2026-09-10T11:00:00+00:00",
+    }
+    return {
+        "provider": "builderops_vm102_receipts",
+        "status": "available",
+        "authority": "builderops_vm102_receipt_source",
+        "captured_at": payload["captured_at"],
+        "snapshot": {
+            "target_vm": payload["target_vm"],
+            "component_id": payload["component_id"],
+            "candidate_source_sha": payload["candidate_source_sha"],
+            "receipt_refs": refs,
+            "chain": "qualification→deploy→health",
+        },
+        "completeness": {
+            "required_receipts": refs,
+            "observed_at": payload["observed_at"],
+            "linkage": "linked",
+        },
+        "payload": payload,
+    }
+
+
+def _overview_cockpit() -> dict:
+    captured_at = "2026-09-10T11:00:00+00:00"
+    return {
+        "authority": "read_time_join",
+        "generated_at": captured_at,
+        "claim": {"kind": "counted", "text": "no working items", "as_of": captured_at},
+        "sources": [_dispatcher_source(captured_at)],
+        "unread_planes": [],
+        "withdrawn_counts": [],
+        "bands": [{"key": "working", "countable": True, "count": 0, "items": []}],
+    }
+
+
+def test_overview_projects_vm102_receipt_candidate_and_withdraws_degraded_evidence(monkeypatch) -> None:
+    monkeypatch.setattr(devui_route, "read_cockpit_registry", _overview_cockpit)
+    monkeypatch.setattr(devui_route, "_read_ckm_capabilities", _empty_ckm_envelope)
+    monkeypatch.setattr(devui_route, "read_vm102_receipt_provider", _vm102_receipt_provider)
+
+    available = TestClient(app).get("/api/devui/overview").json()
+    assert [item["subject_ref"]["source_id"] for item in available["ready_to_try"]] == [
+        "vm102:devui_projection"
+    ]
+    assert available["ready_to_try"][0]["delivery_facts"]["ready_to_try"]["state"] == "evidenced"
+
+    monkeypatch.setattr(
+        devui_route,
+        "read_vm102_receipt_provider",
+        lambda: _vm102_receipt_provider(status="refused"),
+    )
+    withdrawn = TestClient(app).get("/api/devui/overview").json()
+    assert withdrawn["ready_to_try"] == []
+    assert any(
+        item["zone"] == "ready_to_try"
+        and item["kind"] == "classification_withdrawn"
+        for item in withdrawn["limitations"]
+    )
+
+
+def test_devui_vm102_receipt_path_is_get_only_stateless_and_non_mutating(monkeypatch) -> None:
+    calls: list[str] = []
+
+    def receipt_reader() -> dict:
+        calls.append("read")
+        return _vm102_receipt_provider()
+
+    monkeypatch.setattr(devui_route, "read_cockpit_registry", _overview_cockpit)
+    monkeypatch.setattr(devui_route, "_read_ckm_capabilities", _empty_ckm_envelope)
+    monkeypatch.setattr(devui_route, "read_vm102_receipt_provider", receipt_reader)
+    client = TestClient(app)
+
+    assert client.get("/api/devui/composition").status_code == 200
+    assert client.get("/api/devui/composition").status_code == 200
+    assert calls == ["read", "read"]
+    assert client.post("/api/devui/composition").status_code == 405

@@ -1,18 +1,24 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import logging
 import os
 from pathlib import Path
-from threading import Lock
+from threading import Lock, RLock
 from typing import TYPE_CHECKING, Any, Callable, Iterator, Literal
 from uuid import uuid4
 
-from app.instance.vault_registry import AppLocalSettingsStore, KnownVaultRef
+from app.instance.vault_registry import (
+    AppLocalSettingsStore,
+    KnownVaultRef,
+    REGISTRY_AUTHORITY_DORMANT,
+)
 from app.knowledge.multiwriter import is_conflict_artifact
+from app.settings.locations import LEGACY_COMPILED_DIR, resolve_settings_file
 from app.vault.markdown_settings import MarkdownSettingsError, MarkdownSettingsStore
-from app.settings.models import DEFAULT_ASK_SYSTEM_PROMPT
+from app.settings.models import DEFAULT_ASK_SYSTEM_PROMPT, ScreenControlSettings
 
 if TYPE_CHECKING:
     from app.write_guard import WriteGuard
@@ -148,6 +154,11 @@ class VaultContext:
     local_instance_id: str | None = None
     machine_role: MachineRole | None = None
     validation_error: str | None = None
+    # Explicit active consumer-scope binding (e.g. ``scope:work/project-alpha``) for
+    # scope-bound readers such as the governed profile projection (#5747). Never derived
+    # from the vault identity; ``None`` means unresolved, and consumers then render their
+    # explicit no-profile state rather than inferring or broadening a scope.
+    active_scope_id: str | None = None
 
     @property
     def is_selected(self) -> bool:
@@ -369,7 +380,13 @@ def iter_vault_markdown_files(
         if nearest_enclosing_vault_root(walk_root_real, search_root=selected_root_real) != selected_root_real:
             return
 
-    for dirpath, dirnames, filenames in os.walk(str(walk_root)):
+    # ``os.walk`` otherwise suppresses directory traversal failures. Callers
+    # such as the production watcher must fail closed rather than treating a
+    # partially walked vault as a complete scan.
+    def _raise_walk_error(error: OSError) -> None:
+        raise error
+
+    for dirpath, dirnames, filenames in os.walk(str(walk_root), onerror=_raise_walk_error):
         kept: list[str] = []
         for name in dirnames:
             child = Path(dirpath) / name
@@ -446,6 +463,7 @@ class VaultManager:
 
             write_guard = DEFAULT_WRITE_GUARD
         self._write_guard = write_guard
+        self._selection_lock = RLock()
         self._context = no_vault_context()
         self._subscribers: list[Callable[[VaultChangedEvent], None]] = []
 
@@ -456,7 +474,22 @@ class VaultManager:
     def subscribe(self, callback: Callable[[VaultChangedEvent], None]) -> None:
         self._subscribers.append(callback)
 
+    @contextmanager
+    def selection_window(self) -> Iterator[None]:
+        """Keep the process-local selection stable through a bounded effect.
+
+        Selection may run in a FastAPI worker thread while a voice turn runs
+        on the event loop. The same manager lock covers both, including lazy
+        selection loading. This supplies no cross-process session recovery.
+        """
+        with self._selection_lock:
+            yield
+
     def load_last_active(self) -> VaultContext:
+        with self.selection_window():
+            return self._load_last_active_locked()
+
+    def _load_last_active_locked(self) -> VaultContext:
         try:
             settings = self.app_local_store.load()
         except (OSError, MarkdownSettingsError):
@@ -476,15 +509,140 @@ class VaultManager:
         return self.select_vault(Path(item.path), remember=False)
 
     def select_vault(self, vault_path: Path, *, remember: bool = True) -> VaultContext:
+        with self.selection_window():
+            return self._select_vault_locked(vault_path, remember=remember)
+
+    def _select_vault_locked(self, vault_path: Path, *, remember: bool) -> VaultContext:
         previous = self._context
         context = self.validate_vault(vault_path)
-        if remember and context.status in {"selected", "uninitialized", "invalid", "missing"}:
-            self._remember_context(context, vault_path)
+        if context.status in {"selected", "uninitialized", "invalid", "missing"}:
+            rebind_selection = self._settings_rebind_selection(context, vault_path)
+            if rebind_selection is None:
+                if remember:
+                    self._remember_context(context, vault_path)
+            else:
+                activation, registration, known, authority = rebind_selection
+                activation.activate(
+                    selection=known,
+                    candidate_binding_id=registration.vault_binding_id,
+                    candidate_root=Path(registration.path),
+                )
+                # The rebind commit updates the registry's interaction history
+                # when it is authoritative.  While registry authority remains
+                # dormant, the legacy scalar is still the selection authority,
+                # so remember through the existing producer after the rebind
+                # has durably committed.  This ordering keeps a failed rebind
+                # from advancing remembered state and lets persistence failures
+                # remain explicit to the caller.
+                if remember and authority == REGISTRY_AUTHORITY_DORMANT:
+                    self._remember_context(context, vault_path)
         self._context = context
         self._emit_changed(previous, context)
         return context
 
-    def validate_vault(self, vault_path: Path) -> VaultContext:
+    def _settings_rebind_selection(
+        self,
+        context: VaultContext,
+        vault_path: Path,
+    ) -> tuple[Any, Any, KnownVaultRef, str] | None:
+        """Return the SETTINGS-05C activation inputs when the floor is installed."""
+
+        if context.status != "selected":
+            return None
+        registry_value = os.getenv("INSTANCE_VAULT_REGISTRY_PATH", "").strip()
+        if not registry_value:
+            return None
+        from app.instance.filesystem_identity import (
+            resolve_filesystem_root_identity,
+            same_filesystem_root,
+        )
+        from app.instance.settings_rebind import SettingsRebindActivation
+        from app.instance.vault_registry import VaultRegistryStore
+
+        registry = VaultRegistryStore(Path(registry_value).expanduser().resolve(strict=False))
+        snapshot = registry.load()
+        if snapshot.settings_rebind is None:
+            return None
+        from app.instance.settings_rebind import _background_intent_mode
+
+        if _background_intent_mode(registry) == "explicit":
+            # MVR-06B: explicit background intent is unaffected by picker events; the
+            # choose/open is an ordinary foreground selection write.
+            return None
+        target_identity = resolve_filesystem_root_identity(vault_path)
+        registration = next(
+            (
+                item
+                for item in snapshot.registrations.values()
+                if same_filesystem_root(
+                    resolve_filesystem_root_identity(item.path), target_identity
+                )
+            ),
+            None,
+        )
+        if registration is None:
+            if snapshot.authority != "active":
+                raise ValueError(
+                    "SETTINGS-05C cannot select an unregistered vault before registry authority cutover"
+                )
+            ownership_value = os.getenv("INSTANCE_OWNERSHIP_ROOT", "").strip()
+            if not ownership_value:
+                raise ValueError(
+                    "SETTINGS-05C requires INSTANCE_OWNERSHIP_ROOT to register a selected vault"
+                )
+            from app.instance.runtime import _load_active_registry_runtime
+
+            runtime = _load_active_registry_runtime(
+                registry_path=registry.path,
+                ownership_root=Path(ownership_value).expanduser().resolve(strict=False),
+                channel=os.getenv("PKM_ENVIRONMENT", "dev"),
+            )
+            registration = runtime.production_register(vault_path, producer="picker")
+            snapshot = registry.load()
+        current_record = SettingsRebindActivation(registry).store.read()
+        if (
+            current_record.candidate_binding_id == registration.vault_binding_id
+            and (
+                current_record.phase == "dormant"
+                or (
+                    current_record.phase == "no_lifecycle"
+                    and current_record.reload_revision == current_record.desired_revision
+                )
+            )
+        ):
+            # A stable record needs only the ordinary compatibility write.  A
+            # prepared or committed same-target record must still flow through
+            # activation so this request waits for commit and watcher resume.
+            return None
+        known = KnownVaultRef(
+            ref=registration.ref,
+            path=registration.path,
+            vault_id=registration.vault_id or context.active_vault_id,
+            vault_name=context.active_vault_name,
+            local_instance_id=registration.local_instance_id or context.local_instance_id,
+            last_opened_at=datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        )
+        return (
+            SettingsRebindActivation.from_environment(registry),
+            registration,
+            known,
+            snapshot.authority,
+        )
+
+    def validate_vault(
+        self,
+        vault_path: Path,
+        *,
+        heal_identity: bool = True,
+        require_persisted_identity: bool = False,
+    ) -> VaultContext:
+        """Classify ``vault_path`` into a :class:`VaultContext`.
+
+        ``heal_identity=False`` is the write-free read classification used by
+        per-request scoped reads (MVR-05B2): a missing identity id is reported
+        as a runtime id and never written back, whatever the machine role.
+        Receipt-bound readers can require persisted ids to reject this fallback.
+        """
         # Lazy import: see the constructor's comment on the write_guard cycle.
         from app.write_guard import WritesBlockedError
 
@@ -538,6 +696,17 @@ class VaultManager:
                 validation_error="settings/local.md has an incompatible schema",
             )
 
+        if require_persisted_identity and not (
+            _required_str(vault_doc.frontmatter.get("vaultId"), fallback="")
+            and _required_str(local_doc.frontmatter.get("localInstanceId"), fallback="")
+        ):
+            return VaultContext(
+                status="invalid",
+                active_vault_path=str(expanded),
+                settings_path=str(settings_dir),
+                validation_error="missing persisted vault identity",
+            )
+
         role = _machine_role(local_doc.frontmatter.get("machineRole"))
         # Honor the read-only ceiling before healing a missing identity. The two
         # ids live in different files with different write authority:
@@ -548,8 +717,12 @@ class VaultManager:
         # A read-only role writes neither; a satellite with shared edits disabled
         # can still persist its own local clone id so recent-vault identity stays
         # stable (Codex #2030 P2).
-        allow_shared_heal = self._allow_shared_identity_heal(role, local_doc.frontmatter)
-        allow_local_heal = self._allow_local_identity_heal(role, local_doc.frontmatter)
+        allow_shared_heal = heal_identity and self._allow_shared_identity_heal(
+            role, local_doc.frontmatter
+        )
+        allow_local_heal = heal_identity and self._allow_local_identity_heal(
+            role, local_doc.frontmatter
+        )
         try:
             vault_id = self._ensure_frontmatter_id(
                 settings_dir / "vault.md",
@@ -620,6 +793,15 @@ class VaultManager:
         ):
             path = settings_dir / filename
             path.parent.mkdir(parents=True, exist_ok=True)
+            if filename == "llm_routing.md":
+                selected_path = resolve_settings_file(
+                    expanded,
+                    filename,
+                    legacy_paths=(LEGACY_COMPILED_DIR / filename,),
+                )
+                if selected_path != path.resolve():
+                    skipped.append(str(selected_path.relative_to(expanded.resolve())))
+                    continue
             if self.markdown_store.write_missing(path, frontmatter, body):
                 created.append(str(path.relative_to(expanded)))
             else:
@@ -845,12 +1027,15 @@ class VaultManager:
 
 
 _GLOBAL_MANAGER: VaultManager | None = None
+_GLOBAL_MANAGER_LOCK = Lock()
 
 
 def get_vault_manager() -> VaultManager:
     global _GLOBAL_MANAGER
     if _GLOBAL_MANAGER is None:
-        _GLOBAL_MANAGER = VaultManager()
+        with _GLOBAL_MANAGER_LOCK:
+            if _GLOBAL_MANAGER is None:
+                _GLOBAL_MANAGER = VaultManager()
     return _GLOBAL_MANAGER
 
 
@@ -862,6 +1047,16 @@ def _static_shared_settings_seeds() -> tuple[tuple[str, dict[str, Any], str], ..
     not appear here and remain fail-loud when missing.
     """
     return (
+        (
+            "screen_control.md",
+            {
+                "schema": "heimdal.screen-control.v1",
+                "scope": "vault-shared",
+                **ScreenControlSettings().model_dump(),
+            },
+            "# Screen Stream Controls\nPause, exclusions, and provisional tunables.\n"
+            "The Settings Spine accepts each change with a durable receipt.\n",
+        ),
         (
             "paths.md",
             {
@@ -924,6 +1119,31 @@ def _static_shared_settings_seeds() -> tuple[tuple[str, dict[str, Any], str], ..
             "# YouTube Sync Settings\nSettings for the YouTube source-sync capability (YSS).\n"
             "See docs/YOUTUBE_SOURCE_SYNC/SOURCE_SYNC_CONTRACT.md for the full settings model.\n",
         ),
+        (
+            "llm_routing.md",
+            {"scope": "vault-shared"},
+            "# LLM Routing Settings\n"
+            "Shared Product model-routing defaults. Existing owner-authored routing policy is never replaced by initialization.\n\n"
+            "```yaml settings\n"
+            "default_chat:\n"
+            "  primary:\n"
+            "    model_id: openai.chat.gpt_6_luna\n"
+            "  fallback:\n"
+            "    mode: never\n\n"
+            "default_reasoning:\n"
+            "  primary:\n"
+            "    model_id: openai.chat.gpt_6_luna\n"
+            "  fallback:\n"
+            "    mode: never\n\n"
+            "default_embedding:\n"
+            "  primary:\n"
+            "    model_id: ollama.embed.nomic_embed_text\n"
+            "    profile: default\n"
+            "  fallback:\n"
+            "    mode: never\n"
+            "  require_compatible_identity: true\n"
+            "```\n",
+        ),
     )
 
 
@@ -974,6 +1194,7 @@ def _initial_settings_files(
                 "allowWritesToVault": machine_role != "readOnlySatellite",
                 "allowSharedSettingsEdits": machine_role in {"primary", "automationNode", "testNode"},
                 "allowLocalSettingsEdits": True,
+                "llmRoutingProfile": "default",
                 "localExportPath": None,
                 "youtubeSync.runnerEnabled": False,
             },

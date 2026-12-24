@@ -2,6 +2,174 @@
   "invariant": "INV-EF1",
   "rows": [
     {
+      "artifact": "scripts/probe_test_outage_operation.py",
+      "category": "ii",
+      "why_load_bearing": "Issue #6493 fixes the sole registered native caller worktree; this path is an authority anchor, not a portable default. The bounded operation refuses a different executing file or working directory and separately authenticates the current Issue lease and worktree registration.",
+      "disposition": "stay",
+      "issue": "#6493"
+    },
+    {
+      "artifact": "docs/CLOUD_SECRET_PROVISIONING/ADMINISTER_SECRETS_VALUE_FREE.md",
+      "category": "iii",
+      "why_load_bearing": "The accepted #5667 normal-writer decision identifies Demerzel as the admin-token custody host; this bounded documentation reference records host custody and its accepted residual, without an address, endpoint or credential.",
+      "disposition": "stay",
+      "issue": "#6013"
+    },
+    {
+      "artifact": "docs/CLOUD_SECRET_PROVISIONING/DEPLOY_POSTGRES_WITH_COMPOSE_SECRETS.md",
+      "category": "iii",
+      "why_load_bearing": "The accepted #5667 normal-writer decision identifies Demerzel as the admin-token custody host; this bounded documentation reference records host custody and its accepted residual, without an address, endpoint or credential.",
+      "disposition": "stay",
+      "issue": "#6013"
+    },
+    {
+      "artifact": "docs/CLOUD_SECRET_PROVISIONING/PARENT_FEATURE_ISSUE.md",
+      "category": "iii",
+      "why_load_bearing": "The accepted #5667 normal-writer decision identifies Demerzel as the admin-token custody host; this bounded documentation reference records host custody and its accepted residual, without an address, endpoint or credential.",
+      "disposition": "stay",
+      "issue": "#6013"
+    },
+    {
+      "artifact": "docs/CLOUD_SECRET_PROVISIONING/README.md",
+      "category": "iii",
+      "why_load_bearing": "The accepted #5667 normal-writer decision identifies Demerzel as the admin-token custody host; this bounded documentation reference records host custody and its accepted residual, without an address, endpoint or credential.",
+      "disposition": "stay",
+      "issue": "#6013"
+    },
+    {
+      "artifact": "docs/CLOUD_SECRET_PROVISIONING/RESOLVE_BWS_CHANNEL_SECRETS.md",
+      "category": "iii",
+      "why_load_bearing": "The accepted #5667 normal-writer decision identifies Demerzel as the admin-token custody host; this bounded documentation reference records host custody and its accepted residual, without an address, endpoint or credential.",
+      "disposition": "stay",
+      "issue": "#6013"
+    },
+    {
+      "artifact": "docs/LOCAL_SECRET_PROVISIONING/README.md",
+      "category": "iii",
+      "why_load_bearing": "The accepted #5667 normal-writer decision identifies Demerzel as the admin-token custody host; this bounded documentation reference records host custody and its accepted residual, without an address, endpoint or credential.",
+      "disposition": "stay",
+      "issue": "#6013"
+    },
+    {
+      "artifact": "docs/SECURITY.md",
+      "category": "iii",
+      "why_load_bearing": "The accepted #5667 normal-writer decision identifies Demerzel as the admin-token custody host; this bounded documentation reference records host custody and its accepted residual, without an address, endpoint or credential.",
+      "disposition": "stay",
+      "issue": "#6013"
+    },
+    {
+      "artifact": "docs/TYPESAFE_SYSTEM_ONE/README.md",
+      "category": "iii",
+      "why_load_bearing": "The accepted #5667 normal-writer decision identifies Demerzel as the admin-token custody host; this bounded documentation reference records host custody and its accepted residual, without an address, endpoint or credential.",
+      "disposition": "stay",
+      "issue": "#6013"
+    },
+    {
+      "artifact": "docs/TYPESAFE_SYSTEM_ONE/USE_BWS_FOR_TYPESAFE_SERVER_KEY.md",
+      "category": "iii",
+      "why_load_bearing": "The accepted #5667 normal-writer decision identifies Demerzel as the admin-token custody host; this bounded documentation reference records host custody and its accepted residual, without an address, endpoint or credential.",
+      "disposition": "stay",
+      "issue": "#6013"
+    },
+    {
+      "artifact": "docs/YGGDRASIL_PLATFORM_AND_OPERATIONS_SYSTEM/README.md",
+      "category": "iii",
+      "why_load_bearing": "The accepted #5667 normal-writer decision identifies Demerzel as the admin-token custody host; this bounded documentation reference records host custody and its accepted residual, without an address, endpoint or credential.",
+      "disposition": "stay",
+      "issue": "#6013"
+    },
+    {
+      "artifact": "tests/builderops/bootstrap_fixtures.py",
+      "category": "iv",
+      "why_load_bearing": "The authenticated bootstrap fixture names the public governed Bifrost constituent used by existing delivery proofs, not personal vault data.",
+      "disposition": "stay",
+      "issue": "#5712"
+    },
+    {
+      "artifact": "app/builderops/owner_fact_producers.py",
+      "category": "iv",
+      "why_load_bearing": "The bounded documentation source names the public Bifrost constituent and exact hub tracking contract, not personal vault data.",
+      "disposition": "stay",
+      "issue": "#5587"
+    },
+    {
+      "artifact": "app/builderops/control_plane/service.py",
+      "category": "iv",
+      "why_load_bearing": "The existing authenticated writer reserves the public Bifrost readiness contract namespace against caller-forged source receipts, not personal vault data.",
+      "disposition": "stay",
+      "issue": "#5587"
+    },
+    {
+      "artifact": "tests/builderops/test_owner_fact_producers.py",
+      "category": "iv",
+      "why_load_bearing": "Production source and outcome proofs name the public Bifrost constituent and independently tracked hub Issue identity, not personal vault data.",
+      "disposition": "stay",
+      "issue": "#5587"
+    },
+    {
+      "artifact": "docs/OPERATIONS.md",
+      "category": "iv",
+      "why_load_bearing": "Bounded operator companion links the public governed Bifrost delivery contract; it is constituent identity, not personal vault data.",
+      "disposition": "stay",
+      "issue": "#5586"
+    },
+    {
+      "artifact": "app/builderops/cockpit_github_plane.py",
+      "category": "iv",
+      "why_load_bearing": "Builder delivery code/proof names the public governed Bifrost constituent and its bounded v2 contract identity, not personal vault data.",
+      "disposition": "stay",
+      "issue": "#5586"
+    },
+    {
+      "artifact": "app/builderops/control_plane/issue_delivery.py",
+      "category": "iv",
+      "why_load_bearing": "Builder delivery code/proof names the public governed Bifrost constituent and its bounded v2 contract identity, not personal vault data.",
+      "disposition": "stay",
+      "issue": "#5586"
+    },
+    {
+      "artifact": "app/builderops/issue_delivery_readback.py",
+      "category": "iv",
+      "why_load_bearing": "Builder delivery code/proof names the public governed Bifrost constituent and its bounded v2 contract identity, not personal vault data.",
+      "disposition": "stay",
+      "issue": "#5586"
+    },
+    {
+      "artifact": "tests/builderops/issue_delivery_production_harness.py",
+      "category": "iv",
+      "why_load_bearing": "Builder delivery code/proof names the public governed Bifrost constituent and its bounded v2 contract identity, not personal vault data.",
+      "disposition": "stay",
+      "issue": "#5586"
+    },
+    {
+      "artifact": "tests/builderops/test_control_plane_issue_delivery.py",
+      "category": "iv",
+      "why_load_bearing": "Builder delivery code/proof names the public governed Bifrost constituent and its bounded v2 contract identity, not personal vault data.",
+      "disposition": "stay",
+      "issue": "#5586"
+    },
+    {
+      "artifact": "tests/builderops/test_issue_delivery_effect_executor.py",
+      "category": "iv",
+      "why_load_bearing": "Builder delivery code/proof names the public governed Bifrost constituent and its bounded v2 contract identity, not personal vault data.",
+      "disposition": "stay",
+      "issue": "#5586"
+    },
+    {
+      "artifact": "tests/builderops/test_issue_delivery_operation.py",
+      "category": "iv",
+      "why_load_bearing": "Builder delivery code/proof names the public governed Bifrost constituent and its bounded v2 contract identity, not personal vault data.",
+      "disposition": "stay",
+      "issue": "#5586"
+    },
+    {
+      "artifact": "tests/builderops/test_issue_delivery_readback.py",
+      "category": "iv",
+      "why_load_bearing": "Builder delivery code/proof names the public governed Bifrost constituent and its bounded v2 contract identity, not personal vault data.",
+      "disposition": "stay",
+      "issue": "#5586"
+    },
+    {
       "artifact": ".codex/agents/verification-closer.toml",
       "category": "iii",
       "why_load_bearing": "The BCP-05 verification adapter names the accepted Demerzel execution host so the installed-main pilot and privileged boundary remain explicit.",
@@ -1346,6 +1514,13 @@
       "issue": "#2892"
     },
     {
+      "artifact": "docs/learning-log.md",
+      "category": "iv",
+      "why_load_bearing": "The learning log preserves the accepted Bifrost visibility divergence and its owner-decision provenance.",
+      "disposition": "stay",
+      "issue": "#3341"
+    },
+    {
       "artifact": "docs/adr/ADR-0051-episode-as-ontological-primitive.md",
       "category": "ii",
       "why_load_bearing": "Documentation preserves a truthful historical or operational reference for the Builder System.",
@@ -1561,6 +1736,13 @@
       "why_load_bearing": "Documentation preserves a truthful historical or operational reference for the Builder System.",
       "disposition": "stay",
       "issue": "#2892"
+    },
+    {
+      "artifact": "docs/contracts/HEIMDAL_SCREEN_CLIENT_CONTRACT.md",
+      "category": "iv",
+      "why_load_bearing": "The host/client contract names the Bifrost #72 dependency so readers can distinguish host controls from pending native-client acceptance; it does not claim client integration or live capture is accepted.",
+      "disposition": "stay",
+      "issue": "#3342"
     },
     {
       "artifact": "docs/contracts/MIMER_CLIENT_CONTRACT.md",
@@ -2268,6 +2450,566 @@
       "why_load_bearing": "The architecture owner document records the designated remote Ollama provider and the separate Linux runtime-host boundary.",
       "disposition": "stay",
       "issue": "#2892"
+    },
+    {
+      "artifact": "app/ops/product_tars_channel_topology.py",
+      "category": "iii",
+      "why_load_bearing": "The pure qualification validator names the personal control/client boundary only to reject it as Product Runtime placement evidence.",
+      "disposition": "stay",
+      "issue": "#5237"
+    },
+    {
+      "artifact": "docs/deployment/PRODUCT_TARS_CHANNEL_ISSUE_MIGRATION_MAP.md",
+      "category": "iii",
+      "why_load_bearing": "The migration map names personal host/client terms to reconcile their Issue context without treating them as Product Runtime placement proof.",
+      "disposition": "stay",
+      "issue": "#5237"
+    },
+    {
+      "artifact": "docs/deployment/profiles/TARS_PROXMOX.md",
+      "category": "iii",
+      "why_load_bearing": "The TARS profile names the personal control/client boundary to keep it separate from Product Runtime channel placement.",
+      "disposition": "stay",
+      "issue": "#5237"
+    },
+    {
+      "artifact": "tests/governance/test_product_tars_channel_topology_contract.py",
+      "category": "iii",
+      "why_load_bearing": "Governance tests assert that personal host/client references remain separated from the TARS Product Runtime contract.",
+      "disposition": "stay",
+      "issue": "#5237"
+    },
+    {
+      "artifact": "docs/BUILDER_FACTORY_ACCEPTANCE/README.md",
+      "category": "iv",
+      "why_load_bearing": "The bounded qualification source contract names Bifrost as the public governed constituent and exact consumer identity, not a personal vault or secret.",
+      "disposition": "stay",
+      "issue": "#5583"
+    },
+    {
+      "artifact": "docs/DEVUI.md",
+      "category": "iv",
+      "why_load_bearing": "The milestone distinguishes the public governed Bifrost constituent source-contract target from current hub support and full-platform acceptance, not a personal vault or secret.",
+      "disposition": "stay",
+      "issue": "#5583"
+    },
+    {
+      "artifact": "docs/builderops/BUILDEROPS_VAULT_OBJECT_MODEL.md",
+      "category": "iv",
+      "why_load_bearing": "The non-image candidate source contract names the public governed Bifrost constituent as documentation artifact owner, not a personal vault or secret.",
+      "disposition": "stay",
+      "issue": "#5583"
+    },
+    {
+      "artifact": "docs/plans/DEVUI_IMPLEMENTATION.md",
+      "category": "iv",
+      "why_load_bearing": "The dependency plan links implementation boundaries to the public governed Bifrost constituent source-contract identity, not a personal vault or secret.",
+      "disposition": "stay",
+      "issue": "#5583"
+    },
+    {
+      "artifact": "app/builderops/second_consumer.py",
+      "category": "iv",
+      "why_load_bearing": "The bounded preparation-plan validator identifies Bifrost as the public governed constituent for qualification, not a personal vault or secret; it grants no live authority.",
+      "disposition": "stay",
+      "issue": "#5405"
+    },
+    {
+      "artifact": "tests/builderops/test_standalone_consumer_conformance.py",
+      "category": "iv",
+      "why_load_bearing": "The production-composed qualification harness names Bifrost as the public governed second-consumer constituent, not a personal vault or secret; fixture proof is not live acceptance.",
+      "disposition": "stay",
+      "issue": "#5405"
+    },
+    {
+      "artifact": "docs/BUILDER_FACTORY_ACCEPTANCE/second_consumer_pilot_plan.json",
+      "category": "iv",
+      "why_load_bearing": "The explicitly incomplete pilot preparation plan references the public governed Bifrost constituent qualification boundary, not a personal vault or secret; live selection and authority remain absent.",
+      "disposition": "stay",
+      "issue": "#5405"
+    },
+    {
+      "artifact": "docs/BUILDER_FACTORY_ACCEPTANCE/QUALIFY_SECOND_CONSUMER_REPOSITORY.md",
+      "category": "iv",
+      "why_load_bearing": "The bounded qualification owner document distinguishes repository conformance for the public governed Bifrost constituent from unproved live acceptance, not a personal vault or secret.",
+      "disposition": "stay",
+      "issue": "#5405"
+    },
+    {
+      "artifact": "app/dispatcher/repositories.py",
+      "category": "iv",
+      "why_load_bearing": "The shared dispatcher defaults identify a public governed repository by owner/repository name, not personal vault data.",
+      "disposition": "stay",
+      "issue": "#5495"
+    },
+    {
+      "artifact": "docs/YGGDRASIL_DESIGN_SYSTEM_V2/README.md",
+      "category": "iv",
+      "why_load_bearing": "The design-system spec names the public Bifrost constituent (native client repo RasmusTho/bifrost) as a token consumer and its YggTheme adoption slice, not personal vault data.",
+      "disposition": "stay",
+      "issue": "#5617"
+    },
+    {
+      "artifact": "docs/YGGDRASIL_DESIGN_SYSTEM_V2/ADOPT_TOKENS_IN_BIFROST.md",
+      "category": "iv",
+      "why_load_bearing": "The task spec names the public Bifrost constituent repository as the consumer that adopts generated Swift tokens, not personal vault data.",
+      "disposition": "stay",
+      "issue": "#5617"
+    },
+    {
+      "artifact": "docs/YGGDRASIL_DESIGN_SYSTEM_V2/ESTABLISH_TOKEN_SOURCE_AND_GENERATOR.md",
+      "category": "iv",
+      "why_load_bearing": "The task spec names the public Bifrost constituent as a consumer of the generated Swift output, not personal vault data.",
+      "disposition": "stay",
+      "issue": "#5617"
+    },
+    {
+      "artifact": "docs/YGGDRASIL_DESIGN_SYSTEM_V2/PARENT_FEATURE_ISSUE.md",
+      "category": "iv",
+      "why_load_bearing": "The parent contract names the public Bifrost constituent and its repository as an adoption slice, not personal vault data.",
+      "disposition": "stay",
+      "issue": "#5617"
+    },
+    {
+      "artifact": "docs/YGGDRASIL_DESIGN_SYSTEM_V2/PROMOTE_DESIGN_SYSTEM_GOVERNANCE.md",
+      "category": "iv",
+      "why_load_bearing": "The final task spec names the public Bifrost constituent repository as a prerequisite delivery before parent promotion, not personal vault data.",
+      "disposition": "stay",
+      "issue": "#5626"
+    },
+    {
+      "artifact": "design-system/yggdrasil/claude-design/README.md",
+      "category": "iv",
+      "why_load_bearing": "The Claude Design README names the public Bifrost constituent as a consumer of the generated Swift tokens, not personal vault data.",
+      "disposition": "stay",
+      "issue": "#5628"
+    },
+    {
+      "artifact": "design-system/yggdrasil/claude-design/SKILL.md",
+      "category": "iv",
+      "why_load_bearing": "The Claude Design skill description names the public Bifrost constituent among the surfaces the design system serves, not personal vault data.",
+      "disposition": "stay",
+      "issue": "#5628"
+    },
+    {
+      "artifact": "docs/LLM_ROUTING.md",
+      "category": "iii",
+      "why_load_bearing": "Owner-directed Product routing target identifies the Mac mini as the central portal host; no endpoint, address, or credential is recorded.",
+      "disposition": "stay",
+      "issue": "#5819"
+    },
+    {
+      "artifact": "docs/MODEL_ACCESS_ROUTER/README.md",
+      "category": "iii",
+      "why_load_bearing": "The accepted Product portal target names the Mac mini to make the owner-selected execution location explicit; host configuration remains local.",
+      "disposition": "stay",
+      "issue": "#5819"
+    },
+    {
+      "artifact": "docs/MODEL_ACCESS_ROUTER/CENTRALIZE_PROVIDER_EGRESS_ON_MAC_MINI.md",
+      "category": "iii",
+      "why_load_bearing": "The implementation task names the owner-selected Mac mini portal host; credentials and endpoint configuration remain host-local.",
+      "disposition": "stay",
+      "issue": "#5819"
+    },
+    {
+      "artifact": "docs/MODEL_ACCESS_ROUTER/CONFIGURE_EXECUTOR_NETWORK_PATHS.md",
+      "category": "iii",
+      "why_load_bearing": "The network-path guide names the owner-selected Mac mini executor; host endpoint and authentication configuration remain local.",
+      "disposition": "stay",
+      "issue": "#5819"
+    },
+    {
+      "artifact": "docs/MODEL_ACCESS_ROUTER/ROUTE_PRODUCT_CHAT_AND_EMBEDDINGS_THROUGH_MAC_PORTAL.md",
+      "category": "iii",
+      "why_load_bearing": "The Product integration task binds its shared portal target to the owner-selected Mac mini without disclosing host configuration.",
+      "disposition": "stay",
+      "issue": "#5819"
+    },
+    {
+      "artifact": "docs/adr/ADR-0067-mac-mini-product-model-access-portal.md",
+      "category": "iii",
+      "why_load_bearing": "The accepted owner decision identifies the Mac mini as Product's model-access portal; no endpoint, address, or credential is recorded.",
+      "disposition": "stay",
+      "issue": "#5819"
+    },
+    {
+      "artifact": "docs/adr/INDEX.md",
+      "category": "iii",
+      "why_load_bearing": "The ADR index names the owner-approved Mac mini portal decision so readers can identify the governing architecture choice.",
+      "disposition": "stay",
+      "issue": "#5819"
+    },
+    {
+      "artifact": "evidence/live-dispatcher-status.json",
+      "category": "iv",
+      "why_load_bearing": "Retained live dispatcher evidence records the configured public Bifrost constituent as part of the accepted shadow rehydration checkpoint; it is operational evidence, not personal vault data.",
+      "disposition": "stay",
+      "issue": "#6165"
+    },
+    {
+      "artifact": "evidence/run-state-update.json",
+      "category": "iv",
+      "why_load_bearing": "Retained run-state evidence records the accepted public Bifrost constituent references needed to audit the shadow rehydration checkpoint; it is operational evidence, not personal vault data.",
+      "disposition": "stay",
+      "issue": "#6165"
+    },
+    {
+      "artifact": "evidence/shadow_rehydration_3798_field_contract_v2/live-dispatcher-status.json",
+      "category": "iv",
+      "why_load_bearing": "Exact historical preparation custody for the #6174 shadow probe retains the configured public Bifrost repository identity in dispatcher output, not personal vault data; rewriting it would invalidate raw evidence.",
+      "disposition": "stay",
+      "issue": "#6174"
+    },
+    {
+      "artifact": "evidence/shadow_rehydration_3798_field_contract_v2/accepted/live-dispatcher-status.json",
+      "category": "iv",
+      "why_load_bearing": "The accepted #6174 source checkpoint binds this exact dispatcher read, including the configured public Bifrost repository identity; this is Builder evidence, not personal vault data.",
+      "disposition": "stay",
+      "issue": "#6174"
+    },
+    {
+      "artifact": "evidence/shadow_rehydration_3798_field_contract_v2/probe/live-read-dispatcher.json",
+      "category": "iv",
+      "why_load_bearing": "The fresh #6174 observer's immutable live-read envelope retains the public Bifrost repository identity from dispatcher output; this exact original evidence is neither Product data nor an operator vault binding.",
+      "disposition": "stay",
+      "issue": "#6174"
+    },
+    {
+      "artifact": "app/builderops/devui_ckm_snapshot.py",
+      "category": "iii",
+      "why_load_bearing": "The owner-approved #6194 single-operator private CKM transfer binds the existing local query source host to the fixed private DevUI target. This Builder-only policy identity prevents arbitrary source substitution; it contains no address, endpoint or credential.",
+      "disposition": "stay",
+      "issue": "#6194"
+    },
+    {
+      "artifact": "docs/CKM_MEASUREMENT_AND_ACCESS/README.md",
+      "category": "iii",
+      "why_load_bearing": "The owner-approved #6194 single-operator private CKM transfer binds the existing local query source host to the fixed private DevUI target. This Builder-only policy identity prevents arbitrary source substitution; it contains no address, endpoint or credential.",
+      "disposition": "stay",
+      "issue": "#6194"
+    },
+    {
+      "artifact": "evidence/shadow_rehydration_3798_live_access.v2.json",
+      "category": "ii",
+      "why_load_bearing": "The #6195 qualifying receipt preserves the original observer's non-blocking local-interpreter warning as a raw-chain limitation; it is immutable Builder evidence, not a Product binding or credential.",
+      "disposition": "stay",
+      "issue": "#6195"
+    },
+    {
+      "artifact": "evidence/shadow_rehydration_3798_live_access_v2/accepted/live-dispatcher-status.json",
+      "category": "iv",
+      "why_load_bearing": "The accepted #6195 checkpoint binds exact dispatcher output including the public Bifrost constituent repository; this is Builder operational evidence, not personal vault data.",
+      "disposition": "stay",
+      "issue": "#6195"
+    },
+    {
+      "artifact": "evidence/shadow_rehydration_3798_live_access_v2/accepted/source-capture.json",
+      "category": "ii",
+      "why_load_bearing": "The #6195 create-only source capture retains the actual supported local-interpreter argv used for successful reads and run-state acceptance; removing it would discard invocation provenance, not improve Product portability.",
+      "disposition": "stay",
+      "issue": "#6195"
+    },
+    {
+      "artifact": "evidence/shadow_rehydration_3798_live_access_v2/probe/agent-response.original.json",
+      "category": "ii",
+      "why_load_bearing": "The first #6195 observer response remains unmodified despite semantic refusal and retains its actual local-command/warning evidence; scrubbing the local path would invalidate the measured original.",
+      "disposition": "stay",
+      "issue": "#6195"
+    },
+    {
+      "artifact": "evidence/shadow_rehydration_3798_live_access_v2/probe/context-pack.json",
+      "category": "ii",
+      "why_load_bearing": "The frozen first #6195 packet retains the actual supported interpreter instruction as failed-attempt custody; it is not an executable Product default and cannot be rewritten without destroying evidence identity.",
+      "disposition": "stay",
+      "issue": "#6195"
+    },
+    {
+      "artifact": "evidence/shadow_rehydration_3798_live_access_v2/probe/live-read-dispatcher.json",
+      "category": "iv",
+      "why_load_bearing": "The first #6195 observer's exact dispatcher envelope records the configured public Bifrost constituent repository; the failed response does not authorize changing this original payload.",
+      "disposition": "stay",
+      "issue": "#6195"
+    },
+    {
+      "artifact": "evidence/shadow_rehydration_3798_live_access_v2/probe-retry1/agent-response.original.json",
+      "category": "ii",
+      "why_load_bearing": "The qualifying #6195 observer's immutable original response retains the real local-interpreter warning and invocation provenance; these are Builder evidence, not Product environment configuration.",
+      "disposition": "stay",
+      "issue": "#6195"
+    },
+    {
+      "artifact": "evidence/shadow_rehydration_3798_live_access_v2/probe-retry1/comparison.json",
+      "category": "ii",
+      "why_load_bearing": "The #6195 production comparison embeds the exact frozen packet and original observation, including supported-interpreter instructions and warning; its complete retained-chain semantics must replay unchanged.",
+      "disposition": "stay",
+      "issue": "#6195"
+    },
+    {
+      "artifact": "evidence/shadow_rehydration_3798_live_access_v2/probe-retry1/context-pack.json",
+      "category": "ii",
+      "why_load_bearing": "The corrected frozen #6195 packet names the actual supported local interpreter in its sanctioned read-only argv; exact byte custody is load-bearing and introduces no Product binding or credential.",
+      "disposition": "stay",
+      "issue": "#6195"
+    },
+    {
+      "artifact": "evidence/shadow_rehydration_3798_live_access_v2/probe-retry1/live-read-dispatcher.json",
+      "category": "iv",
+      "why_load_bearing": "The qualifying fresh #6195 dispatcher envelope retains the public Bifrost constituent repository from actual status output; it is immutable Builder evidence, not an operator vault binding.",
+      "disposition": "stay",
+      "issue": "#6195"
+    },
+    {
+      "artifact": "evidence/shadow_rehydration_3798_live_access_v2/probe-retry1/native-capture.json",
+      "category": "ii",
+      "why_load_bearing": "The #6195 recorder retains exact successful manual-consumer command argv using the supported local interpreter, together with measured raw bindings; it records this capture rather than defining a Product default.",
+      "disposition": "stay",
+      "issue": "#6195"
+    },
+    {
+      "artifact": "evidence/manual_coordinator_rotation_6195_retry1_v1/accepted/live-dispatcher-status.json",
+      "category": "iv",
+      "why_load_bearing": "The #6236 manual read-only experiment retains exact dispatcher output naming the public Bifrost constituent repository. This is immutable Builder evidence, including refused attempts, not personal vault data or Product configuration.",
+      "disposition": "stay",
+      "issue": "#6236"
+    },
+    {
+      "artifact": "evidence/manual_coordinator_rotation_6195_retry1_v1/accepted/source-capture.json",
+      "category": "ii",
+      "why_load_bearing": "The #6236 manual read-only experiment retains the actual supported local-interpreter argv or frozen capture instructions. Exact bytes are load-bearing provenance, including refused attempts, not a Product default, launcher or credential.",
+      "disposition": "stay",
+      "issue": "#6236"
+    },
+    {
+      "artifact": "evidence/manual_coordinator_rotation_6195_retry1_v1/capture-contract.json",
+      "category": "ii",
+      "why_load_bearing": "The #6236 manual read-only experiment retains the actual supported local-interpreter argv or frozen capture instructions. Exact bytes are load-bearing provenance, including refused attempts, not a Product default, launcher or credential.",
+      "disposition": "stay",
+      "issue": "#6236"
+    },
+    {
+      "artifact": "evidence/manual_coordinator_rotation_6195_retry1_v1/context-pack.json",
+      "category": "ii",
+      "why_load_bearing": "The #6236 manual read-only experiment retains the actual supported local-interpreter argv or frozen capture instructions. Exact bytes are load-bearing provenance, including refused attempts, not a Product default, launcher or credential.",
+      "disposition": "stay",
+      "issue": "#6236"
+    },
+    {
+      "artifact": "evidence/manual_coordinator_rotation_6195_retry1_v1/successor/continuation/capture-fidelity.original.json",
+      "category": "ii",
+      "why_load_bearing": "The #6236 manual read-only experiment retains the actual supported local-interpreter argv or frozen capture instructions. Exact bytes are load-bearing provenance, including refused attempts, not a Product default, launcher or credential.",
+      "disposition": "stay",
+      "issue": "#6236"
+    },
+    {
+      "artifact": "evidence/manual_coordinator_rotation_6195_retry1_v1/successor/continuation/capture-fidelity.original.json",
+      "category": "iv",
+      "why_load_bearing": "The #6236 manual read-only experiment retains exact dispatcher output naming the public Bifrost constituent repository. This is immutable Builder evidence, including refused attempts, not personal vault data or Product configuration.",
+      "disposition": "stay",
+      "issue": "#6236"
+    },
+    {
+      "artifact": "evidence/manual_coordinator_rotation_6195_retry1_v1/successor/continuation/continuation.original.json",
+      "category": "ii",
+      "why_load_bearing": "The #6236 manual read-only experiment retains the actual supported local-interpreter argv or frozen capture instructions. Exact bytes are load-bearing provenance, including refused attempts, not a Product default, launcher or credential.",
+      "disposition": "stay",
+      "issue": "#6236"
+    },
+    {
+      "artifact": "evidence/manual_coordinator_rotation_6195_retry1_v1/successor/continuation/live-read-dispatcher.json",
+      "category": "iv",
+      "why_load_bearing": "The #6236 manual read-only experiment retains exact dispatcher output naming the public Bifrost constituent repository. This is immutable Builder evidence, including refused attempts, not personal vault data or Product configuration.",
+      "disposition": "stay",
+      "issue": "#6236"
+    },
+    {
+      "artifact": "evidence/manual_coordinator_rotation_6195_retry1_v1/successor/initial/capture-fidelity.original.json",
+      "category": "ii",
+      "why_load_bearing": "The #6236 manual read-only experiment retains the actual supported local-interpreter argv or frozen capture instructions. Exact bytes are load-bearing provenance, including refused attempts, not a Product default, launcher or credential.",
+      "disposition": "stay",
+      "issue": "#6236"
+    },
+    {
+      "artifact": "evidence/manual_coordinator_rotation_6195_retry1_v1/successor/initial/capture-fidelity.original.json",
+      "category": "iv",
+      "why_load_bearing": "The #6236 manual read-only experiment retains exact dispatcher output naming the public Bifrost constituent repository. This is immutable Builder evidence, including refused attempts, not personal vault data or Product configuration.",
+      "disposition": "stay",
+      "issue": "#6236"
+    },
+    {
+      "artifact": "evidence/manual_coordinator_rotation_6195_retry1_v1/successor/initial/comparison.json",
+      "category": "ii",
+      "why_load_bearing": "The #6236 manual read-only experiment retains the actual supported local-interpreter argv or frozen capture instructions. Exact bytes are load-bearing provenance, including refused attempts, not a Product default, launcher or credential.",
+      "disposition": "stay",
+      "issue": "#6236"
+    },
+    {
+      "artifact": "evidence/manual_coordinator_rotation_6195_retry1_v1/successor/initial/live-read-dispatcher.json",
+      "category": "iv",
+      "why_load_bearing": "The #6236 manual read-only experiment retains exact dispatcher output naming the public Bifrost constituent repository. This is immutable Builder evidence, including refused attempts, not personal vault data or Product configuration.",
+      "disposition": "stay",
+      "issue": "#6236"
+    },
+    {
+      "artifact": "evidence/manual_coordinator_rotation_6195_v1/CAPTURE_CONTRACT.md",
+      "category": "ii",
+      "why_load_bearing": "The #6236 manual read-only experiment retains the actual supported local-interpreter argv or frozen capture instructions. Exact bytes are load-bearing provenance, including refused attempts, not a Product default, launcher or credential.",
+      "disposition": "stay",
+      "issue": "#6236"
+    },
+    {
+      "artifact": "evidence/manual_coordinator_rotation_6195_v1/accepted/live-dispatcher-status.json",
+      "category": "iv",
+      "why_load_bearing": "The #6236 manual read-only experiment retains exact dispatcher output naming the public Bifrost constituent repository. This is immutable Builder evidence, including refused attempts, not personal vault data or Product configuration.",
+      "disposition": "stay",
+      "issue": "#6236"
+    },
+    {
+      "artifact": "evidence/manual_coordinator_rotation_6195_v1/accepted/source-capture.json",
+      "category": "ii",
+      "why_load_bearing": "The #6236 manual read-only experiment retains the actual supported local-interpreter argv or frozen capture instructions. Exact bytes are load-bearing provenance, including refused attempts, not a Product default, launcher or credential.",
+      "disposition": "stay",
+      "issue": "#6236"
+    },
+    {
+      "artifact": "evidence/manual_coordinator_rotation_6195_v1/capture-contract.json",
+      "category": "ii",
+      "why_load_bearing": "The #6236 manual read-only experiment retains the actual supported local-interpreter argv or frozen capture instructions. Exact bytes are load-bearing provenance, including refused attempts, not a Product default, launcher or credential.",
+      "disposition": "stay",
+      "issue": "#6236"
+    },
+    {
+      "artifact": "evidence/manual_coordinator_rotation_6195_v1/context-pack.json",
+      "category": "ii",
+      "why_load_bearing": "The #6236 manual read-only experiment retains the actual supported local-interpreter argv or frozen capture instructions. Exact bytes are load-bearing provenance, including refused attempts, not a Product default, launcher or credential.",
+      "disposition": "stay",
+      "issue": "#6236"
+    },
+    {
+      "artifact": "evidence/manual_coordinator_rotation_6195_v1/successor/initial/live-read-dispatcher.json",
+      "category": "iv",
+      "why_load_bearing": "The #6236 manual read-only experiment retains exact dispatcher output naming the public Bifrost constituent repository. This is immutable Builder evidence, including refused attempts, not personal vault data or Product configuration.",
+      "disposition": "stay",
+      "issue": "#6236"
+    },
+    {
+      "artifact": "evidence/manual_coordinator_rotation_6195_retry1_v1/writer/frozen-v2-refusal.original.json",
+      "category": "ii",
+      "why_load_bearing": "The actual #6236 strict-refusal subprocess receipt retains its supported local-interpreter argv and exact captured source/input bindings. Those immutable historical bytes distinguish refusal from the later explicit nonconforming report; they are not Product configuration or credentials.",
+      "disposition": "stay",
+      "issue": "#6236"
+    },
+    {
+      "artifact": "docs/audits/SYSTEM_WIDE_CREDENTIAL_ROUTES_2026-10-18.md",
+      "category": "iii",
+      "why_load_bearing": "The owner-requested value-free credential review binds the accepted admin custody host and the documented Mac consumer role to distinct credential boundaries. It repeats only named host roles/names already in owner contracts, without addresses, endpoints, secret values or live access grants.",
+      "disposition": "stay",
+      "issue": "#5667; PR #6242"
+    },
+    {
+      "artifact": "docs/audits/SYSTEM_WIDE_CREDENTIAL_ROUTES_2026-10-18.md",
+      "category": "iv",
+      "why_load_bearing": "The review names the governed public Bifrost constituent repository and its local-device consumer source to bound cross-repository coverage; these are repository/consumer references, not personal vault data.",
+      "disposition": "stay",
+      "issue": "ADR-0050; PR #6242"
+    },
+    {
+      "artifact": "evidence/manual_coordinator_rotation_6195_conformant_v1/accepted/live-dispatcher-status.json",
+      "category": "iv",
+      "why_load_bearing": "The #6244 actual conformant manual experiment retains exact dispatcher output naming the public Bifrost constituent repository. These immutable raw evidence bytes are not personal vault data, Product configuration or an authorization to access another repository.",
+      "disposition": "stay",
+      "issue": "#6244"
+    },
+    {
+      "artifact": "evidence/manual_coordinator_rotation_6195_conformant_v1/accepted/source-capture.original.json",
+      "category": "ii",
+      "why_load_bearing": "The #6244 actual conformant manual experiment retains exact supported local-interpreter argv or frozen carried instructions. These immutable evidence bytes are load-bearing provenance, not a Product default, launcher, credential or new policy.",
+      "disposition": "stay",
+      "issue": "#6244"
+    },
+    {
+      "artifact": "evidence/manual_coordinator_rotation_6195_conformant_v1/accepted/source-capture.original.json",
+      "category": "iv",
+      "why_load_bearing": "The #6244 actual conformant manual experiment retains exact dispatcher output naming the public Bifrost constituent repository. These immutable raw evidence bytes are not personal vault data, Product configuration or an authorization to access another repository.",
+      "disposition": "stay",
+      "issue": "#6244"
+    },
+    {
+      "artifact": "evidence/manual_coordinator_rotation_6195_conformant_v1/capture-contract.json",
+      "category": "ii",
+      "why_load_bearing": "The #6244 actual conformant manual experiment retains exact supported local-interpreter argv or frozen carried instructions. These immutable evidence bytes are load-bearing provenance, not a Product default, launcher, credential or new policy.",
+      "disposition": "stay",
+      "issue": "#6244"
+    },
+    {
+      "artifact": "evidence/manual_coordinator_rotation_6195_conformant_v1/context-pack.json",
+      "category": "ii",
+      "why_load_bearing": "The #6244 actual conformant manual experiment retains exact supported local-interpreter argv or frozen carried instructions. These immutable evidence bytes are load-bearing provenance, not a Product default, launcher, credential or new policy.",
+      "disposition": "stay",
+      "issue": "#6244"
+    },
+    {
+      "artifact": "evidence/manual_coordinator_rotation_6195_conformant_v1/successor/continuation/capture-fidelity.original.json",
+      "category": "ii",
+      "why_load_bearing": "The #6244 actual conformant manual experiment retains exact supported local-interpreter argv or frozen carried instructions. These immutable evidence bytes are load-bearing provenance, not a Product default, launcher, credential or new policy.",
+      "disposition": "stay",
+      "issue": "#6244"
+    },
+    {
+      "artifact": "evidence/manual_coordinator_rotation_6195_conformant_v1/successor/continuation/capture-fidelity.original.json",
+      "category": "iv",
+      "why_load_bearing": "The #6244 actual conformant manual experiment retains exact dispatcher output naming the public Bifrost constituent repository. These immutable raw evidence bytes are not personal vault data, Product configuration or an authorization to access another repository.",
+      "disposition": "stay",
+      "issue": "#6244"
+    },
+    {
+      "artifact": "evidence/manual_coordinator_rotation_6195_conformant_v1/successor/continuation/continuation.original.json",
+      "category": "ii",
+      "why_load_bearing": "The #6244 actual conformant manual experiment retains exact supported local-interpreter argv or frozen carried instructions. These immutable evidence bytes are load-bearing provenance, not a Product default, launcher, credential or new policy.",
+      "disposition": "stay",
+      "issue": "#6244"
+    },
+    {
+      "artifact": "evidence/manual_coordinator_rotation_6195_conformant_v1/successor/continuation/live-read-dispatcher.json",
+      "category": "iv",
+      "why_load_bearing": "The #6244 actual conformant manual experiment retains exact dispatcher output naming the public Bifrost constituent repository. These immutable raw evidence bytes are not personal vault data, Product configuration or an authorization to access another repository.",
+      "disposition": "stay",
+      "issue": "#6244"
+    },
+    {
+      "artifact": "evidence/manual_coordinator_rotation_6195_conformant_v1/successor/initial/capture-fidelity.original.json",
+      "category": "ii",
+      "why_load_bearing": "The #6244 actual conformant manual experiment retains exact supported local-interpreter argv or frozen carried instructions. These immutable evidence bytes are load-bearing provenance, not a Product default, launcher, credential or new policy.",
+      "disposition": "stay",
+      "issue": "#6244"
+    },
+    {
+      "artifact": "evidence/manual_coordinator_rotation_6195_conformant_v1/successor/initial/capture-fidelity.original.json",
+      "category": "iv",
+      "why_load_bearing": "The #6244 actual conformant manual experiment retains exact dispatcher output naming the public Bifrost constituent repository. These immutable raw evidence bytes are not personal vault data, Product configuration or an authorization to access another repository.",
+      "disposition": "stay",
+      "issue": "#6244"
+    },
+    {
+      "artifact": "evidence/manual_coordinator_rotation_6195_conformant_v1/successor/initial/live-read-dispatcher.json",
+      "category": "iv",
+      "why_load_bearing": "The #6244 actual conformant manual experiment retains exact dispatcher output naming the public Bifrost constituent repository. These immutable raw evidence bytes are not personal vault data, Product configuration or an authorization to access another repository.",
+      "disposition": "stay",
+      "issue": "#6244"
+    },
+    {
+      "artifact": "evidence/manual_coordinator_rotation_6195_conformant_v1/writer/initial-comparison.json",
+      "category": "ii",
+      "why_load_bearing": "The #6244 actual conformant manual experiment retains exact supported local-interpreter argv or frozen carried instructions. These immutable evidence bytes are load-bearing provenance, not a Product default, launcher, credential or new policy.",
+      "disposition": "stay",
+      "issue": "#6244"
+    },
+    {
+      "artifact": "scripts/probe_dev_outage_operation.py",
+      "category": "ii",
+      "why_load_bearing": "The bounded #6505 DEV operation authenticates its exact claimed local worktree, branch and executing entry before transport. This fixed personal checkout is an operation-specific caller authority anchor, not a Product path default or live target qualification.",
+      "disposition": "stay",
+      "issue": "#6505"
     }
   ]
 }

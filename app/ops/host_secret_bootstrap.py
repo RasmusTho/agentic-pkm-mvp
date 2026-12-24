@@ -20,14 +20,37 @@ import threading
 import time
 from types import FrameType
 
-from app.ops.host_secret_contract import HostSecretContract, load_host_secret_contract
+from app.ops.bws_secret_reader import (
+    BwsItemAbsent,
+    BwsLookupError,
+    BwsReaderConfig,
+    BwsSecretReader,
+)
+from app.ops.host_secret_controller import (
+    HostSecretAdmissionError,
+    HostSecretController,
+    HostSecretOperation,
+    TerminalEvidence,
+)
+from app.ops.host_secret_contract import (
+    BWS_ONLY_SECRETS,
+    KARAKEEP_SECRETS,
+    YOUTUBE_SECRET_IDS,
+    HostSecretContract,
+    load_host_secret_contract,
+)
 
 
 HOST_SECRET_RUNTIME_ENV_FILE = "HOST_SECRET_RUNTIME_ENV_FILE"
 HOST_SECRET_BOOTSTRAP_FAILURE_REF = "HOST_SECRET_BOOTSTRAP_FAILURE_REF"
 HOST_SECRET_BOOTSTRAP_CHANNEL = "HOST_SECRET_BOOTSTRAP_CHANNEL"
 HOST_SECRET_BOOTSTRAP_CONSUMER = "HOST_SECRET_BOOTSTRAP_CONSUMER"
+MARR_BWS_TOKEN_KEYCHAIN_SERVICE = "yggdrasil.bws-reader"
+MARR_BWS_TOKEN_KEYCHAIN_ACCOUNT = "non-prod-reader.token"
 _RAW_STORE_KEY_PATTERN = re.compile(r"^[0-9a-fA-F]{64}$")
+_DISCORD_WEBHOOK_URL_PATTERN = re.compile(
+    r"^https://(?:discord\.com|discordapp\.com)/api/webhooks/[0-9]+/[A-Za-z0-9._-]+$"
+)
 _ARCHIVE_PASSPHRASE_MIN_BYTES = 20
 _ARCHIVE_PASSPHRASE_MAX_BYTES = 512
 _CHILD_WAIT_POLL_SECONDS = 0.1
@@ -50,6 +73,14 @@ class HostSecretCredentialUnavailableError(HostSecretBootstrapError):
             f"host secret bootstrap failed for declared secret: {credential_identity_ref}"
         )
         self.credential_identity_ref = credential_identity_ref
+
+
+class HostSecretItemAbsentError(HostSecretBootstrapError):
+    """The provider positively reported that one declared item is absent."""
+
+
+class HostSecretProviderUnavailableError(HostSecretBootstrapError):
+    """The provider could not answer; this is not an optional absence."""
 
 
 class HostSecretBootstrapTerminated(HostSecretBootstrapError):
@@ -132,13 +163,17 @@ def _security_keychain_lookup(service: str, account: str) -> str:
             text=True,
         )
     except OSError as exc:
-        raise HostSecretBootstrapError(
+        raise HostSecretProviderUnavailableError(
             "host secret bootstrap failed for declared consumer"
         ) from exc
+
+
     if result.returncode != 0:
-        raise HostSecretBootstrapError(
-            "host secret bootstrap failed for declared consumer"
-        )
+        # `security` uses 44 for errSecItemNotFound. Every other failure,
+        # including a locked/unavailable Keychain, must remain fail-closed.
+        if result.returncode == 44:
+            raise HostSecretItemAbsentError("host secret item absent")
+        raise HostSecretProviderUnavailableError("host secret provider unavailable")
     value = result.stdout
     if value.endswith("\n"):
         value = value[:-1]
@@ -184,24 +219,53 @@ def _security_framework_keychain_lookup(service: str, account: str) -> str:
             None,
         )
         if status != 0 or password_data.value is None:
-            raise HostSecretBootstrapError(
-                "host secret bootstrap failed for declared consumer"
-            )
+            if status == -25300:  # errSecItemNotFound
+                raise HostSecretItemAbsentError("host secret item absent")
+            raise HostSecretProviderUnavailableError("host secret provider unavailable")
         try:
             raw_value = ctypes.string_at(password_data, password_length.value)
         finally:
             free_status = free_content(None, password_data)
             if free_status != 0:
-                raise HostSecretBootstrapError(
+                raise HostSecretProviderUnavailableError(
                     "host secret bootstrap failed for declared consumer"
                 )
         return raw_value.decode("utf-8", errors="strict")
     except HostSecretBootstrapError:
         raise
     except Exception as exc:
-        raise HostSecretBootstrapError(
+        raise HostSecretProviderUnavailableError(
             "host secret bootstrap failed for declared consumer"
         ) from exc
+
+
+def create_marr_typesafe_bws_reader(
+    *,
+    environment: Mapping[str, str] | None = None,
+    keychain_lookup: KeychainLookup = _security_keychain_lookup,
+    client_factory: Callable[[], object] | None = None,
+) -> BwsSecretReader:
+    """Create the MARR reader with the existing non-prod read-only token."""
+    if sys.platform != "darwin":
+        raise HostSecretBootstrapError("host secret provider unavailable")
+    try:
+        config = BwsReaderConfig.from_marr_server_environment(
+            os.environ if environment is None else environment
+        )
+        token_lookup = lambda: keychain_lookup(
+            MARR_BWS_TOKEN_KEYCHAIN_SERVICE, MARR_BWS_TOKEN_KEYCHAIN_ACCOUNT
+        )
+        if client_factory is None:
+            return BwsSecretReader(config, keychain_token_lookup=token_lookup)
+        return BwsSecretReader(
+            config,
+            keychain_token_lookup=token_lookup,
+            client_factory=client_factory,
+        )
+    except HostSecretBootstrapError:
+        raise
+    except Exception:
+        raise HostSecretBootstrapError("host secret provider unavailable") from None
 
 
 def _declared_secrets(
@@ -223,13 +287,40 @@ def _declared_secrets(
 
 
 def _validate_secret(kind: str, value: str) -> bool:
+    if kind in {"session-token", "search-token"}:
+        return re.fullmatch(r"[A-Za-z0-9_-]{32,128}", value) is not None
     if kind == "raw-store-key":
         return _RAW_STORE_KEY_PATTERN.fullmatch(value) is not None
+    if kind == "token-store-key":
+        return _RAW_STORE_KEY_PATTERN.fullmatch(value) is not None
+    if kind in {"oauth-client-id", "oauth-client-secret"}:
+        return (
+            value == value.strip()
+            and bool(value)
+            and len(value) <= 512
+            # These credentials are written to a Compose env_file. Keep the
+            # opaque provider value bounded while excluding syntax characters
+            # that Compose could interpolate or parse as quoting/comments.
+            and all(
+                char.isprintable()
+                and not char.isspace()
+                and char not in {"'", '"', "\\", "$", "#", "`"}
+                for char in value
+            )
+        )
     # `token` shares the api-key grammar deliberately (#4489): both are opaque
     # provider-issued bearer strings, and a second near-identical grammar would
     # be a place for the two to drift apart rather than a real distinction. The
     # kind exists at all because the contract derives it from the logical id's
     # suffix, and `GITHUB_TOKEN` requires the logical id `github.token`.
+    if kind == "password":
+        # Import must accept the initialized PostgreSQL role's existing value;
+        # imposing the API-key minimum would require an unauthorized rotation.
+        try:
+            value.encode("utf-8", errors="strict")
+        except UnicodeError:
+            return False
+        return bool(value) and all(char.isprintable() for char in value)
     if kind in {"api-key", "token"}:
         return (
             value == value.strip()
@@ -247,6 +338,8 @@ def _validate_secret(kind: str, value: str) -> bool:
             and "\x00" not in value
             and all(char.isprintable() and char not in {"\r", "\n"} for char in value)
         )
+    if kind == "webhook":
+        return _DISCORD_WEBHOOK_URL_PATTERN.fullmatch(value) is not None
     return False
 
 
@@ -344,7 +437,8 @@ def _secret_failure(*, secret: str, kind: str) -> HostSecretBootstrapError:
 def _shared_domain_comparable_bytes(kind: str, value: str) -> bytes:
     """Normalize *value* to the bytes the cipher domain actually uses.
 
-    `raw-store-key` values are hex text that the raw store decodes with
+    `raw-store-key` and `token-store-key` values are hex text that their
+    consumers decode with
     `bytes.fromhex` before use as key material (`app/heimdal/raw_store.py`), so
     two hex strings that differ only in case are the *same* key. Comparing the
     raw text would flag that pair as diverged even though the domain agrees;
@@ -355,7 +449,7 @@ def _shared_domain_comparable_bytes(kind: str, value: str) -> bytes:
     it does not COMPARE EQUAL to a well-formed sibling by accident, and text
     bytes never collide with decoded key bytes here.
     """
-    if kind == "raw-store-key":
+    if kind in {"raw-store-key", "token-store-key"}:
         try:
             return bytes.fromhex(value)
         except ValueError:
@@ -407,6 +501,8 @@ def _check_shared_domain_agreement(
         )
         try:
             sibling_value = keychain_lookup(contract.keychain_service, sibling_account)
+        except HostSecretProviderUnavailableError:
+            raise
         except HostSecretBootstrapError:
             continue
         if not hmac.compare_digest(_shared_domain_digest(kind, sibling_value), own_digest):
@@ -421,12 +517,14 @@ def _resolve_consumer_environment(
     keychain_lookup: KeychainLookup,
 ) -> dict[str, str]:
     resolved: dict[str, str] = {}
+    declared = _declared_secrets(contract, channel=channel, consumer=consumer)
+    resolved_secret_ids: set[str] = set()
     try:
-        for secret in _declared_secrets(
-            contract,
-            channel=channel,
-            consumer=consumer,
-        ):
+        for secret in declared:
+            if secret in contract.keychain_only_secrets and sys.platform != "darwin":
+                raise HostSecretBootstrapError("host secret provider unavailable")
+            if secret in BWS_ONLY_SECRETS:
+                raise HostSecretBootstrapError("host secret provider unavailable")
             env_name = contract.binding_for(secret)
             kind = contract.kind_for(secret)
             account = contract.keychain_account(
@@ -436,13 +534,41 @@ def _resolve_consumer_environment(
             )
             try:
                 value = keychain_lookup(contract.keychain_service, account)
+            except HostSecretProviderUnavailableError:
+                # Preserve the existing value-free Model Inquiry handoff for
+                # required API credentials, while keeping an unavailable
+                # provider fail-closed for optional runtime bindings (notably
+                # the non-production YouTube group).  Provider-unavailable is
+                # not an optional absence; the typed credential error carries
+                # only the logical id and never secret material.
+                if (
+                    kind in {"api-key", "token"}
+                    and not contract.is_optional_for_consumer(
+                        channel=channel, consumer=consumer, secret=secret
+                    )
+                ):
+                    raise _secret_failure(secret=secret, kind=kind)
+                raise
             except Exception as exc:
-                # An optional declaration tolerates *absence* only, and the
-                # lookup cannot distinguish "no such item" from any other
-                # failure, so an unresolvable optional secret simply does not
-                # bind. Its consumer runs without it; a required one still
-                # fails the whole bootstrap (#4489).
-                if contract.is_optional(secret):
+                # Test/injected lookup seams historically report an absent item
+                # as the redacted base bootstrap error. The default Keychain
+                # provider uses the typed absence subclass above, while this
+                # compatibility branch keeps those seams fail-closed for
+                # required declarations and optional only for a confirmed
+                # (typed or legacy) absence.
+                if contract.is_optional_for_consumer(
+                    channel=channel, consumer=consumer, secret=secret
+                ):
+                    # YouTube's optional runtime group is all-or-nothing:
+                    # an unexpected provider failure must not look like an
+                    # absent item and silently remove a configured binding.
+                    # Keep the historical generic absence seam for unrelated
+                    # optional declarations, but require the typed provider
+                    # signal for this external-API credential group.
+                    if secret in YOUTUBE_SECRET_IDS and not isinstance(
+                        exc, HostSecretItemAbsentError
+                    ):
+                        raise _secret_failure(secret=secret, kind=kind) from exc
                     continue
                 raise _secret_failure(secret=secret, kind=kind) from exc
             # Validation is deliberately outside that tolerance: a value that
@@ -464,6 +590,12 @@ def _resolve_consumer_environment(
                 keychain_lookup=keychain_lookup,
             )
             resolved[env_name] = value
+            resolved_secret_ids.add(secret)
+        youtube_declared = set(declared) & YOUTUBE_SECRET_IDS
+        if youtube_declared and resolved_secret_ids & YOUTUBE_SECRET_IDS and (
+            resolved_secret_ids & YOUTUBE_SECRET_IDS
+        ) != youtube_declared:
+            raise HostSecretBootstrapError("host secret bootstrap failed for declared consumer")
     except HostSecretBootstrapError:
         raise
     except Exception as exc:
@@ -473,24 +605,197 @@ def _resolve_consumer_environment(
     return resolved
 
 
+def resolve_host_secret_values(
+    *, channel: str, consumer: str, provider: str,
+    contract: HostSecretContract | None = None,
+    keychain_lookup: KeychainLookup = _security_keychain_lookup,
+    bws_reader: BwsSecretReader | None = None,
+    controller: HostSecretController | None = None,
+    operation: HostSecretOperation | None = None,
+) -> dict[str, str]:
+    """Resolve only selected logical identities; keep results in memory.
+
+    Deployment callers pass their admitted operation and retain its host lock
+    through remote terminal readback. Standalone checks own a bounded check.
+    File consumers receive logical IDs, never password environment names.
+    """
+    try:
+        selected = contract or load_host_secret_contract()
+        # These new identities have BWS custody only. Never create a second
+        # Keychain source for the service or its acquisition token.
+        if provider != "bws" and any(
+            secret in KARAKEEP_SECRETS
+            for ch, name, secret in selected.allowed
+            if ch == channel and name == consumer
+        ):
+            raise HostSecretBootstrapError("host secret provider unavailable")
+        if provider == "keychain":
+            if any(
+                secret in BWS_ONLY_SECRETS
+                for declared_channel, declared_consumer, secret in selected.allowed
+                if declared_channel == channel and declared_consumer == consumer
+            ):
+                raise HostSecretBootstrapError("host secret provider unavailable")
+            values = _resolve_consumer_environment(channel=channel, consumer=consumer,
+                contract=selected, keychain_lookup=keychain_lookup)
+            return {secret: values[selected.binding_for(secret)] for secret in
+                    _declared_secrets(selected, channel=channel, consumer=consumer)
+                    if selected.binding_for(secret) in values}
+        if provider != "bws" or bws_reader is None:
+            raise HostSecretBootstrapError("host secret provider unavailable")
+        if any(
+            secret in selected.keychain_only_secrets
+            for declared_channel, declared_consumer, secret in selected.allowed
+            if declared_channel == channel and declared_consumer == consumer
+        ):
+            raise HostSecretBootstrapError("host secret provider unavailable")
+        if any(
+            secret in BWS_ONLY_SECRETS
+            for declared_channel, declared_consumer, secret in selected.allowed
+            if declared_channel == channel and declared_consumer == consumer
+        ) and (
+            sys.platform != "darwin"
+            or (channel, consumer) != ("dev", "marr-server-dev")
+        ):
+            raise HostSecretBootstrapError("host secret provider unavailable")
+        if operation is not None:
+            operation.require_active(channel)
+            return _resolve_bws_consumer_values(channel, consumer, selected, bws_reader)
+        active_controller = controller or HostSecretController()
+        with active_controller.admit("check", channel) as check_operation:
+            try:
+                resolved = _resolve_bws_consumer_values(channel, consumer, selected, bws_reader)
+            except Exception:
+                # A completed read has no remote mutation. Process death instead
+                # leaves prepared state requiring explicit reconciliation.
+                check_operation.finish(TerminalEvidence(check_operation.operation_id, "check", channel, "aborted", "read-complete"))
+                raise
+            check_operation.finish(TerminalEvidence(check_operation.operation_id, "check", channel, "committed", "read-complete"))
+            return resolved
+    except Exception:
+        raise HostSecretBootstrapError("host secret lookup failed for declared consumer") from None
+
+
+def _reconcile_interrupted_probe_check(
+    controller: HostSecretController, channel: str
+) -> None:
+    """Retire only a stale probe read before admitting a new probe BWS check.
+
+    A check cannot prepare a remote mutation. Acquiring the controller lock inside
+    reconcile also proves no prior check still owns the admission lock. Other
+    operation kinds, targets, and malformed journals remain fail-closed; the next
+    admission below is still the authority when no matching pending check exists.
+    """
+    try:
+        controller.reconcile(
+            lambda operation_id, kind, target: TerminalEvidence(
+                operation_id, kind, target, "aborted", "read-complete"
+            ),
+            expected=("check", channel, None),
+        )
+    except HostSecretAdmissionError:
+        # No pending check for this exact target, a live/invalid controller state,
+        # or a different pending operation. The following `admit` rechecks under
+        # the same lock and remains responsible for refusing the latter cases.
+        pass
+
+
+def _resolve_bws_consumer_values(
+    channel: str,
+    consumer: str,
+    contract: HostSecretContract,
+    reader: BwsSecretReader,
+    *,
+    lookup_cache: dict[tuple[str, str], str | BwsItemAbsent] | None = None,
+) -> dict[str, str]:
+    if consumer.startswith("postgres-"):
+        contract.file_binding(channel=channel, consumer=consumer, secret="postgres.password")
+        secrets = ["postgres.password"]
+    else:
+        secrets = _declared_secrets(contract, channel=channel, consumer=consumer)
+    resolved = {}
+    resolved_secret_ids: set[str] = set()
+    for secret in secrets:
+        project, identity = contract.bws_identity(channel=channel, consumer=consumer, secret=secret)
+        cache_key = (project, identity)
+        try:
+            if lookup_cache is not None and cache_key in lookup_cache:
+                cached_value = lookup_cache[cache_key]
+                if isinstance(cached_value, BwsItemAbsent):
+                    raise BwsItemAbsent()
+                value = cached_value
+            else:
+                value = reader.lookup(project, identity)
+                if lookup_cache is not None:
+                    lookup_cache[cache_key] = value
+        except BwsItemAbsent:
+            if lookup_cache is not None:
+                lookup_cache[cache_key] = BwsItemAbsent()
+            if secret != "postgres.password" and contract.is_optional_for_consumer(
+                channel=channel, consumer=consumer, secret=secret
+            ):
+                continue
+            raise
+        kind = "password" if secret == "postgres.password" else contract.kind_for(secret)
+        if not _validate_secret(kind, value):
+            raise HostSecretBootstrapError("host secret value unavailable")
+        resolved[secret] = value
+        resolved_secret_ids.add(secret)
+    youtube_declared = set(secrets) & YOUTUBE_SECRET_IDS
+    if youtube_declared and resolved_secret_ids & YOUTUBE_SECRET_IDS and (
+        resolved_secret_ids & YOUTUBE_SECRET_IDS
+    ) != youtube_declared:
+        raise HostSecretBootstrapError("host secret value unavailable")
+    return resolved
+
+
 @contextmanager
 def materialize_consumer_environment(
     *,
     channel: str,
     consumer: str,
+    provider: str = "keychain",
     keychain_lookup: KeychainLookup = _security_keychain_lookup,
     contract: HostSecretContract | None = None,
+    bws_reader: BwsSecretReader | None = None,
+    controller: HostSecretController | None = None,
+    environment: Mapping[str, str] | None = None,
     directory: Path | None = None,
 ) -> Iterator[Path]:
     """Yield one mode-0600 env file containing only the declared values."""
     try:
         selected_contract = contract or load_host_secret_contract()
-        values = _resolve_consumer_environment(
-            channel=channel,
-            consumer=consumer,
-            contract=selected_contract,
-            keychain_lookup=keychain_lookup,
-        )
+        if any(secret in KARAKEEP_SECRETS for secret in _declared_secrets(
+            selected_contract, channel=channel, consumer=consumer
+        )):
+            raise HostSecretBootstrapError("host secret provider unavailable")
+        if provider == "keychain":
+            values = _resolve_consumer_environment(
+                channel=channel,
+                consumer=consumer,
+                contract=selected_contract,
+                keychain_lookup=keychain_lookup,
+            )
+        elif provider == "bws":
+            _require_linux_probe_scope(channel=channel, consumer=consumer)
+            selected_environment = os.environ if environment is None else environment
+            selected_reader = bws_reader or BwsSecretReader(
+                BwsReaderConfig.from_environment(selected_environment)
+            )
+            secret_values = resolve_host_secret_values(
+                channel=channel,
+                consumer=consumer,
+                provider="bws",
+                contract=selected_contract,
+                bws_reader=selected_reader,
+                controller=controller,
+            )
+            values = {
+                selected_contract.binding_for(secret): value
+                for secret, value in secret_values.items()
+            }
+        else:
+            raise HostSecretBootstrapError("host secret provider unavailable")
     except HostSecretBootstrapError:
         raise
     except Exception as exc:
@@ -677,9 +982,13 @@ def run_with_host_secrets(
         # optional secret must never be able to trigger it: that would let a
         # misconfigured optional credential silently de-provision a *required*
         # one declared for the same consumer (#4489). Only a required
-        # credential's unavailability is something a caller may opt into
-        # running without.
-        if selected_contract.is_optional(exc.credential_identity_ref):
+        # credential's unavailability may enter the typed-receipt handoff.
+        # A local-only provider key is required for consumer launch even when
+        # that handoff is enabled.
+        if (
+            selected_contract.is_optional(exc.credential_identity_ref)
+            or exc.credential_identity_ref in selected_contract.keychain_only_secrets
+        ):
             raise
         # Model Inquiry owns the durable typed terminal receipt. This opt-in
         # handoff carries only the declared logical identifier, never a value,
@@ -691,13 +1000,129 @@ def run_with_host_secrets(
         return runner(selected_command, child_env)
 
 
-def _clean_child_environment(contract: HostSecretContract) -> dict[str, str]:
+def run_marr_server_without_provider_key(
+    *,
+    command: Sequence[str],
+    runner: CommandRunner = _subprocess_runner,
+    environment: Mapping[str, str] | None = None,
+    contract: HostSecretContract | None = None,
+) -> int:
+    """Launch only the authorized MARR dev identity; resolve its key per request."""
+    try:
+        if sys.platform != "darwin":
+            raise HostSecretBootstrapError("host secret provider unavailable")
+        selected_contract = contract or load_host_secret_contract()
+        selected_contract.require_declared(
+            channel="dev", consumer="marr-server-dev", secret="typesafe.api-key"
+        )
+        env = os.environ if environment is None else environment
+        BwsReaderConfig.from_marr_server_environment(env)
+        selected_command = list(command)
+        if not selected_command:
+            raise HostSecretBootstrapError("host secret provider unavailable")
+        child_env = _clean_child_environment(selected_contract, environment=env)
+        child_env[HOST_SECRET_BOOTSTRAP_CHANNEL] = "dev"
+        child_env[HOST_SECRET_BOOTSTRAP_CONSUMER] = "marr-server-dev"
+        return runner(selected_command, child_env)
+    except HostSecretBootstrapError:
+        raise
+    except Exception:
+        raise HostSecretBootstrapError("host secret provider unavailable") from None
+
+
+def _require_linux_probe_scope(*, channel: str, consumer: str) -> None:
+    if (
+        sys.platform != "linux"
+        or channel not in {"dev", "test", "prod"}
+        or consumer != "heimdal-external-alerts"
+    ):
+        raise HostSecretBootstrapError("BWS probe launch is outside its declared scope")
+
+
+def run_probe_with_bws(
+    *,
+    channel: str,
+    consumer: str,
+    environment: Mapping[str, str] | None = None,
+    contract: HostSecretContract | None = None,
+    bws_reader: BwsSecretReader | None = None,
+    controller: HostSecretController | None = None,
+    runner: CommandRunner = _subprocess_runner,
+) -> int:
+    """Launch only the fixed Linux probe with one declared BWS secret."""
+    _require_linux_probe_scope(channel=channel, consumer=consumer)
+    try:
+        selected_contract = contract or load_host_secret_contract()
+        selected_environment = os.environ if environment is None else environment
+        if (
+            selected_environment.get("PROBE_ENVIRONMENT") != channel
+            or selected_environment.get("PROBE_ALERT_CHANNEL") != "discord"
+        ):
+            raise HostSecretBootstrapError(
+                "BWS probe configuration is outside its declared scope"
+            )
+        active_controller = controller or HostSecretController()
+        _reconcile_interrupted_probe_check(active_controller, channel)
+        runtime_directory = selected_environment.get("HOST_SECRET_RUNTIME_DIRECTORY")
+        probe_path = (
+            Path(__file__).resolve().parents[2]
+            / "ops"
+            / "host-setup"
+            / "mac-mini"
+            / "prod_probe.py"
+        )
+        command = [sys.executable, str(probe_path), "--loop"]
+        with materialize_consumer_environment(
+            channel=channel,
+            consumer=consumer,
+            provider="bws",
+            contract=selected_contract,
+            bws_reader=bws_reader,
+            controller=active_controller,
+            environment=selected_environment,
+            directory=Path(runtime_directory) if runtime_directory else None,
+        ) as env_file:
+            child_env = _clean_child_environment(
+                selected_contract, environment=selected_environment
+            )
+            for name in (
+                "BWS_READER_PROJECT",
+                "BWS_PROJECT_ID",
+                "BWS_ORGANIZATION_ID",
+                "NTFY_TOPIC",
+                "NTFY_SERVER",
+                "TELEGRAM_BOT_TOKEN",
+                "TELEGRAM_CHAT_ID",
+                "SMTP_HOST",
+                "SMTP_PORT",
+                "SMTP_FROM",
+                "SMTP_TO",
+            ):
+                child_env.pop(name, None)
+            child_env[HOST_SECRET_RUNTIME_ENV_FILE] = str(env_file)
+            child_env[HOST_SECRET_BOOTSTRAP_CHANNEL] = channel
+            child_env[HOST_SECRET_BOOTSTRAP_CONSUMER] = consumer
+            return runner(command, child_env)
+    except HostSecretBootstrapError:
+        raise
+    except Exception:
+        raise HostSecretBootstrapError("host secret provider unavailable") from None
+
+
+def _clean_child_environment(
+    contract: HostSecretContract,
+    *,
+    environment: Mapping[str, str] | None = None,
+) -> dict[str, str]:
     """Return ambient state with every bootstrap-owned surface removed."""
-    child_env = dict(os.environ)
+    child_env = dict(os.environ if environment is None else environment)
     child_env.pop(HOST_SECRET_RUNTIME_ENV_FILE, None)
     child_env.pop(HOST_SECRET_BOOTSTRAP_FAILURE_REF, None)
     child_env.pop(HOST_SECRET_BOOTSTRAP_CHANNEL, None)
     child_env.pop(HOST_SECRET_BOOTSTRAP_CONSUMER, None)
+    # No legacy child may inherit the reader's token or credential-file access.
+    for name in ("BWS_ACCESS_TOKEN", "BWS_ACCESS_TOKEN_FILE", "CREDENTIALS_DIRECTORY"):
+        child_env.pop(name, None)
     for env_name in contract.child_bindings:
         child_env.pop(env_name, None)
     return child_env
@@ -706,6 +1131,16 @@ def _clean_child_environment(contract: HostSecretContract) -> dict[str, str]:
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Launch a declared consumer with redacted host-secret bootstrap",
+    )
+    parser.add_argument(
+        "--provider",
+        default=os.environ.get("HOST_SECRET_PROVIDER")
+        or ("keychain" if sys.platform == "darwin" else None),
+    )
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="check selected credentials without emitting or materializing values",
     )
     parser.add_argument("--channel", required=True)
     parser.add_argument("--consumer", required=True)
@@ -717,6 +1152,11 @@ def _parser() -> argparse.ArgumentParser:
             "API credential is unavailable"
         ),
     )
+    parser.add_argument(
+        "--run-probe",
+        action="store_true",
+        help="run only the fixed Linux probe with its declared BWS webhook binding",
+    )
     parser.add_argument("command", nargs=argparse.REMAINDER)
     return parser
 
@@ -727,6 +1167,45 @@ def main(argv: Sequence[str] | None = None) -> int:
     if command[:1] == ["--"]:
         command = command[1:]
     try:
+        if args.provider not in {"keychain", "bws"}:
+            raise HostSecretBootstrapError("explicit host secret provider required")
+        if args.check:
+            if args.run_probe:
+                raise HostSecretBootstrapError("probe launch cannot be combined with secret check")
+            if command:
+                raise HostSecretBootstrapError("secret check does not launch commands")
+            resolve_host_secret_values(
+                channel=args.channel,
+                consumer=args.consumer,
+                provider=args.provider,
+                bws_reader=(
+                    create_marr_typesafe_bws_reader()
+                    if (sys.platform, args.channel, args.consumer)
+                    == ("darwin", "dev", "marr-server-dev")
+                    else BwsSecretReader(BwsReaderConfig.from_environment(os.environ))
+                )
+                if args.provider == "bws"
+                else None,
+            )
+            return 0
+        if args.run_probe:
+            if args.provider != "bws" or command:
+                raise HostSecretBootstrapError("BWS probe launch accepts no arbitrary command")
+            return run_probe_with_bws(
+                channel=args.channel,
+                consumer=args.consumer,
+            )
+        if args.provider == "bws":
+            if (sys.platform, args.channel, args.consumer) == (
+                "darwin", "dev", "marr-server-dev"
+            ):
+                return run_marr_server_without_provider_key(
+                    command=command,
+                    environment=os.environ,
+                )
+            # BWS-04 owns deployment materialization and holds admission through
+            # remote terminal readback. The old Mac launcher cannot bypass it.
+            raise HostSecretBootstrapError("BWS launch requires governed deployment controller")
         return run_with_host_secrets(
             channel=args.channel,
             consumer=args.consumer,
@@ -739,10 +1218,19 @@ def main(argv: Sequence[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 128 + exc.signum
-    except HostSecretBootstrapError as exc:
+    except (HostSecretBootstrapError, BwsLookupError) as exc:
+        guidance = (
+            "verify the declared Keychain item and non-interactive access"
+            if args.provider == "keychain"
+            else (
+                "verify the non-prod BWS project and Keychain reader token"
+                if (sys.platform, args.channel, args.consumer)
+                == ("darwin", "dev", "marr-server-dev")
+                else "verify the declared provider and file credential"
+            )
+        )
         print(
-            f"{exc}; "
-            "verify the declared Keychain item and non-interactive access",
+            f"{exc}; {guidance}",
             file=sys.stderr,
         )
         return 78

@@ -5,7 +5,17 @@ from typing import Any, Dict, Tuple
 from app.a2a.events import emit_agent_error_event
 from app.a2a.schema import AgentRequest, AgentResponse, new_error
 from app.events.models import Event, new_event, new_trace_id
+from app.events.provenance import EventProvenance
 from app.observability.tracer import start_span
+
+
+def _configured_event_provenance() -> EventProvenance | None:
+    try:
+        from app.settings.runtime import get_settings_bundle
+
+        return EventProvenance.from_instance(get_settings_bundle().instance)
+    except Exception:
+        return None
 
 
 class Agent:
@@ -44,4 +54,9 @@ class Agent:
         return {"trace_id": trace_id, "plan": plan, "outcome": outcome, "reflection": reflection}
 
 def reflection_event(agent_name: str, output: Dict[str, Any]) -> Event:
-    return new_event(event_type=f"agent.{agent_name}.reflected", payload=output, trace_id=output["trace_id"])
+    return new_event(
+        event_type=f"agent.{agent_name}.reflected",
+        payload=output,
+        trace_id=output["trace_id"],
+        event_provenance=_configured_event_provenance(),
+    )

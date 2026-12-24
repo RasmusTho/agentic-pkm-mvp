@@ -158,9 +158,9 @@ For now, the correct posture is:
 - allow future representation through signals, policies, or explicit markers,
 - and avoid prematurely hardening one flat metadata field as the only model.
 
-The delivered Temporal Posture v1 experiment (`app/temporal/posture.py` and
-`config/temporal_posture.v1.json`) is one such secondary signal: a read-time, allowlisted review
-overlay that never persists validity, changes canonical artifacts, or affects retrieval order.
+The Temporal Posture v1 experiment (delivered by #3549, removed by #6859 on 2026-12-19 because
+nothing called it) was one such secondary signal: a read-time, allowlisted review overlay that never
+persisted validity, changed canonical artifacts, or affected retrieval order.
 
 Possible future representations may include:
 - explicit re-evaluation markers,

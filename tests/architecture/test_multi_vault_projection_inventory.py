@@ -39,6 +39,8 @@ Source anchors:
 
 from __future__ import annotations
 
+import ast
+import copy
 import json
 import operator
 import re
@@ -48,12 +50,14 @@ from pathlib import Path
 
 import pytest
 
+import tests.architecture.durable_table_classification as durable_sql_inventory
 import app.governance.binding_authority as binding_authority
 from app.governance.binding_authority import (
     RegistryBindingAuthorizer,
     RevocationCapabilityError,
 )
 from app.instance.gov_revocation_inventory import (
+    _canonical_boundary_shape_is_exact,
     discover_gov_revocation_producer_evidence,
     discover_gov_revocation_producers,
     load_gov_revocation_inventory,
@@ -71,6 +75,8 @@ from tests.architecture.durable_table_classification import (
     REPO_ROOT,
     SEPARATE_SCHEMA_PLANES,
     _resolver,
+    batch_kernel_execute_call_count,
+    codex_model_execute_call_count,
     cutover_worklist,
     exempted_statement_sites,
     discover_durable_mutation_paths,
@@ -78,6 +84,8 @@ from tests.architecture.durable_table_classification import (
     discover_runtime_ddl_seams,
     foreign_key_target_candidates,
     load_manifest,
+    production_kernel_execute_call_count,
+    production_batch_execute_call_count,
     stale_classifications,
     stale_producer_entries,
     unclassified_mutation_paths,
@@ -112,6 +120,44 @@ def _substantial_sentences(reason: str) -> list[str]:
         for sentence in re.split(r"(?<=[.!?])\s+", reason)
         if len(sentence.split()) >= 10
     ]
+
+
+def test_canonical_boundary_digest_is_python_minor_stable_and_semantic() -> None:
+    source = (REPO_ROOT / "app" / "governance" / "binding_authority.py").read_text(
+        encoding="utf-8"
+    )
+    canonical_tree = ast.parse(source)
+    assert _canonical_boundary_shape_is_exact(canonical_tree)
+
+    minor_variant = copy.deepcopy(canonical_tree)
+    for node in ast.walk(minor_variant):
+        if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            if hasattr(node, "type_params"):
+                node.type_params = []
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and hasattr(
+                node, "type_comment"
+            ):
+                node.type_comment = "minor-version metadata"
+        if isinstance(node, ast.Constant) and hasattr(node, "kind"):
+            node.kind = "minor-version metadata"
+    assert _canonical_boundary_shape_is_exact(minor_variant)
+
+    semantic_variant = copy.deepcopy(canonical_tree)
+    authorizer = next(
+        node
+        for node in semantic_variant.body
+        if isinstance(node, ast.ClassDef) and node.name == "RegistryBindingAuthorizer"
+    )
+    authorize = next(
+        node
+        for node in authorizer.body
+        if isinstance(node, ast.FunctionDef) and node.name == "authorize"
+    )
+    for node in ast.walk(authorize):
+        if isinstance(node, ast.Constant) and node.value == "allow":
+            node.value = "changed"
+            break
+    assert not _canonical_boundary_shape_is_exact(semantic_variant)
 
 
 RELATIONS_INIT_SQL = REPO_ROOT / "app" / "db" / "sql" / "relations_init.sql"
@@ -689,6 +735,9 @@ def test_store_object_composite_key_producer_inventory_is_exact() -> None:
     assert {path for path in actual if path[0] in {"chunks", "embeddings"}} == {
         ("chunks", "app/stores/pg.py", "delete"),
         ("embeddings", "app/stores/pg.py", "delete"),
+        # MVR-06B: tombstone reactivation invalidates this binding's derived rows.
+        ("chunks", "app/instance/binding_removal.py", "delete"),
+        ("embeddings", "app/instance/binding_removal.py", "delete"),
     }, "the zero-writer child tables must remain zero-writer"
     assert not any(operation == "truncate" for _, _, operation in actual)
     for table in mechanism_tables:
@@ -998,6 +1047,226 @@ def test_no_executed_sql_statement_is_invisible_to_the_scan() -> None:
     )
 
 
+def test_model_executor_execute_is_not_classified_as_sql() -> None:
+    """The bounded Codex CLI invocation is not a database execute call."""
+    assert codex_model_execute_call_count() == 1
+    assert not any(
+        site.startswith("app/model_access/codex_executor_service.py:")
+        for site in unresolvable_statement_sites()
+    )
+
+
+def test_batch_kernel_execute_is_not_classified_as_sql() -> None:
+    """The actual typed operation call has exactly one non-SQL binding."""
+    assert batch_kernel_execute_call_count() == 1
+    assert not any(
+        site.startswith("app/operations/batch_operations.py:")
+        for site in unresolvable_statement_sites()
+    )
+
+
+@pytest.mark.parametrize("call", [
+    "self.kernel.execute(statement, delegation, reconcile=self.reconcile_owner if recovering else None, bind_owner_delegation=True)",
+    "self.connection.execute(request, delegation)",
+    "self.kernel.execute(request, delegation)",
+    "self.kernel.execute(delegation, request, reconcile=self.reconcile_owner if recovering else None, bind_owner_delegation=True)",
+    "self.kernel.execute(request, delegation, reconcile=self.reconcile_owner if recovering else None, bind_owner_delegation=False)",
+])
+def test_batch_kernel_binding_cannot_hide_neighboring_unresolved_sql(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, call: str,
+) -> None:
+    """Changing target, statement or API shape must retain fail-closed SQL truth."""
+    module_path = tmp_path / "app" / "operations" / "batch_operations.py"
+    module_path.parent.mkdir(parents=True)
+    module_path.write_text(
+        "class BatchOperationCoordinator:\n"
+        "    def execute(self, request, delegation, recovering, statement):\n"
+        "        self.kernel.execute(request, delegation, reconcile=self.reconcile_owner if recovering else None, bind_owner_delegation=True)\n"
+        f"        {call}\n", encoding="utf-8",
+    )
+    monkeypatch.setattr(durable_sql_inventory, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(durable_sql_inventory, "APP_ROOT", tmp_path / "app")
+    monkeypatch.setattr(durable_sql_inventory, "_app_modules", lambda: iter((module_path,)))
+    durable_sql_inventory._statement_sites.cache_clear()
+    try:
+        sites = durable_sql_inventory.unresolvable_statement_sites()
+        assert len(sites) == 1
+        assert sites[0].startswith("app/operations/batch_operations.py:4 execute(")
+    finally:
+        durable_sql_inventory._statement_sites.cache_clear()
+
+
+@pytest.mark.parametrize(("path", "class_name", "method"), [
+    ("app/operations/other.py", "BatchOperationCoordinator", "execute"),
+    ("app/operations/batch_operations.py", "SqlWriter", "execute"),
+    ("app/operations/batch_operations.py", "BatchOperationCoordinator", "persist"),
+])
+def test_batch_kernel_non_sql_binding_is_scoped_to_its_actual_owner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    path: str, class_name: str, method: str,
+) -> None:
+    module_path = tmp_path / path
+    module_path.parent.mkdir(parents=True)
+    module_path.write_text(
+        f"class {class_name}:\n"
+        f"    def {method}(self, request, delegation, recovering):\n"
+        "        self.kernel.execute(request, delegation, reconcile=self.reconcile_owner if recovering else None, bind_owner_delegation=True)\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(durable_sql_inventory, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(durable_sql_inventory, "APP_ROOT", tmp_path / "app")
+    monkeypatch.setattr(durable_sql_inventory, "_app_modules", lambda: iter((module_path,)))
+    durable_sql_inventory._statement_sites.cache_clear()
+    try:
+        assert durable_sql_inventory.unresolvable_statement_sites() == (
+            f"{path}:3 execute(request, delegation)",
+        )
+    finally:
+        durable_sql_inventory._statement_sites.cache_clear()
+
+
+def test_batch_kernel_call_cannot_hide_nested_or_resolved_sql(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module_path = tmp_path / "app" / "operations" / "batch_operations.py"
+    module_path.parent.mkdir(parents=True)
+    statement = "INSERT INTO store_objects (uuid) VALUES ('fixture')"
+    module_path.write_text(
+        "class BatchOperationCoordinator:\n"
+        "    def execute(self, request, delegation, statement):\n"
+        "        self.kernel.execute(request, delegation, reconcile=self.connection.execute(statement), bind_owner_delegation=True)\n"
+        f"        self.connection.execute({statement!r})\n", encoding="utf-8",
+    )
+    monkeypatch.setattr(durable_sql_inventory, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(durable_sql_inventory, "APP_ROOT", tmp_path / "app")
+    monkeypatch.setattr(durable_sql_inventory, "_app_modules", lambda: iter((module_path,)))
+    durable_sql_inventory._statement_sites.cache_clear()
+    try:
+        sites = durable_sql_inventory.unresolvable_statement_sites()
+        assert len(sites) == 2
+        assert "app/operations/batch_operations.py:3 execute(statement)" in sites
+        assert statement in {sql.text for sql in _resolver(module_path).sql_statements()}
+    finally:
+        durable_sql_inventory._statement_sites.cache_clear()
+
+
+def test_production_kernel_execute_is_not_classified_as_sql() -> None:
+    assert production_kernel_execute_call_count() == 1
+    assert not any(
+        site.startswith("app/api/operation_runtime.py:")
+        for site in unresolvable_statement_sites()
+    )
+
+
+@pytest.mark.parametrize("call", [
+    "self.kernel.execute(statement, delegation, bind_owner_delegation=True)",
+    "self.connection.execute(request, delegation, bind_owner_delegation=True)",
+    "self.kernel.execute(request, delegation)",
+    "self.kernel.execute(delegation, request, bind_owner_delegation=True)",
+    "self.kernel.execute(request, delegation, bind_owner_delegation=False)",
+])
+def test_production_kernel_binding_cannot_hide_neighboring_unresolved_sql(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, call: str,
+) -> None:
+    module_path = tmp_path / "app" / "api" / "operation_runtime.py"
+    module_path.parent.mkdir(parents=True)
+    module_path.write_text(
+        "class ProductionOperationRuntime:\n"
+        "    def invoke(self, request, delegation, statement):\n"
+        "        self.kernel.execute(request, delegation, bind_owner_delegation=True)\n"
+        f"        {call}\n", encoding="utf-8",
+    )
+    monkeypatch.setattr(durable_sql_inventory, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(durable_sql_inventory, "APP_ROOT", tmp_path / "app")
+    monkeypatch.setattr(durable_sql_inventory, "_app_modules", lambda: iter((module_path,)))
+    durable_sql_inventory._statement_sites.cache_clear()
+    try:
+        sites = durable_sql_inventory.unresolvable_statement_sites()
+        assert len(sites) == 1
+        assert sites[0].startswith("app/api/operation_runtime.py:4 execute(")
+    finally:
+        durable_sql_inventory._statement_sites.cache_clear()
+
+
+@pytest.mark.parametrize(("path", "class_name", "method"), [
+    ("app/api/other.py", "ProductionOperationRuntime", "invoke"),
+    ("app/api/operation_runtime.py", "SqlWriter", "invoke"),
+    ("app/api/operation_runtime.py", "ProductionOperationRuntime", "persist"),
+])
+def test_production_kernel_non_sql_binding_is_scoped_to_its_actual_owner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    path: str, class_name: str, method: str,
+) -> None:
+    module_path = tmp_path / path
+    module_path.parent.mkdir(parents=True)
+    module_path.write_text(
+        f"class {class_name}:\n"
+        f"    def {method}(self, request, delegation):\n"
+        "        self.kernel.execute(request, delegation, bind_owner_delegation=True)\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(durable_sql_inventory, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(durable_sql_inventory, "APP_ROOT", tmp_path / "app")
+    monkeypatch.setattr(durable_sql_inventory, "_app_modules", lambda: iter((module_path,)))
+    durable_sql_inventory._statement_sites.cache_clear()
+    try:
+        assert durable_sql_inventory.unresolvable_statement_sites() == (
+            f"{path}:3 execute(request, delegation)",
+        )
+    finally:
+        durable_sql_inventory._statement_sites.cache_clear()
+
+
+def test_production_kernel_call_cannot_hide_nested_or_resolved_sql(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module_path = tmp_path / "app" / "api" / "operation_runtime.py"
+    module_path.parent.mkdir(parents=True)
+    statement = "INSERT INTO store_objects (uuid) VALUES ('fixture')"
+    module_path.write_text(
+        "class ProductionOperationRuntime:\n"
+        "    def invoke(self, request, delegation, statement):\n"
+        "        self.kernel.execute(request, delegation, bind_owner_delegation=self.connection.execute(statement))\n"
+        f"        self.connection.execute({statement!r})\n", encoding="utf-8",
+    )
+    monkeypatch.setattr(durable_sql_inventory, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(durable_sql_inventory, "APP_ROOT", tmp_path / "app")
+    monkeypatch.setattr(durable_sql_inventory, "_app_modules", lambda: iter((module_path,)))
+    durable_sql_inventory._statement_sites.cache_clear()
+    try:
+        sites = durable_sql_inventory.unresolvable_statement_sites()
+        assert len(sites) == 2
+        assert "app/api/operation_runtime.py:3 execute(statement)" in sites
+        assert statement in {sql.text for sql in _resolver(module_path).sql_statements()}
+    finally:
+        durable_sql_inventory._statement_sites.cache_clear()
+
+
+def test_unresolved_database_execute_is_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The Codex exception must not hide a genuine unresolved SQL call."""
+    module_path = tmp_path / "app" / "unresolved_sql.py"
+    module_path.parent.mkdir(parents=True)
+    module_path.write_text(
+        "def write(connection, statement):\n"
+        "    connection.execute(statement)\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(durable_sql_inventory, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(durable_sql_inventory, "APP_ROOT", tmp_path / "app")
+    monkeypatch.setattr(
+        durable_sql_inventory, "_app_modules", lambda: iter((module_path,))
+    )
+    durable_sql_inventory._statement_sites.cache_clear()
+    try:
+        assert durable_sql_inventory.unresolvable_statement_sites() == (
+            "app/unresolved_sql.py:2 execute(statement)",
+        )
+    finally:
+        durable_sql_inventory._statement_sites.cache_clear()
+
+
 def test_the_separate_schema_planes_hold_no_durable_statement() -> None:
     """The BuilderOps / dispatcher exemption is bounded, and its cost is named.
 
@@ -1063,14 +1332,22 @@ def test_the_separate_schema_planes_hold_no_durable_statement() -> None:
     )
     assert invisible == {
         "app/builderops/ckm/query_service.py": 1,
-        "app/builderops/ckm/semantic.py": 1,
         "app/builderops/ckm/store.py": 5,
         "app/builderops/control_plane/store.py": 1,
         "app/builderops/design_agent_adapters.py": 1,
         "app/builderops/design_run_governance.py": 1,
+        "app/builderops/devui_owner_synthesis.py": 1,
+        # The protected Issue operation delegates one typed, receipt-bound
+        # host effect through the separate BuilderOps control-plane owner.
+        "app/builderops/issue_delivery_operation.py": 1,
         "app/builderops/model_inquiry_runner.py": 1,
         "app/builderops/store.py": 1,
-        "app/dispatcher/store.py": 2,
+        # ``dispatcher show --events`` owns one explicit read transaction
+        # whose SQL is intentionally local to the separate SQLite plane.
+        "app/dispatcher/cli.py": 1,
+        # Recovery reads only dispatcher tables inside its query-only snapshot;
+        # the additional invisible statement is its explicit BEGIN.
+        "app/dispatcher/store.py": 3,
         "app/dispatcher/verification_dispatch.py": 1,
         "app/dispatcher/verification_runtime.py": 1,
     }, (
@@ -1177,7 +1454,10 @@ def test_the_durable_projection_surface_is_fully_classified_and_binding_keyed() 
         for path in discover_durable_mutation_paths(manifest)
         if path.table == "sets"
     }
-    assert set_mutations == {("app/stores/pg.py", "insert")}
+    assert set_mutations == {
+        ("app/stores/pg.py", "insert"),
+        ("app/instance/binding_removal.py", "delete"),
+    }
     set_ddl = [
         seam
         for seam in discover_runtime_ddl_seams(manifest)
@@ -1260,3 +1540,71 @@ def test_the_manifest_is_checked_in_and_machine_readable() -> None:
     assert set(document) == {"tables"}
     assert MANIFEST_PATH.is_relative_to(REPO_ROOT)
     assert APP_ROOT.exists()
+
+
+
+def test_production_batch_execute_population_has_only_two_closed_bindings():
+    assert production_batch_execute_call_count() == 2
+    assert not any(site.startswith(("app/api/batch_operation_runtime.py:", "app/api/routes/operations.py:"))
+                   for site in unresolvable_statement_sites())
+
+
+@pytest.mark.parametrize(("path", "owner", "method", "call"), [
+    ("app/api/other.py", "ProductionBatchRuntime", "execute", "coordinator.execute(batch_id, expected_digest=expected_digest)"),
+    ("app/api/batch_operation_runtime.py", "SqlWriter", "execute", "coordinator.execute(batch_id, expected_digest=expected_digest)"),
+    ("app/api/batch_operation_runtime.py", "ProductionBatchRuntime", "persist", "coordinator.execute(batch_id, expected_digest=expected_digest)"),
+    ("app/api/batch_operation_runtime.py", "ProductionBatchRuntime", "execute", "connection.execute(batch_id, expected_digest=expected_digest)"),
+    ("app/api/batch_operation_runtime.py", "ProductionBatchRuntime", "execute", "coordinator.execute(statement, expected_digest=expected_digest)"),
+    ("app/api/batch_operation_runtime.py", "ProductionBatchRuntime", "execute", "coordinator.execute(batch_id, expected_digest=other_digest)"),
+    ("app/api/routes/other.py", None, "batch_execute", "runtime.execute(batch_id, expected_digest=command.expected_digest)"),
+    ("app/api/routes/operations.py", "SqlWriter", "batch_execute", "runtime.execute(batch_id, expected_digest=command.expected_digest)"),
+    ("app/api/routes/operations.py", None, "other_execute", "runtime.execute(batch_id, expected_digest=command.expected_digest)"),
+    ("app/api/routes/operations.py", None, "batch_execute", "runtime.execute(statement, expected_digest=command.expected_digest)"),
+])
+def test_production_batch_sql_exclusion_requires_exact_path_owner_method_and_ast(tmp_path, monkeypatch, path, owner, method, call):
+    module = tmp_path / path
+    module.parent.mkdir(parents=True)
+    header = f"class {owner}:\n" if owner else ""
+    indent = "    " if owner else ""
+    module.write_text(header + f"{indent}def {method}(self, batch_id, expected_digest, statement, command):\n"
+                      + f"{indent}    {call}\n")
+    monkeypatch.setattr(durable_sql_inventory, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(durable_sql_inventory, "APP_ROOT", tmp_path / "app")
+    monkeypatch.setattr(durable_sql_inventory, "_app_modules", lambda: iter((module,)))
+    durable_sql_inventory._statement_sites.cache_clear()
+    try:
+        assert len(durable_sql_inventory.unresolvable_statement_sites()) == 1
+    finally:
+        durable_sql_inventory._statement_sites.cache_clear()
+
+
+@pytest.mark.parametrize("surface", ["runtime", "route"])
+@pytest.mark.parametrize("sql", ["neighbor_dynamic", "nested", "resolved"])
+def test_production_batch_sql_exclusion_keeps_neighbor_nested_resolved_and_dynamic_sql(tmp_path, monkeypatch, surface, sql):
+    path = "app/api/batch_operation_runtime.py" if surface == "runtime" else "app/api/routes/operations.py"
+    module = tmp_path / path
+    module.parent.mkdir(parents=True)
+    good = ("coordinator.execute(batch_id, expected_digest=expected_digest)" if surface == "runtime"
+            else "runtime.execute(batch_id, expected_digest=command.expected_digest)")
+    header = "class ProductionBatchRuntime:\n    def execute(self, batch_id, expected_digest, statement):\n" if surface == "runtime" else "def batch_execute(batch_id, command, statement):\n"
+    indent = "        " if surface == "runtime" else "    "
+    statement = "INSERT INTO store_objects (uuid) VALUES ('fixture')"
+    if sql == "nested":
+        calls = [good.replace("expected_digest=expected_digest", "expected_digest=connection.execute(statement)")
+                 if surface == "runtime" else good.replace("command.expected_digest", "connection.execute(statement)")]
+    elif sql == "resolved":
+        calls = [good, f"connection.execute({statement!r})"]
+    else:
+        calls = [good, "connection.execute(statement)"]
+    module.write_text(header + "".join(indent + call + "\n" for call in calls))
+    monkeypatch.setattr(durable_sql_inventory, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(durable_sql_inventory, "APP_ROOT", tmp_path / "app")
+    monkeypatch.setattr(durable_sql_inventory, "_app_modules", lambda: iter((module,)))
+    durable_sql_inventory._statement_sites.cache_clear()
+    try:
+        sites = durable_sql_inventory.unresolvable_statement_sites()
+        assert len(sites) == {"neighbor_dynamic": 1, "nested": 2, "resolved": 0}[sql]
+        if sql == "resolved":
+            assert statement in {value.text for value in _resolver(module).sql_statements()}
+    finally:
+        durable_sql_inventory._statement_sites.cache_clear()

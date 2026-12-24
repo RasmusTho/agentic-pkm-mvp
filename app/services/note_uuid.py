@@ -1,48 +1,17 @@
-from __future__ import annotations
+"""Compatibility exports for the Knowledge-owned note identity contract."""
 
-import uuid
-from pathlib import Path
+from app.knowledge.note_uuid import (
+    VAULT_NOTE_UUID_NAMESPACE,
+    ensure_note_uuid,
+    inbox_uuid_heal_applies,
+    is_read_only_derived_artifact,
+    resolve_read_only_derived_uuid,
+)
 
-from app.knowledge.write_ops import read_note_text_with_version, write_note_from_absolute
-from app.write_guard import DEFAULT_WRITE_GUARD
-from scripts.yaml_roundtrip import dump_frontmatter, load_frontmatter
-
-
-def _new_note_uuid() -> str:
-    """Allocate a fresh note-identity UUID.
-
-    This is the single, single-purpose allocation seam for a *note's* identity
-    (#3622). Infrastructure UUIDs generated elsewhere on the write path — e.g.
-    the knowledge adapter's ``.rewrite-swap`` staging name and the
-    ``concurrent-save-*`` conflict-artifact writer identity — are a separate
-    concern and are deliberately not routed through here, so a test that counts
-    note-identity allocations by patching this seam is not confounded by them.
-    """
-    return str(uuid.uuid4())
-
-
-def ensure_note_uuid(path: Path, *, vault_root: Path | str, preferred_uuid: str | None = None) -> str:
-    resolved = Path(path).resolve()
-    root = Path(vault_root).expanduser().resolve()
-    resolved.relative_to(root)
-    text, expected_version = read_note_text_with_version(resolved)
-    frontmatter, body = load_frontmatter(text)
-    existing = str(frontmatter.get("uuid") or "").strip()
-    if existing:
-        return existing
-
-    candidate = str(preferred_uuid or "").strip()
-    if not candidate:
-        candidate = _new_note_uuid()
-    frontmatter["uuid"] = candidate
-    DEFAULT_WRITE_GUARD.assert_writes_allowed("ensure uuid")
-    write_note_from_absolute(
-        resolved,
-        dump_frontmatter(frontmatter, body),
-        vault_root=root,
-        expected_version=expected_version,
-    )
-    return candidate
-
-
-__all__ = ["ensure_note_uuid"]
+__all__ = [
+    "VAULT_NOTE_UUID_NAMESPACE",
+    "ensure_note_uuid",
+    "inbox_uuid_heal_applies",
+    "is_read_only_derived_artifact",
+    "resolve_read_only_derived_uuid",
+]

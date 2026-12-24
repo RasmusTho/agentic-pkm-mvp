@@ -5,41 +5,397 @@ Owner: Runtime / current-state SoT
 Temporal class: operational
 Review cadence: weekly
 Source of truth: mixed
-Last reviewed: 2026-08-22
-Last live runtime verification: 2026-08-22 (new-host topology; see `docs/ENVIRONMENTS.md`)
-Last verified against: docs/ARCHITECTURE.md, docs/ROADMAP.md, docs/DOCS_INDEX.md, docs/OPERATIONS.md, docs/HUMAN-FLOWS.md, docs/CONTEXTUAL_RELEVANCE_ENGINE/README.md, docs/CONCEPTS/MOMENT_ARTIFACT_CONTRACT.md, docs/CONCEPTS/RELEVANCE_EVALUATOR_CONTRACT.md, docs/CONCEPTS/REACHOUT_AND_SCARCITY_GATE_CONTRACT.md, docs/CONCEPTS/AGENT_MEMORY_AND_KNOWLEDGE_CONTRACT.md, docs/plans/CONTEXTUAL_RELEVANCE_ENGINE.md, docs/CKM_COCKPIT_DIRECTION_B/README.md, docs/BUILDEROPS_CONTROL_PLANE/DEMERZEL_REVIEW_MERGE_ORCHESTRATION.md, app/agent_memory/provisional_recall.py, app/agents/ask/graph.py, app/relevance/evaluator.py, app/relevance/materialization.py, app/relevance/attention_loop.py, app/relevance/now_surface.py, app/instance/filesystem_identity.py, app/instance/vault_registry.py, app/dispatcher/verification_api.py, app/dispatcher/verification_runtime.py, scripts/select_pr_tests.py, companion-ui/companion-app/companion_ui/workspace/now_surface.py, tests/agent_memory/test_provisional_memory_recall.py, tests/agent_memory/test_provisional_memory_call_sites.py, tests/relevance/test_vault_native_moments.py, tests/relevance/test_attention_loop_runtime.py, merged PRs #1948/#1977/#2092/#2097/#2098/#2115/#2119/#2127/#2128/#2129/#2131/#2133/#2135/#2137/#2140/#2142/#2636/#2642/#2643/#2645/#2656/#2678/#2686/#2689/#2692/#3730/#4224/#4244/#4420/#4424, issue #3720, PRs #3743/#4416, closed parent issue #4080, live issue #3603, and current repo state at `origin/main` `f0bafe6e79f3cc1a087b2c2fcbe40450c8302da2` on 2026-07-30
+Last reviewed: 2026-10-18 UTC (native executor startup / #6245; private CKM source admission / #6194; manual shadow rehydration / #6174 retains its 2026-10-17 review; unrelated status entries were not re-audited)
+Last verified against (native executor startup): Issue #6245, `app/ops/builder_executor_keyring.py`,
+the fixed systemd unit and affected lifecycle/consumer tests; repository and isolated synthetic Linux
+evidence only, without production activation, personal authentication or #6146 qualification.
+Last verified against (private CKM source admission): Issue #6194, `app/builderops/devui_ckm_snapshot.py`, `app/ops/devui_ckm_snapshot.py`, and focused managed source tests; repository evidence only.
+Last reviewed (SCREEN-06 host controls): 2026-10-17
+Last verified against (SCREEN-06 host controls): Issue #3342, `app/heimdal/screen_control.py`,
+`app/heimdal/retention.py`, `app/api/routes/heimdal_screen.py`,
+`tests/heimdal/test_screen_control_receipts.py`, `tests/heimdal/test_screen_control_settings.py`,
+`tests/heimdal/test_screen_frame_retention.py`, and
+`tests/integration/test_multi_vault_request_isolation.py`. Scoped control reads fail closed until the
+surface is vault-bound. If the settings source is missing, host capture remains degraded/paused and
+screen retention currently refuses cleanup even when a durable last-accepted bound exists. Actual
+native capture/indicator agreement remains Bifrost #72, #3341, and parent #3340 acceptance.
+Last verified against (manual shadow rehydration): Issue #6174, the two probe modules and focused
+tests, and `evidence/shadow_rehydration_3798_field_contract.v2.json`; repository/manual-probe
+evidence only, not positive live GitHub/remote-head rehydration or rotation acceptance.
+Last reviewed (Builder execution routing): 2026-10-11
+Last verified against (Builder execution routing): `docs/settings/models/providers.yaml`,
+`.codex/agents/verification-closer.toml`, and the focused provider-census, execution-routing,
+dispatch, and role-adapter tests; repository defaults and launcher-command evidence only.
+Last verified against (classification evaluation): Issue #5714, `app/eval/live_classification.py`,
+`tests/eval/test_live_classification_receipt.py`, and the registry/facade/classification tests;
+repository proof only. The opt-in model comparison remains separate acceptance under #3429.
+The dated GPT-5.4 Mini price provenance and GPT-5.6 candidate/default wording are documented in
+Issue #5997; they do not constitute a live comparison receipt or change the Product default.
+Last verified against (BWS PostgreSQL): Issue #5680, `app/ops/postgres_deploy.py`,
+`app/ops/postgres_deploy_linux.py`, `app/config/database.py`, and the focused deploy/DSN tests;
+repository implementation only. The Bash-dependent entrypoint proof belongs to hosted Linux CI.
+BWS-03 repository support was delivered by PR #5732; its live encrypted reader installation is
+verified by #5667 comments #6114638077 and #6114724380. The broader parent qualification remains
+separate.
+Last verified against (BWS-03 repository implementation): Issue #5679 and PR #5732
+(merge commit `6b0ee40a721c65d7bb792c306eb11fc88e2a4cef`; reviewed candidate
+`1f9b2ff4e2a35ccd9c2fea5df01a233b6893f0e6`); focused token-push/secret-bootstrap tests
+(182 passed), Ruff, `mypy app` (1,020 source files), docs guard, and current-head CI passed.
+This entry records repository evidence only. Separate live receipts on #5667 verify the current
+Free-plan entitlement, both reader-token scopes, active encrypted reader services on all three
+channel VMs, the exact MARR non-prod binding, and the accepted normal-writer model; they do not
+establish complete target/action-bound DEV/TEST/PROD deployment/runtime acceptance.
+Last verified against (BWS live qualification): #5667 comments #6114638077, #6114724380, and
+#6114787299. These establish the specific current BWS, reader, MARR, and writer facts stated above;
+they do not close the parent deployment/runtime gate.
+Last verified against (governed vault profile): accepted parent #4944 and PRs #5731, #5733, and
+#5735; exact child heads, merge SHAs, Verify coverage, CI, and receipts are recorded on the parent.
+Repository and GitHub evidence only; no live vault contents or deployed runtime were exercised.
+Last live runtime verification: 2026-10-05 (read-only Product route/health readback; see Issue #5618; no provider call or live mutation)
+Last verified against (owner facts): Issue #5404, `app/builderops/owner_fact_producers.py`,
+`app/builderops/control_plane/store.py`, `tests/builderops/test_owner_fact_producers.py`
+and `tests/api/test_devui_owner_facts.py`; isolated PostgreSQL production-path proof, 2026-09-14.
+Last verified against (blocker-action projection): merged PR #5206 (merge commit
+`53d7aa76b4b9184600c16f33cccb0e8bd9bee4a3`, closing issue #5204),
+`app/dispatcher/sync_github.py`, `app/builderops/cockpit_registry.py`,
+`scripts/reconcile_blocker_actions.py`, and current-head CI on 2026-08-30. The bounded action-label
+migration remains report-only by default and requires its own fresh targeted authority before apply.
+Last verified against (Sources-zone runtime boundary): Issue #5700, PR #5701, `tests/knowledge_acquisition`, `tests/invariants/test_vault_multiwriter.py`, `tests/knowledge/test_service.py`, `tests/services/test_artifact_identity_service.py`, and `tests/mcp/test_vault_tools.py`.
 
-### Live environment baseline (2026-08-22)
+Last verified against (SQ-04 candidate): PR #5174, `app/standing_questions/evidence_matching.py`,
+`app/standing_questions/answer_refresh.py`, and focused Standing Questions tests on 2026-08-29;
+live test-channel and owner-UAT evidence remain absent.
+Last verified against (MARR-08 repository code): Issue #5635, merged commit
+`824b82760fa00cd289dadaded301838abf845527`, and the focused Model Access Router service/client
+tests on 2026-09-23; repository proof only at that checkpoint, with no live host, Serve, or
+caller-migration evidence then recorded.
+Last verified against (MARR-06 host acceptance): Issue #5624 and PR #5759, merged as
+`bdee7772dd6b55dc681d0204db3e18d0e1ed908d`; the accepted v3 receipt records one successful Luna
+Codex CLI completion through the sole configured `ygg_vlan_primary` path, authenticated preflight,
+and pre-inference refusal of unsupported native tools. This is designated-host acceptance only;
+persistent Product routing and dev/test/prod rollout remain separate. Tailscale and Ollama were not
+used or required.
+Last verified against (MARR-13 Product client repository candidate): Issue #5820 and PR #5838
+candidate `e74d9d7ee4b9323df96a478d6207d23291a61b4e`; the Product gateway/fabric/provider/eval and
+Builder Model Inquiry boundary suite passed 234 tests on 2026-10-08. This is repository evidence
+only: no live provider call, Mac host setting/service change, embedding-index mutation, or deployment
+was performed. The designated Luna/Codex CLI receipt above remains the only live route acceptance;
+integrated Product chat/embedding host acceptance is still separate.
 
-The Mac mini is now an Ollama/model host only. Product runtime evidence is on the new Linux/Tailscale
-hosts: `ygg-dev` is reachable but degraded, `ygg-test` is not available, and `ygg-prod` has API
-liveness but failing functional health (stale watcher/no worker heartbeat; Companion UI unavailable).
-Both new-host APIs report unknown build identity. The promotion chain is therefore not yet executable;
-the missing test host, immutable artifact identity, and authoritative deployment handoff are explicit
-follow-up gates rather than implied by local Compose or old Mac mini state.
+### Episode Debrief repository trigger support (2026-10-14)
+
+DEBRIEF-01 (#3334) adds `episode-debrief tick` and the registered `debrief.trigger.created` topic.
+It reconciles closed episodes and current artifact bindings, preserves the Episode note's exact scope,
+and reuses the canonical outbox with a deterministic per-episode identity. Its binding-scoped cursor
+advances atomically after successful reconciliation, including a malformed final event; concurrent
+stale ticks and crash/restart retries retain one durable trigger and derivable still-owed work.
+The provisional artifact-count floor is 3, defined only in `app/episode_debrief/trigger.py`.
+
+Last reviewed (Episode Debrief): 2026-10-14. Last verified against:
+`docs/EPISODE_DEBRIEF/README.md`, `app/episode_debrief/trigger.py`, `app/episode_debrief/store.py`,
+and `tests/episode_debrief/test_trigger.py` production-path PostgreSQL fixtures. This is repository
+support. DEBRIEF-02 synthesis, DEBRIEF-03 review and parent #3331's composed/test-channel acceptance
+remain separate work; no deployed runtime or operator qualification is claimed.
+
+DEBRIEF-02 (#3333) adds trigger-driven Create synthesis and an additive guarded Episode
+reference. Candidates retain source refs and scope, are not indexed, and do not expire.
+DEBRIEF-03 review/disposition and parent #3331 composed acceptance remain separate.
+
+DEBRIEF-03 (#3332) adds the companion review surface: `GET /api/companion/episode-debriefs` lists
+fully published `review_state: draft` debriefs, and accept/dismiss flips only `review_state` to
+`reviewed`/`archived` with an idempotent `episode_debrief.reviewed`/`.dismissed` receipt. Nothing is
+deleted and `authority_state` stays `proposal`. The composed fixture loop is covered; parent #3331's
+authorized test-channel receipt remains outstanding.
+
+### TypeSafe System One repository support (2026-10-06)
+
+PR #5803 merged repository support for typed Jev judgments in the Product canvas and Builder CKM,
+including the existing `non-prod` provider-key lookup and its MARR-only consumer binding.
+Product and Builder retain separate caller policy, credentials, pinned profiles, and durable
+single-shot acceptance markers. Parent #5764 remains open and credential qualification #5667 remains
+blocked pending controller-only admin credential qualification. After those gates, the existing MARR Mac host and separate caller
+bindings must be verified before its bounded installation and redacted single-shot Product and
+Builder receipts. The ygg-dev VM is outside this contract. Runtime routes remain off. No live BWS
+permission write, key import, host installation, or Jev call is claimed.
+
+Source: Issues #5764, #5667, and #5801; `docs/TYPESAFE_SYSTEM_ONE/README.md`,
+`docs/CLOUD_SECRET_PROVISIONING/README.md`, and PR #5803, merged at
+`cf2a8dbe0d670e120fedf85a347db0babf916fe3`.
+Last verified against (DevUI component promotion): Issue #6105,
+`app/ops/devui_component_promotion.py` and its focused production-path tests. Repository support
+provides an attested manual DevUI-only promotion and rollback with exact image/config and browser
+checks; [the deployment owner](BUILDEROPS_CONTROL_PLANE/INDEPENDENT_AUTHENTICATED_DEPLOYMENT.md#bounded-manual-devui-component-promotion)
+defines its boundary. This is no live deployment, complete-system/source qualification or human
+outcome claim; subsequent VM102 evidence remains on #5181 and owner acceptance stays separate.
+Last verified against (DevUI supervised continuity): Issue #5655,
+`app/builderops/devui_issue_work.py`, `app/builderops/devui_sources.py`, and
+`tests/builderops/test_devui_issue_work.py` on 2026-09-24. The managed Focus read carries an
+Issue-specific external-agent handoff and explicitly governed PR observations through the existing
+read-only fields. This does not activate browser launch/control or establish a deployed result;
+the current boundary is in [DevUI current state](DEVUI.md#current-state-and-target).
+Last verified against: docs/ARCHITECTURE.md, docs/ROADMAP.md, docs/DOCS_INDEX.md, docs/OPERATIONS.md, docs/HUMAN-FLOWS.md, docs/CONTEXTUAL_RELEVANCE_ENGINE/README.md, docs/CONCEPTS/MOMENT_ARTIFACT_CONTRACT.md, docs/CONCEPTS/RELEVANCE_EVALUATOR_CONTRACT.md, docs/CONCEPTS/REACHOUT_AND_SCARCITY_GATE_CONTRACT.md, docs/CONCEPTS/AGENT_MEMORY_AND_KNOWLEDGE_CONTRACT.md, docs/plans/CONTEXTUAL_RELEVANCE_ENGINE.md, docs/CKM_COCKPIT_DIRECTION_B/README.md, docs/BUILDEROPS_CONTROL_PLANE/DEMERZEL_REVIEW_MERGE_ORCHESTRATION.md, app/agent_memory/provisional_recall.py, app/agents/ask/graph.py, app/relevance/evaluator.py, app/relevance/materialization.py, app/relevance/attention_loop.py, app/relevance/now_surface.py, app/instance/filesystem_identity.py, app/instance/vault_registry.py, app/dispatcher/verification_api.py, app/dispatcher/verification_runtime.py, scripts/select_pr_tests.py, companion-ui/companion-app/companion_ui/workspace/now_surface.py, tests/agent_memory/test_provisional_memory_recall.py, tests/agent_memory/test_provisional_memory_call_sites.py, tests/relevance/test_vault_native_moments.py, tests/relevance/test_attention_loop_runtime.py, merged PRs #1948/#1977/#2092/#2097/#2098/#2115/#2119/#2127/#2128/#2129/#2131/#2133/#2135/#2137/#2140/#2142/#2636/#2642/#2643/#2645/#2656/#2678/#2686/#2689/#2692/#3730/#4224/#4244/#4420/#4424, issue #3720, PRs #3743/#4416, closed parent issue #4080, live issue #3603, and current repo state at `origin/main` `f0bafe6e79f3cc1a087b2c2fcbe40450c8302da2` on 2026-07-30; DevUI runtime/receipt boundary: Issue #5476, app/builderops/devui_runtime.py, app/ops/devui_vm102_runtime_receipts.py (2026-09-11, repository-only)
+
+### Production Model Access decision and readiness (2026-10-05)
+
+The owner decision recorded in [Issue #5618](https://github.com/RasmusTho/agentic-pkm-mvp/issues/5618#issuecomment-5989039472) puts production in scope: Product chat/planning (`decide` and `plan`) should use the VLAN-only Model Access Router path to the Luna Codex CLI executor, with Ollama reserved for embeddings. This supersedes the 2026-10-04 note that production was excluded. It is the product outcome, not a finding that Luna is technically unsuitable. It does not qualify a production caller identity or replace the existing credential and release gates; live Product `llm_routing` settings remain the route authority.
+
+The additional owner decision in [Issue #5819](https://github.com/RasmusTho/agentic-pkm-mvp/issues/5819) (2026-10-07) sets a broader target: the Mac mini is the portal for all registry-declared Product inference, including embeddings, while each clone or satellite selects its own model/profile through settings. MARR-12 (#5821) delivered provider egress/catalog support in PR #5822 (merge commit `3330ca0d01d7fffdddc931569de3ac67eb387067`). MARR-13 (#5820; PR #5838) owns the Product caller and embedding migration. Repository implementation and merge are not live acceptance: the designated Luna/Codex CLI receipt above remains the only proven live route, and Product embedding use of the portal still requires integrated host verification.
+
+The PR #5847 candidate for Issue #5846 seeds Luna chat/reasoning and Ollama Nomic embeddings when vault initialization finds neither canonical nor supported legacy routing settings. Configured defaults take precedence over the channel's non-enforced `LLM_PROVIDER=mock`; an enforced provider still applies. Initialization preserves existing canonical and legacy owner policies, so this code does not activate routing in an already initialized production vault. Live production route settings, deployment, and acceptance remain under #5819/#5618; no live route or deployment change is claimed here.
+
+The current single-operator VLAN boundary uses mTLS at ingress and a loopback-only executor. No Tailscale path, per-release-channel credentials, or separate per-channel/action capability header is required. Ollama remains optional and is not a readiness prerequisite for routes that do not select it. Product and Builder policy resolvers and credential profiles remain separate. The accepted single-operator ingress risk and its multi-operator revisit condition are recorded in ADR-0067; no universal portal, Product caller migration, or production activation is inferred here.
+
+The same 2026-10-05 readback found that `ygg-prod` still reports `required_ok=false` and `mock` for `decide`, `plan`, and `embed`; its embedding index has 10 objects without vectors, and the production Ollama container has no model installed. No production MARR caller identity or binding was present. PR #5798 adds repository support for production caller binding, but does not activate a live route. `ygg-test` has only API and DB containers, with no worker or watcher, so candidate-bound test verification is not available. The latest dev readback reported container health only, not functional application health, and no MARR caller bindings.
+
+Production remains on the current `main`-tracking deployment baseline; the `stable` ref is dormant. The Issue #5868 repository candidate adds an explicit existing-value TARS deployment mode: it validates the selected values, refuses a missing PostgreSQL password before RPC, binds the mode to the host operation journal, and performs no BWS write. Once merged, that path will not require bootstrap-only writer qualification; BWS bootstrap writes remain under #5667. This is repository-candidate evidence only and does not qualify the production caller or change live routing/deployment. Before promotion, verify the production caller binding and selected existing values, obtain candidate-bound TEST verification (or follow the governed bypass procedure), and prepare the exact release plan. Forward-only migrations require acknowledgment for that exact plan. Ollama model installation and embedding-index rebuild are separate operational steps. The live readback and decision do not claim that any of these actions occurred.
+
+### Current infrastructure status
+
+The observed local environment is maintained in
+[yggdrasil-infra — Current local infrastructure](https://github.com/RasmusTho/yggdrasil-infra/blob/main/CURRENT_STATUS.md), with a 2026-10-21 read-only snapshot and
+explicit gaps. Builder Vault carries the operational handoff and private evidence locator. This is
+a descriptive status view; application deployment, release eligibility and capability acceptance
+remain with their existing owners.
+
+**Builder epic workspace trial (2026-11-13).** The owner reports that the TARS baseline controller
+remains `c68dd18db4dc`. An isolated trial qualified worker image
+`sha256:3c3c2472b35ea3ccb0df57df7cc9d2303f582dcb2987b259124c9df946d56644` with official
+OpenHands 1.62.0 and Python 3.12, including native `gpt-6.1-terra` execution, ChatGPT subscription
+authentication and persistence. On the same pinned image, the epic coordinator also qualified native
+Claude Opus 5.5 execution with a scoped subscription OAuth token, no paid API key, UID 1000 and the
+workspace mount boundary. These results qualify the carrier trial, not the recovery implementation,
+engine handoff, disconnect-safe coordinator or [epic #6615](https://github.com/RasmusTho/agentic-pkm-mvp/issues/6615).
+The [#6617](https://github.com/RasmusTho/agentic-pkm-mvp/issues/6617) recovery was delivered and the
+Issue closed via [#6626](https://github.com/RasmusTho/agentic-pkm-mvp/pull/6626) (merge
+`318281e27c87c219bdb7ab637f713fc75e8fe60f`). Independently fetched GitHub readback supplied by the
+controller records independent fresh-workspace verification, CI and an actual contained recovery
+fixture. This bounded verification does not establish a live controller upgrade or whole-epic
+acceptance. #6618, #6619, #6620 and full automatic PR activation remain unfinished. The
+[epic workspace workflow](development/DEV_WORKFLOW.md#persistent-epic-workspace-on-tars-experimental)
+owns the operating boundary.
+Last reviewed (#6617 delivery): 2026-11-14 UTC. Last verified against: controller-supplied independent
+GitHub readback for #6617 and #6626.
+
+**#6619 coordinator source candidate (2026-11-14).** The [#6619](https://github.com/RasmusTho/agentic-pkm-mvp/issues/6619) integration candidate adds bounded progress judgment and assignment-fenced OpenHands directives on the #6627 source tree `73be38919b26269ac07497d02d7234e7d40e3da4`. It also composes the #6618 PR-cycle source repairs described below. The [epic workspace workflow](development/DEV_WORKFLOW.md#persistent-epic-workspace-on-tars-experimental) owns the behavior and its limits.
+Before-publication verification snapshot (2026-11-14, source `4903b406c820378c398b28e614d79c648e2d8e40`; delivery status lives in the live Issue and its receipts, not here): independent Opus convergence found no P0/P1; a current-head independent scope refresh, full Ruff, 330 affected tests (0 failed, 0 skipped) and exact verify passed. Real owned coordinator, OpenHands and Claude runs covered the no-progress and unsupported-dependency/held-peer cases with the authority input explicitly SIMULATED; worker, action, file and checkpoint evidence were real. An initially failed format fixture and a validator correction are disclosed in the [public receipt](https://github.com/RasmusTho/agentic-pkm-mvp/issues/6619#issuecomment-6872271808). Full mypy was killed by the container memory limit, so no passing full typecheck is claimed; current-head CI and guarded delivery remain required. This implies no running-baseline or controller upgrade, automatic activation or whole-epic qualification. #6618, #6620 and full parent acceptance are unfinished, and #6619 closure and future CI results are not asserted here. The hosting controller and image remain frozen. The real quota recovery is external bootstrap evidence, not the separate controlled autonomous-handoff acceptance.
+
+**#6618 PR-cycle source candidate (2026-11-14).** The
+[#6618](https://github.com/RasmusTho/agentic-pkm-mvp/issues/6618) repair is composed into this
+repository candidate. It covers OpenHands PR intake and evidence binding, a one-shot PR-cycle controller with
+explicit admission, and claimant-history fencing for dispatcher and fallback handoffs. It also adds
+review preparation bound to the exact head, contracts and native model metadata, and guarded merge
+mechanisms. Review repair is not automated; it is routed back to the current owner. The limits of
+these mechanisms, and the refusal conditions for missing or conflicting authority, are in the
+[epic workspace workflow](development/DEV_WORKFLOW.md#persistent-epic-workspace-on-tars-experimental),
+which remains the normative owner. The running baseline controller `c68dd18db4dc` and worker image
+`sha256:3c3c2472b35ea3ccb0df57df7cc9d2303f582dcb2987b259124c9df946d56644` are untouched by this
+candidate. No runtime release, activation or child completion is claimed. Automatic PR activation,
+controlled quota handoff, disconnect-safe operation and whole-epic acceptance remain unfinished.
+The source repair retains pre-origin, continuous-registration and predecessor chronology, preserves
+ownership on cross-branch path reuse, and adds bounded merge and sandbox-verification recovery. It
+also checks CI before running a fresh sandbox Verify in an advancement that can merge, with
+cooperative test-environment updates serialized by the cycle lock. This is source-candidate
+behavior; independent current-head review, CI and the parent's guarded delivery remain required.
+See the #6619 snapshot above for dated review evidence.
+Last reviewed (#6618 Verify source): 2026-11-14 UTC. Last verified against:
+`app/builderops/openhands_pr_cycle.py` and the focused Python 3.12 cycle tests with synthetic
+external-effect ports; no running-controller or activation result is implied.
+
+Scoped continuation (2026-11-16): parent-authenticated readback records #6619 closed via
+PR #6628 (`e3755db237a4da2435c614be730142bccfa1226b`) and non-closing PR #6639 merged
+(`af0a49adf4a6af86cfa77e7aad97c4bfafd453c4`) with independent review and current-head CI
+success. The subsequent source candidate `ab0a8ab33ee8b44ee99f902af7d0d85b998f37dc` supports
+explicitly admitted, authenticated empty-closing candidate Verify and full evidence, retaining
+governor binding and legacy `None`/real-closing contract requirements. The workflow linked above
+remains normative; the earlier dated evidence is historical.
+
+Last reviewed (#6618 non-closing source only): 2026-11-16 UTC. Last verified against: that
+candidate's 18 unique focused author tests, with real local Git/pytest and synthetic external
+GitHub/engine ports. Fresh independent review of the completed candidate, full pinned `mypy app`,
+publication/current-head CI and actual admitted automatic delivery, recovery, disconnect and
+activation qualification remain pending. #6618, #6615 and #6620 remain open. The frozen
+controller/image are unchanged; this source evidence establishes no live-runtime or unattended
+acceptance.
+
+Last reviewed (#6618 routine-progression source only): 2026-11-16 UTC, based on merged #6655
+`d6bdcf1c55c320274a43e0256f7aafdf0ed0779b`. The bounded successor corrects stopped-reviewer startup
+and controller handling of ordinary informational review limits through the existing lifecycle and
+per-item gate. The [epic workspace workflow](development/DEV_WORKFLOW.md#persistent-epic-workspace-on-tars-experimental)
+owns the retained launch references, evidence requirements and refusal boundaries. Local regressions
+use real Git, authority readers, persistence, lifecycle and pytest with simulated external ports;
+they do not establish live stopped-start, disconnect or activation acceptance. Independent candidate
+review, full types, current-head CI and guarded delivery remain with the parent workflow. #6618,
+#6615 and #6620 remain open; the hosting controller and image are unchanged.
+
+**Scoped legacy Builder recovery repository candidate (2026-11-15).** Issue #6637 adds an
+operator-led path for the two recorded stopped OpenHands runs #6601 and #6597, preserving their
+predecessor claims and existing PR identities while admitting a verified successor. This is a
+bounded repository capability. Coordinated native successors transferred #6601 and #6597 with
+separate authenticated acknowledgments ([#6601](https://github.com/RasmusTho/agentic-pkm-mvp/issues/6601#issuecomment-6900957351),
+[#6597](https://github.com/RasmusTho/agentic-pkm-mvp/issues/6597#issuecomment-6901207434));
+their existing PRs #6602 and #6603 subsequently merged. These observations do not qualify the
+whole #6600 factory, activate a service, or cover dirty candidates. The supported
+host, evidence and limits are in [Multi-Agent Workspace Guardrails](development/DEV_WORKFLOW.md#multi-agent-workspace-guardrails).
+The follow-up source merged in #6645 refreshes Issue authority before the claim and successor authority after
+lineage reads; its GitHub and dispatcher checks are not an atomic cross-system transaction.
+It also refuses the native proof's workspace overlaps before claiming. A source-backed protected
+controller boundary for the recorded host remains unverified.
+Last reviewed: 2026-11-15 UTC. Last verified against: `app/builderops/legacy_owner_recovery.py`,
+`app/builderops/legacy_run_fence.py`, the focused synthetic recovery tests, and the two authenticated
+transfer acknowledgments and merged PRs; live environment acceptance remains unverified.
+
+The August 22 baseline formerly here and the dated October 5 observations above are historical.
+Do not infer an Ollama-only Mac, an absent TEST host or unknown current API identity from those
+older paragraphs. Infrastructure-reference review on 2026-10-21 does not revalidate the other
+capability or acceptance claims in this document.
+
+The BWS-04 implementation (#5680) adds a supervised Linux database deployment path with selected
+host/VM secret checks, durable same-ID receipts, file-only PostgreSQL credentials, and real
+password authentication bound to the effective runtime DSN before client activation. A stopped
+initialized database may be started alone by the journaled authentication probe. This is repository
+support only: BWS-03/#5679's encrypted reader-token push command is delivered by PR #5732; actual
+live VM token installation, existing-host credential/data migration, and live channel qualification
+remain separately gated. The [2026-10-11 owner receipt](https://github.com/RasmusTho/agentic-pkm-mvp/issues/5667#issuecomment-6114787299) supersedes the earlier
+writer gate by accepting Demerzel login Keychain custody plus `scripts/secrets` as the sole supported
+normal writer, with human break-glass and deliberate same-user bearer use as an accepted residual.
+No separate writer daemon or shared fencing is required for this one-owner setup; reassess before
+extra operators/controllers or prod secrets requiring confidentiality. This resolves the writer
+model only and does not establish broader BWS deployment/runtime qualification.
+Neither the implementation nor its fake-adapter/static-render proof changes the live runtime
+posture. The detailed contract remains in `docs/CLOUD_SECRET_PROVISIONING/README.md` and
+`docs/deployment/DEPLOYMENT_AND_ENVIRONMENTS.md :: Linux channel secret provisioning`.
+
+Last verified against (Issue #5828 deploy-consumer selection): PR #5835, candidate
+`27cae8f3735e50f98784e0495fed5f6ac67e8aed`, merged as
+`24900014c491327617b83e26a93732fc20e5833c`; exact-candidate validation reported 889 passed,
+7 skipped, Ruff, `mypy` (1,049 files), docs and language guards, shell syntax, and diff checks.
+GitHub CI Smoke run #37742806960 passed on the exact candidate; later PR-description-only run
+#37744619163 skipped code-surface jobs. No live BWS value write, token rotation, channel
+qualification, or runtime change occurred.
+
+PR #5835 merged the Issue #5828 deploy-selection fix at the candidate and merge SHAs recorded
+above. A missing raw-store key may degrade API ingress visibly; capture-watch is selected only
+when configured, and raw migration only when its target migration is pending. Missing keys for
+active capture or migration still block, and malformed present values fail closed. The independent
+mechanism-convergence review found no remaining findings. This is repository evidence only; no
+live BWS value write, token rotation, channel qualification, or runtime-state change is claimed.
+
+At the 2026-09-23 MARR-08 repository checkpoint, Issue #5635 had added a bounded Product client and
+one host-side completion operation that dispatches an exact Product-selected route to Codex CLI or
+Ollama. At that checkpoint, Product callers were not migrated and no live acceptance receipt had
+been recorded, so the repository implementation alone did not establish a live Codex route or
+fallback. The later, VLAN-only designated-host acceptance is recorded above; it did not persist a
+Product default or perform a dev/test/prod rollout.
 
 Status snapshot now includes SoT baseline + release-line fields and intent/event counters (`promote.intent.created`, `panel.intent.executed`, `watcher.run`, ingest runs by plane). Code still exposes `sot_forward_line_version` / `feature_line_version` as the v5.6 release-line marker, but GitHub issue truth treats v5.6 as delivered rather than active. `watcher_runs` now counts watcher audit events from the registry watcher as well as the legacy snapshot watcher, while runtime health still relies on heartbeat + tick logs.
 
 Concept anchors: layering, portability, archive exposure, trust semantics, event compatibility, and config-as-product are now defined as concept contracts under `docs/CONCEPTS/` and are considered the canonical statements of intent. This status document describes operational snapshots and may lag those contracts.
 
-2026-08-09 devUI read-model writeback (verified against `docs/DEVUI.md`,
-`docs/plans/DEVUI_IMPLEMENTATION.md`, and `app/builderops/devui_overview.py`):
+2026-10-18 native executor startup support (#6245): the fixed Mac-administered installer prepares
+plan-bound startup/unlock and retained-state withdrawal for BOB-1. The sandboxed bootstrap decodes
+only after read-only mounts apply and permanently drops privileges before GNOME; sanitized Codex
+consumers receive only validated local bus metadata. Production activation, personal login and
+the installed-main qualification under #6146 remain separate gates. The operational procedure stays
+in `docs/deployment/profiles/TARS_PROXMOX.md`; this status entry adds no credential grant.
+
+2026-09-13 DevUI read-model and managed-journey writeback (verified against `docs/DEVUI.md`,
+`docs/plans/DEVUI_IMPLEMENTATION.md`, `app/builderops/devui_overview.py`,
+`app/builderops/devui_runtime.py`, `app/builderops/devui_sources.py`, and
+`app/ops/devui_vm102_runtime_receipts.py`; repository evidence only):
+
+2026-09-19 bounded evidence-axis presentation writeback (#5596 / PR #5598; repository evidence
+only): the Overview axis layout follows its rendered container, each axis is shown once per
+evidence entry, and the source claim metadata remains reachable. Managed asset hashes, candidate
+inventory, constrained-reuse lineage, and fresh managed browser/refusal evidence are bound to the
+delivery candidate; no deployment or owner acceptance is inferred.
+
+2026-09-19 bounded owner-language/progressive-disclosure writeback (#5594; repository evidence
+only): Overview and all eight Focus sections render known fields in owner vocabulary at first paint;
+raw source/evidence identifiers, timestamps, and unknown fields remain reachable under explicit
+native details/summary controls. The managed keyboard/accessibility proof admits only the bound
+disclosures and existing route links while rejecting injected controls. This client rendering change
+does not expand source, schema, API, persistence, deployment, host, or owner-acceptance claims.
+
+2026-09-19 bounded trust-frame compact disclosure writeback (#5595; repository evidence only):
+Overview first paint shows a compact provider count and keeps source-declared refused reads visible
+at Glance; complete provider fields remain under the native trust-frame disclosure. Candidate and
+managed journey guards bind the admitted provider identities, order, cardinality, and trust-frame
+parent placement. This client rendering change does not expand source, schema, API, persistence,
+deployment, host, or owner-acceptance claims.
 
 - The pure `devui-overview-view.v1` server-side composer derives the nonvisual Overview from
   `devui.composition.v1`, explicit producer evidence, and typed root references. It preserves
   unsupported owner and ready classification as withdrawal rather than an empty list; it performs
   no source I/O, persistence, mutation, task/session operation, inferred correlation, or browser
-  classification. Producer enrichment, a local Overview route, and every visual or command surface
-  remain undelivered.
+  classification. The standalone Builder listener serves the finite managed Overview/Focus
+  read journey with direct loopback admission, checked package assets and fail-loud configuration
+  preflight (#5522), without Product or Companion gateway startup. Its typed qualification/deploy/health producers validate supplied
+  component evidence and distinguish preparation from observed health. The managed GET now reads
+  the admitted BuilderOps API, bounded gh REST and immutable candidate documents alongside the
+  independent VM102 receipts (#5520). #6194 adds the separately owner-approved private CKM
+  snapshot from the existing local read-only query through fixed SSH publication and the existing
+  receipt mount. The complete capture retains original identity/watermarks and expires after
+  24 hours; missing or invalid captures remain refused while independent sources stay available.
+  This is repository support; live installation/publication and browser proof remain separate
+  under #5181. Source configuration, partial
+  task projection, quota refusal and candidate provenance are defined at
+  [Managed read journey admission](BUILDEROPS_CONTROL_PLANE/README.md#managed-read-journey-admission).
+  The separate local browser proof and constrained-reuse envelope establish repository behavior;
+  VM102 deployment, qualified live sources, final-main deployed browser proof, complete health and
+  owner acceptance remain under #5181, #4749 and parent #4741. The runtime/receipt owner contract is
+  `docs/BUILDEROPS_CONTROL_PLANE/README.md :: Standalone DevUI receipt production`.
+- #6175 adds repository support for a fenced, same-state terminal task payload-status correction
+  in the existing BuilderOps API/client/CLI. It aligns only a completed GitHub task's redundant
+  ready status, retaining historical source data and ordinary lifecycle guards. The
+  [terminal correction contract](BUILDEROPS_CONTROL_PLANE/README.md#terminal-task-payload-status-correction)
+  now also exposes exact generic maintenance cleanup through the authenticated API/client/CLI
+  (#6198), preserving task-ownership isolation and existing store fencing/idempotency. It
+  separates this implementation from control-plane installation, task5495 data application,
+  owner acceptance and complete system/source qualification under #5181.
+- FCP-04 (#4697) implements the exact nonvisual Start/Hold preview and authenticated bounded
+  Model Inquiry command in the existing BuilderOps service. Its production constructor uses the
+  single skill-owned facade and destination reservation/attempt/readback interface; the existing
+  manual entrypoint shares those mechanics. Hold invokes nothing, and replay or ambiguous outcomes
+  preserve the existing operation without relaunch. The governing behavior is linked from
+  [First command flow — Start Model Inquiry](DEVUI_FOCUS_CONVERSATION_PORT/README.md#first-command-flow--start-model-inquiry).
+  Production-path tests with fake host/provider boundaries and the packaged startup/refusal check
+  establish repository implementation proof. Service/destination activation and current permissions,
+  FCP-02 visual handoff, and parent/owner acceptance remain separate gates; no live inquiry is claimed.
+- FCA-05 (#5404) implements the four finite owner-fact producers in the existing authenticated
+  BuilderOps receipt service and Overview/Focus read transport. Exact candidate readiness, explicit
+  human trial and decision remain distinct; source changes and corrections withdraw current claims
+  while preserving durable history. The owner contract is
+  [Candidate-bound owner outcomes](builderops/BUILDEROPS_VAULT_OBJECT_MODEL.md#candidate-bound-owner-outcome-contract-fca-09).
+  This repository proof does not establish host activation, a live trial or owner acceptance.
 - The pure `devui.discovery-projection.v1` composer derives detached discovery items from the
   existing composition envelope and caller-declared source records. It preserves authority,
   provenance, lifecycle, source-state limitations, and source-bound read-only navigation; it adds
   no source I/O, registry, UI, task state, Builder Vault authority, or promotion action (#4985).
+- The #5599 bounded Overview continuation enriches admitted Cockpit working candidates through the
+  existing evidence and limitations fields. Fresh repository-bound docs evidence may describe an
+  explicit capability edge; registered holder, observed status, flaws, unresolved position reasons,
+  independent source withdrawals, and mirror-watermarked proposed next steps remain descriptive
+  source facts. Unknown or stale inputs stay unknown, and no maturity, legality, execution
+  permission, owner decision, trial readiness, or blocker-free state is inferred. This is
+  repository proof only; managed-host, live-source, owner-pilot, and parent #4741/#5399 acceptance
+  remain open.
 
 Roadmap reset note: `docs/plans/MAJOR_ROADMAP_RESET_2026_06_04.md` is the accepted strategic reset
 input for sequencing, not a runtime-promotion document. This status file remains the current-state
 owner doc. Capabilities should be read as shipped only when code plus tests or operator evidence are
 present and any owner-doc promotion gate has been satisfied.
+
+2026-09-17 bounded FCA-07 writeback (#5406; repository evidence only): the
+[composed acceptance harness and read-only validator](BUILDER_FACTORY_ACCEPTANCE/PREPARE_COMPOSED_OWNER_ACCEPTANCE.md#how-to-verify-pre-merge)
+join protected hub Issue-delivery effects and candidate-bound owner outcomes. Missing, contradictory
+or expired evidence, including expiry during final reads, cannot pass the composition. The operator
+plan remains incomplete: no live activation, second-repository qualification or owner acceptance is
+established by fixture success. Parent #5399 retains those gates.
+
+Standing Questions validation line (2026-08-29): the SQ-04 candidate delivery in PR #5174 adds
+the evidence-delta answer-refresh path and the explicit SQ-03 match-then-refresh composition, with
+focused contract coverage. It remains a review candidate: live test-channel capability validation,
+Companion review-surface validation, and owner acceptance are not claimed here.
 
 Target SBS status note: `docs/SYSTEM_BREAKDOWN_STRUCTURE.md` is adopted as target-state architecture for long-horizon subsystem boundaries and change-impact reasoning. It is not fully implemented. Current implementation may contain transition debt tracked through `docs/architecture/SBS_TRANSITION_DEBT.md`; operationalization is tracked through `docs/architecture/SBS_OPERATIONALIZATION_PLAN.md`, `docs/ROADMAP.md`, tracking issue #2337, and delivery issue set #2355. Current shipped behavior remains owned by this file and `docs/ARCHITECTURE.md`.
 
@@ -118,6 +474,16 @@ promote public internet readiness.
 - The Heimdal time-spend projection's vault writes (#4609, repairing PR #4586 P1 residuals) quarantine observed bucket labels through the HEIM-9 path before materialization, replace owned notes only by expected-version compare-and-swap, create absent targets atomically no-clobber, and clear owned weekly notes the rebuild fold no longer targets — a racing human edit or creation always wins with a loud, item-scoped `blocked` receipt entry (`docs/HEIMDAL_SCREEN_STREAM/PROJECT_TIME_SPEND_ANALYSIS.md`).
 
 ## Runtime verification
+- SCREEN-06 (#3342) exposes authenticated host pause/exclusion/tunable controls through the existing
+  Settings Spine, live Markdown ingestion, and durable actor-tagged receipts. Source version-CAS
+  preserves concurrent edits; invalid or unaccepted changes are visible and deny capture permission.
+  Pause revokes active screen grants through the canonical ledger and its raw-erasure path; resume
+  alone never grants consent again. Erasure/receipt failures remain refused and retryable.
+  Status reports requested/effective control state with `capture_state=unknown_external_client`.
+  Native capture enforcement, actual loop/indicator agreement, and live capability acceptance remain
+  with Bifrost #72, #3341, and #3340; no production activation is claimed. The owner contract is
+  `docs/HEIMDAL_SCREEN_STREAM/CONTROL_SURFACE_AND_EXCLUSIONS.md`.
+- Sources-zone runtime boundaries are shipped (#5700, PR #5701): acquisition candidate and proposal writes, source-bundle outputs, Heimdal projections, and meeting finalization check the effective capture note before side effects; internal MCP append refuses destinations inside the configured Sources zone. Knowledge adapters and artifact identity classify the selected-vault Sources root across filesystem aliases. The Sources writer set and owner contract are unchanged; #3414’s separate writer census and fitness check remain outstanding.
 - `/api/health` reports watcher and worker heartbeat freshness plus the runtime DB/LLM probes so operators see deterministic health signals.
 - `scripts/start_full_system.sh` and `scripts/gap_test_alpha.sh` drive the registry watcher → DB outbox → worker → index → `/api/ask` chain, emit `watcher.run` audit rows plus `index.embedding.created` / `index.embedding.failed` (legacy alias: `index.object.embedded`), and log diagnostics when sources are missing.
 - The worker heartbeat probe in `scripts/start_full_system.sh` reads the worker's heartbeat file through the container boundary (`docker compose exec`, `scripts/lib/worker_heartbeat_probe.sh`), matching the pre-existing watcher heartbeat probe. `/app/tmp` (and `/app/tmp-test`) is always the `runtime-tmp` Docker-managed named volume in every channel, never a host bind mount, so a host-path read could never observe a healthy worker's heartbeat — this previously failed `make prod-start-full` against a fully healthy pinned-image prod stack (#4361). The same startup path now never silently builds over an `APP_IMAGE_TAG` pin: pinned-image mode (`COMPOSE_FILE` without the `docker-compose.app-bind.yml` overlay) pulls the pin and fails loud on a pull miss unless `APP_BUILD_OVERRIDE=1` is explicitly set (`scripts/lib/pinned_image_guard.sh`), mirroring the existing `scripts/deploy_channel.sh` pull-only contract.
@@ -129,6 +495,17 @@ promote public internet readiness.
   undecided pending state, while an already-applied merge or reject remains an idempotent no-op for
   later undo. The bounded contract and authority details remain owned by
   `docs/MIMER_IPAD_THINKING_CANVAS/SIDE_BY_SIDE_ENTITY_CONFIRMATION_ON_IPAD.md`.
+- Entity-review target-evolution lineage was accepted through PR #5396 / #4351, merged at
+  `2e907eed2e276d0f43ad30ada6da680327df5e9f`. The accepted parent receipt records 76 focused tests
+  against the dedicated non-production PostgreSQL lane and current-head CI. This receipt does not
+  claim production deployment or terminal EROJ-03 recovery acceptance; the latter belongs to the
+  complete partial-failure replay on parent #4349.
+- The crash-safe entity-review operation journal is terminally verified across EROJ-01 through
+  EROJ-03. The parent #4349 terminal recovery-matrix receipt records 19 fresh dev-PostgreSQL
+  passes across every partial-failure row, including caller rollback, target evolution, repeated
+  split recovery, client-to-Hub canonicalization, and schema parity, with the exact accepted child
+  heads and merge SHAs. This confirms the delivered mechanism on the non-production lane only; it
+  does not claim production deployment or migration.
 - Governed media ingress with durable receipts is shipped (CDLM-01, #4384):
   `POST /api/heimdal/capture/media` acknowledges a capture only after the original is durably in the
   encrypted raw store **and** the `heimdal.capture.media.admitted` outbox event is committed, so a
@@ -199,7 +576,12 @@ promote public internet readiness.
   `HEIMDAL_RAW_STORE_KEY` posture above (provisioning delivered, key material an operator Keychain
   step) bounds live use of the admission-fed segment path the same way it bounds CDLM-01. Contract detail is owned by `docs/EVENTS.md` and
   `docs/CROSS_DEVICE_CAPTURE_AND_LIVE_MEETING/TRACK_MEETING_SESSIONS_AND_SEGMENT_GAPS.md`.
-- Live meeting projections are shipped (CDLM-06, #4386): every admitted meeting segment derives ASR
+- The shared meeting ledger supports local desktop admission (#6704). Desktop audio uses the
+  governed admission receipt and keeps gaps in the same session through pause, resume and recovery.
+  The local capture controller and streaming ASR are separate slices. The
+  [session ledger contract](CROSS_DEVICE_CAPTURE_AND_LIVE_MEETING/TRACK_MEETING_SESSIONS_AND_SEGMENT_GAPS.md#local-desktop-meeting-ingress)
+  owns the desktop boundary.
+- Live meeting projections are shipped (CDLM-06, #4386): every admitted cross-device meeting segment derives ASR
   exactly once per content hash through the shared engine seam (`app.media.transcribe.run_asr`),
   durably, so replays and hub restarts re-derive nothing; a failed derivation is per-segment
   needs-attention state, isolated from other segments, retried on resend, and never an admission
@@ -265,6 +647,35 @@ promote public internet readiness.
 - **Sync-latency harness — partial acceptance (2026-04-12, updated 2026-04-23):** iCloud transport chain validated end-to-end (MacBook → Mac mini via CloudDocs); server-side watcher detection confirmed; clean numeric latency measurement not yet captured. The allowlist blocker is now resolved for harness/operator runs via measurement mode (`WATCHER_MEASUREMENT_MODE=1`), which temporarily admits `ingest.summary.create` while preserving the default production-safe allowlist posture. Remaining blocker: Mac mini headless infrastructure gaps (Screen Sharing, auto-login recovery) tracked in #432. Follow-up timing receipt tracked in #433. Root cause of iCloud upload-queue blockage (`.git` dir inside vault) fixed by `.git.nosync` + symlink (Issue #421 closed).
 
 ## CI & Test Markers
+- Post-merge image admission/private-host orchestration (#5922), isolated native PostgreSQL
+  verification (#5932) and its shared finite watchdog (#5950) are delivered. The accepted full
+  controller flow verified one immutable candidate in DEV and TEST on 2026-10-11: App Image Build
+  `38110208012`, attempt `1`, artifact `11691163367`, source `216ef75e9a2ea009e547e96497a0bb2532b9a379`.
+  Both native operations committed 547/547 selected tests with matching current profile, image,
+  tree and complete report identities, health/version/UI and exact owned cleanup. The
+  [actual receipt](https://github.com/RasmusTho/agentic-pkm-mvp/issues/5675#issuecomment-6105991683) establishes the PostgreSQL PR coverage handoff to native verification.
+  Observed counts are evidence, not a permanent test-count gate. The permanent controller's
+  installed/loaded source and checkpoint are tracked separately on #5675. Ten-candidate measurement
+  follows activation without gating ordinary candidates; production retains its separate promotion
+  and functional verification contract. Deployment and validation owners are
+  [deployment mechanics](deployment/DEPLOYMENT_AND_ENVIRONMENTS.md#ci-deployment-automation-posture)
+  and [testing](TESTING.md). Last reviewed (this boundary): 2026-10-11. Last verified against:
+  merged PR #5951 and the actual same-candidate native receipt on #5675.
+- Native isolated PG verification uses a shared finite 90-minute (5400-second) aggregate attach
+  watchdog, bound in the profile hash, while retaining the 120-second per-test watchdog and
+  complete selection (#5950). This is a provisional calibration for the corrected profile, not
+  observed capacity: setup/cleanup measurements and complete DEV then TEST acceptance remain
+  required before treating it as qualified. Attach expiry produces only a fixed native failure
+  signal before owned cleanup. Equivalent both-stage coverage is verified by the dated receipt
+  above; permanent unit activation is separate. Retained automatic terminal records from the
+  preceding 3600-second profile remain readable only as exact, lossless request/receipt pairs;
+  new admission, workers, and receipts require the current 5400-second profile, and failed or
+  aborted history never supplies acceptance evidence.
+- Classification evaluation is offline by default. The opt-in live golden-set runner binds an
+  exact registered model/transport and reports dataset coverage, mutation-side gate, captured
+  usage and dated cost provenance. Unsupported billing or incomplete evidence cannot produce
+  a complete cost receipt. Its GPT-5.6 API admission preserves ordinary Product routing;
+  invocation and evidence limits are owned by [the eval guide](eval.md#intent-classification-slice-classification_casev1-kernel-13).
 - CI legs assert `docs/ARCHITECTURE.md` contains fitness guard statements, confirm CLI health smoke commands pass, and verify the worker logs show `worker starting`.
 - `CI Smoke`'s push-lane `smoke-docker >> "CI gate: vaultwide panel verifier"` no longer false-positives on `main` (#4371): staged-backup verification (`_verify_staged_backup` -> `_global_live_owners`) validates the drained owner inventory by shape and ledger consistency instead of requiring every owner root to be a live directory in the verifying container, its top-level error names the failing inventory field, and the `vault` PR-test selection runs `tests/ops/test_instance_state_volume_contract.py` so this surface has pre-merge signal.
 - CI no longer treats absent model-provider credentials as a passing live-provider check: the optional
@@ -408,7 +819,23 @@ High-level design rules for this direction now live in `docs/DESIGN_PRINCIPLES.m
 
 ## Current Snapshot
 
+- Governed Vault Profile (#4944) is accepted and delivered through GOVPROF-01–03: ProfileAgent-only
+  approved writes, owner-confirmed proposal flow, receipt-bound versions, and a rebuildable
+  same-scope consumer projection with explicit no-profile behavior (PRs #5731, #5733, #5735).
+  The separate four-part YouTube overlay renderer (#4117) consumes only that projection and renders
+  one explicit no-profile line otherwise; #5747 wires it into acquisition-time transcript notes with a
+  deterministic local (no-egress) connection producer and the vault context's explicit active scope;
+  #5749 binds that scope in production from the acquisition request policy snapshot (`active_scope_id`)
+  or an explicit `acquire-youtube`/`acquire-replay` `--scope`; an unset or invalid scope renders the
+  no-profile line, and no scope is inferred from vault identity. No source-registry binding policy
+  writes the snapshot key yet, so drained requests currently render no-profile.
 - Runtime uses the registry watcher, DB outbox, worker, ASK API, and status/health surfaces as the canonical operational path.
+- The bounded Mimer MCP producer adapter is delivered as the `mimer-mcp` stdio sidecar: exactly
+  ask, governed capture, retrieve/search, note read, and health delegate to existing governed HTTP
+  operations, with no listener, generic vault write, receipt read-back, or adapter-owned durable
+  state. Its current acceptance evidence is one hermetic JSON-RPC stdio-client journey against an
+  isolated governed runtime (parent #3366); this is not a claim of general third-party-client or
+  production deployment support.
 - Context Bundles production runtime integration is shipped and closed: parent #1559 closed
   2026-06-04 after the read-only construction route (#1560), real retrieval emission (#1562),
   orientation/resurfacing consumption (#1563), governed write-proposal linkage (#1564), and the
@@ -490,11 +917,18 @@ High-level design rules for this direction now live in `docs/DESIGN_PRINCIPLES.m
   trace/authority/proposal/receipt linkage fields and the existing state classes now expose or adapt
   to that contract. This is runtime linkage only; it does not grant durable memory semantics or
   bypass WriteGuard/governance authority.
+- Builder execution defaults for `strong_reasoning` and `verification` are Sol 6.1/max across
+  the configured channels and the verification agent, including the highest task difficulty.
+  Astra remains an explicit selection under the evidence and expected-cost criteria in
+  [the TCD capability policy](development/TOTAL_COST_OF_DEVELOPMENT.md#capability-selection).
+  The census and launcher tests verify these repository defaults; live provider acceptance is
+  separate from this configuration change.
 - BuilderOps Vault is shipped as a build-plane runtime: `app/builderops/` provides the store,
   schema, projections, promotion gateway, and boundary layer with CLI and API surfaces, covered by
   `tests/builderops/`, `tests/cli/test_builderops_cli.py`, and `tests/api/test_builderops_api.py`.
   BuilderOps also includes local dry-run epic coordination helpers for `deliver-issue-set`, including
-  runtime-neutral Codex/Claude dispatch context packs, TCD launch-decision summaries, and
+  active Codex dispatch context packs plus retained non-operational Claude compatibility/provenance
+  serialization, TCD launch-decision summaries, and
   claim/review/done lifecycle transition plans plus an explicit child-issue ready-repair batch
   planner, PR CI-monitor handoff records for locally validated PRs waiting on GitHub Actions, a
   read-only CI stall classifier for REST check-run payloads, a PR-body generator for local lane
@@ -508,6 +942,12 @@ High-level design rules for this direction now live in `docs/DESIGN_PRINCIPLES.m
   product/runtime truth and never bypass repo authority gates. (ADR-0010's "not implemented" header
   predates this store/CLI/API delivery under the #1500-series follow-ups and is the stale surface to
   reconcile next.)
+- Manual Builder shadow rehydration preserves v1 evidence/API semantics and adds an explicit v2
+  typed field contract, exact retained-chain validation, and provenance-bound packet/response byte,
+  wall-clock and bounded native-event measurements. Missing live evidence and unavailable carrier
+  token/cost/human-effort data remain unknown; no rotation, automatic worker start or changed dispatch
+  is activated. The [dispatcher owner contract](AGENT_ISSUE_DISPATCHER.md#manual-shadow-rehydration-probe)
+  owns the detailed semantics and trust limits.
 - BuilderOps `PromotionIntent` creation validates `target_authority_surface` against the canonical
   promotion target registry shared with the promotion gateway
   (`app/builderops/models.py::PROMOTION_TARGET_SURFACES`): unsupported targets fail before
@@ -704,6 +1144,11 @@ Repo-side governance added:
 - governance workflow checking Issue shape and PR Issue linkage
 - machine-readable GitHub governance contract in `.github/github-governance.yml`
 - delivery feedback loop governance for learning capture, retrospective review, and post-merge owner-doc receipt enforcement
+- verified-merge convergence recovery authenticates retained prior-candidate history under its own
+  unique same-PR authority before selecting current-head proof; phase recovery and the owner-doc
+  watchdog preserve the same boundary. Prepared production rejects observations that differ from
+  the authenticated convergence receipt's exact embedded final observation (#5541). See
+  [Builder System feedback loops](development/BUILDER_SYSTEM_PROCESS_MAP.md#8-feedback-loops).
 
 Platform-side governance applied:
 - the exact delivery-control-plane labels now exist in the repository
@@ -724,6 +1169,11 @@ Platform-side governance applied:
   `scripts/issue_pickup_claim.sh` routes a missing-task claim failure after such a sync to
   explicit GitHub-label-only fallback guidance (see
   `docs/AGENT_ISSUE_DISPATCHER.md :: Kill-Switch Partial Sync (#4606)`)
+- Merged PR #5206 defines a separate bounded REST action-intake path for blocked/needs-human Issues:
+  it fetches only those Issues' comments and accepts a latest valid `blocker_action.v1` receipt as
+  projection evidence. Current implementation pickup remains strictly `agent:ready` only. The
+  targeted migration re-reads each Issue before a narrow label write, verifies label and receipt
+  readback, and fails closed on claim or lifecycle drift; no action intake has claim authority.
 - the verification-dispatch integration line now fails closed on exact-head, authoritative
   `github-actions` required-check evidence, preserves review/repair budgets across restart, and
   rejects ambiguous legacy active-plus-terminal authority chains. Host rollout remains disabled
@@ -823,7 +1273,8 @@ building blocks are now wired into production runtime, delivered by the #1559 wa
   (`GET /api/resurfacing/bundle/{id}`) consumers that preserve provenance/exclusions and reject
   mis-scoped bundles — #1563 (PR #1571);
 - bundle linkage through the governed write-proposal path with WriteGuard kept independent and
-  authoritative — #1564 (PR #1572);
+  authoritative — #1564 (PR #1572); removed on 2026-12-19 by #6859 because `app/writeback/`
+  never gained a production caller;
 - a read-only bundle receipt projection over creation/consumption/stale traces — #1565 (PR #1574).
 
 Across every surface, Context Bundles remain inspectable bridge objects, not canonical truth:
@@ -865,6 +1316,14 @@ parent validation hub #1921.
 
 ## Cognitive Expansion — activation status (2026-07-05)
 
+Last reviewed (Expansion acceptance boundary): 2026-10-21 UTC
+Last verified against (Expansion acceptance boundary): Issue #6293 candidate, `app/expansion/accept.py`,
+`tests/expansion/test_accept_promotion.py`, and the focused UAT suite; repository-only evidence.
+No live TEST UAT is claimed. The synthetic test-actor authority is the owner amendment on
+[#4826](https://github.com/RasmusTho/agentic-pkm-mvp/issues/4826#issuecomment-6107736254);
+current TEST qualification remains unproven. #3320 tracks a separate TEST recovery/security
+decision and does not grant Expansion actor authority.
+
 This system pursues two classes of value (see `docs/COGNITIVE_PROSTHESIS_CHARTER.md` §2.1):
 **Cognitive Maintenance** (preserve cognition) and **Cognitive Expansion** (improve cognition).
 Maintenance is broadly live and test-backed. The Contextual Relevance Engine above is the first
@@ -885,7 +1344,7 @@ truth, not a backlog.
 | Source Understanding lenses | `app/source_understanding/*` | **seam** (`/p0` route reachable, no runtime caller) | a consuming flow + admissibility |
 | Planner / next-action | `app/planner/*`, `app/orchestrator/*` | **dormant** (orchestrator imported only by CLI/smoke, not the three runtime services) | proven loop + commitment surfacing |
 | Commitment surfacing | `app/domain/commitments.py`, `app/commitments/*`, Companion workspace state/API/UI | **live read-side** (durable vault-backed commitment artifacts feed a read-only Companion projection; no mutation/transition affordance) | mutation, reminders, automatic closure, and CRE reach-out remain follow-ons |
-| Knowledge compilation / cross-note synthesis | `app/knowledge_compilation/*`, `app/reasoning/multi.py`, `app/expansion/create.py`, `app/expansion/accept.py` | **gated-active-via-contract** (EXP-3, #2996: `run_create_pass` is the first runtime caller of both `run_multi_note_reasoning` and `proposal_builders.build_compilation_draft`, activated through `app/activation/gate.py` at `proposal` authority — the gate's second proof after ASK #2026. EXP-4, #2997: governed acceptance now lands the checked-checkbox path — `app.expansion.accept.accept_draft` is the ONLY path from a staged draft to a canonical note, WriteGuard-gated with a decision-token + acceptance receipt. Output kinds: `create.overview`, `create.answer_note`, and `create.digest` (EXP-5, #2998) all share the identical staged-draft lifecycle; digests are explicit-ask only, never auto-run from a moment. The shared `ReasoningOutput` result keeps runtime-owned `success` / `empty_output` / `provider_failure` / `missing_input` outcomes explicit; degraded runs never fabricate claims or inferences, and Create records that outcome separately from deterministic source collation.) | test-channel UAT with the live (Ollama) provider before prod promotion |
+| Knowledge compilation / cross-note synthesis | `app/knowledge_compilation/*`, `app/reasoning/multi.py`, `app/expansion/create.py`, `app/expansion/accept.py` | **gated-active-via-contract** (EXP-3, #2996: `run_create_pass` is the first runtime caller of both `run_multi_note_reasoning` and `proposal_builders.build_compilation_draft`, activated through `app/activation/gate.py` at `proposal` authority — the gate's second proof after ASK #2026. EXP-4, #2997: governed acceptance now lands the checked-checkbox path — `app.expansion.accept.accept_draft` is the ONLY path from a staged draft to a canonical note, WriteGuard-gated with a decision-token + acceptance receipt. Acceptance recognizes only the single draft-ID-bound checked control in the balanced body AI panel; frontmatter, unrelated tasks, duplicate/wrong-ID controls, and literal examples do not authorize materialization. Output kinds: `create.overview`, `create.answer_note`, and `create.digest` (EXP-5, #2998) all share the identical staged-draft lifecycle; digests are explicit-ask only, never auto-run from a moment. The shared `ReasoningOutput` result keeps runtime-owned `success` / `empty_output` / `provider_failure` / `missing_input` outcomes explicit; degraded runs never fabricate claims or inferences, and Create records that outcome separately from deterministic source collation.) | test-channel UAT with the live (Ollama) provider before prod promotion |
 | Conversational Journaling draft (`journal_draft_proposal`) | `app/journaling/draft.py`, `app/activation/journal_draft.py` | **gated-active-via-contract** (JRNL-03/#3349: a guarded, serialized no-follow transaction stages one proposal per day under `<system_folder>/drafts/journal/`; every transcript/day-context source retains its actual review posture and must independently reach cited-proposal admission (`revised` stays read-only; rejected/unknown is excluded) before cognition or staging. UUID-addressable cognition consumes the runtime-owned explicit reasoning outcome and bounded degradation reason, never infers success from counts, and never fabricates claims or synthesis; deterministic cited collation remains visibly separate. The content-free activation receipt is embedded atomically with the draft. The canonical daily note is never written; accepted-entry follow-ups route to a separate addendum candidate.) | JRNL-04 owns explicit human acceptance/promotion; test-channel UAT before prod promotion |
 | Connect — relationship surfacing (`connection_proposal`) | `app/expansion/connect.py`, `app/curation/findings.py`, `app/curation/proposal_writer.py` | **gated-active-via-contract** (EXP-1/#2994, EXP-2/#2995, EXP-5/#2998: `run_connect_pass` proposes `connect.related_unlinked`/`connect.thematic_link` findings and `find_cluster_emergence` proposes `connect.cluster_emergence` findings — all candidate-only, materialized as unchecked panel checkboxes via the G2 writer, never auto-applied. An accepted `connect.cluster_emergence` finding hands off to a `create.overview` request via `cluster_emergence_to_create_request`, still through the full staged-draft lifecycle) — moved dormant → gated-active as its EXP-6 (#2998) activation-gate record (`app/activation/expansion_records.py::evaluate_connection_proposal_activation`) went green | test-channel UAT before prod promotion |
 | Create — synthesized outputs (`synthesis_note_proposal`) | `app/expansion/create.py`, `app/expansion/accept.py`, `app/activation/expansion_records.py` | **gated-active-via-contract** — moved dormant → gated-active as its EXP-6 (#2998) activation-gate record (`evaluate_synthesis_note_proposal_activation`) went green; a regressed precondition on either Expansion record yields blocked-with-reason, never a silent run (`expansion_requires_activation_record`) | test-channel UAT before prod promotion |
@@ -894,3 +1353,19 @@ Definitions: **live** = consumed by a running service in normal operation; **sea
 registered but flag-gated or uncalled; **dormant** = code plus tests exist, no runtime invocation.
 The CRE shows the activation path working; closing the rest of the Maintenance/Expansion asymmetry
 is the system's next major frontier, and the sequencing is intentional, not an oversight.
+
+## Subscription classification comparison (#3429, 2026-10-28)
+
+The opt-in subscription comparator uses the existing no-tools Codex executor for GPT-5.6 Luna, Terra and Sol. Its Issue receipt owns measured quality and batch timing. It neither provisions an API key nor changes Product defaults; usage and API-dollar costs are unavailable from this adapter.
+
+## Subscription comparator abstention (#6422)
+
+The subscription-only evaluator now offers validated explicit abstention for unresolved intent. The original dataset, scorer and zero-tolerance mutation gate remain unchanged; the follow-up Issue receipt owns the measured rerun. Product classifier and defaults are unaffected.
+
+## Subscription route recognition (#6437)
+
+The subscription-only comparison now includes the golden cases' declared surface/note context and distinguishes recognizing indirect intent from having enough details to execute it. Genuine missing antecedents and contradictions still require abstention. The unchanged full-set rerun and any residuals are recorded on #6437; no Product routing or default changes.
+
+## Independent classification validation (#6439)
+
+The opt-in subscription evaluation now supports a separate blind-authored 64-case corpus and a fixed five-repeat study of both corpora. The governing Issue owns the measured verdict and any remaining limitations; a single perfect result on the original 68 cases is not generalization or stability proof. Product routing and defaults remain unchanged.

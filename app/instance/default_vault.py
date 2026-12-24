@@ -31,6 +31,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping
 
+from app.events.provenance import EventProvenance
 from app.events.types import INSTANCE_DEFAULT_VAULT_CHANGED
 from app.instance.filesystem_identity import (
     FilesystemIdentityError,
@@ -58,6 +59,12 @@ SELECTION_NO_VAULT = "no_vault"
 
 DEFAULT_VAULT_MUTATION_EVENT_VERSION = 1
 _DEFAULT_MUTATION_FINGERPRINT = "instance-default-vault-changed-v1"
+
+
+def _configured_event_provenance() -> EventProvenance | None:
+    from app.settings.runtime import get_settings_bundle
+
+    return EventProvenance.from_bundle_getter(get_settings_bundle)
 
 
 class VaultSelectionError(RegistryError):
@@ -240,6 +247,7 @@ def _emit_default_mutation_event(receipt: DefaultVaultReceipt) -> str:
         event_type=INSTANCE_DEFAULT_VAULT_CHANGED,
         payload=payload,
         source="instance.default_vault",
+        event_provenance=_configured_event_provenance(),
     )
     # Durability classification (#4214 D5): `required_db=False` is deliberate.
     # The durable registry revision written just above is the authority — the
@@ -254,6 +262,7 @@ def _emit_default_mutation_event(receipt: DefaultVaultReceipt) -> str:
         idempotency_key=idempotency_key,
         vault_binding_id=OUTBOX_GLOBAL_BINDING_ID,
         required_db=False,
+        producer="shared.instance.default_vault",
     )
 
 
@@ -358,13 +367,23 @@ class InstanceDefaultVaultService:
                 registry_revision=before.revision,
                 previous_vault_binding_id=before.default_vault_binding_id,
                 changed=False,
-            )
-        updated = self._store.set_instance_default(
-            vault_binding_id,
-            provenance=provenance,
-            expected_revision=before.revision,
-            _capability=self._capability,
         )
+        if before.settings_rebind is not None:
+            from app.instance.settings_rebind import SettingsRebindActivation
+
+            SettingsRebindActivation.from_environment(self._store).activate_default(
+                binding_id=vault_binding_id,
+                provenance=None if vault_binding_id is None else provenance,
+                capability=self._capability,
+            )
+            updated = self._store.load()
+        else:
+            updated = self._store.set_instance_default(
+                vault_binding_id,
+                provenance=provenance,
+                expected_revision=before.revision,
+                _capability=self._capability,
+            )
         if updated.last_active_vault_ref != before.last_active_vault_ref:
             raise RegistryError("default mutation must not change last-active history")
         receipt = DefaultVaultReceipt(

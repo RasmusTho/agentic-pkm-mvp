@@ -12,8 +12,9 @@ import tempfile
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
+from functools import lru_cache
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Iterable, Iterator, Mapping, Protocol, cast
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Iterator, Mapping, Protocol, cast
 from uuid import uuid4
 
 import yaml
@@ -31,12 +32,66 @@ from app.instance.filesystem_identity import (
     same_filesystem_root,
 )
 from app.receipts.settings_write import emit_settings_write_receipts_for_changes
+from app.instance.background_intent import (
+    BACKGROUND_INTENT_KEY,
+    BACKGROUND_SUPERVISOR_KEY,
+    INTENT_MODE_COMPATIBILITY,
+    INTENT_MODE_EXPLICIT,
+    MVR06B_MAX_BACKGROUND_BINDINGS,
+    PROVENANCE_COMPATIBILITY_DEFAULT,
+    PROVENANCE_COMPATIBILITY_HANDOFF,
+    BackgroundBindingIntent,
+    BackgroundSupervisorRecord,
+)
+from app.instance.settings_rebind import (
+    MINIMUM_SETTINGS_REBIND_RUNTIME,
+    MINIMUM_SETTINGS_REBIND_RUNTIME_KEY,
+    SettingsRebindRecord,
+    provisional_binding_id,
+)
 
 if TYPE_CHECKING:
     from app.instance.runtime import InstanceRegistryRuntime
 
 
 CURRENT_REGISTRY_SCHEMA = "agentic-pkm.instance-vault-registry.v1"
+FOREGROUND_REGISTRY_SCHEMA = "agentic-pkm.instance-vault-registry.v2"
+# MVR-06A: the background-intent/role floor qualifies the registry schema in the same
+# atomic generation that advances ``minimumRuntimeSchema``. Every pre-MVR-06 image accepts
+# only v1/v2 and therefore refuses this registry at its existing schema gate, before any
+# registry, principal, or vault access -- the same lever MVR-05C used for v2.
+BACKGROUND_INTENT_REGISTRY_SCHEMA = "agentic-pkm.instance-vault-registry.v3"
+# MVR-06D: the many-binding queue-dispatch floor qualifies the registry schema again, so
+# every MVR-06A..06C image (which accepts only v1..v3) refuses the registry at the same
+# schema gate before it can interpret claim fencing or reconciliation state.
+MANY_BINDING_REGISTRY_SCHEMA = "agentic-pkm.instance-vault-registry.v4"
+SUPPORTED_REGISTRY_SCHEMAS = frozenset(
+    {
+        CURRENT_REGISTRY_SCHEMA,
+        FOREGROUND_REGISTRY_SCHEMA,
+        BACKGROUND_INTENT_REGISTRY_SCHEMA,
+        MANY_BINDING_REGISTRY_SCHEMA,
+    }
+)
+#: Registry schemas that carry the MVR-06 background-intent family of floors.
+MVR06_FAMILY_REGISTRY_SCHEMAS = frozenset(
+    {BACKGROUND_INTENT_REGISTRY_SCHEMA, MANY_BINDING_REGISTRY_SCHEMA}
+)
+MINIMUM_RUNTIME_SCHEMA_KEY = "minimumRuntimeSchema"
+MVR05_MINIMUM_RUNTIME_SCHEMA = "mvr-05"
+MVR06_MINIMUM_RUNTIME_SCHEMA = "mvr-06"
+#: MVR-06D: many-binding enrollment/start and the recoverable claim dispatch contract.
+MVR06D_MINIMUM_RUNTIME_SCHEMA = "mvr-06d"
+#: Every floor that already understands background role, delegation, and intent schemas.
+MVR06_FAMILY_RUNTIME_SCHEMAS = frozenset(
+    {MVR06_MINIMUM_RUNTIME_SCHEMA, MVR06D_MINIMUM_RUNTIME_SCHEMA}
+)
+MVR06D_FLOOR_RECEIPT_KEY = "mvr06dFloorCutover"
+MVR06D_FLOOR_RECEIPT_SCHEMA = "agentic-pkm.mvr06d-runtime-floor.v1"
+#: Floor receipt recorded with the MVR-06 floor so its own compensation can restore the
+#: exact pre-floor schema, and nothing else can claim it.
+MVR06_FLOOR_RECEIPT_KEY = "mvr06FloorCutover"
+MVR06_FLOOR_RECEIPT_SCHEMA = "agentic-pkm.mvr06-runtime-floor.v1"
 APP_LOCAL_SCHEMA = "design-handoff.app-local.v1"
 REGISTRY_AUTHORITY_DORMANT = "dormant"
 REGISTRY_AUTHORITY_ACTIVE = "active"
@@ -212,6 +267,10 @@ class RegistrySecurityError(RegistryError):
     """Registry path permissions, ownership, or type violate the private-state contract."""
 
 
+class RegistryQualificationError(RegistryError):
+    """A fixed observation-only qualification cannot heal its predecessor."""
+
+
 class RegistryDefaultConflict(RegistryError):
     """A mutation would leave the explicit instance default dangling or inferred."""
 
@@ -345,6 +404,126 @@ class TransferLineage:
     ownership_transfer_id: str
 
 
+def _validate_mvr06_floor_receipt(receipt: object) -> None:
+    if (
+        not isinstance(receipt, dict)
+        or set(receipt) != {"schema", "previousRegistrySchema", "previousMinimumRuntimeSchema"}
+        or receipt.get("schema") != MVR06_FLOOR_RECEIPT_SCHEMA
+        or receipt.get("previousRegistrySchema")
+        not in {CURRENT_REGISTRY_SCHEMA, FOREGROUND_REGISTRY_SCHEMA}
+        or receipt.get("previousMinimumRuntimeSchema") != MVR05_MINIMUM_RUNTIME_SCHEMA
+    ):
+        raise RegistryError("MVR-06 runtime floor receipt is invalid")
+
+
+def _validate_mvr06d_floor_receipt(receipt: object) -> None:
+    if (
+        not isinstance(receipt, dict)
+        or set(receipt)
+        != {
+            "schema",
+            "previousRegistrySchema",
+            "previousMinimumRuntimeSchema",
+            "classification",
+        }
+        or receipt.get("schema") != MVR06D_FLOOR_RECEIPT_SCHEMA
+        or receipt.get("previousRegistrySchema") != BACKGROUND_INTENT_REGISTRY_SCHEMA
+        or receipt.get("previousMinimumRuntimeSchema") != MVR06_MINIMUM_RUNTIME_SCHEMA
+        or not isinstance(receipt.get("classification"), dict)
+    ):
+        raise RegistryError("MVR-06D runtime floor receipt is invalid")
+
+
+def many_binding_dispatch_enabled(snapshot: "RegistrySnapshot") -> bool:
+    """MVR-06D: whether many-binding enrollment/start and claim dispatch are active."""
+
+    floors = snapshot.extensions.get("runtimeFloors") or {}
+    return (
+        isinstance(floors, dict)
+        and floors.get(MINIMUM_RUNTIME_SCHEMA_KEY) == MVR06D_MINIMUM_RUNTIME_SCHEMA
+    )
+
+
+def _validate_background_supervisor_state(
+    intent: BackgroundBindingIntent, extensions: Mapping[str, Any]
+) -> None:
+    """MVR-06B: the handoff and the supervisor receipt are one durable fact."""
+
+    raw = extensions.get(BACKGROUND_SUPERVISOR_KEY)
+    floors = extensions.get("runtimeFloors") or {}
+    many = isinstance(floors, dict) and (
+        floors.get(MINIMUM_RUNTIME_SCHEMA_KEY) == MVR06D_MINIMUM_RUNTIME_SCHEMA
+    )
+    if intent.handoff_complete:
+        if raw is None:
+            raise RegistryError(
+                "a completed compatibility handoff requires its supervisor receipt"
+            )
+        BackgroundSupervisorRecord.from_payload(raw)
+        if not many and len(intent.background_vault_binding_ids) > MVR06B_MAX_BACKGROUND_BINDINGS:
+            raise RegistryError(
+                "MVR-06B background intent admits at most one binding; many-binding "
+                "intent is sealed until MVR-06D"
+            )
+    elif raw is not None:
+        raise RegistryError("a pending compatibility handoff cannot carry a supervisor receipt")
+
+
+def _next_handoff_intent(
+    current: "RegistrySnapshot",
+    candidate_id: str | None,
+    *,
+    default_change: tuple[str | None, str | None] | None,
+    background_intent: BackgroundBindingIntent | None,
+) -> BackgroundBindingIntent | None:
+    """The intent revision a post-handoff two-phase commit carries, if any.
+
+    Before the MVR-06B handoff the bridge owns the binding and no intent moves. After
+    it, a compatibility-mode picker/default commit derives the next compatibility
+    revision in the same generation, a governed background transition supplies its own
+    revision, and an explicit-mode intent can never be moved by picker or default.
+    """
+
+    raw = current.extensions.get(BACKGROUND_INTENT_KEY)
+    stored = None if raw is None else BackgroundBindingIntent.from_payload(raw)
+    if stored is None or not stored.handoff_complete:
+        if background_intent is not None:
+            raise CapabilityNotReadyError(
+                "background intent mutation is sealed until the MVR-06B handoff"
+            )
+        return None
+    if background_intent is not None:
+        if background_intent.revision != stored.revision + 1:
+            raise RegistryRevisionConflict("background intent revision raced the commit")
+        effective = background_intent.effective_binding_ids()
+        running = (candidate_id,) if candidate_id is not None else ()
+        if background_intent.mode == INTENT_MODE_EXPLICIT:
+            # An explicit member whose registration is gone stays as loudly failed intent;
+            # it is never what the shared journal resumes.
+            running_members = tuple(
+                item for item in effective if item in current.registrations
+            )
+            if running_members != running:
+                raise RegistryError("background intent and the phase journal disagree")
+        elif effective != running:
+            raise RegistryError("background intent and the phase journal disagree")
+        return background_intent
+    if stored.mode == INTENT_MODE_EXPLICIT:
+        raise RegistryError(
+            "picker and default changes cannot move explicit background intent"
+        )
+    return replace(
+        stored,
+        revision=stored.revision + 1,
+        compatibility_binding_id=candidate_id,
+        provenance=(
+            PROVENANCE_COMPATIBILITY_DEFAULT
+            if default_change is not None
+            else PROVENANCE_COMPATIBILITY_HANDOFF
+        ),
+    )
+
+
 @dataclass(frozen=True)
 class RegistrySnapshot:
     schema: str
@@ -388,6 +567,285 @@ class VaultRegistryStore:
                 return self._restore_or_initialize_missing_locked()
             return self._read_current_locked(recover=True)
 
+    def read_existing(self) -> RegistrySnapshot:
+        """Read existing qualified state without initialization or repair."""
+        _assert_private(self.path.parent, directory=True)
+        _assert_private(self.path, directory=False)
+        _assert_private(self.lock_path, directory=False)
+        descriptor = os.open(self.lock_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            _assert_private_stat(os.fstat(descriptor), self.lock_path, directory=False)
+            fcntl.flock(descriptor, fcntl.LOCK_SH)
+            try:
+                if os.path.lexists(self.transaction_path):
+                    raise RegistryError("registry transaction requires normal recovery")
+                return self._read_current_locked(recover=False)
+            finally:
+                fcntl.flock(descriptor, fcntl.LOCK_UN)
+        finally:
+            os.close(descriptor)
+
+    def read_qualification_state(self) -> tuple[RegistrySnapshot, str]:
+        """Read complete canonical authority facts, without initialization or repair.
+
+        MVR-05A6 explicitly keeps bindingEffectLeases mechanical: ordinary
+        principal/ownership-fenced reads advance it without rotating registry
+        authority. Exclude exactly that validated native slot from the frozen
+        fingerprint. Preserve every other field/extension and reject any
+        noncanonical document bytes. Real effect leases still govern I/O;
+        this fingerprint grants no permission and never repairs lease state.
+        """
+        _assert_private(self.path.parent, directory=True)
+        _assert_private(self.path, directory=False)
+        _assert_private(self.lock_path, directory=False)
+        descriptor = os.open(self.lock_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            _assert_private_stat(os.fstat(descriptor), self.lock_path, directory=False)
+            fcntl.flock(descriptor, fcntl.LOCK_SH)
+            try:
+                if os.path.lexists(self.transaction_path):
+                    raise RegistryError("registry transaction requires normal recovery")
+                snapshot = self._read_current_locked(recover=False)
+                if self.path.read_bytes() != self._snapshot_payload(snapshot):
+                    raise RegistryError("qualification requires canonical registry bytes")
+                extensions = copy.deepcopy(snapshot.extensions)
+                extensions.pop("bindingEffectLeases", None)
+                authority = replace(snapshot, extensions=extensions)
+                return snapshot, hashlib.sha256(self._snapshot_payload(authority)).hexdigest()
+            finally:
+                fcntl.flock(descriptor, fcntl.LOCK_UN)
+        finally:
+            os.close(descriptor)
+
+    def install_settings_rebind_dormant(
+        self,
+        *,
+        binding_id: str | None = None,
+        _capability: _StorageMutationCapability | None = None,
+    ) -> RegistrySnapshot:
+        """Install the complete dormant record and its runtime floor atomically."""
+
+        _require_storage_mutation_capability(_capability)
+        requested_binding = _optional_str(binding_id)
+        with self._locked():
+            self._assert_no_scalar_rollback_session_locked()
+            current = (
+                self._read_current_locked(recover=True)
+                if self.path.exists()
+                else self._restore_or_initialize_missing_locked()
+            )
+            floors = current.extensions.get("runtimeFloors") or {}
+            if not isinstance(floors, dict):
+                raise RegistryError("runtime floors are invalid")
+            existing_floor = _optional_str(
+                floors.get(MINIMUM_SETTINGS_REBIND_RUNTIME_KEY)
+            )
+            if existing_floor is not None:
+                if existing_floor != MINIMUM_SETTINGS_REBIND_RUNTIME:
+                    raise RegistryError("settings rebind runtime floor is incompatible")
+                installed = SettingsRebindRecord.from_payload(current.settings_rebind)
+                if requested_binding is not None and requested_binding not in {
+                    installed.prior_binding_id,
+                    installed.candidate_binding_id,
+                }:
+                    raise RegistryError(
+                        "installed settings rebind record does not match the requested binding"
+                    )
+                return current
+
+            provisional_binding: str | None = None
+            if current.settings_rebind is not None:
+                provisional_binding = provisional_binding_id(current.settings_rebind)
+            if (
+                requested_binding is not None
+                and provisional_binding is not None
+                and requested_binding != provisional_binding
+            ):
+                raise RegistryError("settings rebind provisional binding cannot be replaced")
+            selected_binding = (
+                provisional_binding
+                or requested_binding
+                or current.default_vault_binding_id
+            )
+            self._validate_settings_rebind_binding(current, selected_binding)
+            record = SettingsRebindRecord.dormant(
+                binding_id=selected_binding
+            ).as_payload()
+            extensions = copy.deepcopy(current.extensions)
+            next_floors = copy.deepcopy(floors)
+            next_floors[MINIMUM_SETTINGS_REBIND_RUNTIME_KEY] = (
+                MINIMUM_SETTINGS_REBIND_RUNTIME
+            )
+            extensions["runtimeFloors"] = next_floors
+            next_revision = current.revision + 1
+            if current.authority == REGISTRY_AUTHORITY_ACTIVE:
+                scalar_floor = extensions.get("scalarRollback")
+                if not isinstance(scalar_floor, dict):
+                    raise RegistryError("active registry scalar rollback floor is invalid")
+                extensions["scalarRollback"] = {
+                    **scalar_floor,
+                    "forkRegistryRevision": next_revision,
+                }
+            updated = replace(
+                current,
+                revision=next_revision,
+                settings_rebind=record,
+                extensions=extensions,
+            )
+            self._write_locked(updated)
+            return updated
+
+    def set_settings_rebind_state(
+        self,
+        payload: Mapping[str, object],
+        *,
+        expected_revision: int | None = None,
+        _capability: _StorageMutationCapability | None = None,
+    ) -> RegistrySnapshot:
+        """Commit one checksum-valid monotonic rebind state generation."""
+
+        _require_storage_mutation_capability(_capability)
+        requested = SettingsRebindRecord.from_payload(dict(payload))
+        with self._locked():
+            self._assert_no_scalar_rollback_session_locked()
+            current = self._read_current_locked(recover=True)
+            self._assert_revision(current, expected_revision)
+            floors = current.extensions.get("runtimeFloors") or {}
+            if (
+                not isinstance(floors, dict)
+                or floors.get(MINIMUM_SETTINGS_REBIND_RUNTIME_KEY)
+                != MINIMUM_SETTINGS_REBIND_RUNTIME
+            ):
+                raise RegistryError("settings rebind runtime floor is not installed")
+            existing = SettingsRebindRecord.from_payload(current.settings_rebind)
+            if (
+                requested.desired_revision < existing.desired_revision
+                or requested.applied_revision < existing.applied_revision
+            ):
+                raise RegistryError("settings rebind revisions must be monotonic")
+            if (
+                requested.desired_revision == existing.desired_revision
+                and requested.applied_revision == existing.applied_revision
+                and requested != existing
+            ):
+                reload_only_advance = (
+                    requested.reload_revision == requested.desired_revision
+                    and requested.reload_revision != existing.reload_revision
+                    and replace(requested, reload_revision=existing.reload_revision) == existing
+                )
+                completed_watcher_retirement = (
+                    existing.phase == "committed"
+                    and existing.reload_revision == existing.desired_revision
+                    and requested.phase == "no_lifecycle"
+                    and requested.lifecycle_posture == "no_lifecycle"
+                    and requested.reload_revision == existing.reload_revision
+                    and replace(
+                        requested,
+                        phase="committed",
+                        lifecycle_posture="watcher",
+                    )
+                    == existing
+                )
+                cancelled_precommit = (
+                    existing.phase == "prepared"
+                    and requested.phase == "cancelled"
+                    and requested.lifecycle_posture == "watcher"
+                    and requested.applied_revision == existing.desired_revision
+                    and requested.reload_revision == existing.desired_revision
+                    and requested.scalar_drain_revision == existing.scalar_drain_revision
+                    and requested.prior_binding_id == existing.prior_binding_id
+                )
+                if not reload_only_advance and not completed_watcher_retirement and not cancelled_precommit:
+                    raise RegistryError(
+                        "settings rebind state cannot change without a revision advance"
+                    )
+            if requested == existing:
+                return current
+            self._validate_settings_rebind_binding(current, requested.prior_binding_id)
+            self._validate_settings_rebind_binding(
+                current, requested.candidate_binding_id
+            )
+            next_revision = current.revision + 1
+            extensions = copy.deepcopy(current.extensions)
+            if current.authority == REGISTRY_AUTHORITY_ACTIVE:
+                scalar_floor = extensions.get("scalarRollback")
+                if not isinstance(scalar_floor, dict):
+                    raise RegistryError("active registry scalar rollback floor is invalid")
+                extensions["scalarRollback"] = {
+                    **scalar_floor,
+                    "forkRegistryRevision": next_revision,
+                }
+            updated = replace(
+                current,
+                revision=next_revision,
+                settings_rebind=requested.as_payload(),
+                extensions=extensions,
+            )
+            self._write_locked(updated)
+            return updated
+
+    def complete_settings_rebind_reload(
+        self,
+        *,
+        desired_revision: int,
+        reload_callback: Callable[[], object],
+        _capability: _StorageMutationCapability | None = None,
+    ) -> RegistrySnapshot:
+        """Run one reload under the registry lock and durably record completion."""
+
+        _require_storage_mutation_capability(_capability)
+        with self._locked():
+            self._assert_no_scalar_rollback_session_locked()
+            current = self._read_current_locked(recover=True)
+            if current.settings_rebind is None:
+                raise RegistryError("settings rebind record is not installed")
+            rebind = SettingsRebindRecord.from_payload(current.settings_rebind)
+            if rebind.desired_revision != desired_revision:
+                raise RegistryError("settings rebind reload revision does not match durable authority")
+            if rebind.phase not in {"committed", "no_lifecycle"}:
+                raise RegistryError("settings rebind reload requires a committed revision")
+            if rebind.reload_revision == desired_revision:
+                return current
+            if rebind.reload_revision not in {None, 0}:
+                raise RegistryError("settings rebind reload revision cannot advance from an unexpected value")
+
+            # The lock prevents concurrent same-target callers from repeating
+            # the side effect.  If the process dies in the callback, the marker
+            # remains pending and a later caller retries from durable truth.
+            reload_callback()
+            completed = replace(rebind, reload_revision=desired_revision)
+            next_revision = current.revision + 1
+            extensions = copy.deepcopy(current.extensions)
+            if current.authority == REGISTRY_AUTHORITY_ACTIVE:
+                scalar_floor = extensions.get("scalarRollback")
+                if not isinstance(scalar_floor, dict):
+                    raise RegistryError("active registry scalar rollback floor is invalid")
+                extensions["scalarRollback"] = {
+                    **scalar_floor,
+                    "forkRegistryRevision": next_revision,
+                }
+            updated = replace(
+                current,
+                revision=next_revision,
+                settings_rebind=completed.as_payload(),
+                extensions=extensions,
+            )
+            self._write_locked(updated)
+            return updated
+
+    @staticmethod
+    def _validate_settings_rebind_binding(
+        snapshot: RegistrySnapshot,
+        binding_id: str | None,
+    ) -> None:
+        if binding_id is None:
+            return
+        if (
+            binding_id not in snapshot.registrations
+            and binding_id not in snapshot.removal_tombstones
+        ):
+            raise RegistryError("settings rebind record names an unknown binding")
+
     def require_no_scalar_rollback_session(self) -> None:
         """Fail current-runtime startup while an authenticated old image is live."""
 
@@ -420,7 +878,9 @@ class VaultRegistryStore:
                 payloads[name] = source.read_bytes()
             return payloads
 
-    def load_or_migrate(self) -> RegistrySnapshot:
+    def load_or_migrate(
+        self, *, binding_by_ref: Mapping[str, str] | None = None
+    ) -> RegistrySnapshot:
         legacy_upgrade = self._is_owned_legacy_source()
         with self._locked(allow_legacy_directory_upgrade=legacy_upgrade):
             if not self.path.exists():
@@ -430,7 +890,7 @@ class VaultRegistryStore:
             except (OSError, RegistryParseError):
                 return self._read_current_locked(recover=True)
             schema = _optional_str(document.frontmatter.get("schema"))
-            if schema == CURRENT_REGISTRY_SCHEMA:
+            if schema in SUPPORTED_REGISTRY_SCHEMAS:
                 # Already migrated: nothing to do, and deliberately no write. The
                 # spec materializes a legacy last-active "during the one-time
                 # schema migration only", so the promotion lives in
@@ -443,7 +903,10 @@ class VaultRegistryStore:
                 return self._snapshot_from_frontmatter(document.frontmatter)
             if schema != APP_LOCAL_SCHEMA:
                 raise RegistryMigrationError(f"unsupported registry migration schema: {schema or '<missing>'}")
-            migrated = self._migrate_legacy_frontmatter(document.frontmatter)
+            migrated = self._migrate_legacy_frontmatter(
+                document.frontmatter,
+                existing_binding_by_ref=binding_by_ref,
+            )
             self._write_locked(migrated)
             return migrated
 
@@ -647,6 +1110,137 @@ class VaultRegistryStore:
             self._write_locked(updated)
             return updated
 
+    def commit_settings_rebind_selection(
+        self,
+        *,
+        desired_revision: int,
+        selection: KnownVaultRef | None,
+        default_change: tuple[str | None, str | None] | None = None,
+        background_intent: BackgroundBindingIntent | None = None,
+        _capability: _StorageMutationCapability | None = None,
+    ) -> RegistrySnapshot:
+        """Commit rebind state and last-active selection in one registry generation.
+
+        This is the SETTINGS-05C foreground commit seam.  The watcher has
+        already acknowledged the prepared revision (or the caller has
+        durably recorded ``no_lifecycle``); neither the compatibility binding
+        nor the picker history may be advanced independently afterward.
+        """
+
+        _require_storage_mutation_capability(_capability)
+        from app.instance.settings_rebind import SettingsRebindRecord
+
+        with self._locked():
+            self._assert_no_scalar_rollback_session_locked()
+            current = self._read_current_locked(recover=True)
+            if current.settings_rebind is None:
+                raise RegistryError("settings rebind record is not installed")
+            rebind = SettingsRebindRecord.from_payload(current.settings_rebind)
+            if rebind.phase not in {"prepared", "no_lifecycle"} or rebind.desired_revision != desired_revision:
+                raise RegistryError(
+                    "settings rebind selection commit requires the matching prepared/no_lifecycle revision"
+                )
+            candidate_id = rebind.candidate_binding_id
+            next_intent = _next_handoff_intent(
+                current,
+                candidate_id,
+                default_change=default_change,
+                background_intent=background_intent,
+            )
+            registrations = copy.deepcopy(current.registrations)
+            if candidate_id is None:
+                if selection is not None:
+                    raise RegistryError("no-target settings rebind cannot carry a selection")
+                registration = None
+            elif selection is None and background_intent is not None:
+                # MVR-06B background-only transition (governed add/remove, removal,
+                # transfer repair): the lifecycle rebinds, picker history does not move.
+                registration = current.registrations.get(candidate_id)
+                if registration is None:
+                    raise RegistryError("settings rebind candidate binding is not registered")
+            else:
+                registration = current.registrations.get(candidate_id)
+                if registration is None:
+                    raise RegistryError("settings rebind candidate binding is not registered")
+                if selection is None:
+                    raise RegistryError("selected settings rebind candidate is missing")
+                try:
+                    selection_path = Path(selection.path).expanduser().resolve(strict=True)
+                    registration_path = Path(registration.path).expanduser().resolve(strict=True)
+                except OSError as exc:
+                    raise RegistryError("settings rebind candidate path is unavailable") from exc
+                if (
+                    selection.ref != registration.ref
+                    or selection_path != registration_path
+                    or (
+                        registration.vault_id is not None
+                        and selection.vault_id not in (None, registration.vault_id)
+                    )
+                    or (
+                        registration.local_instance_id is not None
+                        and selection.local_instance_id
+                        not in (None, registration.local_instance_id)
+                    )
+                ):
+                    raise RegistryError("settings rebind selection identity does not match candidate")
+            if selection is not None and registration is not None and candidate_id is not None:
+                registrations[candidate_id] = VaultRegistration(
+                    vault_binding_id=registration.vault_binding_id,
+                    ref=registration.ref,
+                    path=registration.path,
+                    vault_id=registration.vault_id,
+                    local_instance_id=registration.local_instance_id,
+                    vault_name=selection.vault_name,
+                    last_opened_at=selection.last_opened_at,
+                    extensions=copy.deepcopy(registration.extensions),
+                )
+            committed = replace(
+                rebind,
+                applied_revision=rebind.desired_revision,
+                phase="no_lifecycle" if rebind.phase == "no_lifecycle" else "committed",
+                lifecycle_posture=(
+                    "no_lifecycle" if rebind.phase == "no_lifecycle" else "watcher"
+                ),
+            )
+            next_revision = current.revision + 1
+            extensions = copy.deepcopy(current.extensions)
+            if next_intent is not None:
+                extensions[BACKGROUND_INTENT_KEY] = next_intent.as_payload()
+            if current.authority == REGISTRY_AUTHORITY_ACTIVE:
+                scalar_floor = extensions.get("scalarRollback")
+                if not isinstance(scalar_floor, dict):
+                    raise RegistryError("active registry scalar rollback floor is invalid")
+                extensions["scalarRollback"] = {
+                    **scalar_floor,
+                    "forkRegistryRevision": next_revision,
+                }
+            updated = replace(
+                current,
+                revision=next_revision,
+                last_active_vault_ref=(
+                    current.last_active_vault_ref
+                    if default_change is not None
+                    or registration is None
+                    or selection is None
+                    else registration.ref
+                ),
+                registrations=registrations,
+                settings_rebind=committed.as_payload(),
+                extensions=extensions,
+                default_vault_binding_id=(
+                    default_change[0]
+                    if default_change is not None
+                    else current.default_vault_binding_id
+                ),
+                default_vault_provenance=(
+                    default_change[1]
+                    if default_change is not None
+                    else current.default_vault_provenance
+                ),
+            )
+            self._write_locked(updated)
+            return updated
+
     def remove_registration(
         self,
         vault_binding_id: str,
@@ -654,6 +1248,7 @@ class VaultRegistryStore:
         expected_revision: int | None = None,
         clear_default: bool = False,
         replacement_default_binding_id: str | None = None,
+        transfer_lineage: TransferLineage | None = None,
         _capability: _StorageMutationCapability | None = None,
     ) -> RegistrySnapshot:
         """Remove one registration; production removal remains sealed.
@@ -682,6 +1277,7 @@ class VaultRegistryStore:
                 current.authority == REGISTRY_AUTHORITY_ACTIVE
                 and isinstance(floor, dict)
                 and _optional_str(floor.get("targetVaultBindingId")) == vault_binding_id
+                and transfer_lineage is None
             ):
                 # Reference safety is not only about the MVR-02 default: removing
                 # the MVR-01C scalar rollback target would write a registry whose
@@ -694,6 +1290,30 @@ class VaultRegistryStore:
             registrations = dict(current.registrations)
             del registrations[vault_binding_id]
             updated = self._with_registrations(current, registrations)
+            if transfer_lineage is not None:
+                if (
+                    transfer_lineage.source_binding_id != vault_binding_id
+                    or not (current.extensions.get("runtimeFloors") or {}).get("minimumForegroundOwnership")
+                ):
+                    raise RegistryError("transfer retirement requires the foreground ownership floor")
+                source = current.registrations[vault_binding_id]
+                tombstones = dict(updated.removal_tombstones)
+                tombstones[vault_binding_id] = RemovalTombstone(
+                    source.vault_binding_id, source.ref, source.path, source.vault_id,
+                    source.local_instance_id, int(source.extensions.get("contentEpoch", 1)),
+                )
+                updated = replace(updated, removal_tombstones=tombstones,
+                                  transfer_lineage=(*current.transfer_lineage, transfer_lineage))
+                states = updated.extensions.get("bindingEffectLeases")
+                if isinstance(states, dict):
+                    states.pop(vault_binding_id, None)
+                if isinstance(floor, dict) and floor.get("targetVaultBindingId") == vault_binding_id:
+                    updated.extensions["scalarRollback"] = {
+                        **updated.extensions["scalarRollback"],
+                        "targetVaultBindingId": None,
+                        "retiredTargetBindingId": vault_binding_id,
+                        "retiredByTransfer": transfer_lineage.ownership_transfer_id,
+                    }
             # MVR-04 transactional membership repair. `_with_registrations` already
             # deep-copied `extensions`, so this mutates the *pending* generation only, and
             # the single `_write_locked` below commits the deregistration and the
@@ -954,11 +1574,47 @@ class VaultRegistryStore:
         current = self.load()
         self._assert_revision(current, expected_revision)
         extensions = copy.deepcopy(current.extensions)
+        next_runtime_floors = copy.deepcopy(dict(runtime_floors))
+        current_runtime_floors = current.extensions.get("runtimeFloors") or {}
+        if not isinstance(current_runtime_floors, dict):
+            raise RegistryError("runtime floors are invalid")
+        current_rebind_floor = current_runtime_floors.get(
+            MINIMUM_SETTINGS_REBIND_RUNTIME_KEY
+        )
+        incoming_rebind_floor = next_runtime_floors.get(
+            MINIMUM_SETTINGS_REBIND_RUNTIME_KEY
+        )
+        if current_rebind_floor is not None:
+            if (
+                incoming_rebind_floor is not None
+                and incoming_rebind_floor != current_rebind_floor
+            ):
+                raise RegistryError(
+                    "settings rebind runtime floor cannot be changed by a legacy extension writer"
+                )
+            next_runtime_floors[MINIMUM_SETTINGS_REBIND_RUNTIME_KEY] = (
+                current_rebind_floor
+            )
+        if current_runtime_floors.get(MINIMUM_RUNTIME_SCHEMA_KEY) in (
+            MVR06_FAMILY_RUNTIME_SCHEMAS
+        ):
+            # The MVR-06 floor has a dedicated producer and compensation; a generic
+            # extension writer can neither lower it nor drop its receipt.
+            protected = [MINIMUM_RUNTIME_SCHEMA_KEY, MVR06_FLOOR_RECEIPT_KEY]
+            if MVR06D_FLOOR_RECEIPT_KEY in current_runtime_floors:
+                protected.append(MVR06D_FLOOR_RECEIPT_KEY)
+            for key in protected:
+                incoming = next_runtime_floors.get(key)
+                if incoming is not None and incoming != current_runtime_floors.get(key):
+                    raise RegistryError(
+                        "MVR-06 runtime floor cannot be changed by a legacy extension writer"
+                    )
+                next_runtime_floors[key] = copy.deepcopy(current_runtime_floors[key])
         extensions.update(
             {
                 "principalState": copy.deepcopy(dict(principal_state)),
                 "backgroundState": copy.deepcopy(dict(background_state)),
-                "runtimeFloors": copy.deepcopy(dict(runtime_floors)),
+                "runtimeFloors": next_runtime_floors,
             }
         )
         return self.commit_state(
@@ -967,6 +1623,517 @@ class VaultRegistryStore:
             expected_revision=current.revision,
             _capability=_capability,
         )
+
+    def advance_foreground_ownership_floor(
+        self, *, _capability: _StorageMutationCapability | None = None,
+    ) -> RegistrySnapshot:
+        """Atomically qualify schema + ownership floor while source producers are stopped.
+
+        Previous images reject v2 at their existing schema gate before vault I/O.
+        Initial/bootstrap producers continue to emit the v1 compatibility image.
+        """
+        _require_storage_mutation_capability(_capability)
+        with self._locked():
+            self._assert_no_scalar_rollback_session_locked()
+            current = self._read_current_locked(recover=True)
+            if current.schema == FOREGROUND_REGISTRY_SCHEMA:
+                return current
+            mvr06 = current.schema in MVR06_FAMILY_REGISTRY_SCHEMAS
+            if mvr06 and (current.extensions.get("runtimeFloors") or {}).get(
+                "minimumForegroundOwnership"
+            ) == "mvr05c.v1":
+                return current
+            extensions = copy.deepcopy(current.extensions)
+            extensions["runtimeFloors"] = {**extensions.get("runtimeFloors", {}),
+                "minimumForegroundOwnership": "mvr05c.v1"}
+            revision = current.revision + 1
+            if current.authority == REGISTRY_AUTHORITY_ACTIVE:
+                extensions["scalarRollback"] = {**extensions["scalarRollback"], "forkRegistryRevision": revision}
+            # v3/v4 already reject every pre-MVR-06 reader; keep it rather than lowering it.
+            next_schema = current.schema if mvr06 else FOREGROUND_REGISTRY_SCHEMA
+            updated = replace(current, schema=next_schema, revision=revision, extensions=extensions)
+            self._write_locked(updated)
+            return updated
+
+    def advance_mvr06_runtime_floor(
+        self, *, _capability: _StorageMutationCapability | None = None,
+    ) -> RegistrySnapshot:
+        """MVR-06A: atomically qualify schema v3 and ``minimumRuntimeSchema=mvr-06``.
+
+        Runs under the MVR-05 channel fence: the MVR-05 floor and its stopped-writer
+        fence receipt must already be durable. This generation writes no background
+        role, delegation, intent, or compatibility field; every such producer is gated on
+        this floor already being committed. Idempotent.
+        """
+
+        _require_storage_mutation_capability(_capability)
+        with self._locked():
+            self._assert_no_scalar_rollback_session_locked()
+            current = self._read_current_locked(recover=True)
+            floors = current.extensions.get("runtimeFloors") or {}
+            if not isinstance(floors, dict):
+                raise RegistryError("runtime floors are invalid")
+            minimum = floors.get(MINIMUM_RUNTIME_SCHEMA_KEY)
+            if minimum in MVR06_FAMILY_RUNTIME_SCHEMAS:
+                return current
+            if minimum != MVR05_MINIMUM_RUNTIME_SCHEMA or not isinstance(
+                floors.get("mvr05CutoverFence"), dict
+            ):
+                raise CapabilityNotReadyError(
+                    "the MVR-06 floor requires the recorded MVR-05 channel fence"
+                )
+            next_floors = copy.deepcopy(floors)
+            next_floors[MINIMUM_RUNTIME_SCHEMA_KEY] = MVR06_MINIMUM_RUNTIME_SCHEMA
+            next_floors[MVR06_FLOOR_RECEIPT_KEY] = {
+                "schema": MVR06_FLOOR_RECEIPT_SCHEMA,
+                "previousRegistrySchema": current.schema,
+                "previousMinimumRuntimeSchema": MVR05_MINIMUM_RUNTIME_SCHEMA,
+            }
+            extensions = copy.deepcopy(current.extensions)
+            extensions["runtimeFloors"] = next_floors
+            revision = current.revision + 1
+            if current.authority == REGISTRY_AUTHORITY_ACTIVE:
+                extensions["scalarRollback"] = {
+                    **extensions["scalarRollback"],
+                    "forkRegistryRevision": revision,
+                }
+            updated = replace(
+                current,
+                schema=BACKGROUND_INTENT_REGISTRY_SCHEMA,
+                revision=revision,
+                extensions=extensions,
+            )
+            self._write_locked(updated)
+            return updated
+
+    def advance_mvr06d_runtime_floor(
+        self,
+        *,
+        classification: Mapping[str, object],
+        _capability: _StorageMutationCapability | None = None,
+    ) -> RegistrySnapshot:
+        """MVR-06D: atomically qualify schema v4 and ``minimumRuntimeSchema=mvr-06d``.
+
+        This one generation is the activation of many-binding enrollment/start and its
+        recoverable claim dispatch contract. It runs inside the proved stopped window,
+        after the completed MVR-06B handoff and after the caller validated MVR-05's
+        classification receipt (``classification`` is that bounded, redacted result).
+        No queue-state field is written before it commits, and no compensation exists:
+        recovery uses an MVR-06D-compatible roll-forward or rollback image. Idempotent.
+        """
+
+        _require_storage_mutation_capability(_capability)
+        with self._locked():
+            self._assert_no_scalar_rollback_session_locked()
+            current = self._read_current_locked(recover=True)
+            floors = current.extensions.get("runtimeFloors") or {}
+            if not isinstance(floors, dict):
+                raise RegistryError("runtime floors are invalid")
+            minimum = floors.get(MINIMUM_RUNTIME_SCHEMA_KEY)
+            if minimum == MVR06D_MINIMUM_RUNTIME_SCHEMA:
+                return current
+            if minimum != MVR06_MINIMUM_RUNTIME_SCHEMA:
+                raise CapabilityNotReadyError(
+                    "the MVR-06D floor requires the recorded MVR-06 runtime floor"
+                )
+            raw_intent = current.extensions.get(BACKGROUND_INTENT_KEY)
+            if raw_intent is None or not BackgroundBindingIntent.from_payload(
+                raw_intent
+            ).handoff_complete:
+                raise CapabilityNotReadyError(
+                    "the MVR-06D floor requires the completed MVR-06B supervisor handoff"
+                )
+            next_floors = copy.deepcopy(floors)
+            next_floors[MINIMUM_RUNTIME_SCHEMA_KEY] = MVR06D_MINIMUM_RUNTIME_SCHEMA
+            next_floors[MVR06D_FLOOR_RECEIPT_KEY] = {
+                "schema": MVR06D_FLOOR_RECEIPT_SCHEMA,
+                "previousRegistrySchema": current.schema,
+                "previousMinimumRuntimeSchema": MVR06_MINIMUM_RUNTIME_SCHEMA,
+                "classification": copy.deepcopy(dict(classification)),
+            }
+            extensions = copy.deepcopy(current.extensions)
+            extensions["runtimeFloors"] = next_floors
+            revision = current.revision + 1
+            if current.authority == REGISTRY_AUTHORITY_ACTIVE:
+                extensions["scalarRollback"] = {
+                    **extensions["scalarRollback"],
+                    "forkRegistryRevision": revision,
+                }
+            updated = replace(
+                current,
+                schema=MANY_BINDING_REGISTRY_SCHEMA,
+                revision=revision,
+                extensions=extensions,
+            )
+            self._write_locked(updated)
+            return updated
+
+    def compensate_mvr06_runtime_floor(
+        self,
+        *,
+        expected_revision: int,
+        _capability: _StorageMutationCapability | None = None,
+    ) -> RegistrySnapshot:
+        """Remove only an MVR-06 floor whose cutover committed no intent.
+
+        Pinned to the floor's own generation, so a write that landed after the floor
+        (including any intent) fails closed instead of being discarded.
+        """
+
+        _require_storage_mutation_capability(_capability)
+        with self._locked():
+            self._assert_no_scalar_rollback_session_locked()
+            current = self._read_current_locked(recover=True)
+            self._assert_revision(current, expected_revision)
+            floors = current.extensions.get("runtimeFloors") or {}
+            if not isinstance(floors, dict) or floors.get(
+                MINIMUM_RUNTIME_SCHEMA_KEY
+            ) != MVR06_MINIMUM_RUNTIME_SCHEMA:
+                raise RegistryError("no MVR-06 runtime floor is recorded")
+            if BACKGROUND_INTENT_KEY in current.extensions:
+                raise RegistryError(
+                    "an MVR-06 floor with committed background intent cannot be compensated"
+                )
+            receipt = floors[MVR06_FLOOR_RECEIPT_KEY]
+            next_floors = copy.deepcopy(floors)
+            next_floors[MINIMUM_RUNTIME_SCHEMA_KEY] = receipt["previousMinimumRuntimeSchema"]
+            next_floors.pop(MVR06_FLOOR_RECEIPT_KEY, None)
+            extensions = copy.deepcopy(current.extensions)
+            extensions["runtimeFloors"] = next_floors
+            revision = current.revision + 1
+            if current.authority == REGISTRY_AUTHORITY_ACTIVE:
+                extensions["scalarRollback"] = {
+                    **extensions["scalarRollback"],
+                    "forkRegistryRevision": revision,
+                }
+            updated = replace(
+                current,
+                schema=receipt["previousRegistrySchema"],
+                revision=revision,
+                extensions=extensions,
+            )
+            self._write_locked(updated)
+            return updated
+
+    def install_background_intent(
+        self,
+        intent: BackgroundBindingIntent,
+        *,
+        expected_revision: int | None = None,
+        _capability: _StorageMutationCapability | None = None,
+    ) -> RegistrySnapshot:
+        """Initialize the durable background intent exactly once, after the MVR-06 floor.
+
+        Before the MVR-06B supervisor handoff the only installable record is the staged
+        compatibility state, whose binding stays owned by the legacy picker bridge.
+        """
+
+        _require_storage_mutation_capability(_capability)
+        with self._locked():
+            self._assert_no_scalar_rollback_session_locked()
+            current = self._read_current_locked(recover=True)
+            self._assert_revision(current, expected_revision)
+            floors = current.extensions.get("runtimeFloors") or {}
+            if not isinstance(floors, dict) or floors.get(
+                MINIMUM_RUNTIME_SCHEMA_KEY
+            ) != MVR06_MINIMUM_RUNTIME_SCHEMA:
+                raise CapabilityNotReadyError(
+                    "the MVR-06 runtime floor must commit before the first intent field"
+                )
+            existing = current.extensions.get(BACKGROUND_INTENT_KEY)
+            if existing is not None:
+                if BackgroundBindingIntent.from_payload(existing) == intent:
+                    return current
+                raise RegistryError("background intent is initialized exactly once")
+            if intent != BackgroundBindingIntent.staged_compatibility():
+                raise CapabilityNotReadyError(
+                    "only the staged compatibility intent is installable before the "
+                    "MVR-06B supervisor handoff"
+                )
+            extensions = copy.deepcopy(current.extensions)
+            extensions[BACKGROUND_INTENT_KEY] = intent.as_payload()
+            revision = current.revision + 1
+            if current.authority == REGISTRY_AUTHORITY_ACTIVE:
+                extensions["scalarRollback"] = {
+                    **extensions["scalarRollback"],
+                    "forkRegistryRevision": revision,
+                }
+            updated = replace(current, revision=revision, extensions=extensions)
+            self._write_locked(updated)
+            return updated
+
+    def complete_background_handoff(
+        self,
+        *,
+        intent: BackgroundBindingIntent,
+        supervisor: BackgroundSupervisorRecord,
+        settings_rebind: Mapping[str, Any] | None,
+        expected_revision: int,
+        _capability: _StorageMutationCapability | None = None,
+    ) -> RegistrySnapshot:
+        """MVR-06B: retire the legacy picker bridge and seat the supervisor atomically.
+
+        One registry generation materializes the compatibility binding, records the
+        supervisor handoff receipt, and (only for an unbound dormant journal) aligns the
+        shared ``settings_rebind.v1`` phase journal with the materialized binding. A crash
+        or refusal before this write leaves the bridge authoritative; after it the
+        supervisor is. There is no generation in which both, or neither, own the watcher.
+        """
+
+        _require_storage_mutation_capability(_capability)
+        with self._locked():
+            self._assert_no_scalar_rollback_session_locked()
+            current = self._read_current_locked(recover=True)
+            self._assert_revision(current, expected_revision)
+            raw = current.extensions.get(BACKGROUND_INTENT_KEY)
+            if raw is None:
+                raise CapabilityNotReadyError("the MVR-06A staged intent is required first")
+            staged = BackgroundBindingIntent.from_payload(raw)
+            if staged.handoff_complete:
+                raise RegistryError("the compatibility handoff already completed")
+            if (
+                not intent.handoff_complete
+                or intent.mode != INTENT_MODE_COMPATIBILITY
+                or intent.revision != staged.revision + 1
+            ):
+                raise RegistryError("the handoff intent is not the next compatibility revision")
+            binding = intent.compatibility_binding_id
+            if binding is not None and binding not in current.registrations:
+                raise RegistryError("the handoff binding is not registered")
+            extensions = copy.deepcopy(current.extensions)
+            extensions[BACKGROUND_INTENT_KEY] = intent.as_payload()
+            extensions[BACKGROUND_SUPERVISOR_KEY] = supervisor.as_payload()
+            revision = current.revision + 1
+            if supervisor.handoff_registry_revision != revision:
+                raise RegistryError("the supervisor receipt names another registry generation")
+            if current.authority == REGISTRY_AUTHORITY_ACTIVE:
+                extensions["scalarRollback"] = {
+                    **extensions["scalarRollback"],
+                    "forkRegistryRevision": revision,
+                }
+            updated = replace(
+                current,
+                revision=revision,
+                extensions=extensions,
+                settings_rebind=(
+                    copy.deepcopy(current.settings_rebind)
+                    if settings_rebind is None
+                    else copy.deepcopy(dict(settings_rebind))
+                ),
+            )
+            self._write_locked(updated)
+            return updated
+
+    def commit_background_intent(
+        self,
+        intent: BackgroundBindingIntent,
+        *,
+        expected_revision: int,
+        _capability: _StorageMutationCapability | None = None,
+    ) -> RegistrySnapshot:
+        """Commit a governed intent revision that does not move the running binding.
+
+        Used for the first explicit mutation whose snapshot already equals its result
+        (add-current, remove-nonmember) and for explicit-mode stale-intent removal. A
+        transition that changes the running binding instead commits through the
+        two-phase ``commit_settings_rebind_selection`` seam.
+        """
+
+        _require_storage_mutation_capability(_capability)
+        with self._locked():
+            self._assert_no_scalar_rollback_session_locked()
+            current = self._read_current_locked(recover=True)
+            self._assert_revision(current, expected_revision)
+            raw = current.extensions.get(BACKGROUND_INTENT_KEY)
+            if raw is None:
+                raise CapabilityNotReadyError("background intent is not initialized")
+            stored = BackgroundBindingIntent.from_payload(raw)
+            if not stored.handoff_complete:
+                raise CapabilityNotReadyError(
+                    "background intent mutation is sealed until the MVR-06B handoff"
+                )
+            if intent.revision != stored.revision + 1 or not intent.handoff_complete:
+                raise RegistryError("background intent revision must advance by exactly one")
+            if stored.effective_binding_ids() != intent.effective_binding_ids() and not (
+                # MVR-06D: each binding is its own lifecycle; the caller drains every
+                # departing member under its exclusive lease before this commit.
+                many_binding_dispatch_enabled(current)
+            ):
+                if stored.mode == INTENT_MODE_COMPATIBILITY or intent.effective_binding_ids():
+                    # Removing a stale explicit member that no lifecycle runs is the only
+                    # running-set change admitted here; anything else must drain first.
+                    raise RegistryError(
+                        "a running-binding change requires the two-phase rebind commit"
+                    )
+            extensions = copy.deepcopy(current.extensions)
+            extensions[BACKGROUND_INTENT_KEY] = intent.as_payload()
+            revision = current.revision + 1
+            if current.authority == REGISTRY_AUTHORITY_ACTIVE:
+                extensions["scalarRollback"] = {
+                    **extensions["scalarRollback"],
+                    "forkRegistryRevision": revision,
+                }
+            updated = replace(current, revision=revision, extensions=extensions)
+            self._write_locked(updated)
+            return updated
+
+    def commit_background_transition(
+        self,
+        *,
+        expected_revision: int,
+        registrations: dict[str, VaultRegistration],
+        removal_tombstones: dict[str, RemovalTombstone],
+        extensions: dict[str, Any],
+        settings_rebind: Mapping[str, Any] | None,
+        default: tuple[str | None, str | None],
+        removed_binding_id: str | None = None,
+        _capability: _StorageMutationCapability | None = None,
+    ) -> RegistrySnapshot:
+        """MVR-06B removal/reactivation commit: one generation, every reference repaired.
+
+        The production removal/reactivation coordinator computes the complete next
+        state (registration or tombstone, MVR-02 default, compatibility intent, and the
+        shared phase journal) and commits it here under the registry lock with a CAS on
+        ``expected_revision``. A removal also repairs dimension membership in the same
+        generation, exactly like :meth:`remove_registration`.
+        """
+
+        _require_storage_mutation_capability(_capability)
+        with self._locked():
+            self._assert_no_scalar_rollback_session_locked()
+            current = self._read_current_locked(recover=True)
+            self._assert_revision(current, expected_revision)
+            validated: dict[str, VaultRegistration] = {}
+            for binding_id, registration in registrations.items():
+                if binding_id != registration.vault_binding_id:
+                    raise RegistryError("registration key does not match vault_binding_id")
+                self._validate_registration(registration)
+                self._assert_registration_unique(registration, validated)
+                validated[binding_id] = registration
+            default_binding, default_provenance = default
+            if default_binding is not None and default_binding not in validated:
+                raise RegistryDefaultConflict(
+                    "background transition would leave the instance default dangling"
+                )
+            next_revision = current.revision + 1
+            next_extensions = copy.deepcopy(extensions)
+            if next_extensions.get("bindingEffectLeases") != current.extensions.get(
+                "bindingEffectLeases"
+            ):
+                states = next_extensions.get("bindingEffectLeases")
+                # A removal retires exactly the removed binding's persisted lease state.
+                expected_states = copy.deepcopy(current.extensions.get("bindingEffectLeases"))
+                if isinstance(expected_states, dict) and removed_binding_id is not None:
+                    expected_states.pop(removed_binding_id, None)
+                if states != expected_states:
+                    raise RegistryError(
+                        "binding effect lease state requires its dedicated producer"
+                    )
+            if removed_binding_id is not None:
+                from app.instance.vault_dimensions import (
+                    repair_dimensions_for_removed_binding,
+                )
+
+                repair_dimensions_for_removed_binding(
+                    next_extensions,
+                    vault_binding_id=removed_binding_id,
+                    registry_revision=next_revision,
+                )
+            if current.authority == REGISTRY_AUTHORITY_ACTIVE:
+                floor = next_extensions.get("scalarRollback")
+                if not isinstance(floor, dict):
+                    raise RegistryError("active registry scalar rollback floor is invalid")
+                if (
+                    removed_binding_id is not None
+                    and floor.get("targetVaultBindingId") == removed_binding_id
+                ):
+                    raise RegistryDefaultConflict(
+                        "removing the MVR-01C scalar rollback target requires an "
+                        "explicit authorized floor retarget"
+                    )
+                next_extensions["scalarRollback"] = {
+                    **floor,
+                    "forkRegistryRevision": next_revision,
+                }
+            updated = replace(
+                current,
+                revision=next_revision,
+                registrations=validated,
+                removal_tombstones=copy.deepcopy(removal_tombstones),
+                settings_rebind=(
+                    copy.deepcopy(current.settings_rebind)
+                    if settings_rebind is None
+                    else copy.deepcopy(dict(settings_rebind))
+                ),
+                extensions=next_extensions,
+                default_vault_binding_id=default_binding,
+                default_vault_provenance=default_provenance,
+            )
+            self._write_locked(updated)
+            return updated
+
+    def commit_binding_relocation_state(
+        self,
+        vault_binding_id: str,
+        transform: Callable[[RegistrySnapshot, VaultRegistration], VaultRegistration | None],
+        *,
+        lineage_entry: Callable[[RegistrySnapshot], Mapping[str, Any]] | None = None,
+        _capability: _StorageMutationCapability | None = None,
+    ) -> RegistrySnapshot:
+        """MVR-06C: one locked relocation-lifecycle generation for one registration.
+
+        ``transform`` computes the replacement registration from the *current* locked
+        snapshot (``None`` means the transition is already durable: nothing is written),
+        so mechanical lease bookkeeping that never advances the revision cannot race it.
+        Stable vault/local identity never changes. Every other registration that has no
+        recorded ``bindingRevision`` is pinned to its current effective value, so this
+        generation does not rotate unrelated bindings' contexts or lifecycles. A moved
+        path-form ``ref`` follows the root, and so does ``last_active_vault_ref``.
+        """
+
+        _require_storage_mutation_capability(_capability)
+        with self._locked():
+            self._assert_no_scalar_rollback_session_locked()
+            current = self._read_current_locked(recover=True)
+            if current.authority != REGISTRY_AUTHORITY_ACTIVE:
+                raise CapabilityNotReadyError("binding relocation requires active registry authority")
+            existing = current.registrations.get(vault_binding_id)
+            if existing is None:
+                raise RegistryError(f"unknown vault_binding_id: {vault_binding_id}")
+            replacement = transform(current, existing)
+            if replacement is None:
+                return current
+            if replacement.vault_binding_id != vault_binding_id or (
+                replacement.vault_id,
+                replacement.local_instance_id,
+            ) != (existing.vault_id, existing.local_instance_id):
+                raise RegistryError("relocation cannot change stable registration identity")
+            self._validate_registration(replacement)
+            registrations: dict[str, VaultRegistration] = {}
+            for binding_id, item in current.registrations.items():
+                if binding_id == vault_binding_id:
+                    registrations[binding_id] = replacement
+                    continue
+                recorded = (item.extensions or {}).get("bindingRevision")
+                if not isinstance(recorded, int) or isinstance(recorded, bool) or recorded <= 0:
+                    item = replace(
+                        item,
+                        extensions={
+                            **copy.deepcopy(item.extensions),
+                            "bindingRevision": current.revision,
+                        },
+                    )
+                registrations[binding_id] = item
+            self._assert_registration_unique(replacement, registrations)
+            updated = self._with_registrations(current, registrations)
+            if lineage_entry is not None:
+                lineage = list(copy.deepcopy(updated.extensions.get("bindingLineage") or []))
+                lineage.append(dict(lineage_entry(current)))
+                updated.extensions["bindingLineage"] = lineage
+            if existing.ref != replacement.ref and current.last_active_vault_ref == existing.ref:
+                updated = replace(updated, last_active_vault_ref=replacement.ref)
+            self._write_locked(updated)
+            return updated
 
     def require_authoritative_activation(
         self,
@@ -1374,7 +2541,9 @@ class VaultRegistryStore:
         )
 
     @contextmanager
-    def _locked(self, *, allow_legacy_directory_upgrade: bool = False) -> Iterator[None]:
+    def _locked(
+        self, *, allow_legacy_directory_upgrade: bool = False, recover_transactions: bool = True,
+    ) -> Iterator[None]:
         if allow_legacy_directory_upgrade:
             _upgrade_owned_legacy_directory(self.path.parent)
         else:
@@ -1395,8 +2564,24 @@ class VaultRegistryStore:
         with os.fdopen(descriptor, "a+b", closefd=True) as lock_file:
             fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
             try:
-                self._recover_transaction_locked()
-                self._ensure_rollback_export_locked()
+                # The fixed qualification is observation-only. Do not let a
+                # normal registry recovery or lease writer heal/normalize its
+                # predecessor before the acceptance guard can inspect it.
+                # Ordinary Product instances retain their existing behavior.
+                if os.path.lexists(self.path.parent / "native-operations-acceptance.json"):
+                    try:
+                        if os.path.lexists(self.transaction_path):
+                            raise RegistryError("registry transaction requires separate recovery")
+                        qualified = self._read_current_locked(recover=False)
+                        if self.path.read_bytes() != self._snapshot_payload(qualified):
+                            raise RegistryError("registry predecessor is noncanonical")
+                    except (RegistryError, OSError, ValueError):
+                        raise RegistryQualificationError("native registry qualification unavailable") from None
+                if recover_transactions:
+                    self._recover_transaction_locked()
+                    self._ensure_rollback_export_locked()
+                elif os.path.lexists(self.transaction_path):
+                    raise RegistryError("registry transaction requires normal recovery")
                 yield
             finally:
                 fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
@@ -1469,17 +2654,12 @@ class VaultRegistryStore:
         *,
         retire_scalar_session: bool = False,
     ) -> None:
-        if snapshot.schema != CURRENT_REGISTRY_SCHEMA or snapshot.authority not in {
+        if snapshot.schema not in SUPPORTED_REGISTRY_SCHEMAS or snapshot.authority not in {
             REGISTRY_AUTHORITY_DORMANT,
             REGISTRY_AUTHORITY_ACTIVE,
         }:
             raise RegistryError("unsupported registry schema or authority state")
-        frontmatter = self._frontmatter_from_snapshot(snapshot)
-        self._snapshot_from_frontmatter(frontmatter)
-        payload = _render_markdown_settings(
-            frontmatter,
-            "# Instance Vault Registry\nMechanical instance-local state; registration does not grant vault authority.\n",
-        ).encode("utf-8")
+        payload = self._snapshot_payload(snapshot)
         checksum = (hashlib.sha256(payload).hexdigest() + "\n").encode("ascii")
         rollback_export = self._rollback_export_payload(snapshot)
         previous = {
@@ -1526,6 +2706,14 @@ class VaultRegistryStore:
             # The committed journal is itself a durable completion receipt. A later locked
             # reader will idempotently finish verification/cleanup without losing the commit.
             pass
+
+    def _snapshot_payload(self, snapshot: RegistrySnapshot) -> bytes:
+        frontmatter = self._frontmatter_from_snapshot(snapshot)
+        self._snapshot_from_frontmatter(frontmatter)
+        return _render_markdown_settings(
+            frontmatter,
+            "# Instance Vault Registry\nMechanical instance-local state; registration does not grant vault authority.\n",
+        ).encode("utf-8")
 
     def _transaction_manifest(
         self,
@@ -1711,7 +2899,7 @@ class VaultRegistryStore:
             document = _read_document(self.path)
         except (OSError, RegistryParseError):
             return
-        if _optional_str(document.frontmatter.get("schema")) != CURRENT_REGISTRY_SCHEMA:
+        if _optional_str(document.frontmatter.get("schema")) not in SUPPORTED_REGISTRY_SCHEMAS:
             return
         try:
             snapshot = self._snapshot_from_frontmatter(document.frontmatter)
@@ -1809,7 +2997,7 @@ class VaultRegistryStore:
 
     def _snapshot_from_frontmatter(self, frontmatter: Mapping[str, Any]) -> RegistrySnapshot:
         schema = _optional_str(frontmatter.get("schema"))
-        if schema != CURRENT_REGISTRY_SCHEMA:
+        if schema not in SUPPORTED_REGISTRY_SCHEMAS:
             raise RegistryError(f"registry schema mismatch: {schema or '<missing>'}")
         authority = _optional_str(frontmatter.get("authority"))
         if authority not in {REGISTRY_AUTHORITY_DORMANT, REGISTRY_AUTHORITY_ACTIVE}:
@@ -1852,7 +3040,17 @@ class VaultRegistryStore:
             if (
                 not isinstance(floor, dict)
                 or floor.get("schema") != SCALAR_ROLLBACK_SCHEMA
-                or _optional_str(floor.get("targetVaultBindingId")) not in registrations
+                or (
+                    _optional_str(floor.get("targetVaultBindingId")) not in registrations
+                    and not (
+                        floor.get("targetVaultBindingId") is None
+                        and floor.get("retiredTargetBindingId") in removal_tombstones
+                        and any(item.ownership_transfer_id == floor.get("retiredByTransfer")
+                                and item.source_binding_id == floor.get("retiredTargetBindingId")
+                                for item in transfer_lineage)
+                        and (extensions.get("runtimeFloors") or {}).get("minimumForegroundOwnership") == "mvr05c.v1"
+                    )
+                )
                 or floor.get("forkRegistryRevision") != revision_value
                 or floor.get("gatewayPreflight") != "authenticated-mutation-filter"
                 or floor.get("nativeGuardPreflight") != "deny-by-default"
@@ -1871,6 +3069,76 @@ class VaultRegistryStore:
         settings_rebind = frontmatter.get("settingsRebind")
         if settings_rebind is not None and not isinstance(settings_rebind, dict):
             raise RegistryError("settingsRebind must be a mapping")
+        runtime_floors = extensions.get("runtimeFloors") or {}
+        if not isinstance(runtime_floors, dict):
+            raise RegistryError("runtime floors are invalid")
+        foreground_floor = runtime_floors.get("minimumForegroundOwnership")
+        minimum_runtime = runtime_floors.get(MINIMUM_RUNTIME_SCHEMA_KEY)
+        mvr06_floor = minimum_runtime in MVR06_FAMILY_RUNTIME_SCHEMAS
+        mvr06d_floor = minimum_runtime == MVR06D_MINIMUM_RUNTIME_SCHEMA
+        if (schema == BACKGROUND_INTENT_REGISTRY_SCHEMA) != (
+            minimum_runtime == MVR06_MINIMUM_RUNTIME_SCHEMA
+        ):
+            raise RegistryError("MVR-06 runtime floor requires its qualified registry schema")
+        if (schema == MANY_BINDING_REGISTRY_SCHEMA) != mvr06d_floor:
+            raise RegistryError("MVR-06D runtime floor requires its qualified registry schema")
+        # v3 subsumes v2: the foreground floor may already be present, or be advanced later
+        # by a channel transfer, without leaving the MVR-06 qualified schema.
+        if schema not in MVR06_FAMILY_REGISTRY_SCHEMAS and (
+            (schema == FOREGROUND_REGISTRY_SCHEMA) != (foreground_floor == "mvr05c.v1")
+        ):
+            raise RegistryError("foreground ownership floor requires its qualified registry schema")
+        if foreground_floor is not None and foreground_floor != "mvr05c.v1":
+            raise RegistryError("foreground ownership runtime floor is incompatible")
+        if mvr06_floor:
+            _validate_mvr06_floor_receipt(runtime_floors.get(MVR06_FLOOR_RECEIPT_KEY))
+        elif MVR06_FLOOR_RECEIPT_KEY in runtime_floors:
+            raise RegistryError("MVR-06 floor receipt requires the MVR-06 runtime floor")
+        if mvr06d_floor:
+            _validate_mvr06d_floor_receipt(runtime_floors.get(MVR06D_FLOOR_RECEIPT_KEY))
+        elif MVR06D_FLOOR_RECEIPT_KEY in runtime_floors:
+            raise RegistryError("MVR-06D floor receipt requires the MVR-06D runtime floor")
+        raw_intent = extensions.get(BACKGROUND_INTENT_KEY)
+        if raw_intent is not None:
+            if not mvr06_floor:
+                raise RegistryError(
+                    "background intent requires the MVR-06 runtime floor; "
+                    "the floor must commit before the first intent field"
+                )
+            parsed_intent = BackgroundBindingIntent.from_payload(raw_intent)
+            _validate_background_supervisor_state(parsed_intent, extensions)
+        elif BACKGROUND_SUPERVISOR_KEY in extensions:
+            raise RegistryError("a background supervisor record requires background intent")
+        settings_floor = _optional_str(
+            runtime_floors.get(MINIMUM_SETTINGS_REBIND_RUNTIME_KEY)
+        )
+        if settings_floor is None:
+            if settings_rebind is not None:
+                if "schemaRevision" in settings_rebind:
+                    SettingsRebindRecord.from_payload(settings_rebind)
+                    raise RegistryError(
+                        "settings rebind record requires its runtime floor; "
+                        "settings rebind runtime floor must precede the record"
+                    )
+                provisional_binding_id(settings_rebind)
+        else:
+            if settings_floor != MINIMUM_SETTINGS_REBIND_RUNTIME:
+                raise RegistryError("settings rebind runtime floor is incompatible")
+            if settings_rebind is None or "schemaRevision" not in settings_rebind:
+                raise RegistryError(
+                    "settings rebind runtime floor requires its dormant record"
+                )
+            parsed_rebind = SettingsRebindRecord.from_payload(settings_rebind)
+            for rebind_binding_id in (
+                parsed_rebind.prior_binding_id,
+                parsed_rebind.candidate_binding_id,
+            ):
+                if (
+                    rebind_binding_id is not None
+                    and rebind_binding_id not in registrations
+                    and rebind_binding_id not in removal_tombstones
+                ):
+                    raise RegistryError("settings rebind record names an unknown binding")
         default_binding_id, default_provenance = _read_default_from_frontmatter(
             frontmatter, registrations, extensions
         )
@@ -1889,7 +3157,12 @@ class VaultRegistryStore:
             default_vault_provenance=default_provenance,
         )
 
-    def _migrate_legacy_frontmatter(self, frontmatter: Mapping[str, Any]) -> RegistrySnapshot:
+    def _migrate_legacy_frontmatter(
+        self,
+        frontmatter: Mapping[str, Any],
+        *,
+        existing_binding_by_ref: Mapping[str, str] | None = None,
+    ) -> RegistrySnapshot:
         app_install_id = _optional_str(frontmatter.get("appInstallId"))
         if app_install_id is None:
             raise RegistryMigrationError("legacy appInstallId is missing")
@@ -1913,6 +3186,29 @@ class VaultRegistryStore:
             raw_candidates,
             last_active_ref=_optional_str(frontmatter.get("lastActiveVaultRef")),
         )
+        resolved_bindings: dict[str, str] = {}
+        for raw_ref, raw_binding_id in (existing_binding_by_ref or {}).items():
+            normalized_ref = _optional_str(raw_ref)
+            binding = _optional_str(raw_binding_id)
+            if normalized_ref is None or binding is None:
+                raise RegistryMigrationError(
+                    "legacy migration binding correlation is malformed"
+                )
+            canonical_ref = aliases.get(normalized_ref, normalized_ref)
+            if canonical_ref not in candidates:
+                raise RegistryMigrationError(
+                    "legacy migration binding correlation names an unknown registration"
+                )
+            previous = resolved_bindings.get(canonical_ref)
+            if previous is not None and previous != binding:
+                raise RegistryMigrationError(
+                    "conflicting legacy migration binding correlations"
+                )
+            resolved_bindings[canonical_ref] = binding
+        if len(set(resolved_bindings.values())) != len(resolved_bindings):
+            raise RegistryMigrationError(
+                "one legacy migration binding identity matches multiple registrations"
+            )
         rebind_key = next(
             (key for key in ("settingsRebind", "settingsRebindV1", "settings_rebind.v1") if key in frontmatter),
             None,
@@ -1920,7 +3216,7 @@ class VaultRegistryStore:
         raw_rebind = copy.deepcopy(frontmatter.get(rebind_key)) if rebind_key else None
         if raw_rebind is not None and not isinstance(raw_rebind, dict):
             raise RegistryMigrationError("settings_rebind.v1 must be a mapping")
-        binding_by_ref: dict[str, str] = {}
+        provisional_by_ref: dict[str, str] = {}
         rewritten_rebind = copy.deepcopy(raw_rebind)
         if rewritten_rebind is not None:
             for key in ("prior", "candidate", "applied"):
@@ -1933,17 +3229,21 @@ class VaultRegistryStore:
                 if binding_id is None:
                     raise RegistryMigrationError(f"settings rebind {key} has no provisional vaultBindingId")
                 matched_ref = _resolve_legacy_reference(value, candidates, aliases)
-                previous = binding_by_ref.get(matched_ref)
+                previous = provisional_by_ref.get(matched_ref)
                 if previous is not None and previous != binding_id:
                     raise RegistryMigrationError("conflicting provisional binding identities")
-                if binding_id in binding_by_ref.values() and previous != binding_id:
+                if binding_id in provisional_by_ref.values() and previous != binding_id:
                     raise RegistryMigrationError("one provisional binding identity matches multiple registrations")
-                binding_by_ref[matched_ref] = binding_id
+                provisional_by_ref[matched_ref] = binding_id
                 value["ref"] = matched_ref
-                value["vaultBindingId"] = binding_id
+                value["vaultBindingId"] = resolved_bindings.get(matched_ref) or binding_id
         registrations: dict[str, VaultRegistration] = {}
         for ref, raw in candidates.items():
-            binding_id = binding_by_ref.get(ref) or f"binding-{uuid4()}"
+            binding_id = (
+                resolved_bindings.get(ref)
+                or provisional_by_ref.get(ref)
+                or f"binding-{uuid4()}"
+            )
             if binding_id in registrations:
                 raise RegistryMigrationError(f"duplicate vault_binding_id during migration: {binding_id}")
             registrations[binding_id] = VaultRegistration(
@@ -1973,6 +3273,11 @@ class VaultRegistryStore:
             for key, value in frontmatter.items()
             if key not in known_legacy_fields
         }
+        # MVR-06A: ``backgroundIntent`` is authoritative only under the MVR-06 floor, which
+        # a legacy app-local document can never carry. A legacy value is untrusted: it is
+        # preserved as lineage and never adopted as background intent.
+        if BACKGROUND_INTENT_KEY in extensions:
+            extensions["legacyBackgroundIntent"] = extensions.pop(BACKGROUND_INTENT_KEY)
         # A legacy payload may already carry an explicit default. It is untrusted:
         # binding identity is minted during this migration, so it is adopted only
         # when it names exactly one migrated registration. Otherwise the raw value
@@ -1994,6 +3299,36 @@ class VaultRegistryStore:
             default_provenance = (
                 DEFAULT_PROVENANCE_LEGACY_MIGRATION if default_binding_id else None
             )
+        migrated_rebind: dict[str, Any] | None = None
+        if rewritten_rebind is not None:
+            # The legacy payload carried stable binding identity but no
+            # checksum/revision contract. Convert it during the same one-time
+            # schema migration transaction; never publish a provisional v1
+            # record without its compatibility floor.
+            try:
+                migrated_binding_id = provisional_binding_id(rewritten_rebind)
+            except RegistryError as exc:
+                raise RegistryMigrationError(str(exc)) from exc
+            migrated_rebind = SettingsRebindRecord.dormant(
+                binding_id=migrated_binding_id
+            ).as_payload()
+            runtime_floors = copy.deepcopy(extensions.get("runtimeFloors") or {})
+            if not isinstance(runtime_floors, dict):
+                raise RegistryMigrationError("legacy runtime floors must be a mapping")
+            existing_rebind_floor = runtime_floors.get(
+                MINIMUM_SETTINGS_REBIND_RUNTIME_KEY
+            )
+            if existing_rebind_floor not in (
+                None,
+                MINIMUM_SETTINGS_REBIND_RUNTIME,
+            ):
+                raise RegistryMigrationError(
+                    "legacy settings rebind runtime floor is incompatible"
+                )
+            runtime_floors[MINIMUM_SETTINGS_REBIND_RUNTIME_KEY] = (
+                MINIMUM_SETTINGS_REBIND_RUNTIME
+            )
+            extensions["runtimeFloors"] = runtime_floors
         # No separate "migration applied" marker: this branch runs only for an
         # `APP_LOCAL_SCHEMA` document, and the schema transition it performs is
         # itself the once-only guarantee. `default_vault_provenance` already
@@ -2005,7 +3340,7 @@ class VaultRegistryStore:
             app_install_id=app_install_id,
             last_active_vault_ref=last_active_vault_ref,
             registrations=registrations,
-            settings_rebind=rewritten_rebind,
+            settings_rebind=migrated_rebind,
             extensions=extensions,
             default_vault_binding_id=default_binding_id,
             default_vault_provenance=default_provenance,
@@ -2214,6 +3549,18 @@ def _transfer_lineage_from_frontmatter(raw: object) -> TransferLineage:
     )
 
 
+@lru_cache(maxsize=4)
+def _parse_frontmatter_block(block: str) -> Any:
+    """Parse one frontmatter text; callers must copy the shared result.
+
+    Every idle worker and watcher tick rereads the registry several times, and parsing
+    the same text dominated their idle CPU (#6811). The file is still read and validated
+    on every load: only an identical text reuses a parse, and errors are never cached.
+    """
+
+    return yaml.safe_load(block)
+
+
 def _split_rendered(text: str, path: Path) -> tuple[dict[str, Any], str]:
     lines = text.splitlines()
     in_conflict = False
@@ -2232,7 +3579,7 @@ def _split_rendered(text: str, path: Path) -> tuple[dict[str, Any], str]:
     if len(parts) < 3:
         raise RegistryParseError(f"registry frontmatter is malformed: {path}")
     try:
-        data = yaml.safe_load(parts[1]) or {}
+        data = copy.deepcopy(_parse_frontmatter_block(parts[1])) or {}
     except yaml.YAMLError as exc:
         raise RegistryParseError(f"registry YAML is invalid: {path}") from exc
     if not isinstance(data, dict):
@@ -2440,6 +3787,9 @@ class AppLocalSettingsStore:
             settings = AppLocalSettings(app_install_id=f"app-{uuid4()}")
             self.save(settings)
             return settings
+        return self._read_settings_file()
+
+    def _read_settings_file(self) -> AppLocalSettings:
         doc = self.markdown_store.read(self.path)
         raw_known = doc.frontmatter.get("knownVaults") or {}
         known: dict[str, KnownVaultRef] = {}
@@ -2517,6 +3867,23 @@ class AppLocalSettingsStore:
             file=self.path,
         )
 
+    def load_if_present(self) -> AppLocalSettings | None:
+        """Write-free load for status readers; ``None`` when nothing is stored.
+
+        :meth:`load` creates a missing settings file and, when an instance
+        registry is bound, opens it through the recovering loader (exclusive
+        lock, lock-file creation, corrupt-main repair). A diagnostic must do
+        none of that, so registry state that would need repair raises here.
+        """
+        registry_path = self._bound_registry_path()
+        if registry_path is not None:
+            snapshot = VaultRegistryStore(registry_path).read_existing()
+            if snapshot.authority == REGISTRY_AUTHORITY_ACTIVE:
+                return _app_local_from_registry(snapshot)
+        if not self.path.exists():
+            return None
+        return self._read_settings_file()
+
     def upsert_known_vault(self, item: KnownVaultRef, *, make_active: bool = True) -> AppLocalSettings:
         runtime = self._active_registry_runtime()
         if runtime is not None:
@@ -2529,7 +3896,8 @@ class AppLocalSettingsStore:
         self.save(settings)
         return settings
 
-    def _active_registry_runtime(self) -> InstanceRegistryRuntime | None:
+    def _bound_registry_path(self) -> Path | None:
+        """The existing instance registry this store is bound to, if any."""
         if not self._authority_aware:
             return None
         registry_value = os.getenv("INSTANCE_VAULT_REGISTRY_PATH", "").strip()
@@ -2537,7 +3905,11 @@ class AppLocalSettingsStore:
         if not registry_value or not ownership_value:
             return None
         registry_path = Path(registry_value).expanduser().resolve(strict=False)
-        if not registry_path.is_file():
+        return registry_path if registry_path.is_file() else None
+
+    def _active_registry_runtime(self) -> InstanceRegistryRuntime | None:
+        registry_path = self._bound_registry_path()
+        if registry_path is None:
             return None
         snapshot = VaultRegistryStore(registry_path).load()
         if snapshot.authority != REGISTRY_AUTHORITY_ACTIVE:
@@ -2546,7 +3918,9 @@ class AppLocalSettingsStore:
 
         return _load_active_registry_runtime(
             registry_path=registry_path,
-            ownership_root=Path(ownership_value).expanduser().resolve(strict=False),
+            ownership_root=Path(os.environ["INSTANCE_OWNERSHIP_ROOT"].strip())
+            .expanduser()
+            .resolve(strict=False),
             channel=os.getenv("PKM_ENVIRONMENT", "dev"),
         )
 
@@ -2604,7 +3978,15 @@ def _is_sha256(value: str) -> bool:
 
 __all__ = [
     "APP_LOCAL_SCHEMA",
+    "BACKGROUND_INTENT_REGISTRY_SCHEMA",
     "CURRENT_REGISTRY_SCHEMA",
+    "MINIMUM_RUNTIME_SCHEMA_KEY",
+    "MVR05_MINIMUM_RUNTIME_SCHEMA",
+    "MVR06_MINIMUM_RUNTIME_SCHEMA",
+    "MVR06D_MINIMUM_RUNTIME_SCHEMA",
+    "MVR06_FAMILY_RUNTIME_SCHEMAS",
+    "MANY_BINDING_REGISTRY_SCHEMA",
+    "many_binding_dispatch_enabled",
     "DEFAULT_PROVENANCE_EXPLICIT",
     "DEFAULT_PROVENANCE_FIRST_INITIALIZE",
     "DEFAULT_PROVENANCE_FIRST_OPEN_EXISTING",

@@ -98,6 +98,12 @@
       "binding_column": "vault_binding_id",
       "producers": [
         {
+          "module": "app/instance/binding_removal.py",
+          "operations": [
+            "delete"
+          ]
+        },
+        {
           "module": "app/stores/pg.py",
           "operations": [
             "delete"
@@ -189,6 +195,12 @@
       "binding_column": "vault_binding_id",
       "producers": [
         {
+          "module": "app/instance/binding_removal.py",
+          "operations": [
+            "delete"
+          ]
+        },
+        {
           "module": "app/stores/pg.py",
           "operations": [
             "delete"
@@ -197,6 +209,29 @@
       ],
       "rebuild_mechanism": "row-scoped",
       "escalation_conditions": []
+    },
+    "entity_register_split_operations": {
+      "classification": "binding-scoped",
+      "reason": "The EROJ-03 entity_register_split_operations journal (#4352) keys each immutable recovery plan by (vault_identity, operation_id), scopes every read/update to that pair, and permits one unfinished plan per vault_identity through entity_register_split_active_idx. Plans, ordered checkpoints and committed successor event identities are authority/receipt-bearing execution evidence. Like entity_review_operations, this uses the canonical vault-identity namespace rather than vault_binding_id; namespace reconciliation remains MVR-05B resolver work. Canonical entity notes remain relation truth; recovery evidence must not be discarded as a rebuildable projection.",
+      "owning_revision": "b7e3c9d5a1f2",
+      "declaring_revisions": [
+        "b7e3c9d5a1f2"
+      ],
+      "binding_key": "keyed",
+      "binding_column": "vault_identity",
+      "producers": [
+        {
+          "module": "app/heimdal/entity_review_operation_journal.py",
+          "operations": [
+            "insert",
+            "update"
+          ]
+        }
+      ],
+      "rebuild_mechanism": "row-scoped",
+      "escalation_conditions": [
+        "authority-or-receipt-rows"
+      ]
     },
     "entity_review_operations": {
       "classification": "binding-scoped",
@@ -238,6 +273,12 @@
             "insert",
             "update"
           ]
+        },
+        {
+          "module": "app/instance/binding_removal.py",
+          "operations": [
+            "delete"
+          ]
         }
       ],
       "rebuild_mechanism": "row-scoped",
@@ -257,10 +298,22 @@
       "binding_column": "vault_binding_id",
       "producers": [
         {
+          "module": "app/episode_debrief/store.py",
+          "operations": [
+            "insert"
+          ]
+        },
+        {
           "module": "app/episodes/engine_state.py",
           "operations": [
             "delete",
             "insert"
+          ]
+        },
+        {
+          "module": "app/instance/binding_removal.py",
+          "operations": [
+            "delete"
           ]
         }
       ],
@@ -299,6 +352,12 @@
           ]
         },
         {
+          "module": "app/instance/binding_removal.py",
+          "operations": [
+            "delete"
+          ]
+        },
+        {
           "module": "app/jobs/episodes_projection.py",
           "operations": [
             "insert",
@@ -321,6 +380,12 @@
       "binding_key": "keyed",
       "binding_column": "vault_binding_id",
       "producers": [
+        {
+          "module": "app/instance/binding_removal.py",
+          "operations": [
+            "delete"
+          ]
+        },
         {
           "module": "app/services/vault_sync.py",
           "operations": [
@@ -807,6 +872,12 @@
       "binding_column": "vault_binding_id",
       "producers": [
         {
+          "module": "app/instance/binding_removal.py",
+          "operations": [
+            "delete"
+          ]
+        },
+        {
           "module": "app/store/membership_store.py",
           "operations": [
             "insert"
@@ -837,6 +908,12 @@
       "binding_column": "vault_binding_id",
       "producers": [
         {
+          "module": "app/instance/binding_removal.py",
+          "operations": [
+            "delete"
+          ]
+        },
+        {
           "module": "app/services/vault_sync.py",
           "operations": [
             "insert",
@@ -863,19 +940,26 @@
     },
     "outbox": {
       "classification": "binding-scoped",
-      "reason": "MVR-05A7 revision f6a05a7b0001 adds `outbox.vault_binding_id` and preserves pre-cutover idempotency lineage in `legacy_key`. `app/services/outbox.py` resolves the scalar binding before insert, and both producer and worker reject the stale global shape, so durable effects cannot be dispatched across vault bindings.",
+      "reason": "MVR-05A7 revision f6a05a7b0001 adds `outbox.vault_binding_id` and preserves pre-cutover idempotency lineage in `legacy_key`. `app/outbox/durable.py` resolves the scalar binding before insert, and both producer and worker reject the stale global shape, so durable effects cannot be dispatched across vault bindings. MVR-06D revision fa06d0c00001 adds the recoverable claim/lease, effect-outcome, consumer-context, and quarantine columns written only by `app/outbox/claims.py`, which claims, fences, acknowledges, and quarantines rows strictly within one `vault_binding_id` scope (or the singleton global scope) and never retargets a row to another binding.",
       "owning_revision": "f3a1c9d2e4b7",
       "declaring_revisions": [
         "f3a1c9d2e4b7",
-        "f6a05a7b0001"
+        "f6a05a7b0001",
+        "fa06d0c00001"
       ],
       "binding_key": "keyed",
       "binding_column": "vault_binding_id",
       "producers": [
         {
-          "module": "app/services/outbox.py",
+          "module": "app/outbox/durable.py",
           "operations": [
             "insert",
+            "update"
+          ]
+        },
+        {
+          "module": "app/outbox/claims.py",
+          "operations": [
             "update"
           ]
         }
@@ -895,6 +979,12 @@
       "binding_key": "keyed",
       "binding_column": "vault_binding_id",
       "producers": [
+        {
+          "module": "app/instance/binding_removal.py",
+          "operations": [
+            "delete"
+          ]
+        },
         {
           "module": "app/stores/pg.py",
           "operations": [
@@ -916,6 +1006,12 @@
       "binding_key": "keyed",
       "binding_column": "vault_binding_id",
       "producers": [
+        {
+          "module": "app/instance/binding_removal.py",
+          "operations": [
+            "delete"
+          ]
+        },
         {
           "module": "app/stores/pg.py",
           "operations": [
@@ -939,6 +1035,12 @@
       "binding_key": "keyed",
       "binding_column": "vault_binding_id",
       "producers": [
+        {
+          "module": "app/instance/binding_removal.py",
+          "operations": [
+            "delete"
+          ]
+        },
         {
           "module": "app/standing_questions/projection.py",
           "operations": [
@@ -970,6 +1072,12 @@
           ]
         },
         {
+          "module": "app/instance/binding_removal.py",
+          "operations": [
+            "delete"
+          ]
+        },
+        {
           "module": "app/stores/pg.py",
           "operations": [
             "delete",
@@ -997,6 +1105,12 @@
       "binding_column": "vault_binding_id",
       "producers": [
         {
+          "module": "app/instance/binding_removal.py",
+          "operations": [
+            "delete"
+          ]
+        },
+        {
           "module": "app/stores/pg.py",
           "operations": [
             "delete",
@@ -1020,6 +1134,12 @@
       "binding_key": "keyed",
       "binding_column": "vault_binding_id",
       "producers": [
+        {
+          "module": "app/instance/binding_removal.py",
+          "operations": [
+            "delete"
+          ]
+        },
         {
           "module": "app/stores/pg.py",
           "operations": [
@@ -1051,6 +1171,12 @@
           ]
         },
         {
+          "module": "app/instance/binding_removal.py",
+          "operations": [
+            "delete"
+          ]
+        },
+        {
           "module": "app/stores/pg.py",
           "operations": [
             "delete",
@@ -1075,6 +1201,12 @@
       "binding_key": "keyed",
       "binding_column": "vault_binding_id",
       "producers": [
+        {
+          "module": "app/instance/binding_removal.py",
+          "operations": [
+            "delete"
+          ]
+        },
         {
           "module": "app/stores/pg.py",
           "operations": [
@@ -1124,6 +1256,28 @@
           "module": "app/knowledge_acquisition/youtube_api_client.py",
           "operations": [
             "insert"
+          ]
+        }
+      ],
+      "rebuild_mechanism": "row-scoped",
+      "escalation_conditions": []
+    },
+    "youtube_sync_state": {
+      "classification": "explicitly-global",
+      "reason": "`youtube_sync_state` is scheduler bookkeeping for the YouTube adapter, written by `app/knowledge_acquisition/sync_state.py`: the single-runner lease, per-source poll backoff, and the tick heartbeat. Every family it holds is keyed to objects that are themselves explicitly-global -- one external account and its `acquisition_source_registry` bindings -- so no column on it records a vault. The lease in particular guards polling of one external account, which is an instance-wide fact rather than a per-binding one.",
+      "owning_revision": "c9d0e1f2a3b4",
+      "declaring_revisions": [
+        "c9d0e1f2a3b4"
+      ],
+      "binding_key": "not-applicable",
+      "binding_column": null,
+      "producers": [
+        {
+          "module": "app/knowledge_acquisition/sync_state.py",
+          "operations": [
+            "delete",
+            "insert",
+            "update"
           ]
         }
       ],

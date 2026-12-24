@@ -4,7 +4,30 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[2]
-SKILL = ROOT / ".codex/skills/verification-and-closure/SKILL.md"
+SKILL = ROOT / ".codex/skills/verification-and-closure/FULL_PATH.md"
+
+
+def test_pre_neutralization_authenticates_readback_repository_identity() -> None:
+    text = SKILL.read_text(encoding="utf-8")
+    freeze = text.index("1. freeze the authenticated v2 context")
+    readback = text.index("2a. authenticate the just-posted receipt")
+    effect = text.index("3. replace the live PR body")
+    assert freeze < readback < effect
+    pre_effect = text[freeze:effect]
+    for requirement in (
+        "gh api repos/<owner>/<repo> --jq .full_name",
+        "preserve its exact case",
+        "resolve_verified_merge_authority_receipt",
+        "expected_run_id", "expected_repair_budget",
+        "original canonical body", "complete bounded comment snapshot",
+        "equals the plan's exact receipt", "no body effect",
+    ):
+        assert requirement in pre_effect
+    recovery = text.split("### Restoring a neutralized body after a head change", 1)[1]
+    assert "case-only repository metadata" in recovery
+    assert "never becomes merge authority" in recovery
+    assert "new run" in recovery
+    assert "repair accounting" in recovery
 
 
 def test_terminal_closure_requires_source_thread_and_dispatcher_readback() -> None:
@@ -31,3 +54,15 @@ def test_terminal_closure_requires_source_thread_and_dispatcher_readback() -> No
         "Only then make the explicit lifecycle mutation and read it back",
     ):
         assert requirement in text
+
+
+def test_resumed_native_reads_current_sha_without_switching_merge_route() -> None:
+    full = SKILL.read_text(encoding="utf-8")
+    entrypoint = (ROOT / ".codex/skills/verification-and-closure/SKILL.md").read_text(encoding="utf-8")
+    validation = entrypoint.split("## Validation", 1)[1].split("## Review", 1)[0]
+    routing = full.split("### Delivery-path routing (light vs full)", 1)[1].split("#### Issue-free", 1)[0]
+    assert "For a resumed run or owner handoff" in validation
+    assert "Current SHA truth and scope drift" in validation
+    assert "also applies to resumed native delivery" in routing
+    assert "merge and delivery protocols" in routing
+    assert "only after" in routing and "selects executor/in-flight delivery" in routing

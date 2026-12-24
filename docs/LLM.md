@@ -79,8 +79,17 @@ Embeddings are currently dispatched from `app/llm/embeddings.py` (superseded as 
 | Mock (CLI/tests default) | `LLM_PROVIDER=mock`, `LLM_MOCK_RESPONSE='{"type":"note", ...}'` | No network calls. Health check skips Ollama reachability. |
 | Local Ollama | `LLM_PROVIDER=ollama`, `OLLAMA_HOST=http://127.0.0.1:11434`, `LLM_MODEL=llama3.1:8b-instruct`, `OLLAMA_EMBED_MODEL=nomic-embed-text:latest` | Pre-pull models (`ollama pull llama3.1:8b`). |
 | DeepSeek via Ollama tag | `LLM_PROVIDER=ollama`, `LLM_MODEL=deepseek-r1:8b` | Same health flow. Pull via `ollama pull deepseek-r1:8b`. |
-| OpenAI API | `LLM_PROVIDER=openai`, `OPENAI_API_KEY=...`, `LLM_MODEL=gpt-5.4-mini` | Current lower-latency default. Use `gpt-5.4` for heavier reasoning/coding flows. No built-in retry; consider guardrail breaker integration for unstable remote providers. |
+| OpenAI API | `LLM_PROVIDER=openai`, `OPENAI_API_KEY=...`, `LLM_MODEL=gpt-5.4-mini` | Current lower-latency product-chat default. Use `gpt-5.4` for heavier product-chat reasoning/coding flows. Builder `strong_reasoning` and `verification` intents default to Sol 6.1/max; Astra is an explicit TCD escalation under `docs/development/TOTAL_COST_OF_DEVELOPMENT.md :: Capability selection`. Astra Standard pricing is $10 per 1M input tokens and $50 per 1M output tokens, with Fast mode at 2x Standard (retrieved 2026-09-06). Artificial Analysis reports $0.63-$2.57 per Intelligence Index task across Astra effort variants; this is benchmark cost, not API billing. No built-in retry; consider guardrail breaker integration for unstable remote providers. |
+| OpenAI GPT-5.6 candidates | `LLM_PROVIDER=openai`, `LLM_MODEL=gpt-5.6-luna` \| `gpt-5.6-terra` \| `gpt-5.6-sol` | Luna is the cost-sensitive tier, Terra balances intelligence and cost, and Sol is the flagship tier. They are registered candidates, not a Product default: keep `gpt-5.4-mini` as the current default until the separately reviewed classification comparison has a complete receipt. Explicit evaluation uses the admitted model/transport route in `docs/eval.md`; ordinary Luna routing remains subscription-backed. |
 | DeepSeek API | `LLM_PROVIDER=deepseek`, `DEEPSEEK_API_KEY=...`, `LLM_MODEL=deepseek-chat` | Reuses the same timeout model as other chat providers. |
+
+The owner revised #3429 to compare available GPT-5.6 Luna, Terra and Sol through the existing
+Codex subscription (`python -m app.eval.subscription_classification --run` on the executor host).
+The previous GPT-5.4 Mini baseline is unavailable in the inspected subscription catalog. This
+batched legacy-comparator evaluation reports quality and batch timing; API billing, token usage
+and provider-served model attestation are unavailable. See `docs/eval.md :: Subscription
+classification comparison (#3429)` for the protocol and limitations. Product defaults remain
+unchanged; a measured quality failure does not authorize a default switch.
 
 ## Timeouts, retries, breakers
 

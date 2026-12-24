@@ -15,6 +15,7 @@ ROOT_REQUIREMENTS = REPO_ROOT / "requirements.txt"
 APP_REQUIREMENTS = REPO_ROOT / "app" / "requirements.txt"
 DOCKERFILE = REPO_ROOT / "Dockerfile"
 WORKFLOWS = REPO_ROOT / ".github" / "workflows"
+CI_SMOKE_WORKFLOW = WORKFLOWS / "ci-smoke.yaml"
 SETTINGS_CI_WORKFLOW = WORKFLOWS / "settings-ci.yaml"
 PY312_SMOKE = REPO_ROOT / "scripts" / "py312_smoke_test.sh"
 
@@ -170,6 +171,57 @@ def test_shared_pins_do_not_diverge() -> None:
     assert not divergences, "Shared requirement majors diverged:\n" + "\n".join(divergences)
 
 
+def test_pyproject_and_requirements_are_consistent() -> None:
+    """The standalone A2 sidecar owns its SDK dependency surface and lock."""
+    pyproject = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    sidecar_pyproject = (REPO_ROOT / "mimer-mcp-sidecar" / "pyproject.toml").read_text(
+        encoding="utf-8"
+    )
+    sidecar = _parse_requirements(REPO_ROOT / "mimer-mcp-sidecar" / "requirements.txt")
+    runtime = _parse_requirements(ROOT_REQUIREMENTS)
+    assert "mcp" not in pyproject
+    assert "mcp" in sidecar_pyproject
+    assert "mimer-mcp" in sidecar_pyproject
+    assert str(sidecar["mcp"].requirement.specifier) == "==1.29.1"
+    assert str(sidecar["httpx"].requirement.specifier) == "==0.27.2"
+    assert "mcp" not in runtime
+
+
+def test_sidecar_dependencies_are_installed_by_ci_without_core_leak() -> None:
+    workflow = _load_workflow(CI_SMOKE_WORKFLOW)
+    unit_job = workflow["jobs"]["pr-unit-tests-not-pg"]
+    steps = unit_job["steps"]
+    selection_step = next(
+        step
+        for step in steps
+        if step.get("name") == "Detect unit-test surface"
+    )
+    assert "mimer-mcp-sidecar/**" in selection_step["with"]["filters"]
+    install_index = next(
+        index
+        for index, step in enumerate(steps)
+        if step.get("name") == "Install standalone sidecar test dependencies"
+    )
+    selection_index = next(
+        index
+        for index, step in enumerate(steps)
+        if step.get("name") == "Select subsystem-scoped pytest targets"
+    )
+    install_text = steps[install_index]["run"]
+
+    # Selection is stdlib-only and can precede provisioning. Dependencies must
+    # be installed before execution, including the collectability fitness target.
+    execution_index = next(
+        i for i, step in enumerate(steps)
+        if step.get("name") == "Run scoped not-pg unit tests"
+    )
+    assert max(install_index, selection_index) < execution_index
+    assert "pip install --requirement mimer-mcp-sidecar/requirements.txt" in install_text
+    assert "pip install --no-deps --editable mimer-mcp-sidecar" in install_text
+    assert "mcp" not in (REPO_ROOT / "requirements.txt").read_text(encoding="utf-8")
+    assert "mcp" not in (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+
+
 def test_docker_and_ci_install_same_numpy_major() -> None:
     sources = _install_sources()
     assert sources, "No Docker/CI requirements install sources found"
@@ -215,6 +267,42 @@ def test_docker_and_ci_install_same_numpy_major() -> None:
     assert not mismatches, "Docker and CI runtime dependency majors diverged:\n" + "\n".join(
         mismatches
     )
+
+
+def test_controller_proof_producers_install_qualified_sdk_closure() -> None:
+    qualified = _parse_requirements(REPO_ROOT / "requirements-bws-deploy.txt")
+    packages = ("bitwarden-sdk", "python-dateutil", "six")
+    # Native heavy acceptance executes the same strict deploy fixtures in this image.
+    producers: dict[str, str] = {
+        _relative(DOCKERFILE): DOCKERFILE.read_text(encoding="utf-8"),
+    }
+    for filename, job_name, execution_step in (
+        ("ci-smoke.yaml", "pr-unit-tests-not-pg", "Run scoped not-pg unit tests"),
+        ("integration-nightly.yaml", "full-suite", "Full test suite (memory, not pg)"),
+        ("post-merge-heavy-tests.yml", "heavy-tests", "Run heavy not-pg tests"),
+    ):
+        steps = _load_workflow(WORKFLOWS / filename)["jobs"][job_name]["steps"]
+        execution_index = next(
+            index for index, step in enumerate(steps)
+            if step.get("name") == execution_step
+        )
+        producers[f"{filename}:{job_name}"] = "\n".join(
+            str(step.get("run", "")) for step in steps[:execution_index]
+        )
+    smoke_setup, execution, _ = PY312_SMOKE.read_text(encoding="utf-8").partition(" pytest ")
+    assert execution, "Python 3.12 smoke must execute its controller proof suite"
+    producers[_relative(PY312_SMOKE)] = smoke_setup
+
+    for producer, commands in producers.items():
+        installed: dict[str, RequirementEntry] = {}
+        for match in REQUIREMENTS_REF_RE.finditer(commands):
+            manifest = REPO_ROOT / match.group("path").strip("'\"")
+            installed.update(_parse_requirements(manifest))
+        for package in packages:
+            assert package in installed, f"{producer} does not provision {package}"
+            assert installed[package].requirement.specifier == qualified[package].requirement.specifier, (
+                f"{producer} does not preserve the qualified controller pin: {package}"
+            )
 
 
 def test_settings_ci_runtime_lock_runs_on_ci_python_line() -> None:

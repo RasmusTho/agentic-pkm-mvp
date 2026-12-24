@@ -46,8 +46,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+from dataclasses import dataclass
 from typing import Any, Dict, List, Mapping, Optional, Sequence
 
+from app.events.provenance import EventProvenance
 from app.events.schema import make_outbox_event
 from app.events.topic_schema_registry import validate_topic_payload
 from app.services.outbox import derive_idempotency_key, payload_fingerprint
@@ -56,6 +58,12 @@ from .cursor_store import advance_cursor, get_cursor
 from .observation_log import ObservationRow, append_observation, read_observations_from
 
 _TOPIC_FAMILY_PREFIX = "heimdal.observation."
+
+
+def _configured_event_provenance() -> EventProvenance | None:
+    from app.settings.runtime import get_settings_bundle
+
+    return EventProvenance.from_bundle_getter(get_settings_bundle)
 
 
 def _validate_topic(topic: str) -> None:
@@ -156,6 +164,7 @@ def publish_observation(
         trace_id=trace_id,
         payload=dict(payload),
         meta=dict(meta or {}),
+        event_provenance=_configured_event_provenance(),
     )
     return append_observation(envelope, idempotency_key=idempotency_key)
 
@@ -346,6 +355,46 @@ def publish_full_observation(
     )
 
 
+@dataclass(frozen=True)
+class PublishedObservation:
+    """Validated source-owned representation of a published observation."""
+
+    observation_id: str
+    content: str
+    payload: Mapping[str, Any]
+
+
+def read_published_observation(
+    envelope: Mapping[str, Any], *, expected_observation_id: str | None = None,
+) -> PublishedObservation:
+    """Validate and normalize one immutable published observation for readers.
+
+    Consumers never decode the raw event envelope themselves.  In particular,
+    the content hash is checked at the Heimdal source boundary before any
+    downstream composition can treat the content as evidence.
+    """
+    from app.events.types import HEIMDAL_OBSERVATION_PUBLISHED
+
+    if envelope.get("event") != HEIMDAL_OBSERVATION_PUBLISHED:
+        raise ValueError("unexpected Heimdal observation topic")
+    payload = envelope.get("payload")
+    if not isinstance(payload, Mapping):
+        raise ValueError("published Heimdal observation payload is not a mapping")
+    validate_topic_payload(HEIMDAL_OBSERVATION_PUBLISHED, payload)
+    observation_id = payload.get("observation_id")
+    if not isinstance(observation_id, str) or not observation_id.strip():
+        raise ValueError("published Heimdal observation has no identity")
+    if expected_observation_id is not None and observation_id != expected_observation_id:
+        raise ValueError("published Heimdal observation identity does not match its reference")
+    content = payload.get("content")
+    if not isinstance(content, str) or not content.strip():
+        raise ValueError("published Heimdal observation has no content")
+    provenance = payload.get("provenance")
+    if not isinstance(provenance, Mapping) or provenance.get("content_hash") != canonical_content_hash(content):
+        raise ValueError("published Heimdal observation content hash cannot be resolved")
+    return PublishedObservation(observation_id, content, dict(payload))
+
+
 def read_observations_for_consumer(consumer_id: str, *, limit: int | None = None) -> List[ObservationRow]:
     """Read the next unread observations for ``consumer_id``, without advancing its cursor.
 
@@ -393,5 +442,7 @@ __all__ = [
     "observation_fingerprint",
     "publish_full_observation",
     "publish_observation",
+    "PublishedObservation",
+    "read_published_observation",
     "read_observations_for_consumer",
 ]

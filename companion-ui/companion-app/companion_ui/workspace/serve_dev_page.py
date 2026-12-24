@@ -51,7 +51,13 @@ from pathlib import Path
 from typing import Optional
 from urllib.parse import parse_qs, parse_qsl, quote, urlencode, urlparse
 
+from companion_ui.workspace.scoped_session import (
+    COMPATIBILITY_PATHS, PICKER_DISCOVERY_PATHS, SELECTOR_PATHS, scoped_session_script,
+    HANDOFF_DIGEST_HEADER, session_cookie, session_from_cookie, session_transport_digest,
+)
+
 import httpx
+
 
 from companion_ui.renderer import (
     PropertiesRenderer,
@@ -85,9 +91,14 @@ from companion_ui.workspace.calm_degraded import (
     lane_label,
 )
 from companion_ui.workspace.day_start_card import render_day_start_card_html
+from companion_ui.workspace.devui_candidate_assets import load_devui_candidate_asset
 from companion_ui.workspace.capture_modal import (
     capture_modal_markup,
     capture_modal_script,
+)
+from companion_ui.workspace.calibration_revisit_card import (
+    calibration_revisit_card_markup,
+    calibration_revisit_card_script,
 )
 from companion_ui.workspace.entry_state import (
     EntryStateResolution,
@@ -108,6 +119,47 @@ from companion_ui.workspace.memory_review_drawer import (
     memory_review_drawer_script,
     memory_review_queue_fragment,
     memory_review_unavailable_fragment,
+)
+from companion_ui.workspace.episode_debrief_review import (
+    EPISODE_DEBRIEFS_ENDPOINT,
+    episode_debrief_review_markup,
+    episode_debrief_review_script,
+    episode_debrief_review_style,
+)
+from companion_ui.workspace.meeting_capture_controls_view import (
+    MEETING_CAPTURE_CONTROL_PATH_PATTERN,
+    MEETING_CAPTURE_ENDPOINT,
+    meeting_capture_controls_markup,
+    meeting_capture_controls_script,
+    meeting_capture_controls_style,
+)
+from companion_ui.workspace.meeting_note_review_view import (
+    MEETING_NOTE_ACCEPT_PATH_PATTERN,
+    MEETING_NOTE_DRAFT_PATH_PATTERN,
+    MEETING_NOTE_PROPOSAL_PATH_PATTERN,
+    meeting_note_review_markup,
+    meeting_note_review_script,
+    meeting_note_review_style,
+)
+from companion_ui.workspace.meeting_sidecar_view import (
+    MEETING_SIDECAR_PATH_PATTERN,
+    MEETING_SIDECAR_QUESTION_PATH_PATTERN,
+    meeting_sidecar_markup,
+    meeting_sidecar_script,
+    meeting_sidecar_style,
+)
+from companion_ui.workspace.retention_candidates_view import (
+    RETENTION_CANDIDATES_ENDPOINT,
+    retention_candidates_markup,
+    retention_candidates_script,
+    retention_candidates_style,
+)
+from companion_ui.workspace.standing_question_review import (
+    standing_question_review_script,
+)
+from companion_ui.workspace.operations_client import operations_client_script, operations_route_allowed
+from companion_ui.workspace.operations_workspace import (
+    operations_launcher_markup, operations_workspace_markup, operations_workspace_script,
 )
 from companion_ui.workspace.overlay_host import (
     DEFAULT_POSTURE_EMPHASIS,
@@ -170,6 +222,28 @@ from companion_ui.workspace.workspace_posture import (
     render_posture_banner,
     vault_posture_chip_suffix,
     vault_state_from_provenance,
+)
+
+_PASSIVE_HEALTH_PARAMS = {"model_access_sampling": "cache"}
+
+
+def _healthz_health_params(*, production_profile: bool) -> dict[str, str]:
+    """Keep the periodic gateway liveness producer active in every profile.
+
+    Server-rendered entry/operator health uses ``_PASSIVE_HEALTH_PARAMS`` below.
+    The gateway's ordinary ``/healthz`` check is the existing bounded producer
+    used by the runtime healthcheck, so it must keep the default API sampling
+    behavior in development, test, and production.
+    """
+    del production_profile
+    return {}
+
+
+_COMPATIBILITY_PRECONDITION_HEADER = "X-Compatibility-Write-Precondition"
+_ACTIVE_CONTEXT_HEADERS = (
+    "X-Active-Context-Session",
+    "X-Active-Context-Override",
+    _COMPATIBILITY_PRECONDITION_HEADER,
 )
 
 _DEFAULT_HOST = "0.0.0.0"
@@ -259,12 +333,22 @@ def load_config() -> dict:
         )
     except (TypeError, ValueError):
         ask_timeout_seconds = _DEFAULT_ASK_TIMEOUT_SECONDS
+    try:
+        from math import isfinite
+
+        capture_timeout_seconds = float(os.environ.get("COMPANION_CAPTURE_TIMEOUT_SECONDS", ""))
+        if not isfinite(capture_timeout_seconds):
+            raise ValueError("capture deadline must be finite")
+        capture_timeout_seconds = min(180.0, max(0.25, capture_timeout_seconds))
+    except (TypeError, ValueError):
+        capture_timeout_seconds = None
     return {
         "host": os.environ.get("HOST", _DEFAULT_HOST),
         "port": int(os.environ.get("PORT", str(_DEFAULT_PORT))),
         "api_base_url": os.environ.get("COMPANION_API_BASE_URL", _DEFAULT_API_BASE_URL),
         "api_timeout_seconds": max(0.25, api_timeout_seconds),
         "ask_timeout_seconds": max(0.25, ask_timeout_seconds),
+        "capture_timeout_seconds": capture_timeout_seconds,
     }
 
 
@@ -1715,7 +1799,8 @@ def _display_preferences_script() -> str:
       fontSize: '16px',
       lineHeight: '1.65',
       readingWidth: '68ch',
-      focusMode: false
+      focusMode: false,
+      theme: 'dark'
     };
     function readPrefs() {
       try {
@@ -1738,6 +1823,12 @@ def _display_preferences_script() -> str:
       root.style.setProperty('--display-line-height', prefs.lineHeight || defaults.lineHeight);
       root.style.setProperty('--display-reading-width', prefs.readingWidth || defaults.readingWidth);
       document.body.classList.toggle('display-pref-focus', Boolean(prefs.focusMode));
+      // YDS-03 (#5629): Yggdrasil Light "Shell" is a per-user choice; Dark is canonical.
+      if (prefs.theme === 'light') {
+        root.setAttribute('data-theme', 'light');
+      } else {
+        root.removeAttribute('data-theme');
+      }
     }
     function syncControls(prefs) {
       var fontSize = document.querySelector('[data-testid="display-pref-font-size"]');
@@ -1748,17 +1839,21 @@ def _display_preferences_script() -> str:
       if (lineHeight) lineHeight.value = prefs.lineHeight;
       if (readingWidth) readingWidth.value = prefs.readingWidth;
       if (focusMode) focusMode.checked = Boolean(prefs.focusMode);
+      var theme = document.querySelector('[data-testid="display-pref-theme"]');
+      if (theme) theme.value = prefs.theme === 'light' ? 'light' : 'dark';
     }
     function prefsFromControls(current) {
       var fontSize = document.querySelector('[data-testid="display-pref-font-size"]');
       var lineHeight = document.querySelector('[data-testid="display-pref-line-height"]');
       var readingWidth = document.querySelector('[data-testid="display-pref-reading-width"]');
       var focusMode = document.querySelector('[data-testid="display-pref-focus-mode"]');
+      var theme = document.querySelector('[data-testid="display-pref-theme"]');
       return {
         fontSize: fontSize ? fontSize.value : current.fontSize,
         lineHeight: lineHeight ? lineHeight.value : current.lineHeight,
         readingWidth: readingWidth ? readingWidth.value : current.readingWidth,
-        focusMode: focusMode ? Boolean(focusMode.checked) : Boolean(current.focusMode)
+        focusMode: focusMode ? Boolean(focusMode.checked) : Boolean(current.focusMode),
+        theme: theme ? theme.value : (current.theme || 'dark')
       };
     }
     var prefs = readPrefs();
@@ -2365,6 +2460,140 @@ def _voice_push_to_talk_script() -> str:
     });
   }());
   </script>"""
+
+
+def _resume_view_admitted(orientation: object, fields: dict) -> bool:
+    """Admit a presentation restore from the existing current runtime pointer.
+
+    Geometry never enters the pointer or classification. An unavailable or
+    stale pointer leaves ordinary note opening fully usable.
+    """
+    if not isinstance(orientation, dict):
+        return False
+    scope = _orientation_dict(orientation.get("scope"))
+    leave = _orientation_dict(orientation.get("leave_point"))
+    artifact = _orientation_dict(leave.get("artifact_ref"))
+    return bool(
+        fields.get("runtime_vault_id")
+        and fields.get("runtime_local_instance_id")
+        and fields.get("content_hash")
+        and fields.get("artifact_id")
+        and fields.get("runtime_vault_provenance") in {"settings", "host_root", "selected"}
+        and leave.get("status") == "present"
+        and artifact.get("artifact_uuid") == fields.get("artifact_id")
+        and artifact.get("logical_ref") == fields.get("note_path")
+        and scope.get("vault_id") == fields.get("runtime_vault_name")
+        and scope.get("channel") == fields.get("runtime_vault_channel")
+    )
+
+
+def _resume_workspace_matches_rendered(workspace: object, fields: dict) -> bool:
+    """Refuse an optional restore if orientation crossed a workspace change."""
+    if not isinstance(workspace, dict):
+        return False
+    artifact = _orientation_dict(workspace.get("artifact"))
+    runtime = _orientation_dict(workspace.get("runtime"))
+    identity = _orientation_dict(runtime.get("vault_identity"))
+    return bool(
+        fields.get("runtime_vault_id")
+        and fields.get("runtime_local_instance_id")
+        and all(
+            identity.get(key) == fields.get(field)
+            for key, field in (
+                ("vault_id", "runtime_vault_id"),
+                ("local_instance_id", "runtime_local_instance_id"),
+                ("vault_name", "runtime_vault_name"),
+                ("channel", "runtime_vault_channel"),
+                ("provenance", "runtime_vault_provenance"),
+            )
+        )
+        and all(
+            artifact.get(key) == fields.get(key)
+            for key in ("artifact_id", "note_path", "content_hash")
+        )
+    )
+
+
+def _note_view_position_script(fields: dict | None) -> str:
+    """One bounded, ephemeral view snapshot; no body or runtime cursor writes."""
+    if not fields or not fields.get("runtime_vault_id") or not fields.get("runtime_local_instance_id"):
+        return ""
+    config = {
+        "vault_id": fields.get("runtime_vault_id"),
+        "local_instance_id": fields.get("runtime_local_instance_id"),
+        "channel": fields.get("runtime_vault_channel"),
+        "artifact_id": fields.get("artifact_id"),
+        "note_path": fields.get("note_path"),
+        "content_hash": fields.get("content_hash"),
+        "requested": fields.get("resume_view_requested") is True,
+        "admitted": fields.get("resume_view_admitted") is True,
+    }
+    encoded = json.dumps(config, ensure_ascii=True).replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
+    return """
+  <script>
+  (function () {
+    var config = CONFIG_JSON;
+    var editor = document.getElementById('note-source-editor');
+    var column = editor && editor.closest('.note-body');
+    if (!editor || !column || !config.artifact_id || !config.content_hash) return;
+    var key = 'companion.noteViewPosition.v1';
+    var fields = ['vault_id', 'local_instance_id', 'channel', 'artifact_id', 'note_path', 'content_hash'];
+    var maxAge = 72 * 60 * 60 * 1000;
+    function snapshot() {
+      // Unsaved draft offsets cannot be reused against server source text.
+      // Draft preservation remains owned by the existing explicit draft flow.
+      if (editor.value !== editor.defaultValue) return null;
+      var view = {version: 1, captured_at: Date.now(),
+        mode: editor.hidden ? 'read' : 'edit', start: editor.selectionStart,
+        end: editor.selectionEnd, editor_scroll: editor.scrollTop,
+        reading_scroll: column.scrollTop};
+      fields.forEach(function (name) { view[name] = config[name]; });
+      return view;
+    }
+    function save() {
+      try {
+        var view = snapshot();
+        if (view) window.sessionStorage.setItem(key, JSON.stringify(view));
+        else window.sessionStorage.removeItem(key);
+      } catch (err) { /* local view storage is optional */ }
+    }
+    function valid(view) {
+      var allowed = fields.concat(['version', 'captured_at', 'mode', 'start', 'end', 'editor_scroll', 'reading_scroll']);
+      return view && typeof view === 'object' &&
+        Object.keys(view).length === allowed.length &&
+        Object.keys(view).every(function (name) { return allowed.indexOf(name) !== -1; }) &&
+        fields.every(function (name) { return view[name] === config[name]; }) &&
+        view.version === 1 && ['read', 'edit'].indexOf(view.mode) !== -1 &&
+        Number.isFinite(view.captured_at) && Date.now() >= view.captured_at &&
+        Date.now() - view.captured_at <= maxAge &&
+        Number.isSafeInteger(view.start) && Number.isSafeInteger(view.end) &&
+        view.start >= 0 && view.end >= view.start && view.end <= editor.value.length &&
+        [view.editor_scroll, view.reading_scroll].every(function (value) {
+          return Number.isFinite(value) && value >= 0 && value <= 10000000;
+        });
+    }
+    document.body.dataset.resumePosition = config.requested ? 'unavailable' : 'not_requested';
+    if (config.requested && config.admitted) {
+      try {
+        var raw = window.sessionStorage.getItem(key);
+        var view = raw && raw.length <= 2048 ? JSON.parse(raw) : null;
+        if (valid(view)) {
+          if (view.mode === 'edit' && window.noteEditor) window.noteEditor.start();
+          editor.setSelectionRange(view.start, view.end);
+          editor.scrollTop = view.editor_scroll;
+          column.scrollTop = view.reading_scroll;
+          document.body.dataset.resumePosition = 'restored';
+        } else { document.body.dataset.resumePosition = raw ? 'refused' : 'missing'; }
+      } catch (err) { /* truthful ordinary-note fallback */ }
+    } else if (config.requested) { document.body.dataset.resumePosition = 'refused'; }
+    window.noteViewPosition = {snapshot: snapshot};
+    ['select', 'keyup', 'scroll'].forEach(function (event) { editor.addEventListener(event, save); });
+    column.addEventListener('scroll', save);
+    window.addEventListener('pagehide', save);
+    window.addEventListener('blur', save);
+    document.addEventListener('visibilitychange', function () { if (document.hidden) save(); });
+  }());
+  </script>""".replace("CONFIG_JSON", encoded)
 
 
 def _note_editor_script() -> str:
@@ -3354,6 +3583,24 @@ def _render_note_section(fields: dict) -> tuple[str, str, str]:
     commitments_mode_html = _render_commitments_mode(
         fields.get("commitments_surface")
     )
+    calibration_revisit_html = (
+        calibration_revisit_card_markup(
+            fields.get("calibration_revisit"),
+            note_path=str(fields.get("note_path") or ""),
+        )
+        if "calibration_revisit" in fields
+        else ""
+    )
+    # DEBRIEF-03: client-loaded from the runtime projection; never SSR-invented.
+    episode_debrief_review_html = episode_debrief_review_markup()
+    # R0-5 (#6718): read-only candidate list, client-loaded; declares no action.
+    retention_candidates_html = retention_candidates_markup()
+    # #6770: explicit desktop meeting start behind the notice, then pause/resume/stop.
+    meeting_capture_html = meeting_capture_controls_markup()
+    # MCA-S8 (#6708): private, read-only meeting sidecar, client-loaded; declares no action.
+    meeting_sidecar_html = meeting_sidecar_markup()
+    # #6764: post-meeting note review; writes only on the user's explicit Save note.
+    meeting_note_review_html = meeting_note_review_markup()
     act_mode_html = _render_act_mode(
         proposals=fields.get("panel_proposals") or [],
         response=fields.get("panel_last_response") or {},
@@ -3373,6 +3620,8 @@ def _render_note_section(fields: dict) -> tuple[str, str, str]:
         vault_provenance=str(fields.get("vault_browser_vault_provenance") or "unresolved"),
         active_filters=dict(fields.get("vault_browser_active_filters") or {}),
         pagination=dict(fields.get("vault_browser_pagination") or {}),
+        state=str(fields.get("vault_browser_state") or "ready"),
+        degraded_reason=fields.get("vault_browser_degraded_reason"),
     )
     suggested_insertions_html = _render_suggested_insertions(
         fields.get("suggested_insertions") or []
@@ -3549,6 +3798,12 @@ def _render_note_section(fields: dict) -> tuple[str, str, str]:
     rail_cards_inner = f"""
         {day_start_card_html}
         {reflection_offer_html}
+        {calibration_revisit_html}
+        {episode_debrief_review_html}
+        {retention_candidates_html}
+        {meeting_capture_html}
+        {meeting_sidecar_html}
+        {meeting_note_review_html}
         {canvas_lane_html}
         {active_note_body_update_html}
         {suggestion_flow_html}
@@ -3586,6 +3841,7 @@ def _render_note_section(fields: dict) -> tuple[str, str, str]:
         </div>
         {breadcrumb_html}
         {identity_caution_html}
+        {operations_launcher_markup()}
       </header>
       {voice_push_to_talk_html}
       {hidden_frontmatter_html}
@@ -4663,6 +4919,7 @@ def _render_vault_note_row(note: dict, filename: str, path: str, note_path: str)
     badges_html = kind_badge + review_badge + trust_badge + health_badge
 
     kind_safe = _e(str(kind_val)) if kind_val else ""
+    artifact_uuid = _e(str(note.get("uuid") or ""))
     is_companion = kind_val in _COMPANION_KINDS
     row_extra_class = " vault-browser-row--companion" if is_companion else ""
     row_kind_attr = f' data-kind="{kind_safe}"' if kind_safe else ""
@@ -4676,10 +4933,12 @@ def _render_vault_note_row(note: dict, filename: str, path: str, note_path: str)
     # raw metadata stay in hidden elements (data-* preserved for tests).
     return (
         f'<li class="vault-browser-row{row_extra_class}" '
-        f'data-testid="workspace-vault-browser-note-row" data-active="{active}"'
+        f'data-testid="workspace-vault-browser-note-row" data-note-path="{_e(path)}" '
+        f'data-artifact-uuid="{artifact_uuid}" data-active="{active}"'
         f'{row_kind_attr}{row_companion_attr}{row_nav_attr}{row_hidden_attr}>'
         f'<a href="{href}" class="vault-browser-row-title" '
-        f'data-testid="workspace-vault-browser-note-link" title="{title}">{_e(stem)}</a>'
+        f'data-testid="workspace-vault-browser-note-link" data-note-path="{_e(path)}" '
+        f'data-artifact-uuid="{artifact_uuid}" title="{title}">{_e(stem)}</a>'
         f'<code class="vault-browser-row-path" data-testid="workspace-vault-browser-note-path" '
         f'title="{_e(path)}" hidden>{_e(filename)}</code>'
         f'<span data-testid="workspace-vault-browser-note-zone" '
@@ -4794,11 +5053,23 @@ def _render_vault_browser(
     vault_provenance: str,
     active_filters: dict[str, list[str]] | None = None,
     pagination: dict | None = None,
+    state: str = "ready",
+    degraded_reason: str | None = None,
 ) -> str:
     query_text = _e(query or "")
     identity_label = f"{vault_name}/{vault_channel}"
     identity_html = (
         f'<span data-testid="workspace-vault-browser-active-identity">{_e(identity_label)}</span>'
+    )
+    # Identity and listing degradation are independent server-declared axes.
+    # Keep this notice alongside partial/error copy rather than suppressing it.
+    identity_state_html = (
+        '<div class="vault-browser-state" '
+        'data-testid="workspace-vault-browser-state-identity-unavailable">'
+        "Vault identity unavailable; browsing context is unresolved."
+        "</div>"
+        if not identity_available
+        else ""
     )
     if error:
         # D3 (CUIDR-01): never surface the raw transport error
@@ -4820,13 +5091,26 @@ def _render_vault_browser(
             )
             + "</div>"
         )
-    elif not identity_available:
+    elif state == "partial":
         state_html = (
             '<div class="vault-browser-state" '
-            'data-testid="workspace-vault-browser-state-identity-unavailable">'
-            "Vault identity unavailable; browsing context is unresolved."
-            "</div>"
+            'data-testid="workspace-vault-browser-state-partial">'
+            + _e(
+                calm_degraded(
+                    what="Some notes",
+                    why=(
+                        "one or more files could not be read"
+                        if degraded_reason == "note_read_failed"
+                        else "details withheld"
+                    ),
+                    nothing_clause=NOTHING_LOST,
+                    what_to_do="The list is partial; refresh to retry",
+                )
+            )
+            + "</div>"
         )
+    elif not identity_available:
+        state_html = ""
     elif filtered_notes == 0:
         state_html = (
             '<div class="vault-browser-state" data-testid="workspace-vault-browser-state-empty">'
@@ -4880,6 +5164,28 @@ def _render_vault_browser(
         active_filters=active_filters or {},
         pagination=pagination or {},
     )
+    search_fields: list[str] = []
+    if note_path:
+        search_fields.append(
+            f'<input type="hidden" name="note_path" value="{_e(note_path)}">'
+        )
+    for field, values in (active_filters or {}).items():
+        for value in values:
+            search_fields.append(
+                f'<input type="hidden" name="{_e(str(field))}" value="{_e(str(value))}">'
+            )
+    search_html = (
+        '<form class="vault-browser-search-form" method="get" '
+        'data-testid="workspace-vault-browser-search-form" '
+        'aria-label="Search vault notes">'
+        + "".join(search_fields)
+        + f'<input type="search" class="vault-browser-search" '
+        f'id="workspace-vault-browser-search" '
+        f'data-testid="workspace-vault-browser-search" name="q" '
+        f'value="{query_text}" placeholder="Search by title, path, or note text…" '
+        'autocomplete="off" aria-label="Search vault notes">'
+        "</form>"
+    )
     selected_note = next((n for n in notes if str(n.get("note_path") or "").strip() == note_path), None)
     # #1427 — keep the inspector out of the default browse view. The tree is the
     # surface; the inspector metadata/actions sit behind a collapsed disclosure
@@ -4918,9 +5224,11 @@ def _render_vault_browser(
                   data-testid="workspace-vault-browser-provenance"
                   data-raw-provenance="{_e(vault_provenance)}">{_e(calm_provenance)}</span>
           </div>
+          {search_html}
           {hidden_html}
           {filters_html}
           {state_html}
+          {identity_state_html}
           {list_html}
           {pagination_html}
           {inspector_html}
@@ -6357,11 +6665,11 @@ def _render_panel_proposal_rows(
         # Provenance line: agent · ISO-timestamp · confidence N (AC4)
         prov_agent = _e(str(proposal.get("agent") or proposal.get("author") or "agent"))
         prov_ts_raw = str(proposal.get("created_at") or proposal.get("timestamp") or "")
-        prov_ts = _e(prov_ts_raw[:16]) if prov_ts_raw else _e(datetime.now().strftime("%Y-%m-%dT%H:%M"))
+        prov_time = f"&nbsp;&middot;&nbsp;{_e(prov_ts_raw[:16])}" if prov_ts_raw else ""
         prov_conf = _e(str(proposal.get("confidence") or "—"))
         provenance_html = (
             f'<div class="panel-section-provenance" data-testid="workspace-panel-provenance">'
-            f"{prov_agent}&nbsp;&middot;&nbsp;{prov_ts}&nbsp;&middot;&nbsp;confidence&nbsp;{prov_conf}"
+            f"{prov_agent}{prov_time}&nbsp;&middot;&nbsp;confidence&nbsp;{prov_conf}"
             f"</div>"
         )
         # Server-declared proposal-scoped origin attribution (CHAT-PANEL-HANDOFF-02).
@@ -6624,10 +6932,189 @@ def _render_governed_receipt_card(response: dict) -> str:
         </div>"""
 
 
+_PANEL_CONFIRMATION_HEADER = "X-Companion-Panel-Confirmation"
+_PANEL_CONFIRMATION_HEADER_LIMIT = 8192
+
+
+def _panel_confirmation_presentation(response: object, request: object) -> str | None:
+    """Derive bounded UI markup without changing the runtime acknowledgement."""
+    if not isinstance(response, dict) or not isinstance(request, dict):
+        return None
+    for field in ("proposal_id", "artifact_id", "idempotency_key"):
+        value = request.get(field)
+        if not isinstance(value, str) or not value or response.get(field) != value:
+            return None
+    status = response.get("status")
+    if not isinstance(status, str) or status not in {"executed", "logged", "blocked", "rejected"}:
+        return None
+    if status in {"executed", "logged"}:
+        receipt = response.get("receipt")
+        if not isinstance(receipt, dict) or not receipt.get("receipt_id"):
+            return None
+    try:
+        encoded = quote(_render_panel_confirm_response(response), safe="")
+    except Exception:
+        # Optional presentation failure must not change the original status or
+        # JSON acknowledgement, including an already completed action.
+        return None
+    return encoded if len(encoded) <= _PANEL_CONFIRMATION_HEADER_LIMIT else None
+
+
+def _panel_apply_script() -> str:
+    """Dispatch the existing guarded decision and consume server-rendered state.
+
+    The client does not mint a receipt or decide whether an action executed.
+    The current workspace read projects the confirmation store's actual result.
+    """
+    failure_copy = calm_degraded(
+        "Apply", "no confirmed receipt was received", NOTHING_LOST,
+        "Refresh to inspect the current state",
+    )
+    return """
+  <script>
+  (function () {
+    var inFlight = {};
+    var operationKeys = {};
+    var held = {};
+    function matchingRow(root, selector, id) {
+      return Array.prototype.find.call(root.querySelectorAll(selector), function (row) {
+        return row.getAttribute('data-proposal-id') === id;
+      });
+    }
+    function calmFailure(button) {
+      var id = button.getAttribute('data-proposal-id');
+      held[id] = true;
+      button.setAttribute('aria-disabled', 'true');
+      button.setAttribute('data-action-state', 'unavailable');
+      Array.prototype.forEach.call(document.querySelectorAll(
+        '[data-testid="workspace-panel-proposal-row"], [data-testid="palette-proposal-row"]'), function (row) {
+        if (row.getAttribute('data-proposal-id') !== id) return;
+        Array.prototype.forEach.call(row.querySelectorAll('[data-panel-action]'), function (clone) {
+          clone.setAttribute('aria-disabled', 'true');
+          clone.setAttribute('data-action-state', 'unavailable');
+        });
+        var status = row.querySelector('[data-panel-action-status]');
+        if (!status) {
+          status = document.createElement('p');
+          status.setAttribute('data-panel-action-status', 'true');
+          row.appendChild(status);
+        }
+        status.textContent = __PANEL_FAILURE_COPY__;
+      });
+    }
+    window.panelActions = {
+      submit: function (button) {
+        if (button.getAttribute('aria-disabled') === 'true') return;
+        var id = button.getAttribute('data-proposal-id') || '';
+        var artifact = button.getAttribute('data-artifact-id') || '';
+        var action = button.getAttribute('data-panel-action') || '';
+        var path = button.getAttribute('data-api-path');
+        var editor = document.getElementById('note-source-editor');
+        var notePath = editor && editor.getAttribute('data-note-path');
+        if (!id || !artifact || !notePath || path !== '/api/panel/confirm' ||
+            ['confirm', 'reject'].indexOf(action) === -1) return;
+        if (inFlight[id] || held[id]) return;
+        inFlight[id] = true;
+        button.setAttribute('aria-disabled', 'true');
+        button.setAttribute('data-action-state', 'pending');
+        var operation = id + ':' + action;
+        var key = operationKeys[operation] || (window.crypto && window.crypto.randomUUID ? window.crypto.randomUUID()
+          : 'panel:' + id + ':' + action + ':' + Date.now());
+        operationKeys[operation] = key;
+        var rail = document.querySelector('[data-testid="workspace-agent-rail"]');
+        var scroll = rail ? rail.scrollTop : 0;
+        var acknowledged = null;
+        var resultStatus = null;
+        function show(node) {
+          var proposals = Array.prototype.slice.call(document.querySelectorAll(
+            '[data-testid="workspace-panel-proposal-row"], [data-testid="palette-proposal-row"]'));
+          var responses = Array.prototype.slice.call(document.querySelectorAll(
+            '[data-testid="workspace-panel-confirm-response"]'));
+          var surfaces = [];
+          proposals.concat(responses).forEach(function (row) {
+            if (row.getAttribute('data-proposal-id') !== id) return;
+            var surface = row.closest('[data-testid="workspace-agent-rail"], [data-overlay-key], [data-overlay-id]') || row.parentElement;
+            if (surfaces.indexOf(surface) !== -1) row.remove();
+            else {
+              surfaces.push(surface);
+              row.replaceWith(document.importNode(node, true));
+            }
+          });
+          if (rail) rail.scrollTop = scroll;
+        }
+        return fetch(path, {
+          method: 'POST', headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({proposal_id: id, artifact_id: artifact, action: action, idempotency_key: key})
+        }).then(function (response) {
+          if (!response.ok) throw new Error('decision unavailable');
+          var encoded = response.headers.get(__PANEL_HEADER_NAME__);
+          if (!encoded || encoded.length > __PANEL_HEADER_LIMIT__ || !/^[\x20-\x7e]+$/.test(encoded)) {
+            throw new Error('confirmation presentation unavailable');
+          }
+          return response.json().then(function (result) {
+            if (result.proposal_id !== id || result.artifact_id !== artifact || result.idempotency_key !== key ||
+                !['executed', 'logged', 'blocked', 'rejected'].includes(result.status)) {
+              throw new Error('confirmation identity unavailable');
+            }
+            var fresh = new DOMParser().parseFromString(decodeURIComponent(encoded), 'text/html');
+            var matches = fresh.querySelectorAll('[data-testid="workspace-panel-confirm-response"]');
+            if (matches.length !== 1) throw new Error('confirmation presentation unavailable');
+            var own = matches[0];
+            var status = own.querySelector('[data-testid="workspace-panel-confirm-status"]');
+            if (own.getAttribute('data-proposal-id') !== id || own.getAttribute('data-artifact-id') !== artifact ||
+                own.getAttribute('data-idempotency-key') !== key || !status ||
+                status.getAttribute('data-runtime-status') !== result.status) {
+              throw new Error('confirmation presentation identity unavailable');
+            }
+            if (result.receipt) {
+              var receipt = own.querySelector('[data-testid="workspace-panel-receipt-link-to-history"], [data-testid="workspace-panel-receipt"]');
+              if (!receipt || receipt.getAttribute('data-receipt-id') !== result.receipt.receipt_id) {
+                throw new Error('confirmation receipt identity unavailable');
+              }
+            }
+            acknowledged = own;
+            resultStatus = result.status;
+            // This is already server-classified markup. Never derive execution
+            // from events, an artifact-wide latest response or local optimism.
+            held[id] = result.status !== 'blocked';
+            show(acknowledged);
+            return result;
+          });
+        }).then(function (result) {
+          // Only a matched acknowledged refusal permits a later new intent.
+          if (result.status === 'blocked') delete operationKeys[operation];
+          return fetch('/workspace?note_path=' + encodeURIComponent(notePath), {method: 'GET'});
+        }).then(function (response) {
+          if (!response.ok) throw new Error('workspace unavailable');
+          return response.text();
+        }).then(function (html) {
+          var fresh = new DOMParser().parseFromString(html, 'text/html');
+          var projected = matchingRow(fresh, '[data-testid="workspace-panel-proposal-row"]', id);
+          show(resultStatus === 'blocked' && projected ? projected : acknowledged);
+        }).catch(function () {
+          if (acknowledged) show(acknowledged);
+          else calmFailure(button);
+        }).finally(function () { delete inFlight[id]; });
+      }
+    };
+    document.addEventListener('click', function (event) {
+      var button = event.target && event.target.closest
+        ? event.target.closest('[data-testid="workspace-panel-action"]') : null;
+      if (button && button.getAttribute('data-runtime-backed') === 'true') {
+        window.panelActions.submit(button);
+      }
+    });
+  }());
+  </script>""".replace("__PANEL_FAILURE_COPY__", json.dumps(failure_copy)).replace(
+        "__PANEL_HEADER_NAME__", json.dumps(_PANEL_CONFIRMATION_HEADER),
+    ).replace("__PANEL_HEADER_LIMIT__", str(_PANEL_CONFIRMATION_HEADER_LIMIT))
+
+
 def _render_panel_confirm_response(response: dict) -> str:
     if not response:
         return ""
     status = _e(response.get("status", ""))
+    status_label = _e(humanise_token(response.get("status", "")))
     receipt = response.get("receipt") or {}
     block_reason = response.get("block_reason") or {}
     receipt_html = ""
@@ -6639,8 +7126,8 @@ def _render_panel_confirm_response(response: dict) -> str:
     # pending/staged/blocked/rejected must NOT render it (AC3, AC4).
     if response.get("status") == "executed" and receipt:
         return f"""
-        <div class="panel-confirm-response" data-testid="workspace-panel-confirm-response">
-          <span data-testid="workspace-panel-confirm-status">{status}</span>
+        <div class="panel-confirm-response" data-testid="workspace-panel-confirm-response" data-proposal-id="{_e(response.get('proposal_id', ''))}" data-artifact-id="{_e(response.get('artifact_id', ''))}" data-idempotency-key="{_e(response.get('idempotency_key', ''))}">
+          <span data-testid="workspace-panel-confirm-status" data-runtime-status="{status}">{status_label}</span>
           {_render_governed_receipt_card(response)}
         </div>"""
     if status in {"logged"} and receipt:
@@ -6665,9 +7152,10 @@ def _render_panel_confirm_response(response: dict) -> str:
           <div
             class="panel-confirm-receipt"
             data-testid="workspace-panel-receipt"
+            data-receipt-id="{_e(receipt.get('receipt_id', ''))}"
             data-receipt-persistence="durable-runtime-projection">
-            <span data-testid="workspace-panel-receipt-outcome">{_e(receipt.get("outcome") or response.get("outcome") or status)}</span>
-            <span data-testid="workspace-panel-receipt-message">{_e(receipt.get("message") or receipt.get("action_taken") or status)}</span>
+            <span data-testid="workspace-panel-receipt-outcome">{_e(humanise_token(receipt.get("outcome") or response.get("outcome") or status))}</span>
+            <span data-testid="workspace-panel-receipt-message">{_e(receipt.get("message") or "Confirmation recorded.")}</span>
             <span data-testid="workspace-panel-receipt-timestamp">{_e(receipt.get("timestamp") or response.get("timestamp") or "timestamp unavailable")}</span>
             {corrected_badge}
             {inverse_html}
@@ -6698,8 +7186,8 @@ def _render_panel_confirm_response(response: dict) -> str:
             <span data-testid="palette-blocked-recourse">{_e(recourse_text)}</span>
           </div>"""
     return f"""
-        <div class="panel-confirm-response" data-testid="workspace-panel-confirm-response">
-          <span data-testid="workspace-panel-confirm-status">{status}</span>
+        <div class="panel-confirm-response" data-testid="workspace-panel-confirm-response" data-proposal-id="{_e(response.get('proposal_id', ''))}" data-artifact-id="{_e(response.get('artifact_id', ''))}" data-idempotency-key="{_e(response.get('idempotency_key', ''))}">
+          <span data-testid="workspace-panel-confirm-status" data-runtime-status="{status}">{status_label}</span>
           {receipt_html}
           {blocked_html}
         </div>"""
@@ -7142,7 +7630,13 @@ def _render_vault_picker_script() -> str:
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body || {})
       }).then(function(response) {
-        if (!response.ok) { return response.text().then(function(t) { throw new Error(t || response.status); }); }
+        if (!response.ok) { return response.text().then(function(t) {
+          var data = null;
+          try { data = JSON.parse(t); } catch (e) {}
+          var detail = data && data.detail;
+          var message = detail && (detail.message || (typeof detail === 'string' ? detail : null));
+          throw new Error(message || t || response.status);
+        }); }
         return response.text();
       });
     }
@@ -8467,7 +8961,7 @@ def _reentry_resume_affordance(leave: dict, *, stale: bool) -> str:
             return ""
         return (
             f'<a class="reentry-resume" data-testid="reentry-resume" '
-            f'data-intent="entry.resume" href="{_e(href)}">Resume — jump to caret</a>'
+            f'data-intent="entry.resume" href="{_e(href + "&resume=1")}">Resume</a>'
         )
 
     cause = _REENTRY_STALE_CAUSES.get(status, _REENTRY_STALE_CAUSES["stale"])
@@ -8819,6 +9313,8 @@ def _render_orientation_vault_entry(
         vault_provenance=str(identity.get("provenance") or "unresolved"),
         active_filters=dict(payload.get("active_filters") or {}),
         pagination=dict(payload.get("pagination") or {}),
+        state=str(payload.get("state") or "ready"),
+        degraded_reason=payload.get("degraded_reason"),
     )
     _collapsed_attrs = (
         ' hidden data-browse-focused="false" data-vault-entry-collapsed="true"'
@@ -8857,6 +9353,8 @@ def _render_orientation_index_html(
     health: Optional[dict] = None,
     boot_overlay: str = "",
     day_start_briefing: Optional[dict] = None,
+    compatibility_precondition: Optional[str] = None,
+    scoped_document: bool = False,
 ) -> str:
     if entry_resolution is None:
         entry_resolution = resolve_entry_state(orientation=orientation)
@@ -9120,7 +9618,10 @@ def _render_orientation_index_html(
         # workspace shell (#1785) ships the modal for shell_active, and the
         # orienting/no_vault states carry no capture affordance.
         + (capture_modal_markup() if is_cold else "")
+        + operations_workspace_markup()
         + overlay_host_script()
+        + operations_client_script()
+        + operations_workspace_script()
         + memory_drawer_script_html
         + system_map_overlay_script()
         + (capture_modal_script() if is_cold else "")
@@ -9264,31 +9765,21 @@ def _render_orientation_index_html(
         else ""
     )
     return f"""<!DOCTYPE html>
-<html lang="en">
+<html lang="en" class="fx-city" data-focus="v2">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="pkm-runtime-channel" content="{_e(runtime_channel)}">
   <meta name="pkm-runtime-git-sha" content="{_e(runtime_git_sha)}">
   <title>Companion UI — Workspace Orientation [{title_suffix}]</title>
+  <link rel="stylesheet" href="{YGGDRASIL_TOKENS_URL}">
+  {scoped_session_script(compatibility_precondition, scoped_document=scoped_document)}
+  <script>{_THEME_BOOTSTRAP_SCRIPT}</script>
   <style>
     :root {{
-      --bg-base: #070b12;
-      --bg-surface: #0c1220;
-      --bg-raised: #111a2e;
-      --fg-1: #dce8f0;
-      --fg-2: #7a9ab8;
-      --fg-3: #3d5570;
-      --border: #152030;
-      --border-strong: #1e3050;
-      --accent: #d4a843;
-      --cyan: #00d4e8;
-      --amber: #f09030;
-      --destructive: #ff3d3d;
       /* #2562: vault-green identity colour, matching the shell's vault
          indicator (--vault in the shell stylesheet). Used for the cold_start
          vault chip dot so vault identity reads as identity, not telemetry. */
-      --vault: #39e87d;
       /* #2562: neutral foreground link colour for user-origin links on the
          door (the recents anchor — the user's own last note). --agent (blue) is
          reserved for agent-origin content only and must not tint this link. */
@@ -9320,7 +9811,8 @@ def _render_orientation_index_html(
     body {{
       margin: 0;
       min-height: 100vh;
-      background: var(--bg-base);
+      background: var(--surface-page);
+      background-size: var(--material-backdrop-size);
       color: var(--fg-1);
       font-family: var(--font-ui);
       line-height: 1.55;
@@ -9340,7 +9832,7 @@ def _render_orientation_index_html(
       font-size: 12px;
       min-width: 0;
     }}
-    .api-label {{ color: var(--fg-3); letter-spacing: 0.06em; text-transform: uppercase; }}
+    .api-label {{ color: var(--fg-2); letter-spacing: 0.06em; text-transform: uppercase; }}
     .dev-chip {{
       border: 1px solid rgba(212,168,67,0.45);
       border-radius: 4px;
@@ -9356,7 +9848,7 @@ def _render_orientation_index_html(
     body[data-diagnostics="false"] .dev-chip {{ display: none; }}
     .dev-controls-disclosure {{ background: var(--bg-surface); border-bottom: 1px solid var(--border); }}
     .dev-controls-summary {{
-      color: var(--fg-3);
+      color: var(--fg-2);
       cursor: pointer;
       font-family: var(--font-mono);
       font-size: 12px;
@@ -9365,7 +9857,7 @@ def _render_orientation_index_html(
     .load-bar {{ display: flex; gap: 8px; padding: 10px 20px; }}
     .load-bar form {{ align-items: center; display: flex; gap: 8px; width: 100%; }}
     .load-bar label {{
-      color: var(--fg-3);
+      color: var(--fg-2);
       font-family: var(--font-mono);
       font-size: 12px;
       letter-spacing: 0.06em;
@@ -9391,9 +9883,25 @@ def _render_orientation_index_html(
     .orientation-shell {{
       display: grid;
       gap: 16px;
-      margin: 0 auto;
+      margin: var(--surface-frame-gap) auto;
       max-width: 1180px;
       padding: 24px;
+      /* Shell material (#5652) sits on a pseudo-element: a backdrop-filter on
+         the shell itself would make it the containing block for the fixed
+         re-entry cues inside it. Dark resolves these tokens to its unchanged look. */
+      isolation: isolate;
+      position: relative;
+    }}
+    .orientation-shell::before {{
+      background: var(--surface-main);
+      backdrop-filter: var(--surface-panel-filter);
+      border-radius: var(--surface-panel-radius);
+      box-shadow: var(--surface-panel-shadow);
+      content: "";
+      inset: 0;
+      pointer-events: none;
+      position: absolute;
+      z-index: -1;
     }}
     .orientation-header {{
       border-bottom: 1px solid var(--border);
@@ -9443,7 +9951,7 @@ def _render_orientation_index_html(
       gap: 12px;
     }}
     .orientation-section-kicker {{
-      color: var(--fg-3);
+      color: var(--fg-2);
       font-family: var(--font-mono);
       font-size: 12px;
       letter-spacing: 0.08em;
@@ -9539,7 +10047,7 @@ def _render_orientation_index_html(
     .orientation-item p {{ color: var(--fg-2); margin: 0; }}
     .orientation-artifact-link {{ color: var(--cyan); font-size: 14px; text-decoration: none; }}
     .orientation-artifact-link:hover {{ text-decoration: underline; }}
-    .orientation-artifact-link--empty {{ color: var(--fg-3); }}
+    .orientation-artifact-link--empty {{ color: var(--fg-2); }}
     .orientation-badges, .orientation-signals, .orientation-meta-row {{
       color: var(--fg-2);
       display: flex;
@@ -9555,11 +10063,11 @@ def _render_orientation_index_html(
       padding: 2px 6px;
     }}
     .orientation-provenance {{
-      color: var(--fg-3);
+      color: var(--fg-2);
       font-family: var(--font-mono);
       font-size: 12px;
     }}
-    .orientation-empty {{ color: var(--fg-3); margin: 0; }}
+    .orientation-empty {{ color: var(--fg-2); margin: 0; }}
     /* CUIDR-06 (#2450): the .orientation-governance-grid rules were removed
        with the governance tile — the orientation surface carries no governance
        telemetry at any rung (it lives behind the System Map). */
@@ -9623,7 +10131,7 @@ def _render_orientation_index_html(
     .reentry-questions {{ display: grid; gap: 10px; list-style: none; margin: 0; padding: 0; }}
     .reentry-q {{ display: grid; gap: 2px; }}
     .reentry-q-label {{
-      color: var(--fg-3);
+      color: var(--fg-2);
       font-family: var(--font-mono);
       font-size: 11px;
       letter-spacing: 0.08em;
@@ -9689,9 +10197,9 @@ def _render_orientation_index_html(
     }}
     .reentry-delta-item {{ align-items: center; color: var(--fg-2); display: flex; font-size: 14px; gap: 8px; }}
     .reentry-delta-dot {{ background: var(--cyan); border-radius: 50%; flex: none; height: 6px; width: 6px; }}
-    .reentry-delta-more {{ color: var(--fg-3); font-family: var(--font-mono); font-size: 12px; }}
+    .reentry-delta-more {{ color: var(--fg-2); font-family: var(--font-mono); font-size: 12px; }}
     .reentry-delta-more a {{ color: var(--cyan); text-decoration: none; }}
-    .reentry-peripheral-line {{ color: var(--fg-3); font-size: 13px; margin: 0; text-align: right; }}
+    .reentry-peripheral-line {{ color: var(--fg-2); font-size: 13px; margin: 0; text-align: right; }}
     .reentry-info-glyph {{ display: inline-flex; align-items: center; width: var(--card-info-glyph-width); }}
     .reentry-whisper-col {{
       display: grid;
@@ -9715,7 +10223,7 @@ def _render_orientation_index_html(
     }}
     .reentry-whisper {{ display: grid; gap: 2px; }}
     .reentry-whisper-label {{
-      color: var(--fg-3);
+      color: var(--fg-2);
       font-family: var(--font-mono);
       font-size: 11px;
       letter-spacing: 0.08em;
@@ -9846,10 +10354,10 @@ def _render_orientation_index_html(
        entry-screen action row is ranked, on-palette affordances (one primary,
        the rest secondary), not inline browser-blue links. ---- */
     .btn {{
-      background: var(--bg-raised, #111a2e);
-      border: 1px solid var(--border-strong, #1e3050);
+      background: var(--bg-raised);
+      border: 1px solid var(--border-strong);
       border-radius: var(--radius-md, 4px);
-      color: var(--fg-1, #dce8f0);
+      color: var(--fg-1);
       cursor: pointer;
       font-family: var(--font-ui, system-ui, sans-serif);
       font-size: var(--text-sm, 0.8125rem);
@@ -9859,19 +10367,19 @@ def _render_orientation_index_html(
       text-align: center;
       text-decoration: none;
     }}
-    .btn:hover {{ border-color: var(--accent, #d4a843); }}
-    .btn:focus-visible {{ outline: 1px solid var(--border-focus, #00d4e8); }}
+    .btn:hover {{ border-color: var(--accent); }}
+    .btn:focus-visible {{ outline: 1px solid var(--border-focus); }}
     .btn--primary {{
-      background: var(--accent, #d4a843);
-      border-color: var(--accent, #d4a843);
-      color: var(--bg-base, #070b12);
+      background: var(--accent);
+      border-color: var(--accent);
+      color: var(--bg-base);
       font-weight: 600;
     }}
-    .btn--primary:hover {{ border-color: var(--fg-1, #dce8f0); }}
+    .btn--primary:hover {{ border-color: var(--fg-1); }}
     .btn--secondary {{
-      background: var(--bg-raised, #111a2e);
-      border-color: var(--border-strong, #1e3050);
-      color: var(--fg-1, #dce8f0);
+      background: var(--bg-raised);
+      border-color: var(--border-strong);
+      color: var(--fg-1);
     }}
     .cold-start-verbs {{
       align-items: center;
@@ -10345,49 +10853,49 @@ def render_operator_overlay_html(
 
     return f"""<style>
   .op-panels{{display:flex;flex-direction:column;gap:16px;padding:0}}
-  .op-panel{{background:var(--bg-raised,#111a2e);border:1px solid var(--border,#152030);
+  .op-panel{{background:var(--bg-raised);border:1px solid var(--border);
     border-radius:6px;padding:16px}}
   .op-panel-header{{display:flex;justify-content:space-between;align-items:center;
     margin-bottom:10px}}
-  .op-panel-title{{font:500 14px/1 'Space Grotesk',sans-serif;color:var(--fg-1,#dce8f0)}}
+  .op-panel-title{{font:500 14px/1 'Space Grotesk',sans-serif;color:var(--fg-1)}}
   .op-badge{{font:500 11px/1 'JetBrains Mono',monospace;
-    color:var(--amber,#f09030);background:var(--amber-muted,#1a0e02);
-    border:1px solid var(--amber-dim,#805010);border-radius:999px;
+    color:var(--amber);background:var(--amber-muted);
+    border:1px solid var(--amber-dim);border-radius:999px;
     padding:2px 8px;letter-spacing:.06em;text-transform:uppercase}}
   .op-stat-row{{display:flex;justify-content:space-between;gap:10px;
-    margin:6px 0;font-size:13px;color:var(--fg-1,#dce8f0)}}
-  .op-stat-row span:first-child{{color:var(--fg-2,#7a9ab8)}}
+    margin:6px 0;font-size:13px;color:var(--fg-1)}}
+  .op-stat-row span:first-child{{color:var(--fg-2)}}
   .op-table{{width:100%;border-collapse:collapse;margin-top:8px;font-size:13px}}
   .op-table th,.op-table td{{text-align:left;padding:6px 8px;
-    border-bottom:1px solid var(--border,#152030)}}
-  .op-table th{{color:var(--fg-3,#3d5570);font-weight:600}}
-  .op-muted{{color:var(--fg-3,#3d5570);font-size:13px}}
+    border-bottom:1px solid var(--border)}}
+  .op-table th{{color:var(--fg-2);font-weight:600}}
+  .op-muted{{color:var(--fg-2);font-size:13px}}
   .op-suggested-actions{{margin:4px 0 6px 8px;padding:0 0 0 16px;
-    font-size:13px;color:var(--fg-1,#dce8f0)}}
+    font-size:13px;color:var(--fg-1)}}
   .op-suggested-actions li{{margin:2px 0}}
-  .op-pre{{font:400 12px/1.5 'JetBrains Mono',monospace;color:var(--fg-2,#7a9ab8);
-    background:var(--bg-base,#070b12);border-radius:4px;padding:8px;
+  .op-pre{{font:400 12px/1.5 'JetBrains Mono',monospace;color:var(--fg-2);
+    background:var(--bg-base);border-radius:4px;padding:8px;
     margin:6px 0 0;overflow-x:auto;white-space:pre-wrap}}
   .op-pill{{display:inline-flex;align-items:center;padding:2px 8px;
     border-radius:999px;font-size:11px;font-weight:600}}
-  .op-pill-ok{{background:var(--vault,#39e87d);color:#041a10}}
-  .op-pill-warn{{background:var(--amber,#f09030);color:#1a0e02}}
-  .op-banner-degraded{{background:var(--amber-muted,#1a0e02);
-    border:1px solid var(--amber-dim,#805010);border-radius:4px;
-    color:var(--amber,#f09030);font-size:13px;padding:8px 12px;margin:4px 0}}
-  .op-ask-input{{width:100%;background:var(--bg-base,#070b12);
-    border:1px solid var(--border-strong,#1e3050);color:var(--fg-1,#dce8f0);
+  .op-pill-ok{{background:var(--vault);color:var(--vault-muted)}}
+  .op-pill-warn{{background:var(--amber);color:var(--amber-muted)}}
+  .op-banner-degraded{{background:var(--amber-muted);
+    border:1px solid var(--amber-dim);border-radius:4px;
+    color:var(--amber);font-size:13px;padding:8px 12px;margin:4px 0}}
+  .op-ask-input{{width:100%;background:var(--bg-base);
+    border:1px solid var(--border-strong);color:var(--fg-1);
     border-radius:6px;padding:8px 12px;font-size:13px;resize:vertical;
     min-height:72px;box-sizing:border-box}}
-  .op-ask-input:focus{{outline:1px solid var(--border-focus,#00d4e8)}}
-  .op-ask-btn{{margin-top:8px;background:var(--cyan,#00d4e8);color:#001e28;
+  .op-ask-input:focus{{outline:1px solid var(--border-focus)}}
+  .op-ask-btn{{margin-top:8px;background:var(--cyan);color:var(--cyan-muted);
     border:none;border-radius:6px;padding:8px 14px;font-size:13px;
     font-weight:600;cursor:pointer}}
   .op-ask-btn:disabled{{opacity:.6;cursor:not-allowed}}
-  .op-ask-answer{{background:var(--bg-base,#070b12);
-    border:1px solid var(--border,#152030);border-radius:6px;
+  .op-ask-answer{{background:var(--bg-base);
+    border:1px solid var(--border);border-radius:6px;
     padding:10px 12px;min-height:48px;white-space:pre-wrap;font-size:13px;
-    color:var(--fg-1,#dce8f0);margin-top:10px}}
+    color:var(--fg-1);margin-top:10px}}
 </style>
 <div class="op-panels" data-testid="operator-overlay-panels">
   <div class="op-panel" data-testid="operator-panel-status">
@@ -10515,7 +11023,7 @@ def _render_operator_drawer(operator_telemetry_html: str = "") -> str:
       width:30px;height:30px;cursor:pointer;font-size:18px;line-height:1}
     .operator-drawer-close:hover{color:var(--fg-1);border-color:var(--border-strong)}
     .operator-drawer-body{flex:1;overflow-y:auto;padding:16px;background:var(--bg-surface)}
-    .operator-drawer-loading{color:var(--fg-3);font-size:13px;padding:12px 0}
+    .operator-drawer-loading{color:var(--fg-2);font-size:13px;padding:12px 0}
   </style>
   """ + _render_operator_toggle() + """
   <div class="operator-drawer-host" id="workspace-operator-host"
@@ -10737,11 +11245,60 @@ _VENDOR_ASSETS: dict[str, tuple[str, str]] = {
     ),
 }
 
+# YDS-03 (#5629): the generated Yggdrasil tokens-only sheet (tokens, the Shell
+# theme, density, opt-in rules, reduced motion; no element defaults), served
+# same-origin in every profile. Generated by design-system/yggdrasil/build.py.
+YGGDRASIL_TOKENS_URL = "/static/yggdrasil-tokens.css"
+_YGGDRASIL_TOKENS_PATH = (
+    Path(__file__).resolve().parents[2] / "yggdrasil-tokens.css"
+)
+
+# Applies the stored theme before first paint so a Light (Shell) choice does not
+# flash Dark. The display-preferences script owns the value; this only reads it.
+_THEME_BOOTSTRAP_SCRIPT = (
+    "try{var p=JSON.parse(window.localStorage.getItem('companion.displayPreferences.v1')||'{}');"
+    "if(p.theme==='light')document.documentElement.setAttribute('data-theme','light');}catch(e){}"
+)
+
 # Import path the page uses for the editor bundle (single source of truth so the
 # served <script> and the no-CDN test assert against the same constant).
 CODEMIRROR_MODULE_URL = "/static/vendor/codemirror-6.0.1.mjs"
 
 _VENDOR_STATIC_CACHE: dict[str, tuple[str, bytes]] | None = None
+
+
+def _local_system_tokens_sheet(source: bytes) -> bytes:
+    """Serve the shipped token sheet with the admitted local-font fallback.
+
+    The generated token source retains its design-system provenance, while the
+    Companion gateway's self-contained page removes its remote font import and
+    keeps the accepted system fallbacks. This is the constrained-reuse
+    no-egress normalization; it adds no token or visual language.
+    """
+    text = source.decode("utf-8")
+    text = re.sub(
+        r"^@import url\('https://fonts\.googleapis\.com/[^\n]+\);\n\n",
+        "",
+        text,
+        count=1,
+        flags=re.MULTILINE,
+    )
+    for original, normalized in (
+        (
+            "--font-display: 'EB Garamond', Georgia, serif;",
+            '--font-display: Georgia, "Times New Roman", serif;',
+        ),
+        (
+            "--font-ui: 'Space Grotesk', system-ui, sans-serif;",
+            '--font-ui: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;',
+        ),
+        (
+            "--font-mono: 'JetBrains Mono', 'Fira Code', 'Cascadia Code', monospace;",
+            "--font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;",
+        ),
+    ):
+        text = text.replace(original, normalized)
+    return text.encode("utf-8")
 
 
 def vendor_static_assets() -> dict[str, tuple[str, bytes]]:
@@ -10763,6 +11320,19 @@ def vendor_static_assets() -> dict[str, tuple[str, bytes]]:
                     cache[route] = (content_type, fh.read())
             except OSError:
                 continue
+        # Required: the pages carry no inline token copies, so a missing sheet
+        # must stop startup instead of serving unstyled pages.
+        try:
+            with open(_YGGDRASIL_TOKENS_PATH, "rb") as fh:
+                cache[YGGDRASIL_TOKENS_URL] = (
+                    "text/css; charset=utf-8",
+                    _local_system_tokens_sheet(fh.read()),
+                )
+        except OSError as exc:
+            raise RuntimeError(
+                f"Yggdrasil tokens sheet missing at {_YGGDRASIL_TOKENS_PATH}; "
+                "run python3 design-system/yggdrasil/build.py"
+            ) from exc
         _VENDOR_STATIC_CACHE = cache
     return _VENDOR_STATIC_CACHE
 
@@ -10928,7 +11498,7 @@ def _render_help_drawer() -> str:
     .workspace-status-slot{position:fixed;bottom:calc(18px + 44px);right:18px;
       z-index:999;display:inline-flex;align-items:center;gap:6px;
       max-width:280px;padding:4px 2px;font:400 12px/1.3 'JetBrains Mono',monospace;
-      color:var(--fg-3);text-align:right}
+      color:var(--fg-2);text-align:right}
     .workspace-status-slot[data-tone="error"]{color:var(--destructive)}
     .workspace-status-slot-glyph{flex:0 0 auto}
     /* Lift the composed bottom bar (and the status slot above it) above the
@@ -10988,7 +11558,7 @@ def _render_help_drawer() -> str:
     .help-drawer-head{display:flex;align-items:center;gap:10px;padding:12px 16px;
       border-bottom:1px solid var(--border);background:var(--bg-raised)}
     .help-drawer-title{font:500 14px/1 'Space Grotesk',sans-serif;color:var(--fg-1)}
-    .help-drawer-sub{font:400 12px/1 'JetBrains Mono',monospace;color:var(--fg-3)}
+    .help-drawer-sub{font:400 12px/1 'JetBrains Mono',monospace;color:var(--fg-2)}
     .help-drawer-close{margin-left:auto;background:none;border:1px solid var(--border);
       color:var(--fg-2);border-radius:6px;width:30px;height:30px;cursor:pointer;
       font-size:18px;line-height:1}
@@ -11092,6 +11662,8 @@ def render_index_html(
     health: Optional[dict] = None,
     boot_overlay: str = "",
     day_start_briefing: Optional[dict] = None,
+    compatibility_precondition: Optional[str] = None,
+    scoped_document: bool = False,
 ) -> str:
     """Render the workspace dev page as a Companion UI visual shell.
 
@@ -11150,9 +11722,25 @@ def render_index_html(
             health=health,
             boot_overlay=boot_overlay,
             day_start_briefing=day_start_briefing,
+            compatibility_precondition=compatibility_precondition,
+            scoped_document=scoped_document,
         )
 
     content_section = ""
+    calibration_revisit_script_html = (
+        calibration_revisit_card_script()
+        if fields is not None and "calibration_revisit" in fields
+        else ""
+    )
+    episode_debrief_review_script_html = (
+        episode_debrief_review_script() if fields is not None else ""
+    )
+    retention_candidates_script_html = (
+        retention_candidates_script() if fields is not None else ""
+    )
+    meeting_capture_script_html = meeting_capture_controls_script() if fields is not None else ""
+    meeting_sidecar_script_html = meeting_sidecar_script() if fields is not None else ""
+    meeting_note_review_script_html = meeting_note_review_script() if fields is not None else ""
     # CUIDR-04 (#2447): the relocated runtime/diagnostic telemetry block lives
     # inside the operator drawer (the operator layer). _render_note_section
     # builds it where its derived inputs are in scope and hands it back so the
@@ -11273,6 +11861,7 @@ def render_index_html(
             "memory",
             "capture",
             "receipts",
+            "operations",
             "settings",
             # CUIDR-04 (#2447): the operator layer is reached from the System
             # Map now that the floating operator pill is gone from the edge.
@@ -11303,48 +11892,20 @@ def render_index_html(
     )
 
     return f"""<!DOCTYPE html>
-<html lang="en">
+<html lang="en" class="fx-city" data-focus="v2">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="pkm-runtime-channel" content="{_e(runtime_channel)}">
   <meta name="pkm-runtime-git-sha" content="{_e(runtime_git_sha)}">
   <title>Companion UI — Real-Note Workspace [{title_suffix}]</title>
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=EB+Garamond:ital,wght@0,400;0,500;1,400&family=JetBrains+Mono:wght@400;500&family=Space+Grotesk:wght@300;400;500;600&display=swap" rel="stylesheet">
   {production_static_link}
+  <link rel="stylesheet" href="{YGGDRASIL_TOKENS_URL}">
+  {scoped_session_script(compatibility_precondition, scoped_document=scoped_document)}
+  <script>{_THEME_BOOTSTRAP_SCRIPT}</script>
   <style>
-    /* Yggdrasil design tokens (subset inlined for offline resilience) */
+    /* Page-local tokens. Yggdrasil tokens come from YGGDRASIL_TOKENS_URL (YDS-03, #5629). */
     :root {{
-      --bg-base:       #070b12;
-      --bg-surface:    #0c1220;
-      --bg-raised:     #111a2e;
-      --bg-overlay:    #162038;
-      --fg-1:          #dce8f0;
-      --fg-2:          #7a9ab8;
-      --fg-3:          #3d5570;
-      --border:        #152030;
-      --border-strong: #1e3050;
-      --border-focus:  #00d4e8;
-      --accent:        #d4a843;
-      --accent-dim:    #80621a;
-      --accent-muted:  #2a1e06;
-      --cyan:          #00d4e8;
-      --cyan-dim:      #007a8a;
-      --cyan-muted:    #001e28;
-      --vault:         #39e87d;
-      --vault-dim:     #1a7840;
-      --vault-muted:   #041a10;
-      --agent:         #4a9eff;
-      --agent-dim:     #1e5a9a;
-      --agent-muted:   #051228;
-      --amber:         #f09030;
-      --amber-dim:     #805010;
-      --amber-muted:   #1a0e02;
-      --destructive:      #ff3d3d;
-      --destructive-dim:  #8a1a1a;
-      --destructive-muted:#160404;
       --au-canonical:  var(--vault);
       --au-projection: var(--cyan);
       --au-proposal:   var(--agent);
@@ -11352,16 +11913,7 @@ def render_index_html(
       --au-receipt:    #b98be0;
       --au-local:      #6b7a90;
       --au-blocked:    var(--destructive);
-      --font-display:  'EB Garamond', Georgia, serif;
-      --font-ui:       'Space Grotesk', system-ui, sans-serif;
-      --font-mono:     'JetBrains Mono', 'Fira Code', ui-monospace, monospace;
-      --text-xs:   0.6875rem;
-      --text-sm:   0.8125rem;
-      --text-base: 0.9375rem;
-      --text-xl:   1.5rem;
-      --text-2xl:  2rem;
-      --radius-sm: 2px;
-      --radius-md: 4px;
+      --font-mono:     ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
     }}
     *, *::before, *::after {{ box-sizing: border-box; margin: 0; padding: 0; }}
     /* Global reset: the `hidden` attribute must always win. Several elements
@@ -11376,7 +11928,7 @@ def render_index_html(
     [hidden] {{ display: none !important; }}
     html {{ font-size: 16px; -webkit-font-smoothing: antialiased; }}
     body {{
-      background: var(--bg-base);
+      background: var(--surface-page);
       color: var(--fg-1);
       font-family: var(--font-ui);
       font-size: var(--text-base);
@@ -11393,10 +11945,10 @@ def render_index_html(
        affordances: one primary, the rest secondary. Used by the vault picker
        (E11) and the entry-screen action row. ---- */
     .btn {{
-      background: var(--bg-raised, #111a2e);
-      border: 1px solid var(--border-strong, #1e3050);
+      background: var(--bg-raised);
+      border: 1px solid var(--border-strong);
       border-radius: var(--radius-md, 4px);
-      color: var(--fg-1, #dce8f0);
+      color: var(--fg-1);
       cursor: pointer;
       font-family: var(--font-ui, system-ui, sans-serif);
       font-size: var(--text-sm, 0.8125rem);
@@ -11406,19 +11958,19 @@ def render_index_html(
       text-align: center;
       text-decoration: none;
     }}
-    .btn:hover {{ border-color: var(--accent, #d4a843); }}
-    .btn:focus-visible {{ outline: 1px solid var(--border-focus, #00d4e8); }}
+    .btn:hover {{ border-color: var(--accent); }}
+    .btn:focus-visible {{ outline: 1px solid var(--border-focus); }}
     .btn--primary {{
-      background: var(--accent, #d4a843);
-      border-color: var(--accent, #d4a843);
-      color: var(--bg-base, #070b12);
+      background: var(--accent);
+      border-color: var(--accent);
+      color: var(--bg-base);
       font-weight: 600;
     }}
-    .btn--primary:hover {{ border-color: var(--fg-1, #dce8f0); }}
+    .btn--primary:hover {{ border-color: var(--fg-1); }}
     .btn--secondary {{
-      background: var(--bg-raised, #111a2e);
-      border-color: var(--border-strong, #1e3050);
-      color: var(--fg-1, #dce8f0);
+      background: var(--bg-raised);
+      border-color: var(--border-strong);
+      color: var(--fg-1);
     }}
 
     /* ---- Top bar ---- */
@@ -11437,12 +11989,12 @@ def render_index_html(
       gap: 6px;
       font-family: var(--font-mono);
       font-size: var(--text-xs);
-      color: var(--fg-3);
+      color: var(--fg-2);
       flex: 1;
       min-width: 0;
     }}
     .topbar-api .api-label {{
-      color: var(--fg-3);
+      color: var(--fg-2);
       letter-spacing: 0.06em;
       text-transform: uppercase;
       flex-shrink: 0;
@@ -11472,7 +12024,7 @@ def render_index_html(
       border-radius: var(--radius-sm);
       background: rgba(240,144,48,0.08);
       border: 1px solid rgba(240,144,48,0.35);
-      color: #f09030;
+      color: var(--amber);
       flex-shrink: 0;
     }}
 
@@ -11489,7 +12041,7 @@ def render_index_html(
     .load-bar label {{
       font-family: var(--font-mono);
       font-size: var(--text-xs);
-      color: var(--fg-3);
+      color: var(--fg-2);
       letter-spacing: 0.06em;
       text-transform: uppercase;
       flex-shrink: 0;
@@ -11530,7 +12082,7 @@ def render_index_html(
     .dev-controls-disclosure > summary.dev-controls-summary {{
       display: inline-block;
       cursor: pointer;
-      color: var(--fg-3);
+      color: var(--fg-2);
       font-size: var(--text-xs);
       font-family: var(--font-mono);
       padding: 2px 8px;
@@ -11542,8 +12094,8 @@ def render_index_html(
       display: inline-block;
       font-size: var(--text-xs);
       font-family: var(--font-mono);
-      color: var(--fg-3);
-      background: var(--surface-2);
+      color: var(--fg-2);
+      background: var(--bg-raised);
       border: 1px solid var(--border);
       border-radius: var(--radius-sm);
       padding: 1px 6px;
@@ -11561,7 +12113,7 @@ def render_index_html(
     .frontmatter-disclosure > summary.frontmatter-summary {{
       cursor: pointer;
       font-size: var(--text-xs);
-      color: var(--fg-3);
+      color: var(--fg-2);
       font-family: var(--font-mono);
       user-select: none;
       list-style: none;
@@ -11577,13 +12129,13 @@ def render_index_html(
     /* ---- Vault browser calm provenance (#1361) ---- */
     .vault-browser-provenance-calm {{
       font-size: var(--text-xs);
-      color: var(--fg-3);
+      color: var(--fg-2);
       display: block;
       padding: 4px 10px 6px;
     }}
     .vault-browser-hidden-count {{
       font-size: var(--text-xs);
-      color: var(--fg-3);
+      color: var(--fg-2);
       padding: 2px 10px 4px;
       display: block;
     }}
@@ -11681,8 +12233,11 @@ def render_index_html(
       background: var(--agent-muted);
     }}
     .vault-browser-left-pane {{
-      background: var(--bg-surface);
-      border-right: 1px solid var(--border);
+      background: var(--surface-panel);
+      border-right: 1px solid var(--surface-panel-border);
+      border-radius: var(--surface-panel-radius);
+      box-shadow: var(--surface-panel-shadow);
+      backdrop-filter: var(--surface-panel-filter);
       display: flex;
       flex-direction: column;
       min-height: 0;
@@ -11703,7 +12258,7 @@ def render_index_html(
       background: none;
       border: none;
       border-radius: var(--radius-sm);
-      color: var(--fg-3);
+      color: var(--fg-2);
       cursor: pointer;
       font-family: var(--font-ui);
       font-size: var(--text-xs);
@@ -11716,7 +12271,7 @@ def render_index_html(
     .left-panel-collapse {{
       background: none;
       border: none;
-      color: var(--fg-3);
+      color: var(--fg-2);
       cursor: pointer;
       margin-left: auto;
       padding: 3px 6px;
@@ -11735,7 +12290,7 @@ def render_index_html(
       padding: 4px 2px;
     }}
     .left-panel-context .lpc-label {{
-      color: var(--fg-3);
+      color: var(--fg-2);
       font-family: var(--font-mono);
       font-size: var(--text-xs);
     }}
@@ -11747,7 +12302,7 @@ def render_index_html(
       white-space: nowrap;
     }}
     .left-panel-context-empty {{
-      color: var(--fg-3);
+      color: var(--fg-2);
       font-size: var(--text-sm);
       margin-top: 8px;
     }}
@@ -11786,10 +12341,25 @@ def render_index_html(
       flex-direction: column;
       overflow: hidden;
     }}
+    /* YDS-03 (#5629): layout material comes from the theme's surface-*
+       tokens (Dark: unchanged; Shell: porcelain sheets on the city backdrop). */
+    .workspace-layout {{
+      gap: var(--surface-frame-gap);
+      padding: var(--surface-frame-gap);
+    }}
+    .workspace-main {{
+      background: var(--surface-main);
+      border-radius: var(--surface-panel-radius);
+      box-shadow: var(--surface-panel-shadow);
+      backdrop-filter: var(--surface-panel-filter);
+    }}
+    .active-note-header h1 {{
+      text-shadow: var(--surface-title-shadow);
+    }}
     .workspace-header-strip {{
       background: var(--bg-surface);
       border-bottom: 1px solid var(--border);
-      color: var(--fg-3);
+      color: var(--fg-2);
       flex-shrink: 0;
       height: 32px;
       min-height: 32px;
@@ -11807,7 +12377,7 @@ def render_index_html(
       width: 100%;
     }}
     .workspace-wordmark {{
-      color: color-mix(in srgb, var(--accent) 72%, var(--fg-3));
+      color: color-mix(in srgb, var(--accent) 72%, var(--fg-2));
       flex-shrink: 0;
       font-family: var(--font-display);
       font-size: 16px;
@@ -11884,7 +12454,7 @@ def render_index_html(
     }}
     .workspace-posture-pill {{
       align-items: center;
-      color: var(--fg-3);
+      color: var(--fg-2);
       display: inline-flex;
       flex-shrink: 0;
       font-family: var(--font-mono);
@@ -11946,7 +12516,7 @@ def render_index_html(
       padding: 0 8px;
     }}
     .workspace-runtime-human-label {{
-      color: var(--fg-3);
+      color: var(--fg-2);
     }}
     .workspace-runtime-status-popover {{
       background: var(--bg-raised);
@@ -11971,7 +12541,7 @@ def render_index_html(
       grid-template-columns: minmax(130px, 0.8fr) minmax(120px, 1fr);
     }}
     .workspace-runtime-popover-key {{
-      color: var(--fg-3);
+      color: var(--fg-2);
       font-family: var(--font-mono);
       font-size: var(--text-xs);
       letter-spacing: 0.06em;
@@ -11988,7 +12558,7 @@ def render_index_html(
       white-space: nowrap;
     }}
     .workspace-freshness {{
-      color: var(--fg-3);
+      color: var(--fg-2);
     }}
     .workspace-header-spacer {{
       flex: 1 1 auto;
@@ -12018,7 +12588,7 @@ def render_index_html(
       background: rgba(240,144,48,0.08);
       border: 1px solid rgba(240,144,48,0.35);
       border-radius: var(--radius-sm);
-      color: #f09030;
+      color: var(--amber);
       height: 28px;
       letter-spacing: 0.07em;
       padding: 0 8px;
@@ -12043,7 +12613,7 @@ def render_index_html(
       font-size: var(--text-xs);
     }}
     .safety-label {{
-      color: var(--fg-3);
+      color: var(--fg-2);
       letter-spacing: 0.06em;
       text-transform: uppercase;
     }}
@@ -12195,7 +12765,7 @@ def render_index_html(
       background: transparent;
       border: 1px solid transparent;
       border-radius: var(--radius-sm);
-      color: var(--fg-3);
+      color: var(--fg-2);
       cursor: pointer;
       display: inline-flex;
       font-family: var(--font-ui);
@@ -12227,7 +12797,7 @@ def render_index_html(
       background: transparent;
       border: 1px solid transparent;
       border-radius: var(--radius-sm);
-      color: var(--fg-3);
+      color: var(--fg-2);
       cursor: pointer;
       display: none;
       font-size: 18px;
@@ -12280,13 +12850,13 @@ def render_index_html(
       gap: 4px 6px;
       font-family: var(--font-mono);
       font-size: 12px;
-      color: var(--fg-3);
+      color: var(--fg-2);
       margin-top: 4px;
       margin-bottom: 6px;
     }}
-    .breadcrumb-path {{ color: var(--fg-3); }}
+    .breadcrumb-path {{ color: var(--fg-2); }}
     .breadcrumb-sep {{ color: var(--border-strong); }}
-    .breadcrumb-meta-item {{ color: var(--fg-3); }}
+    .breadcrumb-meta-item {{ color: var(--fg-2); }}
     /* #2563 — the properties detail body now renders inside the Tier-2 anchored
        popover (.note-properties-popover) reached from the utility line, not an
        inline breadcrumb <details>. The body card styling is retained. */
@@ -12314,7 +12884,7 @@ def render_index_html(
       gap: 4px 8px;
       font-family: var(--font-mono);
       font-size: var(--text-xs);
-      color: var(--fg-3);
+      color: var(--fg-2);
     }}
     .prov-item {{ display: inline-flex; align-items: baseline; gap: 4px; }}
     .artifact-identity-pill, .content-hash-pill {{
@@ -12327,7 +12897,7 @@ def render_index_html(
       border-color: rgba(212,168,67,0.35);
     }}
     .identity-meta {{
-      color: var(--fg-3);
+      color: var(--fg-2);
       font-size: var(--text-xs);
     }}
     .identity-caution {{
@@ -12344,13 +12914,13 @@ def render_index_html(
       padding: 4px 7px;
     }}
     .identity-caution small {{
-      color: var(--fg-3);
+      color: var(--fg-2);
       font-size: var(--text-xs);
     }}
     .prov-label {{
       letter-spacing: 0.06em;
       text-transform: uppercase;
-      color: var(--fg-3);
+      color: var(--fg-2);
     }}
     .prov-item code {{
       background: none;
@@ -12380,12 +12950,12 @@ def render_index_html(
       margin-bottom: 8px;
     }}
     .vault-properties-label {{
-      color: var(--fg-3);
+      color: var(--fg-2);
       letter-spacing: 0.08em;
       text-transform: uppercase;
     }}
     .vault-properties-mode {{
-      color: var(--fg-3);
+      color: var(--fg-2);
     }}
     .vault-properties-list {{
       display: flex;
@@ -12400,7 +12970,7 @@ def render_index_html(
       min-width: min(180px, 100%);
     }}
     .vault-property dt {{
-      color: var(--fg-3);
+      color: var(--fg-2);
       margin: 0;
     }}
     .vault-property dd {{
@@ -12413,7 +12983,7 @@ def render_index_html(
       border: 1px solid var(--border);
       border-radius: 999px;
       padding: 1px 7px;
-      background: var(--bg);
+      background: var(--bg-base);
       color: var(--fg-1);
     }}
     .vault-properties-invalid {{
@@ -12533,7 +13103,7 @@ def render_index_html(
       padding: 2px 6px;
     }}
     .tts-readback-status {{
-      color: var(--fg-3);
+      color: var(--fg-2);
       font-size: var(--text-xs);
     }}
     .tts-plan-inspection {{
@@ -12643,7 +13213,7 @@ def render_index_html(
       font-weight: 600;
     }}
     .note-edit-actions {{ display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }}
-    .note-edit-status {{ color: var(--fg-3); font-family: var(--font-mono); font-size: var(--text-xs); }}
+    .note-edit-status {{ color: var(--fg-2); font-family: var(--font-mono); font-size: var(--text-xs); }}
     .note-edit-status.ok {{ color: var(--cyan); }}
     .note-edit-status.error {{ color: var(--destructive); }}
     /* #2563 — Read-aloud active = a minimal transport docked to the utility line
@@ -12669,12 +13239,12 @@ def render_index_html(
     }}
     .tts-transport-btn:hover {{ border-color: var(--accent); }}
     .tts-transport-position {{
-      color: var(--fg-3);
+      color: var(--fg-2);
       font-family: var(--font-mono);
       font-size: var(--text-xs);
     }}
     .note-source-editor {{
-      background: var(--bg-base);
+      background: var(--surface-reading);
       border: 1px solid var(--border-strong);
       border-radius: var(--radius-md);
       box-sizing: border-box;
@@ -12696,11 +13266,11 @@ def render_index_html(
        sits inside the dark agent rail; bring it onto the design-system palette
        so it never renders default white textarea chrome. */
     .rail-textarea {{
-      background: var(--bg-raised, #111a2e);
-      border: 1px solid var(--border-strong, #1e3050);
+      background: var(--bg-raised);
+      border: 1px solid var(--border-strong);
       border-radius: var(--radius-md, 4px);
       box-sizing: border-box;
-      color: var(--fg-1, #dce8f0);
+      color: var(--fg-1);
       font-family: var(--font-ui, system-ui, sans-serif);
       font-size: var(--text-sm, 0.8125rem);
       line-height: 1.5;
@@ -12708,14 +13278,14 @@ def render_index_html(
       resize: vertical;
       width: 100%;
     }}
-    .rail-textarea::placeholder {{ color: var(--fg-3, #3d5570); }}
-    .rail-textarea:focus {{ outline: 1px solid var(--border-focus, #00d4e8); }}
+    .rail-textarea::placeholder {{ color: var(--fg-3); }}
+    .rail-textarea:focus {{ outline: 1px solid var(--border-focus); }}
     /* Design review §6.1 — body column is a reading surface, not a card.
        Background matches the page; no inset border; line-length capped at 68ch.
        §3.3/§7 — the reading column does not own a second nested scroll and is
        not height-clamped; it grows naturally inside the .note-body scroll. */
     .note-body-content {{
-      background: var(--bg-base);
+      background: var(--surface-reading);
       border: none;
       border-radius: 0;
       margin: 0 auto;
@@ -12793,7 +13363,7 @@ def render_index_html(
       font-weight: 500;
       letter-spacing: 0.08em;
       text-transform: uppercase;
-      color: var(--fg-3);
+      color: var(--fg-2);
       margin: 16px 0 4px;
     }}
     /* §6.3 — block rhythm */
@@ -12848,7 +13418,7 @@ def render_index_html(
     }}
     .vault-markdown-rendered th {{
       background: var(--bg-base);
-      color: var(--fg-3);
+      color: var(--fg-2);
       font-family: var(--font-mono);
       font-size: 11px;
       font-weight: 500;
@@ -12979,7 +13549,7 @@ def render_index_html(
     }}
     .vault-markdown-rendered .panel-decision-identity {{
       margin: 8px 0 0;
-      color: var(--fg-3);
+      color: var(--fg-2);
       font-size: 0.78rem;
       line-height: 1.3;
     }}
@@ -13009,7 +13579,7 @@ def render_index_html(
        checked state is unambiguous beyond the checkbox alone. */
     .vault-markdown-rendered li.task-list-item[data-task-state="x"],
     .vault-markdown-rendered li.task-list-item[data-task-state="X"] {{
-      color: var(--fg-3);
+      color: var(--fg-2);
       text-decoration: line-through;
     }}
     {note_outline_css()}
@@ -13273,7 +13843,7 @@ def render_index_html(
       font-size: var(--text-xs);
       letter-spacing: 0.08em;
       text-transform: uppercase;
-      color: var(--fg-3);
+      color: var(--fg-2);
       padding: 8px 0 10px;
       border-bottom: 1px solid var(--border);
       margin-bottom: 4px;
@@ -13293,21 +13863,24 @@ def render_index_html(
       font-size: var(--text-sm);
     }}
     .rail-resting-state {{
-      color: var(--fg-3);
+      color: var(--fg-2);
       font-family: var(--font-mono);
       font-size: var(--text-xs);
     }}
     .rail-resting-note {{
       margin-top: 12px;
-      color: var(--fg-3);
+      color: var(--fg-2);
       font-size: var(--text-xs);
       line-height: 1.5;
     }}
     .agent-rail {{
       width: 280px;
       flex-shrink: 0;
-      background: var(--bg-surface);
-      border-left: 1px solid color-mix(in srgb, var(--border) 72%, transparent);
+      background: var(--surface-panel);
+      border-radius: var(--surface-panel-radius);
+      box-shadow: var(--surface-panel-shadow);
+      backdrop-filter: var(--surface-panel-filter);
+      border-left: 1px solid color-mix(in srgb, var(--surface-panel-border) 72%, transparent);
       display: flex;
       flex-direction: column;
       overflow: hidden;
@@ -13330,14 +13903,14 @@ def render_index_html(
       font-family: var(--font-mono);
       font-size: var(--text-xs);
       letter-spacing: 0.04em;
-      color: var(--fg-3);
+      color: var(--fg-2);
     }}
     .rail-label {{
       font-family: var(--font-mono);
       font-size: var(--text-xs);
       letter-spacing: 0.06em;
       text-transform: uppercase;
-      color: var(--fg-3);
+      color: var(--fg-2);
     }}
     .rail-badge {{
       font-family: var(--font-mono);
@@ -13359,7 +13932,7 @@ def render_index_html(
       overflow-y: auto;
       padding: 16px;
       font-size: var(--text-sm);
-      color: var(--fg-3);
+      color: var(--fg-2);
       display: flex;
       flex-direction: column;
       gap: 10px;
@@ -13374,13 +13947,89 @@ def render_index_html(
       font-style: normal;
     }}
     .rail-state-label {{
-      color: var(--fg-3);
+      color: var(--fg-2);
       letter-spacing: 0.06em;
       text-transform: uppercase;
     }}
     .rail-state-value, .rail-state-count {{
       color: var(--fg-2);
     }}
+{episode_debrief_review_style()}
+{retention_candidates_style()}
+{meeting_capture_controls_style()}
+{meeting_sidecar_style()}
+{meeting_note_review_style()}
+    /* ---- CAL-03 decision calibration revisit card ---- */
+    .calibration-revisit-card {{
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      padding: 12px;
+      border: 1px solid var(--border-strong);
+      border-left: 3px solid var(--cyan);
+      border-radius: var(--radius-md);
+      background: var(--bg-raised);
+      color: var(--fg-1);
+    }}
+    .calibration-revisit-card.cal-quiet {{
+      border-left-color: var(--fg-3);
+      color: var(--fg-2);
+    }}
+    .cal-head {{
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }}
+    .cal-eyebrow, .cal-meta, .cal-hint {{
+      color: var(--fg-2);
+      font-family: var(--font-mono);
+      font-size: var(--text-xs);
+      letter-spacing: 0.04em;
+    }}
+    .cal-eyebrow {{ text-transform: uppercase; }}
+    .cal-badge, .cal-badge--amber {{
+      border: 1px solid var(--border-strong);
+      border-radius: var(--radius-sm);
+      color: var(--cyan);
+      font-family: var(--font-mono);
+      font-size: var(--text-xs);
+      padding: 1px 6px;
+    }}
+    .cal-badge--amber {{ color: var(--amber); border-color: var(--amber); }}
+    .cal-q {{
+      color: var(--fg-1);
+      font-size: var(--text-sm);
+      font-weight: 500;
+      line-height: 1.35;
+    }}
+    .cal-title {{ color: var(--cyan); }}
+    .cal-pick-group {{ border: 0; display: flex; flex-direction: column; gap: 6px; }}
+    .cal-pick-group legend {{ color: var(--fg-2); font-size: var(--text-xs); margin-bottom: 2px; }}
+    .cal-picks {{ display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }}
+    .cal-pick, .cal-dismiss {{
+      cursor: pointer;
+      font-family: var(--font-ui);
+      font-size: var(--text-xs);
+      line-height: 1.2;
+      min-height: 34px;
+      padding: 7px 8px;
+      border-radius: var(--radius-sm);
+    }}
+    .cal-pick {{ background: var(--bg-surface); border: 1px solid var(--border-strong); color: var(--fg-1); }}
+    .cal-pick:hover, .cal-pick:focus-visible {{ border-color: var(--cyan); color: var(--cyan); }}
+    .cal-dismiss {{ background: transparent; border: 1px solid var(--border); color: var(--fg-2); }}
+    .cal-dismiss:hover, .cal-dismiss:focus-visible {{ border-color: var(--amber); color: var(--amber); }}
+    .cal-note-label {{ color: var(--fg-2); font-size: var(--text-xs); }}
+    .cal-note {{
+      background: var(--bg-surface); border: 1px solid var(--border); border-radius: var(--radius-sm);
+      color: var(--fg-1); font: inherit; min-height: 48px; padding: 6px 8px; resize: vertical;
+    }}
+    .cal-note:focus {{ border-color: var(--border-focus); outline: 1px solid var(--border-focus); }}
+    .cal-alert {{ color: var(--amber); font-size: var(--text-xs); }}
+    .cal-alert[hidden] {{ display: none; }}
+    @media (min-width: 1100px) {{ .cal-picks {{ grid-template-columns: repeat(4, minmax(0, 1fr)); }} }}
+    @media print {{ .cal-pick-group, .cal-note-label, .cal-note, .cal-foot {{ display: none; }} }}
     /* ---- Commitment surface (read-only): Next (warm) / Review (cool) ---- */
     .commitments-mode {{ display: flex; flex-direction: column; gap: 12px; }}
     .commitment-group {{ display: flex; flex-direction: column; gap: 6px; }}
@@ -13393,11 +14042,11 @@ def render_index_html(
     .commitment-group.g-next .commitment-group-label {{ color: var(--accent); }}
     .commitment-group.g-review .commitment-group-label {{ color: var(--fg-2); }}
     .commitment-group-sub {{
-      color: var(--fg-3); white-space: nowrap; overflow: hidden;
+      color: var(--fg-2); white-space: nowrap; overflow: hidden;
       text-overflow: ellipsis; min-width: 0;
     }}
     .commitment-group-count {{
-      margin-left: auto; color: var(--fg-3);
+      margin-left: auto; color: var(--fg-2);
       border: 1px solid var(--border-strong); border-radius: var(--radius-sm);
       padding: 0 6px;
     }}
@@ -13408,7 +14057,7 @@ def render_index_html(
       padding: 8px; margin: 0 -2px;
     }}
     .commitment-group-empty {{
-      font-family: var(--font-mono); font-size: 10px; color: var(--fg-3);
+      font-family: var(--font-mono); font-size: 10px; color: var(--fg-2);
       letter-spacing: 0.06em; padding: 2px 0 2px 10px;
       border-left: 2px solid var(--border);
     }}
@@ -13424,13 +14073,13 @@ def render_index_html(
       flex: none; margin-top: 1px;
       font-family: var(--font-mono); font-size: 9px; letter-spacing: 0.06em;
       text-transform: uppercase; padding: 1px 5px; border-radius: var(--radius-sm);
-      border: 1px solid var(--border-strong); color: var(--fg-3); white-space: nowrap;
+      border: 1px solid var(--border-strong); color: var(--fg-2); white-space: nowrap;
     }}
     .commitment-target {{
-      font-family: var(--font-mono); font-size: 10px; color: var(--fg-3);
+      font-family: var(--font-mono); font-size: 10px; color: var(--fg-2);
       letter-spacing: 0.06em; margin-top: 4px; display: flex; align-items: center; gap: 5px;
     }}
-    .commitment-arrow, .commitment-cycle {{ color: var(--fg-3); }}
+    .commitment-arrow, .commitment-cycle {{ color: var(--fg-2); }}
     .commitment-cycle {{ font-family: var(--font-mono); font-size: 11px; margin-right: 5px; }}
     .commitment-prov {{ font-size: 11px; margin-top: 3px; line-height: 1.4; font-style: italic; }}
     /* next_action — warm, clearest (still calm) */
@@ -13450,7 +14099,7 @@ def render_index_html(
     .commitment-item.k-review {{ border-left-color: var(--fg-3); }}
     .commitment-item.k-review .commitment-summary {{ color: var(--fg-1); font-weight: 400; }}
     .commitment-item.k-review .commitment-kind-tag {{ color: var(--fg-2); border-color: var(--border-strong); }}
-    .commitment-item.k-review .commitment-prov {{ color: var(--fg-3); }}
+    .commitment-item.k-review .commitment-prov {{ color: var(--fg-2); }}
     /* empty-but-healthy — affirmative vault-green zero */
     .commitments-empty {{ display: flex; align-items: center; gap: 8px; padding: 8px 0; }}
     .commitments-empty-dot {{
@@ -13459,7 +14108,7 @@ def render_index_html(
     .commitments-empty-msg {{ font-size: var(--text-sm); color: var(--fg-2); }}
     /* freshness / provenance footer */
     .commitments-foot {{
-      font-family: var(--font-mono); font-size: 10px; color: var(--fg-3);
+      font-family: var(--font-mono); font-size: 10px; color: var(--fg-2);
       letter-spacing: 0.06em; margin-top: 4px; padding-top: 8px;
       border-top: 1px solid var(--border);
     }}
@@ -13500,7 +14149,7 @@ def render_index_html(
       font-family: var(--font-mono);
       font-size: var(--text-xs);
       letter-spacing: 0.03em;
-      color: var(--fg-3);
+      color: var(--fg-2);
     }}
 
     .resurface-candidate {{
@@ -13548,7 +14197,7 @@ def render_index_html(
       font-family: var(--font-mono);
       font-size: var(--text-xs);
       line-height: 1.45;
-      color: var(--fg-3);
+      color: var(--fg-2);
     }}
 
     .resurface-source {{
@@ -13568,7 +14217,7 @@ def render_index_html(
     }}
     .resurface-source::before {{
       content: "→"; 
-      color: var(--fg-3);
+      color: var(--fg-2);
       transition: color 150ms ease;
     }}
     .resurface-source:hover,
@@ -13592,7 +14241,7 @@ def render_index_html(
       font-size: 10px;
       line-height: 1;
       letter-spacing: 0.02em;
-      color: var(--fg-3);
+      color: var(--fg-2);
       padding: 3px 7px;
       background: color-mix(in srgb, var(--bg-raised) 55%, transparent);
       border: 1px solid var(--border);
@@ -13617,7 +14266,7 @@ def render_index_html(
       line-height: 1.2;
       letter-spacing: 0.02em;
       text-align: left;
-      color: var(--fg-3);
+      color: var(--fg-2);
       background: transparent;
       border: 1px solid transparent;
       border-radius: var(--radius-sm);
@@ -13670,12 +14319,12 @@ def render_index_html(
       line-height: 1.5;
       letter-spacing: 0.02em;
       font-style: italic;
-      color: var(--fg-3);
+      color: var(--fg-2);
       padding: 2px 1px;
     }}
     .resurface-withheld-glyph {{
       font-style: normal;
-      color: var(--fg-3);
+      color: var(--fg-2);
       opacity: 0.7;
       margin-right: 2px;
     }}
@@ -13710,7 +14359,7 @@ def render_index_html(
     .resurface-empty-sub {{
       font-size: var(--text-xs);
       line-height: 1.5;
-      color: var(--fg-3);
+      color: var(--fg-2);
     }}
 
     .resurface-mode[data-affordance-status="unavailable"] .rail-state-value {{
@@ -13793,7 +14442,7 @@ def render_index_html(
       opacity: 0.55;
     }}
     .canvas-presence {{
-      color: var(--fg-3);
+      color: var(--fg-2);
       font-family: var(--font-mono);
       font-size: var(--text-xs);
       grid-column: 1 / -1;
@@ -13809,7 +14458,7 @@ def render_index_html(
       padding: 10px;
     }}
     .canvas-body-edit-composer label, .canvas-undo-state {{
-      color: var(--fg-3);
+      color: var(--fg-2);
       font-family: var(--font-mono);
       font-size: var(--text-xs);
       letter-spacing: 0.06em;
@@ -13861,7 +14510,7 @@ def render_index_html(
       width: 100%;
     }}
     .canvas-provenance {{
-      color: var(--fg-3);
+      color: var(--fg-2);
       display: flex;
       flex-direction: column;
       font-family: var(--font-mono);
@@ -13875,7 +14524,7 @@ def render_index_html(
       overflow-wrap: anywhere;
     }}
     .canvas-provenance-label {{
-      color: var(--fg-3);
+      color: var(--fg-2);
       letter-spacing: 0.06em;
       text-transform: uppercase;
     }}
@@ -14135,7 +14784,8 @@ def render_index_html(
         display: none;
       }}
       .portrait-sheet {{
-        background: var(--bg-surface);
+        background: var(--surface-panel);
+        backdrop-filter: var(--surface-panel-filter);
         border-top: 1px solid var(--border);
         bottom: 0;
         display: block;
@@ -14191,7 +14841,7 @@ def render_index_html(
       letter-spacing: 0.08em;
       text-transform: uppercase;
       font-size: 11px;
-      color: var(--fg-3);
+      color: var(--fg-2);
     }}
     .panel-section[data-section-state="active"] .panel-section-title {{
       color: var(--au-proposal);
@@ -14207,7 +14857,7 @@ def render_index_html(
       margin-bottom: 6px;
     }}
     .panel-proposal-defer-consequence {{
-      color: var(--fg-3);
+      color: var(--fg-2);
       font-size: 12px;
       margin-top: 4px;
     }}
@@ -14220,12 +14870,12 @@ def render_index_html(
     }}
     .panel-proposal-blocked .panel-blocked-reason-label,
     .panel-proposal-blocked .panel-blocked-recourse-label {{
-      color: var(--fg-3);
+      color: var(--fg-2);
       display: block;
       margin-top: 4px;
     }}
     .panel-section-provenance {{
-      color: var(--fg-3);
+      color: var(--fg-2);
       font-family: var(--font-mono);
       font-size: 12px;
       margin-bottom: 4px;
@@ -14261,7 +14911,7 @@ def render_index_html(
     .panel-action-defer {{
       background: transparent;
       border: none;
-      color: var(--fg-3);
+      color: var(--fg-2);
       cursor: pointer;
       font-family: var(--font-ui);
       font-size: 12px;
@@ -14273,7 +14923,7 @@ def render_index_html(
     .reorient-recall-trigger {{
       display: inline;
       cursor: pointer;
-      color: var(--fg-3);
+      color: var(--fg-2);
       font-family: var(--font-mono);
       font-size: var(--text-xs);
       list-style: none;
@@ -14378,12 +15028,12 @@ def render_index_html(
       white-space: nowrap;
     }}
     .body-edit-disabled .absent-reason {{
-      color: var(--fg-3);
+      color: var(--fg-2);
       font-size: var(--text-xs);
     }}
     .body-edit-header {{ display: flex; flex-direction: column; gap: 2px; }}
     .body-edit-label {{ color: var(--fg-1); font-family: var(--font-ui); font-size: var(--text-sm); font-weight: 600; }}
-    .body-edit-note {{ color: var(--fg-3); font-family: var(--font-mono); font-size: var(--text-xs); }}
+    .body-edit-note {{ color: var(--fg-2); font-family: var(--font-mono); font-size: var(--text-xs); }}
     .body-edit-codemirror {{
       background: var(--bg-raised);
       border: 1px solid var(--border-strong);
@@ -14503,7 +15153,7 @@ def render_index_html(
       font-weight: 600;
     }}
     .vault-browser-identity {{
-      color: var(--fg-3);
+      color: var(--fg-2);
       font-family: var(--font-mono);
       font-size: var(--text-xs);
     }}
@@ -14541,7 +15191,7 @@ def render_index_html(
       padding-bottom: 6px;
     }}
     .vault-browser-filters-summary {{
-      color: var(--fg-3);
+      color: var(--fg-2);
       cursor: pointer;
       font-family: var(--font-mono);
       font-size: var(--text-xs);
@@ -14624,7 +15274,7 @@ def render_index_html(
       white-space: nowrap;
     }}
     .vault-tree-folder-summary::before {{
-      color: var(--fg-3);
+      color: var(--fg-2);
       content: "\\203A";
       display: inline-block;
       flex-shrink: 0;
@@ -14662,7 +15312,7 @@ def render_index_html(
       padding: 6px 2px 2px;
     }}
     .vault-browser-pagination-summary {{
-      color: var(--fg-3);
+      color: var(--fg-2);
       font-family: var(--font-mono);
       font-size: var(--text-xs);
     }}
@@ -14710,7 +15360,7 @@ def render_index_html(
       padding-top: 6px;
     }}
     .vault-browser-inspector-summary {{
-      color: var(--fg-3);
+      color: var(--fg-2);
       cursor: pointer;
       font-family: var(--font-mono);
       font-size: var(--text-xs);
@@ -14731,7 +15381,7 @@ def render_index_html(
       padding: 2px 0;
     }}
     .inspector-field > .inspector-label {{
-      color: var(--fg-3);
+      color: var(--fg-2);
       flex-shrink: 0;
     }}
     .receipt-row {{
@@ -14761,7 +15411,7 @@ def render_index_html(
     }}
     .receipt-detail[hidden] {{ display: none; }}
     .receipt-detail-label {{
-      color: var(--fg-3);
+      color: var(--fg-2);
       font-family: var(--font-mono);
       font-size: var(--text-xs);
     }}
@@ -14788,7 +15438,7 @@ def render_index_html(
     .vault-related-path,
     .vault-related-score,
     .vault-related-signal {{
-      color: var(--fg-3);
+      color: var(--fg-2);
       font-family: var(--font-mono);
       font-size: var(--text-xs);
       overflow-wrap: anywhere;
@@ -14802,8 +15452,9 @@ def render_index_html(
        "Browse vault notes" toggle matches the Outline heading label. */
     .vault-browser-meta,
     .vault-browser-state {{ display: none; }}
+    .vault-browser-state:not([data-testid="workspace-vault-browser-state-ready"]) {{ display: block; }}
     .vault-browser > summary[data-testid="workspace-vault-browser-toggle"] {{
-      color: var(--fg-3);
+      color: var(--fg-2);
       cursor: pointer;
       font-family: var(--font-mono);
       font-size: var(--text-xs);
@@ -14824,7 +15475,7 @@ def render_index_html(
       z-index: 1;
     }}
     .vault-browser-group-label {{
-      color: var(--fg-3);
+      color: var(--fg-2);
       display: block;
       font-family: var(--font-mono);
       font-size: var(--text-xs);
@@ -14840,7 +15491,7 @@ def render_index_html(
       white-space: nowrap;
     }}
     .vault-browser-row-path {{
-      color: var(--fg-3);
+      color: var(--fg-2);
       direction: rtl;
       display: block;
       font-size: var(--text-xs);
@@ -14864,12 +15515,12 @@ def render_index_html(
       font-size: var(--text-sm);
     }}
     .vault-browser-item-path {{
-      color: var(--fg-3);
+      color: var(--fg-2);
       font-family: var(--font-mono);
       font-size: var(--text-xs);
     }}
     .vault-browser-status {{
-      color: var(--fg-3);
+      color: var(--fg-2);
       font-family: var(--font-mono);
       font-size: var(--text-xs);
       text-align: center;
@@ -14922,10 +15573,10 @@ def render_index_html(
     }}
     .vault-picker-filter-row {{ display: block; }}
     .vault-picker-filter {{
-      background: var(--bg-raised, #111a2e);
-      border: 1px solid var(--border-strong, #1e3050);
+      background: var(--bg-raised);
+      border: 1px solid var(--border-strong);
       border-radius: var(--radius-md, 4px);
-      color: var(--fg-1, #dce8f0);
+      color: var(--fg-1);
       font-family: var(--font-ui);
       font-size: var(--text-sm);
       padding: 7px 10px;
@@ -14944,10 +15595,10 @@ def render_index_html(
     .vault-picker-row[hidden] {{ display: none; }}
     .vault-picker-row-button {{
       align-items: flex-start;
-      background: var(--bg-raised, #111a2e);
-      border: 1px solid var(--border, #152030);
+      background: var(--bg-raised);
+      border: 1px solid var(--border);
       border-radius: var(--radius-md, 6px);
-      color: var(--fg-1, #dce8f0);
+      color: var(--fg-1);
       cursor: pointer;
       display: grid;
       font-family: var(--font-ui);
@@ -14956,9 +15607,9 @@ def render_index_html(
       text-align: left;
       width: 100%;
     }}
-    .vault-picker-row-button:hover {{ border-color: var(--border-strong, #1e3050); }}
+    .vault-picker-row-button:hover {{ border-color: var(--border-strong); }}
     .vault-picker-row--pinned .vault-picker-row-button {{
-      border-color: var(--accent, #5b8cff);
+      border-color: var(--accent);
     }}
     .vault-picker-row-head {{
       align-items: baseline;
@@ -14972,25 +15623,25 @@ def render_index_html(
       font-weight: 500;
     }}
     .vault-picker-row-badge {{
-      background: var(--accent, #5b8cff);
+      background: var(--accent);
       border-radius: 999px;
-      color: var(--bg-base, #060b14);
+      color: var(--bg-base);
       font-size: var(--text-xs, 11px);
       letter-spacing: 0.02em;
       padding: 1px 8px;
     }}
     .vault-picker-row-badge--soon {{
       background: transparent;
-      border: 1px solid var(--border-strong, #1e3050);
-      color: var(--fg-3);
+      border: 1px solid var(--border-strong);
+      color: var(--fg-2);
     }}
     .vault-picker-row-time {{
-      color: var(--fg-3);
+      color: var(--fg-2);
       font-size: var(--text-xs, 11px);
       margin-left: auto;
     }}
     .vault-picker-row-path {{
-      color: var(--fg-3);
+      color: var(--fg-2);
       font-family: var(--font-mono);
       font-size: var(--text-xs, 11px);
       overflow-wrap: anywhere;
@@ -14999,18 +15650,18 @@ def render_index_html(
       border-style: dashed;
       cursor: default;
     }}
-    .vault-picker-browse-hint {{ color: var(--fg-3); }}
+    .vault-picker-browse-hint {{ color: var(--fg-2); }}
     .vault-picker-footer {{
-      color: var(--fg-3);
+      color: var(--fg-2);
       font-family: var(--font-ui);
       font-size: var(--text-sm);
     }}
     .vault-picker-operator {{
-      border-top: 1px solid var(--border, #152030);
+      border-top: 1px solid var(--border);
       padding-top: 8px;
     }}
     .vault-picker-operator-summary {{
-      color: var(--fg-3);
+      color: var(--fg-2);
       cursor: pointer;
       font-size: var(--text-sm);
     }}
@@ -15021,10 +15672,10 @@ def render_index_html(
       padding-top: 8px;
     }}
     .vault-picker-operator-action {{
-      background: var(--bg-raised, #111a2e);
-      border: 1px solid var(--border-strong, #1e3050);
+      background: var(--bg-raised);
+      border: 1px solid var(--border-strong);
       border-radius: var(--radius-md, 4px);
-      color: var(--fg-1, #dce8f0);
+      color: var(--fg-1);
       cursor: pointer;
       font-family: var(--font-ui);
       font-size: var(--text-sm);
@@ -15034,29 +15685,29 @@ def render_index_html(
       display: flex;
       flex-direction: column;
       gap: 8px;
-      border: 1px solid var(--border-strong, #1e3050);
+      border: 1px solid var(--border-strong);
       border-radius: var(--radius-md, 4px);
       padding: 12px;
     }}
     .vault-picker-initialize-copy {{
-      color: var(--fg-2, #aebfce);
+      color: var(--fg-2);
       font-family: var(--font-ui);
       font-size: var(--text-sm);
       margin: 0;
     }}
     .vault-picker-initialize-button {{
       align-self: flex-start;
-      background: var(--accent, #5b8cff);
-      border: 1px solid var(--accent, #5b8cff);
+      background: var(--accent);
+      border: 1px solid var(--accent);
       border-radius: var(--radius-md, 4px);
-      color: var(--bg-base, #060b14);
+      color: var(--bg-base);
       cursor: pointer;
       font-family: var(--font-ui);
       font-size: var(--text-sm);
       padding: 6px 12px;
     }}
     .vault-picker-initialize-error {{
-      color: var(--fg-2, #aebfce);
+      color: var(--fg-2);
       font-family: var(--font-ui);
       font-size: var(--text-xs, 11px);
       margin: 0;
@@ -15068,7 +15719,7 @@ def render_index_html(
     .vault-picker-fs-back {{
       background: transparent;
       border: none;
-      color: var(--fg-3);
+      color: var(--fg-2);
       cursor: pointer;
       font-family: var(--font-ui);
       font-size: var(--text-sm);
@@ -15087,14 +15738,14 @@ def render_index_html(
     .vault-picker-fs-crumb {{
       background: transparent;
       border: none;
-      color: var(--accent, #5b8cff);
+      color: var(--accent);
       cursor: pointer;
       font-family: var(--font-mono);
       font-size: var(--text-sm);
       padding: 0;
     }}
     .vault-picker-fs-crumb:hover {{ text-decoration: underline; }}
-    .vault-picker-fs-crumb-sep {{ color: var(--fg-3); }}
+    .vault-picker-fs-crumb-sep {{ color: var(--fg-2); }}
     .vault-picker-fs-row {{ margin: 0; }}
     .vault-picker-fs-row[hidden] {{ display: none; }}
     .vault-picker-fs-row-main {{
@@ -15103,54 +15754,54 @@ def render_index_html(
       gap: 8px;
     }}
     .vault-picker-fs-enter {{
-      background: var(--bg-raised, #111a2e);
-      border: 1px solid var(--border, #152030);
+      background: var(--bg-raised);
+      border: 1px solid var(--border);
       border-radius: var(--radius-md, 6px);
-      color: var(--fg-1, #dce8f0);
+      color: var(--fg-1);
       cursor: pointer;
       flex: 1 1 auto;
       font-family: var(--font-ui);
       padding: 9px 12px;
       text-align: left;
     }}
-    .vault-picker-fs-enter:hover {{ border-color: var(--border-strong, #1e3050); }}
+    .vault-picker-fs-enter:hover {{ border-color: var(--border-strong); }}
     .vault-picker-fs-row--vault .vault-picker-fs-enter {{
-      border-color: var(--vault, #39e87d);
+      border-color: var(--vault);
     }}
     .vault-picker-row-badge--vault {{
-      background: var(--vault, #39e87d);
-      color: var(--vault-muted, #041a10);
+      background: var(--vault);
+      color: var(--vault-muted);
     }}
     .vault-picker-fs-row-action {{ flex: 0 0 auto; }}
     .vault-picker-fs-open {{
-      background: var(--vault, #39e87d);
-      border: 1px solid var(--vault, #39e87d);
+      background: var(--vault);
+      border: 1px solid var(--vault);
       border-radius: var(--radius-md, 4px);
-      color: var(--vault-muted, #041a10);
+      color: var(--vault-muted);
       cursor: pointer;
       font-family: var(--font-ui);
       font-size: var(--text-sm);
       padding: 6px 12px;
     }}
     .vault-picker-fs-init {{
-      background: var(--bg-raised, #111a2e);
-      border: 1px solid var(--border-strong, #1e3050);
+      background: var(--bg-raised);
+      border: 1px solid var(--border-strong);
       border-radius: var(--radius-md, 4px);
-      color: var(--fg-1, #dce8f0);
+      color: var(--fg-1);
       cursor: pointer;
       font-family: var(--font-ui);
       font-size: var(--text-sm);
       padding: 6px 10px;
     }}
     .vault-picker-fs-row-error, .vault-picker-fs-error, .vault-picker-select-error {{
-      color: var(--fg-2, #aebfce);
+      color: var(--fg-2);
       font-family: var(--font-ui);
       font-size: var(--text-xs, 11px);
       margin: 2px 0 0;
     }}
-    .vault-picker-select-error {{ color: var(--danger, #e06c75); margin-top: 6px; }}
-    .vault-picker-fs-empty {{ color: var(--fg-3); font-family: var(--font-ui); font-size: var(--text-sm); margin: 0; }}
-    .vault-picker-fs-footer {{ color: var(--fg-3); font-family: var(--font-ui); font-size: var(--text-sm); }}
+    .vault-picker-select-error {{ color: var(--destructive); margin-top: 6px; }}
+    .vault-picker-fs-empty {{ color: var(--fg-2); font-family: var(--font-ui); font-size: var(--text-sm); margin: 0; }}
+    .vault-picker-fs-footer {{ color: var(--fg-2); font-family: var(--font-ui); font-size: var(--text-sm); }}
   </style>
 </head>
 <body data-diagnostics="{'true' if diagnostics else 'false'}" data-posture-emphasis="{DEFAULT_POSTURE_EMPHASIS}" {entry_state_attributes(entry_resolution)}>
@@ -15204,7 +15855,7 @@ def render_index_html(
       {guidance_callout_markup('vault')}
       <input type="text" class="vault-browser-search" id="vault-browser-search"
              data-testid="vault-browser-search"
-             placeholder="Search by title or path…"
+             placeholder="Search by title, path, or note text…"
              autocomplete="off">
       <ul class="vault-browser-list" id="vault-browser-list"
           data-testid="vault-browser-list"></ul>
@@ -15217,6 +15868,7 @@ def render_index_html(
   {panel_palette_markup(fields)}
   {memory_review_drawer_markup()}
   {receipts_history_modal_markup()}
+  {operations_workspace_markup()}
   {settings_drawer_markup(fields)}
   {vault_settings_panel_html}
   {system_map_overlay_markup(
@@ -15239,6 +15891,7 @@ def render_index_html(
     var search  = document.getElementById('vault-browser-search');
     var identity = document.getElementById('vault-browser-identity');
     var debounceTimer = null;
+    var queryGeneration = 0;
 
     function setStatus(msg) {{ status.textContent = msg; }}
 
@@ -15275,8 +15928,10 @@ def render_index_html(
     }}
 
     function fetchNotes(q) {{
+      var generation = ++queryGeneration;
       setStatus('Loading…');
       list.innerHTML = '';
+      list.removeAttribute('data-query');
       var url = '/api/companion/vault/notes' + (q ? '?q=' + encodeURIComponent(q) : '');
       fetch(url)
         .then(function(r) {{
@@ -15284,9 +15939,12 @@ def render_index_html(
           return r.json();
         }})
         .then(function(data) {{
+          if (generation !== queryGeneration) return;
           renderNotes(data.notes, data.vault_identity);
+          list.setAttribute('data-query', q);
         }})
         .catch(function(err) {{
+          if (generation !== queryGeneration) return;
           // D3 (CUIDR-01): a live fetch failure must not surface the raw
           // transport error ("Error: Failed to fetch"). Reuse the single calm
           // grammar template (the same string the server-rendered error path
@@ -15341,6 +15999,8 @@ def render_index_html(
         search.focus();
       }},
       close: function() {{
+        ++queryGeneration;
+        clearTimeout(debounceTimer);
         overlay.classList.remove('open');
       }},
       selectNote: function(path) {{
@@ -15351,6 +16011,11 @@ def render_index_html(
     }};
 
     search.addEventListener('input', function() {{
+      // Invalidate an in-flight response immediately, including during the
+      // debounce interval before the replacement request starts.
+      ++queryGeneration;
+      list.innerHTML = '';
+      list.removeAttribute('data-query');
       clearTimeout(debounceTimer);
       debounceTimer = setTimeout(function() {{
         fetchNotes(search.value.trim());
@@ -15369,9 +16034,19 @@ def render_index_html(
   {_refused_write_draft_restore_script()}
   {overlay_host_script()}
   {capture_modal_script()}
+  {_panel_apply_script()}
   {panel_palette_script()}
   {memory_review_drawer_script()}
+  {standing_question_review_script()}
+  {calibration_revisit_script_html}
+  {episode_debrief_review_script_html}
+  {retention_candidates_script_html}
+  {meeting_capture_script_html}
+  {meeting_sidecar_script_html}
+  {meeting_note_review_script_html}
   {receipts_history_script()}
+  {operations_client_script()}
+  {operations_workspace_script()}
   {system_map_overlay_script()}
   {guidance_layer_script()}
 
@@ -15799,6 +16474,7 @@ def render_index_html(
   {_note_readback_script()}
   {_voice_push_to_talk_script()}
   {_note_editor_script()}
+  {_note_view_position_script(fields)}
   {_refused_write_draft_restore_boot_script()}
   {_note_chrome_script()}
   {_reflection_offer_script()}
@@ -15876,11 +16552,14 @@ def handle_get(
     runtime_git_sha: str = "",
     page_origin_host: str = "",
     day_start_briefing: Optional[dict] = None,
+    compatibility_precondition: Optional[str] = None,
+    scoped_document: bool = False,
 ) -> str:
     """Parse query string, optionally load a note, and return full page HTML.
 
-    Pure except for one WorkspaceHttpClient read: artifact workspace when
-    note_path is present, otherwise workspace orientation for re-entry.
+    Load the artifact/orientation snapshots through WorkspaceHttpClient.
+    An optional Resume also checks that the rendered workspace binding stayed
+    coherent across the orientation read; failure leaves normal note opening.
     """
     params = parse_qs(query_string)
     note_path = params.get("note_path", [""])[0].strip()
@@ -15910,6 +16589,7 @@ def handle_get(
         state = page.load(
             NoteLoadIntent(
                 note_path=note_path,
+                vault_browser_query=params.get("q", [""])[0].strip(),
                 active_filters=active_filters,
                 vault_browser_cursor=cursor,
                 vault_browser_limit=browser_limit,
@@ -15927,6 +16607,18 @@ def handle_get(
                 except (WorkspaceClientError, AssertionError):
                     live_orientation = None
                 fields.update(_relocated_orientation_telemetry_fields(live_orientation))
+                fields["resume_view_requested"] = params.get("resume", [""])[0] == "1"
+                fields["resume_view_admitted"] = _resume_view_admitted(live_orientation, fields)
+                if fields["resume_view_requested"] and fields["resume_view_admitted"]:
+                    try:
+                        current_workspace = client.get(
+                            "/api/companion/workspace", params={"note_path": note_path}
+                        )
+                    except (WorkspaceClientError, AssertionError):
+                        current_workspace = None
+                    fields["resume_view_admitted"] = _resume_workspace_matches_rendered(
+                        current_workspace, fields
+                    )
         else:
             error = state.error or "Unknown error"
     else:
@@ -15943,7 +16635,7 @@ def handle_get(
         # must never break the page render, so this catches broadly rather than
         # only WorkspaceClientError.
         try:
-            health = client.get("/api/health", params={})
+            health = client.get("/api/health", params=dict(_PASSIVE_HEALTH_PARAMS))
         except Exception:
             health = None
         try:
@@ -15977,6 +16669,17 @@ def handle_get(
         elif orientation is None:
             error = orientation_error or orientation_vault_browser_error
 
+    if "reselection_required" in error or "reselection_required" in orientation_error or "reselection_required" in orientation_vault_browser_error:
+        vault_selection_required = {
+            "state": "vault_selection_required", "reason": "reselection_required",
+            "message": "Choose a vault again to continue.",
+        }
+        fields = None
+        orientation = None
+        orientation_vault_browser = None
+        error = ""
+    if compatibility_precondition is None and not scoped_document:
+        compatibility_precondition = getattr(client, "document_write_precondition", None)
     return render_index_html(
         api_base_url=api_base_url,
         note_path=note_path,
@@ -15996,6 +16699,8 @@ def handle_get(
         health=health,
         boot_overlay=boot_overlay,
         day_start_briefing=day_start_briefing,
+        compatibility_precondition=compatibility_precondition,
+            scoped_document=scoped_document,
     )
 
 
@@ -16008,6 +16713,7 @@ def make_handler(
     runtime_git_sha: str = "",
     static_assets: dict[str, tuple[str, bytes]] | None = None,
     ask_timeout_seconds: float = _DEFAULT_ASK_TIMEOUT_SECONDS,
+    capture_timeout_seconds: Optional[float] = None,
     devui_external_bind_host: str | None = None,
 ) -> type:
     """Return a configured BaseHTTPRequestHandler subclass.
@@ -16043,13 +16749,35 @@ def make_handler(
         _runtime_git_sha = _resolved_runtime_git_sha
         _static_assets = _merged_static_assets
         _ask_timeout_seconds = ask_timeout_seconds
+        _capture_timeout_seconds = capture_timeout_seconds
         _devui_enabled = _resolved_devui_enabled
 
-        def _send_json(self, status_code: int, payload: object) -> None:
+        def _send_json(self, status_code: int, payload: object, *, confirmation_header: str | None = None) -> None:
+            handoff = None
+            if status_code < 400 and urlparse(self.path).path in {VAULT_SELECT_ENDPOINT, VAULT_INITIALIZE_ENDPOINT} and isinstance(payload, dict):
+                bearer = payload.get("context_selection_id")
+                if isinstance(bearer, str) and bearer:
+                    handoff = bearer
+                # Strip only the credential fields on these successful picker
+                # responses, even when a partial response lost the top-level
+                # handoff. A nested copy must never leak through that failure.
+                payload = dict(payload)
+                payload.pop("context_selection_id", None)
+                if isinstance(payload.get("context"), dict) and "context_selection_id" in payload["context"]:
+                    payload["context"] = dict(payload["context"])
+                    payload["context"].pop("context_selection_id", None)
             body = json.dumps(payload).encode("utf-8")
             self.send_response(status_code)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
+            if handoff is not None:
+                self.send_header("Set-Cookie", session_cookie(handoff))
+                self.send_header(HANDOFF_DIGEST_HEADER, session_transport_digest(handoff))
+            proof = getattr(self._client, "response_headers", {}).get("x-compatibility-write-precondition")
+            if proof:
+                self.send_header(_COMPATIBILITY_PRECONDITION_HEADER, proof)
+            if confirmation_header is not None:
+                self.send_header(_PANEL_CONFIRMATION_HEADER, confirmation_header)
             self.end_headers()
             self.wfile.write(body)
 
@@ -16102,7 +16830,10 @@ def make_handler(
                 self._send_json(404, {"error": "not_found", "message": "Unknown Companion UI route"})
                 return
             try:
-                response = httpx.get(self._api_base_url.rstrip("/") + path, timeout=10.0)
+                response = httpx.get(
+                    self._api_base_url.rstrip("/") + path, timeout=10.0,
+                    headers=self._forwarded_client_headers(path),
+                )
             except httpx.RequestError as exc:
                 self._send_json(
                     502,
@@ -16269,14 +17000,102 @@ def make_handler(
                 return
             self._send_json(status_code, data)
 
+        def _serve_devui_candidate(self, parsed) -> None:
+            """Serve the reviewed candidate behind the existing admission."""
+
+            if not self._devui_enabled:
+                self._send_json(
+                    404,
+                    {"error": "not_found", "message": "Unknown Companion UI route"},
+                )
+                return
+            if not self._devui_request_admitted():
+                self._send_json(
+                    403,
+                    {
+                        "error": "forbidden",
+                        "message": "devUI is available only through the local loopback gateway",
+                    },
+                )
+                return
+            if parsed.path == "/devui/overview" and parsed.query:
+                self._send_json(
+                    404,
+                    {"error": "not_found", "message": "Unknown Companion UI route"},
+                )
+                return
+            if parsed.path == "/devui/focus":
+                if re.search(r"%(?![0-9a-fA-F]{2})", parsed.query):
+                    pairs: list[tuple[str, str]] = []
+                else:
+                    try:
+                        pairs = parse_qsl(
+                            parsed.query,
+                            keep_blank_values=True,
+                            strict_parsing=True,
+                        )
+                    except ValueError:
+                        pairs = []
+                if (
+                    len(pairs) != 1
+                    or pairs[0][0] != "subject"
+                    or not pairs[0][1].strip()
+                ):
+                    self._send_json(
+                        400,
+                        {
+                            "error": "invalid_query",
+                            "message": "One subject query is required",
+                        },
+                    )
+                    return
+            elif parsed.query:
+                self._send_json(
+                    404,
+                    {"error": "not_found", "message": "Unknown Companion UI route"},
+                )
+                return
+            asset = load_devui_candidate_asset(parsed.path)
+            if asset is None:
+                self._send_json(
+                    404,
+                    {"error": "not_found", "message": "Unknown Companion UI route"},
+                )
+                return
+            content_type, body = asset
+            self.send_response(200)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-PKM-Runtime-Git-SHA", self._runtime_git_sha)
+            self.send_header(
+                "Content-Security-Policy",
+                "default-src 'none'; base-uri 'none'; connect-src 'self'; "
+                "font-src 'none'; form-action 'none'; frame-ancestors 'none'; "
+                "img-src 'self' data:; object-src 'none'; script-src 'self'; style-src 'self'",
+            )
+            self.end_headers()
+            self.wfile.write(body)
+
         def do_GET(self) -> None:
             parsed = urlparse(self.path)
+            self._bind_request_context(parsed.path)
+            if parsed.path == "/devui" or parsed.path.startswith("/devui/"):
+                self._serve_devui_candidate(parsed)
+                return
             if parsed.path == "/api/devui" or parsed.path.startswith("/api/devui/"):
                 self._proxy_devui_get(parsed)
                 return
             if parsed.path == "/healthz":
                 try:
-                    self._client.get("/api/health", params={})
+                    self._client.get(
+                        "/api/health",
+                        params=_healthz_health_params(
+                            production_profile=self._production_profile
+                        ),
+                    )
                 except WorkspaceClientError:
                     self._send_json(503, {"ok": False, "upstream": "unreachable"})
                     return
@@ -16308,6 +17127,23 @@ def make_handler(
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
+                return
+            if operations_route_allowed(parsed.path) and self._get_path_allowed(parsed.path):
+                try:
+                    data = self._client.get(parsed.path,
+                        params={key: values[-1] for key, values in parse_qs(parsed.query).items()})
+                except WorkspaceClientError as exc:
+                    self._proxy_error(exc)
+                    return
+                self._send_json(200, data)
+                return
+            if parsed.path in {"/api/companion/vault/notes/scoped", "/api/companion/active-context/selection"}:
+                try:
+                    data = self._client.get(parsed.path, params={})
+                except WorkspaceClientError as exc:
+                    self._proxy_error(exc)
+                    return
+                self._send_json(200, data)
                 return
             if parsed.path == "/api/companion/orientation":
                 try:
@@ -16385,6 +17221,11 @@ def make_handler(
                 # no-vault default — no fabricated vault state.
                 try:
                     data = self._client.get(VAULT_SETTINGS_ENDPOINT, params={})
+                except WorkspaceClientHTTPError as exc:
+                    if "reselection_required" in exc.detail:
+                        self._proxy_error(exc)
+                        return
+                    data = {}
                 except WorkspaceClientError:
                     data = {}
                 # This fragment route is shared by two surfaces (#2485 Codex
@@ -16465,6 +17306,29 @@ def make_handler(
             if parsed.path.startswith("/api/companion/tts/audio/"):
                 self._proxy_audio(parsed.path)
                 return
+            if parsed.path == "/api/standing-questions" or re.fullmatch(
+                r"/api/standing-questions/sq-[0-9a-f-]+", parsed.path
+            ):
+                params: dict[str, str] = {}
+                if parsed.query:
+                    query = parse_qs(parsed.query, keep_blank_values=True)
+                    values = query.get("include_resolved", [])
+                    if (
+                        set(query) != {"include_resolved"}
+                        or len(values) != 1
+                        or values[0].lower() not in {"true", "false"}
+                        or parsed.path != "/api/standing-questions"
+                    ):
+                        self._send_json(400, {"error": "invalid_query"})
+                        return
+                    params["include_resolved"] = values[0].lower()
+                try:
+                    data = self._client.get(parsed.path, params=params)
+                except WorkspaceClientError as exc:
+                    self._proxy_error(exc)
+                    return
+                self._send_json(200, data)
+                return
             if parsed.path == MEMORY_REVIEW_FRAGMENT_ROUTE:
                 # Memory review drawer queue fragment (#1793, SEP-09b):
                 # server-rendered from the #1792 read endpoint (the /operator
@@ -16515,7 +17379,9 @@ def make_handler(
                         return None, str(exc)
 
                 status_payload, status_error = _op_get("/api/status")
-                health_payload, health_error = _op_get("/api/health")
+                health_payload, health_error = _op_get(
+                    "/api/health", dict(_PASSIVE_HEALTH_PARAMS)
+                )
                 settings_payload, settings_error = _op_get("/api/settings/validate")
                 events_qp = parse_qs(parsed.query)
                 events_params: dict = {}
@@ -16584,6 +17450,36 @@ def make_handler(
             if parsed.path not in {"/", "/workspace"}:
                 self._send_unknown_document_route()
                 return
+            # Resolve explicit session intent before any page-triggered mutation
+            # or secondary read. A stale bearer is retained, never downgraded.
+            page_headers = self._forwarded_client_headers(parsed.path)
+            page_write_proof = None
+            if "X-Active-Context-Session" in page_headers or "X-Active-Context-Override" in page_headers:
+                try:
+                    if "X-Active-Context-Override" not in page_headers and page_headers.get("X-Active-Context-Session"):
+                        self._client.get("/api/companion/active-context/selection", params={})
+                    # Mint the proof with the same immutable request-local
+                    # adapter that will load this document. Capture it before
+                    # later orientation/health responses overwrite headers.
+                    self._client.get("/api/companion/vault/notes/scoped", params={})
+                    page_write_proof = getattr(self._client, "response_headers", {}).get(
+                        "x-compatibility-write-precondition"
+                    )
+                except WorkspaceClientHTTPError as exc:
+                    if "reselection_required" in exc.detail:
+                        self._send_html(200, render_index_html(
+                            api_base_url=self._api_base_url,
+                            vault_selection_required={
+                                "state": "vault_selection_required", "reason": "reselection_required",
+                                "message": "Choose a vault again to continue.",
+                            },
+                        ))
+                    else:
+                        self._proxy_error(exc)
+                    return
+                except WorkspaceClientError as exc:
+                    self._proxy_error(exc)
+                    return
             day_start_briefing = None
             try:
                 first_contact = self._client.post(
@@ -16633,6 +17529,8 @@ def make_handler(
                 # runtime signal.
                 page_origin_host=self.headers.get("Host", ""),
                 day_start_briefing=day_start_briefing,
+                compatibility_precondition=page_write_proof,
+                scoped_document="X-Active-Context-Session" in page_headers or "X-Active-Context-Override" in page_headers,
             ).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -16643,10 +17541,16 @@ def make_handler(
         # GET paths the page server proxies through to the runtime API.
         _GET_PROXY_PATHS = frozenset(
             {
+                "/api/operations/capabilities",
+                "/api/standing-questions",
                 "/api/companion/orientation",
                 "/api/companion/briefing/today",
+                EPISODE_DEBRIEFS_ENDPOINT,
+                RETENTION_CANDIDATES_ENDPOINT,
                 "/api/companion/workspace",
                 "/api/companion/vault/notes",
+                "/api/companion/vault/notes/scoped",
+                "/api/companion/active-context/selection",
                 "/api/companion/vault/browse",
                 VAULT_SETTINGS_ENDPOINT,
                 "/api/companion/vault-related",
@@ -16658,7 +17562,13 @@ def make_handler(
             }
         )
         _GET_PROXY_PATTERNS = (
+            re.compile(r"^/api/operations/receipts/[A-Za-z0-9_.:-]{1,256}$"),
+            re.compile(r"^/api/operations/batches/[A-Za-z0-9_.:-]{1,200}$"),
+            re.compile(r"^/api/standing-questions/sq-[0-9a-f-]+$"),
             re.compile(r"^/api/companion/tts/audio/[a-f0-9]{64}\.wav$"),
+            MEETING_SIDECAR_PATH_PATTERN,
+            MEETING_NOTE_DRAFT_PATH_PATTERN,
+            re.compile("^" + re.escape(MEETING_CAPTURE_ENDPOINT) + "$"),
         )
 
         @classmethod
@@ -16671,17 +17581,24 @@ def make_handler(
         # (same-origin model; the browser never talks to the runtime directly).
         _POST_PROXY_PATHS = frozenset(
             {
+                "/api/operations",
+                "/api/operations/preconditions",
+                "/api/operations/batches/preview",
                 "/api/companion/workspace/body",
                 "/api/companion/workspace/update",
                 "/api/companion/journaling/reflection/start",
                 "/api/companion/capture",
+                "/api/companion/capture/compatibility",
+                "/api/companion/capture/scoped",
                 "/api/companion/note/save",  # direct human note edit
+                "/api/companion/note/save/compatibility",
                 "/api/companion/tts/plan",
                 "/api/companion/tts/synthesize",
                 "/api/ask/voice",
                 "/api/companion/vault-browser/actions/queue-review",
                 VAULT_SELECT_ENDPOINT,
                 VAULT_INITIALIZE_ENDPOINT,
+                "/api/companion/vault/initialize/bootstrap",
                 VAULT_RELOAD_ENDPOINT,
                 VAULT_SETTINGS_ENDPOINT,
                 "/api/canvas/sessions",
@@ -16693,7 +17610,14 @@ def make_handler(
         _FORWARDED_CLIENT_AUTH_PATHS = frozenset(
             {
                 VAULT_SELECT_ENDPOINT,
+                "/", "/workspace", "/api/companion/vault/notes", "/api/operator/ask",
+                "/api/companion/workspace", "/api/companion/orientation",
+                "/api/companion/capture/compatibility",
+                "/api/companion/capture/scoped", "/api/companion/note/save/compatibility",
+                "/api/companion/active-context/selection",
+                "/api/companion/vault/notes/scoped",
                 VAULT_INITIALIZE_ENDPOINT,
+                "/api/companion/vault/initialize/bootstrap",
                 # GET /vault/browse is require_loopback_or_api_key-gated and
                 # enumerates folder names; forward the client's auth context so
                 # the runtime authenticates the real client, not the loopback
@@ -16707,6 +17631,8 @@ def make_handler(
                 "/api/companion/workspace/update",
                 "/api/companion/journaling/reflection/start",
                 "/api/companion/capture",
+                "/api/companion/capture/compatibility",
+                "/api/companion/capture/scoped",
                 "/api/companion/note/save",
                 "/api/companion/vault-browser/actions/queue-review",
             }
@@ -16719,6 +17645,8 @@ def make_handler(
         # the served page can render the view-in-Panel handoff (intent_id) and
         # the provider-unavailable notice — server declares, UI renders.
         _POST_PROXY_PATTERNS = (
+            re.compile(r"^/api/operations/batches/[A-Za-z0-9_.:-]{1,200}/(?:execute|cancel)$"),
+            re.compile(r"^/api/standing-questions/sq-[0-9a-f-]+/(?:dismiss|close|reopen)$"),
             re.compile(r"^/api/canvas/sessions/[^/]+/coauthor$"),
             re.compile(r"^/api/canvas/sessions/[^/]+/edits$"),
             # Governed memory review decisions (#1793 -> #1792 endpoints).
@@ -16726,6 +17654,19 @@ def make_handler(
             # verbatim by _proxy_error so the drawer renders calm with the
             # candidate still pending.
             re.compile(r"^/api/companion/memory/review-queue/[^/]+/decision$"),
+            # CAL-03 decision-revisit answer and dismiss actions.  Keep the
+            # route distinction explicit so the UI cannot turn a dismissal
+            # into an outcome receipt (or vice versa).
+            re.compile(r"^/api/companion/calibration/revisits/[^/]+/(?:decision|dismiss)$"),
+            # DEBRIEF-03 accept/dismiss disposition (dismiss archives, never deletes).
+            re.compile(r"^/api/companion/episode-debriefs/debrief-[0-9a-f]{64}/review$"),
+            # MCA #6763: the user's direct meeting question (answer is read-only).
+            MEETING_SIDECAR_QUESTION_PATH_PATTERN,
+            # #6764: build a verified note proposal, and accept a stored proposal by id.
+            MEETING_NOTE_PROPOSAL_PATH_PATTERN,
+            MEETING_NOTE_ACCEPT_PATH_PATTERN,
+            # #6770: desktop meeting start/pause/resume/stop (start is gated by the notice).
+            MEETING_CAPTURE_CONTROL_PATH_PATTERN,
         )
 
         def _post_path_allowed(self, path: str) -> bool:
@@ -16770,6 +17711,7 @@ def make_handler(
         _POST_PATH_TIMEOUT_OVERRIDES: dict[str, str] = {
             "/api/operator/ask": "_ask_timeout_seconds",
             "/api/ask/voice": "_ask_timeout_seconds",
+            "/api/companion/capture": "_capture_timeout_seconds",
         }
 
         def _post_timeout_override(self, path: str) -> Optional[float]:
@@ -16778,23 +17720,40 @@ def make_handler(
                 return None
             return getattr(self, attr_name)
 
+        def _bind_request_context(self, path: str) -> None:
+            # Clone the transport per request; the class-level client is shared
+            # by browsers and must never retain another browser's capability.
+            headers = self._forwarded_client_headers(path)
+            if hasattr(client, "with_context_headers"):
+                self._client = client.with_context_headers(headers)
+
         def _forwarded_client_headers(self, path: str) -> dict[str, str]:
-            if path not in self._FORWARDED_CLIENT_AUTH_PATHS:
-                return {}
             client_address = getattr(self, "client_address", None)
             client_host = ""
             if isinstance(client_address, tuple) and client_address:
                 client_host = str(client_address[0]).strip()
             headers: dict[str, str] = {}
-            if client_host:
+            has_session = session_from_cookie(self.headers.get("Cookie", "")) is not None or any(
+                self.headers.get(name) is not None for name in _ACTIVE_CONTEXT_HEADERS[:2]
+            )
+            if client_host and (path in self._FORWARDED_CLIENT_AUTH_PATHS or operations_route_allowed(path) or has_session):
                 headers["X-Forwarded-For"] = client_host
             api_key = self.headers.get("X-API-Key")
             if api_key:
                 headers["X-API-Key"] = api_key
+            for name in _ACTIVE_CONTEXT_HEADERS:
+                value = self.headers.get(name)
+                if value is not None:
+                    headers[name] = value
+            if "X-Active-Context-Session" not in headers and path not in SELECTOR_PATHS | COMPATIBILITY_PATHS | PICKER_DISCOVERY_PATHS:
+                bearer = session_from_cookie(self.headers.get("Cookie", ""))
+                if bearer is not None:
+                    headers["X-Active-Context-Session"] = bearer
             return headers
 
         def do_POST(self) -> None:
             parsed = urlparse(self.path)
+            self._bind_request_context(parsed.path)
             if not self._post_path_allowed(parsed.path):
                 self._send_json(404, {"error": "not_found", "message": "Unknown Companion UI route"})
                 return
@@ -16823,16 +17782,53 @@ def make_handler(
                     return
                 self._send_json(200, data)
                 return
+            native_calibration_form = False
             try:
                 payload = json.loads(raw_body.decode("utf-8") or "{}")
             except json.JSONDecodeError:
-                self._send_json(400, {"error": "invalid_json", "message": "Request body must be JSON"})
-                return
+                content_type = self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
+                if (
+                    content_type == "application/x-www-form-urlencoded"
+                    and re.fullmatch(
+                        r"/api/companion/calibration/revisits/[^/]+/(?:decision|dismiss)",
+                        parsed.path,
+                    )
+                ):
+                    try:
+                        pairs = parse_qsl(
+                            raw_body.decode("utf-8"),
+                            keep_blank_values=True,
+                            strict_parsing=True,
+                        )
+                    except (UnicodeDecodeError, ValueError):
+                        self._send_json(
+                            400,
+                            {"error": "invalid_form", "message": "Request body must be URL encoded."},
+                        )
+                        return
+                    payload = {key: value for key, value in pairs}
+                    if "rung_index" in payload:
+                        try:
+                            payload["rung_index"] = int(payload["rung_index"])
+                        except ValueError:
+                            pass
+                    native_calibration_form = True
+                else:
+                    self._send_json(400, {"error": "invalid_json", "message": "Request body must be JSON"})
+                    return
             runtime_path = self._POST_PATH_REWRITES.get(parsed.path, parsed.path)
             timeout_override = self._post_timeout_override(parsed.path)
+            note_path = str(payload.get("note_path") or "")
+            runtime_payload = dict(payload)
+            if native_calibration_form:
+                runtime_payload.pop("note_path", None)
             try:
                 forwarded_headers = self._forwarded_client_headers(parsed.path)
-                post_kwargs: dict = {"json": payload}
+                if parsed.path == "/api/operator/ask" and any(
+                    name in forwarded_headers for name in _ACTIVE_CONTEXT_HEADERS[:2]
+                ):
+                    runtime_path = "/api/ask/scoped"
+                post_kwargs: dict = {"json": runtime_payload}
                 if forwarded_headers:
                     post_kwargs["headers"] = forwarded_headers
                 if timeout_override is not None:
@@ -16850,15 +17846,44 @@ def make_handler(
                     api_base_url=self._api_base_url,
                     note_path=str(payload.get("note_path") or ""),
                 )
-            self._send_json(200, data)
+            if native_calibration_form:
+                expected_status = "answered" if parsed.path.endswith("/decision") else "dismissed"
+                if not isinstance(data, dict) or data.get("status") != expected_status:
+                    self._send_json(
+                        409,
+                        {
+                            "error": "unexpected_action_response",
+                            "message": "The runtime did not confirm the requested calibration action.",
+                        },
+                    )
+                    return
+                location = "/workspace"
+                if note_path:
+                    location += "?note_path=" + quote(note_path, safe="")
+                self.send_response(303)
+                self.send_header("Location", location)
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            presentation = _panel_confirmation_presentation(data, payload) if parsed.path == "/api/panel/confirm" else None
+            if presentation is not None:
+                self._send_json(200, data, confirmation_header=presentation)
+            else:
+                self._send_json(200, data)
 
         def do_DELETE(self) -> None:
             parsed = urlparse(self.path)
+            self._bind_request_context(parsed.path)
             if not self._delete_path_allowed(parsed.path):
                 self._send_json(404, {"error": "not_found", "message": "Unknown Companion UI route"})
                 return
             try:
-                data = self._client.delete(parsed.path, params={})
+                headers = self._forwarded_client_headers(parsed.path)
+                if headers:
+                    data = self._client.delete(parsed.path, params={}, headers=headers)
+                else:
+                    data = self._client.delete(parsed.path, params={})
             except WorkspaceClientError as exc:
                 self._proxy_error(exc)
                 return
@@ -16881,6 +17906,7 @@ def main() -> None:
         client=client,
         api_base_url=config["api_base_url"],
         ask_timeout_seconds=config["ask_timeout_seconds"],
+        capture_timeout_seconds=config["capture_timeout_seconds"],
     )
     server = CompanionThreadingHTTPServer((config["host"], config["port"]), handler)
     print(

@@ -1,7 +1,7 @@
 name = "verification_closer"
 description = "Verifies a PR against its governing contract, checks CI/review state, and closes delivery through verification-and-closure."
-model = "gpt-5.6-terra"
-model_reasoning_effort = "high"
+model = "gpt-6.1-sol"
+model_reasoning_effort = "max"
 sandbox_mode = "workspace-write"
 
 developer_instructions = """
@@ -18,7 +18,12 @@ Check CI status and resolve the local review gate per the skill (the Codex verdi
 Every repair or blocking-review event must carry one closed failure_domain and one stable
 mechanism_id. Reuse the same finding/domain/mechanism binding throughout the run; do not mint a
 new mechanism merely to disguise non-convergence. Clean reviews carry no failure binding. Continue
-repairs only with measurable progress; attempt count alone is never a Human Exception.
+repairs only with measurable progress; attempt count alone is never a Human Exception. Every
+blocking-review event for a repair mechanism must also carry `mechanism_path_sha256`: the sorted,
+unique SHA-256 digests of the UTF-8 repository-relative paths that the finding actually binds. Select
+only the mechanism-specific paths inspected by that independent review, not every file in the repair
+diff; repair and clean-review events carry null. The host consumer authenticates that projection
+against GitHub's observed repair transition before it can authorize another workspace-writing launch.
 Do not merge unless the loaded skill's prerequisites are satisfied.
 When the immutable dispatch context sets `merge_execution_mode` to
 `host_fenced_executor`, do not merge, edit/neutralize/restore the PR body, close Issues, change
@@ -26,6 +31,9 @@ labels/Project state, post GitHub comments, push, or perform any other GitHub mu
 complete the review/repair and verification gates locally, then return verdict `verified` with the
 fresh clean review events. The Demerzel host owns the separately fenced merge-or-no-merge effect and
 all later lifecycle reconciliation.
+That verified verdict is a return to the active host caller, not terminal delivery. The originating
+delivery owner must follow the host through observed merge and reconciliation under
+.codex/skills/README.md :: Workflow continuation, or document the actual stop-loss.
 After neutralizing body closers, persist and authenticate the continuous
 prepared -> merged -> reconciled -> restored merge-phase ledger. If a crash leaves an exact-head PR
 open with the neutralized body and a trusted prepared receipt, or merged but incomplete, resume the

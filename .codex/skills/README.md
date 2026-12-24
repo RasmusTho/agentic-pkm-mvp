@@ -5,6 +5,8 @@ State: Repo-local skill index for builder agents working in this repository.
 Use this file after reading the repository root `AGENTS.md`.
 
 These skills are workflow helpers, not replacements for the canonical builder-agent policy.
+For use-case, feature, capability, subsystem, and SRD terminology, follow the planning vocabulary
+in `docs/development/DEV_WORKFLOW.md`.
 They are Builder System artifacts: durable repo-governed workflow instructions for development-time
 agents, not Product/Runtime System agents and not runtime CAO/MEM capability contracts. For
 Product/Runtime work, route SBS impact through `docs/architecture/SBS_OPERATING_MODEL.md`. For skill,
@@ -19,9 +21,10 @@ source root is `~/.local/share/agent-skills`; set `PKM_PORTABLE_SKILLS_DIR` when
 different source root.
 
 `scripts/install_skills.sh` installs both repo-local skills and every registered portable dependency
-into the configured Claude skill directory. It fails closed when a registered source is absent. Codex
-discovers the same portable source root directly. A repo skill may require a portable method only
-when its dependency is registered here and the environment has completed that provisioning step.
+into the legacy compatibility skill directory. It fails closed when a registered source is absent.
+Codex is the only active Builder worker carrier and discovers the same portable source root directly.
+A repo skill may require a portable method only when its dependency is registered here and the
+environment has completed that provisioning step.
 
 ## Workflow map
 
@@ -31,9 +34,59 @@ Hot path:
 Conditional / maintenance path:
 `Issue maintenance -> Agent` for stale or false backlog state, and `Publish PR -> pr-integration` only when readiness/repair work is still needed before verification.
 
-This file owns the canonical workflow chain. Skills reference this chain instead of redefining it; if a skill's inline chain disagrees with this file, this file wins. Issue maintenance is part of the conditional path, not the hot path.
+This file owns the canonical workflow chain. Skills reference this chain instead of redefining it; if a skill's inline chain disagrees with this file, this file wins. Issue maintenance is part of the conditional path, not the hot path. Execute transitions under `## Workflow continuation` below.
 
-Delivery depth is tiered (`AGENTS.md :: Proportional delivery`): single-issue (or issue-free) Tier 1 and Tier 2 PRs take the light path — required CI green, self-verified `Verify:` targets, `Final-Review-Rounds: 0`, plain merge with native closing keywords — while Tier 3, multi-issue, and TCD high-risk PRs run the full review + verified-merge ceremony in `verification-and-closure`.
+Delivery review follows risk (`AGENTS.md :: Proportional delivery`); merge mechanics follow
+`verification-and-closure :: Routing`. Session-owned PRs use native merge, including approved
+bounded multi-Issue work. Required independent review does not select the executor protocol.
+
+## Workflow continuation
+
+This contract applies to all repo-local Builder System skills and their execution adapters. It does
+not apply to the `mimer-*` Product/Runtime family or external plugin skills. Each Builder skill's
+`Workflow continuation` section identifies its next applicable skill or return to its caller.
+The purpose is low Total Cost of Development: agents carry routine orchestration and recovery;
+human involvement is reserved for genuine exceptions, not transitions between skills.
+
+1. Bind the requested outcome, scope, authority, and any explicit stopping point before starting.
+   A planning, analysis-only, review-only, intake-only, or draft-only request does not authorize the
+   downstream implementation, merge, or deployment. Carry delivery authority through retries and
+   skill transitions while its scope/effects/constraints hold; do not repeat answered asks. Resolve
+   later explicit owner revisions once in the canonical contract through its owning workflow.
+   A transition creates no new authority; delivery still includes verification and closure.
+2. On completing a step, load and execute the next applicable skill now. Naming, recommending,
+   reporting, or queuing it is not execution. Conditional routes run only when triggered. A skill
+   output is intermediate evidence until the requested outcome has been verified.
+3. Supporting skills (decision, learning, readiness repair, review, recovery, and owner-doc checks)
+   return evidence to the suspended caller, which resumes its next unfinished step. Do not restart
+   completed stages, recursively reopen `klart`, or invent another task to represent the transition.
+4. The originating delivery owner remains responsible through publication, current-head CI/review,
+   verified merge, exact Issue reconciliation, and required post-merge receipts. A worker handoff,
+   `ready-for-verification`, queued dispatch, or `verified` executor verdict does not complete that
+   responsibility. Invoke the required reviewer/executor and follow its outcome through closure.
+   A coordinator resumes premature worker returns; it does not park their PRs or relinquish the set.
+5. Until end-to-end automation is explicitly accepted with observed merge, reconciliation, and
+   recovery evidence in the owning Builder workflow, automation assists this loop; it does not
+   replace the session's responsibility. A configured consumer or accepted queue entry is not that
+   acceptance. Keep light/full-path gates and `host_fenced_executor` authority intact. Diagnose and
+   perform authorized recovery for unavailable infrastructure; never synthesize credentials or
+   bypass an executor fence. Recheck the applicable route instead of assuming every PR needs a queue.
+6. CI waiting, review waiting, a first failed check, and a repairable conflict are continuation states.
+   Use bounded backoff and the existing repair/convergence rules. Stop a refused operation before
+   another effect, then execute its authorized recovery route; an operation stop is not automatically
+   a session stop. Before suspending unfinished work, apply
+   `docs/development/GOVERNANCE_PROPORTIONALITY.md :: Delivery budgets and stop-loss`.
+   For restrictive engineering plans or unsupported Issue dependencies, apply
+   `.codex/skills/_shared/ISSUE_CONTRACT.md :: Outcome and implementation discretion` and execute
+   `issue-maintenance-change-control :: Repair technical constraints and resume` before treating
+   the item as blocked. Preserve real outcome/authority boundaries and existing write ownership.
+7. Run `klart` only at the Builder session closeout boundary. End after the authorized outcome is
+   verified, or preserve and report a documented stop-loss/explicit user stop. An actual authorized
+   owner transfer must follow the existing lifecycle handoff contract and continue in the accepting
+   successor; it is not permission to leave verification unowned. A copyable prompt is recovery
+   context, not proof that a successor exists or is executing.
+
+No new queue, lifecycle state, receipt schema, or automation authority is introduced by this contract.
 
 ## BuilderOps Vault routing
 
@@ -59,30 +112,85 @@ Do not rely on a human remembering where BuilderOps material belongs.
 1. **Start checkpoint:** before implementation, maintenance, or audit work becomes durable, classify
    any raw notes, recovery context, docs freshness state, roadmap movement, learning, or proposed
    authority crossing. Create the matching BuilderOps record when the material is not already fully
-   represented by a GitHub Issue, PR, or reviewed repo artifact.
-2. **Divergence checkpoint:** whenever a plan, issue, doc, or skill turns out to be wrong while work
-   is active, invoke `capture-learning` immediately and create a `LearningSignal` instead of saving
-   the observation for a later human memory pass.
+   represented by a GitHub Issue, PR, or reviewed repo artifact. If optional record infrastructure is
+   unavailable, preserve substantial material in an existing durable authority and report the
+   limitation once; never fake a write or block otherwise verified delivery.
+2. **Divergence checkpoint:** when a plan, issue, doc, or skill turns out to be wrong and a material,
+   actionable upstream repair is needed now, invoke `capture-learning` before continuing. Minor,
+   repetitive, or not-yet-actionable observations enter the bounded weekly cold-path retrospective;
+   do not interrupt routine delivery for them.
 3. **Publication checkpoint:** Tier 2+ PR bodies must state the BuilderOps routing outcome: records
    created, projections or receipts updated, or `none` with a short reason. Tier 1 PRs
    (docs-authoring or governance lane, per `docs/development/GOVERNANCE_PROPORTIONALITY.md`) may omit
    the section entirely when nothing was routed — absence means `none`; a present but unfilled
    section is still a contract violation.
-4. **Closure checkpoint:** before merge or delivery receipt, unresolved adoption, retro, freshness,
-   roadmap, or promotion observations must be represented by a BuilderOps record, a bounded GitHub
-   Issue with `Verify:` targets, or an explicit `none` reason.
+4. **Closure checkpoint:** before merge or delivery receipt, unresolved material adoption, retro,
+   freshness, roadmap, or promotion observations must be represented by a BuilderOps record, a
+   bounded GitHub Issue with `Verify:` targets, or an explicit `none` reason. Routine evidence already
+   represented by the Issue, PR, or reviewed artifact is sufficient for `none`; protected executor
+   and in-flight receipts remain mandatory.
 5. **Automation checkpoint:** recurring Codex automations for this repo must read the relevant
    workflow skill and route high-churn operational material to BuilderOps first. `docs/learning-log.md`
    is historical/fallback only; generated projections are readable views only.
 6. **Analysis checkpoint (no PR in flight):** the checkpoints above are anchored to work that is
    already implementation-, delivery-, or automation-bound. A standalone research pass, prior-art
    sweep, architecture analysis, or other chat-turn work product that answers a question but produces
-   no PR still needs a home — it does not get a pass just because none of checkpoints 1-5 fired. Before
-   treating that thread as closed, create the matching BuilderOps record (usually `AgentWorklog`) for
-   any findings, sources, or process narrative worth keeping, unless the material is trivial enough
-   that losing it costs nothing.
+   no PR still needs an existing durable authority — usually an Issue, reviewed working artifact, or
+   PR. If optional record infrastructure is unavailable, use that authority and report the limitation
+   once; use the compatibility fallback only when no better existing authority applies. Do not close
+   with substantial findings held only in ephemeral chat or scratch context.
+
+## Structural-work design packet route
+
+Before structural guidance, declare the change facts (`changed_paths`, `system_classification`,
+`write_class`, `persistence_class`, `external_effects`, and `risk_triggers`) and request a
+`design_packet.v1` from `app.governance.design_packet_resolver`. Read only the exact
+owner-document sections returned by the packet plus independently mandatory workflow contracts.
+If the resolver is unavailable or returns `design_packet_refusal.v1`, use the existing explicit
+owner-document route; refusal must not waive mandatory workflow reads. Product/Runtime design
+authority remains in owner documents; the packet is a read-only routing projection and cannot
+redefine principles.
+
+Use the resolver directly with `ChangeFacts`, a repository Path, and the exact `git rev-parse
+HEAD` value. The closed fact values are "product", "builder", "platform-ops", or "boundary" for
+"system_classification"; "none", "read-only", "governance-docs-process", "derived", "mechanical",
+"authority-bearing", "durable", or "external-effect" for "write_class"; and "none",
+"derived-rebuildable", "durable", or "authority" for "persistence_class". "risk_triggers" uses the
+exact kernel applicability slugs: "architecture-boundary-change",
+"capability-or-orchestration-change", "human-interaction-surface-change",
+"cognitive-foundation-change", "layer-or-import-boundary-change",
+"durable-or-external-mutation-change", "cognition-automation-or-governance-change",
+"public-contract-or-interface-change", "runtime-or-component-substitution",
+"semantic-model-or-generalization-change", "cross-layer-coupling-or-volatility-change",
+"scale-complexity-or-infrastructure-change", and "human-facing-visual-change".
+
+```python
+from pathlib import Path
+from app.governance.design_packet_resolver import ChangeFacts, resolve_design_packet
+
+facts = ChangeFacts(
+    changed_paths=("`<repo-relative-path>`",),
+    system_classification="`<closed classification>`",
+    write_class="`<closed write class>`",
+    persistence_class="`<closed persistence class>`",
+    external_effects=(),
+    risk_triggers=("`<exact kernel applicability slug>`",),
+)
+packet = resolve_design_packet(
+    facts, repository_root=Path("."), repository_head="`<git rev-parse HEAD>`"
+)
+```
+
+If the result is a `DesignPacket`, read its exact `owner` and `required_reading` sections. If it
+is a `DesignPacketRefusal`, follow the explicit owner-document route above and retain every
+independently mandatory workflow read.
 
 ## Skill routing
+
+This section is the complete discoverability index for repo-local skills. Every immediate
+`.codex/skills/<name>/SKILL.md` directory must appear here as an exact bullet entry;
+`python3 scripts/lint_skills_consistency.py` enforces directory-to-index completeness. The root
+`AGENTS.md` links here instead of duplicating a second, inevitably partial skill list.
 
 Shared contracts: `.codex/skills/_shared/` holds the canonical contract files that skills reference
 instead of carrying inline copies — `ISSUE_CONTRACT.md` (Issue section list + `Verify:` rule),
@@ -102,27 +210,40 @@ citation site. `_shared/READ_SCOPE.md` is the canonical protocol, including the 
 
 - `agentic-pkm`
   - default repo-dev context for code, tests, docs, and SoT reading order in this repository
+- `klart`
+  - mandatory Builder System closeout assessment before a builder session or agent returns a terminal response, hands off, goes idle, or otherwise stops; read-only status/recommendation with owner-skill action routing and a concise outcome, verification, and remaining-action summary
 - `resume-work`
-  - dev-time recovery for interrupted Codex/Claude/ChatGPT sessions (quota, network, hung command, tool failure, context loss); check resumable orchestration journals/runs before git reconstruction, use git reconstruction as the fallback, keep a lightweight `.codex-tmp/HANDOFF.md`, continue when clear, and escalate only on destructive or contract/SoT ambiguity; not a runtime/product feature
+  - dev-time recovery for interrupted Codex/ChatGPT sessions (quota, network, hung command, tool failure, context loss); historical Claude session records may be reconstructed as provenance but never resumed as an active Builder carrier; check resumable orchestration journals/runs before git reconstruction, use git reconstruction as the fallback, keep a lightweight `.codex-tmp/HANDOFF.md`, continue when clear, and escalate only on destructive or contract/SoT ambiguity; not a runtime/product feature
 - `issue-to-code`
   - implementation entrypoint for bounded GitHub Issue work
   - classifies the issue as Product/Runtime System, Builder System, or boundary work before pickup
   - before coding, use its pickup wrapper to acquire the available dispatcher lease or durable
     GitHub-label-only fallback and remove `agent:ready`
 - `start-model-inquiry`
-  - launch a durable pre-ticket Fable/GPT inquiry exactly once through the sanctioned host-local
-    subscription launcher; the dormant provider-API launcher has a distinct identity, and issue
-    promotion remains a separate governed step
+  - retain the separately governed Model Inquiry contract and launch exactly once through its
+    sanctioned host-local boundary; this is not the active issue-worker carrier path and its
+    provider/auth work is governed separately by #5203
+- `secret-routing`
+  - single entry point for routing Jev calls, Mac Keychain secrets, Linux BWS, Heimdal credentials,
+    and planned infrastructure credentials to their existing owner contracts and current
+    qualification state; it never stores or defines secret policy
+- `secret-management`
+  - cross-owner secret architecture and access-policy maintenance; uses existing owner contracts,
+    stores, and interfaces, with a reusable update prompt and metadata-only routing where implemented
+- `jev-direct`
+  - run one bounded, typed development-time Jev call through the local helper; the provider key
+    stays inside that helper, and the tool does not change Codex/Claude models or runtime routes
 - `issue-maintenance-change-control`
   - repair stale or false Issue / PR / label state before or during execution, plus optional
     Project projection when explicitly in scope
 - `deliver-issue-set`
-  - review, plan, make ready, and deliver an epic, parent feature issue, Kanban/Project lane, or larger ready-issue set; use `issue-to-code` and `verification-and-closure` as the main lenses; if the ready pool is too small, repair or create bounded ready issues through `issue-maintenance-change-control`, `docs-to-issue`, or `feature-breakdown`; may claim multiple issues only for rational parallel sub-agent delivery with isolated worktrees and explicit receipts
+  - review, plan, make ready, and deliver an epic, parent feature issue, Kanban/Project lane, or larger ready-issue set; when delivery scope is omitted, automatically select a bounded set of issues/epics: high-priority bugs first, then work that unblocks other work, then executable epics unless current evidence makes other work more important; use `issue-to-code` and `verification-and-closure` as the main lenses; if the ready pool is too small, repair or create bounded ready issues through `issue-maintenance-change-control`, `docs-to-issue`, or `feature-breakdown`; may claim multiple issues only for rational parallel sub-agent delivery with isolated worktrees and explicit receipts
   - for larger `type:bug` sets, follow `AGENTS.md :: Transition-period bug-delivery policy`
 - `docs-governance`
   - decision and routing skill for docs-as-code ownership, anti-sprawl, DOCS_INDEX impact, and narrower docs workflow selection
 - `yggdrasil-design-handoff`
-  - prepare, run, revise, validate, or archive Claude Design and other UI/component handoffs; classify
+  - prepare, run, revise, validate, or archive design handoffs; Claude Design names in this skill are
+    historical/provenance references, not an active Builder worker route; classify
     exact shipped-pattern reuse separately from novel, mixed, and unknown work; only exact reuse may
     use an independently reviewed content-addressed constrained-reuse receipt without generation,
     while every generated or out-of-envelope visual remains fail-closed on live Yggdrasil Design
@@ -132,7 +253,7 @@ citation site. `_shared/READ_SCOPE.md` is the canonical protocol, including the 
 - `docs-to-issue`
   - convert active docs into bounded backlog Issues
 - `feature-breakdown`
-  - break one docs-defined capability into a specification directory plus a parent feature issue and bounded child slice issues
+  - decompose a user-facing feature, multi-slice capability, or cross-subsystem contract while keeping scenario acceptance, subsystem ownership, and capability contracts distinct
 - `architecture-research`
   - deliberate evidence-based research pass over the live system: parallel subsystem explorers with `file:line`-anchored evidence-only briefs, cross-system synthesis, research-question resolution, invariant extraction with enforcement categories, then backlog handoff via `feature-breakdown` (reconcile against open epics, never duplicate); output is an advisory audit doc in `docs/audits/` plus an optional specification directory
 - `bug-to-issue`
@@ -157,9 +278,9 @@ citation site. `_shared/READ_SCOPE.md` is the canonical protocol, including the 
 - `capture-learning`
   - micro-skill: create one BuilderOps `LearningSignal` when a builder-workflow plan divergence occurs; invoke on divergence, not on normal work; use `docs/learning-log.md` only as historical/compatibility fallback; never treat builder learning as runtime/user memory without Product System authority
 - `owner-decision-brief`
-  - thin Yggdrasil profile: invoke at the moment any workflow is about to ask the owner for a decision (`agent:needs-human`, an operator ask, an inline question); load the repo-local `decision-quality` skill as the single decision method, preserve contractual operator and local vault-binding gates, apply repo authority and no-parallel-store constraints, and render the resulting owner ask as one standalone plain-language brief
+  - thin Yggdrasil profile for material owner decisions and required operator acknowledgments; use full Decision Quality, preserve operator and local vault-binding gates, and render one plain-language brief
 - `decision-quality`
-  - universal decision method for human or authorized-agent choices; classifies agent action, access, acceptance observation, and genuine decisions before escalation, then uses context passes and weakest-link control
+  - compact mandate/risk/verification check for routine reversible agent work; full two-pass, seven-dimension method for material human decisions, irreversible commitments, and operator gates; decision-support design review
 - `learning-retrospective`
   - cadence-triggered: read BuilderOps `LearningSignal` records and the generated learning-summary projection, include historical `docs/learning-log.md` compatibility entries only when needed, cluster by upstream artifact, and propose concrete edits for human review; when explicitly requested, run autonomous maintenance by applying safe governance fixes, creating Issues for unresolved work, and recording a BuilderOps retrospective receipt
 - `learning-to-issue`
@@ -191,10 +312,64 @@ workflow — see `## App-agent skill family (product-lane)` below for the full d
 - `mimer-vault-workspace`
   - direct-filesystem drafting/synthesis/editing under human delegation
 
+## Builder execution-routing skill integration inventory
+
+Phase 1 keeps one routing-policy seam and does not copy capability or allocation policy into every
+workflow. `deliver-issue-set` produces the optional shadow preflight and `issue-to-code` consumes its
+bounded evidence; all other Builder skills either continue to use `AGENTS.md :: Total Cost of
+Development` for their own capability choice or remain outside execution routing. The Product-lane
+`mimer-*` client family is intentionally excluded from this Builder inventory. The active worker
+carrier for this inventory is Codex; any Claude references elsewhere are compatibility, historical,
+or design-provenance material and do not authorize invocation. Dormant future adapter work follows
+`docs/development/BUILDER_SYSTEM_PROCESS_MAP.md :: Current active Builder carrier`: it must reuse
+the existing owner-admission, protected executor, isolation, effect and source-readback boundaries.
+Qualification, host activation, real owner controls and owner acceptance remain separate gates;
+compatibility artifacts and isolated pilots grant none of them.
+
+| Skill | Phase 1 disposition | Reason |
+|---|---|---|
+| `agentic-pkm` | principle-only | Continues to route capability through canonical TCD policy. |
+| `klart` | unaffected | Owns the terminal closeout assessment and routes effects to existing owning workflows; it does not choose worker capability. |
+| `architecture-research` | principle-only | Keeps its architecture-grade role policy; no issue-worker preflight. |
+| `automation-maintenance` | unaffected | Maintains app automations, not issue-worker execution. |
+| `backlog-reconciliation-drift-audit` | unaffected | Reconciles authority state and does not launch issue workers. |
+| `bug-to-issue` | unaffected | Produces task contracts; execution routing begins after readiness. |
+| `capture-learning` | unaffected | Records divergence signals without selecting execution capability. |
+| `decision-quality` | principle-only | May assess an agent decision but does not own model/allocation policy. |
+| `deliver-issue-set` | direct-consumer | Owns the optional `bounded_fast` shadow preflight on `epic_dispatch`. |
+| `docs-authoring` | principle-only | Uses TCD normally; no separate docs routing policy. |
+| `docs-governance` | unaffected | Routes doc authority and narrower skills, not worker capability. |
+| `docs-to-issue` | unaffected | Creates strict Issues before execution routing applies. |
+| `execute-promotion` | unaffected | Executes operator-authorized deterministic release effects. |
+| `feature-breakdown` | principle-only | Uses TCD for decomposition but does not launch routed workers. |
+| `issue-maintenance-change-control` | unaffected | Repairs lifecycle/task-contract truth before execution. |
+| `issue-to-code` | direct-consumer | Preserves and validates a supplied shadow route receipt at pickup. |
+| `learning-retrospective` | principle-only | May recommend later policy changes from evidence; never mutates routing policy directly. |
+| `learning-to-issue` | unaffected | Promotes mature learning into a strict Issue. |
+| `owner-decision-brief` | unaffected | Formats genuine owner decisions without selecting workers. |
+| `post-merge-owner-doc` | unaffected | Runs after delivery and does not affect execution capability. |
+| `pr-integration` | principle-only | Uses TCD for repair capability while preserving PR gates. |
+| `prepare-promotion` | unaffected | Produces deterministic/operator-reviewed promotion plans. |
+| `promote-test-to-prod` | unaffected | Orchestrates governed release skills, not model routing. |
+| `promote-to-test` | unaffected | Orchestrates governed test-channel promotion. |
+| `publish-pr` | unaffected | Owns publication truth, independent of worker capability. |
+| `resume-work` | principle-only | Resumes the same authority and may reapply TCD without inventing a route. |
+| `rollback-promotion` | unaffected | Executes governed release recovery. |
+| `start-model-inquiry` | unaffected | Retains its separate role-specific model-access contract; it is not the active issue-worker carrier. |
+| `jev-direct` | unaffected | Runs one bounded typed judgment without changing coding-agent model or execution routing. |
+| `secret-routing` | unaffected | Routes credential handling to its owner contract; it does not select worker capability. |
+| `secret-management` | unaffected | Coordinates credential-owner evidence and lifecycle routing; it does not select workers or grant access. |
+| `temporal-doc-governance` | principle-only | Uses TCD normally; temporal authority routing is unchanged. |
+| `verification-and-closure` | principle-only | Verification capability may vary under TCD, but routing cannot weaken its gates. |
+| `verify-promotion` | unaffected | Verifies release-channel state independently of execution routing. |
+| `yggdrasil-design-handoff` | unaffected | Retains its governed design/provenance boundary; it does not activate a Claude worker route. |
+
 ## Connected execution paths
 
 - Implementation path:
   `agentic-pkm -> issue-to-code -> publish-pr -> [pr-integration when repair/readiness is needed] -> verification-and-closure -> post-merge-owner-doc`
+  Every Builder System execution path passes through the terminal closeout gate before a terminal response:
+  `... -> klart -> owning workflow skill or truthful terminal handoff`; when `klart` returns a terminal response, it uses the proportional summary defined in `klart`.
 - Drift-correction path:
   `issue-maintenance-change-control -> issue-to-code` when the Issue becomes executable again
 - Epic / Kanban issue-set delivery path:
@@ -227,7 +402,7 @@ The invariant is enforced across the chain:
 
 - Creation: `docs-to-issue`, `feature-breakdown`, `bug-to-issue` produce `Verify:`-bearing ACs.
 - Repair: `issue-maintenance-change-control` treats missing `Verify:` as malformed contract.
-- Consumption: `issue-to-code` gates on `Verify:` presence and runs test-first for behavioral ACs.
+- Consumption: `issue-to-code` gates on `Verify:` presence and reuses meaningful coverage before adding tests.
 - Closure: `verification-and-closure` resolves every `Verify:` target before merge.
 
 ## Cross-cutting invariant: minimal shared leases
@@ -251,7 +426,9 @@ lease check, then keep the rest of execution local and deterministic.
   lifecycle lock spans only that command. It durably records a generation-bound `removal_pending`
   transition before Git removal; successful removal retires the exact generation before branch
   deletion, and restart reconciliation completes only pending transitions. Ordinary missing
-  lifecycle records remain preservation evidence. Broad metadata pruning remains report-only. The compatibility
+  lifecycle records remain preservation evidence. `agent_worktree.py` may mark one exact expired
+  active generation `missing_preserved` after an explicit owner disposition while retaining its branch; this
+  terminal state blocks path reuse and branch retirement and never authorizes cleanup. Broad metadata pruning remains report-only. The compatibility
   `scripts/git_hygiene_janitor.py` entrypoint refuses destructive cleanup. These are scripts, not
   skills.
 
@@ -260,9 +437,11 @@ lease check, then keep the rest of execution local and deterministic.
 Capability routing across the whole chain follows `AGENTS.md :: Total Cost of Development`: each
 stage picks the cheapest *acceptable* capability (workflow/skill + model + reasoning effort + context
 discipline + tools + verification + review gate) for the lowest expected total cost per accepted
-delivery. Choose model and reasoning effort actively. Context/input-token accounting, the
+delivery. Choose model and reasoning effort actively. The detailed decision rule and block schemas
+live in `docs/development/TOTAL_COST_OF_DEVELOPMENT.md`; read `:: Capability selection` before
+choosing a model or escalating the highest-difficulty work. Context/input-token accounting, the
 root-coordinator → issue-agent → optional issue-helper hierarchy, escalation/de-escalation triggers,
-and model/reasoning policy live once in `AGENTS.md`, not in each skill.
+and model/reasoning policy are not duplicated in each skill.
 
 The policy attaches to the stages that actually choose capability; it does not change the chain:
 

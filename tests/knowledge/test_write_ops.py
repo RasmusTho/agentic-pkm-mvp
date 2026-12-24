@@ -30,6 +30,23 @@ def test_default_vault_root_for_path_uses_filesystem_anchor(tmp_path: Path) -> N
     assert root == Path(note.anchor)
 
 
+@pytest.mark.parametrize("initialized_child", [False, True])
+def test_default_vault_root_for_path_uses_nearest_initialized_vault(
+    tmp_path: Path, initialized_child: bool,
+) -> None:
+    from tests.helpers.vault_settings import initialize_test_vault
+
+    parent = tmp_path / "vault"
+    child = parent / "child"
+    initialize_test_vault(parent)
+    child.mkdir()
+    if initialized_child:
+        initialize_test_vault(child)
+    note = child / "Inbox" / "note.md"
+
+    assert write_ops.default_vault_root_for_path(note) == (child if initialized_child else parent)
+
+
 def test_read_note_text_with_version_hashes_exact_raw_bytes(tmp_path: Path) -> None:
     note = tmp_path / "note.md"
     raw = b"---\r\nuuid: crlf-note\r\n---\r\n\r\nBody\r\n"
@@ -860,17 +877,15 @@ def test_candidate_create_once_real_same_target_race(
             write_guard=guard,
         )
 
+    contents = ("contender one", "contender two")
     with oracle.observe():
         with ThreadPoolExecutor(max_workers=2) as executor:
-            futures = [
-                executor.submit(contender, "contender one"),
-                executor.submit(contender, "contender two"),
-            ]
-            results = [future.result(timeout=10) for future in futures]
+            futures = {content: executor.submit(contender, content) for content in contents}
+            results = {content: future.result(timeout=10) for content, future in futures.items()}
 
-    assert sorted(results) == ["already_exists", "written"]
-    winner = (parent / "race.md").read_text(encoding="utf-8")
-    assert winner in {"contender one", "contender two"}
+    assert sorted(results.values()) == ["already_exists", "written"]
+    (reported_winner,) = [content for content, result in results.items() if result == "written"]
+    assert (parent / "race.md").read_text(encoding="utf-8") == reported_winner
     assert list(parent.glob(".candidate-stage-*")) == []
     _assert_exact_fd_ownership(oracle.opened, oracle.close_attempts, oracle.duplicates)
     assert oracle.active == {}

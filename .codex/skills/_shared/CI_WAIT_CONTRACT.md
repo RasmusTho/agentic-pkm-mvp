@@ -22,8 +22,11 @@ drains GraphQL to zero and stalls every other agent's reads — a recurring, sys
 ## Rules
 
 1. **Never tight-poll, and never poll GraphQL for check state.** Use REST (`gh api`) only.
-2. **Wait the bulk first, then check.** CI on this repo runs ~4–5 min wall-clock (the `not pg` test
-   gate is the long pole). Sleep most of that *before* the first check instead of polling through it.
+2. **Use a bounded initial pause, then inspect with backoff.** Selected workloads have different
+   durations. The default initial pause is 180 seconds; the full required unit step can run for 120 minutes,
+   so the helper allows 135 minutes total for tests, setup and queue margin. A caller with a known
+   shorter workload may set `--timeout` explicitly. A wait deadline is an observation limit, not
+   proof of a hung job: inspect job progress and diagnostics before any recovery or rerun.
 3. **Back off ≥ 60–120s** between checks on the tail. One PR's wait must not starve the shared bucket.
 4. **Preflight the free endpoint.** `gh api rate_limit` is **exempt** (does not count) — read it before
    assuming exhaustion, and compare `.graphql.remaining` vs `.core.remaining`.
@@ -34,13 +37,18 @@ drains GraphQL to zero and stalls every other agent's reads — a recurring, sys
 6. **Use the shared helper, preferably through the blessed script.** Do not hand-roll CI or Codex
    wait loops; `scripts/await_pr_checks.sh` delegates shared backoff/verdict behavior to
    `app.dispatcher.poll_backoff`.
-7. **Dedupe check-runs by latest record per name before classifying.** GitHub keeps every check-run
-   record for a head SHA, so a re-run after a body/config fix leaves both the stale failed record
-   and the newer successful one for the same check name on one SHA (observed on PR #2915 and
-   #2924's `pr-contract` check). `scripts/await_pr_checks.sh` keeps only the latest record per
-   check-run name (ranked by `started_at`, falling back to run id) before green/red classification;
-   `epic-run-state lifecycle-plan` reuses that shared latest-record selector for terminal dry-runs.
-   A genuinely failed latest record still fails closed.
+7. **Dedupe check-runs by authoritative replacement per name before classifying.** GitHub keeps
+   every check-run record for a head SHA, so a re-run after a body/config fix leaves both the stale
+   failed record and the newer successful one for the same check name on one SHA (observed on PR
+   #2915 and #2924's `pr-contract` check). `scripts/await_pr_checks.sh` keeps the latest
+   non-skipped record per check-run name (ranked by `started_at`, falling back to run id); it falls
+   back to the latest skipped record only when that name has no execution. A skipped duplicate from
+   an inapplicable event therefore cannot hide a running or failed required execution, while a
+   later executed success still replaces an earlier failure. Every production selector that consumes
+   the same check-run evidence, including CI handoff resume, stall classification, lifecycle plans,
+   and authenticated merge authority, must apply this executed-run precedence before deriving a
+   verdict. `epic-run-state lifecycle-plan` reuses that shared selector for terminal dry-runs. A
+   genuinely failed retained record still fails closed.
 8. **A dirty PR schedules no pull_request workflows — absence of a required check is never
    success.** (#4605, LearningSignal `lrn_20260729154323_f134857a`, seen on PR #4354.) When a PR
    is `mergeable_state=dirty`, GitHub cannot compute `refs/pull/<n>/merge`, so the repo's
@@ -55,21 +63,29 @@ drains GraphQL to zero and stalls every other agent's reads — a recurring, sys
    - **Required-check presence (exit 7):** before reporting success, the expected required
      contexts must be *present* on the head (deduped check-run names plus classic status
      contexts). The expected set resolves in this order: (1) live branch-protection
-     `required_status_checks` contexts for the PR's base branch via REST when readable (the
-     endpoint needs admin; failure falls through), else (2) the documented per-base fallback set
-     from `docs/development/GITHUB_GOVERNANCE_SETUP.md` — base `stable`: `smoke`, `smoke-docker`,
-     `pr-contract`; any other base (the `main` default): `Unit tests (not pg)`. A late-attaching
-     required workflow keeps waiting inside the normal backoff; the absence only becomes terminal
-     at the deadline. Only the required set participates — absence of an arbitrary optional check
-     never fails the wait. `--sha` diagnostic mode skips both gates by design (it inspects a
-     pinned commit and is not a merge gate).
+     `required_status_checks` contexts for the target repository's PR base via REST when readable
+     (the endpoint needs admin; these contexts take precedence over any caller profile); (2) when
+     protection is unavailable or yields no contexts, the Hub repository
+     `RasmusTho/agentic-pkm-mvp` uses its documented fallback from
+     `docs/development/GITHUB_GOVERNANCE_SETUP.md` — base `stable`: `smoke`, `smoke-docker`,
+     `pr-contract`; otherwise (the `main` default): `Unit tests (not pg)`; (3) a non-Hub target may
+     use an explicit caller-supplied profile via one or more `--required-check <context>` flags.
+     The Hub fallback never applies to another repository. A non-Hub target with no readable
+     branch-protection contexts and no caller profile fails closed with exit 64 before polling;
+     the script never infers required contexts from attached check runs. A late-attaching required
+     workflow keeps waiting inside the normal backoff; the absence only becomes terminal at the
+     deadline. Only the selected required set participates — absence of an arbitrary optional check
+     never fails the wait. `--sha` diagnostic mode skips required-check resolution and both merge
+     gates by design (it inspects a pinned commit and is not a merge gate).
 
 ## Blessed path
 
 ```bash
-scripts/await_pr_checks.sh <PR>            # wait for required check-runs, REST-only, calibrated backoff
+scripts/await_pr_checks.sh <PR>            # Hub fallback or live branch protection, REST-only
 scripts/await_pr_checks.sh <PR> --codex    # also resolve the Codex verdict with one combined query
-scripts/await_pr_checks.sh --help          # flags: --initial-wait, --interval, --timeout, --sha
+scripts/await_pr_checks.sh <PR> --repo owner/name --required-check "CI context"
+                                            # foreign target profile; repeat --required-check as needed
+scripts/await_pr_checks.sh --help          # flags: --repo, --required-check, --initial-wait, --interval, --timeout, --sha
 ```
 
 `--sha` pins a commit for inspection and is **not** a merge gate (PR head-drift is not verified); omit
@@ -77,7 +93,7 @@ it for the merge-gating default, where the head is auto-resolved and re-checked 
 
 It auto-detects the repo from the git remote, resolves the PR head SHA via REST, sleeps `--initial-wait`
 (default 180s) before the first check, then polls the REST **check-runs and classic commit-status**
-endpoints every `--interval` (default 90s, floor 60s) until all complete or `--timeout` (default 1800s),
+endpoints every `--interval` (default 90s, floor 60s) until all complete or `--timeout` (default 8100s),
 failing **closed** on any fetch error (an unverifiable state never reports success). Exit codes:
 
 - `0` — CI passed (with `--codex`, Codex also passed)
@@ -88,17 +104,24 @@ failing **closed** on any fetch error (an unverifiable state never reports succe
 - `5` — the PR head moved during the wait (when SHA is auto-resolved) — verified checks are stale; re-run
 - `6` — the PR is `mergeable_state=dirty`, so pull_request workflows will not schedule (merge-gating mode) — fix conflicts and re-run
 - `7` — expected required check contexts are absent from the head (merge-gating mode) — absence is not success; see Rule 8
+- `64` — required-check configuration is invalid or unavailable for the target repository — configure it before retrying
+
+The read-only `scripts/ci_stall_classifier.py` keeps a 30-minute default for queued and unrelated
+checks, and allows 135 minutes for an in-progress `Unit tests (not pg)` check. An explicit
+`--stall-threshold-seconds` overrides both defaults. Each pending check reports its applied
+`wait_budget_seconds`; `threshold_seconds` reports the generic default or caller override.
+Crossing a budget, or lacking a timestamp, recommends `inspect_check_progress`. The legacy
+`stalled` classification is a diagnosis prompt, not evidence of no progress or rerun authority.
+Completed failures retain their separate repair/advisory-rerun classifications.
 
 **The exit code is the gate — never let a pipeline eat it.** Do not run the script as `await_pr_checks.sh <PR> 2>&1 | tail -2` (or any `| grep`/`| tee` composition) when its exit code gates a merge: a pipeline's status is the *last* command's, so a failed check exits 0 through `tail` and an `&& gh pr merge` chain merges on red (seen: PR #2759). Run the script bare and capture `rc=$?` before any formatting, and key the merge on `$rc`. The same holds in background shells: the gate is the captured rc, never the visible output.
 
 The CI wait never issues a GraphQL check-state call. For an autonomous `&& gh pr merge`, run
-`scripts/await_pr_checks.sh <PR>` (no `--codex`) and require exit `0`, then — on the full delivery
-path only — run the local review gate per `verification-and-closure` :: *Running the local review
-gate* before merging; light-path PRs (`verification-and-closure` :: *Delivery-path routing*) merge
-on exit `0` alone. `--codex` is
-retained for callers that still want it: with `--codex`, exit `4` means stop and resolve the Codex
-verdict yourself per `verification-and-closure` :: *Reading the Codex verdict* (inactive as the
-default gate, do not hard-wait, and do not auto-merge on an unresolved verdict). The
+`scripts/await_pr_checks.sh <PR>` (no `--codex`) and require exit `0`, then apply
+`verification-and-closure :: Routing` and `verification-and-closure :: Review`. A required
+independent review is separate from merge mechanics. Exit `0` alone is never delivery authority:
+coverage, scope and effect readback still apply. `--codex` is retained for explicit compatibility
+callers; exit `4` is unresolved and cannot authorize merge. The
 `--codex` verdict is resolved by `python3 -m app.dispatcher.poll_backoff codex-verdict`, which queries
 reactions, reviews, pull comments, and issue comments in one combined GraphQL request where GitHub
 supports it. Findings / changes-requested are matched to the exact SHA where commit-specific evidence
@@ -136,6 +159,10 @@ python3 -m app.dispatcher.poll_backoff codex-verdict --repo "$REPO" --pr "$PR" -
 Sleep between iterations with `sleep 90` (or longer); do not drop below 60s.
 
 ## When GraphQL is already at 0
+
+A wait timeout or CI-pending receipt is intermediate evidence under
+`.codex/skills/README.md :: Workflow continuation`. Continue the owning diagnosis, authorized
+recovery, and bounded wait; suspend delivery only after its documented stop-loss assessment.
 
 REST core almost always still has quota, so check-run waiting and most mutations proceed unaffected.
 Only fall back to a scheduled wake-up until the `rate_limit` reset epoch if **REST core** is also at 0.

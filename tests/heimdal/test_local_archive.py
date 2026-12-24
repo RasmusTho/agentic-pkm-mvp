@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import json
@@ -48,6 +49,39 @@ def _cold_ref(
     archive_ref: str = _ARCHIVE_REF,
 ) -> str:
     return raw_store._cold_location_ref(archive_ref, representation_id)  # noqa: SLF001
+
+
+def test_single_record_archive_translates_platform_volume_refusal(monkeypatch, tmp_path: Path) -> None:
+    proof = SimpleNamespace(
+        artifact_id="raw-1",
+        generation=7,
+        representation_id="representation-1",
+    )
+    record = SimpleNamespace(id="raw-1")
+    active = SimpleNamespace(active=True, id="representation-1", raw_generation=7)
+    metadata = SimpleNamespace(mountpoint=tmp_path, archive_id="archive-1")
+    monkeypatch.setattr(local_archive.raw_store, "archive_relocation_lease", lambda: nullcontext())
+    monkeypatch.setattr(local_archive.raw_read_gate, "revalidate_operation_target", lambda current, **_: current)
+    monkeypatch.setattr(local_archive.raw_store, "resolve_active_raw_record", lambda _record_id: record)
+    monkeypatch.setattr(local_archive.raw_store, "all_raw_representations", lambda _record_id: [active])
+    monkeypatch.setattr(local_archive, "load_channel_archive_metadata", lambda **_: metadata)
+    monkeypatch.setattr(
+        local_archive,
+        "require_archive_volume_ready",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(ArchiveVolumeRefusedError("private detail")),
+    )
+
+    with pytest.raises(local_archive.ArchiveVolumeRefusedError) as error:
+        local_archive.run_single_record_archive_operation(
+            proof,
+            config_root=tmp_path,
+            channel="dev",
+            vault_root=tmp_path,
+            request_id="request-1",
+        )
+
+    assert error.value.reason == "archive_volume_refused"
+    assert error.value.__cause__ is None
 
 
 def test_verified_volume_proof_cannot_be_reused_as_minting_authority(tmp_path: Path) -> None:
@@ -462,10 +496,10 @@ def test_verify_before_hot_representation_retire_and_fail_closed(
     archive_root.mkdir()
     original_write = local_archive._durable_write
 
-    def corrupt_first_write(path: Path, payload: bytes) -> None:
+    def corrupt_first_write(path: Path, payload: bytes, **kwargs) -> None:
         if path.suffix == ".bin":
-            return original_write(path, b"tampered")
-        return original_write(path, payload)
+            return original_write(path, b"tampered", **kwargs)
+        return original_write(path, payload, **kwargs)
 
     monkeypatch.setattr(local_archive, "_durable_write", corrupt_first_write)
     with pytest.raises(local_archive.ArchiveDegradedError) as error:
@@ -574,8 +608,8 @@ def test_verified_manifest_post_effect_failure_preserves_retryable_object(
     archive_root.mkdir()
     original_write = local_archive._durable_write
 
-    def write_then_lose_ack(path: Path, payload: bytes) -> None:
-        original_write(path, payload)
+    def write_then_lose_ack(path: Path, payload: bytes, **kwargs) -> None:
+        original_write(path, payload, **kwargs)
         if path.suffix == ".json" and b'"ownership_state":"verified"' in payload:
             raise RuntimeError("verified manifest acknowledgement lost")
 
@@ -873,10 +907,10 @@ def test_archive_requires_verified_mount_and_redacts_failure(tmp_path: Path) -> 
 
     original_write = local_archive._durable_write
 
-    def fail_manifest(path: Path, payload: bytes) -> None:
+    def fail_manifest(path: Path, payload: bytes, **kwargs) -> None:
         if path.suffix == ".json":
             raise OSError(f"sensitive path: {path}")
-        original_write(path, payload)
+        original_write(path, payload, **kwargs)
 
     # The returned error is redacted and the pre-receipt object is cleaned up.
     with pytest.raises(local_archive.ArchiveDegradedError) as error:

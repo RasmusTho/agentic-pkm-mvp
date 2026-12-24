@@ -13,6 +13,74 @@ Owner contract:
   - `.github/workflows/project-status-reconcile.yml`
 - Platform-side pieces are now applied for labels, Project fields, required views, lifecycle automation, and branch protection. Required status checks (`smoke`, `smoke-docker`, `pr-contract`) were added to `stable` on 2026-05-10 (issue #844, PR #853).
 
+## token-isolation
+
+The optional Project board workflows use the GitHub App **Agentic PKM Board Automation** when its
+two Actions secrets are configured:
+
+- `PROJECT_APP_ID` — the numeric GitHub App ID.
+- `PROJECT_APP_PRIVATE_KEY` — the complete PEM private-key contents, including the begin/end lines.
+
+The target Project is the organization-owned `Yggdrasil-PKM` project, not the legacy personal
+project with the same title. The App must be installed on the `Yggdrasil-PKM` organization with
+the organization Projects permission `write`; repository-project permission is not sufficient for
+this target. The three workflows request that organization installation explicitly and generate a
+short-lived installation token, then pass it to the board projection script as `GH_TOKEN`. The
+repository remains user-owned, so repository Issue/PR reads use the per-run `GITHUB_TOKEN` through
+`REPO_GH_TOKEN`. The private key is never stored in the repository. If either App secret is absent,
+token creation is skipped and `secrets.GITHUB_TOKEN` is used for both paths; the board script keeps
+its existing graceful no-op behavior when a usable Project credential is unavailable. `PROJECT_TOKEN`
+is retained as a legacy repository secret for rollback/inspection only and is not read by these
+workflows.
+
+Live target verification on 2026-08-30: `Yggdrasil-PKM` Project `#1`, node ID
+`PVT_kwDOEzoj4s4Bh2sR`, title `Agent Delivery Control Plane`, exists with the governed Status
+options, `Agent State` field, `Kanban` view, and `Agent Queue` view. The App is installed on the
+organization with Organization Projects read/write, and hosted run `33296569143` proved a live
+App-token write by moving issue #2680 from `Backlog` to `In Progress`. These platform-side setup
+steps are complete for the configured organization-owned target.
+
+| Token / identity | Workload | Authority boundary |
+| --- | --- | --- |
+| `PROJECT_APP_ID` + `PROJECT_APP_PRIVATE_KEY` → organization App installation token | `project-status-reconcile.yml`, `project-pr-opened.yml`, `project-pr-stage-change.yml` | Organization Project writes; isolated App quota |
+| `GITHUB_TOKEN` | Ordinary repository-owned Actions governance, plus Issue/PR reads and the documented fallback for the optional board workflows | Per-workflow repository token; no organization Project write authority |
+| Interactive `gh` authentication | Claude/Codex agent issue, PR, and delivery operations | Separate human/agent identity and quota from the board App |
+
+### Read-only Project discovery for builder agents
+
+Start with the organization-owned [Project #1](https://github.com/orgs/Yggdrasil-PKM/projects/1),
+`Agent Delivery Control Plane`; its human-facing view is `Kanban`, grouped by `Status`.
+For credential routing, use [secret-routing](../../.codex/skills/secret-routing/SKILL.md) and the
+consumer's owner contract before requesting another token or Bitwarden entry. Interactive builder
+reads use the existing GitHub connection or `gh` identity; the DevUI and runtime GitHub tokens have
+separate consumer bindings and are not replacement builder credentials.
+
+For project-associated Issue/PR discovery, use GitHub's documented
+[`project:` search qualifier](https://docs.github.com/en/search-github/searching-on-github/searching-issues-and-pull-requests#search-by-project)
+with the existing identity. For example, list open PRs through the REST search endpoint:
+
+```bash
+gh api --method GET search/issues \
+  -f q='project:Yggdrasil-PKM/1 is:pr is:open' \
+  -f per_page=100 --paginate \
+  --jq '{total_count, incomplete_results, items: [.items[] | {number, html_url}]}'
+```
+
+The connected GitHub PR-search tool accepts the same `project:Yggdrasil-PKM/1 is:open` qualifier.
+The configured interactive identity and connector both successfully used this route on 2026-10-18,
+even though a direct ProjectV2 GraphQL read was unavailable to that interactive identity.
+Inspect `total_count` and `incomplete_results`, consume every page, and partition searches that
+exceed GitHub's search-result limit. Search covers only content visible to the active identity;
+an empty result does not establish that the board is empty or fully accessible. Cross-check the
+accessible repository set and live Issue/PR state because Project membership may lag delivery.
+
+Search proves project membership; it does not return `Status`, custom fields, or view configuration.
+A direct ProjectV2 scope error therefore does not establish that project-associated search is
+unavailable. Qualify the selected identity's Project-read permission before claiming full field
+access. Board updates remain with the App workflows above and their existing quota gates. Do not dispatch a write
+workflow merely to obtain a read, bypass a quota gate, or claim a successful workflow updated the
+board when its log says projection was skipped. Project-field access is not a PR merge prerequisite.
+
 ## Exact label set
 
 Keep only these labels for the delivery control plane taxonomy:
@@ -20,12 +88,25 @@ Keep only these labels for the delivery control plane taxonomy:
 - `type:task`
 - `type:bug`
 - `type:refactor`
+- `type:epic`
+- `type:feature`
 - `prio:high`
 - `prio:med`
 - `prio:low`
 - `agent:ready`
 - `agent:blocked`
 - `agent:needs-human`
+- `agent:in-progress`
+- `action:repair-contract`
+- `action:wait-dependency`
+- `action:restore-environment`
+- `action:wait-external`
+- `action:review-at`
+- `action:human-decision`
+- `action:human-authorization`
+- `action:human-access`
+- `action:human-operation`
+- `action:human-acceptance`
 - `state:known-defect`
 - `lane:governance`
 
@@ -44,26 +125,40 @@ second registry to orphan committed defect authority.
 addition to their canonical type, priority, and agent-state labels; never apply it to the Known
 Defects registry container itself.
 
+An open `agent:blocked` Issue must have exactly one blocked `action:*` label; an open
+`agent:needs-human` Issue must have exactly one human `action:*` label. The corresponding
+`blocker_action.v1` Issue comment names owner, next action, evidence, unblock condition and optional
+review trigger. Status remains a projection; action labels never make an Issue pickup eligible.
+When valid lifecycle/action labels already exist but that receipt is absent, invalid, or mismatched,
+the bounded reconciler may append one successor receipt only after reading every comment page and
+verifying the exact created comment and terminal context. The newest receipt-bearing marker governs;
+an invalid newer marker cannot be hidden by an older valid one. This repair never mutates labels or
+bootstraps repository labels unless the selected batch has a separate planned action-label addition.
+
 ## Project contract
 
 Project name:
 - `Agent Delivery Control Plane`
 
 Required fields:
-- `Status`: `Backlog`, `Ready`, `In Progress`, `Review`, `Done`
+- `Status`: `Backlog`, `Epic / Parent`, `Blocked`, `Needs Human`, `Ready`, `In Progress`, `Review`, `Done`
 - `Agent State`: `Idle`, `Running`, `Waiting`
 
 Status meanings:
-- `Backlog`: tracked work that is not yet ready for agent execution or has been moved out of active execution
+- `Backlog`: residual tracked work with no more-specific lifecycle projection; new Issue automation initially places new work here
+- `Epic / Parent`: validation hub evidenced by `type:epic`, `type:feature`, or a non-empty GitHub sub-issue set
+- `Blocked`: an open non-parent Issue labeled `agent:blocked`
+- `Needs Human`: an open non-parent Issue labeled `agent:needs-human`
 - `Ready`: bounded, testable, unblocked work that is eligible for pickup and labeled `agent:ready`
-- `In Progress`: active implementation issue state; on PR items this covers draft PRs and open non-draft PRs without a requested review
-- `Review`: explicit review-handoff state for PR/project items, entered when review is requested — not a default for open PRs (see the lifecycle truth matrix in `.codex/skills/issue-maintenance-change-control/SKILL.md`)
+- `In Progress`: active implementation Issue state; on PR items this covers open draft PRs
+- `Review`: the Project state for open non-draft PRs, whether or not review was explicitly requested (see `.codex/skills/_shared/LIFECYCLE_TRUTH_MATRIX.md`)
 - `Done`: merged or otherwise fully delivered work; the Issue is closed and no `agent:*` labels remain
 
 Agent-label meanings:
 - `agent:ready`: strictly validated queue-eligible work; Project Status is not a pickup precondition
-- `agent:blocked`: blocked by dependency waiting, including parent validation hubs waiting on child slices; normally pair with a non-active status such as `Backlog`
-- `agent:needs-human`: blocked on a named human decision, tradeoff, missing input, or authority question; normally pair with a non-active status such as `Backlog`
+- `agent:blocked`: blocked by dependency waiting; normally pair with `Blocked` unless durable epic/parent evidence takes precedence
+- `agent:needs-human`: blocked on a named human decision, tradeoff, missing input, or authority question; normally pair with `Needs Human` unless durable epic/parent evidence takes precedence
+- `agent:in-progress`: active implementation work; normally pair with `In Progress` unless a higher-precedence projection condition applies
 - open implementation Issues should normally carry exactly one truthful agent-state label
 - `state:known-defect`: one locked rolling registry Issue for confirmed deferred P2 entries;
   keep it in `Backlog`, with `type:bug`, without an agent-state label, and never treat it as
@@ -73,6 +168,11 @@ Interpretation rule:
 - GitHub Project `Status` is an optional legacy projection of lifecycle state, not a pickup gate or source of truth.
 - GitHub Issue state, agent labels, linked PR state, and merge/delivery reality outrank Project state when they disagree.
 - Agent labels qualify pickup or blocker state; they do not replace Issue/PR lifecycle truth.
+- Project #1 is the human-visible Kanban. BuilderOps dispatcher pickup uses the explicit repository
+  set in `DISPATCHER_EXTRA_GITHUB_REPOS` (with `BUILDEROPS_BOOTSTRAP_REPO` retained as a
+  compatibility input) plus the two required defaults; it does not discover repos from Project
+  membership or read Project fields as claim authority. Keep repo membership aligned through the
+  existing batched workflow at `scripts/reconcile_builderops_project_status.sh`.
 
 Required views:
 - `Kanban` grouped by `Status`
@@ -89,6 +189,33 @@ Required automation:
 - PR closed -> `Status=Done` when the PR is terminal and no longer active
 - issue and PR Project items are reconciled by repo-side workflow so merged PR cards and closed Issue cards do not drift
 
+### Legacy Project migration
+
+When a legacy same-named Project still contains repository cards, migrate membership into the
+governed organization Project with the reconciliation helper. The migration is dry-run by default,
+filters out drafts and content from other repositories, preserves the source Project, and derives
+destination `Status` from live Issue/PR truth rather than copying a stale source column:
+
+```bash
+python3 scripts/reconcile_project_status.py \
+  --repo RasmusTho/agentic-pkm-mvp \
+  --owner Yggdrasil-PKM \
+  --migrate-from-owner RasmusTho
+
+python3 scripts/reconcile_project_status.py \
+  --repo RasmusTho/agentic-pkm-mvp \
+  --owner Yggdrasil-PKM \
+  --migrate-from-owner RasmusTho \
+  --apply
+```
+
+The interactive GitHub credential used for a private personal source Project must have Project
+read/write scope and organization access. Apply is idempotent and fails unless its final receipt
+reports both `missing_after=0` and `status_drift_after=0`. Only after that receipt may the legacy
+Project's auto-add workflow be disabled and the legacy Project closed or retained as read-only
+history. `Review` is the only source-Project status preserved as an operator override; this remains
+retry-safe when an earlier attempt added the destination card but stopped before updating its status.
+
 Interpretation note:
 - These automation targets describe the intended Project projection.
 - They should be treated as best-effort synchronization, not as a repository-local hard guarantee when the Project lives on a personal account or another platform surface with limited automation credentials.
@@ -97,10 +224,10 @@ Lifecycle guardrails:
 - active implementation must not remain `Ready`
 - issues should not move to `Review` only because a PR exists; issue state remains claim/execution truth
 - normal open PRs should default to `Review`; draft is opt-in and should be used only with an explicit reason
-- closed issues must not retain `agent:ready`, `agent:blocked`, or `agent:needs-human`
+- closed issues must not retain any `agent:*` label, including `agent:in-progress`
 - when optional Project repair is in scope, merged or otherwise closed terminal PR items should
   reconcile to `Done`
-- parent feature issues are validation hubs, not direct pickup issues; while child slices remain outstanding they normally live in `Backlog` with `agent:blocked`
+- parent feature issues are validation hubs, not direct pickup issues; while child slices remain outstanding they normally project to `Epic / Parent` even if they carry `agent:blocked`
 - use `agent:needs-human` only when the blocker is a named human decision, tradeoff, missing input, or authority question
 - the `state:known-defect` registry is not an implementation Issue; promotion creates a separate
   canonical `type:bug` Issue and links it back to the registry entry
@@ -108,6 +235,8 @@ Lifecycle guardrails:
 Projection rule:
 - When Project state disagrees with Issue state, PR state, or merged delivery reality, treat the Issue/PR state as authoritative and correct the Project opportunistically.
 - Do not block delivery solely because a personal Project v2 card could not be updated by repo automation.
+- An existing open Issue card explicitly placed in `Review` is an operator projection override and is retained; reconciliation does not infer a PR link or move it back into a split backlog lane.
+- Otherwise, Issue projection precedence is closed → `Done`; open `state:known-defect` registry → `Backlog`; epic/parent evidence → `Epic / Parent`; `agent:needs-human` → `Needs Human`; `agent:blocked` → `Blocked`; valid `agent:ready` → `Ready`; `agent:in-progress` → `In Progress`. An otherwise-unmapped open Issue retains its current Project status.
 
 ## Shared operational lease boundary
 
@@ -140,6 +269,12 @@ generation-bound `removal_pending` transition. Successful removal durably retire
 generation before branch deletion; restart reconciliation completes only a pending transition and
 never infers removal from an ordinary missing lifecycle record. Broad worktree-metadata pruning
 remains report-only.
+
+An explicit `agent_worktree.py preserve-missing` disposition may move one exact expired active
+generation with an absent checkout to terminal `missing_preserved` state while retaining its branch
+ref and path-to-branch identity. The transition requires the recorded owner and exact generation,
+reserves the absent path through its durable readback, and blocks branch retirement and path reuse;
+it never authorizes cleanup or changes restart reconciliation.
 
 When a selected worktree has already been durably retired as an exact `removed` generation but its
 branch step did not complete, a later targeted apply may resume only that tombstone's bound local

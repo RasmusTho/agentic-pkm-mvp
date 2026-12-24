@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import logging
 import os
 import fcntl
@@ -15,6 +14,7 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from app.events.types import SETTINGS_WRITE_RECEIPT
+from app.events.provenance import EventProvenance
 
 
 logger = logging.getLogger(__name__)
@@ -30,6 +30,15 @@ _acceptance_precondition_override: ContextVar[Callable[[], None] | None] = (
         default=None,
     )
 )
+
+
+def _configured_event_provenance() -> EventProvenance | None:
+    try:
+        from app.settings.runtime import get_settings_bundle
+
+        return EventProvenance.from_instance(get_settings_bundle().instance)
+    except Exception:
+        return None
 
 
 class ReceiptDurabilityUncertainError(RuntimeError):
@@ -60,6 +69,17 @@ def _confirm_file_and_parent_durable(path: Path) -> None:
     _fsync_parent(path)
 
 
+def _canonical_settings_receipt_path(path: Path) -> Path:
+    """Resolve aliases before settings receipt locks or reads are derived."""
+
+    return path.expanduser().resolve(strict=False)
+
+
+def _settings_receipt_lock_path(outbox_path: Path) -> Path:
+    canonical_path = _canonical_settings_receipt_path(outbox_path)
+    return canonical_path.with_name(f".{canonical_path.name}.settings-receipt.lock")
+
+
 @dataclass(frozen=True)
 class SettingsWriteReceipt:
     """Actor-tagged observation of one settings value mutation."""
@@ -81,14 +101,19 @@ class SettingsWriteReceipt:
         if self.new_value is _NEW_VALUE_UNSET:
             object.__setattr__(self, "new_value", self.value)
 
+    @property
+    def receipt_type(self) -> str:
+        from app.settings.models import SCREEN_CONTROL_KEYS
+
+        return "heimdal_screen_control_receipt" if self.key in SCREEN_CONTROL_KEYS else "settings_write_receipt"
+
 
 def emit_settings_write_receipt(
     receipt: SettingsWriteReceipt, *, require_durable: bool = False
 ) -> None:
     """Append one receipt to both sinks, optionally requiring the JSONL sink."""
 
-    # Deferred to keep the settings compiler import graph acyclic:
-    # events.schema -> settings.runtime -> settings.compiler -> settings.writeback.
+    # Deferred to keep the settings compiler import graph acyclic.
     from app.events.schema import make_outbox_event  # noqa: PLC0415
 
     try:
@@ -108,7 +133,9 @@ def emit_settings_write_receipt(
                 "local_instance_id": receipt.local_instance_id,
                 "timestamp": receipt.timestamp,
                 "is_runtime_gating": receipt.is_runtime_gating,
+                "receipt_type": receipt.receipt_type,
             },
+            event_provenance=_configured_event_provenance(),
         )
         record = envelope.model_dump(mode="json")
     except Exception as exc:
@@ -119,32 +146,17 @@ def emit_settings_write_receipt(
 
     try:
         from app.outbox.events import get_index_outbox_path  # noqa: PLC0415
+        from app.services.outbox import append_jsonl_record  # noqa: PLC0415
 
         outbox_path = get_index_outbox_path()
-        outbox_path.parent.mkdir(parents=True, exist_ok=True)
-        serialized = (json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8")
+        append_jsonl_record(outbox_path, record, require_event_id=True)
         if require_durable:
-            descriptor = os.open(
-                outbox_path,
-                os.O_APPEND | os.O_CREAT | os.O_WRONLY,
-                0o600,
-            )
             try:
-                written = os.write(descriptor, serialized)
-                if written != len(serialized):
-                    raise OSError("partial durable settings receipt append")
-                os.fsync(descriptor)
-            finally:
-                os.close(descriptor)
-            try:
-                _fsync_parent(outbox_path)
+                _confirm_file_and_parent_durable(outbox_path)
             except OSError as exc:
                 raise ReceiptDurabilityUncertainError(
                     "settings receipt is visible but parent fsync failed"
                 ) from exc
-        else:
-            with outbox_path.open("ab") as handle:
-                handle.write(serialized)
     except ReceiptDurabilityUncertainError:
         raise
     except Exception as exc:
@@ -164,7 +176,11 @@ def emit_settings_write_receipt(
             envelope.event_id,
             EVENT_ID_FINGERPRINT,
         )
-        write_outbox_event(envelope, idempotency_key=idempotency_key)
+        write_outbox_event(
+            envelope,
+            idempotency_key=idempotency_key,
+            producer="shared.settings.write_receipt",
+        )
     except Exception:
         logger.debug("settings.write.receipt db outbox write skipped/failed", exc_info=True)
 
@@ -175,47 +191,41 @@ def durable_settings_write_receipt_exists(receipt: SettingsWriteReceipt) -> bool
     if not receipt.operation_id:
         raise ValueError("durable receipt readback requires operation_id")
 
-    from app.outbox.events import get_index_outbox_path  # noqa: PLC0415
+    from app.events.outbox import default_outbox_path  # noqa: PLC0415
 
-    outbox_path = get_index_outbox_path()
+    outbox_path = _canonical_settings_receipt_path(default_outbox_path())
+    from app.services.outbox import read_jsonl_outbox_records  # noqa: PLC0415
+
     operation_id_collision = False
     exact_match_count = 0
-    try:
-        with outbox_path.open("r", encoding="utf-8") as handle:
-            for line in handle:
-                try:
-                    record = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if record.get("event") != SETTINGS_WRITE_RECEIPT:
-                    continue
-                payload = record.get("payload")
-                if not isinstance(payload, dict):
-                    continue
-                if payload.get("operation_id") != receipt.operation_id:
-                    continue
-                exact_match = all(
-                    payload.get(key) == expected
-                    for key, expected in {
-                        "key": receipt.key,
-                        "value": receipt.value,
-                        "old_value": receipt.old_value,
-                        "new_value": receipt.new_value,
-                        "file": receipt.file,
-                        "surface": receipt.surface,
-                        "actor": receipt.actor,
-                        "timestamp": receipt.timestamp,
-                        "is_runtime_gating": receipt.is_runtime_gating,
-                        "vault_id": receipt.vault_id,
-                        "local_instance_id": receipt.local_instance_id,
-                    }.items()
-                )
-                if exact_match:
-                    exact_match_count += 1
-                else:
-                    operation_id_collision = True
-    except FileNotFoundError:
-        return False
+    for record in read_jsonl_outbox_records(outbox_path, read_only=True):
+        if record.get("event") != SETTINGS_WRITE_RECEIPT:
+            continue
+        payload = record.get("payload")
+        if not isinstance(payload, dict):
+            continue
+        if payload.get("operation_id") != receipt.operation_id:
+            continue
+        exact_match = all(
+            payload.get(key) == expected
+            for key, expected in {
+                "key": receipt.key,
+                "value": receipt.value,
+                "old_value": receipt.old_value,
+                "new_value": receipt.new_value,
+                "file": receipt.file,
+                "surface": receipt.surface,
+                "actor": receipt.actor,
+                "timestamp": receipt.timestamp,
+                "is_runtime_gating": receipt.is_runtime_gating,
+                "vault_id": receipt.vault_id,
+                "local_instance_id": receipt.local_instance_id,
+            }.items()
+        )
+        if exact_match:
+            exact_match_count += 1
+        else:
+            operation_id_collision = True
     if operation_id_collision or exact_match_count > 1:
         raise RuntimeError("settings receipt operation_id collision")
     if exact_match_count == 1:
@@ -242,9 +252,9 @@ def emit_durable_settings_write_receipt_once(
 
     from app.outbox.events import get_index_outbox_path  # noqa: PLC0415
 
-    outbox_path = get_index_outbox_path()
+    outbox_path = _canonical_settings_receipt_path(get_index_outbox_path())
     outbox_path.parent.mkdir(parents=True, exist_ok=True)
-    lock_path = outbox_path.with_name(f".{outbox_path.name}.settings-receipt.lock")
+    lock_path = _settings_receipt_lock_path(outbox_path)
     with lock_path.open("a+b") as lock_handle:
         fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX)
         try:

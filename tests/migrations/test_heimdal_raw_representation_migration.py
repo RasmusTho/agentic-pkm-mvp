@@ -121,6 +121,72 @@ def _insert_legacy_record(
     return ingested_at
 
 
+def test_empty_legacy_table_migrates_without_raw_store_key(
+    scratch_db_factory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dsn = scratch_db_factory()
+    _upgrade(dsn, monkeypatch, PRE_REPRESENTATION_HEAD)
+    monkeypatch.delenv("HEIMDAL_RAW_STORE_KEY", raising=False)
+
+    _upgrade(dsn, monkeypatch, REPRESENTATION_HEAD)
+
+    with psycopg.connect(dsn) as conn:
+        assert conn.execute("SELECT count(*) FROM heimdal_raw_record").fetchone() == (0,)
+        assert conn.execute("SELECT count(*) FROM heimdal_raw_representation").fetchone() == (0,)
+        assert conn.execute("SELECT version_num FROM alembic_version").fetchone() == (
+            REPRESENTATION_HEAD,
+        )
+
+
+@pytest.mark.parametrize(
+    "raw_key",
+    [None, "not-a-valid-raw-store-key"],
+    ids=["absent", "malformed"],
+)
+def test_nonempty_legacy_table_without_valid_raw_store_key_rolls_back(
+    scratch_db_factory,
+    monkeypatch: pytest.MonkeyPatch,
+    raw_key: str | None,
+) -> None:
+    dsn = scratch_db_factory()
+    _upgrade(dsn, monkeypatch, PRE_REPRESENTATION_HEAD)
+    record_id = uuid.uuid4()
+    plaintext = b"legacy-encrypted-bytes"
+    _insert_legacy_record(dsn, record_id=record_id, plaintext=plaintext)
+    with psycopg.connect(dsn) as conn:
+        original_ciphertext, original_nonce = conn.execute(
+            "SELECT ciphertext, nonce FROM heimdal_raw_record WHERE id = %s",
+            (record_id,),
+        ).fetchone()
+    original_ciphertext = bytes(original_ciphertext)
+    original_nonce = bytes(original_nonce)
+    if raw_key is None:
+        monkeypatch.delenv("HEIMDAL_RAW_STORE_KEY", raising=False)
+    else:
+        monkeypatch.setenv("HEIMDAL_RAW_STORE_KEY", raw_key)
+
+    with pytest.raises(Exception, match="identity verification failed"):
+        _upgrade(dsn, monkeypatch, REPRESENTATION_HEAD)
+
+    _assert_legacy_shape_and_bytes(
+        dsn,
+        expected={record_id: (_content_identity(plaintext), plaintext)},
+    )
+    with psycopg.connect(dsn) as conn:
+        preserved_ciphertext, preserved_nonce = conn.execute(
+            "SELECT ciphertext, nonce FROM heimdal_raw_record WHERE id = %s",
+            (record_id,),
+        ).fetchone()
+        assert bytes(preserved_ciphertext) == original_ciphertext
+        assert bytes(preserved_nonce) == original_nonce
+        assert conn.execute("SELECT version_num FROM alembic_version").fetchone() == (
+            PRE_REPRESENTATION_HEAD,
+        )
+        assert conn.execute(
+            "SELECT to_regclass('public.heimdal_raw_representation')"
+        ).fetchone() == (None,)
+
+
 def _insert_runtime_raw(
     plaintext: bytes,
     *,
@@ -1752,6 +1818,7 @@ def test_pg_screen_retention_lease_then_postcommit_cleanup_restart_converges_met
     monkeypatch.setenv("STORE_BACKEND", "pg")
     monkeypatch.delenv("STORE_SCHEMA_AUTOCREATE", raising=False)
     monkeypatch.setenv("HEIMDAL_RAW_STORE_KEY", _KEY.hex())
+    monkeypatch.setenv("INDEX_OUTBOX_PATH", str(tmp_path / "outbox.jsonl"))
 
     from app.heimdal import raw_liveness, raw_store, retention
     from app.heimdal.raw_read_gate import raw_ref_for
@@ -1766,6 +1833,7 @@ def test_pg_screen_retention_lease_then_postcommit_cleanup_restart_converges_met
         _issue_archive_volume_ready,
     )
     from app.write_guard import WriteGuard
+    from tests.helpers.vault_settings import set_test_screen_retention
 
     vault_root = tmp_path / "vault"
     vault_root.mkdir()
@@ -1780,6 +1848,7 @@ def test_pg_screen_retention_lease_then_postcommit_cleanup_restart_converges_met
         ),
         write_guard=WriteGuard(lambda: {"state": "healthy"}),
     )
+    set_test_screen_retention(vault_root, 1)
     now = datetime.now(timezone.utc) + timedelta(days=2)
     leased = _insert_runtime_raw(
         b"pg-screen-live-lease",
@@ -1900,6 +1969,7 @@ def test_pg_screen_cross_reason_pending_cleanup_restart_converges_by_modality(
     monkeypatch.setenv("STORE_BACKEND", "pg")
     monkeypatch.delenv("STORE_SCHEMA_AUTOCREATE", raising=False)
     monkeypatch.setenv("HEIMDAL_RAW_STORE_KEY", _KEY.hex())
+    monkeypatch.setenv("INDEX_OUTBOX_PATH", str(tmp_path / "outbox.jsonl"))
 
     from app.heimdal import raw_liveness, raw_store, retention
     from app.heimdal.settings_notes import SETTINGS, SettingsNote, write_settings_note
@@ -1908,6 +1978,7 @@ def test_pg_screen_cross_reason_pending_cleanup_restart_converges_by_modality(
         _issue_archive_volume_ready,
     )
     from app.write_guard import WriteGuard
+    from tests.helpers.vault_settings import set_test_screen_retention
 
     vault_root = tmp_path / "vault"
     archive_root = tmp_path / "mounted-cold"
@@ -1924,6 +1995,7 @@ def test_pg_screen_cross_reason_pending_cleanup_restart_converges_by_modality(
         ),
         write_guard=WriteGuard(lambda: {"state": "healthy"}),
     )
+    set_test_screen_retention(vault_root, 1)
     now = datetime.now(timezone.utc) + timedelta(days=2)
     grant_ref = f"grant-pg-screen-{deletion_source}"
     record = _insert_runtime_raw(

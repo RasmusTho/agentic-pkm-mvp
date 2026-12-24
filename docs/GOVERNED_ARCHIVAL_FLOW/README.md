@@ -15,7 +15,7 @@ Review cadence: event-driven (task merge, artifact-class change, retention/revoc
 
 Source of truth: this directory for the promoted target capability; GitHub parent/child Issues become execution and validation authority when filed
 
-Last reviewed: 2026-08-22 against `origin/main` `f568e457f2bad7e15997fc405615f3deffda8abb`
+Last reviewed: 2026-09-07 against `origin/main` `c9331da086efa32a5d501def6f858e9be4de2b22`
 
 # Governed Archival Flow
 
@@ -30,6 +30,8 @@ authority; PDM owns storage mechanics; GOV owns access and policy decisions; SIP
 provenance; DRI owns rebuildable derivatives. Adapters map those owner-native contracts into the
 common flow without copying their truth into a central archive registry.
 
+This target-state specification follows the [RSC-01 continuity classification](../REBUILDABLE_SYSTEM_CONTINUITY/README.md#rsc-01-continuity-classification): retained human artifacts and document-backed receipts remain owner-native authority; derivatives and other machine projections are rebuildable; diagnostic dumps and optional backups are evidence/ergonomics only, never semantic authority or a mandatory restore proof. HKA recovery remains a bounded, blocked/target-state adapter until its own delivery and acceptance evidence exists; this directory is not a shipped general restore capability.
+
 ## Current-Main Reconciliation
 
 - Heimdal parent #3842 and HAR-01..05 (#3847–#3851) are closed. PR #5061 delivered HAR-05 at
@@ -43,6 +45,11 @@ common flow without copying their truth into a central archive registry.
 - The accepted artifact-classification, HKA ArtifactContract, PDM StorePort, retention-surface, and
   media-original docs already define ownership distinctions. GAF-01 reconciles and operationalizes
   them; it does not create a competing artifact ontology.
+- The owner/architecture decision recorded by #5325 on 2026-09-07 defers the HKA
+  recovery/profile boundary used by GAF-05 (#5067); it is a no-build posture until a concrete
+  recovery need and an owner-native, explicitly bounded authority/profile proposal exist. This
+  does not change HKA/GOV/PDM authority, create a recovery store or journal, or claim any recovery
+  implementation.
 
 ## SBS Classification
 

@@ -18,6 +18,7 @@ This contract follows:
 - Fallback is not implicit. It is explicitly policy-controlled.
 - Startup must fail fast when strict mode is enabled and Obsidian dependencies are not healthy.
 - The bootstrap script and runtime health gate must agree on strict-vs-nonstrict behavior; a strict startup setting is not a warning-only mode.
+- DEV/TEST may explicitly select `fs_vault` as the primary adapter with fallback disabled. In that posture, health checks the selected filesystem adapter and does not probe inactive Obsidian dependencies; this does not change production defaults or enable implicit fallback.
 
 ## Interface surface (domain-level)
 - `read_note(locator)`
@@ -44,6 +45,28 @@ generic port/adapter semantics nor migrate Heimdal, Karakeep, or other `Sources/
 guarantees assume one user on macOS/Linux and one local filesystem; they provide no global lock,
 fairness, network-filesystem, or distributed-writer contract.
 
+The existing relative write seam also exposes one explicit, scoped creation mode:
+`write_note_relative(..., create_once=True)`. This is not a new `KnowledgePort` method or a
+generic replacement for `write_note`; it is reserved for the explicit create-once producers
+recorded in the multi-writer classification ledger, including the Heimdal single-note writers'
+create branch. It asserts `WriteGuard`, stages complete UTF-8 bytes, and
+publishes with the same atomic no-replace primitive used by candidate creation. The first publisher
+returns `WriteReceipt(outcome="written", note_class="create-once", ...)`; a losing create returns
+`WriteReceipt(outcome="already_exists", ...)` and leaves the existing regular target byte-for-byte
+unchanged. Callers must not treat `already_exists` as a fresh write: they must choose the policy
+matching their mutation. The settings-note seam makes that choice explicit with `create_once_loss`:
+the default
+`"return_winner"` is for idempotent derived/readout callers that may converge on the durable
+winner, while `"raise"` raises `KnowledgeWriteConflict` with the `already_exists` receipt attached.
+The bounded non-idempotent settings callers (`set_interest_weight`, `update_source_filters`,
+`record_attention_events`, and retention's `last_enforced_at` producer) must use `"raise"`; a
+losing create is never a successful acknowledgement of their requested mutation. Neither policy
+retries by overwriting the winner.
+`create_once=True` cannot be combined with `expected_version`, so the rewritten-note CAS policy is
+unchanged. The MCP `append_note` collection writer remains append-only and outside this scoped
+create-once mode: it keeps allocating the next available note path and never rewrites prior MCP
+artifacts.
+
 The `write_note` receipt above is the low-level port result. Production/service callers use
 `write_note_from_absolute` or `write_note_relative`; those helpers raise
 `KnowledgeWriteConflict` with the staged receipt attached when `outcome="conflict_staged"`.
@@ -65,6 +88,15 @@ only paths classified `REWRITTEN`, then route through the hardened absolute help
 `CREATE_ONCE` Sources and append-only paths never enter watcher UUID healing, preparation,
 writeback, or acknowledgement. `OptimisticWriteGuard.write_if_unchanged` is a check-then-write
 utility, not an approved rewritten-note CAS.
+
+The staged Panel confirmation runtime also returns the original HKA `WriteReceipt` from its
+note-source writeback. Its optional caller `expected_version` is never replaced by a newer read;
+legacy callers that provide none use the raw-byte read/transform/CAS discipline above. Known
+staged conflicts remain distinct from receiptless indeterminate failures, and source or projection
+failure cannot be acknowledged as a completed confirmation. The dormant AUTOOPS-04 body-edit
+binding composes GOV authorization, this expected-version writer, and GOV accountability; it
+preserves frontmatter and adds no general metadata authority or change to user-present Canvas
+body-edit authorization.
 
 Reference types:
 - `NoteLocator(vault, path)` where `path` is vault-relative and portable (`/` separators).
@@ -106,6 +138,7 @@ Validation rules:
 
 The KnowledgePort boundary is the normative write path for:
 - normal vault note writes and appends,
+- bounded identity-preserving same-vault placement through the HKA placement owner,
 - UUID healing writes back into vault notes,
 - companion-note creation and update,
 - bounded system-surface writes under system-owned paths,
@@ -120,6 +153,17 @@ KnowledgePort may not:
   path,
 - silently redefine human-authored meaning-bearing body content under the banner of healing,
 - or promote runtime/index artifacts into human-surface truth by write side effect alone.
+
+The dormant AUTOOPS-05 placement interface is `KnowledgePlacementOwner` in `app/knowledge/placement.py`.
+Its direct composition requires an immutable selected-vault/actor binding and current WSP/GOV
+checks through the existing full ActiveContextSetV1/selected-binding GOV effect window, expected
+source and absent-destination generations, no-clobber publication, durable
+reservation/recovery evidence, and source/AuthorityReceipts. It currently supports ordinary
+rewritten Markdown human notes only. The source stays authoritative until destination identity
+verification; projection lag is explicit and recoverable from the destination and receipt. The
+supported local-filesystem assumptions and finite transition matrix are owned by
+`docs/YGGDRASIL_AUTONOMOUS_OPERATIONS/DELIVER_IDENTITY_PRESERVING_MOVE_AND_RENAME.md`.
+This source interface does not install a runtime adapter or relax authenticated activation seals.
 
 ## Required test baseline
 1. Contract tests for `NoteLocator` portability constraints.

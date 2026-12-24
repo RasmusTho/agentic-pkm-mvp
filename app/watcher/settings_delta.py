@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 import subprocess
@@ -12,6 +13,7 @@ from app.receipts.settings_write import (
     settings_receipt_old_value,
 )
 from app.settings.locations import CANONICAL_SETTINGS_DIR_NAME, LEGACY_COMPILED_DIR
+from app.settings.models import SCREEN_CONTROL_KEYS
 from app.vault.markdown_settings import (
     MarkdownSettingsDocument,
     MarkdownSettingsError,
@@ -65,6 +67,7 @@ SCOPED_SETTINGS_FILENAMES = frozenset(
         "companion-ui.md",
         "local.md",
         "youtube.md",
+        "screen_control.md",
     }
 )
 
@@ -327,19 +330,21 @@ def handle_settings_local_delta(
     surface: str = "file",
     actor: str = "human",
     _verified_snapshot: _ObservedSettingsSnapshot | None = None,
+    legacy_screen_retention_reader: Callable[[VaultContext], tuple[bool, Any]] | None = None,
+    screen_control_grant_revoker: Callable[..., None] | None = None,
 ) -> SettingsDeltaResult:
     """Route watcher-detected runtime-gating file deltas through the governed seam.
 
     The historical function name is retained for callers, but the seam covers
-    both the vault-local runtime controls and the vault-shared YouTube master
-    switch. A blocked edit remains on disk as human-authored input (the
+    the vault-local runtime controls, vault-shared YouTube switches, and
+    SCREEN-06 controls. A blocked edit remains on disk as human-authored input (the
     vault-shared owner file is git-synced across machines, so this seam never
     rewrites it: a denial on one machine must not clobber a value another
     machine legitimately accepted and receipted); the returned ACCEPTED
     values stay at the last guarded state and the denial surfaces via
     ``errors`` with no success receipt. Because ``SettingsService.resolve``
-    re-reads the owner file directly, the future YSS-06/YSS-10 consumers MUST
-    consume the accepted accessor for the two YouTube gates, never raw
+    re-reads the owner file directly, YouTube and screen consumers MUST
+    consume the accepted accessor for their governed controls, never raw
     resolution. Existing watcher/indexing gates keep their established
     permissions path outside #3964. When the vault is not
     selected the delta cannot be routed at all and the result is marked
@@ -446,8 +451,8 @@ def handle_settings_local_delta(
 
     if previous_runtime_values is None:
         # A lost/empty watcher state is not evidence that an on-disk gate was
-        # previously accepted. Rebuild the YSS baseline from receipts bound to
-        # this vault identity/generation; keys outside #3964 retain their
+        # previously accepted. Rebuild the governed baseline from receipts bound to
+        # this vault identity/generation; other keys retain their
         # established registered defaults.
         durable_accepted = service.resolve_accepted_runtime_gating(context)
         accepted_previous_values = {
@@ -541,14 +546,26 @@ def handle_settings_local_delta(
                     else None
                 ),
             ):
-                _effective, receipt = service.update_setting(
-                    context,
-                    key,
-                    value,
-                    surface=surface,
-                    actor=actor,
-                    persist=persist,
-                )
+                if key in SCREEN_CONTROL_KEYS:
+                    _effective, receipt = service.update_setting(
+                        context,
+                        key,
+                        value,
+                        surface=surface,
+                        actor=actor,
+                        persist=persist,
+                        legacy_screen_retention_reader=legacy_screen_retention_reader,
+                        screen_control_grant_revoker=screen_control_grant_revoker,
+                    )
+                else:
+                    _effective, receipt = service.update_setting(
+                        context,
+                        key,
+                        value,
+                        surface=surface,
+                        actor=actor,
+                        persist=persist,
+                    )
         except SettingsWriteError as exc:
             errors.append(str(exc))
             acceptance_failed = True
@@ -557,7 +574,8 @@ def handle_settings_local_delta(
             else:
                 accepted_values.pop(key, None)
             continue
-        receipts.append(receipt)
+        if receipt is not None:
+            receipts.append(receipt)
         if not persist and document is None:
             # The entire registered owner file disappeared. Retain the
             # explicitly accepted default in watcher state so a later
@@ -600,6 +618,8 @@ def handle_settings_sync_arrival(
     settings_service: SettingsService | None = None,
     markdown_store: MarkdownSettingsStore | None = None,
     _verified_snapshot: _ObservedSettingsSnapshot | None = None,
+    legacy_screen_retention_reader: Callable[[VaultContext], tuple[bool, Any]] | None = None,
+    screen_control_grant_revoker: Callable[..., None] | None = None,
 ) -> SettingsDeltaResult:
     """Replay a git-synced settings arrival without misattributing its actor.
 
@@ -617,6 +637,8 @@ def handle_settings_sync_arrival(
         surface="sync",
         actor="sync",
         _verified_snapshot=_verified_snapshot,
+        legacy_screen_retention_reader=legacy_screen_retention_reader,
+        screen_control_grant_revoker=screen_control_grant_revoker,
     )
 
 
@@ -760,6 +782,8 @@ def handle_settings_detected_delta(
     previous_values: Mapping[str, Any] | None,
     observed_digest: str | None = None,
     observed_missing: bool | None = None,
+    legacy_screen_retention_reader: Callable[[VaultContext], tuple[bool, Any]] | None = None,
+    screen_control_grant_revoker: Callable[..., None] | None = None,
 ) -> SettingsDeltaResult:
     """Dispatch a production watcher delta with its real local/sync provenance."""
 
@@ -815,12 +839,16 @@ def handle_settings_detected_delta(
             rel_path=rel_path,
             previous_values=previous_values,
             _verified_snapshot=after,
+            legacy_screen_retention_reader=legacy_screen_retention_reader,
+            screen_control_grant_revoker=screen_control_grant_revoker,
         )
     return handle_settings_local_delta(
         vault_root=vault_root,
         rel_path=rel_path,
         previous_values=previous_values,
         _verified_snapshot=after,
+        legacy_screen_retention_reader=legacy_screen_retention_reader,
+        screen_control_grant_revoker=screen_control_grant_revoker,
     )
 
 

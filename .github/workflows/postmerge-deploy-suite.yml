@@ -1,0 +1,146 @@
+name: Post-merge deploy suite
+
+# Host-independent deploy script and controller suites for one exact main SHA
+# (#6815, owner decision 2026-12-12). The ygg host heavy gate runs the rest of
+# tests/deploy. The postmerge controller admits a candidate to TEST only when
+# the `Deploy suite verdict` job of this workflow passed for that SHA.
+# Shards never receive deployment credentials.
+on:
+  push:
+    branches: [main]
+
+concurrency:
+  group: postmerge-deploy-suite-${{ github.sha }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    name: Deploy suite plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            dev-requirements.txt
+            mimer-mcp-sidecar/requirements.txt
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt -r dev-requirements.txt
+          pip install --requirement mimer-mcp-sidecar/requirements.txt
+          pip install --no-deps --editable mimer-mcp-sidecar
+
+      - name: Collect once and plan fixed shards
+        shell: bash
+        run: |
+          set -euo pipefail
+          marker="$(python -c 'import sys; sys.path.insert(0, "scripts"); import select_pr_tests as s; print(s.PR_MARKER_EXPRESSION)')"
+          files="$(python -c 'from app.ops.heavy_acceptance import ACTIONS_DEPLOY_SUITE as s; print(" ".join(s))')"
+          # shellcheck disable=SC2086
+          python -m pytest -p no:cacheprovider --collect-only -q -m "$marker" $files > collected.txt
+          python scripts/postmerge_deploy_suite.py plan --collected collected.txt --output deploy-suite-plan
+          printf '%s\n' "$marker" > deploy-suite-plan/marker
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: deploy-suite-plan
+          path: deploy-suite-plan
+          if-no-files-found: error
+
+  shard:
+    name: Deploy suite shard ${{ matrix.shard }}
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            dev-requirements.txt
+            mimer-mcp-sidecar/requirements.txt
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt -r dev-requirements.txt
+          pip install --requirement mimer-mcp-sidecar/requirements.txt
+          pip install --no-deps --editable mimer-mcp-sidecar
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: deploy-suite-plan
+          path: deploy-suite-plan
+
+      - name: Run shard
+        shell: bash
+        env:
+          SHARD: ${{ matrix.shard }}
+          PYTHONUNBUFFERED: "1"
+        run: |
+          set -euo pipefail
+          mkdir -p "deploy-suite-result/shard-$SHARD"
+          # The verdict job judges the result file; a red shard is still recorded.
+          python scripts/postmerge_deploy_suite.py run --marker "$(cat deploy-suite-plan/marker)" \
+            --targets "deploy-suite-plan/shard-$SHARD.targets" \
+            --result "deploy-suite-result/shard-$SHARD/result.json" || echo "shard exit $?"
+          # A shard that produced no result is red here too, not only in the verdict.
+          test -s "deploy-suite-result/shard-$SHARD/result.json"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: deploy-suite-shard-${{ matrix.shard }}
+          path: deploy-suite-result
+          if-no-files-found: ignore
+
+  verdict:
+    name: Deploy suite verdict
+    needs: [plan, shard]
+    if: always() && needs.plan.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: deploy-suite-plan
+          path: deploy-suite-plan
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: deploy-suite-shard-*
+          path: deploy-suite-result
+          merge-multiple: true
+
+      - name: Require exact, complete and green coverage
+        run: python scripts/postmerge_deploy_suite.py verdict --plan deploy-suite-plan --results deploy-suite-result

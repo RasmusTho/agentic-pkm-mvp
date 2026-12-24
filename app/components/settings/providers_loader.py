@@ -13,13 +13,40 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import Literal
+from typing import Literal, TypeAlias
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 
 DEFAULT_PROVIDER_CENSUS_PATH = Path("docs/settings/models/providers.yaml")
+
+BuilderReasoningEffort: TypeAlias = Literal[
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+]
+ProviderReasoningEffort: TypeAlias = Literal[
+    "none",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+]
+BuilderSelectionIntent: TypeAlias = Literal[
+    "coordination",
+    "general_delivery",
+    "strong_reasoning",
+    "verification",
+]
+_BUILDER_SELECTION_INTENTS = frozenset(
+    {"coordination", "general_delivery", "strong_reasoning", "verification"}
+)
 
 
 class ProviderCapabilities(BaseModel):
@@ -29,7 +56,7 @@ class ProviderCapabilities(BaseModel):
     native_tools: bool = False
     system_prompt_channel: bool = False
     deterministic_execution: bool = False
-    embedding_dimensions: int | None = None
+    embedding_dimensions: int | None = Field(default=None, ge=1, le=4096)
 
 
 class DeclaredModel(BaseModel):
@@ -38,6 +65,17 @@ class DeclaredModel(BaseModel):
     id: str = Field(min_length=1)
     effective_identity: str = Field(min_length=1)
     capabilities: ProviderCapabilities
+    # None means unknown; an empty list explicitly declares no reasoning effort.
+    reasoning_efforts: list[ProviderReasoningEffort] | None = None
+
+    @model_validator(mode="after")
+    def _validate_reasoning_efforts(self) -> "DeclaredModel":
+        if (
+            self.reasoning_efforts is not None
+            and len(self.reasoning_efforts) != len(set(self.reasoning_efforts))
+        ):
+            raise ValueError("declared model reasoning efforts must be unique")
+        return self
 
 
 class ProviderEntry(BaseModel):
@@ -81,13 +119,50 @@ class TierMapping(BaseModel):
     requires: set[Literal["structured_output", "native_tools", "system_prompt_channel", "deterministic_execution"]] = Field(default_factory=set)
 
 
-class RoleProfile(TierMapping):
+class BuilderExecutionProfile(TierMapping):
+    """Configured provider/model binding for one Builder capability tier."""
+
     model_config = ConfigDict(extra="forbid")
 
-    role: str = Field(min_length=1)
+    capability_tier: Literal["spark", "luna", "terra", "sol"]
+    reasoning_effort: BuilderReasoningEffort
+    selectable_models: list[str] = Field(default_factory=list)
+    model_reasoning_efforts: dict[str, BuilderReasoningEffort] = Field(
+        default_factory=dict
+    )
+    selection_intents: list[BuilderSelectionIntent] = Field(default_factory=list)
+    selection_intent_reasoning_efforts: dict[
+        BuilderSelectionIntent, BuilderReasoningEffort
+    ] = Field(default_factory=dict)
+    selection_intent_models: dict[BuilderSelectionIntent, str] = Field(
+        default_factory=dict
+    )
+
+
+class ModelInquiryProfile(BaseModel):
+    """Provider-free acceptance and capability binding for Model Inquiry."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    acceptance_mode: Literal["single_target"]
     capability_tier: str = Field(min_length=1)
-    credential_identifier: str = Field(min_length=1)
-    resolution_group: str = Field(min_length=1)
+    perspectives: list[Literal["synthesis", "verification"]]
+    operational_transport: str = Field(min_length=1)
+    target_intent: "ModelInquiryTargetIntent"
+
+
+class ModelInquiryTargetIntent(BaseModel):
+    """Declared neutral request policy for one Model Inquiry capability."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    capability_tier: Literal["economy", "standard", "frontier"]
+    reasoning_effort: Literal["minimal", "low", "medium", "high", "xhigh"]
+    determinism_required: bool
+    output_schema_ref: str = Field(min_length=1)
+    independence: Literal["none"]
+    fallback_requirement: Literal["fallback_forbidden"]
+    side_effect_class: Literal["advisory_review"]
 
 
 class DesignAgentProfile(TierMapping):
@@ -99,23 +174,18 @@ class DesignAgentProfile(TierMapping):
     credential_identifier: str = Field(min_length=1)
 
 
-class ResolutionGroup(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    id: str = Field(min_length=1)
-    independence: Literal["distinct_effective_target"]
-
-
 class RuntimeChannelMappings(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     product: dict[str, dict[str, TierMapping]] = Field(default_factory=dict)
     builder: dict[str, dict[str, TierMapping]] = Field(default_factory=dict)
-    model_inquiry_profiles: dict[str, list[RoleProfile]] = Field(default_factory=dict)
+    builder_execution: dict[str, dict[str, BuilderExecutionProfile]] = Field(
+        default_factory=dict
+    )
+    model_inquiry: dict[str, ModelInquiryProfile] = Field(default_factory=dict)
     design_agent_profiles: dict[str, list[DesignAgentProfile]] = Field(
         default_factory=dict
     )
-    resolution_groups: list[ResolutionGroup] = Field(default_factory=list)
 
 
 class ProviderCensus(BaseModel):
@@ -141,8 +211,8 @@ class ProviderCensus(BaseModel):
             mappings.extend(mapping for channel in runtime.values() for mapping in channel.values())
         mappings.extend(
             profile
-            for profiles in self.runtime_channels.model_inquiry_profiles.values()
-            for profile in profiles
+            for profiles in self.runtime_channels.builder_execution.values()
+            for profile in profiles.values()
         )
         mappings.extend(
             profile
@@ -160,21 +230,98 @@ class ProviderCensus(BaseModel):
                         f"Provider census mapping {mapping.provider}/{mapping.model} lacks {capability}"
                     )
             if (
-                isinstance(mapping, (RoleProfile, DesignAgentProfile))
+                isinstance(mapping, DesignAgentProfile)
                 and mapping.credential_identifier not in provider.credential_identifiers
             ):
                 raise ValueError(
                     f"Provider census role profile {mapping.role} uses undeclared credential "
                     f"{mapping.credential_identifier}"
                 )
-        groups = {group.id: group for group in self.runtime_channels.resolution_groups}
-        if set(groups) != {"model-inquiry-independent-review"}:
-            raise ValueError("Provider census must define exactly model-inquiry-independent-review")
-        if groups["model-inquiry-independent-review"].independence != "distinct_effective_target":
-            raise ValueError("Model Inquiry review group must require distinct_effective_target")
-        for profiles in self.runtime_channels.model_inquiry_profiles.values():
-            if {profile.resolution_group for profile in profiles} != {"model-inquiry-independent-review"}:
-                raise ValueError("Model Inquiry profiles must reference the independent-review group")
+            if isinstance(mapping, BuilderExecutionProfile):
+                selectable_models = mapping.selectable_models or [mapping.model]
+                if mapping.model not in selectable_models:
+                    raise ValueError(
+                        "Builder execution profile default model must be selectable"
+                    )
+                if len(selectable_models) != len(set(selectable_models)):
+                    raise ValueError(
+                        f"Builder execution profile contains duplicate selectable models "
+                        f"for {mapping.provider}/{mapping.capability_tier}"
+                    )
+                unmapped_models = set(mapping.model_reasoning_efforts) - set(
+                    selectable_models
+                )
+                if unmapped_models:
+                    raise ValueError(
+                        "Builder execution profile maps reasoning effort for a non-selectable model "
+                        f"{mapping.provider}/{sorted(unmapped_models)[0]}"
+                    )
+                for selectable_model_id in selectable_models:
+                    selectable_model = next(
+                        (
+                            item
+                            for item in provider.models
+                            if item.id == selectable_model_id
+                        ),
+                        None,
+                    )
+                    if selectable_model is None:
+                        raise ValueError(
+                            "Builder execution profile references an undeclared selectable model "
+                            f"{mapping.provider}/{selectable_model_id}"
+                        )
+                    for capability in mapping.requires:
+                        if not getattr(selectable_model.capabilities, capability) and not getattr(
+                            provider.capabilities, capability
+                        ):
+                            raise ValueError(
+                                "Builder execution selectable model "
+                                f"{mapping.provider}/{selectable_model_id} lacks {capability}"
+                            )
+                if len(mapping.selection_intents) != len(set(mapping.selection_intents)):
+                    raise ValueError(
+                        "Builder execution profile contains duplicate selection intents "
+                        f"for {mapping.provider}/{mapping.capability_tier}"
+                    )
+                if not set(mapping.selection_intent_reasoning_efforts) <= set(
+                    mapping.selection_intents
+                ):
+                    raise ValueError(
+                        "Builder execution profile maps reasoning effort for an unassigned "
+                        "selection intent"
+                    )
+                if not set(mapping.selection_intent_models) <= set(mapping.selection_intents):
+                    raise ValueError(
+                        "Builder execution profile maps a model for an unassigned "
+                        "selection intent"
+                    )
+                invalid_intent_models = set(mapping.selection_intent_models.values()) - set(
+                    selectable_models
+                )
+                if invalid_intent_models:
+                    raise ValueError(
+                        "Builder execution profile maps a selection intent to a "
+                        "non-selectable model "
+                        f"{mapping.provider}/{sorted(invalid_intent_models)[0]}"
+                    )
+        if set(self.runtime_channels.model_inquiry) != set(
+            self.runtime_channels.builder_execution
+        ):
+            raise ValueError(
+                "Model Inquiry profiles must cover every Builder execution channel"
+            )
+        for channel, profile in self.runtime_channels.model_inquiry.items():
+            if profile.perspectives != ["synthesis", "verification"]:
+                raise ValueError(
+                    "Model Inquiry must declare the ordered neutral perspectives"
+                )
+            execution_profile = self.runtime_channels.builder_execution[channel].get(
+                profile.capability_tier
+            )
+            if execution_profile is None:
+                raise ValueError(
+                    "Model Inquiry capability has no Builder execution profile"
+                )
         expected_design_roles = {
             "claude-design-via-claude-code": "design.claude",
             "codex": "design.codex",
@@ -186,6 +333,39 @@ class ProviderCensus(BaseModel):
             raise ValueError(
                 "Design-agent profiles must cover every declared Builder channel"
             )
+        if set(self.runtime_channels.builder_execution) != set(
+            self.runtime_channels.builder
+        ):
+            raise ValueError(
+                "Builder execution profiles must cover every declared Builder channel"
+            )
+        expected_execution_tiers = {"spark", "luna", "terra", "sol"}
+        for channel, profiles in self.runtime_channels.builder_execution.items():
+            if set(profiles) != expected_execution_tiers:
+                raise ValueError(
+                    "Builder execution profiles must declare exactly spark, luna, terra, and sol"
+                )
+            if any(
+                profile.capability_tier != capability
+                for capability, profile in profiles.items()
+            ):
+                raise ValueError(
+                    "Builder execution profile key must match capability_tier"
+                )
+            assignments = {
+                intent: [
+                    capability
+                    for capability, profile in profiles.items()
+                    if intent in profile.selection_intents
+                ]
+                for intent in _BUILDER_SELECTION_INTENTS
+            }
+            for intent, capabilities in assignments.items():
+                if len(capabilities) != 1:
+                    raise ValueError(
+                        "Builder execution channel must assign each selection intent "
+                        f"exactly once: {channel}/{intent} -> {capabilities}"
+                    )
         for profiles in self.runtime_channels.design_agent_profiles.values():
             actual = {
                 profile.design_agent_id: profile.role
@@ -231,8 +411,13 @@ def assert_provider_projection(census: ProviderCensus, site: str, actual: set[st
     )
 
 
+# Same safe schema through libyaml when available. The resolver re-reads the
+# census on every use, and the pure-Python parser costs ~0.3 s per read.
+_SAFE_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+
+
 def _read_yaml(path: Path) -> dict[str, object]:
-    payload = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    payload = yaml.load(path.read_text(encoding="utf-8"), Loader=_SAFE_LOADER) or {}  # noqa: S506 - safe loader
     if not isinstance(payload, dict):
         raise ValueError(f"Provider census at {path} must be a mapping")
     return payload

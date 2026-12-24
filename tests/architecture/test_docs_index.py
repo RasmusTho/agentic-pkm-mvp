@@ -114,7 +114,9 @@ def test_ysnv2_owner_doc_delivery_state_matches_index() -> None:
     index_text = DOCS_INDEX.read_text(encoding="utf-8")
 
     owner_state = owner_doc.splitlines()[0]
-    assert "YSNV2-06 is delivered" in owner_state
+    assert re.search(r"\bYSNV2-06\b[^.]*\b(?:is|are) delivered\b", owner_state), (
+        "YSNV2 owner state line must record YSNV2-06 as delivered."
+    )
 
     index_row = next(
         (
@@ -127,6 +129,35 @@ def test_ysnv2_owner_doc_delivery_state_matches_index() -> None:
     assert index_row is not None, "YSNV2 owner README must have a canonical index row."
     assert "YSNV2-06 delivered" in index_row
 
+
+
+def test_builder_carrier_documentation_is_codex_only() -> None:
+    index_text = DOCS_INDEX.read_text(encoding="utf-8")
+    status_text = (DOCS_ROOT / "STATUS.md").read_text(encoding="utf-8")
+    process_text = (
+        DOCS_ROOT / "development" / "BUILDER_SYSTEM_PROCESS_MAP.md"
+    ).read_text(encoding="utf-8")
+    governance_text = (
+        DOCS_ROOT / "development" / "AGENT_INSTRUCTION_GOVERNANCE.md"
+    ).read_text(encoding="utf-8")
+    claude_pointer = (REPO_ROOT / "CLAUDE.md").read_text(encoding="utf-8")
+    delivery_skill_text = (
+        REPO_ROOT / ".codex" / "skills" / "deliver-issue-set" / "SKILL.md"
+    ).read_text(encoding="utf-8")
+
+    assert "| CLAUDE.md | Non-operational Claude compatibility/provenance pointer |" in index_text
+    assert "Codex is the only active Builder worker carrier" in index_text
+    assert "runtime-neutral Codex/Claude dispatch context packs" not in status_text
+    assert "active Codex dispatch context packs" in status_text
+    assert "Codex is the only active Builder worker carrier." in process_text
+    assert "non-operational compatibility and\nprovenance material only" in process_text
+    assert "thin, non-operational compatibility/provenance pointer" in governance_text
+    assert "The current Builder System worker carrier is Codex." in claude_pointer
+    assert "must not launch Claude" in claude_pointer
+    assert "runtime-neutral dry-run dispatch helper" not in delivery_skill_text
+    assert "minimal Codex/Claude worker context" not in delivery_skill_text
+    assert "Codex-only dry-run dispatch helper" in delivery_skill_text
+    assert "minimal Codex worker context\n  packs" in delivery_skill_text
 
 def _heading_to_anchor(heading: str) -> str:
     """Convert a Markdown heading text to a GitHub-style anchor slug."""

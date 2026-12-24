@@ -1,10 +1,10 @@
-State: Reference inventory of code import-boundary coupling, updated 2026-06-16 via #2085 (all namespace packages converted to regular packages). Snapshot, not a contract; the authoritative rule is `docs/adr/ADR-0013-code-dependency-direction.md` and `importlinter.ini`.
+State: Historical snapshot (2026-06-16, #2085), not maintained. Known layer violations are now tracked as the baseline in `docs/architecture/package_registry.json` under `docs/adr/ADR-0071-package-registry-and-layer-ratchet.md`, which supersedes ADR-0013.
 Doc role: Reference
-Authority: Non-authoritative snapshot. Records current backward/past-contract import leaks and shared-hub fan-out so they can be tracked to follow-up FIX issues. Does not define the boundary rule (ADR-0013 does) and does not gate anything.
+Authority: None. Historical snapshot of import leaks at ADR-0013 adoption; the current rule and baseline are owned by ADR-0071 and `docs/architecture/package_registry.json`.
 Owner: Architecture
-Temporal class: Snapshot (point-in-time inventory; refresh when the boundary contract changes)
-Review cadence: On change to `importlinter.ini` / ADR-0013 or the recorded leaks
-Source of truth: `docs/adr/ADR-0013-code-dependency-direction.md` and `importlinter.ini` (this doc is a non-authoritative snapshot)
+Temporal class: Historical snapshot
+Review cadence: None (historical)
+Source of truth: `docs/adr/ADR-0071-package-registry-and-layer-ratchet.md` and `docs/architecture/package_registry.json` (this doc is a historical snapshot)
 Last reviewed: 2026-06-16
 
 # Import Boundary Inventory

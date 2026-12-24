@@ -60,9 +60,20 @@ DEGRADED_REASONS: frozenset[str] = frozenset(
 
 #: Server-derived authentication subjects that may map to the local delegated role.
 #: A client header can claim none of them; see `app/auth.py::resolve_auth_subject`.
-AuthSubject = Literal["trusted_loopback", "trusted_companion_proxy", "api_key_credential"]
+AuthSubject = Literal[
+    "trusted_loopback",
+    "trusted_companion_proxy",
+    "api_key_credential",
+    # MVR-06B: the server-derived instance background runtime. No request carrier can
+    # claim it; only the background lifecycle supervisor constructs it from the private
+    # delegated background-runtime role record.
+    "instance_background_runtime",
+    # ADR-0070: the remote MCP ingress. Only that separate listener can establish it,
+    # after verifying the host-side remote grant.
+    "remote_mcp_grant",
+]
 
-PrincipalKind = Literal["human", "delegated_operator_role"]
+PrincipalKind = Literal["human", "delegated_operator_role", "background_runtime_role"]
 
 
 class ActiveContextError(RuntimeError):
@@ -123,13 +134,19 @@ class PrincipalContext:
     principal_id: str
     principal_kind: PrincipalKind
     subject: AuthSubject
+    #: Monotonic revision of the auth/GOV-owned principal record.  A role id is
+    #: intentionally stable across credential rotation, so the revision is the
+    #: stale-session fence rather than a new identity.
+    revision: int = 0
 
     def __post_init__(self) -> None:
         if not self.principal_id:
             raise ActiveContextError("principal id is required; unresolved principals fail closed")
+        if self.revision < 0:
+            raise ActiveContextError("principal revision cannot be negative")
 
     def cache_component(self) -> str:
-        return f"{self.principal_kind}:{self.principal_id}"
+        return f"{self.principal_kind}:{self.principal_id}@{self.revision}"
 
 
 @dataclass(frozen=True)

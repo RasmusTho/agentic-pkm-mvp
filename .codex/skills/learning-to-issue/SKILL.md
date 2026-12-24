@@ -5,6 +5,9 @@ description: "Convert retrospective learnings from BuilderOps LearningSignal rec
 
 # Learning To Issue
 
+When an intake is blocked or needs human, add one compatible `action:*` label and the
+`blocker_action.v1` receipt from `_shared/BLOCKER_ACTION_CONTRACT.md`.
+
 Convert retrospective learnings into bounded, verifiable GitHub Issues that match the repo's canonical issue contract.
 
 This is the maintenance-learning intake lane. It is distinct from `docs-to-issue` (which converts active SoT docs into product-feature backlog) and from `capture-learning` (which creates a BuilderOps `LearningSignal`).
@@ -173,3 +176,10 @@ DELIVERY RECEIPT: Issue #N delivered by PR #M. Merge commit: <sha>. CI: passed. 
 ## Capturing learning
 
 On a plan divergence (you did something unexpected, or discovered an earlier artifact was wrong), route it through `capture-learning` — it owns the invocation timing and the "name an upstream artifact or don't log" gate.
+
+## Workflow continuation
+
+Follow `.codex/skills/README.md :: Workflow continuation`. After verifying issue receipts, invoke
+`issue-to-code` for ready repair in delivery scope, or `deliver-issue-set` for the authorized set.
+Invoke `issue-maintenance-change-control` if readiness needs repair. Intake-only scope returns the
+canonical issue references to its caller.

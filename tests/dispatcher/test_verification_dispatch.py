@@ -11,20 +11,102 @@ from threading import Event, Lock, Thread
 import pytest
 
 import app.dispatcher.verification_dispatch as verification_dispatch
-from app.dispatcher.verification_contract import MAX_CLOSING_ISSUES
-from app.dispatcher.verification_dispatch import VerificationRun
+from app.dispatcher.verification_contract import (
+    MAX_CLOSING_ISSUES,
+    verification_run_id_for_canary,
+)
+from app.dispatcher.verification_consumer import (
+    CANONICAL_RECEIPT_SCHEMA_PATH,
+    load_and_validate_verification_closer_receipt,
+)
+from app.dispatcher.verification_dispatch import (
+    REPAIR_INTENT_ATTEMPT_KIND,
+    VerificationDispatchLedger,
+    VerificationRun,
+    _authenticated_verification_request,
+    build_repair_transition_evidence,
+    plan_repair_progress_intents,
+)
 from tests.dispatcher.verification_helpers import (
     b4e2310_pre_trust_request,
     downgrade_verification_schema_to_v3,
     ledger,
     pre_trust_request,
     request,
+    admit_verification_receipt,
+    verified_attempt_receipt,
 )
 from app.dispatcher.store import SqliteStore
 
 
 CLAIM_PRE_LOCK = "2030-01-01T00:00:00.000000+00:00"
 CLAIM_POST_LOCK = "2030-01-01T00:00:20.000000+00:00"
+MECHANISM_PATH_SHA = hashlib.sha256(
+    b"app/dispatcher/verification_dispatch.py"
+).hexdigest()
+
+
+def test_sqlite_ingestion_uses_the_bound_canary_run_identity(tmp_path) -> None:
+    payload = request()
+    payload["canary_identity"] = {
+        "schema_version": "builder_execution_routing_canary.v1",
+        "repository": payload["repository"],
+        "issue_number": payload["linked_issue"],
+        "pr_number": payload["pr_number"],
+        "head_sha": payload["current_head_sha"],
+        "verification_run_id": verification_run_id_for_canary(
+            str(payload["repository"]),
+            int(payload["pr_number"]),
+            str(payload["stage"]),
+        ),
+        "route_lineage_id": "execution-route:lineage",
+        "route_decision_id": "execution-route-decision:decision",
+        "route_decision_hash": "b" * 64,
+        "semantic_hashes": {
+            "context_pack_hash": "c" * 64,
+            "authority_hash": "d" * 64,
+            "verification_profile_hash": "e" * 64,
+        },
+        "attempts": [
+            {
+                "attempt_id": "execution-attempt:attempt",
+                "attempt_hash": "f" * 64,
+                "attempt_number": 1,
+                "repository": payload["repository"],
+                "route_lineage_id": "execution-route:lineage",
+                "route_decision_id": "execution-route-decision:decision",
+                "route_decision_hash": "b" * 64,
+                "semantic_hashes": {
+                    "context_pack_hash": "c" * 64,
+                    "authority_hash": "d" * 64,
+                    "verification_profile_hash": "e" * 64,
+                },
+            }
+        ],
+        "receipt_hash": "a" * 64,
+    }
+
+    state = ledger(tmp_path)
+    run = state.ingest(_authenticated_verification_request(payload))
+
+    assert run.run_id == payload["canary_identity"]["verification_run_id"]
+
+
+def _repair_transition(base_head: str, repaired_head: str) -> dict[str, object]:
+    path = "app/dispatcher/verification_dispatch.py"
+    return build_repair_transition_evidence(
+        base_head_sha=base_head,
+        repaired_head_sha=repaired_head,
+        commits=[repaired_head],
+        files=[
+            {
+                "path_sha256": hashlib.sha256(path.encode()).hexdigest(),
+                "previous_path_sha256": None,
+                "status": "modified",
+                "blob_sha": repaired_head,
+            }
+        ],
+    )
 
 
 def test_attempt_recording_remains_lease_fenced_without_numeric_repair_cap(
@@ -80,13 +162,326 @@ def test_attempt_recording_remains_lease_fenced_without_numeric_repair_cap(
         {
             "finding_id": "F1",
             "failure_domain": "review_code_correctness",
-            "mechanism_id": "parser",
-            "head_sha": run.head_sha,
-        },
+                "mechanism_id": "parser",
+                "head_sha": run.head_sha,
+            },
         holder="host",
         lease_id=claimed.lease_id,
         idempotency_key="repair-1",
     ) == 1
+
+
+def test_legacy_model_capability_replay_is_canonical_and_idempotent(tmp_path) -> None:
+    state = ledger(tmp_path)
+    run = state.ingest(request())
+    claimed = state.claim(run.run_id, "host")
+    receipt = {
+        "finding_id": "F-legacy-capability",
+        "failure_domain": "review_code_correctness",
+        "mechanism_id": "legacy-capability",
+        "head_sha": run.head_sha,
+    }
+    assert state.record_attempt(
+        run.run_id,
+        "standard_repair",
+        "legacy-session",
+        "gpt-5.6-sol",
+        "high",
+        {"head": run.head_sha},
+        "fixed",
+        receipt,
+        holder="host",
+        lease_id=claimed.lease_id,
+        idempotency_key="legacy-model-key",
+    ) == 1
+    with sqlite3.connect(state.store.db_path) as conn:
+        conn.execute(
+            "UPDATE verification_attempts SET capability=? WHERE run_id=?",
+            ("gpt-5.6-sol", run.run_id),
+        )
+    assert state.attempts(run.run_id)[0]["capability"] == "sol"
+    assert state.record_attempt(
+        run.run_id,
+        "standard_repair",
+        "legacy-session",
+        "sol",
+        "high",
+        {"head": run.head_sha},
+        "fixed",
+        receipt,
+        holder="host",
+        lease_id=claimed.lease_id,
+        idempotency_key="new-capability-key",
+    ) == 1
+    assert len(state.attempts(run.run_id)) == 1
+
+
+def test_legacy_nested_receipt_capability_replay_is_canonical_and_idempotent(
+    tmp_path,
+) -> None:
+    state = ledger(tmp_path)
+    run = state.ingest(request())
+    claimed = state.claim(run.run_id, "host")
+    legacy_receipt = verified_attempt_receipt()
+    legacy_admitted = admit_verification_receipt(
+        state,
+        run.run_id,
+        "legacy-verification-session",
+        legacy_receipt,
+        holder="host",
+        lease_id=claimed.lease_id,
+    )
+
+    assert state.record_attempt(
+        run.run_id,
+        "verification",
+        "legacy-verification-session",
+        "gpt-5.6-sol",
+        "xhigh",
+        {"head": run.head_sha},
+        "launched",
+        legacy_admitted,
+        holder="host",
+        lease_id=claimed.lease_id,
+        idempotency_key="legacy-verification-key",
+    ) == 1
+    with sqlite3.connect(state.store.db_path) as conn:
+        conn.execute(
+            "UPDATE verification_attempts SET capability=? WHERE run_id=?",
+            ("gpt-5.6-sol", run.run_id),
+        )
+
+    assert state.attempts(run.run_id)[0]["capability"] == "sol"
+    canonical_receipt = load_and_validate_verification_closer_receipt(
+        legacy_receipt,
+        CANONICAL_RECEIPT_SCHEMA_PATH,
+        trusted_repository="RasmusTho/agentic-pkm-mvp",
+        trusted_evidence_urls=frozenset(),
+        capability_aliases=state.capability_aliases,
+    )
+    canonical_admitted = admit_verification_receipt(
+        state,
+        run.run_id,
+        "legacy-verification-session",
+        dict(canonical_receipt),
+        holder="host",
+        lease_id=claimed.lease_id,
+    )
+
+    assert state.record_attempt(
+        run.run_id,
+        "verification",
+        "legacy-verification-session",
+        "sol",
+        "xhigh",
+        {"head": run.head_sha},
+        "launched",
+        canonical_admitted,
+        holder="host",
+        lease_id=claimed.lease_id,
+        idempotency_key="current-verification-key",
+    ) == 1
+    attempts = state.attempts(run.run_id)
+    assert len(attempts) == 1
+    assert attempts[0]["receipt"]["review_events"][0]["capability"] == "sol"
+
+
+def test_legacy_unknown_capability_placeholder_remains_readable(tmp_path) -> None:
+    state = ledger(tmp_path)
+    run = state.ingest(request())
+    claimed = state.claim(run.run_id, "host")
+    receipt = verified_attempt_receipt()
+    admitted = admit_verification_receipt(
+        state,
+        run.run_id,
+        "legacy-placeholder-session",
+        receipt,
+        holder="host",
+        lease_id=claimed.lease_id,
+    )
+    assert state.record_attempt(
+        run.run_id,
+        "verification",
+        "legacy-placeholder-session",
+        "gpt-5.6-sol",
+        "xhigh",
+        {"head": run.head_sha},
+        "launched",
+        admitted,
+        holder="host",
+        lease_id=claimed.lease_id,
+        idempotency_key="legacy-placeholder-key",
+    ) == 1
+
+    with sqlite3.connect(state.store.db_path) as conn:
+        raw_receipt = json.loads(
+            conn.execute(
+                "SELECT receipt_json FROM verification_attempts WHERE run_id=?",
+                (run.run_id,),
+            ).fetchone()[0]
+        )
+        raw_receipt["review_events"][0]["capability"] = "unknown-capability"
+        raw_receipt.pop("verification_receipt_sha256")
+        raw_receipt["verification_receipt_sha256"] = (
+            verification_dispatch._progress_digest(raw_receipt)
+        )
+        conn.execute(
+            "UPDATE verification_attempts SET receipt_json=? WHERE run_id=?",
+            (json.dumps(raw_receipt, sort_keys=True), run.run_id),
+        )
+
+    attempts = state.attempts(run.run_id)
+    assert attempts[0]["capability"] == "sol"
+    assert attempts[0]["receipt"]["review_events"][0]["capability"] == (
+        "unknown-capability"
+    )
+
+
+def test_persisted_receipt_authority_is_verified_before_alias_normalization(
+    tmp_path,
+) -> None:
+    state = ledger(tmp_path)
+    run = state.ingest(request())
+    claimed = state.claim(run.run_id, "host")
+    receipt = verified_attempt_receipt()
+    admitted = admit_verification_receipt(
+        state,
+        run.run_id,
+        "authority-integrity-session",
+        receipt,
+        holder="host",
+        lease_id=claimed.lease_id,
+    )
+    assert state.record_attempt(
+        run.run_id,
+        "verification",
+        "authority-integrity-session",
+        "gpt-5.6-sol",
+        "xhigh",
+        {"head": run.head_sha},
+        "launched",
+        admitted,
+        holder="host",
+        lease_id=claimed.lease_id,
+        idempotency_key="authority-integrity-key",
+    ) == 1
+
+    with sqlite3.connect(state.store.db_path) as conn:
+        raw_receipt = json.loads(
+            conn.execute(
+                "SELECT receipt_json FROM verification_attempts WHERE run_id=?",
+                (run.run_id,),
+            ).fetchone()[0]
+        )
+        raw_receipt["summary"] = "tampered after persistence"
+        conn.execute(
+            "UPDATE verification_attempts SET receipt_json=? WHERE run_id=?",
+            (json.dumps(raw_receipt, sort_keys=True), run.run_id),
+        )
+
+    with pytest.raises(ValueError, match="authority mismatch"):
+        state.attempts(run.run_id)
+
+
+def test_repair_progress_receipt_is_lease_fenced_and_replay_safe(tmp_path) -> None:
+    state = ledger(tmp_path)
+    run = state.ingest(request())
+    claimed = state.claim(run.run_id, "host")
+    first = state.record_attempt(
+        run.run_id,
+        "standard_repair",
+        "fix-1",
+        "terra",
+        "high",
+        {"head": run.head_sha},
+        "fixed",
+        {
+            "finding_id": "F1",
+            "failure_domain": "review_code_correctness",
+            "mechanism_id": "parser",
+            "head_sha": run.head_sha,
+            "transition_evidence": _repair_transition(
+                "0" * 40, run.head_sha
+            ),
+        },
+        holder="host",
+        lease_id=claimed.lease_id,
+    )
+    assert first == 1
+    first_attempt = state.attempts(run.run_id)[-1]
+    state.record_attempt(
+        run.run_id,
+        "review",
+        "review-1",
+        "terra",
+        "high",
+        {"head": run.head_sha},
+        "blocking",
+        {
+            "reviewed_attempt_id": first_attempt["attempt_id"],
+            "finding_id": "F1",
+            "failure_domain": "review_code_correctness",
+            "mechanism_id": "parser",
+            "head_sha": run.head_sha,
+            "mechanism_path_sha256": [MECHANISM_PATH_SHA],
+        },
+        holder="host",
+        lease_id=claimed.lease_id,
+    )
+    intent = plan_repair_progress_intents(
+        state.attempts(run.run_id),
+        current_head_sha=run.head_sha,
+        validation_sha256="a" * 64,
+    )[0]
+    with pytest.raises(ValueError, match="ownership mismatch"):
+        state.record_attempt(
+            run.run_id,
+            REPAIR_INTENT_ATTEMPT_KIND,
+            str(intent["intent_id"]),
+            "deterministic",
+            "none",
+            {},
+            "admitted",
+            intent,
+            holder="host",
+            lease_id="wrong",
+            idempotency_key=str(intent["intent_id"]),
+        )
+    assert (
+        state.record_attempt(
+            run.run_id,
+            REPAIR_INTENT_ATTEMPT_KIND,
+            str(intent["intent_id"]),
+            "deterministic",
+            "none",
+            {},
+            "admitted",
+            intent,
+            holder="host",
+            lease_id=claimed.lease_id,
+            idempotency_key=str(intent["intent_id"]),
+        )
+        == 1
+    )
+    assert (
+        state.record_attempt(
+            run.run_id,
+            REPAIR_INTENT_ATTEMPT_KIND,
+            str(intent["intent_id"]),
+            "deterministic",
+            "none",
+            {},
+            "admitted",
+            intent,
+            holder="host",
+            lease_id=claimed.lease_id,
+            idempotency_key=str(intent["intent_id"]),
+        )
+        == 1
+    )
+    assert state.attempts(run.run_id)[-1]["receipt"] == intent
+    reloaded = VerificationDispatchLedger(state.store)
+    assert reloaded.attempts(run.run_id)[-1]["receipt"] == intent
 
 
 def _canonical_v1_request(*, supporting_issues: list[int]) -> dict[str, object]:

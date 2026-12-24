@@ -3,11 +3,18 @@ from __future__ import annotations
 from typing import Dict, Optional
 
 from app.events.schema import OutboxEvent, make_outbox_event
+from app.events.provenance import EventProvenance
 from app.settings.panel_actions import PanelActionMapping
 
 from .intents import PanelIntent, resolve_action_event_type
 
 _PANEL_EVENT_SOURCE = "panel.agent"
+
+
+def _configured_event_provenance() -> EventProvenance | None:
+    from app.settings.runtime import get_settings_bundle
+
+    return EventProvenance.from_bundle_getter(get_settings_bundle)
 
 
 def panel_intent_to_event(
@@ -46,7 +53,12 @@ def panel_intent_to_event(
     if instruction_text:
         payload["instruction_text"] = instruction_text
 
-    return make_outbox_event(event_type, source=_PANEL_EVENT_SOURCE, payload=payload)
+    return make_outbox_event(
+        event_type,
+        source=_PANEL_EVENT_SOURCE,
+        payload=payload,
+        event_provenance=_configured_event_provenance(),
+    )
 
 
 __all__ = ["panel_intent_to_event"]

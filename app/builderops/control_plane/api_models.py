@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 
 
 class AuthorityEnvelopeInput(BaseModel):
@@ -49,6 +49,23 @@ class RecordCommitRequest(BaseModel):
     idempotency_key: str
 
 
+class OwnerOutcomeCommitRequest(BaseModel):
+    """Confirm-and-commit subtype on the existing record route."""
+
+    model_config = ConfigDict(extra="forbid")
+    record_type: Literal["BuilderOpsReceipt"]
+    owner_outcome: dict[str, Any]
+    idempotency_key: str = Field(min_length=1, max_length=128)
+
+
+class OwnerAskCommitRequest(BaseModel):
+    """Publish a source-validated existing proposal, without starting it."""
+
+    model_config = ConfigDict(extra="forbid")
+    record_type: Literal["BuilderOpsReceipt"]
+    owner_ask: dict[str, Any]
+
+
 class InquiryCommitRequest(BaseModel):
     """Model-inquiry authority object; a specialization of a record commit."""
 
@@ -57,6 +74,106 @@ class InquiryCommitRequest(BaseModel):
     state: str
     payload: dict[str, Any] = Field(default_factory=dict)
     idempotency_key: str
+
+
+class InquiryCommandPreviewRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    repository: str
+    approval_id: str = Field(min_length=1, max_length=128)
+    question: str = Field(min_length=1, max_length=16384)
+    context_pack: dict[str, Any]
+    expires_at: datetime
+
+
+class InquiryCommandStartRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    decision: Literal["start", "hold"]
+    proposal: dict[str, Any]
+    material: dict[str, Any]
+
+
+class InquiryCommandAuthorityRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    approval: dict[str, Any]
+    purpose: Literal["reserve", "attempt", "execute", "readback"]
+
+
+class IssueDeliveryPreviewRequest(BaseModel):
+    """Exact manifest for the finite FCA-ID-A Issue-delivery admission slice.
+
+    The before-validator accepts both the explicit ``manifest`` envelope and
+    the top-level form used by older control-plane clients.  The service owns
+    the canonicalization and adds the authenticated grant/epoch fields; no
+    caller can provide those authority fields as a substitute.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+    manifest: dict[str, Any]
+
+    @model_validator(mode="before")
+    @classmethod
+    def _accept_top_level_manifest(cls, value: Any) -> Any:
+        if isinstance(value, dict) and "manifest" not in value:
+            return {"manifest": value}
+        return value
+
+
+class IssueDeliveryStartRequest(BaseModel):
+    """Owner Hold/Start decision over one exact preview manifest."""
+
+    model_config = ConfigDict(extra="forbid")
+    decision: Literal["start", "hold"]
+    manifest: dict[str, Any]
+
+    @model_validator(mode="before")
+    @classmethod
+    def _accept_proposal_alias(cls, value: Any) -> Any:
+        if isinstance(value, dict):
+            result = dict(value)
+            if "manifest" not in result and "proposal" in result:
+                result["manifest"] = result.pop("proposal")
+            return result
+        return value
+
+
+class IssueDeliveryAuthorityRequest(BaseModel):
+    """Destination authority read; execution/read grants stay separate."""
+
+    model_config = ConfigDict(extra="forbid")
+    manifest: dict[str, Any]
+    purpose: Literal["execute", "readback"]
+
+    @model_validator(mode="before")
+    @classmethod
+    def _accept_approval_alias(cls, value: Any) -> Any:
+        if isinstance(value, dict):
+            result = dict(value)
+            if "manifest" not in result and "approval" in result:
+                result["manifest"] = result.pop("approval")
+            return result
+        return value
+
+
+class IssueDeliveryOperationRecordRequest(BaseModel):
+    """Closed destination receipt write for FCA-ID-B.
+
+    Every write requires the destination's execute grant. Entry and terminal
+    observations retain immutable predecessor bindings without rechecking a
+    started approval's mutable expiry, revocation, source, or filesystem facts.
+    This is deliberately separate from generic record writes so a worker cannot
+    turn a copied manifest or read grant into launch authority.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    envelope: AuthorityEnvelopeInput
+    record_id: str = Field(min_length=1, max_length=512)
+    state: Literal["reserved", "attempted", "active", "launch_unknown", "terminal"]
+    payload: dict[str, Any]
+    idempotency_key: str = Field(min_length=1, max_length=512)
+    operation_key: str = Field(min_length=1, max_length=256)
+    approval_id: str = Field(min_length=1, max_length=256)
+    approval_manifest_hash: str = Field(min_length=64, max_length=64)
 
 
 class TaskClaimRequest(BaseModel):
@@ -90,6 +207,38 @@ class TaskReleaseRequest(BaseModel):
     idempotency_key: str
     request: dict[str, Any] = Field(default_factory=dict)
     expected_version: int = Field(ge=1)
+
+
+class MaintenanceLeaseInput(LeaseInput):
+    model_config = ConfigDict(extra="forbid")
+    repository: str
+    lease_kind: Literal["generic"]
+    fencing_token: int = Field(strict=True, ge=1)
+
+
+class LeaseReleaseRequest(BaseModel):
+    """Release only the addressed principal's existing generic lease."""
+
+    model_config = ConfigDict(extra="forbid")
+    envelope: AuthorityEnvelopeInput
+    lease: MaintenanceLeaseInput
+    idempotency_key: str = Field(min_length=1, max_length=512)
+    request: dict[str, Any] = Field(default_factory=dict)
+
+
+class TaskPayloadStatusCorrectionRequest(BaseModel):
+    """One same-state correction, never a general task patch."""
+
+    model_config = ConfigDict(extra="forbid")
+    envelope: AuthorityEnvelopeInput
+    lease: MaintenanceLeaseInput
+    idempotency_key: str = Field(min_length=1, max_length=512)
+    expected_state: Literal["completed"]
+    expected_version: int = Field(strict=True, ge=1)
+    expected_updated_at: AwareDatetime
+    expected_payload_sha256: str = Field(pattern=r"^sha256:[0-9a-f]{64}$")
+    proposal_sha256: str = Field(pattern=r"^sha256:[0-9a-f]{64}$")
+    proposal_ref: str = Field(min_length=1, max_length=512)
 
 
 class TaskTransitionRequest(BaseModel):
@@ -153,6 +302,33 @@ class OutboxClaimInput(BaseModel):
     expires_at: datetime
 
 
+class OutboxEffectEligibilityRequest(BaseModel):
+    """Read-only revalidation of one exact executor-owned outbox fence."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    envelope: AuthorityEnvelopeInput
+    claim: OutboxClaimInput
+
+
+class OutboxEffectEligibilityResponse(BaseModel):
+    """Minimal non-secret fence identity returned by fresh revalidation."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    repository: str
+    operation_key: str
+    worker_id: str
+    fencing_token: int = Field(ge=1)
+    intent_lsn: str
+    claim_lsn: str
+    receipt_sequence: int = Field(ge=1)
+    expires_at: datetime
+    task_id: str
+    effect_type: str
+    effect_eligible: bool
+
+
 class OutboxUnknownRequest(BaseModel):
     envelope: AuthorityEnvelopeInput
     claim: OutboxClaimInput
@@ -184,6 +360,18 @@ class RowDerivedReadbackEvidence(BaseModel):
     relaunch_performed: bool | None = None
 
 
+class GitHubMergeReadbackEvidence(BaseModel):
+    """Closed exact positive merge observation; negative reads stay pending."""
+
+    model_config = ConfigDict(extra="forbid")
+    readback: Literal["found"]
+    merged: Literal[True]
+    head_sha: str = Field(pattern=r"^[0-9a-f]{40}$")
+    merge_commit_sha: str = Field(pattern=r"^[0-9a-f]{40}$")
+    merge_commit_title: str = Field(min_length=1, max_length=256)
+    merge_commit_message: str = Field(max_length=16384)
+
+
 class TerminalUnknownModelEvidence(BaseModel):
     """Exact pre-session model-effect evidence for a terminal unknown result."""
 
@@ -195,7 +383,7 @@ class TerminalUnknownModelEvidence(BaseModel):
 
 
 RowDerivedPostEffectEvidence = (
-    RowDerivedReadbackEvidence | TerminalUnknownModelEvidence
+    RowDerivedReadbackEvidence | GitHubMergeReadbackEvidence | TerminalUnknownModelEvidence
 )
 
 
@@ -220,10 +408,17 @@ __all__ = [
     "AttemptCommitRequest",
     "AuthorityEnvelopeInput",
     "InquiryCommitRequest",
+    "IssueDeliveryAuthorityRequest",
+    "IssueDeliveryOperationRecordRequest",
+    "IssueDeliveryPreviewRequest",
+    "IssueDeliveryStartRequest",
     "LeaseClaimRequest",
+    "LeaseReleaseRequest",
     "LeaseInput",
     "OutboxClaimRequest",
     "OutboxClaimInput",
+    "OutboxEffectEligibilityRequest",
+    "OutboxEffectEligibilityResponse",
     "OutboxRecoverRequest",
     "OutboxReconcileRequest",
     "OutboxUnknownRequest",

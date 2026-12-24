@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
-import json
 import importlib
+import json
 import secrets
+from contextlib import nullcontext
 from dataclasses import dataclass
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -180,6 +182,108 @@ def test_connect_select_and_sync_compose_v1_services(
     assert sync.synced == 1
 
 
+def test_manual_sync_honors_accepted_global_pause_before_registry_or_egress(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.knowledge_acquisition import sync_state
+    from app.knowledge_acquisition.sync_runtime import ENABLED_KEY, RUNNER_ENABLED_KEY
+    from app.vault.settings_service import SettingsService
+
+    context = object()
+    registry_reads: list[str] = []
+    api_calls: list[str] = []
+
+    class _VaultManager:
+        def context(self) -> object:
+            return context
+
+    class _BindingStore:
+        @classmethod
+        def for_runtime(cls) -> Any:
+            return cls()
+
+    class _Registry:
+        @classmethod
+        def for_runtime(cls) -> Any:
+            return cls()
+
+        def list_for_account(self, account_binding_id: str) -> Any:
+            registry_reads.append(account_binding_id)
+            raise AssertionError("global pause must be checked before the source registry")
+
+    class _OAuthClient:
+        @classmethod
+        def from_env(cls, **kwargs: Any) -> Any:
+            del kwargs
+            return cls()
+
+    class _TokenProvider:
+        def __init__(self, **kwargs: Any) -> None:
+            del kwargs
+
+    class _ApiClient:
+        def __init__(self, **kwargs: Any) -> None:
+            del kwargs
+
+        def list_playlist_items(self, *args: Any, **kwargs: Any) -> Any:
+            del args, kwargs
+            api_calls.append("poll")
+            raise AssertionError("global pause must prevent provider egress")
+
+    class _Binder:
+        def __init__(self, **kwargs: Any) -> None:
+            del kwargs
+
+        def status(self, account_binding_id: str) -> dict[str, str]:
+            return {"status": "connected", "account_binding_id": account_binding_id}
+
+    class _Requests:
+        @classmethod
+        def for_runtime(cls) -> Any:
+            return cls()
+
+    monkeypatch.setattr(youtube_cli.httpx, "Client", lambda: object())
+    monkeypatch.setattr(youtube_cli, "OAuthClient", _OAuthClient)
+    monkeypatch.setattr(
+        youtube_cli,
+        "YouTubeTokenStore",
+        type("_Tokens", (), {"__init__": lambda self, **kwargs: None}),
+    )
+    monkeypatch.setattr(youtube_cli, "AccountBindingStore", _BindingStore)
+    monkeypatch.setattr(youtube_cli, "SourceRegistry", _Registry)
+    monkeypatch.setattr(youtube_cli, "YouTubeAccountBinder", _Binder)
+    monkeypatch.setattr(youtube_cli, "TokenProvider", _TokenProvider)
+    monkeypatch.setattr(youtube_cli, "YouTubeApiClient", _ApiClient)
+    monkeypatch.setattr(youtube_cli, "AcquisitionRequests", _Requests)
+    monkeypatch.setattr(youtube_cli, "invocation_vault_context", lambda: _VaultManager().context())
+    monkeypatch.setattr(
+        SettingsService,
+        "resolve_accepted_runtime_gating",
+        lambda self, actual_context: {
+            ENABLED_KEY: SimpleNamespace(value=False),
+            RUNNER_ENABLED_KEY: SimpleNamespace(value=True),
+        }
+        if actual_context is context
+        else pytest.fail("manual sync resolved settings for an unexpected vault"),
+    )
+    monkeypatch.setattr(
+        sync_state,
+        "for_runtime",
+        lambda: pytest.fail("paused manual sync touched scheduler state"),
+    )
+
+    result = CliRunner().invoke(
+        cli,
+        ["youtube-inbox-dev", "sync", "--account-binding-id", "binding-test"],
+        env=_dev_env(),
+    )
+
+    assert result.exit_code == 0, result.output
+    assert _json_lines(result.output)[0]["reason_code"] == "paused_global"
+    assert registry_reads == []
+    assert api_calls == []
+
+
 def test_rejects_non_dev_and_redacts_secret_failures(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -341,4 +445,204 @@ def test_v1_command_remains_single_inbox_and_manual(
         forbidden not in help_result.output.lower()
         for forbidden in ("schedule", "backfill", "multi-playlist", "public api key")
     )
-    assert set(youtube_cli.youtube_inbox_dev.commands) == {"connect", "select", "sync", "status"}
+    assert set(youtube_cli.youtube_inbox_dev.commands) == {
+        "connect",
+        "select",
+        "sync",
+        "status",
+        "drain",
+    }
+
+
+@dataclass(frozen=True)
+class _Row:
+    """The fields `drain` reads off a claimed queue row."""
+
+    request_id: str
+    status: str = "in_progress"
+    source_kind: str = "youtube_url"
+
+
+class _Queue:
+    """Stands in for `AcquisitionRequests`, handing out one claimed row per call."""
+
+    def __init__(self, rows: list[_Row]) -> None:
+        self._pending = list(rows)
+        self.claim_limits: list[int] = []
+        self.heartbeat_claims: list[str] = []
+
+    def claim_batch(self, limit: int, **kwargs: Any) -> list[_Row]:
+        self.claim_limits.append(limit)
+        if not self._pending:
+            return []
+        return [self._pending.pop(0)]
+
+    def keep_claim_alive(self, request: _Row):
+        self.heartbeat_claims.append(request.request_id)
+        return nullcontext()
+
+
+class _VaultManager:
+    def __init__(self, context: Any) -> None:
+        self._context = context
+
+    def context(self) -> Any:
+        return self._context
+
+
+def _selected_vault() -> Any:
+    from app.vault.manager import VaultContext
+
+    return VaultContext(
+        status="selected",
+        active_vault_id="vault-test",
+        active_vault_name="Synthetic Vault",
+        active_vault_path="/tmp/synthetic-vault",
+    )
+
+
+def _install_drain_doubles(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    queue: _Queue,
+    vault_context: Any,
+    outcome_for: Any,
+) -> list[str]:
+    drained: list[str] = []
+
+    def fake_drain_one(request: Any, **kwargs: Any) -> Any:
+        assert kwargs["queue"] is queue
+        assert kwargs["vault_context"] is vault_context
+        drained.append(request.request_id)
+        return outcome_for(request)
+
+    monkeypatch.setattr(youtube_cli, "drain_one", fake_drain_one)
+    monkeypatch.setattr(
+        youtube_cli, "AcquisitionRequests", type("Q", (), {"for_runtime": staticmethod(lambda: queue)})
+    )
+    monkeypatch.setattr(
+        youtube_cli, "invocation_vault_context", lambda: _VaultManager(vault_context).context()
+    )
+    return drained
+
+
+def test_drain_runs_claimed_requests_through_drain_one(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Enforcement: the production `drain` command must reach the real
+    # `drain_one` adapter for every claimed row, and stop when the queue is
+    # empty rather than burning the whole --max budget.
+    queue = _Queue([_Row("req-1"), _Row("req-2")])
+    context = _selected_vault()
+    drained = _install_drain_doubles(
+        monkeypatch,
+        queue=queue,
+        vault_context=context,
+        outcome_for=lambda row: _Row(row.request_id, status="completed"),
+    )
+
+    result = CliRunner().invoke(
+        cli, ["youtube-inbox-dev", "drain", "--max", "5"], env=_dev_env()
+    )
+
+    assert result.exit_code == 0
+    assert drained == ["req-1", "req-2"]
+    assert queue.heartbeat_claims == ["req-1", "req-2"]
+    receipt = _json_lines(result.output)[-1]
+    assert receipt["status"] == "drained"
+    assert receipt["claimed"] == 2
+    assert receipt["outcomes"] == {"completed": 2}
+    # Claimed one at a time, and the empty claim ends the pass before --max.
+    assert queue.claim_limits == [1, 1, 1]
+
+
+def test_drain_refuses_without_selected_vault_before_claiming(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # No writable target means no row may be claimed: a claimed row would sit
+    # `in_progress` until the stale reset, blocking the next drain.
+    from app.vault.manager import VaultContext
+
+    queue = _Queue([_Row("req-1")])
+    drained = _install_drain_doubles(
+        monkeypatch,
+        queue=queue,
+        vault_context=VaultContext(status="none"),
+        outcome_for=lambda row: row,
+    )
+
+    result = CliRunner().invoke(cli, ["youtube-inbox-dev", "drain"], env=_dev_env())
+
+    assert result.exit_code != 0
+    assert "no vault is selected" in result.output
+    assert queue.claim_limits == []
+    assert drained == []
+
+
+def test_drain_isolates_per_item_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    # A row that `drain_one` returns to retryable state must not end the pass;
+    # the remaining claimed rows still run and the receipt counts each outcome.
+    queue = _Queue([_Row("req-1"), _Row("req-2"), _Row("req-3")])
+    context = _selected_vault()
+    outcomes = {
+        "req-1": "pending",
+        "req-2": "dead_lettered",
+        "req-3": "completed",
+    }
+    drained = _install_drain_doubles(
+        monkeypatch,
+        queue=queue,
+        vault_context=context,
+        outcome_for=lambda row: _Row(row.request_id, status=outcomes[row.request_id]),
+    )
+
+    result = CliRunner().invoke(cli, ["youtube-inbox-dev", "drain"], env=_dev_env())
+
+    assert result.exit_code == 0
+    assert drained == ["req-1", "req-2", "req-3"]
+    receipt = _json_lines(result.output)[-1]
+    assert receipt["claimed"] == 3
+    assert receipt["outcomes"] == {"pending": 1, "dead_lettered": 1, "completed": 1}
+
+
+def test_drain_output_is_secret_free(monkeypatch: pytest.MonkeyPatch) -> None:
+    planted_client_secret = "planted-client-secret-" + secrets.token_hex(8)
+    planted_store_key = secrets.token_hex(32)
+    env = {
+        "PKM_ENVIRONMENT": "dev",
+        "YOUTUBE_OAUTH_CLIENT_ID": "synthetic-client-id",
+        "YOUTUBE_OAUTH_CLIENT_SECRET": planted_client_secret,
+        "YOUTUBE_TOKEN_STORE_KEY": planted_store_key,
+    }
+    context = _selected_vault()
+
+    queue = _Queue([_Row("req-1")])
+    _install_drain_doubles(
+        monkeypatch,
+        queue=queue,
+        vault_context=context,
+        outcome_for=lambda row: _Row(row.request_id, status="completed"),
+    )
+    success = CliRunner().invoke(cli, ["youtube-inbox-dev", "drain"], env=env)
+
+    reflected = "reflected-internal-detail-" + secrets.token_hex(8)
+
+    def failing_drain_one(request: Any, **kwargs: Any) -> Any:
+        del request, kwargs
+        raise V1InboxConfigurationError(reflected)
+
+    failing_queue = _Queue([_Row("req-1")])
+    _install_drain_doubles(
+        monkeypatch,
+        queue=failing_queue,
+        vault_context=context,
+        outcome_for=lambda row: row,
+    )
+    monkeypatch.setattr(youtube_cli, "drain_one", failing_drain_one)
+    failure = CliRunner().invoke(cli, ["youtube-inbox-dev", "drain"], env=env)
+
+    assert success.exit_code == 0
+    assert failure.exit_code != 0
+    for output in (success.output, failure.output):
+        assert planted_client_secret not in output
+        assert planted_store_key not in output

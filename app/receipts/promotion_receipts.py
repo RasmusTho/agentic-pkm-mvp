@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Iterable, Iterator
 
 from app.events.types import PROMOTION_TRANSITION_APPLIED
 from app.receipts.outbox_sources import (
+    ReceiptSourceUnavailableError,
     first_str,
     nested,
     normalize_note_path,
-    read_receipt_source_records,
+    open_receipt_source_records,
     record_event,
     record_payload,
 )
@@ -36,6 +38,7 @@ class PromotionReceiptRow:
     timestamp: str
     artifact_uuid: str | None
     artifact_path: str | None
+    vault_id: str | None
     transition_family: str | None
     target_maturity: str | None
     review_state: str | None
@@ -95,34 +98,58 @@ def query_promotion_receipts(
     including ``promote.done``, are intentionally ignored.
     """
 
-    source_records = list(records) if records is not None else read_receipt_source_records(outbox_path=outbox_path)
-    if source_records is None:
-        return PromotionReceiptQueryResult(source_available=False)
-
-    filters = query or PromotionReceiptQuery()
-    rows: list[PromotionReceiptRow] = []
     non_authoritative: list[dict[str, str | None]] = []
-    for record in source_records:
-        event = record_event(record)
-        if event != PROMOTION_TRANSITION_APPLIED:
-            continue
-        row, reason = _project_transition_applied(record, vault_root=vault_root)
-        if row is None:
-            non_authoritative.append({
-                "event_id": first_str(record.get("event_id")),
-                "trace_id": first_str(record.get("trace_id")),
-                "reason": reason,
-            })
-            continue
-        if _matches(row, filters):
-            rows.append(row)
-
+    source = nullcontext(records) if records is not None else open_receipt_source_records(outbox_path=outbox_path)
+    try:
+        with source as source_records:
+            if source_records is None:
+                return PromotionReceiptQueryResult(source_available=False)
+            rows = list(iter_promotion_receipt_rows(
+                source_records,
+                query,
+                vault_root=vault_root,
+                non_authoritative=non_authoritative,
+            ))
+    except ReceiptSourceUnavailableError:
+        return PromotionReceiptQueryResult(source_available=False)
     rows.sort(key=lambda row: row.timestamp)
     return PromotionReceiptQueryResult(
         source_available=True,
         rows=tuple(rows),
         non_authoritative_records=tuple(non_authoritative),
     )
+
+
+def iter_promotion_receipt_rows(
+    records: Iterable[dict[str, Any]],
+    query: PromotionReceiptQuery | None = None,
+    *,
+    vault_root: Path,
+    non_authoritative: list[dict[str, str | None]] | None = None,
+) -> Iterator[PromotionReceiptRow]:
+    """Project and filter one record at a time without retaining source history.
+
+    Consumers choose their own matching-row aggregation. The query facade
+    retains its diagnostic rows and chronological order; artifact and recall
+    consumers need no non-authoritative diagnostic history.
+    """
+
+    filters = query or PromotionReceiptQuery()
+    for record in records:
+        event = record_event(record)
+        if event != PROMOTION_TRANSITION_APPLIED:
+            continue
+        row, reason = _project_transition_applied(record, vault_root=vault_root)
+        if row is None:
+            if non_authoritative is not None:
+                non_authoritative.append({
+                    "event_id": first_str(record.get("event_id")),
+                    "trace_id": first_str(record.get("trace_id")),
+                    "reason": reason,
+                })
+            continue
+        if _matches(row, filters):
+            yield row
 
 
 def _project_transition_applied(
@@ -144,24 +171,45 @@ def _project_transition_applied(
     if not isinstance(artifact_linkage, dict):
         return None, "missing_artifact_linkage"
 
-    artifact_uuid = first_str(
+    top_level_artifact_uuid = first_str(
         payload.get("artifact_uuid"),
         payload.get("note_uuid"),
         nested(payload, "note", "uuid"),
+    )
+    linkage_artifact_uuid = first_str(
         artifact_linkage.get("artifact_uuid"),
         artifact_linkage.get("note_uuid"),
     )
-    artifact_path = normalize_note_path(
+    if (
+        top_level_artifact_uuid
+        and linkage_artifact_uuid
+        and top_level_artifact_uuid != linkage_artifact_uuid
+    ):
+        return None, "conflicting_artifact_uuid"
+    artifact_uuid = top_level_artifact_uuid or linkage_artifact_uuid
+    top_level_artifact_path = normalize_note_path(
         first_str(
             payload.get("artifact_path"),
             payload.get("note_path"),
             payload.get("path"),
             nested(payload, "note", "path"),
+        ),
+        vault_root=vault_root,
+    )
+    linkage_artifact_path = normalize_note_path(
+        first_str(
             artifact_linkage.get("artifact_path"),
             artifact_linkage.get("note_path"),
         ),
         vault_root=vault_root,
     )
+    if (
+        top_level_artifact_path
+        and linkage_artifact_path
+        and top_level_artifact_path != linkage_artifact_path
+    ):
+        return None, "conflicting_artifact_path"
+    artifact_path = top_level_artifact_path or linkage_artifact_path
     if not artifact_uuid and not artifact_path:
         return None, "missing_artifact_identity"
 
@@ -189,6 +237,7 @@ def _project_transition_applied(
             timestamp=timestamp,
             artifact_uuid=artifact_uuid,
             artifact_path=artifact_path,
+            vault_id=first_str(payload.get("vault_id")),
             transition_family=first_str(payload.get("transition_family"), "promotion"),
             target_maturity=target_maturity,
             review_state=first_str(outcome.get("review_state")),
@@ -240,5 +289,6 @@ __all__ = [
     "PromotionReceiptQuery",
     "PromotionReceiptQueryResult",
     "PromotionReceiptRow",
+    "iter_promotion_receipt_rows",
     "query_promotion_receipts",
 ]

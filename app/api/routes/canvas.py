@@ -19,9 +19,12 @@ from pathlib import Path
 from typing import Any, Literal
 from uuid import uuid4
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
+
+from app.meeting_context.note_review import NoteAcceptRequest, NoteProposalRequest
+from app.meeting_context.sidecar_cards import MeetingQuestionRequest
 
 from app.services.artifact_identity import resolve_note_artifact_identity
 from app.chat.canvas_writer import CanvasWriter, GovernanceBearingMutationError
@@ -29,28 +32,58 @@ from app.text.helpers import content_hash as _content_hash, split_frontmatter as
 from app.write_guard import WritesBlockedError
 from app.chat.coauthoring_cognition import CoAuthoringCognition, CoAuthoringUnavailableError
 from app.chat.governance_router import GovernanceActionType, GovernanceRouter
-from app.components.llm.constrained import CompletionFn
 from app.components.llm.intent_classifier import (
     IntentClass,
     IntentClassification,
     IntentClassifierCognition,
+    ProductIntentJudgmentClient,
 )
 from app.chat.session_log import SessionLog, SessionLogWriter
 from app.api.routes.vault_resolution import (
-    active_vault_root_or_selection_required,
-    resolve_active_vault_root,
+    compatibility_vault_root,
+    compatibility_vault_root_or_selection_required,
+)
+from app.api.compatibility_mutation import (
+    require_compatibility_write_root,
+    require_compatibility_write_target,
+    seal_vault_mutation,
 )
 from app.reasoning.facade import ReasoningModeFacade, get_reasoning_mode_facade
+from app.instance.compatibility_binding import (
+    CompatibilityBindingUnavailableError,
+    compatibility_binding_for_root,
+)
 from app.orientation.leave_point_cursor import capture_leave_point_cursor
 from app.panel.canvas_pipeline import CanvasPanelPipeline
 from app.panel.confirmation import _proposal_store as _panel_proposal_store
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter(prefix="/canvas", tags=["canvas"])
-
 # In-memory session registry — process lifetime only.
 _sessions: dict[str, SessionLog] = {}
+
+
+def _seal_canvas_session_target(request: Request) -> None:
+    """Every canvas route is a vault-bound mutation (MVR-05B3 pre-05C seal).
+
+    ``seal_vault_mutation`` proves the process selection is the sole
+    compatibility binding. A session route writes the root its session was
+    opened on, so that pinned root must be the same binding: a session opened
+    before the compatibility picker moved fails ``capability_not_ready`` rather
+    than writing the previous binding.
+    """
+
+    session_id = request.path_params.get("session_id")
+    session = _sessions.get(session_id) if isinstance(session_id, str) else None
+    if session is not None and session.vault_root is not None:
+        require_compatibility_write_root(request, session.vault_root.expanduser().resolve())
+
+
+router = APIRouter(
+    prefix="/canvas",
+    tags=["canvas"],
+    dependencies=[Depends(seal_vault_mutation), Depends(_seal_canvas_session_target)],
+)
 
 
 @dataclass(frozen=True)
@@ -75,7 +108,7 @@ def _require_canvas() -> None:
 
 
 def _get_vault_root() -> Path:
-    return resolve_active_vault_root()
+    return compatibility_vault_root()
 
 
 def _get_vault_root_or_picker(
@@ -83,7 +116,7 @@ def _get_vault_root_or_picker(
     requested_note_path: str | None = None,
     require_initialized: bool = True,
 ) -> Path | JSONResponse:
-    return active_vault_root_or_selection_required(
+    return compatibility_vault_root_or_selection_required(
         requested_note_path=requested_note_path,
         require_initialized=require_initialized,
     )
@@ -110,15 +143,8 @@ def _coauthor_facade_factory() -> ReasoningModeFacade:
     return get_reasoning_mode_facade()
 
 
-def _intent_classifier_completion() -> CompletionFn | None:
-    """Raw LLM completion override used by the intent-classifier cognition.
-
-    ``None`` routes through the shared constrained-completion utility's real
-    provider path (schema-constrained ``ChatClient``). Indirected through a
-    module-level function so tests can substitute a deterministic completion
-    stub without a live LLM provider, mirroring ``_coauthor_facade_factory``.
-    Schema validation runs below this seam either way (KERNEL-07).
-    """
+def _intent_classifier_judgment_client() -> ProductIntentJudgmentClient | None:
+    """Optional test injection; None uses the configured, authenticated Product client."""
     return None
 
 
@@ -150,6 +176,8 @@ class EditResponse(BaseModel):
 
 
 class CoAuthorRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     intent: str
     change_summary: str | None = None
 
@@ -318,9 +346,22 @@ def _capture_leave_point_for_session(
             capture_reason=capture_reason,
             last_session_id=session.session_id,
             content_hash_at_capture=_content_hash(session.note_path.read_text(encoding="utf-8")),
+            vault_binding_id=_leave_point_binding(vault_root),
         )
     except Exception:
         return
+
+
+def _leave_point_binding(vault_root: Path) -> str | None:
+    """The binding this carrier-free capture proves for its session root (MVR-05B4c4).
+
+    An unprovable root captures an unstamped (legacy display-name only) cursor.
+    """
+
+    try:
+        return compatibility_binding_for_root(vault_root)
+    except CompatibilityBindingUnavailableError:
+        return None
 
 
 @router.post("/sessions", response_model=OpenSessionResponse)
@@ -348,6 +389,146 @@ def open_session(req: OpenSessionRequest) -> OpenSessionResponse | JSONResponse:
         note_path=str(session.note_path),
         log_path=str(session.log_path),
     )
+
+
+@router.get("/sessions/{session_id}/meeting-sidecar/{meeting_id}")
+def read_meeting_sidecar(session_id: str, meeting_id: str) -> dict[str, Any]:
+    """Private, read-only meeting sidecar inside an open canvas Chat session (#6708, D6).
+
+    The Chat host is authorized by an open canvas session; the sidecar is one read-only
+    assistant message rendered from the same view the Companion shell shows. No action is
+    declared and nothing is written to the session log, the note or the meeting.
+    """
+
+    from fastapi.encoders import jsonable_encoder
+
+    from app.meeting_context.sidecar_cards import read_sidecar_view, render_chat_text
+
+    _require_canvas()
+    if session_id not in _sessions:
+        raise HTTPException(status_code=404, detail="Canvas session not found")
+    view = read_sidecar_view(meeting_id, host="chat")
+    return {
+        "view": jsonable_encoder(view),
+        "message": {"role": "assistant", "read_only": True, "text": render_chat_text(view)},
+    }
+
+
+@router.get("/sessions/{session_id}/meeting-capture")
+def read_meeting_capture(session_id: str) -> dict[str, Any]:
+    """Read-only desktop meeting capture state inside an open canvas Chat session (#6770, D6).
+
+    Control stays on the Companion shell in v1; Chat shows the state and declares no action.
+    """
+
+    from fastapi.encoders import jsonable_encoder
+
+    from app.meeting_context.capture_controller import MEETING_CAPTURE
+
+    _require_canvas()
+    if session_id not in _sessions:
+        raise HTTPException(status_code=404, detail="Canvas session not found")
+    status = dict(MEETING_CAPTURE.status())
+    status["controls"] = []
+    return {"capture": jsonable_encoder(status), "read_only": True}
+
+
+@router.post("/sessions/{session_id}/meeting-sidecar/{meeting_id}/questions")
+def ask_meeting_sidecar_question(
+    session_id: str, meeting_id: str, req: MeetingQuestionRequest
+) -> dict[str, Any]:
+    """Ask a direct question from the Chat sidecar inside an open canvas session (#6763, D6).
+
+    Same gates as the sidecar read. The answer is a private, read-only assistant message;
+    nothing is written to the session log, the note or the meeting.
+    """
+
+    from fastapi.encoders import jsonable_encoder
+
+    from app.meeting_context.direct_question import ask_meeting_question
+    from app.meeting_context.sidecar_cards import read_sidecar_view, render_chat_text
+
+    _require_canvas()
+    if session_id not in _sessions:
+        raise HTTPException(status_code=404, detail="Canvas session not found")
+    answer = ask_meeting_question(meeting_id=meeting_id, question=req.question)
+    view = read_sidecar_view(meeting_id, host="chat")
+    return {
+        "answer": jsonable_encoder(answer),
+        "view": jsonable_encoder(view),
+        "message": {"role": "assistant", "read_only": True, "text": render_chat_text(view)},
+    }
+
+
+def _note_review_error(exc: Exception) -> HTTPException:
+    from app.meeting_context.note_proposal import MeetingNoteProposalError, UnknownNoteProposalError
+
+    if isinstance(exc, UnknownNoteProposalError):
+        return HTTPException(status_code=404, detail={"error": "note_proposal_not_found"})
+    if isinstance(exc, MeetingNoteProposalError):
+        return HTTPException(
+            status_code=409, detail={"error": "note_proposal_refused", "message": str(exc)}
+        )
+    raise exc
+
+
+def _chat_session_vault_root(session_id: str) -> Path:
+    """The vault the open canvas Chat session is pinned to (never a process-global root)."""
+
+    _require_canvas()
+    session = _sessions.get(session_id)
+    if session is None:
+        raise HTTPException(status_code=404, detail="Canvas session not found")
+    return _session_vault_root(session)
+
+
+@router.get("/sessions/{session_id}/meeting-sidecar/{meeting_id}/note-draft")
+def read_meeting_note_draft(session_id: str, meeting_id: str) -> dict[str, Any]:
+    """Editable post-meeting note draft in an open canvas Chat session (#6764). Writes nothing."""
+
+    from app.meeting_context.note_review import read_note_draft
+
+    vault_root = _chat_session_vault_root(session_id)
+    try:
+        return read_note_draft(meeting_id, vault_root=vault_root)
+    except Exception as exc:  # noqa: BLE001 - mapped to 404/409 or re-raised
+        raise _note_review_error(exc) from exc
+
+
+@router.post("/sessions/{session_id}/meeting-sidecar/{meeting_id}/note-proposals")
+def create_meeting_note_proposal(
+    session_id: str, meeting_id: str, req: NoteProposalRequest
+) -> dict[str, Any]:
+    """Build a transcript-verified note proposal from Chat (#6764). Writes nothing."""
+
+    from app.meeting_context.note_review import create_note_proposal
+
+    vault_root = _chat_session_vault_root(session_id)
+    try:
+        payload = create_note_proposal(meeting_id, req, vault_root=vault_root)
+    except Exception as exc:  # noqa: BLE001 - mapped to 404/409 or re-raised
+        raise _note_review_error(exc) from exc
+    payload["message"] = {"role": "assistant", "read_only": True, "text": payload["preview"]}
+    return payload
+
+
+@router.post("/sessions/{session_id}/meeting-sidecar/{meeting_id}/note-proposals/{proposal_id}/accept")
+def accept_meeting_note_proposal(
+    session_id: str, meeting_id: str, proposal_id: str, req: NoteAcceptRequest, request: Request
+) -> dict[str, Any]:
+    """The user's explicit acceptance from Chat: APPLY the stored proposal by id (#6764)."""
+
+    from app.meeting_context.note_review import accept_note_proposal, stored_target
+
+    vault_root = _chat_session_vault_root(session_id)
+    try:
+        target = stored_target(meeting_id, proposal_id)
+        require_compatibility_write_target(request, vault_root / target)
+        return accept_note_proposal(meeting_id, proposal_id, req, vault_root=vault_root)
+    except HTTPException:
+        raise
+    except Exception as exc:  # noqa: BLE001 - mapped to 404/409 or re-raised
+        raise _note_review_error(exc) from exc
 
 
 @router.post("/sessions/{session_id}/edits", response_model=EditResponse)
@@ -561,14 +742,14 @@ def coauthor(session_id: str, req: CoAuthorRequest) -> CoAuthorResponse | JSONRe
     # -----------------------------------------------------------------------
     # Intent classification (Phase 4): classify the *intent* before generation.
     #
-    # The classification is schema-validated at the LLM boundary (KERNEL-07):
-    # an unavailable provider or an untrusted/invalid completion yields the
+    # The classification is a typed Product judgment validated at the boundary:
+    # an unavailable provider or an invalid/uncertain judgment yields the
     # explicit ``UNKNOWN`` class, which lands read-only with a re-ask
     # affordance below. Only a schema-validated classification can route to a
     # mutation-capable path.
     # -----------------------------------------------------------------------
-    classifier = IntentClassifierCognition(completion=_intent_classifier_completion())
-    classification = classifier.classify(intent=req.intent, current_body=current_body)
+    classifier = IntentClassifierCognition(judgment_client=_intent_classifier_judgment_client())
+    classification = classifier.classify(intent=req.intent)
 
     if classification.intent_class is IntentClass.UNKNOWN:
         # Explicit UNKNOWN landing surface: degrade to read-only handling plus

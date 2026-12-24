@@ -241,3 +241,106 @@ Resolution note (2026-05-06): verified `app/orchestrator/v2_runtime.py` now cont
 **Diverged:** The plan described a joined watcher safe-enablement receipt, but CI exposed three missing production-seam fixture assumptions before the test could validate behavior: the settings parent directory, configured tick/run receipt paths, and the canonical watcher settings path.
 **Upstream artifact:** `docs/TESTING.md :: Quality Wave acceptance harness / watcher-runtime convergence tests`
 **Compatibility fallback:** BuilderOps LearningSignal write unavailable: local CLI import failed because the pinned `lingua` dependency is unavailable; convert this entry to a `LearningSignal` when the acknowledged BuilderOps store is reachable.
+## 2026-08-29 — #5056 (BuilderOps rebuildable deployment parent)
+**Source:** issue-to-code
+**Diverged:** The merged Compose contract mounted the app-role password root-only while `init_roles.sh` runs as `postgres`, so its test suite did not prove the first-init secret read path.
+**Upstream artifact:** `tests/ops/test_builderops_compose_contract.py`
+**Compatibility fallback:** BuilderOps LearningSignal write unavailable: local CLI import failed because the `lingua` dependency is absent.
+
+## 2026-08-31 — #5235 (legacy-owner receipt identity compatibility)
+**Source:** deliver-issue-set convergence review
+**Diverged:** The initial implementation emitted inode-bound ancestor evidence while the existing ownership lease mechanism is path-bound, causing established multi-channel receipt validation to fail.
+**Upstream artifact:** `.codex/skills/issue-to-code/SKILL.md` and the issue/PR verification receipt contract
+**Compatibility fallback:** BuilderOps LearningSignal write unavailable: local CLI import failed because the `lingua` dependency is absent; convert this entry to a `LearningSignal` when the acknowledged BuilderOps store is reachable.
+
+## 2026-08-31 — #5253 (read-only Mac vault bridge qualification)
+**Source:** capture-learning after publish-pr gate invocation
+**Diverged:** The existing-PR review-before-CI gate was invoked without its required publication-mode flag, and the following shell command continued because the block lacked hard-exit behavior.
+**Upstream artifact:** `.codex/skills/publish-pr/SKILL.md :: Publication workflow`
+**Compatibility fallback:** BuilderOps LearningSignal write unavailable: local CLI import failed because the `lingua` dependency is absent; convert this entry to a `LearningSignal` when the acknowledged BuilderOps store is reachable.
+
+## 2026-09-01 — DSP-05 (#5277 / duplicate #5278)
+**Source:** capture-learning after docs-to-issue creation
+**Diverged:** The plan had already created canonical DSP-05 Issue #5277, but a repeated create step filed identical Issue #5278 before the new Issue state was re-read.
+**Upstream artifact:** `.codex/skills/docs-to-issue/SKILL.md :: Live duplicate re-check — immediately before creation`
+**Compatibility fallback:** BuilderOps LearningSignal write unavailable: local CLI import failed because the `lingua` dependency is absent; convert this entry to a `LearningSignal` when the acknowledged BuilderOps store is reachable.
+
+--- retro 2026-09-05: applied 38/38 proposals ---
+
+## 2026-09-11 — #3341 / bifrost#67 (Bifrost visibility posture)
+**Source:** issue-maintenance-change-control / human decision
+**Diverged:** ADR-0050 recorded Bifrost as private while the live repository was public and the owner had intentionally chosen public visibility for required GitHub features.
+**Upstream artifact:** `docs/adr/ADR-0050-cross-repo-governance-and-bifrost-client-repo.md :: Visibility amendment`
+**Compatibility fallback:** BuilderOps LearningSignal write unavailable: `python -m app.builderops` failed because the package has no `__main__`; the ADR and Issue receipts were updated directly.
+
+## 2026-09-12 — #5506 (Heimdal external helper-system ownership)
+**Source:** docs-to-issue / human direction
+**Diverged:** The earlier plan treated Discord and similar helper systems as provider configuration without one ecosystem owner, while current authority required a single system-owned lifecycle and credential boundary.
+**Upstream artifact:** `docs/HEIMDAL/EXTERNAL_SYSTEMS_CONTROL_PLANE.md :: Decision`
+**BuilderOps LearningSignal:** `lrn_20260912213739_dc53bfc9`
+
+## 2026-09-12 — #5502 (bounded inquiry admission contract)
+**Source:** verification-and-closure / independent GitHub review
+**Diverged:** The first contract repair passed local independent review but required FCP-04 to pre-deliver its own admission/reservation scope and left its capability owner and parent pointer on the old DDO dependency.
+**Upstream artifact:** `docs/DEVUI_FOCUS_CONVERSATION_PORT/README.md :: Open implementation dependencies` and its FCP-04/parent task pointers; check each prerequisite against the same task's deliverables before validating the dependency graph.
+**Compatibility fallback:** BuilderOps LearningSignal write unavailable: `BUILDEROPS_API_URL` is absent, and the documented CLI selects a local SQLite store that this run is not authorized to use. No store write was attempted; convert this entry to a LearningSignal when the admitted source is available. PR #5509 repairs the named source pointers and records both P1 findings before a fresh independent review.
+
+--- retro 2026-09-14: applied 2/2 proposals ---
+
+## 2026-09-21 — #5495 (dispatcher freshness and lease-safe sync)
+**Source:** issue-to-code / independent convergence review
+**Diverged:** The plan used a pre-write task read to preserve claims, but a claim could commit before the sync upsert and have its lease reference overwritten.
+**Upstream artifact:** `docs/AGENT_ISSUE_DISPATCHER.md :: Current-State Honesty` — keep refresh task writes serialized with claims before applying snapshots.
+**Compatibility fallback:** BuilderOps LearningSignal write unavailable: `BUILDEROPS_API_URL` is absent and no connected BuilderOps writer is available. No store write was attempted.
+
+## 2026-09-23 — #5618 (Model Access Router: thin model/harness facade)
+**Source:** human clarification during implementation
+**Diverged:** The eight-slice plan made dynamic catalogs, broad preflight fallback, full host acceptance, and staged rollout prerequisites even though the immediate need is a thin API that hides model and harness choice and routes to a temporarily configured target.
+**Upstream artifact:** `docs/MODEL_ACCESS_ROUTER/README.md :: Capability Contract / Implementation Tasks`
+
+## 2026-09-23 — #5619 (neutral route and provenance contracts)
+**Source:** capture-learning after independent convergence review
+**Diverged:** The route contract rejected an owner-authorized selection of a different model over the same transport, although ADR-0066 assigns fallback selection to owner resolvers and does not require a transport switch.
+**Upstream artifact:** `docs/adr/ADR-0066-shared-model-access-router-and-catalogs.md :: D1` and `docs/MODEL_ACCESS_ROUTER/ESTABLISH_SHARED_ROUTE_AND_PROVENANCE_CONTRACTS.md :: What This Task Does`
+
+## 2026-09-25 — #5667 (BWS shared-provider exception and database DSN boundary)
+**Source:** deliver-issue-set after independent PR review
+**Diverged:** The cloud specification mirrored provider credentials across prod and non-prod while the local owner document still said all dev, test, and prod secrets remain distinct, and it allowed password-bearing direct DSN overrides into application environments. Follow-up review also found that the official PostgreSQL entrypoint starts a temporary initialization server through `pg_ctl` before its final environment cleanup; the temporary server launch and the final steady-state `exec` each need their own environment scrub and Verify coverage. A subsequent exact-head review found two further implementation-contract gaps: file-backed Compose secret uid/gid/mode overrides do not remap bind-mounted files, so non-root consumers need verified source group permissions; and Alembic/raw-store DB entrypoints must share the same file-aware resolver as runtime app configuration.
+**Upstream artifact:** `docs/LOCAL_SECRET_PROVISIONING/README.md :: Fixed constraints`; `docs/CLOUD_SECRET_PROVISIONING/README.md :: Fixed constraints`; `docs/CLOUD_SECRET_PROVISIONING/DEPLOY_POSTGRES_WITH_COMPOSE_SECRETS.md :: Acceptance Criteria`
+**Compatibility fallback:** BuilderOps LearningSignal write unavailable: the configured local SQLite store rejected the write as read-only. No store write succeeded; convert this entry to a `LearningSignal` when the BuilderOps store is writable.
+## 2026-09-25 — #5667 (BWS provisioning contract completeness)
+**Source:** deliver-issue-set after independent PR review
+**Diverged:** Exact-head review found that first-provisioning and missing-copy shared imports had no prior item to archive, encrypted VM token installation lacked a repository-managed systemd credential binding consumed by BWS-01, and the host secret contract omitted required channel-scoped `postgres.password` and its authorized database consumers, allowing BWS-04 preflight to mutate state without checking the credential.
+**Upstream artifact:** `docs/CLOUD_SECRET_PROVISIONING/README.md :: Fixed constraints / Cross-task invariants`; BWS-01 through BWS-04 task contracts
+**Compatibility fallback:** BuilderOps LearningSignal write unavailable: the configured local SQLite store rejected the write as read-only. No LearningSignal was stored; convert this entry when the BuilderOps store is writable.
+
+## 2026-09-25 — #5667 (BWS provisioning recovery and admission)
+**Source:** deliver-issue-set after independent convergence review
+**Diverged:** Review found that normal required-password preflight made the only authorized initial-password generator unreachable, a VM-only check could race an authorized paired BWS import between host check and use, and a lost SSH acknowledgment could not prove token replacement had preserved the prior credential. Repairs established one agent-host lock across checks, writes, token pushes, and deploy activation; separated the locked empty-data-directory bootstrap exception from normal required-secret preflight; and added operation-ID-bound readback for lost token/bootstrap acknowledgments. The follow-up contract also distinguishes recovery by operation kind and leaves unknown BWS creates pending instead of issuing a potentially duplicating retry.
+**Upstream artifact:** `docs/CLOUD_SECRET_PROVISIONING/README.md :: Fixed constraints 9, 14, 15 / Cross-task invariants`; BWS-01 through BWS-04 task contracts
+**Compatibility fallback:** BuilderOps LearningSignal write unavailable: the configured local SQLite store rejected the write as read-only. No LearningSignal was stored; convert this entry when the BuilderOps store is writable.
+
+## 2026-09-25 — #5667 (BWS provider terminality and remote receipts)
+**Source:** fresh exact-head convergence review
+**Diverged:** Review found that a previously sent BWS write could land after local fresh-import recovery or compensation; an item-note operation marker and host-local lock do not fence that request. It also found that the local lock did not prove a sole admin writer across hosts, token/deploy recovery lacked durable remote stages and same-ID terminal receipts, and a deploy wrapper could release its VM lock on SSH loss while Docker continued an accepted mutation. The contract now leaves indeterminate provider writes pending with no compensation/retry/recovery until authoritative terminality, requires owner live qualification of the sole credentialed writer or shared fencing, and defines durable remote token receipts plus a VM-supervised deploy worker whose same-ID recovery requires Compose/Docker quiescence.
+**Upstream artifact:** `docs/CLOUD_SECRET_PROVISIONING/README.md :: Fixed constraints 9 and 14 / INV-BWS-4, INV-BWS-5, INV-BWS-9, INV-BWS-15`; BWS-01 through BWS-04 task contracts; `docs/CLOUD_SECRET_PROVISIONING/PARENT_FEATURE_ISSUE.md`
+**Compatibility fallback:** BuilderOps LearningSignal write unavailable: the configured local SQLite store rejected the write as read-only. No LearningSignal was stored; convert this entry when the BuilderOps store is writable.
+
+## 2026-09-27 — #none (meeting context and retention specs)
+**Source:** Astra review / capture-learning
+**Diverged:** Existing module-path detection in the issue-triage skill could mark work delivered without evidence that its scoped acceptance criteria were met, even when the requested capability would extend that module.
+**Upstream artifact:** `.codex/skills/docs-to-issue/SKILL.md` — compare existing implementation evidence with scoped acceptance criteria; file missing bounded work and never infer delivery from path existence alone.
+
+## 2026-10-02 — #5705 (guard dormant MCP execution and structurally admit vault append steps)
+**Source:** deliver-issue-set / issue-to-code / independent convergence review
+**Diverged:** The first candidate compared only explicit `PlanStep.agent_id` even though V1/V2 resolve the effective execution actor through step metadata, plan context, or flow default, and the verified base advanced before publication so the branch-truth gate stopped the stale candidate pending governed base-drift recovery.
+**Upstream artifact:** `app/orchestrator/admission.py :: _check_r2_governed_effects`; `app/orchestrator/runtime.py :: _resolve_step_agent_id`; `app/orchestrator/v2_runtime.py :: _resolve_step_agent_id`; `docs/development/GOVERNANCE_PROPORTIONALITY.md :: Post-validation base-drift evidence reuse`; `.codex/skills/_shared/BRANCH_TRUTH_GATE.md :: Procedure`
+**Compatibility fallback:** BuilderOps LearningSignal write unavailable: the documented CLI could not import because the canonical virtual environment has incompatible `pydantic`/`pydantic-core` versions (`pydantic` requires core 2.46.5, installed core is 2.41.1). No BuilderOps store write was attempted; convert this entry to a LearningSignal when the CLI can load.
+
+## 2026-10-03 — #5625 (refresh Model Access current-state evidence)
+**Source:** temporal-doc-governance during PR validation
+**Diverged:** The current-state checkpoint still described Model Access as Ollama-only and recorded no live acceptance, while merged PR #5759 and accepted Issue #5624 contain a newer VLAN-only Codex CLI Luna host receipt.
+**Upstream artifact:** `docs/STATUS.md`; the candidate now preserves the dated repository checkpoint and records the later scoped acceptance without implying persistent Product routing or channel rollout.
+**Compatibility fallback:** BuilderOps LearningSignal write unavailable: the configured local SQLite store rejected the write as read-only. No LearningSignal was stored; convert this entry when the BuilderOps store is writable.
+
+--- retro 2026-10-05: applied 10/10 proposals ---

@@ -287,6 +287,148 @@ def test_state_is_not_recorded_when_the_push_fails(
 
 
 # ---------------------------------------------------------------------------
+# A standing alert must not hide new or long-running failures (issue #6786)
+# ---------------------------------------------------------------------------
+def test_changed_failure_set_alerts_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The #6786 chain: a standing blind-watcher alert hid 40 days of FAIL lines."""
+    backup_dir = tmp_path / "prod-db-backups"
+    _write_dump(backup_dir, "prod-20261031-030000.dump", age_hours=2)
+
+    def blind_lister(_: Path) -> tuple[None, str]:
+        return None, "no BACKUP_LIST_SSH_KEY configured for the loopback hop"
+
+    # Blind the dump listing only; the status-file checks stay on the real path.
+    real_freshness = prod_backup_probe.check_dump_freshness
+    monkeypatch.setattr(
+        prod_backup_probe,
+        "check_dump_freshness",
+        lambda backup_dir, max_age_hours, now=None: real_freshness(
+            backup_dir, max_age_hours, now=now, lister=blind_lister
+        ),
+    )
+    channel = _make_spy_channel()
+    good_status = _write_status(
+        tmp_path, "OK", "/Volumes/T7/…/prod.dump", age_hours=1, name="good.status"
+    )
+
+    def run(status: Path, now: float) -> bool:
+        return _run(backup_dir, status, channel, now=now)
+
+    # Standing state: the watcher is blind, the job itself still reports OK.
+    assert run(good_status, NOW) is False
+    assert channel.send.call_count == 1
+
+    # Hourly runs with the same failure stay quiet, though the ages drift.
+    assert run(good_status, NOW + HOUR) is False
+    assert channel.send.call_count == 1
+
+    # The dump job now fails too, with no recovery in between: alert again.
+    bad_status = _write_status(
+        tmp_path, "FAIL", "ssh_hop_failed", age_hours=0.5, name="bad.status"
+    )
+    assert run(bad_status, NOW + 2 * HOUR) is False
+    assert channel.send.call_count == 2
+    subject, body = channel.send.call_args[0]
+    assert "changed" in subject.lower()
+    assert "ssh_hop_failed" in body
+    assert "BACKUP_LIST_SSH_KEY" in body
+
+    # The new set is now the standing one: quiet again on the next run.
+    assert run(bad_status, NOW + 3 * HOUR) is False
+    assert channel.send.call_count == 2
+
+
+def test_growing_age_is_not_a_changed_failure_set(tmp_path: Path) -> None:
+    """Ages are embedded in reasons; hourly drift must not page every hour."""
+    backup_dir = tmp_path / "prod-db-backups"
+    _write_dump(backup_dir, "prod-20260711-092810.dump", age_hours=18 * 24)
+    status = _write_status(tmp_path, "OK", "/Volumes/T7/…/prod.dump", age_hours=40)
+    channel = _make_spy_channel()
+
+    for hour in range(6):
+        assert _run(backup_dir, status, channel, now=NOW + hour * HOUR) is False
+    assert channel.send.call_count == 1
+
+
+def _fail_status_at(tmp_path: Path, now: float) -> Path:
+    """A job that keeps firing and keeps reporting FAIL, as seen at `now`."""
+    path = tmp_path / "prod-pgdump.status"
+    path.write_text(f"{_iso(now - 0.5 * HOUR)} FAIL pg_dump_failed\n")
+    return path
+
+
+def test_standing_failure_repeats_daily(tmp_path: Path) -> None:
+    backup_dir = tmp_path / "prod-db-backups"
+    _write_dump(backup_dir, "prod-20260711-092810.dump", age_hours=18 * 24)
+    channel = _make_spy_channel()
+
+    def run(hours: float) -> bool:
+        now = NOW + hours * HOUR
+        return _run(backup_dir, _fail_status_at(tmp_path, now), channel, now=now)
+
+    assert run(0) is False
+    assert channel.send.call_count == 1
+
+    # Hourly runs short of 24 hours stay quiet.
+    for hour in range(1, 24):
+        assert run(hour) is False
+    assert channel.send.call_count == 1
+
+    # 24 hours after the last delivered alert: one reminder.
+    assert run(24) is False
+    assert channel.send.call_count == 2
+    subject, body = channel.send.call_args[0]
+    assert "still unhealthy" in subject.lower()
+    assert "pg_dump_failed" in body
+
+    # The reminder resets the clock: quiet until another 24 hours pass.
+    assert run(47) is False
+    assert channel.send.call_count == 2
+    assert run(48) is False
+    assert channel.send.call_count == 3
+
+
+def test_failed_reminder_push_retries_next_run(tmp_path: Path) -> None:
+    """The clock counts from the last delivered alert, not the last attempt."""
+    backup_dir = tmp_path / "prod-db-backups"
+    _write_dump(backup_dir, "prod-20260711-092810.dump", age_hours=18 * 24)
+    channel = _make_spy_channel()
+
+    def run(hours: float) -> bool:
+        now = NOW + hours * HOUR
+        return _run(backup_dir, _fail_status_at(tmp_path, now), channel, now=now)
+
+    assert run(0) is False
+
+    channel.send.side_effect = RuntimeError("ntfy unreachable")
+    assert run(24) is False
+    assert channel.send.call_count == 2
+
+    channel.send.side_effect = None
+    assert run(25) is False
+    assert channel.send.call_count == 3
+    assert "still unhealthy" in channel.send.call_args[0][0].lower()
+
+
+def test_legacy_state_without_failures_alerts_once_more(
+    tmp_path: Path, isolated_state: Path
+) -> None:
+    """A state file written before #6786 may lack a usable failure list."""
+    isolated_state.write_text('{"status": "down", "ts": 0}')
+    backup_dir = tmp_path / "prod-db-backups"
+    _write_dump(backup_dir, "prod-20260711-092810.dump", age_hours=18 * 24)
+    status = _write_status(tmp_path, "FAIL", "pg_dump_failed", age_hours=0.5)
+    channel = _make_spy_channel()
+
+    assert _run(backup_dir, status, channel, now=NOW) is False
+    assert channel.send.call_count == 1
+    assert _run(backup_dir, status, channel, now=NOW + HOUR) is False
+    assert channel.send.call_count == 1
+
+
+# ---------------------------------------------------------------------------
 # TCC blindness (launchd cannot read the removable volume)
 # ---------------------------------------------------------------------------
 def test_permission_denied_alerts_and_is_not_reported_as_empty(tmp_path: Path) -> None:

@@ -1,16 +1,52 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
+from app.index.readiness_port import IndexReadinessPort
 from app.retrieval.hybrid import (
+    _BOUND_SOURCE_READER_MARKER,
     ScopeDenial,
     _clamp_in_context,
     _intrinsic_evidence_role,
     scoped_hybrid_search,
+    scoped_artifact_lookup,
 )
+from app.retrieval.evidence_reader import EvidenceReader
+from app.retrieval.context_cache import runtime_context_cache_identity
+from app.vault.active_context_v1 import ActiveContextSetV1
+from app.settings.models import RetrievalTuning
 
 ViewFreshnessState = Literal["fresh", "stale", "partial", "unknown"]
+IndexReadinessState = Literal["ready", "empty", "unavailable", "partial", "stale", "wrong_scope"]
+
+
+@dataclass(frozen=True)
+class RetrievalIndexReadiness:
+    """Typed readiness reported by the retrieval owner.
+
+    Counts are always binding-scoped when an active context is supplied.  A
+    consumer can therefore distinguish a legitimate empty result from an
+    unavailable, partial, stale, or foreign-context index without touching the
+    local cache-through implementation.
+    """
+
+    state: IndexReadinessState
+    indexed_documents_for_context: int = 0
+    indexed_documents_total: int = 0
+    reason: str | None = None
+    source: str = "retrieval.durable_index"
+
+    def to_dict(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "state": self.state,
+            "indexed_documents_for_context": self.indexed_documents_for_context,
+            "indexed_documents_total": self.indexed_documents_total,
+            "source": self.source,
+        }
+        if self.reason:
+            payload["reason"] = self.reason
+        return payload
 
 
 @dataclass(frozen=True)
@@ -59,6 +95,17 @@ class RetrievalRequest:
     view_freshness: RetrievalViewFreshness | None = None
     include_signal_payload: bool = False
     signal_payload: RetrievalSignalPayload | None = None
+    #: The immutable server-resolved context for a scoped production read.
+    #: Legacy callers deliberately omit it while their compatibility route is
+    #: retained; it is never reconstructed from a global vault selection.
+    active_context: ActiveContextSetV1 | None = None
+    #: Effective per-binding settings provenance for scoped retrieval.
+    settings_bundle_digest: str | None = None
+    retrieval_tuning: RetrievalTuning | None = None
+    # Explicit membership retrieval: no ranking may replace a bound source.
+    artifact_ids: tuple[str, ...] | None = None
+    artifact_binding_ids: tuple[str, ...] | None = None
+    evidence_reader: EvidenceReader | None = None
 
 
 @dataclass(frozen=True)
@@ -128,6 +175,133 @@ class RetrievalResponse:
     # excluded. Carried alongside hits so consumers (the ASK envelope seam) can surface them —
     # denials are scope-level, not per-hit, so downstream hit truncation must never drop them.
     denials: tuple[ScopeDenial, ...] = ()
+    index_readiness: RetrievalIndexReadiness | None = None
+
+
+def index_readiness(
+    *,
+    active_context: ActiveContextSetV1 | None = None,
+    binding_ids: tuple[str, ...] | None = None,
+    index_port: IndexReadinessPort | None = None,
+) -> RetrievalIndexReadiness:
+    """Read scoped index readiness through the durable index owner port."""
+
+    if active_context is not None and binding_ids is not None:
+        raise ValueError("readiness accepts either an active context or explicit binding ids")
+    scoped_binding_ids = (
+        tuple(active_context.binding_ids)
+        if active_context is not None
+        else tuple(binding_ids) if binding_ids is not None else None
+    )
+    has_binding_scope = active_context is not None or binding_ids is not None
+    try:
+        if index_port is not None:
+            index = index_port
+        else:
+            # The existing indexer service already owns this durable-index
+            # composition seam. It exposes the count-only readiness operation
+            # directly, without adding another caller of deprecated stores.
+            from app.services import indexer as indexer_service
+
+            index = cast(IndexReadinessPort, indexer_service)
+        total = index.count_vectors_for_bindings()
+        scoped = (
+            index.count_vectors_for_bindings(scoped_binding_ids)
+            if scoped_binding_ids is not None
+            else total
+        )
+    except Exception as exc:
+        return RetrievalIndexReadiness(
+            "unavailable",
+            reason=f"index owner unavailable: {type(exc).__name__}",
+        )
+
+    if has_binding_scope and total > 0 and scoped == 0:
+        state: IndexReadinessState = "wrong_scope"
+    elif scoped == 0:
+        state = "empty"
+    else:
+        state = "ready"
+    # A bound consumer may learn only its own count. Keep the unscoped total as
+    # an internal readiness signal for wrong-scope classification, never as a
+    # cross-vault projection in the returned contract.
+    visible_total = scoped if has_binding_scope else total
+    return RetrievalIndexReadiness(
+        state,
+        indexed_documents_for_context=scoped,
+        indexed_documents_total=visible_total,
+    )
+
+
+def warm_retrieval_cache() -> RetrievalIndexReadiness:
+    """Warm retrieval through its owner and return the resulting readiness."""
+
+    from app.retrieval.hybrid import rebuild_from_durable_index
+
+    try:
+        rebuild_from_durable_index()
+    except Exception as exc:
+        return RetrievalIndexReadiness(
+            "unavailable",
+            reason=f"retrieval warm-up failed: {type(exc).__name__}",
+        )
+    return index_readiness()
+
+
+def _readiness_from_scoped(
+    request: RetrievalRequest,
+    scoped: Any,
+    owner_readiness: RetrievalIndexReadiness | None = None,
+) -> RetrievalIndexReadiness:
+    freshness_state = (
+        request.view_freshness.state if request.view_freshness is not None else "unknown"
+    )
+    total = int(getattr(scoped, "indexed_documents_total", 0) or 0)
+    scoped_count = int(getattr(scoped, "indexed_documents_for_context", 0) or 0)
+    has_bound_scope = (
+        request.active_context is not None
+        or request.artifact_binding_ids is not None
+        or bool(getattr(scoped, "active_scope", None))
+    )
+    exact_source_admitted = (
+        request.artifact_ids is not None
+        and request.evidence_reader is not None
+        and owner_readiness is None
+        and any(
+            raw.get(_BOUND_SOURCE_READER_MARKER) is True
+            for raw in getattr(scoped, "results", ())
+        )
+    )
+    if owner_readiness is not None and owner_readiness.state == "unavailable":
+        return owner_readiness
+    if freshness_state == "partial":
+        state: IndexReadinessState = "partial"
+    elif freshness_state == "stale":
+        state = "stale"
+    elif (
+        owner_readiness is not None
+        and owner_readiness.state == "wrong_scope"
+        and not exact_source_admitted
+    ):
+        return owner_readiness
+    elif total > 0 and scoped_count == 0 and (
+        request.active_context is not None
+        or request.artifact_binding_ids is not None
+        or getattr(scoped, "active_scope", None)
+    ) and not exact_source_admitted:
+        state = "wrong_scope"
+    elif scoped_count == 0 and total == 0 and not exact_source_admitted:
+        state = "empty"
+    else:
+        state = "ready"
+    # ``total`` is useful above to distinguish foreign-context material from a
+    # genuinely empty index, but it must not cross a bound read boundary.
+    visible_total = scoped_count if has_bound_scope else total
+    return RetrievalIndexReadiness(
+        state,
+        indexed_documents_for_context=scoped_count,
+        indexed_documents_total=visible_total,
+    )
 
 
 def _artifact_scope_of(payload: dict[str, Any]) -> str:
@@ -217,18 +391,62 @@ def _apply_closure_decay(hits: list["RetrievalHit"]) -> list["RetrievalHit"]:
     return dampened
 
 
-def retrieve(request: RetrievalRequest) -> RetrievalResponse:
-    scoped = scoped_hybrid_search(
-        request.query,
-        k=request.k,
-        language=request.language,
-        query_vector=request.query_vector,
-        # #2921: `request.scope` used to be diagnostic-only. It is now the load-bearing
-        # per-request active-scope binding, so the prefilter partitions in production instead of
-        # waiting on an ambient `ASK_DOMAIN_SCOPE` that no production code ever set.
-        scope=request.scope,
+def retrieve(
+    request: RetrievalRequest,
+    *,
+    index_port: IndexReadinessPort | None = None,
+) -> RetrievalResponse:
+    if request.artifact_ids is not None:
+        scoped = scoped_artifact_lookup(
+            request.artifact_ids, scope=request.scope,
+            allowed_binding_ids=set(request.artifact_binding_ids) if request.artifact_binding_ids is not None else None,
+            evidence_reader=request.evidence_reader,
+        )
+    else:
+        scoped = scoped_hybrid_search(
+            request.query,
+            k=request.k,
+            language=request.language,
+            query_vector=request.query_vector,
+            # #2921: `request.scope` used to be diagnostic-only. It is now the load-bearing
+            # per-request active-scope binding, so the prefilter partitions in production instead of
+            # waiting on an ambient `ASK_DOMAIN_SCOPE` that no production code ever set.
+            scope=request.scope,
+            allowed_binding_ids=(
+                set(request.active_context.binding_ids)
+                if request.active_context is not None
+                else None
+            ),
+            tuning=request.retrieval_tuning,
+        )
+    exact_source_reader = (
+        request.artifact_ids is not None
+        and request.evidence_reader is not None
+        and bool(request.artifact_ids)
+        and all(request.evidence_reader.owns(artifact_id) for artifact_id in request.artifact_ids)
     )
+    owner_readiness = (
+        None
+        if exact_source_reader
+        else index_readiness(
+            active_context=request.active_context,
+            binding_ids=(
+                request.artifact_binding_ids
+                if request.active_context is None
+                else None
+            ),
+            index_port=index_port,
+        )
+    )
+    readiness = _readiness_from_scoped(request, scoped, owner_readiness)
     raw_hits = scoped.results
+    if owner_readiness is not None and owner_readiness.state in {"unavailable", "wrong_scope"}:
+        # A cached projection cannot stand in for unavailable or out-of-scope
+        # durable truth, even when it still contains a previously ranked hit.
+        # Keep only records that the exact-source owner admitted itself.
+        raw_hits = [
+            raw for raw in raw_hits if raw.get(_BOUND_SOURCE_READER_MARKER) is True
+        ]
     diagnostics: dict[str, Any] = {
         "query": request.query,
         "scope": request.scope,
@@ -256,6 +474,7 @@ def retrieve(request: RetrievalRequest) -> RetrievalResponse:
                 "scope": request.scope,
                 "domain": request.domain,
             },
+            "index_readiness": readiness.to_dict(),
         },
         "temporal_validity": {
             "state": view_freshness_state,
@@ -267,6 +486,58 @@ def retrieve(request: RetrievalRequest) -> RetrievalResponse:
     }
     if request.provenance_metadata:
         metadata["provenance"]["hints"] = dict(request.provenance_metadata)
+    if request.active_context is not None:
+        cache_identity = runtime_context_cache_identity(
+            request.active_context,
+            settings_bundle_digest=request.settings_bundle_digest,
+        )
+        metadata["provenance"]["active_context"] = {
+            "context_id": request.active_context.context_id,
+            "generation": request.active_context.generation,
+            "registry_revision": request.active_context.registry_revision,
+            "authorization_epoch": request.active_context.authorization_epoch,
+            "binding_ids": list(request.active_context.binding_ids),
+            "selection_capability_digest": request.active_context.selection_capability_digest,
+            "cache_key": cache_identity.key,
+            # The cache lookup is keyed by every participating binding at this
+            # context generation (MVR-05B4a); each is recorded with its source vault.
+            "bindings": [
+                {
+                    "vault_binding_id": binding.vault_binding_id,
+                    "vault_id": binding.vault_id,
+                    "binding_revision": binding.binding_revision,
+                    "context_generation": request.active_context.generation,
+                }
+                for binding in request.active_context.source_bindings
+            ],
+        }
+    if request.active_context is not None:
+        allowed_bindings = set(request.active_context.binding_ids)
+        source_vault_by_binding = {
+            binding.vault_binding_id: binding.vault_id
+            for binding in request.active_context.source_bindings
+        }
+        admitted: list[dict[str, Any]] = []
+        # Binding eligibility runs in hybrid.py before scoring and top-k. The
+        # retrieval owner carries the scoped count and rejection count forward;
+        # consumers never inspect the cache-through row list.
+        rejected = int(getattr(scoped, "rejected_unbound_hits", 0) or 0)
+        for raw in raw_hits:
+            payload = dict(raw.get("payload") or {})
+            binding_id = payload.get("vault_binding_id")
+            # Legacy un-namespaced index rows are not attributable to a scoped
+            # request.  Excluding them is intentionally fail-closed; the
+            # producer/migration must add provenance before the row can serve a
+            # multi-vault session.
+            if not isinstance(binding_id, str) or binding_id not in allowed_bindings:
+                continue
+            bound = dict(raw)
+            payload["context_generation"] = request.active_context.generation
+            payload["source_vault_id"] = source_vault_by_binding.get(binding_id)
+            bound["payload"] = payload
+            admitted.append(bound)
+        raw_hits = admitted
+        metadata["provenance"]["active_context"]["rejected_unbound_hits"] = rejected
     hits = _apply_closure_decay([RetrievalHit.from_hybrid(hit) for hit in raw_hits])
     return RetrievalResponse(
         query=request.query,
@@ -275,6 +546,7 @@ def retrieve(request: RetrievalRequest) -> RetrievalResponse:
         metadata=metadata,
         diagnostics=diagnostics,
         denials=tuple(scoped.denials),
+        index_readiness=readiness,
     )
 
 
@@ -282,8 +554,12 @@ __all__ = [
     "RetrievalHit",
     "RetrievalRequest",
     "RetrievalResponse",
+    "RetrievalIndexReadiness",
+    "IndexReadinessState",
     "RetrievalSignalPayload",
     "RetrievalViewFreshness",
     "ViewFreshnessState",
+    "index_readiness",
     "retrieve",
+    "warm_retrieval_cache",
 ]

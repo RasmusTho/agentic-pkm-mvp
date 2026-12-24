@@ -57,11 +57,25 @@ When turning scenarios into executable validation, also record:
 - test posture: `smoke`, `nightly`, `non-blocking acceptance`, or `release gate`
 - observable signals: the user-visible assertions or receipts that would count as success
 - minimum executable scenario: the smallest seeded or scripted end-to-end flow that exercises the human need without collapsing it into implementation trivia
+- stable human-outcome source anchor and named proof layer (`unit`, `API`, `data`, `browser`, or `system`)
+- bounded UAT observation and disposition path, with the owning Issue or specification for any executable gap
+- separate `owner_tried` and `owner_accepted` receipt treatment; neither may be inferred from CI, merge, deployment, screenshots, or scenario definition alone
 
 Interpretation rule:
 - the scenario definition remains human-first even when the current runtime can only satisfy part of it
 - if the current implementation only partially supports a scenario, keep the human acceptance target and mark the posture as `partial` rather than rewriting the scenario around the current internals
 - use `docs/plans/HUMAN_NEED_UAT_STRATEGY.md` for the repo-level policy on how these scenarios relate to smoke and release gates
+
+### Coverage and reporting
+
+The matrix is the scenario-level owner for the fields above. A parent validation hub or capability
+receipt should report one row per capability with the human outcome, source owner, implementation
+and test posture, documented/specification revisions, exact implementation and slice-verification
+receipts, composed capability validation, `ready_to_try`, `owner_tried`, `owner_accepted`, and any
+limitations or unavailable evidence. It must also name the next legal action and its owning Issue.
+
+These fields keep scenario definition, executable proof, delivery truth, capability validation, and
+human acceptance distinct while still allowing one evidence spine to connect them.
 
 ## 1. Capture a fleeting thought before it disappears
 
@@ -158,8 +172,16 @@ The system should help the user re-orient to current commitments, relevant artif
 
 ### Validation posture
 
-- current implementation posture: `partial`
+- current implementation posture: production-shaped bounded `/api/ask` orientation retrieval is agent-validated by #5228; owner acceptance remains pending
 - test posture: `non-blocking acceptance` moving toward `nightly`
+- current slice evidence:
+  - `tests/e2e/test_human_need_uat.py::test_human_uat_orientation_classifies_production_indexed_background`
+  - `tests/e2e/test_human_need_uat.py::test_human_uat_orientation_filters_background_before_synthesis`
+  - `tests/e2e/test_human_need_uat.py::test_human_uat_return_after_interruption_orientation`
+  - `tests/e2e/test_human_need_uat.py::test_human_uat_orientation_producer_projection_and_admissibility_are_separate`
+  - `tests/e2e/test_human_need_uat.py::test_human_uat_orientation_intent_requires_resumption_context`
+  - `tests/e2e/test_human_need_uat.py::test_human_uat_orientation_context_limit_and_attribution_are_aligned`
+- remaining boundary: the separate query-absent orientation frame and owner acceptance are not claimed by #5228
 - observable signals:
   - the user can recover the relevant note/source set for a previously active thread of work
   - the surfaced result explains enough context to answer "what was I doing?" and "what is next?"
@@ -215,7 +237,7 @@ functions.
 
 ### Validation posture
 
-- current implementation posture: `partial`
+- current implementation posture: bounded archive-source reuse is agent-validated by #5224; owner acceptance remains pending
 - test posture: `non-blocking acceptance` moving toward `nightly`
 - observable signals:
   - an archived artifact can be found without first being rewritten into a vault note
@@ -823,6 +845,73 @@ The system should preserve primary artifacts as directly intelligible long-lived
   - remove or omit index, cache, and runtime metadata
   - inspect the artifacts with ordinary filesystem tools and assert readable content, links where promised, and preserved human meaning
   - retain the result as a non-blocking durability receipt until the broader survivability contract is implemented
+
+## 13. Follow a meeting with relevant project context
+
+### Scenario
+
+The user joins a desktop meeting about a person or project they have discussed before. They want to
+stay present while the system recognizes likely participants and project context, transcribes the
+discussion, and privately surfaces timely, source-linked information.
+
+### User need
+
+Understanding and remembering important context without having to reconstruct it during the
+meeting.
+
+### User outcome
+
+The user can explicitly start capture, see who and what the assistant has matched, receive concise
+context when it is relevant, ask direct questions, and review a source-linked note proposal after
+the meeting. Uncertain matches remain uncertain, and the system does not write meeting notes without
+review.
+
+### System function
+
+The system should compose desktop capture and transcription, participant/project resolution,
+vault-grounded retrieval and context assembly, and a private sidecar. It should ground each answer
+and card in inspectable sources, preserve freshness and confidence, and send any durable note through
+human review and governed writeback. Assessment and deletion of meeting artifacts follow the shared
+storage-pressure retention contract; a low score marks a candidate but does not itself delete it.
+
+### Acceptance signals
+
+- capture has clear start, pause, and stop controls, with configured provider disclosures before it
+  begins;
+- participant and project matches show their evidence and confidence, while ambiguous matches stay
+  unresolved;
+- unsolicited cards are concise, timely, private, and linked to supporting sources;
+- direct answers distinguish source facts from interpretation and say when evidence is unavailable;
+- the user can inspect transcript spans and review or reject the post-meeting note proposal;
+- no durable note is written without the user's governed approval; and
+- storage inventory reports candidate and estimated reclaimable bytes without treating an
+  assessment as deletion authority.
+
+### Failure modes to avoid
+
+- guessing who attended or which project was discussed;
+- exposing private sidecar content to meeting participants;
+- interrupting the user with low-confidence or stale cards;
+- treating a transcript or model-generated summary as an authoritative meeting note;
+- allowing an assessment to trigger deletion without storage pressure, notice, and authority checks;
+- or silently transmitting meeting audio to an unconfigured remote provider.
+
+### Ontology consequences
+
+- meeting audio and transcripts remain distinct source artifacts with provenance;
+- live session state and indexes remain rebuildable runtime projections;
+- context bundles remain inspectable bridge artifacts, not memory;
+- note and commitment proposals remain non-canonical until governed review; and
+- retention priority, storage placement, and semantic lifecycle remain separate concerns.
+
+### Implementation and validation posture
+
+- Current implementation posture: `future`.
+- Test posture: non-blocking acceptance until the live desktop workflow is implemented and
+  explicitly promoted.
+- Minimum executable scenario: start a disclosed desktop capture, resolve a seeded participant and
+  project from the local vault, show one source-linked context card, ask one direct question, and
+  review a transcript-linked note proposal without applying it.
 
 ## Human-agent scenario inventory
 

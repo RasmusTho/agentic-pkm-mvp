@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import time
 from dataclasses import dataclass
@@ -12,7 +13,7 @@ from app.config.environment import active_environment
 from app.events.types import PROMOTE_INTENT_CREATED, PROMOTE_DONE
 from app.events.types import ORCHESTRATOR_STEP_ERROR, ORCHESTRATOR_STEP_FINISHED
 from app.events.types import PANEL_INTENT_EXECUTED, PANEL_LOG_CREATED
-from app.observability.ingest_meta import get_ingest_status
+from app.observability.ingest_meta import get_ingest_status, get_ingest_status_for_binding
 from app.orchestrator.delivery_sla import (
     DELIVERY_SLA_DELIVERED,
     DELIVERY_SLA_FAILED,
@@ -33,6 +34,7 @@ from app.observability.status_model import (
     OutboxLagStatus,
     StoreStatus,
     SystemStatus,
+    YouTubeSyncStatus,
     ViewFreshnessStatus,
     WatcherAutomationStatus,
     WorkerQueueStatus,
@@ -50,6 +52,9 @@ from app.settings.watcher_settings import invalid_allowed_actions, load_watcher_
 from app.settings.panel_actions import get_panel_actions_diagnostics
 from app.stores import get_object_store
 from app.version import SOT_FORWARD, get_sot_version, get_sot_metadata
+from app.watcher.events import rotated_log_path
+
+logger = logging.getLogger(__name__)
 
 _ASK_LATENCIES: list[tuple[float, float]] = []
 _ASK_ERRORS: list[float] = []
@@ -72,38 +77,31 @@ _STATUS_MAX_OUTBOX_LINES = 5000
 _STATUS_TAIL_BYTES = 8 * 1024 * 1024  # 8 MB tail is enough for recent records
 
 
-def _iter_tail_lines(path: Path, max_bytes: int = _STATUS_TAIL_BYTES) -> list[str]:
-    """Read at most ``max_bytes`` from the end of ``path`` and return non-empty lines.
+def _status_outbox_path() -> Path:
+    """Resolve the status outbox path without invoking a writable resolver."""
+    peek = getattr(INDEX_OUTBOX_PATH, "peek", None)
+    if callable(peek):
+        return peek()
+    return Path(INDEX_OUTBOX_PATH)
 
-    Drops the (possibly partial) first line so callers always see complete JSONL
-    records. Returns an empty list on FileNotFoundError or read errors.
-    """
+
+def _iter_tail_lines(path: Path, max_bytes: int = _STATUS_TAIL_BYTES) -> list[str]:
+    """Compatibility view of strict tail records for bounded-read tests."""
+    return [
+        json.dumps(record, ensure_ascii=False)
+        for record in (_iter_tail_records(path, max_bytes) or [])
+    ]
+
+
+def _iter_tail_records(path: Path, max_bytes: int = _STATUS_TAIL_BYTES) -> list[dict] | None:
+    """Read bounded, complete JSONL records through the shared outbox seam."""
+    from app.services.outbox import read_jsonl_outbox_records
+
     try:
-        with path.open("rb") as handle:
-            try:
-                handle.seek(0, os.SEEK_END)
-                size = handle.tell()
-            except OSError:
-                size = 0
-            if size > max_bytes:
-                handle.seek(size - max_bytes)
-                partial = True
-            else:
-                handle.seek(0)
-                partial = False
-            data = handle.read()
-    except FileNotFoundError:
-        return []
+        return read_jsonl_outbox_records(path, max_bytes=max_bytes, read_only=True)
     except Exception:
-        return []
-    try:
-        text = data.decode("utf-8", errors="replace")
-    except Exception:
-        return []
-    lines = text.splitlines()
-    if partial and lines:
-        lines = lines[1:]
-    return [line for line in lines if line.strip()]
+        logger.warning("Status outbox read failed for %s", path, exc_info=True)
+        return None
 
 
 @dataclass(frozen=True)
@@ -259,15 +257,35 @@ def _parse_timestamp(value: object) -> datetime | None:
     return None
 
 
-def _count_events(outbox_path: Path) -> EventCounters:
+def _record_binding(record: dict) -> str | None:
+    meta = record.get("meta")
+    stamp = meta.get("vault_binding_id") if isinstance(meta, dict) else None
+    return stamp if isinstance(stamp, str) else None
+
+
+def _count_events(outbox_path: Path, vault_binding_id: str | None = None) -> EventCounters:
     panel_total = panel_recent = promote_total = promote_recent = watcher_total = watcher_recent = 0
     promotion_done_total = promotion_done_recent = 0
     source = str(outbox_path) if outbox_path else None
     cutoff = datetime.now(timezone.utc) - _EVENT_WINDOW
-    for line in _iter_tail_lines(outbox_path):
-        try:
-            record = json.loads(line)
-        except Exception:
+    records = _iter_tail_records(outbox_path)
+    if records is None:
+        return EventCounters(
+            watcher_runs_total=None,
+            watcher_runs_24h=None,
+            panel_runs_total=None,
+            panel_runs_24h=None,
+            promote_created_total=None,
+            promote_created_24h=None,
+            promotion_executed_total=None,
+            promotion_executed_24h=None,
+            ingest_runs_by_plane={},
+            source_path=source,
+        )
+    for record in records:
+        # Scoped (MVR-05B4c4): count only records stamped with the request binding;
+        # unstamped history is never adopted into a binding.
+        if vault_binding_id is not None and _record_binding(record) != vault_binding_id:
             continue
         event = record.get("event") or record.get("event_type") or record.get("topic") or ""
         ts = _parse_timestamp(record.get("timestamp") or record.get("created_at"))
@@ -309,11 +327,10 @@ def _delivery_sla_status(outbox_path: Path) -> DeliverySLAStatus:
         DELIVERY_SLA_FAILED: 0,
         DELIVERY_SLA_ROLLED_BACK: 0,
     }
-    for line in _iter_tail_lines(outbox_path):
-        try:
-            record = json.loads(line)
-        except Exception:
-            continue
+    records = _iter_tail_records(outbox_path)
+    if records is None:
+        return DeliverySLAStatus(outcomes_total=None, source_path=str(outbox_path))
+    for record in records:
         event = record.get("event") or record.get("event_type") or record.get("topic") or ""
         if event not in {ORCHESTRATOR_STEP_ERROR, ORCHESTRATOR_STEP_FINISHED}:
             continue
@@ -328,7 +345,7 @@ def _outbox_db_source() -> str:
     return os.getenv("DATABASE_URL") or os.getenv("DB_DSN") or "outbox"
 
 
-def _count_events_db() -> EventCounters | None:
+def _count_events_db(vault_binding_id: str | None = None) -> EventCounters | None:
     try:
         from app.services import outbox as outbox_service
     except Exception:
@@ -342,10 +359,17 @@ def _count_events_db() -> EventCounters | None:
     cutoff = datetime.now(timezone.utc) - _EVENT_WINDOW
     try:
         cur = conn.cursor()
-        cur.execute(
-            "select topic, count(*) as total, sum(case when created_at >= %s then 1 else 0 end) as recent from outbox group by topic",
-            (cutoff,),
-        )
+        if vault_binding_id is None:
+            cur.execute(
+                "select topic, count(*) as total, sum(case when created_at >= %s then 1 else 0 end) as recent from outbox group by topic",
+                (cutoff,),
+            )
+        else:
+            cur.execute(
+                "select topic, count(*) as total, sum(case when created_at >= %s then 1 else 0 end) as recent "
+                "from outbox where vault_binding_id = %s group by topic",
+                (cutoff, vault_binding_id),
+            )
         rows = cur.fetchall() or []
     except Exception:
         return None
@@ -421,27 +445,22 @@ def _read_worker_heartbeat() -> dict | None:
 
 
 def _count_outbox_events(path: Path) -> tuple[int | None, bool]:
-    """Return a bounded ``(count, truncated)`` line count for the outbox file.
+    """Return a bounded, strictly parsed ``(count, truncated)`` outbox view."""
+    from app.services.outbox import read_jsonl_outbox_records
 
-    The scan stops at ``_STATUS_MAX_OUTBOX_LINES`` so a multi-hundred-MB file
-    never blocks the status request path. When the cap is hit, ``truncated``
-    is ``True`` and the count reflects only the scanned prefix — callers must
-    treat the true total as unknown (e.g. omit derived lag estimates) to
-    avoid masking real backlog (see #1206 review feedback).
-    """
     try:
-        with path.open("r", encoding="utf-8") as handle:
-            count = 0
-            for line in handle:
-                if line.strip():
-                    count += 1
-                    if count >= _STATUS_MAX_OUTBOX_LINES:
-                        return count, True
-            return count, False
+        size = path.stat().st_size
+        records = read_jsonl_outbox_records(
+            path,
+            max_bytes=_STATUS_TAIL_BYTES,
+            read_only=True,
+        )
     except FileNotFoundError:
         return 0, False
     except Exception:
         return None, False
+    truncated = size > _STATUS_TAIL_BYTES or len(records) >= _STATUS_MAX_OUTBOX_LINES
+    return min(len(records), _STATUS_MAX_OUTBOX_LINES), truncated
 
 
 def _get_outbox_lag() -> OutboxLagStatus:
@@ -458,7 +477,7 @@ def _get_outbox_lag() -> OutboxLagStatus:
             worker_processed_total=processed_total,
             pending_estimate=pending,
         )
-    outbox_path = Path(INDEX_OUTBOX_PATH)
+    outbox_path = _status_outbox_path()
     if heartbeat:
         heartbeat_path = heartbeat.get("outbox_path")
         if heartbeat_path:
@@ -574,7 +593,7 @@ def _get_panel_diagnostics() -> PanelDiagnostics:
 
 
 def _events_log_status() -> EventsLogStatus:
-    outbox_path = Path(INDEX_OUTBOX_PATH)
+    outbox_path = _status_outbox_path()
     total_lines, truncated = _count_outbox_events(outbox_path)
     # Hide the capped count from the events_log surface; consumers read this
     # as the true total and a capped value would be misleading.
@@ -586,25 +605,25 @@ def _events_log_status() -> EventsLogStatus:
 
 def _read_last_json_record(path: Path) -> dict | None:
     last: dict | None = None
-    for line in _iter_tail_lines(path):
-        try:
-            payload = json.loads(line)
-        except Exception:
-            continue
-        if isinstance(payload, dict):
-            last = payload
+    for payload in _iter_tail_records(path) or []:
+        last = payload
     return last
+
+
+def _last_tick_record(path: Path) -> dict | None:
+    """Last tick record; the previous file answers between a rotation and the next append."""
+    try:
+        rotated_away = path.stat().st_size == 0
+    except FileNotFoundError:
+        rotated_away = True
+    except OSError:
+        rotated_away = False
+    return _read_last_json_record(rotated_log_path(path) if rotated_away else path)
 
 
 def _last_watcher_run_record(path: Path) -> dict | None:
     last: dict | None = None
-    for line in _iter_tail_lines(path):
-        try:
-            payload = json.loads(line)
-        except Exception:
-            continue
-        if not isinstance(payload, dict):
-            continue
+    for payload in _iter_tail_records(path) or []:
         event_name = payload.get("event") or payload.get("event_type") or payload.get("topic")
         if event_name in _WATCHER_EVENT_NAMES:
             last = payload
@@ -624,7 +643,7 @@ def _worker_queue_mode() -> str:
     return "none"
 
 
-def _count_outbox_pending_db() -> int | None:
+def _count_outbox_pending_db(vault_binding_id: str | None = None) -> int | None:
     try:
         from app.services import outbox as outbox_service
     except Exception:
@@ -635,7 +654,13 @@ def _count_outbox_pending_db() -> int | None:
         return None
     try:
         cur = conn.cursor()
-        cur.execute("select count(*) from outbox where delivered_at is null")
+        if vault_binding_id is None:
+            cur.execute("select count(*) from outbox where delivered_at is null")
+        else:
+            cur.execute(
+                "select count(*) from outbox where delivered_at is null and vault_binding_id = %s",
+                (vault_binding_id,),
+            )
         row = cur.fetchone()
         return int(outbox_service._row_value(row, 0)) if row else 0
     except Exception:
@@ -670,8 +695,10 @@ def _count_outbox_total_db() -> int | None:
             pass
 
 
-def _get_worker_queue_status() -> WorkerQueueStatus:
+def _get_worker_queue_status(vault_binding_id: str | None = None) -> WorkerQueueStatus:
     mode = _worker_queue_mode()
+    if vault_binding_id is not None:
+        return _binding_worker_queue_status(mode, vault_binding_id)
     heartbeat = _read_worker_heartbeat() or {}
     processed_total = heartbeat.get("processed_total") if isinstance(heartbeat.get("processed_total"), int) else None
     source_path = None
@@ -681,7 +708,7 @@ def _get_worker_queue_status() -> WorkerQueueStatus:
         source_path = os.getenv("DATABASE_URL") or os.getenv("DB_DSN") or "outbox"
         pending = _count_outbox_pending_db()
     elif mode == "jsonl":
-        source_path = os.getenv("INDEX_OUTBOX_PATH") or str(Path(INDEX_OUTBOX_PATH))
+        source_path = os.getenv("INDEX_OUTBOX_PATH") or str(_status_outbox_path())
         total_lines, truncated = (
             _count_outbox_events(Path(source_path)) if source_path else (None, False)
         )
@@ -700,6 +727,24 @@ def _get_worker_queue_status() -> WorkerQueueStatus:
         processed_total=processed_total,
         source_path=source_path,
     )
+
+
+def _binding_worker_queue_status(mode: str, vault_binding_id: str) -> WorkerQueueStatus:
+    """One binding's queue (MVR-05B4c4): the DB outbox carries the binding column.
+
+    The worker heartbeat's ``processed_total`` and the JSONL line count are
+    process-wide with no binding predicate, so a scoped read reports them as
+    unknown rather than another binding's backlog.
+    """
+
+    if mode == "db":
+        return WorkerQueueStatus(
+            mode=mode,
+            pending=_count_outbox_pending_db(vault_binding_id),
+            processed_total=None,
+            source_path=os.getenv("DATABASE_URL") or os.getenv("DB_DSN") or "outbox",
+        )
+    return WorkerQueueStatus(mode=mode, pending=None, processed_total=None, source_path=None)
 
 
 def classify_view_freshness(
@@ -776,7 +821,7 @@ def _get_watcher_automation_status(
 
     if write_guard is None:
         write_guard = _get_write_guard_status()
-    tick_record = _read_last_json_record(watcher_settings.paths.watcher_tick_log)
+    tick_record = _last_tick_record(watcher_settings.paths.watcher_tick_log)
     # Read watcher.run records from the dedicated telemetry log (watcher_run_log),
     # NOT panel_event_log / index-outbox. Per-tick writes were routed there from #2253.
     watcher_run_record = _last_watcher_run_record(watcher_settings.paths.watcher_run_log)
@@ -845,12 +890,8 @@ def _normalize_context_dimensions(value: object) -> ContextDimensionsStatus | No
 
 
 def _status_context_dimensions(outbox_path: Path) -> ContextDimensionsStatus | None:
-    lines = _iter_tail_lines(outbox_path)
-    for line in reversed(lines):
-        try:
-            record = json.loads(line)
-        except Exception:
-            continue
+    records = _iter_tail_records(outbox_path) or []
+    for record in reversed(records):
         top_level = _normalize_context_dimensions(record.get("context_dimensions"))
         if top_level is not None:
             return top_level
@@ -877,13 +918,7 @@ def _read_watcher_heartbeat_watchers() -> dict[str, dict]:
 
 def _last_panel_run_record(path: Path) -> dict | None:
     last: dict | None = None
-    for line in _iter_tail_lines(path):
-        try:
-            payload = json.loads(line)
-        except Exception:
-            continue
-        if not isinstance(payload, dict):
-            continue
+    for payload in _iter_tail_records(path) or []:
         topic = payload.get("event") or payload.get("event_type") or payload.get("topic")
         if topic == PANEL_INTENT_EXECUTED:
             last = payload
@@ -892,13 +927,7 @@ def _last_panel_run_record(path: Path) -> dict | None:
 
 def _last_panel_log_record(path: Path) -> dict | None:
     last: dict | None = None
-    for line in _iter_tail_lines(path):
-        try:
-            payload = json.loads(line)
-        except Exception:
-            continue
-        if not isinstance(payload, dict):
-            continue
+    for payload in _iter_tail_records(path) or []:
         topic = payload.get("event") or payload.get("event_type") or payload.get("topic")
         if topic == PANEL_LOG_CREATED:
             last = payload
@@ -938,7 +967,7 @@ def _get_watcher_lifecycle_status() -> WatcherLifecycleStatus | None:
         except Exception:
             pass
 
-    outbox_path = Path(INDEX_OUTBOX_PATH) if INDEX_OUTBOX_PATH else None
+    outbox_path = _status_outbox_path()
     panel_event_log = watcher_settings.paths.panel_event_log
 
     executed_record = _newer_panel_record(
@@ -1267,6 +1296,23 @@ def _get_heimdal_ingress_status():
     )
 
 
+def _get_youtube_sync_status() -> YouTubeSyncStatus:
+    """Project YSS-09 signals without making status depend on sync runtime.
+
+    The shared read is non-mutating and never raises; the guard below only
+    keeps a malformed payload from taking down the existing status route.
+    """
+    from app.knowledge_acquisition.sync_observability import (
+        unavailable_youtube_sync_status,
+        read_youtube_sync_status,
+    )
+
+    try:
+        return YouTubeSyncStatus(**read_youtube_sync_status())
+    except Exception:
+        return YouTubeSyncStatus(**unavailable_youtube_sync_status())
+
+
 def get_system_status() -> SystemStatus:
     sot_meta = get_sot_metadata()
     ingestion = get_ingestion_status()
@@ -1275,7 +1321,7 @@ def get_system_status() -> SystemStatus:
     if queue_mode == "db":
         counters = _count_events_db()
     if counters is None:
-        counters = _count_events(Path(INDEX_OUTBOX_PATH)) if INDEX_OUTBOX_PATH else EventCounters()
+        counters = _count_events(_status_outbox_path())
     counters = _fill_ingest_run_counts(counters, ingestion)
     intent_status = _get_intent_status(counters)
     stores = get_store_status()
@@ -1302,7 +1348,7 @@ def get_system_status() -> SystemStatus:
         ask=get_ask_status(),
         intents=intent_status,
         events=counters,
-        delivery_sla=_delivery_sla_status(Path(INDEX_OUTBOX_PATH)),
+        delivery_sla=_delivery_sla_status(_status_outbox_path()),
         index=_get_index_status(),
         panel_diagnostics=_get_panel_diagnostics(),
         write_guard=write_guard,
@@ -1313,9 +1359,10 @@ def get_system_status() -> SystemStatus:
         watcher_automation=_get_watcher_automation_status(write_guard=write_guard),
         watcher_lifecycle=_get_watcher_lifecycle_status(),
         instance_provenance=_get_instance_provenance_status(),
-        context_dimensions=_status_context_dimensions(Path(INDEX_OUTBOX_PATH)),
+        context_dimensions=_status_context_dimensions(_status_outbox_path()),
         v6_0_seams=_get_v6_seams(),
         heimdal_ingress=heimdal_ingress,
+        youtube_sync=_get_youtube_sync_status(),
         integrated_runtime_v1=_integrated_runtime_v1_matrix(
             write_guard=write_guard,
             worker_queue=worker_queue,
@@ -1325,19 +1372,30 @@ def get_system_status() -> SystemStatus:
     )
 
 
-def get_orientation_signals() -> OrientationSignals:
-    ingestion = get_ingestion_status()
+def get_orientation_signals(vault_binding_id: str | None = None) -> OrientationSignals:
+    """Orientation runtime signals; one binding's work only when ``vault_binding_id``.
+
+    A carrier-free caller (``None``) keeps the process-wide result. A scoped read
+    (MVR-05B4c4) counts only ingest runs, outbox events and pending queue rows
+    stamped with that binding, and never writes.
+    """
+
+    ingestion = (
+        get_ingestion_status()
+        if vault_binding_id is None
+        else get_ingest_status_for_binding(vault_binding_id)
+    )
     queue_mode = _worker_queue_mode()
     counters: EventCounters | None = None
     if queue_mode == "db":
-        counters = _count_events_db()
+        counters = _count_events_db(vault_binding_id)
     if counters is None:
-        counters = _count_events(Path(INDEX_OUTBOX_PATH)) if INDEX_OUTBOX_PATH else EventCounters()
+        counters = _count_events(_status_outbox_path(), vault_binding_id)
     counters = _fill_ingest_run_counts(counters, ingestion)
     return OrientationSignals(
         events=counters,
         ingestion=ingestion,
-        worker_queue=_get_worker_queue_status(),
+        worker_queue=_get_worker_queue_status(vault_binding_id),
     )
 
 

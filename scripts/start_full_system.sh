@@ -15,6 +15,7 @@ if ! command -v docker >/dev/null 2>&1; then
 fi
 
 source "scripts/lib/load_env_defaults.sh"
+source "scripts/lib/instance_state_deployment.sh"
 
 # Load channel-specific local env override BEFORE base defaults so that
 # per-channel vault paths (which may contain spaces) take precedence.
@@ -38,14 +39,19 @@ unset _pkm_initial_channel _pkm_initial_channel_lower
 
 load_env_defaults_file ".env"
 load_env_defaults_file "config/runtime.defaults.env"
-# This launcher already passes an unset channel to the deployment wrapper as
-# `dev` below. Resolve the MVR-03 topology declaration from that same implicit
-# channel so an explicit cutover cannot arrive with an undeclared listener.
-_pkm_deploy_pin_channel="${PKM_ENVIRONMENT:-${ENVIRONMENT:-${CHANNEL:-${PKM_CHANNEL:-dev}}}}"
-_pkm_deploy_pin_channel="$(printf '%s' "${_pkm_deploy_pin_channel}" | tr '[:upper:]' '[:lower:]' | xargs 2>/dev/null || printf '%s' "${_pkm_deploy_pin_channel}")"
-case "${_pkm_deploy_pin_channel:-}" in
+# Resolve the launcher channel once, using the same precedence and normalization
+# for MVR-03 loading, legacy-settings preflight, and instance-state preparation.
+# This keeps an explicit test-channel selector from being re-defaulted to dev.
+_pkm_resolved_channel="${PKM_ENVIRONMENT:-${ENVIRONMENT:-${CHANNEL:-${PKM_CHANNEL:-dev}}}}"
+_pkm_resolved_channel="$(printf '%s' "${_pkm_resolved_channel}" | tr '[:upper:]' '[:lower:]' | xargs 2>/dev/null || printf '%s' "${_pkm_resolved_channel}")"
+case "${_pkm_resolved_channel:-}" in
   dev|test|prod)
-    _pkm_deploy_pin_file="config/deploy/${_pkm_deploy_pin_channel}.env"
+    _pkm_deploy_pin_file="config/deploy/${_pkm_resolved_channel}.env"
+    # Read the channel file directly while the shell still contains only
+    # caller/base defaults. This preserves duplicate detection and Compose's
+    # effective-value semantics before loading the file into the environment.
+    preflight_instance_state_deployment_legacy_settings \
+      "${_pkm_resolved_channel}" "${_pkm_deploy_pin_file}" || exit $?
     load_env_defaults_file "${_pkm_deploy_pin_file}"
     # The channel file, not ambient shell state, owns whether this topology is
     # proven loopback-local. Pin it exactly as deploy_channel.sh does so both
@@ -63,8 +69,11 @@ case "${_pkm_deploy_pin_channel:-}" in
         ;;
     esac
     ;;
+  *)
+    preflight_instance_state_deployment_legacy_settings "${_pkm_resolved_channel}" || exit $?
+    ;;
 esac
-unset _pkm_deploy_pin_channel _pkm_deploy_pin_file _pkm_mvr03_loopback_listener
+unset _pkm_deploy_pin_file _pkm_mvr03_loopback_listener
 
 if [ "$_pkm_caller_vault_root_set" -eq 0 ] && [ "$_pkm_channel_vault_root_set" -eq 0 ]; then
   # A bare start with no caller- or channel-selected vault must stay in the
@@ -84,7 +93,6 @@ source "scripts/lib/runtime_endpoint_probe.sh"
 source "scripts/lib/worker_heartbeat_probe.sh"
 source "scripts/lib/pinned_image_guard.sh"
 source "scripts/lib/start_full_system_env.sh"
-source "scripts/lib/instance_state_deployment.sh"
 source "scripts/lib/heimdal_cold_volume_preflight.sh"
 apply_start_full_system_defaults
 heimdal_cold_volume_preflight_effective "$ROOT"
@@ -121,6 +129,7 @@ startup_status_path="$ROOT/tmp/startup_status.json"
 mkdir -p "$ROOT/tmp"
 
 readiness_state="unknown"
+readyz_http_status="unknown"
 api_health_ok="false"
 api_health_required_ok="false"
 api_health_failed="none"
@@ -390,7 +399,7 @@ check_startup_disk_space() {
     write_startup_status 0 "$reason" >/dev/null 2>&1 || true
     echo "ERROR: $reason" >&2
     echo "Safe cleanup candidates before retrying startup:" >&2
-    echo "  find tmp -maxdepth 1 -type f \\( -name 'flightrecorder-*.log' -o -name 'watcher_tick-*.jsonl' \\) -delete" >&2
+    echo "  find tmp -maxdepth 1 -type f \\( -name 'flightrecorder-*.log' -o -name 'watcher_tick-*.jsonl*' \\) -delete" >&2
     echo "Do not delete live undated runtime files such as tmp/runtime.env, tmp/index-outbox.jsonl, or tmp/watcher_tick.jsonl as a routine startup cleanup." >&2
     exit 3
   fi
@@ -867,16 +876,28 @@ done
 
 check_startup_disk_space
 
+source "scripts/lib/colima_runtime_readiness.sh"
+check_docker_daemon() {
+  colima_runtime_bind_and_ready "$ROOT" || exit $?
+  if ! _colima_runtime_bounded 15 docker info >/dev/null 2>&1; then
+    echo "ERROR: Docker daemon is not reachable on the selected binding." >&2
+    exit 1
+  fi
+}
+
+# Bind and verify the engine before helpers or Compose can contact it.
+check_docker_daemon
+
 builderops_bootstrap_environment="${PKM_ENVIRONMENT:-${ENVIRONMENT:-${CHANNEL:-${PKM_CHANNEL:-}}}}"
 builderops_bootstrap_environment="$(printf '%s' "${builderops_bootstrap_environment:-}" | tr '[:upper:]' '[:lower:]')"
 if [ "${BUILDEROPS_BOOTSTRAP:-1}" = "1" ]; then
   case "${builderops_bootstrap_environment:-}" in
     dev|prod)
       set_phase "builderops_bootstrap"
-      # BUILDEROPS_BOOTSTRAP_REPO, when set, is a space-separated owner/repo
-      # list (e.g. "RasmusTho/agentic-pkm-mvp RasmusTho/bifrost"). Left unset,
-      # builderops_startup.py falls back to its own multi-repo DEFAULT_REPOS
-      # — do not hardcode a single repo here, or that fallback never runs.
+      # BUILDEROPS_BOOTSTRAP_REPO, when set, is a space-separated list of
+      # additional owner/repo identities. The shared dispatcher configuration
+      # always includes its required defaults; do not turn this into a repo
+      # override or hardcode a single repository here.
       builderops_bootstrap_repo_args=()
       if [ -n "${BUILDEROPS_BOOTSTRAP_REPO:-}" ]; then
         for builderops_bootstrap_repo in ${BUILDEROPS_BOOTSTRAP_REPO}; do
@@ -923,22 +944,6 @@ fi
 
 startup_log_dir="$ROOT/tmp/startup-logs"
 startup_log_path="$startup_log_dir/startup-$(date -u +"%Y%m%dT%H%M%SZ").log"
-
-check_docker_daemon() {
-  if docker info >/dev/null 2>&1; then
-    return
-  fi
-  if [ "${AUTO_START_COLIMA:-0}" = "1" ] && command -v colima >/dev/null 2>&1; then
-    echo "Docker daemon unreachable; starting colima..." >&2
-    colima start >/dev/null 2>&1
-    if docker info >/dev/null 2>&1; then
-      return
-    fi
-  fi
-  echo "ERROR: Docker daemon is not reachable; ensure it is running and accessible (set AUTO_START_COLIMA=1 to allow starting Colima)." >&2
-  exit 1
-}
-
 
 # Vault binding. Three distinct states (issue #2005 flips the #1991 fail-exit
 # to idle-until-opened, the symmetric reverse of an invariant):
@@ -1049,6 +1054,12 @@ if [ -z "$runtime_env_path" ]; then
 fi
 RUNTIME_ENV_PATH="$runtime_env_path"
 NO_VAULT_MODE="$NO_VAULT_MODE" bash scripts/export_runtime_env.sh
+# The production Compose overlay owns the migration gate and target identity.
+# Keep generated runtime.env channel-neutral: it is a shared service env-file
+# surface and must not carry production authority or a deploy-only token into
+# another channel. The deferred promotion-plan acknowledgement workflow stays
+# deferred; an explicit startup acknowledgement is consumed by the prod
+# overlay and revalidated by run_migrations.sh.
 scope_glob_raw="${WATCHER_SCOPE_GLOB:-}"
 scope_glob_raw="${scope_glob_raw#"${scope_glob_raw%%[![:space:]]*}"}"
 scope_glob_raw="${scope_glob_raw%"${scope_glob_raw##*[![:space:]]}"}"
@@ -1211,9 +1222,52 @@ if collisions:
 PY
 }
 
+start_database_before_instance_state_deployment() {
+  # The MVR-05 deployment fence intentionally inspects PostgreSQL sessions
+  # before it stops/recreates runtime clients. On a fresh channel there is no
+  # db container yet, so create only the database server first and wait for its
+  # own readiness. This does not bypass the fence; it supplies the server
+  # precondition that the fence itself requires.
+  echo "--- DATABASE PRECONDITION FOR INSTANCE-STATE DEPLOYMENT ---"
+  check_compose_port_conflicts db
+  if ! run_docker_compose up -d db; then
+    EXIT_REASON="instance_state_database_start_failed"
+    EXIT_CODE=1
+    export EXIT_REASON EXIT_CODE
+    write_startup_status 0 "$EXIT_REASON"
+    return 1
+  fi
+
+  local attempt=1
+  local max_attempts=60
+  while [ "$attempt" -le "$max_attempts" ]; do
+    if run_docker_compose exec -T db sh -ec \
+      'pg_isready -U "$POSTGRES_USER" -d "$POSTGRES_DB" -h "$POSTGRES_HEALTHCHECK_HOST"' \
+      >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 1
+    attempt=$((attempt + 1))
+  done
+
+  EXIT_REASON="instance_state_database_not_ready"
+  EXIT_CODE=1
+  export EXIT_REASON EXIT_CODE
+  write_startup_status 0 "$EXIT_REASON"
+  echo "ERROR: database did not become ready before the instance-state deployment fence" >&2
+  run_docker_compose ps db || true
+  return 1
+}
+
 run_preflight
 ensure_prod_instance_state_volume
-if prepare_instance_state_deployment run_docker_compose "${PKM_ENVIRONMENT:-dev}"; then
+if start_database_before_instance_state_deployment; then
+  :
+else
+  database_precondition_rc=$?
+  exit "${database_precondition_rc}"
+fi
+if prepare_instance_state_deployment run_docker_compose "${_pkm_resolved_channel}"; then
   :
 else
   instance_state_rc=$?
@@ -1933,6 +1987,87 @@ set_phase "db_probe"
 run_db_probe
 mark_phase_ok "db_probe"
 wait_for_healthz
+if [ "$NO_VAULT_MODE" -eq 1 ]; then
+  set_phase "settings_rebind_no_lifecycle"
+  # Inspect the durable phase before stopping the existing watcher. A
+  # committed rebind still needs that watcher to finish convergence; stopping
+  # it first would make the no-lifecycle reconciliation impossible and leave
+  # the runtime without its only recovery actor.
+  settings_rebind_phase_json=$(run_docker_compose exec -T api \
+    python -m app.instance.runtime settings-rebind-no-lifecycle \
+    --check-only \
+    --registry-path /app/instance-state/agentic-pkm/vault-registry.md
+  ) || {
+    EXIT_REASON="settings_rebind_phase_check_failed"
+    EXIT_CODE=1
+    export EXIT_REASON EXIT_CODE
+    write_startup_status 0 "$EXIT_REASON"
+    echo "ERROR: no-vault startup could not inspect durable settings rebind phase" >&2
+    exit 1
+  }
+  settings_rebind_phase_state=$(SETTINGS_REBIND_PHASE_JSON="$settings_rebind_phase_json" python - <<'PY'
+import json
+import os
+
+try:
+    payload = json.loads(os.environ["SETTINGS_REBIND_PHASE_JSON"])
+except (KeyError, json.JSONDecodeError):
+    raise SystemExit(1)
+phase = payload.get("phase")
+if not isinstance(phase, str):
+    raise SystemExit(1)
+print(f"{phase}\t{int(payload.get('reload_complete') is True)}")
+PY
+  ) || {
+    EXIT_REASON="settings_rebind_phase_invalid"
+    EXIT_CODE=1
+    export EXIT_REASON EXIT_CODE
+    write_startup_status 0 "$EXIT_REASON"
+    echo "ERROR: no-vault startup received an invalid settings rebind phase" >&2
+    exit 1
+  }
+  IFS=$'\t' read -r settings_rebind_phase settings_rebind_reload_complete <<<"$settings_rebind_phase_state"
+  if [ "$settings_rebind_phase" = "committed" ] && [ "$settings_rebind_reload_complete" != "1" ]; then
+    EXIT_REASON="settings_rebind_committed_watcher_required"
+    EXIT_CODE=1
+    export EXIT_REASON EXIT_CODE
+    write_startup_status 0 "$EXIT_REASON"
+    echo "ERROR: no-vault startup cannot stop the watcher while a committed settings rebind is pending" >&2
+    exit 1
+  fi
+  # The no-vault acknowledgement is truthful only after an existing watcher
+  # has stopped. Restart the idle watcher after the durable acknowledgement.
+  if ! run_docker_compose stop watcher >/dev/null; then
+    EXIT_REASON="settings_rebind_watcher_stop_failed"
+    EXIT_CODE=1
+    export EXIT_REASON EXIT_CODE
+    write_startup_status 0 "$EXIT_REASON"
+    echo "ERROR: no-vault startup could not stop the existing watcher" >&2
+    exit 1
+  fi
+  if ! settings_rebind_no_lifecycle_json=$(
+    run_docker_compose exec -T api \
+      python -m app.instance.runtime settings-rebind-no-lifecycle \
+      --registry-path /app/instance-state/agentic-pkm/vault-registry.md
+  ); then
+    if ! run_docker_compose start watcher >/dev/null; then
+      EXIT_REASON="settings_rebind_watcher_restart_failed"
+      EXIT_CODE=1
+      export EXIT_REASON EXIT_CODE
+      write_startup_status 0 "$EXIT_REASON"
+      echo "ERROR: no-vault startup could not restart the watcher after settings rebind reconciliation failed" >&2
+      exit 1
+    fi
+    EXIT_REASON="settings_rebind_no_lifecycle_failed"
+    EXIT_CODE=1
+    export EXIT_REASON EXIT_CODE
+    write_startup_status 0 "$EXIT_REASON"
+    echo "ERROR: no-vault startup could not reconcile durable settings rebind lifecycle" >&2
+    exit 1
+  fi
+  echo "Settings rebind no-vault reconciliation: $settings_rebind_no_lifecycle_json"
+  mark_phase_ok "settings_rebind_no_lifecycle"
+fi
 if [ "$NO_VAULT_MODE" -ne 1 ]; then
   set_phase "vault_rw_probe"
   probe_vault_mount_rw
@@ -2158,8 +2293,12 @@ if [ "$START_WATCHERS" -eq 1 ]; then
     exit 1
   fi
 fi
-ready_payload=$(curl -sS "$API_BASE_URL/readyz" || true)
-readiness_state=$(READY_JSON="$ready_payload" python - <<'PY'
+probe_product_readiness() {
+  local readyz_response
+  readyz_response=$(curl -sS -w $'\n%{http_code}' "$API_BASE_URL/readyz" || true)
+  readyz_http_status="${readyz_response##*$'\n'}"
+  ready_payload="${readyz_response%$'\n'*}"
+  readiness_state=$(READY_JSON="$ready_payload" python - <<'PY'
 import json, os, sys
 try:
     raw = os.environ.get("READY_JSON", "")
@@ -2175,7 +2314,40 @@ except Exception as exc:
     print(f"INFO: optional preflight failed: {exc}")
     sys.exit(0)
 PY
-)
+  )
+}
+
+probe_product_status() {
+  local status_response product_readiness_probe
+  status_response=$(curl -sS -w $'\n%{http_code}' "$API_BASE_URL/status" || true)
+  product_status_http_status="${status_response##*$'\n'}"
+  product_status_payload="${status_response%$'\n'*}"
+  product_readiness_probe=$(PRODUCT_STATUS_JSON="$product_status_payload" python - <<'PY'
+import json
+import os
+
+try:
+    data = json.loads(os.environ.get("PRODUCT_STATUS_JSON", ""))
+    product_readiness = data.get("product_readiness") if isinstance(data, dict) else None
+    if not isinstance(product_readiness, dict):
+        raise ValueError("missing Product readiness")
+    ready = "1" if product_readiness.get("ready") is True else "0"
+    state = str(product_readiness.get("state") or "unknown")
+except Exception:
+    ready = "0"
+    state = "invalid-status-payload"
+print(f"{ready}|{state}")
+PY
+  )
+  IFS='|' read -r product_readiness_ready product_readiness_state \
+    <<<"$product_readiness_probe"
+}
+
+probe_product_readiness
+product_rebuild_required=0
+case "$readiness_state" in
+  *"product replay refused:"*) product_rebuild_required=1 ;;
+esac
 
 api_health_payload=$(curl -sS "$API_BASE_URL/api/health" || true)
 update_health_state() {
@@ -2324,37 +2496,20 @@ object_count="$objects_before"
 vector_count="$vectors_before"
 ingest_summary_json="{}"
 ingest_status=0
-if [ "$NO_VAULT_MODE" -ne 1 ] && [ "$objects_before" -le 0 ]; then
+if [ "$NO_VAULT_MODE" -ne 1 ] && {
+  [ "$objects_before" -le 0 ] || [ "$product_rebuild_required" -eq 1 ]
+}; then
   ingest_run="yes"
   if [ "$BOOTSTRAP_STATE" = "empty" ]; then
     set +e
-    ingest_summary_json=$(run_docker_compose exec -T api python -m app.cli vault-alpha-ingest --vault-root /app/vault --max-notes "$max_notes" --force --json)
+    ingest_summary_json=$(run_docker_compose exec -T api python -m app.cli vault-alpha-ingest --vault-root /app/vault --max-notes "$max_notes" --force --source-backed-rebuild --json)
     ingest_status=$?
     set -e
-    if [ "$ingest_status" -ne 0 ]; then
-      echo "INFO: bootstrap ingest failed but will be retried after first ingest (empty system)"
-      ingest_run="no"
-      ingest_summary_json="{}"
-    fi
   else
     set +e
-    ingest_summary_json=$(run_docker_compose exec -T api python -m app.cli vault-alpha-ingest --vault-root /app/vault --max-notes "$max_notes" --force --json)
+    ingest_summary_json=$(run_docker_compose exec -T api python -m app.cli vault-alpha-ingest --vault-root /app/vault --max-notes "$max_notes" --force --source-backed-rebuild --json)
     ingest_status=$?
     set -e
-    if [ "$ingest_status" -ne 0 ]; then
-      if [ "$VERIFY_ACTIVE" -eq 1 ]; then
-        EXIT_REASON="bootstrap_ingest_failed"
-        EXIT_CODE=1
-        export EXIT_REASON EXIT_CODE
-        write_startup_status 0 "$EXIT_REASON"
-        echo "ERROR: bootstrap ingest failed" >&2
-        exit 1
-      else
-        echo "INFO: bootstrap ingest failed (ignored for fast start)" >&2
-        ingest_run="no"
-        ingest_summary_json="{}"
-      fi
-    fi
   fi
   store_stats_json=$(run_docker_compose exec -T api python -m app.cli store stats --json || true)
   objects_after=$(extract_stat objects)
@@ -2364,6 +2519,69 @@ if [ "$NO_VAULT_MODE" -ne 1 ] && [ "$objects_before" -le 0 ]; then
 fi
 
 ensure_json_or_fail "vault-alpha-ingest" "$ingest_summary_json" "vault-alpha-ingest --json" "$ingest_status"
+
+fail_product_rebuild() {
+  local reason="$1"
+  local message="$2"
+  EXIT_REASON="$reason"
+  EXIT_CODE=1
+  export EXIT_REASON EXIT_CODE
+  write_startup_status 0 "$EXIT_REASON"
+  echo "ERROR: $message" >&2
+  debug_dump
+  exit 1
+}
+
+if [ "$ingest_run" = "yes" ]; then
+  if [ "$ingest_status" -ne 0 ]; then
+    fail_product_rebuild "bootstrap_ingest_failed" "source-backed vault-alpha reconstruction failed"
+  fi
+  ingest_rebuild_meta=$(INGEST_JSON="$ingest_summary_json" python - <<'PY'
+import json, os
+from app.ops.native_source_bootstrap import source_rebuild_counts
+
+try:
+    payload = json.loads(os.environ.get("INGEST_JSON", ""))
+    values = [*source_rebuild_counts(payload), 0]
+except Exception:
+    values = [0, 0, 0, 0, 0, 0, 1]
+print("|".join(str(value) for value in values))
+PY
+  )
+  IFS='|' read -r ingest_scanned_count ingest_rebuilt_count ingest_error_count \
+    ingest_malformed_count ingest_locked_count ingest_invalid_count ingest_meta_invalid \
+    <<<"$ingest_rebuild_meta"
+  ingest_scanned_count=${ingest_scanned_count:-0}
+  ingest_rebuilt_count=${ingest_rebuilt_count:-0}
+  ingest_error_count=${ingest_error_count:-0}
+  ingest_malformed_count=${ingest_malformed_count:-0}
+  ingest_locked_count=${ingest_locked_count:-0}
+  ingest_invalid_count=${ingest_invalid_count:-0}
+  ingest_meta_invalid=${ingest_meta_invalid:-1}
+  if [ "$ingest_meta_invalid" -ne 0 ] \
+    || [ "$ingest_error_count" -ne 0 ] \
+    || [ "$ingest_malformed_count" -ne 0 ] \
+    || [ "$ingest_locked_count" -ne 0 ] \
+    || [ "$ingest_invalid_count" -ne 0 ] \
+    || [ "$ingest_rebuilt_count" -ne "$ingest_scanned_count" ]; then
+    fail_product_rebuild \
+      "bootstrap_product_rebuild_incomplete" \
+      "source-backed vault-alpha reconstruction was incomplete or reported errors"
+  fi
+
+  # The ingest command can report success while the Product projection is
+  # still unready. Inspect that component directly: aggregate /readyz can stay
+  # 503 while an independent health state completes its recovery hysteresis.
+  if [ "$ingest_scanned_count" -gt 0 ] || [ "$product_rebuild_required" -eq 1 ]; then
+    probe_product_status
+    if [ "$product_status_http_status" != "200" ] \
+      || [ "$product_readiness_ready" != "1" ]; then
+      fail_product_rebuild \
+        "bootstrap_product_readiness_failed" \
+        "source-backed reconstruction completed but Product readiness is $product_status_http_status ($product_readiness_state)"
+    fi
+  fi
+fi
 
 if [ "$auto_bootstrap" -eq 1 ]; then
   if [ "$BOOTSTRAP_STATE" = "empty" ]; then

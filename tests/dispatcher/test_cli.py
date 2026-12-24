@@ -7,6 +7,7 @@ No GitHub API access required.
 from __future__ import annotations
 
 import json
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -14,6 +15,7 @@ import pytest
 from app.dispatcher.cli import REQUIRED_COMMANDS, _COMMAND_MAP, main
 from app.dispatcher.config import load_paths
 from app.dispatcher.events import JsonlEventWriter
+from app.dispatcher.models import EventRecord
 from app.dispatcher.singleton import fcntl, singleton_paths
 from app.dispatcher.store import SqliteStore
 
@@ -42,6 +44,8 @@ def tmp_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
     }
     for key, value in env.items():
         monkeypatch.setenv(key, value)
+    monkeypatch.delenv("DISPATCHER_EXTRA_GITHUB_REPOS", raising=False)
+    monkeypatch.delenv("BUILDEROPS_BOOTSTRAP_REPO", raising=False)
     return env
 
 
@@ -108,6 +112,35 @@ def test_next_compact_output_with_task(tmp_env, store):
     assert "sync_state" not in task
 
 
+def test_next_reclaims_expired_lease_and_reports_count(tmp_env, store):
+    from app.dispatcher.leases import claim
+    from tests.dispatcher.helpers import seed_tasks
+
+    ready = next(task for task in seed_tasks(store) if task.status == "ready")
+    _claimed_task, lease = claim(store, ready.task_id, "departed-agent")
+    old_lease = store.get_lease(lease.lease_id)
+    assert old_lease is not None
+    past_time = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
+    old_lease.acquired_at = past_time
+    old_lease.expires_at = past_time
+    old_lease.heartbeat_at = past_time
+    store.upsert_lease(old_lease)
+
+    code, data = _run(["next", "--agent", "replacement-agent", "--json"])
+
+    assert code == 0
+    assert data["ok"] is True
+    assert data["leases_reclaimed"] == 1
+    assert data["task"]["task_id"] == ready.task_id
+    assert data["task"]["status"] == "ready"
+    assert data["task"]["lease_id"] is None
+
+    code, repeated = _run(["next", "--agent", "replacement-agent", "--json"])
+    assert code == 0
+    assert repeated["leases_reclaimed"] == 0
+    assert len(store.list_events(ready.task_id)) == 2
+
+
 # ---------------------------------------------------------------------------
 # AC: claim --json returns task/lease state or explicit claim-conflict error
 # Verify: test_claim_json_output
@@ -127,6 +160,173 @@ def test_claim_json_output(tmp_env, store):
     assert "lease" in data
     assert data["task"]["status"] == "claimed"
     assert data["lease"]["holder"] == "codex"
+
+
+def test_cleanup_guard_blocks_claim_until_exact_release(tmp_env, store):
+    from tests.dispatcher.helpers import seed_tasks
+
+    tasks = seed_tasks(store)
+    ready = next(t for t in tasks if t.status == "ready")
+    code, data = _run(
+        [
+            "cleanup-guard",
+            "acquire",
+            "--task-id",
+            ready.task_id,
+            "--owner",
+            "closure-test",
+            "--json",
+        ]
+    )
+    assert code == 0
+    assert data["ok"] is True
+    token = data["guard"]["token"]
+
+    code, data = _run(["claim", ready.task_id, "--agent", "other", "--json"])
+    assert code == 1
+    assert data["ok"] is False
+    assert "cleanup guard" in data["error"]
+
+    code, data = _run(
+        [
+            "cleanup-guard",
+            "release",
+            "--task-id",
+            ready.task_id,
+            "--owner",
+            "closure-test",
+            "--token",
+            token,
+            "--json",
+        ]
+    )
+    assert code == 0
+    assert data["released"] is True
+    code, data = _run(["claim", ready.task_id, "--agent", "other", "--json"])
+    assert code == 0
+    assert data["task"]["status"] == "claimed"
+
+
+def test_cleanup_guard_same_owner_is_invocation_exclusive(tmp_env, store, monkeypatch):
+    from app.dispatcher import leases
+    from tests.dispatcher.helpers import seed_tasks
+
+    tasks = seed_tasks(store)
+    ready = next(t for t in tasks if t.status == "ready")
+    timestamps = iter([
+        "2026-09-02T00:00:00+00:00",
+        "2026-09-02T00:00:01+00:00",
+        "2026-09-02T00:00:02+00:00",
+        "2026-09-02T00:00:03+00:00",
+        "2026-09-02T00:00:04+00:00",
+    ])
+    monkeypatch.setattr(leases, "_utc_now", lambda: next(timestamps))
+    first = leases.acquire_cleanup_guard(store, ready.task_id, "closure-test", ttl_seconds=60)
+    with pytest.raises(ValueError, match="already held by this invocation"):
+        leases.acquire_cleanup_guard(store, ready.task_id, "closure-test", ttl_seconds=60)
+    leases.release_cleanup_guard(store, ready.task_id, "closure-test", first["token"])
+    retry = leases.acquire_cleanup_guard(store, ready.task_id, "closure-test", ttl_seconds=60)
+    assert retry["token"] != first["token"]
+    leases.release_cleanup_guard(store, ready.task_id, "closure-test", retry["token"])
+
+
+def test_cleanup_guard_refreshes_exact_invocation(tmp_env, store, monkeypatch):
+    from app.dispatcher import leases
+    from tests.dispatcher.helpers import seed_tasks
+
+    ready = next(t for t in seed_tasks(store) if t.status == "ready")
+    timestamps = iter([
+        "2026-09-02T00:00:00+00:00",
+        "2026-09-02T00:00:30+00:00",
+        "2026-09-02T00:00:31+00:00",
+    ])
+    monkeypatch.setattr(leases, "_utc_now", lambda: next(timestamps))
+    first = leases.acquire_cleanup_guard(store, ready.task_id, "closure-test", ttl_seconds=60)
+    refreshed = leases.refresh_cleanup_guard(
+        store, ready.task_id, "closure-test", first["token"], ttl_seconds=60
+    )
+    assert refreshed["token"] == first["token"]
+    assert refreshed["owner"] == first["owner"]
+    assert refreshed["expires_at"] > first["expires_at"]
+    leases.release_cleanup_guard(store, ready.task_id, "closure-test", first["token"])
+
+
+def test_cleanup_guard_bootstraps_missing_db_before_claim(tmp_env):
+    from app.dispatcher import leases
+    from app.dispatcher.models import TaskRecord
+
+    task_id = "task-missing-db"
+    code, data = _run(
+        [
+            "cleanup-guard",
+            "acquire",
+            "--task-id",
+            task_id,
+            "--owner",
+            "closure-test",
+            "--json",
+        ]
+    )
+    assert code == 0
+    assert data["ok"] is True
+    token = data["guard"]["token"]
+    paths = load_paths(tmp_env)
+    assert not paths.db_path.exists()
+    store = SqliteStore(paths.db_path, JsonlEventWriter(paths.events_path))
+    store.initialize()
+    store.upsert_task(
+        TaskRecord(
+            task_id=task_id,
+            issue_number=7,
+            title="task created after guard bootstrap",
+            status="ready",
+            priority="high",
+            source_anchor_refs=[],
+            created_at="2026-09-02T00:00:00+00:00",
+            updated_at="2026-09-02T00:00:00+00:00",
+        )
+    )
+    code, data = _run(["claim", task_id, "--agent", "other", "--json"])
+    assert code == 1
+    assert "cleanup guard" in data["error"]
+    leases.release_cleanup_guard(store, task_id, "closure-test", token)
+    code, data = _run(["claim", task_id, "--agent", "other", "--json"])
+    assert code == 0
+    assert data["task"]["status"] == "claimed"
+
+
+def test_cleanup_guard_missing_db_is_scoped_per_task(tmp_env):
+    from app.dispatcher import leases
+    from app.dispatcher.models import TaskRecord
+
+    paths = load_paths(tmp_env)
+    store = SqliteStore(paths.db_path, JsonlEventWriter(paths.events_path))
+    first = leases.acquire_cleanup_guard(store, "task-a", "closure-a", ttl_seconds=60)
+    second = leases.acquire_cleanup_guard(store, "task-b", "closure-b", ttl_seconds=60)
+    assert first["token"] != second["token"]
+    assert not paths.db_path.exists()
+
+    leases.release_cleanup_guard(store, "task-b", "closure-b", second["token"])
+    store.initialize()
+    for task_id in ("task-a", "task-b"):
+        store.upsert_task(
+            TaskRecord(
+                task_id=task_id,
+                issue_number=7,
+                title=task_id,
+                status="ready",
+                priority="high",
+                source_anchor_refs=[],
+                created_at="2026-09-02T00:00:00+00:00",
+                updated_at="2026-09-02T00:00:00+00:00",
+            )
+        )
+
+    with pytest.raises(ValueError, match="cleanup guard"):
+        leases.claim(store, "task-a", "other")
+    task, _lease = leases.claim(store, "task-b", "other")
+    assert task.status == "claimed"
+    leases.release_cleanup_guard(store, "task-a", "closure-a", first["token"])
 
 
 def test_claim_conflict_returns_error(tmp_env, store):
@@ -161,13 +361,56 @@ def test_claim_verb_takeover_stale_flag(tmp_env, store):
     code, data = _run(
         [
             "claim", ready.task_id, "--agent", "replacement-agent",
-            "--takeover-stale", "--json",
+            "--takeover-stale", "--expected-lease-id", lease.lease_id, "--json",
         ],
     )
 
     assert code == 0
     assert data["ok"] is True
     assert data["lease"]["holder"] == "replacement-agent"
+    assert store.list_events(ready.task_id)[-1].payload["takeover"]["previous_lease_id"] == lease.lease_id
+
+
+def test_claim_cli_compares_complete_predecessor_observation(tmp_env, store):
+    from app.dispatcher.events import claim_event_digest, event_history_digest
+    from app.dispatcher.leases import claim
+    from tests.dispatcher.helpers import seed_tasks
+
+    ready = next(t for t in seed_tasks(store) if t.status == "ready")
+    ready.repo = "RasmusTho/agentic-pkm-mvp"
+    store.upsert_task(ready)
+    _, old = claim(store, ready.task_id, "old-agent")
+    old_event = store.list_events(ready.task_id)[-1]
+    expired = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
+    old.expires_at = expired
+    store.upsert_lease(old)
+    task = store.get_task(ready.task_id)
+    task.lease_expires_at = expired
+    store.upsert_task(task)
+    history = event_history_digest([event.to_dict() for event in store.list_events(ready.task_id)])
+    args = ["claim", ready.task_id, "--agent", "new-agent", "--session", "new-session",
+            "--takeover-stale", "--expected-lease-id", old.lease_id,
+            "--expected-lease-holder", "old-agent", "--expected-lease-expires-at", expired,
+            "--expected-claim-event-id", old_event.event_id,
+            "--expected-claim-event-digest", claim_event_digest(old_event.to_dict()),
+            "--expected-repo", ready.repo, "--expected-issue-number", str(ready.issue_number), "--json"]
+
+    code, data = _run(["claim", ready.task_id, "--agent", "new-agent", "--takeover-stale",
+                       "--expected-lease-id", old.lease_id, "--expected-lease-holder", "old-agent", "--json"])
+    assert code != 0 and "requires repo, issue, holder" in data["error"]
+    code, data = _run(args + ["--expected-history-digest", "z" * 64])
+    assert code != 0 and "requires repo, issue, holder" in data["error"]
+    assert store.get_task(ready.task_id).lease_id == old.lease_id
+
+    code, data = _run(args + ["--expected-history-digest", "0" * 64])
+    assert code != 0 and "observed predecessor changed" in data["error"]
+    assert store.get_task(ready.task_id).lease_id == old.lease_id
+    assert store.list_events(ready.task_id) == [old_event]
+
+    code, data = _run(args + ["--expected-history-digest", history])
+    assert code == 0 and data["lease"]["holder"] == "new-agent"
+    assert store.list_events(ready.task_id)[0] == old_event
+    assert store.list_events(ready.task_id)[-1].payload["session"] == "new-session"
 
 
 # ---------------------------------------------------------------------------
@@ -301,6 +544,60 @@ def test_show_returns_task(tmp_env, store):
     assert code == 0
     assert data["ok"] is True
     assert data["task"]["task_id"] == tasks[0].task_id
+    assert "repo" in data["task"]
+
+
+def test_show_with_events_reads_task_and_history(tmp_env, store):
+    from tests.dispatcher.helpers import seed_tasks
+    from app.dispatcher.leases import claim
+
+    tasks = seed_tasks(store)
+    claim(store, tasks[0].task_id, "codex")
+    code, data = _run(["show", tasks[0].task_id, "--events", "--json"])
+    assert code == 0
+    assert data["ok"] is True
+    assert data["task"]["lease_id"] is not None
+    assert data["lease"]["lease_id"] == data["task"]["lease_id"]
+    assert data["lease"]["released_at"] is None
+    assert data["events"][0]["event_type"] == "task.claimed"
+
+
+def test_events_can_be_scoped_to_one_task(tmp_env, store):
+    from tests.dispatcher.helpers import seed_tasks
+
+    tasks = seed_tasks(store)
+    store.append_event(
+        EventRecord(
+            event_id="event-a",
+            timestamp="2026-09-02T00:00:00Z",
+            task_id=tasks[0].task_id,
+            event_type="task.completed",
+            actor="agent-a",
+        )
+    )
+    store.append_event(
+        EventRecord(
+            event_id="event-b",
+            timestamp="2026-09-02T00:00:01Z",
+            task_id=tasks[1].task_id,
+            event_type="task.completed",
+            actor="agent-b",
+        )
+    )
+    for index in range(1001):
+        store.append_event(
+            EventRecord(
+                event_id=f"event-a-noise-{index}",
+                timestamp=f"2026-09-02T00:{index // 60:02d}:{index % 60:02d}Z",
+                task_id=tasks[0].task_id,
+                event_type="task.progress",
+                actor="agent-a",
+            )
+        )
+    code, data = _run(["events", "--task-id", tasks[0].task_id, "--all", "--json"])
+    assert code == 0
+    assert len(data["events"]) == 1002
+    assert data["events"][0]["event_id"] == "event-a"
 
 
 def test_show_not_found(tmp_env, store):
@@ -511,6 +808,95 @@ def test_status_command(tmp_env):
     assert data["singleton"]["state"] == "active"
 
 
+def test_status_reports_sync_age_and_repo_coverage(
+    tmp_env,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from unittest.mock import MagicMock, patch
+
+    from app.dispatcher.repositories import (
+        DEFAULT_REPOS,
+        EXTRA_REPOS_ENV,
+        LEGACY_EXTRA_REPOS_ENV,
+    )
+    from app.dispatcher.sync_github import GitHubIssueSource
+
+    extra_repo = "RasmusTho/extra-builder"
+    configured_repos = [*DEFAULT_REPOS, extra_repo]
+    monkeypatch.delenv(LEGACY_EXTRA_REPOS_ENV, raising=False)
+    monkeypatch.setenv(EXTRA_REPOS_ENV, extra_repo)
+    _run(["init", "--json"])
+
+    source = MagicMock(spec=GitHubIssueSource)
+    source.get_rate_limit.return_value = {"remaining": 5000, "reset": None}
+    source.list_issues.return_value = []
+    source.list_open_issues.return_value = []
+
+    with patch("app.dispatcher.cli.GhCliIssueSource", return_value=source):
+        pull_code, pull_data = _run(["pull", "--configured-repos", "--json"])
+
+    assert pull_code == 0, pull_data
+    assert [call.args[0] for call in source.list_issues.call_args_list] == configured_repos
+
+    code, data = _run(["status", "--json"])
+
+    assert code == 0
+    assert data["configured_repositories"] == configured_repos
+    assert data["repository_configuration"]["state"] == "valid"
+    assert data["last_sync"]["age_seconds"] is not None
+    assert data["last_sync"]["age_seconds"] <= data["last_sync"][
+        "freshness_threshold_seconds"
+    ]
+    assert data["last_sync"]["fresh"] is True
+    coverage = data["repository_coverage"]
+    assert coverage["state"] == "fresh"
+    assert coverage["configured_repositories"] == configured_repos
+    assert coverage["fresh_repositories"] == configured_repos
+    assert coverage["ready_scan_complete"] is True
+    assert coverage["complete"] is True
+    assert set(coverage["age_seconds_by_repository"]) == set(configured_repos)
+
+
+def test_status_does_not_call_single_repository_pull_complete_coverage(
+    tmp_env,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from unittest.mock import MagicMock, patch
+
+    from app.dispatcher.repositories import (
+        DEFAULT_REPOS,
+        EXTRA_REPOS_ENV,
+        LEGACY_EXTRA_REPOS_ENV,
+    )
+    from app.dispatcher.sync_github import GitHubIssueSource
+
+    monkeypatch.delenv(EXTRA_REPOS_ENV, raising=False)
+    monkeypatch.delenv(LEGACY_EXTRA_REPOS_ENV, raising=False)
+    _run(["init", "--json"])
+
+    source = MagicMock(spec=GitHubIssueSource)
+    source.get_rate_limit.return_value = {"remaining": 5000, "reset": None}
+    source.list_issues.return_value = []
+    source.list_open_issues.return_value = []
+
+    with patch("app.dispatcher.cli.GhCliIssueSource", return_value=source):
+        pull_code, pull_data = _run(["pull", "--repo", DEFAULT_REPOS[0], "--json"])
+
+    assert pull_code == 0, pull_data
+    assert pull_data["sync_result"] == "ok"
+    assert pull_data["repository_coverage"]["missing_repositories"] == [DEFAULT_REPOS[1]]
+
+    code, data = _run(["status", "--json"])
+
+    assert code == 0
+    assert data["last_sync"]["batch_fresh"] is True
+    assert data["last_sync"]["ready_scan_fresh"] is False
+    assert data["last_sync"]["fresh"] is False
+    assert data["repository_coverage"]["state"] == "incomplete"
+    assert data["repository_coverage"]["missing_repositories"] == [DEFAULT_REPOS[1]]
+    assert data["repository_coverage"]["complete"] is False
+
+
 def test_status_reports_missing_singleton_without_initializing(tmp_env):
     code, data = _run(["status", "--json"])
     assert code == 0
@@ -654,6 +1040,32 @@ def test_complete_wrong_holder(tmp_env, store):
     assert "error" in data
 
 
+def test_complete_rejects_stale_lease_id_without_mutation(tmp_env, store):
+    from tests.dispatcher.helpers import seed_tasks
+    tasks = seed_tasks(store)
+    ready = next(t for t in tasks if t.status == "ready")
+
+    _run(["claim", ready.task_id, "--agent", "codex", "--json"])
+    code, data = _run(
+        [
+            "complete",
+            ready.task_id,
+            "--agent",
+            "codex",
+            "--lease-id",
+            "stale-lease",
+            "--json",
+        ]
+    )
+    assert code == 1
+    assert data["ok"] is False
+    current = store.get_task(ready.task_id)
+    assert current is not None
+    assert current.status == "claimed"
+    assert current.lease_id != "stale-lease"
+    assert not any(event.event_type == "task.completed" for event in store.list_events(ready.task_id))
+
+
 # ---------------------------------------------------------------------------
 # AC: dispatcher next does not return a completed task
 # Verify: test_next_skips_completed
@@ -725,9 +1137,10 @@ def test_pull_command_upserts_issues(tmp_env):
             "number": 102,
             "title": "Test issue 2",
             "state": "open",
-            "labels": [{"name": "prio:med"}],
+            "labels": [{"name": "prio:med"}, {"name": "agent:ready"}],
             "createdAt": "2026-04-20T10:00:00Z",
             "updatedAt": "2026-04-21T12:00:00Z",
+            "body": VALID_READY_BODY,
         },
     ]
     mock_source.get_rate_limit.return_value = {"remaining": 5000, "reset": "2026-04-25T10:00:00Z"}
@@ -801,6 +1214,53 @@ def test_pull_command_multi_repo_aggregates_and_qualifies_ids(tmp_env):
     task_ids = {t["task_id"] for t in queue_data["tasks"]}
     assert "github-RasmusTho--agentic-pkm-mvp-issue-21" in task_ids
     assert "github-RasmusTho--bifrost-issue-21" in task_ids
+
+
+def test_pull_reports_zero_reconciled_after_later_repo_ready_scan_fails(
+    tmp_env,
+    store: SqliteStore,
+) -> None:
+    from unittest.mock import MagicMock
+
+    from app.dispatcher.pull_batch import pull_repositories
+    from app.dispatcher.repositories import DEFAULT_REPOS
+    from app.dispatcher.sync_github import GitHubIssueSource, normalize_github_issue
+
+    first_repo, failed_repo = DEFAULT_REPOS
+    issue = {
+        "number": 21,
+        "title": "Previously ready issue",
+        "state": "open",
+        "labels": [{"name": "prio:high"}, {"name": "agent:ready"}],
+        "createdAt": "2026-04-20T10:00:00Z",
+        "updatedAt": "2026-04-21T12:00:00Z",
+        "body": VALID_READY_BODY,
+    }
+    store.upsert_task(
+        normalize_github_issue(issue, first_repo, now="2026-09-21T12:00:00+00:00")
+    )
+
+    source = MagicMock(spec=GitHubIssueSource)
+    source.get_rate_limit.return_value = {"remaining": 5000, "reset": None}
+    source.list_open_issues.return_value = []
+
+    def list_issues(repository: str, **_kwargs: object) -> list[dict]:
+        if repository == first_repo:
+            return []
+        raise RuntimeError("ready issue read failed")
+
+    source.list_issues.side_effect = list_issues
+
+    result = pull_repositories(
+        store,
+        (first_repo, failed_repo),
+        configured_repositories=(first_repo, failed_repo),
+        source=source,
+    )
+
+    assert result.exit_code == 1
+    assert result.payload["repos"][first_repo]["reconciled"] == 1
+    assert result.payload["repos"][failed_repo]["reconciled"] == 0
 
 
 def test_pull_command_reports_sync_source_failure(tmp_env):

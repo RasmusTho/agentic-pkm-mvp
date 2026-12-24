@@ -13,45 +13,77 @@ V1 provides core application routes, not a broad command family:
 - select one Inbox, sync once, inspect status: `YouTubeInboxSyncV1` in
   `app/knowledge_acquisition/playlist_discovery.py`.
 
-There is no automatic scheduler, next-sync promise, UI setup wizard, multi-playlist
-configuration, Takeout/RSS import, backfill command, analytics view, or full-media route.
+The bounded [YSS-06 continuation](SCHEDULE_AND_OPERATE_CONTINUOUS_SYNC.md) adds discovery-only
+scheduling when both accepted runtime gates are enabled; it does not automatically drain requests.
+There is no end-to-end next-sync promise, UI setup wizard, multi-playlist configuration,
+Takeout/RSS import, backfill command, analytics view, or full-media route.
 
 ## Dev command
 
 Provision `YOUTUBE_OAUTH_CLIENT_ID`, `YOUTUBE_OAUTH_CLIENT_SECRET`, and
-`YOUTUBE_TOKEN_STORE_KEY` through the local host-secret boundary, then select the explicit dev
-environment. Do not place credential values in arguments, shell history, logs, or receipts. The
-supported entrypoint refuses any environment other than `dev` before it constructs an OAuth or
-YouTube API client:
+`YOUTUBE_TOKEN_STORE_KEY` through the local host-secret boundary, then select the explicit `dev`
+or `test` environment. Do not place credential values in arguments, shell history, logs, or
+receipts. The supported connect entrypoint refuses `prod` and any environment mismatch before it
+constructs an OAuth or YouTube API client:
 
 ```bash
-PKM_ENVIRONMENT=dev python -m app.cli youtube-inbox-dev connect
-PKM_ENVIRONMENT=dev python -m app.cli youtube-inbox-dev select \
+PKM_ENVIRONMENT=dev python -m app.cli youtube-auth connect --environment dev
+PKM_ENVIRONMENT=test python -m app.cli youtube-auth connect --environment test
+```
+
+After connecting, use the dev-only Inbox route for the existing manual operations. Rematerialize
+the declared binding for each invocation; the connect command's temporary file is removed when it
+exits:
+
+```bash
+PKM_ENVIRONMENT=dev python -m app.ops.host_secret_bootstrap --channel dev --consumer youtube-auth-cli -- \
+  python -m app.cli youtube-inbox-dev select \
   --account-binding-id <binding-id> --playlist-id <owned-playlist-id>
-PKM_ENVIRONMENT=dev python -m app.cli youtube-inbox-dev sync \
+PKM_ENVIRONMENT=dev python -m app.ops.host_secret_bootstrap --channel dev --consumer youtube-auth-cli -- \
+  python -m app.cli youtube-inbox-dev sync \
   --account-binding-id <binding-id>
-PKM_ENVIRONMENT=dev python -m app.cli youtube-inbox-dev status \
+PKM_ENVIRONMENT=dev python -m app.ops.host_secret_bootstrap --channel dev --consumer youtube-auth-cli -- \
+  python -m app.cli youtube-inbox-dev drain --max 5
+PKM_ENVIRONMENT=dev python -m app.ops.host_secret_bootstrap --channel dev --consumer youtube-auth-cli -- \
+  python -m app.cli youtube-inbox-dev status \
   --account-binding-id <binding-id>
 ```
 
 `connect` prints the provider's device-consent URL and user code, waits for approval, and returns
 the non-secret binding id. `select` resolves the stable id against playlists owned by that OAuth
-account and refuses a different second Inbox. `sync` performs exactly one synchronous V1 poll;
-`status` emits only the sanitized account and Inbox views. This route uses OAuth with the minimal
-`youtube.readonly` scope for both consent and YouTube Data API access. It has no public API-key
+account and refuses a different second Inbox. `sync` performs exactly one synchronous V1 poll and
+enqueues what it discovers; `drain` then runs up to `--max` already-enqueued requests through the
+acquisition pipeline in that one invocation, claiming one row at a time and refusing before the
+first claim when no vault is selected. `status` emits only the sanitized account and Inbox views.
+This route uses OAuth with the minimal `youtube.readonly` scope for both consent and YouTube Data
+API access. It has no public API-key
 authentication surface and exposes no scheduler, backfill, or multi-playlist operations.
 
 ## One-time local OAuth setup
 
 Use a user-owned Google Cloud OAuth client with the YouTube Data API v3 enabled and the minimal
-`youtube.readonly` scope. Provision client identifiers and `YOUTUBE_TOKEN_STORE_KEY` through the
-local secret boundary. Values never belong in tracked config, vault content, logs, events, or
-receipts. Start and complete device consent only through
-`PKM_ENVIRONMENT=dev python -m app.cli youtube-inbox-dev connect`, which composes the shared
-`YouTubeAccountBinder` writer boundary and retains the returned non-secret binding id. The binder
-owns channel-wide writer admission, one-account enforcement, and restart reconciliation; the CLI
-does not implement a second lock or credential state machine. Calling binder methods directly is
-an internal application route, not a supported operator invocation.
+`youtube.readonly` scope. Provision the three declared bindings through the existing host-secret
+boundary, using the selected channel and the `youtube-auth-cli` consumer:
+
+```text
+<channel>:youtube-auth-cli:youtube.oauth-client-id
+<channel>:youtube-auth-cli:youtube.oauth-client-secret
+<channel>:youtube-auth-cli:youtube.token-store-key
+```
+
+The client id, client secret, and 32-byte token-store key are never written to tracked config,
+vault content, logs, events, or receipts. `youtube-auth connect --environment <channel>`
+materializes the mode-0600 temporary binding and composes the shared `YouTubeAccountBinder`
+writer boundary; it does not implement a second lock or credential state machine. The same
+channel-scoped declarations are delivered only to the API and watcher runtime consumers when
+configured; the outbox worker receives no YouTube grant. Calling binder methods directly is an
+internal application route, not a supported operator invocation.
+
+For the two non-production channels, the owner-selected OAuth client id and client secret may be
+the same Google client in both `dev` and `test`. The token-store key must remain distinct per
+channel, and each channel must keep isolated account and token runtime state; neither channel may
+read or reuse the other channel's token state. This exception never creates a YouTube grant for
+`prod`.
 
 ## Manual Inbox route
 
@@ -64,8 +96,11 @@ OAuth status callback. The manual sequence is:
 3. `status()`
 
 `select_inbox` is idempotent for the same playlist and rejects a different second Inbox. It does
-not expose owned/public/Liked multi-source configuration. `sync_now` calls the production
-`poll_source` path exactly once. `status` returns only:
+not expose owned/public/Liked multi-source configuration. Before reading source state or claiming
+the shared lease, `sync_now` checks the accepted vault-shared `youtubeSync.enabled` master switch;
+when paused it returns `paused_global` without polling or egress. The vault-local
+`youtubeSync.runnerEnabled` switch controls only the unattended watcher. When enabled, `sync_now`
+calls the production `poll_source` path exactly once. `status` returns only:
 
 ```json
 {
@@ -82,8 +117,9 @@ reason. The manual sync receipt contains only status, discovery/enqueue/dedup co
 
 ## Candidate outcome
 
-New Inbox videos enter the existing durable acquisition queue. When available material drains
-successfully, the result is a `youtube_source_note` candidate with:
+New Inbox videos enter the existing durable acquisition queue. `sync` fills that queue; nothing
+empties it on its own, so an operator runs `drain` to acquire the queued rows. When available
+material drains successfully, the result is a `youtube_source_note` candidate with:
 
 - `authority.requires_review: true`
 - `review_state: draft`
@@ -91,6 +127,16 @@ successfully, the result is a `youtube_source_note` candidate with:
 
 The Inbox route never calls knowledge promotion. Human review remains the only path to higher
 knowledge standing.
+
+Each `drain` invocation is one bounded pass and nothing more: it holds no scheduler lease, keeps
+no schedule, and leaves no process running. YSS-06 (#3921) schedules discovery and enqueue only;
+queued requests are acquired only when an operator runs the drain command. While a claimed row is
+being acquired, the command refreshes its queue heartbeat with the attempt generation; a long live
+pipeline run therefore remains in progress. Once the heartbeat stops and the stale threshold passes,
+a scheduled tick with both accepted watcher gates open or a manual `youtube-inbox-dev sync` pass
+(with the shared master switch enabled) resets the claim to `pending`. In a manual-only setup, run
+`sync` before `drain` can claim that row again. Background acquisition remains a separate deferred
+slice.
 
 ## Troubleshooting
 

@@ -19,6 +19,17 @@ This slice promotes the existing seed without changing content-vault authority.
 
 ## What This Task Does
 
+**Option 1 — production engines belong to their activation slices (#4035).** MVR-01B
+provides the durable registry/ownership substrate, protocol schemas, and sealed entrypoints.
+Its fixture-composed transactions establish schema/mechanics evidence only. The production
+transfer coordinator and engine-driven crash proof belong to MVR-05C/#3861; removal/reactivation
+to MVR-06B/#3864; relocation to MVR-06C/#3865. Each activation owner must exercise its production
+coordinator and restart recovery after every durable phase, validating the source-owner state and
+its existing invariants. Until the matching floor is delivered, `transfer_to`, `recover_transfer`,
+`remove`, `reactivate_removed`, and `relocate` remain sealed with `capability_not_ready`.
+These future protocol requirements do not add a pre-01C engine or change #3854's exhausted repair
+ledger. The task decomposition below retains its existing dependency order.
+
 - Introduce `app/instance/vault_registry.py` with versioned mechanical-durable registry models and
   store operations for add/update/remove/list/lookup.
 - Relocate `KnownVaultRef`, `AppLocalSettings`, and their store behind the new package; keep
@@ -77,11 +88,16 @@ This slice promotes the existing seed without changing content-vault authority.
   scalar rollback target/gateway, native guard, latest export, and roll-forward lineage. Existing
   multi-registration state at first upgrade likewise keeps production cutover dormant until that
   01C floor is present.
-  Relocation is implemented behind a separate
+  While authority remains dormant, a successful remembered compatibility selection completes the
+  existing settings-rebind commit first and then writes the selected known vault through the legacy
+  scalar producer. `remember=false` keeps the passive restore path without a scalar write. After
+  authority cutover, the registry interaction-history commit remains authoritative and must not write
+  the legacy scalar.
+  Relocation is specified behind a separate
   `capability_not_ready` floor: it cannot mutate the active root until MVR-06C proves every
   foreground and background consumer holds the shared per-binding effect lease and the production
   relocation path takes its matching exclusive lease. Registration of a new, inactive binding does
-  not move an existing consumer. Explicit cross-channel transfer is implemented but
+  not move an existing consumer. Explicit cross-channel transfer is specified but
   remains capability-gated until MVR-05C proves production foreground read and write lease fencing;
   before that floor every transfer request fails `capability_not_ready`. The dormant protocol defines
   one recoverable global-fence transaction. Its activation owner must provide a production-derived
@@ -124,7 +140,7 @@ This slice promotes the existing seed without changing content-vault authority.
   lease validation uses the destination ID after activation; source receipts remain attributable to
   the source ID through the lineage mapping. Once enabled, transfer executes that transaction;
   recovery never guesses an ID or permits two active owners.
-- Registration removal is wired to a crash-safe `draining_removal` ledger transition under the
+- Registration removal specifies a crash-safe `draining_removal` ledger transition under the
   global fence, but every production removal request remains `capability_not_ready` and leaves
   registry/lease state unchanged until MVR-06B proves both the MVR-05 foreground and MVR-06
   background consumer floors. Once activated there, it rejects new request/lifecycle acquisition,
@@ -261,6 +277,72 @@ creating a new identity. A parse-corrupt provably pre-MVR/empty payload selected
 is backed up and reseeded; a populated current-schema payload restores its verified snapshot or
 fails closed, and an ambiguous migration reports the file/error and remains untouched.
 
+## Legacy owner root namespace authority
+
+**Decision (2026-08-30, owner-authorized through #4539):** choose host-side validation (Option B).
+The host-side legacy-owner producer is the authority for resolving, materializing, and validating
+each owner root because the roots exist in the host namespace. It emits a private, bound,
+verifiable legacy-owner receipt for the deployment consumer. `deployment-finish` validates that
+receipt and its identity proof; it does not resolve a host-only root or use `root.is_dir()` as a
+second authority check inside `instance-state-init`.
+
+The receipt must preserve the existing ownership semantics: complete source evidence, canonical
+filesystem identity and ancestor identity material, cross-domain collision/overlap rejection, and
+binding to the deployment nonce, controller identity, post-quiescence inventory digest, and receipt
+digest. A host path may remain only as non-authoritative host-local diagnostic context if the
+implementation needs it; container-side validation and failure output must use the opaque proof and
+must not expose or re-resolve the raw path.
+
+**Rejected alternative (Option A):** mounting `/Users`, `/Volumes`, or equivalent broad host roots
+into `instance-state-init` so its existing `root.is_dir()` check can succeed. That would widen the
+filesystem exposure of the deployment-authority one-shot and make mount topology, rather than the
+host producer's already-fenced proof, the authority for this check. It is rejected for this repair;
+the one-shot's intentionally small mount set for ordinary deploy-selected Compose overlays excludes
+`/Users`, `/Volumes`, and selected-vault mounts. The explicit MVR-01C authority cutover is a
+governed exception: it intentionally mounts the already-authorized `MVR01C_ROLLBACK_VAULT_ROOT`
+read-only at `/app/selected-vault` for the one-shot's `authority-cutover` invocation. That cutover
+input is not an overlay-defined selected-vault mount and is never inferred from ordinary deployment
+selection.
+
+**Current-state boundary:** the bounded receipt handoff repair shipped in PR #5244 for #5235.
+The host producer now emits the bound proof, and the deployment consumer validates that proof
+without materializing host-only roots inside `instance-state-init` on ordinary deploy-selected
+Compose paths; invalid or unbound evidence still fails closed. During the explicit MVR-01C authority
+cutover, the already-authorized rollback root is mounted read-only for that bounded invocation and
+used as the selected-root input. #5235 owns only this receipt handoff repair; the future Mac Vault
+Service, multi-vault Settings control plane, and write queue remain separate architecture-study
+work.
+
+Receipt-only materialization may retain an initialized `authenticated_legacy_owner_inventory`
+registration without `vault_id` or `local_instance_id`. Once the already-owned selected source is
+visible to a runtime consumer, matching `preflight`/`bootstrap_env_binding` (ordinary root or
+receipt-authenticated remount) and active existing-root `production_register` complete only those
+absent fields when the visible physical source authenticates against the active ownership lease.
+They read the existing owner-native source identities after checking containment of every required
+settings artifact and the vault/local schemas; they never initialize settings or mint identities. The producer
+lock and ownership lock cover source inspection and the expected-revision registry update.
+Established identities, binding/root/ref, default/history, provenance, authority and runtime floors
+remain intact, as do source, key and ownership bytes. The existing registry transaction advances its
+revision and rollback-export checkpoint normally; repeating completion is a no-op.
+
+The host receipt alone preserves remount admission; it does not authenticate new IDs read from a
+different visible inode or a replacement directory at the same path. Such a consumer retains
+unresolved metadata without a new startup failure. An already-owned source-visible producer can
+complete the identities in its proved physical ownership view; subsequent remount admission reuses
+that retained metadata without reading or rewriting the source.
+
+Incomplete settings or missing source identities retain the existing unresolved, read-only
+compatibility posture. Other provisional and first-vault registrations still require their existing
+explicit initialization flow. Conflicting retained identity, unsafe settings aliases, unproven or
+stale ownership and stale registry observations refuse completion with bounded, value-free errors.
+This source-visible metadata repair does not hydrate host-only roots in ordinary
+`instance-state-init`, widen its mounts, or activate registry authority. Guarded MVR-01C cutover and
+initialized-only consumer admission retain their existing contracts. The repository regression
+proof for #6028 remains separate from actual channel repair and KMA06 acceptance on open #3367.
+
+**Traceability:** #4539 owns this decision and its docs writeback; #5235 is the bounded executable
+implementation issue for the selected host-side receipt approach.
+
 ## Why This Matters
 
 Request/session selection cannot be trustworthy if its binding catalogue is hidden behind a
@@ -306,6 +388,15 @@ then carries only its mapped acceptance criteria and validation commands:
 
 No issue may borrow an acceptance criterion from a later group merely to bypass its dependency.
 The post-spec issue extraction records three distinct child receipts on #2143.
+
+### MVR-05C — compatibility write effect boundary
+
+The registry task records the delivered compatibility-boundary writeback; the normative current
+boundary and its verification anchors live in `docs/ARCHITECTURE.md :: Current Runtime Surfaces`.
+The future-state target remains in
+`docs/MULTI_VAULT_RUNTIME/ROUTE_REQUESTS_THROUGH_ACTIVE_CONTEXT.md :: MVR-05C`. That bridge is a bounded predecessor to the full MVR-05C explicit-target
+DecisionToken/effect-fence floor and does not claim that the full multi-binding governed-write
+floor is shipped.
 
 The 01A activation gate is durable and fail-closed, not a release-note convention. An 01A-only
 runtime may read/migrate into disposable validation state, but cannot commit new-only identity/schema

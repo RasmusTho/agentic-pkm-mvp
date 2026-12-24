@@ -38,6 +38,25 @@ Interpretation note:
 - attentional salience may influence ranking or resurfacing logic, but retrieval itself is not the
   whole semantics of attentional relevance.
 
+## Source-lineage proposal and shipped boundary (#4906)
+
+At validation baseline `69e23e89ce5962c556af16cdf454026c2e1380fd`, production
+`app/retrieval/hybrid.py::scoped_hybrid_search` partitions by scope/binding before
+`_rank_eligible`, applies per-document top-k, and confines optional reranking to that eligible set.
+`app/retrieval/production_bundle.py::emit_bundle_from_response` preserves ranked candidates
+separately from selected included items. These paths do not implement generic source-family
+collapse, task-specific family representatives, or cross-source evidence-independence assessment.
+Existing exact-anchor support in YouTube acquisition is source-specific and does not prove that
+every production retrieval result carries the complete target segment contract.
+
+The [family-aware target proposal](architecture/retrieval-contract.md#family-aware-retrieval-proposal-4906)
+is **proposed, not accepted and not shipped**. Its proposal-stage publication/merge cannot establish
+semantic owner acceptance, corpus quality, or performance. Acceptance must name the exact owner
+sections and [SLER evaluation/budget version](testing/invariant-tests.md#sler-proposal-evaluation-4906)
+before an implementation breakdown; later runtime proof and owner-doc writeback are separate.
+Current ranking, data shapes, compatibility scope heuristics, and store topology described here
+remain the runtime baseline for that comparison.
+
 ## Hybrid Search (Current)
 Entry point: `app/retrieval/hybrid.py:hybrid_search(query, k=8, ...)`
 
@@ -48,6 +67,33 @@ query, scope/domain inputs, trace id, hit metadata, response `metadata.provenanc
 `metadata.temporal_validity` flags, and optional diagnostics for relation/provenance inputs, view
 freshness, or an opt-in salience/staleness signal payload seam. It adapts the current results; it
 does not introduce relation-aware ranking, orientation, resurfacing, or a new retrieval agent.
+
+Exact-source lookup is also owned by this capability. A consumer composes a bounded
+`EvidenceReader` and supplies it on the request; the reader owns episode membership and source-side
+validation, then returns normalized exact records. Retrieval never decodes a source envelope,
+imports a consumer's storage implementation, or substitutes ranked/indexed material when a reader-
+owned reference is missing. This keeps source representation changes behind the reader while making
+the lookup substitutable at composition.
+
+Retrieval also owns the read-side index boundary. `RetrievalIndexReadiness` reports `ready`,
+`empty`, `unavailable`, `partial`, `stale`, or `wrong_scope` together with counts restricted to
+the active binding set. Those counts come from the `VectorIndex` owner port, and warm-up is exposed
+as `warm_retrieval_cache()`; interaction and operations consumers do not inspect the local
+`MemoryHybridStore` or call its `all()` method. An empty scoped index is therefore a successful
+empty retrieval, while unavailable, partial, stale, and foreign-scope states remain explicit
+degradations. If warm-up is unavailable, the ASK HTTP and voice consumers return
+`index_unavailable` rather than converting the outage into an empty answer.
+
+Legacy compatibility adapter (#5707): `app/search/service.py:hybrid_search(query_text,
+query_vector, *, k)` and its `search_hybrid` alias (both exported from `app.search`) are adapters
+over the canonical `app/retrieval/hybrid.py:hybrid_search`. They pass the supplied query vector and
+`k` through unchanged and project each canonical hit onto the legacy result attributes
+(`object_id` = canonical `doc_id`, `score`, `payload`). The canonical implementation is the sole
+authority for ranking (fusion and rerank defaults), scope filtering, eligibility, stored-vector
+use, and durable-index cache freshness (generation check and rebuild). The former independent
+full-text-first lookup with vector fallback is removed; legacy result ordering intentionally
+converges onto the canonical ranking contract. The direct `bm25_search` / `vector_search`
+utility APIs in `app.search` are unchanged and are not hybrid retrieval.
 
 ### Scoring
 Per document, we compute:
@@ -66,8 +112,9 @@ small overlap bonus — not an arbitrary tuning artifact.
 **Tuning config surface (ADR-0059 D3, #3404):** the fusion weights above, and the rerank gate
 described in *Optional Rerank*, are no longer literals/inline env reads — they come from a single
 typed `RetrievalTuning` config (`app/settings/models.py::RetrievalTuning`), settings-backed like
-`EmbeddingProfiles`, resolved once per process (never a per-query `os.getenv`) by
-`app.retrieval.tuning.get_retrieval_tuning()`. `app/retrieval/hybrid.py::_rank_eligible` reads
+`EmbeddingProfiles`. `app.retrieval.tuning.get_retrieval_tuning()` resolves it from the active
+settings bundle, caches it by bundle generation, and refreshes it on settings reload (never a
+per-query `os.getenv`). `app/retrieval/hybrid.py::_rank_eligible` reads
 `linear_weights` from it instead of the literal; `app/retrieval/hook_adapter.py` and
 `app/retrieval/hybrid_rerank_hook.py` read the `rerank`/`rerank_top_k` gate from it. With no
 override set anywhere, every field reproduces today's behavior exactly (parity-tested:
@@ -244,6 +291,15 @@ Interpretation:
 - `payload` is retrieval metadata, not the canonical meaning of the artifact.
 
 ## Delta / Known Limits
+
+### Derived orientation-signal boundary (contract only)
+
+The current hybrid retrieval path does not claim an active/waiting/supporting/background filter.
+`docs/CONCEPTS/ORIENTATION_SIGNAL_PROJECTION_CONTRACT.md` defines the future read-only seam:
+admissibility precedes any orientation projection; generic vault notes and path zones do not establish
+orientation; and an unknown/degraded signal cannot be silently used as a background exclusion.
+Ordinary ASK retrieval remains governed by its existing scope, ranking, and citation behavior until a
+separate implementation issue delivers the projection.
 - This retrieval store is in-memory; it is not a durable vector DB.
 - Rerank defaults to disabled (`RERANK_ENABLE` unset/false).
 - Relation/provenance inputs and view-freshness diagnostics are carried as optional metadata only.

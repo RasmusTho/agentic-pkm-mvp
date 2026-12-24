@@ -17,10 +17,27 @@ ALLOW_DIRS = (
 )
 
 ALLOW_FILES = (
+    # BWS-04 (#5680): config uses libpq's conninfo parser only, never connects.
+    # The ops probe is the bounded read-only password-authentication adapter
+    # required before supervised channel activation; no Product data writes.
+    'app/config/database.py',
+    'app/ops/postgres_deploy.py',
+    # #6872: the durable outbox owner is the bounded DB delivery adapter after
+    # event-contract extraction; compatibility callers remain thin facades.
+    'app/outbox/durable.py',
+    # Issue #6289: the DEV-only operator identity worker is a bounded,
+    # read-only proof adapter.  It owns the existing PGOPTIONS preflight and
+    # uses the public DSN seam; keep this exact exception finite so unknown
+    # direct callers remain rejected.
+    'app/ops/native_operator_identity_restoration.py',
     # BuilderOps independent PostgreSQL authority (BCP-01, #3792). This is the
     # dedicated storage adapter behind the domain-neutral control-plane port;
     # callers do not import psycopg or Product app.db through this exception.
     'app/builderops/control_plane/store.py',
+    # Fresh-authority bootstrap (RSC-07, #5712) is the bounded reconciliation
+    # adapter for that same independent PostgreSQL authority. Its Jsonb import
+    # serializes the authenticated readback receipt while ordinary writers stay fenced.
+    'app/builderops/control_plane/bootstrap.py',
     'app/services/outbox.py',
     'app/services/audit.py',
     'app/services/decisions.py',
@@ -58,12 +75,20 @@ ALLOW_FILES = (
     # Episode notes are the SoR; the `episodes` table is a rebuildable projection.
     # Same bounded pattern already allowed for app/jobs/decisions_projection.py above.
     'app/jobs/episodes_projection.py',
+    # MVR-06B (#3864): tombstone reactivation invalidates exactly one binding's derived
+    # rows through conn_rw, the same bounded pattern as these projection rebuilds.
+    'app/instance/binding_removal.py',
     # Episode Resolution Engine tick-runtime state (ERE-04, #3179). Same bounded
     # pattern as app/heimdal/cursor_store.py below: a dedicated key/value state
     # table (`episode_engine_state`: durable vault-activity cursor + open-segment
     # state, rebuildable from the underlying streams), direct connection, no ORM
     # layer to route through.
     'app/episodes/engine_state.py',
+    # Episode Debrief trigger adapter (DEBRIEF-01, #3334). Same bounded pattern as
+    # app/episodes/engine_state.py above: its consumer cursor lives in the existing
+    # `episode_engine_state` table, plus topic-scoped `outbox` closure reads and
+    # read-only `episodes`/`episode_artifact_binding` projection queries.
+    'app/episode_debrief/store.py',
     # vault.activity outbox cursor reader (ERE-04, #3179). Bounded topic-scoped
     # SELECT over the `outbox` table strictly after this consumer's own durable
     # position; never touches `delivered_at` (the worker dispatcher's flag).
@@ -199,6 +224,14 @@ ALLOW_FILES = (
     # self-contained dual memory/pg backend, direct DSN connection, no ORM
     # layer to route through.
     'app/knowledge_acquisition/acquisition_requests.py',
+    # YouTube Source Sync scheduler state and single-runner lease (YSS-06, #3921).
+    # Same bounded pattern as app/episodes/engine_state.py above: one dedicated
+    # key/value table (`youtube_sync_state`: lease, per-source backoff, tick
+    # heartbeat -- every row rebuildable from the registry and the queue),
+    # direct connection, no ORM layer to route through. The lease in particular
+    # must be decided by a single SQL statement, so routing it through a store
+    # abstraction would weaken the exclusion it exists to provide.
+    'app/knowledge_acquisition/sync_state.py',
 )
 
 def _allowed(p: Path) -> bool:

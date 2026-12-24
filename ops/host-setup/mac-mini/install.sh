@@ -37,18 +37,9 @@ launchctl unload "$PLIST" 2>/dev/null || true
 launchctl load "$PLIST"
 sleep 2
 
-# 4b. prod-down probe launchd service ---------------------------------------
-# Substitute the venv python, the probe script, and the HOST worker-heartbeat
-# path (ops/host-setup/mac-mini is three levels under the repo root), then load.
-PROBE_PLIST="$HOME/Library/LaunchAgents/com.yggdrasil.prod-probe.plist"
-REPO_ROOT="$(cd "$HERE/../../.." && pwd)"
-sed -e "s#__PYTHON__#$HERE/.venv/bin/python#g" \
-    -e "s#__PROBE__#$HERE/prod_probe.py#g" \
-    -e "s#__HEARTBEAT__#$REPO_ROOT/tmp/worker_heartbeat.json#g" \
-    "$HERE/com.yggdrasil.prod-probe.plist" >"$PROBE_PLIST"
-launchctl unload "$PROBE_PLIST" 2>/dev/null || true
-launchctl load "$PROBE_PLIST"
-sleep 1
+# 4b. Production probe -------------------------------------------------------
+# OBSSTAB-04 runs on the TARS Linux host. Keep the old Mac LaunchAgent files
+# for diagnosis/rollback, but do not register a second production probe here.
 
 # 4c. prod-backup watcher launchd service -----------------------------------
 # Watches the nightly prod DB dump (local.prod-pgdump) from the outside: dump
@@ -62,7 +53,10 @@ sleep 1
 # single producer of those copies, so host and repo cannot drift.
 mkdir -p "$HOME/bin"
 install -m 0755 "$HERE/prod_backup_list.sh" "$HOME/bin/prod-backup-list.sh"
+install -m 0644 "$HERE/notification_channels.py" "$HOME/bin/notification_channels.py"
 install -m 0755 "$HERE/prod_backup_probe.py" "$HOME/bin/prod-backup-probe.py"
+# Called by the host-only ~/bin/prod-pgdump.sh after each good dump (#6786).
+install -m 0755 "$HERE/prod_vault_backup.sh" "$HOME/bin/prod-vault-backup.sh"
 
 BACKUP_PROBE_PLIST="$HOME/Library/LaunchAgents/com.yggdrasil.prod-backup-probe.plist"
 BACKUP_LIST_KEY="$HOME/.ssh/id_ed25519_prod_backup_list"

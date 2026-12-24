@@ -10,18 +10,25 @@ import re
 import stat
 import sys
 import tempfile
+import time
 from contextlib import contextmanager
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Iterator, Mapping
+from typing import TYPE_CHECKING, Any, Callable, Iterator, Mapping
 from uuid import uuid4
 
 import yaml
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
+    from app.instance.background_authority import (
+        BackgroundIntentAdminService,
+        BackgroundRuntimeRoleStore,
+    )
     from app.instance.vault_dimensions import VaultDimensionService
 
+from app.instance import channel_transfer as _channel_transfer
 from app.instance.filesystem_identity import (
+    FilesystemIdentityError,
     resolve_filesystem_root_identity,
     same_filesystem_root,
 )
@@ -35,6 +42,7 @@ from app.instance.instance_state import (
     validate_registry_disjoint_from_content,
 )
 from app.instance.ownership_ledger import (
+    LEGACY_LEDGER_SCHEMA,
     LegacyOwner,
     LedgerError,
     LedgerSnapshot,
@@ -54,6 +62,11 @@ from app.instance.local_operator_principal import (
     PRINCIPAL_RECORD_FILENAME,
     PrincipalPreflightError,
 )
+from app.instance.settings_rebind import (
+    MINIMUM_SETTINGS_REBIND_RUNTIME,
+    MINIMUM_SETTINGS_REBIND_RUNTIME_KEY,
+    SettingsRebindStore,
+)
 from app.instance.vault_registry import (
     AppLocalSettings,
     AppLocalSettingsStore,
@@ -62,10 +75,12 @@ from app.instance.vault_registry import (
     DEFAULT_PROVENANCE_FIRST_OPEN_EXISTING,
     RegistryDefaultConflict,
     RegistryError,
+    RegistryRevisionConflict,
     RegistryActivationProof,
     RegistrySnapshot,
     REGISTRY_AUTHORITY_ACTIVE,
     RemovalTombstone,
+    TransferLineage,
     VaultRegistration,
     VaultRegistryStore,
 )
@@ -90,9 +105,28 @@ def _producer_transition_locked(layout: InstanceStateLayout) -> Iterator[None]:
             fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
+#: Bound on the deployment-begin admission wait (#6733). Most holders (scalar admission, quiescence
+#: proof, release) hold the lock for seconds; background authority cutover and similar in-deploy
+#: steps can take minutes. An unbounded wait once left a DEV deploy pending for about 25 h.
+#: Contention past this bound refuses instead, and the ordinary deploy failure path runs.
+DEPLOYMENT_BEGIN_ADMISSION_TIMEOUT_S = 600.0
+_DEPLOYMENT_ADMISSION_POLL_S = 0.25
+
+
+class DeploymentAdmissionBusyError(InstanceStatePreflightError):
+    """The deployment admission lock stayed held past the bounded wait; nothing was installed."""
+
+
 @contextmanager
-def _deployment_admission_locked(host_global_root: Path) -> Iterator[None]:
-    """Serialize deployment-begin with scalar rollback admission."""
+def _deployment_admission_locked(
+    host_global_root: Path, *, timeout_s: float | None = None
+) -> Iterator[None]:
+    """Serialize deployment-begin with scalar rollback admission.
+
+    ``timeout_s=None`` waits as long as the holder keeps the lock. With a bound, the exclusive lock
+    is polled until the deadline and contention raises :class:`DeploymentAdmissionBusyError`
+    before anything runs under the lock; the caller never proceeds without it (#6733).
+    """
 
     lock_path = Path(host_global_root) / "deployment-admission.lock"
     descriptor = os.open(
@@ -102,7 +136,21 @@ def _deployment_admission_locked(host_global_root: Path) -> Iterator[None]:
     )
     os.fchmod(descriptor, 0o600)
     with os.fdopen(descriptor, "a+b", closefd=True) as handle:
-        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        if timeout_s is None:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        else:
+            deadline = time.monotonic() + max(0.0, timeout_s)
+            while True:
+                try:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise DeploymentAdmissionBusyError(
+                            "deployment admission is busy"
+                        ) from None
+                    time.sleep(min(_DEPLOYMENT_ADMISSION_POLL_S, remaining))
         try:
             yield
         finally:
@@ -110,7 +158,7 @@ def _deployment_admission_locked(host_global_root: Path) -> Iterator[None]:
 
 
 class InstanceRegistryRuntime:
-    """MVR-01B mechanical runtime; production authority remains legacy scalar."""
+    """Instance-owned registry lifecycle and channel-transfer authority seam."""
 
     def __init__(
         self,
@@ -128,6 +176,8 @@ class InstanceRegistryRuntime:
         self.registry = VaultRegistryStore(layout.registry_path)
         self.ledger = ledger
         self._legacy_path = legacy_path or (layout.root / "legacy-app-local.md")
+        #: Headless removal/reactivation states its watcher posture explicitly (MVR-06B).
+        self.lifecycle_watcher_posture: dict[str, Any] | None = None
 
     @classmethod
     def for_paths(
@@ -143,17 +193,25 @@ class InstanceRegistryRuntime:
             initialize_layout=initialize_layout,
         )
 
+    def open_settings_rebind_store(self) -> SettingsRebindStore:
+        """Open the dormant record only after this image passes its floor."""
+
+        _require_runtime_floor(self.registry.load(), scalar_runtime=False)
+        return SettingsRebindStore(self.registry)
+
     def bootstrap_env_binding(
         self,
         *,
         vault_root: Path,
         watcher_vault_path: Path,
+        legacy_owner_receipt_path: Path | None = None,
     ) -> VaultRegistration:
         self._require_established_ownership(self.registry.load())
         with self._bootstrap_locked():
             return self._bootstrap_env_binding_locked(
                 vault_root=vault_root,
                 watcher_vault_path=watcher_vault_path,
+                legacy_owner_receipt_path=legacy_owner_receipt_path,
             )
 
     def _bootstrap_env_binding_locked(
@@ -161,6 +219,7 @@ class InstanceRegistryRuntime:
         *,
         vault_root: Path,
         watcher_vault_path: Path,
+        legacy_owner_receipt_path: Path | None = None,
     ) -> VaultRegistration:
         from app.instance._storage_boundary import _STORAGE_MUTATION_CAPABILITY
 
@@ -179,13 +238,83 @@ class InstanceRegistryRuntime:
             if same_filesystem_root(
                 resolve_filesystem_root_identity(registration.path), root_identity
             ):
-                self.ledger.recover_or_require_active(
-                    registration.vault_binding_id,
+                try:
+                    self.ledger.recover_or_require_active(
+                        registration.vault_binding_id,
+                        channel_id=self.layout.channel_id,
+                        root=Path(root_identity.canonical_path),
+                        _capability=_STORAGE_MUTATION_CAPABILITY,
+                    )
+                except LedgerError:
+                    # The selected root can have a different canonical path
+                    # in a container while its filesystem identity belongs to
+                    # the host namespace that established the registration.
+                    # In that remount shape, direct HMAC identity admission is
+                    # expected to fail; continue to the receipt-bound branch
+                    # below, which re-authenticates the exact registration,
+                    # path, binding checkpoint, and host-produced identity.
+                    pass
+                else:
+                    return self._complete_authenticated_legacy_identity_locked(
+                        registration, current=current,
+                        source_root=Path(root_identity.canonical_path),
+                    )
+        # A consumer can see the canonical selected-root path through a
+        # remount while its local inode is necessarily different from the
+        # host identity that established this registration.  That namespace
+        # difference is never path-only authority: accept it only through the
+        # private, host-produced receipt and the ledger's HMAC identity seam.
+        remounted = [
+            registration
+            for registration in current.registrations.values()
+            if same_filesystem_root(
+                resolve_filesystem_root_identity(registration.path),
+                root_identity,
+            )
+        ]
+        if remounted:
+            if len(remounted) != 1 or legacy_owner_receipt_path is None:
+                raise RegistryError(
+                    "registered remounted root has no authenticated ownership receipt"
+                )
+            registration = remounted[0]
+            owners = _load_legacy_owner_inventory(
+                legacy_owner_receipt_path,
+                registry=current,
+                channel=self.layout.channel_id,
+                require_receipt_integrity=True,
+                require_explicit_binding=True,
+            )
+            matching_owners = [
+                owner
+                for owner in owners
+                if owner.channel_id == self.layout.channel_id
+                and owner.vault_binding_id == registration.vault_binding_id
+                and Path(owner.root).expanduser().resolve(strict=False)
+                == Path(registration.path).expanduser().resolve(strict=False)
+            ]
+            if len(matching_owners) != 1:
+                raise RegistryError(
+                    "registered remounted root has no authenticated ownership receipt"
+                )
+            try:
+                self.ledger.recover_or_require_active_from_host_receipt(
+                    matching_owners[0],
                     channel_id=self.layout.channel_id,
-                    root=Path(root_identity.canonical_path),
+                    persist=False,
+                    require_receipt_checkpoint=True,
+                    require_active=True,
                     _capability=_STORAGE_MUTATION_CAPABILITY,
                 )
-                return registration
+            except LedgerError as exc:
+                raise RegistryError(
+                    "registered remounted root has no authenticated ownership reservation"
+                ) from exc
+            return self._complete_authenticated_legacy_identity_locked(
+                registration, current=current,
+                source_root=Path(root_identity.canonical_path),
+                host_owner=matching_owners[0],
+            )
         for tombstone in current.removal_tombstones.values():
             if same_filesystem_root(
                 resolve_filesystem_root_identity(tombstone.path), root_identity
@@ -245,6 +374,13 @@ class InstanceRegistryRuntime:
     @contextmanager
     def _bootstrap_locked(self) -> Iterator[None]:
         with _producer_transition_locked(self.layout):
+            yield
+
+    @contextmanager
+    def first_vault_bootstrap_lock(self) -> Iterator[None]:
+        """Serialize bootstrap issuance with the first-vault owner transaction."""
+
+        with self._bootstrap_locked():
             yield
 
     def prepare_nested_registration(self, child_root: Path) -> VaultRegistration:
@@ -320,6 +456,169 @@ class InstanceRegistryRuntime:
                 current=current,
                 first_default_provenance=provenance,
             )
+
+    def initialize_and_register_first_vault(
+        self,
+        path: Path,
+        *,
+        precondition: object,
+        initialize: Callable[[], object],
+        recover: Callable[[], object],
+    ) -> tuple[VaultRegistration, object]:
+        """Run the authenticated MVR-05B first-initialize transaction.
+
+        The precondition is revalidated while the producer transition lock is held.  A
+        pending ownership lease is durable before the owner-native content effect.  If the
+        process dies after that effect, a retry observes the settings identity and finishes
+        the existing binding; it never calls a destructive initializer a second time.
+        """
+
+        from app.instance._storage_boundary import _STORAGE_MUTATION_CAPABILITY
+        from app.instance.first_vault_bootstrap import FirstVaultBootstrapError
+
+        with self._bootstrap_locked():
+            current = self.registry.load()
+            validator = getattr(precondition, "validate_for_runtime", None)
+            if validator is None:
+                raise FirstVaultBootstrapError("first-vault precondition has no runtime validator")
+            record = validator(current, path)
+            binding_id = getattr(record, "binding_id", None) or f"binding-{uuid4()}"
+
+            if current.registrations:
+                if set(current.registrations) != {binding_id}:
+                    raise RegistryDefaultConflict(
+                        "first-vault bootstrap found a different registry mutation"
+                    )
+                registration = current.registrations[binding_id]
+                if current.default_vault_binding_id != binding_id:
+                    raise RegistryDefaultConflict(
+                        "first-vault bootstrap found a default mismatch during recovery"
+                    )
+                self.ledger.activate(
+                    binding_id,
+                    _capability=_STORAGE_MUTATION_CAPABILITY,
+                )
+                result = recover()
+                context = getattr(result, "context", None)
+                if context is None or not context.is_selected:
+                    raise RegistryError(
+                        "first-vault recovery returned a non-selected vault context"
+                    )
+                complete = getattr(precondition, "complete", None)
+                if complete is not None:
+                    complete(
+                        record,
+                        vault_id=registration.vault_id or "",
+                        local_instance_id=registration.local_instance_id or "",
+                    )
+                return registration, result
+
+            root_identity = resolve_filesystem_root_identity(path)
+            canonical_root = Path(root_identity.canonical_path)
+            pending = (
+                self.ledger.pending_registration(
+                    channel_id=self.layout.channel_id,
+                    root=canonical_root,
+                )
+                if self.ledger.path.is_file() and self.ledger.key_path.is_file()
+                else None
+            )
+            # If the process died after the ownership reservation but before the
+            # precondition record could persist its binding id, the ledger is the
+            # owner-native recovery evidence.  Adopt that exact pending id rather
+            # than creating a second reservation.
+            if pending is not None and getattr(record, "binding_id", None) is None:
+                binding_id = pending.vault_binding_id
+            if pending is not None and pending.vault_binding_id != binding_id:
+                raise RegistryError("first-vault bootstrap ownership reservation targets another binding")
+            reservation_acquired = False
+            try:
+                if pending is None:
+                    self.ledger.reserve(
+                        channel_id=self.layout.channel_id,
+                        vault_binding_id=binding_id,
+                        root=canonical_root,
+                        allow_same_channel_nested=False,
+                        _capability=_STORAGE_MUTATION_CAPABILITY,
+                    )
+                reservation_acquired = True
+                binder = getattr(precondition, "bind", None)
+                if binder is not None and getattr(record, "binding_id", None) != binding_id:
+                    record = binder(record, binding_id)
+
+                content_complete = _first_vault_content_complete(path)
+                result = recover() if content_complete else initialize()
+                context = getattr(result, "context", None)
+                if context is None or not context.is_selected:
+                    raise RegistryError(
+                        "first-vault initializer returned a non-selected vault context"
+                    )
+            except BaseException:
+                if _first_vault_content_complete(path):
+                    registration = self._new_registration(
+                        canonical_root,
+                        vault_binding_id=binding_id,
+                        provenance=DEFAULT_PROVENANCE_FIRST_INITIALIZE,
+                    )
+                    try:
+                        record = getattr(precondition, "content_effected")(
+                            record,
+                            vault_id=registration.vault_id or "",
+                            local_instance_id=registration.local_instance_id or "",
+                        )
+                    except Exception:
+                        pass
+                else:
+                    try:
+                        getattr(precondition, "fail")(record)
+                    except Exception:
+                        pass
+                    if reservation_acquired:
+                        try:
+                            self.ledger.release_pending(
+                                binding_id,
+                                _capability=_STORAGE_MUTATION_CAPABILITY,
+                            )
+                        except Exception:
+                            pass
+                raise
+
+            if not _first_vault_content_complete(path):
+                raise RegistryError("first-vault initializer returned before content was complete")
+            materialized_root = Path(resolve_filesystem_root_identity(path).canonical_path)
+            self.ledger.rebind_pending_to_materialized(
+                binding_id,
+                channel_id=self.layout.channel_id,
+                root=materialized_root,
+                _capability=_STORAGE_MUTATION_CAPABILITY,
+            )
+            registration = self._new_registration(
+                materialized_root,
+                vault_binding_id=binding_id,
+                provenance=DEFAULT_PROVENANCE_FIRST_INITIALIZE,
+            )
+            record = getattr(precondition, "content_effected")(
+                record,
+                vault_id=registration.vault_id or "",
+                local_instance_id=registration.local_instance_id or "",
+            )
+            latest = self.registry.load()
+            self.registry.register(
+                registration,
+                expected_revision=latest.revision,
+                first_default_provenance=DEFAULT_PROVENANCE_FIRST_INITIALIZE,
+                _capability=_STORAGE_MUTATION_CAPABILITY,
+            )
+            self.ledger.activate(
+                binding_id,
+                _capability=_STORAGE_MUTATION_CAPABILITY,
+            )
+            getattr(precondition, "complete")(
+                record,
+                vault_id=registration.vault_id or "",
+                local_instance_id=registration.local_instance_id or "",
+            )
+            return registration, result
 
     def default_vault_service(self) -> InstanceDefaultVaultService:
         """Return the one service both production default producers share."""
@@ -410,7 +709,9 @@ class InstanceRegistryRuntime:
                     root=canonical_root,
                     _capability=_STORAGE_MUTATION_CAPABILITY,
                 )
-                return existing
+                return self._complete_authenticated_legacy_identity_locked(
+                    existing, current=current, source_root=canonical_root,
+                )
         pending = self.ledger.pending_registration(
             channel_id=self.layout.channel_id,
             root=canonical_root,
@@ -445,6 +746,118 @@ class InstanceRegistryRuntime:
         )
         return registration
 
+    def _complete_authenticated_legacy_identity_locked(
+        self,
+        registration: VaultRegistration,
+        *,
+        current: RegistrySnapshot,
+        source_root: Path,
+        host_owner: LegacyOwner | None = None,
+    ) -> VaultRegistration:
+        """Complete only receipt-materialized metadata from an already-owned source.
+
+        Callers retain the producer lock and have admitted this selected root. Hold
+        ownership through source inspection and the revision-checked registry commit;
+        deployment's mount-blind materializer never calls this completion path.
+        """
+
+        from app.instance._storage_boundary import _STORAGE_MUTATION_CAPABILITY
+        from app.settings.locations import read_settings_mapping, resolve_settings_file
+
+        if (
+            registration.extensions.get("provenance")
+            != "authenticated_legacy_owner_inventory"
+            or registration.extensions.get("status") != "initialized"
+            or (registration.vault_id is not None and registration.local_instance_id is not None)
+        ):
+            return registration
+        try:
+            with self.ledger._locked():
+                key = self.ledger._load_or_create_key_locked(allow_create=False)
+                ownership = self.ledger._load_or_create_ledger_locked(key, allow_create=False)
+                lease = ownership.leases.get(registration.vault_binding_id)
+                if (
+                    lease is None
+                    or lease.channel_id != self.layout.channel_id
+                    or lease.vault_binding_id != registration.vault_binding_id
+                    or lease.state != "active"
+                    or ownership.transfer is not None
+                ):
+                    raise RegistryError("authenticated legacy identity ownership refused")
+                if host_owner is None:
+                    admitted = self.ledger._matches_materialized_root(lease, source_root, key)
+                else:
+                    admitted = (
+                        host_owner.channel_id == self.layout.channel_id
+                        and host_owner.vault_binding_id == registration.vault_binding_id
+                        and host_owner.receipt_digest is not None
+                        and lease.owner_receipt_digest == host_owner.receipt_digest
+                        and self.ledger._matches_host_validated_identity(lease, host_owner, key)
+                    )
+                if not admitted:
+                    raise RegistryError("authenticated legacy identity ownership refused")
+                if host_owner is not None and not self.ledger._matches_materialized_root(lease, source_root, key):
+                    # The receipt admits the retained host binding, but does not
+                    # authenticate content at a different local inode. Preserve
+                    # unresolved metadata until a source-owning producer completes it.
+                    return registration
+                try:
+                    identity = resolve_filesystem_root_identity(source_root)
+                    # Missing settings or source IDs remain an unresolved legacy entry,
+                    # preserving read-before-initialize and ordinary startup compatibility.
+                    shared = resolve_settings_file(source_root, "vault.md")
+                    local = resolve_settings_file(source_root, "local.md")
+                    if not identity.materialized or not _first_vault_content_complete(
+                        source_root, require_contained_paths=True,
+                    ):
+                        return registration
+                    shared_metadata = read_settings_mapping(shared)
+                    local_metadata = read_settings_mapping(local)
+                    source_ids = (shared_metadata.get("vaultId"), local_metadata.get("localInstanceId"))
+                    if any(value is None or (isinstance(value, str) and not value.strip()) for value in source_ids):
+                        return registration
+                    if (
+                        shared_metadata.get("schema") != "design-handoff.vault.v1"
+                        or local_metadata.get("schema") != "design-handoff.local.v1"
+                        or any(
+                            value is not None and not isinstance(value, str)
+                            for value in source_ids
+                        )
+                    ):
+                        raise ValueError("invalid initialized source metadata")
+                    vault_id, local_instance_id = _read_vault_identity(source_root)
+                    if vault_id is None or local_instance_id is None:
+                        return registration
+                    if (vault_id, local_instance_id) != (
+                        str(shared_metadata.get("vaultId") or "").strip(),
+                        str(local_metadata.get("localInstanceId") or "").strip(),
+                    ):
+                        raise ValueError("source identities changed during inspection")
+                    if resolve_filesystem_root_identity(source_root) != identity:
+                        raise ValueError("source root changed during identity inspection")
+                except (OSError, ValueError, RuntimeError, yaml.YAMLError):
+                    raise RegistryError("authenticated legacy identity source refused") from None
+                if (
+                    registration.vault_id not in {None, vault_id}
+                    or registration.local_instance_id not in {None, local_instance_id}
+                ):
+                    raise RegistryError("authenticated legacy identity conflicts with retained metadata")
+                updated = replace(
+                    registration, vault_id=vault_id, local_instance_id=local_instance_id,
+                )
+                try:
+                    self.registry.update_registration(
+                        updated, expected_revision=current.revision,
+                        _capability=_STORAGE_MUTATION_CAPABILITY,
+                    )
+                except RegistryRevisionConflict:
+                    raise RegistryRevisionConflict("authenticated legacy identity registry revision changed") from None
+                except (RegistryError, OSError):
+                    raise RegistryError("authenticated legacy identity metadata commit refused") from None
+                return updated
+        except (LedgerError, FilesystemIdentityError):
+            raise RegistryError("authenticated legacy identity ownership refused") from None
+
     def activate_authority(
         self,
         *,
@@ -457,7 +870,10 @@ class InstanceRegistryRuntime:
 
         from app.instance._storage_boundary import _STORAGE_MUTATION_CAPABILITY
 
-        with self._bootstrap_locked():
+        # #5937 explicitly authorizes preserving the dormant TEST fence here.
+        # The cutover's independent activation requirements remain unchanged.
+        with _deployment_admission_locked(self.ledger.root), self._bootstrap_locked():
+            _require_completed_dormant_ownership_preparation(self.ledger.root)
             bound_proof = _bind_legacy_owner_inventory_to_proof(
                 inventory_path=inventory_path,
                 quiescence_proof=quiescence_proof,
@@ -539,38 +955,91 @@ class InstanceRegistryRuntime:
         )
 
     def transfer_to(
-        self,
-        destination: InstanceRegistryRuntime,
-        vault_binding_id: str,
+        self, destination: InstanceRegistryRuntime, vault_binding_id: str,
+        *, stop_and_prove: Callable[[], DeploymentQuiescenceProof] | None = None,
     ) -> str:
-        del destination, vault_binding_id
-        raise CapabilityNotReadyError("MVR-05C foreground ownership floor is required")
+        return _ChannelTransferCoordinator(self, destination, stop_and_prove).transfer(vault_binding_id)
 
-    def recover_transfer(self, destination: InstanceRegistryRuntime) -> str:
-        del destination
-        raise CapabilityNotReadyError("MVR-05C foreground ownership floor is required")
+    def recover_transfer(self, destination: InstanceRegistryRuntime, *, stop_and_prove: Callable[[], DeploymentQuiescenceProof] | None = None) -> str:
+        return _ChannelTransferCoordinator(self, destination, stop_and_prove).recover()
 
     def relocate(
         self,
         vault_binding_id: str,
         destination: Path,
     ) -> VaultRegistration:
-        del vault_binding_id, destination
-        raise CapabilityNotReadyError("MVR-06C consumer effect-lease floor is required")
+        """MVR-06C production relocation: validate identity, reserve, drain, move, commit.
+
+        Raises ``CapabilityNotReadyError`` (the MVR-06C consumer effect-lease floor) until
+        the MVR-05 foreground and MVR-06B background consumers all hold the shared
+        per-binding effect lease. See :mod:`app.instance.binding_relocation`.
+        """
+
+        from app.instance.binding_relocation import BindingRelocationCoordinator
+
+        return BindingRelocationCoordinator(self).relocate(vault_binding_id, Path(destination))
+
+    def recover_relocation(self) -> VaultRegistration | None:
+        from app.instance.binding_relocation import BindingRelocationCoordinator
+
+        return BindingRelocationCoordinator(self).recover()
 
     def remove(
         self,
         vault_binding_id: str,
+        *,
+        replacement_default_binding_id: str | None = None,
     ) -> RemovalTombstone:
-        del vault_binding_id
-        raise CapabilityNotReadyError("MVR-06B consumer drain floor is required")
+        """MVR-06B production removal: reserve, drain, final-scan, tombstone, release.
+
+        Sealed (``capability_not_ready``) until both the MVR-05 foreground and the
+        MVR-06B background consumer floors are proven. See
+        :mod:`app.instance.binding_removal`.
+        """
+
+        from app.instance.binding_removal import BindingRemovalCoordinator
+
+        return BindingRemovalCoordinator(self).remove(
+            vault_binding_id, replacement_default_binding_id=replacement_default_binding_id
+        )
+
+    def recover_removal(self) -> RemovalTombstone | None:
+        from app.instance.binding_removal import BindingRemovalCoordinator
+
+        return BindingRemovalCoordinator(self).recover()
 
     def reactivate_removed(
         self,
         root: Path,
     ) -> VaultRegistration:
-        del root
-        raise CapabilityNotReadyError("MVR-06B consumer drain floor is required")
+        """MVR-06B same-channel tombstone reactivation with a full derived-state rebuild."""
+
+        from app.instance.binding_removal import BindingReactivationCoordinator
+
+        return BindingReactivationCoordinator(self).reactivate_root(root)
+
+    def recover_reactivation(self) -> VaultRegistration | None:
+        from app.instance.binding_removal import BindingReactivationCoordinator
+
+        return BindingReactivationCoordinator(self).recover()
+
+    def rehome_removed(
+        self,
+        destination: InstanceRegistryRuntime,
+        root: Path,
+        *,
+        stop_and_prove: Callable[[], DeploymentQuiescenceProof] | None = None,
+    ) -> str:
+        """Cross-channel rehome of a tombstoned binding: reactivate, then govern transfer.
+
+        Both legs are their own recoverable journals, and the transfer is the only way a
+        destination binding is minted, so predecessor/successor lineage is always recorded.
+        """
+
+        reactivated = self.reactivate_removed(root)
+        return self.transfer_to(
+            destination, reactivated.vault_binding_id, stop_and_prove=stop_and_prove
+        )
 
     def rotate_ledger_key(
         self,
@@ -730,6 +1199,456 @@ class InstanceRegistryRuntime:
         )
 
 
+class _TransferSourceChannelLifecycle:
+    """Reuse the canonical stopped-window proof, never a caller-authored producer list.
+
+    ``stop_and_prove`` is the host process-control port. It must drive the existing
+    deployment/native stopped-window protocol and return its canonical proof.
+    With no port, only an already established stopped window can be consumed.
+    """
+
+    def __init__(
+        self, *, stop_and_prove: Callable[[], DeploymentQuiescenceProof] | None = None
+    ) -> None:
+        self.stop_and_prove = stop_and_prove
+
+    def drain(
+        self,
+        runtime: InstanceRegistryRuntime,
+        source: VaultRegistration,
+        *,
+        include_compatibility: bool = False,
+    ) -> dict[str, Any]:
+        from app.workers.outbox_worker import drain_binding_outbox
+
+        try:
+            return drain_binding_outbox(
+                vault_root=Path(source.path),
+                binding_id=source.vault_binding_id,
+                include_compatibility=include_compatibility,
+            )
+        except Exception as exc:
+            raise CapabilityNotReadyError(
+                "source queues are not drained; ownership is unchanged"
+            ) from exc
+
+    def repair_compatibility(
+        self, runtime: InstanceRegistryRuntime, source: VaultRegistration
+    ) -> None:
+        from app.instance.background_supervisor import (
+            handoff_complete,
+            repair_background_intent_for_transfer,
+        )
+        from app.instance.settings_rebind import SettingsRebindActivation
+
+        snapshot = runtime.registry.load()
+        if handoff_complete(snapshot):
+            # MVR-06B: the retired ``settings_rebind.v1`` hook is replaced by the
+            # schema-versioned MVR-06 intent hook, which repairs durable intent (and
+            # drains the lifecycle through the same journal) before source retirement.
+            repair_background_intent_for_transfer(runtime.registry, source.vault_binding_id)
+        elif snapshot.settings_rebind is not None:
+            SettingsRebindActivation.from_environment(runtime.registry).retire_for_transfer(
+                source.vault_binding_id
+            )
+
+    def quiesce(
+        self, runtime: InstanceRegistryRuntime, *, revalidate: bool = False
+    ) -> dict[str, Any]:
+        from app.instance.principal_fence import inventory_from_quiescence
+        from app.instance.instance_state import _read_private_json
+
+        root = runtime.ledger.root
+        proof = (
+            self.stop_and_prove()
+            if self.stop_and_prove is not None and not revalidate
+            else _load_deployment_quiescence_proof(root / "deployment-quiescence-proof.json")
+        )
+        proof.require_canonical_authority(
+            channel_id=runtime.layout.channel_id,
+            host_global_root=root,
+            owner_receipt_path=root / "legacy-owner-inventory.json",
+        )
+        repository = Path(__file__).resolve().parents[2]
+        inventory = inventory_from_quiescence(
+            channel_id=runtime.layout.channel_id,
+            quiescence_proof=asdict(proof),
+            legacy_owner_inventory=_read_private_json(root / "legacy-owner-inventory.json"),
+            compose_path=repository / "docker-compose.yaml",
+            repo_root=repository,
+        )
+        payload = inventory.as_payload()
+        payload["quiescence_nonce"] = proof.nonce
+        # These effects run inside the discovered source processes. The canonical
+        # host inventory proves all Python/Compose producers stopped, including
+        # CLI invocations, and the restart fence covers the same population.
+        payload["vault_bound_effects"] = {
+            "api_cli_ingress": ["api", "cli", "companion-proxy"],
+            "compatibility_watcher": ["watcher"],
+            "scalar_worker_outbox_ingest": ["worker", "watcher"],
+            "settings_reload": ["api", "watcher", "cli"],
+            "heimdal_projection": ["heimdal-capture-watch", "worker"],
+            "bootstrap_lifecycle": ["bootstrap-init"],
+        }
+        roles = {producer.role for producer in inventory.producers}
+        if any(
+            not set(required).issubset(roles)
+            for required in payload["vault_bound_effects"].values()
+        ):
+            raise CapabilityNotReadyError("source lifecycle inventory is incomplete")
+        return payload
+
+    def release(self, runtime: InstanceRegistryRuntime, *, nonce: str, transfer_id: str) -> None:
+        """Release only this transfer's stopped window after ownership activation.
+
+        The retained source registry intent fences the retired binding after the
+        temporary host-wide deployment fence is removed, so destination/global
+        startup can proceed. The existing durable cleanup protocol owns deletion.
+        """
+
+        root = runtime.ledger.root
+        with _deployment_admission_locked(root):
+            public, compatibility = (
+                _deployment_lease_path(root),
+                _legacy_deployment_lease_path(root),
+            )
+            if not public.exists() and not compatibility.exists():
+                if _deployment_fence_path(root, runtime.layout.channel_id).exists():
+                    raise RegistryError("transfer cleanup has an orphan restart fence")
+                return
+            lease = (
+                _read_deployment_lease(root)
+                if public.exists()
+                else _read_legacy_deployment_lease(root)
+            )
+            if lease.get("nonce") != nonce or lease.get("channel_id") != runtime.layout.channel_id:
+                raise RegistryError("transfer cannot release another controller's stopped window")
+            if lease.get("phase") != "cleanup":
+                self.quiesce(runtime, revalidate=True)
+                result = {
+                    "channel": runtime.layout.channel_id,
+                    "restart_fence_cleared": True,
+                    "transfer_id": transfer_id,
+                    "transfer_complete": True,
+                }
+                lease = {**lease, "phase": "cleanup", "result": result}
+                _replace_private_json(public, lease)
+                _replace_private_json(compatibility, _compatibility_block_payload(lease))
+            else:
+                result_payload = lease.get("result")
+                if (
+                    not isinstance(result_payload, dict)
+                    or result_payload.get("transfer_id") != transfer_id
+                ):
+                    raise RegistryError("transfer cleanup receipt belongs to another operation")
+            _complete_instance_state_deployment_cleanup(root)
+
+
+class _ChannelTransferCoordinator:
+    def __init__(
+        self,
+        source: InstanceRegistryRuntime,
+        destination: InstanceRegistryRuntime,
+        stop_and_prove: Callable[[], DeploymentQuiescenceProof] | None = None,
+    ) -> None:
+        self.source, self.destination = source, destination
+        self.lifecycle = _TransferSourceChannelLifecycle(stop_and_prove=stop_and_prove)
+        self.path = source.layout.root / "channel-transfer.json"
+
+    def _validate_participants(self) -> None:
+        if (
+            self.source.ledger.root.resolve() != self.destination.ledger.root.resolve()
+            or self.source.layout.channel_id == self.destination.layout.channel_id
+            or self.source.registry.path.resolve() == self.destination.registry.path.resolve()
+        ):
+            raise RegistryError(
+                "transfer requires distinct channels/registries and one host ledger"
+            )
+
+    @contextmanager
+    def _locked(self) -> Iterator[None]:
+        import fcntl
+
+        path = self.path.with_suffix(".lock")
+        descriptor = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX)
+            yield
+        finally:
+            os.close(descriptor)
+
+    def _save(self, intent: dict[str, Any], phase: str) -> None:
+        intent["phase"] = phase
+        from app.instance.instance_state import _atomic_private_write
+
+        _atomic_private_write(self.path, json.dumps(intent, sort_keys=True).encode())
+        _channel_transfer._fault_point(phase)
+
+    def transfer(self, binding_id: str) -> str:
+        from app.instance._storage_boundary import _STORAGE_MUTATION_CAPABILITY
+
+        self._validate_participants()
+        with self._locked():
+            if self.path.exists():
+                intent = self._load()
+                if intent["source_binding_id"] != binding_id:
+                    raise RegistryError("another source transfer requires reconciliation")
+            else:
+                if (
+                    self.lifecycle.stop_and_prove is None
+                    and not (self.source.ledger.root / "deployment-quiescence-proof.json").exists()
+                ):
+                    raise CapabilityNotReadyError(
+                        "source stopped-window lifecycle is required before transfer"
+                    )
+                source = self.source.require_initialized(binding_id)
+                destination_binding_id = f"binding-{uuid4()}"
+                self.source.ledger.require_transfer_destination(
+                    source_binding_id=binding_id,
+                    destination_channel_id=self.destination.layout.channel_id,
+                    destination_binding_id=destination_binding_id,
+                )
+                snapshot = self.source.registry.load()
+                if snapshot.registrations.get(binding_id) != source:
+                    raise RegistryError("source changed while preparing transfer")
+                with self.source.ledger.active_binding_fence(
+                    binding_id, channel_id=self.source.layout.channel_id, root=Path(source.path)
+                ):
+                    if "bindingRevision" not in source.extensions:
+                        source = replace(
+                            source,
+                            extensions={**source.extensions, "bindingRevision": snapshot.revision},
+                        )
+                        self.source.registry.commit_state(
+                            registrations={**snapshot.registrations, binding_id: source},
+                            expected_revision=snapshot.revision,
+                            _capability=_STORAGE_MUTATION_CAPABILITY,
+                        )
+
+                intent = {
+                    "schema": _channel_transfer.SCHEMA,
+                    "source_channel": self.source.layout.channel_id,
+                    "destination_channel": self.destination.layout.channel_id,
+                    "source_instance": self.source.registry.load().app_install_id,
+                    "destination_instance": self.destination.registry.load().app_install_id,
+                    "source_binding_id": binding_id,
+                    "destination_binding_id": destination_binding_id,
+                    "source": asdict(source),
+                    "compatibility_source": (self.source.registry.load().settings_rebind or {}).get(
+                        "candidateBindingId"
+                    )
+                    == binding_id,
+                }
+                self._save(intent, "intent")
+            return self._resume(intent)
+
+    def recover(self) -> str:
+        self._validate_participants()
+        with self._locked():
+            return self._resume(self._load())
+
+    def _load(self) -> dict[str, Any]:
+        from app.instance.instance_state import _read_private_json
+
+        intent = _read_private_json(self.path)
+        source_record = intent.get("source")
+        if not isinstance(source_record, dict):
+            raise RegistryError("transfer intent has no source identity")
+        if (
+            intent.get("schema") != _channel_transfer.SCHEMA
+            or intent.get("phase") not in _channel_transfer.PHASES
+            or intent.get("source_channel") != self.source.layout.channel_id
+            or intent.get("destination_channel") != self.destination.layout.channel_id
+            or intent.get("source_instance") != self.source.registry.load().app_install_id
+            or intent.get("destination_instance") != self.destination.registry.load().app_install_id
+            or intent.get("source_binding_id") != source_record.get("vault_binding_id")
+        ):
+            raise RegistryError("source-owned transfer intent does not match participants")
+        return intent
+
+    def _resume(self, intent: dict[str, Any]) -> str:
+        from app.instance._storage_boundary import _STORAGE_MUTATION_CAPABILITY
+        from app.instance.binding_effect_lease import BindingEffectLeaseManager
+
+        source = VaultRegistration(**intent["source"])
+        source_id, destination_id = source.vault_binding_id, intent["destination_binding_id"]
+
+        def before(phase: str) -> bool:
+            return _channel_transfer.PHASES.index(intent["phase"]) < _channel_transfer.PHASES.index(phase)
+
+        if before("ingress_closed"):
+            snapshot = self.source.registry.load()
+            if snapshot.registrations.get(source_id) != source:
+                raise RegistryError("source identity or provenance changed after transfer intent")
+            self.source.registry.commit_state(
+                registrations=snapshot.registrations,
+                extensions={
+                    **snapshot.extensions,
+                    "channelTransfer": {
+                        "schema": _channel_transfer.SCHEMA,
+                        "source_binding_id": source_id,
+                        "destination_binding_id": destination_id,
+                    },
+                },
+                expected_revision=snapshot.revision,
+                _capability=_STORAGE_MUTATION_CAPABILITY,
+            )
+            self._save(intent, "ingress_closed")
+        if before("rows_drained"):
+            intent["drain_receipt"] = self.lifecycle.drain(
+                self.source, source, include_compatibility=intent["compatibility_source"]
+            )
+            self._save(intent, "rows_drained")
+        if before("compatibility_repaired"):
+            self.lifecycle.repair_compatibility(self.source, source)
+            self._save(intent, "compatibility_repaired")
+        if before("producers_stopped"):
+            intent["inventory"] = self.lifecycle.quiesce(self.source)
+            # Compatibility repair and watcher shutdown can emit final source
+            # events. Drain them under the original ID before the floor moves.
+            intent["final_drain_receipt"] = self.lifecycle.drain(
+                self.source, source, include_compatibility=intent["compatibility_source"]
+            )
+            self._save(intent, "producers_stopped")
+        # Revalidate the stopped proof on every resumed run. A missing fence or
+        # restarted source never reaches a new ownership transition.
+        if before("ownership_activated"):
+            self.lifecycle.quiesce(self.source, revalidate=True)
+        if before("floor_advanced"):
+            for runtime in (self.source, self.destination):
+                runtime.registry.advance_foreground_ownership_floor(
+                    _capability=_STORAGE_MUTATION_CAPABILITY
+                )
+            self._save(intent, "floor_advanced")
+        if before("ownership_reserved"):
+            reservation = self.source.ledger.load().transfer
+            if reservation is None:
+                if self.source.registry.load().registrations.get(source_id) != source:
+                    raise RegistryError(
+                        "source identity or provenance changed before ownership reservation"
+                    )
+                leases = BindingEffectLeaseManager.for_runtime(
+                    registry_store=self.source.registry,
+                    ownership_root=self.source.ledger.root,
+                    state_root=self.source.layout.root / "binding-effect-leases",
+                )
+                with leases.exclusive_change(
+                    source_id, channel_id=self.source.layout.channel_id, root=Path(source.path)
+                ):
+                    # All shared foreground/worker effects are out before source
+                    # ownership is withdrawn. No effect can acquire it afterwards.
+                    reservation = self.source.ledger.begin_transfer(
+                        source_binding_id=source_id,
+                        destination_channel_id=self.destination.layout.channel_id,
+                        destination_binding_id=destination_id,
+                        _capability=_STORAGE_MUTATION_CAPABILITY,
+                    )
+            if (
+                reservation.source_binding_id != source_id
+                or reservation.source_channel_id != self.source.layout.channel_id
+                or reservation.destination_binding_id != destination_id
+                or reservation.destination_channel_id != self.destination.layout.channel_id
+            ):
+                raise RegistryError("ownership reservation belongs to another transfer")
+            intent["transfer_id"] = reservation.transfer_id
+            intent["lineage"] = asdict(
+                TransferLineage(
+                    source_id,
+                    destination_id,
+                    source.local_instance_id,
+                    source.vault_id,
+                    self.source.layout.channel_id,
+                    self.destination.layout.channel_id,
+                    self.source.registry.load().revision + 1,
+                    self.destination.registry.load().revision + 1,
+                    reservation.transfer_id,
+                )
+            )
+            self._save(intent, "ownership_reserved")
+        lineage = TransferLineage(**intent["lineage"])
+        if before("source_retired"):
+            snapshot = self.source.registry.load()
+            if source_id in snapshot.registrations:
+                if snapshot.registrations[source_id] != source:
+                    raise RegistryError("source identity or provenance changed before retirement")
+                self.source.registry.remove_registration(
+                    source_id,
+                    clear_default=snapshot.default_vault_binding_id == source_id,
+                    transfer_lineage=lineage,
+                    expected_revision=snapshot.revision,
+                    _capability=_STORAGE_MUTATION_CAPABILITY,
+                )
+            elif (
+                source_id not in snapshot.removal_tombstones
+                or lineage not in snapshot.transfer_lineage
+            ):
+                raise RegistryError("source retirement is not recoverable")
+            self._save(intent, "source_retired")
+        if before("destination_registered"):
+            snapshot = self.destination.registry.load()
+            registration = replace(
+                source,
+                vault_binding_id=destination_id,
+                ref=f"transfer:{destination_id}",
+                extensions={
+                    **source.extensions,
+                    "provenance": "channel_transfer",
+                    "bindingRevision": 1,
+                },
+            )
+            if destination_id not in snapshot.registrations:
+                self.destination.registry.commit_state(
+                    registrations={**snapshot.registrations, destination_id: registration},
+                    transfer_lineage=(*snapshot.transfer_lineage, lineage),
+                    expected_revision=snapshot.revision,
+                    _capability=_STORAGE_MUTATION_CAPABILITY,
+                )
+            elif (
+                snapshot.registrations[destination_id] != registration
+                or lineage not in snapshot.transfer_lineage
+            ):
+                raise RegistryError("destination identity or lineage diverged")
+            self._save(intent, "destination_registered")
+        if before("ownership_activated"):
+            owner = self.source.ledger.active_owner(destination_id)
+            if owner is None:
+                self.source.ledger.activate_transfer(_capability=_STORAGE_MUTATION_CAPABILITY)
+            elif owner.channel_id != self.destination.layout.channel_id:
+                raise RegistryError("destination ownership diverged")
+            self._save(intent, "ownership_activated")
+        if before("control_released"):
+            self.lifecycle.release(
+                self.source,
+                nonce=intent["inventory"]["quiescence_nonce"],
+                transfer_id=intent["transfer_id"],
+            )
+            self._save(intent, "control_released")
+        if before("complete"):
+            self._save(intent, "complete")
+        return destination_id
+
+
+def _first_vault_content_complete(path: Path, *, require_contained_paths: bool = False) -> bool:
+    """Detect owner-native completion without importing the API route."""
+
+    settings = Path(path).expanduser().resolve(strict=False) / "settings"
+    required = (
+        "vault.md",
+        "paths.md",
+        "workflow.md",
+        "design-handoff.md",
+        "companion-ui.md",
+        "local.md",
+    )
+    if not settings.is_dir():
+        return False
+    if require_contained_paths:
+        from app.settings.locations import resolve_settings_file
+
+        return all(resolve_settings_file(path, filename).is_file() for filename in required)
+    return all((settings / filename).is_file() for filename in required)
+
+
 def _load_active_registry_runtime(
     *,
     registry_path: Path,
@@ -737,6 +1656,30 @@ def _load_active_registry_runtime(
     channel: str,
 ) -> InstanceRegistryRuntime:
     """Construct an existing active runtime inside the protected storage boundary."""
+
+    return InstanceRegistryRuntime(
+        InstanceStateLayout(
+            root=registry_path.parent,
+            channel_id=channel,
+            registry_path=registry_path,
+        ),
+        OwnershipLedger(ownership_root),
+        initialize_layout=False,
+    )
+
+
+def open_api_registry_runtime(
+    registry_path: Path,
+    *,
+    ownership_root: Path,
+    channel: str,
+) -> InstanceRegistryRuntime:
+    """Open the protected runtime for an already-bound API instance.
+
+    The API route consumes this factory instead of importing the protected instance-state
+    and ownership modules directly.  The runtime module remains the sanctioned importer and
+    the route receives only the production authority it needs.
+    """
 
     return InstanceRegistryRuntime(
         InstanceStateLayout(
@@ -822,19 +1765,40 @@ def _preflight_runtime(
     )
     runtime.registry.require_no_scalar_rollback_session()
     _require_runtime_floor(runtime.registry.load(), scalar_runtime=False)
+    if consumer in _background_consumers():
+        # MVR-06A: once the MVR-06 floor is recorded, a background consumer may start
+        # only under one complete, valid delegated background-role and intent lineage.
+        # Before the floor this returns None and the legacy path is unchanged.
+        _require_background_authority(layout.registry_path)
     ledger = runtime.ledger.require_existing()
     if not ledger.legacy_bootstrap_complete:
         raise RegistryError("host-global legacy owner inventory bootstrap is incomplete")
+    if consumer in _background_consumers():
+        _start_background_supervisor(runtime, consumer)
     known_roots = [Path(item.path) for item in runtime.registry.load().registrations.values()]
     validate_registry_disjoint_from_content(
         layout.registry_path,
         [Path(value) for value in configured_roots] + known_roots,
     )
+    transfer_path = layout.root / "channel-transfer.json"
+    if transfer_path.exists():
+        from app.instance.instance_state import _read_private_json
+        transfer = _read_private_json(transfer_path)
+        source_record = transfer.get("source")
+        retired_root = source_record.get("path") if isinstance(source_record, dict) else None
+        if retired_root and any(
+            same_filesystem_root(resolve_filesystem_root_identity(value), resolve_filesystem_root_identity(retired_root))
+            for value in configured_roots
+        ):
+            raise RegistryError("retiring source binding is restart-fenced; select another binding explicitly")
     if configured_roots:
         watcher_root = os.getenv("WATCHER_VAULT_PATH", "").strip() or configured_roots[0]
         registration = runtime.bootstrap_env_binding(
             vault_root=Path(configured_roots[0]),
             watcher_vault_path=Path(watcher_root),
+            legacy_owner_receipt_path=(
+                host_global_root / "legacy-owner-inventory.json"
+            ),
         )
         binding_id: str | None = registration.vault_binding_id
     else:
@@ -873,6 +1837,21 @@ def _require_runtime_floor(snapshot: RegistrySnapshot, *, scalar_runtime: bool) 
             "minimum runtime principal blocks a credential-only scalar image; use a "
             "compatible roll-forward image instead of scalar rollback"
         )
+    foreground_floor = floors.get("minimumForegroundOwnership")
+    if foreground_floor is not None and (foreground_floor != "mvr05c.v1" or scalar_runtime):
+        raise CapabilityNotReadyError("foreground ownership floor requires a compatible runtime")
+    settings_rebind_floor = str(
+        floors.get(MINIMUM_SETTINGS_REBIND_RUNTIME_KEY) or ""
+    ).strip()
+    if settings_rebind_floor:
+        if settings_rebind_floor != MINIMUM_SETTINGS_REBIND_RUNTIME:
+            raise CapabilityNotReadyError(
+                "settings rebind runtime floor blocks this API/watcher image before start"
+            )
+        if scalar_runtime:
+            raise CapabilityNotReadyError(
+                "settings rebind runtime floor blocks every legacy scalar writer"
+            )
 
 
 def _preflight_scalar_rollback(
@@ -1150,6 +2129,8 @@ def _load_deployment_quiescence_proof(path: Path) -> DeploymentQuiescenceProof:
                 if payload.get("owner_receipt_digest") is not None
                 else None
             ),
+            controller_namespace_digest=payload.get("controller_namespace_digest"),
+            native_execution_context=payload.get("native_execution_context"),
         )
     except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
         raise InstanceStatePreflightError(
@@ -1452,6 +2433,11 @@ def _roll_forward_scalar_rollback(
 _DEPLOYMENT_FENCE_SCHEMA = "agentic-pkm.instance-state-deployment-fence.v1"
 _LEGACY_INVENTORY_SCHEMA = "agentic-pkm.legacy-owner-inventory.v1"
 _LEGACY_INVENTORY_SOURCE_DIGEST_RE = re.compile(r"^[0-9a-f]{64}$")
+_LEGACY_OWNER_IDENTITY_RE = re.compile(r"^(?:inode:[0-9]+:[0-9]+|path:/.*)$")
+_MVR05_OWNER_INVENTORY_VISIBILITY_TIMEOUT_SECONDS = 1.0
+_MVR05_OWNER_INVENTORY_VISIBILITY_RETRY_SECONDS = 0.05
+_MVR05_QUIESCENCE_INVENTORY_VISIBILITY_TIMEOUT_SECONDS = 1.0
+_MVR05_QUIESCENCE_INVENTORY_VISIBILITY_RETRY_SECONDS = 0.05
 _DEPLOYMENT_LEASE_SCHEMA = "agentic-pkm.host-deployment-lease.v3"
 _DEPLOYMENT_COMPATIBILITY_BLOCK_SCHEMA = (
     "agentic-pkm.host-deployment-compatibility-block.v1"
@@ -1476,6 +2462,32 @@ def _any_deployment_lease_exists(host_global_root: Path) -> bool:
     return _deployment_lease_path(
         host_global_root
     ).exists() or _legacy_deployment_lease_path(host_global_root).exists()
+
+
+def _read_deployment_quiescence_inventory(
+    inventory_file: Path,
+) -> tuple[bytes, dict[str, object]]:
+    """Read a bind-mounted quiescence inventory after its publication converges.
+
+    The host producer publishes the inventory atomically, but Docker/Colima can
+    briefly expose the destination while the replacement is still propagating
+    into the container mount. Retry only parse failures; schema and authority
+    validation remain fail-closed in the caller once a complete JSON document
+    is visible.
+    """
+
+    deadline = time.monotonic() + _MVR05_QUIESCENCE_INVENTORY_VISIBILITY_TIMEOUT_SECONDS
+    while True:
+        try:
+            inventory_bytes = inventory_file.read_bytes()
+            inventory = json.loads(inventory_bytes)
+            if not isinstance(inventory, dict):
+                raise ValueError
+            return inventory_bytes, inventory
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(_MVR05_QUIESCENCE_INVENTORY_VISIBILITY_RETRY_SECONDS)
 
 
 def _deployment_public_root(host_global_root: Path) -> Path:
@@ -1702,6 +2714,9 @@ def _compatibility_block_payload(
         "owner_receipt_digest",
         "scalar_roll_forward",
         "result",
+        "controller_namespace_digest",
+        "dormant_ownership_preparation",
+        "native_execution_context",
     ):
         if key in lease:
             payload[key] = lease[key]
@@ -1715,6 +2730,7 @@ def _require_matching_compatibility_block(
     reconcile_from_previous_phase: bool = False,
     reconcile_dead_claim_controller: bool = False,
 ) -> dict[str, object]:
+    _require_completed_dormant_ownership_preparation(host_global_root)
     current = (
         _read_deployment_lease(host_global_root)
         if lease is None
@@ -1898,9 +2914,26 @@ def _begin_instance_state_deployment(
     legacy_path: Path,
     controller_pid: int,
     controller_start_token: str,
+    native_execution_context: dict[str, object] | None = None,
 ) -> dict[str, object]:
     """Install the restart fence before any legacy writer is stopped."""
 
+    # Owner-authorized source-only #5937 integration: refuse a pending TEST
+    # reservation before ordinary setup or takeover can erase its safety state.
+    from app.instance.legacy_owner_recovery import require_native_begin_context
+    with _deployment_admission_locked(
+        host_global_root, timeout_s=DEPLOYMENT_BEGIN_ADMISSION_TIMEOUT_S
+    ):
+        _require_completed_dormant_ownership_preparation(host_global_root)
+        if native_execution_context is not None:
+            from app.instance.legacy_owner_recovery import require_test_native_context
+            context = require_test_native_context(native_execution_context)
+            if (channel != "test" or context["instance_state_root"] != str(instance_state_root)
+                or context["host_global_root"] != str(host_global_root)
+                or context["controller_pid"] != controller_pid
+                or context["controller_start_token"] != controller_start_token):
+                raise InstanceStatePreflightError("TEST native context changed")
+        require_native_begin_context(host_global_root, native_execution_context)
     state_mount = _assert_mount_root(instance_state_root, "instance-state")
     ownership_root = _assert_mount_root(host_global_root, "host-global")
     if controller_pid <= 0 or _CONTROLLER_START_TOKEN_RE.fullmatch(controller_start_token) is None:
@@ -1920,7 +2953,13 @@ def _begin_instance_state_deployment(
         "pid": controller_pid,
         "start_token": controller_start_token,
     }
-    with _deployment_admission_locked(ownership_root):
+    with _deployment_admission_locked(
+        ownership_root, timeout_s=DEPLOYMENT_BEGIN_ADMISSION_TIMEOUT_S
+    ):
+        _require_completed_dormant_ownership_preparation(ownership_root)
+        if native_execution_context is not None:
+            require_test_native_context(native_execution_context)
+        require_native_begin_context(ownership_root, native_execution_context, retire_inventory=True)
         root_lease_path = _legacy_deployment_lease_path(ownership_root)
         root_authority = (
             _read_legacy_deployment_lease(ownership_root)
@@ -1934,6 +2973,9 @@ def _begin_instance_state_deployment(
                 _complete_instance_state_deployment_cleanup(ownership_root)
                 existing_lease = None
                 root_authority = None
+                if native_execution_context is not None:
+                    require_test_native_context(native_execution_context)
+                    require_native_begin_context(ownership_root, native_execution_context, retire_inventory=True)
             elif (
                 root_authority is not None
                 and root_authority.get("schema")
@@ -1972,6 +3014,9 @@ def _begin_instance_state_deployment(
                 _complete_instance_state_deployment_cleanup(ownership_root)
                 root_authority = None
                 compatibility_resume = False
+                if native_execution_context is not None:
+                    require_test_native_context(native_execution_context)
+                    require_native_begin_context(ownership_root, native_execution_context, retire_inventory=True)
             elif (
                 root_authority.get("phase") != "claimed"
                 or root_authority.get("channel_id") != channel
@@ -2174,6 +3219,8 @@ def _begin_instance_state_deployment(
         }
         if scalar_receipt_resume is not None:
             lease["scalar_roll_forward"] = scalar_receipt_resume
+        if native_execution_context is not None:
+            lease["native_execution_context"] = native_execution_context
         payload: dict[str, object] = {
             "schema": _DEPLOYMENT_FENCE_SCHEMA,
             "channel_id": channel,
@@ -2183,6 +3230,8 @@ def _begin_instance_state_deployment(
             "diagnostic_fingerprint": diagnostic_fingerprint,
         }
         compatibility = _compatibility_block_payload(lease)
+        if native_execution_context is not None:
+            payload["native_execution_context"] = native_execution_context
         if not root_lease_path.exists():
             _write_private_json(root_lease_path, compatibility)
         if lease_path.exists():
@@ -2197,7 +3246,69 @@ def _begin_instance_state_deployment(
         return payload
 
 
+def _require_completed_dormant_ownership_preparation(host_global_root: Path) -> None:
+    from app.instance.legacy_owner_recovery import require_completed_preparation
+    require_completed_preparation(Path(host_global_root))
+
+
+def _bind_test_owner_proof(
+    *, channel: str, instance_state_root: Path, host_global_root: Path,
+    owner_receipt_path: Path, expected_owner_receipt_sha256: str,
+    quiescence_proof_path: Path,
+) -> dict[str, object]:
+    from app.instance.legacy_owner_recovery import (
+        _capture_geometry, _private_directory, require_native_window, require_test_controller,
+    )
+    if channel != "test":
+        raise InstanceStatePreflightError("TEST owner proof binding refused")
+    for root in (instance_state_root, host_global_root):
+        _capture_geometry(root)
+        _private_directory(root)
+    if (owner_receipt_path != host_global_root / "legacy-owner-inventory.json"
+        or quiescence_proof_path != host_global_root / "deployment-quiescence-proof.json"):
+        raise InstanceStatePreflightError("TEST owner proof binding refused")
+    layout = InstanceStateLayout.for_channel(instance_state_root, channel)
+    layout.require_existing()
+    with _deployment_admission_locked(host_global_root), _producer_transition_locked(layout):
+        _require_completed_dormant_ownership_preparation(host_global_root)
+        proof = _load_deployment_quiescence_proof(quiescence_proof_path)
+        if proof.native_execution_context != require_native_window(host_global_root, required=True):
+            raise InstanceStatePreflightError("TEST native context changed")
+        require_test_controller(proof, (instance_state_root, host_global_root))
+        proof.require_valid(channel_id="test")
+        inventory = _read_deployment_quiescence_inventory(
+            host_global_root / "deployment-quiescence-inventory.json")[1]
+        if inventory.get("controller_namespace_digest") != proof.controller_namespace_digest:
+            raise InstanceStatePreflightError("TEST controller namespace changed")
+        owners = _load_legacy_owner_inventory_payload(owner_receipt_path,
+            expected_sha256=expected_owner_receipt_sha256)
+        rows = owners.get("owners")
+        if (not isinstance(rows, list) or len(rows) != 1
+            or any(not isinstance(row, dict) or row.get("channel_id") != "test" for row in rows)):
+            raise InstanceStatePreflightError("TEST owner proof binding refused")
+        bound = _bind_legacy_owner_inventory_to_proof(inventory_path=owner_receipt_path,
+            quiescence_proof=proof, channel=channel, host_global_root=host_global_root,
+            expected_sha256=expected_owner_receipt_sha256)
+        bound.require_canonical_authority(channel_id="test", host_global_root=host_global_root,
+            owner_receipt_path=owner_receipt_path)
+        return {"channel": "test", "bound": True, "activation": "inactive_fenced",
+            "owner_receipt_sha256": hashlib.sha256(owner_receipt_path.read_bytes()).hexdigest()}
+
+
 def _prove_instance_state_quiescence(
+    *, channel: str, host_global_root: Path, inventory_path: Path
+) -> DeploymentQuiescenceProof:
+    # Serialize from the first safety read through the last publication write.
+    from app.instance.legacy_owner_recovery import native_operation_refusal
+    with native_operation_refusal(host_global_root) as observe_native, _deployment_admission_locked(host_global_root):
+        observe_native()
+        _require_completed_dormant_ownership_preparation(host_global_root)
+        return _prove_instance_state_quiescence_locked(
+            channel=channel, host_global_root=host_global_root, inventory_path=inventory_path,
+        )
+
+
+def _prove_instance_state_quiescence_locked(
     *, channel: str, host_global_root: Path, inventory_path: Path
 ) -> DeploymentQuiescenceProof:
     """Bind two-pass all-domain stopped inventory evidence to the host lease."""
@@ -2218,8 +3329,17 @@ def _prove_instance_state_quiescence(
             or inventory_metadata.st_mode & 0o777 != 0o600
         ):
             raise ValueError
-        inventory_bytes = inventory_file.read_bytes()
-        inventory = json.loads(inventory_bytes)
+        inventory_bytes, inventory = _read_deployment_quiescence_inventory(
+            inventory_file
+        )
+        if lease.get("native_execution_context") is not None and (
+            inventory.get("native_execution_context") != lease["native_execution_context"]
+            or inventory.get("deployment_nonce") != lease.get("nonce")
+        ):
+            from app.instance.legacy_owner_recovery import _test_refusal
+            raise _test_refusal()
+        if inventory.get("native_execution_context") != lease.get("native_execution_context"):
+            raise ValueError
         domains = inventory.get("domains")
         controller = lease.get("controller")
         inventory_controller = inventory.get("controller")
@@ -2258,7 +3378,7 @@ def _prove_instance_state_quiescence(
             raise ValueError
         claim_identity = {
             key: lease.get(key)
-            for key in ("channel_id", "nonce", "controller", "legacy_path")
+            for key in ("channel_id", "nonce", "controller", "legacy_path", "native_execution_context")
         }
     except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
         raise InstanceStatePreflightError("complete two-pass host-wide quiescence inventory is required") from exc
@@ -2288,7 +3408,15 @@ def _prove_instance_state_quiescence(
             "inventory_digest": digest,
             "all_consumers_stopped": True,
         }
+        namespace = inventory.get("controller_namespace_digest")
+        if namespace is not None:
+            if not isinstance(namespace, str) or re.fullmatch(r"[0-9a-f]{64}", namespace) is None:
+                raise InstanceStatePreflightError("controller namespace evidence is invalid")
+            lease["controller_namespace_digest"] = namespace
+        from app.instance.legacy_owner_recovery import require_native_window
+        require_native_window(root)
         _replace_private_json(lease_path, lease)
+        require_native_window(root)
         _replace_private_json(
             _legacy_deployment_lease_path(root),
             _compatibility_block_payload(lease),
@@ -2306,10 +3434,19 @@ def _prove_instance_state_quiescence(
             "lease_path": str(lease_path),
             "controller": controller,
         }
+        if namespace is not None:
+            proof_payload["controller_namespace_digest"] = namespace
+        if lease.get("native_execution_context") is not None:
+            proof_payload["native_execution_context"] = lease["native_execution_context"]
         if proof_path.exists():
+            require_native_window(root)
             _replace_private_json(proof_path, proof_payload)
         else:
+            require_native_window(root)
             _write_private_json(proof_path, proof_payload)
+    native_context = lease.get("native_execution_context")
+    if native_context is not None and not isinstance(native_context, dict):
+        raise InstanceStatePreflightError("TEST native context is invalid")
     return DeploymentQuiescenceProof(
         channel,
         str(lease["nonce"]),
@@ -2317,6 +3454,8 @@ def _prove_instance_state_quiescence(
         lease_path,
         int(controller["pid"]),
         str(controller["start_token"]),
+        controller_namespace_digest=namespace,
+        native_execution_context=native_context,
     )
 
 
@@ -2332,7 +3471,53 @@ def _legacy_owner_receipt_digest(payload: Mapping[str, object]) -> str:
     )
 
 
-def _load_legacy_owner_inventory_payload(inventory_path: Path) -> dict[str, object]:
+def _read_legacy_owner_inventory_bytes(
+    inventory: Path,
+    *,
+    expected_sha256: str | None,
+) -> bytes:
+    """Read an owner receipt, waiting only for its producer-proven bytes.
+
+    Docker/Colima may briefly project the old file after the host producer has
+    atomically published the new receipt. A syntactically valid stale receipt
+    cannot be accepted: only the exact digest calculated by that producer may
+    pass this visibility barrier. A missing/unreadable receipt and a timeout
+    remain ordinary fail-closed preflight failures.
+    """
+
+    if expected_sha256 is None:
+        deadline = time.monotonic() + _MVR05_OWNER_INVENTORY_VISIBILITY_TIMEOUT_SECONDS
+        while True:
+            try:
+                payload = inventory.read_bytes()
+                json.loads(payload)
+                return payload
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(_MVR05_OWNER_INVENTORY_VISIBILITY_RETRY_SECONDS)
+    if _LEGACY_INVENTORY_SOURCE_DIGEST_RE.fullmatch(expected_sha256) is None:
+        raise InstanceStatePreflightError(
+            "expected legacy-owner inventory digest is invalid"
+        )
+
+    deadline = time.monotonic() + _MVR05_OWNER_INVENTORY_VISIBILITY_TIMEOUT_SECONDS
+    while True:
+        payload = inventory.read_bytes()
+        if hashlib.sha256(payload).hexdigest() == expected_sha256:
+            return payload
+        if time.monotonic() >= deadline:
+            raise InstanceStatePreflightError(
+                "legacy-owner inventory did not converge to the expected deployed digest"
+            )
+        time.sleep(_MVR05_OWNER_INVENTORY_VISIBILITY_RETRY_SECONDS)
+
+
+def _load_legacy_owner_inventory_payload(
+    inventory_path: Path,
+    *,
+    expected_sha256: str | None = None,
+) -> dict[str, object]:
     try:
         inventory = Path(inventory_path)
         metadata = inventory.lstat()
@@ -2342,7 +3527,12 @@ def _load_legacy_owner_inventory_payload(inventory_path: Path) -> dict[str, obje
             or metadata.st_mode & 0o777 != 0o600
         ):
             raise ValueError
-        payload = json.loads(inventory.read_text(encoding="utf-8"))
+        payload = json.loads(
+            _read_legacy_owner_inventory_bytes(
+                inventory,
+                expected_sha256=expected_sha256,
+            )
+        )
         if not isinstance(payload, dict):
             raise ValueError
         source_evidence = payload.get("source_evidence")
@@ -2359,6 +3549,10 @@ def _load_legacy_owner_inventory_payload(inventory_path: Path) -> dict[str, obje
             or not isinstance(source_evidence.get("docker"), list)
             or not isinstance(source_evidence.get("config"), list)
             or not isinstance(source_evidence.get("owner_identities"), list)
+            or (
+                "retired_owner_identities" in source_evidence
+                and not isinstance(source_evidence.get("retired_owner_identities"), list)
+            )
             or any(
                 not isinstance(item, str)
                 or (
@@ -2382,15 +3576,148 @@ def _load_legacy_owner_inventory_payload(inventory_path: Path) -> dict[str, obje
     return payload
 
 
+def _legacy_owner_identity_evidence(
+    payload: Mapping[str, object],
+) -> dict[tuple[str, str], tuple[str, tuple[str, ...], tuple[str, ...]]]:
+    """Validate the host-produced physical identity carried by a private receipt.
+
+    The caller may be in a mount namespace where the recorded roots cannot be
+    stat'ed.  Root strings are therefore correlation fields only; all physical
+    identity comes from the digest-bound producer evidence below.
+    """
+
+    source_evidence = payload.get("source_evidence")
+    owners = payload.get("owners")
+    if not isinstance(source_evidence, dict) or not isinstance(owners, list):
+        raise InstanceStatePreflightError("legacy-owner inventory entries are invalid")
+    rows = source_evidence.get("owner_identities")
+    if not isinstance(rows, list) or len(rows) != len(owners):
+        raise InstanceStatePreflightError("legacy-owner inventory entries are invalid")
+    evidence: dict[tuple[str, str], tuple[str, tuple[str, ...], tuple[str, ...]]] = {}
+    for owner, row in zip(owners, rows, strict=True):
+        if not isinstance(owner, dict) or not isinstance(row, dict):
+            raise InstanceStatePreflightError("legacy-owner inventory entries are invalid")
+        channel = str(owner.get("channel_id") or "").strip()
+        root = str(owner.get("root") or "").strip()
+        identity = str(row.get("identity") or "").strip()
+        ancestors = row.get("ancestor_identities")
+        legacy_ancestors = row.get("legacy_ancestor_identities", [])
+        if (
+            not channel
+            or not root
+            or not Path(root).is_absolute()
+            or row.get("channel_id") != channel
+            or row.get("root") != root
+            or _LEGACY_OWNER_IDENTITY_RE.fullmatch(identity) is None
+            or not isinstance(ancestors, list)
+            or not ancestors
+            or any(
+                not isinstance(value, str)
+                or _LEGACY_OWNER_IDENTITY_RE.fullmatch(value) is None
+                for value in ancestors
+            )
+            or len(set(ancestors)) != len(ancestors)
+            or identity in ancestors
+            or not isinstance(legacy_ancestors, list)
+            or any(
+                not isinstance(value, str)
+                or not value.startswith("inode:")
+                or _LEGACY_OWNER_IDENTITY_RE.fullmatch(value) is None
+                for value in legacy_ancestors
+            )
+            or len(set(legacy_ancestors)) != len(legacy_ancestors)
+        ):
+            raise InstanceStatePreflightError("legacy-owner inventory entries are invalid")
+        key = (channel, root)
+        if key in evidence:
+            raise InstanceStatePreflightError("legacy-owner inventory entries are invalid")
+        evidence[key] = (identity, tuple(ancestors), tuple(legacy_ancestors))
+    return evidence
+
+
+def _legacy_retired_owner_identity_evidence(
+    payload: Mapping[str, object],
+) -> list[LegacyOwner]:
+    """Validate host-captured identity rows for historical ownership tombstones."""
+
+    source_evidence = payload.get("source_evidence")
+    if not isinstance(source_evidence, dict):
+        raise InstanceStatePreflightError("legacy retired-owner inventory entries are invalid")
+    rows = source_evidence.get("retired_owner_identities", [])
+    if not isinstance(rows, list):
+        raise InstanceStatePreflightError("legacy retired-owner inventory entries are invalid")
+    receipt_digest = str(payload.get("receipt_digest") or "") or None
+    evidence: list[LegacyOwner] = []
+    seen: set[tuple[str, str]] = set()
+    for row in rows:
+        if not isinstance(row, dict):
+            raise InstanceStatePreflightError(
+                "legacy retired-owner inventory entries are invalid"
+            )
+        channel = str(row.get("channel_id") or "").strip()
+        binding_id = str(row.get("vault_binding_id") or "").strip()
+        root_text = str(row.get("root") or "").strip()
+        identity = str(row.get("identity") or "").strip()
+        ancestors = row.get("ancestor_identities")
+        legacy_ancestors = row.get("legacy_ancestor_identities")
+        root = Path(root_text)
+        key = (channel, binding_id)
+        if (
+            not channel
+            or not binding_id
+            or not root_text
+            or not root.is_absolute()
+            or str(root.expanduser().resolve(strict=False)) != root_text
+            or _LEGACY_OWNER_IDENTITY_RE.fullmatch(identity) is None
+            or not identity.startswith("inode:")
+            or not isinstance(ancestors, list)
+            or not ancestors
+            or any(
+                not isinstance(value, str)
+                or _LEGACY_OWNER_IDENTITY_RE.fullmatch(value) is None
+                for value in ancestors
+            )
+            or len(set(ancestors)) != len(ancestors)
+            or identity in ancestors
+            or not isinstance(legacy_ancestors, list)
+            or any(
+                not isinstance(value, str)
+                or not value.startswith("inode:")
+                or _LEGACY_OWNER_IDENTITY_RE.fullmatch(value) is None
+                for value in legacy_ancestors
+            )
+            or len(set(legacy_ancestors)) != len(legacy_ancestors)
+            or key in seen
+        ):
+            raise InstanceStatePreflightError(
+                "legacy retired-owner inventory entries are invalid"
+            )
+        seen.add(key)
+        evidence.append(
+            LegacyOwner(
+                channel,
+                binding_id,
+                root,
+                identity,
+                tuple(ancestors),
+                tuple(legacy_ancestors),
+                receipt_digest,
+            )
+        )
+    return evidence
+
+
 def _bind_legacy_owner_inventory_to_proof(
     *,
     inventory_path: Path,
     quiescence_proof: DeploymentQuiescenceProof,
     channel: str,
     host_global_root: Path,
+    expected_sha256: str | None = None,
 ) -> DeploymentQuiescenceProof:
     """Bind the drained-owner receipt to the already-proved deployment lease."""
 
+    _require_completed_dormant_ownership_preparation(host_global_root)
     ownership_root = Path(host_global_root).expanduser().resolve(strict=False)
     inventory = Path(inventory_path).expanduser().resolve(strict=False)
     lease_path = _deployment_lease_path(ownership_root).resolve(strict=False)
@@ -2448,12 +3775,19 @@ def _bind_legacy_owner_inventory_to_proof(
         raise InstanceStatePreflightError(
             "drained legacy-owner receipt does not match the active restart fence"
         )
-    payload = _load_legacy_owner_inventory_payload(inventory)
+    payload = _load_legacy_owner_inventory_payload(
+        inventory,
+        expected_sha256=expected_sha256,
+    )
     binding_fields = {
         "deployment_nonce": quiescence_proof.nonce,
         "controller": controller,
         "quiescence_inventory_digest": quiescence_proof.inventory_digest,
     }
+    if quiescence_proof.controller_namespace_digest is not None:
+        binding_fields["controller_namespace_digest"] = quiescence_proof.controller_namespace_digest
+    if quiescence_proof.native_execution_context is not None:
+        binding_fields["native_execution_context"] = quiescence_proof.native_execution_context
     existing_binding = {
         key: payload.get(key)
         for key in (*binding_fields, "receipt_digest")
@@ -2481,10 +3815,15 @@ def _bind_legacy_owner_inventory_to_proof(
             "proved deployment lease is bound to another drained-owner receipt"
         )
     if not existing_binding:
+        from app.instance.legacy_owner_recovery import require_native_window
+        require_native_window(ownership_root)
         _replace_private_json(inventory, bound_payload)
     if existing_lease_digest is None:
+        from app.instance.legacy_owner_recovery import require_native_window
+        require_native_window(ownership_root)
         lease = lease | {"owner_receipt_digest": receipt_digest}
         _replace_private_json(lease_path, lease)
+        require_native_window(ownership_root)
         _replace_private_json(
             _legacy_deployment_lease_path(ownership_root),
             _compatibility_block_payload(lease),
@@ -2505,6 +3844,12 @@ def _bind_legacy_owner_inventory_to_proof(
         "controller": expected_controller,
         "owner_receipt_digest": receipt_digest,
     }
+    if bound_proof.controller_namespace_digest is not None:
+        proof_payload["controller_namespace_digest"] = bound_proof.controller_namespace_digest
+    if bound_proof.native_execution_context is not None:
+        proof_payload["native_execution_context"] = bound_proof.native_execution_context
+    from app.instance.legacy_owner_recovery import require_native_window
+    require_native_window(ownership_root)
     _replace_private_json(proof_path, proof_payload)
     bound_proof.require_valid(channel_id=channel)
     return bound_proof
@@ -2516,8 +3861,26 @@ def _load_legacy_owner_inventory(
     registry: RegistrySnapshot,
     channel: str,
     quiescence_proof: DeploymentQuiescenceProof | None = None,
+    expected_sha256: str | None = None,
+    require_receipt_integrity: bool = False,
+    require_explicit_binding: bool = False,
+    retired_owners_out: list[LegacyOwner] | None = None,
 ) -> list[LegacyOwner]:
-    payload = _load_legacy_owner_inventory_payload(inventory_path)
+    payload = _load_legacy_owner_inventory_payload(
+        inventory_path,
+        expected_sha256=expected_sha256,
+    )
+    identity_evidence = _legacy_owner_identity_evidence(payload)
+    retired_owners = _legacy_retired_owner_identity_evidence(payload)
+    if require_receipt_integrity:
+        receipt_digest = str(payload.get("receipt_digest") or "")
+        if (
+            _LEGACY_INVENTORY_SOURCE_DIGEST_RE.fullmatch(receipt_digest) is None
+            or receipt_digest != _legacy_owner_receipt_digest(payload)
+        ):
+            raise InstanceStatePreflightError(
+                "drained legacy-owner receipt is stale or forged"
+            )
     if quiescence_proof is not None:
         expected_controller = {
             "pid": quiescence_proof.controller_pid,
@@ -2536,6 +3899,8 @@ def _load_legacy_owner_inventory(
             raise InstanceStatePreflightError(
                 "drained legacy-owner receipt is not bound to this deployment proof"
             )
+    if retired_owners_out is not None:
+        retired_owners_out.extend(retired_owners)
 
     owner_payload = payload.get("owners")
     if not isinstance(owner_payload, list):
@@ -2545,24 +3910,54 @@ def _load_legacy_owner_inventory(
         if not isinstance(item, dict):
             raise InstanceStatePreflightError("legacy-owner inventory entry is invalid")
         owner_channel = str(item.get("channel_id") or "").strip()
-        root = Path(str(item.get("root") or "")).expanduser().resolve(strict=False)
-        if not owner_channel or not root.is_dir():
+        root_text = str(item.get("root") or "").strip()
+        root = Path(root_text)
+        if not owner_channel or not root_text or not root.is_absolute():
             raise InstanceStatePreflightError("legacy-owner inventory entry is invalid")
+        try:
+            (
+                root_identity,
+                ancestor_identities,
+                legacy_ancestor_identities,
+            ) = identity_evidence[(owner_channel, root_text)]
+        except KeyError as exc:
+            raise InstanceStatePreflightError(
+                "legacy-owner inventory entries are invalid"
+            ) from exc
         binding_id = str(item.get("vault_binding_id") or "").strip()
+        path_matches = [
+            registration
+            for registration in registry.registrations.values()
+            if Path(registration.path).expanduser().resolve(strict=False)
+            == Path(root_text).expanduser().resolve(strict=False)
+        ]
         if owner_channel == channel:
-            for registration in registry.registrations.values():
-                if same_filesystem_root(
-                    resolve_filesystem_root_identity(root),
-                    resolve_filesystem_root_identity(registration.path),
-                ):
-                    binding_id = registration.vault_binding_id
-                    break
-        if not binding_id:
-            digest = hashlib.sha256(f"{owner_channel}\0{root}".encode()).hexdigest()[:20]
-            binding_id = f"legacy-{owner_channel}-{digest}"
-        owners.append(LegacyOwner(owner_channel, binding_id, root))
-    if len({owner.vault_binding_id for owner in owners}) != len(owners):
-        raise InstanceStatePreflightError("legacy-owner inventory repeats a binding identity")
+            if require_explicit_binding and (
+                not binding_id
+                or len(path_matches) != 1
+                or binding_id != path_matches[0].vault_binding_id
+            ):
+                raise InstanceStatePreflightError(
+                    "legacy-owner receipt binding does not match the registered root"
+                )
+            if not binding_id and path_matches:
+                # This is a lexical correlation after the host producer has
+                # authenticated the physical identity; do not inspect either
+                # host root from the mount-blind deployment container.
+                binding_id = path_matches[0].vault_binding_id
+        owners.append(
+            LegacyOwner(
+                owner_channel,
+                binding_id,
+                root,
+                root_identity,
+                ancestor_identities,
+                legacy_ancestor_identities,
+                str(payload.get("receipt_digest"))
+                if payload.get("receipt_digest") is not None
+                else None,
+            )
+        )
     represented = {owner.vault_binding_id for owner in owners if owner.channel_id == channel}
     missing_bindings = set(registry.registrations) - represented
     if missing_bindings:
@@ -2570,6 +3965,543 @@ def _load_legacy_owner_inventory(
             "legacy-owner inventory omits a current-channel registration"
         )
     return owners
+
+
+def _converge_authenticated_legacy_ledger(
+    *,
+    channel: str,
+    registry: RegistrySnapshot,
+    ledger: OwnershipLedger,
+    owners: tuple[LegacyOwner, ...],
+    retired_owners: tuple[LegacyOwner, ...] = (),
+) -> LedgerSnapshot:
+    """Converge a schema-v1 ledger only through its authenticated inventory seam."""
+
+    try:
+        resolved_owners = ledger.resolve_live_owner_bindings(
+            owners,
+            allow_legacy=True,
+        )
+    except LedgerError as exc:
+        raise InstanceStatePreflightError(
+            f"registry/ledger consistency verification failed: {exc}"
+        ) from exc
+    registrations = {binding_id: None for binding_id in registry.registrations}
+    if registry.revision == 0:
+        # A dormant registry has no registrations to compare, but it is not a
+        # second authority: the complete host-validated inventory supplies the
+        # exact existing bindings solely for the ledger authentication check.
+        registrations.update(
+            {
+                owner.vault_binding_id: None
+                for owner in resolved_owners
+                if owner.channel_id == channel
+            }
+        )
+    try:
+        return ledger.require_registry_consistency(
+            channel_id=channel,
+            registrations=registrations,
+            tombstones={
+                binding_id: Path(item.path)
+                for binding_id, item in registry.removal_tombstones.items()
+            },
+            transfer_lineage=tuple(
+                {
+                    "ownership_transfer_id": item.ownership_transfer_id,
+                    "source_channel_id": item.source_channel_id,
+                    "source_binding_id": item.source_binding_id,
+                    "destination_channel_id": item.destination_channel_id,
+                    "destination_binding_id": item.destination_binding_id,
+                }
+                for item in registry.transfer_lineage
+            ),
+            global_live_owners=resolved_owners,
+            global_retired_owners=retired_owners,
+            require_materialized_roots=False,
+        )
+    except LedgerError as exc:
+        raise InstanceStatePreflightError(
+            f"registry/ledger consistency verification failed: {exc}"
+        ) from exc
+
+
+def _materialize_authenticated_channel_registrations(
+    *,
+    channel: str,
+    registry: VaultRegistryStore,
+    ledger: OwnershipLedger,
+    owners: tuple[LegacyOwner, ...],
+    owners_authenticated: bool = False,
+) -> RegistrySnapshot:
+    """Materialize an empty registry from the already-authenticated owner receipt.
+
+    A fresh instance-state volume can outlive the legacy app-local settings file. In
+    that shape MVR-05 has enough fenced host evidence to retain an existing binding,
+    but no legacy export is available to populate the channel registry. Reusing only
+    binding IDs and canonical paths from the receipt keeps this recovery inside the
+    existing authority seam; it never invents a new host lease or reads foreign
+    configuration as an ownership source.
+    """
+
+    from app.instance._storage_boundary import _STORAGE_MUTATION_CAPABILITY
+
+    channel_owners = tuple(
+        owner
+        for owner in owners
+        if owner.channel_id == channel and owner.vault_binding_id
+    )
+    # Ledger evidence is read before the registry lock.  Recovery therefore
+    # follows the canonical ownership-ledger -> registry-store order even when
+    # retired TEST bindings need dormant tombstones materialized.
+    tombstone_paths: dict[str, str] = {}
+    transfer_lineage: tuple[TransferLineage, ...] = ()
+    with ledger._locked(allow_legacy_rotation=True):
+        key = ledger._load_or_create_key_locked(allow_create=False)
+        current = ledger._load_or_create_ledger_locked(
+            key, allow_create=False, allow_legacy=True
+        )
+        transfer_lineage = tuple(
+            TransferLineage(
+                source_binding_id=item.source_binding_id,
+                destination_binding_id=item.destination_binding_id,
+                local_instance_id=None,
+                vault_id=None,
+                source_channel_id=item.source_channel_id,
+                destination_channel_id=item.destination_channel_id,
+                # The host ledger authenticates the transfer identity and root
+                # lineage, but does not retain either registry's revision. A
+                # reconstructed registry records the bounded recovery epoch
+                # rather than inventing source-registry metadata.
+                source_registry_revision=0,
+                destination_registry_revision=0,
+                ownership_transfer_id=item.transfer_id,
+            )
+            for item in current.transfer_lineage
+            if item.destination_channel_id == channel
+        )
+        for binding_id, lease in current.tombstones.items():
+            if lease.channel_id != channel:
+                continue
+            root = str(
+                Path(ledger._open_root(lease.sealed_root, key))
+                .expanduser()
+                .resolve(strict=False)
+            )
+            tombstone_paths[binding_id] = root
+    snapshot = registry.load()
+    registered_binding_ids = set(snapshot.registrations)
+    owner_binding_ids = {owner.vault_binding_id for owner in channel_owners}
+    expected_tombstone_ids = set(tombstone_paths)
+    existing_tombstone_ids = set(snapshot.removal_tombstones)
+    if not existing_tombstone_ids.issubset(expected_tombstone_ids):
+        raise InstanceStatePreflightError(
+            "recovered registry contains an unexpected ownership tombstone"
+        )
+    for binding_id, tombstone in snapshot.removal_tombstones.items():
+        if str(Path(tombstone.path).expanduser().resolve(strict=False)) != tombstone_paths[binding_id]:
+            raise InstanceStatePreflightError(
+                "recovered registry tombstone does not match the ownership ledger"
+            )
+    expected_lineage_ids = {
+        (
+            item.ownership_transfer_id,
+            item.source_channel_id,
+            item.source_binding_id,
+            item.destination_channel_id,
+            item.destination_binding_id,
+        )
+        for item in transfer_lineage
+    }
+    existing_lineage_ids = {
+        (
+            item.ownership_transfer_id,
+            item.source_channel_id,
+            item.source_binding_id,
+            item.destination_channel_id,
+            item.destination_binding_id,
+        )
+        for item in snapshot.transfer_lineage
+    }
+    if not existing_lineage_ids.issubset(expected_lineage_ids):
+        raise InstanceStatePreflightError(
+            "recovered registry contains unexpected ownership transfer lineage"
+        )
+    registrations_authenticated = all(
+        registration.extensions.get("provenance")
+        == "authenticated_legacy_owner_inventory"
+        for registration in snapshot.registrations.values()
+    )
+    expected_registrations = {
+        owner.vault_binding_id: VaultRegistration(
+            vault_binding_id=owner.vault_binding_id,
+            ref=f"path:{str(owner.root.expanduser().resolve(strict=False))}",
+            path=str(owner.root.expanduser().resolve(strict=False)),
+            extensions={
+                "status": "initialized",
+                "contentEpoch": 1,
+                "provenance": "authenticated_legacy_owner_inventory",
+            },
+        )
+        for owner in channel_owners
+    }
+    for binding_id in registered_binding_ids & owner_binding_ids:
+        existing = snapshot.registrations[binding_id]
+        if existing.extensions.get("provenance") == "authenticated_legacy_owner_inventory":
+            identities = (existing.vault_id, existing.local_instance_id)
+            if (
+                (owners_authenticated and existing != expected_registrations[binding_id])
+                or not (
+                    identities == (None, None)
+                    or all(isinstance(value, str) and value.strip() for value in identities)
+                )
+                or replace(
+                    existing, vault_id=None, local_instance_id=None,
+                    vault_name=None, last_opened_at=None,
+                ) != expected_registrations[binding_id]
+            ):
+                raise InstanceStatePreflightError(
+                    "authenticated owner registry entry does not match its binding"
+                )
+            # A source-owning producer may have completed stable identities and
+            # picker metadata since recovery. Preserve that exact registration
+            # during finalization and any pending tombstone/lineage continuation.
+            expected_registrations[binding_id] = existing
+    registrations_pending = registered_binding_ids < owner_binding_ids
+    tombstones_pending = existing_tombstone_ids != expected_tombstone_ids
+    lineage_pending = existing_lineage_ids != expected_lineage_ids
+    resumable_partial_materialization = (
+        registrations_authenticated
+        and registered_binding_ids.issubset(owner_binding_ids)
+        and (registrations_pending or tombstones_pending or lineage_pending)
+    )
+    if (
+        snapshot.registrations
+        or snapshot.removal_tombstones
+        or snapshot.transfer_lineage
+    ) and not resumable_partial_materialization:
+        return snapshot
+    if not channel_owners:
+        return snapshot
+    if not owners_authenticated:
+        for owner in channel_owners:
+            resolved: tuple[LegacyOwner, ...] = ()
+            try:
+                resolved = ledger.resolve_live_owner_bindings(
+                    (replace(owner, vault_binding_id=""),),
+                    allow_legacy=True,
+                )
+            except LedgerError:
+                # A committed registration may still carry a pending lease.
+                # Authenticate that receipt without persisting activation; the
+                # deployment-finish consistency transaction owns the write.
+                try:
+                    ledger.recover_or_require_active_from_host_receipt(
+                        owner,
+                        channel_id=channel,
+                        persist=False,
+                        _capability=_STORAGE_MUTATION_CAPABILITY,
+                    )
+                except LedgerError as exc:
+                    raise InstanceStatePreflightError(
+                        "authenticated owner does not match an active ownership lease"
+                    ) from exc
+                continue
+            if (
+                len(resolved) != 1
+                or resolved[0].vault_binding_id != owner.vault_binding_id
+            ):
+                raise InstanceStatePreflightError(
+                    "authenticated owner does not match its ownership binding"
+                )
+    for owner in channel_owners:
+        registration = expected_registrations[owner.vault_binding_id]
+        existing_registration = snapshot.registrations.get(owner.vault_binding_id)
+        if existing_registration is not None:
+            if existing_registration != registration:
+                raise InstanceStatePreflightError(
+                    "authenticated owner registry entry does not match its binding"
+                )
+            continue
+        snapshot = registry.register(
+            registration,
+            expected_revision=snapshot.revision,
+            _capability=_STORAGE_MUTATION_CAPABILITY,
+        )
+    if tombstone_paths or transfer_lineage:
+        transfer_lineage = tuple(
+            replace(item, destination_registry_revision=snapshot.revision + 1)
+            for item in transfer_lineage
+        )
+        tombstones = {
+            binding_id: RemovalTombstone(
+                vault_binding_id=binding_id,
+                ref=f"path:{root}",
+                path=root,
+                vault_id=None,
+                local_instance_id=None,
+                content_epoch=1,
+            )
+            for binding_id, root in tombstone_paths.items()
+        }
+        snapshot = registry.commit_state(
+            registrations=dict(snapshot.registrations),
+            removal_tombstones=tombstones if tombstone_paths else None,
+            transfer_lineage=transfer_lineage,
+            expected_revision=snapshot.revision,
+            _capability=_STORAGE_MUTATION_CAPABILITY,
+        )
+    return snapshot
+
+
+def _prepare_legacy_registry_for_mvr05_floor(
+    *,
+    channel: str,
+    layout: InstanceStateLayout,
+    registry: VaultRegistryStore,
+    ledger: OwnershipLedger,
+    legacy_path: Path,
+    inventory_path: Path,
+    quiescence_proof: DeploymentQuiescenceProof | None,
+    inventory_sha256: str | None = None,
+    require_populated_registry_consistency: bool = False,
+) -> RegistrySnapshot:
+    """Finish dormant legacy import while the MVR-05 fence is still held."""
+
+    from app.instance._storage_boundary import _STORAGE_MUTATION_CAPABILITY
+
+    snapshot = registry.load()
+    if snapshot.revision != 0:
+        requires_legacy_retired_evidence = (
+            ledger.path.is_file()
+            and ledger.key_path.is_file()
+            and ledger.needs_fenced_registry_consistency()
+        )
+        if (
+            ledger.path.is_file()
+            and ledger.key_path.is_file()
+            and (
+                requires_legacy_retired_evidence
+                or require_populated_registry_consistency
+            )
+        ):
+            if quiescence_proof is None:
+                raise InstanceStatePreflightError(
+                    "durable quiescence proof is required"
+                )
+            populated_registry_proof = _bind_legacy_owner_inventory_to_proof(
+                inventory_path=inventory_path,
+                quiescence_proof=quiescence_proof,
+                channel=channel,
+                host_global_root=ledger.root,
+                expected_sha256=inventory_sha256,
+            )
+            populated_registry_retired_owners: list[LegacyOwner] = []
+            populated_registry_owners = _load_legacy_owner_inventory(
+                inventory_path,
+                registry=snapshot,
+                channel=channel,
+                quiescence_proof=populated_registry_proof,
+                require_explicit_binding=True,
+                retired_owners_out=populated_registry_retired_owners,
+            )
+            if requires_legacy_retired_evidence:
+                expected_retired = {
+                    (
+                        channel,
+                        binding_id,
+                        str(Path(item.path).expanduser().resolve(strict=False)),
+                    )
+                    for binding_id, item in snapshot.removal_tombstones.items()
+                }
+                actual_retired = {
+                    (
+                        owner.channel_id,
+                        owner.vault_binding_id,
+                        str(owner.root.expanduser().resolve(strict=False)),
+                    )
+                    for owner in populated_registry_retired_owners
+                    if owner.channel_id == channel
+                }
+                if actual_retired != expected_retired:
+                    raise InstanceStatePreflightError(
+                        "legacy-owner inventory tombstones do not match the registered channel"
+                    )
+            _converge_authenticated_legacy_ledger(
+                channel=channel,
+                registry=snapshot,
+                ledger=ledger,
+                owners=tuple(populated_registry_owners),
+                retired_owners=tuple(populated_registry_retired_owners),
+            )
+        return snapshot
+
+    bound_proof = quiescence_proof
+    owners: list[LegacyOwner] | None = None
+    legacy_settings: AppLocalSettings | None = None
+    if legacy_path.is_file():
+        if quiescence_proof is None:
+            raise InstanceStatePreflightError("durable quiescence proof is required")
+        bound_proof = _bind_legacy_owner_inventory_to_proof(
+            inventory_path=inventory_path,
+            quiescence_proof=quiescence_proof,
+            channel=channel,
+            host_global_root=ledger.root,
+            expected_sha256=inventory_sha256,
+        )
+        owners = _load_legacy_owner_inventory(
+            inventory_path,
+            registry=snapshot,
+            channel=channel,
+            quiescence_proof=bound_proof,
+        )
+        legacy_settings = AppLocalSettingsStore(legacy_path).load()
+        # A fresh host must reject invalid owner identity before ledger.load()
+        # can create the protected key and ledger artifacts. Established
+        # ledgers may still resolve omitted legacy identities below.
+        if not ledger.path.is_file() or not ledger.key_path.is_file():
+            if any(
+                owner.channel_id != channel and not owner.vault_binding_id.strip()
+                for owner in owners
+            ):
+                raise InstanceStatePreflightError(
+                    "legacy-owner inventory contains an unbound foreign owner"
+                )
+        known_paths = {
+            Path(known.path).expanduser().resolve(strict=False)
+            for known in legacy_settings.known_vaults.values()
+        }
+        current_owner_paths = {
+            owner.root.expanduser().resolve(strict=False)
+            for owner in owners
+            if owner.channel_id == channel
+        }
+        if current_owner_paths != known_paths:
+            raise InstanceStatePreflightError(
+                "legacy registry and current-channel owner inventory do not correlate"
+            )
+
+    try:
+        established = ledger.load()
+    except LedgerError:
+        if not ledger.path.is_file() or not ledger.key_path.is_file():
+            raise
+        if bound_proof is None:
+            raise InstanceStatePreflightError("durable quiescence proof is required")
+        if owners is None:
+            # An established v1 ledger can outlive the legacy app-local file.
+            # Bind the host-produced owner receipt before loading it with the
+            # proof, so the no-legacy-file recovery path has the same
+            # authenticated handoff as a dormant legacy import.
+            bound_proof = _bind_legacy_owner_inventory_to_proof(
+                inventory_path=inventory_path,
+                quiescence_proof=bound_proof,
+                channel=channel,
+                host_global_root=ledger.root,
+                expected_sha256=inventory_sha256,
+            )
+            owners = _load_legacy_owner_inventory(
+                inventory_path,
+                registry=snapshot,
+                channel=channel,
+                quiescence_proof=bound_proof,
+            )
+        _converge_authenticated_legacy_ledger(
+            channel=channel,
+            registry=snapshot,
+            ledger=ledger,
+            owners=tuple(owners),
+        )
+        owners = list(
+            ledger.resolve_live_owner_bindings(owners, allow_legacy=True)
+        )
+        established = ledger.require_existing()
+
+    if not legacy_path.is_file():
+        return snapshot
+
+    if bound_proof is None or owners is None or legacy_settings is None:
+        raise InstanceStatePreflightError("legacy import preflight is incomplete")
+    if established.legacy_bootstrap_complete:
+        owners = list(
+            ledger.resolve_live_owner_bindings(owners, allow_legacy=True)
+        )
+    if any(
+        owner.channel_id != channel and not owner.vault_binding_id.strip()
+        for owner in owners
+    ):
+        raise InstanceStatePreflightError(
+            "legacy-owner inventory contains an unbound foreign owner"
+        )
+    known_paths = {
+        Path(known.path).expanduser().resolve(strict=False)
+        for known in legacy_settings.known_vaults.values()
+    }
+    current_owner_paths = {
+        owner.root.expanduser().resolve(strict=False)
+        for owner in owners
+        if owner.channel_id == channel
+    }
+    if current_owner_paths != known_paths:
+        raise InstanceStatePreflightError(
+            "legacy registry and current-channel owner inventory do not correlate"
+        )
+    binding_by_ref: dict[str, str] = {}
+    for ref, known in legacy_settings.known_vaults.items():
+        matches = [
+            owner.vault_binding_id
+            for owner in owners
+            if owner.vault_binding_id
+            and owner.root.expanduser().resolve(strict=False)
+            == Path(known.path).expanduser().resolve(strict=False)
+        ]
+        if len(set(matches)) > 1:
+            raise InstanceStatePreflightError(
+                "legacy import binding correlation is ambiguous"
+            )
+        if matches:
+            binding_by_ref[ref] = matches[0]
+    exporter = LegacyRegistryFinalExport(layout)
+    final = exporter.export_final_after_stop(
+        legacy_path,
+        quiescence_proof=bound_proof,
+        host_global_root=ledger.root,
+        owner_receipt_path=inventory_path,
+    )
+    exporter.import_final_export(
+        final,
+        quiescence_proof=bound_proof,
+        host_global_root=ledger.root,
+        owner_receipt_path=inventory_path,
+        binding_by_ref=binding_by_ref or None,
+    )
+    snapshot = registry.load()
+    owners = _load_legacy_owner_inventory(
+        inventory_path,
+        registry=snapshot,
+        channel=channel,
+        quiescence_proof=bound_proof,
+    )
+    established = ledger.require_existing()
+    if any(not owner.vault_binding_id.strip() for owner in owners):
+        raise InstanceStatePreflightError(
+            "legacy-owner inventory contains an owner without an authenticated binding identity"
+        )
+    if not established.legacy_bootstrap_complete:
+        ledger.bootstrap_legacy_owners(
+            owners,
+            inventory_complete=True,
+            writers_drained=True,
+            _capability=_STORAGE_MUTATION_CAPABILITY,
+        )
+    else:
+        _converge_authenticated_legacy_ledger(
+            channel=channel,
+            registry=snapshot,
+            ledger=ledger,
+            owners=tuple(owners),
+        )
+    return snapshot
 
 
 def _finish_instance_state_deployment(
@@ -2622,10 +4554,34 @@ def _release_instance_state_deployment_lease(
 
     ownership_root = _assert_mount_root(host_global_root, "host-global")
     controller = {"pid": controller_pid, "start_token": controller_start_token}
-    with _deployment_admission_locked(ownership_root):
+    from app.instance.legacy_owner_recovery import native_operation_refusal
+    with native_operation_refusal(ownership_root) as observe_native, _deployment_admission_locked(ownership_root):
+        observe_native()
+        _require_completed_dormant_ownership_preparation(ownership_root)
         lease_path = _deployment_lease_path(ownership_root)
         if not lease_path.exists():
-            return {"released": False, "reason": "no-active-lease"}
+            root_lease_path = _legacy_deployment_lease_path(ownership_root)
+            if not root_lease_path.exists():
+                return {"released": False, "reason": "no-active-lease"}
+            try:
+                root_lease = _read_legacy_deployment_lease(ownership_root)
+            except InstanceStatePreflightError:
+                return {"released": False, "reason": "lease-unreadable"}
+            if root_lease.get("channel_id") != channel:
+                return {"released": False, "reason": "channel-mismatch"}
+            if root_lease.get("controller") != controller:
+                return {"released": False, "reason": "controller-mismatch"}
+            existing_result = root_lease.get("result")
+            if (
+                root_lease.get("schema")
+                != _DEPLOYMENT_COMPATIBILITY_BLOCK_SCHEMA
+                or root_lease.get("phase") != "cleanup"
+                or not isinstance(existing_result, dict)
+                or existing_result.get("channel") != channel
+            ):
+                return {"released": False, "reason": "no-active-lease"}
+            receipt = _complete_instance_state_deployment_cleanup(ownership_root)
+            return receipt | {"released": True, "reason": "already-in-cleanup"}
         try:
             lease = _read_deployment_lease(ownership_root)
         except InstanceStatePreflightError:
@@ -2725,6 +4681,7 @@ def _complete_instance_state_deployment_cleanup(
 ) -> dict[str, object]:
     """Complete the durable cleanup phase and return its stored receipt."""
 
+    _require_completed_dormant_ownership_preparation(host_global_root)
     ownership_root = Path(host_global_root).expanduser().resolve(strict=False)
     public_path = _deployment_lease_path(ownership_root)
     root_path = _legacy_deployment_lease_path(ownership_root)
@@ -2792,6 +4749,7 @@ def _finish_instance_state_deployment_locked(
 
     from app.instance._storage_boundary import _STORAGE_MUTATION_CAPABILITY
 
+    _require_completed_dormant_ownership_preparation(host_global_root)
     state_mount = _assert_mount_root(instance_state_root, "instance-state")
     ownership_root = _assert_mount_root(host_global_root, "host-global")
     if _deployment_lease_path(ownership_root).exists():
@@ -2834,6 +4792,21 @@ def _finish_instance_state_deployment_locked(
     ledger = OwnershipLedger(ownership_root)
     backup = InstanceStateBackup(layout, ledger)
     store = VaultRegistryStore(layout.registry_path)
+    source = Path(legacy_path).expanduser().resolve(strict=False)
+    if source.is_file() and store.load().revision == 0:
+        # The finalizer is independently callable after a stopped-window
+        # failure. Route its dormant import through the same complete
+        # preflight as MVR-05 floor admission so a rejected foreign owner
+        # cannot leave a revision-one registry behind for the next retry.
+        _prepare_legacy_registry_for_mvr05_floor(
+            channel=channel,
+            layout=layout,
+            registry=store,
+            ledger=ledger,
+            legacy_path=source,
+            inventory_path=inventory_path,
+            quiescence_proof=quiescence_proof,
+        )
     receipt_value = active_lease.get("scalar_roll_forward")
     scalar_roll_forward_merged = False
     if "scalar_roll_forward" in active_lease:
@@ -2867,7 +4840,6 @@ def _finish_instance_state_deployment_locked(
         store.snapshot_path.is_file() and store.snapshot_checksum_path.is_file()
     )
     had_populated_registry = has_registry_state and store.load().revision > 0
-    source = Path(legacy_path).expanduser().resolve(strict=False)
     final_fingerprint: str | None = None
     if source.is_file():
         exporter = LegacyRegistryFinalExport(layout)
@@ -2905,39 +4877,177 @@ def _finish_instance_state_deployment_locked(
         # authority. Established v1 ledgers still proceed below because both
         # protected artifacts exist and are routed through fenced migration.
         ledger.require_existing()
+    legacy_registry_migration = False
     try:
         established = ledger.require_existing()
     except LedgerError:
         established = None
-    if established is not None and established.legacy_bootstrap_complete:
-        ledger_snapshot = established
-    else:
-        owners = _load_legacy_owner_inventory(
-            inventory_path,
-            registry=registry,
-            channel=channel,
-            quiescence_proof=quiescence_proof,
+        if ledger.path.is_file() and ledger.key_path.is_file():
+            try:
+                legacy_registry_migration = (
+                    ledger.needs_fenced_registry_consistency()
+                )
+            except LedgerError:
+                # Existing protected artifacts remain authoritative even
+                # when their migration preflight is malformed; let the
+                # established materializer path fail closed.
+                legacy_registry_migration = True
+    owners = _load_legacy_owner_inventory(
+        inventory_path,
+        registry=registry,
+        channel=channel,
+        quiescence_proof=quiescence_proof,
+    )
+    pending_legacy_owners: list[LegacyOwner] = []
+    bootstrap_incomplete = (
+        (established is None and not legacy_registry_migration)
+        or (
+            established is not None
+            and not established.legacy_bootstrap_complete
+            and established.schema != LEGACY_LEDGER_SCHEMA
         )
+    )
+    explicitly_bound_owners = tuple(
+        owner for owner in owners if owner.vault_binding_id
+    )
+    if established is not None and established.legacy_bootstrap_complete:
+        recovery_failed = False
         try:
-            ledger_snapshot = backup._require_registry_ledger_consistency(
-                registry=registry,
-                ledger=ledger,
-                global_live_owners=tuple(owners),
+            # Receipt-proven pending owners need the recovery transition even
+            # when an interrupted materialization has not written their
+            # registration yet. Active and missing leases still reach the
+            # canonical consistency path below so its diagnostics stay stable.
+            for pending_owner in owners:
+                registration_lease = established.leases.get(
+                    pending_owner.vault_binding_id
+                )
+                if (
+                    pending_owner.channel_id == channel
+                    and pending_owner.vault_binding_id
+                    and registration_lease is not None
+                    and registration_lease.state == "pending"
+                ):
+                    ledger.recover_or_require_active_from_host_receipt(
+                        pending_owner,
+                        channel_id=channel,
+                        persist=False,
+                        _capability=_STORAGE_MUTATION_CAPABILITY,
+                    )
+                    pending_legacy_owners.append(pending_owner)
+            # Foreign receipt owners are complete host-validated evidence,
+            # not this channel's mount-blind config candidates. Require each
+            # omitted foreign binding to resolve before the compatibility path
+            # below may skip a current-channel unadopted candidate.
+            foreign_owners_without_bindings = tuple(
+                owner
+                for owner in owners
+                if owner.channel_id != channel and not owner.vault_binding_id
             )
-        except InstanceStatePreflightError:
+            ledger.resolve_live_owner_bindings(foreign_owners_without_bindings)
+            owners = list(
+                ledger.resolve_live_owner_bindings(owners, skip_unadopted=True)
+            )
+        except (FilesystemIdentityError, LedgerError):
+            recovery_failed = True
+        if recovery_failed:
+            # Raise after leaving the handler so Python cannot retain a
+            # mount-only recovery exception in __context__.
+            raise InstanceStatePreflightError(
+                "host-validated legacy-owner binding or lease recovery is invalid"
+            )
+    else:
+        if any(
+            owner.channel_id != channel and not owner.vault_binding_id.strip()
+            for owner in owners
+        ):
+            raise InstanceStatePreflightError(
+                "legacy-owner inventory contains an unbound foreign owner"
+            )
+        owners = [
+            owner
+            if owner.vault_binding_id
+            else replace(
+                owner,
+                vault_binding_id=(
+                    "legacy-"
+                    f"{owner.channel_id}-"
+                    f"{hashlib.sha256((owner.channel_id + chr(0) + str(owner.root)).encode()).hexdigest()[:20]}"
+                ),
+            )
+            for owner in owners
+        ]
+    if len({owner.vault_binding_id for owner in owners}) != len(owners):
+        raise InstanceStatePreflightError("legacy-owner inventory repeats a binding identity")
+    if bootstrap_incomplete and explicitly_bound_owners:
+        for owner in explicitly_bound_owners:
+            try:
+                resolved = ledger.resolve_live_owner_bindings(
+                    (replace(owner, vault_binding_id=""),),
+                    allow_legacy=True,
+                )
+            except LedgerError as exc:
+                raise InstanceStatePreflightError(
+                    "authenticated owner does not match its ownership binding"
+                ) from exc
+            if (
+                len(resolved) != 1
+                or resolved[0].vault_binding_id != owner.vault_binding_id
+            ):
+                raise InstanceStatePreflightError(
+                    "authenticated owner does not match its ownership binding"
+                )
+    if bootstrap_incomplete:
+        try:
+            # A fresh or incomplete ledger is the authority that materialization
+            # will authenticate against. Establish it first so the registry
+            # path never has to infer ownership from an unbound receipt.
+            established = ledger.bootstrap_legacy_owners(
+                owners,
+                inventory_complete=True,
+                writers_drained=True,
+                _capability=_STORAGE_MUTATION_CAPABILITY,
+            )
+        except (LedgerError, InstanceStatePreflightError) as exc:
+            raise InstanceStatePreflightError(
+                "host-validated legacy-owner bootstrap failed"
+            ) from exc
+    registry = _materialize_authenticated_channel_registrations(
+        channel=channel,
+        registry=store,
+        ledger=ledger,
+        owners=tuple(owners),
+    )
+    try:
+        ledger_snapshot = backup._require_registry_ledger_consistency(
+            registry=registry,
+            ledger=ledger,
+            global_live_owners=tuple(owners),
+            require_materialized_owner_roots=False,
+            pending_legacy_owners=tuple(pending_legacy_owners),
+        )
+    except InstanceStatePreflightError as exc:
+        if established is not None and established.legacy_bootstrap_complete:
+            raise InstanceStatePreflightError(
+                f"backup registry/ledger consistency verification failed: {exc}"
+            ) from exc
+        try:
             ledger_snapshot = ledger.bootstrap_legacy_owners(
                 owners,
                 inventory_complete=True,
                 writers_drained=True,
                 _capability=_STORAGE_MUTATION_CAPABILITY,
             )
-        if not ledger_snapshot.legacy_bootstrap_complete:
-            ledger_snapshot = ledger.bootstrap_legacy_owners(
-                owners,
-                inventory_complete=True,
-                writers_drained=True,
-                _capability=_STORAGE_MUTATION_CAPABILITY,
-            )
+        except (LedgerError, InstanceStatePreflightError) as exc:
+            raise InstanceStatePreflightError(
+                "host-validated legacy-owner bootstrap failed"
+            ) from exc
+    if not ledger_snapshot.legacy_bootstrap_complete:
+        ledger_snapshot = ledger.bootstrap_legacy_owners(
+            owners,
+            inventory_complete=True,
+            writers_drained=True,
+            _capability=_STORAGE_MUTATION_CAPABILITY,
+        )
     if scalar_roll_forward_merged:
         ledger.require_scalar_rollback_ready(
             channel_id=channel,
@@ -2945,14 +5055,9 @@ def _finish_instance_state_deployment_locked(
                 binding_id: None for binding_id in registry.registrations
             },
         )
-    else:
-        for registration in registry.registrations.values():
-            ledger.recover_or_require_active(
-                registration.vault_binding_id,
-                channel_id=channel,
-                root=Path(registration.path),
-                _capability=_STORAGE_MUTATION_CAPABILITY,
-            )
+    # The preceding consistency check compares the receipt's host-validated
+    # inode/ancestor evidence to the ledger's authenticated fingerprints.  Do
+    # not re-materialize registry paths in this mount-blind deployment step.
     if not ledger_snapshot.legacy_bootstrap_complete:
         raise InstanceStatePreflightError("legacy owner bootstrap did not complete")
 
@@ -2992,6 +5097,54 @@ def _finish_instance_state_deployment_locked(
         _compatibility_block_payload(cleanup_lease),
     )
     return _complete_instance_state_deployment_cleanup(ownership_root)
+
+
+def require_existing_authority_cutover_ready(
+    *,
+    channel_id: str,
+    registry_path: Path,
+    host_global_root: Path,
+    vault_binding_id: str,
+    vault_root: Path,
+) -> None:
+    """Qualify an explicit nonprod binding without initialization or recovery.
+
+    The caller proves the existing writer mounts and supplies their qualified
+    registry view. This facade reads existing identities and physical ownership
+    with read-only locks; only the stopped-window producer may activate authority.
+    """
+    if channel_id not in {"dev", "test"}:
+        raise RegistryError("nonprod authority qualification required")
+    for path in (vault_root, host_global_root, registry_path):
+        if not path.exists() or any(p.is_symlink() for p in (path, *path.parents)):
+            raise RegistryError("existing authority input unavailable")
+    snapshot = VaultRegistryStore(registry_path).read_existing()
+    target = snapshot.registrations.get(vault_binding_id)
+    if target is None or not target.vault_id or not target.local_instance_id:
+        raise RegistryError("initialized authority binding required")
+    if target.path not in {str(vault_root), "/app/vault"}:
+        raise RegistryError("authority binding root mismatch")
+    settings = vault_root / "settings"
+    for name in ("vault.md", "local.md", "paths.md", "workflow.md", "design-handoff.md", "companion-ui.md"):
+        path = settings / name
+        if not path.is_file() or path.is_symlink() or settings.is_symlink():
+            raise RegistryError("initialized authority settings required")
+    identities = []
+    for name, field in (("vault.md", "vaultId"), ("local.md", "localInstanceId")):
+        text = (settings / name).read_text(encoding="utf-8")
+        if not text.startswith("---\n") or len(text.split("---", 2)) != 3:
+            raise RegistryError("initialized authority identity required")
+        payload = yaml.safe_load(text.split("---", 2)[1])
+        if not isinstance(payload, dict):
+            raise RegistryError("initialized authority identity required")
+        identities.append(payload.get(field))
+    if identities != [target.vault_id, target.local_instance_id]:
+        raise RegistryError("authority identity mismatch")
+    OwnershipLedger(host_global_root).require_scalar_rollback_ready(
+        channel_id=channel_id,
+        registrations={key: vault_root if key == vault_binding_id else None for key in snapshot.registrations},
+        recover_rotation=False,
+    )
 
 
 def open_default_vault_service(registry_path: Path) -> InstanceDefaultVaultService:
@@ -3053,6 +5206,37 @@ def open_local_operator_principal_store(registry_path: Path) -> LocalOperatorPri
     return LocalOperatorPrincipalStore(local_operator_principal_path(registry_path))
 
 
+def declare_operations_acceptance_fixture(*, registry_path: Path, binding_id: str,
+                                         operation_id: str) -> int:
+    """Record finite fixture metadata inside an existing admitted operator window.
+
+    This declaration issues no identity, consent, binding or write authority.
+    The explicit native preparer owns its intent and partial-effect receipts.
+    """
+    from app.instance._storage_boundary import _STORAGE_MUTATION_CAPABILITY
+    from app.instance.scalar_binding_runtime import current_binding_effect_runtime, validate_frozen_binding_runtime
+    from uuid import UUID
+    profile = "native-operations-acceptance.v1"
+
+    if str(UUID(operation_id)) != operation_id:
+        raise RegistryError("invalid original fixture operation")
+    runtime = current_binding_effect_runtime()
+    if (runtime is None or runtime.vault_binding_id != binding_id
+        or runtime.registry_store.path != registry_path):
+        raise RegistryError("fixture declaration requires its admitted binding window")
+    validate_frozen_binding_runtime(runtime)
+    registry = runtime.registry_store
+    snapshot = registry.load()
+    registration = snapshot.registrations[binding_id]
+    if (registration.extensions.get("status") != "initialized"
+        or any(profile in row.extensions for row in snapshot.registrations.values())):
+        raise RegistryError("fixture declaration already exists or binding is uninitialized")
+    updated = registry.update_registration(replace(registration,
+        extensions={**registration.extensions, profile: {"operation_id": operation_id}}),
+        expected_revision=snapshot.revision, _capability=_STORAGE_MUTATION_CAPABILITY)
+    return updated.revision
+
+
 def local_operator_storage_capability() -> object:
     """Hand the sealed storage-mutation capability to MVR-03's durable writers."""
 
@@ -3093,6 +5277,376 @@ def _default_vault_command(args: argparse.Namespace) -> int:
         **receipt.as_dict(),
     }
     print(json.dumps(payload, sort_keys=True))
+    return 0
+
+
+def _background_consumers() -> frozenset[str]:
+    from app.instance.background_authority import BACKGROUND_CONSUMERS
+
+    return BACKGROUND_CONSUMERS
+
+
+def open_background_role_store(registry_path: Path) -> "BackgroundRuntimeRoleStore":
+    """Open the MVR-06A delegated background-role store beside the registry."""
+
+    from app.instance.background_authority import (
+        BackgroundRuntimeRoleStore,
+        background_role_path,
+    )
+
+    return BackgroundRuntimeRoleStore(background_role_path(Path(registry_path)))
+
+
+def open_background_intent_admin_service(
+    registry_path: Path,
+) -> "BackgroundIntentAdminService":
+    """The one staged background-intent service behind the API router and the CLI."""
+
+    from app.instance.background_authority import BackgroundIntentAdminService
+
+    return BackgroundIntentAdminService(VaultRegistryStore(Path(registry_path)))
+
+
+def _start_background_supervisor(runtime: InstanceRegistryRuntime, consumer: str) -> None:
+    """MVR-06B: after the bridge handoff, start the supervisor from durable intent.
+
+    Durable intent is the only binding authority; a phase journal that disagrees is reported
+    loudly. A failed lifecycle is reported the same way; it never redirects to another binding.
+    """
+
+    import logging
+
+    from app.instance.background_supervisor import (
+        BackgroundLifecycleSupervisor,
+        durable_background_state,
+    )
+    from app.instance.settings_rebind import SettingsRebindRecord
+
+    from app.instance.vault_registry import many_binding_dispatch_enabled
+
+    snapshot = runtime.registry.load()
+    state = durable_background_state(snapshot)
+    if state is None:
+        return
+    # MVR-06D: a many-binding explicit set has no single journal candidate; the journal is
+    # a compatibility-mode projection only.
+    if snapshot.settings_rebind is not None and not many_binding_dispatch_enabled(snapshot):
+        record = SettingsRebindRecord.from_payload(snapshot.settings_rebind)
+        running = tuple(
+            item
+            for item in state.binding_ids
+            if item in snapshot.registrations
+            and snapshot.registrations[item].extensions.get("lifecycleState") is None
+        )
+        journal = () if record.candidate_binding_id is None else (record.candidate_binding_id,)
+        candidate = snapshot.registrations.get(record.candidate_binding_id or "")
+        # A sealed candidate is a removal/reactivation awaiting recovery, whose watcher must
+        # be able to start and acknowledge; it reconciles from its own journal.
+        sealed = candidate is not None and candidate.extensions.get("lifecycleState") is not None
+        if record.phase != "prepared" and not sealed and journal != running:
+            # Durable intent is the authority and each mismatch has its own convergence
+            # (retry or lifecycle recovery), some of which need these very consumers up.
+            logging.getLogger(__name__).error(
+                "the settings rebind phase journal disagrees with durable background intent; "
+                "retry the interrupted command or run binding-lifecycle-recover"
+            )
+    lifecycles = BackgroundLifecycleSupervisor.for_runtime(
+        registry_path=runtime.layout.registry_path,
+        ownership_root=runtime.ledger.root,
+        channel_id=runtime.layout.channel_id,
+        consumer=consumer,
+    ).start_all()
+    log = logging.getLogger(__name__)
+    for lifecycle in lifecycles:
+        if lifecycle.status == "failed":
+            log.error("background lifecycle failed at startup: %s", lifecycle.health())
+        else:
+            log.info("background lifecycle started: %s", lifecycle.health())
+
+
+def _require_background_authority(registry_path: Path) -> object:
+    from app.instance.background_authority import require_background_runtime_authority
+
+    return require_background_runtime_authority(
+        VaultRegistryStore(Path(registry_path)),
+        principal_store=open_local_operator_principal_store(Path(registry_path)),
+        role_store=open_background_role_store(Path(registry_path)),
+    )
+
+
+_BINDING_LIFECYCLE_COMMANDS = frozenset(
+    {"binding-remove", "binding-reactivate", "binding-relocate", "binding-lifecycle-recover"}
+)
+
+BACKGROUND_COMMANDS = (
+    "background-authority-cutover",
+    "background-supervisor-handoff",
+    "binding-remove",
+    "binding-reactivate",
+    "binding-relocate",
+    "binding-lifecycle-recover",
+    "background-authority-show",
+    "background-role-revoke",
+    "background-role-redelegate",
+    "background-binding-list",
+    "background-binding-inspect",
+    "background-binding-add",
+    "background-binding-remove",
+    "background-many-binding-activate",
+    "background-queue-list",
+    "background-queue-reissue",
+    "background-queue-drop",
+)
+
+
+def _binding_lifecycle_command(
+    args: argparse.Namespace, registry_path: Path
+) -> dict[str, object]:
+    """Headless MVR-06B/06C removal/reactivation/relocation producers (no host path)."""
+
+    runtime = InstanceRegistryRuntime.for_paths(
+        InstanceStateLayout(
+            root=registry_path.parent,
+            channel_id=args.channel,
+            registry_path=registry_path,
+        ),
+        args.host_global_root,
+        initialize_layout=False,
+    )
+    if args.watcher_posture == "running" and args.watcher_state_dir is None:
+        raise ValueError("--watcher-posture running requires --watcher-state-dir")
+    runtime.lifecycle_watcher_posture = {
+        "enabled": args.watcher_posture == "running",
+        "state_dir": args.watcher_state_dir,
+    }
+    if args.command == "binding-remove":
+        tombstone = runtime.remove(
+            args.vault_binding_id,
+            replacement_default_binding_id=args.replacement_default_binding_id,
+        )
+        return {
+            "vault_binding_id": tombstone.vault_binding_id,
+            "content_epoch": tombstone.content_epoch,
+            "state": "removed",
+        }
+    if args.command == "binding-reactivate":
+        registration = runtime.reactivate_removed(Path(args.root))
+        return {
+            "vault_binding_id": registration.vault_binding_id,
+            "content_epoch": registration.extensions.get("contentEpoch"),
+            "state": "healthy",
+        }
+    if args.command == "binding-relocate":
+        relocated = runtime.relocate(args.vault_binding_id, Path(args.destination))
+        return {
+            "vault_binding_id": relocated.vault_binding_id,
+            "binding_revision": relocated.extensions.get("bindingRevision"),
+            "state": "relocated",
+        }
+    removal = runtime.recover_removal()
+    reactivation = runtime.recover_reactivation()
+    relocation = runtime.recover_relocation()
+    return {
+        "recovered_removal": None if removal is None else removal.vault_binding_id,
+        "recovered_reactivation": None if reactivation is None else reactivation.vault_binding_id,
+        "recovered_relocation": None if relocation is None else relocation.vault_binding_id,
+    }
+
+
+def _background_command(args: argparse.Namespace) -> int:
+    """Headless MVR-06A producers and the staged background-intent admin surface.
+
+    The cutover is the only producer of the MVR-06 floor, the delegated background role,
+    and the staged intent; it runs inside MVR-01B's proved stopped window. Receipts are
+    redaction-safe: opaque role ids, scopes, epoch, revisions, and binding ids only --
+    never a host path, credential, or binding payload.
+    """
+
+    from app.instance.background_authority import (
+        BOOTSTRAP_PROVENANCES,
+        BackgroundAuthorityPreflightError,
+        BackgroundIntentNotReadyError,
+        mvr06_floor_recorded,
+        run_background_authority_cutover,
+    )
+
+    registry_path = Path(args.registry_path)
+    registry = VaultRegistryStore(registry_path)
+    role_store = open_background_role_store(registry_path)
+    payload: dict[str, object]
+    try:
+        if args.command == "background-authority-cutover":
+            layout = InstanceStateLayout(
+                root=registry_path.parent,
+                channel_id=args.channel,
+                registry_path=registry_path,
+            )
+            layout.require_existing()
+            with _deployment_admission_locked(args.host_global_root):
+                with _producer_transition_locked(layout):
+                    proof = json.loads(
+                        args.quiescence_proof_path.read_text(encoding="utf-8")
+                    )
+                    _require_proved_deployment_lease(
+                        host_global_root=args.host_global_root,
+                        channel=args.channel,
+                        nonce=proof.get("nonce"),
+                    )
+                    receipt = run_background_authority_cutover(
+                        registry,
+                        principal_store=open_local_operator_principal_store(
+                            registry_path
+                        ),
+                        role_store=role_store,
+                        delegation_provenance=BOOTSTRAP_PROVENANCES[args.bootstrap_kind],
+                        _capability=local_operator_storage_capability(),
+                    )
+            payload = receipt.as_dict()
+        elif args.command == "background-supervisor-handoff":
+            from app.instance.background_supervisor import (
+                run_compatibility_bridge_handoff,
+            )
+
+            layout = InstanceStateLayout(
+                root=registry_path.parent,
+                channel_id=args.channel,
+                registry_path=registry_path,
+            )
+            layout.require_existing()
+            with _deployment_admission_locked(args.host_global_root):
+                with _producer_transition_locked(layout):
+                    proof = json.loads(
+                        args.quiescence_proof_path.read_text(encoding="utf-8")
+                    )
+                    _require_proved_deployment_lease(
+                        host_global_root=args.host_global_root,
+                        channel=args.channel,
+                        nonce=proof.get("nonce"),
+                    )
+                    # Only an explicit operator root is resolved here: the init container
+                    # has no vault mount, so the env bootstrap comes from durable enrollment.
+                    handoff = run_compatibility_bridge_handoff(
+                        registry,
+                        channel_id=args.channel,
+                        ownership_root=args.host_global_root,
+                        legacy_bootstrap_root=(
+                            Path(args.legacy_bootstrap_root)
+                            if args.legacy_bootstrap_root
+                            else None
+                        ),
+                        stopped_window_proven=True,
+                        _capability=local_operator_storage_capability(),
+                    )
+            payload = handoff.as_dict()
+        elif args.command == "background-many-binding-activate":
+            from app.instance.many_binding_activation import (
+                activate_many_binding_dispatch,
+            )
+
+            layout = InstanceStateLayout(
+                root=registry_path.parent,
+                channel_id=args.channel,
+                registry_path=registry_path,
+            )
+            layout.require_existing()
+            with _deployment_admission_locked(args.host_global_root):
+                with _producer_transition_locked(layout):
+                    proof = json.loads(
+                        args.quiescence_proof_path.read_text(encoding="utf-8")
+                    )
+                    # The all-process fence: every API/watcher/worker is stopped, so the
+                    # MVR-06D floor commits before the first queue-state write.
+                    _require_proved_deployment_lease(
+                        host_global_root=args.host_global_root,
+                        channel=args.channel,
+                        nonce=proof.get("nonce"),
+                    )
+                    payload = activate_many_binding_dispatch(
+                        registry, _capability=local_operator_storage_capability()
+                    )
+        elif args.command in {
+            "background-queue-list",
+            "background-queue-reissue",
+            "background-queue-drop",
+        }:
+            from app.workers import many_binding_dispatch as queue_admin
+
+            if args.command == "background-queue-list":
+                payload = {"quarantined": queue_admin.list_quarantined()}
+            elif args.command == "background-queue-reissue":
+                payload = queue_admin.reissue_quarantined_row(
+                    args.row_id, vault_binding_id=args.vault_binding_id
+                )
+            else:
+                payload = queue_admin.drop_quarantined_row(args.row_id, reason=args.reason)
+        elif args.command in _BINDING_LIFECYCLE_COMMANDS:
+            payload = _binding_lifecycle_command(args, registry_path)
+        elif args.command == "background-authority-show":
+            payload = role_store.require().receipt()
+        elif args.command == "background-role-revoke":
+            from app.instance.background_supervisor import (
+                handoff_complete,
+                revoke_background_role_fenced,
+            )
+
+            if handoff_complete(registry.read_existing()):
+                if args.channel is None or args.host_global_root is None:
+                    raise ValueError(
+                        "after the MVR-06B handoff a GOV revocation must drain the "
+                        "affected lifecycles: pass --channel and --host-global-root"
+                    )
+                payload = revoke_background_role_fenced(
+                    registry=registry,
+                    role_store=role_store,
+                    ownership_root=args.host_global_root,
+                    channel_id=args.channel,
+                    _capability=local_operator_storage_capability(),
+                ).receipt()
+            else:
+                payload = role_store.revoke(
+                    _capability=local_operator_storage_capability()
+                ).receipt()
+        elif args.command == "background-role-redelegate":
+            payload = role_store.redelegate(
+                delegator=open_local_operator_principal_store(registry_path).require(),
+                floor_guard=lambda: mvr06_floor_recorded(registry.read_existing()),
+                _capability=local_operator_storage_capability(),
+            ).receipt()
+        else:
+            service = open_background_intent_admin_service(registry_path)
+            if args.command == "background-binding-list":
+                payload = service.list()
+            elif args.command == "background-binding-inspect":
+                payload = service.inspect(args.vault_binding_id)
+            elif args.command == "background-binding-add":
+                payload = service.add(args.vault_binding_id)
+            else:
+                payload = service.remove(args.vault_binding_id)
+    except BackgroundIntentNotReadyError as exc:
+        print(
+            json.dumps(
+                {
+                    "ok": False,
+                    "consumer": args.consumer,
+                    "error": BackgroundIntentNotReadyError.error_code,
+                    "detail": str(exc),
+                },
+                sort_keys=True,
+            )
+        )
+        return 2
+    except (BackgroundAuthorityPreflightError, RegistryError, OSError, ValueError) as exc:
+        detail: dict[str, object] = {
+            "ok": False,
+            "consumer": args.consumer,
+            "error": str(exc),
+        }
+        action = getattr(exc, "provisioning_action", None)
+        if action:
+            detail["provisioning_action"] = action
+        print(json.dumps(detail, sort_keys=True))
+        return 1
+    print(json.dumps({"ok": True, "consumer": args.consumer, **payload}, sort_keys=True))
     return 0
 
 
@@ -3210,6 +5764,7 @@ PRINCIPAL_COMMANDS = (
     "principal-bootstrap",
     "principal-rotate-credential",
     "principal-add-role",
+    "principal-add-subject",
     "principal-revoke-subject",
     "principal-export-auth-state",
     "principal-roll-forward",
@@ -3694,6 +6249,12 @@ def _principal_command(args: argparse.Namespace) -> int:
                 "exported_fork_revision": record.revision,
                 "exported_credential_bound": configured is not None,
             }
+        elif args.command == "principal-add-subject":
+            record = store.add_subject(
+                args.subject,  # type: ignore[arg-type]
+                _capability=local_operator_storage_capability(),
+            )
+            extra = {"added_subject": args.subject}
         elif args.command == "principal-revoke-subject":
             record = store.revoke_subject(
                 args.subject,  # type: ignore[arg-type]
@@ -3818,8 +6379,73 @@ def _principal_command(args: argparse.Namespace) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    from app.instance.legacy_owner_recovery import _TestPreparationRefusal
+    arguments = sys.argv[1:] if argv is None else argv
+    try:
+        return _main(arguments)
+    except _TestPreparationRefusal:
+        if arguments and arguments[0] in {"deployment-begin", "deployment-prove", "deployment-release"}:
+            print(json.dumps({"channel": "test", "outcome": "refused", "prepared": False}))
+            return 1
+        raise
+
+
+def _main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser()
     subparsers = parser.add_subparsers(dest="command", required=True)
+    for name in ("deployment-initialize-dormant-ownership", "deployment-bind-owner-proof", "deployment-qualify-native"):
+        explicit_test = subparsers.add_parser(name)
+        explicit_test.add_argument("--channel", required=True)
+        explicit_test.add_argument("--instance-state-root", type=Path, required=True)
+        explicit_test.add_argument("--host-global-root", type=Path, required=True)
+        if name == "deployment-qualify-native":
+            explicit_test.add_argument("--source-root", type=Path, required=True)
+            explicit_test.add_argument("--expected-revision", required=True)
+            explicit_test.add_argument("--controller-pid", type=int, required=True)
+            explicit_test.add_argument("--controller-start-token", required=True)
+            explicit_test.add_argument("--runtime-uid", type=int, required=True)
+            explicit_test.add_argument("--runtime-gid", type=int, required=True)
+            explicit_test.add_argument("--native-launcher", type=Path)
+        else:
+            explicit_test.add_argument("--owner-receipt-path", type=Path, required=True)
+            explicit_test.add_argument("--expected-owner-receipt-sha256", required=True)
+            explicit_test.add_argument("--quiescence-proof-path", type=Path, required=True)
+        if name == "deployment-initialize-dormant-ownership":
+            explicit_test.add_argument("--vault-binding-id", required=True)
+            explicit_test.add_argument("--expected-registry-sha256", required=True)
+            explicit_test.add_argument("--backup-root", type=Path, required=True)
+            explicit_test.add_argument("--acknowledge-new-ownership-epoch", action="store_true")
+    reconstruct = subparsers.add_parser(
+        "deployment-reconstruct-missing-test-instance-state"
+    )
+    reconstruct.add_argument("--channel", required=True)
+    reconstruct.add_argument("--instance-state-root", type=Path, required=True)
+    reconstruct.add_argument("--host-global-root", type=Path, required=True)
+    reconstruct.add_argument("--recovery-receipt-path", type=Path, required=True)
+    reconstruct.add_argument("--failed-operation-id", required=True)
+    reconstruct.add_argument("--candidate-revision", required=True)
+    reconstruct.add_argument("--candidate-image-digest", required=True)
+    reconstruct.add_argument("--authority-binding-id", required=True)
+    reconstruct.add_argument("--authority-root", required=True)
+    reconstruct.add_argument("--authority-ownership-root", required=True)
+    reconstruct.add_argument("--authority-ownership-mount-root")
+    reconstruct.add_argument("--owner-receipt-path", type=Path, required=True)
+    reconstruct.add_argument("--expected-owner-receipt-sha256", required=True)
+    reconstruct.add_argument("--quiescence-proof-path", type=Path, required=True)
+    reconstruct.add_argument("--expected-quiescence-proof-sha256", required=True)
+    reconstruct.add_argument("--expected-ledger-sha256", required=True)
+    reconstruct.add_argument("--source-operation-id", required=True)
+    recovery_preflight = subparsers.add_parser(
+        "deployment-preflight-missing-test-instance-state-recovery"
+    )
+    recovery_preflight.add_argument("--host-global-root", type=Path, required=True)
+    recovery_preflight.add_argument("--authority-binding-id", required=True)
+    recovery_preflight.add_argument("--authority-root", required=True)
+    recovery_preflight.add_argument("--owner-receipt-path", type=Path, required=True)
+    recovery_preflight.add_argument("--expected-owner-receipt-sha256", required=True)
+    recovery_preflight.add_argument("--quiescence-proof-path", type=Path, required=True)
+    recovery_preflight.add_argument("--expected-quiescence-proof-sha256", required=True)
+    recovery_preflight.add_argument("--expected-ledger-sha256")
     read = subparsers.add_parser("read-revision")
     read.add_argument("--registry-path", type=Path, required=True)
     read.add_argument("--consumer", required=True)
@@ -3869,6 +6495,10 @@ def main(argv: list[str] | None = None) -> int:
     begin.add_argument("--legacy-path", type=Path, required=True)
     begin.add_argument("--controller-pid", type=int, required=True)
     begin.add_argument("--controller-start-token", required=True)
+    begin.add_argument("--native-source-root", type=Path)
+    begin.add_argument("--native-source-revision")
+    begin.add_argument("--native-launcher", type=Path)
+    begin.add_argument("--expected-native-context-sha256")
     finish = subparsers.add_parser("deployment-finish")
     finish.add_argument("--channel", required=True)
     finish.add_argument("--instance-state-root", type=Path, required=True)
@@ -3891,6 +6521,17 @@ def main(argv: list[str] | None = None) -> int:
     recover.add_argument("--quiescence-proof-path", type=Path, required=True)
     recover.add_argument("--owner-receipt-path", type=Path, required=True)
     recover.add_argument("--vault-binding-id", required=True)
+    reattest = subparsers.add_parser("deployment-reattest-legacy-owner")
+    reattest.add_argument("--channel", required=True)
+    reattest.add_argument("--instance-state-root", type=Path, required=True)
+    reattest.add_argument("--host-global-root", type=Path, required=True)
+    reattest.add_argument("--backup-root", type=Path, required=True)
+    reattest.add_argument("--quiescence-proof-path", type=Path, required=True)
+    reattest.add_argument("--owner-receipt-path", type=Path, required=True)
+    reattest.add_argument("--vault-binding-id", required=True)
+    reattest.add_argument("--expected-ledger-sha256", required=True)
+    reattest.add_argument("--expected-registry-sha256", required=True)
+    reattest.add_argument("--acknowledge-new-ownership-epoch", action="store_true")
     prove = subparsers.add_parser("deployment-prove")
     prove.add_argument("--channel", required=True)
     prove.add_argument("--host-global-root", type=Path, required=True)
@@ -3899,8 +6540,25 @@ def main(argv: list[str] | None = None) -> int:
     mvr05_floor.add_argument("--channel", required=True)
     mvr05_floor.add_argument("--registry-path", type=Path, required=True)
     mvr05_floor.add_argument("--host-global-root", type=Path, required=True)
+    mvr05_floor.add_argument("--legacy-path", type=Path, required=True)
+    mvr05_floor.add_argument("--inventory-path", type=Path, required=True)
+    mvr05_floor.add_argument("--inventory-sha256", required=True)
     mvr05_floor.add_argument("--quiescence-proof-path", type=Path, required=True)
     mvr05_floor.add_argument("--fence-plan", type=Path, required=True)
+    rebind_install = subparsers.add_parser("settings-rebind-install-dormant")
+    rebind_install.add_argument("--channel", required=True)
+    rebind_install.add_argument("--registry-path", type=Path, required=True)
+    rebind_install.add_argument("--host-global-root", type=Path, required=True)
+    rebind_install.add_argument(
+        "--quiescence-proof-path", type=Path, required=True
+    )
+    rebind_no_lifecycle = subparsers.add_parser("settings-rebind-no-lifecycle")
+    rebind_no_lifecycle.add_argument("--registry-path", type=Path, required=True)
+    rebind_no_lifecycle.add_argument(
+        "--check-only",
+        action="store_true",
+        help="Read the durable phase without changing it",
+    )
     for name in ("default-vault-get", "default-vault-set", "default-vault-clear"):
         command = subparsers.add_parser(name)
         command.add_argument("--registry-path", type=Path, required=True)
@@ -3926,6 +6584,56 @@ def main(argv: list[str] | None = None) -> int:
             command.add_argument("--vault-binding-id-value", required=True)
         if name == "dimension-recover-malformed":
             command.add_argument("--expected-registry-revision", type=int, required=True)
+    for name in BACKGROUND_COMMANDS:
+        command = subparsers.add_parser(name)
+        command.add_argument("--registry-path", type=Path, required=True)
+        command.add_argument("--consumer", default=None)
+        if name == "background-authority-cutover":
+            command.add_argument("--channel", required=True)
+            command.add_argument("--host-global-root", type=Path, required=True)
+            command.add_argument("--quiescence-proof-path", type=Path, required=True)
+            command.add_argument(
+                "--bootstrap-kind",
+                choices=("existing-install", "channel", "native"),
+                required=True,
+            )
+        if name == "background-supervisor-handoff":
+            command.add_argument("--channel", required=True)
+            command.add_argument("--host-global-root", type=Path, required=True)
+            command.add_argument("--quiescence-proof-path", type=Path, required=True)
+            command.add_argument("--legacy-bootstrap-root", default=None)
+        if name in _BINDING_LIFECYCLE_COMMANDS:
+            command.add_argument("--channel", required=True)
+            command.add_argument("--host-global-root", type=Path, required=True)
+            command.add_argument("--watcher-posture", choices=("running", "absent"), required=True)
+            command.add_argument("--watcher-state-dir", type=Path, default=None)
+        if name == "binding-remove":
+            command.add_argument("--vault-binding-id", required=True)
+            command.add_argument("--replacement-default-binding-id", default=None)
+        if name == "binding-reactivate":
+            command.add_argument("--root", required=True)
+        if name == "binding-relocate":
+            command.add_argument("--vault-binding-id", required=True)
+            command.add_argument("--destination", required=True)
+        if name == "background-many-binding-activate":
+            command.add_argument("--channel", required=True)
+            command.add_argument("--host-global-root", type=Path, required=True)
+            command.add_argument("--quiescence-proof-path", type=Path, required=True)
+        if name == "background-queue-reissue":
+            command.add_argument("--row-id", required=True)
+            command.add_argument("--vault-binding-id", required=True)
+        if name == "background-queue-drop":
+            command.add_argument("--row-id", required=True)
+            command.add_argument("--reason", required=True)
+        if name == "background-role-revoke":
+            command.add_argument("--channel", default=None)
+            command.add_argument("--host-global-root", type=Path, default=None)
+        if name in {
+            "background-binding-inspect",
+            "background-binding-add",
+            "background-binding-remove",
+        }:
+            command.add_argument("--vault-binding-id", required=True)
     for name in PRINCIPAL_COMMANDS:
         command = subparsers.add_parser(name)
         command.add_argument("--registry-path", type=Path, required=True)
@@ -3959,9 +6667,12 @@ def main(argv: list[str] | None = None) -> int:
                     "trusted_loopback",
                     "trusted_companion_proxy",
                     "api_key_credential",
+                    "remote_mcp_grant",
                 ),
                 required=True,
             )
+        if name == "principal-add-subject":
+            command.add_argument("--subject", choices=("remote_mcp_grant",), required=True)
         if name == "principal-export-auth-state":
             command.add_argument("--credential-stdin", action="store_true")
         if name == "principal-bootstrap":
@@ -3977,6 +6688,67 @@ def main(argv: list[str] | None = None) -> int:
             command.add_argument("--kind", choices=("human", "agent"), required=True)
             command.add_argument("--label", required=True)
     args = parser.parse_args(argv)
+    if args.command == "deployment-preflight-missing-test-instance-state-recovery":
+        from app.instance.legacy_owner_recovery import (
+            validate_missing_test_instance_state_recovery_host_authority,
+        )
+
+        values = vars(args).copy()
+        values.pop("command")
+        try:
+            ledger_sha256 = validate_missing_test_instance_state_recovery_host_authority(
+                **values
+            )
+        except (
+            InstanceStatePreflightError, RegistryError, LedgerError, OSError,
+            RuntimeError, ValueError, KeyError, TypeError,
+        ):
+            print(json.dumps({"channel": "test", "outcome": "refused"}))
+            return 1
+        print(json.dumps({
+            "channel": "test", "outcome": "authenticated",
+            "ledger_sha256": ledger_sha256,
+        }, sort_keys=True))
+        return 0
+    if args.command == "deployment-reconstruct-missing-test-instance-state":
+        from app.instance.legacy_owner_recovery import reconstruct_missing_test_instance_state
+
+        values = vars(args).copy()
+        values.pop("command")
+        try:
+            reconstruct_result = reconstruct_missing_test_instance_state(**values)
+        except (
+            InstanceStatePreflightError,
+            RegistryError,
+            LedgerError,
+            OSError,
+            RuntimeError,
+            ValueError,
+            KeyError,
+            TypeError,
+        ):
+            print(json.dumps({"channel": "test", "outcome": "refused", "prepared": False}))
+            return 1
+        print(json.dumps(reconstruct_result, sort_keys=True))
+        return 0
+    if args.command in {"deployment-initialize-dormant-ownership", "deployment-bind-owner-proof", "deployment-qualify-native"}:
+        from app.instance.legacy_owner_recovery import initialize_dormant_ownership, qualify_test_native_source
+        values = vars(args).copy()
+        values.pop("command")
+        try:
+            if args.command == "deployment-bind-owner-proof":
+                test_result = _bind_test_owner_proof(**values)
+            elif args.command == "deployment-qualify-native":
+                test_result = qualify_test_native_source(**values)
+            else:
+                test_result = initialize_dormant_ownership(**values)
+        # Expected pathlib canonicalization failures can be RuntimeError on
+        # supported Python versions; the explicit TEST envelope stays redacted.
+        except (InstanceStatePreflightError, RegistryError, LedgerError, OSError, RuntimeError, ValueError, KeyError, TypeError):
+            print(json.dumps({"channel": "test", "outcome": "refused", "prepared": False}))
+            return 1
+        print(json.dumps(test_result, sort_keys=True))
+        return 0
     if args.command in {
         "default-vault-get",
         "default-vault-set",
@@ -3987,12 +6759,15 @@ def main(argv: list[str] | None = None) -> int:
         return _dimension_command(args)
     if args.command in set(PRINCIPAL_COMMANDS):
         return _principal_command(args)
+    if args.command in set(BACKGROUND_COMMANDS):
+        return _background_command(args)
     if args.command == "read-revision":
         return _read_revision(args.registry_path, args.consumer)
     if args.command == "mvr05-record-floor":
         from app.instance.mvr05_cutover import (
             load_mvr05_fence_plan,
             record_mvr05_runtime_floor,
+            validate_mvr05_runtime_floor,
         )
 
         layout = InstanceStateLayout(
@@ -4013,20 +6788,113 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 registry = VaultRegistryStore(args.registry_path)
                 ledger = OwnershipLedger(args.host_global_root)
-                # A revision-zero registry is the only state that may create the
-                # paired protected authority artifacts. Established registries
-                # stay fail-closed and require the explicit recovery path.
-                if registry.load().revision == 0:
-                    ledger.load()
-                else:
-                    ledger.require_existing()
+                # Complete any dormant legacy import while the deployment and
+                # restart fences are still held.  A populated registry may
+                # also need this authenticated seam when an established v1
+                # ledger must be checked against the exact registered owners.
+                registry_snapshot = registry.load()
+                fence_plan = load_mvr05_fence_plan(args.fence_plan)
+                floor_already_recorded = validate_mvr05_runtime_floor(
+                    registry_snapshot,
+                    fence_plan,
+                )
+                quiescence_proof = None
+                needs_fenced_registry_consistency = registry_snapshot.revision == 0 and (
+                    args.legacy_path.is_file()
+                    or (ledger.path.is_file() and ledger.key_path.is_file())
+                )
+                if (
+                    registry_snapshot.revision != 0
+                    and ledger.path.is_file()
+                    and ledger.key_path.is_file()
+                ):
+                    needs_fenced_registry_consistency = (
+                        ledger.needs_fenced_registry_consistency()
+                        or not floor_already_recorded
+                    )
+                if needs_fenced_registry_consistency:
+                    quiescence_proof = _load_deployment_quiescence_proof(
+                        args.quiescence_proof_path
+                    )
+                _prepare_legacy_registry_for_mvr05_floor(
+                    channel=args.channel,
+                    layout=layout,
+                    registry=registry,
+                    ledger=ledger,
+                    legacy_path=args.legacy_path,
+                    inventory_path=args.inventory_path,
+                    quiescence_proof=quiescence_proof,
+                    inventory_sha256=args.inventory_sha256,
+                    require_populated_registry_consistency=(
+                        registry_snapshot.revision != 0
+                        and not floor_already_recorded
+                    ),
+                )
+                ledger.require_existing()
                 result = record_mvr05_runtime_floor(
                     registry,
-                    fence=load_mvr05_fence_plan(args.fence_plan),
+                    fence=fence_plan,
                     channel_id=args.channel,
                     _capability=local_operator_storage_capability(),
                 )
         print(json.dumps({"ok": True, "registry_revision": result.revision}, sort_keys=True))
+        return 0
+    if args.command == "settings-rebind-install-dormant":
+        from app.instance.settings_rebind import _install_dormant_settings_rebind
+
+        layout = InstanceStateLayout(
+            root=args.registry_path.parent,
+            channel_id=args.channel,
+            registry_path=args.registry_path,
+        )
+        layout.require_existing()
+        with _deployment_admission_locked(args.host_global_root):
+            with _producer_transition_locked(layout):
+                proof = json.loads(
+                    args.quiescence_proof_path.read_text(encoding="utf-8")
+                )
+                _require_proved_deployment_lease(
+                    host_global_root=args.host_global_root,
+                    channel=args.channel,
+                    nonce=proof.get("nonce"),
+                )
+                record = _install_dormant_settings_rebind(
+                    VaultRegistryStore(args.registry_path),
+                    _capability=local_operator_storage_capability(),  # type: ignore[arg-type]
+                )
+        print(
+            json.dumps(
+                {
+                    "ok": True,
+                    "desired_revision": record.desired_revision,
+                    "applied_revision": record.applied_revision,
+                    "phase": record.phase,
+                },
+                sort_keys=True,
+            )
+        )
+        return 0
+    if args.command == "settings-rebind-no-lifecycle":
+        from app.instance.settings_rebind import SettingsRebindStore
+
+        store = SettingsRebindStore(VaultRegistryStore(args.registry_path))
+        record = store.read() if args.check_only else store.reconcile_no_lifecycle()
+        print(
+            json.dumps(
+                {
+                    "ok": True,
+                    "desired_revision": record.desired_revision,
+                    "applied_revision": record.applied_revision,
+                    "phase": record.phase,
+                    "reload_revision": record.reload_revision,
+                    "reload_complete": (
+                        record.phase == "committed"
+                        and record.reload_revision == record.desired_revision
+                    ),
+                },
+                sort_keys=True,
+            )
+        )
         return 0
     if args.command == "preflight":
         return _preflight_runtime(
@@ -4072,19 +6940,44 @@ def main(argv: list[str] | None = None) -> int:
             quiescence_proof_path=args.quiescence_proof_path,
         )
     if args.command == "deployment-begin":
-        print(
-            json.dumps(
-                _begin_instance_state_deployment(
-                    channel=args.channel,
-                    instance_state_root=args.instance_state_root,
-                    host_global_root=args.host_global_root,
-                    legacy_path=args.legacy_path,
-                    controller_pid=args.controller_pid,
-                    controller_start_token=args.controller_start_token,
-                ),
-                sort_keys=True,
-            )
-        )
+        native_context = None
+        native_inputs = (args.native_source_root, args.native_source_revision,
+            args.native_launcher, args.expected_native_context_sha256)
+        if any(value is not None for value in native_inputs):
+            from app.instance.legacy_owner_recovery import capture_test_native_context, _bytes, _sha
+            try:
+                if not all(value is not None for value in native_inputs):
+                    raise InstanceStatePreflightError("TEST native context required")
+                native_context = capture_test_native_context(channel=args.channel,
+                    source_root=args.native_source_root, expected_revision=args.native_source_revision,
+                    instance_state_root=args.instance_state_root, host_global_root=args.host_global_root,
+                    controller_pid=args.controller_pid, controller_start_token=args.controller_start_token,
+                    runtime_uid=os.geteuid(), runtime_gid=os.getegid(), native_launcher=args.native_launcher)
+                if _sha(_bytes(native_context)) != args.expected_native_context_sha256:
+                    raise InstanceStatePreflightError("TEST native context changed")
+            except (OSError, RuntimeError, ValueError, KeyError, TypeError):
+                print(json.dumps({"channel": "test", "outcome": "refused", "prepared": False}))
+                return 1
+        try:
+            begun = _begin_instance_state_deployment(
+                channel=args.channel, instance_state_root=args.instance_state_root,
+                host_global_root=args.host_global_root, legacy_path=args.legacy_path,
+                controller_pid=args.controller_pid, controller_start_token=args.controller_start_token,
+                native_execution_context=native_context)
+        except DeploymentAdmissionBusyError:
+            # Value-free refusal: no paths, holder identity or lock details (#6733).
+            print(json.dumps({"channel": args.channel, "outcome": "refused",
+                "prepared": False, "reason": "deployment_admission_busy"}, sort_keys=True))
+            return 1
+        except (OSError, RuntimeError, ValueError):
+            if native_context is None:
+                raise
+            print(json.dumps({"channel": "test", "outcome": "refused", "prepared": False}))
+            return 1
+        if native_context is not None:
+            begun = {"channel": "test", "claimed": True, "activation": "inactive_fenced",
+                "native_context_sha256": args.expected_native_context_sha256}
+        print(json.dumps(begun, sort_keys=True))
         return 0
     if args.command == "deployment-finish":
         try:
@@ -4128,14 +7021,17 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 0
     if args.command == "deployment-release":
+        from app.instance.legacy_owner_recovery import native_operation_refusal
+        with native_operation_refusal(args.host_global_root):
+            release_result = _release_instance_state_deployment_lease(
+                channel=args.channel,
+                host_global_root=args.host_global_root,
+                controller_pid=args.controller_pid,
+                controller_start_token=args.controller_start_token,
+            )
         print(
             json.dumps(
-                _release_instance_state_deployment_lease(
-                    channel=args.channel,
-                    host_global_root=args.host_global_root,
-                    controller_pid=args.controller_pid,
-                    controller_start_token=args.controller_start_token,
-                ),
+                release_result,
                 sort_keys=True,
             )
         )
@@ -4151,10 +7047,28 @@ def main(argv: list[str] | None = None) -> int:
             vault_binding_id=args.vault_binding_id,
         ), sort_keys=True))
         return 0
+    if args.command == "deployment-reattest-legacy-owner":
+        from app.instance.legacy_owner_recovery import reattest_legacy_owner
+
+        try:
+            receipt = reattest_legacy_owner(**{
+                name: value for name, value in vars(args).items() if name != "command"
+            })
+        except (OSError, ValueError, KeyError, TypeError, LedgerError, RegistryError, InstanceStatePreflightError):
+            print(json.dumps({"ok": False, "error": "DEV owner re-attestation refused"}))
+            return 1
+        print(json.dumps(receipt, sort_keys=True))
+        return 0
     if args.command == "deployment-prove":
-        proof = _prove_instance_state_quiescence(
-            channel=args.channel, host_global_root=args.host_global_root, inventory_path=args.inventory_path
-        )
+        from app.instance.legacy_owner_recovery import native_operation_refusal
+        with native_operation_refusal(args.host_global_root):
+            proof = _prove_instance_state_quiescence(
+                channel=args.channel, host_global_root=args.host_global_root, inventory_path=args.inventory_path
+            )
+        if proof.native_execution_context is not None:
+            print(json.dumps({"channel": "test", "proved": True, "activation": "inactive_fenced",
+                "inventory_digest": proof.inventory_digest}, sort_keys=True))
+            return 0
         print(
             json.dumps(
                 {

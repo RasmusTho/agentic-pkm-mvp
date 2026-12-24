@@ -32,6 +32,7 @@ This module does NOT:
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any, Optional
 from uuid import uuid4
@@ -77,6 +78,8 @@ class NoteLoadIntent:
     """Represents the operator's intent to load a specific note by path.
 
     note_path is forwarded to the runtime API as a query parameter.
+    vault_browser_query is the literal read-only q filter for the browser
+    enrichment rendered alongside the loaded note.
     active_filters carries optional vault browser filter dimensions (kind,
     zone, review_state, trust) forwarded as multi-value query params.
     The UI does not resolve vault paths or access vault files directly.
@@ -86,6 +89,7 @@ class NoteLoadIntent:
 
     note_path: str
     artifact_id: Optional[str] = None
+    vault_browser_query: str = ""
     active_filters: dict[str, list[str]] = field(default_factory=dict)
     vault_browser_cursor: str = ""
     vault_browser_limit: int = 250
@@ -112,6 +116,8 @@ class DevPageState:
     runtime_api_base_url_label: str = "local-dev"
     runtime_trace_id: str = ""
     runtime_vault_name: str = "unresolved"
+    runtime_vault_id: str | None = None
+    runtime_local_instance_id: str | None = None
     runtime_vault_channel: str = "unknown"
     runtime_vault_provenance: str = "unresolved"
     # Ingest-binding visibility (#3119): whether the watcher/worker are
@@ -157,6 +163,7 @@ class DevPageState:
     resurface_scarce_count: int | None = None
     resurface_more_held_back: bool = False
     commitments_surface: dict[str, Any] | None = None
+    calibration_revisit: dict[str, Any] | None = None
     reflection_offer: dict[str, Any] | None = None
     suggestion_cards: list[dict[str, Any]] | None = None
     suggested_insertions: list[dict[str, Any]] | None = None
@@ -178,6 +185,8 @@ class DevPageState:
     vault_browser_query: str = ""
     vault_browser_total_notes: int = 0
     vault_browser_filtered_notes: int = 0
+    vault_browser_state: str = "ready"
+    vault_browser_degraded_reason: str | None = None
     vault_browser_error: str | None = None
     vault_browser_read_only: bool = True
     vault_browser_identity_available: bool = False
@@ -273,39 +282,45 @@ class RealNoteWorkspaceDevPage:
         workspace_update_guard = guards.get("workspace_update") or {}
         vault_browser_error: str | None = None
         if isinstance(self._http, WorkspaceHttpClient):
-            try:
-                browser_params: dict[str, Any] = {"q": "", "limit": 250}
-                if intent.vault_browser_cursor:
-                    browser_params["cursor"] = intent.vault_browser_cursor
-                if intent.vault_browser_limit:
-                    browser_params["limit"] = intent.vault_browser_limit
-                browser_params.update(intent.active_filters)
-                vault_browser = self._http.get(
-                    "/api/companion/vault-browser",
-                    params=browser_params,
+            browser_params: dict[str, Any] = {
+                "q": intent.vault_browser_query.strip(),
+                "limit": 250,
+            }
+            if intent.vault_browser_cursor:
+                browser_params["cursor"] = intent.vault_browser_cursor
+            if intent.vault_browser_limit:
+                browser_params["limit"] = intent.vault_browser_limit
+            browser_params.update(intent.active_filters)
+            # Both enrichments are independent bounded reads. Retain their
+            # separate error behavior without serializing two network deadlines.
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                browser_read = executor.submit(
+                    self._http.get, "/api/companion/vault-browser", params=browser_params
                 )
-            except WorkspaceClientError as exc:
-                vault_browser = {}
-                vault_browser_error = str(exc)
+                link_read = executor.submit(
+                    self._http.get, "/api/companion/vault-link-index", params={}
+                )
+                try:
+                    vault_browser = browser_read.result()
+                except WorkspaceClientError as exc:
+                    vault_browser = {}
+                    vault_browser_error = str(exc)
+                try:
+                    link_index_payload = link_read.result()
+                    vault_link_index = [
+                        str(path) for path in (link_index_payload.get("note_paths") or []) if path
+                    ]
+                except Exception:
+                    vault_link_index = []
         else:
             vault_browser = {}
+            vault_link_index = []
         # #1431 — fetch the complete vault link index so wikilinks resolve
         # end-to-end. This is a best-effort, non-critical enrichment: any failure
         # (client error, missing endpoint on an older runtime, malformed payload)
         # must degrade to an empty index — links stay diagnostic (prior
         # behaviour) and the note still renders. The UI never reads the vault
         # filesystem; it only consumes the runtime API payload.
-        vault_link_index: list[str] = []
-        if isinstance(self._http, WorkspaceHttpClient):
-            try:
-                link_index_payload = self._http.get(
-                    "/api/companion/vault-link-index", params={}
-                )
-                vault_link_index = [
-                    str(path) for path in (link_index_payload.get("note_paths") or []) if path
-                ]
-            except Exception:
-                vault_link_index = []
         raw_find_payload = raw.get("find")
         runtime_find_payload = runtime.get("find")
         find_payload_available = isinstance(raw_find_payload, dict) or isinstance(
@@ -324,6 +339,9 @@ class RealNoteWorkspaceDevPage:
             commitments_payload = raw.get("commitments")
         else:
             commitments_payload = None
+        calibration_revisit_payload = raw.get("calibration_revisit")
+        if not isinstance(calibration_revisit_payload, dict):
+            calibration_revisit_payload = None
         vault_browser_identity = vault_browser.get("vault_identity") or {}
 
         # The runtime echoes artifact_id only when supplied in the request.
@@ -454,7 +472,7 @@ class RealNoteWorkspaceDevPage:
         suggestion_machine = CanvasRailStateMachine(
             _normalise_suggestion_state(suggestions.get("current_suggestion_state"))
         )
-        panel_last_response = self.state.panel_last_response
+        panel_last_response = panel.get("last_response") or self.state.panel_last_response
         if panel_last_response and panel_last_response.get("artifact_id") != resolved_artifact_id:
             panel_last_response = None
         suggestion_cards = _suggestion_cards_from_payload(suggestions)
@@ -470,6 +488,8 @@ class RealNoteWorkspaceDevPage:
             runtime_api_base_url_label=runtime.get("api_base_url_label") or "local-dev",
             runtime_trace_id=runtime.get("trace_id") or "",
             runtime_vault_name=(runtime.get("vault_identity") or {}).get("vault_name") or "unresolved",
+            runtime_vault_id=(runtime.get("vault_identity") or {}).get("vault_id"),
+            runtime_local_instance_id=(runtime.get("vault_identity") or {}).get("local_instance_id"),
             runtime_vault_channel=(runtime.get("vault_identity") or {}).get("channel") or "unknown",
             runtime_vault_provenance=(runtime.get("vault_identity") or {}).get("provenance") or "unresolved",
             runtime_ingest_state=(runtime.get("ingest") or {}).get("state") or "unknown",
@@ -515,6 +535,7 @@ class RealNoteWorkspaceDevPage:
             resurface_scarce_count=_resurface_scarce_count_from_payload(resurface_payload),
             resurface_more_held_back=_resurface_more_held_back_from_payload(resurface_payload),
             commitments_surface=_commitment_surface_from_payload(commitments_payload),
+            calibration_revisit=calibration_revisit_payload,
             reflection_offer=(
                 dict(raw["reflection_offer"])
                 if isinstance(raw.get("reflection_offer"), dict)
@@ -537,6 +558,8 @@ class RealNoteWorkspaceDevPage:
             vault_browser_query=str(vault_browser.get("query") or ""),
             vault_browser_total_notes=int(vault_browser.get("total_notes") or 0),
             vault_browser_filtered_notes=int(vault_browser.get("filtered_notes") or 0),
+            vault_browser_state=str(vault_browser.get("state") or "ready"),
+            vault_browser_degraded_reason=vault_browser.get("degraded_reason"),
             vault_browser_error=vault_browser_error,
             vault_browser_read_only=bool(vault_browser.get("read_only", True)),
             vault_browser_identity_available=bool(vault_browser.get("identity_available", False)),
@@ -993,6 +1016,8 @@ class RealNoteWorkspaceDevPage:
             "runtime_api_base_url_label": self.state.runtime_api_base_url_label,
             "runtime_trace_id": self.state.runtime_trace_id,
             "runtime_vault_name": self.state.runtime_vault_name,
+            "runtime_vault_id": self.state.runtime_vault_id,
+            "runtime_local_instance_id": self.state.runtime_local_instance_id,
             "runtime_vault_channel": self.state.runtime_vault_channel,
             "runtime_vault_provenance": self.state.runtime_vault_provenance,
             "runtime_ingest_state": self.state.runtime_ingest_state,
@@ -1034,6 +1059,7 @@ class RealNoteWorkspaceDevPage:
             "resurface_scarce_count": self.state.resurface_scarce_count,
             "resurface_more_held_back": self.state.resurface_more_held_back,
             "commitments_surface": self.state.commitments_surface,
+            "calibration_revisit": self.state.calibration_revisit,
             "reflection_offer": self.state.reflection_offer,
             "suggestion_cards": self.state.suggestion_cards or [],
             "suggested_insertions": self.state.suggested_insertions or [],
@@ -1057,6 +1083,8 @@ class RealNoteWorkspaceDevPage:
             "vault_browser_query": self.state.vault_browser_query,
             "vault_browser_total_notes": self.state.vault_browser_total_notes,
             "vault_browser_filtered_notes": self.state.vault_browser_filtered_notes,
+            "vault_browser_state": self.state.vault_browser_state,
+            "vault_browser_degraded_reason": self.state.vault_browser_degraded_reason,
             "vault_browser_error": self.state.vault_browser_error,
             "vault_browser_read_only": self.state.vault_browser_read_only,
             "vault_browser_identity_available": self.state.vault_browser_identity_available,

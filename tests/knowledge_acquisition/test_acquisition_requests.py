@@ -16,6 +16,7 @@ No real playlist/channel/account identifiers anywhere (INV-YSS-9).
 from __future__ import annotations
 
 import json
+import threading
 import uuid
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
@@ -736,6 +737,44 @@ def test_reset_stale_in_progress_recovers_without_attempt_increment() -> None:
     assert recovered.attempts == 1
 
 
+def test_keep_claim_alive_refreshes_during_long_drain(monkeypatch: pytest.MonkeyPatch) -> None:
+    conn = FakeOutboxConn()
+    q = _queue()
+    now = datetime.now(timezone.utc)
+    _enqueue(q, conn, now=now)
+    claimed = q.claim_batch(1, now=now, conn=conn)[0]
+    heartbeat_seen = threading.Event()
+    original_heartbeat = q.heartbeat_in_progress
+    heartbeat_count = 0
+
+    def simulated_heartbeat(
+        request_id: str, *, expected_attempt: int, now: datetime | None = None
+    ) -> bool:
+        nonlocal heartbeat_count
+        heartbeat_count += 1
+        heartbeat_seen.set()
+        return original_heartbeat(
+            request_id,
+            expected_attempt=expected_attempt,
+            now=now + timedelta(seconds=3000 + heartbeat_count)
+            if now is not None
+            else datetime.now(timezone.utc) + timedelta(seconds=3000 + heartbeat_count),
+        )
+
+    monkeypatch.setattr(q, "heartbeat_in_progress", simulated_heartbeat)
+    with q.keep_claim_alive(claimed, interval_seconds=0.01):
+        assert heartbeat_seen.wait(timeout=2)
+        # The queue remains claimed even when its original claim is over an hour old.
+        assert q.reset_stale_in_progress(
+            older_than_seconds=3600, now=now + timedelta(seconds=6500)
+        ) == 0
+
+    # After the drain stops heartbeating, ordinary stale recovery takes over.
+    assert q.reset_stale_in_progress(
+        older_than_seconds=3600, now=now + timedelta(seconds=6700)
+    ) == 1
+
+
 def test_memory_backend_passes_shared_contract() -> None:
     """AC7 counterpart: the SAME contract suite the pg test runs, on memory."""
     from tests.knowledge_acquisition._acquisition_requests_contract import ALL_CONTRACT_ASSERTIONS
@@ -1081,14 +1120,18 @@ def test_drain_one_dead_letters_unknown_source_kind() -> None:
     assert result.last_failure["reason_code"] == "source_unsupported"
 
 
-def test_drain_candidate_metadata_only_does_not_run_transcript_acquisition() -> None:
-    """The drain boundary must not turn a shallow request into a full fetch."""
+def test_drain_candidate_metadata_only_rejects_explicit_transcript_extractors() -> None:
+    """Metadata-only rejects incompatible extractor policy before source egress."""
     conn = FakeOutboxConn()
     q = _queue()
     _enqueue(
         q,
         conn,
-        policy_snapshot={"policy_version": 1, "mode": "candidate_metadata_only"},
+        policy_snapshot={
+            "policy_version": 1,
+            "mode": "candidate_metadata_only",
+            "extractor_ids": ["summary"],
+        },
     )
     claimed = q.claim_batch(1, conn=conn)
     calls: list[dict[str, Any]] = []
@@ -1106,7 +1149,7 @@ def test_drain_candidate_metadata_only_does_not_run_transcript_acquisition() -> 
     assert result.completed_at is None
     assert result.last_failure is not None
     assert result.last_failure["reason_code"] == "policy_unsupported"
-    assert "candidate_metadata_only" in result.last_failure["error"]
+    assert "transcript extractors" in result.last_failure["error"]
 
 
 def test_drain_honors_captions_false_before_acquire_youtube() -> None:

@@ -46,28 +46,35 @@ APP_ROOT = REPO_ROOT / "app"
 # from the formal model's Σ by declaration (formal-model.md §2.3) and MUST
 # NEVER run against a real vault -- they are not part of this census.
 
+# #5912 shifted these existing source-publication sites; their classifications
+# and event/payload justifications remain unchanged.
+# #6091 re-pins unchanged calls after admission-metadata preservation.
+# #6096 re-pins unchanged calls after the side-effect-free preparation hook.
+# #6100 re-pins the same sinks after extracting canonical native preparation.
 REGISTERED_MIRRORS: dict[tuple[str, int], str] = {
-    ("app/services/indexer.py", 176): (
+    ("app/services/indexer.py", 418): (
         "T-materialize sink (handle_ingest_object_created): the INGEST_OBJECT_CREATED "
         "event that CAUSED this row is its own record -- emitting a second event here "
-        "would be a duplicate, not completeness (formal-model.md T-materialize)."
+        "would be a duplicate, not completeness (formal-model.md T-materialize). "
+        "Line moved to 379 when #5927 added source-backed metadata and binding checks "
+        "before the established store mirror."
     ),
-    ("app/promotion/consumer.py", 97): (
+    ("app/promotion/consumer.py", 108): (
         "_apply_promotion_to_store: the caller (consume_promotion_intents) emits "
         "promote.done / promotion.transition.applied after this call on the same "
         "trace_id; the mirror write and the event are one logical transition (T-promote)."
     ),
-    ("app/agents/panel_agent/execution.py", 62): (
+    ("app/agents/panel_agent/execution.py", 89): (
         "refresh_panel_note_object: panel note refresh is a read-model refresh inside "
         "run_panel_note_execution, which emits panel.action.logged/blocked via the "
         "runtime's own outbox path (app/agents/panel_agent/runtime.py) for the same turn."
     ),
-    ("app/watcher/vault_watcher.py", 247): (
+    ("app/watcher/vault_watcher.py", 423): (
         "_hydrate_store_with_markdown: best-effort raw_text hydration for panel-scan "
         "note refresh; the mutating vault-sync path (T-sync) already emitted "
         "ingest.object.* for this note earlier in the same tick."
     ),
-    ("app/agents/panel_agent/runtime.py", 112): (
+    ("app/agents/panel_agent/runtime.py", 127): (
         "_persist_log: appends an in-payload panel_logs entry (observability, not new "
         "domain content); the panel action itself emits panel.action.logged/blocked "
         "via _write_db_outbox_events in the same runtime module."
@@ -87,7 +94,7 @@ REGISTERED_MIRRORS: dict[tuple[str, int], str] = {
         "caller drives through the promotion transition path (T-promote), which emits "
         "the promotion events; this write is the plan/graph bookkeeping half."
     ),
-    ("app/agents/normalizer/agent.py", 165): (
+    ("app/agents/normalizer/agent.py", 196): (
         "normalize_file's run(): legacy normalizer ingest shim used by classifier/"
         "normalizer test flows and the memory-backend CLI path; the object's creation "
         "event is emitted by the caller (ingest API / vault_alpha) that invokes normalize."
@@ -106,14 +113,10 @@ REGISTERED_MIRRORS: dict[tuple[str, int], str] = {
         "hardcoded _EMBED_MODEL phantom with the _requested_embedding_identity() resolver "
         "defined above this call."
     ),
-    ("app/ingest/vault_alpha.py", 569): (
-        "Legacy vault-alpha ingest path: keeps classifier/normalizer flows working "
-        "against the memory backend during tests/alpha runs; the alpha ingest pipeline "
-        "emits its own ingest event upstream of this call in the same run. Line drifted "
-        "527 -> 555 -> 582 -> 558 (site unchanged); re-pinned by #3180 (ERE-05) -- round-3 "
-        "extracted the episode_ref helper into app/ingest/episode_ref.py, shifting this line "
-        "back up. The census gate only fires when this machinery is touched, so the drift "
-        "surfaces on the first PR to edit this file."
+    ("app/ingest/vault_alpha.py", 802): (
+        "Legacy vault-alpha compatibility save; the alpha ingest pipeline emits the "
+        "corresponding ingest event upstream in the same run, so this mirror suppresses "
+        "a duplicate."
     ),
 }
 
@@ -452,44 +455,60 @@ from typing import Callable as _Callable  # noqa: E402
 #                      (formal-model.md §2.3), e.g. the app-local device
 #                      registry, not a Human Knowledge Artifact.
 WRITE_FRONTMATTER_SITE_CLASSIFICATION: dict[tuple[str, int], str] = {
-    ("app/ports/filesystem_vault_adapter.py", 57): (
+    ("app/ports/filesystem_vault_adapter.py", 60): (
         "guarded: FilesystemVaultAdapter.ensure_uuid calls this class's OWN "
         "write_frontmatter method (line 78), which routes through "
         "write_note_from_absolute (the knowledge port, line 99) -- covered by "
         "the port's own guard-at-seam assertion (#2910), not the "
         "MarkdownSettingsStore primitive this census is otherwise about. "
-        "Line drifted 44 -> 45 -> 57 (site unchanged); re-pinned per this "
+        "Line drifted 44 -> 45 -> 57 -> 60 (site unchanged); re-pinned per this "
         "census's own directly-related-repair convention when #3451 bound "
         "write_frontmatter to the exact NoteRead version."
     ),
-    ("app/vault/manager.py", 843): (
+    ("app/vault/manager.py", 1025): (
         "guarded: _ensure_frontmatter_id asserts DEFAULT_WRITE_GUARD."
         "assert_writes_allowed('vault.identity_heal') immediately before this "
         "call (#2910 identity-heal fix); a denying/raising guard raises before "
-        "reaching this line. Line drifted 716 -> 841 -> 843 (site unchanged) when "
-        "#3452 added conflict-quarantine receipt policy above the manager."
+        "reaching this line. Line drifted 716 -> 841 -> 843 -> 924 -> 928 -> 934 -> 940 -> 944 (site unchanged) when "
+        "#3452 added conflict-quarantine receipt policy above the manager. "
+        "Current main has the same site at line 959; #5996 adds fourteen lines "
+        "above the method (including the dormant selection producer), moving it "
+        "to 973. #3336 adds the process-local selection window above the "
+        "unchanged guarded site, moving it to 991."
     ),
-    ("app/vault/settings_service.py", 617): (
-        "guarded: SettingsService.update_setting asserts "
+    ("app/vault/settings_service.py", 761): (
+        "guarded for runtime-gating definitions: SettingsService.update_setting asserts "
         "DEFAULT_WRITE_GUARD.assert_writes_allowed(_SETTINGS_WRITE_ACTION) "
-        "earlier in the same method before persist=True reaches this write. "
-        "Line drifted 348 -> 508 -> 589 -> 614 -> 616 -> 617 (site unchanged); re-pinned per this census's "
+        "earlier in the same method before persist=True reaches this write; other settings "
+        "are intentionally outside the runtime-gating guard. The screen-control path now "
+        "uses the versioned write_note_from_absolute port instead. "
+        "Line drifted 348 -> 508 -> 589 -> 614 -> 616 -> 617 -> 629 -> 730 -> 761 as #3342 "
+        "added the versioned screen-control source write; re-pinned per this census's "
         "own directly-related-repair convention when YSS-01 (#3916) added the "
-        "youtubeSync.* SettingDefinitions and the scaffold action constant "
-        "earlier in the file."
+        "youtubeSync.* SettingDefinitions and the scaffold action constant, "
+        "then MARR-11 (#5794) added a clone-local model-profile definition "
+        "earlier in the file. #6906 added fail-closed callback preflight and "
+        "dependency injection above this same guarded call; the write site is unchanged."
     ),
-    ("app/instance/vault_registry.py", 2503): (
+    ("app/instance/vault_registry.py", 3853): (
         "out_of_scope: AppLocalSettingsStore persists the app-local device "
         "registry (default_app_local_settings_path(), typically an XDG data "
         "dir) -- a machine-local app config store outside the vault content "
         "plane Sigma (formal-model.md sec 2.3), not a Human Knowledge Artifact. "
-        "Line drifted 1373 -> 1394 -> 1403 -> 1953 -> 2266 -> 2330 -> 2357 -> 2496 -> 2503 "
-        "(site unchanged); re-pinned after directly related MVR-05A6 (#4580) inserted "
-        "the validated binding-effect lease producer earlier in vault_registry.py. "
-        "MVR-05A6 adds no new "
+        "Line drifted 1373 -> 1394 -> 1403 -> 1953 -> 2266 -> 2330 -> 2357 -> 2496 -> 2503 -> 2745 -> 2838 -> 2893 -> 2926 -> 2930 -> 2935 -> 2948 -> 2977 -> 2995 "
+        "(site unchanged); #6605 split the settings-file read out of load() just above it (3837 -> 3840); #6056 adds the read-only existing-registry reader; #5432 adds the transaction-refusal lock option; #6811 adds the frontmatter parse cache (3840 -> 3853). Re-pinned after directly related SETTINGS-05A (#4967) inserted "
+        "the durable dormant-rebind schema and producers earlier in vault_registry.py. "
+        "SETTINGS-05A adds no new "
         "write_frontmatter site: like MVR-02/MVR-04, it writes the registry through "
         "_atomic_private_write, "
-        "not the vault-content seam."
+        "not the vault-content seam. MVR-05C moves this unchanged app-local site "
+        "from 2995 to 3062 while adding transfer retirement support. "
+        "#6479 adds native qualification reads and predecessor checks earlier "
+        "in the file, moving the same app-local configuration site to 3114. "
+        "MVR-06A adds background intent above this unchanged site; composed "
+        "with the native qualification reads, its call is now at 3334. "
+        "MVR-06B moved it to 3644 and MVR-06C's relocation transaction to 3707 "
+        "(site unchanged, still not a vault-content write)."
     ),
 }
 
@@ -499,16 +518,23 @@ WRITE_FRONTMATTER_SITE_CLASSIFICATION: dict[tuple[str, int], str] = {
 # closed so moving a write from ``write_frontmatter`` cannot make it disappear
 # from the WriteGuard inventory.
 WRITE_MISSING_SITE_CLASSIFICATION: dict[tuple[str, int], str] = {
-    ("app/vault/manager.py", 623): (
+    ("app/vault/manager.py", 805): (
         "bootstrap: VaultManager.initialize_vault is the explicit human/operator "
         "pre-selection initialization transition; O_EXCL preserves existing owner files. "
-        "Line drifted 496 -> 621 -> 623 (site unchanged) when #3164 added the "
-        "nested canonical prompt seed and #3452 added "
-        "conflict-quarantine receipt policy above the manager."
+        "Line drifted 496 -> 621 -> 623 -> 704 -> 714 -> 720 (site unchanged) when #3164 added the "
+        "nested canonical prompt seed, #3452 added conflict-quarantine receipt policy, and "
+        "SETTINGS-05C added the activation seam above the manager. Current main has the same "
+        "site at line 739; #5996 adds fourteen lines above it, moving it to 753. "
+        "#3336 adds the process-local selection window above the unchanged "
+        "bootstrap site, moving it to 771."
     ),
-    ("app/vault/settings_service.py", 696): (
+    ("app/vault/settings_service.py", 889): (
         "guarded: _scaffold_missing_settings_file asserts DEFAULT_WRITE_GUARD."
-        "assert_writes_allowed(_SETTINGS_SCAFFOLD_ACTION) before the O_EXCL scaffold call."
+        "assert_writes_allowed(_SETTINGS_SCAFFOLD_ACTION) before the O_EXCL scaffold call. "
+        "Line moved 708 -> 857 when #3342 added screen-control source version checks "
+        "and its governed write path before this unchanged helper; #6906 added fail-closed "
+        "callback preflight and dependency injection above this same guarded call, moving it "
+        "to 889 without changing the scaffold write site."
     ),
 }
 
@@ -632,7 +658,7 @@ def spy_on_durable_writes(monkeypatch: pytest.MonkeyPatch, spy: WriteSpy) -> Ite
     monkeypatch.setattr(write_ops_mod, "write_note_from_absolute", traced_write_note_from_absolute)
     # note_uuid.py imported write_note_from_absolute directly into its module
     # namespace, so patch the reference actually called from ensure_note_uuid.
-    import app.services.note_uuid as note_uuid_mod
+    import app.knowledge.note_uuid as note_uuid_mod
 
     monkeypatch.setattr(note_uuid_mod, "write_note_from_absolute", traced_write_note_from_absolute)
     yield spy
@@ -735,10 +761,21 @@ WRITE_NOTE_RELATIVE_SITE_CLASSIFICATION: dict[tuple[str, str, int], str] = {
         "addition to the port's own guard (#2807)."
     ),
     ("app/briefing/compose.py", "_atomic_write", 1): (
+        "guarded_by_caller: the canonical first-write-wins briefing publication "
+        "receives the cached caller guard/action under the Profile-authority fence, "
+        "and the create-once port asserts that guard before I/O (#6301)."
+    ),
+    ("app/briefing/compose.py", "_atomic_write", 2): (
         "guarded_by_caller: compose_briefing asserts write_guard."
         "assert_writes_allowed(BRIEFING_WRITE_ACTION) before the private atomic "
         "staging directory is created, and passes the same guard/action through "
         "to the port's own guard (#3315)."
+    ),
+    ("app/briefing/compose.py", "_atomic_write", 3): (
+        "guarded_by_caller: the canonical expected-version-aware rewrite in "
+        "_atomic_write receives the same guard/action after the complete private "
+        "stage is prepared, and the port asserts that guard before its atomic "
+        "exchange (#5139)."
     ),
     ("app/relevance/materialization.py", "materialize_moment", 1): (
         "guarded_by_caller: materialize_moment asserts write_guard."
@@ -772,6 +809,11 @@ WRITE_NOTE_RELATIVE_SITE_CLASSIFICATION: dict[tuple[str, str, int], str] = {
         "assert_writes_allowed(COMMITMENT_PERSIST_ACTION) immediately before "
         "this call, in addition to the port's own guard (#2953)."
     ),
+    ("app/services/commitment_persistence.py", "persist_commitment", 2): (
+        "guarded_by_caller: the persistence entrypoint's same guard assertion "
+        "covers this explicit create-once branch, in addition to the port's "
+        "own guard (#2953)."
+    ),
     ("app/mcp/vault_tools.py", "append_note", 1): (
         "guarded_by_port: append_note had NO caller-side WriteGuard assert on "
         "`main` before #2953 (the issue's named live violator) -- now closed "
@@ -788,8 +830,8 @@ WRITE_NOTE_RELATIVE_SITE_CLASSIFICATION: dict[tuple[str, str, int], str] = {
         "related repair the first time this census machinery is touched again "
         "after later Heimdal slices shifted the file."
     ),
-    ("app/heimdal/settings_notes.py", "write_settings_note", 1): (
-        "guarded_by_caller: write_settings_note passes write_guard through to "
+    ("app/heimdal/settings_notes.py", "_write_settings_note", 1): (
+        "guarded_by_port: _write_settings_note passes write_guard through to "
         "write_note_relative, which asserts write_guard.assert_writes_allowed"
         "(action) at the port itself before any I/O (#2953); callers such as "
         "apply_agent_update never bypass this seam (#3034, Epic #3019 A14). "
@@ -864,6 +906,106 @@ WRITE_NOTE_RELATIVE_SITE_CLASSIFICATION: dict[tuple[str, str, int], str] = {
         "port's own guard as defense-in-depth (#3329). This is the sole production "
         "write seam for Standing Questions Question notes."
     ),
+    ("app/ops/native_journaling_acceptance.py", "bootstrap", 1): (
+        "guarded_by_port: the existing #6050 synthetic source writer uses "
+        "write_note_relative(create_once=True); its shared create-once seam "
+        "asserts WriteGuard before path resolution or I/O."
+    ),
+    ("app/ops/native_operations_fixture.py", "prepare_fixture", 1): (
+        "guarded_by_port: fixed preparation passes its live health/local-write-ceiling "
+        "guard to canonical create-once publication, which asserts it before I/O; "
+        "the caller also issues/validates the existing GOV token and records the "
+        "actual mutation outcome (#6560)."
+    ),
+    ("app/meeting_context/note_proposal.py", "apply_meeting_note", 1): (
+        "guarded_by_caller: apply_meeting_note asserts guard.assert_writes_allowed("
+        "MEETING_NOTE_APPLY_ACTION) before rendering or resolving the target, and "
+        "passes the same guard/action to the port's own guard (#6757)."
+    ),
+    ("app/ops/native_web_fixture.py", "bootstrap_fixture", 1): (
+        "guarded_by_port: bootstrap_fixture writes the synthetic primary source "
+        "through write_note_relative without a caller-side WriteGuard assertion; "
+        "the shared port checks its guard before path resolution or I/O (#6027)."
+    ),
+    ("app/ops/native_web_fixture.py", "bootstrap_fixture", 2): (
+        "guarded_by_port: bootstrap_fixture writes its synthetic review/capture "
+        "seed through write_note_relative without a caller-side WriteGuard "
+        "assertion; the shared port checks its guard before path resolution or "
+        "I/O (#6027)."
+    ),
+    ("app/ops/native_web_fixture.py", "bootstrap_fixture", 3): (
+        "guarded_by_port: bootstrap_fixture writes the synthetic episode artifact "
+        "through write_note_relative without a caller-side WriteGuard assertion; "
+        "the shared port checks its guard before path resolution or I/O (#6027)."
+    ),
+    ("app/ops/native_web_runtime.py", "DailySourceFault.write", 1): (
+        "guarded_by_port: DailySourceFault.write checks its synthetic effect "
+        "budget, owned fault, current state, and grant/prestate before the "
+        "expected_version rewrite, but does not assert WriteGuard itself; the "
+        "shared port supplies that guard check (#6027)."
+    ),
+}
+
+# VMW create-intent census. This is deliberately separate from the existing
+# WriteGuard census above: create-once is a producer contract, while the
+# guard classification proves only that the shared seam is protected.
+WRITE_NOTE_RELATIVE_INTENT_CLASSIFICATION: dict[tuple[str, str, int], str] = {
+    ("app/briefing/compose.py", "_atomic_write", 1): (
+        "create_once: deterministic dated Daily Briefing preserves a concurrent first writer."
+    ),
+    ("app/agent_memory/materialization.py", "materialize_promoted_memory", 1): (
+        "create_once: deterministic promoted-memory artifact; retry/recovery logic owns idempotency."
+    ),
+    ("app/agent_memory/provisional_write.py", "write_provisional_memory", 1): (
+        "create_once: UUID-keyed provisional artifact follows its staged lifecycle receipt."
+    ),
+    ("app/chat/session_log.py", "SessionLogWriter.open_session", 1): (
+        "create_once: session header is published once; later turns use append-only writes."
+    ),
+    ("app/episodes/segmenter.py", "_write_fusion_receipt", 1): (
+        "create_once: deterministic receipt is idempotent and precedes the fused note."
+    ),
+    ("app/eval/failure_capture.py", "_write_draft", 1): (
+        "create_once: initial draft is first-write-wins; _decide is a separate rewrite child."
+    ),
+    ("app/heimdal/candidate_projection.py", "write_candidate_note", 1): (
+        "create_once: deterministic candidate projection preserves an existing artifact."
+    ),
+    ("app/heimdal/candidate_projection.py", "write_reading_candidate_note", 1): (
+        "create_once: deterministic reading projection preserves an existing artifact."
+    ),
+    ("app/heimdal/capture_note.py", "write_capture_note", 1): (
+        "create_once: deterministic capture note preserves a concurrent first writer."
+    ),
+    ("app/heimdal/settings_notes.py", "_write_settings_note", 1): (
+        "create_once: deterministic settings note preserves a concurrent first writer."
+    ),
+    ("app/services/commitment_persistence.py", "persist_commitment", 2): (
+        "create_once: first persistence is first-writer-wins; existing targets use the separate CAS site."
+    ),
+    ("app/meeting_context/note_proposal.py", "apply_meeting_note", 1): (
+        "create_once: an accepted meeting note never replaces an existing target; "
+        "a replay or clash is reported instead (#6757)."
+    ),
+    ("app/mcp/vault_tools.py", "append_note", 1): (
+        "append_only: next-available note allocation preserves every earlier MCP artifact."
+    ),
+    ("app/ops/native_journaling_acceptance.py", "bootstrap", 1): (
+        "create_once: the existing #6050 synthetic source preserves any existing fixture target."
+    ),
+    ("app/ops/native_operations_fixture.py", "prepare_fixture", 1): (
+        "create_once: fixed operation-owned synthetic seeds preserve a concurrent winner; "
+        "actual conflicts stop with failed GOV receipts and unknown effects cannot replay."
+    ),
+    ("app/ops/native_web_fixture.py", "bootstrap_fixture", 1): (
+        "create_once: the synthetic primary source preserves an existing fixture target."
+    ),
+    ("app/ops/native_web_fixture.py", "bootstrap_fixture", 2): (
+        "create_once: the synthetic review/capture seed preserves an existing fixture target."
+    ),
+    ("app/ops/native_web_fixture.py", "bootstrap_fixture", 3): (
+        "create_once: the fixed synthetic episode seed preserves an existing fixture target."
+    ),
 }
 
 
@@ -924,6 +1066,66 @@ def find_write_note_relative_call_sites(
                 self.generic_visit(node)
 
         _WriteNoteRelativeVisitor().visit(tree)
+    return sites
+
+
+def find_create_once_write_note_relative_call_sites(
+    root: Path = APP_ROOT, *, repo_root: Path = REPO_ROOT
+) -> list[tuple[str, str, int]]:
+    """AST-scan relative write sites that explicitly opt into create-once.
+
+    A producer may select create-once conditionally when an exact version
+    snapshot is absent; the keyword itself is still the explicit producer
+    contract even when its value is not a literal ``True``. Return every
+    discovered producer so the closed-census comparison can fail when a
+    create-once site has not been registered.
+    """
+    sites: list[tuple[str, str, int]] = []
+    for path in sorted(root.rglob("*.py")):
+        try:
+            source = path.read_text(encoding="utf-8")
+        except (UnicodeDecodeError, OSError):
+            continue
+        try:
+            tree = ast.parse(source, filename=str(path))
+        except SyntaxError:
+            continue
+        rel = str(path.relative_to(repo_root))
+
+        class _CreateOnceVisitor(ast.NodeVisitor):
+            def __init__(self) -> None:
+                self.scope: list[str] = []
+                self.call_counts: dict[str, int] = {}
+
+            def _visit_scope(self, node: ast.AST, name: str) -> None:
+                self.scope.append(name)
+                self.generic_visit(node)
+                self.scope.pop()
+
+            def visit_ClassDef(self, node: ast.ClassDef) -> None:
+                self._visit_scope(node, node.name)
+
+            def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+                self._visit_scope(node, node.name)
+
+            def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
+                self._visit_scope(node, node.name)
+
+            def visit_Call(self, node: ast.Call) -> None:
+                func = node.func
+                is_write_note_relative = (
+                    isinstance(func, ast.Name) and func.id == "write_note_relative"
+                ) or (isinstance(func, ast.Attribute) and func.attr == "write_note_relative")
+                if is_write_note_relative:
+                    qualname = ".".join(self.scope) or "<module>"
+                    ordinal = self.call_counts.get(qualname, 0) + 1
+                    self.call_counts[qualname] = ordinal
+                    site = (rel, qualname, ordinal)
+                    if any(keyword.arg == "create_once" for keyword in node.keywords):
+                        sites.append(site)
+                self.generic_visit(node)
+
+        _CreateOnceVisitor().visit(tree)
     return sites
 
 
@@ -1207,7 +1409,7 @@ REGISTERED_WRITE_SEAMS: tuple[RegisteredWriteSeam, ...] = (
 #                                        Queue.put -- not a store_objects/store_vector_index payload.
 #   "harness_excluded"                -- dev/CI harness seeder (formal-model.md §2.3).
 _SINK_METHOD_NAMES: frozenset[str] = frozenset(
-    {"put", "upsert", "save_object", "ingest_object", "index_ingest_object"}
+    {"put", "upsert", "insert_missing", "save_object", "ingest_object", "index_ingest_object"}
 )
 
 
@@ -1248,7 +1450,7 @@ def find_store_payload_sink_sites(root: Path = APP_ROOT) -> list[tuple[str, int]
                 continue
             has_payload_kw = any(kw.arg == "payload" for kw in node.keywords)
             has_star_kw = any(kw.arg is None for kw in node.keywords)
-            if name in ("put", "upsert"):
+            if name in ("put", "upsert", "insert_missing"):
                 # object payload only when a payload=/**kwargs is present (skips Queue.put /
                 # DecisionsStore.put(value=...) / reasoning_store.upsert(id, output)).
                 if not (has_payload_kw or has_star_kw):
@@ -1460,33 +1662,43 @@ STORE_PAYLOAD_SINK_CLASSIFICATION: dict[tuple[str, int], str] = {
         "carries_frontmatter: same payload (store_payload = {**payload, 'text': ...}) -> store.put "
         "-> store_objects."
     ),
-    ("app/ingest/vault_alpha.py", 569): (
+    ("app/ingest/vault_alpha.py", 802): (
         "carries_frontmatter: obj.payload carries episode_ref_from_frontmatter(frontmatter); "
         "ObjectStore().save_object(obj) -> (pg) store.put -> store_objects (round-5: the carrying "
         "get_object_store().put below is in try/except:pass, so THIS row must carry it too)."
     ),
-    ("app/ingest/vault_alpha.py", 604): (
+    ("app/ingest/vault_alpha.py", 805): (
         "carries_frontmatter: store_payload carries episode_ref; get_object_store().put -> "
         "store_objects."
     ),
-    ("app/ingest/vault_alpha.py", 618): (
+    ("app/ingest/vault_alpha.py", 824): (
         "carries_frontmatter: same store_payload -> index_ingest_object -> store_vector_index."
     ),
-    ("app/ingest/vault_root.py", 91): (
+    ("app/ingest/vault_root.py", 201): (
         "carries_frontmatter: canonical_payload carries episode_ref; objects_store.upsert -> "
         "PgObjects.upsert -> PgObjectStore.put -> store_objects (round-5 finding: this IS a "
         "canonical store_objects write, not the legacy `objects` table alone)."
     ),
-    ("app/ingest/vault_root.py", 95): (
-        "carries_frontmatter: the id-less fallback of the same canonical_payload objects_store."
-        "upsert -> store_objects."
+    ("app/ingest/vault_root.py", 205): (
+        "carries_frontmatter: the TypeError fallback uses the same canonical_payload; "
+        "objects_store.upsert -> store_objects."
     ),
-    ("app/ingest/vault_root.py", 110): (
+    ("app/ingest/vault_root.py", 220): (
         "carries_frontmatter: _ingest_file payload carries episode_ref; index_ingest_object -> "
         "store_vector_index."
     ),
-    ("app/ingest/vault_root.py", 122): (
+    ("app/ingest/vault_root.py", 232): (
         "carries_frontmatter: same payload ({**payload, 'text': ...}) -> store.put -> store_objects."
+    ),
+    ("app/rebuildability/product_projection_rebuild.py", 551): (
+        "carries_at_construction: payload=source.canonical_payload carries episode_ref from the "
+        "retained source frontmatter before rebuilding store_objects. Verified by "
+        "test_object_vector_and_relation_projections_converge_from_retained_sources."
+    ),
+    ("app/rebuildability/product_projection_rebuild.py", 557): (
+        "carries_at_construction: payload=source.canonical_payload carries episode_ref from the "
+        "retained source frontmatter before rebuilding store_vector_index. Verified by "
+        "test_object_vector_and_relation_projections_converge_from_retained_sources."
     ),
     # -- carries_unbound_default: frontmatter-less source; honest 'unbound' -----------------------
     ("app/ingest/external.py", 66): (
@@ -1518,34 +1730,45 @@ STORE_PAYLOAD_SINK_CLASSIFICATION: dict[tuple[str, int], str] = {
         "derived-artifact payload; ingest_object -> store_vector_index."
     ),
     # -- carries_via_indexed_unit_builder: payload = build_indexed_unit_payload(...) (the choke) --
-    ("app/cli/index_rebuild.py", 320): (
+    ("app/cli/index_rebuild.py", 286): (
+        "carries_via_indexed_unit_builder: missing-only repair constructs the derived payload "
+        "through build_indexed_unit_payload before insert_missing -> store_vector_index."
+    ),
+    ("app/cli/index_rebuild.py", 433): (
         "carries_via_indexed_unit_builder: cold rebuild re-embeds store_objects rows through "
-        "build_indexed_unit_payload (defaults episode_ref) -> idx.upsert -> store_vector_index."
+        "build_indexed_unit_payload (defaults episode_ref) -> idx.upsert -> store_vector_index. "
+        "Line shifted 320 -> 321 when #5820 routed Product embedding through the portal client."
     ),
-    ("app/cli/index_rebuild.py", 726): (
+    ("app/cli/index_rebuild.py", 839): (
         "carries_via_indexed_unit_builder: fallback rebuild upsert via build_indexed_unit_payload "
-        "-> store_vector_index."
+        "-> store_vector_index. Line shifted 726 -> 727 when #5820 routed Product embedding "
+        "through the portal client."
     ),
-    ("app/indexer/consumer.py", 88): (
+    ("app/indexer/consumer.py", 92): (
         "carries_via_indexed_unit_builder: legacy embedding-in-event path; payload = "
-        "build_indexed_unit_payload(...) -> idx.upsert -> store_vector_index."
+        "build_indexed_unit_payload(...) -> idx.upsert -> store_vector_index. Line shifted "
+        "88 -> 92 when #5820 routed Product embedding through the portal client."
     ),
-    ("app/indexer/consumer.py", 180): (
+    ("app/indexer/consumer.py", 199): (
         "carries_via_indexed_unit_builder: INDEX_EMBEDDING_REQUESTED path; upsert_kwargs['payload'] "
-        "= build_indexed_unit_payload(payload=dict(obj.payload)) -> store_vector_index."
+        "= build_indexed_unit_payload(payload=dict(obj.payload)) -> store_vector_index. Line shifted "
+        "180 -> 199 when #5820 routed Product embedding through the portal client."
     ),
-    ("app/search/service.py", 282): (
+    ("app/search/service.py", 317): (
         "carries_via_indexed_unit_builder: ingest_object's internal idx.upsert; payload_out = "
         "build_indexed_unit_payload(payload=<caller payload>) -> store_vector_index."
     ),
-    ("app/services/indexer.py", 176): (
+    ("app/services/indexer.py", 418): (
         "carries_via_indexed_unit_builder: handle_ingest_object_created save_object; domain.payload "
         "= build_indexed_unit_payload(...) -> store_objects. Also carries frontmatter episode_ref "
-        "into the input on the vault-changed path and preserves an existing binding via the merge."
+        "into the input on the vault-changed path and preserves an existing binding via the merge. "
+        "Line moved to 379 when #5927 added source-backed metadata and binding checks before the sink."
     ),
-    ("app/services/indexer.py", 256): (
+    ("app/services/indexer.py", 500): (
         "carries_via_indexed_unit_builder: same handler's vector_index.upsert; upsert_kwargs["
-        "'payload'] = build_indexed_unit_payload(...) -> store_vector_index."
+        "'payload'] = build_indexed_unit_payload(...) -> store_vector_index. Line shifted 256 -> 257 "
+        "when #5820 routed Product embedding through the portal client, then moved to 461 when #5927 "
+        "added source-backed metadata and binding checks before the sink."
     ),
     # -- preserves_existing_payload: update starting from dict(existing.payload) ------------------
     ("app/agents/panel/writeback.py", 213): (
@@ -1553,11 +1776,11 @@ STORE_PAYLOAD_SINK_CLASSIFICATION: dict[tuple[str, int], str] = {
         " -> store_objects; a stamped episode_ref survives (new-object branch has no prior row to "
         "drop)."
     ),
-    ("app/agents/panel_agent/execution.py", 62): (
+    ("app/agents/panel_agent/execution.py", 89): (
         "preserves_existing_payload: panel execution updates from dict(existing.payload or {}); "
         "save_object -> store_objects."
     ),
-    ("app/agents/panel_agent/runtime.py", 112): (
+    ("app/agents/panel_agent/runtime.py", 127): (
         "preserves_existing_payload: _persist_log appends to dict(existing.payload); save_object -> "
         "store_objects; episode_ref preserved."
     ),
@@ -1565,18 +1788,18 @@ STORE_PAYLOAD_SINK_CLASSIFICATION: dict[tuple[str, int], str] = {
         "preserves_existing_payload: panel-action frontmatter update reuses obj.payload from "
         "get_object; save_object -> store_objects; episode_ref preserved."
     ),
-    ("app/promotion/consumer.py", 97): (
+    ("app/promotion/consumer.py", 108): (
         "preserves_existing_payload: promotion updates from dict(existing.payload); save_object -> "
         "store_objects; a new-note branch has no prior row and no binding (unbound correct via the "
         "build_indexed_unit_payload choke at index time)."
     ),
-    ("app/watcher/vault_watcher.py", 247): (
+    ("app/watcher/vault_watcher.py", 423): (
         "preserves_existing_payload: _hydrate_store_with_markdown updates raw_text on "
         "dict(obj.payload); save_object -> store_objects; episode_ref preserved."
     ),
     # -- carries_at_construction: payload built in a separate function that carries episode_ref;
     #    verified by a RUNTIME test (the payload is opaque at this call site) ---------------------
-    ("app/agents/normalizer/agent.py", 165): (
+    ("app/agents/normalizer/agent.py", 196): (
         "carries_at_construction: shim.payload = normalize_file(...)['payload'], which carries "
         "episode_ref_from_frontmatter(frontmatter) in app/agents/normalizer/agent.py::normalize_file"
         "; save_object -> store_objects. Verified by "
@@ -1588,18 +1811,28 @@ STORE_PAYLOAD_SINK_CLASSIFICATION: dict[tuple[str, int], str] = {
         "-> store_objects. Verified by test_plan_to_object_carries_episode_ref."
     ),
     # -- transport_passthrough: facade/plumbing forwarding a caller-built (verified) payload ------
-    ("app/objects/__init__.py", 120): (
+    ("app/stores/pg.py", 1246): (
+        "transport_passthrough: legacy reconciliation forwards the canonical vault-alpha "
+        "producer's prepared vector payload unchanged inside its atomic transaction; "
+        "test_legacy_source_uuid_forms_match_producer_and_refuse_duplicates proves episode_ref carry."
+    ),
+    ("app/stores/pg.py", 1476): (
+        "transport_passthrough: PgVectorIndex.insert_missing forwards the caller-built payload "
+        "unchanged to upsert with an atomic absent-only source snapshot; its only producer "
+        "repair_missing_vectors uses build_indexed_unit_payload and is classified above."
+    ),
+    ("app/objects/__init__.py", 132): (
         "transport_passthrough: ObjectStore.save_object facade forwards dict(obj.payload) to the "
         "backing store.put -> store_objects; the caller that builds obj.payload carries episode_ref "
-        "(every save_object caller is itself a classified producer above). Line drifted 116 -> 122 "
-        "when atomic create support was added above this facade call (#4111)."
+        "(every save_object caller is itself a classified producer above). Line drifted 124 -> 132 "
+        "when #3324 added binding-aware backend resolution; the sink behavior is unchanged."
     ),
     ("app/stores/memory.py", 98): (
         "transport_passthrough: MemoryObjectStore.put_if_absent delegates the caller-supplied "
         "payload unchanged to put; the atomic-create facade caller constructs and classifies the "
         "payload before crossing this backing-store boundary (#4111)."
     ),
-    ("app/stores/postgres.py", 28): (
+    ("app/stores/postgres.py", 29): (
         "transport_passthrough: PgObjects.upsert forwards its caller-supplied payload arg to "
         "canonical_store.put (PgObjectStore.put) -> store_objects; the caller (vault_root:92/96) "
         "carries episode_ref in canonical_payload."
@@ -1607,11 +1840,11 @@ STORE_PAYLOAD_SINK_CLASSIFICATION: dict[tuple[str, int], str] = {
     # -- harness_excluded: dev/CI seeders (formal-model.md 2.3) -----------------------------------
     (
         "app/cli/smoke.py",
-        115,
-    ): "harness_excluded: smoke reality-probe seeder; never a real vault producer.",
-    ("app/cli/smoke.py", 139): "harness_excluded: smoke reality-probe seeder.",
-    ("app/cli/smoke.py", 277): "harness_excluded: smoke ASK-corpus seeder.",
-    ("app/cli/smoke.py", 281): "harness_excluded: smoke ASK-corpus seeder (index_ingest_object).",
+        116,
+    ): "harness_excluded: smoke reality-probe store refresh; never a real vault producer.",
+    ("app/cli/smoke.py", 140): "harness_excluded: smoke reality-probe note seeder.",
+    ("app/cli/smoke.py", 275): "harness_excluded: smoke ASK-corpus object seeder.",
+    ("app/cli/smoke.py", 279): "harness_excluded: smoke ASK-corpus index seeder (index_ingest_object).",
 }
 
 STORE_PAYLOAD_CARRIES_DICT_PREFIXES: tuple[str, ...] = (

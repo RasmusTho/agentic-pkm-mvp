@@ -1,0 +1,1406 @@
+{
+  "contract": "package_registry.v1",
+  "governing_adr": "docs/adr/ADR-0071-package-registry-and-layer-ratchet.md",
+  "description": "Single source for the layer, status and owning boundary of every app.* package, plus the shrinking baseline of known layer violations. Edit here, then run `python3 scripts/package_registry.py write`.",
+  "packages": {
+    "a2a": {
+      "layer": "execution",
+      "status": "support",
+      "owner": "EBF"
+    },
+    "activation": {
+      "layer": "governance",
+      "status": "canonical",
+      "owner": "GOV"
+    },
+    "agent_memory": {
+      "layer": "memory",
+      "status": "canonical",
+      "owner": "MEM"
+    },
+    "agents": {
+      "layer": "cognition",
+      "status": "support",
+      "owner": "CAO"
+    },
+    "api": {
+      "layer": "interaction",
+      "status": "canonical",
+      "owner": "HIX"
+    },
+    "archival": {
+      "layer": "governance",
+      "status": "canonical",
+      "owner": "GOV"
+    },
+    "briefing": {
+      "layer": "execution",
+      "status": "canonical",
+      "owner": "CAO"
+    },
+    "builderops": {
+      "layer": "governance",
+      "status": "canonical",
+      "owner": "builder-system",
+      "note": "Builder System, not Product runtime."
+    },
+    "calibration": {
+      "layer": "cognition",
+      "status": "canonical",
+      "owner": "MEM"
+    },
+    "chat": {
+      "layer": "interaction",
+      "status": "support",
+      "owner": "HIX"
+    },
+    "cli": {
+      "layer": "interaction",
+      "status": "canonical",
+      "owner": "HIX"
+    },
+    "components": {
+      "layer": "foundation",
+      "status": "support",
+      "owner": "CAO",
+      "note": "Tool providers (LLM fabric, embeddings, rerankers, settings loaders) importable by all layers."
+    },
+    "config": {
+      "layer": "foundation",
+      "status": "support",
+      "owner": "platform-ops"
+    },
+    "context_bundles": {
+      "layer": "cognition",
+      "status": "canonical",
+      "owner": "RCA"
+    },
+    "curation": {
+      "layer": "governance",
+      "status": "canonical",
+      "owner": "CAO"
+    },
+    "db": {
+      "layer": "memory",
+      "status": "canonical",
+      "owner": "PDM"
+    },
+    "diarization": {
+      "layer": "execution",
+      "status": "support",
+      "owner": "SIP"
+    },
+    "dispatcher": {
+      "layer": "execution",
+      "status": "canonical",
+      "owner": "builder-system",
+      "note": "Builder System, not Product runtime."
+    },
+    "domain": {
+      "layer": "foundation",
+      "status": "support",
+      "owner": "CES"
+    },
+    "episode_debrief": {
+      "layer": "cognition",
+      "status": "canonical",
+      "owner": "CAO"
+    },
+    "episodes": {
+      "layer": "cognition",
+      "status": "canonical",
+      "owner": "SIP"
+    },
+    "eval": {
+      "layer": "governance",
+      "status": "support",
+      "owner": "OEF"
+    },
+    "events": {
+      "layer": "foundation",
+      "status": "canonical",
+      "owner": "EBF"
+    },
+    "execution": {
+      "layer": "execution",
+      "status": "canonical",
+      "owner": "EXE"
+    },
+    "expansion": {
+      "layer": "governance",
+      "status": "canonical",
+      "owner": "CAO"
+    },
+    "fitness": {
+      "layer": "governance",
+      "status": "support",
+      "owner": "OEF"
+    },
+    "governance": {
+      "layer": "governance",
+      "status": "canonical",
+      "owner": "GOV"
+    },
+    "guardrails": {
+      "layer": "governance",
+      "status": "support",
+      "owner": "GOV"
+    },
+    "heimdal": {
+      "layer": "execution",
+      "status": "canonical",
+      "owner": "SIP",
+      "note": "Sensor constituent (ADR-0049): capture, screen, meeting streams."
+    },
+    "index": {
+      "layer": "memory",
+      "status": "canonical",
+      "owner": "DRI"
+    },
+    "indexer": {
+      "layer": "execution",
+      "status": "canonical",
+      "owner": "DRI"
+    },
+    "ingest": {
+      "layer": "execution",
+      "status": "canonical",
+      "owner": "SIP"
+    },
+    "instance": {
+      "layer": "memory",
+      "status": "canonical",
+      "owner": "WSP",
+      "note": "Instance registry, ownership ledger and vault bindings."
+    },
+    "jobs": {
+      "layer": "execution",
+      "status": "support",
+      "owner": "EXE"
+    },
+    "journaling": {
+      "layer": "execution",
+      "status": "canonical",
+      "owner": "CAO"
+    },
+    "knowledge": {
+      "layer": "memory",
+      "status": "support",
+      "owner": "HKA"
+    },
+    "knowledge_acquisition": {
+      "layer": "execution",
+      "status": "support",
+      "owner": "SIP"
+    },
+    "knowledge_compilation": {
+      "layer": "cognition",
+      "status": "canonical",
+      "owner": "MEM"
+    },
+    "llm": {
+      "layer": "foundation",
+      "status": "support",
+      "owner": "EBF"
+    },
+    "mcp": {
+      "layer": "foundation",
+      "status": "support",
+      "owner": "EBF"
+    },
+    "media": {
+      "layer": "execution",
+      "status": "support",
+      "owner": "SIP"
+    },
+    "meeting_context": {
+      "layer": "execution",
+      "status": "canonical",
+      "owner": "CAO"
+    },
+    "memory_kv": {
+      "layer": "memory",
+      "status": "support",
+      "owner": "MEM"
+    },
+    "middleware": {
+      "layer": "execution",
+      "status": "support",
+      "owner": "HIX"
+    },
+    "mimer_mcp": {
+      "layer": "foundation",
+      "status": "support",
+      "owner": "EBF"
+    },
+    "model_access": {
+      "layer": "foundation",
+      "status": "canonical",
+      "owner": "EBF",
+      "note": "Shared model-access router; imports secret installation code from app.ops."
+    },
+    "objects": {
+      "layer": "memory",
+      "status": "canonical",
+      "owner": "PDM"
+    },
+    "observability": {
+      "layer": "foundation",
+      "status": "support",
+      "owner": "OEF"
+    },
+    "operations": {
+      "layer": "execution",
+      "status": "canonical",
+      "owner": "EXE"
+    },
+    "ops": {
+      "layer": "governance",
+      "status": "canonical",
+      "owner": "platform-ops",
+      "note": "Mixed: deployment, secret installation and acceptance fixtures; split candidate."
+    },
+    "orchestrator": {
+      "layer": "cognition",
+      "status": "support",
+      "owner": "CAO"
+    },
+    "orientation": {
+      "layer": "cognition",
+      "status": "planned",
+      "owner": "RCA",
+      "note": "v6.0 orientation scaffold; see docs/FINDING_AND_REORIENTING/README.md."
+    },
+    "outbox": {
+      "layer": "memory",
+      "status": "canonical",
+      "owner": "EBF"
+    },
+    "panel": {
+      "layer": "cognition",
+      "status": "canonical",
+      "owner": "HIX"
+    },
+    "planner": {
+      "layer": "cognition",
+      "status": "support",
+      "owner": "CAO"
+    },
+    "policy": {
+      "layer": "governance",
+      "status": "support",
+      "owner": "GOV"
+    },
+    "ports": {
+      "layer": "foundation",
+      "status": "support",
+      "owner": "CES"
+    },
+    "promotion": {
+      "layer": "governance",
+      "status": "support",
+      "owner": "GOV"
+    },
+    "proposals": {
+      "layer": "governance",
+      "status": "canonical",
+      "owner": "GOV"
+    },
+    "quality": {
+      "layer": "governance",
+      "status": "support",
+      "owner": "OEF"
+    },
+    "reasoning": {
+      "layer": "cognition",
+      "status": "support",
+      "owner": "CAO"
+    },
+    "rebuildability": {
+      "layer": "governance",
+      "status": "canonical",
+      "owner": "DRI"
+    },
+    "receipts": {
+      "layer": "memory",
+      "status": "canonical",
+      "owner": "GOV"
+    },
+    "release_channels": {
+      "layer": "governance",
+      "status": "support",
+      "owner": "platform-ops"
+    },
+    "relevance": {
+      "layer": "cognition",
+      "status": "canonical",
+      "owner": "RCA"
+    },
+    "remote_mcp": {
+      "layer": "foundation",
+      "status": "canonical",
+      "owner": "EBF"
+    },
+    "resurfacing": {
+      "layer": "cognition",
+      "status": "planned",
+      "owner": "RCA",
+      "note": "v6.0 resurfacing scaffold; see docs/FINDING_AND_REORIENTING/README.md."
+    },
+    "retention": {
+      "layer": "governance",
+      "status": "canonical",
+      "owner": "GOV"
+    },
+    "retrieval": {
+      "layer": "cognition",
+      "status": "canonical",
+      "owner": "RCA"
+    },
+    "runtime": {
+      "layer": "execution",
+      "status": "support",
+      "owner": "EXE"
+    },
+    "search": {
+      "layer": "cognition",
+      "status": "canonical",
+      "owner": "RCA"
+    },
+    "services": {
+      "layer": "execution",
+      "status": "support",
+      "owner": "EXE",
+      "note": "Mixed: grab-bag whose modules duplicate other packages; split candidate."
+    },
+    "settings": {
+      "layer": "foundation",
+      "status": "canonical",
+      "owner": "GOV"
+    },
+    "sfc": {
+      "layer": "execution",
+      "status": "planned",
+      "owner": "SFC",
+      "note": "Reserved seam for the SFC subsystem."
+    },
+    "source_understanding": {
+      "layer": "cognition",
+      "status": "canonical",
+      "owner": "SIP"
+    },
+    "standing_questions": {
+      "layer": "cognition",
+      "status": "canonical",
+      "owner": "CAO"
+    },
+    "store": {
+      "layer": "memory",
+      "status": "deprecated",
+      "owner": "PDM",
+      "note": "Superseded by app/objects and app/stores; remaining shims only."
+    },
+    "stores": {
+      "layer": "memory",
+      "status": "deprecated",
+      "owner": "PDM",
+      "note": "Transitional store layer; migrate callers to service + outbox boundaries."
+    },
+    "sync": {
+      "layer": "execution",
+      "status": "planned",
+      "owner": "SFC",
+      "note": "Reserved seam for multi-device sync."
+    },
+    "testing": {
+      "layer": "foundation",
+      "status": "support",
+      "owner": "CES"
+    },
+    "text": {
+      "layer": "foundation",
+      "status": "support",
+      "owner": "CES"
+    },
+    "tts": {
+      "layer": "execution",
+      "status": "support",
+      "owner": "HIX"
+    },
+    "vault": {
+      "layer": "memory",
+      "status": "canonical",
+      "owner": "HKA"
+    },
+    "voice": {
+      "layer": "execution",
+      "status": "support",
+      "owner": "HIX"
+    },
+    "watcher": {
+      "layer": "execution",
+      "status": "canonical",
+      "owner": "EXE"
+    },
+    "web": {
+      "layer": "interaction",
+      "status": "support",
+      "owner": "HIX"
+    },
+    "workers": {
+      "layer": "execution",
+      "status": "canonical",
+      "owner": "EXE"
+    }
+  },
+  "baseline": [
+    {
+      "rule": "execution-forward-only",
+      "importer": "app.a2a.events",
+      "imported": "app.agents.base.audit",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "execution-forward-only",
+      "importer": "app.briefing.compose",
+      "imported": "app.episodes.calendar_stream",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "execution-forward-only",
+      "importer": "app.briefing.compose",
+      "imported": "app.episodes.notes",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "execution-forward-only",
+      "importer": "app.briefing.compose",
+      "imported": "app.episodes.schema",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "execution-forward-only",
+      "importer": "app.briefing.compose",
+      "imported": "app.episodes.stream_registry",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "execution-forward-only",
+      "importer": "app.briefing.compose",
+      "imported": "app.relevance.now_surface",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "execution-forward-only",
+      "importer": "app.briefing.compose",
+      "imported": "app.relevance.schema",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "execution-forward-only",
+      "importer": "app.ingest.external",
+      "imported": "app.search.service",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "execution-forward-only",
+      "importer": "app.ingest.reflection_consumer",
+      "imported": "app.search.service",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "execution-forward-only",
+      "importer": "app.ingest.vault_alpha",
+      "imported": "app.agents.classifier.agent",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "execution-forward-only",
+      "importer": "app.ingest.vault_alpha",
+      "imported": "app.agents.panel.filters",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "execution-forward-only",
+      "importer": "app.ingest.vault_alpha",
+      "imported": "app.agents.panel.writeback",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "execution-forward-only",
+      "importer": "app.ingest.vault_alpha",
+      "imported": "app.search.service",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "execution-forward-only",
+      "importer": "app.ingest.vault_root",
+      "imported": "app.agents.classifier.agent",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "execution-forward-only",
+      "importer": "app.ingest.vault_root",
+      "imported": "app.agents.normalizer.agent",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "execution-forward-only",
+      "importer": "app.ingest.vault_root",
+      "imported": "app.agents.panel.filters",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "execution-forward-only",
+      "importer": "app.ingest.vault_root",
+      "imported": "app.search.service",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "execution-forward-only",
+      "importer": "app.jobs.backfill",
+      "imported": "app.agents.chunker.graph",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "execution-forward-only",
+      "importer": "app.jobs.episodes_projection",
+      "imported": "app.episodes.notes",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "execution-forward-only",
+      "importer": "app.jobs.episodes_projection",
+      "imported": "app.episodes.schema",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "execution-forward-only",
+      "importer": "app.journaling.day_context",
+      "imported": "app.context_bundles.construction",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "execution-forward-only",
+      "importer": "app.journaling.day_context",
+      "imported": "app.context_bundles.schema",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "execution-forward-only",
+      "importer": "app.journaling.draft",
+      "imported": "app.knowledge_compilation.proposal_builders",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "execution-forward-only",
+      "importer": "app.journaling.draft",
+      "imported": "app.knowledge_compilation.runtime_artifacts",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "execution-forward-only",
+      "importer": "app.journaling.draft",
+      "imported": "app.reasoning.multi",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "execution-forward-only",
+      "importer": "app.journaling.draft",
+      "imported": "app.reasoning.schema",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "execution-forward-only",
+      "importer": "app.journaling.lifecycle",
+      "imported": "app.agents.panel_agent.parser",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "execution-forward-only",
+      "importer": "app.meeting_context.context_bundle",
+      "imported": "app.context_bundles.schema",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "execution-forward-only",
+      "importer": "app.meeting_context.context_bundle",
+      "imported": "app.retrieval.capability",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "execution-forward-only",
+      "importer": "app.meeting_context.context_bundle",
+      "imported": "app.retrieval.production_bundle",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "execution-forward-only",
+      "importer": "app.meeting_context.direct_question",
+      "imported": "app.retrieval.capability",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "execution-forward-only",
+      "importer": "app.operations.write_operations",
+      "imported": "app.orchestrator.executor",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "execution-forward-only",
+      "importer": "app.operations.write_operations",
+      "imported": "app.panel.confirmation",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "execution-forward-only",
+      "importer": "app.operations.write_operations",
+      "imported": "app.planner.provider",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "execution-forward-only",
+      "importer": "app.operations.write_operations",
+      "imported": "app.planner.schema",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "execution-forward-only",
+      "importer": "app.services.note_update",
+      "imported": "app.agents.panel.integration",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "execution-forward-only",
+      "importer": "app.services.note_update",
+      "imported": "app.orchestrator.handler",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "execution-forward-only",
+      "importer": "app.services.note_watcher",
+      "imported": "app.orchestrator.handler",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "execution-forward-only",
+      "importer": "app.watcher.registry",
+      "imported": "app.agents.panel.agent",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "execution-forward-only",
+      "importer": "app.watcher.registry",
+      "imported": "app.agents.panel.writeback",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "execution-forward-only",
+      "importer": "app.watcher.registry",
+      "imported": "app.agents.panel_agent.policy",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "execution-forward-only",
+      "importer": "app.watcher.registry",
+      "imported": "app.episode_debrief.evidence",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "execution-forward-only",
+      "importer": "app.watcher.relevance_tick",
+      "imported": "app.relevance.attention_loop",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "execution-forward-only",
+      "importer": "app.watcher.relevance_tick",
+      "imported": "app.relevance.evaluator",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "execution-forward-only",
+      "importer": "app.watcher.relevance_tick",
+      "imported": "app.relevance.interruptibility",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "execution-forward-only",
+      "importer": "app.watcher.relevance_tick",
+      "imported": "app.relevance.materialization",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "execution-forward-only",
+      "importer": "app.watcher.relevance_tick",
+      "imported": "app.relevance.patterns",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "execution-forward-only",
+      "importer": "app.watcher.relevance_tick",
+      "imported": "app.relevance.schema",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "execution-forward-only",
+      "importer": "app.watcher.vault_watcher",
+      "imported": "app.agents.panel.agent",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "execution-forward-only",
+      "importer": "app.watcher.vault_watcher",
+      "imported": "app.agents.panel.filters",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "execution-forward-only",
+      "importer": "app.watcher.vault_watcher",
+      "imported": "app.agents.panel.writeback",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "execution-forward-only",
+      "importer": "app.watcher.vault_watcher",
+      "imported": "app.agents.panel_agent.policy",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "execution-forward-only",
+      "importer": "app.watcher.vault_watcher",
+      "imported": "app.standing_questions.evidence_matching",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "execution-forward-only",
+      "importer": "app.watcher.vault_watcher",
+      "imported": "app.standing_questions.projection",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "execution-forward-only",
+      "importer": "app.watcher.vault_watcher",
+      "imported": "app.standing_questions.question_store",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "execution-forward-only",
+      "importer": "app.workers.outbox_worker",
+      "imported": "app.agents.panel_agent.execution",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "execution-forward-only",
+      "importer": "app.workers.outbox_worker",
+      "imported": "app.episode_debrief.synthesis",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "foundation-leaf",
+      "importer": "app.components.embeddings.legacy",
+      "imported": "app.index.embeddings",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "foundation-leaf",
+      "importer": "app.components.embeddings.legacy",
+      "imported": "app.search.embeddings",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "foundation-leaf",
+      "importer": "app.components.llm.fabric",
+      "imported": "app.services.llm",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "foundation-leaf",
+      "importer": "app.components.reasoning.facade",
+      "imported": "app.agents.base.audit",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "foundation-leaf",
+      "importer": "app.components.reasoning.facade",
+      "imported": "app.reasoning.prompts",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "foundation-leaf",
+      "importer": "app.components.reasoning.graph_builder",
+      "imported": "app.agents.runtime_state",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "foundation-leaf",
+      "importer": "app.components.rerankers",
+      "imported": "app.retrieval.rerank",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "foundation-leaf",
+      "importer": "app.components.rerankers",
+      "imported": "app.retrieval.rerank.provider",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "foundation-leaf",
+      "importer": "app.components.rerankers",
+      "imported": "app.search.rerank",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "foundation-leaf",
+      "importer": "app.components.retrieval",
+      "imported": "app.retrieval.hybrid",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "foundation-leaf",
+      "importer": "app.components.settings.panel_actions_loader",
+      "imported": "app.index.ingest_md",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "foundation-leaf",
+      "importer": "app.domain.plan",
+      "imported": "app.objects",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "foundation-leaf",
+      "importer": "app.llm.embed_queue",
+      "imported": "app.workers.outbox_worker",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "foundation-leaf",
+      "importer": "app.mcp.vault_tools",
+      "imported": "app.instance.vault_carrier",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "foundation-leaf",
+      "importer": "app.mcp.vault_tools",
+      "imported": "app.knowledge.errors",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "foundation-leaf",
+      "importer": "app.mcp.vault_tools",
+      "imported": "app.knowledge.write_ops",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "foundation-leaf",
+      "importer": "app.mcp.vault_tools",
+      "imported": "app.vault.path_overlap",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "foundation-leaf",
+      "importer": "app.mcp.vault_tools",
+      "imported": "app.vault.paths",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "foundation-leaf",
+      "importer": "app.model_access.ckm_judgment_executor",
+      "imported": "app.ops.bws_secret_reader",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "foundation-leaf",
+      "importer": "app.model_access.ckm_judgment_executor",
+      "imported": "app.ops.host_secret_bootstrap",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "foundation-leaf",
+      "importer": "app.model_access.ckm_judgment_executor",
+      "imported": "app.ops.host_secret_controller",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "foundation-leaf",
+      "importer": "app.model_access.codex_executor_service",
+      "imported": "app.ops.host_secret_bootstrap",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "foundation-leaf",
+      "importer": "app.model_access.typesafe_acceptance_marker",
+      "imported": "app.ops.host_secret_controller",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "foundation-leaf",
+      "importer": "app.model_access.typesafe_judgment_executor",
+      "imported": "app.ops.bws_secret_reader",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "foundation-leaf",
+      "importer": "app.model_access.typesafe_judgment_executor",
+      "imported": "app.ops.host_secret_bootstrap",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "foundation-leaf",
+      "importer": "app.model_access.typesafe_judgment_executor",
+      "imported": "app.ops.host_secret_controller",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "foundation-leaf",
+      "importer": "app.observability.ingest_meta",
+      "imported": "app.instance.compatibility_binding",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "foundation-leaf",
+      "importer": "app.observability.status_service",
+      "imported": "app.heimdal.ingress_preflight",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "foundation-leaf",
+      "importer": "app.observability.status_service",
+      "imported": "app.index.doctor",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "foundation-leaf",
+      "importer": "app.observability.status_service",
+      "imported": "app.instance.binding_ids",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "foundation-leaf",
+      "importer": "app.observability.status_service",
+      "imported": "app.knowledge_acquisition.sync_observability",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "foundation-leaf",
+      "importer": "app.observability.status_service",
+      "imported": "app.orchestrator.delivery_sla",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "foundation-leaf",
+      "importer": "app.observability.status_service",
+      "imported": "app.outbox.events",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "foundation-leaf",
+      "importer": "app.observability.status_service",
+      "imported": "app.panel.confirmation",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "foundation-leaf",
+      "importer": "app.observability.status_service",
+      "imported": "app.runtime.worker_heartbeat",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "foundation-leaf",
+      "importer": "app.observability.status_service",
+      "imported": "app.services.outbox",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "foundation-leaf",
+      "importer": "app.observability.status_service",
+      "imported": "app.stores",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "foundation-leaf",
+      "importer": "app.observability.status_service",
+      "imported": "app.stores.pg",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "foundation-leaf",
+      "importer": "app.observability.status_service",
+      "imported": "app.tts.config",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "foundation-leaf",
+      "importer": "app.observability.status_service",
+      "imported": "app.tts.status",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "foundation-leaf",
+      "importer": "app.observability.status_service",
+      "imported": "app.watcher.events",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "foundation-leaf",
+      "importer": "app.observability.status_service",
+      "imported": "app.watcher.heartbeat",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "foundation-leaf",
+      "importer": "app.ports.filesystem_vault_adapter",
+      "imported": "app.knowledge.errors",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "foundation-leaf",
+      "importer": "app.ports.filesystem_vault_adapter",
+      "imported": "app.knowledge.write_ops",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "foundation-leaf",
+      "importer": "app.ports.filesystem_vault_adapter",
+      "imported": "app.rebuildability",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "foundation-leaf",
+      "importer": "app.ports.filesystem_vault_adapter",
+      "imported": "app.services.inbox",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "foundation-leaf",
+      "importer": "app.ports.filesystem_vault_adapter",
+      "imported": "app.services.vault_sync",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "foundation-leaf",
+      "importer": "app.settings.agents",
+      "imported": "app.index.ingest_md",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "foundation-leaf",
+      "importer": "app.settings.compiler",
+      "imported": "app.receipts.settings_write",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "foundation-leaf",
+      "importer": "app.settings.compiler",
+      "imported": "app.vault.manager",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "foundation-leaf",
+      "importer": "app.settings.compiler",
+      "imported": "app.vault.settings_service",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "foundation-leaf",
+      "importer": "app.settings.flow_profiles",
+      "imported": "app.index.ingest_md",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "foundation-leaf",
+      "importer": "app.settings.health_settings",
+      "imported": "app.vault.paths",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "foundation-leaf",
+      "importer": "app.settings.migration",
+      "imported": "app.receipts.settings_write",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "foundation-leaf",
+      "importer": "app.settings.migration",
+      "imported": "app.services.outbox",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "foundation-leaf",
+      "importer": "app.settings.migration",
+      "imported": "app.vault.paths",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "foundation-leaf",
+      "importer": "app.settings.mimer_scaffolder",
+      "imported": "app.knowledge.write_ops",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "foundation-leaf",
+      "importer": "app.settings.mimer_scaffolder",
+      "imported": "app.vault.layout",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "foundation-leaf",
+      "importer": "app.settings.mimer_scaffolder",
+      "imported": "app.vault.paths",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "foundation-leaf",
+      "importer": "app.settings.panel_actions",
+      "imported": "app.index.ingest_md",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "foundation-leaf",
+      "importer": "app.settings.validate",
+      "imported": "app.agents.panel_agent.wiring",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "foundation-leaf",
+      "importer": "app.settings.validate",
+      "imported": "app.index.ingest_md",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "foundation-leaf",
+      "importer": "app.settings.writeback",
+      "imported": "app.knowledge.write_ops",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "foundation-leaf",
+      "importer": "app.settings.writeback",
+      "imported": "app.receipts.settings_write",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "memory-forward-only",
+      "importer": "app.agent_memory.materialization",
+      "imported": "app.services.outbox",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "memory-forward-only",
+      "importer": "app.agent_memory.review_decision_store",
+      "imported": "app.services.outbox",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "memory-forward-only",
+      "importer": "app.index.artifact_metadata",
+      "imported": "app.agents.panel.filters",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "memory-forward-only",
+      "importer": "app.index.artifact_metadata",
+      "imported": "app.ingest.chunk_policy",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "memory-forward-only",
+      "importer": "app.index.artifact_metadata",
+      "imported": "app.ingest.episode_ref",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "memory-forward-only",
+      "importer": "app.index.doctor",
+      "imported": "app.retrieval.hybrid",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "memory-forward-only",
+      "importer": "app.index.outbox",
+      "imported": "app.services.outbox",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "memory-forward-only",
+      "importer": "app.instance.background_supervisor",
+      "imported": "app.services.outbox",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "memory-forward-only",
+      "importer": "app.instance.background_supervisor",
+      "imported": "app.services.outbox_claims",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "memory-forward-only",
+      "importer": "app.instance.background_supervisor",
+      "imported": "app.workers.many_binding_dispatch",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "memory-forward-only",
+      "importer": "app.instance.binding_removal",
+      "imported": "app.jobs.episodes_projection",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "memory-forward-only",
+      "importer": "app.instance.binding_removal",
+      "imported": "app.services.outbox",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "memory-forward-only",
+      "importer": "app.instance.binding_removal",
+      "imported": "app.standing_questions.projection",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "memory-forward-only",
+      "importer": "app.instance.binding_removal",
+      "imported": "app.watcher.registry",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "memory-forward-only",
+      "importer": "app.instance.binding_removal",
+      "imported": "app.watcher.vault_watcher",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "memory-forward-only",
+      "importer": "app.instance.binding_removal",
+      "imported": "app.workers.outbox_worker",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "memory-forward-only",
+      "importer": "app.instance.context_bound_write",
+      "imported": "app.services.outbox_producers",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "memory-forward-only",
+      "importer": "app.instance.default_vault",
+      "imported": "app.services.outbox",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "memory-forward-only",
+      "importer": "app.instance.many_binding_activation",
+      "imported": "app.services.outbox",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "memory-forward-only",
+      "importer": "app.instance.many_binding_activation",
+      "imported": "app.services.outbox_claims",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "memory-forward-only",
+      "importer": "app.instance.many_binding_activation",
+      "imported": "app.workers.many_binding_dispatch",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "memory-forward-only",
+      "importer": "app.instance.runtime",
+      "imported": "app.workers.many_binding_dispatch",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "memory-forward-only",
+      "importer": "app.instance.runtime",
+      "imported": "app.workers.outbox_worker",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "memory-forward-only",
+      "importer": "app.instance.settings_rebind",
+      "imported": "app.watcher.settings_rebind",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "memory-forward-only",
+      "importer": "app.instance.vault_dimensions",
+      "imported": "app.services.outbox",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "memory-forward-only",
+      "importer": "app.knowledge.semantic",
+      "imported": "app.services.outbox",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "memory-forward-only",
+      "importer": "app.objects",
+      "imported": "app.services.outbox",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "memory-forward-only",
+      "importer": "app.receipts.bundle_receipt_projection",
+      "imported": "app.context_bundles.schema",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "memory-forward-only",
+      "importer": "app.receipts.bundle_receipts",
+      "imported": "app.context_bundles.schema",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "memory-forward-only",
+      "importer": "app.receipts.outbox_sources",
+      "imported": "app.services.outbox",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "memory-forward-only",
+      "importer": "app.receipts.settings_receipts",
+      "imported": "app.services.outbox",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "memory-forward-only",
+      "importer": "app.receipts.settings_write",
+      "imported": "app.services.outbox",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "memory-forward-only",
+      "importer": "app.receipts.youtube_sync_receipts",
+      "imported": "app.knowledge_acquisition.acquisition_requests",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "memory-forward-only",
+      "importer": "app.receipts.youtube_sync_receipts",
+      "imported": "app.knowledge_acquisition.source_registry",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "memory-forward-only",
+      "importer": "app.stores.plan_store",
+      "imported": "app.planner.schema",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "memory-forward-only",
+      "importer": "app.stores.relation_candidates",
+      "imported": "app.agents.base.audit",
+      "tracking": "#6846"
+    },
+    {
+      "rule": "memory-forward-only",
+      "importer": "app.vault.settings_service",
+      "imported": "app.services.outbox",
+      "tracking": "#6846"
+    }
+  ]
+}

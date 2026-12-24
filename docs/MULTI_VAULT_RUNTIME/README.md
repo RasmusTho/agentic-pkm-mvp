@@ -1,15 +1,38 @@
 # Multi-vault runtime selection
 
-State: Active capability specification. Delivered: MVR-01A/01B/01C (#3853/#3854/#3855) mechanical
-substrate and authority cutover, MVR-02 (#3856) explicit instance default, and MVR-03 (#3857 plus #4524) the
-versioned request/session `ActiveContextSet` seam with its selection store, delegated-principal
-producer, fail-closed runtime floor, and explicit stopped-window deployment activation — and
-MVR-04 (#3858) non-authoritative dimension membership with all-or-nothing member resolution.
-Task 05 onward remains unstarted, so no global "multi-vault delivered"
-claim is allowed: production request-carrier propagation, binding-keyed persistence, and background
-lifecycle binding are still target state.
-Parent validation hub **#2143** remains blocked and must never be claimed as an implementation
-issue. The 17 executable children are filed as **#3853–#3869**.
+State: Active capability specification.
+Temporal class: strategic
+Review cadence: at each MVR child merge or stage-acceptance update
+Source of truth: this document for capability and stage decomposition; live Issues, PRs, and exact-SHA CI for delivery state
+Last reviewed: 2026-10-17 (TEST dormant preparation context/admission continuity; other sections retain their existing evidence)
+Last verified against: MVR-05A stage acceptance on `origin/main` `2a47ceb6fd3a` ([nightly pg-contracts](https://github.com/RasmusTho/agentic-pkm-mvp/actions/runs/38696096987), 366 passed, zero required skips); exact-head production proof #6051 / PR #6054 ([receipt](https://github.com/RasmusTho/agentic-pkm-mvp/issues/6051#issuecomment-6184628420)); outbox repair #5989 / PR #6057; stage hub #3859 closed; open validation hub #2143
+
+Delivered: MVR-01A/01B/01C (#3853/#3854/#3855) mechanical substrate and authority cutover, MVR-02
+(#3856) explicit instance default, MVR-03 (#3857 plus #4524) the versioned request/session
+ActiveContextSet seam with its selection store, delegated-principal producer, fail-closed runtime
+floor, and explicit stopped-window deployment activation, and MVR-04 (#3858) non-authoritative
+dimension membership with all-or-nothing member resolution. All MVR-05A implementation children,
+including residual MVR-05A9 (#4942), are merged. The combined MVR-05A production-read isolation,
+classification, and non-skippable real-PostgreSQL stage evidence is accepted through #6051 / PR #6054
+with the #5989 / PR #6057 outbox repair. The [proof on #3859](https://github.com/RasmusTho/agentic-pkm-mvp/issues/3859#issuecomment-6184628679)
+records the exact candidate and complete target/result inventory. MVR-05A is delivered: stage hub
+#3859 is reconciled and closed, and its stage receipt is posted to #2143. MVR-05B onward remains incomplete, so no
+global "multi-vault delivered" claim is allowed: full production request-carrier propagation and
+background lifecycle binding are still target state. MVR-06A (#3863) adds only the staged substrate
+for the latter: the opt-in `minimumRuntimeSchema=mvr-06` floor, the delegated least-privilege
+background-runtime role, and a read-only staged background intent whose add/remove commands fail
+`capability_not_ready`; the legacy picker bridge remains the authoritative watcher owner until 06B.
+MVR-06B (#3864) retires that bridge atomically into the ownership-checked,
+revision/auth-reconciling, effect-leased singleton/explicit-empty background supervisor, activates
+governed singleton/explicit-empty intent, and activates production registration removal and
+same-channel tombstone reactivation. MVR-06C (#3865) generalizes the supervisor per binding but
+keeps many-binding supervision dormant (a second binding stays sealed until MVR-06D enables its
+queue-dispatch contract), and activates production relocation behind the shared/exclusive
+effect-lease order. MVR-06D (#3866) activates many-binding enrollment/start together with its
+recoverable PostgreSQL claim dispatch behind the `minimumRuntimeSchema=mvr-06d` floor (registry v4),
+quarantines or revalidates pending queued work under current authority and binding, and adds the
+zero/one/many `/api/health` projection; vault-file and derived-projection handlers are not yet
+admitted to many-binding dispatch.
 Doc role: Authoritative capability specification and feature-breakdown source of truth.
 Primary subsystem: WSP. Secondary boundaries: GOV, SFC, PDM, EBF, HKA, RCA, HIX, OEF.
 
@@ -74,8 +97,9 @@ owner resumes; interrupted rotation recovers one complete generation and never c
 Registration uses a recoverable pending→registry-commit→active reservation protocol; lifecycle start proves the
 active reservation still matches its channel and root. The same physical content root cannot be
 active in two dev/test/prod/native ownership domains simultaneously, and nested roots cannot straddle
-those domains. Relocation is implemented but capability-gated until MVR-06C proves every foreground
-and background consumer uses the matching shared/exclusive effect-lease order. Explicit transfer
+those domains. Relocation is active since MVR-06C: its production engine
+(`app/instance/binding_relocation.py`) proves every foreground and background consumer uses the
+matching shared/exclusive effect-lease order and stays sealed before that floor. Explicit transfer
 remains capability-gated until MVR-05C activates foreground read/write ownership fencing. It then
 uses a production-derived source-channel inventory to close foreground ingress, drain and stop every
 vault-bound watcher, scalar worker, settings reload, outbox/ingest, Heimdal projection, API/CLI, and
@@ -230,7 +254,119 @@ production resolution, never an authorized subset. A dimension may seed an expli
 selection, and what the immutable snapshot stores is the resolved explicit binding set plus the
 dimension revision as provenance. Registration removal transactionally strips that binding from
 every dimension in the same locked registry transaction; production registration removal itself
-stays `capability_not_ready` until MVR-06B.
+was `capability_not_ready` until MVR-06B (#3864) activated it behind the background supervisor
+floor.
+
+### Fresh bootstrap after operational-lineage loss
+
+MVR operational journals, leases, ownership records, and recovery lineage are safety state, not
+semantic or human-knowledge authority. If any of those records is missing, corrupt, stale, or
+ambiguous, MVR starts a **fresh bootstrap epoch** while all writers, owners, and effects remain
+fenced. The fresh epoch never claims to restore the prior owner or to replay an effect whose prior
+outcome is unknown.
+
+The state machine is deliberately monotonic and fail-closed:
+
+| Event | From | To | Required evidence / refusal |
+| --- | --- | --- | --- |
+| Missing operational lineage (journal, lease, ownership, or recovery lineage) | unknown_or_missing | inactive_fenced | Mint a new epoch ID, hold the inactive fence, and refuse owner/effect claims. |
+| Fenced bootstrap begins | inactive_fenced | source_config_discovery | Discover the owner-native MVR registry/config without enabling writers or effects. |
+| Source/config discovery complete | source_config_discovery | authoritative_readback | Bind the discovered source digest to the new epoch before reading external state. |
+| Ownership conflict or overlap detected | authoritative_readback | inactive_fenced | Return the typed refusal `ownership_conflict_refused`, preserve the conflict evidence, and remain `inactive_fenced`; never choose an owner by recency or guess. |
+| Readback unavailable, stale, or incomplete | authoritative_readback | inactive_fenced | Remain fenced and retry only with a new readback; absence is not proof of no owner or no effect. |
+| Authoritative readback complete with no conflict | authoritative_readback | convergence_receipt_pending | Require owner-native MVR registry/config, host-global ownership ledger, live channel/process readback, and external effect readback. |
+| Convergence receipt complete | convergence_receipt_pending | activation_ready | Receipt binds epoch ID, source digest, readback digest, and decision digest; every required source must agree. |
+| Explicit activation | activation_ready | active | Require the convergence receipt, an explicit activation decision, no inferred ownership, and no inferred prior effect. |
+| Owner binding admitted | active | owned | Revalidate the owner-native binding and current host-global ownership ledger under the existing lock. |
+| Effect capability enablement | owned | effect_capable | Enable effects only after the active epoch, owner binding, and receipt-bound preconditions still match. |
+
+The readback set is owner-native: the existing MVR registry/config establishes the instance-local
+mechanical state; the host-global ownership ledger and live channel/process readback establish
+current ownership and quiescence; and external effect readback establishes what can be known about
+prior effects. A missing or conflicting source produces a typed refusal (`readback_unavailable` or
+`ownership_conflict_refused`) and leaves the epoch `inactive_fenced`. The typed refusal is an
+outcome, not a persisted epoch state: restart must preserve or reload the same fenced epoch, and a
+new attempt requires a new authoritative readback. Neither an empty local record, a retained
+journal/backup, nor a stale lease may be interpreted as proof of ownership, completion, or an absent
+effect. Activation must consume the complete convergence receipt; it cannot create ownership or a
+prior effect result by inference.
+
+The explicit TEST-only `deployment-initialize-dormant-ownership` operator seam prepares a fresh
+protected pair for one retained, populated dormant registration when both previous ownership
+artifacts are absent. It requires the retained binding explicitly, exact registry and canonical
+owner-receipt digests, the current native stopped-window proof, physically disjoint private roots
+and backup destination, and acknowledgement of a new ownership epoch. It preserves the registry,
+default selection, retained identities and source bytes; it does not recover lost authority or
+infer prior effects. DEV, PROD, partial/divergent evidence and implicit ordinary-deploy recovery
+remain refused.
+
+Source-projection recovery preserves the managed TEST `instance-state` volume. It may remove only
+the rebuildable PostgreSQL projection and runtime-temporary volume; ordinary consumer preflight
+therefore continues to refuse a genuinely absent or corrupt registry without initializing it. The
+one already-observed TEST total-loss shape has a separate explicit producer,
+`deployment-reconstruct-missing-test-instance-state`. That command is admitted only for the exact
+terminal failed successor and the distinct completed original recovery disposition, a fresh
+two-pass owner inventory and stopped-writer proof, the existing host-global ownership key/ledger,
+and the exact candidate revision and image digest. The receipt must cover every active TEST lease;
+a reconstruction does not assume that the VM's single-slot request journal retains the original
+reset operation after the failed successor is admitted: that journal authenticates the current
+terminal successor, while the private completed disposition is matched to the host-retained reset
+request's operation ID, revision, image digest, authority tuple, and bounded runtime surface.
+A read-only runtime-UID preflight authenticates that complete set and its ledger digest before the
+recovery receipt or Compose volume effect. A pending ownership-key rotation is a byte-preserving
+refusal at this boundary; the preflight never recovers or deletes its rotation journal. The same
+preflight re-observes the native controller PID, start token, and execution namespace, so a proof
+whose controller has exited or changed identity is refused before owner evidence is trusted. That
+native observation is host-only; the mounted producer revalidates the byte-bound proof and ledger
+without requiring its container namespace to equal the controller namespace or exposing the native
+content root. The host preflight matches the materialized root; the producer consumes the receipt's
+authenticated physical identity and exact ledger coverage. Under
+deployment-admission -> producer-transition -> ownership-ledger ->
+registry-store ordering it materializes only the proven TEST registrations through the existing
+snapshot/checksum/legacy-export APIs, leaves the registry dormant at inactive-fenced revision zero
+before its first registration, and records a crash-idempotent result. It cannot mint or rotate
+ownership, infer a binding from path order, activate runtime authority, edit vault/source bytes, or
+run as an ordinary startup side effect; divergent retries remain refused.
+
+Later deployment finalization preserves a receipt-materialized registration whose source-owning
+producer has completed both stable identity fields, including its existing display name and
+last-opened metadata. Binding, ref, path, status, content epoch, and provenance must still match
+the receipt-derived registration exactly; a partial identity pair or authority drift refuses
+before materialization or backup. Finalization does not erase completed identities to reproduce
+the earlier minimal recovery representation. Explicit missing-state reconstruction retains its
+stricter requirement for the exact minimal receipt-derived registration on retries.
+
+In the Compose producer,
+`/app/instance-ownership` is the authenticated fixed mount for the host ownership directory; the
+host-side ownership path remains in the exact authority tuple and is never inferred from the mount
+path. A retry that finds the registry transaction journal uses the registry store's canonical
+recovery path before accepting the byte-identical dormant generation, and a source-reset-only host
+checkpoint never counts as reconstruction evidence. The producer first runs the existing root-owned
+permission-only one-shot for a genuinely new named volume only after the preflight; both that
+one-shot and the runtime-UID producer execute the authenticated candidate image, not an ambient
+channel pin. The supervisor validates the
+authenticated ownership directory against the configured runtime UID and accepts only the
+root-to-runtime private receipt handoff, so a retry remains readable after permission preparation
+without broadening the checkpoint's authority.
+
+The existing private backup manifest binds the absent-pair before-image and one authenticated
+prepared epoch. Reservation evidence in the existing TEST deployment safety records fences retries
+to that package, including interrupted directory durability; generic restore and rotation do not
+consume it. The original qualified native source/module and launcher/interpreter identity remains
+bound through the existing proof and safety records, including lock-held initialization retries
+and guarded release; the authenticated backup retains that proof for interrupted cleanup.
+Native begin cannot adopt an ordinary claim or change an existing claim's original context.
+A released window's validated private census is retired under admission only when every safety
+record and canonical proof is absent; current-window census/proof nonce or context damage refuses
+instead of being treated as prior evidence.
+After exact interrupted cleanup completes, native begin revalidates the original context and
+re-evaluates fresh admission under the same lock before a new nonce or blocker is published.
+It rechecks the original context after retirement's fsync as well. Once native mode is established,
+expected private-input or durability errors produce a fixed redacted refusal, retaining pending
+evidence; ordinary CLI error behavior is unchanged.
+Preparation remains `inactive_fenced`. Source support and synthetic fixture proof are
+not live TEST repair or activation: a future invocation still needs the separately attributable
+operator acknowledgement, qualified native execution, and existing downstream activation gates.
 
 ## Reconciliation — do not duplicate
 
@@ -249,10 +385,15 @@ stays `capability_not_ready` until MVR-06B.
   the legacy choose/open producer and replacement supervisor preserve the mutation-gate/final-scan/
   quiesce → commit → resume protocol. Wake-up hints remain non-authoritative. Governed
   background administration explicitly transitions to multi-binding `explicit` mode; only then do
-  picker/default events stop changing lifecycle intent. #3163 remains a blocked validation hub, is
-  not a multi-active implementation, and no duplicate watcher-rebind issue is created here.
+  picker/default events stop changing lifecycle intent. The delivered #3163 validation hub is not a
+  multi-active implementation, and no duplicate watcher-rebind issue is created here.
 - **#2003 / #2311** delivered no-vault startup, runtime switching foundations, and removal of
   silent `./vault` fallback. This capability preserves those contracts.
+- **RSC-05 / #5309** amends this section in place with the fresh-bootstrap state machine and
+  contract tests; **RSC-06** is the later implementation slice. **#2143**, **#3863**, **#3864**,
+  **#3865**, **#3866**, **#3867**, **#3868**, and **#3869** retain MVR delivery authority. This
+  work creates no parallel registry, parallel journal, parallel supervisor, or parallel recovery
+  Issue chain.
 - **#2356** delivered the v0 `ActiveContextSet` containment adapter. Task 03 evolved that seam in
   place (`app/vault/active_context_v1.py` alongside the retained v0 adapter); it did not create a
   rival context type.
@@ -260,14 +401,40 @@ stays `capability_not_ready` until MVR-06B.
   `AskRequest.scope` a `TRANSITIONAL SURFACE`, naming #3857 and #3860 as its follow-ons. MVR-03
   removes the *reason* that surface existed — the resolver now returns a known server-derived
   scope instead of `unknown` — but does not replace the HTTP field, because MVR-03's own contract
-  keeps production request-carrier propagation sealed until MVR-05B. **#3860 remains the sole
-  resolver of that surface.**
+  keeps production request-carrier propagation sealed until MVR-05B. **The #3860 stage remains the
+  sole resolver of that surface**; within it, the agent carrier lands in MVR-05B4a (#6160).
 - **ADR-0055 / #3132** govern concurrent writers to a content vault. Multi-vault selection does
   not reopen or duplicate the multi-writer consistency model.
 - host/container mount terminology from #2141 and instance/device/replica identity remain
   unchanged; paths and mounts never become vault identities.
 
 ## Implementation tasks
+
+### Cross-source reconciliation (#4906)
+
+#4906's [source/evidence lineage proposal](../architecture/functional-ontology.md#31-source-and-evidence-lineage-proposal-4906)
+adds no registry, dimension, request carrier, global catalogue, or physical topology choice.
+Source families, portable source bundles, evidence bases and vault dimensions have different
+meanings. The proposal consumes immutable `ActiveContextSet` and each eligible source binding
+with its own provenance; no family member inherits another member's authorization.
+
+The #2143 parent remains the multi-vault delivery/acceptance hub. The shipped V1 selection seam and
+the unwired full-context cache seam in
+[`ACTIVE_CONTEXT_SET`](../contracts/ACTIVE_CONTEXT_SET.md#shipped-v1-seam-mvr-03-3857) do not prove
+the remaining production consumer migration or cross-vault family retrieval is shipped. This
+proposal preserves that task graph and all-or-nothing authorization. Implementation children for
+cross-source work are not filed until the semantic owner accepts the named owner sections,
+[evaluation v1](../testing/invariant-tests.md#sler-proposal-evaluation-4906) and budget treatment.
+This prerequisite gates later implementation, not the bounded #4906 proposal stage.
+
+**Option 1 (#4035):** MVR-01B supplies the durable substrate and sealed entrypoints. Production
+coordination and engine-driven crash recovery proof are owned by transfer MVR-05C/#3861,
+removal/reactivation MVR-06B/#3864, and relocation MVR-06C/#3865. Each owner tests its actual
+coordinator and restart recovery after every durable phase and validates the owning registry,
+ledger, and consumer invariants; fixture-composed schema transactions do not prove engine delivery.
+No pre-01C engine is added. The three activation Issues retain the dependencies below and remain
+non-ready until their own contracts and prerequisites are satisfied; #2143 remains the validation
+hub. This allocation does not change #3854's exhausted repair ledger or claim protocol activation.
 
 | Order | Task | Issue | Adds | Dependency | Initial capability |
 | --- | --- | --- | --- | --- | --- |
@@ -277,18 +444,33 @@ stays `capability_not_ready` until MVR-06B.
 | 02 | [RESOLVE_INSTANCE_DEFAULT_VAULT](RESOLVE_INSTANCE_DEFAULT_VAULT.md) | [#3856](https://github.com/RasmusTho/agentic-pkm-mvp/issues/3856) | explicit default and fail-closed precedence | 01A–01C | Sol/high |
 | 03 | [VERSION_ACTIVE_CONTEXT_SELECTION](VERSION_ACTIVE_CONTEXT_SELECTION.md) | [#3857](https://github.com/RasmusTho/agentic-pkm-mvp/issues/3857) | versioned request/session `ActiveContextSet` | 01A–01C, 02 | Sol/xhigh |
 | 04 | [GROUP_VAULT_BINDINGS_BY_DIMENSION](GROUP_VAULT_BINDINGS_BY_DIMENSION.md) | [#3858](https://github.com/RasmusTho/agentic-pkm-mvp/issues/3858) | non-authoritative dimension membership and context resolution | 01A–01C, 03 | Sol/high design; Terra/high execution after contract freeze |
-| 05A | [ROUTE_REQUESTS_THROUGH_ACTIVE_CONTEXT](ROUTE_REQUESTS_THROUGH_ACTIVE_CONTEXT.md#bounded-implementation-issue-decomposition) | [#3859](https://github.com/RasmusTho/agentic-pkm-mvp/issues/3859) | binding-keyed persistence cutover — **stage hub**, delivered by the aggregate proof in 05A9 | 03, 04 | delivered |
+| 05A | [ROUTE_REQUESTS_THROUGH_ACTIVE_CONTEXT](ROUTE_REQUESTS_THROUGH_ACTIVE_CONTEXT.md#bounded-implementation-issue-decomposition) | [#3859](https://github.com/RasmusTho/agentic-pkm-mvp/issues/3859) | binding-keyed persistence cutover — **stage hub**; five-surface production isolation, classification and required real-PG proof accepted | 03, 04 | delivered — stage evidence #6051 / PR #6054 with #5989 / PR #6057; stage receipt posted to #2143 |
 | 05A0 | [ROUTE_REQUESTS_THROUGH_ACTIVE_CONTEXT](ROUTE_REQUESTS_THROUGH_ACTIVE_CONTEXT.md#05a-child-decomposition) | [#4543](https://github.com/RasmusTho/agentic-pkm-mvp/issues/4543) | `file_state` adoption and binding rekey | 03, 04 | delivered — PR #4550 |
 | 05A1 | [ROUTE_REQUESTS_THROUGH_ACTIVE_CONTEXT](ROUTE_REQUESTS_THROUGH_ACTIVE_CONTEXT.md#05a-child-decomposition) | [#4560](https://github.com/RasmusTho/agentic-pkm-mvp/issues/4560) | `objects` / `agent_memories` adoption, runtime-DDL retirement | 05A0 | delivered — PR #4569 |
-| 05A2 | [ROUTE_REQUESTS_THROUGH_ACTIVE_CONTEXT](ROUTE_REQUESTS_THROUGH_ACTIVE_CONTEXT.md#05a-child-decomposition) | [#4576](https://github.com/RasmusTho/agentic-pkm-mvp/issues/4576) | durable-table classification inventory and the revision-chain-derived architecture gate | 05A1 | Sol/high |
-| 05A3 | [ROUTE_REQUESTS_THROUGH_ACTIVE_CONTEXT](ROUTE_REQUESTS_THROUGH_ACTIVE_CONTEXT.md#05a-child-decomposition) | [#4577](https://github.com/RasmusTho/agentic-pkm-mvp/issues/4577) | `store_*` projection group and its `app/stores/pg.py` producers | 05A2 | Terra/high |
-| 05A4 | [ROUTE_REQUESTS_THROUGH_ACTIVE_CONTEXT](ROUTE_REQUESTS_THROUGH_ACTIVE_CONTEXT.md#05a-child-decomposition) | [#4578](https://github.com/RasmusTho/agentic-pkm-mvp/issues/4578) | ingest projection group and its `app/db/db.py` producers | 05A3 | Terra/high |
-| 05A5 | [ROUTE_REQUESTS_THROUGH_ACTIVE_CONTEXT](ROUTE_REQUESTS_THROUGH_ACTIVE_CONTEXT.md#05a-child-decomposition) | [#4579](https://github.com/RasmusTho/agentic-pkm-mvp/issues/4579) | replay projection group and binding-scoped rebuilds | 05A4 | Terra/high |
-| 05A6 | [ROUTE_REQUESTS_THROUGH_ACTIVE_CONTEXT](ROUTE_REQUESTS_THROUGH_ACTIVE_CONTEXT.md#05a-child-decomposition) | [#4580](https://github.com/RasmusTho/agentic-pkm-mvp/issues/4580) | per-binding shared/exclusive effect lease | 05A5 | Sol/xhigh |
-| 05A7 | [ROUTE_REQUESTS_THROUGH_ACTIVE_CONTEXT](ROUTE_REQUESTS_THROUGH_ACTIVE_CONTEXT.md#05a-child-decomposition) | [#4581](https://github.com/RasmusTho/agentic-pkm-mvp/issues/4581) | outbox binding column and dual-key compatibility dedup | 05A6 | Sol/xhigh |
-| 05A8 | [ROUTE_REQUESTS_THROUGH_ACTIVE_CONTEXT](ROUTE_REQUESTS_THROUGH_ACTIVE_CONTEXT.md#05a-child-decomposition) | [#4582](https://github.com/RasmusTho/agentic-pkm-mvp/issues/4582) | all-process fence, runtime floor, worker gate, owner-doc writebacks, stage closure | 05A7 | Sol/high |
-| 05A9 | [ROUTE_REQUESTS_THROUGH_ACTIVE_CONTEXT](ROUTE_REQUESTS_THROUGH_ACTIVE_CONTEXT.md#05a-child-decomposition) | [#4942](https://github.com/RasmusTho/agentic-pkm-mvp/issues/4942) | measured residual: final live binding keys, dead-schema retirement, and exact aggregate proofs | 05A8, #4939 | delivered |
-| 05B | [ROUTE_REQUESTS_THROUGH_ACTIVE_CONTEXT](ROUTE_REQUESTS_THROUGH_ACTIVE_CONTEXT.md#bounded-implementation-issue-decomposition) | [#3860](https://github.com/RasmusTho/agentic-pkm-mvp/issues/3860) | request ingress, picker, reads, retrieval, and read-race fence | 05A, #3163 | Sol/high; Terra/high mechanical consumers |
+| 05A2 | [ROUTE_REQUESTS_THROUGH_ACTIVE_CONTEXT](ROUTE_REQUESTS_THROUGH_ACTIVE_CONTEXT.md#05a-child-decomposition) | [#4576](https://github.com/RasmusTho/agentic-pkm-mvp/issues/4576) | durable-table classification inventory and the revision-chain-derived architecture gate | 05A1 | delivered — PR #4590 |
+| 05A3 | [ROUTE_REQUESTS_THROUGH_ACTIVE_CONTEXT](ROUTE_REQUESTS_THROUGH_ACTIVE_CONTEXT.md#05a-child-decomposition) | [#4577](https://github.com/RasmusTho/agentic-pkm-mvp/issues/4577) | `store_*` projection group and its `app/stores/pg.py` producers | 05A2 | delivered — PR #4852 |
+| 05A4 | [ROUTE_REQUESTS_THROUGH_ACTIVE_CONTEXT](ROUTE_REQUESTS_THROUGH_ACTIVE_CONTEXT.md#05a-child-decomposition) | [#4578](https://github.com/RasmusTho/agentic-pkm-mvp/issues/4578) | ingest projection group and its `app/db/db.py` producers | 05A3 | delivered — PR #4910 |
+| 05A5 | [ROUTE_REQUESTS_THROUGH_ACTIVE_CONTEXT](ROUTE_REQUESTS_THROUGH_ACTIVE_CONTEXT.md#05a-child-decomposition) | [#4579](https://github.com/RasmusTho/agentic-pkm-mvp/issues/4579) | replay projection group and binding-scoped rebuilds | 05A4 | delivered — PR #4924 |
+| 05A6 | [ROUTE_REQUESTS_THROUGH_ACTIVE_CONTEXT](ROUTE_REQUESTS_THROUGH_ACTIVE_CONTEXT.md#05a-child-decomposition) | [#4580](https://github.com/RasmusTho/agentic-pkm-mvp/issues/4580) | per-binding shared/exclusive effect lease | 05A5 | delivered — PR #4928 |
+| 05A7 | [ROUTE_REQUESTS_THROUGH_ACTIVE_CONTEXT](ROUTE_REQUESTS_THROUGH_ACTIVE_CONTEXT.md#05a-child-decomposition) | [#4581](https://github.com/RasmusTho/agentic-pkm-mvp/issues/4581) | outbox binding column and dual-key compatibility dedup | 05A6 | delivered — PR #4937 |
+| 05A8 | [ROUTE_REQUESTS_THROUGH_ACTIVE_CONTEXT](ROUTE_REQUESTS_THROUGH_ACTIVE_CONTEXT.md#05a-child-decomposition) | [#4582](https://github.com/RasmusTho/agentic-pkm-mvp/issues/4582) | all-process fence, runtime floor, worker gate, owner-doc writebacks, stage closure | 05A7 | delivered — PR #4940 |
+| 05A9 | [ROUTE_REQUESTS_THROUGH_ACTIVE_CONTEXT](ROUTE_REQUESTS_THROUGH_ACTIVE_CONTEXT.md#05a-child-decomposition) | [#4942](https://github.com/RasmusTho/agentic-pkm-mvp/issues/4942) | measured residual: final live binding keys, dead-schema retirement, and aggregate test targets | 05A8, #4939 | delivered — PR #4953 |
+| 05B | [ROUTE_REQUESTS_THROUGH_ACTIVE_CONTEXT](ROUTE_REQUESTS_THROUGH_ACTIVE_CONTEXT.md#bounded-implementation-issue-decomposition) | [#3860](https://github.com/RasmusTho/agentic-pkm-mvp/issues/3860) | request ingress, picker, reads, retrieval, and read-race fence — **stage closer**; all enabling and 05B0–05B5 children delivered, with the full acceptance matrix and architecture/settings writebacks owned here | 05A, #3163, 05B0–05B5 | delivered pending closer merge and #2143 stage receipt |
+| 05B0 | [ROUTE_REQUESTS_THROUGH_ACTIVE_CONTEXT](ROUTE_REQUESTS_THROUGH_ACTIVE_CONTEXT.md#05b-child-decomposition) | [#6135](https://github.com/RasmusTho/agentic-pkm-mvp/issues/6135) | acceptance proof for shipped backend behavior plus the repairs it exposes | 05A | delivered — PR #6144 |
+| 05B1 | [ROUTE_REQUESTS_THROUGH_ACTIVE_CONTEXT](ROUTE_REQUESTS_THROUGH_ACTIVE_CONTEXT.md#05b-child-decomposition) | [#6136](https://github.com/RasmusTho/agentic-pkm-mvp/issues/6136) | inventory-derived context-boundary gate with a shrinking compatibility-adapter allowlist | 05B0 | Sol/high |
+| 05B2 | [ROUTE_REQUESTS_THROUGH_ACTIVE_CONTEXT](ROUTE_REQUESTS_THROUGH_ACTIVE_CONTEXT.md#05b-child-decomposition) | [#6137](https://github.com/RasmusTho/agentic-pkm-mvp/issues/6137) | companion read routes onto the per-request ActiveContextSet | 05B1 | Sol/high |
+| 05B3 | [ROUTE_REQUESTS_THROUGH_ACTIVE_CONTEXT](ROUTE_REQUESTS_THROUGH_ACTIVE_CONTEXT.md#05b-child-decomposition) | [#6138](https://github.com/RasmusTho/agentic-pkm-mvp/issues/6138) | remaining API route modules and the pre-05C mutation seal | 05B2 | Sol/xhigh |
+| 05B4 | [ROUTE_REQUESTS_THROUGH_ACTIVE_CONTEXT](ROUTE_REQUESTS_THROUGH_ACTIVE_CONTEXT.md#05b-child-decomposition) | [#6139](https://github.com/RasmusTho/agentic-pkm-mvp/issues/6139) | **sub-hub** for 05B4a–05B4c; closed after the 05B4c sub-sub-hub closes | 05B3 | — |
+| 05B4a | [ROUTE_REQUESTS_THROUGH_ACTIVE_CONTEXT](ROUTE_REQUESTS_THROUGH_ACTIVE_CONTEXT.md#05b-child-decomposition) | [#6160](https://github.com/RasmusTho/agentic-pkm-mvp/issues/6160) | agent, MCP, and CLI carrier propagation, retrieval provenance, and settings conflict | 05B3 | Sol/high |
+| 05B4b | [ROUTE_REQUESTS_THROUGH_ACTIVE_CONTEXT](ROUTE_REQUESTS_THROUGH_ACTIVE_CONTEXT.md#05b-child-decomposition) | [#6161](https://github.com/RasmusTho/agentic-pkm-mvp/issues/6161) | binding-aware companion read projections | 05B4a | Sol/high |
+| 05B4c | [ROUTE_REQUESTS_THROUGH_ACTIVE_CONTEXT](ROUTE_REQUESTS_THROUGH_ACTIVE_CONTEXT.md#05b-child-decomposition) | [#6162](https://github.com/RasmusTho/agentic-pkm-mvp/issues/6162) | **sub-sub-hub** for 05B4c1–05B4c6; closed after 05B4c6 merges | 05B4b | — |
+| 05B4c1 | [ROUTE_REQUESTS_THROUGH_ACTIVE_CONTEXT](ROUTE_REQUESTS_THROUGH_ACTIVE_CONTEXT.md#05b-child-decomposition) | [#6211](https://github.com/RasmusTho/agentic-pkm-mvp/issues/6211) | review queue binding stamp, agent-memory posture, and orientation memory summary | 05B4b | Sol/high |
+| 05B4c2 | [ROUTE_REQUESTS_THROUGH_ACTIVE_CONTEXT](ROUTE_REQUESTS_THROUGH_ACTIVE_CONTEXT.md#05b-child-decomposition) | [#6212](https://github.com/RasmusTho/agentic-pkm-mvp/issues/6212) | panel proposal/idempotency state, panel receipts, and orientation governance summary | 05B4c1 | Sol/high |
+| 05B4c3 | [ROUTE_REQUESTS_THROUGH_ACTIVE_CONTEXT](ROUTE_REQUESTS_THROUGH_ACTIVE_CONTEXT.md#05b-child-decomposition) | [#6213](https://github.com/RasmusTho/agentic-pkm-mvp/issues/6213) | reach-out receipts, per-binding dedup, and `/now` nudges | 05B4c2 | Sol/high |
+| 05B4c4 | [ROUTE_REQUESTS_THROUGH_ACTIVE_CONTEXT](ROUTE_REQUESTS_THROUGH_ACTIVE_CONTEXT.md#05b-child-decomposition) | [#6214](https://github.com/RasmusTho/agentic-pkm-mvp/issues/6214) | orientation runtime signals and the leave-point cursor keyed per binding | 05B4c3 | Sol/high |
+| 05B4c5 | [ROUTE_REQUESTS_THROUGH_ACTIVE_CONTEXT](ROUTE_REQUESTS_THROUGH_ACTIVE_CONTEXT.md#05b-child-decomposition) | [#6215](https://github.com/RasmusTho/agentic-pkm-mvp/issues/6215) | emitted-bundle registry and the orientation, context-bundle and resurfacing reads | 05B4c4 | Sol/high |
+| 05B4c6 | [ROUTE_REQUESTS_THROUGH_ACTIVE_CONTEXT](ROUTE_REQUESTS_THROUGH_ACTIVE_CONTEXT.md#05b-child-decomposition) | [#6216](https://github.com/RasmusTho/agentic-pkm-mvp/issues/6216) | Heimdal reads, debug-panel diagnostics, and removal of the 05B3 carrier refusal | 05B4c5 | Sol/high |
+| 05B5 | [ROUTE_REQUESTS_THROUGH_ACTIVE_CONTEXT](ROUTE_REQUESTS_THROUGH_ACTIVE_CONTEXT.md#05b-child-decomposition) | [#6140](https://github.com/RasmusTho/agentic-pkm-mvp/issues/6140) | Companion client activation, stale-selection recovery, and client-boundary writeback | 05B4c6, #6162, #6139 | delivered — PR #6339 |
 | 05C | [ROUTE_REQUESTS_THROUGH_ACTIVE_CONTEXT](ROUTE_REQUESTS_THROUGH_ACTIVE_CONTEXT.md#bounded-implementation-issue-decomposition) | [#3861](https://github.com/RasmusTho/agentic-pkm-mvp/issues/3861) | governed write target/token/receipt migration | 05B | Sol/xhigh |
 | 05D | [ROUTE_REQUESTS_THROUGH_ACTIVE_CONTEXT](ROUTE_REQUESTS_THROUGH_ACTIVE_CONTEXT.md#bounded-implementation-issue-decomposition) | [#3862](https://github.com/RasmusTho/agentic-pkm-mvp/issues/3862) | outbox producers, interim worker delivery, aggregate proof, owner docs | 05C | Sol/high; Terra/high mechanical consumers |
 | 06A | [BIND_BACKGROUND_LIFECYCLES](BIND_BACKGROUND_LIFECYCLES.md#bounded-implementation-issue-decomposition) | [#3863](https://github.com/RasmusTho/agentic-pkm-mvp/issues/3863) | durable intent, service role, admin, and runtime floor | 05D, #3163 | Sol/xhigh |
@@ -307,7 +489,11 @@ producer set — so 05A2 through 05A8 run in listed order, each `agent:blocked` 
 until that predecessor is merged and reconciled on `origin/main`. Every merge posts a child receipt
 to #2143 and re-evaluates live GitHub and `origin/main` before the next pickup. 05A itself is a stage
 hub: it posts the MVR-05A stage receipt once every 05A child has merged, and it is never picked up
-directly.
+directly. The mergeable 05B children 05B0–05B3, 05B4a, 05B4b, 05B4c1–05B4c6 and 05B5 run serially on the same
+terms. 05B4 (#6139) and 05B4c (#6162) are sub-hubs with no deliverable of their own, never merged
+themselves: #6162 is reconciled and closed once 05B4c6 has merged, and #6139 once #6162 is closed.
+05B (#3860) is the stage hub; unlike 05A it is also the stage closer, picked up only after every
+mergeable 05B child has merged and the #6139 and #6162 sub-hubs are closed.
 
 ## Cross-Task Invariants / Interaction Safety
 
@@ -349,6 +535,21 @@ directly.
   keep mutation ingress gated and the prior lifecycle final-scanned/quiescent until durable commit,
   then resume; wake-up hints are never the transition authority. Per-operation authorization closes
   races between reconciliation passes.
+- A committed first adoption with no matching watcher receipt is recoverable only when the prior
+  binding is empty, the candidate is the configured watcher filesystem root, and settings reload is
+  complete for the committed revision. The watcher performs one fresh successful scan of that exact
+  root before writing typed `first_adoption_recovery` evidence; it never fabricates pre-commit
+  acknowledgement, old-root buffer, or registry/source intent. Restart and retry reuse that typed
+  evidence idempotently. Prior bindings, wrong roots, incomplete reload, stale or mismatched
+  evidence, scan failure or zero-match, and policy/GOV/ownership/lease refusal remain fail-closed;
+  operator promotion and deployed-channel claims remain separate gates.
+  Recovery is observation-only: direct and queued source work and sparse source-capable hooks
+  wait for the ordinary stable cycle without consuming delivery eligibility or cadence. Existing
+  missing-source observations also survive recovery finalization and restart, so the next normal
+  scan can deliver governed removals/resets before pruning their observations.
+  Configuration admission and candidate revalidation are also write-free during recovery:
+  selected roots are classified without identity healing. Ordinary-mode guarded healing and
+  the separate producer inventory's persisted-identity preflight remain unchanged.
 - Zero, one, and many bindings are all valid. One configured vault behaves as before; no-vault
   behavior remains truthful and idle.
 - The durable registry/default/dimension store is instance-local mechanical state; content and
@@ -377,16 +578,16 @@ Partial delivery remains fail-closed:
 - after issue 01C but before task 02, registrations exist but `last_active_vault_ref` remains the
   compatibility behavior; no registration is silently promoted to default;
 - after issue 01B and until issue 05C advances the foreground-ownership floor, cross-channel transfer
-  is implemented but production transfer requests fail capability-not-ready; the source lease cannot be
-  released while legacy foreground read/write paths remain unfenced. Once activated, a journaled
+  is specified with sealed entrypoints and production transfer requests fail capability-not-ready;
+  the source lease cannot be released while legacy foreground read/write paths remain unfenced. Once activated, a journaled
   transfer-only reservation excludes the root while source registration is retired to a tombstone and
   destination registration/lineage becomes durable, so ordinary duplicate-root admission is never
   bypassed and two live registrations/owners never coexist. MVR-06B upgrades the transfer journal
   before retiring the #3163 bridge so later transfers repair the then-authoritative background intent
   before source retirement and restart cannot resurrect a transferred binding;
 - after issue 01B and until issue 06B proves both foreground and background consumer floors, active
-  registration removal is implemented but production removal fails capability-not-ready without
-  changing registry/revision/ownership; only 06B may activate its drain/tombstone/release sequence.
+  registration removal is specified with sealed entrypoints and production removal fails
+  capability-not-ready without changing registry/revision/ownership; only 06B may activate its drain/tombstone/release sequence.
   Removal retains immutable binding/root/logical lineage, and later reactivation/rehome cannot mint
   around historical receipt/outbox provenance;
 - after task 02 but before task 03, default resolution is available only through explicit

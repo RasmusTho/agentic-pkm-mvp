@@ -8,11 +8,14 @@ should import from this package::
     from app.objects import DomainObject, ObjectStore
     from app.objects import RelationIndex, RelationEdge, GraphSlice
     from app.objects import VectorIndex, ScoredNeighbor
+    from app.objects import resolve_store_backend
 
 ``DomainObject`` and ``ObjectStore`` are owned here (KERNEL-03 removed the
 legacy ``app.store.object_store`` module). Durable writes route exclusively
 through the ``app.stores`` provider seam (``resolve_object_store_port``);
 store failures propagate — there is no silent in-memory fallback.
+``resolve_store_backend`` validates the configured backend without constructing
+the concrete store, while ``resolve_object_store_port`` resolves the StorePort.
 
 The disabled ``app.store.relation_index`` SQL seam is retired. Its non-writing
 contract types live in ``app.objects.relation_types``; ``app.store.vector_index``
@@ -29,10 +32,11 @@ from uuid import UUID
 
 from app.events.models import new_trace_id
 from app.events.types import INGEST_OBJECT_CREATED
+from app.instance.binding_ids import COMPATIBILITY_BINDING_ID
 from app.services.outbox import insert_object_and_outbox, payload_fingerprint
 from app.objects.relation_types import RelationEdge, GraphSlice, RelationIndex
 from app.store.vector_index import ScoredNeighbor, VectorIndex
-from app.stores import resolve_object_store_port
+from app.stores import resolve_object_store_port, resolve_store_backend as resolve_store_backend
 
 
 @dataclass
@@ -90,10 +94,18 @@ class ObjectStore:
     canonical store and never fall back to process memory.
     """
 
+    def __init__(self, *, vault_binding_id: str = COMPATIBILITY_BINDING_ID) -> None:
+        self.vault_binding_id = vault_binding_id
+
+    def _binding(self) -> Any:
+        if self.vault_binding_id == COMPATIBILITY_BINDING_ID:
+            return resolve_object_store_port()
+        return resolve_object_store_port(vault_binding_id=self.vault_binding_id)
+
     def get_object(self, object_id: str, *, strict_backend: bool = False) -> DomainObject | None:
         # ``strict_backend`` is retained for signature compatibility; store
         # errors always propagate now.
-        binding = resolve_object_store_port()
+        binding = self._binding()
         if binding.backend == "memory":
             with _MEMORY_STORE_LOCK:
                 return _MEMORY_STORE.get(object_id)
@@ -112,7 +124,7 @@ class ObjectStore:
             trace_id = new_trace_id()
         obj.created_at = _normalize_ts(obj.created_at)
 
-        binding = resolve_object_store_port()
+        binding = self._binding()
         if binding.backend == "memory":
             with _MEMORY_STORE_LOCK:
                 _MEMORY_STORE[obj.uuid] = obj
@@ -144,6 +156,15 @@ class ObjectStore:
                 source="object_store",
                 observation=payload_fingerprint(obj.payload),
                 required_db=True,
+                # MVR-05D: a store opened for one explicit binding emits under
+                # that same stable binding; the compatibility store keeps the
+                # choke-point translation of the live scalar binding.
+                vault_binding_id=(
+                    None
+                    if self.vault_binding_id == COMPATIBILITY_BINDING_ID
+                    else self.vault_binding_id
+                ),
+                producer="ingest.object_store.save",
             )
         # Do not mirror durable state in-process: transactional producers can
         # commit through another connection, so a process-local cache cannot be
@@ -157,7 +178,7 @@ class ObjectStore:
         projections that intentionally replace equivalent bytes continue to use ``save_object``.
         """
         obj.created_at = _normalize_ts(obj.created_at)
-        binding = resolve_object_store_port()
+        binding = self._binding()
         if binding.backend == "memory":
             with _MEMORY_STORE_LOCK:
                 if obj.uuid in _MEMORY_STORE:
@@ -178,7 +199,7 @@ class ObjectStore:
         kind: Optional[str] = None,
         limit: int | None = 100,
     ) -> List[DomainObject]:
-        binding = resolve_object_store_port()
+        binding = self._binding()
         if binding.backend == "memory":
             with _MEMORY_STORE_LOCK:
                 return _list_from_memory(kind, limit)
@@ -186,7 +207,7 @@ class ObjectStore:
         return [_to_domain(row if isinstance(row, dict) else dict(row)) for row in rows]
 
     def count_objects(self, kind: Optional[str] = None) -> int:
-        binding = resolve_object_store_port()
+        binding = self._binding()
         if binding.backend == "memory":
             with _MEMORY_STORE_LOCK:
                 values = list(_MEMORY_STORE.values())
@@ -245,6 +266,20 @@ def resolve_canonical_object_id(vault_uuid: str) -> str:
     return resolve_vault_uuid(str(vault_uuid))
 
 
+def retained_vault_uuid_to_canonical_id_map(
+    *, vault_binding_id: str = COMPATIBILITY_BINDING_ID
+) -> dict[str, str]:
+    """Load the binding-scoped retained UUID to canonical ID map.
+
+    Product readiness consumes this compatibility boundary rather than reaching
+    into the Postgres provider.  The provider remains responsible for the
+    binding-scoped query and its identity semantics.
+    """
+    from app.stores.pg import retained_vault_uuid_to_canonical_id_map as load_map
+
+    return load_map(vault_binding_id=vault_binding_id)
+
+
 def canonical_event_identity(canonical_object_id: str, vault_uuid: str) -> dict[str, str]:
     """Return the single reviewed lifecycle-event identity shape for #3510."""
     return {
@@ -282,6 +317,7 @@ __all__ = [
     "save_object_in_transaction",
     "resolve_canonical_object_id",
     "resolve_canonical_object_id_in_transaction",
+    "retained_vault_uuid_to_canonical_id_map",
     "canonical_event_identity",
     "update_object_source_ref_in_transaction",
 ]

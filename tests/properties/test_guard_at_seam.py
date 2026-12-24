@@ -47,6 +47,8 @@ from tests.properties._machinery import (
     WRITE_FRONTMATTER_SITE_CLASSIFICATION,
     WRITE_MISSING_SITE_CLASSIFICATION,
     WRITE_NOTE_RELATIVE_SITE_CLASSIFICATION,
+    WRITE_NOTE_RELATIVE_INTENT_CLASSIFICATION,
+    find_create_once_write_note_relative_call_sites,
     find_write_frontmatter_call_sites,
     find_write_missing_call_sites,
     find_write_note_relative_call_sites,
@@ -189,6 +191,46 @@ def test_every_write_note_relative_seam_has_port_coverage(tmp_path) -> None:
     assert find_write_note_relative_call_sites(synthetic_app, repo_root=tmp_path) == new_sites
     with pytest.raises(AssertionError, match="app/new_producer.py"):
         _assert_write_note_relative_census_is_closed(new_sites)
+
+
+def test_vault_multiwriter_relative_intent_census_is_closed() -> None:
+    """Every registered producer has one explicit create-once/append-only intent."""
+    expected = {
+        ("app/agent_memory/materialization.py", "materialize_promoted_memory", 1),
+        ("app/agent_memory/provisional_write.py", "write_provisional_memory", 1),
+        ("app/briefing/compose.py", "_atomic_write", 1),
+        ("app/chat/session_log.py", "SessionLogWriter.open_session", 1),
+        ("app/episodes/segmenter.py", "_write_fusion_receipt", 1),
+        ("app/eval/failure_capture.py", "_write_draft", 1),
+        ("app/heimdal/candidate_projection.py", "write_candidate_note", 1),
+        ("app/heimdal/candidate_projection.py", "write_reading_candidate_note", 1),
+        ("app/heimdal/capture_note.py", "write_capture_note", 1),
+        ("app/heimdal/settings_notes.py", "_write_settings_note", 1),
+        ("app/services/commitment_persistence.py", "persist_commitment", 2),
+        ("app/meeting_context/note_proposal.py", "apply_meeting_note", 1),
+        ("app/mcp/vault_tools.py", "append_note", 1),
+        ("app/ops/native_journaling_acceptance.py", "bootstrap", 1),
+        ("app/ops/native_operations_fixture.py", "prepare_fixture", 1),
+        ("app/ops/native_web_fixture.py", "bootstrap_fixture", 1),
+        ("app/ops/native_web_fixture.py", "bootstrap_fixture", 2),
+        ("app/ops/native_web_fixture.py", "bootstrap_fixture", 3),
+    }
+    live = set(find_write_note_relative_call_sites())
+    assert set(WRITE_NOTE_RELATIVE_INTENT_CLASSIFICATION) == expected
+    assert expected <= live
+    create_once_sites = set(find_create_once_write_note_relative_call_sites())
+    assert create_once_sites == {
+        site for site, classification in WRITE_NOTE_RELATIVE_INTENT_CLASSIFICATION.items()
+        if classification.startswith("create_once:")
+    }
+
+    for site, classification in WRITE_NOTE_RELATIVE_INTENT_CLASSIFICATION.items():
+        assert classification.startswith(("create_once:", "append_only:")), site
+        source = (Path(__file__).resolve().parents[2] / site[0]).read_text(encoding="utf-8")
+        if classification.startswith("create_once:"):
+            assert "create_once=" in source, site
+        else:
+            assert "create_once=" not in source, site
 
 
 def test_every_candidate_create_once_seam_has_port_coverage() -> None:
@@ -353,9 +395,12 @@ def test_every_candidate_create_once_seam_has_port_coverage() -> None:
     # filesystem-dependent (APFS and ext4 disagree), so the closed census
     # compares as a sorted list to stay deterministic across hosts (#4609).
     assert sorted(call_sites) == [
+        # Episode Debrief (#3333): immutable proposal creation through the
+        # guarded create-once knowledge seam; no new filesystem write port.
+        ("app/expansion/create.py", "run_create_pass"),
         # Meeting finalization (CDLM-08, #4388): create-once Sources-zone
         # artifacts written atomically through the same O_EXCL primitive.
-        ("app/heimdal/meeting_finalization.py", "finalize_session"),
+        ("app/heimdal/meeting_finalization.py", "_publish_finalization"),
         # Time-spend projection (#4609): no-clobber creation of an absent
         # weekly projection target through the same O_EXCL primitive, so a
         # human note created in the check/write window blocks the projection
@@ -376,6 +421,10 @@ def test_every_candidate_create_once_seam_has_port_coverage() -> None:
             "app/knowledge_acquisition/source_bundle.py",
             "materialize_youtube_source_bundle",
         ),
+        # YSNV2-11 source frames (#4118): retained frame stills and their manifest are
+        # guarded create-once derived members of the same immutable bundle version.
+        ("app/knowledge_acquisition/source_frames.py", "capture_source_frames"),
+        ("app/knowledge_acquisition/source_frames.py", "capture_source_frames"),
     ]
 
     writeback_tree = ast.parse(writeback_path.read_text(encoding="utf-8"))

@@ -216,7 +216,7 @@ def test_renders_orientation_with_no_active_note() -> None:
         ("/api/companion/orientation", {}),
         # OBSSTAB-08 (#2615): entry-state path also fetches live health for the
         # ambient operator-health glyph.
-        ("/api/health", {}),
+        ("/api/health", {"model_access_sampling": "cache"}),
         ("/api/companion/vault-browser", {"q": "", "limit": 250}),
     ]
     assert 'data-testid="workspace-reentry-orientation"' in html
@@ -342,7 +342,10 @@ def test_no_mutation_calls() -> None:
     assert client.delete_calls == []
     assert "method: 'POST'" not in html
     assert 'data-api-method="POST"' not in html
-    assert "/api/companion/note/save" not in html
+    # The shared transport recognizes explicit save intent on every document;
+    # this orientation surface still emits no note-save producer or action.
+    assert 'data-api-path="/api/companion/note/save"' not in html
+    assert 'id="note-source-editor"' not in html
     assert "/api/companion/workspace/body" not in html
     assert "/api/panel/confirm" not in html
 

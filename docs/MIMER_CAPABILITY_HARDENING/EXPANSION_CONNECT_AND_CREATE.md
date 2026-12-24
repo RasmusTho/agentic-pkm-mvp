@@ -5,7 +5,7 @@ Owner: Architecture / product (Rasmus)
 Temporal class: strategic
 Review cadence: event-driven
 Source of truth: mixed — code citations are current reality; design is proposal
-Last reviewed: 2026-07-05
+Last reviewed: 2026-10-21 UTC (EXP-4 acceptance-control boundary, #6293 candidate)
 
 # Expansion: Connect + Create (the north star capability)
 
@@ -93,7 +93,7 @@ classes to `propose` and the enum owner doc marks the mapping non-amendable to `
 - **Bounded surfacing.** Per-pass caps (max findings per note, max total) — scarcity discipline
   borrowed from the reach-out contract; a connect pass that floods panels is worse than none.
 
-### 1.3 Capability contract (prose mirror; twelve fields per `docs/CAPABILITY_CONTRACT_MODEL.md`)
+### 1.3 Capability contract (prose mirror; thirteen fields per `docs/CAPABILITY_CONTRACT_MODEL.md`)
 
 **Name** `connection_proposal`. **Purpose** surface non-obvious candidate relationships across vault
 notes for human review. **Inputs** scope selector (required), note-set or whole-active-scope,
@@ -123,6 +123,7 @@ outputs until the human decides"* — that sentence is this capability's contrac
 | `create.overview` | a synthesis/overview note over a topic, cluster, or note-set (the hub a `connect.cluster_emergence` finding proposes) | explicit human ask, or accepted cluster finding |
 | `create.answer_note` | an ASK answer worth keeping, filed as a note with its sources (the "answer becomes knowledge" path — extends the #2026 ASK synthesis proof from ephemeral answer to durable proposal) | explicit human ask only ("save this as a note") |
 | `create.digest` | a bounded period digest (what moved, what opened, what went quiet) | explicit ask now; later optionally *offered* via a G4 moment — offered, never auto-run |
+| `create.episode_debrief` | persistent four-section Episode retrospective, source-bound and citation-validated | durable `debrief.trigger.created` only (DEBRIEF-02); `_system/episode-debriefs/`, no expiry; additive `debrief_ref` only |
 
 Anything else is invalid — the engine fails loud; no default kind.
 
@@ -170,6 +171,9 @@ trigger (human intent)
 
 ### 2.4 Acceptance: governed materialization (the only path to canonical)
 
+- The acceptance signal is exactly one generated checked control bound to this draft's ID in its
+  Markdown body AI panel. The panel must be balanced; ordinary tasks, controls for another draft,
+  duplicates, indented/fenced examples, and frontmatter examples do not carry acceptance authority.
 - The checked checkbox rides the canonical Panel confirmation semantics — the same confirm→execute
   loop the vertical-loop proof validated. Execution moves/promotes the draft to the human-chosen
   destination (default: a destination proposed in the checkbox label, correctable by the human)

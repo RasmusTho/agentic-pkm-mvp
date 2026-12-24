@@ -25,15 +25,20 @@ projection the client authors, and it changes none of the derivations above.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+import hashlib
+import time
+from uuid import uuid4
 from pathlib import Path
 from typing import Any, Sequence
 
 from app.governance.binding_authority import RegistryBindingAuthorizer
 from app.instance.context_selection import (
+    ActiveContextSelectionResolver,
     BindingFact,
     ContextSelectionRecord,
     ContextSelectionStore,
+    ResolutionResult,
 )
 from app.instance.local_operator_principal import (
     AuthPosture,
@@ -101,6 +106,9 @@ def resolve_principal(
     no anonymous fallback and no "derive it from the instance" branch.
     """
 
+    # ADR-0070: ``remote_mcp_grant`` (established only by the remote ingress after it verified
+    # the host grant) resolves through the record's subject set like every other subject, so an
+    # unbound or revoked remote subject fails closed here.
     if subject == "api_key_credential":
         if not presented_credential:
             raise PrincipalPreflightError(
@@ -405,12 +413,117 @@ class ActiveContextSelectionService:
             instance_identity=derived.instance_identity,
         )
 
+    def resolve_request_context(
+        self,
+        *,
+        derived: DerivedContext,
+        session_bearer: str | None,
+        override_bearer: str | None,
+        action: str,
+        write_class: str,
+        required_permission: str,
+    ) -> ResolutionResult:
+        """Resolve one explicit request carrier into a server-owned snapshot.
+
+        The one-request override has precedence.  Crucially, a supplied override
+        is not allowed to fall back to a valid session/default when it is stale.
+        """
+        bearer = override_bearer if override_bearer is not None else session_bearer
+        selection = (
+            self.inspect(bearer, derived=derived) if bearer is not None else None
+        )
+        snapshot = self._registry.load()
+        resolver = self._selections.request_resolver(
+            instance_identity=snapshot.app_install_id,
+            factory=lambda: ActiveContextSelectionResolver(
+                binding_facts=lambda: binding_facts(self._registry.load()),
+                registry_revision=lambda: self._registry.load().revision,
+                authorizer=_LiveRegistryAuthorizer(self._registry),
+                instance_identity=snapshot.app_install_id,
+                invalidate_selection=self._selections.invalidate_digest,
+            ),
+        )
+        return resolver.resolve(
+            selection=selection,
+            principal=derived.principal,
+            action=action,
+            write_class=write_class,
+            required_permission=required_permission,
+            default_binding_id=snapshot.default_vault_binding_id,
+        )
+
+    def resolve_remote_grant_context(
+        self, *, derived: DerivedContext, binding_id: str,
+        action: str, write_class: str, required_permission: str,
+    ) -> ResolutionResult:
+        """ADR-0070: the context the remote grant pins, derived server-side.
+
+        Same one-binding, bearer-free resolution as a sealed compatibility target,
+        through the same live GOV authorizer; only the provenance differs.
+        """
+        result = self._resolve_sealed_target(
+            derived=derived, binding_id=binding_id, action=action,
+            write_class=write_class, required_permission=required_permission,
+            context_prefix="ctx_remote_grant_",
+        )
+        return replace(result, snapshot=replace(result.snapshot, selection_provenance="remote_grant"))
+
+    def resolve_compatibility_write_context(
+        self, *, derived: DerivedContext, binding_id: str,
+        action: str, write_class: str, required_permission: str,
+    ) -> ResolutionResult:
+        """Translate one already-sealed legacy target without consulting a default.
+
+        This ephemeral request snapshot has no bearer and cannot change any
+        session. It preserves every server-derived cognitive input.
+        """
+        result = self._resolve_sealed_target(
+            derived=derived, binding_id=binding_id, action=action,
+            write_class=write_class, required_permission=required_permission,
+            context_prefix="ctx_compatibility_",
+        )
+        return replace(result, snapshot=replace(result.snapshot, selection_provenance="compatibility_write"))
+
+    def _resolve_sealed_target(
+        self, *, derived: DerivedContext, binding_id: str,
+        action: str, write_class: str, required_permission: str, context_prefix: str,
+    ) -> ResolutionResult:
+        snapshot = self._registry.load()
+        now = time.time()
+        context_id = f"{context_prefix}{uuid4().hex}"
+        selection = ContextSelectionRecord(
+            context_id=context_id, generation=1,
+            selection_capability_digest=hashlib.sha256(context_id.encode()).hexdigest(),
+            principal=derived.principal, instance_identity=derived.instance_identity,
+            workspace=derived.workspace, scope=derived.scope,
+            sphere_memberships=derived.sphere_memberships,
+            situated_identity=derived.situated_identity, binding_ids=(binding_id,),
+            created_at=now, expires_at=now + 60,
+        )
+        return ActiveContextSelectionResolver(
+            binding_facts=lambda: binding_facts(self._registry.load()),
+            registry_revision=lambda: self._registry.load().revision,
+            authorizer=_LiveRegistryAuthorizer(self._registry),
+            instance_identity=snapshot.app_install_id,
+        ).resolve(selection=selection, principal=derived.principal, action=action,
+                  write_class=write_class, required_permission=required_permission)
+
     def clear(self, raw_selection_id: str, *, derived: DerivedContext) -> None:
         self._selections.clear(
             raw_selection_id,
             principal=derived.principal,
             instance_identity=derived.instance_identity,
         )
+
+
+class _LiveRegistryAuthorizer:
+    """Read current registry/GOV truth at the request's authorization fence."""
+
+    def __init__(self, registry: VaultRegistryStore) -> None:
+        self._registry = registry
+
+    def authorize(self, request: Any) -> Any:
+        return build_authorizer(self._registry.load()).authorize(request)
 
 
 def current_auth_posture(*, loopback_listener_proven: bool) -> AuthPosture:

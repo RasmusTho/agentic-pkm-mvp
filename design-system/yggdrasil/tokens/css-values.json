@@ -1,0 +1,337 @@
+{
+  "$description": "CSS-native values that DTCG cannot express exactly (shadow stacks, gradients, em letter-spacing, keyword easing, rgba glass, keyword sizes). They are emitted verbatim into the CSS outputs and resolved into dist/tokens.json. \"root\" belongs to Yggdrasil Dark (default); \"shell\" overrides it for Yggdrasil Light \"Shell\". surface-* tokens express layout material per theme so components never branch on the theme.",
+  "root": {
+    "tracking-tight": {
+      "$value": "-0.02em",
+      "$type": "dimension"
+    },
+    "tracking-normal": {
+      "$value": "0em",
+      "$type": "dimension"
+    },
+    "tracking-wide": {
+      "$value": "0.04em",
+      "$type": "dimension"
+    },
+    "tracking-wider": {
+      "$value": "0.08em",
+      "$type": "dimension"
+    },
+    "shadow-sm": {
+      "$value": "0 1px 3px rgba(0,0,0,0.3)",
+      "$type": "shadow"
+    },
+    "shadow-md": {
+      "$value": "0 4px 12px rgba(0,0,0,0.4)",
+      "$type": "shadow"
+    },
+    "shadow-lg": {
+      "$value": "0 8px 32px rgba(0,0,0,0.5)",
+      "$type": "shadow"
+    },
+    "shadow-float": {
+      "$value": "0 4px 24px rgba(0,0,0,0.55), 0 1px 4px rgba(0,0,0,0.3)",
+      "$type": "shadow"
+    },
+    "shadow-inset": {
+      "$value": "inset 0 1px 3px rgba(0,0,0,0.35)",
+      "$type": "shadow"
+    },
+    "ease-linear": {
+      "$value": "linear",
+      "$type": "cubicBezier"
+    },
+    "cyan-glow": {
+      "$value": "0 0 12px rgba(0,212,232,0.35), 0 0 4px rgba(0,212,232,0.5)",
+      "$type": "shadow"
+    },
+    "vault-glow": {
+      "$value": "0 0 8px rgba(57,232,125,0.3)",
+      "$type": "shadow"
+    },
+    "agent-glow": {
+      "$value": "0 0 8px rgba(74,158,255,0.3)",
+      "$type": "shadow"
+    },
+    "material-backdrop": {
+      "$value": "linear-gradient(rgba(0,212,232,0.04) 1px, transparent 1px), linear-gradient(90deg, rgba(0,212,232,0.04) 1px, transparent 1px)",
+      "$type": "string"
+    },
+    "material-backdrop-size": {
+      "$value": "32px 32px",
+      "$type": "dimension"
+    },
+    "material-glass": {
+      "$value": "rgba(12,18,32,0.85)",
+      "$type": "color"
+    },
+    "material-on-glass": {
+      "$value": "#dce8f0",
+      "$type": "color"
+    },
+    "material-on-glass-2": {
+      "$value": "#7a9ab8",
+      "$type": "color"
+    },
+    "material-rim-light": {
+      "$value": "none",
+      "$type": "shadow"
+    },
+    "material-chroma-split": {
+      "$value": "none",
+      "$type": "shadow"
+    },
+    "surface-page": {
+      "$value": "var(--bg-base)",
+      "$type": "string",
+      "$description": "app frame behind the panels"
+    },
+    "surface-panel": {
+      "$value": "var(--bg-surface)",
+      "$type": "string",
+      "$description": "side panels and rails"
+    },
+    "surface-main": {
+      "$value": "transparent",
+      "$type": "string",
+      "$description": "main reading column"
+    },
+    "surface-panel-border": {
+      "$value": "var(--border)",
+      "$type": "string"
+    },
+    "surface-panel-shadow": {
+      "$value": "none",
+      "$type": "string"
+    },
+    "surface-panel-radius": {
+      "$value": "0px",
+      "$type": "string"
+    },
+    "surface-frame-gap": {
+      "$value": "0px",
+      "$type": "string",
+      "$description": "gap between panels; the page shows through"
+    },
+    "surface-title-shadow": {
+      "$value": "none",
+      "$type": "string"
+    },
+    "surface-panel-filter": {
+      "$value": "none",
+      "$type": "string",
+      "$description": "backdrop filter on panels; frost when the sheet is translucent"
+    },
+    "surface-reading": {
+      "$value": "var(--bg-base)",
+      "$type": "string",
+      "$description": "note body and source editor reading surface"
+    },
+    "material-glitch": {
+      "$value": "none",
+      "$type": "string",
+      "$description": "Shell night-city tear layer; Dark has none"
+    },
+    "material-dip": {
+      "$value": "transparent",
+      "$type": "string",
+      "$description": "Shell night-city power-dip layer"
+    },
+    "city-dip-animation": {
+      "$value": "none",
+      "$type": "string",
+      "$description": "animation name for .fx-city; none keeps Dark static"
+    },
+    "city-fade-2-animation": {
+      "$value": "none",
+      "$type": "string",
+      "$description": "animation name for .fx-city layers; none keeps Dark static"
+    },
+    "city-fade-3-animation": {
+      "$value": "none",
+      "$type": "string",
+      "$description": "animation name for .fx-city layers; none keeps Dark static"
+    },
+    "city-glitch-animation": {
+      "$value": "none",
+      "$type": "string",
+      "$description": "animation name for .fx-city layers; none keeps Dark static"
+    },
+    "material-backdrop-2": {
+      "$value": "none",
+      "$type": "string",
+      "$description": "Shell night-city palette layer 2 (Aurora)"
+    },
+    "material-backdrop-3": {
+      "$value": "none",
+      "$type": "string",
+      "$description": "Shell night-city palette layer 3 (Ice & Ember)"
+    }
+  },
+  "shell": {
+    "cyan-glow": {
+      "$value": "0 0 12px rgba(0,229,255,0.45)",
+      "$type": "shadow"
+    },
+    "vault-glow": {
+      "$value": "0 0 8px rgba(22,201,94,0.45)",
+      "$type": "shadow"
+    },
+    "agent-glow": {
+      "$value": "0 0 8px rgba(47,107,255,0.4)",
+      "$type": "shadow"
+    },
+    "material-backdrop": {
+      "$value": "repeating-linear-gradient(90deg, transparent 0 37px, color-mix(in srgb, var(--city-1-b) 45%, transparent) 37px 38px, transparent 38px 91px), repeating-linear-gradient(90deg, transparent 0 53px, rgba(255,255,255,0.28) 53px 54px, transparent 54px 131px), repeating-linear-gradient(90deg, transparent 0 71px, color-mix(in srgb, var(--city-1-a) 50%, transparent) 71px 73px, transparent 73px 167px), repeating-linear-gradient(0deg, rgba(0,0,0,0.22) 0 1px, transparent 1px 3px), radial-gradient(9% 12% at 34% 22%, color-mix(in srgb, var(--city-1-b) 85%, transparent), transparent 70%), radial-gradient(7% 10% at 62% 64%, color-mix(in srgb, var(--city-1-a) 85%, transparent), transparent 70%), radial-gradient(11% 9% at 78% 30%, color-mix(in srgb, var(--city-1-c) 80%, transparent), transparent 70%), radial-gradient(8% 12% at 22% 70%, color-mix(in srgb, var(--city-1-d) 80%, transparent), transparent 70%), radial-gradient(26% 34% at 0% 18%, var(--city-1-a), transparent 72%), radial-gradient(22% 30% at 100% 6%, var(--city-1-b), transparent 72%), radial-gradient(30% 32% at 84% 100%, var(--city-1-c), transparent 72%), radial-gradient(28% 32% at 10% 100%, var(--city-1-d), transparent 72%), linear-gradient(125deg, #150a2a 0%, #06040c 42%, #020104 100%)",
+      "$type": "string"
+    },
+    "material-backdrop-size": {
+      "$value": "auto",
+      "$type": "dimension"
+    },
+    "material-glass": {
+      "$value": "rgba(10,8,24,0.74)",
+      "$type": "color"
+    },
+    "material-on-glass": {
+      "$value": "#ffffff",
+      "$type": "color"
+    },
+    "material-on-glass-2": {
+      "$value": "rgba(255,255,255,0.8)",
+      "$type": "color"
+    },
+    "material-sheet": {
+      "$value": "linear-gradient(160deg, rgba(255,255,255,0.9) 0%, rgba(241,242,245,0.85) 45%, rgba(228,230,235,0.85) 100%)",
+      "$type": "string"
+    },
+    "material-rim-light": {
+      "$value": "-14px 0 40px -14px rgba(0,229,255,0.9), 14px 0 40px -14px rgba(255,31,75,0.95)",
+      "$type": "shadow"
+    },
+    "material-chroma-split": {
+      "$value": "-1.5px 0 0 rgba(0,229,255,0.55), 1.5px 0 0 rgba(255,31,75,0.55)",
+      "$type": "shadow"
+    },
+    "surface-page": {
+      "$value": "var(--material-backdrop)",
+      "$type": "string"
+    },
+    "surface-panel": {
+      "$value": "var(--material-sheet)",
+      "$type": "string"
+    },
+    "surface-main": {
+      "$value": "var(--material-sheet)",
+      "$type": "string"
+    },
+    "surface-panel-border": {
+      "$value": "transparent",
+      "$type": "string"
+    },
+    "surface-panel-shadow": {
+      "$value": "var(--material-rim-light)",
+      "$type": "string"
+    },
+    "surface-panel-radius": {
+      "$value": "2px",
+      "$type": "string"
+    },
+    "surface-frame-gap": {
+      "$value": "10px",
+      "$type": "string"
+    },
+    "surface-title-shadow": {
+      "$value": "var(--material-chroma-split)",
+      "$type": "string"
+    },
+    "surface-panel-filter": {
+      "$value": "blur(6px) saturate(1.5)",
+      "$type": "string"
+    },
+    "surface-reading": {
+      "$value": "repeating-linear-gradient(0deg, rgba(15,16,20,0.035) 0 1px, transparent 1px 4px), linear-gradient(90deg, transparent 0 11%, rgba(0,229,255,0.16) 11% calc(11% + 1px), transparent calc(11% + 1px) 73%, rgba(255,31,75,0.14) 73% calc(73% + 2px), transparent calc(73% + 2px)), linear-gradient(rgba(228,230,235,0.86), rgba(228,230,235,0.86))",
+      "$type": "string"
+    },
+    "city-1-a": {
+      "$value": "#ff1f4b",
+      "$type": "color"
+    },
+    "city-1-b": {
+      "$value": "#00e5ff",
+      "$type": "color"
+    },
+    "city-1-c": {
+      "$value": "#ff2aa0",
+      "$type": "color"
+    },
+    "city-1-d": {
+      "$value": "#2850ff",
+      "$type": "color"
+    },
+    "city-2-a": {
+      "$value": "#ff5a4f",
+      "$type": "color"
+    },
+    "city-2-b": {
+      "$value": "#00f0c8",
+      "$type": "color"
+    },
+    "city-2-c": {
+      "$value": "#8a3dff",
+      "$type": "color"
+    },
+    "city-2-d": {
+      "$value": "#ffb020",
+      "$type": "color"
+    },
+    "city-3-a": {
+      "$value": "#ff3d1a",
+      "$type": "color"
+    },
+    "city-3-b": {
+      "$value": "#6cf2ff",
+      "$type": "color"
+    },
+    "city-3-c": {
+      "$value": "#3b2bff",
+      "$type": "color"
+    },
+    "city-3-d": {
+      "$value": "#ffd23a",
+      "$type": "color"
+    },
+    "city-glitch-animation": {
+      "$value": "fx-city-glitch",
+      "$type": "string"
+    },
+    "city-dip-animation": {
+      "$value": "fx-city-dip",
+      "$type": "string"
+    },
+    "material-glitch": {
+      "$value": "linear-gradient(0deg, transparent 0 22.4%, color-mix(in srgb, var(--city-1-b) 14%, transparent) 22.4% 24.2%, transparent 24.2% 76.3%, color-mix(in srgb, var(--city-1-a) 14%, transparent) 76.3% 78.6%, transparent 78.6%), linear-gradient(0deg, transparent 0 23%, color-mix(in srgb, var(--city-1-b) 80%, transparent) 23% calc(23% + 3px), transparent calc(23% + 3px) 58%, rgba(255,255,255,0.5) 58% calc(58% + 1px), transparent calc(58% + 1px) 77%, color-mix(in srgb, var(--city-1-a) 85%, transparent) 77% calc(77% + 4px), transparent calc(77% + 4px))",
+      "$type": "string"
+    },
+    "material-dip": {
+      "$value": "rgba(2,1,6,0.5)",
+      "$type": "string"
+    },
+    "material-backdrop-2": {
+      "$value": "repeating-linear-gradient(90deg, transparent 0 37px, color-mix(in srgb, var(--city-2-b) 45%, transparent) 37px 38px, transparent 38px 91px), repeating-linear-gradient(90deg, transparent 0 53px, rgba(255,255,255,0.28) 53px 54px, transparent 54px 131px), repeating-linear-gradient(90deg, transparent 0 71px, color-mix(in srgb, var(--city-2-a) 50%, transparent) 71px 73px, transparent 73px 167px), repeating-linear-gradient(0deg, rgba(0,0,0,0.22) 0 1px, transparent 1px 3px), radial-gradient(9% 12% at 34% 22%, color-mix(in srgb, var(--city-2-b) 85%, transparent), transparent 70%), radial-gradient(7% 10% at 62% 64%, color-mix(in srgb, var(--city-2-a) 85%, transparent), transparent 70%), radial-gradient(11% 9% at 78% 30%, color-mix(in srgb, var(--city-2-c) 80%, transparent), transparent 70%), radial-gradient(8% 12% at 22% 70%, color-mix(in srgb, var(--city-2-d) 80%, transparent), transparent 70%), radial-gradient(26% 34% at 0% 18%, var(--city-2-a), transparent 72%), radial-gradient(22% 30% at 100% 6%, var(--city-2-b), transparent 72%), radial-gradient(30% 32% at 84% 100%, var(--city-2-c), transparent 72%), radial-gradient(28% 32% at 10% 100%, var(--city-2-d), transparent 72%), linear-gradient(125deg, #150a2a 0%, #06040c 42%, #020104 100%)",
+      "$type": "string"
+    },
+    "material-backdrop-3": {
+      "$value": "repeating-linear-gradient(90deg, transparent 0 37px, color-mix(in srgb, var(--city-3-b) 45%, transparent) 37px 38px, transparent 38px 91px), repeating-linear-gradient(90deg, transparent 0 53px, rgba(255,255,255,0.28) 53px 54px, transparent 54px 131px), repeating-linear-gradient(90deg, transparent 0 71px, color-mix(in srgb, var(--city-3-a) 50%, transparent) 71px 73px, transparent 73px 167px), repeating-linear-gradient(0deg, rgba(0,0,0,0.22) 0 1px, transparent 1px 3px), radial-gradient(9% 12% at 34% 22%, color-mix(in srgb, var(--city-3-b) 85%, transparent), transparent 70%), radial-gradient(7% 10% at 62% 64%, color-mix(in srgb, var(--city-3-a) 85%, transparent), transparent 70%), radial-gradient(11% 9% at 78% 30%, color-mix(in srgb, var(--city-3-c) 80%, transparent), transparent 70%), radial-gradient(8% 12% at 22% 70%, color-mix(in srgb, var(--city-3-d) 80%, transparent), transparent 70%), radial-gradient(26% 34% at 0% 18%, var(--city-3-a), transparent 72%), radial-gradient(22% 30% at 100% 6%, var(--city-3-b), transparent 72%), radial-gradient(30% 32% at 84% 100%, var(--city-3-c), transparent 72%), radial-gradient(28% 32% at 10% 100%, var(--city-3-d), transparent 72%), linear-gradient(125deg, #150a2a 0%, #06040c 42%, #020104 100%)",
+      "$type": "string"
+    },
+    "city-fade-2-animation": {
+      "$value": "fx-city-fade-2",
+      "$type": "string"
+    },
+    "city-fade-3-animation": {
+      "$value": "fx-city-fade-3",
+      "$type": "string"
+    }
+  }
+}

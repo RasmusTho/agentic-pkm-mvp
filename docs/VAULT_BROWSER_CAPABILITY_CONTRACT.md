@@ -131,7 +131,7 @@ Supported filter dimensions (capability map; subset shipped per MLP):
 - relation type
 - receipt state
 
-Ranking, when used, must be **explicit and observable**: the browser must be able to show which signals contributed to a result's position. Implicit semantic ranking without surfaced signals is out of scope. Deterministic filters (text, path, title) are preferred and required as the default.
+Ranking, when used, must be **explicit and observable**: the browser must be able to show which signals contributed to a result's position. Implicit semantic ranking without surfaced signals is out of scope. Deterministic filters (text, path, title, and parsed body text) are preferred and required as the default.
 
 Artifact-scoped Find may rank related artifacts only when the response surfaces the contributing
 signals and their weights/provenance. Current deterministic signals include vault wikilinks,
@@ -264,6 +264,17 @@ event scan, and not an ObjectStore-derived authority surface. It must remain bat
 notes returned by a browser load. If no outbox/event receipt source is available, the per-note
 `receipts` key is omitted so the inspector renders `data-receipt-state="unavailable"` honestly.
 
+The receipt-source traversal reads complete PostgreSQL history through a read-only server cursor
+in bounded batches, followed by incremental JSONL records under the existing shared read lock
+(#5940). Selected-note UUID/path matching and receipt-ID de-duplication happen during traversal.
+All matching receipt history and chronological order are preserved; this is not a row cap or a
+tail window. Source memory scales with the batch/current record and retained matching projection,
+rather than the complete outbox. A configured database that fails before or during traversal makes
+the receipt projection unavailable even when JSONL is readable. Malformed JSONL remains a refusal,
+and a complete final record without a newline is read without repair. Neither receipt source nor
+vault content is mutated by these reads. This bound does not establish a response-time bound or
+identify a single cause of a live host memory failure.
+
 Current UI detail implementation note (#1284): receipt rows may expand/collapse locally in the
 inspector to reveal read-only receipt details. The expanded detail displays available VaultReceipt
 fields and must not contain action buttons, forms, authoring controls, or server mutation hooks.
@@ -380,15 +391,18 @@ Vault Browser MLP v0 provides:
     API-key gated like the other vault-mutation-adjacent routes.
 - a `read_only: true` invariant on the browser endpoint
 - active vault/channel identity in the response payload (`vault_identity`, `identity_available`)
-- deterministic case-insensitive path/title filtering via a single `q` parameter
+- deterministic case-insensitive literal path/title/parsed-body filtering via a single `q` parameter; body matching excludes the parsed frontmatter block so arbitrary metadata is not a hidden search surface
 - selecting a note loads it into the Companion workspace (read path only)
 - exclusion of files outside the vault root
 - explicit empty / error / identity-unavailable UI states with stable test IDs
+- Identity availability is independent of listing degradation: an unresolved-identity
+  notice accompanies a partial-list or connection-error notice without hiding it.
+  Healthy partial-list rows remain browsable; the identity notice appears exactly once.
 - no mutation path from the browser surface; non-GET methods are rejected
 
 Vault Browser MLP v0 explicitly does **not** provide:
 
-- metadata-aware filters beyond text/path/title
+- metadata-aware filters beyond text/path/title/parsed-body text
 - artifact inspector
 - relation, activity, health, or receipt projections
 - semantic / vector ranking
@@ -459,11 +473,14 @@ The browser surface must make degradation legible. Silent degradation is a contr
 For future implementation issues, this contract requires:
 
 - The server/runtime owns vault enumeration and metadata normalization. Clients render server-declared state and server-declared action modes.
-- Deterministic filters (text/path/title) are the default. Any added ranking must surface its signals.
+- Deterministic filters (text/path/title/parsed body text) are the default. Any added ranking must surface its signals.
 - Topology-derived ordering, overlays, or filters require surfaced source, authority role, provenance, degradation state, and ranking/filter signals. Until those fields exist, topology-derived zones are explanatory metadata only.
 - The browser endpoint must remain read-only in the HTTP sense at the MLP v0 boundary (no mutating verbs accepted on the browser route).
 - UI states (`empty`, `error`, `identity-unavailable`, future `degraded`/`blocked`) must have stable test IDs / data attributes so contract tests can assert them.
 - Read-only contract tests must assert that calling the browser endpoint does not mutate any vault file.
+- Receipt tests must exercise the production endpoint with complete large-source traversal,
+  selected-page aggregation, concurrent readers, unavailable/malformed sources, and unchanged
+  source bytes, modification times and modes. Returned matching history remains uncapped.
 - Docs must be updated in the same change as shipped behavior changes (per `AGENTS.md` required rules).
 - New event types are not expected for browser work. If a future slice introduces one, `docs/EVENTS.md` must be updated in the same change (per `docs/CONCEPTS/EVENT_COMPATIBILITY_CONTRACT.md`).
 

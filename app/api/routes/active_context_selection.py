@@ -53,7 +53,11 @@ from app.instance.context_selection import (
     ReselectionRequiredError,
     SelectionPrincipalMismatchError,
 )
-from app.instance.local_operator_principal import PrincipalPreflightError
+from app.instance.local_operator_principal import (
+    ADDABLE_SUBJECTS,
+    PrincipalPreflightError,
+    PrincipalSubjectUnboundError,
+)
 from app.instance.vault_dimensions import (
     REASON_DIMENSION_UNKNOWN,
     REASON_MEMBER_UNAUTHORIZED,
@@ -159,9 +163,14 @@ def _registry_path() -> Path:
     return Path(value).expanduser().resolve(strict=False)
 
 
-def get_selection_service(
-    store: ContextSelectionStore = Depends(get_selection_store),
-) -> ActiveContextSelectionService:
+def build_selection_service(store: ContextSelectionStore) -> ActiveContextSelectionService:
+    """Build the server-owned selection service from the current process binding.
+
+    Keeping construction separate from FastAPI's dependency wrapper lets other
+    request dependencies explicitly preserve the no-registry product journey:
+    they can test for the registry before this factory performs any instance
+    read.
+    """
     registry_path = _registry_path()
     principal_store = open_local_operator_principal_store(registry_path)
     try:
@@ -175,6 +184,12 @@ def get_selection_service(
         principal_record=record,
         selection_store=store,
     )
+
+
+def get_selection_service(
+    store: ContextSelectionStore = Depends(get_selection_store),
+) -> ActiveContextSelectionService:
+    return build_selection_service(store)
 
 
 def _derive(
@@ -209,6 +224,8 @@ def _context(record: ContextSelectionRecord) -> SelectionContext:
 #: over the wire: distinguishing them would make the endpoint a bearer-existence oracle.
 #: The internal exception types stay distinct so a future audit log can tell them apart.
 _RESELECTION_REQUIRED_DETAIL = "reselection_required: selection is not resolvable for this caller"
+#: An addable subject (remote MCP) that the role record does not bind yet.
+REMOTE_SUBJECT_UNBOUND_DETAIL = "remote_subject_unbound: bind the subject with principal-add-subject"
 
 
 def _selection_failure(exc: Exception) -> HTTPException:
@@ -222,6 +239,12 @@ def _selection_failure(exc: Exception) -> HTTPException:
         return HTTPException(status_code=401, detail=_RESELECTION_REQUIRED_DETAIL)
     if isinstance(exc, SelectionIntentError):
         return HTTPException(status_code=400, detail=str(exc))
+    if isinstance(exc, PrincipalSubjectUnboundError) and exc.subject in ADDABLE_SUBJECTS:
+        # Not an authentication problem: re-authenticating cannot help, so a 401 would make a
+        # remote client loop on OAuth. The operator binds the subject (ADR-0070, #6684).
+        return HTTPException(status_code=403, detail=REMOTE_SUBJECT_UNBOUND_DETAIL)
+    if isinstance(exc, PrincipalPreflightError):
+        return HTTPException(status_code=401, detail="reselection_required")
     if isinstance(exc, DimensionResolutionError):
         # All-or-nothing, and the status distinguishes *why* the whole resolution failed
         # so an operator can repair the dimension. The detail carries the opaque dimension

@@ -126,6 +126,7 @@ jobs:
 
             const TRUSTED_ASSOCIATIONS = new Set(["OWNER", "MEMBER", "COLLABORATOR"]);
             const AUTHORITY_MARKER = "verified issue-set merge authority:";
+            const CONVERGENCE_MARKER = "verified merge closing projection convergence:";
             const PHASE_MARKER = "verified issue-set merge phase:";
             const PHASES = ["prepared", "merged", "reconciled", "restored"];
             const AUTHORITY_FIELDS = [
@@ -134,9 +135,38 @@ jobs:
               "pr_number", "repair_budget", "repository", "run_id",
             ].sort();
             const PHASE_FIELDS = [
-              "authority_sha256", "body_sha256", "closed_issues", "contract", "head_sha",
-              "merge_commit_sha", "phase", "pr_number", "reopened_unauthorized_issues",
+              "authority_sha256", "body_sha256", "closed_issues", "contract",
+              "final_projection_observation_sha256", "head_sha", "merge_commit_sha", "phase",
+              "pr_number", "projection_convergence_sha256", "reopened_unauthorized_issues",
               "repository", "run_id",
+            ].sort();
+            const CONVERGENCE_FIELDS = [
+              "authority_sha256", "base_ref", "body_edit", "contract",
+              "default_branch_sha", "final_projection_observation", "head_sha", "head_ref",
+              "neutralized_body_sha256", "observation_policy", "observations", "pr_contract",
+              "pr_number", "pull_request_node_id", "receipt_sha256", "repository", "run_id", "title",
+            ].sort();
+            const PR_CONTRACT_FIELDS = [
+              "authority_sha256", "base_ref", "body_edit", "check_run_id", "check_suite_id",
+              "completed_at", "conclusion", "created_at", "default_branch", "default_branch_sha",
+              "event", "head_ref", "head_sha", "name", "neutralized_body_sha256", "pr_number",
+              "pull_request_node_id", "repository", "started_at", "status", "title", "workflow_run_id",
+            ].sort();
+            const CONVERGENCE_OBSERVATION_FIELDS = [
+              "base_ref", "closing_issues", "default_branch_sha", "head_ref", "latest_body_edit",
+              "neutralized_body_sha256", "observed_at", "pull_request_node_id", "rate_limit",
+              "snapshot_sha256", "title",
+            ].sort();
+            const RAW_OBSERVATION_FIELDS = [
+              "errors", "observed_at", "pull_request", "rate_limit", "repository",
+            ].sort();
+            const RAW_REPOSITORY_FIELDS = [
+              "default_branch", "default_branch_sha", "name_with_owner",
+            ].sort();
+            const RAW_PULL_FIELDS = [
+              "base_ref", "body", "body_edits_page_info", "closing_issues",
+              "closing_issues_page_info", "draft", "head_ref", "head_sha", "last_edited_at",
+              "latest_body_edit", "node_id", "number", "state", "title",
             ].sort();
 
             const arraysEqual = (left, right) =>
@@ -190,27 +220,41 @@ jobs:
             };
             const commentReceipts = (comments, marker) => {
               const escaped = marker.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-              const pattern = new RegExp(`${escaped}\\s*\`\`\`json\\s*([\\s\\S]*?)\\s*\`\`\``, "gm");
+              const pattern = new RegExp(
+                `${escaped}[\\t ]*\\r?\\n(?<fence>\`{3,})json[\\t ]*\\r?\\n` +
+                `(?<payload>[\\s\\S]*?)\\r?\\n\\k<fence>(?!\`)`,
+                "gm"
+              );
               const receipts = [];
               for (const comment of comments) {
                 if (!TRUSTED_ASSOCIATIONS.has(comment.author_association) || typeof comment.body !== "string") continue;
                 const matches = [...comment.body.matchAll(pattern)];
                 if (matches.length !== 1) continue;
                 let receipt;
-                try { receipt = JSON.parse(matches[0][1]); } catch { continue; }
+                try { receipt = JSON.parse(matches[0].groups.payload); } catch { continue; }
                 if (receipt !== null && typeof receipt === "object" && !Array.isArray(receipt)) {
                   receipts.push(receipt);
                 }
               }
               return receipts;
             };
+            const structuralMarkerOccurrences = (body, marker) => {
+              const escaped = marker.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+              const outsideFences = body.replace(/```[^\r\n]*\r?\n[\s\S]*?```/g, "");
+              return [...outsideFences.matchAll(
+                new RegExp(`^${escaped}[\\t ]*(?:\\r?\\n|$)`, "gm")
+              )].length;
+            };
+            const hasClosingIssueAttempt = candidate =>
+              typeof candidate === "string" &&
+              /(?:^|[^0-9A-Za-z_])(?:fix(?:es|ed)?|close(?:s|d)?|resolve(?:s|d)?)(?:[ \t\n\v\f\r\x85\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]+|[ \t\n\v\f\r\x85\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]*:[ \t\n\v\f\r\x85\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]*)(?:#|[0-9A-Za-z_.-]+\/[0-9A-Za-z_.-]+#|https?:\/\/github\.com\/[0-9A-Za-z_.-]+\/[0-9A-Za-z_.-]+\/issues\/)/i.test(candidate);
             const hasTrustedAuthorityAttempt = comments => comments.some(comment =>
               TRUSTED_ASSOCIATIONS.has(comment.author_association) &&
               typeof comment.body === "string" && comment.body.includes(AUTHORITY_MARKER)
             );
             const hasCompleteMergedIdentity = livePr =>
               livePr.state === "closed" && livePr.merged === true &&
-              typeof livePr.merged_at === "string" && livePr.merged_at.length > 0 &&
+              canonicalUtcInstant(livePr.merged_at) !== null &&
               typeof livePr.merge_commit_sha === "string" && /^[0-9a-f]{40}$/.test(livePr.merge_commit_sha);
 
             const validAuthorityReceipt = (
@@ -226,6 +270,7 @@ jobs:
                 receipt.contract !== "verified_issue_set_merge_authority.v1" ||
                 receipt.repository !== expectedRepository || receipt.pr_number !== livePr.number ||
                 receipt.head_sha !== livePr.head?.sha ||
+                typeof receipt.head_sha !== "string" || !/^[0-9a-f]{40}$/.test(receipt.head_sha) ||
                 typeof receipt.run_id !== "string" || receipt.run_id.length === 0 ||
                 receipt.repair_budget === null || typeof receipt.repair_budget !== "object" ||
                 Array.isArray(receipt.repair_budget) ||
@@ -253,54 +298,292 @@ jobs:
                   ));
             };
 
-            const resolveContinuousMergePhase = (comments, authorityReceipt, livePr) => {
-              if (!hasCompleteMergedIdentity(livePr)) return null;
-              const authorityDigest = canonicalSha256(authorityReceipt);
-              const validByPhase = new Map(PHASES.map(phase => [phase, []]));
-              for (const receipt of commentReceipts(comments, PHASE_MARKER)) {
-                const phase = receipt.phase;
-                const phaseIndex = PHASES.indexOf(phase);
-                const mergedPhase = phaseIndex >= PHASES.indexOf("merged");
-                const reconciledPhase = phaseIndex >= PHASES.indexOf("reconciled");
-                const closed = receipt.closed_issues;
-                const reopened = receipt.reopened_unauthorized_issues;
-                const expectedDigest = phase === "restored"
-                  ? authorityReceipt.body_sha256
-                  : authorityReceipt.neutralized_body_sha256;
-                if (
-                  !hasExactFields(receipt, PHASE_FIELDS) || phaseIndex < 0 ||
-                  receipt.contract !== "verified_issue_set_merge_phase.v1" ||
-                  receipt.authority_sha256 !== authorityDigest ||
+            const validRateLimit = rateLimit =>
+              hasExactFields(rateLimit, ["cost", "kill_switch_active", "remaining", "reset_at"].sort()) &&
+              Number.isInteger(rateLimit.cost) && rateLimit.cost >= 0 &&
+              rateLimit.kill_switch_active === false &&
+              Number.isInteger(rateLimit.remaining) && rateLimit.remaining >= 0 &&
+              canonicalUtcInstant(rateLimit.reset_at) !== null;
+
+            const validDurableFinalObservation = (observation, receipt, authorityReceipt, {allowLegacy = false} = {}) => {
+              if (!hasExactFields(observation, RAW_OBSERVATION_FIELDS) ||
+                  !Array.isArray(observation.errors) || !arraysEqual(observation.errors, []) ||
+                  !validRateLimit(observation.rate_limit) ||
+                  !hasExactFields(observation.repository, RAW_REPOSITORY_FIELDS) ||
+                  !hasExactFields(observation.pull_request, RAW_PULL_FIELDS)) return false;
+              const repository = observation.repository;
+              const pull = observation.pull_request;
+              const observedAt = canonicalUtcInstant(observation.observed_at);
+              const quorumAt = canonicalUtcInstant(receipt.observations?.[1]?.observed_at);
+              return observedAt !== null && quorumAt !== null && observedAt > quorumAt &&
+                repository.name_with_owner === authorityReceipt.repository &&
+                repository.default_branch === "main" &&
+                repository.default_branch_sha === receipt.default_branch_sha &&
+                pull.node_id === receipt.pull_request_node_id && pull.number === authorityReceipt.pr_number &&
+                pull.head_sha === authorityReceipt.head_sha && pull.head_ref === receipt.head_ref &&
+                pull.base_ref === receipt.base_ref && pull.state === "OPEN" && pull.draft === false &&
+                pull.title === receipt.title && pull.latest_body_edit !== null &&
+                canonicalJson(pull.latest_body_edit) === canonicalJson(receipt.body_edit) &&
+                pull.last_edited_at === receipt.body_edit.edited_at &&
+                TRUSTED_ASSOCIATIONS.has(pull.latest_body_edit.editor_association) &&
+                hasExactFields(pull.body_edits_page_info, ["has_next_page"]) &&
+                typeof pull.body_edits_page_info.has_next_page === "boolean" &&
+                Array.isArray(pull.closing_issues) && arraysEqual(pull.closing_issues, []) &&
+                hasExactFields(pull.closing_issues_page_info, ["has_next_page"]) &&
+                pull.closing_issues_page_info.has_next_page === false &&
+                typeof pull.body === "string" &&
+                matchesStoredBodyDigest(pull.body, authorityReceipt.neutralized_body_sha256, {allowLegacy});
+            };
+
+            const validProjectionPrContract = (contract, receipt, authorityReceipt) => {
+              const bodyEdit = contract?.body_edit;
+              return hasExactFields(contract, PR_CONTRACT_FIELDS) &&
+                contract.name === "pr-contract" && contract.status === "completed" &&
+                contract.conclusion === "success" && contract.event === "pull_request" &&
+                contract.authority_sha256 === receipt.authority_sha256 &&
+                contract.neutralized_body_sha256 === receipt.neutralized_body_sha256 &&
+                contract.repository === receipt.repository && contract.pr_number === receipt.pr_number &&
+                contract.pull_request_node_id === receipt.pull_request_node_id &&
+                contract.head_sha === receipt.head_sha && contract.head_ref === receipt.head_ref &&
+                contract.base_ref === receipt.base_ref && contract.title === receipt.title &&
+                contract.default_branch === "main" && contract.default_branch_sha === receipt.default_branch_sha &&
+                Number.isInteger(contract.workflow_run_id) && contract.workflow_run_id > 0 &&
+                Number.isInteger(contract.check_run_id) && contract.check_run_id > 0 &&
+                Number.isInteger(contract.check_suite_id) && contract.check_suite_id > 0 &&
+                typeof contract.pull_request_node_id === "string" && contract.pull_request_node_id.length > 0 &&
+                typeof contract.head_ref === "string" && contract.head_ref.length > 0 &&
+                typeof contract.default_branch_sha === "string" && /^[0-9a-f]{40}$/.test(contract.default_branch_sha) &&
+                typeof contract.title === "string" && contract.title.length > 0 &&
+                !hasClosingIssueAttempt(contract.title) &&
+                hasExactFields(bodyEdit, ["edited_at", "editor_association", "editor_login", "node_id"].sort()) &&
+                TRUSTED_ASSOCIATIONS.has(bodyEdit.editor_association) &&
+                typeof bodyEdit.node_id === "string" && bodyEdit.node_id.length > 0 &&
+                typeof bodyEdit.editor_login === "string" && bodyEdit.editor_login.length > 0 &&
+                canonicalJson(bodyEdit) === canonicalJson(receipt.body_edit);
+            };
+
+            const validConvergenceReceipt = (receipt, authorityReceipt, {allowLegacy = false} = {}) => {
+              if (!hasExactFields(receipt, CONVERGENCE_FIELDS)) return false;
+              const digestInput = {...receipt};
+              delete digestInput.receipt_sha256;
+              const policy = receipt.observation_policy;
+              const contract = receipt.pr_contract;
+              const observations = receipt.observations;
+              if (receipt.contract !== "verified-merge-closing-projection-convergence.v1" ||
+                  typeof receipt.receipt_sha256 !== "string" ||
+                  !/^[0-9a-f]{64}$/.test(receipt.receipt_sha256) ||
+                  canonicalSha256(digestInput) !== receipt.receipt_sha256 ||
+                  receipt.authority_sha256 !== canonicalSha256(authorityReceipt) ||
                   receipt.repository !== authorityReceipt.repository ||
                   receipt.pr_number !== authorityReceipt.pr_number ||
-                  receipt.head_sha !== authorityReceipt.head_sha ||
-                  receipt.run_id !== authorityReceipt.run_id ||
-                  receipt.body_sha256 !== expectedDigest ||
-                  !isSortedIssueArray(closed) || !isSortedIssueArray(reopened) ||
+                  receipt.head_sha !== authorityReceipt.head_sha || receipt.run_id !== authorityReceipt.run_id ||
+                  receipt.neutralized_body_sha256 !== authorityReceipt.neutralized_body_sha256 ||
+                  receipt.base_ref !== "main" || typeof receipt.head_ref !== "string" || !receipt.head_ref ||
+                  !hasExactFields(policy, ["minimum_backoff_seconds", "required_empty_observations"].sort()) ||
+                  !Number.isInteger(policy.minimum_backoff_seconds) || policy.minimum_backoff_seconds < 1 ||
+                  policy.required_empty_observations !== 2 || !Array.isArray(observations) ||
+                  observations.length !== 2 || !validProjectionPrContract(contract, receipt, authorityReceipt)) return false;
+              const editAt = canonicalUtcInstant(receipt.body_edit?.edited_at);
+              const createdAt = canonicalUtcInstant(contract.created_at);
+              const startedAt = canonicalUtcInstant(contract.started_at);
+              const completedAt = canonicalUtcInstant(contract.completed_at);
+              const observedTimes = observations.map(row => canonicalUtcInstant(row?.observed_at));
+              if (editAt === null || createdAt === null || startedAt === null || completedAt === null ||
+                  observedTimes.some(value => value === null) || editAt > createdAt ||
+                  createdAt > startedAt || startedAt > completedAt || completedAt > observedTimes[0] ||
+                  observedTimes[1] - observedTimes[0] < policy.minimum_backoff_seconds * 1000) return false;
+              for (const row of observations) {
+                if (!hasExactFields(row, CONVERGENCE_OBSERVATION_FIELDS) ||
+                    !Array.isArray(row.closing_issues) || !arraysEqual(row.closing_issues, []) ||
+                    !validRateLimit(row.rate_limit) ||
+                    row.base_ref !== receipt.base_ref || row.default_branch_sha !== receipt.default_branch_sha ||
+                    row.head_ref !== receipt.head_ref || row.pull_request_node_id !== receipt.pull_request_node_id ||
+                    row.neutralized_body_sha256 !== receipt.neutralized_body_sha256 || row.title !== receipt.title ||
+                    canonicalJson(row.latest_body_edit) !== canonicalJson(receipt.body_edit) ||
+                    typeof row.snapshot_sha256 !== "string" || !/^[0-9a-f]{64}$/.test(row.snapshot_sha256)) {
+                  return false;
+                }
+              }
+              return validDurableFinalObservation(
+                receipt.final_projection_observation, receipt, authorityReceipt, {allowLegacy}
+              );
+            };
+
+            // Standalone github-script has no Python carrier. Mirror the shared
+            // verified_merge.py owner and prove parity for every retained phase.
+            const POST_EFFECT_FIELDS = ["repository", "operation_key", "task_id", "run_id", "pr_number", "head_sha", "merge_commit_sha", "fencing_token", "intent_lsn", "claim_lsn", "pending_receipt_sequence", "reconciled_receipt_sequence", "deployment", "phase"].sort();
+            const DEPLOYMENT_FIELDS = ["source_sha", "image_digest", "postgres_image_digest", "schema_version", "authority_epoch", "candidate_receipt_sha", "capability"].sort();
+            const positiveInteger = value => Number.isSafeInteger(value) && value > 0;
+            const validPostEffectAuthority = (value, authority, mergeSha) => {
+              if (!hasExactFields(value, POST_EFFECT_FIELDS) || !hasExactFields(value.deployment, DEPLOYMENT_FIELDS)) return false;
+              const deployed = value.deployment;
+              return value.phase === "reconciled" && value.repository === authority.repository.toLowerCase() &&
+                value.task_id === authority.run_id && value.run_id === authority.run_id &&
+                value.pr_number === authority.pr_number && value.head_sha === authority.head_sha &&
+                value.merge_commit_sha === mergeSha && typeof mergeSha === "string" && /^[0-9a-f]{40}$/.test(mergeSha) &&
+                typeof value.operation_key === "string" && /^[0-9a-f]{64}$/.test(value.operation_key) &&
+                ["fencing_token", "pending_receipt_sequence", "reconciled_receipt_sequence"].every(key => positiveInteger(value[key])) &&
+                value.reconciled_receipt_sequence > value.pending_receipt_sequence &&
+                ["intent_lsn", "claim_lsn"].every(key => typeof value[key] === "string" && /^[0-9A-F]+\/[0-9A-F]+$/.test(value[key])) &&
+                deployed.capability === "post_effect_merge_readback.v1" &&
+                typeof deployed.source_sha === "string" && /^[0-9a-f]{40}$/.test(deployed.source_sha) &&
+                typeof deployed.candidate_receipt_sha === "string" && /^[0-9a-f]{64}$/.test(deployed.candidate_receipt_sha) &&
+                ["image_digest", "postgres_image_digest"].every(key => typeof deployed[key] === "string" && /^sha256:[0-9a-f]{64}$/.test(deployed[key])) &&
+                ["schema_version", "authority_epoch"].every(key => positiveInteger(deployed[key]));
+            };
+
+            const validProjectionPhase = (phase, authorityReceipt, convergence) => {
+              const name = phase.phase;
+              const v2 = phase.contract === "verified_issue_set_merge_phase.v2";
+              if (!PHASES.includes(name) || !hasExactFields(phase, v2 ? [...PHASE_FIELDS, "post_effect_authority"].sort() : PHASE_FIELDS)) return false;
+              if (v2 && (["reconciled", "restored"].includes(name)
+                ? !validPostEffectAuthority(phase.post_effect_authority, authorityReceipt, phase.merge_commit_sha)
+                : phase.post_effect_authority !== null)) return false;
+              const reconciled = ["reconciled", "restored"].includes(name);
+              const closed = phase.closed_issues;
+              const reopened = phase.reopened_unauthorized_issues;
+              if (!isSortedIssueArray(closed) || !isSortedIssueArray(reopened) ||
+                  (reconciled && !arraysEqual(closed, authorityReceipt.closing_issues)) ||
+                  (!reconciled && (closed.length > 0 || reopened.length > 0)) ||
                   closed.some(number => reopened.includes(number)) ||
-                  (reconciledPhase && !arraysEqual(closed, authorityReceipt.closing_issues)) ||
-                  (!reconciledPhase && (closed.length > 0 || reopened.length > 0)) ||
-                  (mergedPhase && receipt.merge_commit_sha !== livePr.merge_commit_sha) ||
-                  (!mergedPhase && receipt.merge_commit_sha !== null)
-                ) continue;
-                validByPhase.get(phase).push(receipt);
-              }
-              let highest = null;
-              let reconciledEvidence = null;
-              for (const phase of PHASES) {
-                const receipts = validByPhase.get(phase);
-                if (receipts.length === 0) break;
-                if (new Set(receipts.map(canonicalSha256)).size !== 1) return null;
-                highest = receipts[receipts.length - 1];
-                const evidence = canonicalJson([
-                  highest.closed_issues, highest.reopened_unauthorized_issues,
+                  (name === "prepared" ? phase.merge_commit_sha !== null :
+                    typeof phase.merge_commit_sha !== "string" || !/^[0-9a-f]{40}$/.test(phase.merge_commit_sha))) return false;
+              return canonicalJson(phase) === canonicalJson({
+                ...(v2 ? {post_effect_authority: phase.post_effect_authority} : {}),
+                authority_sha256: canonicalSha256(authorityReceipt),
+                body_sha256: name === "restored" ? authorityReceipt.body_sha256 : authorityReceipt.neutralized_body_sha256,
+                closed_issues: closed, contract: v2 ? "verified_issue_set_merge_phase.v2" : "verified_issue_set_merge_phase.v1",
+                final_projection_observation_sha256: name === "prepared"
+                  ? canonicalSha256(convergence.final_projection_observation) : null,
+                head_sha: authorityReceipt.head_sha, merge_commit_sha: phase.merge_commit_sha,
+                phase: name, pr_number: authorityReceipt.pr_number,
+                projection_convergence_sha256: convergence.receipt_sha256,
+                reopened_unauthorized_issues: reopened, repository: authorityReceipt.repository,
+                run_id: authorityReceipt.run_id,
+              });
+            };
+
+            const resolveDurableConvergences = (comments, authorityReceipt) => {
+              const attempts = comments.filter(comment =>
+                TRUSTED_ASSOCIATIONS.has(comment.author_association) &&
+                typeof comment.body === "string" && comment.body.includes(CONVERGENCE_MARKER)
+              );
+              if (attempts.length === 0) return new Map();
+              const receipts = commentReceipts(attempts, CONVERGENCE_MARKER);
+              const markerAttempts = attempts.reduce(
+                (count, comment) => count + structuralMarkerOccurrences(
+                  comment.body, CONVERGENCE_MARKER
+                ),
+                0
+              );
+              if (markerAttempts === 0) return new Map();
+              if (receipts.length !== markerAttempts) return null;
+              // Mirror verified_merge.py's shared history classification:
+              // authenticate every candidate before selecting current proof.
+              const authorities = commentReceipts(comments, AUTHORITY_MARKER);
+              const currentDigest = canonicalSha256(authorityReceipt);
+              const allowsLegacy = authority => comments.some(comment =>
+                legacyAuthorityEligible(comment) && commentReceipts([comment], AUTHORITY_MARKER)
+                  .some(candidate => canonicalSha256(candidate) === canonicalSha256(authority))
+              );
+              const seenContracts = new Set();
+              const byDigest = new Map();
+              const history = new Map();
+              for (const receipt of receipts) {
+                let receiptAuthority = authorityReceipt;
+                if (receipt.authority_sha256 !== currentDigest) {
+                  const authorityAttempts = comments.reduce((count, comment) => count + (
+                    TRUSTED_ASSOCIATIONS.has(comment.author_association) && typeof comment.body === "string"
+                      ? structuralMarkerOccurrences(comment.body, AUTHORITY_MARKER) : 0
+                  ), 0);
+                  if (authorities.length !== authorityAttempts) return null;
+                  const matching = authorities.filter(candidate =>
+                    ["repository", "pr_number", "head_sha", "run_id"].every(
+                      field => candidate[field] === receipt[field]
+                    )
+                  );
+                  if (matching.length !== 1) return null;
+                  receiptAuthority = matching[0];
+                  const pull = receipt.final_projection_observation?.pull_request;
+                  if (receipt.repository !== authorityReceipt.repository ||
+                      receipt.pr_number !== authorityReceipt.pr_number ||
+                      typeof receipt.head_sha !== "string" || !/^[0-9a-f]{40}$/.test(receipt.head_sha) ||
+                      pull === null || typeof pull !== "object" ||
+                      !validAuthorityReceipt(receiptAuthority, {
+                        number: pull.number, head: {sha: pull.head_sha}, body: pull.body,
+                      }, authorityReceipt.repository, {allowLegacy: allowsLegacy(receiptAuthority)})) return null;
+                }
+                if (!validConvergenceReceipt(receipt, receiptAuthority, {allowLegacy: allowsLegacy(receiptAuthority)})) return null;
+                const contractIdentity = canonicalJson([
+                  canonicalSha256(receiptAuthority), receipt.pr_contract,
                 ]);
-                if (phase === "reconciled") reconciledEvidence = evidence;
-                if (phase === "restored" && evidence !== reconciledEvidence) return null;
+                if (seenContracts.has(contractIdentity)) return null;
+                seenContracts.add(contractIdentity);
+                if (receipt.authority_sha256 === currentDigest) {
+                  byDigest.set(receipt.receipt_sha256, receipt);
+                }
+                history.set(receipt.receipt_sha256, [receiptAuthority, receipt]);
               }
-              return highest !== null && PHASES.indexOf(highest.phase) >= PHASES.indexOf("merged")
-                ? highest
-                : null;
+              const phases = commentReceipts(comments, PHASE_MARKER);
+              const phaseAttempts = comments.reduce((count, comment) => count + (
+                TRUSTED_ASSOCIATIONS.has(comment.author_association) && typeof comment.body === "string"
+                  ? structuralMarkerOccurrences(comment.body, PHASE_MARKER) : 0
+              ), 0);
+              if (phases.length !== phaseAttempts) return null;
+              // Authenticate every phase and every chain before current selection.
+              // An invalid non-selected chain is an error, never a null result to drop.
+              const phasesByChain = new Map();
+              for (const phase of phases) {
+                const historical = history.get(phase.projection_convergence_sha256);
+                if (historical === undefined) return null;
+                const [phaseAuthority, convergence] = historical;
+                if ((phase.authority_sha256 !== currentDigest && phase.phase !== "prepared") ||
+                    !validProjectionPhase(phase, phaseAuthority, convergence)) return null;
+                const digest = convergence.receipt_sha256;
+                if (!phasesByChain.has(digest)) phasesByChain.set(digest, new Map());
+                const chain = phasesByChain.get(digest);
+                if (chain.has(phase.phase) && canonicalJson(chain.get(phase.phase)) !== canonicalJson(phase)) return null;
+                chain.set(phase.phase, phase);
+              }
+              let deliveredChains = 0;
+              for (const chain of phasesByChain.values()) {
+                const last = Math.max(...[...chain.keys()].map(name => PHASES.indexOf(name)));
+                if (PHASES.slice(0, last + 1).some(name => !chain.has(name))) return null;
+                if (new Set([...chain.values()].map(value => value.contract)).size !== 1) return null;
+                if (chain.has("restored") && canonicalJson(chain.get("restored").post_effect_authority ?? null) !==
+                    canonicalJson(chain.get("reconciled").post_effect_authority ?? null)) return null;
+                const merged = chain.get("merged");
+                if (merged !== undefined) {
+                  deliveredChains += 1;
+                  if ([...chain.entries()].some(([name, phase]) =>
+                    name !== "prepared" && phase.merge_commit_sha !== merged.merge_commit_sha
+                  )) return null;
+                }
+                if (chain.has("restored") && ["closed_issues", "reopened_unauthorized_issues"].some(field =>
+                  !arraysEqual(chain.get("restored")[field], chain.get("reconciled")[field])
+                )) return null;
+              }
+              if (deliveredChains > 1) return null;
+              return byDigest;
+            };
+
+            const resolveContinuousMergePhase = (comments, authorityReceipt, livePr) => {
+              if (!hasCompleteMergedIdentity(livePr)) return null;
+              const convergences = resolveDurableConvergences(comments, authorityReceipt);
+              if (convergences === null || convergences.size === 0) return null;
+              const currentDigest = canonicalSha256(authorityReceipt);
+              let highest = null;
+              // The classifier already proved all fields, phase continuity,
+              // conflicts and uniqueness. Only the live merge binding remains.
+              for (const phase of commentReceipts(comments, PHASE_MARKER)) {
+                if (phase.authority_sha256 !== currentDigest || phase.phase === "prepared") continue;
+                if (phase.merge_commit_sha !== livePr.merge_commit_sha) return null;
+                if (highest === null || PHASES.indexOf(phase.phase) > PHASES.indexOf(highest.phase)) highest = phase;
+              }
+              if (highest === null || highest.contract !== "verified_issue_set_merge_phase.v2" ||
+                  !["reconciled", "restored"].includes(highest.phase) ||
+                  !validPostEffectAuthority(highest.post_effect_authority, authorityReceipt, livePr.merge_commit_sha)) return null;
+              return highest;
             };
 
             const resolveAuthorityReceipt = (comments, livePr, expectedRepository) => {
@@ -335,18 +618,14 @@ jobs:
               const keys = new Set(receipts.map(canonicalSha256));
               if (keys.size !== 1) return null;
               const authorityReceipt = receipts[receipts.length - 1];
-              const allowLegacy = comments.some(comment =>
-                legacyAuthorityEligible(comment) &&
-                commentReceipts([comment], AUTHORITY_MARKER)
-                  .some(receipt => canonicalSha256(receipt) === canonicalSha256(authorityReceipt))
-              );
-              if (
-                ![authorityReceipt.body_sha256, authorityReceipt.neutralized_body_sha256]
-                  .some(storedDigest => matchesStoredBodyDigest(
-                    livePr.body || "", storedDigest, {allowLegacy}
-                  )) &&
-                resolveContinuousMergePhase(comments, authorityReceipt, livePr) === null
-              ) return null;
+              if (resolveDurableConvergences(comments, authorityReceipt) === null) return null;
+              const hasHistory = comments.some(comment => TRUSTED_ASSOCIATIONS.has(comment.author_association) &&
+                typeof comment.body === "string" && structuralMarkerOccurrences(comment.body, CONVERGENCE_MARKER) > 0);
+              const allowLegacy = comments.some(comment => legacyAuthorityEligible(comment) &&
+                commentReceipts([comment], AUTHORITY_MARKER).some(receipt => canonicalSha256(receipt) === canonicalSha256(authorityReceipt)));
+              if ((hasHistory || ![authorityReceipt.body_sha256, authorityReceipt.neutralized_body_sha256].some(
+                    digest => matchesStoredBodyDigest(livePr.body || "", digest, {allowLegacy}))) &&
+                  resolveContinuousMergePhase(comments, authorityReceipt, livePr) === null) return null;
               return authorityReceipt;
             };
 
@@ -357,6 +636,9 @@ jobs:
               const liveAuthority = resolveIssueAuthority(livePr.body || "");
               const canonicalLiveAuthority = liveAuthority?.mode === "canonical" ? liveAuthority : null;
               if (authorityReceipt !== null) {
+                if (resolveContinuousMergePhase(comments, authorityReceipt, livePr) === null) return {
+                  closing_issues: [], governing_issue: null, mode: "trusted_receipt_invalid",
+                };
                 return {
                   closing_issues: authorityReceipt.closing_issues,
                   governing_issue: authorityReceipt.governing_issue,

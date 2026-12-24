@@ -9,7 +9,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from app.agents.panel.agent import handle_note_update
 from app.config.database import runtime_database_is_named
@@ -25,22 +25,33 @@ from app.ingest import vault_alpha as vault_alpha
 from app.services.companion_note import (
     find_companion_by_content_hash,
     find_companion_by_source_ref,
+    is_companion_path,
     read_companion,
 )
 from app.events.types import INGEST_OBJECT_DELETED
 from app.ingest.vault_alpha import run_vault_alpha_ingest_paths
 from app.knowledge.errors import KnowledgeWriteConflict
+from app.knowledge.profile_authority import ProfileAuthorityConflict
+from app.knowledge.profile_authority_store import (
+    assert_profile_note_ingestible,
+    is_profile_note_source,
+)
 from app.knowledge.write_ops import read_note_text_with_version
 from app.knowledge.write_ops import write_note_from_absolute
-from app.services.outbox import insert_object_and_outbox, self_owned_write_would_skip
+from app.services.outbox import (
+    append_jsonl_record,
+    insert_object_and_outbox,
+    self_owned_write_would_skip,
+)
 from app.services.vault_sync import delete_note
-from app.watcher.registry import db_outbox_required
+from app.watcher.registry import db_outbox_required, write_tick_diagnostics
 from app.settings.panel_actions import PanelActionMapping, load_panel_action_mappings
 from app.settings.watcher_settings import load_watcher_settings, resolve_auto_exec_enabled
 from app.objects import ObjectStore, canonical_event_identity, resolve_canonical_object_id
 from app.watcher.events import emit_watcher_run_event
 from app.write_guard import DEFAULT_WRITE_GUARD, WritesBlockedError
 from app.vault.manager import iter_vault_markdown_files
+from app.vault.paths import resolve_vault_system_dir_rel_or_default
 from scripts.yaml_roundtrip import load_frontmatter
 
 Snapshot = dict[str, float]
@@ -62,6 +73,152 @@ def _resolve_outbox_path(outbox_path: Path | None) -> Path | None:
     if env_path:
         return Path(env_path)
     return None
+
+
+def _standing_question_tick_inputs(
+    vault_root: Path, changed_paths: Iterable[Path]
+) -> tuple[list[Any], dict[str, Any]]:
+    """Build the read-side SQ inputs at the existing vault-ingest boundary.
+
+    The watcher already owns the changed-note read and is one of SQ-03's
+    declared existing evidence streams.  This adapter does not write source
+    notes or fetch external data; it supplies the match-then-refresh
+    composition with changed candidates and the complete, already-read source
+    map needed to re-draft a question without a second acquisition path.
+    """
+
+    from app.expansion.create import SourceInput
+    from app.standing_questions.evidence_matching import CandidateArtifact
+    from app.standing_questions.projection import iter_question_notes
+
+    candidates: list[CandidateArtifact] = []
+    sources: dict[str, SourceInput] = {}
+
+    def add_source(
+        artifact_ref: str,
+        provenance_ref: str,
+        text: str,
+        raw_bytes: bytes,
+        note_path: str,
+    ) -> None:
+        content_hash = hashlib.sha256(raw_bytes).hexdigest()
+        source = SourceInput(
+            object_id=provenance_ref,
+            note_path=note_path,
+            text=text,
+            review_state="reviewed",
+            raw_bytes=raw_bytes,
+        )
+        sources[provenance_ref] = source
+        sources[artifact_ref] = source
+        sources[f"content://sha256/{content_hash}"] = source
+
+    for path in changed_paths:
+        try:
+            canonical_path = path.expanduser().resolve()
+            if not canonical_path.is_relative_to(vault_root):
+                continue
+            relative = canonical_path.relative_to(vault_root)
+            if relative.parts and relative.parts[0] == "questions":
+                # Question notes are matcher targets, not evidence sources.
+                # Their own edits must not self-seed the evidence log.
+                continue
+            raw_bytes = canonical_path.read_bytes()
+            text = raw_bytes.decode("utf-8")
+            frontmatter, _body = load_frontmatter(text)
+        except (OSError, UnicodeError, ValueError):
+            continue
+        if not isinstance(frontmatter, dict):
+            continue
+        note_uuid = frontmatter.get("uuid") or frontmatter.get("id")
+        if is_profile_note_source(
+            vault_root, relative.as_posix(), str(note_uuid) if note_uuid else None
+        ):
+            # GOVPROF-02 owns the later approved profile projection. Generic
+            # watcher evidence must not expose proposal panels or profile text.
+            continue
+        scope = frontmatter.get("scope")
+        if not isinstance(scope, str) or not scope.strip():
+            # Scope is a hard matcher boundary; an unscoped source is not
+            # guessed into a Question scope.
+            continue
+        artifact_ref = f"vault://{relative.as_posix()}"
+        provenance_ref = f"outbox://ingest.vault.changed/{artifact_ref}"
+        candidates.append(
+            CandidateArtifact(
+                artifact_ref=artifact_ref,
+                source_stream="ingest.vault.changed",
+                scope=scope,
+                provenance_ref=provenance_ref,
+                content=text,
+                raw_bytes=raw_bytes,
+                content_hash=hashlib.sha256(raw_bytes).hexdigest(),
+            )
+        )
+        add_source(artifact_ref, provenance_ref, text, raw_bytes, relative.as_posix())
+
+    try:
+        question_notes = iter_question_notes(vault_root)
+    except Exception:
+        question_notes = []
+    for _path, note in question_notes:
+        for entry in note.get("evidence", []):
+            artifact_ref = entry.get("artifact_ref")
+            provenance_ref = entry.get("provenance_ref")
+            if not isinstance(artifact_ref, str) or not isinstance(provenance_ref, str):
+                continue
+            if not artifact_ref.startswith("vault://"):
+                continue
+            try:
+                relative = Path(artifact_ref[len("vault://") :])
+                source_path = (vault_root / relative).resolve()
+                if not source_path.is_relative_to(vault_root) or not source_path.is_file():
+                    continue
+                source_relative = source_path.relative_to(vault_root)
+                if source_relative.parts and source_relative.parts[0] == "questions":
+                    # Persisted evidence is replayed through this source map
+                    # too; reapply the same canonical exclusion as changed
+                    # paths so old self-references cannot return.
+                    continue
+                raw_bytes = source_path.read_bytes()
+                text = raw_bytes.decode("utf-8")
+                frontmatter, _body = load_frontmatter(text)
+                note_uuid = (
+                    frontmatter.get("uuid") or frontmatter.get("id")
+                    if isinstance(frontmatter, dict)
+                    else None
+                )
+                if is_profile_note_source(
+                    vault_root,
+                    source_relative.as_posix(),
+                    str(note_uuid) if note_uuid else None,
+                ):
+                    # Exclude prior persisted evidence aliases too, not only
+                    # newly changed Profile Notes.
+                    continue
+            except (OSError, UnicodeError, ValueError, RuntimeError):
+                continue
+            add_source(artifact_ref, provenance_ref, text, raw_bytes, relative.as_posix())
+
+    return candidates, sources
+
+
+def _is_standing_question_note_path(path: Path, *, vault_root: Path) -> bool:
+    """Whether a changed/deleted path is a canonical Question note in this vault."""
+
+    from app.standing_questions.question_store import QUESTION_DIRECTORY
+
+    try:
+        candidate = path if path.is_absolute() else vault_root / path
+        relative = candidate.expanduser().resolve().relative_to(vault_root.expanduser().resolve())
+    except (OSError, RuntimeError, ValueError):
+        return False
+    return (
+        len(relative.parts) == 2
+        and relative.parts[0] == QUESTION_DIRECTORY
+        and relative.name.startswith("sq-")
+        and relative.suffix == ".md"
+    )
 
 
 def _default_snapshot_path(vault_root: Path) -> Path:
@@ -176,10 +333,13 @@ def _advance_terminal_delete_observations(snapshot_path: Path) -> None:
 
 def _scan_md_files(vault_root: Path) -> dict[str, float]:
     current: dict[str, float] = {}
+    system_dir = resolve_vault_system_dir_rel_or_default(vault_root)
     for path in iter_vault_markdown_files(vault_root):
         try:
             rel = path.relative_to(vault_root)
         except Exception:
+            continue
+        if is_companion_path(path, vault_root, configured_system_dir=system_dir):
             continue
         if rel.parts and rel.parts[0] == "System" and rel.parts[1:2] == ("Metadata",):
             continue
@@ -232,11 +392,27 @@ def _note_uuid_from_frontmatter(
     return str(uuid.uuid5(vault_alpha._VAULT_NOTE_UUID_NAMESPACE, rel_path.as_posix()))
 
 
-def _hydrate_store_with_markdown(note_uuid: str, note_path: Path) -> None:
+def _hydrate_store_with_markdown(
+    note_uuid: str, note_path: Path, *, vault_root: Path
+) -> None:
     try:
         markdown = note_path.read_text(encoding="utf-8")
     except Exception:
         return
+    frontmatter, _ = load_frontmatter(markdown)
+    _asserted_note_uuid = (
+        frontmatter.get("uuid") or frontmatter.get("id")
+        if isinstance(frontmatter, dict)
+        else None
+    )
+    resolved_root = vault_root.expanduser().resolve(strict=True)
+    resolved_path = note_path.expanduser().resolve(strict=True)
+    assert_profile_note_ingestible(
+        resolved_root,
+        resolved_path.relative_to(resolved_root).as_posix(),
+        str(_asserted_note_uuid) if _asserted_note_uuid else None,
+        source_text=markdown,
+    )
     store = ObjectStore()
     obj = store.get_object(note_uuid)
     if obj is None:
@@ -250,15 +426,13 @@ def _hydrate_store_with_markdown(note_uuid: str, note_path: Path) -> None:
 def _write_outbox_events(outbox_path: Path | None, events: Iterable) -> int:
     if outbox_path is None:
         return 0
-    outbox_path.parent.mkdir(parents=True, exist_ok=True)
     written = 0
-    with outbox_path.open("a", encoding="utf-8") as handle:
-        for event in events:
-            payload = event.model_dump(mode="json") if hasattr(event, "model_dump") else None
-            if payload is None:
-                continue
-            handle.write(json.dumps(payload, ensure_ascii=False) + "\n")
-            written += 1
+    for event in events:
+        payload = event.model_dump(mode="json") if hasattr(event, "model_dump") else None
+        if payload is None:
+            continue
+        append_jsonl_record(outbox_path, payload, require_event_id=True)
+        written += 1
     return written
 
 
@@ -439,11 +613,20 @@ class VaultWatcher:
         return VaultWatcherResult(changed=changed, deleted=deleted, snapshot=current)
 
     def refresh_snapshot(self) -> Snapshot:
-        current = _scan_md_files(self.vault_root)
-        _discard_reappeared_unreconciled_deletions(self.snapshot_path, current)
-        retained = _snapshot_with_unreconciled_deletions(self.snapshot_path, current)
+        retained = self.scan_snapshot()
         save_snapshot(self.snapshot_path, retained)
         return retained
+
+    def scan_snapshot(self) -> Snapshot:
+        """Build the next snapshot without persisting its main file.
+
+        The watcher tick applies retry-preservation decisions before the main
+        snapshot is committed. This keeps a crash between composition and
+        restoration from acknowledging a failed capability.
+        """
+        current = _scan_md_files(self.vault_root)
+        _discard_reappeared_unreconciled_deletions(self.snapshot_path, current)
+        return _snapshot_with_unreconciled_deletions(self.snapshot_path, current)
 
 
 _DeleteReconciliation = Literal["emitted", "superseded_by_rename", "not_queued"]
@@ -563,6 +746,7 @@ def _emit_watcher_delete_event(
             else None
         ),
         required_db=required_db,
+        producer="watcher.vault.delete_tombstone",
     )
     return "not_queued" if would_skip else "emitted"
 
@@ -577,7 +761,9 @@ def run_watcher_tick(
     max_notes: int,
     force: bool,
     outbox_path: Path | None = None,
+    tick_log_path: Path | None = None,
 ) -> tuple[Summary, list[str]]:
+    tick_start = time.time()
     try:
         import app.agents.panel.agent as panel_agent
 
@@ -585,6 +771,8 @@ def run_watcher_tick(
     except Exception:
         pass
     watcher = VaultWatcher(vault_root, snapshot_path=snapshot_path)
+    system_dir = resolve_vault_system_dir_rel_or_default(vault_root)
+    initial_snapshot = load_snapshot(watcher.snapshot_path)
     result = watcher.run(save=False)
     resolved_outbox = _resolve_outbox_path(outbox_path)
     if resolved_outbox is None and not dry_run:
@@ -639,6 +827,28 @@ def run_watcher_tick(
             for rel_path in recovered_terminal
         )
 
+    standing_questions_retry_paths: list[Path] = []
+
+    def _refresh_standing_questions_projection(paths: Iterable[Path]) -> None:
+        if dry_run or not runtime_database_is_named(os.environ):
+            return
+        try:
+            from app.instance.compatibility_binding import compatibility_binding_for_root
+            from app.standing_questions.projection import rebuild_standing_questions_projection
+
+            binding_id = compatibility_binding_for_root(vault_root)
+            projection = rebuild_standing_questions_projection(
+                vault_root,
+                vault_binding_id=binding_id,
+            )
+            summary["standing_questions_projection_rows"] = projection.inserted
+        except Exception as exc:  # the vault remains canonical; a later tick retries
+            summary["errors"] += 1
+            summary["standing_questions_projection_error"] = str(exc)
+            for path in paths:
+                if path not in standing_questions_retry_paths:
+                    standing_questions_retry_paths.append(path)
+
     def _finish_tick(*, preserve_changed_observations: bool = False) -> None:
         """Persist snapshot before its receipt, then retire reported terminals.
 
@@ -650,7 +860,34 @@ def run_watcher_tick(
             if preserve_changed_observations:
                 _advance_terminal_delete_observations(watcher.snapshot_path)
             else:
-                watcher.refresh_snapshot()
+                refreshed = watcher.scan_snapshot()
+                # SQ is part of the changed-note delivery chain.  If its
+                # composition fails, leave those source observations at their
+                # pre-tick cursor so an unchanged next tick retries the
+                # capability instead of silently acknowledging the failure.
+                for path in standing_questions_retry_paths:
+                    try:
+                        rel_path = path.relative_to(vault_root).as_posix()
+                    except ValueError:
+                        continue
+                    if rel_path in initial_snapshot:
+                        refreshed[rel_path] = initial_snapshot[rel_path]
+                    else:
+                        refreshed.pop(rel_path, None)
+                save_snapshot(watcher.snapshot_path, refreshed)
+        if tick_log_path is not None:
+            tick_summary = dict(summary)
+            tick_summary["tick_start_ts"] = datetime.fromtimestamp(
+                tick_start, tz=timezone.utc
+            ).isoformat().replace("+00:00", "Z")
+            tick_summary["tick_ms"] = max(int((time.time() - tick_start) * 1000), 0)
+            write_tick_diagnostics(
+                Path(tick_log_path),
+                tick_summary,
+                vault_root,
+                "vault_watcher_run",
+                scope_glob=os.environ.get("WATCHER_SCOPE_GLOB", ""),
+            )
         _emit_run_event(
             summary,
             vault_root=vault_root,
@@ -705,6 +942,12 @@ def run_watcher_tick(
             if observed_mtime is None:
                 observed_mtime = prior_snapshot.get(str(deleted_path))
             pending_key = rel_deleted.as_posix()
+            # A pre-fix snapshot/retry can contain a companion even though
+            # it is now excluded. Retire only that observation before the
+            # source-delete seam can tombstone its shared UUID.
+            if is_companion_path(deleted_path, vault_root, configured_system_dir=system_dir):
+                pending.pop(pending_key, None)
+                continue
             unresolved = False
             try:
                 # delete_note commits its event inside its own transaction, so
@@ -802,6 +1045,13 @@ def run_watcher_tick(
 
     if summary["changed"] == 0:
         _reconcile_deletions()
+        question_deletions = [
+            path
+            for path in result.deleted
+            if _is_standing_question_note_path(path, vault_root=vault_root)
+        ]
+        if question_deletions:
+            _refresh_standing_questions_projection(question_deletions)
         _finish_tick()
         return summary, messages
 
@@ -825,6 +1075,11 @@ def run_watcher_tick(
     summary["ingest_attempted"] = summary["changed"]
     try:
         ingest_summary = run_vault_alpha_ingest_paths(vault_root, result.changed, force=False)
+    except ProfileAuthorityConflict as exc:
+        summary["errors"] += 1
+        summary["ingested"] = 0
+        messages.append(f"Watcher ingest blocked by ProfileAuthority: {exc}")
+        ingest_summary = None
     except WritesBlockedError as exc:
         # Guard-at-seam defense-in-depth (#2910): the ingest path's own
         # layout-ensure writes carry the registered "vault.layout_ensure"
@@ -846,6 +1101,57 @@ def run_watcher_tick(
     # After ingest: renames' new paths are re-ingested (companion source_ref
     # updated) before their old paths are reconciled -- see _reconcile_deletions.
     _reconcile_deletions()
+
+    # SQ-03 is one of the existing vault-ingest evidence streams. Invoke the
+    # explicit production composition here, after ingest has read the changed
+    # notes, so SQ-04 cannot be omitted by a watcher caller. The adapter is
+    # read-only and conservative about missing scope/source data.
+    if not dry_run:
+        standing_candidates, standing_sources = _standing_question_tick_inputs(
+            vault_root, result.changed
+        )
+        if standing_candidates:
+            try:
+                from app.standing_questions.evidence_matching import run_standing_questions_tick
+
+                standing_tick = run_standing_questions_tick(
+                    vault_root=vault_root,
+                    candidates=standing_candidates,
+                    evidence_sources=standing_sources,
+                    outbox_path=resolved_outbox,
+                )
+                summary["standing_questions_matching_attached"] = standing_tick.matching.attached
+                summary["standing_questions_matching_write_conflicts"] = getattr(
+                    standing_tick.matching, "write_conflict", 0
+                )
+                summary["standing_questions_refresh_candidates"] = len(
+                    standing_tick.refresh.refresh_candidates
+                )
+                summary["standing_questions_drafted"] = len(standing_tick.refresh.drafted)
+                summary["standing_questions_deferred"] = len(
+                    standing_tick.refresh.deferred_pending_review
+                )
+                blocked_refreshes = tuple(getattr(standing_tick.refresh, "blocked", ()))
+                summary["standing_questions_blocked"] = len(blocked_refreshes)
+                if blocked_refreshes:
+                    standing_questions_retry_paths = list(result.changed)
+                if summary["standing_questions_matching_write_conflicts"]:
+                    standing_questions_retry_paths = list(result.changed)
+            except Exception as exc:  # pragma: no cover - runtime degradation is surfaced
+                summary["errors"] += 1
+                summary["standing_questions_tick_error"] = str(exc)
+                standing_questions_retry_paths = list(result.changed)
+        question_note_changed = any(
+            _is_standing_question_note_path(path, vault_root=vault_root)
+            for path in result.changed
+        )
+        question_deletions = [
+            path
+            for path in result.deleted
+            if _is_standing_question_note_path(path, vault_root=vault_root)
+        ]
+        if standing_candidates or question_note_changed or question_deletions:
+            _refresh_standing_questions_projection([*result.changed, *question_deletions])
 
     if not skip_panel and policy_allowed_paths:
         store = ObjectStore()
@@ -909,7 +1215,16 @@ def run_watcher_tick(
                     messages.append(f"Watcher auto-exec blocked for {rel_path}: {exc}")
                     continue
 
-                _hydrate_store_with_markdown(canonical_object_id, note_path)
+                try:
+                    _hydrate_store_with_markdown(
+                        canonical_object_id, note_path, vault_root=vault_root
+                    )
+                except ProfileAuthorityConflict as exc:
+                    summary["errors"] += 1
+                    messages.append(
+                        f"Watcher panel run blocked for {rel_path}: {exc}"
+                    )
+                    continue
 
                 stored = store.get_object(canonical_object_id)
                 old_markdown = ""
@@ -971,7 +1286,9 @@ def run_watcher_tick(
                             action="vault watcher panel write",
                             expected_version=expected_version,
                         )
-                        _hydrate_store_with_markdown(canonical_object_id, note_path)
+                        _hydrate_store_with_markdown(
+                            canonical_object_id, note_path, vault_root=vault_root
+                        )
                     except KnowledgeWriteConflict as exc:
                         if (
                             exc.receipt is not None
@@ -984,6 +1301,12 @@ def run_watcher_tick(
                             messages.append(
                                 f"Warning: indeterminate panel write for {note_path}"
                             )
+                        summary["errors"] += 1
+                        continue
+                    except ProfileAuthorityConflict as exc:
+                        messages.append(
+                            f"Watcher panel refresh blocked for {rel_path}: {exc}"
+                        )
                         summary["errors"] += 1
                         continue
                     except WritesBlockedError:

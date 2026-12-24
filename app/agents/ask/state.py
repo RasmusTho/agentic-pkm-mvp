@@ -1,11 +1,12 @@
 from __future__ import annotations
 
-from typing import Any, List, Optional
+from typing import Any, List, Literal, Optional
 
 from pydantic import BaseModel, Field
 
 from app.agent_memory.recall_explanation import RecallExplanation
 from app.agents.runtime_state import RuntimeStateModel
+from app.vault.active_context_v1 import ActiveContextSetV1
 
 
 class RetrievedHit(BaseModel):
@@ -28,6 +29,9 @@ class RetrievedHit(BaseModel):
     # exceeds the item's intrinsic role. Carried through to the ContextEnvelope assembled at the
     # ASK synthesis seam.
     evidence_role_in_context: Optional[str] = None
+    orientation: Literal["active", "waiting", "supporting", "background", "unknown"] = "unknown"
+    orientation_provenance: dict[str, str] = Field(default_factory=dict)
+    orientation_degradation: Optional[str] = None
 
 
 class AgentState(RuntimeStateModel):
@@ -38,6 +42,11 @@ class AgentState(RuntimeStateModel):
     # and then reused by retrieval, recall, and envelope assembly. Resolving it once is what keeps
     # the scope the prefilter used and the envelope's `active_scope_id` from diverging mid-turn.
     active_scope: Optional[str] = None
+    # The exact immutable context supplied by a scoped HTTP ingress.  It is
+    # optional solely for legacy/CLI callers; graph nodes never re-resolve it.
+    active_context: ActiveContextSetV1 | None = None
+    # Digest of the effective settings bundles resolved for this scoped request.
+    settings_bundle_digest: Optional[str] = None
     hits: List[RetrievedHit] = Field(default_factory=list)
     # Authoritative metadata observed on the retrieval response. Shadow
     # experiments may inspect it, but it never feeds ranking or answer text.

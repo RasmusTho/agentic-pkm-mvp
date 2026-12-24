@@ -22,6 +22,62 @@ _DEPLOY_READINESS_TIMEOUT_SECONDS = 30
 _DEPLOY_CLEANUP_TIMEOUT_SECONDS = 5
 
 
+def test_failed_reconciliation_remains_quiescent_and_non_replaying(tmp_path, monkeypatch) -> None:
+    from types import SimpleNamespace
+    from uuid import uuid4
+    from app.ops import postgres_deploy_linux as linux
+    from app.ops.postgres_deploy import DeployJournal, DeployPlan, PostgresDeployError
+
+    root = tmp_path / "checkout"
+    lock_dir = root / "config/deploy/test.env.lock"
+    lock_dir.mkdir(parents=True, mode=0o700)
+    (lock_dir / "bws-owner").touch(mode=0o600)
+    journal = DeployJournal(tmp_path / "journal", "test")
+    plan = DeployPlan("test", "a" * 40, ("db", "api"), ("postgres-db", "postgres-api"))
+    operation_id = str(uuid4())
+    journal.bind_request(operation_id, plan, False, create=True)
+    for stage in ("prepared", "preflighted", "materialized", "activating"):
+        journal.write(operation_id, stage)
+    config = SimpleNamespace(channel="test", root=root, journal=journal)
+    monkeypatch.setattr(linux.LinuxConfig, "load", lambda _channel: config)
+    monkeypatch.setattr(linux.LinuxEffects, "activate", lambda *_args: pytest.fail("must not replay"))
+    state = {"value": "running"}
+
+    def compose(_self, *_args):
+        # Exercise native quiescence over an actual captured child result.
+        return linux._command([sys.executable, "-c", "import sys; print(sys.argv[1])",
+                               json.dumps([{"Service": "migrate", "State": state["value"], "Health": ""}])])
+
+    monkeypatch.setattr(linux.LinuxEffects, "compose", compose)
+    monkeypatch.setattr(linux.LinuxEffects, "_running_one_shots", lambda _self: False)
+    original_command = linux._command
+
+    def source_absent(argv, **kwargs):
+        if argv[0] != "docker":
+            return original_command(argv, **kwargs)
+        assert argv == ["docker", "ps", "--all", "--filter",
+                        f"name=^/pkm-test-source-bootstrap-{operation_id}$", "--format", "{{.ID}}"]
+        assert kwargs == {"timeout": 15}
+        return ""
+
+    monkeypatch.setattr(linux, "_command", source_absent)
+    supervisor = linux.DeploymentSupervisor(config)
+    request = {"action": "reconcile-failed", "operation_id": operation_id,
+               "plan": plan.payload(), "bootstrap": False}
+    for refused in (request, {**request, "action": "prepare", "operation_id": str(uuid4())},
+                    {**request, "plan": {**plan.payload(), "revision": "b" * 40}}):
+        with pytest.raises(PostgresDeployError):
+            supervisor.request(refused)
+        assert journal.read().stage == "activating"
+        assert lock_dir.is_dir()
+    state["value"] = "exited"
+    receipt = supervisor.request(request)
+    assert receipt["receipt"]["terminal_result"] == "failed"
+    assert not lock_dir.exists()
+    assert supervisor.request({**request, "action": "join"}) == receipt
+    assert journal.read().stage == "failed"
+
+
 def _without_macos_malloc_stack_logging(
     source: Mapping[str, str] | None = None,
 ) -> dict[str, str]:
@@ -138,7 +194,11 @@ def _deploy_harness(tmp_path: Path) -> tuple[Path, dict[str, str], str]:
     (root / "config/tts-disabled/.gitkeep").touch()
     (root / "ops/deployments").mkdir(parents=True)
     (root / "tmp").mkdir(parents=True)
-    (root / "tmp/runtime.env").write_text("TTS_ENABLED=false\n", encoding="utf-8")
+    (root / "tmp/runtime.env").write_text(
+        f"LOCAL_UID={os.getuid()}\nLOCAL_GID={os.getgid()}\n"
+        "TTS_ENABLED=false\nHEIMDAL_CAPTURE_WATCH_DIR=/fixture/capture-inbox\n",
+        encoding="utf-8",
+    )
     (root / "app/__init__.py").write_text(
         '"""Isolated deploy-harness application package."""\n'
         "from pkgutil import extend_path\n"
@@ -156,9 +216,13 @@ def _deploy_harness(tmp_path: Path) -> tuple[Path, dict[str, str], str]:
         "app/release_channels/reversibility.py",
         "app/ops/__init__.py",
         "app/ops/host_secret_contract.py",
+        "app/ops/bws_secret_reader.py",
+        "app/ops/host_secret_controller.py",
         "app/ops/host_secret_bootstrap.py",
+        "app/ops/native_source_bootstrap.py",
         "config/secrets/host_secret_contract.json",
         "scripts/deploy_channel.sh",
+        "scripts/compose_env.py",
         "scripts/companion_ui_postdeploy_smoke.sh",
         "scripts/dev_test_environment_clobber_preflight.py",
         "scripts/prod_devui_gateway_preflight.py",
@@ -288,16 +352,124 @@ case "${FAKE_SECURITY_MODE:-matching}" in
 esac
 """,
     )
+    # The production Keychain reader intentionally uses Security.framework for
+    # exact-byte token bindings. Linux CI has no framework, so provide a
+    # fixture-only ctypes seam that delegates to the existing security-command
+    # stub. This keeps the harness deterministic without weakening the
+    # production fail-closed provider boundary or adding credential values.
+    _write_executable(
+        bin_dir / "sitecustomize.py",
+        """from __future__ import annotations
+
+import ctypes
+import subprocess
+
+
+_real_cdll = ctypes.CDLL
+_buffers: dict[int, ctypes.Array[ctypes.c_char]] = {}
+
+
+class _Function:
+    def __init__(self, callback):
+        self._callback = callback
+        self.argtypes = None
+        self.restype = None
+
+    def __call__(self, *args):
+        return self._callback(*args)
+
+
+class _SecurityFramework:
+    def __init__(self):
+        self.SecKeychainFindGenericPassword = _Function(self._find)
+        self.SecKeychainItemFreeContent = _Function(self._free)
+
+    @staticmethod
+    def _find(_keychain, service_length, service, account_length, account,
+              password_length, password_data, _item):
+        service_value = ctypes.string_at(service, int(service_length)).decode()
+        account_value = ctypes.string_at(account, int(account_length)).decode()
+        result = subprocess.run(
+            [
+                "security",
+                "find-generic-password",
+                "-s",
+                service_value,
+                "-a",
+                account_value,
+                "-w",
+            ],
+            check=False,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        )
+        if result.returncode == 44:
+            return -25300
+        if result.returncode != 0:
+            return 1
+        raw_value = result.stdout
+        if raw_value.endswith(b"\\n"):
+            raw_value = raw_value[:-1]
+            if raw_value.endswith(b"\\r"):
+                raw_value = raw_value[:-1]
+        buffer = ctypes.create_string_buffer(raw_value, len(raw_value))
+        address = ctypes.addressof(buffer)
+        _buffers[address] = buffer
+        password_length._obj.value = len(raw_value)
+        password_data._obj.value = address
+        return 0
+
+    @staticmethod
+    def _free(_allocator, password_data):
+        address = int(password_data.value or 0)
+        _buffers.pop(address, None)
+        return 0
+
+
+def _cdll(path, *args, **kwargs):
+    if path == "/System/Library/Frameworks/Security.framework/Security":
+        return _SecurityFramework()
+    return _real_cdll(path, *args, **kwargs)
+
+
+ctypes.CDLL = _cdll
+""",
+    )
     _write_executable(
         bin_dir / "docker",
         f"""#!/usr/bin/env bash
 set -eu
 touch {docker_marker!s}
 printf 'docker %s\\n' "$*" >> "${{FAKE_DEPLOY_EVENT_LOG:?}}"
+if [ "${{FAKE_CAPTURE_RUNTIME_IDENTITY:-0}}" = "1" ] && [[ "$*" == compose* ]]; then
+  printf 'compose identity uid=%s gid=%s cmd=%s\\n' \
+    "${{LOCAL_UID:-unset}}" "${{LOCAL_GID:-unset}}" "$*" \
+    >> "${{FAKE_DEPLOY_EVENT_LOG:?}}"
+fi
 if [ -n "${{FAKE_DOCKER_FAIL_MATCH:-}}" ] && [[ "$*" == *"${{FAKE_DOCKER_FAIL_MATCH}}"* ]]; then
   exit 24
 fi
 case "$*" in
+  *"run --rm --no-deps -T -e MIGRATION_GATE_TOKEN_ONLY=1 migrate"*)
+    probe_selector=1
+    printf 'migration-token-image=%s:%s%s\\n' "${{APP_IMAGE_REPOSITORY:-unset}}" "${{APP_IMAGE_TAG:-unset}}" "${{APP_IMAGE_DIGEST_SUFFIX:-}}" >> "${{FAKE_DEPLOY_EVENT_LOG:?}}"
+    printf 'migration-token-probe selector=%s ack=%s\\n' \
+      "${{probe_selector}}" \
+      "${{PROD_MIGRATION_FORWARD_ONLY_ACK:-}}" \
+      >> "${{FAKE_DEPLOY_EVENT_LOG:?}}"
+    if [ "${{probe_selector}}" = "1" ]; then
+      printf '%s\\n' "${{FAKE_MIGRATION_GATE_RESULT:-${{FAKE_MIGRATION_GATE_TOKEN:-prod-migration-no-forward-only-pending.v1}}}}"
+      if [ -n "${{FAKE_MIGRATION_GATE_EXTRA_OUTPUT:-}}" ]; then
+        printf '%s\\n' "${{FAKE_MIGRATION_GATE_EXTRA_OUTPUT}}"
+      fi
+    fi
+    ;;
+  *"exit-code-from migrate"*)
+    printf 'migration-full ack=%s\\n' \
+      "${{PROD_MIGRATION_FORWARD_ONLY_ACK:-}}" \
+      >> "${{FAKE_DEPLOY_EVENT_LOG:?}}"
+    ;;
   *"ps -aq"*"com.docker.compose.service=scalar-rollback-gateway"*)
     [ "${{FAKE_SCALAR_CONTAINERS:-0}}" = "1" ] && printf '%s\\n' fake-scalar-gateway
     ;;
@@ -332,9 +504,39 @@ case "$*" in
     fi
     printf '{"git_sha":"%s"}\\n' "${FAKE_VERSION_SHA:-$FAKE_SHA}"
     ;;
-  *"/api/health"*) printf '{"ok":true,"required_ok":true,"version":{"git_sha":"%s"},"checks":{}}\\n' "${FAKE_HEALTH_VERSION_SHA:-$FAKE_SHA}" ;;
+  *"/api/health"*)
+    if [ "${FAKE_REQUIRED_HEALTH:-pass}" = "fail" ]; then
+      printf '{"ok":false,"required_ok":false,"version":{"git_sha":"%s"},"checks":{"embedding_index":{"ok":false,"required":true,"status":"rebuild_required"}},"runtime":{"api":{"ok":true}}}\\n' "${FAKE_HEALTH_VERSION_SHA:-$FAKE_SHA}"
+    else
+      printf '{"ok":true,"required_ok":true,"version":{"git_sha":"%s"},"checks":{}}\\n' "${FAKE_HEALTH_VERSION_SHA:-$FAKE_SHA}"
+    fi
+    ;;
+  *"/status"*)
+    if [ "${FAKE_PRODUCT_READINESS:-pass}" = "fail" ]; then
+      printf '{"state":"running","product_readiness":{"ready":false,"state":"refused","reason":"product projection refused"}}\\n'
+    else
+      printf '{"state":"running","product_readiness":{"ready":true,"state":"ready","reason":"source-bound Product projection verified"}}\\n'
+    fi
+    ;;
+  *"/readyz"*)
+    if [[ "$*" == *"-w"* ]]; then
+      if [ "${FAKE_READINESS:-pass}" = "fail" ]; then
+        printf '503'
+      else
+        printf '200'
+      fi
+      exit 0
+    fi
+    if [ "${FAKE_READINESS:-pass}" = "fail" ]; then
+      exit 22
+    fi
+    printf '{"ok":true}\\n'
+    ;;
   *"/healthz"*)
     if [ "${FAKE_API_LIVENESS:-pass}" = "fail" ]; then
+      if [ -n "${FAKE_REMOVE_SETTINGS_REBIND_RECEIPT:-}" ]; then
+        rm -f -- "${FAKE_REMOVE_SETTINGS_REBIND_RECEIPT}"
+      fi
       exit 22
     fi
     printf '{"ok":true}\\n'
@@ -402,6 +604,20 @@ exec {real_mv!s} "$@"
         python_wrapper,
         f"""#!/usr/bin/env bash
 set -eu
+if [ "${{1:-}}" = "-m" ] && [ "${{2:-}}" = "app.release_channels.stable_promotion" ]; then
+  # These fixtures start at the admitted deploy boundary. The real plan,
+  # controller evidence and signed validator are exercised together in
+  # tests/release_channels/test_stable_promotion_from_test.py.
+  if [ -n "${{FAKE_PROMOTION_ARGS_FILE:-}}" ]; then
+    printf '%s\\n' "$@" >"${{FAKE_PROMOTION_ARGS_FILE}}"
+  fi
+  if [ "${{FAKE_PROMOTION_ADMISSION:-pass}}" = "fail" ]; then
+    echo 'ABORT: stable promotion admission refused: fixture_denied' >&2
+    exit 78
+  fi
+  printf '%s\\n' '{{"fixture":"admitted-prod-promotion"}}'
+  exit 0
+fi
 if [ "${{1:-}}" = "-c" ] && [[ "${{2:-}}" == *sync_playwright* ]]; then
   if [ "${{FAKE_PLAYWRIGHT_PREFLIGHT:-pass}}" = "fail" ]; then
     echo 'playwright chromium unavailable' >&2
@@ -434,6 +650,9 @@ if [ "${{1:-}}" = "-m" ] && [ "${{2:-}}" = "pytest" ]; then
   exit 0
 fi
 if [ "${{1:-}}" = "-m" ] && [ "${{2:-}}" = "app.release_channels.fleet_model_fitness" ]; then
+  if [ -n "${{FAKE_FLEET_MODEL_FITNESS_ARGS_FILE:-}}" ]; then
+    printf '%s\n' "$@" >"${{FAKE_FLEET_MODEL_FITNESS_ARGS_FILE}}"
+  fi
   if [ "${{FAKE_FLEET_MODEL_FITNESS:-pass}}" = "fail" ]; then
     echo 'fake fleet-model fitness diagnostic' >&2
     exit "${{FAKE_FLEET_MODEL_FITNESS_RC:-41}}"
@@ -470,6 +689,8 @@ exec {sys.executable!s} "$@"
     env.update(
         {
             "PATH": f"{bin_dir}:{env['PATH']}",
+            "PYTHONPATH": f"{bin_dir}:{env.get('PYTHONPATH', '')}",
+            "HOST_SECRET_PROVIDER": "keychain",
             "PYTHON": str(python_wrapper),
             "FAKE_SHA": sha,
             "FAKE_DEPLOY_EVENT_LOG": str(event_log),
@@ -484,8 +705,15 @@ exec {sys.executable!s} "$@"
 def _run_deploy(
     root: Path, env: dict[str, str], sha: str, *extra: str, channel: str = "dev"
 ) -> subprocess.CompletedProcess[str]:
+    # Existing migration/rollback scenarios own the post-admission boundary.
+    # Keep the production precondition explicit in every assembled invocation.
+    admission = []
+    if channel == "prod":
+        admission = ["--promotion-plan", str(root / "approved-promotion.md")]
+        if "--image-digest" not in extra:
+            admission += ["--image-digest", "sha256:" + "b" * 64]
     return subprocess.run(
-        ["bash", "scripts/deploy_channel.sh", "deploy", channel, sha, *extra],
+        ["bash", "scripts/deploy_channel.sh", "deploy", channel, sha, *admission, *extra],
         cwd=root,
         env=env,
         check=False,
@@ -507,6 +735,114 @@ def _run_rollback(
     )
 
 
+def _settings_rebind_unsafe_and_safe_heads(root: Path) -> tuple[str, str]:
+    """Create an abandoned module-only predecessor and one attested successor."""
+
+    module_path = root / "app/instance/settings_rebind.py"
+    module_path.write_text(
+        '"""Unsafe predecessor: module presence was not compatibility proof."""\n',
+        encoding="utf-8",
+    )
+    subprocess.run(
+        ["git", "add", "app/instance/settings_rebind.py"],
+        cwd=root,
+        check=True,
+    )
+    subprocess.run(
+        ["git", "commit", "-qm", "fixture unsafe settings predecessor"],
+        cwd=root,
+        check=True,
+    )
+    unsafe_sha = subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], cwd=root, text=True
+    ).strip()
+
+    shutil.copy2(REPO_ROOT / "app/instance/settings_rebind.py", module_path)
+    capability_path = root / "app/instance/settings_rebind_runtime_capability.json"
+    shutil.copy2(
+        REPO_ROOT / "app/instance/settings_rebind_runtime_capability.json",
+        capability_path,
+    )
+    subprocess.run(
+        [
+            "git",
+            "add",
+            "app/instance/settings_rebind.py",
+            "app/instance/settings_rebind_runtime_capability.json",
+        ],
+        cwd=root,
+        check=True,
+    )
+    subprocess.run(
+        ["git", "commit", "-qm", "fixture attested settings runtime"],
+        cwd=root,
+        check=True,
+    )
+    safe_sha = subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], cwd=root, text=True
+    ).strip()
+    return unsafe_sha, safe_sha
+
+
+def _prefloor_and_preattestation_floor_heads(
+    root: Path,
+) -> tuple[str, str]:
+    """Materialize a self-contained pre-floor -> pre-attestation transition."""
+
+    runtime_path = root / "app/instance/runtime.py"
+    module_path = root / "app/instance/settings_rebind.py"
+    capability_path = root / "app/instance/settings_rebind_runtime_capability.json"
+
+    runtime_path.write_text(
+        "# Runtime before the dormant settings-rebind installer.\n",
+        encoding="utf-8",
+    )
+    module_path.unlink(missing_ok=True)
+    capability_path.unlink(missing_ok=True)
+    subprocess.run(
+        ["git", "add", "-A", "app/instance"],
+        cwd=root,
+        check=True,
+    )
+    subprocess.run(
+        ["git", "commit", "-qm", "fixture pre-floor runtime"],
+        cwd=root,
+        check=True,
+    )
+    prefloor_sha = subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], cwd=root, text=True
+    ).strip()
+
+    runtime_path.write_text(
+        "# Runtime with settings-rebind-install-dormant support.\n",
+        encoding="utf-8",
+    )
+    module_path.write_text(
+        "# Dormant settings-rebind module before capability attestation.\n",
+        encoding="utf-8",
+    )
+    capability_path.unlink(missing_ok=True)
+    subprocess.run(
+        ["git", "add", "-A", "app/instance"],
+        cwd=root,
+        check=True,
+    )
+    subprocess.run(
+        [
+            "git",
+            "commit",
+            "-qm",
+            "fixture pre-attestation floor runtime",
+        ],
+        cwd=root,
+        check=True,
+    )
+    floor_sha = subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], cwd=root, text=True
+    ).strip()
+    return prefloor_sha, floor_sha
+
+
 def test_archive_preflight_blocks_deploy_but_never_gates_rollback(tmp_path: Path) -> None:
     root, env, sha = _deploy_harness(tmp_path)
     pin_path = root / "config/deploy/dev.env"
@@ -525,6 +861,207 @@ def test_archive_preflight_blocks_deploy_but_never_gates_rollback(tmp_path: Path
     rollback = _run_rollback(root, env, sha)
     assert rollback.returncode == 0, rollback.stdout + rollback.stderr
     assert not any(event.startswith("archive-preflight") for event in _deploy_events(env))
+
+
+@pytest.mark.parametrize("entrypoint", ["shell", "make"])
+def test_prod_previous_good_rollback_preserves_immutable_pin_without_forward_admission(
+    tmp_path: Path, entrypoint: str
+) -> None:
+    root, env, previous_good_sha = _deploy_harness(tmp_path)
+    (root / "failed_candidate.py").write_text("# Failed runtime candidate.\n", encoding="utf-8")
+    subprocess.run(["git", "add", "failed_candidate.py"], cwd=root, check=True)
+    subprocess.run(["git", "commit", "-qm", "failed runtime candidate"], cwd=root, check=True)
+    failed_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+    previous_digest = "sha256:" + "d" * 64
+    pin_path = root / "config/deploy/prod.env"
+    pin_path.write_text(
+        "APP_IMAGE_REPOSITORY=example.invalid/pkm-app\n"
+        f"APP_IMAGE_TAG={failed_sha}\nAPP_IMAGE_DIGEST_SUFFIX=@sha256:{'c' * 64}\n",
+        encoding="utf-8",
+    )
+    (root / "config/deploy/prod.previous.env").write_text(
+        "APP_IMAGE_REPOSITORY=example.invalid/pkm-app\n"
+        f"APP_IMAGE_TAG={previous_good_sha}\nAPP_IMAGE_DIGEST_SUFFIX=@{previous_digest}\n",
+        encoding="utf-8",
+    )
+    admission_args = tmp_path / "forward-admission-args"
+    env.update({"FAKE_SHA": previous_good_sha, "FAKE_PROMOTION_ADMISSION": "fail",
+                "FAKE_PROMOTION_ARGS_FILE": str(admission_args)})
+    refused = _run_deploy(root, env, previous_good_sha, channel="prod")
+    assert refused.returncode == 78
+    assert "fixture_denied" in refused.stderr
+    assert not Path(env["FAKE_DEPLOY_EVENT_LOG"]).exists()
+    admission_args.unlink()
+
+    command = ["bash", "scripts/deploy_channel.sh", "rollback", "prod", previous_good_sha]
+    if entrypoint == "make":
+        command = ["make", "--no-print-directory", "-f", str(REPO_ROOT / "Makefile"),
+                   "rollback-prod", f"SHA={previous_good_sha}"]
+    recovered = subprocess.run(command, cwd=root, env=env, text=True, capture_output=True)
+
+    assert recovered.returncode == 0, recovered.stdout + recovered.stderr
+    assert not admission_args.exists()
+    deployment = json.loads((root / "ops/deployments/prod-latest.json").read_text(encoding="utf-8"))
+    assert deployment["action"] == "rollback"
+    assert deployment["sha"] == previous_good_sha
+    assert deployment["image_digest"] == previous_digest
+    assert deployment["image"].endswith(f":{previous_good_sha}@{previous_digest}")
+    assert "stable_promotion" not in deployment
+    assert f"APP_IMAGE_DIGEST_SUFFIX=@{previous_digest}" in pin_path.read_text(encoding="utf-8")
+    assert not any(event.startswith("migration-full ") for event in _deploy_events(env))
+
+
+def test_pending_settings_rebind_floor_blocks_older_rollback_before_compose(
+    tmp_path: Path,
+) -> None:
+    root, env, _ = _deploy_harness(tmp_path)
+    unsafe_sha, safe_sha = _settings_rebind_unsafe_and_safe_heads(root)
+    pin_path = root / "config/deploy/dev.env"
+    pin_path.write_text(
+        "APP_IMAGE_REPOSITORY=example.invalid/pkm-app\n" f"APP_IMAGE_TAG={safe_sha}\n",
+        encoding="utf-8",
+    )
+    ownership_root = Path(env["INSTANCE_OWNERSHIP_HOST_STATE_DIR"])
+    ownership_root.mkdir(mode=0o700)
+    receipt = ownership_root / "settings-rebind-runtime-floor-dev.json"
+    receipt.write_text(
+        json.dumps(
+            {
+                "schema": "agentic-pkm.settings-rebind-runtime-floor.v1",
+                "channel": "dev",
+                "phase": "pending",
+                "minimum_settings_rebind_runtime": "1",
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    receipt.chmod(0o600)
+
+    result = _run_rollback(root, env, unsafe_sha)
+
+    assert result.returncode == 78
+    assert "settings rebind floor installation is pending" in result.stderr
+    assert not Path(env["FAKE_DEPLOY_EVENT_LOG"]).exists()
+
+
+def test_installed_settings_floor_routes_module_only_predecessor_to_legacy_guard(
+    tmp_path: Path,
+) -> None:
+    root, env, _ = _deploy_harness(tmp_path)
+    unsafe_sha, safe_sha = _settings_rebind_unsafe_and_safe_heads(root)
+    (root / "config/deploy/dev.env").write_text(
+        "APP_IMAGE_REPOSITORY=example.invalid/pkm-app\n"
+        f"APP_IMAGE_TAG={safe_sha}\n",
+        encoding="utf-8",
+    )
+    ownership_root = Path(env["INSTANCE_OWNERSHIP_HOST_STATE_DIR"])
+    ownership_root.mkdir(mode=0o700)
+    receipt = ownership_root / "settings-rebind-runtime-floor-dev.json"
+    receipt.write_text(
+        json.dumps(
+            {
+                "schema": "agentic-pkm.settings-rebind-runtime-floor.v1",
+                "channel": "dev",
+                "phase": "installed",
+                "minimum_settings_rebind_runtime": "1",
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    receipt.chmod(0o600)
+
+    result = _run_rollback(root, env, unsafe_sha)
+
+    assert result.returncode == 78
+    assert "scalar rollback requires SCALAR_ROLLBACK_VAULT_BINDING_ID" in result.stderr
+    assert not Path(env["FAKE_DEPLOY_EVENT_LOG"]).exists()
+
+
+def test_absent_settings_floor_receipt_blocks_module_only_predecessor(
+    tmp_path: Path,
+) -> None:
+    root, env, _ = _deploy_harness(tmp_path)
+    unsafe_sha, safe_sha = _settings_rebind_unsafe_and_safe_heads(root)
+    (root / "config/deploy/dev.env").write_text(
+        "APP_IMAGE_REPOSITORY=example.invalid/pkm-app\n"
+        f"APP_IMAGE_TAG={safe_sha}\n",
+        encoding="utf-8",
+    )
+
+    result = _run_rollback(root, env, unsafe_sha)
+
+    assert result.returncode == 78
+    assert "settings rebind runtime floor receipt is absent" in result.stderr
+    assert not Path(env["FAKE_DEPLOY_EVENT_LOG"]).exists()
+
+
+def test_absent_receipt_blocks_preattestation_floor_to_prefloor_rollback(
+    tmp_path: Path,
+) -> None:
+    root, env, _ = _deploy_harness(tmp_path)
+    prefloor_sha, floor_sha = _prefloor_and_preattestation_floor_heads(
+        root
+    )
+    (root / "config/deploy/dev.env").write_text(
+        "APP_IMAGE_REPOSITORY=example.invalid/pkm-app\n"
+        f"APP_IMAGE_TAG={floor_sha}\n",
+        encoding="utf-8",
+    )
+
+    result = _run_rollback(root, env, prefloor_sha)
+
+    assert result.returncode == 78
+    assert "settings rebind runtime floor receipt is absent" in result.stderr
+    assert not Path(env["FAKE_DEPLOY_EVENT_LOG"]).exists()
+
+
+def test_floor_capability_inspection_failure_blocks_manual_transition_rollback(
+    tmp_path: Path,
+) -> None:
+    root, env, _ = _deploy_harness(tmp_path)
+    prefloor_sha, floor_sha = _prefloor_and_preattestation_floor_heads(
+        root
+    )
+    (root / "config/deploy/dev.env").write_text(
+        "APP_IMAGE_REPOSITORY=example.invalid/pkm-app\n"
+        f"APP_IMAGE_TAG={floor_sha}\n",
+        encoding="utf-8",
+    )
+    env["FAKE_GIT_FAIL_MATCH"] = f"ls-tree -r --name-only {floor_sha}"
+    env["FAKE_GIT_FAIL_RC"] = "87"
+
+    result = _run_rollback(root, env, prefloor_sha)
+
+    assert result.returncode == 87
+    assert "floor capability inspection failed for current" in result.stderr
+    assert not Path(env["FAKE_DEPLOY_EVENT_LOG"]).exists()
+
+
+def test_malformed_settings_rebind_floor_receipt_blocks_rollback_before_compose(
+    tmp_path: Path,
+) -> None:
+    root, env, sha = _deploy_harness(tmp_path)
+    (root / "config/deploy/dev.env").write_text(
+        "APP_IMAGE_REPOSITORY=example.invalid/pkm-app\n" f"APP_IMAGE_TAG={sha}\n",
+        encoding="utf-8",
+    )
+    ownership_root = Path(env["INSTANCE_OWNERSHIP_HOST_STATE_DIR"])
+    ownership_root.mkdir(mode=0o700)
+    receipt = ownership_root / "settings-rebind-runtime-floor-dev.json"
+    receipt.write_text("{}\n", encoding="utf-8")
+    receipt.chmod(0o600)
+
+    result = _run_rollback(root, env, sha)
+
+    assert result.returncode != 0
+    assert "settings rebind runtime floor receipt is invalid" in result.stderr
+    assert not Path(env["FAKE_DEPLOY_EVENT_LOG"]).exists()
 
 
 def test_prod_archive_preflight_precedes_keychain_lookup(tmp_path: Path) -> None:
@@ -1000,6 +1537,8 @@ class _FakeCursor:
         self._rows = rows
 
     def execute(self, sql, params=None):
+        if os.environ.get("FAKE_OUTBOX_QUERY_UNAVAILABLE") == "1":
+            raise OperationalError("fake: initial schema unavailable")
         return self
 
     def fetchall(self):
@@ -1021,6 +1560,14 @@ class _FakeConnection:
 
 
 def connect(dsn, **kwargs):
+    expected = os.environ.get("FAKE_OUTBOX_EXPECTED_FIELDS")
+    if expected:
+        # Use the real libpq parser. The old permissive fake hid unsupported
+        # SQLAlchemy URLs, missing file passwords and untranslated query hosts.
+        from psycopg.conninfo import conninfo_to_dict
+        fields = conninfo_to_dict(dsn)
+        if fields != json.loads(expected):
+            raise OperationalError("fake: unexpected connection fields")
     # H3 (#3903 round 6): record the exact DSN every call actually received,
     # so a test can assert the real host:port rather than only "not the one
     # poison string" -- a hardcoded host-translation constant drifting from
@@ -1029,7 +1576,7 @@ def connect(dsn, **kwargs):
     log_path = os.environ.get("FAKE_OUTBOX_CONNECT_LOG")
     if log_path:
         with open(log_path, "a", encoding="utf-8") as handle:
-            handle.write(dsn + "\\n")
+            handle.write(("validated-file-connection" if expected else dsn) + "\\n")
     if os.environ.get("FAKE_OUTBOX_DB_UNREACHABLE") == "1":
         raise OperationalError("fake: db unreachable")
     # Regression guard for the ambient-env-contamination bug (#3903 round 3):
@@ -1135,7 +1682,15 @@ def _configure_prod_retry_preflight(
     # process-wide. Symlinking only `app/` sidesteps that entirely.
     if not (pylib_dir / "app").exists():
         (pylib_dir / "app").symlink_to(REPO_ROOT / "app")
-    env["PYTHONPATH"] = str(pylib_dir)
+    # Keep the fixture-only Security.framework shim ahead of the fake psycopg
+    # module. Production code still selects the real provider; only this
+    # isolated subprocess receives the mocked native boundary.
+    shim_paths = [
+        path
+        for path in env.get("PYTHONPATH", "").split(os.pathsep)
+        if path and (Path(path) / "sitecustomize.py").is_file()
+    ]
+    env["PYTHONPATH"] = os.pathsep.join([*shim_paths, str(pylib_dir)])
 
     # H3 (#3903 round 6): always-on connect-attempt log so a test can assert
     # the EXACT host:port a connect() call received, not just "not poison".
@@ -1152,6 +1707,44 @@ def _configure_prod_retry_preflight(
     else:
         env.pop("FAKE_OUTBOX_DB_UNREACHABLE", None)
         env["FAKE_OUTBOX_ROWS_JSON"] = json.dumps(list(rows or []))
+
+
+def _configure_bws_retry_driver(tmp_path: Path, env: dict[str, str], *, host: str = "db") -> None:
+    """Patch only connect; retain the real psycopg conninfo parser and resolver."""
+    import json
+    from urllib.parse import urlencode
+    pylib = tmp_path / "pylib"
+    (pylib / "psycopg.py").unlink()
+    # Avoid replacing the interpreter's sitecustomize hook. A tiny explicit
+    # launcher imports real psycopg then runs the unchanged preflight script.
+    (pylib / "fake_connection.py").write_text(_FAKE_PSYCOPG_MODULE)
+    launcher = tmp_path / "bws-python"
+    launcher.write_text(
+        "#!" + sys.executable + "\n"
+        "import os,runpy,sys\n"
+        "if not sys.argv[1].endswith('prod_deploy_retry_preflight.py'):\n"
+        f"    os.execv({env['PYTHON']!r},[{env['PYTHON']!r},*sys.argv[1:]])\n"
+        "import psycopg\n"
+        "from fake_connection import connect\n"
+        "psycopg.connect=connect\n"
+        "sys.argv=sys.argv[1:]\n"
+        "runpy.run_path(sys.argv[0],run_name='__main__')\n"
+    )
+    launcher.chmod(0o755)
+    env["PYTHON"] = str(launcher)
+    password = tmp_path / "postgres-password"
+    password.write_text("fake-preflight-canary")
+    password.chmod(0o600)
+    fields = {"host": host, "port": "5432", "user": "reporter", "dbname": "custom",
+              "sslmode": "require", "application_name": "bws-retry-check"}
+    env["DATABASE_URL"] = env["DB_DSN"] = "postgresql+psycopg:///?" + urlencode(fields)
+    env["BWS_POSTGRES_PASSWORD_SOURCE"] = str(password)
+    env["BWS_DATABASE_TARGET"] = "local" if host == "db" else "external"
+    env["COMPOSE_PROFILES"] = ""
+    expected = dict(fields, password="fake-preflight-canary")
+    if host == "db":
+        expected.update(hostaddr="127.0.0.1", port="15432")
+    env["FAKE_OUTBOX_EXPECTED_FIELDS"] = json.dumps(expected)
 
 
 def test_deploy_preflights_companion_browser_before_pin_or_compose_mutation(
@@ -1189,6 +1782,121 @@ def test_deploy_preflights_companion_pytest_smoke_before_pin_or_compose_mutation
     assert "companion UI pytest smoke preflight" in result.stderr
     assert not (root / "config/deploy/dev.env").exists()
     assert not (tmp_path / "docker-called").exists()
+
+
+@pytest.mark.parametrize(
+    "legacy_path",
+    [
+        "/Users/operator/agentic-pkm/app-local.md",
+        "/Volumes/legacy/agentic-pkm/app-local.md",
+        "/app/tmp/../tmp/agentic-pkm/app-local.md",
+        "/app/tmp/agentic-pkm/legacy/app-local.md",
+        "/app/tmp/legacy-link/app-local.md",
+    ],
+)
+def test_deploy_preflights_configured_legacy_settings_before_pin_or_compose_mutation(
+    tmp_path: Path, legacy_path: str
+) -> None:
+    """The effective channel env file cannot hide a legacy host source."""
+
+    root, env, sha = _deploy_harness(tmp_path)
+    pin_path = root / "config/deploy/dev.env"
+    pin_before = (
+        "APP_IMAGE_REPOSITORY=example.invalid/pkm-app\n"
+        f"APP_IMAGE_TAG={sha}\n"
+        f"DESIGN_HANDOFF_APP_LOCAL_SETTINGS={legacy_path}\n"
+    )
+    pin_path.write_text(pin_before, encoding="utf-8")
+
+    result = _run_deploy(root, env, sha)
+
+    assert result.returncode == 78, result.stdout + result.stderr
+    assert "configured DESIGN_HANDOFF_APP_LOCAL_SETTINGS" in result.stderr
+    assert legacy_path not in result.stderr
+    assert pin_path.read_text(encoding="utf-8") == pin_before
+    assert _deploy_events(env) == ["archive-preflight dev"]
+    assert not (tmp_path / "docker-called").exists()
+    assert not (root / "config/deploy/dev.env.lock").exists()
+    assert not (root / "config/deploy/dev.previous.env").exists()
+    assert not (root / "config/deploy/dev.migration-pending.env").exists()
+
+
+def test_deploy_preflights_duplicate_legacy_settings_before_pin_or_compose_mutation(
+    tmp_path: Path,
+) -> None:
+    """A later unsafe duplicate cannot be hidden by an earlier canonical value."""
+
+    root, env, sha = _deploy_harness(tmp_path)
+    pin_path = root / "config/deploy/dev.env"
+    pin_before = (
+        "APP_IMAGE_REPOSITORY=example.invalid/pkm-app\n"
+        f"APP_IMAGE_TAG={sha}\n"
+        "  DESIGN_HANDOFF_APP_LOCAL_SETTINGS=/app/tmp/agentic-pkm/app-local.md\n"
+        "\texport DESIGN_HANDOFF_APP_LOCAL_SETTINGS = /Users/operator/agentic-pkm/app-local.md\n"
+    )
+    pin_path.write_text(pin_before, encoding="utf-8")
+
+    result = _run_deploy(root, env, sha)
+
+    assert result.returncode == 78, result.stdout + result.stderr
+    assert "duplicate DESIGN_HANDOFF_APP_LOCAL_SETTINGS" in result.stderr
+    assert pin_path.read_text(encoding="utf-8") == pin_before
+    assert _deploy_events(env) == ["archive-preflight dev"]
+    assert not (tmp_path / "docker-called").exists()
+    assert not (root / "config/deploy/dev.env.lock").exists()
+
+
+def test_deploy_passes_configured_canonical_legacy_settings_to_init(
+    tmp_path: Path,
+) -> None:
+    """A supported channel-file path remains the init CLI value."""
+
+    root, env, sha = _deploy_harness(tmp_path)
+    pin_path = root / "config/deploy/dev.env"
+    pin_path.write_text(
+        "APP_IMAGE_REPOSITORY=example.invalid/pkm-app\n"
+        f"APP_IMAGE_TAG={sha}\n"
+        "export DESIGN_HANDOFF_APP_LOCAL_SETTINGS = /app/tmp/agentic-pkm/app-local.md\n",
+        encoding="utf-8",
+    )
+
+    result = _run_deploy(root, env, sha)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert any(
+        "instance-state-init" in event
+        and "--legacy-path /app/tmp/agentic-pkm/app-local.md" in event
+        for event in _deploy_events(env)
+    )
+
+
+@pytest.mark.parametrize(
+    "assignment",
+    [
+        "DESIGN_HANDOFF_APP_LOCAL_SETTINGS=/app/tmp/agentic-pkm/app-local.md # canonical",
+        'DESIGN_HANDOFF_APP_LOCAL_SETTINGS="/app/tmp/agentic-pkm/app-local.md" # canonical',
+    ],
+)
+def test_deploy_accepts_compose_inline_comment_on_canonical_legacy_settings(
+    tmp_path: Path, assignment: str
+) -> None:
+    root, env, sha = _deploy_harness(tmp_path)
+    pin_path = root / "config/deploy/dev.env"
+    pin_path.write_text(
+        "APP_IMAGE_REPOSITORY=example.invalid/pkm-app\n"
+        f"APP_IMAGE_TAG={sha}\n"
+        f"{assignment}\n",
+        encoding="utf-8",
+    )
+
+    result = _run_deploy(root, env, sha)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert any(
+        "instance-state-init" in event
+        and "--legacy-path /app/tmp/agentic-pkm/app-local.md" in event
+        for event in _deploy_events(env)
+    )
 
 
 def test_deploy_receipt_records_embedding_cutover_acknowledgement(tmp_path: Path) -> None:
@@ -1250,13 +1958,76 @@ def test_acknowledged_embedding_cutover_stages_compose_before_transition_smoke(
     )
 
 
-def test_unacknowledged_deploy_keeps_strict_compose_startup(tmp_path: Path) -> None:
+def test_acknowledged_embedding_cutover_allows_transitional_health(tmp_path: Path) -> None:
     root, env, sha = _deploy_harness(tmp_path)
+    env["FAKE_READINESS"] = "fail"
+    env["FAKE_REQUIRED_HEALTH"] = "fail"
 
-    result = _run_deploy(root, env, sha)
+    result = _run_deploy(root, env, sha, "--ack-embedding-rebuild-required")
 
     assert result.returncode == 0, result.stdout + result.stderr
     events = _deploy_events(env)
+    assert any("/healthz" in event for event in events)
+    assert any("/readyz" in event for event in events)
+    assert any("/api/health" in event for event in events)
+
+
+def test_acknowledged_embedding_cutover_keeps_required_health_strict_when_readyz_is_green(
+    tmp_path: Path,
+) -> None:
+    root, env, sha = _deploy_harness(tmp_path)
+    env["FAKE_READINESS"] = "pass"
+    env["FAKE_REQUIRED_HEALTH"] = "fail"
+
+    result = _run_deploy(root, env, sha, "--ack-embedding-rebuild-required")
+
+    assert result.returncode == 1
+    assert "health gate failed" in result.stderr
+    events = _deploy_events(env)
+    assert any("/readyz" in event for event in events)
+    assert any("/api/health" in event for event in events)
+
+
+def test_acknowledged_embedding_cutover_keeps_independent_readiness_failure_blocking(
+    tmp_path: Path,
+) -> None:
+    root, env, sha = _deploy_harness(tmp_path)
+    env["FAKE_READINESS"] = "fail"
+    env["FAKE_REQUIRED_HEALTH"] = "fail"
+    env["FAKE_PRODUCT_READINESS"] = "fail"
+
+    result = _run_deploy(root, env, sha, "--ack-embedding-rebuild-required")
+
+    assert result.returncode == 1
+    assert "health gate failed" in result.stderr
+    events = _deploy_events(env)
+    assert any("/readyz" in event for event in events)
+
+
+@pytest.mark.parametrize(
+    ("action", "failure_env", "failed_endpoint"),
+    [
+        ("deploy", "FAKE_READINESS", "/readyz"),
+        ("deploy", "FAKE_REQUIRED_HEALTH", "/api/health"),
+        ("rollback", "FAKE_READINESS", "/readyz"),
+        ("rollback", "FAKE_REQUIRED_HEALTH", "/api/health"),
+    ],
+)
+def test_unacknowledged_deploy_keeps_strict_health_gates_for_deploy_and_rollback(
+    tmp_path: Path, action: str, failure_env: str, failed_endpoint: str
+) -> None:
+    root, env, sha = _deploy_harness(tmp_path)
+    env[failure_env] = "fail"
+
+    if action == "deploy":
+        result = _run_deploy(root, env, sha)
+    else:
+        result = _run_rollback(root, env, sha)
+
+    assert result.returncode == 1
+    assert "health gate failed" in result.stderr
+    events = _deploy_events(env)
+    assert any(failed_endpoint in event for event in events)
     assert any(
         event.endswith(
             "up -d --force-recreate api worker watcher heimdal-capture-watch companion-ui"
@@ -1266,11 +2037,12 @@ def test_unacknowledged_deploy_keeps_strict_compose_startup(tmp_path: Path) -> N
     assert not any("--no-deps companion-ui" in event for event in events)
 
 
-def test_acknowledged_embedding_cutover_liveness_failure_rolls_back_candidate(
+def test_acknowledged_embedding_cutover_liveness_failure_retains_floored_candidate(
     tmp_path: Path,
 ) -> None:
-    root, env, sha = _deploy_harness(tmp_path)
-    previous_sha = "1" * 40
+    root, env, _ = _deploy_harness(tmp_path)
+    previous_sha, sha = _settings_rebind_unsafe_and_safe_heads(root)
+    env["FAKE_SHA"] = sha
     pin_path = root / "config/deploy/dev.env"
     pin_path.write_text(
         "APP_IMAGE_REPOSITORY=example.invalid/pkm-app\n" f"APP_IMAGE_TAG={previous_sha}\n",
@@ -1282,13 +2054,14 @@ def test_acknowledged_embedding_cutover_liveness_failure_rolls_back_candidate(
 
     assert result.returncode == 1
     assert "service recreate/liveness gate failed" in result.stderr
-    assert f"APP_IMAGE_TAG={previous_sha}" in pin_path.read_text(encoding="utf-8")
+    assert f"APP_IMAGE_TAG={sha}" in pin_path.read_text(encoding="utf-8")
+    assert "settings rebind floor is installed" in result.stderr
     events = _deploy_events(env)
     assert any(
         event.endswith("up -d --force-recreate api worker watcher heimdal-capture-watch")
         for event in events
     )
-    assert any(
+    assert not any(
         event.endswith(
             "up -d --force-recreate api worker watcher heimdal-capture-watch companion-ui"
         )
@@ -1296,11 +2069,115 @@ def test_acknowledged_embedding_cutover_liveness_failure_rolls_back_candidate(
     )
 
 
-def test_acknowledged_embedding_cutover_gateway_failure_rolls_back_candidate(
+def test_missing_settings_floor_receipt_never_auto_restarts_module_only_predecessor(
     tmp_path: Path,
 ) -> None:
-    root, env, sha = _deploy_harness(tmp_path)
-    previous_sha = "2" * 40
+    root, env, _ = _deploy_harness(tmp_path)
+    previous_sha, sha = _settings_rebind_unsafe_and_safe_heads(root)
+    env["FAKE_SHA"] = sha
+    pin_path = root / "config/deploy/dev.env"
+    pin_path.write_text(
+        "APP_IMAGE_REPOSITORY=example.invalid/pkm-app\n"
+        f"APP_IMAGE_TAG={previous_sha}\n",
+        encoding="utf-8",
+    )
+    receipt = (
+        Path(env["INSTANCE_OWNERSHIP_HOST_STATE_DIR"])
+        / "settings-rebind-runtime-floor-dev.json"
+    )
+    env["FAKE_REMOVE_SETTINGS_REBIND_RECEIPT"] = str(receipt)
+    env["FAKE_API_LIVENESS"] = "fail"
+
+    result = _run_deploy(root, env, sha, "--ack-embedding-rebuild-required")
+
+    assert result.returncode == 1
+    assert not receipt.exists()
+    assert "settings rebind floor receipt is absent" in result.stderr
+    assert f"APP_IMAGE_TAG={sha}" in pin_path.read_text(encoding="utf-8")
+    strict_recreates = [
+        event
+        for event in _deploy_events(env)
+        if event.endswith(
+            "up -d --force-recreate api worker watcher heimdal-capture-watch companion-ui"
+        )
+    ]
+    assert strict_recreates == []
+
+
+def test_missing_receipt_never_auto_rolls_floor_candidate_back_to_prefloor(
+    tmp_path: Path,
+) -> None:
+    root, env, _ = _deploy_harness(tmp_path)
+    previous_sha, sha = _prefloor_and_preattestation_floor_heads(root)
+    env["FAKE_SHA"] = sha
+    pin_path = root / "config/deploy/dev.env"
+    pin_path.write_text(
+        "APP_IMAGE_REPOSITORY=example.invalid/pkm-app\n"
+        f"APP_IMAGE_TAG={previous_sha}\n",
+        encoding="utf-8",
+    )
+    receipt = (
+        Path(env["INSTANCE_OWNERSHIP_HOST_STATE_DIR"])
+        / "settings-rebind-runtime-floor-dev.json"
+    )
+    env["FAKE_REMOVE_SETTINGS_REBIND_RECEIPT"] = str(receipt)
+    env["FAKE_API_LIVENESS"] = "fail"
+
+    result = _run_deploy(root, env, sha, "--ack-embedding-rebuild-required")
+
+    assert result.returncode == 1
+    assert not receipt.exists()
+    assert "settings rebind floor receipt is absent" in result.stderr
+    assert f"APP_IMAGE_TAG={sha}" in pin_path.read_text(encoding="utf-8")
+    assert not any(
+        event.endswith(
+            "up -d --force-recreate api worker watcher heimdal-capture-watch companion-ui"
+        )
+        for event in _deploy_events(env)
+    )
+
+
+def test_floor_capability_inspection_failure_retains_deploy_candidate(
+    tmp_path: Path,
+) -> None:
+    root, env, _ = _deploy_harness(tmp_path)
+    previous_sha, sha = _prefloor_and_preattestation_floor_heads(root)
+    env["FAKE_SHA"] = sha
+    pin_path = root / "config/deploy/dev.env"
+    pin_path.write_text(
+        "APP_IMAGE_REPOSITORY=example.invalid/pkm-app\n"
+        f"APP_IMAGE_TAG={previous_sha}\n",
+        encoding="utf-8",
+    )
+    receipt = (
+        Path(env["INSTANCE_OWNERSHIP_HOST_STATE_DIR"])
+        / "settings-rebind-runtime-floor-dev.json"
+    )
+    env["FAKE_REMOVE_SETTINGS_REBIND_RECEIPT"] = str(receipt)
+    env["FAKE_API_LIVENESS"] = "fail"
+    env["FAKE_GIT_FAIL_MATCH"] = f"ls-tree -r --name-only {sha}"
+    env["FAKE_GIT_FAIL_RC"] = "87"
+
+    result = _run_deploy(root, env, sha, "--ack-embedding-rebuild-required")
+
+    assert result.returncode == 1
+    assert not receipt.exists()
+    assert "floor capability inspection failed for the target (status 87)" in result.stderr
+    assert f"APP_IMAGE_TAG={sha}" in pin_path.read_text(encoding="utf-8")
+    assert not any(
+        event.endswith(
+            "up -d --force-recreate api worker watcher heimdal-capture-watch companion-ui"
+        )
+        for event in _deploy_events(env)
+    )
+
+
+def test_acknowledged_embedding_cutover_gateway_failure_retains_floored_candidate(
+    tmp_path: Path,
+) -> None:
+    root, env, _ = _deploy_harness(tmp_path)
+    previous_sha, sha = _settings_rebind_unsafe_and_safe_heads(root)
+    env["FAKE_SHA"] = sha
     pin_path = root / "config/deploy/dev.env"
     pin_path.write_text(
         "APP_IMAGE_REPOSITORY=example.invalid/pkm-app\n" f"APP_IMAGE_TAG={previous_sha}\n",
@@ -1312,10 +2189,11 @@ def test_acknowledged_embedding_cutover_gateway_failure_rolls_back_candidate(
 
     assert result.returncode == 24
     assert "service recreate/liveness gate failed" in result.stderr
-    assert f"APP_IMAGE_TAG={previous_sha}" in pin_path.read_text(encoding="utf-8")
+    assert f"APP_IMAGE_TAG={sha}" in pin_path.read_text(encoding="utf-8")
+    assert "settings rebind floor is installed" in result.stderr
     events = _deploy_events(env)
     assert any("--no-deps companion-ui" in event for event in events)
-    assert any(
+    assert not any(
         event.endswith(
             "up -d --force-recreate api worker watcher heimdal-capture-watch companion-ui"
         )
@@ -1355,6 +2233,462 @@ def test_forward_only_migration_failure_retains_compatible_target_image(tmp_path
         )
     ]
     assert len(strict_recreates) == 1
+
+
+def _forward_only_nonprod_harness(
+    tmp_path: Path, channel: str,
+) -> tuple[Path, dict[str, str], str, str]:
+    root, env, previous_sha = _deploy_harness(tmp_path)
+    if channel == "test":
+        _configure_dev_test_environment_clobber_preflight(
+            root, env, tmp_path, channel="test", overlay_content=_HEIMDAL_FIXED_OVERLAY
+        )
+        test_runtime_env = root / "tmp-test/runtime.env"
+        test_runtime_env.write_text(
+            test_runtime_env.read_text(encoding="utf-8") + "TTS_ENABLED=false\n",
+            encoding="utf-8",
+        )
+    pin_path = root / f"config/deploy/{channel}.env"
+    pin_path.write_text(
+        "APP_IMAGE_REPOSITORY=example.invalid/pkm-app\n"
+        f"APP_IMAGE_TAG={previous_sha}\n",
+        encoding="utf-8",
+    )
+    migration = root / "app/alembic/versions/forward_only_nonprod.py"
+    migration.write_text(
+        'revision = "forward_only_nonprod"\n'
+        f'down_revision = "{previous_sha[:12]}"\n'
+        'reversibility = "forward-only"\n',
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "add", str(migration.relative_to(root))], cwd=root, check=True)
+    subprocess.run(
+        ["git", "commit", "-qm", f"add {channel} forward-only migration"],
+        cwd=root,
+        check=True,
+    )
+    target_sha = subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], cwd=root, text=True
+    ).strip()
+    env["FAKE_SHA"] = target_sha
+    return root, env, previous_sha, target_sha
+
+
+def _assert_nonprod_forward_only_migration_policy(
+    tmp_path: Path, channel: str, *, automatic: bool = False
+) -> None:
+    root, env, _previous_sha, target_sha = _forward_only_nonprod_harness(tmp_path, channel)
+    pin_path = root / f"config/deploy/{channel}.env"
+
+    from app.ops import postgres_deploy_linux as linux
+    from types import SimpleNamespace
+
+    assert linux._raw_representation_migration_pending(
+        SimpleNamespace(root=root, channel=channel), target_sha, automatic=automatic
+    ) is False
+    digest = "sha256:" + "b" * 64
+    extra = ("--automatic", "--image-digest", digest) if automatic else ()
+    result = _run_deploy(root, env, target_sha, *extra, channel=channel)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "migration gate ok: 1 migration(s), forward_only=1" in result.stdout
+    events = _deploy_events(env)
+    assert any(event.startswith("migration-full ack=") for event in events)
+    assert not any(event.startswith("migration-token-probe ") for event in events)
+    assert f"APP_IMAGE_TAG={target_sha}" in pin_path.read_text(encoding="utf-8")
+    deployment = json.loads(
+        (root / "ops/deployments" / f"{channel}-latest.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    receipt = deployment["migration_receipt"]
+    assert receipt["forward_only"] == ["forward_only_nonprod.py"]
+    assert receipt["ack_forward_only"] is False
+    assert receipt["classification_decisions"] == [
+        {
+            "migration": "forward_only_nonprod.py",
+            "classification": "forward-only",
+            "is_forward_only": True,
+        }
+    ]
+    if automatic:
+        assert deployment["image_digest"] == digest
+        assert deployment["automatic"] is True
+        assert deployment["image"].endswith(":" + target_sha + "@" + digest)
+        assert "APP_IMAGE_DIGEST_SUFFIX=@" + digest in pin_path.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("channel", ["dev", "test"])
+def test_nonprod_forward_only_migration_does_not_require_operator_ack(
+    tmp_path: Path, channel: str
+) -> None:
+    _assert_nonprod_forward_only_migration_policy(tmp_path, channel)
+
+
+def test_prod_forward_only_ack_is_bound_before_writer_stop_and_full_migrate(
+    tmp_path: Path,
+) -> None:
+    root, env, previous_sha = _deploy_harness(tmp_path)
+    pin_path = root / "config/deploy/prod.env"
+    pin_path.write_text(
+        "APP_IMAGE_REPOSITORY=example.invalid/pkm-app\n"
+        f"APP_IMAGE_TAG={previous_sha}\n",
+        encoding="utf-8",
+    )
+    migration = root / "app/alembic/versions/forward_only_prod.py"
+    migration.write_text(
+        'revision = "forward_only_prod"\n'
+        f'down_revision = "{previous_sha[:12]}"\n'
+        'reversibility = "forward-only"\n',
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "add", str(migration.relative_to(root))], cwd=root, check=True)
+    subprocess.run(["git", "commit", "-qm", "add prod forward-only migration"], cwd=root, check=True)
+    target_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+    token = "prod-migration-ack.v1:" + "1" * 64
+    env.update(
+        {
+            "FAKE_SHA": target_sha,
+            "APP_IMAGE_REPOSITORY": "example.invalid/pkm-app",
+            "FAKE_MIGRATION_GATE_TOKEN": token,
+            "DEPLOY_ACK_FORWARD_ONLY": "1",
+        }
+    )
+    _configure_prod_retry_preflight(root, env, tmp_path, rows=[])
+
+    result = _run_deploy(root, env, target_sha, channel="prod")
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    events = _deploy_events(env)
+    probe_index = next(
+        index for index, event in enumerate(events) if event.startswith("migration-token-probe ")
+    )
+    stop_index = next(index for index, event in enumerate(events) if " stop api worker watcher" in event)
+    full_index = next(index for index, event in enumerate(events) if event.startswith("migration-full "))
+    assert probe_index < stop_index < full_index
+    assert "selector=1 ack=" in events[probe_index]
+    assert events[probe_index - 1] == (
+        f"migration-token-image=example.invalid/pkm-app:{target_sha}@sha256:" + "b" * 64
+    )
+    assert events[full_index] == f"migration-full ack={token}"
+
+
+def test_prod_forward_only_token_probe_failure_prevents_writer_stop(
+    tmp_path: Path,
+) -> None:
+    root, env, previous_sha = _deploy_harness(tmp_path)
+    pin_path = root / "config/deploy/prod.env"
+    pin_path.write_text(
+        "APP_IMAGE_REPOSITORY=example.invalid/pkm-app\n"
+        f"APP_IMAGE_TAG={previous_sha}\n",
+        encoding="utf-8",
+    )
+    migration = root / "app/alembic/versions/forward_only_probe_failure.py"
+    migration.write_text(
+        'revision = "forward_only_probe_failure"\n'
+        f'down_revision = "{previous_sha[:12]}"\n'
+        'reversibility = "forward-only"\n',
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "add", str(migration.relative_to(root))], cwd=root, check=True)
+    subprocess.run(["git", "commit", "-qm", "add probe failure migration"], cwd=root, check=True)
+    target_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+    env.update(
+        {
+            "FAKE_SHA": target_sha,
+            "FAKE_MIGRATION_GATE_TOKEN": "not-a-decision-token",
+            "DEPLOY_ACK_FORWARD_ONLY": "1",
+        }
+    )
+    _configure_prod_retry_preflight(root, env, tmp_path, rows=[])
+
+    result = _run_deploy(root, env, target_sha, channel="prod")
+
+    assert result.returncode == 78
+    assert "invalid decision token before writer stop" in result.stderr
+    events = _deploy_events(env)
+    assert any(event.startswith("migration-token-probe ") for event in events)
+    assert not any(" stop api worker watcher" in event for event in events)
+    assert not any(event.startswith("migration-full ") for event in events)
+    assert not (root / "config/deploy/prod.migration-pending.env").exists()
+    assert f"APP_IMAGE_TAG={previous_sha}" in pin_path.read_text(encoding="utf-8")
+
+
+def test_prod_forward_only_ambiguous_token_probe_prevents_writer_stop(
+    tmp_path: Path,
+) -> None:
+    root, env, previous_sha = _deploy_harness(tmp_path)
+    pin_path = root / "config/deploy/prod.env"
+    pin_path.write_text(
+        "APP_IMAGE_REPOSITORY=example.invalid/pkm-app\n"
+        f"APP_IMAGE_TAG={previous_sha}\n",
+        encoding="utf-8",
+    )
+    migration = root / "app/alembic/versions/forward_only_ambiguous_probe.py"
+    migration.write_text(
+        'revision = "forward_only_ambiguous_probe"\n'
+        f'down_revision = "{previous_sha[:12]}"\n'
+        'reversibility = "forward-only"\n',
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "add", str(migration.relative_to(root))], cwd=root, check=True)
+    subprocess.run(
+        ["git", "commit", "-qm", "add ambiguous probe migration"], cwd=root, check=True
+    )
+    target_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+    env.update(
+        {
+            "FAKE_SHA": target_sha,
+            "FAKE_MIGRATION_GATE_TOKEN": "prod-migration-ack.v1:" + "2" * 64,
+            "FAKE_MIGRATION_GATE_EXTRA_OUTPUT": "unexpected second line",
+            "DEPLOY_ACK_FORWARD_ONLY": "1",
+        }
+    )
+    _configure_prod_retry_preflight(root, env, tmp_path, rows=[])
+
+    result = _run_deploy(root, env, target_sha, channel="prod")
+
+    assert result.returncode == 78
+    assert "ambiguous output before writer stop" in result.stderr
+    events = _deploy_events(env)
+    assert any(event.startswith("migration-token-probe ") for event in events)
+    assert not any(" stop api worker watcher" in event for event in events)
+    assert not any(event.startswith("migration-full ") for event in events)
+    assert not (root / "config/deploy/prod.migration-pending.env").exists()
+    assert f"APP_IMAGE_TAG={previous_sha}" in pin_path.read_text(encoding="utf-8")
+
+
+def test_prod_forward_only_requires_ack_before_writer_stop_when_pending(
+    tmp_path: Path,
+) -> None:
+    root, env, previous_sha = _deploy_harness(tmp_path)
+    _configure_prod_retry_preflight(root, env, tmp_path, rows=[])
+    pin_path = root / "config/deploy/prod.env"
+    pin_path.write_text(
+        "APP_IMAGE_REPOSITORY=example.invalid/pkm-app\n"
+        f"APP_IMAGE_TAG={previous_sha}\n",
+        encoding="utf-8",
+    )
+    migration = root / "app/alembic/versions/forward_only_requires_ack.py"
+    migration.write_text(
+        'revision = "forward_only_requires_ack"\n'
+        f'down_revision = "{previous_sha[:12]}"\n'
+        'reversibility = "forward-only"\n',
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "add", str(migration.relative_to(root))], cwd=root, check=True)
+    subprocess.run(["git", "commit", "-qm", "add ack-required migration"], cwd=root, check=True)
+    target_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+    env.update(
+        {
+            "FAKE_SHA": target_sha,
+            "FAKE_MIGRATION_GATE_TOKEN": "prod-migration-ack.v1:" + "3" * 64,
+        }
+    )
+
+    result = _run_deploy(root, env, target_sha, channel="prod")
+
+    assert result.returncode == 42
+    assert "--ack-forward-only is required before writer stop" in result.stderr
+    events = _deploy_events(env)
+    assert any(event.startswith("migration-token-probe ") for event in events)
+    assert f"migration-token-image=ghcr.io/rasmustho/pkm-app:{target_sha}@sha256:" + "b" * 64 in events
+    assert not any(" stop api worker watcher" in event for event in events)
+    assert not (root / "config/deploy/prod.migration-pending.env").exists()
+    assert f"APP_IMAGE_TAG={previous_sha}" in pin_path.read_text(encoding="utf-8")
+
+
+def test_prod_pending_forward_only_requires_ack_even_when_changed_migrations_are_reversible(
+    tmp_path: Path,
+) -> None:
+    root, env, previous_sha = _deploy_harness(tmp_path)
+    _configure_prod_retry_preflight(root, env, tmp_path, rows=[])
+    pin_path = root / "config/deploy/prod.env"
+    pin_path.write_text(
+        "APP_IMAGE_REPOSITORY=example.invalid/pkm-app\n"
+        f"APP_IMAGE_TAG={previous_sha}\n",
+        encoding="utf-8",
+    )
+    migration = root / "app/alembic/versions/reversible_source_delta.py"
+    migration.write_text(
+        'revision = "reversible_source_delta"\n'
+        f'down_revision = "{previous_sha[:12]}"\n'
+        'reversibility = "reversible"\n',
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "add", str(migration.relative_to(root))], cwd=root, check=True)
+    subprocess.run(
+        ["git", "commit", "-qm", "add reversible migration delta"],
+        cwd=root,
+        check=True,
+    )
+    target_sha = subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], cwd=root, text=True
+    ).strip()
+    env.update(
+        {
+            "FAKE_SHA": target_sha,
+            "FAKE_MIGRATION_GATE_TOKEN": "prod-migration-ack.v1:" + "4" * 64,
+        }
+    )
+
+    result = _run_deploy(root, env, target_sha, channel="prod")
+
+    assert result.returncode == 42
+    assert "--ack-forward-only is required before writer stop" in result.stderr
+    events = _deploy_events(env)
+    assert any(event.startswith("migration-token-probe ") for event in events)
+    assert f"migration-token-image=ghcr.io/rasmustho/pkm-app:{target_sha}@sha256:" + "b" * 64 in events
+    assert not any(" stop api worker watcher" in event for event in events)
+    assert not (root / "config/deploy/prod.migration-pending.env").exists()
+    assert f"APP_IMAGE_TAG={previous_sha}" in pin_path.read_text(encoding="utf-8")
+
+
+def test_prod_empty_migration_delta_still_requires_ack_for_live_pending_forward_only(
+    tmp_path: Path,
+) -> None:
+    root, env, current_sha = _deploy_harness(tmp_path)
+    _configure_prod_retry_preflight(root, env, tmp_path, rows=[])
+    pin_path = root / "config/deploy/prod.env"
+    pin_path.write_text(
+        "APP_IMAGE_REPOSITORY=example.invalid/pkm-app\n"
+        f"APP_IMAGE_TAG={current_sha}\n",
+        encoding="utf-8",
+    )
+    env.update(
+        {
+            "FAKE_SHA": current_sha,
+            "FAKE_MIGRATION_GATE_TOKEN": "prod-migration-ack.v1:" + "5" * 64,
+        }
+    )
+
+    result = _run_deploy(root, env, current_sha, channel="prod")
+
+    assert result.returncode == 42
+    assert "--ack-forward-only is required before writer stop" in result.stderr
+    events = _deploy_events(env)
+    assert "migration gate ok: 0 migration(s), forward_only=0" in result.stdout
+    assert f"migration-token-image=ghcr.io/rasmustho/pkm-app:{current_sha}@sha256:" + "b" * 64 in events
+    assert any(event.startswith("migration-token-probe ") for event in events)
+    assert not any(" stop api worker watcher" in event for event in events)
+    assert not (root / "config/deploy/prod.migration-pending.env").exists()
+    assert f"APP_IMAGE_TAG={current_sha}" in pin_path.read_text(encoding="utf-8")
+
+
+def test_prod_empty_delta_forward_only_failure_retries_through_durable_marker(
+    tmp_path: Path,
+) -> None:
+    root, env, current_sha = _deploy_harness(tmp_path)
+    (root / "code_only_change.py").write_text(
+        '"""A deployment commit with no migration-tree changes."""\n',
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "add", "code_only_change.py"], cwd=root, check=True)
+    subprocess.run(
+        ["git", "commit", "-qm", "add code-only deployment change"],
+        cwd=root,
+        check=True,
+    )
+    target_sha = subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], cwd=root, text=True
+    ).strip()
+    pin_path = root / "config/deploy/prod.env"
+    pin_path.write_text(
+        "APP_IMAGE_REPOSITORY=example.invalid/pkm-app\n"
+        f"APP_IMAGE_TAG={current_sha}\n",
+        encoding="utf-8",
+    )
+    token = "prod-migration-ack.v1:" + "6" * 64
+    env.update(
+        {
+            "APP_IMAGE_REPOSITORY": "example.invalid/pkm-app",
+            "FAKE_SHA": target_sha,
+            "FAKE_MIGRATION_GATE_TOKEN": token,
+            "DEPLOY_ACK_FORWARD_ONLY": "1",
+            "FAKE_DOCKER_FAIL_MATCH": "exit-code-from migrate",
+        }
+    )
+    _configure_prod_retry_preflight(root, env, tmp_path, rows=[])
+
+    first = _run_deploy(root, env, target_sha, channel="prod")
+
+    pending = root / "config/deploy/prod.migration-pending.env"
+    assert first.returncode == 24
+    assert "forward-only migration execution started and its commit state is ambiguous" in first.stderr
+    marker = pending.read_text(encoding="utf-8")
+    assert f"FROM_SHA={current_sha}" in marker
+    assert f"TARGET_SHA={target_sha}" in marker
+    assert "ACK_FORWARD_ONLY=1" in marker
+    assert f"APP_IMAGE_TAG={target_sha}" in pin_path.read_text(encoding="utf-8")
+    assert f"migration-token-image=example.invalid/pkm-app:{target_sha}@sha256:" + "b" * 64 in _deploy_events(env)
+
+    env.pop("FAKE_DOCKER_FAIL_MATCH")
+    env["FAKE_MIGRATION_GATE_RESULT"] = "prod-migration-no-forward-only-pending.v1"
+
+    second = _run_deploy(root, env, target_sha, channel="prod")
+
+    assert second.returncode == 0, second.stdout + second.stderr
+    assert "migration retry: revalidating" in second.stdout
+    assert not pending.exists()
+    migrate_events = [
+        event for event in _deploy_events(env) if "exit-code-from migrate" in event
+    ]
+    assert len(migrate_events) == 2
+
+
+def test_prod_metadata_only_forward_marker_delta_needs_no_ack_when_none_pending(
+    tmp_path: Path,
+) -> None:
+    root, env, previous_sha = _deploy_harness(tmp_path)
+    pin_path = root / "config/deploy/prod.env"
+    pin_path.write_text(
+        "APP_IMAGE_REPOSITORY=example.invalid/pkm-app\n"
+        f"APP_IMAGE_TAG={previous_sha}\n",
+        encoding="utf-8",
+    )
+    migration = root / "app/alembic/versions/forward_only_marker_update.py"
+    migration.write_text(
+        'revision = "forward_only_marker_update"\n'
+        f'down_revision = "{previous_sha[:12]}"\n'
+        'reversibility = "forward-only"\n',
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "add", str(migration.relative_to(root))], cwd=root, check=True)
+    subprocess.run(
+        ["git", "commit", "-qm", "add forward-only classification marker"],
+        cwd=root,
+        check=True,
+    )
+    target_sha = subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], cwd=root, text=True
+    ).strip()
+    env.update(
+        {
+            "FAKE_SHA": target_sha,
+            "FAKE_MIGRATION_GATE_RESULT": "prod-migration-no-forward-only-pending.v1",
+        }
+    )
+    _configure_prod_retry_preflight(root, env, tmp_path, rows=[])
+
+    result = _run_deploy(root, env, target_sha, channel="prod")
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "no forward-only migration is pending; acknowledgement not required" in result.stdout
+    events = _deploy_events(env)
+    probe_index = next(
+        index for index, event in enumerate(events) if event.startswith("migration-token-probe ")
+    )
+    stop_index = next(index for index, event in enumerate(events) if " stop api worker watcher" in event)
+    full_index = next(index for index, event in enumerate(events) if event.startswith("migration-full "))
+    assert probe_index < stop_index < full_index
+    assert events[full_index] == "migration-full ack="
+    deployment = json.loads(
+        (root / "ops/deployments/prod-latest.json").read_text(encoding="utf-8")
+    )
+    assert deployment["stable_promotion"] == {"fixture": "admitted-prod-promotion"}
+    receipt = deployment["migration_receipt"]
+    assert receipt["forward_only"] == ["forward_only_marker_update.py"]
+    assert receipt["ack_forward_only"] is False
 
 
 def test_forward_only_pull_failure_restores_previous_pin_before_migration(tmp_path: Path) -> None:
@@ -1404,10 +2738,13 @@ def test_target_commit_migration_is_classified_when_target_is_not_checked_out(
 
     result = _run_deploy(root, env, target_sha)
 
-    assert result.returncode == 42
-    assert "forward-only migrations require" in result.stderr
-    assert "migration gate blocked before recreate" in result.stderr
-    assert not (tmp_path / "docker-called").exists()
+    # DEV accepts a classified forward-only migration without PROD's
+    # acknowledgement. The fixture's version probe reports the old pin, so
+    # reaching that later gate proves classification read the target commit
+    # even though it is not checked out.
+    assert result.returncode == 1
+    assert "migration gate ok: 1 migration(s), forward_only=1" in result.stdout
+    assert "version gate failed" in result.stderr
 
 
 def test_migration_materialization_failure_blocks_before_pin_or_compose(
@@ -2015,6 +3352,18 @@ services:
       HEIMDAL_CAPTURE_WATCH_DIR: ${HEIMDAL_CAPTURE_WATCH_DIR:-}
 """
 
+# Reproduces the retained base-service layout-note shape from the #5364 fix:
+# an unset shell interpolation shadows the generated runtime env value.
+_LAYOUT_NOTE_CLOBBER_OVERLAY = """\
+services:
+  api:
+    env_file:
+      - path: ${WATCHER_RUNTIME_ENV_FILE:-./tmp/runtime.env}
+        required: false
+    environment:
+      VAULT_LAYOUT_NOTE_REL: ${VAULT_LAYOUT_NOTE_REL:-}
+"""
+
 #: The fixed shape (commit f95a6811): no `environment:` override at all for
 #: the host-specific key -- it rides the env_file chain untouched.
 _HEIMDAL_FIXED_OVERLAY = """\
@@ -2057,7 +3406,10 @@ def _configure_dev_test_environment_clobber_preflight(
     runtime_dir = root / ("tmp-test" if channel == "test" else "tmp")
     runtime_dir.mkdir(exist_ok=True)
     (runtime_dir / "runtime.env").write_text(
-        "HEIMDAL_CAPTURE_WATCH_DIR=/real/capture/dir\n", encoding="utf-8"
+        f"LOCAL_UID={os.getuid()}\nLOCAL_GID={os.getgid()}\n"
+        "HEIMDAL_CAPTURE_WATCH_DIR=/real/capture/dir\n"
+        "VAULT_LAYOUT_NOTE_REL=custom/vault.layout.md\n",
+        encoding="utf-8",
     )
     # Ambient interpolation sources this preflight must resolve against must
     # match what the real Compose invocation would see -- neither key is
@@ -2070,24 +3422,25 @@ def _configure_dev_test_environment_clobber_preflight(
 def test_dev_deploy_preflight_rejects_environment_override_clobbering_env_file(
     tmp_path: Path,
 ) -> None:
-    """AC1 (#4230): a dev-channel deploy fails loud, before pin write or
-    migration execution, when a CHANNEL_SERVICES service's `environment:`
-    override resolves blank while its env_file chain supplies a non-empty
-    value for the same key -- the exact shape that crash-looped
-    heimdal-capture-watch on every dev-channel deploy before commit
-    f95a6811 deleted the offending `environment:` entries.
+    """AC2 (#5376): a dev deploy rejects a blank layout-note override before
+    pin write or migration execution when the generated runtime env supplies
+    the same key.
     """
     root, env, sha = _deploy_harness(tmp_path)
     _configure_dev_test_environment_clobber_preflight(
-        root, env, tmp_path, channel="dev", overlay_content=_HEIMDAL_CLOBBER_OVERLAY
+        root,
+        env,
+        tmp_path,
+        channel="dev",
+        overlay_content=_LAYOUT_NOTE_CLOBBER_OVERLAY,
     )
 
     result = _run_deploy(root, env, sha, channel="dev")
 
     assert result.returncode != 0
     assert "dev/test environment clobber preflight: blocked violation_count=1" in result.stdout
-    assert "heimdal-capture-watch" in result.stderr
-    assert "HEIMDAL_CAPTURE_WATCH_DIR" in result.stderr
+    assert "api" in result.stderr
+    assert "VAULT_LAYOUT_NOTE_REL" in result.stderr
     # No pin mutation: the pin file is never created/written before the block.
     assert not (root / "config/deploy/dev.env").exists()
     assert not (root / "config/deploy/dev.previous.env").exists()
@@ -2124,3 +3477,931 @@ def test_test_channel_deploy_preflight_rejects_environment_override_clobbering_e
     assert "dev/test environment clobber preflight: blocked violation_count=1" in result.stdout
     assert not (root / "config/deploy/test.env").exists()
     assert not (tmp_path / "docker-called").exists()
+
+
+def _postgres_entrypoint_fixture(tmp_path, *, initialized=False, root_reexec=False):
+    """Execute the real upstream shell branches with fake init/client/server binaries."""
+    if subprocess.run(['bash', '-c', 'declare -g _bws_fixture=1'], capture_output=True).returncode:
+        pytest.skip('upstream PostgreSQL entrypoint requires Bash 4.2+; hosted Linux CI is the proof route')
+    data = tmp_path / 'data'
+    data.mkdir()
+    if initialized:
+        (data / 'PG_VERSION').write_text('16')
+    password = tmp_path / 'password'
+    password.write_text('fake-file-password-canary')
+    upstream = tmp_path / 'docker-entrypoint.sh'
+    upstream.write_text((REPO_ROOT / 'tests/fixtures/postgres_entrypoint/docker-entrypoint.sh').read_text() + '''
+# Fixture-only filesystem/initialization client seams; server starts stay real shell calls.
+docker_create_db_directories() { :; }
+docker_init_database_dir() { printf '%s' "$POSTGRES_PASSWORD" > "$PGDATA/role-password"; }
+docker_setup_db() { :; }
+docker_process_init_files() { :; }
+''')
+    wrapper = tmp_path / 'wrapper.sh'
+    wrapper.write_text((REPO_ROOT / 'scripts/postgres_entrypoint.sh').read_text()
+                       .replace('/usr/local/bin/docker-entrypoint.sh', str(upstream))
+                       .replace('/usr/local/bin/yggdrasil-postgres-entrypoint.sh', str(wrapper)))
+    wrapper.chmod(0o755)
+    binaries = tmp_path / 'bin'
+    binaries.mkdir()
+    for name in ('postgres', 'pg_ctl'):
+        program = binaries / name
+        program.write_text(f'''#!{sys.executable}
+import json,os,sys
+if '-C' in sys.argv:
+    print('scram-sha-256')
+else:
+    with open(os.environ['RECORD'], 'a') as f:
+        f.write(json.dumps({{'program': {name!r}, 'password': os.environ.get('POSTGRES_PASSWORD'), 'pgpassword': os.environ.get('PGPASSWORD')}})+'\\n')
+''')
+        program.chmod(0o755)
+    _write_executable(binaries / 'id', '#!/bin/bash\nprintf "%s\\n" "${FAKE_UID:-999}"\n')
+    _write_executable(binaries / 'ls', '#!/bin/bash\nexit 0\n')
+    _write_executable(binaries / 'gosu', '#!/bin/bash\nshift\nexport FAKE_UID=999\nexec "$@"\n')
+    record = tmp_path / 'server-env.jsonl'
+    env = {'PATH': str(binaries) + ':' + os.environ['PATH'], 'PGDATA': str(data),
+           'POSTGRES_PASSWORD_FILE': str(password), 'PGPASSWORD': 'fake-ambient-password-canary',
+           'RECORD': str(record), 'FAKE_UID': '0' if root_reexec else '999'}
+    return wrapper, data, password, record, env
+
+
+@pytest.mark.parametrize('root_reexec', [False, True])
+def test_postgres_initialization_server_process_environment_omits_password(tmp_path, root_reexec):
+    wrapper, data, password, record, env = _postgres_entrypoint_fixture(tmp_path, root_reexec=root_reexec)
+    result = subprocess.run(['bash', str(wrapper), 'postgres'], env=env, capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    rows = [json.loads(line) for line in record.read_text().splitlines()]
+    assert any(row['program'] == 'pg_ctl' for row in rows)
+    assert all(row['password'] is None and row['pgpassword'] is None for row in rows)
+    assert (data / 'role-password').read_text() == password.read_text()
+    assert password.read_text() not in result.stdout + result.stderr
+    assert 'fake-ambient-password-canary' not in result.stdout + result.stderr
+
+
+@pytest.mark.parametrize('initialized,root_reexec', [(False, False), (False, True), (True, False), (True, True)])
+def test_postgres_server_process_environment_omits_password(tmp_path, initialized, root_reexec):
+    wrapper, _, password, record, env = _postgres_entrypoint_fixture(tmp_path, initialized=initialized, root_reexec=root_reexec)
+    result = subprocess.run(['bash', str(wrapper), 'postgres'], env=env, capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    rows = [json.loads(line) for line in record.read_text().splitlines()]
+    assert rows[-1] == {'program': 'postgres', 'password': None, 'pgpassword': None}
+    assert password.read_text() not in result.stdout + result.stderr
+
+
+def test_initialized_database_role_is_not_changed_by_password_file(tmp_path):
+    wrapper, data, password, _, env = _postgres_entrypoint_fixture(tmp_path, initialized=True)
+    (data / 'role-password').write_text('already-active-role-canary')
+    password.write_text('different-store-canary')
+    result = subprocess.run(['bash', str(wrapper), 'postgres'], env=env, capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    assert (data / 'role-password').read_text() == 'already-active-role-canary'
+    assert 'different-store-canary' not in result.stdout + result.stderr
+
+
+def test_initialized_role_authentication_uses_password_file_and_password_auth(tmp_path):
+    from types import SimpleNamespace
+    from psycopg.conninfo import conninfo_to_dict
+    from app.ops.postgres_deploy import PostgresDeployError, password_authenticate
+    path = tmp_path / 'password'
+    path.write_text('fake-auth-canary')
+    env = {'DATABASE_URL': 'postgresql://app@db:5432/app_test', 'DATABASE_PASSWORD_FILE': str(path)}
+    calls = []
+
+    class Connection:
+        pgconn = SimpleNamespace(used_password=True)
+        def __enter__(self): return self
+        def __exit__(self, *args): return False
+        def cursor(self): return self
+        def execute(self, sql): calls.append(sql)
+        def fetchone(self): return (1,)
+
+    def connect(url, **kwargs):
+        assert conninfo_to_dict(url)['password'] == 'fake-auth-canary'
+        assert kwargs == {'connect_timeout': 5}
+        return Connection()
+
+    password_authenticate(env, connect=connect)
+    assert calls == ['SELECT 1']
+    Connection.pgconn.used_password = False
+    with pytest.raises(PostgresDeployError):
+        password_authenticate(env, connect=connect)
+    def wrong_password(*args, **kwargs):
+        raise RuntimeError('fake-auth-canary')
+    with pytest.raises(PostgresDeployError) as failure:
+        password_authenticate(env, connect=wrong_password)
+    assert 'fake-auth-canary' not in str(failure.value)
+    assert set(env) == {'DATABASE_URL', 'DATABASE_PASSWORD_FILE'}
+
+
+def _render_bws_compose(tmp_path, channel, overrides=None):
+    if shutil.which('docker') is None:
+        pytest.skip('Docker Compose config parser unavailable; hosted CI must render')
+    password = tmp_path / 'password'
+    password.write_text('fake-file-canary-not-in-compose')
+    runtime = tmp_path / 'runtime.env'
+    runtime.write_text('LLM_PROVIDER=mock\n')
+    env = {'PATH': os.environ['PATH'], 'HOME': os.environ['HOME'],
+           'WATCHER_RUNTIME_ENV_FILE': str(runtime),
+           'BWS_POSTGRES_PASSWORD_SOURCE': str(password),
+           'BWS_DATABASE_NAME': {'dev': 'app_dev', 'test': 'app_test', 'prod': 'app'}[channel],
+           'BWS_DATABASE_VOLUME': 'pkm-' + channel + '_fixture',
+           'LOCAL_UID': '1000', 'LOCAL_GID': '1000',
+           'INSTANCE_OWNERSHIP_HOST_STATE_DIR': str(tmp_path / 'ownership'),
+           'LLM_PROVIDER': 'mock'}
+    env.update(overrides or {})
+    command = ['docker', 'compose', '--env-file', str(REPO_ROOT / 'config/deploy' / (channel + '.env')),
+               '-f', str(REPO_ROOT / 'docker-compose.yaml'), '-f', str(REPO_ROOT / ('docker-compose.' + channel + '.yml')),
+               '-f', str(REPO_ROOT / 'docker-compose.bws.yml'), '-p', 'pkm-' + channel, 'config', '--format', 'json']
+    result = subprocess.run(command, env=env, cwd=REPO_ROOT, capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    assert password.read_text() not in result.stdout + result.stderr
+    return json.loads(result.stdout)
+
+
+@pytest.mark.parametrize('channel', ['dev', 'test', 'prod'])
+@pytest.mark.parametrize('host', ['db', 'database.example.invalid'])
+def test_bws_effective_target_controls_generated_compose_dependency_graph(tmp_path, monkeypatch, channel, host):
+    """Run real effect selection and shell-generated up commands through Compose's parser.
+
+    Only the credential/lock guard and Docker mutation are fake. The Docker shim
+    converts each actual generated up invocation to config using the exact same
+    files/environment; it never starts a container or contacts a Docker engine.
+    """
+    from types import SimpleNamespace
+    from app.ops import postgres_deploy_linux as linux
+    real_docker = shutil.which('docker')
+    if real_docker is None:
+        pytest.skip('Docker Compose config parser unavailable; hosted CI must render')
+    root = tmp_path / 'repo'
+    (root / 'config/deploy').mkdir(parents=True)
+    shutil.copyfile(REPO_ROOT / 'config/runtime.defaults.env', root / 'config/runtime.defaults.env')
+    for name in ('docker-compose.yaml', 'docker-compose.' + channel + '.yml',
+                 'docker-compose.bws.yml', 'docker-compose.bws-external.yml'):
+        shutil.copyfile(REPO_ROOT / name, root / name)
+    runtime = tmp_path / 'runtime.env'
+    runtime.write_text('LLM_PROVIDER=mock\nLOCAL_UID=1000\nLOCAL_GID=1000\n')
+    pin = root / 'config/deploy' / (channel + '.env')
+    pin.write_text('WATCHER_RUNTIME_ENV_FILE=' + str(runtime) + '\nAPP_IMAGE_REPOSITORY=ghcr.io/rasmustho/pkm-app\nAPP_IMAGE_TAG=' + 'a' * 40 + '\n')
+    password = tmp_path / 'password'
+    password.write_text('fake-external-graph-password')
+    env = {'PATH': os.environ['PATH'], 'HOME': os.environ['HOME'], 'LLM_PROVIDER': 'mock',
+           'WATCHER_RUNTIME_ENV_FILE': str(runtime), 'DATABASE_URL': 'postgresql://app@' + host + ':5432/custom',
+           'INSTANCE_OWNERSHIP_HOST_STATE_DIR': str(tmp_path / 'ownership'),
+           'COMPOSE_PROFILES': 'bws-local-database-disabled' if host != 'db' else ''}
+    monkeypatch.setattr(os, 'environ', env)
+    cfg = SimpleNamespace(root=root, channel=channel, uid=1000, gid=1000, password_file=password)
+    effects = linux.LinuxEffects(cfg)
+    produced = effects.environment()
+    assert produced['BWS_DATABASE_TARGET'] == ('local' if host == 'db' else 'external')
+    assert produced['COMPOSE_PROFILES'] == ''
+    direct_graph = json.loads(effects.compose('config', '--format', 'json'))
+
+    bin_dir = tmp_path / 'bin'
+    bin_dir.mkdir()
+    graph_log = tmp_path / 'graphs.jsonl'
+    _write_executable(bin_dir / 'docker', '#!' + sys.executable + '\n' + '''
+import json,os,subprocess,sys
+from pathlib import Path
+args=sys.argv[1:]
+assert args[0] == 'compose' and 'up' in args
+index=args.index('up')
+result=subprocess.run([os.environ['REAL_DOCKER'],*args[:index],'config','--format','json'],
+                      text=True,capture_output=True,check=True)
+with Path(os.environ['GRAPH_LOG']).open('a') as stream:
+    stream.write(json.dumps({'argv':args,'graph':json.loads(result.stdout)})+'\\n')
+''')
+    python_guard = bin_dir / 'guard-python'
+    _write_executable(python_guard, '#!' + sys.executable + '\n' + '''
+import os,sys
+if sys.argv[1:3] == ['-m','app.ops.postgres_deploy_linux']:
+    assert sys.argv[3] == 'guard'
+else:
+    os.execv(sys.executable,[sys.executable,*sys.argv[1:]])
+''')
+    produced.update(PATH=str(bin_dir) + ':' + env['PATH'], PYTHON=str(python_guard),
+                    REAL_DOCKER=real_docker, GRAPH_LOG=str(graph_log))
+    script = '''
+set -euo pipefail
+source "$1/scripts/lib/deploy_channel_compose.sh"
+deploy_channel_compose "$2" "$3" "docker-compose.$3.yml" "pkm-$3" "$4" up --abort-on-container-exit --exit-code-from migrate --force-recreate migrate
+deploy_channel_compose "$2" "$3" "docker-compose.$3.yml" "pkm-$3" "$4" up -d --force-recreate api worker watcher heimdal-capture-watch companion-ui
+'''
+    result = subprocess.run(['bash', '-c', script, '--', str(REPO_ROOT), str(root), channel, str(pin)],
+                            env=produced, text=True, capture_output=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+    records = [json.loads(line) for line in graph_log.read_text().splitlines()]
+    assert len(records) == 2
+    for graph in (direct_graph, *(record['graph'] for record in records)):
+        services = graph['services']
+        for name in ('migrate', 'api', 'worker', 'watcher', 'heimdal-capture-watch'):
+            assert ('db' in services[name].get('depends_on', {})) == (host == 'db')
+        for name in ('api', 'worker', 'watcher', 'heimdal-capture-watch'):
+            assert services[name]['depends_on']['migrate']['condition'] == 'service_completed_successfully'
+            assert services[name]['depends_on']['instance-state-init']['condition'] == 'service_completed_successfully'
+        if channel == 'prod':
+            assert services['api']['depends_on']['ollama']['condition'] == 'service_healthy'
+        if host != 'db':
+            assert 'db' not in services
+            assert 'bws_pgdata' not in graph.get('volumes', {})
+        assert password.read_text() not in json.dumps(graph)
+    for record in records:
+        assert ('docker-compose.bws-external.yml' in ' '.join(record['argv'])) == (host != 'db')
+
+
+@pytest.mark.parametrize(
+    ('overrides', 'expected'),
+    [
+        ({}, '/home/runtime/.local/state/agentic-pkm/instance-ownership'),
+        ({'XDG_STATE_HOME': '/srv/state'}, '/srv/state/agentic-pkm/instance-ownership'),
+        ({'INSTANCE_OWNERSHIP_HOST_STATE_DIR': '/custom/state'}, '/custom/state'),
+    ],
+)
+def test_root_bws_supervisor_uses_runtime_state_path(tmp_path, monkeypatch, overrides, expected):
+    """The root supervisor avoids /root defaults and preserves explicit state roots."""
+    from types import SimpleNamespace
+    from app.ops import postgres_deploy_linux as linux
+
+    root = tmp_path / 'repo'
+    (root / 'config/deploy').mkdir(parents=True)
+    runtime = tmp_path / 'runtime.env'
+    runtime.write_text('LLM_PROVIDER=mock\n')
+    password = tmp_path / 'password'
+    password.write_text('fixture-password')
+    monkeypatch.setattr(os, 'environ', {'HOME': '/root', **overrides})
+    monkeypatch.setattr(os, 'geteuid', lambda: 0)
+    monkeypatch.setattr(linux.pwd, 'getpwuid', lambda uid: SimpleNamespace(pw_dir='/home/runtime'))
+
+    cfg = SimpleNamespace(
+        root=root,
+        channel='dev',
+        uid=1000,
+        gid=1000,
+        password_file=password,
+        runtime_env_file=runtime,
+    )
+
+    produced = linux.LinuxEffects(cfg).environment()
+
+    assert produced['INSTANCE_OWNERSHIP_HOST_STATE_DIR'] == expected
+    assert produced['LOCAL_UID'] == '1000'
+
+
+def test_non_root_bws_caller_uses_own_home_without_runtime_passwd_lookup(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from app.ops import postgres_deploy_linux as linux
+
+    root = tmp_path / 'repo'
+    (root / 'config/deploy').mkdir(parents=True)
+    runtime = tmp_path / 'runtime.env'
+    runtime.write_text('LLM_PROVIDER=mock\n')
+    password = tmp_path / 'password'
+    password.write_text('fixture-password')
+    monkeypatch.setattr(os, 'environ', {'HOME': '/home/caller'})
+    monkeypatch.setattr(os, 'geteuid', lambda: 501)
+    monkeypatch.setattr(linux.pwd, 'getpwuid', lambda uid: pytest.fail('runtime passwd lookup is root-only'))
+
+    cfg = SimpleNamespace(
+        root=root,
+        channel='dev',
+        uid=1000,
+        gid=1000,
+        password_file=password,
+        runtime_env_file=runtime,
+    )
+
+    produced = linux.LinuxEffects(cfg).environment()
+
+    assert produced['INSTANCE_OWNERSHIP_HOST_STATE_DIR'] == (
+        '/home/caller/.local/state/agentic-pkm/instance-ownership'
+    )
+
+
+def test_root_bws_supervisor_fails_closed_when_runtime_uid_has_no_passwd_entry(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from app.ops import postgres_deploy_linux as linux
+
+    root = tmp_path / 'repo'
+    (root / 'config/deploy').mkdir(parents=True)
+    runtime = tmp_path / 'runtime.env'
+    runtime.write_text('LLM_PROVIDER=mock\n')
+    password = tmp_path / 'password'
+    password.write_text('fixture-password')
+    monkeypatch.setattr(os, 'environ', {'HOME': '/root'})
+    monkeypatch.setattr(os, 'geteuid', lambda: 0)
+
+    def missing_runtime_user(uid):
+        raise KeyError(uid)
+
+    monkeypatch.setattr(linux.pwd, 'getpwuid', missing_runtime_user)
+
+    cfg = SimpleNamespace(
+        root=root,
+        channel='dev',
+        uid=1000,
+        gid=1000,
+        password_file=password,
+        runtime_env_file=runtime,
+    )
+
+    with pytest.raises(linux.PostgresDeployError):
+        linux.LinuxEffects(cfg).environment()
+
+
+@pytest.mark.parametrize('channel', ['dev', 'test', 'prod'])
+def test_rendered_compose_uses_postgres_secret_file_without_value(tmp_path, channel):
+    rendered = _render_bws_compose(tmp_path, channel)
+    for service in rendered['services'].values():
+        environment = service.get('environment', {})
+        assert not environment.get('POSTGRES_PASSWORD')
+        assert not environment.get('PGPASSWORD')
+        for name in ('DATABASE_URL', 'DB_DSN'):
+            if environment.get(name):
+                from app.config.database import credential_free_database_fields
+                credential_free_database_fields(environment[name])
+    assert rendered['services']['db']['environment']['POSTGRES_PASSWORD_FILE'] == '/run/secrets/postgres_password'
+
+
+@pytest.mark.parametrize('channel', ['dev', 'test', 'prod'])
+def test_bws_postgres_compose_entrypoint_retains_postgres_command(tmp_path, channel):
+    rendered = _render_bws_compose(tmp_path, channel)
+    database = rendered['services']['db']
+
+    assert database['entrypoint'] == ['/bin/bash', '/usr/local/bin/yggdrasil-postgres-entrypoint.sh']
+    assert database['command'] == ['postgres']
+
+
+def test_postgres_secret_mount_is_limited_to_database_clients(tmp_path):
+    from app.ops.host_secret_contract import DATABASE_CONSUMERS
+    rendered = _render_bws_compose(tmp_path, 'test')
+    recipients = {name for name, service in rendered['services'].items()
+                  if any(item['source'] == 'postgres_password' for item in service.get('secrets', []))}
+    assert recipients == set(DATABASE_CONSUMERS.values())
+    for name in recipients:
+        assert rendered['services'][name]['restart'] == 'no'
+
+
+def test_database_services_map_to_declared_password_consumers():
+    import yaml
+    from app.ops.host_secret_contract import DATABASE_CONSUMERS, load_host_secret_contract
+    overlay = yaml.safe_load((REPO_ROOT / 'docker-compose.bws.yml').read_text())
+    contract = load_host_secret_contract()
+    for channel in ('dev', 'test', 'prod'):
+        for consumer, service in DATABASE_CONSUMERS.items():
+            actual_service, variable = contract.file_binding(channel=channel, consumer=consumer, secret='postgres.password')
+            assert actual_service == service
+            assert overlay['services'][service]['environment'][variable] == '/run/secrets/postgres_password'
+
+
+def test_postgres_entrypoint_password_file_isolated_from_application_environment(tmp_path):
+    from app.ops.host_secret_contract import DATABASE_CONSUMERS
+    rendered = _render_bws_compose(tmp_path, 'dev')
+    for service in set(DATABASE_CONSUMERS.values()) - {'db'}:
+        environment = rendered['services'][service]['environment']
+        assert environment['DATABASE_PASSWORD_FILE'] == '/run/secrets/postgres_password'
+        assert 'POSTGRES_PASSWORD_FILE' not in environment
+        assert not environment.get('POSTGRES_PASSWORD')
+
+
+def _password_source_fixture(tmp_path, monkeypatch):
+    """Exercise actual file writes; model root metadata/UID switch without privilege."""
+    from types import SimpleNamespace
+    from app.ops import postgres_deploy_linux as linux
+    directory = tmp_path / 'tmpfs' / 'test'
+    cfg = SimpleNamespace(source_directory=directory, password_file=directory / 'password', uid=1011, gid=1012)
+    source = linux.PasswordSource(cfg)
+    events = []
+    def root_directory(path):
+        events.append(('root-directory', path))
+        path.mkdir(parents=True, mode=0o700, exist_ok=True)
+    def command(argv, **kwargs):
+        events.append(('filesystem', argv))
+        return 'tmpfs\n'
+    actual_fstat = os.fstat
+    def fstat(fd):
+        info = actual_fstat(fd)
+        return SimpleNamespace(st_mode=info.st_mode, st_uid=0, st_gid=cfg.gid, st_nlink=info.st_nlink)
+    actual_stat = Path.stat
+    def path_stat(path, *args, **kwargs):
+        info = actual_stat(path, *args, **kwargs)
+        if path == directory:
+            return SimpleNamespace(st_mode=info.st_mode, st_uid=0)
+        return info
+    def non_root_probe(argv, **kwargs):
+        events.append(('probe', kwargs))
+        # Production opens /proc/self/fd independently in the service-UID child.
+        # Model its private offset, not a read that consumes the parent's fd.
+        assert 'os.open("/proc/self/fd/"' in argv[2]
+        descriptor = kwargs['pass_fds'][0]
+        before = os.lseek(descriptor, 0, os.SEEK_CUR)
+        reopened = os.open(cfg.password_file, os.O_RDONLY | os.O_NOFOLLOW)
+        try:
+            assert os.path.samestat(actual_fstat(reopened), actual_fstat(descriptor))
+            assert os.read(reopened, 65537) == b'fake-file-canary'
+        finally:
+            os.close(reopened)
+        assert os.lseek(descriptor, 0, os.SEEK_CUR) == before
+        return SimpleNamespace(returncode=0)
+    monkeypatch.setattr(linux, '_root_directory', root_directory)
+    monkeypatch.setattr(linux, '_command', command)
+    monkeypatch.setattr(os, 'geteuid', lambda: 0)
+    monkeypatch.setattr(os, 'fchown', lambda fd, uid, gid: events.append(('chown', uid, gid)))
+    monkeypatch.setattr(os, 'fstat', fstat)
+    monkeypatch.setattr(Path, 'stat', path_stat)
+    monkeypatch.setattr(linux.subprocess, 'run', non_root_probe)
+    return source, cfg, events
+
+
+def test_postgres_secret_source_uses_root_only_tmpfs_and_service_gid(tmp_path, monkeypatch):
+    source, cfg, events = _password_source_fixture(tmp_path, monkeypatch)
+    source.materialize('fake-file-canary')
+    assert cfg.source_directory.stat().st_mode & 0o777 == 0o700
+    assert cfg.password_file.stat().st_mode & 0o777 == 0o440
+    assert ('chown', 0, cfg.gid) in events
+    assert any(event[0] == 'filesystem' for event in events)
+
+
+def test_postgres_secret_is_readable_by_configured_non_root_service_user(tmp_path, monkeypatch):
+    from app.ops.postgres_deploy import PostgresDeployError
+    source, cfg, events = _password_source_fixture(tmp_path, monkeypatch)
+    source.materialize('fake-file-canary')
+    probe = next(event[1] for event in events if event[0] == 'probe')
+    assert (probe['user'], probe['group'], probe['extra_groups']) == (cfg.uid, cfg.gid, [])
+    assert probe['capture_output'] is True
+    cfg.password_file.chmod(0o444)
+    with pytest.raises(PostgresDeployError):
+        source.verify()
+
+
+def test_password_source_and_source_worker_share_configured_group_contract(
+    tmp_path, monkeypatch,
+):
+    from app.ops import postgres_deploy_linux as linux
+
+    source, cfg, events = _password_source_fixture(tmp_path, monkeypatch)
+    source.materialize('fake-file-canary')
+    probe = next(event[1] for event in events if event[0] == 'probe')
+    assert (probe['user'], probe['group'], probe['extra_groups']) == (
+        cfg.uid, cfg.gid, [],
+    )
+    assert linux._source_worker_user(cfg) == f'{cfg.uid}:{cfg.gid}'
+    assert cfg.password_file.stat().st_mode & 0o777 == 0o440
+
+
+def test_postgres_secret_file_is_private_and_cleaned_after_consumers_stop(tmp_path, monkeypatch):
+    from app.ops.postgres_deploy import PostgresDeployError
+    source, cfg, _ = _password_source_fixture(tmp_path, monkeypatch)
+    source.materialize('fake-file-canary')
+    with pytest.raises(PostgresDeployError):
+        source.cleanup(all_consumers_stopped=False)
+    assert cfg.password_file.exists()
+    source.cleanup(all_consumers_stopped=True)
+    assert not cfg.password_file.exists()
+
+
+def test_postgres_secret_source_is_ephemeral_and_nonpersistent(tmp_path, monkeypatch):
+    from app.ops import postgres_deploy_linux as linux
+    from app.ops.postgres_deploy import PostgresDeployError
+    source, cfg, _ = _password_source_fixture(tmp_path, monkeypatch)
+    monkeypatch.setattr(linux, '_command', lambda *args, **kwargs: 'ext4\n')
+    with pytest.raises(PostgresDeployError):
+        source.materialize('fake-file-canary')
+    assert not cfg.password_file.exists()
+    config = linux.LinuxConfig('test', tmp_path, tmp_path, 1000, 1000, '', '')
+    assert str(config.password_file) == '/run/yggdrasil/postgres/test/password'
+    assert str(config.journal.directory).startswith('/var/lib/')
+
+
+def test_compose_secret_source_lifecycle_covers_restart_recreate_and_boot(tmp_path, monkeypatch):
+    from app.ops.postgres_deploy import PostgresDeployError
+    source, cfg, _ = _password_source_fixture(tmp_path, monkeypatch)
+    source.materialize('fake-file-canary')
+    inode = cfg.password_file.stat().st_ino
+    source.materialize('fake-file-canary')
+    assert cfg.password_file.stat().st_ino == inode  # bind-mounted consumers retain their inode
+    with pytest.raises(PostgresDeployError):
+        source.materialize('different-password')
+    assert cfg.password_file.stat().st_ino == inode
+    source.cleanup(all_consumers_stopped=True)
+    source.materialize('fake-file-canary')  # a stopped/booted host rehydrates before activation
+    assert cfg.password_file.read_bytes() == b'fake-file-canary'
+    import yaml
+    overlay = yaml.safe_load((REPO_ROOT / 'docker-compose.bws.yml').read_text())
+    from app.ops.host_secret_contract import DATABASE_CONSUMERS
+    assert all(overlay['services'][name]['restart'] == 'no' for name in DATABASE_CONSUMERS.values())
+    unit = (REPO_ROOT / 'config/systemd/yggdrasil-bws-deploy@.service').read_text()
+    assert 'KillMode=control-group' in unit
+    assert 'ExecStopPost=/usr/local/libexec/yggdrasil-bws-deploy cleanup %i' in unit
+    assert 'LoadCredentialEncrypted=' in unit and 'BWS_ACCESS_TOKEN_FILE=%d/' in unit
+
+
+def test_bws_supervisor_launcher_uses_declared_runtime_dependencies():
+    runtime_python = '/opt/yggdrasil/bws-deploy-runtime/bin/python3'
+    manifest = (REPO_ROOT / 'requirements-bws-deploy.txt').read_text(encoding='utf-8')
+    launcher = (REPO_ROOT / 'scripts/postgres_deploy_service.py').read_text(encoding='utf-8')
+    unit = (REPO_ROOT / 'config/systemd/yggdrasil-bws-deploy@.service').read_text(encoding='utf-8')
+
+    assert manifest.splitlines() == [
+        'bitwarden-sdk==2.1.0',
+        'psycopg[binary]==3.2.10',
+        'PyYAML==6.0.3',
+        'python-dateutil==2.9.0.post0',
+        'six==1.17.0',
+        'typing-extensions==4.15.0',
+        'pytest==9.0.3',
+        'iniconfig==2.1.0',
+        'packaging==25.0',
+        'pluggy==1.6.0',
+        'Pygments==2.20.0',
+        'playwright==1.63.0',
+        'pyee==13.0.1',
+        'greenlet==3.5.6',
+        'pydantic==2.12.0',
+        'pydantic_core==2.41.1',
+        'pydantic-settings==2.6.1',
+        'annotated-types==0.7.0',
+        'typing-inspection==0.4.2',
+        'python-dotenv==1.2.2',
+        'cryptography==49.0.0',
+        'cffi==2.0.0',
+        'pycparser==3.0',
+    ]
+    assert launcher.splitlines()[0] == f'#!{runtime_python}'
+    assert 'ExecStart=/usr/local/libexec/yggdrasil-bws-deploy serve %i' in unit
+    assert 'ExecStopPost=/usr/local/libexec/yggdrasil-bws-deploy cleanup %i' in unit
+
+
+def _write_fake_bws_runtime_python(fake_bin):
+    fake_bin.mkdir()
+    bootstrap_python = fake_bin / 'python3.12'
+    bootstrap_python.write_text(
+        """#!/usr/bin/env bash
+set -euo pipefail
+if [[ \"$1\" == \"-c\" ]]; then
+  printf 'bootstrap:%s\\n' \"$*\" >> \"$BWS_SETUP_TRACE\"
+  [[ \"${BWS_FAIL_BOOTSTRAP_CHECK:-0}\" != \"1\" ]]
+  exit
+fi
+if [[ \"$1\" == \"-m\" && \"$2\" == \"venv\" ]]; then
+  if [[ \"$3\" == \"--upgrade\" ]]; then runtime_root=\"$4\"; else runtime_root=\"$3\"; fi
+  mkdir -p \"$runtime_root/bin\"
+  cat > \"$runtime_root/bin/python3\" <<'RUNTIME_PYTHON'
+#!/usr/bin/env bash
+set -euo pipefail
+printf 'runtime:%s\\n' \"$*\" >> \"$BWS_SETUP_TRACE\"
+if [[ \"$1\" == \"-m\" && \"$2\" == \"pip\" && \"${BWS_FAIL_RUNTIME_PIP:-0}\" == \"1\" ]]; then exit 1; fi
+if [[ \"$1\" == \"-m\" && \"$2\" == \"playwright\" && \"${BWS_FAIL_RUNTIME_BROWSER_INSTALL:-0}\" == \"1\" ]]; then exit 1; fi
+if [[ \"$1\" == \"-c\" && \"${BWS_FAIL_RUNTIME_VERSION:-0}\" == \"1\" ]]; then exit 1; fi
+if [[ \"$1\" == \"-c\" && \"$*\" == *bitwarden_sdk* && \"${BWS_FAIL_RUNTIME_CHECK:-0}\" == \"1\" ]]; then exit 1; fi
+if [[ \"$1\" == \"-c\" && -n \"${BWS_REAL_RUNTIME_PYTHON:-}\" ]]; then exec \"$BWS_REAL_RUNTIME_PYTHON\" \"$@\"; fi
+if [[ \"$1\" == \"-m\" && \"$2\" == \"pytest\" && -n \"${BWS_REAL_RUNTIME_PYTHON:-}\" ]]; then exec \"$BWS_REAL_RUNTIME_PYTHON\" \"$@\"; fi
+RUNTIME_PYTHON
+  chmod 755 \"$runtime_root/bin/python3\"
+  printf 'bootstrap:%s\\n' \"$*\" >> \"$BWS_SETUP_TRACE\"
+  exit 0
+fi
+echo 'unexpected bootstrap invocation' >&2
+exit 1
+""",
+        encoding='utf-8',
+    )
+    bootstrap_python.chmod(0o755)
+
+
+def _bws_setup_environment(fake_bin, trace, **overrides):
+    return {
+        **_without_macos_malloc_stack_logging(),
+        'PATH': f'{fake_bin}{os.pathsep}{os.environ.get("PATH", "")}',
+        'BWS_SETUP_TRACE': str(trace),
+        **overrides,
+    }
+
+
+def test_bws_supervisor_runtime_setup_is_idempotent_and_preserves_credentials(tmp_path):
+    fake_bin = tmp_path / 'fake-bin'
+    _write_fake_bws_runtime_python(fake_bin)
+    trace = tmp_path / 'setup.trace'
+    runtime_root = tmp_path / 'runtime'
+    install_root = tmp_path / 'libexec'
+    env = _bws_setup_environment(fake_bin, trace)
+    setup = REPO_ROOT / 'scripts/install_bws_deploy_runtime.sh'
+    unit_path = REPO_ROOT / 'config/systemd/yggdrasil-bws-deploy@.service'
+    original_unit = unit_path.read_bytes()
+    source_launcher = REPO_ROOT / 'scripts/postgres_deploy_service.py'
+    installed_launcher = install_root / 'yggdrasil-bws-deploy'
+
+    for _ in range(2):
+        result = subprocess.run(
+            [
+                'bash',
+                str(setup),
+                '--runtime-root',
+                str(runtime_root),
+                '--install-root',
+                str(install_root),
+            ],
+            cwd=REPO_ROOT,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+
+    calls = [line for line in trace.read_text(encoding='utf-8').splitlines()
+             if line.startswith(('bootstrap:', 'runtime:'))]
+    requirements = REPO_ROOT / 'requirements-bws-deploy.txt'
+    bootstrap_check = 'bootstrap:-c import sys; sys.version_info >= (3, 12) or sys.exit(78)'
+    runtime_version_check = 'runtime:-c import sys; sys.version_info >= (3, 12) or sys.exit(78)'
+    runtime_import_check = 'runtime:-c import bitwarden_sdk, psycopg, yaml, app.ops.postgres_deploy_linux'
+    assert len(calls) == 16
+    assert calls[0] == bootstrap_check
+    assert calls[1] == f'bootstrap:-m venv {runtime_root}'
+    assert calls[2] == runtime_version_check
+    assert calls[3] == (
+        f'runtime:-m pip install --disable-pip-version-check --requirement {requirements}'
+    )
+    assert calls[4].startswith(runtime_import_check)
+    assert calls[5] == 'runtime:-m playwright install --only-shell chromium'
+    assert calls[6] == 'runtime:-c '
+    assert calls[7] == (
+        f'runtime:-m pytest {REPO_ROOT}/tests/companion_ui/test_companion_ui_live_smoke.py --collect-only -q -ra'
+    )
+    assert calls[8] == bootstrap_check
+    assert calls[9] == f'bootstrap:-m venv --upgrade {runtime_root}'
+    assert calls[10] == runtime_version_check
+    assert calls[11] == (
+        f'runtime:-m pip install --disable-pip-version-check --requirement {requirements}'
+    )
+    assert calls[12].startswith(runtime_import_check)
+    assert calls[13:] == calls[5:8]
+    source_body = source_launcher.read_bytes().partition(b'\n')[2]
+    assert installed_launcher.read_bytes() == f'#!{runtime_root}/bin/python3\n'.encode() + source_body
+    assert installed_launcher.stat().st_mode & 0o777 == 0o755
+    assert unit_path.read_bytes() == original_unit
+    assert 'LoadCredentialEncrypted=bws-machine-account-token:/var/lib/yggdrasil/bws-tokens/%i/current' in original_unit.decode()
+
+
+@pytest.mark.parametrize('missing_import', [None, 'yaml', 'bitwarden_sdk', 'psycopg', 'cryptography'])
+def test_bws_runtime_declares_and_probes_yaml_for_child_guard(tmp_path, missing_import):
+    application_manifest = (REPO_ROOT / 'requirements.txt').read_text(encoding='utf-8').splitlines()
+    runtime_manifest = (REPO_ROOT / 'requirements-bws-deploy.txt').read_text(encoding='utf-8').splitlines()
+    yaml_pin = next(line for line in application_manifest if line.startswith('PyYAML=='))
+    assert yaml_pin in runtime_manifest
+    for package in ('cryptography', 'cffi', 'pycparser'):
+        assert next(line for line in application_manifest if line.startswith(package + '==')) in runtime_manifest
+
+    fake_bin = tmp_path / 'fake-bin'
+    _write_fake_bws_runtime_python(fake_bin)
+    runtime_root = tmp_path / 'runtime'
+    install_root = tmp_path / 'libexec'
+    installed_launcher = install_root / 'yggdrasil-bws-deploy'
+    installed_launcher.parent.mkdir()
+    installed_launcher.write_bytes(b'previous-launcher\n')
+    instrumentation = _bws_browser_probe_instrumentation(tmp_path)
+    # Execute the installer's actual import command through Python. Inject an
+    # unavailable dependency at the import boundary without running pip.
+    (instrumentation / 'sitecustomize.py').write_text(
+        'import importlib.abc, os, sys\n'
+        'class MissingDependency(importlib.abc.MetaPathFinder):\n'
+        '    def find_spec(self, fullname, path=None, target=None):\n'
+        '        if fullname == os.environ.get("BWS_MISSING_IMPORT"):\n'
+        '            raise ModuleNotFoundError(fullname)\n'
+        'sys.meta_path.insert(0, MissingDependency())\n',
+        encoding='utf-8',
+    )
+    trace = tmp_path / 'setup.trace'
+    result = subprocess.run(
+        ['bash', str(REPO_ROOT / 'scripts/install_bws_deploy_runtime.sh'),
+         '--runtime-root', str(runtime_root), '--install-root', str(install_root)],
+        cwd=REPO_ROOT,
+        env=_bws_setup_environment(
+            fake_bin, trace, BWS_REAL_RUNTIME_PYTHON=sys.executable,
+            BWS_MISSING_IMPORT=missing_import or '', PYTHONPATH=str(instrumentation),
+        ),
+        capture_output=True, text=True, check=False,
+    )
+
+    if missing_import is None:
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert installed_launcher.read_bytes().startswith(f'#!{runtime_root}/bin/python3\n'.encode())
+    else:
+        assert result.returncode == 78, result.stdout + result.stderr
+        assert 'BWS deploy runtime dependency check failed' in result.stderr
+        assert installed_launcher.read_bytes() == b'previous-launcher\n'
+    assert any('import bitwarden_sdk, psycopg, yaml, app.ops.postgres_deploy_linux' in call
+               for call in trace.read_text(encoding='utf-8').splitlines())
+
+
+def _bws_browser_probe_instrumentation(tmp_path):
+    instrumentation = tmp_path / 'instrumentation'
+    instrumentation.mkdir()
+    # Keep default unit CI offline: only the external browser process is simulated.
+    # The installer, existing preflight script, Python import probe and exact pytest
+    # collection execute normally. A clean manifest-only installation separately
+    # proves the real pinned Chromium launch at the delivery convergence boundary.
+    package = instrumentation / 'playwright'
+    package.mkdir()
+    (package / '__init__.py').write_text('', encoding='utf-8')
+    (package / 'sync_api.py').write_text(
+        'from contextlib import contextmanager\n'
+        'from pathlib import Path\n'
+        'import os\n'
+        'def trace(event):\n'
+        '    with Path(os.environ["BWS_SETUP_TRACE"]).open("a") as target:\n'
+        '        target.write("browser:" + event + ":" + os.environ["PLAYWRIGHT_BROWSERS_PATH"] + "\\n")\n'
+        'class Chromium:\n'
+        '    def launch(self):\n'
+        '        trace("launch")\n'
+        '        if os.environ.get("BWS_BROWSER_UNAVAILABLE") == "1":\n'
+        '            raise RuntimeError("unavailable browser")\n'
+        '        return self\n'
+        '    def close(self):\n'
+        '        trace("close")\n'
+        '@contextmanager\n'
+        'def sync_playwright():\n'
+        '    yield type("Playwright", (), {"chromium": Chromium()})()\n',
+        encoding='utf-8',
+    )
+    return instrumentation
+
+
+@pytest.mark.parametrize('failure', [None, 'self-skip', 'pytest', 'playwright',
+                                    'pydantic_settings', 'app.retrieval.tuning',
+                                    'browser', 'collection'])
+def test_bws_runtime_setup_covers_mandatory_browser_smoke(tmp_path, failure):
+    manifest = (REPO_ROOT / 'requirements-bws-deploy.txt').read_text().splitlines()
+    application_manifest = (REPO_ROOT / 'requirements.txt').read_text().splitlines()
+    for package in ('pytest', 'pydantic', 'pydantic_core', 'pydantic-settings'):
+        assert next(line for line in application_manifest if line.startswith(package + '==')) in manifest
+    assert 'playwright==1.63.0' in manifest
+
+    fake_bin = tmp_path / 'fake-bin'
+    _write_fake_bws_runtime_python(fake_bin)
+    trace = tmp_path / 'setup.trace'
+    runtime_root = tmp_path / 'runtime'
+    install_root = tmp_path / 'libexec'
+    install_root.mkdir()
+    launcher = install_root / 'yggdrasil-bws-deploy'
+    launcher.write_bytes(b'previous-launcher\n')
+    instrumentation = _bws_browser_probe_instrumentation(tmp_path)
+    (instrumentation / 'sitecustomize.py').write_text(
+        'import importlib.abc, os, sys\n'
+        'class MissingDependency(importlib.abc.MetaPathFinder):\n'
+        '    def find_spec(self, fullname, path=None, target=None):\n'
+        '        if fullname == os.environ.get("BWS_MISSING_IMPORT"):\n'
+        '            raise ModuleNotFoundError(fullname)\n'
+        'sys.meta_path.insert(0, MissingDependency())\n', encoding='utf-8',
+    )
+    env = _bws_setup_environment(
+        fake_bin, trace, BWS_REAL_RUNTIME_PYTHON=sys.executable,
+        PYTHONPATH=str(instrumentation), PLAYWRIGHT_BROWSERS_PATH=str(tmp_path / 'ambient-browsers'),
+        BWS_MISSING_IMPORT=failure or '', BWS_BROWSER_UNAVAILABLE=str(int(failure == 'browser')),
+        # Import the actual live smoke during collection without contacting this URL.
+        COMPANION_UI_SMOKE_URL='http://127.0.0.1:1/', PYTEST_ADDOPTS='',
+    )
+    if failure == 'self-skip':
+        env.pop('COMPANION_UI_SMOKE_URL')
+    if failure == 'collection':
+        env['PYTEST_ADDOPTS'] = '-k bws_manifest_deselected_smoke'
+    result = subprocess.run(
+        ['bash', str(REPO_ROOT / 'scripts/install_bws_deploy_runtime.sh'),
+         '--runtime-root', str(runtime_root), '--install-root', str(install_root)],
+        cwd=REPO_ROOT, env=env, capture_output=True, text=True, check=False,
+    )
+    calls = trace.read_text().splitlines()
+    if failure in {None, 'self-skip'}:
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert launcher.read_bytes().startswith(f'#!{runtime_root}/bin/python3\n'.encode())
+    else:
+        assert result.returncode == 78, result.stdout + result.stderr
+        assert launcher.read_bytes() == b'previous-launcher\n'
+    if failure in {None, 'self-skip', 'browser', 'collection'}:
+        assert 'runtime:-m playwright install --only-shell chromium' in calls
+        assert f'browser:launch:{runtime_root}/browsers' in calls
+        if failure == 'browser':
+            assert 'Playwright Chromium runtime is unavailable' in result.stderr
+            assert 'prerequisite OS libraries' in result.stderr
+            assert not any('--collect-only' in call for call in calls)
+        else:
+            assert f'browser:close:{runtime_root}/browsers' in calls
+            assert f'runtime:-m pytest {REPO_ROOT}/tests/companion_ui/test_companion_ui_live_smoke.py --collect-only -q -ra' in calls
+        if failure == 'collection':
+            assert 'collected nothing without its intentional' in result.stderr
+    else:
+        assert 'BWS deploy runtime dependency check failed' in result.stderr
+        assert not any('playwright install' in call for call in calls)
+
+
+def test_bws_supervisor_runtime_rejects_old_bootstrap_python_before_mutation(tmp_path):
+    fake_bin = tmp_path / 'fake-bin'
+    _write_fake_bws_runtime_python(fake_bin)
+    trace = tmp_path / 'setup.trace'
+    runtime_root = tmp_path / 'runtime'
+    install_root = tmp_path / 'libexec'
+    installed_launcher = install_root / 'yggdrasil-bws-deploy'
+    installed_launcher.parent.mkdir()
+    installed_launcher.write_bytes(b'previous-launcher\n')
+
+    result = subprocess.run(
+        ['bash', str(REPO_ROOT / 'scripts/install_bws_deploy_runtime.sh'),
+         '--runtime-root', str(runtime_root), '--install-root', str(install_root)],
+        cwd=REPO_ROOT,
+        env=_bws_setup_environment(fake_bin, trace, BWS_FAIL_BOOTSTRAP_CHECK='1'),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 78
+    assert trace.read_text(encoding='utf-8').splitlines() == [
+        'bootstrap:-c import sys; sys.version_info >= (3, 12) or sys.exit(78)'
+    ]
+    assert not runtime_root.exists()
+    assert installed_launcher.read_bytes() == b'previous-launcher\n'
+
+
+@pytest.mark.parametrize(
+    'failure',
+    ['BWS_FAIL_RUNTIME_VERSION', 'BWS_FAIL_RUNTIME_PIP', 'BWS_FAIL_RUNTIME_CHECK',
+     'BWS_FAIL_RUNTIME_BROWSER_INSTALL'],
+)
+def test_bws_supervisor_runtime_failure_keeps_installed_launcher(tmp_path, failure):
+    fake_bin = tmp_path / 'fake-bin'
+    _write_fake_bws_runtime_python(fake_bin)
+    trace = tmp_path / 'setup.trace'
+    runtime_root = tmp_path / 'runtime'
+    install_root = tmp_path / 'libexec'
+    installed_launcher = install_root / 'yggdrasil-bws-deploy'
+    installed_launcher.parent.mkdir()
+    installed_launcher.write_bytes(b'previous-launcher\n')
+
+    result = subprocess.run(
+        ['bash', str(REPO_ROOT / 'scripts/install_bws_deploy_runtime.sh'),
+         '--runtime-root', str(runtime_root), '--install-root', str(install_root)],
+        cwd=REPO_ROOT,
+        env=_bws_setup_environment(fake_bin, trace, **{failure: '1'}),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode != 0
+    assert installed_launcher.read_bytes() == b'previous-launcher\n'
+
+
+def _bws_runtime_export_fixture(tmp_path):
+    root = tmp_path / 'export'
+    for relative in ('scripts/export_runtime_env.sh', 'scripts/lib/load_env_defaults.sh', 'scripts/compose_env.py', 'config/runtime.defaults.env'):
+        destination = root / relative
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(REPO_ROOT / relative, destination)
+    output = tmp_path / 'runtime.env'
+    env = {'PATH': os.environ['PATH'], 'HOME': os.environ['HOME'], 'PYTHONPATH': str(REPO_ROOT),
+           'HOST_SECRET_PROVIDER': 'bws', 'PKM_ENVIRONMENT': 'test', 'NO_VAULT_MODE': '1',
+           'RUNTIME_ENV_PATH': str(output), 'LLM_PROVIDER': 'mock', 'PYTEST_CURRENT_TEST': 'bws-producer'}
+    return root, output, env
+
+
+def test_bws_runtime_export_produces_only_credential_free_database_defaults(tmp_path):
+    root, output, env = _bws_runtime_export_fixture(tmp_path)
+    result = subprocess.run(['bash', 'scripts/export_runtime_env.sh'], cwd=root, env=env, capture_output=True, text=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+    text = output.read_text()
+    assert 'DATABASE_URL=postgresql+psycopg://app@db:5432/app_test' in text
+    assert 'DB_DSN=postgresql+psycopg://app@db:5432/app_test' in text
+    assert 'PASSWORD' not in text
+
+
+@pytest.mark.parametrize('location', ['ambient', 'dotenv'])
+def test_bws_runtime_export_rejects_password_dsn_before_output(tmp_path, location):
+    root, output, env = _bws_runtime_export_fixture(tmp_path)
+    forbidden = 'postgresql://app:fake-export-canary@db/app_test'
+    if location == 'ambient':
+        env['DATABASE_URL'] = forbidden
+    else:
+        (root / '.env').write_text('DATABASE_URL=' + forbidden + '\n')
+    result = subprocess.run(['bash', 'scripts/export_runtime_env.sh'], cwd=root, env=env, capture_output=True, text=True)
+    assert result.returncode != 0
+    assert 'fake-export-canary' not in result.stdout + result.stderr
+    assert not output.exists()
+
+
+@pytest.mark.parametrize('overrides,expected', [
+    ({'DATABASE_URL': 'postgresql://url-user@url.example.invalid/url-db'}, 'postgresql://url-user@url.example.invalid/url-db'),
+    ({'DB_DSN': 'postgresql://dsn-user@dsn.example.invalid/dsn-db'}, 'postgresql://dsn-user@dsn.example.invalid/dsn-db'),
+    ({'DATABASE_URL': 'postgresql://url-user@url.example.invalid/url-db', 'DB_DSN': 'postgresql://dsn-user@dsn.example.invalid/dsn-db'}, 'postgresql://url-user@url.example.invalid/url-db'),
+])
+def test_bws_compose_preserves_database_alias_precedence(tmp_path, overrides, expected):
+    from app.ops.host_secret_contract import DATABASE_CONSUMERS
+    rendered = _render_bws_compose(tmp_path, 'test', overrides)
+    for service in set(DATABASE_CONSUMERS.values()) - {'db'}:
+        environment = rendered['services'][service]['environment']
+        assert environment['DATABASE_URL'] == environment['DB_DSN'] == expected
+
+
+@pytest.mark.parametrize('channel,database', [('dev', 'app_dev'), ('test', 'app_test'), ('prod', 'app')])
+def test_bws_compose_initialization_matches_empty_target_proof(tmp_path, channel, database):
+    rendered = _render_bws_compose(tmp_path, channel, {'POSTGRES_USER': 'foreign', 'POSTGRES_DB': 'foreign'})
+    environment = rendered['services']['db']['environment']
+    assert environment['POSTGRES_USER'] == 'app'
+    assert environment['POSTGRES_DB'] == database

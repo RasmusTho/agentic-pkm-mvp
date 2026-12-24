@@ -6,9 +6,34 @@ on:
     paths:
       - 'companion-ui/**'
       - 'app/api/**'
+      - 'app/ops/*operations_acceptance*'
+      - 'app/ops/native_channel_probe.py'
+      - 'tests/operations/**'
+      - 'mimer-mcp-sidecar/**'
+      - 'app/builderops/**'
       - 'app/web/**'
       - 'tests/companion_ui/**'
+      - 'tests/builderops/focus_owner_facts_fixture.py'
       - '.github/workflows/browser-runtime.yml'
+      - 'scripts/devui_component_browser_smoke.py'
+      - 'scripts/run_jev_browser_advisory.py'
+      - 'scripts/ygg_jev.py'
+  pull_request:
+    paths:
+      - 'companion-ui/**'
+      - 'app/api/**'
+      - 'app/ops/*operations_acceptance*'
+      - 'app/ops/native_channel_probe.py'
+      - 'tests/operations/**'
+      - 'mimer-mcp-sidecar/**'
+      - 'app/builderops/**'
+      - 'app/web/**'
+      - 'tests/companion_ui/**'
+      - 'tests/builderops/focus_owner_facts_fixture.py'
+      - '.github/workflows/browser-runtime.yml'
+      - 'scripts/devui_component_browser_smoke.py'
+      - 'scripts/run_jev_browser_advisory.py'
+      - 'scripts/ygg_jev.py'
   workflow_dispatch:
 
 concurrency:
@@ -40,11 +65,235 @@ jobs:
       - name: Install Python deps
         run: |
           python -m pip install -U pip
+          pip install --requirement requirements.txt
           pip install -e ".[dev,browser]"
+          pip install --requirement mimer-mcp-sidecar/requirements.txt
+          pip install --no-deps --editable mimer-mcp-sidecar
 
       - name: Install Playwright Chromium
         run: |
           python -m playwright install --with-deps chromium
+
+      - name: Verify served autonomous operations and human agent recovery
+        env:
+          STORE_BACKEND: memory
+        run: |
+          set -euo pipefail
+          proof="$RUNNER_TEMP/operations-acceptance.xml"
+          pytest -q --junitxml="$proof" --basetemp="$RUNNER_TEMP/operations-acceptance-tmp" \
+            tests/companion_ui/test_live_operations_acceptance.py::test_served_companion_journeys_use_same_native_receipts \
+            tests/operations/test_cross_surface_conformance.py::test_human_and_agent_flows_share_authority_and_recovery_semantics
+          python - "$proof" <<'PY'
+          import sys
+          import xml.etree.ElementTree as ET
+          cases = list(ET.parse(sys.argv[1]).getroot().iter("testcase"))
+          assert len(cases) == 2
+          assert {case.get("name") for case in cases} == {
+              "test_served_companion_journeys_use_same_native_receipts",
+              "test_human_and_agent_flows_share_authority_and_recovery_semantics",
+          }
+          assert not any(list(case.iter(tag)) for case in cases for tag in ("skipped", "failure", "error"))
+          PY
+
+      - name: Retain autonomous operations source proof
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: operations-source-proof-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/operations-acceptance.xml
+            ${{ runner.temp }}/operations-acceptance-tmp/**/browser-actions*.public.json
+          if-no-files-found: error
+
+      # #6479: retain the real no-receipt/CAS and current-read repair proof.
+      # Review this fixed inventory after acceptance, by 2026-11-20.
+      - name: Verify operations response and readback ownership
+        env:
+          STORE_BACKEND: memory
+        run: |
+          set -euo pipefail
+          proof="$RUNNER_TEMP/operations-response-ownership.xml"
+          pytest -q --junitxml="$proof" \
+            tests/companion_ui/test_operations_workspace.py::test_original_native_refusal_respects_current_receipt_and_scope \
+            tests/companion_ui/test_operations_workspace.py::test_late_mutation_response_cannot_regress_cancellation_or_change_reference \
+            tests/companion_ui/test_operations_workspace.py::test_lost_effect_response_reads_receipt_without_retry \
+            tests/companion_ui/test_operations_workspace.py::test_overlapping_mutation_ack_reads_fresh_state_before_rendering
+          python - "$proof" <<'PY'
+          import sys
+          import xml.etree.ElementTree as ET
+          expected = {
+              "test_original_native_refusal_respects_current_receipt_and_scope[" + value + "]"
+              for value in ("missing", "transport", "unknown", "new_scope", "lost_response")
+          } | {
+              "test_late_mutation_response_cannot_regress_cancellation_or_change_reference[" + value + "]"
+              for value in ("True", "False")
+          } | {
+              "test_overlapping_mutation_ack_reads_fresh_state_before_rendering[" + value + "]"
+              for value in ("execute", "cancel")
+          } | {"test_lost_effect_response_reads_receipt_without_retry"}
+          cases = list(ET.parse(sys.argv[1]).getroot().iter("testcase"))
+          assert len(cases) == len(expected) == 10
+          assert {case.get("name") for case in cases} == expected
+          assert not any(list(case.iter(tag)) for case in cases for tag in ("skipped", "failure", "error"))
+          PY
+
+      - name: Retain operations response ownership proof
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: operations-response-ownership-${{ github.sha }}
+          path: ${{ runner.temp }}/operations-response-ownership.xml
+          if-no-files-found: error
+
+      # #5958: adds missing/skip detection for the required five-case proof.
+      # Review this bounded inventory gate after acceptance, by 2026-11-12.
+      - name: Verify required deep-review focus continuity regressions
+        run: |
+          set -euo pipefail
+          proof="$RUNNER_TEMP/deep-review-focus.xml"
+          pytest -q --junitxml="$proof" \
+            tests/companion_ui/test_deep_review_production_wiring.py::test_overlay_frame_returns_to_original_focus_and_selection
+          python - "$proof" <<'PY'
+          import sys
+          import xml.etree.ElementTree as ET
+          cases = list(ET.parse(sys.argv[1]).getroot().iter("testcase"))
+          expected = {"escape", "back", "replace", "disconnected", "stale"}
+          observed = {case.attrib["name"].rsplit("[", 1)[-1].rstrip("]") for case in cases}
+          assert len(cases) == 5 and observed == expected, "required focus inventory missing"
+          assert not any(list(case.iter(tag)) for case in cases for tag in ("skipped", "failure", "error")), "required focus proof did not pass"
+          PY
+
+      # #5594/#5596: ordinary PRs must execute every current Overview regression,
+      # including owner-language/disclosure and evidence-axis ACs. Keep this JUnit
+      # gate separate from the historical exact-ref receipt inventory below.
+      - name: Run PR Overview browser regressions
+        if: github.event_name == 'pull_request'
+        env:
+          DEVUI_OVERVIEW_PR_JUNIT: ${{ runner.temp }}/devui-overview-pr/junit.xml
+        run: |
+          set -euo pipefail
+          mkdir -p "$(dirname "$DEVUI_OVERVIEW_PR_JUNIT")"
+          test -f tests/companion_ui/test_devui_overview_journeys.py
+          pytest -q \
+            --junitxml="$DEVUI_OVERVIEW_PR_JUNIT" \
+            tests/companion_ui/test_devui_overview_journeys.py::test_real_gateway_overview_focus_return_journey_preserves_subject_context_and_sha \
+            tests/companion_ui/test_devui_overview_journeys.py::test_focus_api_failure_renders_honest_visual_error_without_url_probing \
+            tests/companion_ui/test_devui_overview_journeys.py::test_connected_shell_freezes_server_identity_selector_and_aria_contract \
+            tests/companion_ui/test_devui_overview_journeys.py::test_connected_shell_renders_full_server_state_matrix_without_reclassification \
+            tests/companion_ui/test_devui_overview_journeys.py::test_gateway_shell_is_safe_accessible_no_egress_and_effect_free \
+            tests/companion_ui/test_devui_overview_journeys.py::test_overview_trust_frame_default_view_is_compact \
+            tests/companion_ui/test_devui_overview_journeys.py::test_overview_now_band_visible_above_fold_on_mobile_viewport \
+            tests/companion_ui/test_devui_overview_journeys.py::test_overview_trust_frame_expansion_preserves_all_provider_fields \
+            tests/companion_ui/test_devui_overview_journeys.py::test_overview_trust_frame_surfaces_degraded_provider_at_glance_depth \
+            tests/companion_ui/test_devui_overview_journeys.py::test_overview_evidence_axes_reflow_in_narrow_rail_column \
+            tests/companion_ui/test_devui_overview_journeys.py::test_overview_evidence_axes_render_exactly_once_per_entry \
+            tests/companion_ui/test_devui_overview_journeys.py::test_overview_evidence_axes_no_illegible_wrapping_on_mobile_viewport \
+            tests/companion_ui/test_devui_overview_journeys.py::test_overview_now_card_renders_owner_language_not_raw_field_names \
+            tests/companion_ui/test_devui_overview_journeys.py::test_overview_card_hides_raw_technical_fields_until_expanded \
+            tests/companion_ui/test_devui_overview_journeys.py::test_focus_sections_render_owner_language_not_raw_field_names \
+            tests/companion_ui/test_devui_overview_journeys.py::test_degraded_evidence_warning_stays_visible_and_null_limitation_stays_absent \
+            tests/companion_ui/test_devui_overview_journeys.py::test_neutral_not_applicable_and_countable_states_stay_silent \
+            tests/companion_ui/test_devui_overview_journeys.py::test_explicit_limitation_remains_visible_in_overview_and_focus
+          python - "$DEVUI_OVERVIEW_PR_JUNIT" <<'PY'
+          from pathlib import Path
+          import sys
+          import xml.etree.ElementTree as ET
+
+          TEST_MODULE = "tests/companion_ui/test_devui_overview_journeys.py"
+          TEST_CLASSNAME = "tests.companion_ui.test_devui_overview_journeys"
+          REQUIRED_NODEIDS = (
+              f"{TEST_MODULE}::"
+              "test_real_gateway_overview_focus_return_journey_preserves_subject_context_and_sha",
+              f"{TEST_MODULE}::"
+              "test_focus_api_failure_renders_honest_visual_error_without_url_probing",
+              f"{TEST_MODULE}::"
+              "test_connected_shell_freezes_server_identity_selector_and_aria_contract",
+              f"{TEST_MODULE}::"
+              "test_connected_shell_renders_full_server_state_matrix_without_reclassification",
+              f"{TEST_MODULE}::"
+              "test_gateway_shell_is_safe_accessible_no_egress_and_effect_free",
+              f"{TEST_MODULE}::"
+              "test_overview_trust_frame_default_view_is_compact",
+              f"{TEST_MODULE}::"
+              "test_overview_now_band_visible_above_fold_on_mobile_viewport",
+              f"{TEST_MODULE}::"
+              "test_overview_trust_frame_expansion_preserves_all_provider_fields",
+              f"{TEST_MODULE}::"
+              "test_overview_trust_frame_surfaces_degraded_provider_at_glance_depth",
+              f"{TEST_MODULE}::"
+              "test_overview_evidence_axes_reflow_in_narrow_rail_column",
+              f"{TEST_MODULE}::"
+              "test_overview_evidence_axes_render_exactly_once_per_entry",
+              f"{TEST_MODULE}::"
+              "test_overview_evidence_axes_no_illegible_wrapping_on_mobile_viewport",
+              f"{TEST_MODULE}::"
+              "test_overview_now_card_renders_owner_language_not_raw_field_names",
+              f"{TEST_MODULE}::"
+              "test_overview_card_hides_raw_technical_fields_until_expanded",
+              f"{TEST_MODULE}::"
+              "test_focus_sections_render_owner_language_not_raw_field_names",
+              f"{TEST_MODULE}::"
+              "test_degraded_evidence_warning_stays_visible_and_null_limitation_stays_absent[stale]",
+              f"{TEST_MODULE}::"
+              "test_degraded_evidence_warning_stays_visible_and_null_limitation_stays_absent[unknown]",
+              f"{TEST_MODULE}::"
+              "test_degraded_evidence_warning_stays_visible_and_null_limitation_stays_absent[partial]",
+              f"{TEST_MODULE}::"
+              "test_neutral_not_applicable_and_countable_states_stay_silent[not_countable]",
+              f"{TEST_MODULE}::"
+              "test_neutral_not_applicable_and_countable_states_stay_silent[measured_empty]",
+              f"{TEST_MODULE}::"
+              "test_explicit_limitation_remains_visible_in_overview_and_focus",
+          )
+
+          root = ET.parse(Path(sys.argv[1])).getroot()
+          cases = list(root.findall(".//testcase"))
+          if not cases:
+              raise SystemExit("required PR Overview journey collection is empty")
+          observed = [
+              (
+                  f"{TEST_MODULE}::{case.attrib.get('name', '')}"
+                  if case.attrib.get("classname") == TEST_CLASSNAME
+                  else (
+                      f"{case.attrib.get('classname', '<missing-classname>')}::"
+                      f"{case.attrib.get('name', '<missing-name>')}"
+                  )
+              )
+              for case in cases
+          ]
+          duplicates = sorted(nodeid for nodeid in set(observed) if observed.count(nodeid) > 1)
+          missing = sorted(set(REQUIRED_NODEIDS) - set(observed))
+          unexpected = sorted(set(observed) - set(REQUIRED_NODEIDS))
+          if duplicates:
+              raise SystemExit(
+                  "required PR Overview journey nodeids are duplicated: "
+                  + ", ".join(duplicates)
+              )
+          if missing or unexpected:
+              raise SystemExit(
+                  "required PR Overview journey nodeids mismatch: "
+                  f"missing={missing} unexpected={unexpected}"
+              )
+          skipped = sorted(
+              nodeid
+              for nodeid, case in zip(observed, cases, strict=True)
+              if case.find("skipped") is not None
+          )
+          if skipped:
+              raise SystemExit(
+                  "required PR Overview journeys were skipped: " + ", ".join(skipped)
+              )
+          failed = [
+              nodeid
+              for nodeid, case in zip(observed, cases, strict=True)
+              if case.find("failure") is not None or case.find("error") is not None
+          ]
+          if failed:
+              raise SystemExit(
+                  "required PR Overview journeys had failures or errors: "
+                  + ", ".join(failed)
+              )
+          PY
 
       # #4833: workflow_dispatch resolves the operator-selected published ref
       # to github.sha. The checkout above pins that immutable commit, while this
@@ -68,7 +317,11 @@ jobs:
           test -f tests/companion_ui/test_devui_overview_journeys.py
           pytest -q \
             --junitxml="$DEVUI_OVERVIEW_JUNIT" \
-            tests/companion_ui/test_devui_overview_journeys.py
+            tests/companion_ui/test_devui_overview_journeys.py::test_real_gateway_overview_focus_return_journey_preserves_subject_context_and_sha \
+            tests/companion_ui/test_devui_overview_journeys.py::test_focus_api_failure_renders_honest_visual_error_without_url_probing \
+            tests/companion_ui/test_devui_overview_journeys.py::test_connected_shell_freezes_server_identity_selector_and_aria_contract \
+            tests/companion_ui/test_devui_overview_journeys.py::test_connected_shell_renders_full_server_state_matrix_without_reclassification \
+            tests/companion_ui/test_devui_overview_journeys.py::test_gateway_shell_is_safe_accessible_no_egress_and_effect_free
           python - "$DEVUI_OVERVIEW_JUNIT" <<'PY'
           from collections import Counter
           from pathlib import Path
@@ -132,11 +385,177 @@ jobs:
               )
           PY
 
+      # #5522/#5595: actual independent production listener; external source fixtures
+      # remain separate from the historical authenticated five-node inventory.
+      - name: Run standalone managed Overview and Focus journeys
+        env:
+          DEVUI_MANAGED_EVIDENCE_DIR: ${{ runner.temp }}/devui-managed
+        run: |
+          set -euo pipefail
+          mkdir -p "$DEVUI_MANAGED_EVIDENCE_DIR"
+          pytest -q tests/companion_ui/test_devui_managed_journeys.py \
+            --junitxml="$DEVUI_MANAGED_EVIDENCE_DIR/junit.xml"
+          python - "$DEVUI_MANAGED_EVIDENCE_DIR/junit.xml" <<'PY'
+          import sys
+          import xml.etree.ElementTree as ET
+
+          cases = ET.parse(sys.argv[1]).getroot().findall(".//testcase")
+          expected = {
+              "test_standalone_overview_focus_return_preserves_subject_and_candidate",
+              "test_managed_journey_hostile_accessibility_and_no_effect_matrix",
+              "test_managed_journey_preserves_focus_failures_and_fresh_return",
+              "test_first_read_issue_journey_precedes_observation_without_effects",
+              "test_managed_keyboard_proof_rejects_unexpected_interactive_action[button-overview-/devui/overview]",
+              "test_managed_keyboard_proof_rejects_unexpected_interactive_action[button-focus-/devui/focus?subject=github%3Aexample%2Ffixture%23501]",
+              "test_managed_keyboard_proof_rejects_unexpected_interactive_action[link-overview-/devui/overview]",
+              "test_managed_keyboard_proof_rejects_unexpected_interactive_action[link-focus-/devui/focus?subject=github%3Aexample%2Ffixture%23501]",
+              "test_managed_keyboard_proof_rejects_unexpected_interactive_action[tabindex-overview-/devui/overview]",
+              "test_managed_keyboard_proof_rejects_unexpected_interactive_action[tabindex-focus-/devui/focus?subject=github%3Aexample%2Ffixture%23501]",
+              "test_managed_keyboard_proof_rejects_unexpected_interactive_action[editable-overview-/devui/overview]",
+              "test_managed_keyboard_proof_rejects_unexpected_interactive_action[editable-focus-/devui/focus?subject=github%3Aexample%2Ffixture%23501]",
+              "test_managed_keyboard_proof_rejects_unexpected_interactive_action[disclosure-overview-/devui/overview]",
+              "test_managed_keyboard_proof_rejects_unexpected_interactive_action[disclosure-focus-/devui/focus?subject=github%3Aexample%2Ffixture%23501]",
+              "test_managed_keyboard_proof_rejects_unexpected_interactive_action[disclosure_misplaced-overview-/devui/overview]",
+              "test_managed_keyboard_proof_rejects_unexpected_interactive_action[disclosure_misplaced-focus-/devui/focus?subject=github%3Aexample%2Ffixture%23501]",
+              "test_managed_keyboard_proof_rejects_unexpected_interactive_action[body_after_focus-overview-/devui/overview]",
+              "test_managed_keyboard_proof_rejects_unexpected_interactive_action[body_after_focus-focus-/devui/focus?subject=github%3Aexample%2Ffixture%23501]",
+              "test_managed_keyboard_proof_rejects_unexpected_interactive_action[summary_editable-overview-/devui/overview]",
+              "test_managed_keyboard_proof_rejects_unexpected_interactive_action[summary_editable-focus-/devui/focus?subject=github%3Aexample%2Ffixture%23501]",
+              "test_managed_keyboard_proof_rejects_unexpected_interactive_action[evidence_after_body-overview-/devui/overview]",
+              "test_managed_keyboard_proof_rejects_unexpected_interactive_action[evidence_after_body-focus-/devui/focus?subject=github%3Aexample%2Ffixture%23501]",
+              "test_managed_keyboard_proof_rejects_unexpected_interactive_action[navigation_nested_in_evidence-overview-/devui/overview]",
+              "test_managed_keyboard_proof_rejects_unexpected_interactive_action[navigation_nested_in_evidence-focus-/devui/focus?subject=github%3Aexample%2Ffixture%23501]",
+              "test_managed_keyboard_proof_rejects_unexpected_interactive_action[governing_entries_swapped-overview-/devui/overview]",
+              "test_managed_keyboard_proof_rejects_unexpected_interactive_action[governing_entries_swapped-focus-/devui/focus?subject=github%3Aexample%2Ffixture%23501]",
+              "test_managed_keyboard_proof_rejects_unexpected_interactive_action[details_before_owner_summary-overview-/devui/overview]",
+              "test_managed_keyboard_proof_rejects_unexpected_interactive_action[details_before_owner_summary-focus-/devui/focus?subject=github%3Aexample%2Ffixture%23501]",
+              "test_managed_keyboard_proof_rejects_unexpected_interactive_action[details_before_focus_entry-overview-/devui/overview]",
+              "test_managed_keyboard_proof_rejects_unexpected_interactive_action[details_before_focus_entry-focus-/devui/focus?subject=github%3Aexample%2Ffixture%23501]",
+              "test_managed_keyboard_proof_rejects_unexpected_interactive_action[details_prepended_into_other_entry-overview-/devui/overview]",
+              "test_managed_keyboard_proof_rejects_unexpected_interactive_action[details_prepended_into_other_entry-focus-/devui/focus?subject=github%3Aexample%2Ffixture%23501]",
+              "test_managed_keyboard_proof_rejects_unexpected_interactive_action[return_outside_claim-overview-/devui/overview]",
+              "test_managed_keyboard_proof_rejects_unexpected_interactive_action[return_outside_claim-focus-/devui/focus?subject=github%3Aexample%2Ffixture%23501]",
+              "test_managed_keyboard_proof_rejects_unexpected_interactive_action[trust_additional-overview-/devui/overview]",
+              "test_managed_keyboard_proof_rejects_unexpected_interactive_action[trust_additional-focus-/devui/focus?subject=github%3Aexample%2Ffixture%23501]",
+              "test_managed_keyboard_proof_rejects_unexpected_interactive_action[trust_substituted-overview-/devui/overview]",
+              "test_managed_keyboard_proof_rejects_unexpected_interactive_action[trust_substituted-focus-/devui/focus?subject=github%3Aexample%2Ffixture%23501]",
+              "test_managed_keyboard_proof_rejects_unexpected_interactive_action[trust_moved-overview-/devui/overview]",
+              "test_managed_keyboard_proof_rejects_unexpected_interactive_action[trust_moved-focus-/devui/focus?subject=github%3Aexample%2Ffixture%23501]",
+              "test_managed_keyboard_proof_rejects_unexpected_interactive_action[trust_duplicated-overview-/devui/overview]",
+              "test_managed_keyboard_proof_rejects_unexpected_interactive_action[trust_duplicated-focus-/devui/focus?subject=github%3Aexample%2Ffixture%23501]",
+              "test_managed_keyboard_proof_rejects_unexpected_interactive_action[trust_editable-overview-/devui/overview]",
+              "test_managed_keyboard_proof_rejects_unexpected_interactive_action[trust_editable-focus-/devui/focus?subject=github%3Aexample%2Ffixture%23501]",
+              "test_managed_keyboard_proof_rejects_unexpected_interactive_action[trust_lookalike-overview-/devui/overview]",
+              "test_managed_keyboard_proof_rejects_unexpected_interactive_action[trust_lookalike-focus-/devui/focus?subject=github%3Aexample%2Ffixture%23501]",
+              "test_managed_keyboard_proof_rejects_unexpected_interactive_action[trust_provider_substituted-overview-/devui/overview]",
+              "test_managed_keyboard_proof_rejects_unexpected_interactive_action[trust_provider_substituted-focus-/devui/focus?subject=github%3Aexample%2Ffixture%23501]",
+              "test_managed_keyboard_proof_rejects_unexpected_interactive_action[trust_provider_reversed-overview-/devui/overview]",
+              "test_managed_keyboard_proof_rejects_unexpected_interactive_action[trust_provider_reversed-focus-/devui/focus?subject=github%3Aexample%2Ffixture%23501]",
+              "test_managed_keyboard_proof_rejects_unexpected_interactive_action[trust_provider_dropped-overview-/devui/overview]",
+              "test_managed_keyboard_proof_rejects_unexpected_interactive_action[trust_provider_dropped-focus-/devui/focus?subject=github%3Aexample%2Ffixture%23501]",
+              "test_managed_keyboard_proof_rejects_unexpected_interactive_action[trust_matrix_moved-overview-/devui/overview]",
+              "test_managed_keyboard_proof_rejects_unexpected_interactive_action[trust_matrix_moved-focus-/devui/focus?subject=github%3Aexample%2Ffixture%23501]",
+          }
+          assert len(cases) == len(expected)
+          assert {case.get("name") for case in cases} == expected
+          assert all(
+              case.get("classname") == "tests.companion_ui.test_devui_managed_journeys"
+              and not any(case.find(tag) is not None for tag in ("skipped", "failure", "error"))
+              for case in cases
+          )
+          PY
+
+      - name: Verify managed Builder System Control navigation
+        env:
+          DEVUI_BSC_EVIDENCE_DIR: ${{ runner.temp }}/devui-bsc
+        run: |
+          set -euo pipefail
+          pytest -q tests/companion_ui/test_devui_builder_system_control_journeys.py \
+            tests/companion_ui/test_devui_component_promotion_smoke.py \
+            --junitxml="$DEVUI_BSC_EVIDENCE_DIR/junit.xml"
+          python - "$DEVUI_BSC_EVIDENCE_DIR/junit.xml" <<'PYXML'
+          import sys
+          import xml.etree.ElementTree as ET
+          cases = ET.parse(sys.argv[1]).getroot().findall(".//testcase")
+          assert len(cases) == 2
+          assert {case.get("name") for case in cases} == {
+              "test_system_lens_accessibility_and_no_egress",
+              "test_component_smoke_exercises_runtime_and_refuses_wrong_identity",
+          }
+          assert not any(case.find(tag) is not None for case in cases for tag in ("failure", "error", "skipped"))
+          PYXML
+
+      - name: Retain Builder System Control browser evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: devui-bsc-${{ github.sha }}
+          path: ${{ runner.temp }}/devui-bsc
+          if-no-files-found: error
+
+      - name: Retain standalone managed browser evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: devui-managed-${{ github.sha }}
+          path: ${{ runner.temp }}/devui-managed
+          if-no-files-found: error
+
       # Deterministic, fully offline (rendered HTML + ESM stubs, no live vault):
       # this is a real regression gate, so it is NOT continue-on-error.
       - name: Run deterministic Companion UI browser-runtime tests
+        env:
+          COMPANION_UI_STATE_EVIDENCE_DIR: ${{ runner.temp }}/vault-browser-state-matrix
         run: |
+          mkdir -p "$COMPANION_UI_STATE_EVIDENCE_DIR"
           pytest -q tests/companion_ui/test_runtime_unavailable_browser.py
+          pytest -q tests/companion_ui/test_jev_advisory.py
+          python3 scripts/run_jev_browser_advisory.py \
+            --output-dir "$COMPANION_UI_STATE_EVIDENCE_DIR/advisory"
+
+      # CAL-03: execute the production rendered Companion rail card against
+      # lost, malformed, non-authoritative, and gateway acknowledgements. The
+      # module is explicitly selected here so ordinary browser CI cannot
+      # report green while these lifecycle regressions are merely collected.
+      - name: Run CAL-03 revisit acknowledgement browser journeys
+        run: |
+          pytest -q tests/companion_ui/test_calibration_revisit_browser.py
+
+      - name: Retain Vault Browser state-matrix diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: vault-browser-state-matrix-${{ github.sha }}
+          path: ${{ runner.temp }}/vault-browser-state-matrix
+          if-no-files-found: error
+
+      - name: Run deterministic Focus owner-fact browser regressions
+        run: |
+          python3 scripts/run_jev_browser_advisory.py \
+            --surface focus-owner-facts \
+            --output-dir "${{ runner.temp }}/focus-owner-facts/advisory"
+
+      - name: Retain Focus owner-fact diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: focus-owner-facts-${{ github.sha }}
+          path: ${{ runner.temp }}/focus-owner-facts
+          if-no-files-found: error
+
+      - name: Run deterministic Focus evidence-state browser regressions
+        run: |
+          python3 scripts/run_jev_browser_advisory.py \
+            --surface focus-evidence-state \
+            --output-dir "${{ runner.temp }}/focus-evidence-state/advisory"
+
+      - name: Retain Focus evidence-state diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: focus-evidence-state-${{ github.sha }}
+          path: ${{ runner.temp }}/focus-evidence-state
+          if-no-files-found: error
 
       # NAV-3a (#2639): overlay↔browser-history is real browser behaviour
       # (history.pushState on a net-new mount, popstate → reconcile-to-depth so
@@ -603,4 +1022,12 @@ jobs:
             ${{ runner.temp }}/devui-overview/receipts/**
             ${{ runner.temp }}/devui-overview/traces/**
             ${{ runner.temp }}/devui-overview/screenshots/**
+          if-no-files-found: error
+
+      - name: Upload PR Overview browser regression evidence
+        if: ${{ always() && github.event_name == 'pull_request' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: devui-overview-pr-${{ github.sha }}
+          path: ${{ runner.temp }}/devui-overview-pr/junit.xml
           if-no-files-found: error

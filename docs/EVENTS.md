@@ -64,6 +64,112 @@ longer use `legacy-compatibility-binding`; that value remains readable only for 
 the scalar schema. Definitionally vault-independent work uses the explicit `explicitly-global`
 binding identity. The quarantine identity is evidence-only and never authorizes emission.
 
+### Binding/context envelope (MVR-05D, shipped)
+
+Every DB-outbox row is written by the one choke point,
+`app/outbox/durable.py::write_outbox_event`, with the versioned binding/context envelope
+`mvr05.outbox-envelope.v1` in the serialized event `meta`. No call site can write a row without
+it:
+
+- `meta.outbox_envelope` — the envelope version, `mvr05.outbox-envelope.v1`.
+- `meta.routing_class` — `vault_bound` for work owned by one stable vault binding, or `global`
+  for definitionally vault-independent work (`explicitly-global` binding; no vault is invented).
+- `meta.vault_binding_id` — the stable binding, equal to the row's `vault_binding_id` column. A
+  vault-bound row resolved through a live binding runtime also carries `binding_authority`,
+  `binding_authorization_epoch`, `binding_revision`, and `vault_root`. Binding facts copied from a
+  re-emitted source event are discarded and re-derived; they never survive into a new row.
+- `meta.producer_context` — the producer context identity captured at emission:
+  `{kind, context_id, context_generation}`. A stored row never changes it; a worker re-emission
+  (retry, dead-letter, consumer signal) is a new emission and records the worker's own context. `active_context` carries the request
+  `ActiveContextSet` id and generation for an emission inside a governed write window
+  (`app/instance/context_bound_write.py::context_bound_write_window`); such an emission may only
+  route to that window's one target binding and otherwise fails before insert.
+  `binding_runtime` marks a background or compatibility producer resolved through the live scalar
+  binding runtime, `global` marks global work, and `no_binding_runtime` marks a process without
+  instance binding authority (unit/non-runtime environments only).
+- `meta.idempotency` — `{legacy_key, binding_scoped_key}`: the unchanged producer key (also the
+  `legacy_key` column) and the row `id` derived from `(topic, vault_binding_id, legacy_key)`.
+- `meta.outbox_producer` — the registered producer id of the emitting call site.
+
+Producers are a closed, registered set. `app/outbox/producers.py::PRODUCERS` enumerates
+every production call site of `write_outbox_event` / `insert_object_and_outbox` (watcher, API,
+ingest, capture, Heimdal, shared services, and worker re-emissions) with its family and routing
+class: `vault_bound`, `global`, or `inherited` for worker retry/dead-letter/consumer-signal
+re-emissions that keep their source row's stored binding. Each call site passes its literal
+`producer=` id. An unknown id fails loud, and an emission whose resolved binding contradicts its
+registered routing class is refused before insert.
+`tests/architecture/test_multi_vault_context_boundaries.py::test_vault_bound_outbox_producers_cannot_emit_legacy_envelopes`
+fails on an unregistered call site, an id registered for another location, a stale registry
+entry, or a seam alias that would hide a call site.
+
+### Event/delivery module ownership (#6872)
+
+The public migration paths are deliberately narrow: `app.events.schema` owns event envelopes;
+`app.outbox.producers` owns the producer registry; `app.outbox.durable` owns transactional DB
+publish, polling, acknowledgement, idempotency and binding checks; `app.outbox.claims` owns
+recoverable claim/effect/acknowledgement state; and `app.outbox.diagnostics` owns JSONL audit
+append/read operations. The older `app.services.outbox*` and `app.events.outbox` paths remain
+thin compatibility exports for callers not yet migrated. A successful diagnostic append is
+evidence only: it never acknowledges a DB row or authorizes replay of a committed effect.
+
+Compatibility posture: existing single-binding producers that omit `vault_binding_id` keep the
+MVR-05A choke-point translation to the live scalar binding and now stamp the complete envelope. A
+producer that knows its own binding passes it explicitly (for example an `ObjectStore` opened for
+one binding, the Heimdal meeting finalizer, and the episode-debrief trigger). Producers that read
+their own committed row back match the producer `legacy_key` under any non-quarantine binding
+instead of the retired compatibility marker. Multi-binding dispatch is the MVR-06D claim contract
+below; this contract does not remove the compatibility translator.
+
+### Recoverable claims, routing, and acknowledgement (MVR-06D, shipped)
+
+Once the registry records `minimumRuntimeSchema=mvr-06d` (`background-many-binding-activate`),
+every worker consumes the outbox through `app/outbox/claims.py` and
+`app/workers/many_binding_dispatch.py` instead of the singleton poll. Before activation the
+singleton poll/ack path is unchanged and writes no claim field.
+
+- **Routing.** A claim names exactly one scope: the singleton `global` scope
+  (`explicitly-global`; no binding lease is acquired or invented) or one vault binding, claimed
+  only by that binding's running lifecycle inside the host-global ownership fence then its shared
+  effect lease. Unscoped `legacy-compatibility-binding` rows and MVR-05 quarantine-marker rows have
+  no claim scope; activation refuses while an unscoped row is undelivered.
+- **Claim.** `claim_next` atomically leases the oldest unclaimed or lease-expired row of its scope
+  (`FOR UPDATE SKIP LOCKED` + `UPDATE ... RETURNING`), stamping a database-monotonic fencing token
+  from `outbox_claim_token_seq`, an owner, and an expiry. At most one claim owner exists per row.
+- **Effect.** Before the handler runs, `effect_pending` is persisted with the token and a bounded
+  effect descriptor (contract version, kind, topic, binding, binding-scoped idempotency key,
+  consumer context). The handler then runs inside `fenced_effect`: one store transaction that locks
+  the row, rejects a stale token (an owner that paused past its lease after another worker
+  reclaimed the row), writes the handler's store effect on that connection, and records
+  `effect_outcome` (`applied` / `no_effect`). A stale owner's effect therefore never becomes
+  durable.
+- **Admission.** Only handlers whose effect is atomic with that outcome run here: topics with no
+  consumer effect and the store-atomic knowledge-acquisition consumer signals. Vault-file and
+  derived-projection handler topics are excluded from claims (no post-effect reconciliation read
+  exists yet) and stay pending.
+- **Acknowledgement and at-least-once.** `ack_claim` sets `delivered_at` only when an effect
+  outcome is durable. A crash after the effect but before acknowledgement leaves `effect_pending`
+  with a durable outcome; after the lease expires another worker reclaims it and acknowledges it
+  without replaying the effect. A crash before the effect commit leaves no outcome, which for an
+  admitted (atomic) contract proves the effect did not apply, so the row is redelivered. Delivery
+  stays at-least-once and idempotency stays keyed on the binding-scoped key; nothing claims
+  exactly-once effects.
+- **Recovery before quarantine.** For a binding that was removed, is no longer enrolled, or lost
+  GOV authority, an expired `effect_pending` row is reconciled first: a durable outcome is
+  acknowledged under its prior authorized provenance (`consumer_context.reconciled`,
+  `authority_at_recovery`; this grants no new authority); a provably absent outcome follows the
+  current-authority quarantine; an outcome that is neither (for example recorded under an effect
+  contract this image no longer runs) moves to `effect_reconciliation_required`, which is never
+  redispatched, acknowledged, dropped, or quarantined.
+- **Revalidation and quarantine.** Before dispatch a vault-bound row must still name the same
+  stable binding with a complete envelope, and every payload locator (`vault_path`, `path`,
+  `note_path`, `source_ref`, `artifact_path`, `relative_path`) must resolve under the binding's
+  current root. A failure quarantines the row durably (`quarantined_at`, `quarantine_reason`)
+  without dispatch or acknowledgement; the row keeps its binding, id, and `legacy_key`. A routine
+  restart or generation rotation never invalidates a row; dispatch records `consumer_context`
+  (consumer context id, generation, binding/intent revision) linked to the stored
+  `meta.producer_context` and producer binding revision. Governed reissue returns a quarantined row
+  only to its same, currently authorized binding.
+
 Notes:
 
 - Producers MAY add additional top-level fields for compatibility or convenience; consumers MUST ignore unknown fields (see `docs/CONCEPTS/EVENT_COMPATIBILITY_CONTRACT.md`).
@@ -75,14 +181,28 @@ Notes:
 - Representative CI coverage must include watcher, panel/promotion, orchestrator, and MCP/tool event
   families so envelope regressions fail before runtime rollout.
 
+## Canonical event identity
+
+Lifecycle payloads use `app.objects.canonical_event_identity(canonical_object_id, vault_uuid)` for
+the identity trio: `uuid` and `object_id` are the canonical `store_objects` identity, while
+`vault_uuid` remains the retained frontmatter continuity identity. The constructor is used by the
+three `vault_sync` lifecycle producers and the watcher deletion fallback, so every route preserves
+the #3510 identity contract without silently rewriting retained identity.
+
+`sync_markdown` and `handle_rename` remain adapter-contract entrypoints, not independent watcher
+runtime wiring. The registry watcher re-ingests changed paths through `vault_alpha`, and the legacy
+filesystem path uses its existing `update_path`/`upsert_object_from_note` adapter surface. Their
+direct integration tests therefore remain contract coverage; this decision adds no parallel runtime
+path.
+
 ## Event Idempotency (normative)
 
 - Every event MUST carry a unique `event_id`.
 - Consumers MUST deduplicate by `event_id` and treat duplicates as no-ops.
 - Every DB outbox insert MUST carry a deterministic idempotency key (KERNEL-02, #2764):
-  `app/services/outbox.py::write_outbox_event` requires `idempotency_key` (a keyless call is a
+  `app/outbox/durable.py::write_outbox_event` requires `idempotency_key` (a keyless call is a
   `TypeError`), and producers MUST derive the unchanged legacy key through the single shared helper
-  `app/services/outbox.py::derive_idempotency_key(topic, source_id, content_fingerprint)`
+  `app/outbox/durable.py::derive_idempotency_key(topic, source_id, content_fingerprint)`
   (`uuid5(namespace, sha256(topic ‖ source_id ‖ fingerprint))`). Ad-hoc key schemes are forbidden;
   `tests/architecture/test_outbox_producer_idempotency.py` gates every callsite.
 - During the multi-vault compatibility window, `write_outbox_event` is the sole binding-aware choke
@@ -93,6 +213,11 @@ Notes:
   fail-safe collision evidence. New scoped rows do not collide merely because two bindings share a
   `legacy_key`. The fixed `OUTBOX_IDEMPOTENCY_NAMESPACE` is not rotated; both derivations use its
   existing literal promise, and no stored key is rewritten.
+- Vault-bound idempotency is binding-keyed (MVR-05D): the same logical identity emitted in two
+  bindings persists as two independent rows, while a same-binding retry (pending or delivered)
+  deduplicates to the existing row. Both keys are recorded in `meta.idempotency`, and the row `id`
+  always equals `meta.idempotency.binding_scoped_key`. PostgreSQL proof:
+  `tests/services/test_multi_vault_outbox_idempotency.py::test_duplicate_identity_events_are_deduplicated_per_binding`.
 - Per-topic fingerprints are chosen deliberately: vault-sync and watcher ingest events key on
   `(topic, object uuid/path, content fingerprint + observation marker)`, where the observation
   marker is the observed file stat mtime (vault-sync passes it as a fingerprint-only component; the
@@ -130,27 +255,56 @@ See `docs/CONCURRENCY.md` for the broader concurrency and idempotency guardrails
 ## Event Topic Schema Registry (normative)
 
 Every topic dispatched by `app/workers/outbox_worker.py::_dispatch_topic` has a versioned per-topic
-JSON Schema (KERNEL-08, #2770): `schemas/events/<topic>.v1.schema.json`. Today: `ingest.object.created`,
-`ingest.vault.changed`, `ingest.object.deleted`, `panel.scan.requested`, `promote.intent.created`,
-`note.move.workbench`, `index.embedding.requested`. Coverage is enforced dynamically —
-`tests/events/test_topic_schema_registry.py::test_every_dispatched_topic_has_schema` enumerates the
-live dispatch table via its AST and fails on any gap, so a newly dispatched topic without a schema
-cannot ship silently.
+JSON Schema (KERNEL-08, #2770) under `schemas/events/<topic>.v<N>.schema.json`, loaded by
+`app/events/topic_schema_registry.py`. Every registered topic has a baseline `v1`. Coverage is
+enforced dynamically — `tests/events/test_topic_schema_registry.py::test_every_dispatched_topic_has_schema`
+enumerates the live dispatch table via its AST and fails on any gap, so a newly dispatched topic
+without a schema cannot ship silently.
 
-- **Validation at write**: `app/services/outbox.py::write_outbox_event` validates the payload against
-  its topic's registered schema before the DB insert (`app.events.topic_schema_registry`) and stamps
-  `meta.payload_schema = "<topic>.v1"` on success. A violation raises
+**Strict kernel topic set (#5704, audit #2899 F6).** Exactly these seven topics have a closed `v2`,
+which is their current version: `ingest.object.created`, `ingest.vault.changed`,
+`ingest.object.deleted`, `panel.scan.requested`, `promote.intent.created`, `note.move.workbench`,
+`index.embedding.requested`. Every other registered topic stays at `v1`; the strict contract makes no
+claim about other event families.
+
+- **Closed top level**: v2 schemas set `additionalProperties: false`. Each lists its bounded producer
+  alternatives (named in the schema `description`) and requires the consumer's input: an identity
+  (`object_id` or `uuid`) for `ingest.object.created`/`ingest.object.deleted`; a non-empty
+  `vault_path` or `relative_path` for `ingest.vault.changed`/`panel.scan.requested`; `note.uuid`
+  plus a note path (`note.path` or `note_path`) for `promote.intent.created`; `note_path` for
+  `note.move.workbench`;
+  `object_id` for `index.embedding.requested`.
+- **Extension policy**: the only open extension point is an explicit top-level `extensions` object.
+  Nested producer-shaped objects that are config- or model-driven (`params`, `note`, `panel`,
+  `action`, `transition`, `frontmatter`, `replay`) stay open; closure applies to top-level fields.
+- **Always-admitted metadata**: `trace_id`, `event_id` (the `run()` loop copies the envelope
+  `event_id` into the payload before dispatch, and retries carry it), and the worker retry fields
+  `_worker_retry_count` (integer ≥ 1), `_worker_retry_reason` (non-empty string), and
+  `_worker_retry_enqueued_at` (non-empty UTC ISO-8601 string).
+- **Version selection at write**: `app/outbox/durable.py::write_outbox_event` validates a new payload
+  against the topic's current version (`current_schema_ref`: `<topic>.v2` for the seven, `<topic>.v1`
+  otherwise) before the DB insert and stamps `meta.payload_schema` with that ref. A violation raises
   `app.events.topic_schema_registry.TopicSchemaViolation` — the write does not happen.
 - **Validation at dispatch**: `_dispatch_topic` validates again before invoking the real topic
-  handler. An invalid payload against a registered schema dead-letters immediately with reason
+  handler, against the version the row is tagged with (`dispatch_schema_ref`): an exact registered
+  `<topic>.v<N>` tag keeps that version, so rows already tagged `<topic>.v1` keep the open v1
+  contract and are never reinterpreted as v2; any other non-empty tag keeps the pre-#5704 meaning
+  (validated against `v1`). An invalid tagged payload dead-letters immediately with reason
   `schema_violation` via the existing `outbox.event.dead_lettered` path — never partial processing,
   and never a retry-budget spend (a schema violation is structural, not transient).
+- **Retry compatibility**: a worker transient retry (`_queue_transient_retry`) re-emits the payload
+  with the three retry fields under the source row's dispatch version (`write_outbox_event(...,
+  payload_schema=...)`): a `v2` row retries as `v2`, a `v1` row as `v1`, and an untagged `v0` row is
+  re-emitted untagged with log-only validation. A retry never upgrades a row to a stricter contract,
+  and retry budgets, idempotency keys, binding identity, and ordering are unchanged.
 - **Grandfathering (cross-task invariant #1)**: a DB outbox row with no `meta.payload_schema` (nor
   the legacy `meta.schema_version`) tag predates the registry and is treated as `v0`. Grandfathered
-  rows are validated **log-only** at dispatch — a violation is logged and the real handler still
-  runs; grandfathered rows are never dead-lettered retroactively.
+  rows are validated **log-only** against `v1` at dispatch — a violation is logged and the real
+  handler still runs; grandfathered rows are never dead-lettered retroactively.
 - Topics with no registered schema are dispatched unvalidated; schema coverage is a property of the
   registered set, not an implicit requirement on every possible topic string.
+- Verification: `tests/events/test_kernel_event_schema_closure.py` (write seam) and
+  `tests/workers/test_kernel_event_schema_closure.py` (dispatch, retry, legacy and v0 rows).
 
 ## Outbox consumer contract
 
@@ -168,6 +322,30 @@ Current consumer expectations:
   pending while a later explicitly-global row stays eligible and the heartbeat reports
   `blocked_pending_mvr06`; revocation/rotation takes the
   corresponding exclusive lease and therefore cannot cross an in-flight effect window.
+- Since MVR-05D every vault-bound producer writes the versioned envelope, so the worker consumes a
+  live-binding row only when it carries the complete `mvr05.outbox-envelope.v1` envelope:
+  `routing_class=vault_bound`, a `binding_runtime` or `active_context` producer context, and
+  `meta.idempotency` keys equal to the row's `id` and `legacy_key`. The durable poll and the
+  deferred-row count apply the same predicate in PostgreSQL, and the worker re-checks it under the
+  shared binding lease. A legacy-shaped, corrupt, mismatched, or ambiguous row keeps the MVR-05A
+  fail-closed treatment: it stays pending and unacknowledged, counts toward
+  `blocked_pending_mvr06`, and never blocks later `explicitly-global` work. Pre-MVR-05D rows that
+  carry only the MVR-05A binding stamp are in this class. Rollout precondition (fail-loud):
+  before its first poll, the worker (`app/workers/outbox_worker.py::run`) calls
+  `app/services/outbox_envelope_preflight.py::require_upgrade_drained` with its live binding stamp
+  and refuses to start while any pending row on that binding still matches the live 05A stamp but
+  lacks the envelope, i.e. work the previous image could deliver and this one never will. Rows the
+  previous worker could not deliver either (stale or foreign stamps), compatibility, global, and
+  quarantined rows are not counted, so they never wedge activation. The remedy is to run the
+  previous image until its worker drains those rows, then redeploy; the check is read-only and never
+  rewrites or acknowledges a row. Residual window: deploys without a migration do not stop old
+  producers before the new worker starts, so a row an old producer writes after that check stays
+  pending (fail-closed) and the next worker start refuses until it is drained, which also holds
+  `explicitly-global` delivery until rollback-drain-redeploy (KD-A42F26A9AD87). A transient failure to
+  evaluate the gate is logged and does not refuse activation.
+  `python -m app.services.outbox_envelope_preflight` evaluates the same gate as an operator probe.
+  Scalar-era rows migrated to
+  `legacy-compatibility-binding` keep their MVR-05A consume-time translation.
 - Worker handlers propagate `trace_id` from the event envelope or payload into downstream spans and
   emitted retry events.
 - Consumer idempotency is keyed by `event_id`; duplicate event ids are skipped without replaying
@@ -865,6 +1043,28 @@ Interpretation:
   registry revision only, never a content-root path, vault name, filesystem identity,
   or any other raw binding payload.
 
+### `instance.background_intent.changed`
+
+Idempotent wake-up hint for one durable background-intent revision (MVR-06B, #3864).
+Producer: `app/instance/background_supervisor.py::emit_background_intent_event`, called after
+the registry generation that committed the revision: the compatibility bridge handoff, a
+post-handoff compatibility picker/default rebind, a governed background add/remove, the MVR-06
+channel-transfer repair hook, or a production registration removal.
+
+Payload (registered schema `schemas/events/instance.background_intent.changed.v1.schema.json`):
+- `event_version` (`integer`, always `1`)
+- `intent_revision` (`integer`) — the durable intent revision announced
+- `registry_revision` (`integer`) — the registry generation that committed it
+- `mode` (`compatibility` | `explicit`)
+- `vault_binding_ids` (`string[]`, at most one in MVR-06B) — the bindings the supervisor runs
+- `reason` — which producer committed the revision
+
+Interpretation:
+- lineage only — no `_dispatch_topic` branch; the supervisor reconciles the durable registry
+  revision and auth epoch, so a lost or duplicated hint never changes truth,
+- the idempotency key is derived from the intent revision,
+- **redaction is part of the contract**: binding identity and revisions only.
+
 ### `index.embedding.requested`
 
 Requests that the indexer compute and upsert an embedding for an existing object.
@@ -1074,6 +1274,15 @@ Emitted when a governed, human-confirmed merge folds one entity into another
 (`docs/HEIMDAL/FABLE_COMPANION.md` §3.2 op 3 / §9-g). Append-only (HEIM-1): the source
 entity's note is never deleted, only marked `lifecycle: merged` with a `merged_into`
 redirect; the target note's aliases are folded to include the source's label/aliases.
+For entity-review operation recovery, `from_id`, `into_id`, and `operation_id` remain the
+immutable original human-decided pair. A later governed target evolution may add
+`resolved_into_id` as resolution context only; it never rewrites `into_id`. Missing,
+contradictory, cyclic, or fork-ambiguous operation-bound note lineage emits no event and
+leaves the review entry pending. Recovery also requires globally unique paired complement identity
+and completed, event-visible checkpoints for journaled source-reclaiming split hops. Retained
+pre-journal EROJ-02 hops instead require the exact copied producer lineage on source, predecessor,
+and successor plus the deterministic two-sided legacy identity anchored to the original merge.
+Compatibility validation emits no replacement split event or synthetic checkpoint.
 Lineage/audit event, same non-dispatched posture as above. Two emitters:
 
 - **Entity-review merges** (the production human-review path, EROJ-01 #4350): emitted by the
@@ -1084,10 +1293,12 @@ Lineage/audit event, same non-dispatched posture as above. Two emitters:
   `entities/review.md` `pending` entry may be cleared only after a **fresh** connection observes
   both the terminal journal row and this committed event (INV-EROJ-3) — visibility on the writer's
   or a caller's own uncommitted transaction never authorizes the clear. Source:
-  `heimdal.entity_review`. Recovery across later target evolution or splits is NOT claimed here
-  (EROJ-02/EROJ-03).
+  `heimdal.entity_review`. The register lock holds identity and lineage validation through the
+  pending clear, including recovery of an already event-committed or cleared operation.
 - **Direct `EntityRegister.merge()` calls** (the A1 register API outside the review path): emitted
-  by the register immediately after the note writes, without an `operation_id`. Source:
+  by the register immediately after the note writes. The event keeps its existing payload shape, while
+  the canonical note lineage derives a retry-stable direct merge operation identity; it is not an
+  entity-review journal identity and cannot rewrite a review event's original pair. Source:
   `heimdal.entity_register`.
 
 Payload fields (in addition to the envelope):
@@ -1104,12 +1315,29 @@ requires before any merge ships (`docs/HEIMDAL/FABLE_COMPANION.md` §10 F5). One
 resulting new entity. Splitting a merge target re-points any previously-merged child
 entity whose aliases fall in the new partition, restoring `resolve_redirects()` to the
 pre-merge identity — see `tests/heimdal/test_entity_register.py::test_split_reverses_merge`.
+When a public split re-points a child from a previously complete merge, its canonical note lineage
+derives a retry-stable direct split identity and names that reclaimed child; only that explicit,
+successor-complete source-bound proof can provide entity-review target-evolution context. The split
+event payload does not rewrite an entity-review operation's original pair.
+
+The journal commits the exact preallocated plan before split note effects, then checkpoints each
+note effect and moved complement. After global relation validation, all split events commit in the
+same transaction as plan completion. Event keys bind vault, split operation, and preallocated
+successor, so a crash/retry cannot duplicate an event. A fresh transaction must observe the complete
+plan and exact event payloads before split success or review queue clear. A collision with a
+contradictory event refuses completion. The original merge relation's complement id and `into_id`
+survive first and repeated splits unchanged.
+Implicit requests use successive generations when new matching inputs reach the same target and
+partition; each generation has its own event identities. A retry resumes an unfinished generation
+or returns the latest completed generation, while explicit operation ids replay their exact plan.
 
 Payload fields (in addition to the envelope):
 - `split_from` (`string`): the entity_id that was partitioned.
 - `new_entity_id` (`string`): the newly minted canonical entity for this partition.
 - `label` (`string`): the new entity's label.
 - `aliases` (`array[string]`): the alias subset moved into the new entity.
+- `operation_id` (`string`): the retry-stable split plan identity.
+- `complement_ids` (`array[string]`): the original relation ids moved into this successor.
 
 ### `heimdal.register.entity.redirect_resolved`
 
@@ -1255,7 +1483,7 @@ Durable accountability record for every settings write (#2787, #3162). The share
 apply, compiler auto-heal writeback, and the pre-vault app-local store. Receipts observe writes and
 never authorize or gate them. They preserve the existing best-effort dual-sink posture: JSONL audit
 surface plus DB outbox, keyed via the shared `derive_idempotency_key` helper
-(`app/services/outbox.py`, KERNEL-02) as an event-id-keyed emission (`EVENT_ID_FINGERPRINT`). A sink
+(`app/outbox/durable.py`, KERNEL-02) as an event-id-keyed emission (`EVENT_ID_FINGERPRINT`). A sink
 failure cannot turn a successful settings write into a failed write.
 
 Payload:
@@ -1350,6 +1578,14 @@ produced together but are never interchangeable:
   It does NOT carry `trace_id`, `event_id`, or `source`.
 - `ConfirmResponse.events_emitted` is a list of event trace names (strings); it is the
   operational trace summary. `ConfirmResponse.receipt` is the accountability record.
+
+Semantic-memory promotion has an additional scope-ordering rule (#5019 / PR #5032). The
+review API refuses an `accept` for a semantic candidate without a valid `scope_id` with HTTP 409
+(`promotion_refused`) before changing the pending queue state or persisting the durable promote
+decision. The candidate remains pending and no applied promotion event/receipt is created for this
+refusal. Materialization independently validates the persisted scope before writing, and its
+receipt-supporting `PROMOTION_TRANSITION_APPLIED` record binds `scope_id` in the basis alongside
+the promoted artifact. Scope binding records membership; it does not grant a `CrossScopeFlow`.
 
 For read-only projection paths (orientation, resurfacing, vault browser reads), only
 operational traces are emitted; no receipt is returned. Read-only responses must not carry

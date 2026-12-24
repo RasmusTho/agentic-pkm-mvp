@@ -75,7 +75,7 @@ def resolver_for_targets(
 
     return BuilderModelAccessResolver.from_declared_sources(
         census_path=census_with_role_targets(directory, targets),
-        contract_path=contract_with_role_targets(directory, targets),
+        contract_path=CONTRACT_PATH,
     )
 
 
@@ -91,73 +91,28 @@ def census_with_role_targets(
     directory: Path,
     targets: dict[str, tuple[str, str]],
 ) -> Path:
-    """Write a census whose Model Inquiry role profiles point at *targets*.
+    """Write a census whose configured Sol capability points at one test target.
 
     Used to prove that a colliding or non-provider policy mapping is refused by
     the resolver before any model call, without touching the shipped census.
     """
     directory.mkdir(parents=True, exist_ok=True)
     payload = yaml.safe_load(CENSUS_PATH.read_text(encoding="utf-8"))
-    providers = {provider["id"]: provider for provider in payload["providers"]}
-    for role, (provider_id, _model) in targets.items():
-        provider = providers[provider_id]
-        credential = _credential_for(provider_id)
-        if credential not in (provider.get("credential_identifiers") or []):
-            provider.setdefault("credential_identifiers", []).append(credential)
-        del role
-    for profiles in payload["runtime_channels"]["model_inquiry_profiles"].values():
-        for profile in profiles:
-            provider_id, model = targets[profile["role"]]
-            profile["provider"] = provider_id
-            profile["model"] = model
-            profile["credential_identifier"] = _credential_for(provider_id)
+    provider_id, model = next(iter(targets.values()))
+    for profiles in payload["runtime_channels"]["builder_execution"].values():
+        profiles["sol"].update(
+            {
+                "provider": provider_id,
+                "model": model,
+                "selectable_models": [model],
+                "model_reasoning_efforts": {model: "high"},
+                "selection_intent_models": {
+                    "strong_reasoning": model,
+                    "verification": model,
+                },
+                "requires": [],
+            }
+        )
     path = directory / "providers.yaml"
     path.write_text(yaml.safe_dump(payload, sort_keys=False), encoding="utf-8")
     return path
-
-
-def contract_with_role_targets(
-    directory: Path,
-    targets: dict[str, tuple[str, str]],
-) -> Path:
-    """Write a host secret contract whose role requirements match *targets*."""
-    directory.mkdir(parents=True, exist_ok=True)
-    payload = json.loads(CONTRACT_PATH.read_text(encoding="utf-8"))
-    declared = {secret["logical_id"] for secret in payload["secrets"]}
-    for consumer in payload["consumers"]:
-        if not consumer["role_requirements"]:
-            continue
-        requirements = {
-            role: [_credential_for(provider_id)]
-            for role, (provider_id, _model) in targets.items()
-        }
-        for secrets in requirements.values():
-            for secret in secrets:
-                if secret not in declared:
-                    payload["secrets"].append(
-                        {
-                            "logical_id": secret,
-                            "child_binding": secret.replace(".", "_")
-                            .replace("-", "_")
-                            .upper(),
-                            "kind": secret.rsplit(".", maxsplit=1)[1],
-                            # Model-provider credentials are required: a role
-                            # cannot resolve without its declared key (#4489).
-                            "optional": False,
-                            # Model-provider credentials resolve independently
-                            # per consumer, never shared-domain (#4512).
-                            "shared_key_domain": False,
-                        }
-                    )
-                    declared.add(secret)
-        consumer["role_requirements"] = requirements
-        consumer["secrets"] = sorted(
-            {secret for secrets in requirements.values() for secret in secrets}
-        )
-    path = directory / "host_secret_contract.json"
-    path.write_text(json.dumps(payload), encoding="utf-8")
-    return path
-
-
-def _credential_for(provider_id: str) -> str:
-    return f"{provider_id}.api-key"

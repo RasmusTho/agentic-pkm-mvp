@@ -7,6 +7,7 @@ import json
 import re
 import subprocess
 import sys
+import textwrap
 from pathlib import Path
 
 import pytest
@@ -14,6 +15,7 @@ import pytest
 from app.dispatcher.verification_contract import (
     IssueAuthority,
     MAX_CLOSING_ISSUES,
+    has_closing_issue_attempt,
     neutralize_closing_issue_references,
     resolve_builderops_routing_status,
     resolve_issue_authority,
@@ -21,6 +23,8 @@ from app.dispatcher.verification_contract import (
     resolve_neutralized_issue_authority,
     resolve_pr_contract_final_review_rounds,
 )
+from app.dispatcher.verified_merge import verified_merge_body_sha256
+from scripts.pr_body_generator import generate_pr_body_from_mapping, resolve_native_issue_authority
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -117,6 +121,34 @@ def test_builderops_routing_stub_detection_matches_workflow_js() -> None:
         # Tier 1 lane the way a real space is.
         ("- [x]\x1cGovernance lane\n", False),
         ("-\x1f[x]\x1fDocs authoring lane\n", False),
+        (
+            "- [x] Docs authoring lane\n## BuilderOps Routing\n"
+            "\ufeff-\ufeffRecords/projections/receipts: none\n"
+            "\ufeff-\ufeffReason: routed\n",
+            False,
+        ),
+        (
+            "- [x] Docs authoring lane\n## BuilderOps Routing\n"
+            "\x85-\x85Records/projections/receipts: none\n"
+            "\x85-\x85Reason: routed\n",
+            False,
+        ),
+        (
+            "- [x] Docs authoring lane\n## BuilderOps Routing\n"
+            "- Records/projections/receipts: \ufeff\n- Reason: \ufeff\n",
+            False,
+        ),
+        (
+            "- [x] Docs authoring lane\n## BuilderOps Routing\n"
+            "- Records/projections/receipts: \x85\n- Reason: \x85\n",
+            False,
+        ),
+        ("- [x] Docs\ufeffauthoring lane\n", False),
+        (
+            "- [x] Docs authoring lane\n##\ufeffBuilderOps Routing\n"
+            "- Records/projections/receipts: none\n- Reason: routed\n",
+            False,
+        ),
         # \r-terminated / CRLF lane declarations must still be recognized
         # (line-terminator canonicalization, not the whitespace-class fix).
         ("- [x] Governance lane\r\n", False),
@@ -172,13 +204,27 @@ def test_post_merge_proof_uses_non_closing_validation_authority() -> None:
     ).read_text(encoding="utf-8")
 
     assert "parent-validation authority or an explicit non-closing lifecycle" in hot_path
-    assert "must remain open through that proof" in closure_guidance
+    assert "keep its parent or explicit acceptance Issue open" in closure_guidance
 
 
 def _read_workflow() -> str:
     return (REPO_ROOT / ".github/workflows/issue-pr-governance.yml").read_text(
         encoding="utf-8"
     )
+
+
+def test_issue_agent_label_guard_enforces_blocker_action_compatibility() -> None:
+    workflow = _read_workflow()
+    assert "Open blocked/needs-human Issue must carry exactly one action:* label" in workflow
+    assert "agent:blocked requires a canonical blocked action:* label" in workflow
+    assert "agent:needs-human requires a canonical human action:* label" in workflow
+
+
+def test_issue_agent_label_guard_removes_terminal_action_labels() -> None:
+    workflow = _read_workflow()
+    assert 'name.startsWith("action:")' in workflow
+    assert 'issue.state === "closed" && actionLabels.length' in workflow
+    assert "await github.rest.issues.removeLabel" in workflow
 
 
 def _sbs_impact_warnings(body: str, changed_files: list[str]) -> list[str]:
@@ -358,8 +404,7 @@ def test_issue_shape_workflow_keeps_normal_issue_contract_strict() -> None:
 
 
 def _verified_merge_body_digest(body: str) -> str:
-    canonical_body = body[:-1] if body.endswith("\n") else body
-    return hashlib.sha256(canonical_body.encode()).hexdigest()
+    return verified_merge_body_sha256(body)
 
 
 def _js_final_review_rounds(body: str) -> dict[str, object]:
@@ -650,6 +695,78 @@ def test_issue_backed_pr_accepts_single_and_multi_issue_authority() -> None:
     assert authority.supporting_issues == (3626, 3698)
 
 
+def test_production_pr_contract_explicit_nonclosing_intake_and_refusals() -> None:
+    data = json.loads((REPO_ROOT / "tests/fixtures/pr_body_generator/governance_issue.json").read_text())
+    data.update(non_closing=True, closing_issues=[])
+    body = generate_pr_body_from_mapping(data)
+    receipt = str(data["pickup_receipt"])
+    fallback = (
+        "pickup-claim-complete issue=3275 branch=codex/issue-3275 worktree=/tmp/issue 3275 "
+        "coordination_mode=github-label-only-fallback fallback_reason=dispatcher unavailable "
+        "agent=worker agent=TBD session=run session=TBD evidence=github-comment:3275"
+    )
+    bodies = [
+        body,
+        body.replace("\n", "\r\n"),
+        body.replace(receipt, fallback),
+        body.replace("Issue-Lifecycle: non-closing", ""),
+        body.replace("Issue-Lifecycle: non-closing", "Issue-Lifecycle: closing"),
+        body.replace("Issue-Lifecycle: non-closing", "Issue-Lifecycle non-closing"),
+        body + "\nIssue-Lifecycle: non-closing\n",
+        body + "\nCloses #3275\n",
+        body + "\nVerified-Closing-Issues: #3275\n",
+        body.replace("Governing-Issue: #3275", ""),
+        body.replace("Governing-Issue: #3275", "Governing-Issue: #999"),
+        body.replace(f"Pickup-Receipt: {receipt}", ""),
+        body.replace(receipt, receipt.replace("issue=3275", "issue=999")),
+        body.replace(receipt, "pickup-claim-complete issue=3275"),
+        body + f"\nPickup-Receipt: {receipt}\n",
+    ]
+    for invalid_receipt in (
+        receipt.replace("worktree=/tmp/", "worktree=relative/"),
+        receipt.replace("holder=codex-slice-implementer", "holder=TBD"),
+        receipt.replace("task_id=github-RasmusTho--agentic-pkm-mvp-issue-3275", "task_id=foreign-issue-999"),
+        receipt.replace("branch=codex/", "branch=codex\x85/"),
+        receipt.replace("holder=codex-slice-implementer", "holder=\x85"),
+        fallback.replace("fallback_reason=dispatcher unavailable", "fallback_reason=none"),
+        fallback.replace("session=run session=TBD", "session=TODO"),
+    ):
+        bodies.append(body.replace(receipt, invalid_receipt))
+    # Execute the complete production github-script, including its branch that
+    # admits intake. Only GitHub read ports are substituted; there is no dummy guard.
+    source = textwrap.dedent(_read_workflow().split("  pr-contract:", 1)[1].split("          script: |\n", 1)[1])
+    script = r"""
+const {source, bodies} = JSON.parse(process.argv[1]);
+const AsyncFunction = Object.getPrototypeOf(async function(){}).constructor;
+(async () => {
+  const results = [];
+  for (const body of bodies) {
+    const failures = [], reads = [];
+    const github = {rest: {pulls: {get: async () => ({data: {body, title: "bounded change", commits: 0}}), listFiles: "files", listCommits: "commits"}, issues: {listComments: "comments"}},
+      paginate: async method => {reads.push(method); if (method === "comments") throw Error("native intake requested merge authentication"); return [];}};
+    await new AsyncFunction("github", "context", "core", "require", source)(github,
+      {repo: {owner: "RasmusTho", repo: "agentic-pkm-mvp"}, payload: {pull_request: {number: 1}}},
+      {setFailed: message => failures.push(message), warning: () => {}}, require);
+    results.push({failures, reads});
+  }
+  process.stdout.write(JSON.stringify(results));
+})();
+"""
+    completed = subprocess.run(["node", "-e", script, json.dumps({"source": source, "bodies": bodies})], cwd=REPO_ROOT, capture_output=True, text=True, check=False)
+    assert completed.returncode == 0, completed.stderr
+    for index, (candidate, result) in enumerate(zip(bodies, json.loads(completed.stdout), strict=True)):
+        accepted = index < 3
+        assert (result["failures"] == []) is accepted, (index, result)
+        assert (resolve_native_issue_authority(candidate) is not None) is accepted
+        assert resolve_issue_authority(candidate) is None
+        assert resolve_neutralized_issue_authority(candidate) is None
+    classifier = _js_issue_authority(body)
+    assert classifier["nonClosingValid"] is True
+    assert classifier["valid"] is False
+    assert classifier["neutralizedValid"] is False
+    assert classifier["closingIssues"] == []
+
+
 def test_narrative_closer_is_rejected_by_javascript_and_python_authority() -> None:
     """The shared resolver must not authenticate closure authority from prose."""
     body = (
@@ -744,7 +861,7 @@ def test_neutralized_pr_contract_accepts_legacy_authority_receipt_only_for_one_t
         ) is None
     assert _js_neutralized_merge_authority(
         [legacy_comment], {**pull_request, "body": body + "\n"}, str(legacy["repository"])
-    ) == legacy
+    ) is None
 
     for crlf_body in (body[:-1] + "\r", body[:-1].replace("Refs", "Refs\r", 1)):
         crlf_receipt = copy.deepcopy(legacy)
@@ -808,7 +925,7 @@ def test_neutralized_pr_contract_accepts_legacy_authority_receipt_only_for_one_t
     )
     assert _js_neutralized_merge_authority(
         [canonical_comment], {**pull_request, "body": double_lf}, str(receipt["repository"])
-    ) == canonical_double_lf
+    ) is None
 
 
 def test_neutralized_pr_contract_rejects_forged_stale_missing_and_conflicting_authority() -> None:
@@ -849,6 +966,7 @@ def test_production_pr_contract_authenticates_neutralized_merge_authority() -> N
         "resolveNeutralizedMergeAuthority",
         "TRUSTED_ASSOCIATIONS",
         "receipt.head_sha === pullRequest.head?.sha",
+        "neutralizedBodyTransportCanonical(liveBody)",
         "liveBody, receipt.neutralized_body_sha256, {allowLegacy}",
         "valid.map(entry => canonicalJson(entry.receipt))",
         "one trusted, non-conflicting exact-head verified-merge authority receipt",
@@ -1163,7 +1281,9 @@ def test_commit_message_closing_keywords_are_forbidden() -> None:
     guidance = (
         REPO_ROOT / ".codex" / "skills" / "publish-pr" / "SKILL.md"
     ).read_text(encoding="utf-8")
-    workflow = _read_workflow()
+    publication_adapter = (REPO_ROOT / "app/builderops/publication.py").read_text(
+        encoding="utf-8"
+    )
 
     for keyword in (
         "Fix",
@@ -1176,29 +1296,23 @@ def test_commit_message_closing_keywords_are_forbidden() -> None:
         "Resolves",
         "Resolved",
     ):
-        assert f"`{keyword}`" in guidance
-    assert "as an issue-closing reference" in guidance
-    assert "Ordinary non-target prose such as `Fix runtime env` is allowed" in guidance
-    assert "Start with imperative verb (Add, Update, Rebuild, etc.)" in guidance
-    assert "Start with imperative verb (Fix, Add, Update, Rebuild, etc.)" not in guidance
-    assert "Never include any issue-closing keyword in the commit subject or body" not in guidance
-    # The citation targets the workflow's `// authority-classifier:start`
-    # marker so it stays resolvable under the section-citation lint (#4297).
-    assert ".github/workflows/issue-pr-governance.yml :: authority-classifier" in guidance
-    assert "const closingKeyword =" in workflow
-    assert "closingAttemptSeparator" in workflow
-    assert "closingAttemptTarget" in workflow
-    assert "Use evidence-only `Refs #<id>`" in guidance
+        assert has_closing_issue_attempt(f"{keyword} #5230")
+    assert not has_closing_issue_attempt("Fix runtime env")
+    assert not has_closing_issue_attempt("Refs #5230")
+    assert "Commit messages may use `Refs #<id>` but no closing-keyword reference" in guidance
+    assert "has_closing_issue_attempt(request.commit_message)" in publication_adapter
 
 
 def test_pr_body_closing_keywords_remain_required_for_issue_backed_prs() -> None:
-    guidance = (
-        REPO_ROOT / ".codex" / "skills" / "publish-pr" / "SKILL.md"
-    ).read_text(encoding="utf-8")
+    inputs = json.loads(
+        (REPO_ROOT / "tests/fixtures/pr_body_generator/governance_issue.json").read_text(
+            encoding="utf-8"
+        )
+    )
 
-    assert "Governing-Issue: #<ISSUE_NUMBER>" in guidance
-    assert "Fixes #<ISSUE_NUMBER>" in guidance
-    assert "closing keywords only for fully delivered" in guidance
+    body = generate_pr_body_from_mapping(inputs)
+
+    assert resolve_issue_authority(body) == IssueAuthority(3275, (3275,), ())
 
 
 def test_pr_contract_rejects_incomplete_commit_enumeration() -> None:
@@ -1296,7 +1410,7 @@ def test_workflow_requires_exactly_one_positive_governing_identity_for_issue_bac
         "const exactIssueLinkMatches =",
         "const hasIssueAuthority =",
         "const valid =",
-        "if (!issueAuthority.valid && !issueAuthority.neutralizedValid)",
+        "if (!issueAuthority.valid && !issueAuthority.neutralizedValid && !issueAuthority.nonClosingValid)",
         "exactly one positive `Governing-Issue: #<id>` line",
         "Verified-Closing-Issues: #<id>[, #<id>]",
     ):
@@ -1338,6 +1452,13 @@ def test_issue_readiness_checker_is_governance_lane_allowed() -> None:
     assert '"tests/fixtures/issue_readiness/"' in text
 
 
+def test_issue_pickup_claim_wrapper_regressions_are_governance_lane_allowed() -> None:
+    text = _read_workflow()
+
+    assert '"scripts/issue_pickup_claim.sh"' in text
+    assert '"tests/scripts/test_issue_pickup_claim.py"' in text
+
+
 def test_governance_allowed_exact_includes_docs_guard_logic() -> None:
     """Pin the helper imported by docs_guard to the executable allowlist."""
     text = _read_workflow()
@@ -1346,6 +1467,16 @@ def test_governance_allowed_exact_includes_docs_guard_logic() -> None:
     )[0]
 
     assert '"scripts/docs_guard_logic.py"' in exact
+
+
+def test_full_suite_node_sharding_surfaces_are_governance_lane_allowed() -> None:
+    text = _read_workflow()
+    exact = text.split("const governanceAllowedExact = new Set([", 1)[1].split(
+        "]);", 1
+    )[0]
+
+    assert '"scripts/plan_full_suite_node_shards.py"' in exact
+    assert '"tests/ops/test_ci_workflow.py"' in exact
 
 
 def test_pr_body_generator_fixtures_are_governance_lane_allowed() -> None:
@@ -1428,3 +1559,82 @@ def test_host_global_lease_is_governance_lane_allowed() -> None:
     assert '"scripts/py312_smoke_test.sh"' in text
     assert '"scripts/verify_runtime_chain.sh"' in text
     assert '"tests/ops/test_host_global_lease.py"' in text
+
+
+def _run_production_pr_contract(body: str, pull: dict, messages: list[str], listed: int | None, compare: str) -> dict:
+    """Run the complete production pr-contract script with GitHub reads substituted."""
+    source = textwrap.dedent(_read_workflow().split("  pr-contract:", 1)[1].split("          script: |\n", 1)[1])
+    script = r"""
+const {source, body, pull, messages, listed, compare} = JSON.parse(process.argv[1]);
+const AsyncFunction = Object.getPrototypeOf(async function(){}).constructor;
+(async () => {
+  const failures = [], reads = [], comparisons = [];
+  const commits = messages.map(message => ({commit: {message}})).slice(0, listed === null ? messages.length : listed);
+  const github = {
+    rest: {
+      pulls: {get: async () => ({data: {body, title: "bounded change", commits: messages.length, ...pull}}),
+              listFiles: "files", listCommits: "commits"},
+      issues: {listComments: "comments"},
+      repos: {compareCommitsWithBasehead: async request => {
+        comparisons.push(request.basehead);
+        if (compare === "error") throw Error("compare unavailable");
+        return {data: {status: compare}};
+      }},
+    },
+    paginate: async method => {
+      reads.push(method);
+      if (method === "comments") throw Error("native intake requested merge authentication");
+      return method === "commits" ? commits : [];
+    },
+  };
+  await new AsyncFunction("github", "context", "core", "require", source)(github,
+    {repo: {owner: "RasmusTho", repo: "agentic-pkm-mvp"}, payload: {pull_request: {number: 1}}},
+    {setFailed: message => failures.push(message), warning: () => {}}, require);
+  process.stdout.write(JSON.stringify({failures, reads, comparisons}));
+})();
+"""
+    payload = {"source": source, "body": body, "pull": pull, "messages": messages, "listed": listed, "compare": compare}
+    completed = subprocess.run(["node", "-e", script, json.dumps(payload)], cwd=REPO_ROOT, capture_output=True, text=True, check=False)
+    assert completed.returncode == 0, completed.stderr
+    return json.loads(completed.stdout)
+
+
+def _accepted_nonclosing_body() -> str:
+    data = json.loads((REPO_ROOT / "tests/fixtures/pr_body_generator/governance_issue.json").read_text())
+    data.update(non_closing=True, closing_issues=[])
+    return generate_pr_body_from_mapping(data)
+
+
+HEAD_SHA = "a" * 40
+CLOSING_MESSAGES = [f"Change {index}\n\nFixes #{index + 1}" for index in range(300)]
+
+
+def test_stable_pr_with_head_on_main_skips_commit_scan() -> None:
+    for status in ("ahead", "identical"):
+        result = _run_production_pr_contract(
+            _accepted_nonclosing_body(), {"base": {"ref": "stable"}, "head": {"sha": HEAD_SHA}},
+            CLOSING_MESSAGES, 250, status,
+        )
+
+        assert result["failures"] == [], (status, result)
+        assert "commits" not in result["reads"]
+        assert result["comparisons"] == [f"{HEAD_SHA}...main"]
+
+
+@pytest.mark.parametrize(("base", "status", "listed", "message"), [
+    ("main", "ahead", None, "commit-message closing references are forbidden"),
+    ("stable", "diverged", None, "commit-message closing references are forbidden"),
+    ("stable", "behind", None, "commit-message closing references are forbidden"),
+    ("stable", "error", None, "commit-message closing references are forbidden"),
+    ("stable", "diverged", 250, "PR commit enumeration is incomplete"),
+])
+def test_commit_scan_remains_for_other_bases_and_unproven_heads(base, status, listed, message) -> None:
+    messages = CLOSING_MESSAGES if listed else CLOSING_MESSAGES[:2]
+    result = _run_production_pr_contract(
+        _accepted_nonclosing_body(), {"base": {"ref": base}, "head": {"sha": HEAD_SHA}},
+        messages, listed, status,
+    )
+
+    assert "commits" in result["reads"]
+    assert len(result["failures"]) == 1 and message in result["failures"][0], result
+    assert result["comparisons"] == ([] if base == "main" else [f"{HEAD_SHA}...main"])

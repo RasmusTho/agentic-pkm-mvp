@@ -12,13 +12,19 @@ from app.dispatcher.verification_consumer import (
 from tests.dispatcher.test_verification_consumer import (
     _closure_evidence,
     _merge_comments,
+    _repair_compare,
     Auth,
     Launcher,
     eligible_pr,
     green_checks,
     merged_pr,
 )
-from tests.dispatcher.verification_helpers import HEAD, ledger, request
+from tests.dispatcher.verification_helpers import (
+    HEAD,
+    admitted_verified_attempt_receipt,
+    ledger,
+    request,
+)
 
 
 NEW_HEAD = "b" * 40
@@ -44,7 +50,13 @@ def _running_loop(tmp_path):
         "high",
         {"head_sha": HEAD},
         "launched",
-        {"head_sha": HEAD},
+        admitted_verified_attempt_receipt(
+            state,
+            run.run_id,
+            "01900000-0000-7000-8000-000000000022",
+            holder="host",
+            lease_id=claimed.lease_id,
+        ),
         holder="host",
         lease_id=claimed.lease_id,
     )
@@ -93,6 +105,22 @@ def test_review_event_batch_exact_replay_is_idempotent(tmp_path) -> None:
 
     assert state.attempts(run.run_id) == first
     assert [row["kind"] for row in first] == ["verification", "review", "review"]
+
+
+def test_review_event_batch_replay_survives_capability_alias_canonicalization(
+    tmp_path,
+) -> None:
+    state, run, loop = _running_loop(tmp_path)
+    original_events = _clean_reviews()
+    loop.apply_events(original_events, context={"head_sha": HEAD})
+    first = state.attempts(run.run_id)
+
+    canonical_events = [
+        {**event, "capability": "terra"} for event in original_events
+    ]
+    loop.apply_events(canonical_events, context={"head_sha": HEAD})
+
+    assert state.attempts(run.run_id) == first
 
 
 def test_review_event_batch_rolls_back_when_later_event_conflicts(tmp_path) -> None:
@@ -172,6 +200,9 @@ class StaticTruth:
     def checks(self, repository, head_sha):
         self.checked_heads.append(head_sha)
         return green_checks(self.head)
+
+    def compare(self, repository, base_head_sha, repaired_head_sha):
+        return _repair_compare(base_head_sha, repaired_head_sha)
 
     def pull_request_comments(self, repository, pr_number):
         return _merge_comments(self.pull_request(repository, pr_number))

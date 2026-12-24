@@ -52,6 +52,12 @@ def _instance_storage_capability_contract_section() -> configparser.SectionProxy
     return parser["importlinter:contract:instance-storage-capability-protected"]
 
 
+def _profile_authority_capability_contract_section() -> configparser.SectionProxy:
+    parser = configparser.ConfigParser()
+    parser.read(IMPORTLINTER_INI)
+    return parser["importlinter:contract:profile-authority-capability-protected"]
+
+
 def _builder_llm_authority_contract_section() -> configparser.SectionProxy:
     parser = configparser.ConfigParser()
     parser.read(IMPORTLINTER_INI)
@@ -62,6 +68,12 @@ def _neutral_llm_contract_section() -> configparser.SectionProxy:
     parser = configparser.ConfigParser()
     parser.read(IMPORTLINTER_INI)
     return parser["importlinter:contract:neutral-llm-contract-kernel"]
+
+
+def _model_access_router_contract_section() -> configparser.SectionProxy:
+    parser = configparser.ConfigParser()
+    parser.read(IMPORTLINTER_INI)
+    return parser["importlinter:contract:model-access-router-policy-neutral"]
 
 
 def _module_list(raw: str) -> Set[str]:
@@ -210,20 +222,46 @@ def test_source_modules_exclude_interaction_and_resolve() -> None:
     real = _real_app_packages()
 
     leaked_interaction = sorted(source & INTERACTION_LAYER)
-    assert not leaked_interaction, (
-        f"interaction packages must stay in forbidden_modules, not source_modules: {leaked_interaction}"
-    )
+    assert not leaked_interaction, f"interaction packages must stay in forbidden_modules, not source_modules: {leaked_interaction}"
 
     unresolvable = sorted(source - real)
-    assert not unresolvable, (
-        f"source_modules names packages that do not exist under app/: {unresolvable}"
-    )
+    assert (
+        not unresolvable
+    ), f"source_modules names packages that do not exist under app/: {unresolvable}"
 
 
 def test_llm_contract_kernel_is_covered_by_import_boundary() -> None:
     section = _neutral_llm_contract_section()
     assert _module_list(section["source_modules"]) == {"llm_contract"}
     assert _module_list(section["forbidden_modules"]) == {"app"}
+
+
+def test_system_one_contract_is_policy_and_provider_neutral() -> None:
+    contract_path = REPO_ROOT / "llm_contract" / "__init__.py"
+    imported_modules = _imported_modules(contract_path)
+    forbidden_prefixes = (
+        "app",
+        "typesafe_sdk",
+        "httpx",
+        "requests",
+    )
+    forbidden = sorted(
+        module
+        for module in imported_modules
+        if any(module == prefix or module.startswith(prefix + ".") for prefix in forbidden_prefixes)
+    )
+
+    assert not forbidden, f"neutral judgment contract imported policy/provider modules: {forbidden}"
+
+
+def test_shared_model_access_router_stays_policy_neutral() -> None:
+    section = _model_access_router_contract_section()
+    assert section["type"] == "forbidden"
+    assert _module_list(section["source_modules"]) == {"app.model_access"}
+    assert _module_list(section["forbidden_modules"]) == {
+        "app.components.llm",
+        "app.builderops",
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -238,12 +276,17 @@ def test_builder_does_not_import_product_llm_without_exemption() -> None:
     assert _module_list(contract["source_modules"]) == {"app.builderops"}
     assert _module_list(contract["forbidden_modules"]) == {"app.components.llm"}
 
-    # Both PR workflows invoke this same config, so this proves the production
-    # CI gate rather than a test-local reimplementation of the contract.
-    for workflow in (".github/workflows/import-linter.yaml", ".github/workflows/ci-smoke.yaml"):
-        assert "lint-imports --config importlinter.ini" in (REPO_ROOT / workflow).read_text(
-            encoding="utf-8"
-        )
+    # The dedicated PR workflow owns the PR gate; CI Smoke retains the same
+    # blocking command for non-PR pushes/tags and must not repeat it on PRs.
+    import_workflow = (REPO_ROOT / ".github/workflows/import-linter.yaml").read_text(
+        encoding="utf-8"
+    )
+    smoke_workflow = (REPO_ROOT / ".github/workflows/ci-smoke.yaml").read_text(
+        encoding="utf-8"
+    )
+    assert "lint-imports --config importlinter.ini" in import_workflow
+    assert "lint-imports --config importlinter.ini" in smoke_workflow
+    assert "if: github.event_name != 'pull_request'" in smoke_workflow
 
     assert _builder_to_product_llm_imports() == set()
 
@@ -261,7 +304,7 @@ def test_interim_exemption_is_removed_with_last_import() -> None:
 
 
 def test_importlinter_header_states_blocking_gate_posture() -> None:
-    """The config header describes the two workflows that block on this gate."""
+    """The config header describes both event-specific owners of this gate."""
     header = IMPORTLINTER_INI.read_text(encoding="utf-8").split("[importlinter]", maxsplit=1)[0]
     assert "Run BLOCKING" in header
     assert ".github/workflows/import-linter.yaml" in header
@@ -290,11 +333,15 @@ def test_instance_storage_mutation_import_contract_is_complete() -> None:
     assert section.getboolean("as_packages") is False
     assert _module_list(section["protected_modules"]) == {
         "app.instance.instance_state",
+        "app.instance.legacy_owner_recovery",
         "app.instance.ownership_ledger",
     }
     assert _module_list(section["allowed_importers"]) == {
         "app.instance.binding_effect_lease",
+        "app.instance.binding_relocation",
+        "app.instance.binding_removal",
         "app.instance.instance_state",
+        "app.instance.legacy_owner_recovery",
         "app.instance.runtime",
         "app.instance.scalar_binding_runtime",
     }
@@ -308,18 +355,50 @@ def test_instance_storage_mutation_import_contract_is_complete() -> None:
     # instance-state writer must be a named, reviewed entry. MVR-03 (#3857) added
     # `local_operator_principal`; MVR-05A6 (#4580) adds the per-binding effect lease;
     # MVR-05A8 (#4582) adds the scalar compatibility resolver that assembles the
-    # ownership fence and effect lease. All write under the same boundary and take
-    # the same seal.
+    # ownership fence and effect lease. SETTINGS-05A (#4967) adds the sealed dormant
+    # record transaction. MVR-06A (#3863) adds the delegated background-runtime role
+    # store. MVR-06B (#3864) adds the bridge-handoff/singleton supervisor and the
+    # production removal/reactivation coordinator; MVR-06C (#3865) adds the production
+    # relocation coordinator. All write under the same boundary and take the same seal.
     assert _module_list(capability_section["allowed_importers"]) == {
+        "app.instance.background_authority",
+        "app.instance.background_supervisor",
         "app.instance.binding_effect_lease",
+        "app.instance.binding_relocation",
+        "app.instance.binding_removal",
         "app.instance.local_operator_principal",
         "app.instance.ownership_ledger",
         "app.instance.runtime",
         "app.instance.scalar_binding_runtime",
+        "app.instance.settings_rebind",
         "app.instance.vault_registry",
     }
     runtime_module = importlib.import_module("app.instance.runtime")
     assert not hasattr(runtime_module, "_STORAGE_MUTATION_CAPABILITY")
+
+
+def test_profile_authority_capability_import_contract_is_sealed() -> None:
+    """Only the contract and its designated ProfileAgent issuer inspect capabilities."""
+
+    section = _profile_authority_capability_contract_section()
+    assert section["type"] == "protected"
+    assert section.getboolean("as_packages") is False
+    assert _module_list(section["protected_modules"]) == {
+        "app.knowledge._profile_authority_boundary",
+    }
+    assert _module_list(section["allowed_importers"]) == {
+        "app.knowledge.profile_authority",
+        "app.agents.profile_agent.runtime",
+    }
+    public_contract = importlib.import_module("app.knowledge.profile_authority")
+    for capability_name in (
+        "_OWNER_CONFIRMATION_CAPABILITY",
+        "_PROFILE_AGENT_WRITE_CAPABILITY",
+        "_DIRECT_OWNER_CORRECTION_CAPABILITY",
+        "_DIRECT_OWNER_RECONCILIATION_CAPABILITY",
+    ):
+        assert capability_name not in public_contract.__all__
+        assert not hasattr(public_contract, capability_name)
 
 
 # ---------------------------------------------------------------------------

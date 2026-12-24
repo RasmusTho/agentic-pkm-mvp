@@ -14,14 +14,9 @@ from __future__ import annotations
 from pathlib import Path
 
 from app.chat.session_log import SessionLog, SessionLogWriter
+from app.knowledge.note_body import UnsafeBodyEdit, replace_note_body
 from app.knowledge.write_ops import read_note_text_with_version, write_note_from_absolute
-from app.text.helpers import body_contains_frontmatter, split_frontmatter
 from app.write_guard import DEFAULT_WRITE_GUARD, WriteGuard
-
-# Private module-level aliases preserved for any same-module callers;
-# cross-module consumers must import from app.text.helpers directly.
-_body_contains_frontmatter = body_contains_frontmatter
-_split_frontmatter = split_frontmatter
 
 
 # ---------------------------------------------------------------------------
@@ -80,7 +75,7 @@ class CanvasWriter:
         Raises ``GovernanceBearingMutationError`` when:
         - ``session`` is ``None`` (no active session)
         - ``session.note_path`` is outside ``vault_root`` (cross-note/vault write)
-        - ``new_body`` contains a frontmatter block (``---`` at start)
+        - the original metadata boundary is ambiguous or the edit introduces frontmatter
 
         Raises ``WritesBlockedError`` when the system write-guard is closed.
         """
@@ -105,22 +100,11 @@ class CanvasWriter:
                 f"vault root {self._vault_root}"
             )
 
-        # Guard: new_body must not contain a frontmatter block
-        if _body_contains_frontmatter(new_body):
-            raise GovernanceBearingMutationError(
-                "Frontmatter modification is governance-bearing — "
-                "use GovernanceRouter for frontmatter changes"
-            )
-
-        # Read current note and split frontmatter from body
         current, expected_version = read_note_text_with_version(session.note_path)
-        frontmatter_block, _ = _split_frontmatter(current)
-
-        # Reassemble: original frontmatter + new body
-        if frontmatter_block is not None:
-            new_content = f"---{frontmatter_block}\n---\n{new_body}"
-        else:
-            new_content = new_body if new_body.endswith("\n") else new_body + "\n"
+        try:
+            new_content = replace_note_body(current, new_body)
+        except UnsafeBodyEdit as exc:
+            raise GovernanceBearingMutationError(str(exc)) from exc
 
         # Write through KnowledgePort boundary. Canvas body edits target an
         # existing note, which the shared knowledge-write seam (#3450)

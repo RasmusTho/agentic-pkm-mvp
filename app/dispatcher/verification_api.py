@@ -17,16 +17,20 @@ import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, replace
 from datetime import datetime, timezone
-from typing import Protocol
+from pathlib import Path
+from typing import Protocol, cast
 
 from app.builderops.control_plane.client import (
     BuilderOpsControlPlaneClient,
     ControlPlaneClientError,
     ControlPlaneNotFoundError,
 )
+from app.builderops.execution_routing import capability_aliases_for_channel
+from app.components.settings.providers_loader import load_provider_census
 from app.dispatcher.verification_dispatch import (
     ACTIVE_STATES,
     REPAIR_ATTEMPT_KINDS,
+    REPAIR_INTENT_ATTEMPT_KIND,
     REPAIR_BUDGET_POLICY_LEGACY,
     REPAIR_BUDGET_POLICY_MECHANISM,
     TERMINAL_STATES,
@@ -35,18 +39,34 @@ from app.dispatcher.verification_dispatch import (
     VerificationSubscriptionBusy,
     _CanonicalVerificationChainToken,
     _LiveObservedVerificationRequest,
+    _ValidatedVerificationAttemptReceipt,
+    _VerificationReceiptAdmissionRegistry,
+    _verification_anchor_is_eligible,
     _attempt_plan,
+    _canonicalize_persisted_attempt_receipt,
+    _is_exact_event_batch_replay,
+    _is_semantic_event_batch_replay,
+    _latest_closure_anchor,
+    _persisted_attempt_receipt,
+    _find_semantic_replay,
+    _project_verification_receipt_authority,
+    _reject_reserved_event_batch_metadata,
+    _validated_attempt_receipt_for_persistence,
+    _validate_review_session_reuse,
     _canonical_request_projection,
+    _canonicalize_receipt_for_replay,
     _current_head_replay_authority_matches,
     _live_takeover_authority_matches,
     _projected_mechanism_id,
     _request_closing_authority,
     _request_final_review_rounds,
     _validate_request,
+    _verification_receipt_admission_binding,
 )
 from app.dispatcher.linux_containment import (
     validated_linux_containment_receipt,
 )
+from app.dispatcher.verification_contract import verification_run_id_for_canary
 
 _TASK_PREFIX = "vrun-"
 _PAYLOAD_CONTRACT = "builderops_verification_run.v1"
@@ -62,7 +82,7 @@ class VerificationEffectOutbox(Protocol):
 
     def mark_unknown(
         self, claim: Mapping[str, object], *, detail: str
-    ) -> None: ...
+    ) -> Mapping[str, object]: ...
 
     def reconcile(
         self,
@@ -196,11 +216,11 @@ def project_verification_run(
     supporting = projected["supporting_issues"]
     if not isinstance(supporting, builtins.list):
         raise ValueError("verification supporting_issues is malformed")
-    run_id = "vrun-" + _digest(
-        repository.lower(),
-        projected["pr_number"],
-        projected["stage"],
-    )[:16]
+    run_id = verification_run_id_for_canary(
+        repository,
+        _required_int(projected["pr_number"], "pr_number"),
+        str(projected["stage"]),
+    )
     return VerificationRun(
         run_id=run_id,
         idempotency_key=str(projected["idempotency_key"]),
@@ -239,10 +259,20 @@ class BuilderOpsVerificationLedger:
         repository: str,
         source_ref: str = "github-issue:3603",
         effect_outbox: VerificationEffectOutbox | None = None,
+        post_effect_deployment: Mapping[str, object] | None = None,
     ) -> None:
         self.client = client
         self.repository = repository.lower()
         self.effect_outbox = effect_outbox
+        self.post_effect_deployment = post_effect_deployment
+        self._post_effect_deployment_override = post_effect_deployment is not None
+        census_path = Path(__file__).resolve().parents[2] / "docs/settings/models/providers.yaml"
+        self.capability_aliases: Mapping[str, str] = capability_aliases_for_channel(
+            load_provider_census(census_path), channel="dev"
+        )
+        self._verification_receipt_admissions = (
+            _VerificationReceiptAdmissionRegistry()
+        )
         self._effect_claims: dict[str, Mapping[str, object]] = {}
         self._unknown_effects: set[str] = set()
         self.envelope = {
@@ -252,6 +282,51 @@ class BuilderOpsVerificationLedger:
             "source_refs": [source_ref],
             "schema_version": 1,
         }
+
+    def _canonical_capability(self, kind: str, capability: str) -> str:
+        if kind == REPAIR_INTENT_ATTEMPT_KIND and capability == "deterministic":
+            return capability
+        normalized = self.capability_aliases.get(capability)
+        if normalized is None:
+            raise ValueError("verification capability is not declared")
+        return normalized
+
+    def _canonical_persisted_capability(self, kind: str, capability: str) -> str:
+        """Read old safe placeholders without admitting them on new writes."""
+
+        if capability == "unknown-capability":
+            return capability
+        return self._canonical_capability(kind, capability)
+
+    def _admit_validated_verification_receipt(
+        self,
+        run_id: str,
+        session_id: str,
+        receipt: Mapping[str, object],
+        *,
+        holder: str,
+        lease_id: str,
+    ) -> _ValidatedVerificationAttemptReceipt:
+        """Bind one schema/sanitizer result to this run's live producer lease."""
+        snapshot = self._snapshot(run_id)
+        self._assert_lease(snapshot, holder, lease_id)
+        run = _run_from_snapshot(snapshot)
+        if run.status not in ACTIVE_STATES:
+            raise ValueError("verification receipt admission authority mismatch")
+        binding = _verification_receipt_admission_binding(
+            run_id=run_id,
+            repository=run.repository,
+            pr_number=run.pr_number,
+            head_sha=run.current_head_sha,
+            session_id=session_id,
+            holder=holder,
+            lease_id=lease_id,
+            receipt=receipt,
+        )
+        return self._verification_receipt_admissions.issue(
+            receipt,
+            binding=binding,
+        )
 
     def _snapshot(self, run_id: str) -> dict[str, object]:
         try:
@@ -584,6 +659,7 @@ class BuilderOpsVerificationLedger:
         if (
             snapshot.get("state") != "claimed"
             or lease is None
+            or lease.get("holder") != holder
             or _lease_id(lease) != lease_id
         ):
             raise ValueError("verification API lease ownership mismatch")
@@ -678,6 +754,15 @@ class BuilderOpsVerificationLedger:
         snapshot = self._snapshot(run_id)
         lease = self._assert_lease(snapshot, holder, lease_id)
         run = update(_run_from_snapshot(snapshot))
+        if operation == "terminal" and run.status == "completed":
+            native = self._native_pending_effect(snapshot)
+            if native is not None:
+                receipt = run.terminal_receipt or {}
+                if (native.get("native_merge_identity_conflict") is not False
+                        or native.get("native_merge_response_sha") is None
+                        or receipt.get("merge_commit_sha") != native.get("native_merge_response_sha")
+                        or receipt.get("operation_key") != native.get("operation_key")):
+                    raise ValueError("native terminal CAS lacks exact captured merge authority")
         payload = _payload_for(snapshot, run)
         idempotency_key = (
             f"verification-{operation}:{run_id}:{snapshot['version']}:"
@@ -888,14 +973,28 @@ class BuilderOpsVerificationLedger:
                 for event in payload["batch_events"]:
                     if not isinstance(event, Mapping):
                         raise ValueError("BuilderOps verification attempt batch is malformed")
-                    result.append(dict(event))
+                    normalized_event = dict(event)
+                    normalized_event["capability"] = self._canonical_persisted_capability(
+                        str(normalized_event["kind"]),
+                        str(normalized_event["capability"]),
+                    )
+                    result.append(_canonicalize_persisted_attempt_receipt(
+                        _project_verification_receipt_authority(normalized_event),
+                        self.capability_aliases,
+                    ))
             else:
                 attempt = dict(payload)
+                attempt["capability"] = self._canonical_persisted_capability(
+                    str(attempt["kind"]), str(attempt["capability"])
+                )
                 if "containment" in attempt:
                     validated_linux_containment_receipt(
                         attempt["containment"]
                     )
-                result.append(attempt)
+                result.append(_canonicalize_persisted_attempt_receipt(
+                    _project_verification_receipt_authority(attempt),
+                    self.capability_aliases,
+                ))
         return result
 
     def record_attempt(
@@ -914,12 +1013,46 @@ class BuilderOpsVerificationLedger:
         idempotency_key: str | None = None,
         containment_receipt: Mapping[str, object] | None = None,
     ) -> int:
-        if kind not in {*REPAIR_ATTEMPT_KINDS, "review", "verification"}:
+        if kind not in {
+            *REPAIR_ATTEMPT_KINDS,
+            REPAIR_INTENT_ATTEMPT_KIND,
+            "review",
+            "verification",
+        }:
             raise ValueError("invalid verification attempt kind")
+        capability = self._canonical_capability(kind, capability)
+        _reject_reserved_event_batch_metadata(receipt)
         snapshot = self._snapshot(run_id)
         lease = self._assert_lease(snapshot, holder, lease_id)
         run = _run_from_snapshot(snapshot)
         attempts = self.attempts(run_id)
+        producer_authorized = False
+        if kind == "verification" and receipt is not None:
+            producer_authorized = (
+                self._verification_receipt_admissions.authorizes(
+                    receipt,
+                    binding=_verification_receipt_admission_binding(
+                        run_id=run_id,
+                        repository=run.repository,
+                        pr_number=run.pr_number,
+                        head_sha=run.current_head_sha,
+                        session_id=session_id,
+                        holder=holder,
+                        lease_id=lease_id,
+                        receipt=receipt,
+                    ),
+                )
+            )
+        persisted_receipt = _validated_attempt_receipt_for_persistence(
+            kind=kind,
+            outcome=outcome,
+            receipt=receipt,
+            producer_authorized=producer_authorized,
+        )
+        persisted_receipt = _canonicalize_receipt_for_replay(
+            persisted_receipt,
+            self.capability_aliases,
+        )
         if idempotency_key:
             replay_attempt_id = "vattempt-" + _digest(
                 run_id, idempotency_key
@@ -933,7 +1066,11 @@ class BuilderOpsVerificationLedger:
                 None,
             )
             if replay is not None:
-                expected_receipt = dict(receipt) if receipt is not None else None
+                expected_receipt = (
+                    dict(persisted_receipt)
+                    if persisted_receipt is not None
+                    else None
+                )
                 expected_containment = (
                     validated_linux_containment_receipt(
                         containment_receipt
@@ -947,7 +1084,7 @@ class BuilderOpsVerificationLedger:
                     or replay.get("capability") != capability
                     or replay.get("reasoning_effort") != reasoning_effort
                     or replay.get("outcome") != outcome
-                    or replay.get("receipt") != expected_receipt
+                    or _persisted_attempt_receipt(replay) != expected_receipt
                     or replay.get("containment") != expected_containment
                 ):
                     raise ValueError("verification attempt replay conflicts")
@@ -956,13 +1093,49 @@ class BuilderOpsVerificationLedger:
                     raise ValueError(
                         "verification attempt replay ordinal is malformed"
                     )
+                if kind == "verification":
+                    self._verification_receipt_admissions.retire(receipt)
                 return ordinal
+            semantic_replay = _find_semantic_replay(
+                attempts,
+                kind=kind,
+                session_id=session_id,
+                capability=capability,
+                reasoning_effort=reasoning_effort,
+                outcome=outcome,
+                expected_receipt=(
+                    dict(persisted_receipt)
+                    if persisted_receipt is not None
+                    else None
+                ),
+                expected_containment=(
+                    validated_linux_containment_receipt(containment_receipt)
+                    if containment_receipt is not None
+                    else None
+                ),
+            )
+            if semantic_replay is not None:
+                ordinal = semantic_replay.get("ordinal")
+                if not isinstance(ordinal, int) or isinstance(ordinal, bool):
+                    raise ValueError("verification attempt replay ordinal is malformed")
+                if kind == "verification":
+                    self._verification_receipt_admissions.retire(receipt)
+                return ordinal
+        _validate_review_session_reuse(
+            attempts,
+            kind=kind,
+            session_id=session_id,
+            outcome=outcome,
+            receipt=receipt,
+            policy=run.repair_budget_policy,
+        )
         ordinal, finding_id, failure_domain, mechanism_id = _attempt_plan(
             attempts,
             kind=kind,
             outcome=outcome,
             receipt=receipt,
             policy=run.repair_budget_policy,
+            current_head_sha=run.current_head_sha,
         )
         identity = idempotency_key or _digest(
             run_id, kind, session_id, ordinal, receipt, _now()
@@ -982,7 +1155,11 @@ class BuilderOpsVerificationLedger:
             "finding_id": finding_id,
             "failure_domain": failure_domain,
             "mechanism_id": mechanism_id,
-            "receipt": dict(receipt) if receipt is not None else None,
+            "receipt": (
+                dict(persisted_receipt)
+                if persisted_receipt is not None
+                else None
+            ),
         }
         if containment_receipt is not None:
             document["containment"] = validated_linux_containment_receipt(
@@ -1000,6 +1177,8 @@ class BuilderOpsVerificationLedger:
                 snapshot.get("version"), "task version"
             ),
         )
+        if kind == "verification":
+            self._verification_receipt_admissions.retire(receipt)
         return ordinal
 
     def record_attempt_batch(
@@ -1013,54 +1192,123 @@ class BuilderOpsVerificationLedger:
             Sequence[Mapping[str, object]],
         ],
         *,
+        replay_events: Sequence[Mapping[str, object]] | None = None,
         holder: str,
         lease_id: str,
     ) -> int:
+        if (
+            not isinstance(batch_id, str)
+            or not batch_id
+            or not isinstance(batch_size, int)
+            or isinstance(batch_size, bool)
+            or batch_size <= 0
+        ):
+            raise ValueError("verification event batch identity is required")
         snapshot = self._snapshot(run_id)
         lease = self._assert_lease(snapshot, holder, lease_id)
         run = _run_from_snapshot(snapshot)
         if run.current_head_sha != expected_head_sha:
             raise ValueError("verification event batch head changed")
-        prior = self.attempts(run_id)
-        for row in prior:
-            prior_receipt = row.get("receipt")
-            if (
-                isinstance(prior_receipt, Mapping)
-                and prior_receipt.get("event_batch_id") == batch_id
-            ):
-                return 0
-
         def attempt_id(index: int) -> str:
             return "vattempt-" + _digest(run_id, batch_id, index)[:16]
+
+        prior = self.attempts(run_id)
+        if _is_exact_event_batch_replay(
+            prior,
+            batch_id=batch_id,
+            batch_size=batch_size,
+            attempt_id_for=attempt_id,
+        ):
+            return 0
+        if replay_events is not None and _is_semantic_event_batch_replay(
+            prior,
+            replay_events=replay_events,
+            batch_size=batch_size,
+            attempt_id_for_batch=lambda legacy_batch_id, index: (
+                "vattempt-" + _digest(run_id, legacy_batch_id, index)[:16]
+            ),
+        ):
+            return 0
 
         planned = [dict(item) for item in planner(prior, attempt_id)]
         if len(planned) != batch_size:
             raise ValueError("verification event batch plan size mismatch")
         working: builtins.list[dict[str, object]] = builtins.list(prior)
+        admitted_receipts: builtins.list[Mapping[str, object]] = []
         for index, item in enumerate(planned):
+            if item.get("attempt_id") != attempt_id(index):
+                raise ValueError("verification event batch attempt id is malformed")
             receipt = item.get("receipt")
             if not isinstance(receipt, Mapping):
                 raise ValueError("verification event batch receipt is malformed")
+            _reject_reserved_event_batch_metadata(receipt)
+            item_kind = str(item["kind"])
+            item_session_id = str(item["session_id"])
+            item["capability"] = self._canonical_capability(
+                item_kind, str(item["capability"])
+            )
+            producer_authorized = False
+            if item_kind == "verification":
+                producer_authorized = (
+                    self._verification_receipt_admissions.authorizes(
+                        receipt,
+                        binding=_verification_receipt_admission_binding(
+                            run_id=run_id,
+                            repository=run.repository,
+                            pr_number=run.pr_number,
+                            head_sha=run.current_head_sha,
+                            session_id=item_session_id,
+                            holder=holder,
+                            lease_id=lease_id,
+                            receipt=receipt,
+                        ),
+                    )
+                )
+                admitted_receipts.append(receipt)
+            persisted_receipt = _validated_attempt_receipt_for_persistence(
+                kind=item_kind,
+                outcome=str(item["outcome"]),
+                receipt=receipt,
+                producer_authorized=producer_authorized,
+            )
+            _validate_review_session_reuse(
+                working,
+                kind=item_kind,
+                session_id=item_session_id,
+                outcome=str(item["outcome"]),
+                receipt=receipt,
+                policy=run.repair_budget_policy,
+            )
             ordinal, finding_id, failure_domain, mechanism_id = _attempt_plan(
                 working,
                 kind=str(item["kind"]),
                 outcome=str(item["outcome"]),
                 receipt=receipt,
                 policy=run.repair_budget_policy,
+                current_head_sha=run.current_head_sha,
             )
             if item.get("ordinal") != ordinal:
                 raise ValueError("verification event batch ordinal is malformed")
+            batch_receipt = {
+                **(dict(persisted_receipt) if persisted_receipt is not None else {}),
+                "event_batch_id": batch_id,
+                "event_batch_index": index,
+                "event_batch_size": batch_size,
+            }
+            canonical_receipt = _canonicalize_receipt_for_replay(
+                batch_receipt,
+                self.capability_aliases,
+            )
             item.update(
                 {
                     "finding_id": finding_id,
                     "failure_domain": failure_domain,
                     "mechanism_id": mechanism_id,
-                    "receipt": {
-                        **dict(receipt),
-                        "event_batch_id": batch_id,
-                        "event_batch_index": index,
-                        "event_batch_size": batch_size,
-                    },
+                    "receipt": (
+                        dict(canonical_receipt)
+                        if canonical_receipt is not None
+                        else None
+                    ),
                 }
             )
             working.append(item)
@@ -1076,6 +1324,8 @@ class BuilderOpsVerificationLedger:
                 snapshot.get("version"), "task version"
             ),
         )
+        for admitted_receipt in admitted_receipts:
+            self._verification_receipt_admissions.retire(admitted_receipt)
         return len(planned)
 
     def repair_budget_projection(self, run_id: str) -> dict[str, object]:
@@ -1149,22 +1399,17 @@ class BuilderOpsVerificationLedger:
         if run is None:
             return False
         attempts = self.attempts(run_id)
-        repairs = [
-            row
-            for row in attempts
-            if row.get("kind") in {"standard_repair", "escalated_repair"}
-        ]
-        verifications = [
-            row for row in attempts if row.get("kind") == "verification"
-        ]
-        if not repairs and not verifications:
+        anchor = _latest_closure_anchor(
+            attempts, current_head_sha=run.current_head_sha
+        )
+        if anchor is None:
             return False
-        anchor = (repairs[-1] if repairs else verifications[-1]).get("attempt_id")
+        anchor_id = anchor.get("attempt_id")
         try:
             self._selected_clean_review_rounds(
                 run,
                 attempts,
-                anchor_id=anchor,
+                anchor_id=anchor_id,
             )
         except ValueError:
             return False
@@ -1223,17 +1468,11 @@ class BuilderOpsVerificationLedger:
         self, run: VerificationRun
     ) -> dict[str, object]:
         attempts = self.attempts(run.run_id)
-        repairs = [
-            row
-            for row in attempts
-            if row.get("kind") in {"standard_repair", "escalated_repair"}
-        ]
-        verifications = [
-            row for row in attempts if row.get("kind") == "verification"
-        ]
-        if not repairs and not verifications:
+        anchor = _latest_closure_anchor(
+            attempts, current_head_sha=run.current_head_sha
+        )
+        if anchor is None:
             raise ValueError("merge readiness has no verification anchor")
-        anchor = repairs[-1] if repairs else verifications[-1]
         anchor_id = anchor.get("attempt_id")
         required = self._required_clean_review_rounds(run, attempts)
         selected = self._selected_clean_review_rounds(
@@ -1269,7 +1508,14 @@ class BuilderOpsVerificationLedger:
             raise ValueError(
                 "merge readiness has no current-head verification attempt"
             )
-        containment = candidates[-1].get("containment")
+        latest = candidates[-1]
+        if not _verification_anchor_is_eligible(
+            latest, current_head_sha=run.current_head_sha
+        ):
+            raise ValueError(
+                "merge readiness latest verification lacks producer authority"
+            )
+        containment = latest.get("containment")
         if containment is None:
             return None
         return validated_linux_containment_receipt(containment)
@@ -1422,6 +1668,7 @@ class BuilderOpsVerificationLedger:
                 )
             },
             "outbox_status": outbox.get("status"),
+            "readback_fencing_token": outbox.get("readback_fencing_token"),
             "reconciliation_evidence": outbox.get(
                 "reconciliation_evidence"
             ),
@@ -1606,6 +1853,10 @@ class BuilderOpsVerificationLedger:
                 raise ValueError(
                     "pending verification effect conflicts with durable outbox intent"
                 )
+            if pending_type == "github.merge":
+                fence = existing.get("readback_fencing_token")
+                if type(fence) is not int or fence != 0:
+                    raise ValueError("attempted merge requires readback-only recovery before retry")
             if existing.get("status") in {"claimed", "unknown"}:
                 raise ValueError(
                     "verification effect requires reconciliation before retry"
@@ -1673,6 +1924,10 @@ class BuilderOpsVerificationLedger:
                         "task_id": run_id,
                         "head_sha": effect_payload.get("head_sha"),
                         "payload": effect_payload,
+                        **({"native_merge_response_sha": None, "native_merge_identity_conflict": False,
+                            "native_merge_effect_refusal": None}
+                           if (effect_type == "github.merge" and isinstance(effect_payload.get("verified_merge_prepared"), Mapping)
+                               and cast(Mapping[str, object], effect_payload["verified_merge_prepared"]).get("contract") == "native_single_closer_gate.v1") else {}),
                     },
                     **(
                         {
@@ -1818,9 +2073,21 @@ class BuilderOpsVerificationLedger:
         run_id: str,
         effect_type: str,
         expected_payload: Mapping[str, object] | None = None,
+        force_current_fence: bool = False,
     ) -> Mapping[str, object]:
         if self.effect_outbox is None:
             raise ValueError("verification effect outbox is unavailable")
+        retained = self._effect_claims.get(operation_key)
+        if (
+            not force_current_fence
+            and retained is not None
+            and effect_type == "github.merge"
+        ):
+            expiry = datetime.fromisoformat(str(retained["expires_at"]).replace("Z", "+00:00"))
+            if expiry > datetime.now(timezone.utc):
+                self._validate_effect_claim(retained, operation_key=operation_key, run_id=run_id,
+                    effect_type=effect_type, require_eligible=False, expected_payload=expected_payload)
+                return retained
         claim = self.effect_outbox.recover(operation_key)
         self._validate_effect_claim(
             claim,
@@ -1841,6 +2108,274 @@ class BuilderOpsVerificationLedger:
             raise ValueError(
                 "verification effect claim is unavailable"
             ) from exc
+
+    def require_post_effect_capability(self) -> None:
+        from app.dispatcher.verification_merge import require_post_effect_deployment
+        status = self.client.status()
+        if not self._post_effect_deployment_override:
+            observed = status.get("post_effect_deployment")
+            self.post_effect_deployment = observed if isinstance(observed, Mapping) else None
+        require_post_effect_deployment(self.post_effect_deployment, status)
+
+    def _native_pending_effect(self, snapshot: Mapping[str, object], operation_key: str | None = None) -> Mapping[str, object] | None:
+        pending = _snapshot_payload(snapshot).get("pending_privileged_effect")
+        payload = pending.get("payload") if isinstance(pending, Mapping) else None
+        gate = payload.get("verified_merge_prepared") if isinstance(payload, Mapping) else None
+        if not isinstance(gate, Mapping) or gate.get("contract") != "native_single_closer_gate.v1":
+            return None
+        run = _run_from_snapshot(snapshot)
+        assert isinstance(pending, Mapping)
+        assert isinstance(payload, Mapping)
+        response = pending.get("native_merge_response_sha")
+        if (pending.get("effect_type") != "github.merge" or pending.get("task_id") != run.run_id
+                or pending.get("head_sha") != run.current_head_sha
+                or (operation_key is not None and pending.get("operation_key") != operation_key)
+                or payload.get("repository") != self.repository or payload.get("pr_number") != run.pr_number
+                or payload.get("head_sha") != run.current_head_sha
+                or gate.get("run_id") != run.run_id or gate.get("head_sha") != run.current_head_sha
+                or gate.get("closing_issues") != list(run.closing_authority)
+                or run.closing_authority != (run.request.get("linked_issue"),) or run.supporting_authority
+                or "native_merge_response_sha" not in pending
+                or type(pending.get("native_merge_identity_conflict")) is not bool
+                or pending.get("native_merge_effect_refusal") not in {
+                    None,
+                    "final_effect_fence_refused",
+                }
+                or (response is not None and (not isinstance(response, str) or re.fullmatch(r"[0-9a-f]{40}", response) is None))):
+            raise ValueError("native pending intent identity or observation is malformed")
+        return pending
+
+    def _record_native_merge_observation(self, run_id: str, operation_key: str, *,
+                                        holder: str, lease_id: str, response_sha: str | None = None,
+                                        conflict: bool = False,
+                                        refusal: str | None = None) -> None:
+        if sum((response_sha is not None, conflict, refusal is not None)) != 1:
+            raise ValueError("native observation requires exactly one result")
+        if refusal not in {None, "final_effect_fence_refused"}:
+            raise ValueError("native effect refusal is unsupported")
+        for attempt in range(3):
+            snapshot = self._snapshot(run_id)
+            lease = self._assert_lease(snapshot, holder, lease_id)
+            pending = self._native_pending_effect(snapshot, operation_key)
+            if pending is None:
+                raise ValueError("native observation requires exact prearmed task intent")
+            next_pending = dict(pending)
+            if conflict:
+                next_pending["native_merge_identity_conflict"] = True
+            elif refusal is not None:
+                if (
+                    pending["native_merge_identity_conflict"] is True
+                    or pending["native_merge_response_sha"] is not None
+                    or pending["native_merge_effect_refusal"] not in {None, refusal}
+                ):
+                    raise ValueError(
+                        "native effect refusal cannot replace captured identity"
+                    )
+                next_pending["native_merge_effect_refusal"] = refusal
+            else:
+                if (pending["native_merge_identity_conflict"] is True
+                        or pending["native_merge_effect_refusal"] is not None
+                        or not isinstance(response_sha, str)
+                        or re.fullmatch(r"[0-9a-f]{40}", response_sha) is None
+                        or pending["native_merge_response_sha"] not in {None, response_sha}):
+                    raise ValueError("native response cannot replace captured identity or refusal")
+                next_pending["native_merge_response_sha"] = response_sha
+            if next_pending == dict(pending):
+                return
+            document = dict(_snapshot_payload(snapshot))
+            document["pending_privileged_effect"] = next_pending
+            try:
+                self.client.transition_task(envelope=self.envelope, task_id=run_id, to_state="claimed",
+                    idempotency_key=f"verification-native-observation:{operation_key}:{_digest(next_pending)[:16]}",
+                    request=document, lease=lease, expected_states=("claimed",),
+                    expected_version=_required_int(snapshot.get("version"), "task version"))
+            except Exception as exc:
+                readback = self._snapshot(run_id)
+                self._assert_lease(readback, holder, lease_id)
+                observed = self._native_pending_effect(readback, operation_key)
+                if observed == next_pending:
+                    return
+                if conflict and attempt < 2:
+                    continue
+                if (
+                    not conflict
+                    and isinstance(observed, Mapping)
+                    and (
+                        observed.get("native_merge_identity_conflict") is True
+                        or observed.get("native_merge_effect_refusal") is not None
+                    )
+                ):
+                    raise ValueError(
+                        "native response cannot replace captured identity or refusal"
+                    ) from exc
+                raise
+            readback = self._snapshot(run_id)
+            self._assert_lease(readback, holder, lease_id)
+            if self._native_pending_effect(readback, operation_key) == next_pending:
+                return
+            if not conflict or attempt == 2:
+                raise ValueError("native observation did not persist exactly")
+        raise ValueError("native conflict observation did not converge")
+
+    def record_native_merge_response(self, run_id: str, operation_key: str, *, response_sha: str,
+                                     holder: str, lease_id: str) -> None:
+        self._record_native_merge_observation(run_id, operation_key, response_sha=response_sha,
+                                             holder=holder, lease_id=lease_id)
+
+    def record_native_merge_conflict(self, run_id: str, operation_key: str, *, holder: str, lease_id: str) -> None:
+        self._record_native_merge_observation(run_id, operation_key, conflict=True, holder=holder, lease_id=lease_id)
+
+    def authorize_native_merge_compensation(
+        self,
+        run_id: str,
+        operation_key: str,
+        *,
+        holder: str,
+        lease_id: str,
+    ) -> None:
+        """Acquire fresh database-clock authority for one compensation write."""
+
+        snapshot = self._snapshot(run_id)
+        lease = self._assert_lease(snapshot, holder, lease_id)
+        pending = self._native_pending_effect(snapshot, operation_key)
+        if (
+            pending is None
+            or pending.get("native_merge_identity_conflict") is not True
+        ):
+            raise ValueError(
+                "native compensation requires an exact durable conflict"
+            )
+        version = _required_int(snapshot.get("version"), "task version")
+        document = dict(_snapshot_payload(snapshot))
+        response = self.client.transition_task(
+            envelope=self.envelope,
+            task_id=run_id,
+            to_state="claimed",
+            idempotency_key=(
+                "verification-native-compensation-authority:"
+                f"{operation_key}:{version}"
+            ),
+            request=document,
+            lease=lease,
+            expected_states=("claimed",),
+            expected_version=version,
+        )
+        result = response.get("result") if isinstance(response, Mapping) else None
+        if (
+            not isinstance(result, Mapping)
+            or result.get("task_id") != run_id
+            or result.get("state") != "claimed"
+            or result.get("operation_key") is not None
+            or result.get("replayed") is not False
+        ):
+            raise ValueError(
+                "native compensation authority was not freshly committed"
+            )
+        readback = self._snapshot(run_id)
+        self._assert_lease(readback, holder, lease_id)
+        if (
+            _required_int(readback.get("version"), "task version")
+            != version + 1
+            or self._native_pending_effect(readback, operation_key) != pending
+        ):
+            raise ValueError(
+                "native compensation authority did not read back exactly"
+            )
+
+    def record_native_merge_effect_refusal(
+        self,
+        run_id: str,
+        operation_key: str,
+        *,
+        holder: str,
+        lease_id: str,
+    ) -> None:
+        self._record_native_merge_observation(
+            run_id,
+            operation_key,
+            refusal="final_effect_fence_refused",
+            holder=holder,
+            lease_id=lease_id,
+        )
+
+    def _require_native_merge_readback(self, run_id: str, operation_key: str, merge_sha: object) -> None:
+        native = self._native_pending_effect(self._snapshot(run_id), operation_key)
+        if native is not None and (native["native_merge_identity_conflict"] is not False
+                                  or native["native_merge_response_sha"] is None
+                                  or native["native_merge_response_sha"] != merge_sha):
+            raise ValueError("native readback lacks unchanged captured response authority")
+
+    def prepare_merge_readback(self, operation_key: str) -> Mapping[str, object]:
+        """Fence readback after an attempted effect without replaying its transport."""
+        self.require_post_effect_capability()
+        claim = self.effect_claim(operation_key)
+        self.begin_post_effect_pending(operation_key, minimum_fencing_token=_required_int(claim["fencing_token"], "fencing_token"))
+        if operation_key not in self._unknown_effects:
+            if self.effect_outbox is None:
+                raise ValueError("verification effect outbox is unavailable")
+            self.effect_outbox.mark_unknown(claim, detail="post-effect readback pending")
+            self._unknown_effects.add(operation_key)
+        return claim
+
+    def finish_merge_readback(self, operation_key: str, evidence: Mapping[str, object]) -> None:
+        claim = self.effect_claim(operation_key)
+        self._require_native_merge_readback(str(claim["task_id"]), operation_key, evidence.get("merge_commit_sha"))
+        closed = {key: evidence[key] for key in (
+            "merged", "head_sha", "merge_commit_sha", "merge_commit_title", "merge_commit_message"
+        )}
+        self.reconcile_post_effect(operation_key, minimum_fencing_token=_required_int(claim["fencing_token"], "fencing_token"),
+                                   observed_applied=True, evidence={"readback": "found", **closed})
+        self._effect_claims.pop(operation_key, None)
+        self._unknown_effects.discard(operation_key)
+
+    def finish_persisted_merge_readback(self, operation_key: str, evidence: Mapping[str, object]) -> None:
+        """Complete a marker interrupted after ordinary reconciliation committed."""
+        self.require_post_effect_capability()
+        row = self.client.get_outbox_status(repository=self.repository, operation_key=operation_key)
+        self._require_native_merge_readback(str(row["task_id"]), operation_key, evidence.get("merge_commit_sha"))
+        if row.get("post_effect_phase") not in {"pending", "reconciled"}:
+            raise ValueError("persisted merge readback lacks a pending post-effect identity")
+        closed = {key: evidence[key] for key in (
+            "merged", "head_sha", "merge_commit_sha", "merge_commit_title", "merge_commit_message"
+        )}
+        self.reconcile_post_effect(operation_key,
+            minimum_fencing_token=_required_int(row.get("readback_fencing_token"), "readback_fencing_token"),
+            observed_applied=True, evidence={"readback": "found", **closed})
+
+    def post_effect_authority(self, operation_key: str, *, run_id: str) -> Mapping[str, object]:
+        """Project only authenticated persisted authority after fresh deployment readback."""
+        from app.dispatcher.verified_merge import valid_post_effect_authority
+        self.require_post_effect_capability()
+        row = self.client.get_outbox_status(repository=self.repository, operation_key=operation_key)
+        payload = row.get("payload")
+        evidence = row.get("post_effect_evidence")
+        if (not isinstance(payload, Mapping) or not isinstance(evidence, Mapping)
+                or row.get("task_id") != run_id or row.get("effect_type") != "github.merge"
+                or row.get("post_effect_observed_applied") is not True or row.get("post_effect_terminal_unknown") is not False
+                or row.get("status") != "succeeded"):
+            raise ValueError("post-effect projection requires exact persisted applied merge authority")
+        if isinstance(payload.get("verified_merge_prepared"), Mapping) and payload["verified_merge_prepared"].get("contract") == "native_single_closer_gate.v1":
+            if self._native_pending_effect(self._snapshot(run_id), operation_key) is None:
+                raise ValueError("native projection requires retained task-bound observation")
+            self._require_native_merge_readback(run_id, operation_key, evidence.get("merge_commit_sha"))
+        assert self.post_effect_deployment is not None
+        deployed = self.post_effect_deployment["deployment_receipt"]
+        assert isinstance(deployed, Mapping)
+        value = {"repository": row["repository"], "operation_key": row["operation_key"],
+                 "task_id": row["task_id"], "run_id": run_id, "pr_number": payload.get("pr_number"),
+                 "head_sha": payload.get("head_sha"), "merge_commit_sha": evidence.get("merge_commit_sha"),
+                 "phase": row.get("post_effect_phase"), "fencing_token": row.get("post_effect_fencing_token"),
+                 "intent_lsn": row.get("post_effect_intent_lsn"), "claim_lsn": row.get("post_effect_claim_lsn"),
+                 "pending_receipt_sequence": row.get("post_effect_claim_receipt_sequence"),
+                 "reconciled_receipt_sequence": row.get("post_effect_receipt_sequence"),
+                 "deployment": {**{key: deployed.get(key) for key in ("source_sha", "image_digest",
+                     "postgres_image_digest", "schema_version", "authority_epoch", "candidate_receipt_sha")},
+                     "capability": "post_effect_merge_readback.v1"}}
+        authority = {"repository": self.repository, "run_id": run_id,
+                     "pr_number": payload.get("pr_number"), "head_sha": payload.get("head_sha")}
+        if not valid_post_effect_authority(value, authority, evidence.get("merge_commit_sha")):
+            raise ValueError("post-effect projection is incomplete or contradictory")
+        return value
 
     def begin_post_effect_pending(
         self, operation_key: str, *, minimum_fencing_token: int

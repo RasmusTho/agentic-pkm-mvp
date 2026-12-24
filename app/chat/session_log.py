@@ -14,7 +14,12 @@ from typing import Iterator
 from uuid import uuid4
 
 from app.journaling.transcript_protocol import ROLE_MESSAGE_FORMAT_BLOCKQUOTE_V1
-from app.knowledge.write_ops import append_note_relative, write_note_relative
+from app.knowledge.errors import KnowledgeWriteConflict
+from app.knowledge.write_ops import (
+    append_note_relative,
+    read_create_once_winner_relative,
+    write_note_relative,
+)
 from app.services.note_uuid import ensure_note_uuid
 from app.vault.manager import VaultContext
 from app.write_guard import DEFAULT_WRITE_GUARD
@@ -48,44 +53,121 @@ class SessionLogWriter:
         self._now_fn = now_fn or datetime.now
         self._uuid_fn = uuid_fn or (lambda: str(uuid4()))
 
-    def open_session(self, note_path: Path, session_label: str) -> SessionLog:
+    def open_session(self, note_path: Path | None, session_label: str) -> SessionLog:
         # This must precede UUID healing as well as the session write: healing a
         # legacy note can itself write frontmatter.
         DEFAULT_WRITE_GUARD.assert_writes_allowed(CHAT_SESSION_PERSIST_ACTION)
-        note_uuid = ensure_note_uuid(note_path, vault_root=self._vault_root)
+        # Voice conversations have no human-note anchor. Do not create or heal
+        # a note merely to persist their mechanical chat transcript.
+        note_uuid = (
+            ensure_note_uuid(note_path, vault_root=self._vault_root)
+            if note_path is not None
+            else None
+        )
         now = self._now_fn()
-        note_slug = _slugify(note_path.stem)
-        label_slug = _slugify(session_label)
+        # Keep the standard-library basename sanitizer visible at the path
+        # construction boundary. ``_slugify`` already removes separators, but
+        # this explicit fence also lets static analysis prove that owner input
+        # cannot control a path outside the generated chat namespace.
+        note_slug = os.path.basename(_slugify(note_path.stem)) if note_path is not None else "voice"
+        label_slug = os.path.basename(_slugify(session_label))
         ts_file = now.strftime("%Y-%m-%dT%H-%M")
         ts_frontmatter = now.strftime("%Y-%m-%dT%H:%M")
         session_id = self._uuid_fn()
 
-        log_rel_path = Path(".chats") / note_slug / f"{ts_file}-{label_slug}.md"
+        filename = f"{ts_file}-{label_slug}.md"
+        if note_path is None:
+            # A fresh voice session must not collide with another session in
+            # the same minute. The server, never the caller, mints this id.
+            filename = f"{ts_file}-{label_slug}-{_slugify(session_id)}.md"
+        log_rel_path = Path(".chats") / note_slug / filename
         log_path = self._vault_root / log_rel_path
 
-        note_title = note_path.stem
+        note_fields = (
+            f'note: "[[{note_path.stem}]]"\nnote_uuid: {note_uuid}\n'
+            if note_path is not None
+            else "source: voice\n"
+        )
         frontmatter = (
             "---\n"
             "type: chat-session\n"
-            f'note: "[[{note_title}]]"\n'
-            f"note_uuid: {note_uuid}\n"
+            f"{note_fields}"
             f"date: {ts_frontmatter}\n"
             f"session_id: {session_id}\n"
             f"role_message_format: {ROLE_MESSAGE_FORMAT_BLOCKQUOTE_V1}\n"
             "---\n\n"
             f"## Session: {label_slug}\n\n"
         )
-        write_note_relative(log_rel_path.as_posix(), frontmatter, vault_root=self._vault_root)
+        receipt = write_note_relative(
+            log_rel_path.as_posix(),
+            frontmatter,
+            vault_root=self._vault_root,
+            action=CHAT_SESSION_PERSIST_ACTION,
+            write_guard=DEFAULT_WRITE_GUARD,
+            writer_identity="chat.session_log",
+            create_once=True,
+        )
+        if receipt.outcome == "already_exists":
+            try:
+                existing_frontmatter, _ = load_frontmatter(
+                    read_create_once_winner_relative(
+                        log_rel_path.as_posix(),
+                        vault_root=self._vault_root,
+                    )
+                )
+            except (OSError, UnicodeError, KnowledgeWriteConflict) as exc:
+                raise ValueError(
+                    "chat session create-once target became unavailable or unsafe "
+                    "after publication"
+                ) from exc
+            existing_session_id = existing_frontmatter.get("session_id")
+            existing_note_uuid = existing_frontmatter.get("note_uuid")
+            if (
+                existing_frontmatter.get("type") != "chat-session"
+                or not isinstance(existing_session_id, str)
+                or not existing_session_id.strip()
+                or existing_note_uuid != note_uuid
+            ):
+                raise ValueError(
+                    "chat session path is occupied by a different artifact: "
+                    f"{log_rel_path.as_posix()}"
+                )
+            if existing_session_id.strip() != session_id:
+                raise ValueError(
+                    "chat session path is occupied by a different session: "
+                    f"{log_rel_path.as_posix()}"
+                )
         return SessionLog(
             log_path=log_path,
             session_id=session_id,
-            note_path=note_path,
+            note_path=note_path if note_path is not None else log_path,
             label=label_slug,
             vault_root=self._vault_root,
             note_uuid=note_uuid,
         )
 
-    def append_turn(self, session: SessionLog, user_prompt: str, change_summary: str) -> None:
+    def append_turn(
+        self,
+        session: SessionLog,
+        user_prompt: str,
+        change_summary: str,
+        *,
+        timestamp: datetime | None = None,
+    ) -> None:
+        if timestamp is not None:
+            # The same observation time belongs to both halves of the turn.
+            # Quoting protects the framing from model/user-authored Markdown
+            # (including a forged session-close delimiter).
+            observed_at = timestamp.isoformat()
+            question = _quote_turn_content(user_prompt)
+            answer = _quote_turn_content(change_summary)
+            _append_to_open_session(
+                session,
+                f"**User:** [{observed_at}]\n{question}\n"
+                f"**Change:** [{observed_at}]\n{answer}\n\n",
+            )
+            return
+        # Preserve historical canvas callers and their User/Change text shape.
         _append_to_open_session(
             session,
             f"**User:** {user_prompt}\n**Change:** {change_summary}\n\n",
@@ -234,6 +316,11 @@ def _session_log_relative_path(session: SessionLog) -> str:
     if vault_root is None:
         raise ValueError("SessionLog.vault_root is required for durable chat writes")
     return session.log_path.relative_to(vault_root).as_posix()
+
+
+def _quote_turn_content(content: str) -> str:
+    normalized = content.replace("\r\n", "\n").replace("\r", "\n")
+    return "\n".join(f"> {line}" if line else ">" for line in normalized.split("\n"))
 
 
 def _slugify(value: str) -> str:

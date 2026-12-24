@@ -41,26 +41,26 @@ class AskStatus(BaseModel):
 
 
 class IntentStatus(BaseModel):
-    promote_created_total: int = 0
-    promote_created_24h: int = 0
+    promote_created_total: int | None = 0
+    promote_created_24h: int | None = 0
     source_path: str | None = None
 
 
 class EventCounters(BaseModel):
-    watcher_runs_total: int = 0
-    watcher_runs_24h: int = 0
-    panel_runs_total: int = 0
-    panel_runs_24h: int = 0
-    promote_created_total: int = 0
-    promote_created_24h: int = 0
-    promotion_executed_total: int = 0
-    promotion_executed_24h: int = 0
+    watcher_runs_total: int | None = 0
+    watcher_runs_24h: int | None = 0
+    panel_runs_total: int | None = 0
+    panel_runs_24h: int | None = 0
+    promote_created_total: int | None = 0
+    promote_created_24h: int | None = 0
+    promotion_executed_total: int | None = 0
+    promotion_executed_24h: int | None = 0
     ingest_runs_by_plane: dict[str, int] = Field(default_factory=dict)
     source_path: str | None = None
 
 
 class DeliverySLAStatus(BaseModel):
-    outcomes_total: dict[str, int] = Field(default_factory=dict)
+    outcomes_total: dict[str, int] | None = Field(default_factory=dict)
     source_path: str | None = None
 
 
@@ -202,6 +202,43 @@ class HeimdalIngressStatus(BaseModel):
     checked_at: Optional[datetime] = None
 
 
+class YouTubeSyncStatus(BaseModel):
+    """Typed optional YSS-09 projection carried by ``SystemStatus``."""
+
+    status: str = "degraded"
+    ok: bool = False
+    reason_code: str | None = None
+    reason_codes: list[str] = Field(default_factory=list)
+    enabled: bool = False
+    runner_enabled: bool = False
+    auth: Dict[str, Any] = Field(default_factory=dict)
+    auth_status: str | None = None
+    auth_reason_code: str | None = None
+    token_store_key_present: bool = False
+    sources: Dict[str, Any] = Field(default_factory=dict)
+    # ``None`` means the store could not be read, as distinct from zero.
+    sources_total: int | None = 0
+    sources_enabled: int | None = 0
+    sources_degraded: int | None = 0
+    queue: Dict[str, Any] = Field(default_factory=dict)
+    queue_depth: int | None = 0
+    dead_letters: int | None = 0
+    health_contract: Dict[str, Any] = Field(default_factory=dict)
+    quota: Dict[str, Any] = Field(default_factory=dict)
+    last_tick_at: str | None = None
+    last_success_at: str | None = None
+    latest_error: Dict[str, str] | None = None
+    runner_offline: bool = False
+    staleness_seconds: int | None = None
+    channel: str | None = None
+    channel_database: str | None = None
+    suggested_actions: list[Dict[str, str]] = Field(default_factory=list)
+
+    def __getitem__(self, key: str) -> Any:
+        """Keep CLI/test callers able to inspect the JSON-shaped projection."""
+        return getattr(self, key)
+
+
 class SystemStatus(BaseModel):
     timestamp: datetime
     environment: str
@@ -231,10 +268,12 @@ class SystemStatus(BaseModel):
     v6_0_seams: Optional[Dict[str, str]] = None
     integrated_runtime_v1: Optional[Dict[str, IntegratedRuntimeCapabilityStatus]] = None
     heimdal_ingress: Optional[HeimdalIngressStatus] = None
+    youtube_sync: Optional[YouTubeSyncStatus] = None
 
 
 __all__ = [
     "HeimdalIngressStatus",
+    "YouTubeSyncStatus",
     "IngestionPlaneStatus",
     "StoreStatus",
     "IngestionStatus",

@@ -83,7 +83,13 @@ def test_registry_tick_sleep_calls_sleep(tmp_path: Path, monkeypatch: pytest.Mon
         calls.append(value)
 
     monkeypatch.setattr(registry.time, "sleep", fake_sleep)
-    monkeypatch.setattr(registry, "_run_spec_tick", lambda *args, **kwargs: {"backoff_active": False})
+    # An active cycle (one that detected a change) sleeps the configured tick
+    # sleep; idle cycles back off from it (#6811, tests/watcher/test_watcher_idle_cpu.py).
+    monkeypatch.setattr(
+        registry,
+        "_run_spec_tick",
+        lambda *args, **kwargs: {"backoff_active": False, "changed_in_tick": 1},
+    )
     monkeypatch.setattr(registry, "_summary_line", lambda *args, **kwargs: "summary")
 
     registry.run_registry_forever(config_path, max_ticks=2)

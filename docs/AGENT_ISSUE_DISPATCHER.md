@@ -5,8 +5,8 @@ Owner: Delivery governance / multi-agent coordination
 Temporal class: operational
 Review cadence: event-driven
 Source of truth: mixed (GitHub issue contracts + repo governance docs)
-Last reviewed: 2026-08-12
-Last verified against: #3603 BCP-05 migration branch, #3814, `app/dispatcher/verification_api.py`, `app/dispatcher/verification_merge.py`, `app/dispatcher/verification_consumer.py`, `app/builderops/control_plane/{client,service,store}.py`, `AGENTS.md`, and `.codex/skills/verification-and-closure/SKILL.md`
+Last reviewed: 2026-09-21
+Last verified against: #5495 dispatcher freshness and configured-repository implementation, #3603 BCP-05 migration branch, #3814, `app/dispatcher/verification_api.py`, `app/dispatcher/verification_merge.py`, `app/dispatcher/verification_consumer.py`, `app/builderops/control_plane/{client,service,store}.py`, `AGENTS.md`, and `.codex/skills/verification-and-closure/SKILL.md`
 
 # Agent Issue Dispatcher (MVP Contract)
 
@@ -22,7 +22,11 @@ The dispatcher is an operational coordination layer, not a lifecycle replacement
 
 - Dispatcher runtime/storage foundation (#622), queue/lease lifecycle (#623), and agent-facing CLI (#624) are shipped.
 - GitHub pull-sync boundary (#625) is shipped: `app/dispatcher/sync_github.py` provides the `PullSyncAdapter`, `GhCliIssueSource`, and `normalize_github_issue` normalisation function.
-- Bootstrap-and-sync wiring (#637) is shipped: `python -m app.dispatcher pull --repo <owner/repo>` command, `make dispatcher-init` (init + pull), `make dispatcher-sync` (pull only), and missing-DB guard for CLI commands.
+- Bootstrap-and-sync wiring (#637) is shipped: `pull --repo` and `pull --configured-repos`, shared BuilderOps repository configuration, `make dispatcher-init` (init + pull), `make dispatcher-sync` (pull only), and missing-DB guard for CLI commands.
+- Fresh exact-task pickup (#5495) checks per-repository sync age and readiness before claim, refreshes the configured repo set once when evidence is missing or stale, and reports read-only sync age and coverage through `status`.
+- Pull-sync acquires SQLite's write lock before re-reading and updating each task. This serializes refresh writes with `claim`: a claim committed first keeps its lease fields, and a claim starting later sees the refreshed row. A non-null task lease reference is preserved regardless of task status because a blocked task can still hold a lease.
+- Manual release and expired-lease reclamation clear a task's `last_pull_at` ready-scan evidence and record an invalidation timestamp. Only a newer, strictly validated ready-list entry with a well-formed labels array containing `agent:ready`, a positive integer issue number, and timezone-aware timestamps for that exact task clears it; an open-issue or blocker snapshot cannot. A pull that started before release cannot restore old evidence when it finishes later, so the next governed pickup must perform a fresh configured-repository read before claiming.
+- Expiry reclamation also records a terminal-state fence when it clears a stray lease from `completed`, `done`, or `failed` work. A snapshot captured before reclamation cannot overwrite that terminal state; a newer validated ready-list observation may reopen it.
 - Complete command (#642) is shipped: `python -m app.dispatcher complete <task_id> --agent <agent_id>` marks tasks finished and releases leases cleanly.
 - Fallback policy (#639) is shipped: dispatcher loop, TTL, heartbeat cadence, and GitHub-label-only fallback are documented in `AGENTS.md` and `.codex/skills/issue-to-code/SKILL.md`.
 - Dispatcher cleanup in verification-and-closure (#662) is shipped: ensures leases are released when issues are merged, partially delivered, or abandoned.
@@ -31,7 +35,9 @@ The dispatcher is an operational coordination layer, not a lifecycle replacement
 
 - Agents are now wired to use the dispatcher as the hot-path claim primitive (issue-to-code skill).
 - Dispatcher operates in shadow mode: agents call claim/heartbeat/complete while GitHub labels remain durable truth.
-- Fallback to GitHub-label-only claim is always available when dispatcher is unavailable.
+- GitHub-label-only fallback is available when status confirms the dispatcher database is absent or
+  the status command itself exits nonzero, as required by the builder-agent instructions. It is a
+  best-effort intent signal without an exclusive lease and assumes one active writer.
 - Three adoption receipts verified and logged on parent feature issue (#636).
 - Existing GitHub issue/PR/label/project governance in `AGENTS.md` and `docs/development/GITHUB_GOVERNANCE_SETUP.md` remains current truth today.
 
@@ -48,6 +54,10 @@ The dispatcher is an operational coordination layer, not a lifecycle replacement
 - The artifact-only producer, ledger, and host-local consumer authenticate the same `CI Smoke`
   pull-request source workflow at `.github/workflows/ci-smoke.yaml`; a retired `CI` identity or
   mismatched path is rejected before verification work can start.
+- Ordinary verification-request resolution and CLI artifact generation use only the Python
+  standard library, matching the clean interpreter in `verification-dispatch-request.yml`.
+  The request builder loads optional BuilderOps canary dependencies only when an explicit canary
+  receipt is supplied; that path retains its existing validation and dependency requirements.
 
 - `app.dispatcher.verification_api.BuilderOpsVerificationLedger` is the production durable port:
   runs are BuilderOps tasks, review/repair/verification events are BuilderOps attempts, and every
@@ -71,7 +81,8 @@ The dispatcher is an operational coordination layer, not a lifecycle replacement
   outbox reconciliation before success or retry.
 - `app.dispatcher.verification_consumer` re-fetches live PR/check truth, requires a successful
   ChatGPT/keyring auth preflight, builds a minimal immutable context pack, and launches only the
-  registered `verification_closer` adapter with its pinned model, reasoning, sandbox, and developer
+  registered `verification_closer` adapter with its resolver-bound provider/model/reasoning target,
+  sandbox, and developer
   instructions. Streaming `codex exec --json --output-schema` events persist the thread identity
   immediately. The consumer independently reloads the canonical schema and applies both structural
   and semantic receipt validation to every launcher result before persisting attempts, review events,
@@ -153,11 +164,52 @@ The dispatcher is an operational coordination layer, not a lifecycle replacement
   `review_code_correctness`, `static_quality`, `lease_concurrency`, and
   `deployment_model_schema`. Multiple findings may share a mechanism, while an existing finding
   cannot rebind to another domain or mechanism. There is no fixed repair-attempt cap or mandatory
-  standard-attempt prerequisite: TCD may select the configured strongest capability with high or
-  xhigh reasoning at any round. Every additional substantive repair still requires a fresh
+  standard-attempt prerequisite: TCD may select the configured strongest capability with high,
+  xhigh, or max reasoning at any round. Every additional substantive repair still requires a fresh
   independent blocking review of the preceding repair. Capability escalation and evidence-based
   convergence are key-local; monotonic attempt history, policy version, and bindings persist across
-  restart, head rebind, and takeover. A round may continue only with measurable progress, while
+  restart, head rebind, and takeover. Before launching another workspace-writing closer for a
+  previously blocked finding/domain/mechanism key, the consumer derives a typed
+  `repair_progress_intent.v1` from durable attempt/review history plus the fresh exact-head check
+  frontier, commits it under the active task lease, and re-reads that exact receipt. A second or
+  later repair history that lacks prior server-derived progress is rejected before launch. The
+  closer may echo only the admitted intent id; after launch the consumer re-reads GitHub, keeps the
+  prior reviewed head H1 distinct from the repaired head H2, requires an untruncated linear GitHub
+  compare from H1 to H2, and path-blinds the server-reported changed-file/blob projection. The
+  independent blocking review emits a sorted path-hash projection for the specific mechanism; the
+  consumer admits it only as a non-empty subset of GitHub's authenticated prior repair transition.
+  Both ledger adapters enforce that projection on direct and atomic-batch writes and keep it
+  immutable within one reused blocking-review session. Once that repair anchor has a blocking
+  review, any other review for the anchor requires an intervening repair, so neither a clean row nor
+  a fresh blocking row can launder or replace the durable mechanism authority before progress exists.
+  Clean review receipts are unbound: both adapters reject failure identity and mechanism paths on
+  direct and atomic-batch writes, matching the receipt consumer's schema boundary.
+  Atomic-batch metadata is producer-reserved. Direct writes cannot predeclare a future batch, and
+  each planned item must carry its deterministic attempt id before persistence. Replay is a no-op
+  only when every persisted index has that same id and declared size for the exact batch on both
+  adapters.
+  Closure-eligible verification anchors carry a digest bound to the consumer's already validated
+  and sanitized closer receipt. Public schema/sanitizer validation returns only an inert mapping;
+  the consumer then crosses a private ledger admission boundary that registers the exact capability
+  object against run, repository, PR, pre-launch head, coordinator session, holder, lease, and
+  receipt digest. Direct construction, subclassing, post-validation mutation, or copying a valid
+  seal onto another object lacks that ledger-local registry identity and fails before either adapter
+  writes. Direct and batch APIs cannot mint that producer capability from an arbitrary mapping, and
+  every review must name the latest eligible repair/verification anchor and
+  current head before persistence. Only successful `verified` or already-delivered receipts receive
+  that authority; blocked, needs-human, retry, rate-limit, and launch-failure attempts remain audit
+  evidence and cannot become closure anchors.
+  Progress must change at least one path from that reviewed projection and must also present a new authenticated
+  check-run/workflow-run execution frontier; changing only the selected head label, touching only an
+  unrelated path, or reproducing the same mechanism blob/check executions is non-progress. The
+  consumer commits `repair_progress_evidence.v1` with the repair event, and the ledger independently
+  rebuilds that evidence and rejects stale leases, altered bindings, or reused mechanism/validation
+  state. The durable verification receipt, coordinator session, admitted intent set, H1/H2 compare,
+  and model-effect reconciliation also form a post-launch recovery fence: a crash before or after
+  H2 rebind resumes event application from that receipt without launching the closer again. The same
+  direct, atomic-batch, replay, restart, head-rebind, and takeover invariants apply to the SQLite
+  compatibility ledger and the production BuilderOps API ledger. A round may continue only with
+  that measurable progress evidence, while
   documented non-progress, technical impasse, scope expansion, or authority conflict routes through
   the existing escalation classifier. Attempt count alone does not create a Human Exception.
 - Completion never relies on coordinator receipt ids or review-event prose alone. The fresh exact-head
@@ -294,7 +346,10 @@ The dispatcher is an operational coordination layer, not a lifecycle replacement
   receipt for safe resume/replay. A pending delivered receipt bypasses the ordinary open-only intake
   gate on retry, but can complete only through a fresh authenticated exact-head merged/check read.
   When that receipt proves a repaired head, replay requires its durable repair event and performs
-  the same exact-lease/live-PR-fenced head rebind before applying events or terminal state; the
+  the same exact-lease/live-PR-fenced head rebind before applying events or terminal state. It also
+  requires the persisted pre-launch head and freshly rebuilds the bounded GitHub head transition
+  plus authenticated check-execution digest before ledger mutation; missing or unverifiable replay
+  evidence fails closed. The
   requested-head audit stays immutable while current and verified heads converge on the merged
   receipt head. Its event batch remains exact-replay idempotent.
   Persisted pending receipts are untrusted replay input: the consumer reloads the canonical schema
@@ -335,11 +390,82 @@ The dispatcher is an operational coordination layer, not a lifecycle replacement
 
 **Verified issue-set merge and exact closure: SHIPPED IN REPO**
 
-- #4898 adds a dormant, nullable row-derived post-effect recovery substrate. Its pending and
-  reconciliation endpoints accept only an outbox locator and current fence, lock that existing row,
-  and derive all claim/LSN identity from it. It does not activate a consumer, v2 phase projection,
-  watchdog, deployment, or replacement for legacy `finish_effect` / current self-closure; any later
-  activation requires an independently deployed and proven substrate.
+- #4898 supplies the existing nullable row-derived post-effect substrate. The #4897 repair
+  exposes persisted phase, original pending claim/fence/LSN and receipt anchors, reconciled receipt
+  and exact closed GitHub merge evidence through authenticated outbox reads. Recovery renews only
+  the readback claim and retains the pending merge identity; no new migration or ledger is added.
+  `minimum_fencing_token` is an integer locator field at the request root, never evidence authority.
+- An attempted merge persists `pending` before every GitHub readback, including recovery from an
+  absent phase. A transient, incomplete or ordinary negative readback remains pending/retryable.
+  Policy, head or gate drift cannot prove terminal non-application. No terminal-negative predicate
+  is currently admitted for an attempted GitHub merge. Exact positive readback reconciles the same
+  operation once; restart performs bounded readback and never replays the attempted merge.
+- The new consumers remain fail-closed until a fresh authoritative deployment readback matches the
+  repaired source, attested image pair, selected pin, schema, epoch and authenticated API capability
+  `post_effect_merge_readback.v1`. The authenticated status producer rereads the read-only mounted
+  deployment receipt and selected pin on every request. The installed launcher and phase CLI consume
+  this fresh projection automatically; an explicit `BUILDEROPS_POST_EFFECT_DEPLOYMENT_READBACK_FILE`
+  or `--post-effect-deployment-json` remains a bounded override. Missing, older-than-five-minute,
+  unavailable or drifted readback refuses activation. The API reports source/image pins but those
+  diagnostics alone do not establish attestation or deployment. Repository delivery does not claim
+  live rollout; deployment remains owned by the independent BuilderOps deployment contract.
+- `verified_issue_set_merge_phase.v2` is one continuous prepared/merged/reconciled/restored chain.
+  Its terminal phases embed the identical authenticated row-derived post-effect authority, exact
+  task/run/repository/operation/PR/head/merge identity, original fences and deployment identity.
+  The reconciled receipt sequence must exceed the pending receipt sequence. Missing, mixed,
+  conflicting or inverted evidence cannot grant terminal authority. The phase builder reads the
+  exact outbox record through the authenticated client after capability preflight; it does not
+  accept a caller-authored terminal record. The watchdog's executor target selection requires this
+  deployed reconciled v2 authority. Historical v1 parsing remains available for audit, while native
+  single-closer delivery keeps its separate existing path. The session-owned manual FULL_PATH
+  producer is the explicit public CLI mode
+  `scripts/build_verified_issue_set_merge_phase.py --mode manual`; it emits a continuous,
+  authenticated `verified_issue_set_merge_phase.v1` chain without deployed post-effect capability
+  or an operation key. Manual mode rejects post-effect inputs, consumer/in-flight v2 predecessors,
+  and mixed v1/v2 history, and is never a recoverable-consumer authority path.
+
+- The API-backed merge executor admits a native single-closer route only for an authenticated v3
+  full-review run with exactly one open governing closer and no parent, supporting or second Issue.
+  The complete bounded GitHub closing-reference and resolved-review-thread pages must agree with
+  exact repository, PR, head, base, title, raw body digest, Issue contract digest/update identity and
+  review depth. Existing verified-merge authority or phase comments preserve the in-flight protocol;
+  legacy and multi-Issue runs retain verified-merge. Incomplete pagination, duplicate identities,
+  cursor failures or snapshot drift confer no authority.
+- Closure mechanics do not relax the independent ledger review gate, required current-head CI,
+  protected-base/manifest/credential gates, exact Issue contract checks, review-thread resolution,
+  owner-doc receipt or final delivery readback. Admission rereads the freshly deployed #4897
+  capability and binds its source/image/schema/epoch identity. The existing task-bound effect intent
+  remains the sole durable writer fence. One serialized final reread precedes REST merge with the
+  exact expected head SHA and fixed non-closing title/message; expected-head conflict is not a retry
+  authorization. Returned and fetched merge SHAs must agree, and the fetched commit text must match.
+  A contradictory returned identity durably preserves the task's operation-bound
+  `native_merge_identity_conflict` refusal. Depending on the discovery point, the outbox may remain
+  pending or unknown, or may already be succeeded; the refusal does not rewrite it into a terminal
+  dead-letter. Only exact-attributed defensive compensation is permitted, and governed repair is
+  required; generic transport recovery cannot turn that contradiction into a successful merge receipt.
+- Before returning a native merge receipt, the executor requires the same operation's authenticated
+  #4897 reconciled post-effect authority and unchanged deployed identity. It reuses bounded repository
+  event enumeration and exact PR/repository/merge-SHA closure attribution, verifies the sole closer
+  closed by that PR, and reopens only an unexpected closure attributed to that PR. Compensation or
+  ambiguous attribution withholds the merge receipt. Before reopening an unexpected closure
+  attributed to this exact PR, the task-bound operation is durably fenced and every reopen write
+  revalidates its current task owner, lease, and exact operation binding; reopening the Issue,
+  restarting, lease expiry, or task takeover cannot erase that refusal, reuse former-owner write
+  authority, or reconstruct a successful merge receipt. Restart performs readback and reconciliation,
+  never another merge. A merge receipt is not terminal delivery:
+  PR-specific owner-doc receipts and the governing verification workflow's final lifecycle/readback
+  gates still apply. Repository delivery of this integration does not claim deployment.
+- The native consumer's final merged-recovery scan is another producer of that same refusal. If the
+  freshly claimed consumer observes a complete unexpected-closure record attributed to the exact
+  PR/repository/merge SHA after the executor's earlier scan was clean, it persists the existing
+  operation-bound conflict before delegating compensation to the same-ledger executor recovery path.
+  A missing or failed callback cannot clear the conflict or admit a later clean scan; unrelated PR
+  closures, manual closes, open references, and incomplete attribution receive no compensation
+  authority. The fresh database-clock/version-bound task transition is a compensation-only recovery
+  fence before credential resolution and each reopen write. An ordinary clean executor scan may
+  resolve the protected credential while determining that no compensation is needed, but it cannot
+  perform a reopen write without the per-write fence above; this narrower ordering is not additional
+  write authority.
 
 - Verification dispatch request v3 binds one non-empty, sorted set of at most 10 closing issues and
   one authenticated `final_review_rounds` value to
@@ -377,6 +503,16 @@ The dispatcher is an operational coordination layer, not a lifecycle replacement
   the only accepted restore target; it is read-only detection that grants no merge authority, does
   not weaken the exact-head binding, never rewrites the durable receipt trail, and fails closed on
   merged, foreign, untrusted, or conflicting evidence.
+- Case-only repository metadata restoration uses the same read-only restoration result and candidate
+  verifier. It requires canonical live REST base-repository and PR URL identity, an explicitly open
+  unmerged snapshot, exact head/body/issue/run binding, unchanged expected repair accounting, one
+  trusted canonical authority comment and no phase or extra authority evidence. It refuses incomplete,
+  foreign, malformed, duplicate, conflicting, or drifted evidence. The original receipt is never
+  corrected or accepted as merge authority; its comments and accounting remain unchanged. A new
+  canonical run after restoration must independently satisfy the ordinary CI/review and body-edit
+  projection-convergence gates. Before any neutralization, the owning workflow derives case-preserved
+  repository identity from the live API and resolves the just-posted receipt on the original live PR
+  snapshot with exact run and accounting; failed authentication causes no body effect.
 - The authority-bound phase ledger is continuous and idempotent:
   `prepared -> merged -> reconciled -> restored`. Duplicate identical phase receipts are harmless;
   missing, stale, forged, skipped, or conflicting phases fail closed. If a crash leaves the exact
@@ -568,17 +704,53 @@ Normative behavior:
 
 Batch recovery through `reclaim_expired_leases` remains available. An agent that discovers an
 expired current lease may instead make an explicit, claim-time recovery with
-`dispatcher claim <task_id> --takeover-stale`. The dispatcher performs the stale-lease release,
-new lease creation, task update, and `task.claimed` event insert in one SQLite transaction. It
-marks the displaced lease with `release_reason="stale_takeover"`; it never displaces an unexpired
-lease, even when the flag is supplied. A normal stale claim remains eligible in its `claimed`
-status; legacy/reclaimed `ready` rows remain eligible too. A blocked task with an expired lease is
-rejected without changing its task or lease state.
+`dispatcher claim <task_id> --takeover-stale`. Callers that observed a particular predecessor can
+also pass `--expected-lease-id <lease-id>`; the dispatcher checks that the task still references
+that exact lease inside the same SQLite write transaction before any mutation. The dispatcher
+performs the stale-lease release, new lease creation, task update, and `task.claimed` event insert in
+one transaction. It marks the displaced lease with `release_reason="stale_takeover"`; it never
+displaces an unexpired lease, even when the flag is supplied. A normal stale claim remains eligible
+in its `claimed` status; legacy/reclaimed `ready` rows remain eligible too. A blocked task with an
+expired lease is rejected without changing its task or lease state.
+
+The mandatory `scripts/issue_pickup_claim.sh` exposes this recovery only as same-owner self-resume:
+pass `--takeover-stale` for an Issue that is still open with exactly `agent:in-progress`. The wrapper
+requires the canonical repo-qualified task id and a task repository matching the selected repository
+and Issue, then checks that repository binding again in the post-claim readback. It also requires the
+exact task's expired unreleased lease to belong to the same `--agent`, and heartbeats the active
+target-worktree registration using the supplied `--session` before claiming.
+It validates the Issue contract both before and after the claim, passes the exact observed lease id
+as `--expected-lease-id`, and verifies the new lease and the `task.claimed` event's predecessor
+fields. The dispatcher compares the expected id with the task's currently referenced lease inside
+the same write transaction; if another takeover replaced the observed predecessor, this claim makes
+no change. If the command exits unsuccessfully after committing, the wrapper uses an exact task,
+lease, and event readback to recognize the committed claim. Any ambiguous or mismatched stale
+takeover result leaves the dispatcher state in place for reconciliation; this path never runs the
+ordinary claim-release cleanup. The wrapper skips ready-list refresh and leaves Issue labels intact.
+It never falls back to label-only pickup. A different successor must complete the authenticated
+release → claim → worktree transfer in `resume-work`; an expired lease alone does not transfer
+workspace ownership.
 
 The new claim event remains the receipt. Its payload contains `ttl_minutes` and, for a takeover, a
 `takeover` object with `previous_holder`, `previous_lease_id`, and `previous_expires_at`. Without
 the opt-in flag, an expired lease remains a claim rejection and the error directs the agent to
 `--takeover-stale`.
+
+Automatic recovery runs at the narrowest shared lifecycle boundary: every `next` queue-selection
+call invokes `reclaim_expired_leases` immediately before selecting an eligible task. The JSON CLI
+receipt reports this as `leases_reclaimed`, and the dispatcher logger records the same count. This
+boundary is safe because it runs on the existing selection path, requires no daemon or coordination
+store, and the reclaimer rechecks the captured task-linked lease's ownership, unreleased state, and
+expiry inside its SQLite write transaction. A concurrent stale takeover therefore wins its lease-ID
+fence, while repeated selections are harmless. Only unreleased, expired leases still referenced by
+a dispatcher task are eligible; terminal `completed`/`done` and failed status are preserved while
+clearing a stray lease, and a timestamp fence prevents an older ready snapshot from overwriting that
+terminal state. A newer strictly validated ready-list observation is required to reopen it. Nonterminal
+reclamation clears old ready evidence and stores its own invalidation timestamp. Orphan lease rows are
+intentionally left for separate maintenance.
+This path reads and mutates only dispatcher SQLite state and emits the existing `task.released`
+expiry event; it does not query or mutate GitHub Issues, labels, Projects, Kanban, or any external
+API.
 
 Design boundary:
 - This extends the minimal shared lease boundary from #561 and `docs/development/GITHUB_GOVERNANCE_SETUP.md` but does not absorb #561's git-hygiene scope.
@@ -587,11 +759,26 @@ Design boundary:
 
 Canonical loop:
 0. Run `scripts/issue_pickup_claim.sh --issue <N> --repo <owner/repo> --agent <agent_id> --session <session_id>`.
-   The wrapper checks `status --json`, claims the exact repo-qualified `github-<owner>--<repo>-issue-<N>`
-   task (matching the id `dispatcher pull` assigns; pass `--task-id` to override) when dispatcher-backed,
-   verifies the active lease and holder, and only then removes `agent:ready`. Dispatcher database or
-   singleton existence is availability evidence, not claim evidence. In degraded mode the wrapper
-   posts a durable claimant-intent comment with identity and fallback reason before label removal.
+   For an authenticated same-owner self-resume of an expired lease on an already `agent:in-progress`
+   Issue, add `--takeover-stale`; the wrapper requires the current session's active worktree
+   registration and passes the exact observed old lease id as `--expected-lease-id` before taking it
+   over.
+   The wrapper checks `status --json`, then asks `pickup-refresh` to validate the exact
+   repo-qualified `github-<owner>--<repo>-issue-<N>` task (matching the id `dispatcher pull` assigns;
+   pass `--task-id` to override). A fresh per-repository ready scan and exact-task observation are
+   required before the dispatcher claim. A missing or stale task triggers one pull of every
+   configured repository; the wrapper verifies the active lease and holder and only then removes
+   `agent:ready`. Dispatcher database or singleton existence is availability evidence, not claim
+   evidence. If refresh cannot prove the exact ready task while dispatcher-backed coordination is
+   available, pickup stops without falling back or changing GitHub. Explicit label-only mode is also
+   refused while a successful status read shows that the dispatcher database exists. A nonzero
+   status-command exit selects the governed label-only fallback; malformed successful output,
+   inconsistent mode/database fields, and an existing but unusable database fail closed. The wrapper
+   then reads the exact issue directly and requires matching issue number, open state, exactly one
+   agent-state label (`agent:ready`), and strict issue-readiness validation before posting its durable
+   claimant-intent comment and replacing labels. This degraded path has no exclusive lease or
+   compare-and-swap, so it is best effort and assumes one active writer; concurrent pickup must wait
+   for dispatcher recovery.
 1. `next`: optional queue discovery only; it does not replace exact-task pickup verification.
 2. `claim`: performed by the pickup wrapper for the exact task. Default TTL: **90 minutes**.
 3. `work`: execute issue scope locally.
@@ -606,7 +793,7 @@ Operational expectations:
 - Agents must not mutate lifecycle truth in dispatcher in ways that conflict with GitHub issue/PR truth.
 - Dispatcher outputs should be compact and actionable for CLI-driven agents.
 - Failure to heartbeat before expiry makes the claim recoverable by others after lease expiry processing.
-- Commands requiring a live DB (`next`, `claim`, `queue`, `pull`) exit 1 with `{"ok": false, "error": "dispatcher not initialised — run: make dispatcher-init"}` when the DB is missing.
+- Commands requiring a live DB (`next`, `claim`, `queue`, `pull`, `pickup-refresh`) exit 1 with `{"ok": false, "error": "dispatcher not initialised — run: make dispatcher-init"}` when the DB is missing.
 
 ## Dispatcher Singleton Preparation
 
@@ -650,16 +837,24 @@ The dispatcher pulls issue state from GitHub in a narrow, read-only adapter boun
 
 Pull-sync contract:
 - The adapter reads GitHub issue fields and normalises them into local `TaskRecord` rows.
+- Configured `owner/repository` identities are deduplicated case-insensitively while retaining the first spelling, so casing variants cannot create separate task and lease identities for one GitHub repository.
+- Per-repository reconciliation counts describe only transitions from that pull attempt; a failed ready-issue read reports zero reconciliations.
 - No write-back: the adapter never writes labels, comments, or status back to GitHub in the MVP.
 - GitHub Projects is not queried or mutated in the sync hot path.
 - Sync state (`last_pull_at`, `sync_result`, `sync_note`, rate-limit metadata) is recorded locally as a `_sync_meta:<provider>` task row.
 - Sync failures record an `error` state in sync metadata and leave all existing task rows untouched.
+- The shared repository configuration lives in `app/dispatcher/repositories.py`: the required
+  defaults are `RasmusTho/agentic-pkm-mvp` and `RasmusTho/bifrost`; comma-separated additions use
+  `DISPATCHER_EXTRA_GITHUB_REPOS`. The legacy space-separated `BUILDEROPS_BOOTSTRAP_REPO` remains
+  accepted as an additional input. Additions extend the defaults and cannot silently replace them.
+  Dispatcher CLI, BuilderOps startup, Make targets, pickup refresh, and status use this same set.
 
 Implementation surface:
 - `app/dispatcher/sync_github.py` — `GitHubIssueSource` protocol, `GhCliIssueSource` (concrete `gh`-CLI-backed implementation), `PullSyncAdapter`, `normalize_github_issue`, sync-state helpers.
 - `GitHubIssueSource` is a mockable protocol; the adapter never imports `requests`, `httpx`, or a GitHub SDK.
 - `GhCliIssueSource` uses the `gh` CLI to list open issues with `agent:ready` label; requires `gh` authentication at runtime but is fully mockable in tests.
-- `python -m app.dispatcher pull --repo <owner/repo> --json` is the shipped CLI command for pull sync.
+- `python -m app.dispatcher pull --repo <owner/repo> --json` is the shipped CLI command for pull sync;
+  `--configured-repos` uses the shared defaults and explicit additions.
   `--repo` may be repeated (`--repo owner/a --repo owner/b`) to pull multiple repos into the same
   dispatcher store in one call; each repo's issues upsert independently and aggregate into one JSON
   receipt under `repos`. Task IDs are repo-qualified (`github-<owner>--<repo>-issue-<n>`) so the same
@@ -667,10 +862,19 @@ Implementation surface:
   repo so pulling one repo cannot reconcile another repo's tasks. The id has exactly one
   implementation — `app/dispatcher/sync_github.py::github_issue_task_id` — and every consumer,
   including the pickup wrapper's default `TASK_ID`, derives through it rather than respelling the
-  format (INV-DG-2, #4440). `make dispatcher-init` and
-  `make dispatcher-sync` pull both `RasmusTho/agentic-pkm-mvp` and `RasmusTho/bifrost` (the two live
-  Yggdrasil-ecosystem repos with an active `agent:ready` backlog today); `app.ops.builderops_startup`
-  defaults to the same pair (`DEFAULT_REPOS`) when the full-stack launcher doesn't override `--repo`.
+  format (INV-DG-2, #4440). `make dispatcher-init`, `make dispatcher-sync`, and
+  `app.ops.builderops_startup` use the shared configured set. Startup `--repo` values extend that
+  set for the bootstrap invocation; persistent additions belong in the shared environment setting.
+- `python -m app.dispatcher pickup-refresh <task_id> --repo <owner/repo> --json` accepts an exact task
+  from a fresh successful or partial ready scan for its own repository when that scan is at most
+  900 seconds old and the task was observed in that scan as `ready`. Missing, stale, or mismatched
+  evidence triggers one pull across the configured set. The command returns `ready=true` only when
+  the target repository's ready read succeeded, the exact ID was returned, the local row matches
+  that repository, and the row remains unclaimed and ready after reconciliation. It makes no GitHub
+  writes and never uses Project status.
+- Each bounded pull records per-repository pull time, result, ready-scan availability, counts, and
+  note under `_sync_meta:github.repo_results`; aggregate status keeps partial, failed, missing, stale,
+  and unknown repository coverage distinct.
 - Tests in `tests/dispatcher/test_sync_github.py` use only mocked data; no live GitHub API access is required.
 
 ## Sync Failure Behavior
@@ -682,8 +886,13 @@ If the `GitHubIssueSource` raises during `list_issues`:
 4. Existing task rows in the store are unaffected.
 
 Observable signals:
-- Sync meta row (`_sync_meta:github`) carries `sync_result` and `sync_note` for last-attempt observability.
+- Sync meta row (`_sync_meta:github`) carries `sync_result`, `sync_note`, and the per-repository
+  batch receipt for last-attempt observability.
 - `get_sync_meta(store, provider)` returns the raw metadata dict for CLI or diagnostic use.
+- `python -m app.dispatcher status --json` is read-only and reports aggregate sync age, the
+  900-second freshness threshold, the configured repository set, per-repository ages, and ready-scan
+  coverage. Missing or legacy per-repository evidence is shown as unavailable rather than treated as
+  fresh.
 
 ## Kill-Switch Partial Sync (#4606)
 
@@ -697,13 +906,21 @@ suppresses the non-essential open-issues scan, the pull is truncated, not failed
   `lrn_20260730235456_f70f8ccc`).
 - `python -m app.dispatcher pull --json` keeps `ok=true`/exit 0 (not a hard source failure) but
   reports `sync_result=partial` and `kill_switch_active=true` top-level and per repo.
-- `python -m app.dispatcher status --json` exposes an additive read-only `last_sync` summary
-  (`last_pull_at`, `sync_result`, `sync_note`, `kill_switch_active`) so pickup tooling can
-  distinguish a complete sync from a truncated one without spending GitHub API calls.
-- Provider-wide partial-sync metadata is not task-specific absence evidence: the essential
-  `agent:ready` scan still ran. `scripts/issue_pickup_claim.sh` therefore keeps a missing-task claim
-  failure opaque and leaves `agent:ready` untouched instead of advertising a lease-bypassing
-  label-only rerun from the partial row alone.
+- `pull --json` reports a batch receipt, aggregate outcome, and coverage; `status --json` exposes the
+  same last-sync result plus freshness and per-repository coverage without spending GitHub API calls.
+- A `partial` result means the essential `agent:ready` read ran, even when the non-essential
+  open-issue scan was suppressed. It may prove a task present when that exact ID was returned, but a
+  provider-wide `partial` value alone never proves why a task is absent.
+- On dispatcher-backed pickup, `pickup-refresh` either accepts a recent exact ready observation or
+  performs one configured multi-repository pull. A failed target read, successful scan that omits
+  the task, task that is no longer ready, malformed evidence, or active lease causes refusal without
+  a GitHub read/write fallback. The label-only path is available only when status confirms the
+  dispatcher database is absent or the status command exits nonzero; it requires a fresh exact issue
+  read and strict readiness validation before posting its durable intent receipt. It has no exclusive
+  lease, so it assumes one active writer and is not safe for concurrent pickup.
+- If a GitHub label PUT returns an error, the wrapper compares the readback with the exact intended
+  and original label sets. An exact intended match is success; an exact original match releases the
+  dispatcher lease; any other or unreadable set retains the lease and reports an unknown outcome.
 
 ## Optional Future Projections
 
@@ -740,11 +957,18 @@ make dispatcher-init          # runs: python -m app.dispatcher init + pull
 python -m app.dispatcher status --json   # verify db_exists: true
 ```
 
-`make dispatcher-init` is the canonical first-time bootstrap: it initialises the schema and pulls open `agent:ready` issues from GitHub in one step. To re-sync issues without reinitialising:
+`make dispatcher-init` is the canonical first-time bootstrap: it initialises the schema and pulls open `agent:ready` issues from every configured repository in one step. To re-sync issues without reinitialising:
 
 ```bash
-make dispatcher-sync          # runs: python -m app.dispatcher pull --repo RasmusTho/agentic-pkm-mvp --repo RasmusTho/bifrost
+make dispatcher-sync          # runs: python -m app.dispatcher pull --configured-repos
 ```
+
+The required repository defaults are `RasmusTho/agentic-pkm-mvp` and `RasmusTho/bifrost`.
+`DISPATCHER_EXTRA_GITHUB_REPOS` adds comma-separated `owner/repo` identities across startup, sync,
+pickup, and status; it cannot remove either default. The existing whitespace-separated
+`BUILDEROPS_BOOTSTRAP_REPO` remains a compatibility input and also adds repositories. A startup
+`--repo` argument adds repositories for that one bootstrap invocation; use an environment setting
+for additions that must also appear in later pickup and status commands.
 
 ### Setup on each agent machine
 
@@ -797,7 +1021,8 @@ GitHub Issues/PRs/CI remain durable delivery truth, dispatcher state remains a l
 surface, and GitHub Project remains an optional projection.
 
 GitHub Project v2 / GraphQL reconciliation stays out of dispatcher `next`, `claim`, `heartbeat`,
-and `complete`. Low-frequency/batched projection repair is exposed separately through
+and `complete`. GitHub Project #1 remains a human-facing projection; repository sync membership is
+explicitly configured and does not come from Project contents. Low-frequency/batched projection repair is exposed separately through
 `scripts/reconcile_builderops_project_status.sh`, which delegates to the existing project
 reconciliation helper.
 
@@ -1052,6 +1277,222 @@ strictly advisory shadow recommendations: the receipt cannot dispatch or spawn a
 review, acceptance, merge, or closure state, or weaken any quality gate. See
 [the Dispatcher And Routing Model](development/BUILDER_SYSTEM_PROCESS_MAP.md#5-dispatcher-and-routing-model)
 for the cross-system classification.
+
+#### Manual shadow rehydration probe
+
+The delivered `app/builderops/epic_rehydration_probe.py` provides a manual, observer-only
+rehydration measurement for one accepted checkpoint. `build_context_pack` accepts only a strictly
+normalized `epic_run_context_budget_receipt.v1`, binds its exact source bytes/digest, target
+Issue/PR and verified head/merge SHAs, and carries explicit live-read instructions. A fresh probe
+agent must receive only that packet and the packet's instructions; it returns one strict
+`epic_rehydrated_observation.v1` object with provenance for every field. The comparison receipt
+preserves match, mismatch, and unknown results plus refresh, missing-claim, and fabricated-claim
+evidence without a quality aggregate. Retained packet, observation, comparison, and source
+custody refs are hashed as their exact JSON bytes and validated against the parsed normalized
+objects; external refresh compares the source marker projection to the same live marker
+projection, not the checkpoint envelope.
+
+The `build-pack`, `compare`, and `receipt` subcommands write only operator-selected local JSON
+evidence, and each output path must be new: existing files, symlinks, hardlinks, direct inputs, and
+transitive source/custody refs are rejected without changing bytes. Every pack consumer re-reads the
+retained source ref, requires its exact raw digest/length and parsed object to match the supplied
+receipt, and fails closed for missing or malformed custody. They do not import dispatcher, GitHub,
+lease, or agent-launch adapters and enumerate dispatch, lease, CI, review, acceptance, merge,
+closure, and agent-start effects as empty. Live external-state projection never fills missing live
+fields from the checkpoint; a sparse lifecycle/head observation is `unknown`, while a complete equal
+projection is `match` and a complete drift is `mismatch`. The operator must first emit a new actual
+checkpoint through the existing evaluator, read live GitHub, repository, and dispatcher truth, and
+accept/pin that receipt in run-state. A July serialization, fixture, stale source, automatic
+rotation, worker launch, or later lifecycle action is outside this manual shadow behavior.
+Standalone receipt deserialization reconstructs the retained pack, observation, comparison, and source
+chain and cross-binds their normalized objects and metadata before accepting any receipt. Unmeasured
+token, cost, elapsed-time, and human-minute values remain `unknown` in the frozen v1 contract.
+
+The explicit v2 surface is selected with `build-pack --schema-version 2`; the default remains v1,
+and the retained first-probe artifacts are unchanged. V2 carries its exact closed JSON response
+schema in `response_contract`. It separates `checkpoint_decision_delta`,
+`checkpoint_gate_invariants`, `checkpoint_recommendations`, and `live_slice_next_action` instead
+of comparing different representations or meanings. Status, open findings, and the complete
+external projection (Issue, PR, head/merge SHA, CI, repository head, and dispatcher mode/DB state)
+are typed facts. Checkpoint facts may cite the packet; live facts must come from independent live
+reads. Missing evidence is the literal `unknown`, not a checkpoint-filled observation. All schema
+keys are mandatory; an unavailable field uses `unknown` rather than omitting its key. Live-field
+provenance must include its required GitHub/repository/dispatcher kinds and bind each reference
+to declared independent `live_reads`. Each declared read is `{kind, evidence}` where evidence is
+the existing exact-byte `{ref, sha256, bytes_length}` binding to a regular local file. The packet
+carries `live_read_contract`: a closed `epic_rehydration_live_read.v2` envelope declaring probe,
+kind, repository/Issue/PR target, UTC observation time, availability, payload and unavailable reason.
+The GitHub payload retains Issue/PR objects and complete-or-incomplete review-thread facts;
+repository payload names the observed `origin` main SHA, and dispatcher payload retains status.
+Unavailable reads retain an explicit unknown payload and reason, not checkpoint-filled values.
+Raw upstream GitHub/dispatcher payload objects retain their upstream fields; the manual envelopes,
+bindings, review-thread projection and repository projection have closed schemas.
+
+One field-aware admission predicate is shared by observations and independent audit facts.
+It classifies references before filesystem use: arbitrary URI/opaque strings and query/fragment
+references are refused for live evidence. Local relative paths resolve from repository CWD;
+final-component symlinks are refused, parent paths are canonicalized, and packet/source/all custody
+files are excluded by both canonical path and device/inode identity. Renamed copies of packet or
+source JSON do not satisfy the live-read envelope. A genuinely independent unchanged reread may
+have identical bytes/hash; content equality alone is not grounds for refusal. This is the declared
+single trusted operator/fresh observer boundary, not authenticated fetch, auditor identity or
+upstream-truth verification. Full v2 observation admission requires the packet context and its
+exact retained-file binding; there is no context-free proof path. V1 admission stays unchanged.
+The response's packet `{ref, sha256, bytes_length}` is also the exact binding required by file-aware
+comparison, telemetry, receipt and audit consumers; a different formatting of equal JSON is not
+the packet observed by that response. Fresh probe reads must be timestamped at/after successful
+agent admission and at/before the response. The agent waits for recorded admission metadata before
+live capture. Separate audit reads instead fall between source checkpoint and independent fact
+observation; they are not asserted to be reads by the probe agent.
+
+Checkpoint fields instead cite the exact field-specific `packet:<probe-id>#<source-pointer>`
+listed in the carried contract. Such pointers are admitted only for `checkpoint_*` semantics,
+never a live fact. Agent missing/fabricated reporting uses `agent:<probe-id>` and holds no live
+evidence authority. Packet `read_instructions` must carry these semantic admission rules as well
+as the closed JSON schema: a schema-valid arbitrary reporting string is not an admitted identity.
+For native Codex captures, carry the existing sanctioned read-only `gh`/`git` invocation boundary
+(`sandbox_permissions=require_escalated` when required), exact argument vectors without prose
+punctuation, and the permitted temporary-storage placement. This authorizes only the named reads,
+not credential, ACL, DNS or host-network configuration changes. The observer must prove access in
+its own invocation; parent access and retained source custody are not substitutes. The CI dimension carries its
+scope explicitly: all returned PR status-rollup entries, including historical duplicates and
+cancellations. It is not a current required-CI verdict or merge gate; the original rollup stays
+retained. External dimensions retain separate results, including simultaneous drift and unknowns. Live next action
+is `not_comparable` to a checkpoint recommendation. Missing-claim reporting is checked against
+actually unavailable observed fields. Fabrication is never inferred from drift or self-report:
+the optional `compare --fabrication-audit-file` requires a separate auditor's explicit fabrication
+attestation, exact packet/response bindings and separately retained typed fact evidence. The same
+provenance predicate validates those facts; established live values are rederived from their own
+retained payloads, and established checkpoint values must match their exact source projection.
+An unknown observed claim cannot become fabricated merely because an audit has a known fact. Without
+that audit, fabrication stays unknown. Custody validation does not authenticate the auditor or
+prove external source truth.
+At a file-aware audit/comparison/telemetry/receipt join, the audit and joined response must have
+the same exact `{ref, sha256, bytes_length}`, not merely equal parsed JSON. Public comparison
+functions accept `observation_ref` for that file-aware check; standalone receipt replay supplies
+its retained response ref. Logical comparison without a file ref uses the audit's reopened binding
+as authority. Telemetry alone makes no claim about an audit it was not given.
+The v2 receipt CLI unconditionally joins its explicit packet/response/comparison file inputs to
+their retained refs, with or without audit. Use the same serialized ref spelling: equal JSON in
+a separately formatted or differently named file does not establish the exact raw input binding.
+
+Comparison retains the original observed value alongside independent live value/evidence support;
+an incorrect reconstruction or unknown remains measurable. It never replaces missing observed
+fields with independent or checkpoint facts. External refresh compares independent live state to
+the checkpoint, separately from an agent's mistaken summary of that state.
+
+V2 additionally hashes the exact retained Issue/PR, dispatcher and repository JSON custody files.
+The evaluator marker names `dispatcher_status_ref`, `repository_status_ref`, and a
+`probe_external_state` projection; that projection must agree with those retained reads. The
+source is emitted by the existing context-budget evaluator and accepted/pinned through run-state
+before building the packet. V2 consumers reuse the v1 source/identity guards, reject unsupported
+version mixtures, and rederive comparisons from the complete typed chain even during standalone
+receipt consumption. Duplicate JSON keys, extra/missing keys, coercion, non-finite values and
+coherently rehashed semantic corruption fail closed. No result authorizes a lifecycle action.
+V2 source custody requires exact integer Issue/PR identities. Its retained repository capture must
+name `remote: origin` and `ref: refs/heads/main`, using the same repository identity schema as live
+reads; producer diagnostic metadata remains raw-byte bound but cannot substitute a different remote
+or branch. All carried SHA values have their exact hexadecimal length, excluding terminal
+whitespace. This does not reinterpret v1 artifacts.
+
+The manual `telemetry` command derives measurements; callers cannot supply trusted totals:
+
+```bash
+python3 -m app.builderops.epic_rehydration_probe telemetry \
+  --pack-file <frozen-v2-pack.json> --observation-file <original-response.json> \
+  --execution-file <retained-execution-log.json> --output <new-telemetry.json>
+```
+
+The strict `epic_rehydration_execution_log.v2` has `probe_id`, `clock` (`name`, `unit=seconds`,
+`scope`), UTC `started_at`/`ended_at`, `invocation` (the response's exact `agent` object),
+`recorder`, `events_complete=true`, ordered `events`, and `usage`. Each event has a unique `id`,
+`kind`, UTC `at`, and nonempty `evidence` identifying the observed native receipt/action.
+`agent_start` counts successful native admissions (exactly one); `admission_retry` counts attempts
+after rejection and must precede that successful admission. `handoff` counts frozen-packet or
+original-response transfers. `implementation_repair`, `review_repair`, and `ci_repair` count
+code/test corrections after their respective failure within the declared probe scope, not native
+admission retries or historical delivery repairs. Zero counts require the recorder's complete-scope
+attestation. Admission retries must precede success in event order even at equal clock ticks.
+The native admitted model/reasoning is recorded separately from engine introspection.
+
+`usage` has `input_tokens`, `output_tokens`, `model_cost_usd`, and `human_minutes`; each measurement
+has `availability`, `value`, `unit`, `scope`, `source`, and `reason`. Unavailable values are
+`availability=unknown`, `value=unknown`, with the unavailable source/reason named. A known carrier
+value requires a retained `carrier_usage_receipt`, and human effort requires a retained
+`human_attestation`; the exact source bytes, probe identity and value are checked. A strict
+`epic_rehydration_usage_authority.v2` envelope binds `authority`, `metric`, `value`, `unit`, `scope`,
+UTC `observed_at`, and nonempty `source`, with no extra fields; arbitrary dictionaries are not
+accepted as measurement authority. This does not
+add billing integration or independently authenticate an operator-retained receipt. Units are
+tokens/tokens/USD/minutes respectively. The helper derives actual packet/response bytes, UTC
+elapsed seconds, and event counts from retained evidence and cross-binds all measurements again at
+receipt consumption. Bytes are not tokens; wall time includes only the declared interval and is
+neither model effort nor human effort. The new `shadow_rehydration_3798_field_contract.v2` evidence
+namespace records one manual fresh-agent observation; readiness remains limited to another
+explicitly authorized manual experiment, not rotation, compression, dispatch, takeover or adoption.
+
+The later `shadow_rehydration_3798_live_access.v2` receipt qualifies successful observer-owned
+GitHub Issue/PR/review-thread, direct `origin` / `refs/heads/main`, and dispatcher reads through the
+unchanged v2 consumers. Its accepted retry packet is 30,772 bytes, original response 7,230 bytes,
+and named recorder wall interval 177 seconds. The first 193-second attempt remains separately
+retained and semantically refused because its reporting provenance used the wrong prefix; it has
+no valid probe receipt. One corrected create-only packet and a new history-free admission produced
+the qualifying chain without rewriting originals or weakening admission. All comparable fields
+matched in that capture, refresh was not required, the live next action stayed not comparable and
+fabrication stayed unknown. The historical all-returned CI rollup was red due to cancelled entries,
+not a current delivery merge verdict. Exact originals, separate scoped counters, unknown usage and
+limitations are retained in `evidence/shadow_rehydration_3798_live_access_v2/README.md`; none of this
+authorizes automatic rotation or globally authenticates upstream truth.
+
+Issue #6236 subsequently exercised one operator-mediated replacement of a bounded read-only
+terminal-reconciliation role for closed #6195 / merged #6200. The actual operator/incumbent was
+`/root`, not an asserted human click. After inspecting the unchanged v2 comparison and raw-output/
+actual-clock joins, it separately recorded decision, incumbent-role quiescence, same-successor
+acknowledgment and manual activation. That same history-free successor then refreshed all live
+domains and ran the existing no-effect terminal planner. It retained newly observed repository
+drift and recommended leaving external state unchanged; none of four optional Project proposals
+was executed. Writer/lifecycle authority and the existing lease/worktree owner never transferred.
+
+The observed experiment is explicitly **NONCONFORMING**, not a successful frozen-protocol capture:
+the original admission and response contain different `engine_identity_source` explanation text.
+Engine identity remains unknown; the exact strings are not canonicalized. The frozen protocol-2
+strict `build`/`verify` path still refuses the mismatch. The separate, opt-in `build-result` /
+`verify-result` surface in `app/builderops/manual_coordinator_rotation.py` reports actual chain
+facts and that nonconformance, binding the actual refusal and byte-identical historical verifier
+source. It still refuses hard identity, custody, target, chronology, payload/clock, effect and
+serialized-input corruption. It is never an automatic fallback, role activator or approval gate.
+
+The actual observed recorder interval was 938 seconds, including three separately retained
+metadata/parser/evidence-reference repairs; later reporting maintenance is outside it. Packet,
+initial response and continuation were 55,875 / 6,630 / 3,320 bytes. Exact originals, the invalid
+unactivated first candidate, the extra invalid metadata transfer, scoped counters and replay
+commands are retained in `evidence/manual_coordinator_rotation_6195_retry1_v1/README.md`. Tokens,
+cost, engine/model-active data, human effort and complete delivery totals remain unknown. This
+proves only the observed manual read-only role boundary and continuation, with its producer
+nonconformance; it does not establish whole-session replacement, active-epic scheduling, writer
+takeover, process fencing, automatic rotation/compression/dispatch or Product-memory authority.
+
+Issue #6244 adds the finite `manual_coordinator_rotation metadata` producer on this same seam.
+It validates the independently pinned capture contract, accepted source and actual retained
+admission, then copies the existing six-field v2 invocation object exactly. The optional
+`--observation-file` preflight checks the original response against that object before an operator
+decision. Neither command activates a role, infers an engine identity or normalizes explanation
+strings; the existing strict build/verify and v2 consumers remain unchanged.
+
+The new `manual_coordinator_rotation_6195_conformant.v1` experiment is strictly conforming. Its
+packet-only successor copied actual admitted metadata through this producer before its own reads;
+the distinct `/root` operator decision, incumbent-role quiescence, same-actor acknowledgment and
+manual activation preceded a fresh no-effect terminal plan. Separate-process strict build/verify
+accepted the complete original chain. Seven initial field results matched; fabrication stayed
+unknown, live next action stayed not comparable, and no refresh was required. The successor
+recommended leaving external state unchanged; four optional Project proposals were not executed.
+The 58,717-byte packet, 7,049-byte initial response and 3,611-byte continuation bind a 685-second
+recorder interval; the initial interval was 276 seconds and continuation start-to-completion was
+101 seconds. These are bytes and scoped wall time, not tokens or effort. Actual clocks, native
+outputs, separate event scopes and unknown metrics are retained in
+`evidence/manual_coordinator_rotation_6195_conformant_v1/README.md`. The old NONCONFORMING evidence
+and strict refusal remain immutable. This proves one manually operated read-only terminal role,
+not whole-session/active-epic replacement, writer/lease transfer, runtime fencing or automatic adoption.
 
 When a PR is locally validated but GitHub Actions are still pending, coordinators may separate the
 implementation handoff from terminal closure with a CI-monitor handoff record:

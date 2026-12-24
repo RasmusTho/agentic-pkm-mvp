@@ -5,8 +5,12 @@ Owner: Runtime / architecture SoT
 Temporal class: operational
 Review cadence: event-driven
 Source of truth: mixed
-Last reviewed: 2026-07-08
-Last verified against: docs/STATUS.md, docs/ROADMAP.md, docs/OPERATIONS.md, docs/HUMAN-FLOWS.md, docs/CONTEXTUAL_RELEVANCE_ENGINE/README.md, docs/CONCEPTS/MOMENT_ARTIFACT_CONTRACT.md, docs/CONCEPTS/RELEVANCE_EVALUATOR_CONTRACT.md, docs/CONCEPTS/REACHOUT_AND_SCARCITY_GATE_CONTRACT.md, docs/plans/CONTEXTUAL_RELEVANCE_ENGINE.md, app/relevance/evaluator.py, app/relevance/materialization.py, app/relevance/now_surface.py, companion-ui/companion-app/companion_ui/workspace/now_surface.py, tests/relevance/test_vault_native_moments.py, merged PRs #1948/#1977/#2092/#2097/#2098/#2133, docker-compose.yaml, docs/architecture/system-context-overlay.md, docs/deployment/DEPLOYMENT_AND_ENVIRONMENTS.md, and PR #3200 merge b3726a7e on 2026-07-08. This review stamp does not cover later doc changes unless those changes are named by their own review/verification evidence.
+Last reviewed: 2026-10-10 (receipt-source read projection statement only; the Model Access row retains its 2026-10-08 review, the Chat / Deep Agents canvas-classifier entry its 2026-10-05 review, and other sections their prior section-specific verification)
+Last verified against: docs/STATUS.md, docs/ROADMAP.md, docs/OPERATIONS.md, docs/HUMAN-FLOWS.md, docs/CONTEXTUAL_RELEVANCE_ENGINE/README.md, docs/CONCEPTS/MOMENT_ARTIFACT_CONTRACT.md, docs/CONCEPTS/RELEVANCE_EVALUATOR_CONTRACT.md, docs/CONCEPTS/REACHOUT_AND_SCARCITY_GATE_CONTRACT.md, docs/plans/CONTEXTUAL_RELEVANCE_ENGINE.md, app/relevance/evaluator.py, app/relevance/materialization.py, app/relevance/now_surface.py, companion-ui/companion-app/companion_ui/workspace/now_surface.py, tests/relevance/test_vault_native_moments.py, merged PRs #1948/#1977/#2092/#2097/#2098/#2133, docker-compose.yaml, docs/architecture/system-context-overlay.md, docs/deployment/DEPLOYMENT_AND_ENVIRONMENTS.md, docs/deployment/profiles/TARS_PROXMOX.md, docs/ENVIRONMENTS.md, docs/RELEASE_CHANNELS/README.md, config/platform/product_tars_channel_topology.v1.schema.json, app/ops/product_tars_channel_topology.py, and Issue #5237 repository reconciliation on 2026-08-31. The Model Access current-state entry was additionally checked against ADR-0066, docs/LLM_ROUTING.md, Issues #5619 and #5688, PR #5638, app/model_access/router.py, app/model_access/codex_remote_transport.py, app/model_access/executor_network_policy.py, llm_contract, and focused Model Access tests on 2026-09-27; this is repository evidence only, with no host activation. This review stamp does not cover later doc changes unless those changes are named by their own review/verification evidence. The canvas-classifier entry was additionally checked against Issue #5767, `app/components/llm/intent_classifier.py`, `app/api/routes/canvas.py`, `docs/LLM_ROUTING.md` and `tests/components/llm/test_intent_classifier_typesafe.py` on 2026-10-05; fake-provider repository evidence only, with actual Product development acceptance and runtime activation unverified.
+
+Last verified against (Product model portal repository integration): Issue #5820, synchronized candidate `5db5b10653f1969739ff2f9d2b2d5dc71692853b`, `docs/LLM_ROUTING.md`, `app/components/llm/fabric.py`, `app/model_access/codex_remote_transport.py`, `app/index/embedding_identity.py`, and the focused Product routing/indexing suite (214 passed, 2 PostgreSQL-dependent skipped), Ruff, `mypy app` (1,050 source files), settings validation, and relevant architecture tests on 2026-10-08. This is repository-only evidence; no live Mac host route, provider call, satellite profile, or release-channel activation is verified.
+
+Last verified against (receipt-source read projections): Issue #5940, `app/receipts/outbox_sources.py`, `app/services/outbox.py`, `app/receipts/artifact_receipts.py`, `app/receipts/promotion_receipts.py`, `app/agent_memory/recall_retrieval.py`, and the receipt/Browser/recall/shared-consumer suite (369 passed), including the 352,539-row fake-DB and large real-JSONL production callsite fixture, on 2026-10-10. Repository evidence only; live PostgreSQL/resource behavior and OOM attribution remain unverified here.
 
 # Architecture — SoT v5.5 Reality-MVP baseline (v5.6 delivered, v6.0 seams shipped)
 
@@ -18,9 +22,9 @@ Forward-looking plan lives in `docs/ROADMAP.md`. Historical snapshots are no lon
 
 ## Target-State Architecture Reference
 
-`docs/ARCHITECTURE.md` owns current runtime architecture and current-vs-planned status. The target System Breakdown Structure is owned by `docs/SYSTEM_BREAKDOWN_STRUCTURE.md`; its operationalization is owned by `docs/architecture/SBS_OPERATIONALIZATION_PLAN.md`.
+`docs/ARCHITECTURE.md` owns current runtime architecture and current-vs-planned status. Target decomposition is owned by `docs/SYSTEM_BREAKDOWN_STRUCTURE.md`; its operationalization by `docs/architecture/SBS_OPERATIONALIZATION_PLAN.md`; the structural system-of-systems view by `docs/MODULAR_ARCHITECTURE.md`; and the semantic map by `docs/SEMANTIC_SYSTEM_ARCHITECTURE.md`. `docs/architecture/system-context-overlay.md` supplies the context vocabulary, while `docs/plans/V60_ARCHITECTURE_TARGET.md` is historical/plan context rather than current-runtime authority.
 
-Current architecture and target architecture may intentionally differ during transition. Major changes should classify SBS impact, update the relevant target contract/register when needed, and avoid claiming target-state boundaries as shipped behavior unless `docs/STATUS.md` and runtime evidence support the claim.
+Current and target architecture may intentionally differ during transition. Do not read a target boundary as shipped unless `docs/STATUS.md` and runtime evidence support it.
 
 This architecture focuses on the runtime and data model for the Mimer module (the Obsidian vault + ingestion/indexing/agents) within the broader Yggdrasil system.
 
@@ -69,6 +73,11 @@ Related documents and authority boundaries:
   review routing, and security invariants. Use it with `docs/SECURITY_TRUST_BOUNDARIES.md`,
   `docs/SECURITY_DATA_FLOWS.md`, and `docs/security/API_SECURITY_MATRIX.md` before changing
   exposure, auth, write authority, provider/tool execution, or boundary-crossing data flows.
+- `docs/HEIMDAL/EXTERNAL_SYSTEMS_CONTROL_PLANE.md` owns the target-state operational relationship
+  with external helper systems: Heimdal owns their ecosystem catalog, channels, credential
+  references, constituent-neutral transport, and lifecycle; Mimer-facing webhook/API/MCP adapters
+  remain Integration Fabric-owned. Builder Vault is the intended post-enactment human-readable
+  operational record once an authority-capable owner-approved surface is accepted.
 - `docs/ENVIRONMENTS.md` defines the active `dev` / `test` / `prod` environment model, including environment invariants, allowed variance, persistence/runtime separation, and production safety expectations.
 - `docs/ONTOLOGY_RUNTIME_BRIDGE.md` is the cross-layer reading guide connecting human functions, semantic classes, persistence surfaces, and runtime contracts. It does not replace the owning SoT docs, but it should be used when architecture wording risks collapsing those layers.
 - `docs/CONCEPTS/COGNITIVE_ONTOLOGY.md` defines the broader human-first second-brain ontology. This document uses narrower runtime and storage language where needed and should not be read as the full domain ontology.
@@ -115,8 +124,10 @@ In the current v5.5 baseline, the implemented center of gravity is still the Mim
 
 This subsection is **non-SBS-owned**: it is a current-reality infrastructure classification, not a
 boundary allocation, and it does not create a new allocation table. The Compose rows describe the
-local fallback; the live product runtime is the Linux/Tailscale host split recorded in
-`docs/ENVIRONMENTS.md`. It applies the four-class
+local fallback; `docs/ENVIRONMENTS.md` retains the application placement contract.
+[The infrastructure status view](https://github.com/RasmusTho/yggdrasil-infra/blob/main/CURRENT_STATUS.md)
+owns dated physical host and service observations. This table is not an inventory of all Mac or
+Linux guest services. It applies the four-class
 lifecycle-role rule from `docs/architecture/system-context-overlay.md` (SBI-1) — SoI component /
 COTS system element (deployed configuration) / enabling system / external system — to every
 `docker-compose.yaml` service and every host process listed in
@@ -130,7 +141,7 @@ ports, gateways) — this table references, and does not duplicate, either.
 | `app/`, `mimer_runtime/`, contracts/schemas, companion-note surface | in-repo runtime code | SoI component |
 | `db` (Postgres/pgvector, `docker-compose.yaml:2-14`) | compose service | COTS system element |
 | `ollama` (`docker-compose.yaml:16-31`) | local fallback compose service | COTS system element |
-| Dedicated Ollama host reached from the Linux runtime | Tailscale-reachable remote provider | External system |
+| Externally hosted Ollama provider, when selected | Environment contract owns endpoint and reachability; this row does not describe the whole model host | External system |
 | `api` (`docker-compose.yaml:37-99`) | compose service (SoI component runtime, containerized) | SoI component |
 | `worker` (`docker-compose.yaml:101-142`) | compose service (SoI component runtime, containerized) | SoI component |
 | `watcher` (`docker-compose.yaml:144-188`) | compose service (SoI component runtime, containerized) | SoI component |
@@ -150,8 +161,10 @@ above because they are two distinct bindings, never both at once for a given dep
 This table classifies lifecycle role only; it does not resolve the dual-role hazard (infrastructure
 as both enabling system and a domain of interest the SoI observes/actuates), which is deferred to
 the companion thread named in `docs/architecture/system-context-overlay.md`. The Compose entries are
-the local fallback classification; live new-host deployment remains unqualified until the authoritative
-deployment handoff, immutable artifact identity, and host isolation proofs exist.
+the local fallback classification. Candidate-specific native deployment receipts and remaining
+qualification gates belong to [the deployment owner](deployment/DEPLOYMENT_AND_ENVIRONMENTS.md).
+Infrastructure observations alone do not establish immutable artifact identity, host isolation,
+or cutover acceptance.
 
 The host-global ownership ledger is an additional deployment-boundary guard:
 ledger schema v2 stores the selected vault's primary filesystem identity and
@@ -184,6 +197,19 @@ Recovery posture:
 - vault note + companion note are the portable file-based continuity set
 - runtime DB/index state is rebuildable from that set
 - runtime state may help recover a missing companion note, but it is not semantically primary
+
+Same-vault move/rename source support is owned by the dormant HKA placement port. It preserves the
+artifact bytes and identity through durable reservation, verified no-clobber activation and explicit
+recovery under the full selected MVR/GOV context; locator/Store/index/link repair remains derived.
+The [AUTOOPS-05 owner document](YGGDRASIL_AUTONOMOUS_OPERATIONS/DELIVER_IDENTITY_PRESERVING_MOVE_AND_RENAME.md)
+owns the supported-filesystem and transition matrix. Authenticated operations installation remains
+with #5352.
+
+Dormant classification, human tag edits, and authored collection-order permutations use the HKA
+semantic owner with explicit semantic approval, the full selected GOV context, and expected-version
+source writes. The [ArtifactContract](contracts/ARTIFACT_CONTRACT.md#dormant-semantic-commands-autoops-06)
+owns the exact admitted fields, `member_order` source representation, refusal and receipt/recovery
+boundary. Store/index/link projections remain derived; authenticated installation remains #5352.
 
 ## Fitness Functions
 
@@ -237,6 +263,7 @@ Connector/Watcher/Inbox decisions (architecture alternatives, watcher matrix, in
   `timestamp`, `payload`, `meta`, and version metadata for new/changed families) defined in
   `app/events/schema.py` and enforced by architecture tests; emitters should write via outbox
   helpers to preserve the contract.
+- Read-only Browser, promotion-receipt queries and materialized-memory recall traverse complete DB-before-JSONL receipt history incrementally with a read-only server cursor, bounded batches and LF-only JSONL records; consumer predicates precede retention while matching history, duplicate/order and source-failure semantics remain intact. This projection writes no receipt or source and adds no history tail or byte cap; its contract is owned by `docs/VAULT_BROWSER_CAPABILITY_CONTRACT.md` and `docs/CONCEPTS/RECEIPT_TRACE_ACCOUNTABILITY_CONTRACT.md`.
 
 ## System-of-systems view
 
@@ -348,14 +375,16 @@ See also:
 ## SoT lines
 - **SoT v5.5 Reality-MVP baseline (locked)** — watcher auto-run gate + panel action provenance + concurrency/idempotency guardrails on top of the stable vault ingest, hybrid retrieval/ASK, observability/status surfaces, and orchestrator runtime V1.
 - **Reality-MVP foundation snapshot** — single-user PKM with stable vault ingest, minimal external ingest, hybrid retrieval + ASK with sources/latency, observability/status surfaces (CLI/API/GUI), and orchestrator runtime V1. Retained as foundation history; superseded by the v5.5 baseline.
-- **SoT v5.x Agentic PKM (v5.6 delivered, post-v5.6 follow-up mode)** — Agentic flows extend the v5.5 baseline through PanelAgent, guarded watcher automation, shared reasoning seams, A2A/MCP contract hardening, and a flagged Orchestrator V2 pilot. Satellite Sync (`docs/plans/PROTOCOL_SATELLITE_SYNC.md`) and broader Yggdrasil module expansion remain planned/conceptual, not baseline runtime. Shipped v5.6 pieces include targeted ingest via `ingest-vault-paths`, multi-note panel CLI, registry watcher defaulting, watcher safety gates, planner pipeline + CLI-first orchestration, `ReasoningFacade`, descriptor-based MCP/tool execution, a registry-backed MCP ToolProvider boundary, a flagged remote MCP multiplex seam with deterministic local fallback, bounded A2A in-process routing, sync-latency validation, deterministic runtime health checks, V2 checkpoint/resume hardening, V2 retry/backoff observability, and the V2 timeout discriminator fix. Broad A2A delivery semantics, plan-level orchestration timeout budgets, and statistical/infra sync hardening remain post-v5.6 follow-ups.
+- **SoT v5.x Agentic PKM (v5.6 delivered, post-v5.6 follow-up mode)** — Agentic flows extend the v5.5 baseline through PanelAgent, guarded watcher automation, shared reasoning seams, A2A/MCP contract hardening, and a flagged Orchestrator V2 pilot. Satellite Sync (`docs/plans/PROTOCOL_SATELLITE_SYNC.md`) and broader Yggdrasil module expansion remain planned/conceptual, not baseline runtime. Shipped v5.6 pieces include targeted ingest via `ingest-vault-paths`, multi-note panel CLI, registry watcher defaulting, watcher safety gates, planner pipeline + CLI-first orchestration, `ReasoningFacade`, descriptor-based MCP/tool execution, a registry-backed MCP ToolProvider boundary with optional remote descriptor discovery, bounded A2A in-process routing, sync-latency validation, deterministic runtime health checks, V2 checkpoint/resume hardening, V2 retry/backoff observability, and the V2 timeout discriminator fix. Broad A2A delivery semantics, plan-level orchestration timeout budgets, and statistical/infra sync hardening remain post-v5.6 follow-ups.
 
 ### Runtime watcher choice
 - Registry watcher is the runtime default; start-system flows and Docker compose use `python -m app.cli watcher run` with `configs/watchers.yaml`.
+- The registry watcher retains debounce- and rate-deferred changes for ordinary retry under current
+  policy; the cursor and recovery boundaries are specified in [Watcher required-delivery cursor semantics](DB_SCHEMA.md#watcher-required-delivery-cursor-semantics).
 - Settings tiering enforcement: watcher dev/lab tuning env vars are ignored in normal runtime (`PKM_SETTINGS_PROFILE=operator`) and require explicit `PKM_SETTINGS_PROFILE=lab`. See `docs/ENVIRONMENTS.md`; this current settings-profile split is a partial control mechanism, not the full environment contract.
 - Legacy snapshot watchers (`vault-watcher-run`, `vault-watcher-daemon`, runtime-loop) are dev-only, require `PKM_SETTINGS_PROFILE=lab`, and are not used in runtime start-system flows or as production surfaces.
 - Store object table is canonicalized to `store_objects`; legacy `objects` rows are best-effort backfilled when `store_objects` is empty so runtime reads/writes stay on one table.
-- Legacy `scripts/fs_watcher.py` note lifecycle operations route through `VaultPort` (`FilesystemVaultAdapter`) rather than direct sink/pass-through writes.
+- Legacy `scripts/fs_watcher.py` note lifecycle operations route through `VaultPort` (`FilesystemVaultAdapter`) rather than direct sink/pass-through writes. Its optional activation and inventory share the strict producer-policy reader used by guarded legacy recovery; a default vault path is not producer applicability. The configuration, canonical reprojection and refusal contract is owned by [Embedding operational guardrails](EMBEDDINGS.md#operational-guardrails).
 - DB outbox is canonical in runtime; JSONL outbox is audit/diagnostic only.
 
 ### Environment contract (current architecture reading)
@@ -363,6 +392,27 @@ See also:
 - Environment changes may affect runtime topology, provider choice, diagnostics, fixture data, and tuning, but they MUST NOT change artifact semantics, event contracts, provenance rules, or write-safety boundaries.
 - Vault surface, companion/system surface, runtime stores, and operational artifacts must remain separable by environment even when the underlying architecture is otherwise shared.
 - Production runtime must prefer conservative behavior, explicit gating, and recoverable failure over convenience.
+
+### Active context and vault bindings
+
+Production request ingress resolves one immutable `ActiveContextSet` before any vault-bound read or
+effect. The authenticated request/session carrier outranks the instance default; invalid, stale, or
+ambiguous selection fails closed and never falls back to `VAULT_ROOT`, compiled settings, or the
+compatibility watcher. The resolved binding IDs, registry generation, and authority snapshot travel
+through API, agent, MCP, CLI, retrieval, cache, and projection seams as request provenance.
+
+Nested and provisional bindings, channel-lease transfer, and authority changes are enforced at the
+effect boundary as well as at initial resolution. A request cannot cross-read a registered child,
+continue from a retired source binding, or widen its binding set after resolution. Retrieval cache
+identity includes binding provenance, and request-wide settings must agree across every selected
+binding before an effect begins.
+
+The existing picker remains a compatibility bridge: it creates or reuses a scoped selection while
+coordinating the single watcher/default rebind transaction. That bridge does not make process-global
+state authoritative for a scoped request. Scoped capture now requires an explicit selected target
+and exact-context GOV token under the shared binding effect lease. Other vault-bound mutations
+presented through a scoped carrier remain sealed with `capability_not_ready`; MVR-06 owns retirement
+of the remaining single-watcher and global-resolution adapters.
 
 ### Architecture Statement: Bounded Agents on Shared Foundations
 - The architecture is expected to include multiple bounded agents with narrow responsibilities rather than one central general agent.
@@ -433,7 +483,74 @@ Tests: `tests/architecture/test_architecture_tests_validation.py::test_import_bo
 - Optimistic write guard and `DEFAULT_WRITE_GUARD` combined with the per-note opt-out (`ai_panel_auto_run: never` / `ai_panel.auto_run: never`) keep note updates deterministic and fail safe on version mismatches.
 - See `docs/CONCURRENCY.md`, `docs/EVENTS.md`, and `app/promotion/consumer.py` for the enacted guardrails and testing strategy.
 
+## Autonomous operation HTTP composition
+
+`app.api.operation_runtime.build_production_operation_runtime` is the named production composition
+for the operation kernel. `POST /api/operations` carries bounded intent, stable target identity,
+expected version, and explicit selection preconditions. Existing loopback/proxy/API-key admission
+and the provisioned principal precede instance reads. WSP resolves every effect with its own GOV
+action/write class and write permission; an MVR-05B read carrier supplies no effect decision.
+Selection, principal, ownership and binding fences plus GOV token/context validation remain held
+through native source and receipt publication. The factory captures the immutable selection record
+before context resolution; an effect fences that exact record, refusing any replacement during
+composition or before invocation even when the replacement selects the same binding. Native CAS
+and namespace reservations remain the last version fences. The host's `operation-receipts.json` reuses `JsonReceiptStore` beside the
+instance registry; clients cannot choose its path, token, policy, service reader or receipt.
+
+`artifact.read` returns the HKA byte version accepted by body-edit CAS, from the same native read
+as its body. `POST /api/operations/preconditions` observes existing owner versions for a bounded
+intent: HKA body version, placement source/destination generations, or raw archive/restore
+generation. Capture append has no version requirement. Placement clients provide only a relative
+destination intent or filename; the selected native owner resolves and validates it. Observations
+hold the original selection and scoped read window, return no token, policy or receipt authority,
+and create no kernel reservation or source effect. Execution separately reauthenticates and uses
+the supplied frozen versions; a changed source or occupied destination conflicts without silently
+refreshing them. An observation is not policy approval or a guarantee that later execution succeeds.
+
+| Family | Production disposition | Canonical owner / remaining prerequisite |
+| --- | --- | --- |
+| List/read/search/related/discovery | Installed | `read_operation_owners` and the delivered read adapter; degraded reads retain typed owner outcomes. |
+| Capture/body edit | Installed for initialized selected bindings | `write_operations` over scoped capture and native HKA CAS; body-edit AuthorityReceipts carry the full selected context. |
+| Move/rename | Installed on Linux/macOS | `placement_operations` and `KnowledgePlacementOwner`; the owner qualifies the actual local POSIX filesystem and refuses unsupported namespace semantics before source effects. |
+| Archive/restore | Installed only with qualified host dependencies | `archival_operations`; existing channel archive metadata, verified volume, fixed reader allowlist, key and the explicit selected member's retention must resolve. Human-knowledge archival remains refused by the owner. |
+| Create/proposal apply | Typed unavailable | The delivered EXE creation and Panel producers lack a context-bound scoped production input; their scalar compatibility path cannot borrow the operation token. |
+| Classification/tags/order | Typed unavailable | `KnowledgeSemanticOwner` requires an exact human approval owner and its held `semantic_authority_window`; no production approval producer is installed. HTTP intent cannot manufacture it. |
+| Finite batch lifecycle | Installed for qualified body edit and local POSIX move/rename | #6456 composes the delivered `BatchOperationCoordinator` through the shared production runtime and existing journal; unavailable semantic/lifecycle families remain excluded. No supervisor is installed. |
+
+Capability discovery uses the same finite installed maps and reports unmet dependencies explicitly.
+Kernel uncertainty never clears a reservation or invokes the original effect again. Body edits
+may add read-only native receipt evidence while retaining `recovery_required`. After a process
+restart the old selection is refused; a newly authenticated selection of the same bindings can
+read the historical durable outcome through `GET /api/operations/receipts/{request_id}`.
+The chosen target binding is part of host-owned intent before hashing. Native capture retains the
+current-selection guard inside its own window and preserves a committed main receipt if a secondary
+effect is refused. Native archive publication/raw-generation authority and restore's gated
+plaintext/receipt producers carry the same optional final authority callback through their own
+waits. Existing independent native producers retain their authority paths and optional-null callback.
+
+`app.api.batch_operation_runtime.build_production_batch_runtime` composes finite authenticated
+HTTP preview, inspection, execution/recovery and cancellation over those same canonical owners and
+journal. It freezes 1..100 original versioned targets of one qualified kind/context/vault, original
+host selection/token bindings, policy ceiling and unchanged deadline in the coordinator's existing
+snapshot. Per-item native windows recheck current GOV/selection after waits; the existing run,
+snapshot and original-request fences preserve cancellation and concurrent-consumer truth.
+A rebuilt runtime can reconcile original native evidence while the original selection is current.
+After full WSP reset, properly scoped new read admission can inspect/cancel retained work and read
+body receipts, but cannot refresh authority or restart old effects. The exact endpoint contract is
+in the [batch owner specification](YGGDRASIL_AUTONOMOUS_OPERATIONS/DELIVER_SAFE_BATCH_EXECUTION_AND_RECOVERY.md#dormant-implementation-and-supported-boundary).
+
+The Companion workspace and broader external MCP v2 consumer are subsequent slices. They must
+consume this shared boundary. No MCP v2 tool is installed here; its accepted-ADR/owner-contract
+gate remains binding. The five ADR-0061 MCP v1 operations remain unchanged. This source wiring
+does not establish deployment, live acceptance, or full cross-surface parity.
+
 ## Boundary Enforcement
+- Explicit DEV/TEST `text-capture` activation binds the native request to a finite
+  API method/path perimeter before route dependencies and handlers. It retains
+  foundational identity/write/migration admission while leaving semantic serving
+  and producers unavailable; default/full activation retains its existing gates.
+  This source support is not full-channel or live acceptance. The deployment
+  contract is owned by [Native source preflight and recovery](deployment/DEPLOYMENT_AND_ENVIRONMENTS.md#native-source-preflight-and-recovery).
 - Current runtime retrieval uses `ASK_DOMAIN_SCOPE` and `bridge_domains` as compatibility labels
   for a narrower operational-scope filter and explicit inclusion mechanism.
 - The active scope is bound PER REQUEST (#2921): the ASK request carries it down to the retrieval
@@ -582,8 +699,21 @@ Tests: `tests/architecture/test_architecture_tests_validation.py::test_import_bo
 6) **Interim GUI** — simple FastAPI-served page (root `/`) that shows status (object counts, last ingest, ASK stats) and an ASK input with answers + visible sources; explicitly a temporary observability/interaction surface.
 7) **Panel action catalog & watcher settings** — the canonical action catalog (`docs/settings/panel-actions.md`) + `vault/@Settings/watchers.md` describe allowed `watcher_allowed` actions, auto-run env (`WATCHER_AUTO_EXEC`), and outbox paths; `python -m app.cli settings-explain` and `python -m app.cli settings-validate` emit provenance + validation output for reviews.
 - Runtime-gating settings deltas from `settings/local.md` now route through the same governed seam and emit `SettingsWriteReceipt`s for watcher-detected file edits to `enableVaultWatcher` / `enableAutoIndexing` (#2512).
-8) **Active-context selection (WSP seam, MVR-03 #3857)** — `POST/PUT/GET/DELETE /api/companion/active-context/selection` drive a TTL-bound, process-local `ContextSelectionStore` keyed by an expiring server-minted bearer used *in addition to* the #2223 gate. Each resolution yields one immutable, generation-stamped `ActiveContextSetV1` (`app/vault/active_context_v1.py`) with server-derived workspace/scope/sphere/situated-identity, a principal resolved from the private delegated operator-role record (`app/instance/local_operator_principal.py`), and a per-binding GOV verdict (`app/governance/binding_authority.py`). Selection carries no authority: action, write class, and permission stay separate GOV inputs per call. **Not yet wired into the request hot path** — production carrier propagation (`X-Active-Context-Session` / `X-Active-Context-Override`) and binding-keyed retrieval/persistence are MVR-05A/05B. The `minimum_runtime_principal` floor and its auth-producer fence are implemented and fail-closed, but their deployment-wrapper activation is not yet automated; an operator runs the cutover commands explicitly inside the MVR-01B stopped window. The v0 `ActiveContextResolver` remains the transitional projection for scalar-`VaultContext` callers, and `/api/companion/vault/select` remains the named legacy-global adapter.
+- The first-vault authenticated bootstrap/initialize prerequisite (#5366) is delivered as an additive backend seam: it creates the first registry/default binding and returns a server-owned scoped selection, but does not activate the shipped client or claim full request-hot-path delivery; #3860 retains that integration authority.
+8) **Active-context selection and scoped reads (WSP seam, MVR-03/05B #3857/#3860)** — `POST/PUT/GET/DELETE /api/companion/active-context/selection` drive a TTL-bound, process-local `ContextSelectionStore` keyed by an expiring server-minted bearer used *in addition to* the #2223 gate. Scoped search, ASK, and vault-note routes resolve exactly one immutable, generation-stamped `ActiveContextSetV1` from `X-Active-Context-Session` or the higher-precedence `X-Active-Context-Override`; an explicit missing or stale carrier fails closed and cannot downgrade to a legacy read. Each scoped filesystem read revalidates registry binding revision/root and holds the existing shared binding-effect lease through I/O. Retrieval/cache provenance carries context generation and the non-reversible selection digest. Selection carries no operation authority: action, write class, and permission stay separate GOV inputs per call. Legacy scalar routes and the v0 `ActiveContextResolver` remain named compatibility adapters; scoped capture uses the context-bound governed-write protocol described below.
 9) **Governed capture and live-meeting client seam (CDLM)** — the Hub admits audio/image/video/document originals only on durable raw-write + event-commit receipts; persists meeting session/segment gaps; exposes revisable transcript/default-analysis projections; guards editor-owned `user_note` bytes from every derived writer; and finalizes transcript, analysis, and verbatim notes as three separate create-once artifacts. Bifrost retains originals and unacknowledged notes locally, renders the five durable transfer states, and keeps “your notes” separate from “AI keeps updating.” Hub remains the only entity-merge executor/journal authority. The shipped `main` capability is test-channel-proven by run `cdlm10-868e042e59`; this architecture claim does not imply prod activation or physical-device HCAP-09 acceptance.
+10) **Eval failure capture and draft review** — schema-violation dead letters and `UNKNOWN` classifications create companion-note-class drafts under the layout-aware vault system folder. A human promote/reject decision persists provenance through the guarded, observed-version write path; promotion changes the draft's review status only. The read-only reconciliation report resolves exact, kind-matched references to existing golden cases or schema-test fixtures. Golden-set or fixture integration remains a separate reviewed code change; the report and decision path do not write those targets. See `docs/eval.md :: Eval stack overview` and `docs/RUNTIME_CORRECTNESS_KERNEL/FAILURE_TO_EVAL_CAPTURE_LOOP.md :: Reviewer surfacing`.
+The MVR-05B compatibility mutation bridge is separately identified: legacy vault mutations carrying either scoped bearer fail `capability_not_ready`, while callable `/capture/compatibility` and `/note/save/compatibility` routes require an authenticated opaque binding/revision precondition and never downgrade to the legacy route. The shipped scoped picker sends capture to `/capture/scoped` with its bearer and rendered target binding; note edits and carrier-free capture retain the compatibility journey.
+The bridge's current effect boundary also holds the shared `compatibility_ingress_window` from
+final principal/binding/revision validation through the filesystem and authority-receipt effects;
+the corresponding rebind transition takes the exclusive side of that window. Independently
+mounted provisional-memory, Companion, Canvas, and Panel mutation routes fail closed on retained
+`X-Active-Context-Session` or `X-Active-Context-Override` carriers before their vault effects.
+Capture now adds the MVR-05C explicit-target DecisionToken, final principal/GOV revalidation and
+shared ownership/binding lease through append, optional same-note proposal and durable receipt. The
+remaining named mutation adapters retain their bounded compatibility bridge. The shipped write and
+transfer contract is owned by `docs/contracts/GOVERNED_WRITE_PROTOCOL.md`.
+
 All current runtime surfaces build on the same Store abstraction (ObjectStore, VectorIndex, RelationIndex), event envelope, and vault-first write boundary.
 
 ## Current vs Planned Status
@@ -596,15 +726,16 @@ All current runtime surfaces build on the same Store abstraction (ObjectStore, V
 | Watcher path | Registry watcher (`python -m app.cli watcher run`) is the production-facing default; legacy snapshot watchers and `runtime-loop` are lab/dev-only. | Sync and autonomy validation continue through bounded harnesses and follow-up slices. |
 | PanelAgent | Active governed mutation-capable surface with action catalog, watcher gates, provenance, and write guards. | Richer cognition may support Panel later, but execution remains downstream of policy, validation, and events. |
 | ASK | Active v5.x API/runtime surface over hybrid retrieval and answer composition. | Deprecated as the v6 architectural center; retrieval becomes a reusable capability. |
-| Reasoning/LangGraph | `ReasoningFacade` exists; ASK and PanelAgent use LangGraph in active runtime paths; reviewer and note-hygiene reasoning now route through the shared facade seam while preserving existing write-authority boundaries. | Broader Promotion/Hygiene graph adoption remains phased and gated; facade adoption does not imply full LangGraph baseline rollout or production Deep Agent expansion. |
+| Reasoning/LangGraph | `ReasoningFacade` exists; ASK and PanelAgent use LangGraph in active runtime paths; reviewer and note-hygiene reasoning now route through the shared facade seam while preserving existing write-authority boundaries. Provider/model selection stays behind the shared registry/resolver seam: TCD chooses the lowest declared intelligence that adequately handles the task and spends deeper capability only when expected avoided cost justifies it, for both internal Yggdrasil reasoning and external harness invocations. | Broader Promotion/Hygiene graph adoption remains phased and gated; facade adoption does not imply full LangGraph baseline rollout or production Deep Agent expansion. |
+| Model Access | A provider-neutral `ModelAccessRouter` facade and strict route/receipt provenance contract sit above the LLM resolver. Product and Builder retain separate policy, registry, and credential authorities. The repository includes configurable VLAN-first executor paths with typed Tailscale fallback, no-inference catalog and route-preflight checks, and provider-neutral Product capability health. Non-mock Product chat/completion and embedding inference now route through the Mac Product API; clone-local profiles select registry-backed targets, while the caller preserves and validates embedding identity and dimensions. Product callers do not select host transport or credentials. This is repository support verified with an in-process ASGI boundary and mocked provider I/O; it does not establish live Mac host configuration, a satellite route, or deployment activation. A received non-200 status is preserved if its error body cannot be read or exceeds the configured bound; only a fully decoded explicit path-local code can select another network path. | Parent #5819 still requires live route acceptance; host configuration, actual provider access, satellite selection, and release-channel activation remain separate gates. Model Inquiry retains its single-target, no-fallback policy. See `docs/LLM_ROUTING.md` and ADR-0066. |
 | Orchestrator | V1 is default. V2 is flag-selected via `ORCHESTRATOR_VERSION=v2` and includes dependency-aware parallel scheduling, event/trace compatibility, compensation/rollback, retry metadata handling, retry/backoff observability, checkpoint/resume with configurable interval persistence, and the #456 timeout-discriminator fix for documented executor `tool_timeout` errors. Per-tool timeout via `tool_timeout_seconds` setting is supported on both V1 and V2 (see `docs/contracts/TIMEOUT_AND_SLA_CONTRACT.md`). | Broad V2 adoption is not baseline. Plan-level timeout budgets and repo-wide A2A/runtime delivery SLA remain non-baseline. |
 | A2A | Internal schema and audit helpers are current-state contracts (`agent.request.created`, `agent.response.created`, `agent.error.created`); routed in-process agent calls exist where handlers are registered. | No production A2A transport, retry queue, dead-letter queue, or repo-wide delivery SLA is claimed. |
-| MCP/tools | Descriptor registry, registry-backed internal ToolProvider boundary, validation, deterministic/mock execution, internal tools, gated real `mcp.vault.append_note`, and an optional consumer-side remote multiplex seam with deterministic local fallback exist. **No external Mimer MCP server is shipped.** | ADR-0061 accepts a distinct producer-side client adapter under A2/B1/C1: a constituent-owned sidecar over the governed HTTP API, stdio only, no network listener, no new auth, and exactly ask/governed-capture/retrieve-search/note-read/health. Implementation and composed client acceptance remain downstream. Streamable HTTP plus per-device auth are deferred, separately gated follow-ons. |
+| MCP/tools | Descriptor registry, registry-backed internal ToolProvider boundary, validation, deterministic/mock execution, internal tools, and gated real `mcp.vault.append_note` exist. `MCPToolProvider` retains local descriptor discovery and optional remote descriptor merging, while direct provider execution fails closed with `admission_required`; the provider is dormant pending admission-derived execution wiring. The distinct producer-side `mimer-mcp` sidecar is shipped under ADR-0061 A2/B1/C1: it delegates only ask/governed-capture/retrieve-search/note-read/health to the governed HTTP API, uses stdio, and opens no listener or new auth surface. Its demonstrated support evidence is the hermetic JSON-RPC stdio client journey recorded on parent #3366; that evidence is not a claim of general third-party-client or production-runtime support. | Streamable HTTP, per-device auth, generic vault writes, receipt read-back, and support for any client not individually evidenced remain deferred, separately gated follow-ons. |
 | Orientation / Resurfacing / Salience | Minimal read-only runtime seams delivered: orientation frame (`app/orientation/runtime.py`, returns `leave_point`/`open_items`/`notable_change` without a query), resurfacing candidates (`app/resurfacing/runtime.py`, emits "why now" signal provenance without mutation), and opt-in derived salience/staleness signal payload on retrieval (`include_signal_payload=True`). Contracts accepted per FINDING_AND_REORIENTING spec (#392); no durable salience field is stored on any artifact. | Full interaction-surface integration (Panel/Chat consumption), relation-aware signal fusion, and resurfacing-triggered mutations remain future work outside these capability seams. |
 | Decision-history admission | A read-only Pre-mortem admission adapter (`app/calibration/premortem_admission.py`) accepts exactly one explicit canonical `decision_record`, reuses `resolve_vault_uuid` plus CAL-01 `iter_outcome_receipts`, excludes governance/cross-scope/unresolvable material before rendering, and emits only citation-resolved evidence with content-free coverage counts. | Reflective/model packets, recommendations, outcome inference, scheduling, profiles, writeback, and a user-facing Pre-mortem surface remain unshipped. |
-| Temporal posture | A pure read-time adapter (`app/temporal/posture.py`) applies the versioned `config/temporal_posture.v1.json` allowlist to explicit policy-permitted timestamps and can emit only `unknown`, `historical`, or `review_due`, plus a content-free fixed-clock report. It renders source/index drift separately and never mutates artifacts or retrieval results. | Revalidation fetches, validity claims, per-artifact posture persistence, expiry, notification, ranking/filtering, and use beyond the explicit allowlist remain unshipped. |
+| Temporal posture | Removed on 2026-12-19 by #6859. The read-only experiment delivered by #3549 (`app/temporal/posture.py` with the `config/temporal_posture.v1.json` allowlist) never gained a production caller, so its code, config and tests were deleted. No temporal review overlay ships. | Any temporal review overlay, revalidation or validity claim needs a new issue. |
 | Context dimensions | Canonical payload contract delivered in `app/context_dimensions.py` (`ContextDimensions`: `scope: str` defaulting to `"default"`, `sphere_memberships: list[str]` defaulting to empty, `situated_identity: str \| None`), replacing the legacy single-`domain` field (`from_legacy_domain` maps old `domain` values into `scope` for back-compat). Threaded through runtime paths: the vault watcher extracts per-note dimensions from frontmatter (`app/watcher/vault_watcher.py::extract_context_dimensions_for_note`, `scope`/`domain` frontmatter keys with global-scope fallback); the orientation seam passes the dimensions through unchanged (`app/orientation/runtime.py::pass_through_context_dimensions`); the observability status service surfaces the most recent dimensions from the index outbox as `ContextDimensionsStatus` on the status payload (`app/observability/status_service.py`, `app/observability/status_model.py`). Orchestrator plan-context resolution (`app/orchestrator/runtime.py`, `app/orchestrator/v2_runtime.py`) and the event envelope/outbox schema (`app/events/models.py`, `app/events/schema.py`, `app/services/outbox.py`) also carry `context_dimensions` as a `scope`/`sphere_memberships`/`situated_identity` payload. Delivered per `docs/SCOPE_SPHERE_SITUATED_IDENTITY/` (#645, implementation #730/#731/#733, cross-surface tests #759). | Panel/Chat consumption of the payload, relation-aware use of `sphere_memberships` in retrieval/ranking, and richer `situated_identity` semantics beyond pass-through storage remain future work outside this capability seam. |
-| Chat / Deep Agents | A read-only Chat cognition scaffold exists for planning/decomposition through the shared `ReasoningFacade`. Separately, canvas co-authoring (Phases 1–4, closed 2026-06-09 per `docs/CANVAS_CHAT_SURFACE/README.md`) is shipped flag-gated behind `CANVAS_ENABLED` (off by default) for direct in-place note-body edits plus governance routing (CLI/API session flow, served Companion UI region, `/coauthor` body edits, and Chat-to-Panel handoff for governance-bearing intents). | Chat is the planned canvas-shaped interaction surface; the current canvas slice is non-baseline, non-prod by default, and does not by itself establish the full future Chat surface. Any broader Chat or Deep Agent mutation remains gated through governed execution. |
+| Chat / Deep Agents | A read-only Chat cognition scaffold exists for planning/decomposition through the shared `ReasoningFacade`. Separately, canvas co-authoring (Phases 1–4, closed 2026-06-09 per `docs/CANVAS_CHAT_SURFACE/README.md`) is shipped flag-gated behind `CANVAS_ENABLED` (off by default) for direct in-place note-body edits plus governance routing (CLI/API session flow, served Companion UI region, `/coauthor` body edits, and Chat-to-Panel handoff for governance-bearing intents). Canvas intent classification uses bounded typed Product MARR judgments, with the service unavailable until its own approved development acceptance. Uncertain results take the read-only UNKNOWN path; confirmation and write authority remain with the existing guards. See `docs/LLM_ROUTING.md`. | Chat is the planned canvas-shaped interaction surface; the current canvas slice is non-baseline, non-prod by default, and does not by itself establish the full future Chat surface. Any broader Chat or Deep Agent mutation remains gated through governed execution. |
 | Satellite sync | Instance/device plumbing and sync-latency validation harnesses exist. | Full satellite-sync behavior remains planned, not a current runtime claim. |
 
 ## Operational and Implementation Detail
@@ -630,7 +761,7 @@ The following topics are part of the current system, but their detailed behavior
 These topics are real parts of the repo and roadmap, but they are not baseline-defining architecture for the locked v5.5 runtime:
 - broader Reasoning/LangGraph rollout beyond the currently active and pilot agent paths
 - full A2A runtime semantics beyond the current internal schema, audit helpers, and in-process routed calls
-- broader remote MCP ToolProvider/runtime integration beyond the current descriptor registry, local provider boundary, and flagged remote multiplex seam
+- broader remote MCP ToolProvider/runtime integration beyond the current descriptor registry and optional remote descriptor-discovery seam
 - Orchestrator V2 broad adoption, and any future plan-level timeout budget or repo-wide A2A/runtime delivery SLA beyond the delivered #446 per-tool timeout/SLA contract
 - future satellite-sync behavior
 
@@ -645,88 +776,15 @@ Treat these as post-v5.6 follow-up or specialized-reference topics owned by:
 
 <!-- layered-cognitive-runtime-architecture -->
 
-This section describes the intended v6 direction. It does not override the locked v5.5 baseline or the delivered v5.6 contracts.
-
-The v6 direction explicitly distinguishes four layers so they can evolve and be reviewed independently without collapsing authority:
-
-- **Human cognitive surfaces** — the vault, Panel, Chat canvas, and other places where humans produce, read, and decide. The vault is the primary durable human cognitive surface; see `docs/HUMAN-FLOWS.md :: vault-first human surface`.
-- **Governance / semantic authority** — policies, admissibility rules, provenance, approval, capability contracts, and the authority boundaries owned by `docs/CAPABILITY_CONTRACT_MODEL.md`, `docs/INTERACTION_SURFACES_AND_AUTHORITY/`, and the governance layer below. This layer decides what is allowed to mean what and what is allowed to mutate.
-- **Runtime orchestration** — deterministic execution of bounded work: state progression, tool invocation, event emission, retry, checkpointing, and effector control. This is where LangGraph lives today and where any future Deep Agents harness would sit. See `LangGraph runtime substrate` and `Deep Agents runtime exploration` below.
-- **Infrastructure / runtime services** — persistence backends, transport, provider calls, process boundaries, and observability. Detailed in `docs/INFRASTRUCTURE.md` and `docs/OPERATIONS.md`.
-
-These layers compose in one direction: human cognitive surfaces and governance own meaning and authority; runtime orchestration and infrastructure are the substrate that carries bounded execution under that authority. Runtime layers must not silently become the semantic center of the system.
-
-- Interaction is the primary organizing concern for the user-facing architecture; cognition and reusable capabilities support those interaction surfaces, while foundational capabilities such as ingestion and indexing remain first-class elsewhere in the system.
-- The architecture is organized around five distinct concerns: interaction, cognition, execution, memory, and governance.
-
-<!-- langgraph-runtime-substrate -->
-
-- **LangGraph is runtime/execution substrate, not canonical cognition or semantic authority.** It is the current and planned control-plane mechanism for deterministic orchestration and explicit runtime state progression — bounded state machines, tool selection within an agent's control flow, retries, checkpoints, and event emission. LangGraph state is operational orchestration state; it does not redefine artifact meaning, does not own capability semantics, and does not become the canonical record of human cognition. Capability contracts (`docs/CAPABILITY_CONTRACT_MODEL.md`), the event envelope, governance/admission, and the vault remain authoritative; LangGraph carries execution under those contracts.
-
-<!-- deep-agents-runtime-substrate -->
-
-- **Deep Agents are an optional future operational harness/runtime layer for cognition.** They are introduced only after structural separation is in place, only inside an explicitly read-only Chat slice initially, and only as an execution/orchestration substrate for planning, decomposition, and multi-step reasoning. Like LangGraph, a Deep Agents harness is runtime substrate: it does not own semantic authority, does not become the canonical cognitive surface (the vault remains that), and cannot mutate state outside the governed execution layer. Deep Agents are not currently shipped; the forward-line framing lives in `docs/ROADMAP.md :: Deep Agents runtime exploration`.
-
-<!-- runtime-state-vs-canonical-cognition -->
-
-- **Runtime state is not canonical cognition.** Orchestration state inside LangGraph, future Deep Agents harnesses, the Orchestrator, the Reasoning seam, or the event/outbox layer is operational and rebuildable. It exists to coordinate bounded work safely. The canonical human cognitive surface is the vault, and the canonical semantic record is the human vault note. The system-owned companion note is a system-plane identity/continuity pair to that vault note — it carries stable identity, lineage, and continuity metadata, not human meaning (see the three-surface artifact model above and `docs/CONCEPTS/COMPANION_NOTE_CONTRACT.md`). Rich context lives in the vault note and the runtime DB; the companion must not be read or written as the authoritative record of what the human means. Runtime state may inform recovery and observability, but it must not be treated as the authoritative record of what the human means, decided, or committed to.
-- The capability layer provides reusable functions such as retrieval, reranking, and context building. Capabilities are shared building blocks, not conceptual centers of the system.
-- Retrieval is now exposed as an explicit typed capability contract (RetrievalRequest/RetrievalResponse) with surface-independent provenance and temporal-validity metadata; ASK remains a consumer of this seam. Minimal read-only runtime seams for orientation (`app/orientation/runtime.py`) and resurfacing (`app/resurfacing/runtime.py`) are delivered as bounded additive capability seams consuming derived signals only; no durable salience field is stored. These are accepted capability boundaries per the FINDING_AND_REORIENTING contracts (#392); relation-aware ranking, full interaction-surface integration (Panel/Chat), and resurfacing-triggered mutations remain future work.
-- The execution layer contains controlled effectors only. Reasoning must not directly mutate notes or trigger execution.
-- The memory/persistence layer is the three-surface model plus backing runtime stores: human vault
-  artifacts, system companion/continuity artifacts, and rebuildable runtime projections/indexes.
-  Historical `AMG`/`SetDB` language is lineage only and must not be revived as the canonical
-  persistence substrate.
-- The governance layer enforces policies, admissibility, provenance, approval, and auditability across mutation-capable paths.
-- This structure treats Yggdrasil as a system-of-systems so the layers can evolve independently without collapsing authority boundaries.
+The v6 direction is non-baseline and does not override the locked v5.5 baseline or delivered v5.6 contracts. Its layers, capability boundaries, and future runtime posture are owned by the target-state documents named above, `docs/CAPABILITY_CONTRACT_MODEL.md`, `docs/INTERACTION_SURFACES_AND_AUTHORITY/`, and `docs/ROADMAP.md`. Current runtime claims remain in this document and `docs/STATUS.md`.
 
 ## Interaction Surfaces
 
-Panel and Chat should both be treated as valid user-intent surfaces; their distinction is
-interaction structure (command-oriented vs canvas/co-authoring), not whether intent is
-authoritative.
-
-The compatibility details for reading Panel as the primary command surface without making it the
-exclusive intent surface live in
-`docs/INTERACTION_SURFACES_AND_AUTHORITY/DEFINE_PANEL_AS_THE_PRIMARY_COMMAND_SURFACE.md`; future
-hybrid Chat/Panel crossings are bounded by
-`docs/INTERACTION_SURFACES_AND_AUTHORITY/HYBRID_CHAT_INTEGRATION_SCHEMA.md`.
-
-### Panel
-
-- Embedded in note.
-- Driven by explicit intent.
-- Produces structured outputs such as actions and proposals.
-- Is one important governed mutation surface in the planned model.
-- May use richer cognition later, but execution still flows through policy, validation, and the event pipeline.
-- Should be read as a command and intent-capture surface, not as a generic chat surface.
-
-### Chat
-
-- External to note.
-- Optimized for exploratory reasoning.
-- May span multi-note context.
-- The early Deep Agent rollout starts in a read-only Chat slice because it isolates cognition from execution risk.
-- Chat itself is a canvas-shaped interaction surface, not permanently read-only; future Chat-originated mutations must still pass through the governed policy, validation, and event pipeline.
-- Should be read as an exploratory cognition surface first, not as a settled UI embodiment or unrestricted execution path.
-
-### Vault Browser
-
-- The Vault Browser is the human-first navigation and orientation projection over the vault hosted in Companion UI.
-- It is a projection layer, not authority: Markdown/frontmatter remains the human control surface; stores/DB remain machine mirrors.
-- Read-only browsing, UI-only state, bounded system writes, governance writes, agent proposals, and blocked actions are kept as distinct action modes; the browser renders server-declared modes and never reclassifies locally.
-- Current shipped Companion UI behavior is `Vault Browser MLP v0` plus the System Entry Point shell substrate: server-declared entry state, latency-ladder re-entry treatments, a unified topbar/shared overlay host, and shipped overlay occupants for Panel command palette, governed capture, memory candidate review, read-only receipts history, system map, opt-in guidance, settings, and read-only commitment surfacing. The final state-gallery validation harness closed parent #1782 through #1795; source-peek presentation, posture emphasis switching, and the context lane / place band remain unshipped follow-ups. The long-term vault-browser capability contract — concepts, action modes, MLP-vs-future scope, non-goals — is owned by `docs/VAULT_BROWSER_CAPABILITY_CONTRACT.md`; entry/shell composition is owned by `companion-ui/docs/SYSTEM_ENTRY_POINT_SPEC.md`.
+Current interaction-surface implementation status is stated in the System Context and `docs/STATUS.md`. Authority and future Panel/Chat crossings are owned by `docs/INTERACTION_SURFACES_AND_AUTHORITY/`; Vault Browser action modes and scope by `docs/VAULT_BROWSER_CAPABILITY_CONTRACT.md`; and Companion entry/shell composition by `companion-ui/docs/SYSTEM_ENTRY_POINT_SPEC.md`. These pointers do not promote future interaction work to the baseline.
 
 ## Capability Model
 
-- Retrieval is a capability, not an agent.
-- Retrieval must be reusable across Panel, Chat, and future cognition surfaces without creating another agent-specific control center.
-- The shipped retrieval capability boundary preserves current hybrid retrieval behavior and result ordering; additive relation/provenance inputs and stale/partial-view diagnostics are observable metadata, not ranking authority. Response metadata now includes explicit provenance and temporal-validity flags as part of the retrieval capability contract. Orientation and resurfacing are distinct capability seams with their own contracts; they are not retrieval variants and do not share a result-set or explanation shape with retrieval.
-- Capabilities are reusable, composable, and testable.
-- Agents and orchestration layers invoke capabilities through explicit planning and state transitions.
-- ASK remains functional as a consumer of the extracted retrieval capability seam; this is a runtime
-  wiring extraction, not a full Chat rollout.
-- ASK remains a valid current runtime/API surface in the v5.x line, but it is deprecated as the architectural center for v6 direction. New design work should not rebuild retrieval around a special central agent, even if bounded agents remain common elsewhere in the system.
+Current capability wiring and its runtime status are stated in the System Context. Reusable capability and target-state composition are owned by `docs/CAPABILITY_CONTRACT_MODEL.md`, the relevant capability contracts, and the target-state owner documents; they do not turn a planned interaction model into shipped runtime.
 
 ## Historical Material
 
@@ -734,149 +792,26 @@ Historical topology, older runtime surfaces, and superseded architecture detail 
 
 ## GitHub Delivery Control Plane (development governance)
 
-This section governs development-time delivery control in GitHub. It does not define runtime/system-agent behavior.
-Runtime/system semantics remain owned by the existing architecture, agent, concept, and settings documents.
+GitHub delivery governance is a Builder System concern, not runtime architecture. `GitHub Issues / PRs / CI` remain durable delivery truth; `Dispatcher SQLite` is the volatile coordination primitive; the external BuilderOps Vault provides advisory material; and Project is an optional projection. `AGENTS.md` and `docs/development/` own the task-contract, claim, PR, CI, and verification workflow; their rules must not be inferred from this document.
 
-Development control model:
-
-- Docs define intent, contracts, and owner boundaries.
-- GitHub Issues are the canonical task contract for implementation work.
-- GitHub Project v2 is an optional legacy projection, not a pickup gate.
-- Dispatcher SQLite is the active volatile coordination primitive for claim ordering, leases,
-  heartbeats, and completion; GitHub Issues / PRs / CI remain durable delivery truth.
-- The external BuilderOps Vault stores durable BuilderOps Markdown artifacts plus shared TTL-based
-  advisory claim signals. It does not contain dispatcher SQLite or authoritative leases; advisory
-  files provide visibility only and never distributed-lock semantics.
-- Coding agents are the execution layer that implement bounded Issues.
-- Pull requests are the implementation artifact.
-- CI/test workflows are the validation loop.
-- Outcomes feed back into docs, Issues, and Project state.
-
-Canonical delivery sequence:
-
-`Docs -> Issue -> issue-to-code claim + implementation -> PR -> CI -> Verification -> Feedback`
-
-Required Issue contract:
-
-- `Context`
-- `Scope`
-- `Source Anchors`
-- `Constraints`
-- `Acceptance Criteria`
-- `Out of Scope`
-- `Suggested Validation`
-- `Source Docs`
-
-Acceptance criteria must include inline `Verify:` targets so the validation path is concrete before
-an Issue is marked `agent:ready`.
-
-Required label ontology:
-
-- type: `type:task`, `type:bug`, `type:refactor`
-- priority: `prio:high`, `prio:med`, `prio:low`
-- agent qualifiers: `agent:ready`, `agent:blocked`, `agent:needs-human`
-
-Optional legacy Project projection states:
-
-- `Backlog -> Ready -> In Progress -> Review -> Done`
-
-Optional Project field:
-
-- `Agent State`: `Idle`, `Running`, `Waiting`
-
-Guardrails for builder agents:
-
-- A strictly validated `agent:ready` label is the external pickup qualifier.
-- Project Status is a rebuildable projection and does not gate pickup.
-- Issue/PR state is authoritative throughout implementation and review; the optional Project
-  automation may mirror open/draft/non-draft state.
-- Closed or delivered work must not retain `agent:*` labels.
-- Agents only pick Issues with a strictly validated `agent:ready` label and no conflicting dispatcher claim.
-- Agents must stay within the linked Issue scope.
-- Agents must respect the linked Issue constraints.
-- Agents must satisfy the linked Issue acceptance criteria before claiming completion.
-- No architecture-breaking or boundary-breaking work proceeds without an Issue.
-- No free-form tasks are canonical; GitHub Issues are the source of truth for delivery tasks.
-
-This GitHub control plane is a development governance layer around the repo-first/docs-as-code workflow.
-It must not be confused with the runtime agent architecture described elsewhere in this document.
+Native PR intake can explicitly retain an open governing Issue for post-merge proof; its input and
+receipt contract lives in `docs/development/PR_HOT_PATH.md :: PR Body Preparation`. This intake is
+separate from dispatched/fenced merge authority, whose closure resolvers still require closing Issues.
+Section reviewed 2026-10-24 against the native constructor/publication and production CI regressions
+in `tests/scripts/test_publication.py` and `tests/governance/test_issue_pr_governance.py`.
 
 ## BuilderOps Build Plane
 
 <!-- builderops-build-plane -->
 
-BuilderOps Vault is the build-plane operating surface for builder-agent work. The following
-components are shipped under `app/builderops/` as build-plane infrastructure:
-
-- **BuilderOps store** — local SQLite store for creating, reading, listing, and lease-protected
-  state transitions for BuilderOps records (`AgentWorklog`, `LearningSignal`, `PromotionIntent`,
-  `DocsFreshnessRecord`, `RoadmapExecutionItem`, `BuilderOpsReceipt`).
-- **BuilderOps CLI** — typed CLI commands under `app/cli/builderops.py` for all record types,
-  lease management, and state transitions.
-- **BuilderOps API/tool boundary** — controlled HTTP API (`/api/builderops/*`) and MCP-style tool
-  boundary (`mcp.builderops.*`) for agent-safe record creation and listing.
-- **BuilderOps promotion gateway** — explicit `PromotionIntent` proposal, dry-run, receipt, and
-  state-transition mechanics. The gateway renders proposals; it does not silently write repo or
-  GitHub authority surfaces.
-- **BuilderOps generated projections** — Markdown projection generator for `learning-summary`,
-  `docs-freshness`, `roadmap-execution`, and `promotion-queue` views over BuilderOps Vault records.
-- **Model Inquiry bridge** — the repository provides a fail-closed remote launcher contract and
-  repository-declared provider-API adapters for independent Fable and GPT/Codex turns. Neutral
-  `xhigh` intent resolves through the Builder provider census and host-secret contract; a missing or
-  malformed Keychain credential reaches the runner as a value-free logical identifier so it can
-  persist a typed terminal receipt before any adapter call. Subscription CLIs remain interactive
-  tools and are not reachable from headless entrypoints. Host credential values and deployment
-  remain operator configuration outside Git. See `docs/BUILDEROPS_MODEL_INQUIRY/`; the current
-  remote-host deployment is tracked separately in #3586.
-
-### Authority boundary (BuilderOps non-authority rule)
-
-BuilderOps records and projections are **not product/runtime truth**. The repository remains the
-authority surface for code, tests, product/runtime contracts, ADRs, canonical architecture docs,
-and current-state owner docs.
-
-- BuilderOps governs the building system; repo governs product/runtime truth.
-- Generated projections are non-authoritative views. Editing a projection does not update BuilderOps
-  Vault and must not be treated as an authority transfer.
-- Promotion across authority classes is explicit and gated. A `PromotionIntent` record is staged
-  material, not an executed mutation.
-- No product/runtime contract changes without the repo authority gate (PR review, ADR, owner-doc
-  writeback).
-
-The authoritative decision document is `docs/adr/ADR-0010-builderops-vault-authority-boundary.md`.
-Detailed mechanics for each subsystem live in `docs/builderops/`.
+BuilderOps is the Builder System operating plane, not product/runtime authority. Its authority boundary is owned by `docs/adr/ADR-0010-builderops-vault-authority-boundary.md`; BuilderOps mechanics by `docs/builderops/`. Repository owner documents remain authoritative for runtime truth.
 
 ## Release Channel Identity
 
 <!-- release-channel-identity -->
 
-A release channel is a named operational build identified by four mandatory properties.
-The channel layer is orthogonal to the existing `dev`/`prod` environment layer:
-- **environment** (`PKM_ENVIRONMENT`) selects the code-execution path and settings profile.
-- **channel** names the operational build and its storage/artifact roots.
+Release-channel identity is implemented by `app/config/channel.py`; its current capability contract and channel model are owned by [`docs/RELEASE_CHANNELS/README.md`](RELEASE_CHANNELS/README.md), with [`docs/RELEASE_CHANNELS/DEFINE_CHANNEL_IDENTITY.md`](RELEASE_CHANNELS/DEFINE_CHANNEL_IDENTITY.md) as its subordinate target-state task specification. Deployment and environment posture, qualification, and current placement are owned by `docs/deployment/DEPLOYMENT_AND_ENVIRONMENTS.md` and `docs/ENVIRONMENTS.md`; this section makes no additional live-placement claim.
 
-### Canonical channels
+## Companion UI design handoff reference
 
-| Channel  | Code ref    | DB name    | Vault root                  | Runtime artifact dir |
-|----------|-------------|------------|-----------------------------|----------------------|
-| `stable` | `stable`    | `pkm_prod` | operator-configured         | `tmp`                |
-| `dev`    | `main`      | `pkm_dev`  | `vault-dev`                 | `tmp-dev`            |
-| `test`   | `<worktree>`| `pkm_test` | `vault-test`                | `tmp-test`           |
-
-### Identity contract
-
-- All four properties are mandatory and non-empty for a valid channel definition.
-- Channel identity is inspectable without reading code: `python -m app.cli status` and `python -m app.cli settings-explain` must report the active channel including all four properties.
-- The contract is implemented in `app/config/channel.py`. `ChannelIdentity` validates all four properties at construction time; invalid definitions raise `ValueError` with an operator-readable message.
-- Downstream features (promotion, rollback, DB isolation) resolve channel identity through `app.config.channel` rather than scattering individual env-var lookups.
-
-See [`docs/RELEASE_CHANNELS/DEFINE_CHANNEL_IDENTITY.md`](RELEASE_CHANNELS/DEFINE_CHANNEL_IDENTITY.md) for the full contract spec.
-
-## Companion UI design handoff reference (2026-05-03)
-
-A new Companion UI converse-surface design handoff was added at `companion-ui/design_handoff/2026-05-03-converse/`.
-This handoff remains a design reference package (wireframe HTML, style tokens, and prototype JSX), and a bounded implementation now exists in `companion-ui/companion-app/` covering rail-state geometry, thread/composer states, the staged suggestion moment, the session-drawer/portrait-sheet interaction slices, the real-note workspace shell, and confirm-response refresh (delivered by PRs #745, #746, #750, #762, #1069, and #1070). The companion UI still remains a client/runtime seam rather than production runtime code by itself; the supporting runtime endpoints now include `GET /api/artifacts/note` (PR #1068) and `POST /api/panel/confirm` (PR #1056) over the existing FastAPI runtime.
-Architecture boundary reminder:
-- the companion UI remains a client of the existing FastAPI runtime,
-- vault markdown remains the durable source of truth,
-- chat/session/suggestion durability should continue to map to vault-compatible markdown contracts.
+Companion UI is a client/projection of the runtime; it does not replace the vault as the durable human authority. Its entry/shell contract is `companion-ui/docs/SYSTEM_ENTRY_POINT_SPEC.md`, its interaction authority is in `docs/INTERACTION_SURFACES_AND_AUTHORITY/`, and its Vault Browser scope is in `docs/VAULT_BROWSER_CAPABILITY_CONTRACT.md`. Dated design handoffs are supporting material, not architecture authority.

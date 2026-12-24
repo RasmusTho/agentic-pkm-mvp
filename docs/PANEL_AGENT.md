@@ -114,6 +114,13 @@ Authority and downstream boundaries:
 - The panel can also surface system-generated suggested actions as unchecked checkbox proposals when the runtime has a plausible action but should keep the human-facing approval step visible. That suggestion path is for proposal quality, not a blanket requirement that every low-risk action wait for manual review.
 - Receipts live in the AI status callout (foldable) to acknowledge outcomes without bloating the panel history.
 - The AI status callout is a bounded receipt surface, not the same thing as the metadata mirror.
+- Panel scans treat the complete `agent_maintained: true`, `read_only: true`,
+  `authority_role: derived` policy as composer-owned bytes. The production
+  `panel.scan.requested` handler therefore returns a terminal no-op before
+  profile checks, UUID healing, retry emission, or panel execution, leaving the
+  derived bytes and historical audit records unchanged. This exclusion is
+  limited to panel-scan ingress; broader read-only writer paths remain outside
+  this baseline and are tracked separately in #4172.
 - Panel writeback uses a two-phase acknowledgement boundary. The note-update service and both
   direct watcher paths derive Markdown/events without persisting executed IDs or dispatching/
   emitting events; watcher policy first resolves the path against the canonical vault root,
@@ -127,8 +134,10 @@ Authority and downstream boundaries:
   and acknowledgement effects untouched, and watcher telemetry classifies it as skipped/deferred.
   Receiptless/other write conflicts propagate as errors because the canonical write may already
   have landed. The `panel-update` CLI follows the same prepare → write → commit ordering, but its
-  existing helper call remains versionless pending the separate #3570 writer-migration debt; it
-  commits only after that current seam returns successfully and must not be described as CAS.
+  helper calls `write_note_from_absolute` without an `expected_version`, so a concurrent rewrite
+  can still resolve as last-write-wins. This absolute-path caller is outside #3570's registered
+  `write_note_relative` census and is not CAS-protected. It commits only after the canonical write
+  returns successfully.
   Post-write commit is not a filesystem transaction with the already-durable note: a later
   persistence or dispatch failure is surfaced as an update error and does not roll back the write.
 - Vault-watcher `--emit-only` is an explicit non-commit branch: it emits only
@@ -221,6 +230,30 @@ creates no vault mutation and no durable receipt; durable receipt visibility rem
 of confirm/block/reject handling. If the SQLite backing is unavailable, staging falls back to
 memory-only mode and `/api/status` reports the Panel staging store as degraded through
 `panel_diagnostics`.
+
+Staged confirmation source writeback uses the HKA versioned writer. `ConfirmRequest.expected_version`
+is optional for existing human callers; when supplied, the runtime checks it before preparing any
+effects and passes it unchanged into source CAS. Without a supplied version, the existing Panel
+flow binds the text and SHA-256 version to one raw-byte read before transformation. The dormant
+AUTOOPS-04 adapter requires a caller version. An applied source write exposes the original
+`source_receipt` in `ConfirmResponse`; `source_state` and `projection_state` distinguish committed
+source from derived work. A source refusal or indeterminate write never returns `executed`.
+Post-source acknowledgement or companion-refresh failure reports `recovery_required`, retains
+the source receipt in a cached recovery response, removes the committed proposal from pending work,
+and does not repeat the source write. A final confirm audit-sink failure preserves the existing
+withheld-ack HTTP 500 and exposes that known source receipt/state. Graph action acknowledgements,
+executed-ID persistence, and downstream notification follow the source write; a policy/allowlist/
+APPLY refusal cannot enqueue the denied downstream action. A queued downstream semantic action
+still requires its own owner's effect receipt; the Panel source receipt proves only its note
+writeback.
+
+For dormant autonomous composition, the server supplies a source-receipt checkpoint that records
+and persists existing GOV accountability before downstream notification. It adds no mandatory token
+to human Panel or Canvas callers. The graph explicitly marks admitted asynchronous owner handoffs;
+both direct dispatch and planner handoff consume that admission, preserving catalogue-authorized
+`logged/unhandled_action` handoffs while excluding APPLY/allowlist refusals. Autonomous diagnostic
+lines remain pending, and the operation stays unacknowledged until its requested semantic owner's
+receipt exists.
 
 ### Panel identity vocabulary
 

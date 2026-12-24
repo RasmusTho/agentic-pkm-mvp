@@ -6,9 +6,16 @@ from collections.abc import Mapping
 from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
 import re
-from typing import Any
+from typing import Any, Callable
 
 from app.dispatcher.verification_api import BuilderOpsVerificationLedger
+from app.builderops.execution_routing_receipts import (
+    CanaryReceiptEvidenceError,
+    ReceiptStore,
+    load_canary_receipt_for_verification_request,
+    record_acceptance_observation,
+    validate_canary_receipt_request_binding,
+)
 from app.dispatcher.verification_consumer import VerificationConsumer
 from app.dispatcher.verification_dispatch import (
     VerificationSubscriptionBusy,
@@ -199,6 +206,8 @@ class HostFencedVerificationCycle:
         *,
         holder: str,
         containment_receipt_required: bool = False,
+        canary_receipt_store: ReceiptStore | None = None,
+        canary_receipt_store_factory: Callable[[], ReceiptStore] | None = None,
     ) -> None:
         if consumer.ledger is not ledger or not consumer.host_fenced_merge:
             raise ValueError(
@@ -215,31 +224,59 @@ class HostFencedVerificationCycle:
             raise ValueError(
                 "host cycle requires one shared BuilderOps outbox authority"
             )
+        consumer.bind_native_conflict_recovery(merge_executor.recover)
         self.ledger = ledger
         self.consumer = consumer
         self.merge_executor = merge_executor
         self.holder = holder
         self.containment_receipt_required = containment_receipt_required
+        self.canary_receipt_store = canary_receipt_store
+        self.canary_receipt_store_factory = canary_receipt_store_factory
 
     def run_dry_cycle(
-        self, request: Mapping[str, object]
+        self,
+        request: Mapping[str, object],
+        *,
+        canary_receipt: Mapping[str, object] | None = None,
     ) -> Mapping[str, object]:
+        canary_receipt = self._resolve_canary_receipt(request, canary_receipt)
         run = self.consumer.consume(request)
-        return self._finish_ready_dry_cycle(run.run_id)
+        receipt = self._finish_ready_dry_cycle(run.run_id)
+        if (
+            canary_receipt is not None
+            and receipt.get("terminal_outcome") == "dry_run_no_merge"
+        ):
+            completed_run = self.ledger.get(run.run_id)
+            if completed_run is None:
+                raise CanaryReceiptEvidenceError(
+                    "verification run disappeared before canary acceptance"
+                )
+            self._observe_canary(completed_run, canary_receipt)
+        return receipt
 
-    def recover_dry_cycle(self, run_id: str) -> Mapping[str, object]:
+    def recover_dry_cycle(
+        self,
+        run_id: str,
+        *,
+        canary_receipt: Mapping[str, object] | None = None,
+    ) -> Mapping[str, object]:
         run = self.ledger.get(run_id)
         if run is None:
             raise ValueError("verification cycle run is unavailable")
+        canary_receipt = self._resolve_canary_receipt(
+            run.request, canary_receipt
+        )
         if run.status == "completed":
             receipt = run.terminal_receipt
-            return self._validated_receipt(
+            validated = self._validated_receipt(
                 run, receipt, allowed_outcomes={"dry_run_no_merge"}
             )
+            self._observe_canary(run, canary_receipt)
+            return validated
         if run.status == "backoff":
-            receipt = run.terminal_receipt
+            retry_receipt = run.terminal_receipt
             return self._validated_receipt(
-                run, receipt, allowed_outcomes={"retry_after_readback"}
+                run, retry_receipt, allowed_outcomes={"retry_after_readback"}
             )
         if self._lease_is_live(run):
             raise VerificationSubscriptionBusy(
@@ -275,10 +312,117 @@ class HostFencedVerificationCycle:
             merge_receipt = self.merge_executor.recover(
                 run, dry_run=True
             )
-            return self._settle(run_id, merge_receipt)
+            settled_receipt = self._settle(run_id, merge_receipt)
+            if (
+                canary_receipt is not None
+                and settled_receipt.get("terminal_outcome") == "dry_run_no_merge"
+            ):
+                completed_run = self.ledger.get(run_id)
+                if completed_run is None:
+                    raise CanaryReceiptEvidenceError(
+                        "verification run disappeared before canary acceptance"
+                    )
+                self._observe_canary(completed_run, canary_receipt)
+            return settled_receipt
         if merge_ready is None:
             run = self.consumer.recover(run_id)
-        return self._finish_ready_dry_cycle(run.run_id)
+        final_receipt = self._finish_ready_dry_cycle(run.run_id)
+        if (
+            canary_receipt is not None
+            and final_receipt.get("terminal_outcome") == "dry_run_no_merge"
+        ):
+            completed_run = self.ledger.get(run.run_id)
+            if completed_run is None:
+                raise CanaryReceiptEvidenceError(
+                    "verification run disappeared before canary acceptance"
+                )
+            self._observe_canary(completed_run, canary_receipt)
+        return final_receipt
+
+    def _resolve_canary_receipt(
+        self,
+        request: Mapping[str, object],
+        canary_receipt: Mapping[str, object] | None,
+    ) -> Mapping[str, object] | None:
+        """Use an explicit receipt or rebuild it from durable request lineage."""
+
+        if canary_receipt is not None:
+            validate_canary_receipt_request_binding(canary_receipt, request)
+            return canary_receipt
+        if request.get("canary_identity") is None:
+            return None
+        if self.canary_receipt_store is None:
+            if self.canary_receipt_store_factory is None:
+                raise CanaryReceiptEvidenceError(
+                    "canary acceptance requires the BuilderOps receipt store"
+                )
+            self.canary_receipt_store = self.canary_receipt_store_factory()
+        resolved = load_canary_receipt_for_verification_request(
+            self.canary_receipt_store, request
+        )
+        validate_canary_receipt_request_binding(resolved, request)
+        return resolved
+
+    def _observe_canary(
+        self,
+        run: Any,
+        canary_receipt: Mapping[str, object] | None,
+    ) -> None:
+        """Consume the verifier result without changing verifier authority."""
+
+        if canary_receipt is None:
+            return
+        if self.canary_receipt_store is None:
+            if self.canary_receipt_store_factory is None:
+                raise CanaryReceiptEvidenceError(
+                    "canary acceptance requires the BuilderOps receipt store"
+                )
+            self.canary_receipt_store = self.canary_receipt_store_factory()
+        linked_issue = run.request.get("linked_issue")
+        if (
+            not isinstance(linked_issue, int)
+            or isinstance(linked_issue, bool)
+            or linked_issue <= 0
+        ):
+            raise CanaryReceiptEvidenceError(
+                "verification run lacks a governing issue for canary acceptance"
+            )
+        verification_receipt: Mapping[str, object] | None = None
+        merge_ready = self.ledger.merge_ready_receipt(run.run_id)
+        if isinstance(merge_ready, Mapping):
+            candidate = merge_ready.get("coordinator_receipt")
+            if isinstance(candidate, Mapping):
+                # The coordinator receipt carries the verifier verdict, while
+                # the durable merge-ready wrapper carries the exact runtime
+                # identity.  Bind both before the evidence-only consumer sees
+                # the result; a bare verdict is never accepted as delivery.
+                verification_receipt = dict(candidate)
+                runtime_identity = {
+                    "repository": run.repository,
+                    "pr_number": run.pr_number,
+                    "head_sha": run.current_head_sha,
+                    "run_id": run.run_id,
+                }
+                for key, value in runtime_identity.items():
+                    if key not in verification_receipt:
+                        verification_receipt[key] = value
+        if verification_receipt is None:
+            verification_receipt = run.terminal_receipt
+        reason = None
+        if verification_receipt is None:
+            reason = "verification_not_reached"
+        record_acceptance_observation(
+            self.canary_receipt_store,
+            canary_receipt,
+            verification_receipt,
+            repository=run.repository,
+            pr_number=run.pr_number,
+            head_sha=run.current_head_sha,
+            governing_issue=linked_issue,
+            run_id=run.run_id,
+            verification_request=run.request,
+            not_accepted_reason=reason,
+        )
 
     @staticmethod
     def _lease_is_live(run: object) -> bool:

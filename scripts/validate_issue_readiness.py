@@ -24,6 +24,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from app.builderops.issue_contract_validation import (  # noqa: E402
+    is_durable_repo_path,
     is_resolvable_verify_target,
 )
 
@@ -129,6 +130,195 @@ NOT_AGENTABLE_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
     )
 )
 
+# A pickup hold is not a human decision. Keep these independent so incomplete
+# bodies and technical labels cannot either manufacture or hide human evidence.
+HUMAN_ONLY_PATTERNS = tuple(
+    re.compile(pattern, re.IGNORECASE)
+    for pattern in (r"\bhuman only\b", r"\bmanual only\b", r"\boperator gated\b")
+)
+
+# This is a bounded lint for unsupported acceptance holds, not a judge of
+# human taste or authority. Facts stay in existing Issue sections/receipts.
+_MANUAL_ACCEPTANCE_HOLD = re.compile(
+    r"\b(?:requires?|needs|awaits?|waiting for|blocked (?:by|on|until))\s+"
+    r"(?:an?\s+)?(?:(?:live(?:/operator)?|operator|human|manual)[ -])?(?:acceptance|UAT)\b"
+    r"|\b(?:UAT|(?:live|operator|human|manual)[ -]acceptance(?: test)?)\s+"
+    r"(?:is|are|remains?)\s+(?:required|mandatory|needed)\b"
+    r"|\b(?:human|operator)\s+(?:must|needs to|has to|is required to)\s+"
+    r"(?:run|execute|perform)\s+(?:the\s+|an?\s+)?(?:acceptance(?: test)?|UAT)\b"
+    r"|^\s*(?:[-*]\s*)?(?:Verify:\s*)?(?:manual (?:one-day )?operator UAT|"
+    r"operator UAT|live/operator acceptance|manual QA)\s*[.!]?\s*$",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+
+_ACCEPTANCE_SECTIONS = (
+    "Scope", "Constraints", "Acceptance Criteria", "Validation / Acceptance Path", "Suggested Validation",
+)
+_HEADING = re.compile(r"(?m)^ {0,3}(#{1,6})[ \t]+(.+?)(?:[ \t]+#+)?[ \t]*$")
+_HISTORY_HEADING = re.compile(r"^(?:historical|history|previous|archive)\b", re.I)
+_COMPLETED_SCOPE_HEADING = re.compile(
+    r"(?:completed|resolved|closed|settled)\s+(?:human\s+)?(?:decisions?|choices?|exceptions?|acceptance)", re.I,
+)
+_HUMAN_ACCEPTANCE_MARKER = re.compile(
+    r"(?im)^\s*(?:[-+]\s+|\d+[.)]\s+)?(?:\[ \]\s+)?"
+    r"(?P<current>current )?human acceptance exception:\s*\S.*$",
+)
+_INLINE_CODE = re.compile(r"(?<!`)(`+)(?!`)(.*?)(?<!`)\1(?!`)", re.S)
+_COMPLETED_CHOICE_CLAUSE = re.compile(
+    r"(?:(?:(?:the|prior|previous|historical|current)\s+)?"
+    r"(?:(?:cadence\s+)?(?:choice|decision|exception)|cadence)\s+"
+    r"(?:(?:is|was|has been)\s+)?(?:(?:already|now)\s+)?)?"
+    r"(?:completed|resolved|chosen|closed|done|settled)"
+    r"(?:\s+and\s+(?:completed|resolved|chosen|closed|done|settled))*", re.I,
+)
+
+
+def _current_contract_markdown(body: str) -> str:
+    """Retain current section structure; fenced examples/history are context."""
+    unfenced: list[str] = []
+    fence: tuple[str, int] | None = None
+    for raw in body.splitlines():
+        fence_match = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", raw)
+        if fence is not None:
+            if (fence_match and fence_match.group(1)[0] == fence[0]
+                    and len(fence_match.group(1)) >= fence[1] and not fence_match.group(2).strip()):
+                fence = None
+            continue
+        if fence_match and not (fence_match.group(1)[0] == "`" and "`" in fence_match.group(2)):
+            fence = fence_match.group(1)[0], len(fence_match.group(1))
+            continue
+        unfenced.append(raw)
+
+    # Immutable history is context even if it quotes a then-current condition.
+    unarchived: list[str] = []
+    history_level: int | None = None
+    for raw in unfenced:
+        heading = _HEADING.fullmatch(raw)
+        if heading:
+            level, title = len(heading.group(1)), _visible_contract_text(heading.group(2))
+            if history_level is not None and level <= history_level:
+                history_level = None
+            if _HISTORY_HEADING.search(title):
+                history_level = level
+        if history_level is not None:
+            continue
+        unarchived.append(raw)
+
+    lines: list[str] = []
+    completed_level: int | None = None
+    for index, raw in enumerate(unarchived):
+        heading = _HEADING.fullmatch(raw)
+        if heading:
+            level, title = len(heading.group(1)), _visible_contract_text(heading.group(2))
+            if completed_level is not None and level <= completed_level:
+                completed_level = None
+            if _COMPLETED_SCOPE_HEADING.fullmatch(title):
+                end = next((later for later in range(index+1, len(unarchived))
+                            if (match := _HEADING.fullmatch(unarchived[later]))
+                            and len(match.group(1)) <= level), len(unarchived))
+                subtree = "\n".join(unarchived[index+1:end])
+                # A full closed-scope declaration is only a default context.
+                # Explicit current/unresolved descendants cannot be erased by it.
+                if not _explicit_current_condition(subtree):
+                    completed_level = level
+        if completed_level is None:
+            lines.append(raw)
+    return "\n".join(lines)
+
+
+def _visible_contract_text(current: str) -> str:
+    """Render the same bounded inline meaning in prose and section titles."""
+    current = re.sub(r"\*{1,3}|(?<!\w)_{1,3}|_{1,3}(?!\w)", "", current)
+    current = re.sub(r"\[([^\]]+)\]\([^)]*\)|\[([^\]]+)\]\[[^\]]*\]",
+                     lambda match: match.group(1) or match.group(2), current)
+    current = re.sub(r"</?(?:strong|em|b|i|code)(?:\s[^>]*)?>", "", current, flags=re.I)
+
+    def inline(match: re.Match[str]) -> str:
+        prefix = current[current.rfind("\n", 0, match.start())+1:match.start()]
+        if re.search(r"\b(?:rejects?|examples?(?: of)?|quoted examples?)\s*[:=]?\s*$", prefix, re.I):
+            return ""
+        return " ".join(match.group(2).split())
+
+    return _INLINE_CODE.sub(inline, current)
+
+
+def _current_contract_text(body: str) -> str:
+    return _visible_contract_text(_current_contract_markdown(body))
+
+
+def _choice_status_values(block: str) -> list[str]:
+    return re.findall(
+        r"(?im)(?:^\s*(?:[-+]\s+|\d+[.)]\s+)?|[;.]\s*)(?:resolution|status):[ \t]*([^;\n]+)", block,
+    )
+
+
+def _completed_exception(block: str) -> bool:
+    """Only a complete choice-status clause can settle the current exception."""
+    marker_description = block.splitlines()[0].partition(":")[2]
+    status_values = _choice_status_values(block)
+    # Explicit current status wins over a topic. Conflicting/unknown declarations
+    # remain held. Without fields, only a full declarative choice clause counts;
+    # adjectives such as 'completed audio sample' are never completion evidence.
+    declarations = status_values or [marker_description]
+    return all(_COMPLETED_CHOICE_CLAUSE.fullmatch(re.split(r"[.;]", value, maxsplit=1)[0].strip())
+               is not None for value in declarations)
+
+
+def _human_exception_blocks(section: str) -> list[tuple[re.Match[str], str]]:
+    starts = list(_HUMAN_ACCEPTANCE_MARKER.finditer(section))
+    blocks = []
+    for index, start in enumerate(starts):
+        end = starts[index+1].start() if index+1 < len(starts) else len(section)
+        block = section[start.start():end]
+        marker_end = start.end()-start.start()
+        boundary = re.search(r"(?m)^\s*(?:(?:[-+]\s+)?\[[ xX]\]\s+|#{1,6}\s+)", block[marker_end:])
+        if boundary:
+            block = block[:marker_end+boundary.start()]
+        blocks.append((start, block.lstrip()))
+    return blocks
+
+
+def _explicit_current_condition(subtree: str) -> bool:
+    visible = _visible_contract_text(subtree)
+    if any(match.group(2).casefold().startswith("current ") for match in _HEADING.finditer(visible)):
+        return True
+    return any(not _completed_exception(block) and (marker.group("current") or _choice_status_values(block))
+               for marker, block in _human_exception_blocks(visible))
+
+
+def _has_human_acceptance_exception(body: str) -> bool:
+    """Bind all facts to one current, unresolved exception in the contract."""
+    sections = extract_sections(_current_contract_text(body))
+    facts = (
+        r"\b(?:observable (?:choice|observation)|observation|choice):[ \t]*(.+)",
+        r"\b(?:why it cannot be automated|cannot (?:be automated|automate) because):[ \t]*(.+)",
+        r"\bowner:[ \t]*(.+)",
+        r"\bunblocks_when:[ \t]*(.+)",
+    )
+    for name in _ACCEPTANCE_SECTIONS:
+        section = sections.get(_normalize_heading(name), "")
+        for _, block in _human_exception_blocks(section):
+            if _completed_exception(block):
+                continue
+            if all(any(_non_placeholder_lines(m.group(1)) for m in re.finditer(p, block, re.I)) for p in facts):
+                return True
+    return False
+
+
+def _has_acceptance_hold(body: str, labels: Sequence[str]) -> bool:
+    sections = extract_sections(_current_contract_text(body))
+    acceptance_text = "\n".join(
+        sections.get(_normalize_heading(name), "")
+        for name in _ACCEPTANCE_SECTIONS
+    )
+    positive_hold = any(
+        not re.search(r"\b(?:no|not|never|without|automated|automatic|scripted)\s*$",
+                      acceptance_text[acceptance_text.rfind('\n', 0, match.start())+1:match.start()], re.I)
+        for match in _MANUAL_ACCEPTANCE_HOLD.finditer(acceptance_text)
+    )
+    return "action:human-acceptance" in labels or positive_hold
+
 
 @dataclass(frozen=True)
 class AcceptanceCriteriaReport:
@@ -168,13 +358,16 @@ def _normalize_heading(value: str) -> str:
 
 def extract_sections(body: str) -> dict[str, str]:
     sections: dict[str, str] = {}
-    heading_pattern = re.compile(r"^#{2,6}\s+(.+?)\s*$", re.MULTILINE)
-    matches = list(heading_pattern.finditer(body))
+    matches = list(_HEADING.finditer(body))
     for index, match in enumerate(matches):
-        title = re.sub(r"\s+\(optional\)\s*$", "", match.group(1).strip(), flags=re.I)
+        title = re.sub(r"\s+\(optional\)\s*$", "", _visible_contract_text(match.group(2)).strip(), flags=re.I)
         start = match.end()
-        end = matches[index + 1].start() if index + 1 < len(matches) else len(body)
-        sections[_normalize_heading(title)] = body[start:end].strip()
+        end = next((later.start() for later in matches[index+1:]
+                    if len(later.group(1)) <= len(match.group(1))), len(body))
+        name = _normalize_heading(title)
+        # Current descendants belong to their ancestor. A repeated section may
+        # add requirements, but cannot overwrite an earlier current condition.
+        sections[name] = "\n".join(filter(None, (sections.get(name, ""), body[start:end].strip())))
     return sections
 
 
@@ -266,11 +459,12 @@ def _is_new_behavioral_test_file_target(target: str, path: str) -> bool:
     return (
         path.startswith("tests/")
         and path.endswith(".py")
+        and is_durable_repo_path(path)
         and is_resolvable_verify_target(target)
     )
 
 
-def _target_has_missing_file_path(target: str) -> bool:
+def _target_has_missing_file_path(target: str, repo_root: Path = REPO_ROOT) -> bool:
     if re.search(r"<[^>]+>", target):
         return False
     path = _verify_file_path(target)
@@ -279,12 +473,12 @@ def _target_has_missing_file_path(target: str) -> bool:
     candidate = Path(path)
     if candidate.is_absolute() or ".." in candidate.parts:
         return True
-    return not (REPO_ROOT / candidate).is_file() and not _is_new_behavioral_test_file_target(
+    return not (repo_root / candidate).is_file() and not _is_new_behavioral_test_file_target(
         target, path
     )
 
 
-def _target_has_existing_file_path(target: str) -> bool:
+def _target_has_existing_file_path(target: str, repo_root: Path = REPO_ROOT) -> bool:
     if re.search(r"<[^>]+>", target):
         return False
     path = _verify_file_path(target)
@@ -294,7 +488,7 @@ def _target_has_existing_file_path(target: str) -> bool:
     return (
         not candidate.is_absolute()
         and ".." not in candidate.parts
-        and (REPO_ROOT / candidate).is_file()
+        and (repo_root / candidate).is_file()
     )
 
 
@@ -324,12 +518,7 @@ def _has_concrete_verify_marker(item: str) -> bool:
     return (
         bool(targets)
         and len(set(targets)) == len(targets)
-        and all(
-            is_resolvable_verify_target(target)
-            or _target_has_existing_file_path(target)
-            or _target_has_missing_file_path(target)
-            for target in targets
-        )
+        and all(is_resolvable_verify_target(target) for target in targets)
     )
 
 
@@ -351,25 +540,31 @@ def _is_joined_verify_target(target: str) -> bool:
     )
 
 
-def _joined_verify_targets(item: str) -> list[str]:
+def _joined_verify_targets(item: str, repo_root: Path = REPO_ROOT) -> list[str]:
     return [
         target
         for target in _verify_targets(item)
-        if _is_joined_verify_target(target) and _target_has_missing_file_path(target)
+        if _is_joined_verify_target(target)
+        and _target_has_missing_file_path(target, repo_root)
     ]
 
 
-def _missing_verify_file_paths(item: str) -> list[str]:
+def _missing_verify_file_paths(item: str, repo_root: Path = REPO_ROOT) -> list[str]:
     missing_paths: list[str] = []
     for target in _verify_targets(item):
-        if _target_has_missing_file_path(target):
+        if _target_has_missing_file_path(target, repo_root):
             path = _verify_file_path(target)
             if path is not None:
                 missing_paths.append(path)
     return missing_paths
 
 
-def analyze_acceptance_criteria(section: str | None) -> AcceptanceCriteriaReport:
+def analyze_acceptance_criteria(
+    section: str | None,
+    *,
+    resolve_files: bool = True,
+    repo_root: Path = REPO_ROOT,
+) -> AcceptanceCriteriaReport:
     lines = _non_placeholder_lines(section)
     items = _extract_acceptance_items(section)
     malformed = bool(lines) and not items
@@ -379,11 +574,11 @@ def analyze_acceptance_criteria(section: str | None) -> AcceptanceCriteriaReport
         if not _has_concrete_verify_marker(item)
     ]
     missing_file_paths = [
-        path for item in items for path in _missing_verify_file_paths(item)
-    ]
+        path for item in items for path in _missing_verify_file_paths(item, repo_root)
+    ] if resolve_files else []
     joined_targets = [
-        target for item in items for target in _joined_verify_targets(item)
-    ]
+        target for item in items for target in _joined_verify_targets(item, repo_root)
+    ] if resolve_files else []
     return AcceptanceCriteriaReport(
         present=bool(items),
         count=len(items),
@@ -477,54 +672,100 @@ def _unknown_body(body: str, present: Sequence[str]) -> bool:
     return False
 
 
+def validate_in_progress_issue(issue: object, *, issue_number: int, repo_root: str | Path) -> None:
+    """Validate a fresh issue read for an already claimed delivery."""
+    if not isinstance(issue, dict):
+        raise ValueError("GitHub issue read did not return an object")
+    if type(issue_number) is not int or issue_number <= 0 or type(issue.get("number")) is not int or issue["number"] != issue_number:
+        raise ValueError("GitHub issue read returned a different issue number")
+    if str(issue.get("state", "")).lower() != "open":
+        raise ValueError("GitHub issue is not open")
+    labels = issue.get("labels")
+    if not isinstance(labels, list):
+        raise ValueError("GitHub issue read did not include a labels list")
+    names = [label.get("name") if isinstance(label, dict) else label for label in labels]
+    if any(not isinstance(name, str) for name in names):
+        raise ValueError("GitHub issue read contained an invalid label")
+    if {name for name in names if name.startswith("agent:")} != {"agent:in-progress"}:
+        raise ValueError("fresh GitHub issue lacks the sole agent:in-progress label")
+    body = issue.get("body")
+    report = classify_issue_body(body if isinstance(body, str) else "", issue_number=issue_number,
+                                 labels=names, repo_root=repo_root)
+    if report.readiness_classification != "ready_candidate":
+        raise ValueError("fresh GitHub issue failed strict readiness validation: " + report.readiness_classification)
+
+
 def classify_issue_body(
     body: str,
     *,
     issue_number: int | None = None,
     labels: Sequence[str] = (),
+    repo_root: str | Path | None = None,
+    _resolve_verify_files: bool = True,
 ) -> IssueReadinessReport:
-    sections = extract_sections(body)
+    # The fixed retained-source importer mode preserves its independently
+    # qualified candidate-file evidence. It is not a CLI or Ready-mutation bypass.
+    sections = extract_sections(_current_contract_markdown(body))
     present = [section for section in REQUIRED_SECTIONS if _section_content(sections, section) is not None]
     missing = [section for section in REQUIRED_SECTIONS if section not in present]
     present_normalized = [_normalize_heading(section) for section in present]
 
     source_docs_lines = _non_placeholder_lines(_section_content(sections, "Source Docs"))
     source_docs_present = bool(source_docs_lines)
-    ac_report = analyze_acceptance_criteria(_section_content(sections, "Acceptance Criteria"))
+    verification_root = (
+        REPO_ROOT
+        if repo_root is None
+        else Path(repo_root).expanduser().resolve()
+    )
+    ac_report = analyze_acceptance_criteria(
+        _section_content(sections, "Acceptance Criteria"),
+        resolve_files=_resolve_verify_files,
+        repo_root=verification_root,
+    )
     label_names = sorted(dict.fromkeys(labels))
+    human_acceptance_exception = _has_human_acceptance_exception(body)
+    # A current human choice never exempts an unrelated generic execution gate.
+    unsupported_acceptance = _has_acceptance_hold(body, ()) or (
+        "action:human-acceptance" in label_names and not human_acceptance_exception
+    )
+    current_prose = _current_contract_text(body)
 
     classification = "ready_candidate"
-    human_exception_required = False
+    human_exception_required = (
+        # Labels can be backed by a canonical receipt outside this body-only
+        # input. Missing body facts do not disprove that existing human hold.
+        "agent:needs-human" in label_names
+        or _contains_any(HUMAN_ONLY_PATTERNS, current_prose)
+        or _contains_any(AUTHORITY_RISK_PATTERNS, current_prose)
+        or human_acceptance_exception
+    )
 
     if _unknown_body(body, present_normalized):
         classification = "unknown"
-        human_exception_required = True
-    elif "agent:needs-human" in label_names or "agent:blocked" in label_names:
+    elif "agent:needs-human" in label_names or "agent:blocked" in label_names or human_acceptance_exception:
         classification = "not_agentable"
-        human_exception_required = True
-    elif _contains_any(NOT_AGENTABLE_PATTERNS, body):
+    elif _contains_any(NOT_AGENTABLE_PATTERNS, current_prose):
         classification = "not_agentable"
-        human_exception_required = True
     elif "Source Docs" in missing or not source_docs_present:
         classification = "missing_source_docs"
     elif missing:
         classification = "missing_required_sections"
     elif not ac_report.present or ac_report.malformed:
         classification = "malformed_acceptance_criteria"
-    elif not ac_report.verify_markers_present:
-        classification = "missing_verify_markers"
     elif ac_report.missing_verify_file_paths:
         classification = "missing_verify_file_paths"
+    elif not ac_report.verify_markers_present:
+        classification = "missing_verify_markers"
     elif _parent_reference_problem(body) is not None:
         classification = "malformed_parent_reference"
     elif admission_contract_problem(body) is not None:
         classification = "admission_contract_conflict"
-    elif _contains_any(AUTHORITY_RISK_PATTERNS, body):
+    elif _contains_any(AUTHORITY_RISK_PATTERNS, current_prose):
         classification = "authority_risk"
-        human_exception_required = True
-    elif _contains_any(AMBIGUOUS_PATTERNS, body):
+    elif unsupported_acceptance:
         classification = "ambiguous_intent"
-        human_exception_required = True
+    elif _contains_any(AMBIGUOUS_PATTERNS, current_prose):
+        classification = "ambiguous_intent"
 
     guidance = repair_guidance(
         classification=classification,
@@ -532,6 +773,23 @@ def classify_issue_body(
         source_docs_present=source_docs_present,
         ac_report=ac_report,
     )
+    if unsupported_acceptance:
+        if human_exception_required:
+            guidance.append(
+                "Re-read the current contract and latest blocker receipt before lifecycle repair. "
+                "Carry a genuine comment-backed human acceptance exception into the Issue body: "
+                "observable choice/observation, why it cannot be automated, owner and exact unblocks_when. "
+                "Missing body facts do not revoke an existing human hold or authorize automated effects. "
+                "Only after source reconciliation, route an unsupported generic hold to Builder work: "
+                "missing environment is action:restore-environment and missing automation is a bounded slice."
+            )
+        else:
+            guidance.append(
+                "Replace generic manual/live/operator acceptance with qualified automated TEST proof. "
+                "Missing environment is action:restore-environment; missing automation is bounded Builder work. "
+                "A human acceptance exception must name the observable choice/observation, why it cannot "
+                "be automated, owner and exact unblocks_when in the Issue body."
+            )
 
     return IssueReadinessReport(
         issue_number=issue_number,
@@ -694,6 +952,11 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--body-file", help="Path to an issue body markdown file.")
     parser.add_argument("--issue-number", type=int)
+    parser.add_argument(
+        "--repo-root",
+        type=Path,
+        help="Repository root to use when resolving relative Verify file paths.",
+    )
     parser.add_argument("--label", action="append", default=[], help="Issue label; may be repeated or comma-separated.")
     parser.add_argument("--output-json", help="Write JSON report to this path.")
     parser.add_argument("--output-markdown", help="Write Markdown report to this path.")
@@ -708,6 +971,7 @@ def main() -> int:
         _read_body(args),
         issue_number=_issue_number_arg(args.issue_number),
         labels=_parse_labels(args.label),
+        repo_root=args.repo_root,
     )
     payload = asdict(report)
     json_text = json.dumps(payload, indent=2, sort_keys=True) + "\n"

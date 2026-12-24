@@ -71,13 +71,59 @@ def test_long_running_checks_classify_stalled() -> None:
     )
 
     assert result.classification == "stalled"
-    assert result.recommended_next_action == "handoff_as_ci_pending_or_rerun_candidate"
+    assert result.recommended_next_action == "inspect_check_progress"
     assert result.failure is False
     assert result.stalled is True
     assert [item["name"] for item in result.pending_checks] == [
         "Unit tests (not pg)",
         "smoke",
     ]
+
+
+def test_running_required_unit_gate_keeps_waiting_through_its_120_minute_step() -> None:
+    for observed_at in ("2026-07-09T21:15:00Z", "2026-07-09T22:00:00Z", "2026-07-09T22:15:00Z"):
+        result = classify_ci_state(
+            [_check("Unit tests (not pg)", status="in_progress")],
+            now=observed_at,
+        )
+
+        assert result.classification == "wait"
+        assert result.pending_checks[0]["wait_budget_seconds"] == 8100
+        assert result.failure is False
+
+
+def test_over_budget_unit_gate_requires_progress_inspection_without_rerun_advice() -> None:
+    result = classify_ci_state(
+        [_check("Unit tests (not pg)", status="in_progress")],
+        now="2026-07-09T22:15:01Z",
+    )
+
+    assert result.classification == "stalled"
+    assert result.recommended_next_action == "inspect_check_progress"
+    assert result.failure is False
+    assert result.pending_checks[0]["wait_budget_seconds"] == 8100
+
+
+def test_queued_unit_and_unrelated_checks_keep_the_shorter_wait_budget() -> None:
+    for name, status in (("Unit tests (not pg)", "queued"), ("smoke", "in_progress")):
+        result = classify_ci_state(
+            [_check(name, status=status)],
+            now="2026-07-09T20:30:01Z",
+        )
+
+        assert result.classification == "stalled"
+        assert result.recommended_next_action == "inspect_check_progress"
+        assert result.pending_checks[0]["wait_budget_seconds"] == 1800
+
+
+def test_pending_check_without_timestamp_requires_inspection() -> None:
+    check = _check("Unit tests (not pg)", status="in_progress")
+    check.pop("started_at")
+    result = classify_ci_state([check], now="2026-07-09T20:10:00Z")
+
+    assert result.classification == "stalled"
+    assert result.recommended_next_action == "inspect_check_progress"
+    assert result.pending_checks[0]["age_seconds"] is None
 
 
 def test_failed_check_classifies_actionable_failure() -> None:
@@ -171,6 +217,37 @@ def test_latest_check_run_uses_numeric_id_to_break_timestamp_ties() -> None:
 
     assert result.classification == "green"
     assert result.checks_considered[0]["id"] == 10
+
+
+def test_skipped_duplicate_does_not_mask_running_or_failed_check() -> None:
+    for status, conclusion, expected_classification in (
+        ("in_progress", None, "wait"),
+        ("completed", "failure", "actionable_failure"),
+    ):
+        result = classify_ci_state(
+            {
+                "check_runs": [
+                    _check(
+                        "pr-contract",
+                        status=status,
+                        conclusion=conclusion,
+                        started_at="2026-08-30T01:00:00Z",
+                        check_id=1,
+                    ),
+                    _check(
+                        "pr-contract",
+                        status="completed",
+                        conclusion="skipped",
+                        started_at="2026-08-30T01:05:00Z",
+                        check_id=2,
+                    ),
+                ]
+            },
+            now="2026-08-30T01:10:00Z",
+        )
+
+        assert result.classification == expected_classification
+        assert result.checks_considered[0]["conclusion"] == conclusion
 
 
 def test_missing_expected_check_reports_missing_attachment() -> None:

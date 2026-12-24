@@ -12,6 +12,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel
 
+from app.activation.gate import ReviewState
 from app.context_bundles.construction import build_inspectable_bundle
 from app.context_bundles.schema import (
     AuthorityFlags,
@@ -22,7 +23,8 @@ from app.context_bundles.schema import (
     IncludedItem,
     ItemProvenance,
 )
-from app.knowledge_acquisition.candidate_writeback import ARTIFACT_CLASS, DEFAULT_SOURCES_DIR
+from app.knowledge_acquisition.candidate_writeback import ARTIFACT_CLASS
+from app.vault.paths import get_vault_sources_dir_rel
 from app.receipts.decision_receipt_log import decisions_receipts_dir, iter_decision_receipts
 from app.services.commitment_persistence import commitment_artifact_path, load_commitments
 from app.vault.manager import VaultContext
@@ -41,6 +43,7 @@ class DayContextItem(BaseModel):
 
     provenance_ref: str
     content: dict[str, object]
+    review_state: ReviewState | None = ReviewState.UNREVIEWED
 
 
 class DayContextSection(BaseModel):
@@ -134,7 +137,13 @@ def _read_commitments(
             "summary": record.summary,
             "changed_at": changed.isoformat(),
         }
-        day_items.append(DayContextItem(provenance_ref=artifact_path, content=content))
+        day_items.append(
+            DayContextItem(
+                provenance_ref=artifact_path,
+                content=content,
+                review_state=ReviewState.UNREVIEWED,
+            )
+        )
         included.append(
             IncludedItem(
                 artifact_id=record.commitment_id,
@@ -174,7 +183,11 @@ def _read_decision_receipts(
         }
         paired.append(
             (
-                DayContextItem(provenance_ref=provenance_ref, content=content),
+                DayContextItem(
+                    provenance_ref=provenance_ref,
+                    content=content,
+                    review_state=ReviewState.UNREVIEWED,
+                ),
                 IncludedItem(
                     artifact_id=f"decision-receipt:{object_id}:{key}",
                     path=receipt_path,
@@ -192,7 +205,7 @@ def _read_captures(
     vault_root: Path, for_date: date
 ) -> tuple[list[DayContextItem], list[IncludedItem]]:
     paired: list[tuple[DayContextItem, IncludedItem]] = []
-    sources_dir = vault_root / DEFAULT_SOURCES_DIR
+    sources_dir = vault_root / get_vault_sources_dir_rel(vault_root)
     if not sources_dir.exists():
         return [], []
     for path in sorted(sources_dir.glob("*.md")):
@@ -215,7 +228,11 @@ def _read_captures(
         }
         paired.append(
             (
-                DayContextItem(provenance_ref=artifact_path, content=content),
+                DayContextItem(
+                    provenance_ref=artifact_path,
+                    content=content,
+                    review_state=_review_state(frontmatter),
+                ),
                 IncludedItem(
                     artifact_id=content_identity,
                     path=artifact_path,
@@ -253,6 +270,21 @@ def _parse_timestamp(value: object) -> datetime:
     if parsed.tzinfo is None:
         raise ValueError("timestamp must include a timezone")
     return parsed
+
+
+def _review_state(frontmatter: dict[str, object]) -> ReviewState | None:
+    raw = str(frontmatter.get("review_state") or "").strip().lower()
+    if not raw or raw in {"draft", "provisional", "unreviewed"}:
+        return ReviewState.UNREVIEWED
+    if raw in {"accepted", "protected"}:
+        return ReviewState.ACCEPTED
+    if raw == "reviewed":
+        return ReviewState.REVIEWED
+    if raw == "rejected":
+        return ReviewState.REJECTED
+    if raw == "revised":
+        return ReviewState.REVISED
+    return None
 
 
 __all__ = [

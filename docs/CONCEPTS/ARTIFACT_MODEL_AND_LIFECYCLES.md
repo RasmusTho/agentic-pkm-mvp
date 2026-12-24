@@ -38,9 +38,11 @@ Steps 1–3 are automatic. Steps 4–5 are logged and flagged. Step 6 is never a
 
 `artifact_id` is the canonical runtime field for a resolved human vault-note
 identity. For normal human-authored vault notes, `artifact_id` must resolve to
-the note's frontmatter `uuid`; when an eligible note is missing `uuid`, the
-runtime should use the approved UUID assignment/healing path before returning
-active workspace state.
+the note's frontmatter `uuid`. Read-only inspection and grant/admission paths
+do not assign or heal a missing `uuid`; they return an unresolved identity until
+an explicitly authorized repair uses the guarded, version-checked write path.
+A recovered identity is evidence for inspection only and never authorizes that
+mutation.
 
 Paths and hashes are not artifact identity:
 
@@ -131,7 +133,7 @@ companion exists, companion.source_ref ≠ current vault path
 | `title` | Vault note (frontmatter) | Cache in companion for repair; never authoritative |
 | `review_state` | Vault note (frontmatter) | Read for policy; never write |
 | `maturity` | Vault note (frontmatter) | Read for policy; never write |
-| `uuid` | Vault note (frontmatter) | Write if missing; never overwrite existing |
+| `uuid` | Vault note (frontmatter) | Write if missing; never overwrite an established identity. A separately reviewed DEV-only operator operation may replace only a non-canonical scalar representation when Product and filesystem evidence prove the exact same identity, using one expected-version CAS and cleanup-only recovery. |
 | `content_hash` | Companion note | Compute and write |
 | `ingest_state` | Companion note | Compute and write |
 | `attachments` manifest | Companion note | Observe and write; never repair vault embeds |

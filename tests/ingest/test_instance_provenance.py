@@ -6,12 +6,15 @@ must agree for the same ingest run — both resolved from the same settings-bund
 """
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from types import SimpleNamespace
+from uuid import uuid4
 
 import pytest
 
 from app.ingest.vault_alpha import run_vault_alpha_ingest_paths
+from app.outbox.events import emit_index_object_embedded
 from app.stores import reset_store_backends
 
 
@@ -44,22 +47,24 @@ def test_companion_and_index_event_share_instance_provenance(
     """
     For a single ingest run the companion created_by_instance must equal
     the instance_id that would appear in event provenance metadata — both
-    resolved from the same settings-bundle source.
+    supplied from the same settings-bundle configuration.
 
-    This verifies that vault_alpha._resolve_instance_id() and
-    app.events.schema._instance_provenance() both draw from the same
-    runtime identity resolver (get_settings_bundle), ensuring provenance
-    is consistent between the companion surface and event metadata.
+    This verifies that the ingest consumer and its real outbox producer both
+    observe the configured instance while the Event model stays independent of
+    the settings runtime.
     """
     bundle = SimpleNamespace(
         instance=SimpleNamespace(id="home", role="master", environment="prod")
     )
+    active_bundle = [bundle]
     monkeypatch.setattr(
         "app.ingest.vault_alpha.get_settings_bundle", lambda: bundle, raising=False
     )
     monkeypatch.setattr(
-        "app.events.schema.get_settings_bundle", lambda: bundle, raising=False
+        "app.settings.runtime.get_settings_bundle", lambda: active_bundle[0], raising=False
     )
+    outbox_path = tmp_path / "index-outbox.jsonl"
+    monkeypatch.setenv("INDEX_OUTBOX_PATH", str(outbox_path))
 
     _write_layout(tmp_path)
     note = tmp_path / "provenance_test.md"
@@ -83,14 +88,18 @@ def test_companion_and_index_event_share_instance_provenance(
     assert isinstance(fm, dict)
     companion_instance = fm.get("created_by_instance", "")
 
-    # Resolve what event schema would emit for the same bundle
-    from app.events.schema import _instance_provenance
-    event_prov = _instance_provenance()
-    assert event_prov is not None, "Event schema could not resolve instance provenance"
-    event_instance_id = event_prov["instance_id"]
-
-    assert companion_instance == event_instance_id, (
-        f"companion created_by_instance={companion_instance!r} does not match "
-        f"event provenance instance_id={event_instance_id!r}; "
-        "both must draw from the same settings-bundle resolver"
+    emit_index_object_embedded(object_id=str(uuid4()))
+    active_bundle[0] = SimpleNamespace(
+        instance=SimpleNamespace(id="work-laptop", role="satellite", environment="dev")
     )
+    emit_index_object_embedded(object_id=str(uuid4()))
+    records = [json.loads(line) for line in outbox_path.read_text(encoding="utf-8").splitlines()]
+    index_events = [record for record in records if record.get("event") == "index.object.embedded"]
+    event_instances = [record["meta"]["instance_provenance"] for record in index_events]
+
+    assert event_instances[0]["instance_id"] == companion_instance
+    assert event_instances[1] == {
+        "instance_id": "work-laptop",
+        "instance_role": "satellite",
+        "environment": "dev",
+    }

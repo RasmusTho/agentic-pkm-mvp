@@ -1,4 +1,4 @@
-State: Partially implemented source specification. The explicit-URL fetch/refinement/writeback path is delivered by KA-01..06, including evidence-derived transcript availability, anchored synthesis and claims bound to retained transcript segments, deterministic coverage/confidence reporting, and authority-banded review-required proposal rendering. Pragmatic discovery V1 is delivered by #3915/#3920: one OAuth account, one ordinary owned playlist selected as Inbox, explicit manual sync, sanitized status, and review-required draft candidates. Liked Videos, multi-playlist product sync, scheduling, subscriptions/RSS/Takeout, backfill, analytics, broad CLI/UI, and full-media work remain target state and are not shipped claims.
+State: Partially implemented source specification. The explicit-URL fetch/refinement/writeback path is delivered by KA-01..06, including evidence-derived transcript availability, anchored synthesis and claims bound to retained transcript segments, deterministic coverage/confidence reporting, and authority-banded review-required proposal rendering. YouTube Source Note v2 is delivered and accepted under parent #4107 (see `:: Writeback`): durable anchored lineage, portable versioned source bundles, conservative content routing and modules, gated ontology proposals, timestamped moments with bounded default frame capture, the governed interest overlay, and a no-egress quality evaluation; the owner gold-set quality run (#5756) is pending. Pragmatic discovery V1 is delivered by #3915/#3920: one OAuth account, one ordinary owned playlist selected as Inbox, explicit manual sync, sanitized status, and review-required draft candidates. The bounded YSS-06 continuation (#3921 / PR #5616) adds gated discovery scheduling for this Inbox; acquisition draining remains operator-invoked. Bounded YSS-07 registry import and subscription RSS discovery (#3922) add an internal capability path without a subscription UI or widening the one-Inbox V1 product outcome. Backfill, analytics, broad CLI/UI, and full-media work remain target state and are not shipped claims.
 Doc role: Source instance specification
 Authority: Instantiates `SOURCE_PLUGIN_CONTRACT.md` for YouTube. Mechanism choices are grounded in `RESEARCH_2026-07.md` (mid-2026 verification). The triage flow for the resulting artifacts is owned by `docs/CONTEXTUALIZATION_LAYER/INGESTION_AND_TRIAGE_POLICY.md` §4.3; the artifact class by `LIFE_WIDE_ARTIFACT_TAXONOMY.md` (`youtube_source_note`).
 
@@ -46,29 +46,43 @@ consumers can weigh quality (manual > ASR > auto-captions, per the research memo
 
 ## Metadata
 
-Fetched with (not before) captions via the same yt-dlp call: title, channel + channel ID, publish
-date, duration, description, chapters, tags, language, thumbnail reference. Metadata lands in the
-`raw` record and drives the early rejection filters (language, duration, duplicate, ignored
-channel) defined in the pipeline contract.
+The `candidate_metadata_only` policy fetches title, channel + channel ID, publish date, duration,
+description, chapters, tags, language, and thumbnail reference with one logged-out yt-dlp metadata
+request. It does not request caption tracks, download media, run ASR, or invoke an extractor. The
+raw payload declares `acquisition_method: metadata_only` and uses the versioned
+`youtube-metadata-v1:sha256:<digest>` identity. The deterministic `normalize_metadata@1` artifact
+retains raw lineage and the same stable metadata projection. Unchanged metadata is a traced
+deduplication no-op; changed acquired metadata creates a new raw and normalized identity.
 
-## Discovery (Inbox V1 shipped; broader Phase 4 target state)
+The existing transcript path fetches this metadata with captions in its existing yt-dlp call.
+Metadata lands in the `raw` record and drives the early rejection filters (language, duration,
+duplicate, ignored channel) defined in the pipeline contract.
 
-The shipped V1 uses point 4 only for one ordinary owned playlist selected as Inbox. Points 1–3,
-Liked Videos, other playlists, and scheduled operation remain deferred target state. The broader
-mechanism record below is retained for future re-contracting, not as a shipped claim:
+## Discovery (Inbox V1 shipped; bounded YSS-07 capability delivered)
 
-1. **Bootstrap + periodic reconcile: Google Takeout** — `subscriptions.csv` (channel IDs/titles)
-   and playlist CSVs (incl. Liked). Takeout is snapshot-grade: bootstrap and drift repair, not the
-   live feed. Watch Later is absent from Takeout (removed 2020).
-2. **Incremental: per-channel RSS/Atom feeds** — `videos.xml?playlist_id=UULF<channel>` (uploads,
-   Shorts/live excluded) polled at relaxed cadence. No auth, no quota, ~15 most recent items per
-   feed; the `discover` cursor is newest-published-seen per feed.
+The user-facing V1 still uses point 4 only for one ordinary owned playlist selected as Inbox.
+YSS-06 adds discovery-only scheduling for that Inbox. YSS-07 adds a separate internal subscription
+registry/RSS path through Takeout import and per-channel discovery with four acquisition modes; it
+adds no schedule, backfill, subscription setup/status surface, or automatic promotion. The
+mechanism record below distinguishes that bounded capability from the remaining deferred work:
+
+1. **Bootstrap: Google Takeout** — `subscriptions.csv` (channel IDs/titles) and playlist CSVs
+   (incl. Liked) import into registry bindings. Takeout is snapshot-grade; re-import preserves
+   existing cursor/policy/state and does not delete bindings absent from a later export. Watch
+   Later is absent from Takeout (removed 2020).
+2. **Incremental: per-channel RSS/Atom feeds** —
+   `videos.xml?channel_id=UC<channel-id>` (uploads, Shorts/live excluded). The YSS-07 poller is
+   manual-callable and has no scheduler. YouTube RSS requires no auth or Data API quota and returns
+   a bounded recent-entry window; the cursor is newest-published-seen plus recent entry IDs.
+   DTDs/entities, non-UTF-8 feeds, redirects, and oversized payloads are refused.
 3. **Gap repair: yt-dlp `--flat-playlist`** logged-out, rare cadence (weekly/monthly), as
-   `backfill` — catches anything past the RSS window. Convergent with what Pinchflat /
-   TubeArchivist / ytdl-sub all landed on: cheap frequent incremental + rare full reconcile.
-4. **YouTube Data API v3:** shipped for the one manual Inbox route with OAuth 2.0 at exactly
+   `backfill` — catches anything past the RSS window. This remains YSS-08 deferred work.
+4. **YouTube Data API v3:** shipped for manual and gated scheduled Inbox discovery with OAuth 2.0
+   at exactly
    `youtube.readonly`, fully degradable per `auth_degradation`. Its broader use for private,
    multi-playlist, or Liked Videos discovery remains deferred. Subscriptions stay off the API.
+   YSS-07 language/duration filters use the existing logged-out metadata-only yt-dlp boundary when
+   the RSS payload lacks a required criterion.
 5. **Watch Later / Watch History: unsupported.** The Data API does not expose them, and cookies,
    scraping, and browser sessions are banned in the standard flow (revised 2026-07-16 — the
    former "optional cookie-based degradable capability" posture is removed). The supported
@@ -85,6 +99,14 @@ template (`docs/examples/vault-templates/youtube-source-note.md`). Metadata, pro
 owner-authored takeaways/open threads, one `Proposals (non-authoritative)` wrapper for registered
 extraction output, and deterministic evidence/lineage. Production acquisition renders anchored
 `synthesis@1` and `claims@1` modules; explicit legacy `summary@2` policies remain supported.
+A deterministic content router (YSNV2-07, #4114) may add at most two ranked
+`decision_framework`/`documentary_science` modules of anchored verbatim source excerpts after
+that spine inside the same wrapper; uncertain routing renders the generic note, and routing or
+module failure renders a visibly `degraded` generic note without removing spine evidence.
+Metadata-only candidates render no proposal modules and no derived transcript attachment. They
+retain source URL/title/creator/published metadata, raw and normalized metadata lineage,
+`transcript_available: false`, `authority.requires_review: true`, `review_state: draft`, and
+`triage_state: captured`. The existing candidate WriteGuard and first-write-wins rules apply.
 Generated content never enters
 the owner band, and first-write-wins replay leaves every byte of an existing note unchanged.
 
@@ -120,14 +142,45 @@ decision, takeaway, or approval; impersonates a reserved band; contains a Unicod
 uses an active Obsidian embed that could materialize unvalidated content. This is a finite
 authority lint, not a semantic claims-quality classifier.
 
-Process-local extraction results, the single delivered `summary@2` module, and title-bearing
-candidate paths remain V1 limitations or deliberate choices, not retroactive defects. They may
-change only through the bounded YouTube Source Note v2 child contracts. Those contracts preserve
-immutable raw evidence, first-write-wins candidate notes, and the rule that a candidate is terminal
-only after its note has materialized. Re-extraction or upgrade must create a versioned proposal
-companion rather than overwrite the original candidate or human-authored content. These bounded
-deliveries do not ship the later v2 modules, change title-bearing paths or persistence, alter
-D1–D6, or introduce ProfileAgent behavior.
+YouTube Source Note v2 is delivered and accepted under parent #4107: all twelve child contracts
+(#4108–#4119) and integration slices #5746, #5747 and #5749 are merged, and
+`tests/knowledge_acquisition/test_source_note_quality.py::test_v2_end_to_end_invariant_matrix`
+proves immutable versioned bundle evidence, anchored claims, non-destructive D5 materialization,
+governed overlay admission, bounded frame capture, and no-egress replay together. Extraction
+lineage is durable (#4111), and title-bearing candidate paths remain a deliberate V1 choice. The
+v2 contracts preserve immutable raw evidence, first-write-wins candidate notes, and the rule that
+a candidate is terminal only after its note has materialized. Re-extraction or upgrade creates a
+versioned proposal companion rather than overwriting the original candidate or human-authored
+content.
+The owner revised the D1 frame-capture direction on 2026-09-30; D2–D6 remain as recorded.
+Issue #4118 delivers the bounded YSNV2-11 frame-capture stage (`source_frames.capture_source_frames`)
+under that direction. Issue #5746 wires #4116 moments and that stage into acquisition-time notes:
+every transcript-bearing acquisition persists timestamp-only key moments, attempts bounded default
+capture, and renders a `Timestamped moments` proposal section (timestamp link, transcript anchors,
+D6 rationale) with the retained context frame embedded as a Markdown image. Capture degradation
+renders timestamps-only with no placeholder and a visible `Source frames` evidence status; capture
+infrastructure failures dead-letter the candidate stage. Metadata-only candidates render no moments
+and attempt no capture, and replay never recaptures, only re-referencing an already retained frame.
+ProfileAgent behavior was delivered separately as GOVPROF-01–03 under parent #4944;
+that profile capability does not ship the separate YouTube overlay renderer, which Issue #4117 delivers
+as a read-only consumer; Issue #5747 wires it into acquisition-time transcript notes with a
+deterministic local connection producer and the vault context's explicit active scope. Issue #5749
+binds that scope in production only from the acquisition request policy snapshot (`active_scope_id`)
+or an explicit operator `--scope` on `acquire-youtube`/`acquire-replay`; an unset or invalid scope
+renders the explicit no-profile line, and the scope is never inferred from vault identity or paths.
+No source-registry binding policy writes the snapshot key yet, so drained requests currently render
+no-profile.
+
+Issue #4119 (YSNV2-12) adds a read-only, no-egress quality evaluation of these notes
+(`source_note_quality.evaluate_source_note`). It never writes a note, companion, or ObjectStore
+record, and it is not invoked by acquisition or replay. The evaluation resolves every rendered
+synthesis sentence, claim, moment, and overlay quote against the note's durable lineage. It names
+failed mechanical criteria (evidence lineage, anchor validity, claim entailment, must-capture
+recall) against a versioned gold set. Real-world note quality is not yet measured: the owner's
+must-capture annotations under receipt `ysnv2_gold_set_annotation_scope.v1` and the first
+operator-visible quality run are pending in #5756. Known Defects KD-0A5C9F1AB7EE (router
+thresholds), KD-6BD17B74F8B3 (moment budget uses transcript span) and KD-14B32C6A1CB0 (no
+registry writer for the drained-request scope) stay deferred on #4172.
 
 The portable-source-bundle delivery adds a derived, rebuildable vault transcript and `source.json`
 under the YouTube attachment root (`Sources/YouTube/_attachments` by default). The stable

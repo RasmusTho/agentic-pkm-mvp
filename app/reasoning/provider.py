@@ -7,14 +7,19 @@ from pathlib import Path
 from typing import Any, Dict, List, Tuple
 from uuid import UUID
 
-from app.components.llm.fabric import ChatClient, LLMBackendTimeout
-from app.components.llm.router import LLMRoute
+from app.components.llm.fabric import (
+    ChatClient,
+    LLMBackendTimeout,
+    get_chat_client_for_route,
+)
+from app.components.llm.router import LLMRoute, LLMTaskIntent
+from app.settings.models import LLMRoutingSettings, SettingsBundle
 from app.settings.reasoning_route import resolve_effective_reasoning_route
 from app.llm.trace import log_llm_call
 from app.reasoning.prompts import SYSTEM_PROMPT, build_user_prompt
 from app.reasoning.schema import ReasoningInput, ReasoningOutput, ReasoningValidationError, validate_output
 from app.reasoning.models import ReasoningMode, ReasoningRun
-from app.stores import get_object_store
+from app.stores import get_object_store, resolve_object_store_port
 
 _FIXTURE_PATH = Path("data") / "golden" / "reasoning_samples.jsonl"
 
@@ -50,6 +55,7 @@ def _call_chat(
     agent: str | None,
     kind: str | None,
     trace_id: str | None,
+    llm_routing: LLMRoutingSettings | None = None,
 ) -> str:
     try:
         response, _ = _call_chat_with_route(
@@ -58,6 +64,7 @@ def _call_chat(
             agent=agent,
             kind=kind,
             trace_id=trace_id,
+            llm_routing=llm_routing,
         )
     except ReasoningRouteExecutionError as exc:
         # Every provider-neutral reasoning caller, not only CLAIMS, records
@@ -84,11 +91,15 @@ def _call_chat_with_route(
     agent: str | None,
     kind: str | None,
     trace_id: str | None,
+    llm_routing: LLMRoutingSettings | None = None,
 ) -> tuple[str, dict[str, object]]:
     # All provider-neutral reasoning paths use the same effective resolver as
     # settings-explain and failure tracing.
-    route = resolve_effective_reasoning_route()
-    client = ChatClient(route)
+    settings = SettingsBundle(llm_routing=llm_routing) if llm_routing is not None else None
+    route = resolve_effective_reasoning_route(settings=settings)
+    client = get_chat_client_for_route(
+        LLMTaskIntent(task_kind=task_kind), selected_route=route
+    )
     try:
         response = client.chat(
             task_kind,
@@ -98,7 +109,7 @@ def _call_chat_with_route(
             trace_id=trace_id,
         )
     except Exception as exc:
-        raise ReasoningRouteExecutionError(route, exc) from exc
+        raise ReasoningRouteExecutionError(client.route, exc) from exc
     return response, _route_payload(client.route)
 
 
@@ -192,8 +203,8 @@ def get_reasoner() -> BaseDeliberationAgent:
     return get_deliberation_agent()
 
 
-def _load_object_text(object_id: str) -> Tuple[str, dict]:
-    store = get_object_store()
+def _load_object_text(object_id: str, *, vault_binding_id: str | None = None) -> Tuple[str, dict]:
+    store = resolve_object_store_port(vault_binding_id=vault_binding_id).store if vault_binding_id is not None else get_object_store()
     try:
         obj = store.get(UUID(str(object_id)))
     except Exception:
@@ -241,6 +252,8 @@ def run_reasoning(
     answer_style: str | None = None,
     agent: str | None = None,
     kind: str | None = None,
+    llm_routing: LLMRoutingSettings | None = None,
+    vault_binding_id: str | None = None,
 ) -> ReasoningRun:
     agent_name = agent or "reasoning"
     kind_name = kind or f"reasoning.{mode.value}"
@@ -260,7 +273,7 @@ def run_reasoning(
                 result=output.model_dump(),
             )
         object_id = object_ids[0]
-        text, metadata = _load_object_text(object_id)
+        text, metadata = _load_object_text(object_id, vault_binding_id=vault_binding_id) if vault_binding_id is not None else _load_object_text(object_id)
         if not text:
             output = ReasoningOutput(
                 outcome="missing_input", degraded_reason="missing_input"
@@ -333,7 +346,7 @@ def run_reasoning(
         if not object_ids:
             return ReasoningRun(mode=mode, trace_id=trace_id, object_uuids=[], status="failed", error="no object ids provided")
         object_id = object_ids[0]
-        text, _ = _load_object_text(object_id)
+        text, _ = _load_object_text(object_id, vault_binding_id=vault_binding_id) if vault_binding_id is not None else _load_object_text(object_id)
         if not text:
             return ReasoningRun(
                 mode=mode,
@@ -385,7 +398,7 @@ def run_reasoning(
     if mode == ReasoningMode.RANKING:
         texts: List[Tuple[str, str]] = []
         for oid in object_ids:
-            text, _ = _load_object_text(oid)
+            text, _ = _load_object_text(oid, vault_binding_id=vault_binding_id) if vault_binding_id is not None else _load_object_text(oid)
             if text:
                 texts.append((oid, text))
         if not texts:
@@ -462,7 +475,7 @@ def run_reasoning(
             )
         context_lines: List[str] = []
         for oid in object_ids:
-            text, _ = _load_object_text(oid)
+            text, _ = _load_object_text(oid, vault_binding_id=vault_binding_id) if vault_binding_id is not None else _load_object_text(oid)
             if text:
                 context_lines.append(f"- {oid}: {_simple_preview(text, 180)}")
         backend = _reasoning_backend()
@@ -528,9 +541,11 @@ def run_reasoning(
         )
     if mode == ReasoningMode.ASK_ANSWER:
         backend = _reasoning_backend()
-        provider = (os.getenv("LLM_PROVIDER") or "mock").strip().lower()
-        provider = "mock" if provider in {"", "fake"} else provider
-        is_mock_provider = provider == "mock"
+        scoped_settings = (
+            SettingsBundle(llm_routing=llm_routing) if llm_routing is not None else None
+        )
+        route = resolve_effective_reasoning_route(settings=scoped_settings)
+        is_mock_provider = route.provider == "mock"
         if not question:
             return ReasoningRun(
                 mode=mode,
@@ -550,6 +565,7 @@ def run_reasoning(
                 trace_id=trace_id,
                 object_uuids=list(object_ids),
                 result={"answer": answer_text},
+                llm_route=_route_payload(route),
                 status="ok",
             )
         user_lines = [f"Question: {question}"]
@@ -569,6 +585,7 @@ def run_reasoning(
                 agent=agent_name,
                 kind=kind_name,
                 trace_id=trace_id,
+                llm_routing=llm_routing,
             )
             answer_text = (raw or "").strip()
         except LLMBackendTimeout:
@@ -606,8 +623,9 @@ def run_reasoning(
     )
 
 
-def run_reasoning_claims_for_object(object_id: str, trace_id: str | None = None) -> ReasoningOutput:
-    run = run_reasoning(ReasoningMode.CLAIMS, [object_id], trace_id=trace_id)
+def run_reasoning_claims_for_object(object_id: str, trace_id: str | None = None, *, vault_binding_id: str | None = None) -> ReasoningOutput:
+    run = (run_reasoning(ReasoningMode.CLAIMS, [object_id], trace_id=trace_id, vault_binding_id=vault_binding_id)
+           if vault_binding_id is not None else run_reasoning(ReasoningMode.CLAIMS, [object_id], trace_id=trace_id))
     if isinstance(run.result, dict):
         try:
             return ReasoningOutput.model_validate(run.result)

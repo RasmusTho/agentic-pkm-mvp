@@ -273,8 +273,8 @@ def test_deploy_channel_test_explicit_vault_uses_governed_overlay_order(
         assert service["image"] == f"ghcr.io/rasmustho/pkm-app:{IMAGE_SHA}"
 
     finalizer = services["instance-state-init"]
-    assert _mount_source(finalizer, "/app/vault") == selected_vault
-    assert _mount_is_read_only(finalizer, "/app/vault")
+    assert _mount_source(finalizer, "/app/vault") is None
+    assert _mount_source(finalizer, "/app/selected-vault") is None
 
     migrate = _environment(services["migrate"])
     assert migrate["DATABASE_URL"].endswith("/app_test")
@@ -302,8 +302,8 @@ def test_deploy_channel_non_test_explicit_vault_uses_legacy_overlay_only(
         assert env["DB_DSN"].endswith("/app")
 
     finalizer = services["instance-state-init"]
-    assert _mount_source(finalizer, "/app/vault") == selected_vault
-    assert _mount_is_read_only(finalizer, "/app/vault")
+    assert _mount_source(finalizer, "/app/vault") is None
+    assert _mount_source(finalizer, "/app/selected-vault") is None
 
 
 @requires_docker
@@ -331,6 +331,78 @@ def test_full_host_vault_does_not_add_deadlocking_duplicate_legacy_mount(
         assert env["VAULT_ROOT"] == str(selected_vault)
         assert env["VAULT_ROOT_DEV"] == str(selected_vault)
         assert env["WATCHER_VAULT_PATH"] == str(selected_vault)
+
+
+@requires_docker
+def test_deploy_channel_linux_srv_vault_uses_exact_host_path_overlay(
+    tmp_path: Path,
+) -> None:
+    selected_vault = Path("/srv/ygg-dev/vault/selected-vault")
+    services = _services(
+        _render_deploy_compose(
+            tmp_path,
+            channel="dev",
+            explicit_vault=True,
+            selected_vault=selected_vault,
+        )
+    )
+
+    for service_name in ("api", "worker", "watcher"):
+        service = services[service_name]
+        env = _environment(service)
+        assert _mount_source(service, str(selected_vault)) == str(selected_vault)
+        assert _mount_source(service, "/srv") is None
+        assert _mount_source(service, "/app/vault") is None
+        assert env["VAULT_ROOT"] == str(selected_vault)
+        assert env["VAULT_ROOT_DEV"] == str(selected_vault)
+        assert env["WATCHER_VAULT_PATH"] == str(selected_vault)
+
+    finalizer = services["instance-state-init"]
+    assert _mount_source(finalizer, str(selected_vault)) is None
+    assert _mount_source(finalizer, "/srv") is None
+
+
+@requires_docker
+def test_deploy_channel_noncanonical_aliases_keep_legacy_vault_overlay(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    canonical_root = "/srv/ygg-dev/vault/selected-vault"
+    pythonpath = tmp_path / "pythonpath"
+    pythonpath.mkdir()
+    (pythonpath / "sitecustomize.py").write_text(
+        "import os\n"
+        "_realpath = os.path.realpath\n"
+        f"_aliases = {{'/srv/alias': {canonical_root!r}, "
+        f"'/Users/selected-vault': {canonical_root!r}, "
+        f"'/Volumes/selected-vault': {canonical_root!r}}}\n"
+        "def _realpath_with_aliases(path, *args, **kwargs):\n"
+        "    return _aliases.get(os.fspath(path), _realpath(path, *args, **kwargs))\n"
+        "os.path.realpath = _realpath_with_aliases\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("PYTHONPATH", str(pythonpath))
+
+    selectors = (
+        "/srv/alias",
+        "/Users/selected-vault",
+        "/Volumes/selected-vault",
+        "/srv/ygg-dev/vault/../vault/selected-vault",
+    )
+    for index, selector in enumerate(selectors):
+        services = _services(
+            _render_deploy_compose(
+                tmp_path / str(index),
+                channel="dev",
+                explicit_vault=True,
+                selected_vault=Path(selector),
+            )
+        )
+        api = services["api"]
+        env = _environment(api)
+        assert _mount_source(api, "/app/vault") == selector
+        assert _mount_source(api, canonical_root) is None
+        assert env["VAULT_ROOT"] == "/app/vault"
 
 
 @requires_docker
@@ -449,6 +521,8 @@ def test_deploy_and_rollback_share_vault_overlay_selection() -> None:
     script = DEPLOY_SCRIPT.read_text(encoding="utf-8")
 
     assert script.count("deploy_channel_compose") == 2  # source path + one wrapper call
-    assert "compose pull api worker watcher heimdal-capture-watch companion-ui" in script
-    assert script.count("compose up -d --force-recreate api worker watcher heimdal-capture-watch companion-ui") == 2
+    assert "pull_channel_images()" in script
+    assert 'compose pull "${services[@]}"' in script
+    assert 'runtime_services+=(heimdal-capture-watch)' in script
+    assert 'compose up -d --force-recreate "${runtime_services[@]}" companion-ui' in script
     assert 'if [ "${action}" = "rollback" ]' in script

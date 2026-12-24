@@ -8,8 +8,10 @@ from typing import Any
 
 import yaml
 
+from app.config.paths import resolve_optional_vault_root
 from app.events.types import INGEST_NORMALIZE_DONE
 from app.ingest.episode_ref import episode_ref_from_frontmatter
+from app.knowledge.profile_authority_store import assert_profile_note_ingestible
 from app.objects import ObjectStore
 from app.services.audit import audit_event
 
@@ -144,29 +146,58 @@ class _DomainObjectShim:
     source_ref: str | None
 
 
-def run(path: str, *, trace_id: str, artifact_kind: str | None = None) -> dict[str, Any]:
+def run(
+    path: str,
+    *,
+    trace_id: str,
+    artifact_kind: str | None = None,
+    persist: bool = True,
+    vault_root: Path | str | None = None,
+) -> dict[str, Any]:
     """
     End-to-end:
     - normalize file into domain_object
-    - create shim matching ObjectStore expectations
-    - save via ObjectStore (memory + DB if available)
+    - when requested, create a shim matching ObjectStore expectations and save it
+      (memory + DB if available)
     """
-    store = ObjectStore()
     dom = normalize_file(path, trace_id=trace_id, artifact_kind=artifact_kind)
 
-    shim = _DomainObjectShim(
-        uuid=dom["uuid"],
-        kind=dom["kind"],
-        payload=dom["payload"],
-        created_at=datetime.now(timezone.utc),
-        source_ref=dom.get("source_ref") or dom["payload"].get("source_path"),
-    )
+    if persist:
+        source_path = Path(path).expanduser().resolve(strict=True)
+        resolved_root = (
+            Path(vault_root).expanduser().resolve(strict=True)
+            if vault_root is not None
+            else resolve_optional_vault_root()
+        )
+        if resolved_root is not None:
+            resolved_root = resolved_root.expanduser().resolve(strict=True)
+            try:
+                relative_path = source_path.relative_to(resolved_root).as_posix()
+            except ValueError:
+                relative_path = ""
+            if relative_path:
+                frontmatter, _ = _split_frontmatter(dom["payload"]["raw_text"])
+                source_uuid = frontmatter.get("uuid") or frontmatter.get("id")
+                assert_profile_note_ingestible(
+                    resolved_root,
+                    relative_path,
+                    str(source_uuid) if source_uuid else None,
+                    source_text=dom["payload"]["raw_text"],
+                )
+        store = ObjectStore()
+        shim = _DomainObjectShim(
+            uuid=dom["uuid"],
+            kind=dom["kind"],
+            payload=dom["payload"],
+            created_at=datetime.now(timezone.utc),
+            source_ref=dom.get("source_ref") or dom["payload"].get("source_path"),
+        )
 
-    store.save_object(
-        shim,
-        emit_outbox=False,
-        trace_id=trace_id,
-    )
+        store.save_object(
+            shim,
+            emit_outbox=False,
+            trace_id=trace_id,
+        )
 
     out = {
         "event": INGEST_NORMALIZE_DONE,

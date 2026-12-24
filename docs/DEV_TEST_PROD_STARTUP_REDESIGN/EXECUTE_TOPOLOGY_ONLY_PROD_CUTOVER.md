@@ -24,6 +24,18 @@ Fences old writers, proves backup and rollback anchor, activates the exact artif
 
 The cutover plan names one digest and no migration or feature delta. Any ambiguous vault, absent anchor, cross-channel overlap, or unknown migration state is a hard stop.
 
+## Receipt Recording
+
+`python -m app.release_channels.prod_topology_cutover` writes the first
+`ops/deployments/prod-latest.json` into the PROD native deploy root after the operator has
+moved the running fleet onto pinned images with no code or schema change. It records evidence
+only. It refuses unless the supplied `fleet_model_fitness.v1` output is a passing pinned-image
+result for the same SHA on every service, the backup, schema, rollback-drill and reboot
+evidence files are present, the vault manifest is identical across the reboot, and no receipt
+exists yet. It is standard-library only, so a copy can run on the PROD VM, whose installed
+deploy tooling predates it. The receipt satisfies the promotion admission's cutover predicate
+(`stable_promotion._pinned_model`); the next normal deploy replaces it.
+
 ## Why This Matters
 
 Topology change must not hide an application or data migration incident.

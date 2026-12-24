@@ -3,14 +3,19 @@ from __future__ import annotations
 import subprocess
 from pathlib import Path
 
+import pytest
 from app.release_channels.cutover_readiness import (
     _resolve_db_revision,
     check_cutover_readiness,
+)
+from app.release_channels.channel_isolation_preflight import (
+    check_environment_env_file_clobber,
 )
 
 
 TARGET_SHA = "314632235404cae1c51dc92b5f37174aa02b5fb0"
 OTHER_SHA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
 def _write_base_fixture(root: Path, *, include_all_services: bool = True) -> None:
@@ -97,6 +102,22 @@ def _runner(args: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
     if args[:3] == ["alembic", "-c", "alembic.ini"]:
         return subprocess.CompletedProcess(args, 0, "001 (head)\n", "")
     raise AssertionError(f"unexpected command: {command}")
+
+
+@pytest.mark.parametrize('channel, expected_ref', [('prod', 'origin/stable'),
+                                                  ('dev', 'origin/main'), ('test', 'origin/main')])
+def test_default_ref_keeps_prod_authority_separate_from_build_source(tmp_path, channel, expected_ref):
+    _write_base_fixture(tmp_path)
+    (tmp_path / f'config/deploy/{channel}.env').write_text(f'APP_IMAGE_TAG={TARGET_SHA}\n')
+    (tmp_path / f'docker-compose.{channel}.yml').write_text('services: {}\n')
+    calls = []
+
+    def runner(args, cwd):
+        calls.append(args)
+        return _runner(args, cwd)
+
+    check_cutover_readiness(channel, TARGET_SHA, root=tmp_path, db_revision='001', runner=runner)
+    assert ['git', 'merge-base', '--is-ancestor', TARGET_SHA, expected_ref] in calls
 
 
 def test_missing_required_env_named_in_failure(tmp_path: Path) -> None:
@@ -207,6 +228,27 @@ def test_list_style_base_environment_merges_with_mapping_overlay(tmp_path: Path)
     )
 
     assert result.ok, result.summary()
+
+
+def test_runtime_env_layout_note_selector_is_preserved(tmp_path: Path) -> None:
+    """A generated layout-note selector must survive the base Compose model."""
+    runtime_env = tmp_path / "runtime.env"
+    runtime_env.write_text(
+        "VAULT_LAYOUT_NOTE_REL=custom/vault.layout.md\n", encoding="utf-8"
+    )
+
+    for channel in ("dev", "test"):
+        result = check_environment_env_file_clobber(
+            REPO_ROOT / f"docker-compose.{channel}.yml",
+            channel,
+            environ={"WATCHER_RUNTIME_ENV_FILE": str(runtime_env)},
+            load_dotenv=False,
+        )
+
+        assert result.ok, (
+            f"{channel} Compose model clobbered the generated layout-note "
+            f"selector:\n{result.summary()}"
+        )
 
 
 def test_pending_forward_only_migrations_listed_and_gated(tmp_path: Path) -> None:

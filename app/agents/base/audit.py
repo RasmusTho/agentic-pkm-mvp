@@ -7,11 +7,21 @@ from pathlib import Path
 from typing import Any
 
 from app.events.models import Event, new_event
+from app.events.provenance import EventProvenance
 from app.services.audit import audit_event
 
 _AUDIT_CACHE: list[str] = []
 _AUDIT_CACHE_LIMIT = 1024
 _AUDIT_LOCK = threading.Lock()
+
+
+def _configured_event_provenance() -> EventProvenance | None:
+    try:
+        from app.settings.runtime import get_settings_bundle
+
+        return EventProvenance.from_instance(get_settings_bundle().instance)
+    except Exception:
+        return None
 
 
 def _serialize_event(event: Event) -> str:
@@ -58,6 +68,7 @@ def audit_log(
         payload={"object_id": object_id, "agent": agent, "details": details or {}},
         trace_id=trace_id,
         source=agent,
+        event_provenance=_configured_event_provenance(),
     )
     json_line = _serialize_event(event)
 

@@ -34,16 +34,21 @@ record and disables dependent sources -- never an acquired artifact.
 
 from __future__ import annotations
 
+from contextlib import AbstractContextManager, nullcontext
+
 import base64
 import hashlib
 import hmac
+import json
 import logging
 import os
 import secrets
 import threading
+import time
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from collections.abc import Mapping
 from typing import Any, Callable
 from urllib.parse import urlencode, urlsplit
 
@@ -124,6 +129,44 @@ class OAuthProviderError(RuntimeError):
         super().__init__(f"OAuth provider error: HTTP {status} ({error_code or 'unknown'})")
 
 
+class OAuthDeadlineExceeded(RuntimeError):
+    """The caller's discovery budget expired; this is not an auth failure."""
+
+    reason_code = "api_unavailable"
+
+    def __init__(self) -> None:
+        super().__init__("OAuth refresh exceeded the discovery deadline")
+
+
+@dataclass(frozen=True)
+class _OperationGuard:
+    deadline: float | None = None
+    monotonic: Callable[[], float] = time.monotonic
+    check_active: Callable[[], None] | None = None
+
+    def __call__(self) -> None:
+        # Lease loss is a control-flow abort, never an auth degradation. Check
+        # it before the deadline so the caller receives its original exception.
+        if self.check_active is not None:
+            try:
+                self.check_active()
+            except Exception as exc:
+                # A fence may run while handling a provider exception. Keep
+                # that potentially secret-bearing context out of tracebacks.
+                raise exc from None
+        if self.deadline is not None and self.monotonic() >= self.deadline:
+            raise OAuthDeadlineExceeded() from None
+
+    def remaining(self) -> float | None:
+        self()
+        if self.deadline is None:
+            return None
+        remaining = self.deadline - self.monotonic()
+        if remaining <= 0:
+            raise OAuthDeadlineExceeded() from None
+        return remaining
+
+
 def _provider_error_is_transient(error: OAuthProviderError) -> bool:
     """Whether a revoke failure leaves the provider outcome retryable."""
 
@@ -161,14 +204,26 @@ class ReconnectChannelMismatchError(RuntimeError):
 # --- Credential + redaction helpers -----------------------------------------
 
 
-def resolve_oauth_client_credentials() -> tuple[str, str]:
+def resolve_oauth_client_credentials(
+    environment: Mapping[str, str] | None = None,
+) -> tuple[str, str]:
     """Resolve ``(client_id, client_secret)`` from env; fail loud if absent.
 
     Their *values* are never persisted or printed; only the env-var *names* may
     appear in settings/receipts (INV-YSS-5).
     """
-    client_id = (os.environ.get(CLIENT_ID_ENV) or "").strip()
-    client_secret = (os.environ.get(CLIENT_SECRET_ENV) or "").strip()
+    source = os.environ if environment is None else environment
+    client_id = (source.get(CLIENT_ID_ENV) or "").strip()
+    client_secret = (source.get(CLIENT_SECRET_ENV) or "").strip()
+    if not client_id or not client_secret:
+        # Runtime consumers receive a private, mode-0600 env-file pointer from
+        # the host-secret bootstrap. Ambient bindings remain a compatibility
+        # seam for the existing dev-only command and focused tests.
+        from app.ops.host_secret_bootstrap import load_runtime_secret_values
+
+        runtime = load_runtime_secret_values(source)
+        client_id = client_id or (runtime.get(CLIENT_ID_ENV) or "").strip()
+        client_secret = client_secret or (runtime.get(CLIENT_SECRET_ENV) or "").strip()
     if not client_id or not client_secret:
         missing = [n for n, v in ((CLIENT_ID_ENV, client_id), (CLIENT_SECRET_ENV, client_secret)) if not v]
         raise OAuthClientCredentialsMissingError(
@@ -198,19 +253,6 @@ def redact(payload: Any) -> Any:
     if isinstance(payload, list):
         return [redact(item) for item in payload]
     return payload
-
-
-def _safe_error_code(response: httpx.Response) -> str | None:
-    """Extract only the provider ``error`` enum; never the body (INV-YSS-5)."""
-    try:
-        body = response.json()
-    except Exception:
-        return None
-    if isinstance(body, dict):
-        error = body.get("error")
-        if isinstance(error, str):
-            return error
-    return None
 
 
 def _now_iso() -> str:
@@ -324,9 +366,38 @@ class DeviceConnection:
     _writer_admission: OAuthWriterAdmission | None = field(
         default=None, repr=False, compare=False
     )
+    _lifecycle_lock: Any = field(
+        default_factory=threading.RLock, repr=False, compare=False
+    )
 
     def public_view(self) -> dict[str, Any]:
         return self.handle.public_view()
+
+    def cancel(self) -> None:
+        """Release this flow's writer admission without exposing secrets."""
+
+        with self._lifecycle_lock:
+            admission = self._writer_admission
+            if admission is not None:
+                admission.release()
+
+    release = cancel
+    close = cancel
+
+    def __enter__(self) -> "DeviceConnection":
+        return self
+
+    def __exit__(self, _exc_type: Any, _exc: Any, _traceback: Any) -> None:
+        self.cancel()
+
+    def __del__(self) -> None:
+        # Pending device polls intentionally retain admission for reuse.  A
+        # caller that abandons the connection releases it via this last-resort
+        # finalizer, while explicit cancel()/release()/close() remain preferred.
+        try:
+            self.cancel()
+        except BaseException:
+            pass
 
 
 def _bundle_from_response(data: dict[str, Any]) -> TokenBundle:
@@ -368,8 +439,14 @@ class OAuthClient:
         self._timeout = timeout
 
     @classmethod
-    def from_env(cls, *, http: httpx.Client, timeout: float = _DEFAULT_TIMEOUT_SECONDS) -> "OAuthClient":
-        client_id, client_secret = resolve_oauth_client_credentials()
+    def from_env(
+        cls,
+        *,
+        http: httpx.Client,
+        timeout: float = _DEFAULT_TIMEOUT_SECONDS,
+        environment: Mapping[str, str] | None = None,
+    ) -> "OAuthClient":
+        client_id, client_secret = resolve_oauth_client_credentials(environment)
         return cls(client_id=client_id, client_secret=client_secret, http=http, timeout=timeout)
 
     def _guard_host(self, url: str) -> None:
@@ -380,24 +457,60 @@ class OAuthClient:
                 f"(allowed: {sorted(ALLOWED_OAUTH_HOSTS)})"
             )
 
-    def _post(self, url: str, data: dict[str, str]) -> dict[str, Any]:
+    def _post(
+        self,
+        url: str,
+        data: dict[str, str],
+        *,
+        deadline: float | None = None,
+        monotonic: Callable[[], float] = time.monotonic,
+        check_active: Callable[[], None] | None = None,
+    ) -> dict[str, Any]:
+        guard = _OperationGuard(deadline, monotonic, check_active)
+        guard()
         self._guard_host(url)
         try:
-            response = self._http.post(
-                url, data=data, timeout=self._timeout, headers={"Accept": "application/json"}
-            )
+            remaining = guard.remaining()
+            if remaining is None:
+                # Preserve the legacy HTTP surface for unscheduled callers.
+                response = self._http.post(
+                    url, data=data, timeout=self._timeout, headers={"Accept": "application/json"}
+                )
+                guard()
+                raw = response.content
+                status = response.status_code
+            else:
+                # HTTPX timeouts bound each network operation, not an entire
+                # response. Inspect every chunk to stop a slow body before it
+                # can outlive the scheduler's lease. An in-flight read can
+                # still take its configured timeout before control returns.
+                with self._http.stream(
+                    "POST", url, data=data, timeout=min(self._timeout, remaining),
+                    headers={"Accept": "application/json"},
+                ) as response:
+                    guard()
+                    chunks: list[bytes] = []
+                    for chunk in response.iter_bytes():
+                        guard()
+                        chunks.append(chunk)
+                    raw = b"".join(chunks)
+                    status = response.status_code
+                guard()
         except httpx.HTTPError as exc:
+            guard()
             # Sanitized: exception class only -- never a URL (may carry query
             # secrets) or response body (INV-YSS-5).
             raise OAuthProviderError(status=0, error_code=type(exc).__name__) from None
-        if response.status_code // 100 != 2:
-            raise OAuthProviderError(status=response.status_code, error_code=_safe_error_code(response))
-        if not response.content:
-            return {}
         try:
-            body = response.json()
-        except Exception:
-            return {}
+            body = json.loads(raw) if raw else {}
+        except (ValueError, UnicodeError):
+            body = {}
+        guard()
+        if status // 100 != 2:
+            error_code = body.get("error") if isinstance(body, dict) else None
+            raise OAuthProviderError(
+                status=status, error_code=error_code if isinstance(error_code, str) else None
+            )
         return body if isinstance(body, dict) else {}
 
     def start_device_flow(self) -> DeviceFlowHandle:
@@ -465,7 +578,16 @@ class OAuthClient:
         )
         return _bundle_from_response(data)
 
-    def refresh(self, refresh_token: str) -> TokenBundle:
+    def refresh(
+        self,
+        refresh_token: str,
+        *,
+        deadline: float | None = None,
+        monotonic: Callable[[], float] = time.monotonic,
+        check_active: Callable[[], None] | None = None,
+    ) -> TokenBundle:
+        guard = _OperationGuard(deadline, monotonic, check_active)
+        guard()
         try:
             data = self._post(
                 TOKEN_URL,
@@ -475,11 +597,16 @@ class OAuthClient:
                     "refresh_token": refresh_token,
                     "grant_type": "refresh_token",
                 },
+                deadline=deadline,
+                monotonic=monotonic,
+                check_active=check_active,
             )
         except OAuthProviderError as exc:
+            guard()
             if exc.error_code == "invalid_grant":
                 raise AuthDegradedError("auth_revoked", "refresh token rejected (invalid_grant)") from None
             raise
+        guard()
         return _bundle_from_response(data)
 
     def revoke(self, token: str) -> None:
@@ -557,18 +684,44 @@ class TokenProvider:
         self._skew = skew_seconds
         self._lock = threading.Lock()
 
-    def get_access_token(self) -> str:
-        token = self._read_token()
+    def get_access_token(
+        self,
+        *,
+        deadline: float | None = None,
+        monotonic: Callable[[], float] = time.monotonic,
+        check_active: Callable[[], None] | None = None,
+        commit_guard: Callable[[], AbstractContextManager[Any]] = nullcontext,
+    ) -> str:
+        guard = _OperationGuard(deadline, monotonic, check_active)
+        guard()
+        token = self._read_token(check_active=guard, commit_guard=commit_guard)
         if self._is_fresh(token):
+            guard()
             return token.access_token  # type: ignore[return-value]
-        with self._lock:
-            token = self._read_token()
+        remaining = guard.remaining()
+        acquired = self._lock.acquire() if remaining is None else self._lock.acquire(timeout=remaining)
+        if not acquired:
+            guard()
+            raise OAuthDeadlineExceeded()
+        try:
+            guard()
+            token = self._read_token(check_active=guard, commit_guard=commit_guard)
             if self._is_fresh(token):
+                guard()
                 return token.access_token  # type: ignore[return-value]
-            return self._refresh(token)
+            return self._refresh(
+                token, deadline=deadline, monotonic=monotonic, check_active=check_active,
+                commit_guard=commit_guard
+            )
+        finally:
+            self._lock.release()
 
-    def _read_token(self) -> StoredToken:
+    def _read_token(self, *, check_active: Callable[[], None] | None = None,
+                    commit_guard: Callable[[], AbstractContextManager[Any]] = nullcontext) -> StoredToken:
+        guard = _OperationGuard(check_active=check_active)
+        guard()
         binding = self._bindings.get(self._binding_id)
+        guard()
         if binding is None:
             raise AuthDegradedError(
                 "auth_missing", "no durable account binding for this credential"
@@ -576,13 +729,14 @@ class TokenProvider:
         try:
             token = self._store.get(self._binding_id)
         except TokenStoreKeyMissingError:
-            self._degrade("auth_key_missing")
+            self._degrade("auth_key_missing", check_active=guard, commit_guard=commit_guard)
             raise AuthDegradedError("auth_key_missing", "token store key is not provisioned") from None
+        guard()
         if token is None:
-            self._degrade("auth_missing")
+            self._degrade("auth_missing", check_active=guard, commit_guard=commit_guard)
             raise AuthDegradedError("auth_missing", "no token stored for this binding")
         if token.provider_channel_id != binding.provider_channel_id:
-            self._degrade("auth_missing")
+            self._degrade("auth_missing", check_active=guard, commit_guard=commit_guard)
             raise AuthDegradedError(
                 "auth_missing", "stored credential identity does not match its binding"
             )
@@ -599,13 +753,30 @@ class TokenProvider:
             expires = expires.replace(tzinfo=timezone.utc)
         return expires > datetime.now(timezone.utc) + timedelta(seconds=self._skew)
 
-    def _refresh(self, token: StoredToken) -> str:
+    def _refresh(
+        self,
+        token: StoredToken,
+        *,
+        deadline: float | None = None,
+        monotonic: Callable[[], float] = time.monotonic,
+        check_active: Callable[[], None] | None = None,
+        commit_guard: Callable[[], AbstractContextManager[Any]] = nullcontext,
+    ) -> str:
+        guard = _OperationGuard(deadline, monotonic, check_active)
+        guard()
         _log.debug("youtube oauth: refreshing access token for binding %s", self._binding_id)
         try:
-            bundle = self._client.refresh(token.refresh_token)
+            if deadline is None and check_active is None:
+                bundle = self._client.refresh(token.refresh_token)
+            else:
+                bundle = self._client.refresh(
+                    token.refresh_token, deadline=deadline, monotonic=monotonic,
+                    check_active=check_active,
+                )
         except AuthDegradedError as exc:
-            self._degrade(exc.reason_code)
+            self._degrade(exc.reason_code, check_active=guard, commit_guard=commit_guard)
             raise
+        guard()
         refreshed = StoredToken(
             refresh_token=bundle.refresh_token or token.refresh_token,
             access_token=bundle.access_token,
@@ -614,26 +785,80 @@ class TokenProvider:
             obtained_at=_now_iso(),
             provider_channel_id=token.provider_channel_id,
         )
+        guard()
         self._store.put(self._binding_id, refreshed)
-        self._clear_degradation()
+        self._clear_degradation(check_active=guard, commit_guard=commit_guard)
+        guard()
         return bundle.access_token
 
-    def _degrade(self, reason_code: str) -> None:
+    def _degrade(
+        self, reason_code: str, *, check_active: Callable[[], None] | None = None,
+        commit_guard: Callable[[], AbstractContextManager[Any]] = nullcontext
+    ) -> None:
         """Stamp the reason on the binding + dependent sources; no cursor touched."""
+        guard = _OperationGuard(check_active=check_active)
+        guard()
         binding = self._bindings.get(self._binding_id)
+        guard()
         if binding is not None:
-            self._bindings.set_state(self._binding_id, state="degraded", reason_code=reason_code)
+            with commit_guard() as conn:
+                self._bindings.set_state(self._binding_id, state="degraded", reason_code=reason_code,
+                    **({"transaction_conn": conn} if conn is not None else {}))
+        guard()
         if self._registry is not None:
             for source in self._registry.list_for_account(self._binding_id):
-                self._registry.record_source_degradation(source.binding_id, reason_code=reason_code)
+                guard()
+                with commit_guard() as conn:
+                    self._registry.record_source_degradation(source.binding_id, reason_code=reason_code,
+                        **({"transaction_conn": conn} if conn is not None else {}))
 
-    def _clear_degradation(self) -> None:
+    def _clear_degradation(self, *, check_active: Callable[[], None] | None = None,
+                           commit_guard: Callable[[], AbstractContextManager[Any]] = nullcontext) -> None:
+        guard = _OperationGuard(check_active=check_active)
+        guard()
         binding = self._bindings.get(self._binding_id)
+        guard()
         if binding is not None and binding.state != "connected":
-            self._bindings.set_state(self._binding_id, state="connected", reason_code=None)
+            with commit_guard() as conn:
+                self._bindings.set_state(self._binding_id, state="connected", reason_code=None,
+                    **({"transaction_conn": conn} if conn is not None else {}))
 
 
 # --- Account binding manager -------------------------------------------------
+
+
+def youtube_account_status(
+    binding_id: str, *, binding_store: AccountBindingStore, token_store: YouTubeTokenStore
+) -> dict[str, Any]:
+    """Return the existing non-mutating binder status for a binding."""
+    binding = binding_store.get(binding_id)
+    if binding is None:
+        return redact(
+            {"status": "absent", "reason_code": "auth_missing", "scopes": [], "token_store": "encrypted"}
+        )
+    state, reason_code = binding.state, binding.reason_code
+    if state == "connected":
+        try:
+            if not token_store.has_record(binding_id):
+                state, reason_code = "degraded", "auth_missing"
+            else:
+                token = token_store.get(binding_id)
+                if (
+                    token is None
+                    or token.provider_channel_id != binding.provider_channel_id
+                ):
+                    state, reason_code = "degraded", "auth_missing"
+        except Exception:  # fail closed without exposing store/decryption detail
+            state, reason_code = "degraded", "auth_key_missing"
+    return redact(
+        {
+            "status": state,
+            "reason_code": reason_code,
+            "scopes": list(binding.scopes),
+            "token_store": "encrypted",
+        }
+    )
+
 
 
 class YouTubeAccountBinder:
@@ -666,6 +891,12 @@ class YouTubeAccountBinder:
 
     def start_reconnect(self, binding_id: str) -> DeviceConnection:
         return self._start_connection(reconnect_binding_id=binding_id)
+
+    @staticmethod
+    def cancel_device_connection(connection: DeviceConnection) -> None:
+        """Cancel an in-flight device flow and release its admission."""
+
+        connection.cancel()
 
     def _start_connection(self, *, reconnect_binding_id: str | None) -> DeviceConnection:
         admission = self._store.acquire_writer_admission()
@@ -701,20 +932,25 @@ class YouTubeAccountBinder:
         material. Raises :class:`DeviceAuthorizationPending` if the user has not
         approved yet (the caller re-polls after ``interval``).
         """
-        admission = connection._writer_admission
-        if admission is None or admission.released:
-            raise RuntimeError("device connection has no active OAuth writer admission")
-        try:
-            bundle = self._client.poll_device_flow(connection.handle.device_code)
-        except DeviceAuthorizationPending:
-            raise
-        except BaseException:
-            admission.release()
-            raise
-        try:
-            return self._bind_from_bundle(bundle, connection.reconnect_binding_id)
-        finally:
-            admission.release()
+        # Hold the connection lifecycle lock across polling and binding.  A
+        # concurrent cancel must wait for this terminal transition, otherwise
+        # it could release the cross-process admission while this call still
+        # persists credentials and a second writer could enter concurrently.
+        with connection._lifecycle_lock:
+            admission = connection._writer_admission
+            if admission is None or admission.released:
+                raise RuntimeError("device connection has no active OAuth writer admission")
+            try:
+                bundle = self._client.poll_device_flow(connection.handle.device_code)
+            except DeviceAuthorizationPending:
+                raise
+            except BaseException:
+                connection.release()
+                raise
+            try:
+                return self._bind_from_bundle(bundle, connection.reconnect_binding_id)
+            finally:
+                connection.release()
 
     def _bind_from_bundle(self, bundle: TokenBundle, reconnect_binding_id: str | None) -> dict[str, Any]:
         if not bundle.refresh_token:
@@ -785,38 +1021,9 @@ class YouTubeAccountBinder:
     # -- status ---------------------------------------------------------------
 
     def status(self, binding_id: str) -> dict[str, Any]:
-        """Live, non-secret status view for ``binding_id``.
-
-        Derives the fail-closed ``auth_key_missing`` state when a token record
-        exists but the store key is absent (INV-YSS-4), without persisting a
-        read-derived state.
-        """
-        binding = self._bindings.get(binding_id)
-        if binding is None:
-            return redact(
-                {"status": "absent", "reason_code": "auth_missing", "scopes": [], "token_store": "encrypted"}
-            )
-        state, reason_code = binding.state, binding.reason_code
-        if state == "connected":
-            try:
-                if not self._store.has_record(binding_id):
-                    state, reason_code = "degraded", "auth_missing"
-                else:
-                    token = self._store.get(binding_id)
-                    if (
-                        token is None
-                        or token.provider_channel_id != binding.provider_channel_id
-                    ):
-                        state, reason_code = "degraded", "auth_missing"
-            except Exception:  # fail closed without exposing store/decryption detail
-                state, reason_code = "degraded", "auth_key_missing"
-        return redact(
-            {
-                "status": state,
-                "reason_code": reason_code,
-                "scopes": list(binding.scopes),
-                "token_store": "encrypted",
-            }
+        """Return the live, fail-closed account status without persisting it."""
+        return youtube_account_status(
+            binding_id, binding_store=self._bindings, token_store=self._store
         )
 
     # -- disconnect -----------------------------------------------------------
@@ -889,6 +1096,7 @@ __all__ = [
     "LoopbackFlow",
     "OAuthClient",
     "OAuthClientCredentialsMissingError",
+    "OAuthDeadlineExceeded",
     "OAuthProviderError",
     "OAuthStateMismatchError",
     "REVOKE_URL",

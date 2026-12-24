@@ -10,11 +10,16 @@ on:
       - 'app/**'
       - 'scripts/start_api.sh'
       - 'Dockerfile'
+      - '.dockerignore'
       - 'Dockerfile.builderops'
+      - 'Dockerfile.builderops.dockerignore'
       - 'Dockerfile.builderops-postgres'
       - 'docker-compose.builderops.yml'
+      - 'docs/settings/models/providers.yaml'
+      - '.codex/agents/slice-implementer.toml'
       - 'scripts/builderops/**'
       - 'requirements.txt'
+      - 'requirements-builderops.txt'
       - 'requirements-tts.txt'
       - '.github/workflows/app-image-build.yml'
 
@@ -47,10 +52,13 @@ jobs:
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v3
         with:
+          image: mirror.gcr.io/tonistiigi/binfmt@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0
           platforms: linux/amd64,linux/arm64
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
+        with:
+          driver-opts: image=mirror.gcr.io/moby/buildkit@sha256:cec9f139f45e93c5c69c60f8b07cfad9f43f4ef6b6a6cd917527fea5ff2e3dea
 
       - name: Login to GHCR
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
@@ -122,11 +130,13 @@ jobs:
           jq -n \
             --arg contract "app-image-tts-engine-proof.v1" \
             --arg candidate_sha "${GITHUB_SHA}" \
+            --argjson run_id "${GITHUB_RUN_ID}" \
+            --argjson run_attempt "${GITHUB_RUN_ATTEMPT}" \
             --arg image "${image}" \
             --arg image_ref "${image_ref}" \
             --arg image_index_digest "${{ steps.build-app-main.outputs.digest }}" \
             --arg probe_scope "package_presence_cli_load_import_app_health" \
-            '{contract: $contract, candidate_sha: $candidate_sha, image: $image, image_ref: $image_ref, image_index_digest: $image_index_digest, probe_scope: $probe_scope, platforms: []}' \
+            '{contract: $contract, candidate_sha: $candidate_sha, run_id: $run_id, run_attempt: $run_attempt, image: $image, image_ref: $image_ref, image_index_digest: $image_index_digest, probe_scope: $probe_scope, platforms: []}' \
             > "${proof_file}"
 
           failures=0
@@ -172,7 +182,7 @@ jobs:
         if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: actions/upload-artifact@v4
         with:
-          name: app-image-tts-engine-proof-${{ github.sha }}
+          name: app-image-tts-engine-proof-${{ github.sha }}-attempt-${{ github.run_attempt }}
           path: app-image-tts-engine-proof.json
           if-no-files-found: error
 
@@ -198,10 +208,13 @@ jobs:
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
+        with:
+          driver-opts: image=mirror.gcr.io/moby/buildkit@sha256:cec9f139f45e93c5c69c60f8b07cfad9f43f4ef6b6a6cd917527fea5ff2e3dea
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v3
         with:
+          image: mirror.gcr.io/tonistiigi/binfmt@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0
           platforms: linux/amd64,linux/arm64
 
       - name: Login to GHCR
@@ -225,8 +238,9 @@ jobs:
           build-args: |
             VCS_REF=${{ github.sha }}
             BUILT_AT=${{ env.BUILT_AT }}
+            SOURCE_REPOSITORY=${{ github.repository }}
 
-      - name: Build BuilderOps PostgreSQL plus WAL-G candidate image
+      - name: Build BuilderOps PostgreSQL candidate image
         if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
         uses: docker/build-push-action@v6
         with:
@@ -242,22 +256,17 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          runtime_identity="$(docker run --rm --entrypoint sh \
+            "${{ steps.images.outputs.control_plane }}" \
+            -c 'printf "%s:%s" "$(id -u)" "$(id -g)"')"
+          test "${runtime_identity}" = "100:101"
           docker run --rm --entrypoint python \
             "${{ steps.images.outputs.control_plane }}" \
-            -c 'from app.builderops.control_plane.service import production_app; assert callable(production_app)'
-          docker run --rm --entrypoint wal-g \
+            -c 'from pathlib import Path; from app.builderops.control_plane.service import production_app; from app.builderops.epic_dispatch import CodexIssueSessionLauncher; assert callable(production_app); launcher = CodexIssueSessionLauncher(repo_root=Path("/app")); assert launcher.adapter_path.is_file(); assert launcher.provider_census is not None'
+          docker run --rm --entrypoint postgres \
             "${{ steps.images.outputs.postgres }}" --version
 
-      - name: Prove encrypted full-backup plus archived-WAL restore
-        if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
-        shell: bash
-        run: |
-          set -euo pipefail
-          scripts/builderops/real_restore_selftest.sh \
-            "${{ steps.images.outputs.control_plane }}" \
-            "${{ steps.images.outputs.postgres }}"
-
-      - name: Publish the exact restore-proved BuilderOps images
+      - name: Publish the exact rebuildable BuilderOps images
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         shell: bash
         run: |
@@ -265,7 +274,7 @@ jobs:
           docker push "${{ steps.images.outputs.control_plane }}"
           docker push "${{ steps.images.outputs.postgres }}"
 
-      - name: Write the restore-proved candidate pair receipt
+      - name: Write the rebuildable candidate pair receipt
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         shell: bash
         run: |
@@ -276,9 +285,9 @@ jobs:
             --output builderops-candidate-pair.json \
             --source-sha "${GITHUB_SHA}" \
             --control-plane-digest "${control_digest#*@}" \
-            --postgres-walg-digest "${postgres_digest#*@}"
+            --postgres-digest "${postgres_digest#*@}"
 
-      - name: Upload the restore-proved candidate pair receipt
+      - name: Upload the rebuildable candidate pair receipt
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: actions/upload-artifact@v4
         with:
@@ -296,12 +305,12 @@ jobs:
       id-token: write
       attestations: write
     steps:
-      - name: Download the restore-proved candidate pair receipt
+      - name: Download the rebuildable candidate pair receipt
         uses: actions/download-artifact@v4
         with:
           name: builderops-candidate-pair-${{ github.sha }}
 
-      - name: Attest the restore-proved candidate pair receipt
+      - name: Attest the rebuildable candidate pair receipt
         uses: actions/attest-build-provenance@v2
         with:
           subject-path: builderops-candidate-pair.json

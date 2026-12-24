@@ -18,6 +18,7 @@ merged into the parent's listing.
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 from fastapi.testclient import TestClient
@@ -29,8 +30,8 @@ from app.api.routes.companion import (
     _iter_nested_vault_roots,
     _orientation_recents_anchor,
     _owning_vault_root,
-    _select_vault_notes,
 )
+from app.knowledge.listing import list_notes
 from app.vault.manager import is_vault_root, nearest_enclosing_vault_root
 from tests.api._vault_test_helpers import bind_selected_vault
 
@@ -113,13 +114,12 @@ def test_parent_enumeration_excludes_child_vault_notes(
     assert not any("private-child" in p for p in list_paths), list_paths
 
     # Direct helper coverage (independent of route plumbing).
-    selected, total, _filtered, _has_next, _prev = _select_vault_notes(
-        tmp_path, query="", limit=1000
-    )
-    helper_paths = {note.note_path for note in selected}
+    page = list_notes(tmp_path, query="", limit=1000)
+    helper_paths = {note.note_path for note in page.notes}
     assert not any("private-child" in p for p in helper_paths), helper_paths
     # total_notes must also exclude the child's notes (no leak in counts).
-    assert total == 2
+    assert page.total_notes == 2
+    assert page.unreadable_notes == 0
 
     collected, _truncated = _collect_vault_note_paths(tmp_path, limit=5000)
     assert not any("private-child" in p for p in collected), collected
@@ -135,6 +135,35 @@ def test_parent_enumeration_excludes_child_vault_notes(
 
     # Sanity: the child genuinely contains notes (so the exclusion is real).
     assert (child / "Secret Plan.md").exists()
+
+
+def test_nested_vault_boundary(tmp_path: Path, monkeypatch) -> None:
+    """Receipt attachment must preserve the real endpoint's selected-vault boundary."""
+    bind_selected_vault(monkeypatch, tmp_path)
+    child = _build_parent_with_nested_child(tmp_path)
+    (tmp_path / "child-link.md").symlink_to(child / "Secret Plan.md")
+    hidden = tmp_path / ".hidden" / "secret.md"
+    _write_note(hidden, title="Hidden secret")
+    outbox = tmp_path / "outbox.jsonl"
+    records = [
+        {"event": "panel.action.logged", "event_id": "parent-receipt", "payload": {"note_path": "notes/Parent Note.md"}},
+        {"event": "panel.action.logged", "event_id": "private-receipt", "payload": {"note_path": "projects/private-child/Secret Plan.md"}},
+        {"event": "panel.action.logged", "event_id": "hidden-receipt", "payload": {"note_path": ".hidden/secret.md"}},
+    ]
+    outbox.write_text("\n".join(json.dumps(record) for record in records), encoding="utf-8")
+    before = outbox.read_bytes(), outbox.stat().st_mtime_ns
+    monkeypatch.setenv("INDEX_OUTBOX_PATH", str(outbox))
+
+    response = TestClient(app).get("/api/companion/vault-browser")
+    assert response.status_code == 200
+    data = response.json()
+    assert data["read_only"] is True and data["identity_available"] is True
+    assert {note["note_path"] for note in data["notes"]} == {"notes/Parent Note.md", "projects/Roadmap.md"}
+    assert data["nested_vault_roots"][0]["note_path"] == "projects/private-child"
+    by_path = {note["note_path"]: note for note in data["notes"]}
+    assert [row["receipt_id"] for row in by_path["notes/Parent Note.md"]["receipts"]] == ["parent-receipt"]
+    assert "private-receipt" not in response.text and "hidden-receipt" not in response.text
+    assert (outbox.read_bytes(), outbox.stat().st_mtime_ns) == before
 
 
 def test_private_child_vault_notes_never_leak_through_any_read_surface(

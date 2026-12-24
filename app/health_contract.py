@@ -3,12 +3,13 @@ from __future__ import annotations
 import json
 import logging
 import os
+import time
 from copy import deepcopy
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from datetime import timezone, datetime, timedelta
 from pathlib import Path
-from threading import Lock
+from threading import Lock, Thread
 from typing import Any
 
 from app.config.environment import active_environment
@@ -24,6 +25,135 @@ logger = logging.getLogger(__name__)
 # Health checks must never load the full outbox into memory; it can grow to hundreds of MB.
 # Bound tail reads to this many bytes — enough to capture recent activity for all checks.
 _HEALTH_TAIL_BYTES = 8 * 1024 * 1024  # 8 MB
+
+
+# /readyz runs every container healthcheck interval and on guarded writes. The
+# product-store verifier and the index doctor scan the whole corpus (seconds on a
+# grown vault) while their verdicts change slowly, so the default contract serves
+# them from a short stale-while-revalidate cache. The DB ping, outbox age and
+# state machine stay live on every evaluation.
+DIAGNOSTIC_CACHE_SECONDS = 30.0
+# A cached verdict older than this is never served; the caller recomputes inline.
+_DIAGNOSTIC_MAX_STALE_FACTOR = 4.0
+
+
+@dataclass
+class _DiagnosticEntry:
+    value: Any
+    computed_at: float
+    refreshing: bool = False
+
+
+class _DiagnosticCache:
+    """Single-flight stale-while-revalidate cache for slow, slow-changing diagnostics."""
+
+    def __init__(self, ttl_seconds: float, *, monotonic_fn: Callable[[], float] = time.monotonic):
+        self.ttl_seconds = ttl_seconds
+        self._monotonic = monotonic_fn
+        self._lock = Lock()
+        self._entries: dict[Any, _DiagnosticEntry] = {}
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+
+    def get(self, key: Any, compute: Callable[[], Any]) -> Any:
+        if self.ttl_seconds <= 0:
+            return compute()
+        now = self._monotonic()
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is not None:
+                age = now - entry.computed_at
+                if age < self.ttl_seconds:
+                    return entry.value
+                if age < self.ttl_seconds * _DIAGNOSTIC_MAX_STALE_FACTOR:
+                    if not entry.refreshing:
+                        entry.refreshing = True
+                        Thread(
+                            target=self._refresh, args=(key, compute),
+                            name="health-diagnostic-refresh", daemon=True,
+                        ).start()
+                    return entry.value
+        value = compute()
+        self._store(key, value)
+        return value
+
+    def _refresh(self, key: Any, compute: Callable[[], Any]) -> None:
+        try:
+            value = compute()
+        except Exception:
+            logger.warning("Background health diagnostic refresh failed", exc_info=True)
+            with self._lock:
+                entry = self._entries.get(key)
+                if entry is not None:
+                    entry.refreshing = False
+            return
+        self._store(key, value)
+
+    def _store(self, key: Any, value: Any) -> None:
+        with self._lock:
+            self._entries[key] = _DiagnosticEntry(value=value, computed_at=self._monotonic())
+
+
+def _watcher_observation_snapshot() -> dict[str, Any]:
+    """Expose registry observation progress independently of outbox health."""
+
+    configured = (os.getenv("WATCHER_HEARTBEAT_PATH") or "").strip()
+    if configured:
+        path = Path(configured).expanduser()
+    else:
+        from app.watcher.heartbeat import resolve_heartbeat_path
+
+        path = resolve_heartbeat_path()
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {
+            "state": "degraded",
+            "healthy": False,
+            "pending": False,
+            "reason": "watcher heartbeat missing",
+        }
+    except Exception as exc:
+        return {
+            "state": "degraded",
+            "healthy": False,
+            "pending": False,
+            "reason": f"watcher heartbeat malformed ({type(exc).__name__})",
+        }
+    try:
+        heartbeat_ts = float(raw.get("ts"))
+        stale_seconds = float(os.getenv("WATCHER_HEARTBEAT_STALE_SECONDS", "60"))
+    except (TypeError, ValueError):
+        heartbeat_ts = -1.0
+        stale_seconds = 60.0
+    age = time.time() - heartbeat_ts
+    if heartbeat_ts < 0 or age < 0 or age > stale_seconds:
+        return {
+            "state": "degraded",
+            "healthy": False,
+            "pending": False,
+            "reason": "watcher heartbeat is missing a valid fresh timestamp",
+        }
+    reported = str(raw.get("status") or "").strip().lower()
+    if bool(raw.get("paused")) or reported == "degraded":
+        state = "degraded"
+    elif reported == "catch-up":
+        state = "catch-up"
+    elif reported in {"healthy-idle", "running", "ok"}:
+        state = "healthy-idle"
+    else:
+        state = "degraded"
+    observation = {
+        "state": state,
+        "healthy": state != "degraded",
+        "pending": state == "catch-up",
+        "watchers": raw.get("watchers") if isinstance(raw.get("watchers"), dict) else {},
+    }
+    if raw.get("paused"):
+        observation["reason"] = str(raw.get("stop_reason") or "watcher paused by its stop file")
+    return observation
 
 
 @dataclass(frozen=True)
@@ -84,30 +214,30 @@ def _count_outbox_lines_db(resolution: StoreBackendResolution | None = None) -> 
         return None
 
 
-def _count_outbox_lines_from_file(path: Path) -> int:
-    """Streaming file line count of the outbox; never touches the DB. 0 on error."""
+def _count_outbox_lines_from_file(path: Path) -> int | None:
+    """Count a bounded, strictly parsed file outbox; ``None`` means unavailable."""
+    from app.services.outbox import read_jsonl_outbox_records
+
     if not path.exists():
         return 0
     try:
-        count = 0
-        saw_bytes = False
-        last_byte = b""
-        with path.open("rb") as fh:
-            for chunk in iter(lambda: fh.read(1024 * 1024), b""):
-                saw_bytes = True
-                count += chunk.count(b"\n")
-                last_byte = chunk[-1:]
-        if saw_bytes and last_byte != b"\n":
-            count += 1
-        return count
+        size = path.stat().st_size
+        records = read_jsonl_outbox_records(
+            path, max_bytes=_HEALTH_TAIL_BYTES, read_only=True
+        )
     except Exception:
         # Intentional swallow: health must not crash on an unreadable outbox
-        # file, but the read failure is logged rather than folded into 0.
+        # file, but the read failure is logged and remains unavailable, not 0.
         logger.warning("Outbox file line count failed for %s", path, exc_info=True)
-        return 0
+        return None
+    if size > _HEALTH_TAIL_BYTES:
+        return None
+    return len(records)
 
 
-def _count_outbox_lines(path: Path, resolution: StoreBackendResolution | None = None) -> int:
+def _count_outbox_lines(
+    path: Path, resolution: StoreBackendResolution | None = None
+) -> int | None:
     """Count outbox records: DB when available, else streaming file line count."""
     db_count = _count_outbox_lines_db(resolution)
     if db_count is not None:
@@ -120,11 +250,15 @@ def _count_outbox_lines(path: Path, resolution: StoreBackendResolution | None = 
 _DEAD_LETTER_EVENT = "outbox.event.dead_lettered"
 
 
-def _dead_letter_stats_db(resolution: StoreBackendResolution | None = None) -> dict[str, Any] | None:
+def _dead_letter_stats_db(
+    resolution: StoreBackendResolution | None = None, *, read_only: bool = False
+) -> dict[str, Any] | None:
     """Dead-letter/backlog stats via the DB outbox when the resolved backend is pg.
 
     None on any error. ``resolution`` lets callers reuse a single resolved
     backend across one `evaluate()` pass (see `_count_outbox_lines_db`).
+    ``read_only`` reads through ``conn_ro``, which never runs the opt-in
+    schema-autocreate DDL.
     """
     resolution = resolution or _resolve_store_backend_for_health()
     if resolution.backend != "pg":
@@ -132,6 +266,11 @@ def _dead_letter_stats_db(resolution: StoreBackendResolution | None = None) -> d
     try:
         from app.services.outbox import dead_letter_stats
 
+        if read_only:
+            from app.db.db import conn_ro
+
+            with conn_ro() as conn:
+                return dead_letter_stats(conn)
         return dead_letter_stats()
     except Exception:
         # Intentional swallow: fall back to the JSONL-tail stats, but log the
@@ -142,13 +281,20 @@ def _dead_letter_stats_db(resolution: StoreBackendResolution | None = None) -> d
         return None
 
 
-def _dead_letter_stats_from_records(records: Iterable[dict[str, Any]]) -> dict[str, Any]:
+def _dead_letter_stats_from_records(
+    records: Iterable[dict[str, Any]] | None,
+) -> dict[str, Any]:
     """File-based fallback: count dead-letter audit records in the JSONL tail.
 
     The JSONL log is an append-only audit sink with no delivery tracking, so
     ``oldest_undelivered_age_seconds`` is 0.0 on this path — the DB outbox is
     the only delivery queue (the memory backend has none).
     """
+    if records is None:
+        return {
+            "dead_lettered_count": None,
+            "oldest_undelivered_age_seconds": None,
+        }
     count = 0
     for rec in records:
         if event_name(rec) == _DEAD_LETTER_EVENT:
@@ -163,6 +309,11 @@ def _dead_letter_status(stats: dict[str, Any], thresholds: HealthThresholds) -> 
     ``WRITE_BLOCKED_STATES`` — dead-letters are downstream-processing failures
     and must not block the human's ability to capture notes.
     """
+    if (
+        stats.get("dead_lettered_count") is None
+        or stats.get("oldest_undelivered_age_seconds") is None
+    ):
+        return "unknown"
     warn_count = max(int(thresholds.dead_lettered_warn), 1)
     if int(stats.get("dead_lettered_count") or 0) >= warn_count:
         return "warn"
@@ -172,7 +323,9 @@ def _dead_letter_status(stats: dict[str, Any], thresholds: HealthThresholds) -> 
     return "pass"
 
 
-def dead_letter_snapshot(*, thresholds: HealthThresholds | None = None) -> dict[str, Any]:
+def dead_letter_snapshot(
+    *, thresholds: HealthThresholds | None = None, read_only: bool = False
+) -> dict[str, Any]:
     """Read-only dead-letter signal for non-contract health surfaces (CLI check).
 
     Reflects the exact fields and thresholds `HealthContract.evaluate()` puts in
@@ -186,7 +339,11 @@ def dead_letter_snapshot(*, thresholds: HealthThresholds | None = None) -> dict[
         except VaultRootMisconfiguredError:
             vault_root = None
         thresholds = load_health_settings(vault_root=vault_root).settings.thresholds
-    stats = _dead_letter_stats_db()
+    resolution = _resolve_store_backend_for_health()
+    if read_only:
+        stats = _dead_letter_stats_db(resolution, read_only=True)
+    else:
+        stats = _dead_letter_stats_db(resolution)
     source = "db_outbox"
     if stats is None:
         stats = _dead_letter_stats_from_records(_read_tail_records())
@@ -196,6 +353,7 @@ def dead_letter_snapshot(*, thresholds: HealthThresholds | None = None) -> dict[
         "oldest_undelivered_age_seconds": stats["oldest_undelivered_age_seconds"],
         "dead_letter_status": _dead_letter_status(stats, thresholds),
         "source": source,
+        "backend": resolution.backend,
         "thresholds": {
             "dead_lettered_warn": thresholds.dead_lettered_warn,
             "oldest_undelivered_age_warn_s": thresholds.oldest_undelivered_age_warn_s,
@@ -203,51 +361,20 @@ def dead_letter_snapshot(*, thresholds: HealthThresholds | None = None) -> dict[
     }
 
 
-def _read_tail_records(path: Path | None = None) -> list[dict[str, Any]]:
-    """Read at most _HEALTH_TAIL_BYTES from the end of the outbox; return parsed records."""
+def _read_tail_records(path: Path | None = None) -> list[dict[str, Any]] | None:
+    """Read a bounded outbox tail; return None when the tail is unavailable."""
+    from app.services.outbox import read_jsonl_outbox_records
+
     target = (path or default_outbox_path()).expanduser()
-    if not target.exists():
-        return []
     try:
-        with target.open("rb") as fh:
-            fh.seek(0, os.SEEK_END)
-            size = fh.tell()
-            if size > _HEALTH_TAIL_BYTES:
-                fh.seek(size - _HEALTH_TAIL_BYTES)
-                partial = True
-            else:
-                fh.seek(0)
-                partial = False
-            data = fh.read()
+        return read_jsonl_outbox_records(
+            target, max_bytes=_HEALTH_TAIL_BYTES, read_only=True
+        )
     except Exception:
-        # Intentional swallow: an unreadable outbox tail degrades to "no recent
-        # records" for health purposes, but the I/O failure is logged (#3894).
+        # Intentional swallow: health must remain available, but an unreadable
+        # outbox tail is unknown rather than an empty/healthy observation.
         logger.warning("Outbox tail read failed for %s", target, exc_info=True)
-        return []
-    try:
-        lines = data.decode("utf-8", errors="replace").splitlines()
-    except Exception:
-        # Defensive only: decode(errors="replace") cannot realistically raise;
-        # logged loudly if it ever does.
-        logger.warning("Outbox tail decode failed for %s", target, exc_info=True)
-        return []
-    if partial and lines:
-        lines = lines[1:]  # drop potentially truncated first line
-    records: list[dict[str, Any]] = []
-    for ln in lines:
-        ln = ln.strip()
-        if not ln:
-            continue
-        try:
-            obj = json.loads(ln)
-            if isinstance(obj, dict):
-                records.append(obj)
-        except Exception:
-            # Intentionally silent: a truncated/garbled JSONL line in an
-            # append-only log tail is expected (partial writes at the cut
-            # boundary); logging per line would spam every health poll.
-            continue
-    return records
+        return None
 
 WRITE_BLOCKED_STATES = {"safe_mode", "unhealthy"}
 INCIDENT_STATES = {"degraded", "unhealthy", "safe_mode"}
@@ -425,6 +552,9 @@ class HealthContract:
         now_fn: Callable[[], datetime] | None = None,
         vault_root_fn: Callable[[], Path | None] | None = None,
         db_ping_fn: Callable[..., tuple[bool, str]] | None = None,
+        product_readiness_fn: Callable[[Path | None, Iterable[Any]], Any] | None = None,
+        diagnostic_cache_seconds: float = 0.0,
+        monotonic_fn: Callable[[], float] | None = None,
     ):
         self.state_machine = state_machine or HealthStateMachine()
         self.now_fn = now_fn or (lambda: datetime.now(timezone.utc))  # noqa: UP017
@@ -435,6 +565,10 @@ class HealthContract:
         # readiness short-circuit without a real Postgres. Bounded by the caller's
         # connect_timeout so the health probe never hangs.
         self.db_ping_fn = db_ping_fn or ping_postgres
+        self.product_readiness_fn = product_readiness_fn
+        self.diagnostic_cache = _DiagnosticCache(
+            diagnostic_cache_seconds, monotonic_fn=monotonic_fn or time.monotonic,
+        )
         self._dependency_incident_lock = Lock()
         self._dependency_incident_reported = False
         self._dependency_incident_sequence = 0
@@ -485,6 +619,7 @@ class HealthContract:
                 outbox_path=outbox_path,
                 reason=db_down_reason,
                 resolution=resolution,
+                vault_root=vault_root,
                 sample_sequence=sample_sequence,
             )
         self._should_capture_dependency_incident(
@@ -501,11 +636,15 @@ class HealthContract:
         # (e.g. schema missing) — still surfaced loudly, never folded into
         # "genuinely empty".
         object_count, store_count_error = self._count_objects()
+        product_readiness = self.diagnostic_cache.get(
+            ("product_readiness", str(vault_root), resolution.backend),
+            lambda: self._product_readiness(vault_root, resolution),
+        )
         latest_ts = self._latest_timestamp(records)
-        age = self._compute_age(latest_ts, now)
+        age = self._compute_age(latest_ts, now) if records is not None else None
         state, reason, since_ts, transitioned, transition_history, sample_applied = (
             self.state_machine.update_with_transition(
-                age,
+                age if age is not None else 0.0,
                 settings_result.settings.thresholds,
                 now=now,
                 sample_sequence=sample_sequence,
@@ -526,7 +665,7 @@ class HealthContract:
         # a readiness 503 into a 500. The ping above already guards the known
         # DB-down case; this catches a flaky/partial DB that fails mid-diagnostic.
         try:
-            index_result = diagnose_index()
+            index_result = self.diagnostic_cache.get(("index",), lambda: diagnose_index())
         except Exception as exc:
             # Intentional swallow: the failure is surfaced as an index issue in
             # the snapshot below — logged too, with the full traceback (#3894).
@@ -560,6 +699,8 @@ class HealthContract:
             dead_letter_status=dead_letter_status,
             store_count_error=store_count_error,
         )
+        if not product_readiness.ready:
+            suggested_actions.append("rebuild Product projection from retained sources before readiness")
 
         bootstrap_state, bootstrap_reason = self._bootstrap_state(
             object_count, outbox_count, store_error=store_count_error
@@ -605,6 +746,7 @@ class HealthContract:
             "store_resolution_error": resolution.error,
             "bootstrap_state": bootstrap_state,
             "bootstrap_reason": bootstrap_reason,
+            "product_readiness": product_readiness.as_dict(),
             "embedding_identity": {
                 "backend": index_result.get("backend"),
                 "expected_identity": index_result.get("expected_identity"),
@@ -637,6 +779,7 @@ class HealthContract:
         outbox_path: Path,
         reason: str,
         resolution: StoreBackendResolution | None = None,
+        vault_root: Path | None = None,
         sample_sequence: int,
     ) -> dict[str, Any]:
         """Build a complete `unhealthy` snapshot for a known DB-down stack.
@@ -660,7 +803,11 @@ class HealthContract:
         # the DB is known down. _read_tail_records is file-based and fail-soft.
         outbox_count = _count_outbox_lines_from_file(outbox_path)
         records = _read_tail_records(outbox_path)
-        age = self._compute_age(self._latest_timestamp(records), now)
+        age = (
+            self._compute_age(self._latest_timestamp(records), now)
+            if records is not None
+            else None
+        )
         # Do NOT count objects here: the pg object store's connect() has no bounded
         # timeout, so on a known-down DB it could block for seconds. Report 0.
         object_count = 0
@@ -682,6 +829,17 @@ class HealthContract:
         write_guard_reason = reason
         suggested_actions = ["python -m app.cli health status --json"]
         store_error = resolution.error if resolution is not None else reason
+        from app.rebuildability import ProductReadiness
+
+        product_readiness = ProductReadiness(
+            "refused",
+            False,
+            "Product store dependency unavailable",
+            0,
+            0,
+        ) if vault_root is not None and resolution is not None and resolution.backend == "pg" else ProductReadiness(
+            "not_selected", True, "no vault selected", 0, 0
+        )
         bootstrap_state, bootstrap_reason = self._bootstrap_state(
             object_count, outbox_count, store_error=store_error
         )
@@ -731,6 +889,7 @@ class HealthContract:
             "store_resolution_error": store_error,
             "bootstrap_state": bootstrap_state,
             "bootstrap_reason": bootstrap_reason,
+            "product_readiness": product_readiness.as_dict(),
             "embedding_identity": {
                 "backend": None,
                 "expected_identity": None,
@@ -786,6 +945,7 @@ class HealthContract:
         snapshot: dict[str, Any],
     ) -> dict[str, Any]:
         """Publish one canonical full snapshot without waiting on diagnostics."""
+        snapshot.setdefault("watcher_observation", _watcher_observation_snapshot())
         with self._completion_lock:
             if sample_sequence < self._latest_completed_sequence:
                 assert self._latest_completed_snapshot is not None
@@ -826,9 +986,11 @@ class HealthContract:
             return None
         return f"postgres unreachable: {detail}"
 
-    def _latest_timestamp(self, records: Iterable[dict[str, Any]]) -> datetime | None:
+    def _latest_timestamp(
+        self, records: Iterable[dict[str, Any]] | None
+    ) -> datetime | None:
         latest: datetime | None = None
-        for rec in records:
+        for rec in records or []:
             value = normalize_timestamp(rec)
             ts = self._parse_timestamp(value)
             if ts is None:
@@ -864,7 +1026,9 @@ class HealthContract:
             return "warn"
         return "pass"
 
-    def _events_status(self, records: Iterable[dict[str, Any]]) -> str:
+    def _events_status(self, records: Iterable[dict[str, Any]] | None) -> str:
+        if records is None:
+            return "unknown"
         rows = list(records)
         if not rows:
             return "warn"
@@ -873,7 +1037,11 @@ class HealthContract:
             return "pass"
         return "warn"
 
-    def _count_errors(self, records: Iterable[dict[str, Any]], now: datetime) -> int | None:
+    def _count_errors(
+        self, records: Iterable[dict[str, Any]] | None, now: datetime
+    ) -> int | None:
+        if records is None:
+            return None
         cutoff = now - timedelta(minutes=10)
         errors = 0
         seen = False
@@ -891,10 +1059,12 @@ class HealthContract:
 
     def _catch_up_progress(
         self,
-        outbox_count: int,
-        outbox_recent_age_s: float,
+        outbox_count: int | None,
+        outbox_recent_age_s: float | None,
         thresholds: HealthThresholds,
     ) -> dict[str, Any] | None:
+        if outbox_count is None or outbox_recent_age_s is None:
+            return None
         if outbox_count <= 0:
             mode = "idle"
         elif outbox_recent_age_s > thresholds.outbox_degrade_oldest_age_s:
@@ -911,7 +1081,7 @@ class HealthContract:
 
     def _suggested_actions(
         self,
-        age: float,
+        age: float | None,
         index_status: str,
         writes_allowed: bool,
         *,
@@ -919,7 +1089,7 @@ class HealthContract:
         store_count_error: str | None = None,
     ) -> list[str]:
         actions: list[str] = []
-        if age > 0:
+        if age is None or age > 0:
             actions.append("python -m app.cli events-doctor --path $INDEX_OUTBOX_PATH")
         if index_status in {"warn", "fail"}:
             actions.append("python -m app.cli index doctor --json")
@@ -946,8 +1116,8 @@ class HealthContract:
         reason: str,
         since_ts: str,
         settings_result: Any,
-        outbox_count: int,
-        outbox_recent_age_s: float,
+        outbox_count: int | None,
+        outbox_recent_age_s: float | None,
         index_status: str,
         events_status: str,
         writes_allowed: bool,
@@ -1006,18 +1176,56 @@ class HealthContract:
             logger.warning("Object store count failed", exc_info=True)
             return 0, f"{type(exc).__name__}: {exc}"
 
+    def _product_readiness(
+        self,
+        vault_root: Path | None,
+        resolution: StoreBackendResolution,
+    ) -> Any:
+        """Verify the Product object projection only when a durable vault is selected.
+
+        Memory is an explicit dev/test backend and keeps its existing empty-workspace
+        semantics. The production Postgres path reads the StorePort rows and lets the
+        retained-source verifier decide whether the projection is usable; it never
+        repairs the store or treats process memory as a fallback.
+        """
+        from app.rebuildability import ProductReadiness, evaluate_product_store_readiness
+
+        if vault_root is None or resolution.backend != "pg":
+            return ProductReadiness("not_selected", True, "Product loss gate not applicable", 0, 0)
+        try:
+            rows = get_object_store().list_objects(limit=None)
+        except Exception as exc:
+            logger.warning("Product readiness projection read failed", exc_info=True)
+            return ProductReadiness(
+                "refused",
+                False,
+                f"Product projection unavailable ({type(exc).__name__})",
+                0,
+                0,
+            )
+        verifier = self.product_readiness_fn or evaluate_product_store_readiness
+        return verifier(vault_root, rows)
+
     def _bootstrap_state(
-        self, object_count: int, outbox_count: int, *, store_error: str | None = None
+        self,
+        object_count: int,
+        outbox_count: int | None,
+        *,
+        store_error: str | None = None,
     ) -> tuple[str, str]:
         if store_error is not None:
             return "unknown", f"store object count unavailable: {store_error}"
+        if outbox_count is None:
+            return "unknown", "outbox count unavailable"
         if object_count == 0 and outbox_count == 0:
             return "empty", "no objects ingested yet"
         return "active", "objects or outbox events detected"
 
 
 GLOBAL_STATE_MACHINE = HealthStateMachine()
-DEFAULT_CONTRACT = HealthContract(state_machine=GLOBAL_STATE_MACHINE)
+DEFAULT_CONTRACT = HealthContract(
+    state_machine=GLOBAL_STATE_MACHINE, diagnostic_cache_seconds=DIAGNOSTIC_CACHE_SECONDS,
+)
 
 
 def reset_state_machine() -> None:

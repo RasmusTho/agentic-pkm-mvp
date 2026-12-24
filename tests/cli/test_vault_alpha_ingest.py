@@ -16,7 +16,11 @@ from click.testing import CliRunner
 from app.agents.panel.filters import strip_ai_panels
 from app.cli import cli
 from app.ingest import vault_alpha as vault_alpha
-from app.ingest.vault_alpha import _compute_ingest_fingerprint, run_vault_alpha_ingest
+from app.ingest.vault_alpha import (
+    VaultAlphaSummary,
+    _compute_ingest_fingerprint,
+    run_vault_alpha_ingest,
+)
 from app.retrieval.hybrid import get_store, rebuild_from_durable_index, reset_durable_rebuild_state
 from tests._click_compat import cli_runner
 from app.services.companion_note import companion_path, read_companion, write_companion, CompanionNote
@@ -232,6 +236,129 @@ def test_vault_alpha_ingest_respects_filters_and_panels(tmp_path: Path) -> None:
 
     # Legacy VaultMirror directory must NOT be created
     assert not (vault / "System" / "Metadata" / "VaultMirror").exists()
+
+
+def test_vault_alpha_cli_routes_source_backed_rebuild_admission(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    captured: dict[str, object] = {}
+
+    def fake_ingest(root, *, max_notes, include_test_note, force, source_backed_rebuild):  # type: ignore[no-untyped-def]
+        captured.update(
+            root=root,
+            max_notes=max_notes,
+            include_test_note=include_test_note,
+            force=force,
+            source_backed_rebuild=source_backed_rebuild,
+        )
+        return VaultAlphaSummary(scanned=0, ingested=0, included_folders=[])
+
+    monkeypatch.setattr("app.cli.run_vault_alpha_ingest", fake_ingest)
+    result = CliRunner().invoke(
+        cli,
+        [
+            "vault-alpha-ingest",
+            "--vault-root",
+            str(vault),
+            "--source-backed-rebuild",
+            "--json",
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert captured["root"] == vault.resolve()
+    assert captured["source_backed_rebuild"] is True
+
+
+def test_source_backed_rebuild_fails_loud_when_vector_projection_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, product_model_access_gateway,
+) -> None:
+    vault = _prepare_vault(tmp_path)
+    for key, value in _base_env(tmp_path).items():
+        monkeypatch.setenv(key, value)
+    reset_store_backends()
+    note = vault / "Concepts" / "ExistingUUID.md"
+    monkeypatch.setattr(vault_alpha, "_select_candidates", lambda *args, **kwargs: ([note], ["Concepts"]))
+    monkeypatch.setattr(vault_alpha, "classify_run", lambda *args, **kwargs: {})
+
+    def refused(**kwargs):
+        raise RuntimeError("private-note /private/vault provider-secret")
+
+    monkeypatch.setattr(vault_alpha, "index_ingest_object", refused)
+    arguments = ["vault-alpha-ingest", "--vault-root", str(vault), "--force", "--json"]
+    failed = CliRunner().invoke(cli, [*arguments, "--source-backed-rebuild"])
+    assert failed.exit_code == 79
+    summary = json.loads(failed.stdout)
+    assert summary == dict(scanned=1, ingested=0, errors=1, malformed=0,
+                           skipped_locked=0, skipped_invalid=0, vector_projection_errors=1,
+                           vector_projection_failure_counts={"vector_projection_failed": 1})
+    assert "provider-secret" not in failed.output
+    ordinary = CliRunner().invoke(cli, arguments)
+    assert ordinary.exit_code == 0
+    assert json.loads(ordinary.stdout)["ingested"] == 1
+    from app.components.embeddings import get_embedding_identity
+    from app.search import service
+    from app.stores import get_vector_index
+
+    identity = get_embedding_identity()
+    vector = [1.0] + [0.0] * (identity.dim - 1)
+    monkeypatch.setattr(service, "embed_query", lambda text: (vector, identity))
+    monkeypatch.setattr(service, "embed_docs", lambda texts: ([vector], identity))
+    monkeypatch.setattr(vault_alpha, "index_ingest_object", service.ingest_object)
+    retried = CliRunner().invoke(cli, [*arguments, "--source-backed-rebuild"])
+    assert retried.exit_code == 0, retried.output
+    assert json.loads(retried.stdout)["ingested"] == 1
+    rows = list(get_vector_index().all_rows())
+    assert len(rows) == 1
+    assert rows[0]["embedding"] == vector
+    assert rows[0]["model"] == identity.model
+
+
+@pytest.mark.parametrize("failure,reason", [
+    ("embedding", "embedding_generation_failed"),
+    ("index", "vector_index_write_failed"),
+    ("resolution", "vector_index_write_failed"),
+])
+def test_source_backed_rebuild_classifies_embedding_and_index_failures(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, product_model_access_gateway,
+    failure: str, reason: str,
+) -> None:
+    from app.search import service
+    import app.stores as stores
+
+    vault = _prepare_vault(tmp_path)
+    for key, value in _base_env(tmp_path).items():
+        monkeypatch.setenv(key, value)
+    reset_store_backends()
+    note = vault / "Concepts" / "ExistingUUID.md"
+    monkeypatch.setattr(vault_alpha, "_select_candidates", lambda *args, **kwargs: ([note], ["Concepts"]))
+    monkeypatch.setattr(vault_alpha, "classify_run", lambda *args, **kwargs: {})
+    index = stores.get_vector_index()
+
+    def refused(*args, **kwargs):
+        raise RuntimeError("private-note /private/vault provider-secret")
+
+    if failure == "embedding":
+        monkeypatch.setattr(service, "embed_docs", refused)
+        monkeypatch.setattr(service, "embed_query", refused)
+    elif failure == "index":
+        monkeypatch.setattr(index, "upsert", refused)
+    else:
+        monkeypatch.setattr(stores, "get_vector_index", refused)
+    arguments = ["vault-alpha-ingest", "--vault-root", str(vault), "--force", "--json"]
+    result = CliRunner().invoke(cli, [*arguments, "--source-backed-rebuild"])
+    assert result.exit_code == 79
+    summary = json.loads(result.stdout)
+    assert summary["ingested"] == 0
+    assert summary["vector_projection_errors"] == 1
+    assert summary["vector_projection_failure_counts"] == {reason: 1}
+    assert "provider-secret" not in result.output
+    assert "private-note" not in result.output
+    ordinary = CliRunner().invoke(cli, arguments)
+    assert ordinary.exit_code == 0
+    assert json.loads(ordinary.stdout)["ingested"] == 1
 
 
 def test_vault_alpha_ingest_persists_uuid_to_companion_and_store(tmp_path: Path) -> None:
@@ -703,6 +830,7 @@ def test_ingest_vault_paths_single_note(tmp_path: Path) -> None:
     vault = tmp_path / "vault"
     note_a = _write_note(vault, Path("Concepts/NoteA.md"), title="Note A")
     _write_note(vault, Path("Concepts/NoteB.md"), title="Note B")
+    _write_layout_note(vault)
 
     runner = CliRunner()
     env = _base_env(tmp_path)
@@ -741,6 +869,7 @@ def test_ingest_vault_paths_multiple_notes(tmp_path: Path) -> None:
     note_a = _write_note(vault, Path("Concepts/NoteA.md"), title="Note A")
     note_b = _write_note(vault, Path("Concepts/NoteB.md"), title="Note B")
     _write_note(vault, Path("Concepts/NoteC.md"), title="Note C (not ingested)")
+    _write_layout_note(vault)
 
     runner = CliRunner()
     env = _base_env(tmp_path)
@@ -780,6 +909,7 @@ def test_ingest_vault_paths_handles_missing_files(tmp_path: Path) -> None:
     vault = tmp_path / "vault"
     note_a = _write_note(vault, Path("Concepts/NoteA.md"), title="Note A")
     missing = vault / "Concepts/Missing.md"
+    _write_layout_note(vault)
 
     runner = CliRunner()
     env = _base_env(tmp_path)

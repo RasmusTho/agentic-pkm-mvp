@@ -3,8 +3,9 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+from contextlib import nullcontext
 from dataclasses import dataclass, asdict
-from typing import Iterable, List, Tuple
+from typing import Callable, Iterable, List, Tuple
 from uuid import UUID
 
 import psycopg
@@ -18,7 +19,9 @@ from app.db.errors import StoreSchemaMissingError
 from app.embedding_config import coerce_floats, l2_normalize
 from app.index.artifact_metadata import canonicalize_indexable_text
 from app.objects.identity import (
+    resolve_vault_uuid_for_recovery_with_connection as _resolve_vault_uuid_for_recovery_with_connection,
     resolve_vault_uuid_with_connection as _resolve_vault_uuid_with_connection,
+    retained_vault_uuid_to_canonical_id_map_with_connection as _retained_vault_uuid_to_canonical_id_map_with_connection,
     retained_vault_uuid_with_connection as _retained_vault_uuid_with_connection,
     vault_uuid_to_canonical_id_map_with_connection as _vault_uuid_to_canonical_id_map_with_connection,
 )
@@ -865,6 +868,15 @@ def resolve_vault_uuid_with_connection(
     return _resolve_vault_uuid_with_connection(conn, vault_uuid, vault_binding_id=vault_binding_id)
 
 
+def resolve_vault_uuid_for_recovery_with_connection(
+    conn, vault_uuid: str, *, vault_binding_id: str = COMPATIBILITY_BINDING_ID
+) -> str:
+    """Resolve retained identity without alias rejection on a recovery transaction."""
+    return _resolve_vault_uuid_for_recovery_with_connection(
+        conn, vault_uuid, vault_binding_id=vault_binding_id
+    )
+
+
 def resolve_vault_uuid(vault_uuid: str, *, vault_binding_id: str = COMPATIBILITY_BINDING_ID) -> str:
     """Resolve retained identity through a fresh collision-checked snapshot."""
     with _connect() as conn:
@@ -878,6 +890,25 @@ def vault_uuid_to_canonical_id_map_with_connection(
 ) -> dict[str, str]:
     """Return retained vault UUID -> canonical id from the shared identity join."""
     return _vault_uuid_to_canonical_id_map_with_connection(conn, vault_binding_id=vault_binding_id)
+
+
+def retained_vault_uuid_to_canonical_id_map_with_connection(
+    conn, *, vault_binding_id: str = COMPATIBILITY_BINDING_ID
+) -> dict[str, str]:
+    """Load the retained UUID -> canonical ID map on one existing connection."""
+    return _retained_vault_uuid_to_canonical_id_map_with_connection(
+        conn, vault_binding_id=vault_binding_id
+    )
+
+
+def retained_vault_uuid_to_canonical_id_map(
+    *, vault_binding_id: str = COMPATIBILITY_BINDING_ID
+) -> dict[str, str]:
+    """Load one binding-scoped retained UUID -> canonical ID map."""
+    with _connect() as conn:
+        return retained_vault_uuid_to_canonical_id_map_with_connection(
+            conn, vault_binding_id=vault_binding_id
+        )
 
 
 def retained_vault_uuid_with_connection(
@@ -909,6 +940,83 @@ def update_object_source_ref_with_connection(
                 "Canonical store_objects parent is missing for vault-sync object "
                 f"{object_id}; run migrations and reconcile the legacy objects row before retrying"
             )
+
+
+def _assert_recovery_alias_cleanup_is_safe(
+    conn,
+    *,
+    vault_binding_id: str,
+    kind: str,
+    vault_uuid: str,
+    source_ref: str,
+    source_identity: str,
+) -> None:
+    """Refuse an ambiguous UUID-keyed cleanup before changing durable state.
+
+    Recovery may remove a stale projection keyed by a retained UUID only when
+    that row is proven to belong to the recovered source.  A canonical
+    ``objects.id`` owner for the same UUID is evidence that the key belongs to
+    another object, so leave both rows untouched and fail closed.  The row is
+    locked on the caller's recovery transaction so the proof and subsequent
+    cleanup observe one stable state.
+    """
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT source_ref, payload,
+                   EXISTS (
+                       SELECT 1
+                       FROM objects
+                       WHERE vault_binding_id = %s AND id = %s
+                   ) AS canonical_owner_exists
+            FROM store_objects
+            WHERE vault_binding_id = %s
+              AND kind = %s
+              AND object_id = %s
+            FOR UPDATE
+            """,
+            (vault_binding_id, vault_uuid, vault_binding_id, kind, vault_uuid),
+        )
+        row = cur.fetchone()
+
+    if not row:
+        return
+    if isinstance(row, dict):
+        row_source_ref = row.get("source_ref")
+        row_payload = row.get("payload")
+        canonical_owner_exists = bool(row.get("canonical_owner_exists"))
+    else:
+        row_source_ref, row_payload, canonical_owner_exists = row
+
+    if canonical_owner_exists:
+        raise RuntimeError(
+            "ambiguous recovery UUID-keyed projection; a canonical object owns the supplied "
+            "vault UUID key, so recovery refuses to delete it"
+        )
+
+    if isinstance(row_payload, str):
+        try:
+            row_payload = json.loads(row_payload)
+        except json.JSONDecodeError:
+            row_payload = None
+    if not isinstance(row_payload, dict):
+        row_payload = {}
+    replay = row_payload.get("replay")
+    replay_source_identity = replay.get("source_identity") if isinstance(replay, dict) else None
+    frontmatter = row_payload.get("frontmatter")
+    frontmatter_uuid = frontmatter.get("uuid") if isinstance(frontmatter, dict) else None
+    row_vault_uuid = row_payload.get("vault_uuid")
+    source_evidence = (
+        row_source_ref == source_ref
+        or replay_source_identity == source_identity
+        or row_vault_uuid == vault_uuid
+        or frontmatter_uuid == vault_uuid
+    )
+    if not source_evidence:
+        raise RuntimeError(
+            "ambiguous recovery UUID-keyed projection; source and retained UUID provenance do "
+            "not identify it as the recovered projection"
+        )
 
 
 class PgObjectStore(ObjectStore):
@@ -949,6 +1057,198 @@ class PgObjectStore(ObjectStore):
                 payload=payload,
                 vault_binding_id=self.vault_binding_id,
             )
+
+    def put_and_reconcile_source_backed(
+        self,
+        object_id: UUID,
+        *,
+        kind: str,
+        source_ref: str,
+        source_identity: str,
+        payload: dict,
+        vault_uuid: str | None = None,
+    ) -> str:
+        """Atomically upsert one retained projection and remove its duplicates.
+
+        A prior producer may have persisted a transient identity or an older
+        identity-change row for the same retained source.  Match both the
+        durable locator and replay identity, then leave exactly the requested
+        canonical row in this vault binding.  The upsert and cleanup share one
+        transaction so a recovery pass cannot expose a half-reconciled source.
+        """
+        _ensure_tables()
+        with _connect() as conn:
+            resolved_object_id = object_id
+            if vault_uuid is not None:
+                resolved_object_id = UUID(
+                    resolve_vault_uuid_for_recovery_with_connection(
+                        conn,
+                        vault_uuid,
+                        vault_binding_id=self.vault_binding_id,
+                    )
+                )
+                if resolved_object_id != object_id:
+                    _assert_recovery_alias_cleanup_is_safe(
+                        conn,
+                        vault_binding_id=self.vault_binding_id,
+                        kind=kind,
+                        vault_uuid=vault_uuid,
+                        source_ref=source_ref,
+                        source_identity=source_identity,
+                    )
+            reconciled_payload = dict(payload)
+            if resolved_object_id != object_id:
+                reconciled_payload["artifact_id"] = str(resolved_object_id)
+                reconciled_payload["stable_id"] = str(resolved_object_id)
+                core6 = reconciled_payload.get("core6")
+                if isinstance(core6, dict):
+                    reconciled_payload["core6"] = {
+                        **core6,
+                        "id": str(resolved_object_id),
+                    }
+            put_object_with_connection(
+                conn,
+                object_id=resolved_object_id,
+                kind=kind,
+                source_ref=source_ref,
+                payload=reconciled_payload,
+                vault_binding_id=self.vault_binding_id,
+            )
+            cleanup_predicates = [
+                "source_ref = %s",
+                "payload -> 'replay' ->> 'source_identity' = %s",
+            ]
+            cleanup_params: list[object] = [source_ref, source_identity]
+            if vault_uuid is not None:
+                cleanup_predicates.append("object_id = %s")
+                cleanup_params.append(UUID(vault_uuid))
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    DELETE FROM store_objects
+                    WHERE vault_binding_id = %s
+                      AND kind = %s
+                      AND object_id <> %s
+                      AND ("""
+                    + " OR ".join(cleanup_predicates)
+                    + ")",
+                    (
+                        self.vault_binding_id,
+                        kind,
+                        resolved_object_id,
+                        *cleanup_params,
+                    ),
+                )
+        return str(resolved_object_id)
+
+    def reconcile_legacy_source(
+        self, expected: dict, *, vault_uuid: str, revalidate: Callable[[], None],
+        check_sources: Callable[[list[dict]], None],
+        replacement: dict | None = None, vector: dict | None = None,
+    ) -> None:
+        """CAS one legacy mirror; source proof and Product/vector effects commit together.
+
+        Canonical objects/history are never deleted. Existing vectors, duplicate
+        source claims and changed discovery rows refuse rather than being healed.
+        """
+        from app.write_guard import DEFAULT_WRITE_GUARD, SOURCE_BACKED_REBUILD_ACTION
+        from app.rebuildability.legacy_source import LegacySourceRefusal
+
+        DEFAULT_WRITE_GUARD.assert_writes_allowed(SOURCE_BACKED_REBUILD_ACTION)
+        oid = UUID(str(expected["object_id"]))
+        with _connect() as conn:
+            with conn.cursor() as cur:
+                # Native recovery already owns stopped writers; this short DB
+                # fence also closes the absent-vector check/insert race.
+                cur.execute("LOCK TABLE store_vector_index IN SHARE ROW EXCLUSIVE MODE")
+                # Identity writers cannot insert/change an objects UUID mapping
+                # between the canonical lookup and this transaction's commit.
+                cur.execute("LOCK TABLE objects IN SHARE MODE")
+                cur.execute("LOCK TABLE store_objects IN SHARE ROW EXCLUSIVE MODE")
+                cur.execute(
+                    "SELECT object_id, kind, source_ref, payload, created_at FROM store_objects "
+                    "WHERE vault_binding_id = %s AND object_id = %s FOR UPDATE",
+                    (self.vault_binding_id, oid),
+                )
+                current = cur.fetchone()
+                if current != {key: expected[key] for key in ("object_id", "kind", "source_ref", "payload", "created_at")}:
+                    raise LegacySourceRefusal("legacy_race_refused")
+                try:
+                    retained_uuid = retained_vault_uuid_with_connection(
+                        conn, str(oid), vault_binding_id=self.vault_binding_id,
+                    )
+                    canonical = UUID(resolve_vault_uuid_with_connection(
+                        conn, vault_uuid, vault_binding_id=self.vault_binding_id,
+                    ))
+                except Exception:
+                    raise LegacySourceRefusal("legacy_identity_canonical_refused") from None
+                if retained_uuid is not None and UUID(retained_uuid) != UUID(vault_uuid):
+                    raise LegacySourceRefusal("legacy_identity_canonical_refused")
+                if canonical != oid:
+                    raise LegacySourceRefusal("legacy_identity_canonical_refused")
+                cur.execute("SELECT object_id, source_ref, payload FROM store_objects WHERE vault_binding_id = %s",
+                            (self.vault_binding_id,))
+                # The source adapter owns locator normalization; the table
+                # fence keeps that complete binding inventory stable here.
+                check_sources(cur.fetchall())
+                cur.execute(
+                    "SELECT object_id FROM store_vector_index WHERE vault_binding_id = %s AND object_id = %s",
+                    (self.vault_binding_id, oid),
+                )
+                if cur.fetchone() is not None:
+                    raise LegacySourceRefusal("legacy_race_refused")
+                revalidate()
+                if replacement is None:
+                    if vector is not None:
+                        raise ValueError("invalid retirement")
+                    # SET NULL/CASCADE must not rewrite receipts or accepted
+                    # history as an incidental effect of mirror retirement.
+                    cur.execute("""
+                        SELECT c.conrelid::regclass::text AS table_name,
+                               array_agg(a.attname ORDER BY k.ordinality) AS columns
+                        FROM pg_constraint c
+                        CROSS JOIN LATERAL unnest(c.conkey) WITH ORDINALITY k(attnum, ordinality)
+                        JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = k.attnum
+                        WHERE c.contype = 'f' AND c.confrelid = 'store_objects'::regclass
+                        GROUP BY c.oid, c.conrelid
+                    """)
+                    for dependency in cur.fetchall():
+                        table = dependency["table_name"]
+                        columns = dependency["columns"]
+                        if table in ("chunks", "embeddings"):
+                            continue
+                        if len(columns) != 2 or columns[0] != "vault_binding_id":
+                            raise LegacySourceRefusal("legacy_dependency_shape_refused")
+                        cur.execute(sql.SQL("SELECT 1 FROM {} WHERE {} = %s AND {} = %s LIMIT 1").format(
+                            sql.Identifier(*table.split(".")), sql.Identifier(columns[0]), sql.Identifier(columns[1]),
+                        ), (self.vault_binding_id, oid))
+                        if cur.fetchone() is not None:
+                            raise LegacySourceRefusal("legacy_retained_history_refused")
+                    cur.execute(
+                        "SELECT 1 FROM store_relations WHERE vault_binding_id = %s AND (src_id = %s OR dst_id = %s) "
+                        "UNION ALL SELECT 1 FROM store_relation_memberships WHERE vault_binding_id = %s "
+                        "AND src_id = %s LIMIT 1",
+                        (self.vault_binding_id, oid, oid, self.vault_binding_id, oid),
+                    )
+                    if cur.fetchone() is not None:
+                        raise LegacySourceRefusal("legacy_relation_retention_refused")
+                    cur.execute(
+                        "DELETE FROM store_objects WHERE vault_binding_id = %s AND object_id = %s",
+                        (self.vault_binding_id, oid),
+                    )
+                else:
+                    if vector is None:
+                        raise ValueError("missing replacement vector")
+                    put_object_with_connection(
+                        conn, object_id=oid, kind="note", source_ref=expected["source_ref"],
+                        payload=replacement, vault_binding_id=self.vault_binding_id,
+                    )
+                    PgVectorIndex(vault_binding_id=self.vault_binding_id).upsert(
+                        oid, _connection=conn, _require_insert=True,
+                        _missing_source={"kind": "note", "source_ref": expected["source_ref"], "payload": replacement},
+                        **vector,
+                    )
+                revalidate()
 
     def put_if_absent(self, object_id: UUID, *, kind: str, source_ref: str, payload: dict) -> bool:
         _ensure_tables()
@@ -1072,6 +1372,9 @@ class PgVectorIndex(VectorIndex):
         model: str,
         identity: EmbeddingIdentity | None = None,
         reconcilable_fallback: bool = False,
+        _missing_source: dict | None = None,
+        _connection=None,
+        _require_insert: bool = False,
     ) -> None:
         _ensure_tables()
         embedding_floats = coerce_floats(embedding)
@@ -1085,8 +1388,19 @@ class PgVectorIndex(VectorIndex):
                 f"embedding model mismatch: stored={resolved_identity.model} provided={model}"
             )
         model_value = model or resolved_identity.model
-        with _connect() as conn:
+        with (nullcontext(_connection) if _connection is not None else _connect()) as conn:
             with conn.cursor() as cur:
+                if _missing_source is not None:
+                    # Lock the authoritative object through the insert. A stale
+                    # embedding must not become a projection of changed meaning.
+                    cur.execute(
+                        "SELECT kind, source_ref, payload FROM store_objects "
+                        "WHERE vault_binding_id = %s AND object_id = %s FOR SHARE",
+                        (self.vault_binding_id, object_id),
+                    )
+                    source = cur.fetchone()
+                    if source != _missing_source:
+                        raise ValueError("missing vector source changed")
                 # The index keeps a stable PRIMARY identity in vector_index_meta,
                 # used for queries and allow_create. An ordinary upsert must match
                 # that primary identity. A reconcilable fallback write may diverge in
@@ -1110,8 +1424,7 @@ class PgVectorIndex(VectorIndex):
                     embedding_values = l2_normalize(embedding_floats)
                 else:
                     embedding_values = embedding_floats
-                cur.execute(
-                    """
+                statement = """
                     INSERT INTO store_vector_index (
                         vault_binding_id, object_id, kind, source_ref, payload, embedding,
                         dim, model, provider, normalize, updated_at
@@ -1127,7 +1440,11 @@ class PgVectorIndex(VectorIndex):
                         provider = EXCLUDED.provider,
                         normalize = EXCLUDED.normalize,
                         updated_at = now()
-                    """,
+                    """
+                if _missing_source is not None:
+                    statement = statement[:statement.index("DO UPDATE")] + "DO NOTHING"
+                cur.execute(
+                    statement,
                     (
                         self.vault_binding_id,
                         object_id,
@@ -1141,6 +1458,25 @@ class PgVectorIndex(VectorIndex):
                         resolved_identity.normalize,
                     ),
                 )
+                if _require_insert and cur.rowcount != 1:
+                    raise ValueError("legacy vector raced")
+
+    def present_object_ids(self) -> set[str]:
+        """Include even malformed existing rows: missing repair never replaces one."""
+        with _connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT object_id FROM store_vector_index WHERE vault_binding_id = %s",
+                    (self.vault_binding_id,),
+                )
+                return {str(row["object_id"]) for row in cur.fetchall()}
+
+    def insert_missing(self, object_id: UUID, *, source_payload: dict, **kwargs) -> None:
+        """Atomic insert-only projection, bound to an unchanged stored source."""
+        self.upsert(object_id, _missing_source={
+            "kind": kwargs["kind"], "source_ref": kwargs["source_ref"],
+            "payload": source_payload,
+        }, **kwargs)
 
     def search(
         self, vector: list[float], *, k: int = 5, identity: EmbeddingIdentity | None = None
@@ -1309,6 +1645,28 @@ class PgVectorIndex(VectorIndex):
             return int(row.get("total") or 0)
         return int(list(row.values())[0] or 0)
 
+    def count_vectors_for_bindings(self, binding_ids: Iterable[str] | None = None) -> int:
+        _ensure_tables()
+        with _connect() as conn:
+            with conn.cursor() as cur:
+                if binding_ids is None:
+                    cur.execute("SELECT count(*) AS total FROM store_vector_index")
+                else:
+                    ids = tuple(binding_ids)
+                    if not ids:
+                        return 0
+                    cur.execute(
+                        "SELECT count(*) AS total FROM store_vector_index "
+                        "WHERE vault_binding_id = ANY(%s)",
+                        (list(ids),),
+                    )
+                row = cur.fetchone()
+        if not row:
+            return 0
+        if isinstance(row, dict):
+            return int(row.get("total") or 0)
+        return int(list(row.values())[0] or 0)
+
     def generation(self) -> str:
         """Cheap opaque store-generation token (G1res-1, #2981; identity-aware
         per ADR-0059 D2, #3403).
@@ -1365,18 +1723,38 @@ class PgVectorIndex(VectorIndex):
         already exist). This lets a cache-through rebuild recognize
         reconcilable CTI-2 fallback rows without a second query.
         """
+        return self.all_rows_for_bindings((self.vault_binding_id,))
+
+    def all_rows_for_bindings(self, binding_ids: Iterable[str] | None = None) -> List[dict]:
+        """Return durable rows with binding provenance for a scoped cache rebuild.
+
+        The compatibility-bound ``all_rows`` method remains available for old
+        callers.  The production retrieval cache must load the binding column
+        for every registered binding, otherwise scoped requests cannot
+        distinguish real rows from legacy/unattributed data.
+        """
         _ensure_tables()
         with _connect() as conn:
             with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    SELECT object_id, kind, source_ref, payload, embedding, model, provider, dim, normalize
-                    FROM store_vector_index
-                    WHERE vault_binding_id = %s
-                    ORDER BY updated_at
-                    """,
-                    (self.vault_binding_id,),
-                )
+                if binding_ids is None:
+                    cur.execute(
+                        """
+                        SELECT object_id, kind, source_ref, payload, embedding, model, provider, dim, normalize, vault_binding_id
+                        FROM store_vector_index
+                        ORDER BY updated_at
+                        """
+                    )
+                else:
+                    ids = tuple(binding_ids)
+                    cur.execute(
+                        """
+                        SELECT object_id, kind, source_ref, payload, embedding, model, provider, dim, normalize, vault_binding_id
+                        FROM store_vector_index
+                        WHERE vault_binding_id = ANY(%s)
+                        ORDER BY updated_at
+                        """,
+                        (list(ids),),
+                    )
                 rows = cur.fetchall()
         return [
             {
@@ -1389,9 +1767,69 @@ class PgVectorIndex(VectorIndex):
                 "provider": row["provider"],
                 "dim": row["dim"],
                 "normalize": row["normalize"],
+                "vault_binding_id": row["vault_binding_id"],
             }
             for row in rows
         ]
+
+    def generation_for_bindings(self, binding_ids: Iterable[str] | None = None) -> str:
+        """Return an opaque token for the exact multi-binding cache row scope.
+
+        The all-binding retrieval cache loads ``store_vector_index`` rows for
+        every vault binding, so its token includes a fingerprint of every
+        selected row revision plus the corresponding primary identities. The
+        per-row fingerprint catches an older transaction that commits after a
+        newer one and therefore cannot be detected by ``max(updated_at)``.
+        An identity-only repin must invalidate the same cache as an upsert or
+        purge.
+        """
+        _ensure_tables()
+        ids = tuple(binding_ids) if binding_ids is not None else None
+        with _connect() as conn:
+            with conn.cursor() as cur:
+                if ids is None:
+                    cur.execute(
+                        "SELECT "
+                        "(SELECT COALESCE(string_agg(vault_binding_id || ':' || identity_json, "
+                        "E'\\n' ORDER BY vault_binding_id), '') FROM vector_index_meta "
+                        "WHERE id = 1 AND vault_binding_id IN "
+                        "(SELECT DISTINCT vault_binding_id FROM store_vector_index)) AS identities, "
+                        "COALESCE(md5(string_agg(vault_binding_id || ':' || object_id::text || ':' || "
+                        "updated_at::text, E'\\n' ORDER BY vault_binding_id, object_id)), '0') "
+                        "AS row_revision, "
+                        "count(*) AS total, "
+                        "COALESCE(max(updated_at)::text, '') AS latest "
+                        "FROM store_vector_index"
+                    )
+                else:
+                    if not ids:
+                        identity_hash = hashlib.sha256(b"").hexdigest()[:_IDENTITY_HASH_LEN]
+                        return f"multi:{identity_hash}:0:0:"
+                    cur.execute(
+                        "SELECT "
+                        "(SELECT COALESCE(string_agg(vault_binding_id || ':' || identity_json, "
+                        "E'\\n' ORDER BY vault_binding_id), '') FROM vector_index_meta "
+                        "WHERE id = 1 AND vault_binding_id = ANY(%s) AND vault_binding_id IN "
+                        "(SELECT DISTINCT vault_binding_id FROM store_vector_index "
+                        "WHERE vault_binding_id = ANY(%s))) AS identities, "
+                        "COALESCE(md5(string_agg(vault_binding_id || ':' || object_id::text || ':' || "
+                        "updated_at::text, E'\\n' ORDER BY vault_binding_id, object_id)), '0') "
+                        "AS row_revision, "
+                        "count(*) AS total, "
+                        "COALESCE(max(updated_at)::text, '') AS latest "
+                        "FROM store_vector_index WHERE vault_binding_id = ANY(%s)",
+                        (list(ids), list(ids), list(ids)),
+                    )
+                row = cur.fetchone()
+        if not row:
+            identities, row_revision, total, latest = "", "0", 0, ""
+        else:
+            identities = row["identities"] or ""
+            row_revision = row["row_revision"] or "0"
+            total = int(row["total"] or 0)
+            latest = row["latest"] or ""
+        identity_hash = hashlib.sha256(identities.encode("utf-8")).hexdigest()[:_IDENTITY_HASH_LEN]
+        return f"multi:{identity_hash}:{row_revision}:{total}:{latest}"
 
 
 class PgRelationIndex(RelationIndex):
@@ -1580,7 +2018,9 @@ def inspect_pg_metadata_completeness(
         source_role = row.get("source_role")
         origin = row.get("origin")
         identity = row.get("embedding_identity")
-        if not language or str(language).strip().lower() in {"", "und"}:
+        # ``und`` is the documented honest value for an indexed unit whose
+        # language is not determined; only absent/empty values are incomplete.
+        if not language or not str(language).strip():
             return True
         if not source_role and not origin:
             return True

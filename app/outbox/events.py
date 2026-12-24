@@ -1,25 +1,34 @@
 from __future__ import annotations
 
-import json
 import logging
-import os
 from pathlib import Path
 from typing import Any, Dict
 from uuid import UUID
 
+from app.outbox import diagnostics as _diagnostics
 from app.components.concurrency import EventDedupStore
 from app.embedding_config import get_embed_dim
-from app.events.schema import make_outbox_event
+from app.events.schema import EventProvenance, make_outbox_event
 from app.llm.embeddings import EMBED_MODEL
-from app.services.outbox import (
+from app.outbox.diagnostics import INDEX_OUTBOX_PATH, get_index_outbox_path
+from app.outbox.durable import (
     EVENT_ID_FINGERPRINT,
     derive_idempotency_key,
     payload_fingerprint,
     write_outbox_event,
 )
-from app.settings.watcher_settings import load_watcher_settings
+from app.outbox.diagnostics import append_jsonl_record
 
 logger = logging.getLogger(__name__)
+
+
+def _configured_event_provenance() -> EventProvenance | None:
+    try:
+        from app.settings.runtime import get_settings_bundle
+
+        return EventProvenance.from_instance(get_settings_bundle().instance)
+    except Exception:
+        return None
 
 # In-process dedup for the JSONL audit/notification sink (#2881). Unlike
 # `write_outbox_event`'s DB-backed dedup (KERNEL-02, `id` primary key + ON
@@ -55,68 +64,11 @@ def _audit_record_fingerprint_key(record: Dict[str, Any], *, event_name: str, ob
     return derive_idempotency_key(event_name, object_id, fingerprint)
 
 
-def _try_writable_path(path: Path) -> bool:
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-    except OSError:
-        return False
-    try:
-        with path.open("a", encoding="utf-8"):
-            pass
-        return True
-    except OSError:
-        return False
-
-
-def _build_candidate_list(env_value: str | None) -> list[Path]:
-    values: list[Path] = []
-    if env_value and env_value.strip():
-        values.append(Path(env_value).expanduser())
-    values.append(load_watcher_settings().paths.index_outbox)
-    return values
-
-
-class _DynamicIndexOutboxPath:
-    def __init__(self) -> None:
-        self._cache_env: str | None = None
-        self._cache_path: Path | None = None
-
-    def _resolve(self, env_value: str | None) -> Path:
-        for candidate in _build_candidate_list(env_value):
-            if _try_writable_path(candidate):
-                return candidate
-        raise RuntimeError("Could not resolve a writable INDEX_OUTBOX_PATH")
-
-    def current(self) -> Path:
-        env_value = os.environ.get("INDEX_OUTBOX_PATH")
-        env_key = env_value.strip() if env_value else ""
-        if env_key == self._cache_env and self._cache_path is not None:
-            return self._cache_path
-        path = self._resolve(env_value)
-        self._cache_env = env_key
-        self._cache_path = path
-        return path
-
-    def __getattr__(self, name: str):
-        return getattr(self.current(), name)
-
-    def __fspath__(self) -> str:
-        return str(self.current())
-
-    def __str__(self) -> str:
-        return str(self.current())
-
-
-INDEX_OUTBOX_PATH = _DynamicIndexOutboxPath()
 INDEX_EMBEDDING_REQUESTED = "index.embedding.requested"
 INDEX_EMBEDDING_CREATED = "index.embedding.created"
 INDEX_EMBEDDING_FAILED = "index.embedding.failed"
 INDEX_OBJECT_EMBEDDED = "index.object.embedded"
 DEFAULT_EMBEDDING_VIEW = "markdown.semantic"
-
-
-def get_index_outbox_path() -> Path:
-    return Path(INDEX_OUTBOX_PATH)
 
 
 def _coerce_uuid(value: object) -> str:
@@ -126,9 +78,12 @@ def _coerce_uuid(value: object) -> str:
 
 
 def _append_record(record: Dict[str, Any]) -> None:
-    INDEX_OUTBOX_PATH.parent.mkdir(parents=True, exist_ok=True)
-    with INDEX_OUTBOX_PATH.open("a", encoding="utf-8") as fh:
-        fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+    configured_path = (
+        get_index_outbox_path()
+        if INDEX_OUTBOX_PATH is _diagnostics.INDEX_OUTBOX_PATH
+        else Path(INDEX_OUTBOX_PATH)
+    )
+    append_jsonl_record(configured_path, record, require_event_id=True)
 
 
 def _append_record_best_effort(record: Dict[str, Any], *, event_name: str) -> None:
@@ -150,7 +105,9 @@ def _append_record_best_effort(record: Dict[str, Any], *, event_name: str) -> No
         logger.warning("outbox audit append failed event=%s path=%s", event_name, INDEX_OUTBOX_PATH, exc_info=True)
 
 
-def emit_index_embedding_requested(event: Dict[str, Any]) -> None:
+def emit_index_embedding_requested(
+    event: Dict[str, Any], *, event_provenance: EventProvenance | None = None
+) -> None:
     if "object_id" not in event:
         raise ValueError("index.embedding.requested missing field: object_id")
 
@@ -165,6 +122,7 @@ def emit_index_embedding_requested(event: Dict[str, Any]) -> None:
         trace_id=str(trace_val) if trace_val else None,
         payload={"object_id": payload["object_id"]},
         meta={k: v for k, v in payload.items() if k not in {"object_id", "trace_id", "source"}},
+        event_provenance=event_provenance or _configured_event_provenance(),
     )
 
     record: Dict[str, Any] = dict(envelope.model_dump())
@@ -172,6 +130,7 @@ def emit_index_embedding_requested(event: Dict[str, Any]) -> None:
         envelope,
         idempotency_key=derive_idempotency_key(INDEX_EMBEDDING_REQUESTED, envelope.event_id, EVENT_ID_FINGERPRINT),
         required_db=True,
+        producer="shared.index.embedding_requested",
     )
     _append_record_best_effort(record, event_name=INDEX_EMBEDDING_REQUESTED)
 
@@ -201,6 +160,7 @@ def emit_index_embedding_created(
     model: str | None = None,
     dim: int | None = None,
     meta: Dict[str, Any] | None = None,
+    event_provenance: EventProvenance | None = None,
 ) -> None:
     envelope = make_outbox_event(
         INDEX_EMBEDDING_CREATED,
@@ -208,6 +168,7 @@ def emit_index_embedding_created(
         trace_id=trace_id,
         payload={"object_id": str(object_id)},
         meta=meta or {},
+        event_provenance=event_provenance or _configured_event_provenance(),
     )
 
     metrics = {"vectors": 1, "dim": dim or get_embed_dim(), "view": DEFAULT_EMBEDDING_VIEW}
@@ -227,6 +188,7 @@ def emit_index_object_embedded(
     dim: int | None = None,
     view: str = DEFAULT_EMBEDDING_VIEW,
     meta: Dict[str, Any] | None = None,
+    event_provenance: EventProvenance | None = None,
 ) -> None:
     envelope = make_outbox_event(
         INDEX_OBJECT_EMBEDDED,
@@ -234,6 +196,7 @@ def emit_index_object_embedded(
         trace_id=trace_id,
         payload={"object_id": _coerce_uuid(object_id)},
         meta=meta or {},
+        event_provenance=event_provenance or _configured_event_provenance(),
     )
 
     metrics = {"vectors": 1, "dim": dim or get_embed_dim(), "view": view}
@@ -260,6 +223,7 @@ def emit_index_embedding_failed(
     expected_dim: int | None = None,
     actual_dim: int | None = None,
     error: str | None = None,
+    event_provenance: EventProvenance | None = None,
 ) -> None:
     meta: Dict[str, Any] = {k: v for k, v in {
         "provider": provider,
@@ -276,6 +240,7 @@ def emit_index_embedding_failed(
         trace_id=trace_id,
         payload={"object_id": _coerce_uuid(object_id)},
         meta=meta,
+        event_provenance=event_provenance or _configured_event_provenance(),
     )
 
     record = _build_index_record(

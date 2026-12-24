@@ -27,6 +27,13 @@ from app.dispatcher.config import load_paths
 from app.dispatcher.darwin_containment import select_verification_containment
 from app.dispatcher.events import JsonlEventWriter
 from app.dispatcher.models import LeaseRecord, TaskRecord
+from app.dispatcher.pickup_refresh import last_sync_status, pickup_refresh_reason
+from app.dispatcher.pull_batch import pull_repositories
+from app.dispatcher.repositories import (
+    RepositoryConfigurationError,
+    configured_repositories as configured_github_repositories,
+    normalize_repositories,
+)
 from app.dispatcher.singleton import (
     DEFAULT_SINGLETON_TTL_SECONDS,
     DispatcherSingletonBusyError,
@@ -37,7 +44,6 @@ from app.dispatcher.store import SqliteStore
 from app.dispatcher.sync_github import (
     PROVIDER_IDENTITY,
     GhCliIssueSource,
-    PullSyncAdapter,
     get_sync_meta,
     get_sync_meta_readonly,
 )
@@ -45,7 +51,8 @@ from app.dispatcher.sync_github import (
 REQUIRED_COMMANDS = frozenset([
     "init", "queue", "next", "show", "claim",
     "heartbeat", "release", "update", "move", "block", "complete", "events", "pull",
-    "export-signboard", "signboard-validate", "backup", "mode",
+    "pickup-refresh",
+    "cleanup-guard", "export-signboard", "signboard-validate", "backup", "mode",
 ])
 
 
@@ -58,6 +65,7 @@ def _compact_task(task: TaskRecord) -> dict[str, Any]:
     return {
         "task_id": task.task_id,
         "issue_number": task.issue_number,
+        "repo": task.repo,
         "title": task.title,
         "status": task.status,
         "priority": task.priority,
@@ -190,15 +198,95 @@ def _cmd_queue(args: argparse.Namespace, store: SqliteStore) -> int:
 
 
 def _cmd_next(args: argparse.Namespace, store: SqliteStore) -> int:
-    task = queue_module.next(store, agent_id=args.agent)
+    task, reclaimed_count = queue_module.select_next(store, agent_id=args.agent)
     if task is None:
-        _emit({"ok": True, "task": None, "empty": True}, args.json)
+        _emit(
+            {
+                "ok": True,
+                "task": None,
+                "empty": True,
+                "leases_reclaimed": reclaimed_count,
+            },
+            args.json,
+        )
     else:
-        _emit({"ok": True, "task": _compact_task(task)}, args.json)
+        _emit(
+            {
+                "ok": True,
+                "task": _compact_task(task),
+                "leases_reclaimed": reclaimed_count,
+            },
+            args.json,
+        )
     return 0
 
 
 def _cmd_show(args: argparse.Namespace, store: SqliteStore) -> int:
+    if args.with_events:
+        try:
+            with store._connect() as conn:
+                conn.execute("BEGIN")
+                task_row = conn.execute(
+                    "SELECT * FROM dispatcher_tasks WHERE task_id = ?", (args.task_id,)
+                ).fetchone()
+                if task_row is None:
+                    return _emit_error(f"Task {args.task_id} not found", args.json)
+                event_rows = conn.execute(
+                    "SELECT * FROM dispatcher_events WHERE task_id = ? "
+                    "ORDER BY timestamp, event_id",
+                    (args.task_id,),
+                ).fetchall()
+                lease_row = None
+                if task_row["lease_id"] is not None:
+                    lease_row = conn.execute(
+                        "SELECT * FROM dispatcher_leases WHERE lease_id = ?",
+                        (task_row["lease_id"],),
+                    ).fetchone()
+                task_payload = {
+                    "task_id": task_row["task_id"],
+                    "issue_number": task_row["issue_number"],
+                    "repo": task_row["repo"],
+                    "title": task_row["title"],
+                    "status": task_row["status"],
+                    "priority": task_row["priority"],
+                    "claimed_by": task_row["claimed_by"],
+                    "lease_id": task_row["lease_id"],
+                    "lease_expires_at": task_row["lease_expires_at"],
+                    "linked_pr": task_row["linked_pr"],
+                    "blocked_reason": task_row["blocked_reason"],
+                    "updated_at": task_row["updated_at"],
+                }
+                events = []
+                for row in event_rows:
+                    payload = json.loads(row["payload"]) if row["payload"] is not None else None
+                    if payload is not None and not isinstance(payload, dict):
+                        raise ValueError("dispatcher event payload is malformed")
+                    events.append(
+                        {
+                            "event_id": row["event_id"],
+                            "timestamp": row["timestamp"],
+                            "task_id": row["task_id"],
+                            "event_type": row["event_type"],
+                            "actor": row["actor"],
+                            "lease_id": row["lease_id"],
+                            "payload": payload,
+                        }
+                    )
+        except (TypeError, ValueError, json.JSONDecodeError) as exc:
+            return _emit_error(str(exc), args.json)
+        lease = None
+        if lease_row is not None:
+            lease = {
+                "lease_id": lease_row["lease_id"],
+                "resource": lease_row["resource"],
+                "holder": lease_row["holder"],
+                "expires_at": lease_row["expires_at"],
+                "heartbeat_at": lease_row["heartbeat_at"],
+                "released_at": lease_row["released_at"],
+                "release_reason": lease_row["release_reason"],
+            }
+        _emit({"ok": True, "task": task_payload, "lease": lease, "events": events}, args.json)
+        return 0
     task = store.get_task(args.task_id)
     if task is None:
         return _emit_error(f"Task {args.task_id} not found", args.json)
@@ -208,12 +296,26 @@ def _cmd_show(args: argparse.Namespace, store: SqliteStore) -> int:
 
 def _cmd_claim(args: argparse.Namespace, store: SqliteStore) -> int:
     try:
+        if (args.expected_db_device is None) != (args.expected_db_inode is None):
+            raise ValueError("Both expected dispatcher database identity fields are required")
         task, lease = lease_module.claim(
             store,
             task_id=args.task_id,
             agent_id=args.agent,
             ttl_minutes=args.ttl_minutes,
             takeover_stale=args.takeover_stale,
+            expected_lease_id=args.expected_lease_id,
+            expected_lease_holder=args.expected_lease_holder,
+            expected_lease_expires_at=args.expected_lease_expires_at,
+            expected_claim_event_id=args.expected_claim_event_id,
+            expected_claim_event_digest=args.expected_claim_event_digest,
+            expected_history_digest=args.expected_history_digest,
+            expected_repo=args.expected_repo,
+            expected_issue_number=args.expected_issue_number,
+            expected_db_identity=(args.expected_db_device, args.expected_db_inode)
+                if args.expected_db_device is not None and args.expected_db_inode is not None else None,
+            session=args.session,
+            claim_id=args.claim_id,
         )
         _emit({
             "ok": True,
@@ -236,7 +338,7 @@ def _cmd_heartbeat(args: argparse.Namespace, store: SqliteStore) -> int:
 
 def _cmd_release(args: argparse.Namespace, store: SqliteStore) -> int:
     try:
-        task = lease_module.release(store, task_id=args.task_id, agent_id=args.agent)
+        task = lease_module.release(store, task_id=args.task_id, agent_id=args.agent, expected_lease_id=args.expected_lease_id)
         _emit({"ok": True, "task": _compact_task(task)}, args.json)
         return 0
     except ValueError as exc:
@@ -295,6 +397,7 @@ def _cmd_complete(args: argparse.Namespace, store: SqliteStore) -> int:
             store,
             task_id=args.task_id,
             actor=args.agent,
+            expected_lease_id=args.lease_id,
         )
         _emit({"ok": True, "task": _compact_task(task)}, args.json)
         return 0
@@ -302,10 +405,46 @@ def _cmd_complete(args: argparse.Namespace, store: SqliteStore) -> int:
         return _emit_error(str(exc), args.json)
 
 
+def _cmd_cleanup_guard(args: argparse.Namespace, store: SqliteStore) -> int:
+    try:
+        if args.action == "acquire":
+            guard = lease_module.acquire_cleanup_guard(
+                store,
+                task_id=args.task_id,
+                owner=args.owner,
+                ttl_seconds=args.ttl_seconds,
+            )
+            _emit({"ok": True, "guard": guard}, args.json)
+        elif args.action == "refresh":
+            if args.token is None:
+                return _emit_error("cleanup-guard refresh requires --token", args.json)
+            guard = lease_module.refresh_cleanup_guard(
+                store,
+                task_id=args.task_id,
+                owner=args.owner,
+                token=args.token,
+                ttl_seconds=args.ttl_seconds,
+            )
+            _emit({"ok": True, "guard": guard}, args.json)
+        else:
+            if args.token is None:
+                return _emit_error("cleanup-guard release requires --token", args.json)
+            lease_module.release_cleanup_guard(
+                store,
+                task_id=args.task_id,
+                owner=args.owner,
+                token=args.token,
+            )
+            _emit({"ok": True, "released": True, "task_id": args.task_id}, args.json)
+        return 0
+    except (OSError, ValueError) as exc:
+        return _emit_error(str(exc), args.json)
+
+
 def _cmd_events(args: argparse.Namespace, store: SqliteStore) -> int:
-    events = store.list_events()
-    tail = args.tail
-    events = events[-tail:]
+    events = store.list_events(task_id=args.task_id)
+    if not args.all:
+        events = events[-args.tail:]
     _emit({
         "ok": True,
         "count": len(events),
@@ -330,6 +469,13 @@ def _cmd_status(args: argparse.Namespace, store: SqliteStore) -> int:
     control_plane: dict[str, Any]
     fallback_reason: str | None = None
     last_sync: dict[str, Any] | None = None
+    repository_configuration: dict[str, Any]
+    try:
+        configured_repos = configured_github_repositories()
+        repository_configuration = {"state": "valid"}
+    except RepositoryConfigurationError as exc:
+        configured_repos = ()
+        repository_configuration = {"state": "invalid", "error": str(exc)}
     if status["db_exists"]:
         from app.dispatcher.control_plane import readonly_state
         try:
@@ -346,20 +492,45 @@ def _cmd_status(args: argparse.Namespace, store: SqliteStore) -> int:
         # GitHub API calls (#4606). Read-only: status is an observation
         # command and must not initialize or migrate the database.
         sync_meta = get_sync_meta_readonly(paths.db_path, PROVIDER_IDENTITY)
-        if sync_meta:
-            last_sync = {
-                "last_pull_at": sync_meta.get("last_pull_at"),
-                "sync_result": sync_meta.get("sync_result"),
-                "sync_note": sync_meta.get("sync_note"),
-                "kill_switch_active": bool(sync_meta.get("kill_switch_active")),
-            }
+        last_sync = last_sync_status(sync_meta, configured_repos)
     else:
         control_plane = {"mode": "unavailable", "revision": None}
+    repository_coverage = (
+        last_sync["repository_coverage"]
+        if last_sync is not None
+        else {
+            "state": "unavailable",
+            "configured_repositories": list(configured_repos),
+            "ready_scan_repositories": [],
+            "fresh_repositories": [],
+            "partial_repositories": [],
+            "failed_repositories": [],
+            "stale_repositories": [],
+            "missing_repositories": list(configured_repos),
+            "unknown_repositories": [],
+            "age_seconds_by_repository": {repo: None for repo in configured_repos},
+            "ready_scan_complete": False,
+            "complete": False,
+        }
+    )
+    if repository_configuration["state"] == "invalid":
+        repository_coverage = {
+            **repository_coverage,
+            "state": "unavailable",
+            "configuration_error": repository_configuration["error"],
+            "ready_scan_complete": False,
+            "complete": False,
+        }
+        if last_sync is not None:
+            last_sync = {**last_sync, "repository_coverage": repository_coverage}
     _emit({
         "ok": True,
         **status,
         "control_plane": control_plane,
         "last_sync": last_sync,
+        "configured_repositories": list(configured_repos),
+        "repository_configuration": repository_configuration,
+        "repository_coverage": repository_coverage,
         **_coordination_payload(
             bool(status["db_exists"]) and fallback_reason is None,
             fallback_reason=fallback_reason,
@@ -614,10 +785,17 @@ def _new_verification_ledger(
 ) -> Any:
     from app.dispatcher.verification_api import BuilderOpsVerificationLedger
 
+    deployment_path = os.environ.get("BUILDEROPS_POST_EFFECT_DEPLOYMENT_READBACK_FILE")
+    deployment = None
+    if deployment_path:
+        deployment = json.loads(Path(deployment_path).read_text(encoding="utf-8"))
+        if not isinstance(deployment, dict):
+            raise ValueError("post-effect deployment readback must be an object")
     return BuilderOpsVerificationLedger(
         client,
         repository=repository,
         effect_outbox=effect_outbox,
+        post_effect_deployment=deployment,
     )
 
 
@@ -719,6 +897,8 @@ def _build_host_fenced_verification_cycle(
     context_path: Path,
     containment_factory: Callable[[], Any],
     containment_receipt_required: bool = False,
+    canary_receipt_store: Any | None = None,
+    canary_receipt_store_factory: Callable[[], Any] | None = None,
 ) -> tuple[Any, Callable[[], None]]:
     from app.dispatcher.verification_consumer import (
         CANONICAL_RECEIPT_SCHEMA_PATH,
@@ -782,12 +962,18 @@ def _build_host_fenced_verification_cycle(
             repository_authority,
             credentials,
         )
+        runtime_kwargs: dict[str, Any] = {
+            "holder": holder,
+            "containment_receipt_required": containment_receipt_required,
+        }
+        if canary_receipt_store is not None:
+            runtime_kwargs["canary_receipt_store"] = canary_receipt_store
+        if canary_receipt_store_factory is not None:
+            runtime_kwargs["canary_receipt_store_factory"] = (
+                canary_receipt_store_factory
+            )
         runtime = HostFencedVerificationCycle(
-            ledger,
-            consumer,
-            executor,
-            holder=holder,
-            containment_receipt_required=containment_receipt_required,
+            ledger, consumer, executor, **runtime_kwargs
         )
     except Exception:
         repository_authority.close()
@@ -805,6 +991,23 @@ def _cmd_verification_cycle(
                 "provide exactly one request file or --recover-run-id"
             )
         request: dict[str, object] | None = None
+        canary_receipt: dict[str, object] | None = None
+        canary_receipt_store: Any | None = None
+        canary_receipt_store_factory: Callable[[], Any] | None = None
+        if args.canary_receipt:
+            loaded_canary = json.loads(
+                Path(args.canary_receipt).read_text(encoding="utf-8")
+            )
+            if not isinstance(loaded_canary, dict):
+                raise ValueError("canary receipt JSON must be an object")
+            canary_receipt = loaded_canary
+            from app.builderops.config import load_paths as load_builderops_paths
+            from app.builderops.store import SqliteBuilderOpsStore
+
+            builderops_paths = load_builderops_paths()
+            builderops_paths.ensure()
+            canary_receipt_store = SqliteBuilderOpsStore(builderops_paths.db_path)
+            canary_receipt_store.initialize()
         repository = (args.repo or "").strip()
         if args.request:
             loaded = json.loads(
@@ -823,6 +1026,43 @@ def _cmd_verification_cycle(
                     "--repo does not match the verification request"
                 )
             repository = request_repository
+            if canary_receipt is not None:
+                from app.builderops.execution_routing_receipts import (
+                    bind_canary_receipt_to_verification_request,
+                )
+
+                request = bind_canary_receipt_to_verification_request(
+                    request, canary_receipt
+                )
+            if (
+                canary_receipt_store is None
+                and isinstance(request.get("canary_identity"), Mapping)
+            ):
+                from app.builderops.config import load_paths as load_builderops_paths
+                from app.builderops.store import SqliteBuilderOpsStore
+
+                builderops_paths = load_builderops_paths()
+                builderops_paths.ensure()
+                canary_receipt_store = SqliteBuilderOpsStore(
+                    builderops_paths.db_path
+                )
+                canary_receipt_store.initialize()
+        elif canary_receipt_store is None:
+            # Recovery learns whether the durable request is canary-bound only
+            # after the API ledger is opened.  Keep ordinary recovery free of
+            # BuilderOps host-store preconditions, while still resolving the
+            # existing store before a canary receipt is reconstructed.
+            def _load_existing_canary_receipt_store() -> Any:
+                from app.builderops.config import load_paths as load_builderops_paths
+                from app.builderops.store import SqliteBuilderOpsStore
+
+                builderops_paths = load_builderops_paths()
+                builderops_paths.ensure()
+                store = SqliteBuilderOpsStore(builderops_paths.db_path)
+                store.initialize()
+                return store
+
+            canary_receipt_store_factory = _load_existing_canary_receipt_store
         if not repository:
             repository = os.getenv(
                 "BUILDEROPS_VERIFICATION_REPOSITORY", ""
@@ -861,14 +1101,30 @@ def _cmd_verification_cycle(
                             args.containment_profile
                             == LINUX_SYSTEMD_CGROUP_V2_SCOPE_PROFILE
                         ),
+                        canary_receipt_store=canary_receipt_store,
+                        canary_receipt_store_factory=(
+                            canary_receipt_store_factory
+                        ),
                     )
                 )
                 try:
-                    receipt = (
-                        runtime.run_dry_cycle(request)
-                        if request is not None
-                        else runtime.recover_dry_cycle(args.recover_run_id)
-                    )
+                    if request is not None:
+                        receipt = (
+                            runtime.run_dry_cycle(request)
+                            if canary_receipt is None
+                            else runtime.run_dry_cycle(
+                                request, canary_receipt=canary_receipt
+                            )
+                        )
+                    else:
+                        receipt = (
+                            runtime.recover_dry_cycle(args.recover_run_id)
+                            if canary_receipt is None
+                            else runtime.recover_dry_cycle(
+                                args.recover_run_id,
+                                canary_receipt=canary_receipt,
+                            )
+                        )
                 finally:
                     close_repository()
     except Exception as exc:
@@ -904,97 +1160,138 @@ def _cmd_verification_cycle(
 
 
 def _cmd_pull(args: argparse.Namespace, store: SqliteStore) -> int:
-    # With ``action="append"`` args.repo is a list; a single --repo X still
-    # arrives as a one-element list.
-    repos = args.repo
-    if not repos:
-        return _emit_error("--repo is required for pull command", args.json)
-
-    source = GhCliIssueSource()
-    adapter = PullSyncAdapter(store=store, source=source)
-
-    total_upserted = 0
-    total_reconciled = 0
-    per_repo: dict[str, dict[str, Any]] = {}
-    failures: list[str] = []
-    partials: list[str] = []
-    kill_switch_partial = False
-    last_sync_result: str | None = None
-    last_sync_note: str | None = None
     try:
-        for repo in repos:
-            upserted = adapter.pull(repo)
-            # Sync-meta is provider-scoped (shared across repos for one gh
-            # identity), so inspect it immediately after each pull — before the
-            # next iteration overwrites it — to attribute failures per repo.
-            sync_meta = get_sync_meta(store, PROVIDER_IDENTITY) or {}
-            reconciled = getattr(adapter, "last_reconciled_count", 0)
-            result = sync_meta.get("sync_result")
-            note = sync_meta.get("sync_note")
-            last_sync_result = result
-            last_sync_note = note
-            repo_entry: dict[str, Any] = {
-                "upserted": len(upserted),
-                "reconciled": reconciled,
-                "sync_result": result,
-            }
-            if result == "error":
-                repo_entry["sync_note"] = note or "dispatcher pull source failed"
-                failures.append(f"{repo}: {repo_entry['sync_note']}")
-            else:
-                # Partial is not a hard source failure (#4606): the essential
-                # ready read succeeded, so its upserts count — but the
-                # truncation must stay visible per repo and top-level.
-                if result == "partial":
-                    repo_entry["sync_note"] = note or "dispatcher pull partial sync"
-                    repo_entry["kill_switch_active"] = bool(
-                        sync_meta.get("kill_switch_active")
-                    )
-                    if repo_entry["kill_switch_active"]:
-                        kill_switch_partial = True
-                    partials.append(f"{repo}: {repo_entry['sync_note']}")
-                total_upserted += len(upserted)
-                total_reconciled += reconciled
-            per_repo[repo] = repo_entry
-    except Exception as exc:
-        return _emit_error(f"pull failed: {exc}", args.json)
+        configured_repos = configured_github_repositories()
+        if args.configured_repos:
+            repos = configured_repos
+        elif args.repo:
+            repos = normalize_repositories(args.repo)
+        else:
+            return _emit_error(
+                "--repo or --configured-repos is required for pull command", args.json
+            )
+        if not repos:
+            return _emit_error("configured GitHub repository set is empty", args.json)
+        result = pull_repositories(
+            store,
+            repos,
+            configured_repositories=configured_repos,
+            source=GhCliIssueSource(),
+        )
+    except RepositoryConfigurationError as exc:
+        return _emit_error(f"repository configuration invalid: {exc}", args.json)
+    _emit(result.payload, args.json)
+    return result.exit_code
 
-    if failures:
-        # sync_note is the joined per-repo failure list, not last_sync_note:
-        # in a mixed-outcome pull the last-processed repo can be a successful
-        # one, which would leave sync_note blank while ok=False/error names a
-        # real failure — the per-repo detail already lives in "repos".
+
+def _cmd_pickup_refresh(args: argparse.Namespace, store: SqliteStore) -> int:
+    """Ensure the exact task is freshly observed in its repo's ready set."""
+    try:
+        configured_repos = configured_github_repositories()
+    except RepositoryConfigurationError as exc:
         _emit({
             "ok": False,
-            "error": "pull failed: " + "; ".join(failures),
-            "upserted": total_upserted,
-            "reconciled": total_reconciled,
-            "skipped": 0,
-            "provider": "github",
-            "sync_result": "error",
-            "sync_note": "; ".join(failures),
-            "repos": per_repo,
+            "ready": False,
+            "action": "refuse",
+            "reason": "repository_configuration_invalid",
+            "detail": str(exc),
         }, args.json)
         return 1
 
-    payload: dict[str, Any] = {
-        "ok": True,
-        "upserted": total_upserted,
-        "reconciled": total_reconciled,
-        "skipped": 0,
-        "provider": "github",
-        "sync_result": last_sync_result,
-        "sync_note": last_sync_note,
-        "repos": per_repo,
-    }
-    if partials:
-        # In a mixed multi-repo pull the last-processed repo can be a complete
-        # one; the aggregate outcome must still read as partial (#4606).
-        payload["sync_result"] = "partial"
-        payload["sync_note"] = "; ".join(partials)
-        payload["kill_switch_active"] = kill_switch_partial
-    _emit(payload, args.json)
-    return 0
+    if args.repo not in configured_repos:
+        _emit({
+            "ok": False,
+            "ready": False,
+            "action": "refuse",
+            "reason": "repository_not_configured",
+            "repository": args.repo,
+        }, args.json)
+        return 1
+
+    sync_meta = get_sync_meta(store, PROVIDER_IDENTITY)
+    task = store.get_task(args.task_id)
+    refresh_reason = (
+        "explicit_readiness_repo_root"
+        if args.readiness_repo_root is not None
+        else pickup_refresh_reason(task, sync_meta, args.repo)
+    )
+    if refresh_reason is None:
+        _emit({
+            "ok": True,
+            "ready": True,
+            "action": "claim",
+            "reason": "fresh_ready_observation",
+            "refreshed": False,
+            "task_id": args.task_id,
+            "repository": args.repo,
+        }, args.json)
+        return 0
+
+    try:
+        batch = pull_repositories(
+            store,
+            configured_repos,
+            configured_repositories=configured_repos,
+            source=GhCliIssueSource(),
+            readiness_repo=args.repo,
+            readiness_repo_root=args.readiness_repo_root,
+        )
+    except RepositoryConfigurationError as exc:
+        _emit({
+            "ok": False,
+            "ready": False,
+            "action": "refuse",
+            "reason": "repository_configuration_invalid",
+            "detail": str(exc),
+        }, args.json)
+        return 1
+
+    repo_result = batch.payload["repos"].get(args.repo)
+    refreshed_task = store.get_task(args.task_id)
+    observed_ready = args.task_id in batch.observed_ready_task_ids
+    task_pull_at = (
+        refreshed_task.sync_state.get("last_pull_at")
+        if refreshed_task is not None and isinstance(refreshed_task.sync_state, dict)
+        else None
+    )
+    target_read_succeeded = (
+        isinstance(repo_result, dict)
+        and isinstance(repo_result.get("sync_result"), str)
+        and repo_result.get("sync_result") in {"ok", "partial"}
+        and repo_result.get("ready_issue_scan") is True
+    )
+    ready = (
+        target_read_succeeded
+        and observed_ready
+        and refreshed_task is not None
+        and refreshed_task.repo == args.repo
+        and refreshed_task.status == "ready"
+        and task_pull_at == repo_result.get("last_pull_at")
+    )
+
+    if ready:
+        reason = "refreshed_and_observed_ready"
+    elif not target_read_succeeded:
+        reason = "target_repository_sync_failed"
+    elif not observed_ready:
+        reason = "task_not_in_observed_ready_set"
+    else:
+        reason = "task_not_ready_after_refresh"
+    _emit({
+        "ok": ready,
+        "ready": ready,
+        "action": "claim" if ready else "refuse",
+        "reason": reason,
+        "refresh_reason": refresh_reason,
+        "refreshed": True,
+        "observed_ready": observed_ready,
+        "task_id": args.task_id,
+        "repository": args.repo,
+        "repository_sync": repo_result,
+        "sync_result": batch.payload["sync_result"],
+        "repository_coverage": batch.payload["repository_coverage"],
+    }, args.json)
+    return 0 if ready else 1
 
 
 def _cmd_export_signboard(args: argparse.Namespace, store: SqliteStore) -> int:
@@ -1105,6 +1402,7 @@ _COMMAND_MAP = {
     "move": _cmd_move,
     "block": _cmd_block,
     "complete": _cmd_complete,
+    "cleanup-guard": _cmd_cleanup_guard,
     "events": _cmd_events,
     "link-pr": _cmd_link_pr,
     "status": _cmd_status,
@@ -1112,6 +1410,7 @@ _COMMAND_MAP = {
     "verification-status": _cmd_verification_status,
     "verification-cycle": _cmd_verification_cycle,
     "pull": _cmd_pull,
+    "pickup-refresh": _cmd_pickup_refresh,
     "export-signboard": _cmd_export_signboard,
     "signboard-validate": _cmd_signboard_validate,
     "health": _cmd_health,
@@ -1148,13 +1447,33 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("show", help="Show task details")
     p.add_argument("task_id")
+    p.add_argument("--events", dest="with_events", action="store_true", help="Read task and complete event history in one snapshot")
     p.add_argument("--json", action="store_true")
 
-    p = sub.add_parser("claim", help="Claim a task")
+    p = sub.add_parser("claim", help="Claim a task", description=(
+        "Exact predecessor comparisons detect drift only; they do not establish "
+        "operator authority, ownership or writer termination. Use the applicable lifecycle workflow."
+    ))
     p.add_argument("task_id")
     p.add_argument("--agent", required=True)
     p.add_argument("--ttl-minutes", type=int, default=90, dest="ttl_minutes")
+    p.add_argument("--session", default=None, help="Builder lifecycle session bound to this claim")
+    p.add_argument("--claim-id", default=None, help="Caller-generated claim attempt identity")
     p.add_argument("--takeover-stale", action="store_true")
+    p.add_argument(
+        "--expected-lease-id",
+        dest="expected_lease_id",
+        help="Require stale takeover to replace this exact observed predecessor lease",
+    )
+    p.add_argument("--expected-lease-holder", default=None, help="Compare the observed predecessor holder")
+    p.add_argument("--expected-lease-expires-at", default=None, help="Compare the observed predecessor expiry")
+    p.add_argument("--expected-claim-event-id", default=None, help="Compare the unique predecessor claim event")
+    p.add_argument("--expected-claim-event-digest", default=None, help="Compare the observed predecessor event")
+    p.add_argument("--expected-history-digest", default=None, help="Compare the observed task event history")
+    p.add_argument("--expected-repo", default=None, help="Compare the observed task repository")
+    p.add_argument("--expected-issue-number", type=int, default=None, help="Compare the observed task issue")
+    p.add_argument("--expected-db-device", type=int, default=None, help="Compare the observed dispatcher database device")
+    p.add_argument("--expected-db-inode", type=int, default=None, help="Compare the observed dispatcher database inode")
     p.add_argument("--json", action="store_true")
 
     p = sub.add_parser("heartbeat", help="Update lease heartbeat")
@@ -1165,6 +1484,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("release", help="Release a task lease")
     p.add_argument("task_id")
     p.add_argument("--agent", required=True)
+    p.add_argument("--expected-lease-id", default=None, help="Release only this observed lease")
     p.add_argument("--json", action="store_true")
 
     p = sub.add_parser("update", help="Update task status or add note")
@@ -1190,10 +1510,21 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("complete", help="Complete a task (terminal)")
     p.add_argument("task_id")
     p.add_argument("--agent", required=True)
+    p.add_argument("--lease-id", default=None)
+    p.add_argument("--json", action="store_true")
+
+    p = sub.add_parser("cleanup-guard", help="Reserve a task resource during governed cleanup")
+    p.add_argument("action", choices=("acquire", "refresh", "release"))
+    p.add_argument("--task-id", required=True)
+    p.add_argument("--owner", required=True)
+    p.add_argument("--token", default=None)
+    p.add_argument("--ttl-seconds", type=int, default=900)
     p.add_argument("--json", action="store_true")
 
     p = sub.add_parser("events", help="Show recent events")
     p.add_argument("--tail", type=int, default=20)
+    p.add_argument("--task-id", default=None)
+    p.add_argument("--all", action="store_true", help="Show the complete selected event history")
     p.add_argument("--json", action="store_true")
 
     p = sub.add_parser("link-pr", help="Link a PR to a task")
@@ -1242,6 +1573,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="Path to verification_dispatch_request.v3 JSON",
     )
     p.add_argument("--recover-run-id", default=None)
+    p.add_argument(
+        "--canary-receipt",
+        default=None,
+        help=(
+            "Optional Phase 2 canary receipt JSON. When supplied, the verified "
+            "result is consumed into the existing BuilderOpsReceipt store."
+        ),
+    )
     p.add_argument("--repo", default=None, help="Explicit owner/repo authority")
     p.add_argument("--holder", default="verification-host")
     p.add_argument("--worktree", default=None)
@@ -1257,11 +1596,29 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--json", action="store_true")
 
     p = sub.add_parser("pull", help="Pull open agent:ready issues from GitHub")
-    p.add_argument(
+    pull_repositories_group = p.add_mutually_exclusive_group()
+    pull_repositories_group.add_argument(
         "--repo",
-        required=True,
         action="append",
+        default=None,
         help="GitHub repo (owner/repo); may be repeated for multiple repos",
+    )
+    pull_repositories_group.add_argument(
+        "--configured-repos",
+        action="store_true",
+        help="Use the canonical defaults plus DISPATCHER_EXTRA_GITHUB_REPOS",
+    )
+    p.add_argument("--json", action="store_true")
+
+    p = sub.add_parser(
+        "pickup-refresh",
+        help="Refresh configured GitHub repos once and verify an exact ready task",
+    )
+    p.add_argument("task_id", help="Repo-qualified dispatcher task identity")
+    p.add_argument("--repo", required=True, help="Task GitHub repository (owner/repo)")
+    p.add_argument(
+        "--readiness-repo-root",
+        help="Repository root for Verify path checks on the exact target repository.",
     )
     p.add_argument("--json", action="store_true")
 
@@ -1342,10 +1699,17 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Unknown command: {args.command}", file=sys.stderr)
         return 1
 
-    # Guard: commands requiring a DB must exit clearly if DB doesn't exist
+    paths = load_paths()
+
+    # Cleanup guard acquisition is the one coordination command that may run
+    # without an initialized DB. It persists a sidecar reservation that claim
+    # honors if the dispatcher is initialized while cleanup is in flight.
+    allow_missing_cleanup_guard = (
+        args.command == "cleanup-guard"
+        and getattr(args, "action", None) == "acquire"
+    )
     if args.command in REQUIRED_COMMANDS and args.command != "init":
-        paths = load_paths()
-        if not paths.db_path.exists():
+        if not paths.db_path.exists() and not allow_missing_cleanup_guard:
             msg = "dispatcher not initialised — run: make dispatcher-init"
             return _emit_payload(
                 {

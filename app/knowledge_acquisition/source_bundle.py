@@ -22,6 +22,11 @@ from app.knowledge.write_ops import create_candidate_note_once
 from app.knowledge_acquisition.candidate_writeback import Candidate
 from app.knowledge_acquisition.extraction_persistence import PersistedTranscript
 from app.vault.manager import VaultContext
+from app.vault.path_overlap import (
+    VaultPathOverlapError,
+    assert_targets_do_not_overlap_capture_note,
+)
+from app.vault.paths import get_vault_sources_dir_rel
 from app.write_guard import DEFAULT_WRITE_GUARD, WriteGuard, WritesBlockedError
 
 DEFAULT_YOUTUBE_ATTACHMENT_ROOT = "Sources/YouTube/_attachments"
@@ -61,17 +66,26 @@ def materialize_youtube_source_bundle(
     *,
     vault_context: VaultContext,
     write_guard: WriteGuard = DEFAULT_WRITE_GUARD,
-    youtube_attachment_root: str = DEFAULT_YOUTUBE_ATTACHMENT_ROOT,
+    youtube_attachment_root: str | None = None,
 ) -> SourceBundleResult:
     """Create immutable transcript and manifest members beneath a stable source folder."""
-    root = validate_youtube_attachment_root(youtube_attachment_root)
     vault_root = _vault_root(vault_context)
+    if youtube_attachment_root is None:
+        youtube_attachment_root = f"{get_vault_sources_dir_rel(vault_root)}/YouTube/_attachments"
+    root = validate_youtube_attachment_root(youtube_attachment_root)
     source_key = _source_key(candidate.item_ref)
     version_key = _version_key(candidate.content_identity, transcript.extensions.get("stage_version"))
     source_folder = (PurePosixPath(root) / source_key).as_posix()
     bundle_folder = (PurePosixPath(source_folder) / version_key).as_posix()
     transcript_path = (PurePosixPath(bundle_folder) / "transcript.md").as_posix()
     manifest_path = (PurePosixPath(bundle_folder) / "source.json").as_posix()
+    try:
+        assert_targets_do_not_overlap_capture_note(
+            [transcript_path, manifest_path],
+            vault_root=vault_root,
+        )
+    except VaultPathOverlapError as exc:
+        raise SourceBundleError(str(exc)) from exc
     manifest = _manifest(candidate, transcript, source_folder, bundle_folder, transcript_path)
     with _bundle_lock(vault_root, bundle_folder):
         transcript_status: str | None = None

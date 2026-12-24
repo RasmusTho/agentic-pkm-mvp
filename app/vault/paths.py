@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Dict
 
 import yaml
@@ -17,6 +17,7 @@ from app.settings.locations import (
 )
 from app.vault.layout import load_layout
 from app.vault.manager import VaultContext
+from app.path_utils import normalize_note_path
 from app.vault.settings_service import SettingsService
 
 
@@ -48,6 +49,10 @@ class NoVaultSelectedError(RuntimeError):
     CWD fallback must now branch on this explicit no-vault signal instead of
     reading or writing under the current working directory (#2384).
     """
+
+
+DEFAULT_SOURCES_DIR_REL = "Sources"
+DEFAULT_CAPTURE_NOTE_NAME = "inbox.md"
 
 
 class VaultPathResolver:
@@ -147,13 +152,17 @@ def _extract_paths(settings: Dict[str, Any]) -> Dict[str, str]:
     raw = settings.get("paths")
     if isinstance(raw, dict):
         for key, value in raw.items():
-            if isinstance(value, str) and value.strip():
+            if key == "sources_dir_rel" and isinstance(value, str):
                 out[key] = value.strip()
-    for key in ("inbox_dir_rel", "runtime_dir_rel", "system_dir_rel"):
+            elif isinstance(value, str) and value.strip():
+                out[key] = value.strip()
+    for key in ("inbox_dir_rel", "runtime_dir_rel", "system_dir_rel", "sources_dir_rel"):
         if key in out:
             continue
         value = settings.get(key)
-        if isinstance(value, str) and value.strip():
+        if key == "sources_dir_rel" and isinstance(value, str):
+            out[key] = value.strip()
+        elif isinstance(value, str) and value.strip():
             out[key] = value.strip()
     return out
 
@@ -165,6 +174,54 @@ def _paths_data(vault_root: Path) -> Dict[str, str]:
         legacy_paths=(LEGACY_SYSTEM_SETTINGS, LEGACY_COMPILED_DIR / "system-settings.yaml"),
     )
     return _extract_paths(_read_system_settings(settings_path))
+
+
+def _read_sources_settings_mapping(settings_path: Path) -> Dict[str, Any]:
+    """Read the Sources authority document without masking falsey YAML roots."""
+    raw = settings_path.read_text(encoding="utf-8")
+    if settings_path.suffix.lower() == ".md":
+        if not raw.startswith("---"):
+            raise ValueError(f"settings Markdown must start with YAML frontmatter: {settings_path}")
+        parts = raw.split("---", 2)
+        if len(parts) < 3:
+            raise ValueError(f"settings Markdown frontmatter is not closed: {settings_path}")
+        raw = parts[1]
+    payload = yaml.safe_load(raw)
+    if payload is None and not raw.strip():
+        return {}
+    if not isinstance(payload, dict):
+        raise ValueError(f"settings document must decode into a mapping: {settings_path}")
+    return payload
+
+
+def _configured_sources_dir_rel(vault_root: Path) -> str | None:
+    """Read the Sources setting strictly so malformed authority cannot fall back."""
+    settings_path = resolve_settings_file(
+        vault_root,
+        "system-settings.md",
+        legacy_paths=(LEGACY_SYSTEM_SETTINGS, LEGACY_COMPILED_DIR / "system-settings.yaml"),
+    )
+    if not settings_path.exists():
+        return None
+    try:
+        settings = _read_sources_settings_mapping(settings_path)
+    except Exception as exc:  # noqa: BLE001 - malformed authority must fail loud
+        raise ValueError(f"unable to read Sources path setting from {settings_path}") from exc
+
+    raw_paths = settings.get("paths")
+    if "paths" in settings and not isinstance(raw_paths, dict):
+        raise ValueError("paths must be a mapping to resolve paths.sources_dir_rel")
+    if isinstance(raw_paths, dict) and "sources_dir_rel" in raw_paths:
+        value = raw_paths["sources_dir_rel"]
+        if not isinstance(value, str):
+            raise ValueError("paths.sources_dir_rel must be a string")
+        return value
+    if "sources_dir_rel" in settings:
+        value = settings["sources_dir_rel"]
+        if not isinstance(value, str):
+            raise ValueError("sources_dir_rel must be a string")
+        return value
+    return None
 
 
 def resolve_vault_inbox_dir_rel(vault_root: Path) -> VaultPathValue:
@@ -184,6 +241,60 @@ def resolve_vault_inbox_dir_rel(vault_root: Path) -> VaultPathValue:
     raise ValueError(
         "inbox folder could not be resolved. Set VAULT_INBOX_DIR_REL, or ensure vault.layout.md has inbox_folder."
     )
+
+
+def _validate_sources_dir_rel(value: str, *, provenance: str) -> VaultPathValue:
+    raw = value.strip()
+    path = PurePosixPath(raw)
+    if (
+        not raw
+        or "\\" in raw
+        or "\x00" in raw
+        or path.is_absolute()
+        or path.as_posix() != raw
+        or any(part in {"", ".", ".."} for part in path.parts)
+    ):
+        raise ValueError("sources_dir_rel must be a normalized vault-relative path")
+    return VaultPathValue(raw, provenance)
+
+
+def resolve_vault_sources_dir_rel(vault_root: Path) -> VaultPathValue:
+    """Resolve the selected vault's sensor/acquisition Sources root.
+
+    Explicit environment configuration wins, followed by the selected vault's
+    ``system-settings`` paths block, then the packaged default. Unlike the
+    legacy inbox resolver, the Sources root has a safe packaged default so
+    newly initialized vaults can use the acquisition writers immediately.
+    """
+    if "VAULT_SOURCES_DIR_REL" in os.environ:
+        return _validate_sources_dir_rel(
+            os.environ["VAULT_SOURCES_DIR_REL"],
+            provenance="env:VAULT_SOURCES_DIR_REL",
+        )
+
+    configured = _configured_sources_dir_rel(vault_root)
+    if configured is not None:
+        return _validate_sources_dir_rel(
+            configured,
+            provenance="system-settings.yaml:paths.sources_dir_rel",
+        )
+
+    try:
+        from app.settings.default_vault_layout import load_default_vault_layout
+
+        payload = load_default_vault_layout()
+        default_paths = payload.get("paths")
+        if isinstance(default_paths, dict):
+            packaged = default_paths.get("sources_dir_rel")
+            if isinstance(packaged, str) and packaged.strip():
+                return _validate_sources_dir_rel(
+                    packaged,
+                    provenance="default-vault-layout.yaml:paths.sources_dir_rel",
+                )
+    except Exception:
+        pass
+
+    return VaultPathValue(DEFAULT_SOURCES_DIR_REL, "packaged-default:Sources")
 
 
 def resolve_vault_system_dir_rel(vault_root: Path) -> VaultPathValue:
@@ -241,6 +352,21 @@ def resolve_vault_runtime_dir_rel(vault_root: Path) -> VaultPathValue:
 def get_vault_inbox_dir_rel(vault_root: Path | None = None) -> str:
     root = _resolve_vault_root(vault_root)
     return resolve_vault_inbox_dir_rel(root).value
+
+
+def get_vault_capture_note_rel(vault_root: Path | None = None) -> str:
+    """Resolve the effective capture note using the capture endpoint's precedence."""
+    override = (os.getenv("VAULT_CAPTURE_NOTE_REL") or "").strip()
+    if override:
+        return normalize_note_path(override)
+    root = _resolve_vault_root(vault_root)
+    inbox_rel = get_vault_inbox_dir_rel(root)
+    return normalize_note_path((Path(inbox_rel) / DEFAULT_CAPTURE_NOTE_NAME).as_posix())
+
+
+def get_vault_sources_dir_rel(vault_root: Path | None = None) -> str:
+    root = _resolve_vault_root(vault_root)
+    return resolve_vault_sources_dir_rel(root).value
 
 
 def get_vault_system_dir_rel(vault_root: Path | None = None) -> str:
@@ -306,9 +432,12 @@ __all__ = [
     "VaultPathResolver",
     "VaultPathValue",
     "get_vault_inbox_dir_rel",
+    "get_vault_sources_dir_rel",
     "get_vault_runtime_dir_rel",
     "get_vault_system_dir_rel",
     "resolve_vault_inbox_dir_rel",
+    "resolve_vault_sources_dir_rel",
+    "get_vault_capture_note_rel",
     "resolve_vault_runtime_dir_rel",
     "resolve_vault_system_dir_rel",
     "resolve_vault_system_dir_rel_or_default",

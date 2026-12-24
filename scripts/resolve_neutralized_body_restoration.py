@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Detect a neutralized PR body that outlived its own verified-merge attempt.
+"""Detect a neutralized PR body stranded by its head or GitHub transport.
 
 Read-only detection. It performs no GitHub writes, grants no merge authority,
 and never relaxes the exact-head authority binding.
@@ -9,8 +9,10 @@ exit ``0`` never stands in for "cannot tell":
 
 * ``0`` -- no restoration required: the live body is canonical, or a trusted
   authority receipt still covers the current head.
-* ``2`` -- restoration required: the body is neutralized, no receipt covers the
-  current head, and the durable receipt names the restore target.
+* ``2`` -- restoration required: either the body outlived its receipt head or
+  an exact-head receipt proves the historical one-extra-LF transport deadlock
+  or the strictly authenticated case-only repository metadata mistake;
+  the durable receipt names the unique restore target.
 * ``3`` -- ambiguous: the body is neutralized on an open PR but the evidence is
   missing, untrusted, or conflicting, so no restore target can be proven. Stop
   and recover evidence; do not continue repair work.
@@ -55,6 +57,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--comments-json", type=Path, required=True)
     parser.add_argument("--repository", required=True)
     parser.add_argument("--expected-run-id")
+    parser.add_argument("--expected-repair-budget-json", type=Path)
     parser.add_argument("--output-json", type=Path)
     return parser
 
@@ -66,6 +69,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         pr=_mapping(args.pr_json),
         repository=args.repository,
         expected_run_id=args.expected_run_id,
+        expected_repair_budget=(
+            _mapping(args.expected_repair_budget_json)
+            if args.expected_repair_budget_json is not None else None
+        ),
     )
     exit_code = _EXIT_CODES[str(payload["status"])]
     if args.output_json is not None:

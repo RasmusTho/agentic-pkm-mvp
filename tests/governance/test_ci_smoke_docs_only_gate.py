@@ -11,12 +11,10 @@ selected pytest run) was `skipped`, and the job still concluded `success` -- a
 required check that looked green without executing the tests that cover the
 change.
 
-Note: `tests/architecture/test_pr_hot_path_governance.py` is NOT part of this
-gap -- the `smoke` job's "Hot path governance architecture test" step runs it
-unconditionally (no `if:` on that step, and no job-level `if:` on `smoke`), so
-it already executes on every PR regardless of this filter. The original issue
-text named it as an example of asserting content; it was never actually
-skipped.
+The hot-path governance module is selected by `scripts/select_pr_tests.py` for
+governance changes, so it runs through the Unit tests (not pg) lane together
+with the other selected architecture targets. It does not need a second,
+unconditional CI Smoke step.
 
 These tests prove the fix two ways: the paths-filter now includes the
 previously-excluded surface (static parse of the workflow), and
@@ -31,8 +29,14 @@ docs-only/unowned no-op (executable check against the real selector).
 from __future__ import annotations
 
 from fnmatch import fnmatchcase
+import json
+import os
 from pathlib import Path
+import shutil
+import subprocess
+import sys
 
+import pytest
 import yaml
 
 from scripts.select_pr_tests import select_tests
@@ -113,6 +117,21 @@ def test_unit_test_filter_or_skip_conclusion_is_corrected() -> None:
     assert "Skip unit tests for docs-only PR" in names
 
 
+@pytest.mark.parametrize("path", ("Dockerfile", ".dockerignore"))
+def test_image_inputs_trigger_unit_smoke_and_image_build(path: str) -> None:
+    workflow = yaml.safe_load(_smoke_text())
+    smoke = workflow["jobs"]["smoke"]
+    filter_step = next(step for step in smoke["steps"] if step.get("id") == "changes")
+    heavy = yaml.safe_load(filter_step["with"]["filters"])["heavy_smoke"]
+    image_workflow = yaml.safe_load(
+        (REPO_ROOT / ".github" / "workflows" / "app-image-build.yml").read_text(encoding="utf-8")
+    )
+    image_paths = image_workflow[True]["pull_request"]["paths"]
+
+    for patterns in (_code_filter_globs(), heavy, image_paths):
+        assert any(fnmatchcase(path, pattern) for pattern in patterns), path
+
+
 def test_code_filter_covers_github_surface() -> None:
     globs = _code_filter_globs()
     for github_path in (
@@ -160,6 +179,26 @@ def test_unit_test_lane_covers_agent_contract_and_doc_paths() -> None:
     cheap_selection = select_tests(["docs/some_freshly_added_note.md"])
     assert cheap_selection.full_suite is False
     assert cheap_selection.subsystems == ("docs",)
+
+
+def test_product_reasoning_facade_selects_its_llm_tests() -> None:
+    selection = select_tests(["app/components/reasoning/facade.py"])
+
+    assert selection.unowned_paths == ()
+    assert selection.subsystems == ("llm_eval",)
+    assert "tests/components/reasoning" in selection.targets
+    assert "tests/components/llm" in selection.targets
+    assert selection.full_suite is False
+
+    # Keep the new ownership exact: an adjacent but undeclared runtime file
+    # must still fail closed instead of inheriting a broad directory owner.
+    for path in (
+        "app/components/reasoning/facade.py_extra.py",
+        "app/components/reasoning/new_module.py",
+    ):
+        adjacent_unowned = select_tests([path])
+        assert adjacent_unowned.unowned_paths == (path,)
+        assert adjacent_unowned.subsystems == ("unowned",)
 
 
 def _smoke_job_text() -> str:
@@ -301,3 +340,77 @@ def test_pr_4275_shaped_diff_now_selects_architecture_and_ci_gate_coverage() -> 
     assert "tests/architecture" in selection.targets
     assert "tests/ops/test_review_before_ci_gate.py" in selection.targets
     assert "tests/docs" in selection.targets
+
+
+def test_text_contract_lane_does_not_require_unrelated_product_gates() -> None:
+    steps = _unit_tests_job_text()["steps"]
+    by_name = {step.get("name"): step for step in steps}
+    selector_index = next(i for i, step in enumerate(steps) if step.get("id") == "select-tests")
+    for name in (
+        "Run mandatory repo-wide mypy gate", "Intent-classification golden gate (KERNEL-13)",
+        "Install Linux ACL tools",
+    ):
+        step = by_name[name]
+        assert "steps.select-tests.outputs.runtime_checks == 'true'" in step["if"]
+        assert selector_index < steps.index(step)
+    # Real contract execution remains required for documentation and skill edits.
+    assert "runtime_checks" not in by_name["Run scoped not-pg unit tests"]["if"]
+
+
+@pytest.mark.parametrize("changed_path,runtime_checks", (
+    (".github/workflows/ci-smoke.yaml", "false"),
+    ("tests/ops/test_dormant_ownership_initialization.py", "false"),
+    ("app/briefing/compose.py", "true"),
+    ("requirements.txt", "true"),
+))
+def test_smoke_scope_command_uses_real_diff_and_selector(
+    tmp_path: Path, changed_path: str, runtime_checks: str,
+) -> None:
+    steps = yaml.safe_load(_smoke_text())["jobs"]["smoke"]["steps"]
+    step = next(s for s in steps if s.get("id") == "runtime-scope")
+    repo = tmp_path / "repo"
+    (repo / "scripts").mkdir(parents=True)
+    shutil.copy2(REPO_ROOT / "scripts/select_pr_tests.py", repo / "scripts/select_pr_tests.py")
+    for args in (
+        ["init"], ["config", "user.email", "ci-fixture@example.invalid"],
+        ["config", "user.name", "CI fixture"], ["add", "."], ["commit", "-m", "base"],
+        ["update-ref", "refs/remotes/origin/main", "HEAD"],
+    ):
+        subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True, text=True)
+    path = repo / changed_path
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("# changed fixture\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "candidate"], cwd=repo, check=True, capture_output=True)
+    output = tmp_path / "output"
+    result = subprocess.run(
+        ["/bin/bash", "-e", "-u", "-o", "pipefail", "-c", step["run"]],
+        cwd=repo, capture_output=True, text=True, check=False,
+        env={**os.environ, "GITHUB_BASE_REF": "main", "GITHUB_OUTPUT": str(output),
+             "PATH": f"{Path(sys.executable).parent}{os.pathsep}{os.defpath}"},
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    fields = dict(line.split("=", 1) for line in output.read_text().splitlines())
+    assert fields["runtime_checks"] == runtime_checks
+    assert fields["pytest_args"]
+    assert json.loads(fields["scoped_partitions_json"]) == []
+
+
+def test_smoke_runtime_scope_gates_irrelevant_work_and_preserves_push_discovery() -> None:
+    steps = yaml.safe_load(_smoke_text())["jobs"]["smoke"]["steps"]
+    by_name = {step.get("name"): step for step in steps}
+    classifier = next(i for i, step in enumerate(steps) if step.get("id") == "runtime-scope")
+    for name in (
+        "Install system deps (ffmpeg, ripgrep)", "Pytest full-tree collection health (collect-only)",
+        "Pytest smoke baseline (memory, fail-fast)", "Pytest Quality Wave smoke (memory, fail-fast)",
+    ):
+        step = by_name[name]
+        assert classifier < steps.index(step)
+        assert "github.event_name != 'pull_request'" in step["if"]
+        assert "steps.changes.outputs.heavy_smoke == 'true'" in step["if"]
+        # Missing scope evidence must preserve runtime work, not look like a waiver.
+        assert "steps.runtime-scope.outputs.runtime_checks != 'false'" in step["if"]
+    assert "steps.runtime-scope.outputs.runtime_checks == 'false'" in by_name[
+        "Docs guard (governance/docs-only PRs)"
+    ]["if"]

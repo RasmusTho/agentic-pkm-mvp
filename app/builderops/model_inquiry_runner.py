@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import math
+import time
 from dataclasses import dataclass
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 from app.builderops.model_access_resolver import BuilderModelAccessResolver
 from app.builderops.model_inquiry import (
@@ -18,12 +20,14 @@ from app.builderops.model_inquiry_adapters import (
     ModelTurnAdapter,
     load_adapter_descriptors,
     load_adapters,
-    load_operational_subscription_adapters,
+    load_operational_adapters,
     operational_subscription_requested,
     sanitized_adapter_failure,
     sanitized_adapter_identity,
 )
 from app.builderops.model_inquiry_contract import (
+    DiagnosticBudget,
+    DiagnosticUsage,
     MODEL_TURN_SYSTEM_PROMPT,
     ModelTurnResponse,
     canonical_hash,
@@ -34,7 +38,8 @@ from app.builderops.model_inquiry_contract import (
 )
 from app.builderops.models import BuilderOpsValidationError
 
-ROLES = ("fable", "gpt_codex")
+LEGACY_ROLES = ("fable", "gpt_codex")
+PERSPECTIVES = ("synthesis", "verification")
 FALLBACK_ADAPTER_FAILURE_CLASSES = frozenset(
     {
         "command_exit_nonzero",
@@ -60,6 +65,9 @@ class ModelInquiryRunner:
         env: Mapping[str, str] | None = None,
         resolver: BuilderModelAccessResolver | None = None,
         allow_operational_fallback: bool | None = None,
+        diagnostic_budget: DiagnosticBudget | None = None,
+        budget: DiagnosticBudget | None = None,
+        clock: Callable[[], float] | None = None,
     ) -> None:
         self.service = service
         self._adapters = dict(adapters) if adapters is not None else None
@@ -68,10 +76,16 @@ class ModelInquiryRunner:
         # declared sources explicitly; it is never a provider or credential.
         self._resolver = resolver
         self._allow_operational_fallback = allow_operational_fallback
+        if diagnostic_budget is not None and budget is not None and diagnostic_budget != budget:
+            raise BuilderOpsValidationError("conflicting diagnostic budgets")
+        self._requested_diagnostic_budget = diagnostic_budget or budget
+        self._diagnostic_budget = self._requested_diagnostic_budget or DiagnosticBudget()
+        self._clock = clock or time.monotonic
 
     def plan(self, inquiry_id: str, *, max_rounds: int) -> dict[str, Any]:
         _validate_max_rounds(max_rounds)
         trace = self.service.trace(inquiry_id)
+        roles = _inquiry_roles(trace)
         context = _initial_context(trace)
         descriptors = load_adapter_descriptors(self._env, resolver=self._resolver)
         draft_requests = [
@@ -82,15 +96,17 @@ class ModelInquiryRunner:
                 round_index=0,
                 input_refs=["question"],
                 reviewed_refs=[],
-                adapter_identity=descriptors[role],
+                adapter_identity=_descriptor_for_role(descriptors, role),
                 context_hash=context["context_hash"],
             )
-            for role in ROLES
+            for role in roles
         ]
-        unavailable = [role for role in ROLES if not descriptors[role].get("available")]
+        unavailable = [
+            role for role in roles if not _descriptor_for_role(descriptors, role).get("available")
+        ]
         planned_reviews = []
         for round_index in range(max_rounds):
-            for role in ROLES:
+            for role in roles:
                 basis = {
                     "schema": "builderops.model-turn-request-plan.v1",
                     "inquiry_id": inquiry_id,
@@ -98,7 +114,7 @@ class ModelInquiryRunner:
                     "phase": "review",
                     "round_index": round_index,
                     "context_hash": context["context_hash"],
-                    "adapter_identity": descriptors[role],
+                    "adapter_identity": _descriptor_for_role(descriptors, role),
                     "system_prompt_hash": canonical_hash(model_turn_system_prompt(role)),
                     "input_basis": "latest persisted role artifacts",
                 }
@@ -120,6 +136,15 @@ class ModelInquiryRunner:
             "context_hash": context["context_hash"],
             "question_artifact_hash": trace["question"]["artifact_hash"],
             "max_rounds": max_rounds,
+            "diagnostic_budget": self._diagnostic_budget.to_dict()
+            if hasattr(self._diagnostic_budget, "to_dict")
+            else {
+                "max_calls": self._diagnostic_budget.max_calls,
+                "max_elapsed_seconds": self._diagnostic_budget.max_elapsed_seconds,
+                "max_units": self._diagnostic_budget.max_units,
+                "max_cost_usd": self._diagnostic_budget.max_cost_usd,
+                "authorized": self._diagnostic_budget.authorized,
+            },
             "adapter_descriptors": descriptors,
             "unavailable_roles": unavailable,
             "planned_turns": [
@@ -142,12 +167,17 @@ class ModelInquiryRunner:
         *,
         max_rounds: int = 3,
         dry_run: bool = False,
+        diagnostic_budget: DiagnosticBudget | None = None,
     ) -> dict[str, Any]:
         if dry_run:
+            if diagnostic_budget is not None:
+                self._diagnostic_budget = diagnostic_budget
             return self.plan(inquiry_id, max_rounds=max_rounds)
         _validate_max_rounds(max_rounds)
         with self.service.inquiry_runner_lock(inquiry_id):
             trace = self.service.trace(inquiry_id)
+            self._bind_diagnostic_budget(trace, diagnostic_budget)
+            roles = _inquiry_roles(trace)
             terminal = _terminal_run_receipt(trace)
             if terminal is not None:
                 return self._finalize_terminal(inquiry_id, terminal, replayed=True)
@@ -155,29 +185,38 @@ class ModelInquiryRunner:
                 if self._adapters is not None:
                     adapters = self._adapters
                 elif operational_subscription_requested(self._env):
-                    adapters = load_operational_subscription_adapters(self._env)
+                    adapters = load_operational_adapters(self._env, resolver=self._resolver)
                 else:
                     adapters = load_adapters(self._env, resolver=self._resolver)
             except CredentialUnavailableError as exc:
                 # Fail closed before any adapter call. No subscription CLI, no
                 # ambient environment, and no other provider is attempted.
                 return self._credential_failure(inquiry_id, trace, exc)
-            except (AdapterUnavailableError, BuilderOpsValidationError):
+            except AdapterUnavailableError as exc:
+                # Active-v2 adapter unavailability is an execution failure even
+                # when resolution discovers it before a request packet exists.
+                return self._configuration_failure(
+                    inquiry_id,
+                    trace,
+                    error=exc if _single_target_mode(trace) else None,
+                )
+            except BuilderOpsValidationError:
                 return self._configuration_failure(
                     inquiry_id,
                     trace,
                 )
-            if set(adapters) != set(ROLES):
+            if set(adapters) != set(roles):
                 return self._configuration_failure(
                     inquiry_id,
                     trace,
                 )
             context_hash = _initial_context(trace)["context_hash"]
             candidate_adapters = {
-                role: self._candidate_adapters(adapters, role=role) for role in ROLES
+                role: ((adapters[role],) if _single_target_mode(trace) else self._candidate_adapters(adapters, role=role, roles=roles))
+                for role in roles
             }
             drafts: list[TurnExecution] = []
-            for role in ROLES:
+            for role in roles:
                 execution = self._execute_turn(
                     inquiry_id,
                     role=role,
@@ -195,7 +234,7 @@ class ModelInquiryRunner:
             latest_refs = [item.turn["turn_id"] for item in drafts]
             for round_index in range(max_rounds):
                 reviews: list[TurnExecution] = []
-                for role in ROLES:
+                for role in roles:
                     execution = self._execute_turn(
                         inquiry_id,
                         role=role,
@@ -228,6 +267,10 @@ class ModelInquiryRunner:
                             {"classification": "consensus hash does not name a persisted artifact"},
                             trace,
                         )
+                    # Synthesis is persisted before the terminal receipt because
+                    # that receipt carries its artifact hash. If the process dies
+                    # in this gap, resume sees the immutable synthesis and closes
+                    # the terminal link without replaying provider turns.
                     self.service.commit_synthesis(
                         inquiry_id,
                         content=accepted_turn["content"],
@@ -235,6 +278,34 @@ class ModelInquiryRunner:
                         source_refs=trace["source_refs"],
                     )
                     terminal_trace = self.service.trace(inquiry_id)
+                    if _single_target_mode(trace):
+                        # Keep the terminal's effective-target projection stable for
+                        # provenance consumers. The request/turn identity retains
+                        # the resolver-selected capability fields, while this
+                        # historical terminal shape names only the effective target.
+                        target_identity = sanitized_adapter_identity(adapters[roles[0]])
+                        target = {
+                            field: target_identity[field]
+                            for field in ("adapter_id", "provider", "model")
+                        }
+                        fingerprint = canonical_hash(target)
+                        return self._terminate(
+                            inquiry_id,
+                            "single_target_acceptance",
+                            {
+                                "acceptance_mode": "single_target",
+                                "independence": False,
+                                "round_index": round_index,
+                                "accepted_artifact_hash": consensus_hash,
+                                "target_fingerprints": [fingerprint],
+                                "effective_targets": [target],
+                                "context_hash": context_hash,
+                                "synthesis_artifact_hash": terminal_trace["synthesis"][
+                                    "artifact_hash"
+                                ],
+                            },
+                            terminal_trace,
+                        )
                     degraded = _fallback_was_used(reviews)
                     return self._terminate(
                         inquiry_id,
@@ -325,6 +396,10 @@ class ModelInquiryRunner:
         last_failure: tuple[str, dict[str, Any]] | None = None
         for adapter in adapters:
             trace = self.service.trace(inquiry_id)
+            usage = _diagnostic_usage(trace)
+            budget_reason = self._budget_reason(usage)
+            if budget_reason is not None:
+                return self._budget_terminate(inquiry_id, budget_reason, usage)
             request = self._request_packet(
                 trace,
                 role=role,
@@ -355,32 +430,64 @@ class ModelInquiryRunner:
                     last_failure = (prior_outcome, prior_details)
                     continue
                 return self._terminate(inquiry_id, prior_outcome, prior_details, trace)
+            started = self._clock()
             try:
                 result = adapter.execute(request)
             except AdapterUnavailableError as exc:
+                elapsed_seconds = _elapsed_since(self._clock, started)
+                if _single_target_mode(trace):
+                    return self._attempt_failure(
+                        inquiry_id,
+                        "provider_error",
+                        request,
+                        trace,
+                        exc,
+                        elapsed_seconds=elapsed_seconds,
+                    )
                 details = self._record_attempt_failure(
-                    inquiry_id, "provider_unavailable", request, trace, exc
+                    inquiry_id,
+                    "provider_unavailable",
+                    request,
+                    trace,
+                    exc,
+                    elapsed_seconds=elapsed_seconds,
                 )
                 last_failure = ("provider_unavailable", details)
                 continue
             except AdapterExecutionError as exc:
+                elapsed_seconds = _elapsed_since(self._clock, started)
                 if exc.failure_class not in FALLBACK_ADAPTER_FAILURE_CLASSES:
                     return self._attempt_failure(
-                        inquiry_id, "provider_error", request, trace, exc
+                        inquiry_id,
+                        "provider_error",
+                        request,
+                        trace,
+                        exc,
+                        elapsed_seconds=elapsed_seconds,
                     )
                 details = self._record_attempt_failure(
-                    inquiry_id, "provider_error", request, trace, exc
+                    inquiry_id,
+                    "provider_error",
+                    request,
+                    trace,
+                    exc,
+                    elapsed_seconds=elapsed_seconds,
                 )
                 last_failure = ("provider_error", details)
                 continue
             except Exception as exc:
+                elapsed_seconds = _elapsed_since(self._clock, started)
                 return self._attempt_failure(
                     inquiry_id,
                     "provider_error",
                     request,
                     trace,
                     exc,
+                    elapsed_seconds=elapsed_seconds,
                 )
+            elapsed_seconds = _elapsed_since(self._clock, started)
+            usage_payload = _adapter_usage(result)
+            cost_usd = _adapter_cost(result)
             output_hash = canonical_hash(result.response_text)
             try:
                 provider_request_id = _safe_provider_request_id(result.provider_request_id)
@@ -392,6 +499,9 @@ class ModelInquiryRunner:
                     trace,
                     exc,
                     output_hash=output_hash,
+                    elapsed_seconds=elapsed_seconds,
+                    usage=usage_payload,
+                    cost_usd=cost_usd,
                 )
             try:
                 response = parse_model_turn_response(result.response_text)
@@ -408,6 +518,9 @@ class ModelInquiryRunner:
                         trace,
                         RuntimeError("provider returned refusal stance"),
                         output_hash=output_hash,
+                        elapsed_seconds=elapsed_seconds,
+                        usage=usage_payload,
+                        cost_usd=cost_usd,
                     )
                 if phase == "draft" and response.stance != "draft":
                     raise BuilderOpsValidationError("independent draft must use draft stance")
@@ -429,6 +542,9 @@ class ModelInquiryRunner:
                     trace,
                     exc,
                     output_hash=output_hash,
+                    elapsed_seconds=elapsed_seconds,
+                    usage=usage_payload,
+                    cost_usd=cost_usd,
                 )
                 last_failure = ("malformed_output", details)
                 continue
@@ -446,6 +562,9 @@ class ModelInquiryRunner:
                 "round_index": round_index,
                 "stance": response.stance,
                 "accepted_artifact_hash": response.accepted_artifact_hash,
+                "elapsed_seconds": elapsed_seconds,
+                "usage": usage_payload,
+                "cost_usd": cost_usd,
             }
             sequence = max((turn["sequence"] for turn in trace["turns"]), default=-1) + 1
             try:
@@ -467,6 +586,9 @@ class ModelInquiryRunner:
                     trace,
                     exc,
                     output_hash=output_hash,
+                    elapsed_seconds=elapsed_seconds,
+                    usage=usage_payload,
+                    cost_usd=cost_usd,
                 )
             self.service.commit_terminal_turn_receipt(
                 inquiry_id,
@@ -556,6 +678,9 @@ class ModelInquiryRunner:
         error: Exception,
         *,
         output_hash: str | None = None,
+        elapsed_seconds: float | None = None,
+        usage: Mapping[str, Any] | None = None,
+        cost_usd: float | None = None,
     ) -> dict[str, Any]:
         details = self._record_attempt_failure(
             inquiry_id,
@@ -564,6 +689,9 @@ class ModelInquiryRunner:
             trace,
             error,
             output_hash=output_hash,
+            elapsed_seconds=elapsed_seconds,
+            usage=usage,
+            cost_usd=cost_usd,
         )
         return self._terminate(inquiry_id, outcome, details, self.service.trace(inquiry_id))
 
@@ -576,6 +704,9 @@ class ModelInquiryRunner:
         error: Exception,
         *,
         output_hash: str | None = None,
+        elapsed_seconds: float | None = None,
+        usage: Mapping[str, Any] | None = None,
+        cost_usd: float | None = None,
     ) -> dict[str, Any]:
         details: dict[str, Any] = {
             "adapter_request_id": request["adapter_request_id"],
@@ -591,6 +722,12 @@ class ModelInquiryRunner:
                 error,
                 adapter_id=str(request["adapter_identity"]["adapter_id"]),
             )
+        if elapsed_seconds is not None:
+            details["elapsed_seconds"] = elapsed_seconds
+        if usage is not None:
+            details["usage"] = dict(usage)
+        if cost_usd is not None:
+            details["cost_usd"] = cost_usd
         self.service.commit_provider_attempt_receipt(
             inquiry_id,
             adapter_request_id=str(request["adapter_request_id"]),
@@ -600,11 +737,82 @@ class ModelInquiryRunner:
         )
         return details
 
+    def _budget_reason(self, usage: DiagnosticUsage) -> str | None:
+        budget = self._diagnostic_budget
+        if usage.calls >= budget.max_calls:
+            return "call_limit"
+        if usage.calls and usage.elapsed_seconds is None:
+            return "elapsed_unknown"
+        if usage.elapsed_seconds is not None and usage.elapsed_seconds >= budget.max_elapsed_seconds:
+            return "elapsed_limit"
+        if budget.max_units is not None and usage.calls:
+            if usage.units is None:
+                return "usage_unknown"
+            if usage.units >= budget.max_units:
+                return "unit_limit"
+        if budget.max_cost_usd is not None:
+            if not usage.calls and budget.max_cost_usd == 0:
+                return "usage_unknown"
+            if usage.calls and usage.cost_usd is None:
+                return "usage_unknown"
+            if usage.cost_usd is not None and usage.cost_usd >= budget.max_cost_usd:
+                return "cost_limit"
+        return None
+
+    def _budget_terminate(
+        self,
+        inquiry_id: str,
+        reason: str,
+        usage: DiagnosticUsage,
+    ) -> dict[str, Any]:
+        details = {
+            "reason": reason,
+            "budget": self._diagnostic_budget.to_dict(),
+            "usage": usage.to_dict(),
+        }
+        receipt = self.service.commit_run_terminal_receipt(
+            inquiry_id,
+            outcome="budget_exhausted",
+            details=details,
+            source_refs=list(self.service.trace(inquiry_id)["source_refs"]),
+        )
+        return self._finalize_terminal(inquiry_id, receipt, replayed=False)
+
+    def _bind_diagnostic_budget(
+        self,
+        trace: Mapping[str, Any],
+        requested: DiagnosticBudget | None,
+    ) -> None:
+        """Use the immutable manifest envelope and reject caller widening."""
+        configured = self._requested_diagnostic_budget
+        if requested is not None and configured is not None and requested != configured:
+            raise BuilderOpsValidationError("conflicting diagnostic budgets")
+        requested = requested or configured
+        manifest = trace["inquiry"]
+        persisted_payload = manifest.get("diagnostic_budget")
+        if isinstance(persisted_payload, Mapping):
+            persisted = DiagnosticBudget.from_dict(persisted_payload)
+            if requested is not None and requested != persisted:
+                raise BuilderOpsValidationError("diagnostic budget is frozen for this inquiry")
+            self._diagnostic_budget = persisted
+            return
+        if persisted_payload is not None:
+            raise BuilderOpsValidationError("persisted diagnostic budget must be an object")
+        # Legacy manifests predate the durable envelope. They can continue with
+        # the documented fixed default, but a caller-selected ceiling cannot be
+        # admitted because there is no immutable binding to prove it was frozen
+        # before an earlier adapter effect.
+        default = DiagnosticBudget()
+        if requested is not None and requested != default:
+            raise BuilderOpsValidationError("legacy inquiry has no persisted diagnostic budget")
+        self._diagnostic_budget = default
+
     def _candidate_adapters(
         self,
         adapters: Mapping[str, ModelTurnAdapter],
         *,
         role: str,
+        roles: tuple[str, ...],
     ) -> tuple[ModelTurnAdapter, ...]:
         primary = adapters[role]
         if not all(isinstance(adapter, LocalCommandAdapter) for adapter in adapters.values()):
@@ -614,7 +822,7 @@ class ModelInquiryRunner:
             allow_fallback = True
         if not allow_fallback:
             return (primary,)
-        alternate_role = next(candidate for candidate in ROLES if candidate != role)
+        alternate_role = next(candidate for candidate in roles if candidate != role)
         alternate = adapters[alternate_role]
         primary_identity = sanitized_adapter_identity(primary)
         alternate_identity = sanitized_adapter_identity(alternate)
@@ -626,22 +834,34 @@ class ModelInquiryRunner:
         self,
         inquiry_id: str,
         trace: Mapping[str, Any],
+        *,
+        error: AdapterUnavailableError | None = None,
     ) -> dict[str, Any]:
         request_id = "adapter_req_configuration"
-        details = {
+        outcome = "provider_error" if error is not None else "provider_unavailable"
+        details: dict[str, Any] = {
             "adapter_request_id": request_id,
-            "classification": "explicit role adapter unavailable",
+            "classification": (
+                "provider adapter execution failed"
+                if outcome == "provider_error"
+                else "explicit role adapter unavailable"
+            ),
         }
+        if error is not None:
+            details["diagnostic"] = sanitized_adapter_failure(
+                error,
+                adapter_id="configuration",
+            )
         self.service.commit_provider_attempt_receipt(
             inquiry_id,
             adapter_request_id=request_id,
-            outcome="provider_unavailable",
+            outcome=outcome,
             details=details,
             source_refs=list(trace["source_refs"]),
         )
         return self._terminate(
             inquiry_id,
-            "provider_unavailable",
+            outcome,
             details,
             self.service.trace(inquiry_id),
         )
@@ -711,6 +931,154 @@ def _initial_context(trace: Mapping[str, Any]) -> dict[str, Any]:
     return {"packet": packet, "context_hash": canonical_hash(packet)}
 
 
+def _diagnostic_usage(trace: Mapping[str, Any]) -> DiagnosticUsage:
+    """Reconstruct consumption from turns and provider-attempt receipts."""
+    call_ids: set[str] = set()
+    elapsed = 0.0
+    elapsed_known = True
+    unit_total = 0
+    cost_total = 0.0
+    units_known = True
+    cost_known = True
+    for turn in trace.get("turns", []):
+        request_id = turn.get("adapter_request_id")
+        if isinstance(request_id, str):
+            call_ids.add(request_id)
+        if "elapsed_seconds" not in turn:
+            elapsed_known = False
+        else:
+            elapsed += _nonnegative_number(turn.get("elapsed_seconds"))
+        usage = turn.get("usage")
+        if not _known_usage(usage):
+            units_known = False
+        else:
+            unit_total += int(usage["total_units"])
+        cost = turn.get("cost_usd")
+        if not _known_cost(cost):
+            cost_known = False
+        else:
+            cost_total += float(cost)
+    for receipt in trace.get("receipts", []):
+        if receipt.get("event_type") != "inquiry_provider_attempt_terminal":
+            continue
+        request_id = receipt.get("adapter_request_id")
+        if request_id in {"adapter_req_configuration", "adapter_req_credential"}:
+            continue
+        if isinstance(request_id, str) and request_id in call_ids:
+            # A turn and its attempt receipt can coexist after a crash at the
+            # immutable-write boundary; count that adapter call once.
+            continue
+        if isinstance(request_id, str):
+            call_ids.add(request_id)
+        details = receipt.get("details", {})
+        if "elapsed_seconds" not in details:
+            elapsed_known = False
+        else:
+            elapsed += _nonnegative_number(details.get("elapsed_seconds"))
+        usage = details.get("usage")
+        if not _known_usage(usage):
+            units_known = False
+        else:
+            unit_total += int(usage["total_units"])
+        cost = details.get("cost_usd")
+        if not _known_cost(cost):
+            cost_known = False
+        else:
+            cost_total += float(cost)
+    calls = len(call_ids)
+    return DiagnosticUsage(
+        calls=calls,
+        elapsed_seconds=elapsed if elapsed_known else (0.0 if not calls else None),
+        units=unit_total if calls and units_known else None,
+        cost_usd=cost_total if calls and cost_known else None,
+    )
+
+
+def _known_usage(value: Any) -> bool:
+    return isinstance(value, Mapping) and value.get("state") == "known" and isinstance(
+        value.get("total_units"), int
+    )
+
+
+def _known_cost(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0
+
+
+def _nonnegative_number(value: Any) -> float:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(float(value))
+    ):
+        raise ValueError("elapsed telemetry is unavailable")
+    return max(0.0, float(value))
+
+
+def _elapsed_since(clock: Callable[[], float], started: float) -> float | None:
+    try:
+        return _nonnegative_number(clock() - started)
+    except (TypeError, ValueError):
+        # A failed clock read is unknown consumption, not a free call. The
+        # caller records no elapsed field and the next resume fails closed.
+        return None
+
+
+def _adapter_usage(result: Any) -> dict[str, Any]:
+    raw = getattr(result, "usage", None)
+    if isinstance(raw, Mapping):
+        total = raw.get("total_units", raw.get("total_tokens"))
+        input_units = raw.get("input_units", raw.get("input_tokens"))
+        output_units = raw.get("output_units", raw.get("output_tokens"))
+        if total is None and isinstance(input_units, int) and isinstance(output_units, int):
+            total = input_units + output_units
+        if isinstance(total, int) and not isinstance(total, bool) and total >= 0:
+            payload: dict[str, Any] = {"state": "known", "total_units": total}
+            if isinstance(input_units, int) and input_units >= 0:
+                payload["input_units"] = input_units
+            if isinstance(output_units, int) and output_units >= 0:
+                payload["output_units"] = output_units
+            return payload
+    return {"state": "unknown", "reason": "adapter usage telemetry unavailable"}
+
+
+def _adapter_cost(result: Any) -> float | None:
+    raw = getattr(result, "cost_usd", None)
+    if raw is None:
+        raw_usage = getattr(result, "usage", None)
+        raw = raw_usage.get("cost_usd") if isinstance(raw_usage, Mapping) else None
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool) and raw >= 0:
+        return float(raw)
+    return None
+
+
+def _single_target_mode(trace: Mapping[str, Any]) -> bool:
+    inquiry = trace.get("inquiry")
+    return (
+        isinstance(inquiry, Mapping)
+        and inquiry.get("acceptance_mode") == "single_target"
+    )
+
+
+def _inquiry_roles(trace: Mapping[str, Any]) -> tuple[str, ...]:
+    return PERSPECTIVES if _single_target_mode(trace) else LEGACY_ROLES
+
+
+def _descriptor_for_role(
+    descriptors: Mapping[str, Mapping[str, Any]],
+    role: str,
+) -> Mapping[str, Any]:
+    descriptor = descriptors.get(role)
+    if descriptor is not None:
+        return descriptor
+    # A legacy inquiry can still be planned for read-only compatibility while
+    # the provider-neutral descriptor surface only exposes current perspectives.
+    return {
+        "role": role,
+        "available": False,
+        "reason": "inquiry intent not configured",
+    }
+
+
 def _terminal_run_receipt(trace: Mapping[str, Any]) -> dict[str, Any] | None:
     return next(
         (
@@ -776,7 +1144,7 @@ def _fallback_was_used(reviews: Sequence[TurnExecution]) -> bool:
         )
         for item in reviews
     }
-    return len(effective_targets) != len(ROLES)
+    return len(effective_targets) != len(LEGACY_ROLES)
 
 
 def _safe_provider_request_id(value: str | None) -> str | None:

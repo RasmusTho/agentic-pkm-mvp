@@ -26,9 +26,19 @@ from app.dispatcher.verified_merge import (
     resolve_neutralized_body_restoration,
     resolve_post_merge_governing_issue,
     resolve_post_merge_issue_authority,
+    resolve_verified_merge_projection_convergence_receipt,
     resolve_verified_merge_authority_receipt,
     resolve_verified_merge_phase,
+    validate_phase_candidate_against_resolver,
+    validate_consumer_phase_inputs,
+    validate_manual_phase_inputs,
     restored_body_matches_authority,
+    verified_merge_body_sha256,
+)
+from tests.dispatcher.verified_merge_projection_helpers import (
+    post_effect_authority,
+    projection_convergence_comment,
+    projection_phase_kwargs,
 )
 
 
@@ -291,6 +301,77 @@ def test_verified_merge_body_digest_canonicalizes_terminal_newline() -> None:
     )
 
 
+def test_neutralized_body_transport_round_trip_preserves_canonical_digest() -> None:
+    plan = prepare_verified_merge(
+        context=_context(),
+        pr=_pr(),
+        live_closing_issues=[3820, 3823],
+        merge_readiness=_readiness(),
+    )
+    authority = plan["authority_receipt"]
+    assert isinstance(authority, dict)
+    transport_body = str(plan["neutralized_body"])
+
+    assert not transport_body.endswith("\n")
+    for live_body in (transport_body, transport_body + "\n"):
+        assert (
+            verified_merge_body_sha256(live_body)
+            == authority["neutralized_body_sha256"]
+        )
+        assert (
+            resolve_verified_merge_authority_receipt(
+                [_trusted_comment(str(plan["authority_receipt_comment"]))],
+                pr=_pr(live_body),
+                repository=REPOSITORY,
+            )
+            == authority
+        )
+        prepared = build_verified_merge_phase(
+            authority_receipt=authority,
+            phase="prepared",
+            pr=_pr(live_body),
+            **projection_phase_kwargs(authority, _pr(live_body)),
+        )
+        assert prepared["phase_receipt"]["body_sha256"] == authority[
+            "neutralized_body_sha256"
+        ]
+
+
+def test_neutralized_body_transport_rejects_noncanonical_whitespace_drift() -> None:
+    plan = prepare_verified_merge(
+        context=_context(),
+        pr=_pr(),
+        live_closing_issues=[3820, 3823],
+        merge_readiness=_readiness(),
+    )
+    authority = plan["authority_receipt"]
+    assert isinstance(authority, dict)
+    transport_body = str(plan["neutralized_body"])
+    assert not transport_body.endswith("\n")
+
+    for drifted_body in (
+        transport_body + "\n\n",
+        transport_body + "\r\n",
+        transport_body.replace("Refs #3900", "Refs  #3900"),
+        transport_body + " substantive drift",
+    ):
+        assert (
+            resolve_verified_merge_authority_receipt(
+                [_trusted_comment(str(plan["authority_receipt_comment"]))],
+                pr=_pr(drifted_body),
+                repository=REPOSITORY,
+            )
+            is None
+        )
+        with pytest.raises(ValueError, match="is malformed"):
+            build_verified_merge_phase(
+                authority_receipt=authority,
+                phase="prepared",
+                pr=_pr(drifted_body),
+                **projection_phase_kwargs(authority, _pr(drifted_body)),
+            )
+
+
 def test_prepared_phase_accepts_github_terminal_newline_canonicalization() -> None:
     plan = prepare_verified_merge(
         context=_context(),
@@ -301,13 +382,14 @@ def test_prepared_phase_accepts_github_terminal_newline_canonicalization() -> No
     authority = plan["authority_receipt"]
     assert isinstance(authority, dict)
     neutralized_body = str(plan["neutralized_body"])
-    assert neutralized_body.endswith("\n")
-    neutralized_without_terminal_lf = neutralized_body[:-1]
+    assert not neutralized_body.endswith("\n")
+    neutral_pr = _pr(neutralized_body)
 
     prepared = build_verified_merge_phase(
         authority_receipt=authority,
         phase="prepared",
-        pr=_pr(neutralized_without_terminal_lf),
+        pr=neutral_pr,
+        **projection_phase_kwargs(authority, neutral_pr),
     )
 
     assert prepared["phase_receipt"]["head_sha"] == HEAD
@@ -323,12 +405,14 @@ def test_prepared_phase_rejects_substantive_body_drift_after_canonicalization() 
     )
     authority = plan["authority_receipt"]
     assert isinstance(authority, dict)
+    neutral_pr = _pr(str(plan["neutralized_body"]))
 
-    with pytest.raises(ValueError, match="live state is malformed"):
+    with pytest.raises(ValueError, match="is malformed"):
         build_verified_merge_phase(
             authority_receipt=authority,
             phase="prepared",
             pr=_pr(str(plan["neutralized_body"]) + "substantive drift"),
+            **projection_phase_kwargs(authority, neutral_pr),
         )
 
 
@@ -345,9 +429,9 @@ def _legacy_authority_fixture() -> tuple[dict[str, object], dict[str, object], s
     neutralized = str(plan["neutralized_body"])
     authority["body_sha256"] = hashlib.sha256(original.encode("utf-8")).hexdigest()
     authority["neutralized_body_sha256"] = hashlib.sha256(
-        neutralized.encode("utf-8")
+        (neutralized + "\n").encode("utf-8")
     ).hexdigest()
-    return authority, _pr(neutralized[:-1]), original[:-1], neutralized[:-1]
+    return authority, _pr(neutralized), original[:-1], neutralized
 
 
 def test_legacy_authority_receipt_accepts_only_single_terminal_lf_digest_difference() -> None:
@@ -439,8 +523,12 @@ def test_legacy_authority_receipt_builds_prepared_phase_without_rebinding() -> N
         authority_comment=authority_comment,
         phase="prepared",
         pr=neutral_pr,
+        **projection_phase_kwargs(
+            authority,
+            neutral_pr,
+            authority_comment=authority_comment,
+        ),
     )
-
     assert prepared["phase_receipt"]["authority_sha256"] == hashlib.sha256(
         json.dumps(authority, sort_keys=True, separators=(",", ":")).encode()
     ).hexdigest()
@@ -453,12 +541,17 @@ def test_legacy_authority_receipt_builds_prepared_phase_without_rebinding() -> N
         "created_at": "2026-07-21T16:32:11Z",
         "updated_at": "2026-07-21T16:32:11Z",
     }
-    with pytest.raises(ValueError, match="live state is malformed"):
+    with pytest.raises(ValueError, match="is malformed"):
         build_verified_merge_phase(
             authority_receipt=authority,
             authority_comment=post_cutoff,
             phase="prepared",
             pr=neutral_pr,
+            **projection_phase_kwargs(
+                authority,
+                neutral_pr,
+                authority_comment=authority_comment,
+            ),
         )
 
     for cr_body in (neutralized + "\r", neutralized.replace("Refs", "Refs\r", 1)):
@@ -471,12 +564,17 @@ def test_legacy_authority_receipt_builds_prepared_phase_without_rebinding() -> N
             + json.dumps(cr_authority, sort_keys=True, separators=(",", ":"))
             + "\n```"
         )
-        with pytest.raises(ValueError, match="live state is malformed"):
+        with pytest.raises(ValueError, match="is malformed"):
             build_verified_merge_phase(
                 authority_receipt=cr_authority,
                 authority_comment=cr_comment,
                 phase="prepared",
                 pr=_pr(cr_body),
+                **projection_phase_kwargs(
+                    authority,
+                    neutral_pr,
+                    authority_comment=authority_comment,
+                ),
             )
 
 
@@ -492,6 +590,16 @@ def test_legacy_authority_receipt_preserves_continuous_phase_recovery() -> None:
         authority_comment=authority_comment,
         phase="prepared",
         pr=neutral_pr,
+        **projection_phase_kwargs(
+            authority,
+            neutral_pr,
+            authority_comment=authority_comment,
+        ),
+    )
+    convergence_kwargs = projection_phase_kwargs(
+        authority,
+        neutral_pr,
+        authority_comment=authority_comment,
     )
     merged_pr = {
         **neutral_pr,
@@ -505,6 +613,7 @@ def test_legacy_authority_receipt_preserves_continuous_phase_recovery() -> None:
         authority_comment=authority_comment,
         phase="merged",
         pr=merged_pr,
+        **convergence_kwargs,
     )
     reconciled = build_verified_merge_phase(
         authority_receipt=authority,
@@ -512,6 +621,7 @@ def test_legacy_authority_receipt_preserves_continuous_phase_recovery() -> None:
         phase="reconciled",
         pr=merged_pr,
         closed_issues=[3820, 3823],
+        **convergence_kwargs,
     )
     restored_pr = {**merged_pr, "body": original}
     restored = build_verified_merge_phase(
@@ -520,18 +630,20 @@ def test_legacy_authority_receipt_preserves_continuous_phase_recovery() -> None:
         phase="restored",
         pr=restored_pr,
         closed_issues=[3820, 3823],
+        **convergence_kwargs,
     )
     comments = [
         _trusted_comment(str(item["phase_receipt_comment"]))
         for item in (prepared, merged, reconciled, restored)
     ]
+    comments.insert(0, projection_convergence_comment(convergence_kwargs))
     comments.insert(0, authority_comment)
 
     assert resolve_verified_merge_phase(
         comments, authority_receipt=authority, pr=restored_pr
     ) == restored["phase_receipt"]
     assert resolve_verified_merge_phase(
-        comments[:1] + comments[2:], authority_receipt=authority, pr=restored_pr
+        comments[:2] + comments[3:], authority_receipt=authority, pr=restored_pr
     ) is None
 
 
@@ -545,6 +657,7 @@ def test_canonical_authority_receipt_preserves_unchanged_double_terminal_lf() ->
     )
     authority = plan["authority_receipt"]
     assert isinstance(authority, dict)
+    neutral_pr = _pr(str(plan["neutralized_body"]))
     restored_pr = {
         **_pr(original),
         "state": "closed",
@@ -558,6 +671,7 @@ def test_canonical_authority_receipt_preserves_unchanged_double_terminal_lf() ->
         phase="restored",
         pr=restored_pr,
         closed_issues=[3820, 3823],
+        **projection_phase_kwargs(authority, neutral_pr),
     )
 
     assert restored["phase_receipt"]["body_sha256"] == authority["body_sha256"]
@@ -850,7 +964,9 @@ def test_merge_phase_receipts_form_continuous_idempotent_recovery_chain() -> Non
         authority_receipt=authority,
         phase="prepared",
         pr=neutral_pr,
+        **projection_phase_kwargs(authority, neutral_pr),
     )
+    convergence_kwargs = projection_phase_kwargs(authority, neutral_pr)
     merged_pr = {
         **neutral_pr,
         "state": "closed",
@@ -862,6 +978,7 @@ def test_merge_phase_receipts_form_continuous_idempotent_recovery_chain() -> Non
         authority_receipt=authority,
         phase="merged",
         pr=merged_pr,
+        **convergence_kwargs,
     )
     reconciled = build_verified_merge_phase(
         authority_receipt=authority,
@@ -869,6 +986,7 @@ def test_merge_phase_receipts_form_continuous_idempotent_recovery_chain() -> Non
         pr=merged_pr,
         closed_issues=[3820, 3823],
         reopened_unauthorized_issues=[4999],
+        **convergence_kwargs,
     )
     restored_pr = {**merged_pr, "body": plan["original_body"]}
     restored = build_verified_merge_phase(
@@ -877,10 +995,14 @@ def test_merge_phase_receipts_form_continuous_idempotent_recovery_chain() -> Non
         pr=restored_pr,
         closed_issues=[3820, 3823],
         reopened_unauthorized_issues=[4999],
+        **convergence_kwargs,
     )
     comments = [
-        _trusted_comment(str(item["phase_receipt_comment"]))
-        for item in (prepared, prepared, merged, reconciled, restored)
+        projection_convergence_comment(convergence_kwargs),
+        *[
+            _trusted_comment(str(item["phase_receipt_comment"]))
+            for item in (prepared, prepared, merged, reconciled, restored)
+        ],
     ]
 
     phase = resolve_verified_merge_phase(
@@ -898,6 +1020,7 @@ def test_merge_phase_receipts_form_continuous_idempotent_recovery_chain() -> Non
         phase="restored",
         pr=restored_pr,
         closed_issues=[3820, 3823],
+        **convergence_kwargs,
     )
     assert (
         resolve_verified_merge_phase(
@@ -905,6 +1028,270 @@ def test_merge_phase_receipts_form_continuous_idempotent_recovery_chain() -> Non
             + [_trusted_comment(str(inconsistent_restored["phase_receipt_comment"]))],
             authority_receipt=authority,
             pr=restored_pr,
+        )
+        is None
+    )
+
+
+def test_current_phase_ledger_rejects_null_or_discontinuous_projection_digest() -> None:
+    plan = prepare_verified_merge(
+        context=_context(),
+        pr=_pr(),
+        live_closing_issues=[3820, 3823],
+        merge_readiness=_readiness(),
+    )
+    authority = plan["authority_receipt"]
+    assert isinstance(authority, dict)
+    neutral_pr = _pr(str(plan["neutralized_body"]))
+    convergence_kwargs = projection_phase_kwargs(authority, neutral_pr)
+    prepared = build_verified_merge_phase(
+        authority_receipt=authority,
+        phase="prepared",
+        pr=neutral_pr,
+        **convergence_kwargs,
+    )["phase_receipt"]
+    merged_pr = {
+        **neutral_pr,
+        "state": "closed",
+        "merged": True,
+        "merged_at": "2026-07-16T10:00:00Z",
+        "merge_commit_sha": "b" * 40,
+    }
+    merged = build_verified_merge_phase(
+        authority_receipt=authority,
+        phase="merged",
+        pr=merged_pr,
+        **convergence_kwargs,
+    )["phase_receipt"]
+    assert isinstance(prepared, dict)
+    assert isinstance(merged, dict)
+
+    def comment(receipt: dict[str, object]) -> dict[str, object]:
+        return _trusted_comment(
+            "verified issue-set merge phase:\n```json\n"
+            + json.dumps(receipt, sort_keys=True, separators=(",", ":"))
+            + "\n```"
+        )
+
+    durable_convergence_comment = projection_convergence_comment(
+        convergence_kwargs
+    )
+    assert resolve_verified_merge_phase(
+        [durable_convergence_comment, comment(prepared), comment(merged)],
+        authority_receipt=authority,
+        pr=merged_pr,
+    ) == merged
+
+    malformed_reconciled = copy.deepcopy(merged)
+    malformed_reconciled["phase"] = "reconciled"
+    assert (
+        resolve_verified_merge_phase(
+            [
+                durable_convergence_comment,
+                comment(prepared),
+                comment(merged),
+                comment(malformed_reconciled),
+            ],
+            authority_receipt=authority,
+            pr=merged_pr,
+        )
+        is None
+    )
+
+    for phase_receipt in (prepared, merged):
+        null_projection = copy.deepcopy(phase_receipt)
+        null_projection["projection_convergence_sha256"] = None
+        null_projection["final_projection_observation_sha256"] = None
+        comments = [
+            durable_convergence_comment,
+            comment(prepared),
+            comment(merged),
+        ]
+        comments[1 if phase_receipt is prepared else 2] = comment(
+            null_projection
+        )
+        assert (
+            resolve_verified_merge_phase(
+                comments,
+                authority_receipt=authority,
+                pr=merged_pr,
+            )
+            is None
+        )
+
+    discontinuous = copy.deepcopy(merged)
+    discontinuous["projection_convergence_sha256"] = "f" * 64
+    assert (
+        resolve_verified_merge_phase(
+            [
+                durable_convergence_comment,
+                comment(prepared),
+                comment(discontinuous),
+            ],
+            authority_receipt=authority,
+            pr=merged_pr,
+        )
+        is None
+    )
+
+    for field, forged in (
+        ("repository", "foreign/example"),
+        ("run_id", "forged-run"),
+        ("pr_number", 4999),
+        ("head_sha", "f" * 40),
+    ):
+        mismatched_identity = copy.deepcopy(prepared)
+        mismatched_identity[field] = forged
+        assert (
+            resolve_verified_merge_phase(
+                [
+                    durable_convergence_comment,
+                    comment(mismatched_identity),
+                    comment(merged),
+                ],
+                authority_receipt=authority,
+                pr=merged_pr,
+            )
+            is None
+        )
+
+    duplicate_convergence_marker = dict(durable_convergence_comment)
+    duplicate_convergence_body = duplicate_convergence_marker["body"]
+    assert isinstance(duplicate_convergence_body, str)
+    duplicate_convergence_marker["body"] = (
+        duplicate_convergence_body
+        + "\nverified merge closing projection convergence:"
+    )
+    duplicate_phase_marker = comment(prepared)
+    duplicate_phase_body = duplicate_phase_marker["body"]
+    assert isinstance(duplicate_phase_body, str)
+    duplicate_phase_marker["body"] = (
+        duplicate_phase_body + "\nverified issue-set merge phase:"
+    )
+    for malformed_comment in (
+        duplicate_convergence_marker,
+        duplicate_phase_marker,
+    ):
+        assert (
+            resolve_verified_merge_phase(
+                [
+                    malformed_comment
+                    if malformed_comment is duplicate_convergence_marker
+                    else durable_convergence_comment,
+                    malformed_comment
+                    if malformed_comment is duplicate_phase_marker
+                    else comment(prepared),
+                    comment(merged),
+                ],
+                authority_receipt=authority,
+                pr=merged_pr,
+            )
+            is None
+        )
+
+    embedded_convergence_marker = dict(durable_convergence_comment)
+    embedded_convergence_body = embedded_convergence_marker["body"]
+    assert isinstance(embedded_convergence_body, str)
+    embedded_convergence_marker["body"] = (
+        embedded_convergence_body
+        + "\n```json\n"
+        + '{"audit":"verified merge closing projection convergence:"}'
+        + "\n```"
+    )
+    embedded_phase_marker = comment(prepared)
+    embedded_phase_body = embedded_phase_marker["body"]
+    assert isinstance(embedded_phase_body, str)
+    embedded_phase_marker["body"] = (
+        embedded_phase_body
+        + "\n```json\n"
+        + '{"audit":"verified issue-set merge phase:"}'
+        + "\n```"
+    )
+    for harmless_comment in (
+        embedded_convergence_marker,
+        embedded_phase_marker,
+    ):
+        assert (
+            resolve_verified_merge_phase(
+                [
+                    harmless_comment
+                    if harmless_comment is embedded_convergence_marker
+                    else durable_convergence_comment,
+                    harmless_comment
+                    if harmless_comment is embedded_phase_marker
+                    else comment(prepared),
+                    comment(merged),
+                ],
+                authority_receipt=authority,
+                pr=merged_pr,
+            )
+            == merged
+        )
+
+
+def test_explicit_legacy_phase_field_set_remains_continuous() -> None:
+    plan = prepare_verified_merge(
+        context=_context(),
+        pr=_pr(),
+        live_closing_issues=[3820, 3823],
+        merge_readiness=_readiness(),
+    )
+    authority = plan["authority_receipt"]
+    assert isinstance(authority, dict)
+    neutral_pr = _pr(str(plan["neutralized_body"]))
+    convergence_kwargs = projection_phase_kwargs(authority, neutral_pr)
+    prepared = build_verified_merge_phase(
+        authority_receipt=authority,
+        phase="prepared",
+        pr=neutral_pr,
+        **convergence_kwargs,
+    )["phase_receipt"]
+    merged_pr = {
+        **neutral_pr,
+        "state": "closed",
+        "merged": True,
+        "merged_at": "2026-07-16T10:00:00Z",
+        "merge_commit_sha": "b" * 40,
+    }
+    merged = build_verified_merge_phase(
+        authority_receipt=authority,
+        phase="merged",
+        pr=merged_pr,
+        **convergence_kwargs,
+    )["phase_receipt"]
+    current_prepared = copy.deepcopy(prepared)
+    for receipt in (prepared, merged):
+        assert isinstance(receipt, dict)
+        receipt.pop("projection_convergence_sha256")
+        receipt.pop("final_projection_observation_sha256")
+
+    comments = [
+        _trusted_comment(
+            "verified issue-set merge phase:\n```json\n"
+            + json.dumps(receipt, sort_keys=True, separators=(",", ":"))
+            + "\n```"
+        )
+        for receipt in (prepared, merged)
+    ]
+    assert resolve_verified_merge_phase(
+        comments,
+        authority_receipt=authority,
+        pr=merged_pr,
+    ) == merged
+
+    current_prepared.pop("final_projection_observation_sha256")
+    malformed_current_comment = _trusted_comment(
+        "verified issue-set merge phase:\n```json\n"
+        + json.dumps(
+            current_prepared, sort_keys=True, separators=(",", ":")
+        )
+        + "\n```"
+    )
+    assert (
+        resolve_verified_merge_phase(
+            [malformed_current_comment, *comments],
+            authority_receipt=authority,
+            pr=merged_pr,
         )
         is None
     )
@@ -920,10 +1307,12 @@ def test_merge_phase_resolver_stops_at_premerge_phase_after_merge_crash() -> Non
     authority = plan["authority_receipt"]
     assert isinstance(authority, dict)
     neutral_pr = _pr(str(plan["neutralized_body"]))
+    convergence_kwargs = projection_phase_kwargs(authority, neutral_pr)
     prepared = build_verified_merge_phase(
         authority_receipt=authority,
         phase="prepared",
         pr=neutral_pr,
+        **convergence_kwargs,
     )
     crashed_pr = {
         **neutral_pr,
@@ -934,7 +1323,10 @@ def test_merge_phase_resolver_stops_at_premerge_phase_after_merge_crash() -> Non
     }
 
     phase = resolve_verified_merge_phase(
-        [_trusted_comment(str(prepared["phase_receipt_comment"]))],
+        [
+            projection_convergence_comment(convergence_kwargs),
+            _trusted_comment(str(prepared["phase_receipt_comment"])),
+        ],
         authority_receipt=authority,
         pr=crashed_pr,
     )
@@ -952,10 +1344,12 @@ def test_merged_body_race_recovers_only_from_trusted_authority_bound_phase() -> 
     authority = plan["authority_receipt"]
     assert isinstance(authority, dict)
     neutral_pr = _pr(str(plan["neutralized_body"]))
+    convergence_kwargs = projection_phase_kwargs(authority, neutral_pr)
     prepared = build_verified_merge_phase(
         authority_receipt=authority,
         phase="prepared",
         pr=neutral_pr,
+        **convergence_kwargs,
     )
     raced_pr = {
         **neutral_pr,
@@ -966,10 +1360,11 @@ def test_merged_body_race_recovers_only_from_trusted_authority_bound_phase() -> 
         "body": "Governing-Issue: #3821\n\nRefs #3820\nFixes #4999",
     }
     authority_comment = _trusted_comment(str(plan["authority_receipt_comment"]))
+    convergence_comment = projection_convergence_comment(convergence_kwargs)
     prepared_comment = _trusted_comment(str(prepared["phase_receipt_comment"]))
 
     resolved = resolve_verified_merge_authority_receipt(
-        [authority_comment, prepared_comment],
+        [authority_comment, convergence_comment, prepared_comment],
         pr=raced_pr,
         repository=REPOSITORY,
         expected_run_id="vrun-authority",
@@ -978,14 +1373,14 @@ def test_merged_body_race_recovers_only_from_trusted_authority_bound_phase() -> 
 
     assert resolved == authority
     assert resolve_verified_merge_phase(
-        [prepared_comment],
+        [convergence_comment, prepared_comment],
         authority_receipt=authority,
         pr=raced_pr,
         allow_merged_body_drift=True,
     ) == prepared["phase_receipt"]
     assert (
         resolve_verified_merge_authority_receipt(
-            [authority_comment, prepared_comment],
+            [authority_comment, convergence_comment, prepared_comment],
             pr={**raced_pr, "state": "open", "merged": False, "merged_at": None},
             repository=REPOSITORY,
         )
@@ -1018,11 +1413,14 @@ def test_merged_body_race_rejects_forged_stale_and_conflicting_evidence() -> Non
         authority_receipt=authority,
         phase="prepared",
         pr=neutral_pr,
+        **projection_phase_kwargs(authority, neutral_pr),
     )
+    convergence_kwargs = projection_phase_kwargs(authority, neutral_pr)
     merged = build_verified_merge_phase(
         authority_receipt=authority,
         phase="merged",
         pr=merged_neutral,
+        **convergence_kwargs,
     )
     reconciled_a = build_verified_merge_phase(
         authority_receipt=authority,
@@ -1030,6 +1428,7 @@ def test_merged_body_race_rejects_forged_stale_and_conflicting_evidence() -> Non
         pr=merged_neutral,
         closed_issues=[3820, 3823],
         reopened_unauthorized_issues=[4999],
+        **convergence_kwargs,
     )
     reconciled_b = build_verified_merge_phase(
         authority_receipt=authority,
@@ -1037,6 +1436,7 @@ def test_merged_body_race_rejects_forged_stale_and_conflicting_evidence() -> Non
         pr=merged_neutral,
         closed_issues=[3820, 3823],
         reopened_unauthorized_issues=[5000],
+        **convergence_kwargs,
     )
     authority_comment = _trusted_comment(str(plan["authority_receipt_comment"]))
     prepared_comment = _trusted_comment(str(prepared["phase_receipt_comment"]))
@@ -1115,7 +1515,7 @@ def test_merged_body_race_rejects_forged_stale_and_conflicting_evidence() -> Non
     )
 
 
-def test_merge_phase_cli_uses_production_phase_builder(tmp_path: Path) -> None:
+def test_merge_phase_cli_refuses_without_deployed_capability(tmp_path: Path) -> None:
     plan = prepare_verified_merge(
         context=_context(),
         pr=_pr(),
@@ -1132,12 +1532,37 @@ def test_merge_phase_cli_uses_production_phase_builder(tmp_path: Path) -> None:
     authority_path = tmp_path / "authority.json"
     pr_path = tmp_path / "pr.json"
     closed_path = tmp_path / "closed.json"
+    convergence_path = tmp_path / "convergence.json"
+    comments_path = tmp_path / "comments.json"
     output_path = tmp_path / "phase.json"
     authority_path.write_text(
         json.dumps(plan["authority_receipt"]), encoding="utf-8"
     )
     pr_path.write_text(json.dumps(merged_pr), encoding="utf-8")
     closed_path.write_text(json.dumps([3820, 3823]), encoding="utf-8")
+    convergence = projection_phase_kwargs(
+        plan["authority_receipt"],
+        _pr(str(plan["neutralized_body"])),
+    )["projection_convergence_receipt"]
+    convergence_path.write_text(json.dumps(convergence), encoding="utf-8")
+    comments_path.write_text(
+        json.dumps(
+            [
+                {
+                    "author_association": "OWNER",
+                    "body": (
+                        "verified merge closing projection convergence:\n"
+                        "```json\n"
+                        + json.dumps(
+                            convergence, sort_keys=True, separators=(",", ":")
+                        )
+                        + "\n```"
+                    ),
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
 
     completed = subprocess.run(
         [
@@ -1148,6 +1573,12 @@ def test_merge_phase_cli_uses_production_phase_builder(tmp_path: Path) -> None:
             str(authority_path),
             "--phase",
             "restored",
+            "--post-effect-operation-key",
+            "f" * 64,
+            "--projection-convergence-json",
+            str(convergence_path),
+            "--comments-json",
+            str(comments_path),
             "--pr-json",
             str(pr_path),
             "--closed-issues-json",
@@ -1161,10 +1592,1011 @@ def test_merge_phase_cli_uses_production_phase_builder(tmp_path: Path) -> None:
         check=False,
     )
 
+    assert completed.returncode != 0
+    assert "ControlPlaneConfigError" in completed.stderr
+    assert not output_path.exists()
+
+
+def _run_phase_builder_cli(
+    *,
+    tmp_path: Path,
+    authority: dict[str, object],
+    comments: list[dict[str, object]],
+    convergence: dict[str, object],
+    phase: str,
+    pr: dict[str, object],
+    closed_issues: list[int] | None = None,
+    final_observation: dict[str, object] | None = None,
+    mode: str | None = None,
+    post_effect_operation_key: str | None = None,
+    post_effect_deployment_json: Path | None = None,
+    reopened_issues: list[int] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    token = f"{phase}-{len(comments)}"
+    authority_path = tmp_path / f"{token}-authority.json"
+    comments_path = tmp_path / f"{token}-comments.json"
+    convergence_path = tmp_path / f"{token}-convergence.json"
+    pr_path = tmp_path / f"{token}-pr.json"
+    output_path = tmp_path / f"{token}-output.json"
+    authority_path.write_text(json.dumps(authority), encoding="utf-8")
+    comments_path.write_text(json.dumps(comments), encoding="utf-8")
+    convergence_path.write_text(json.dumps(convergence), encoding="utf-8")
+    pr_path.write_text(json.dumps(pr), encoding="utf-8")
+    argv = [
+        sys.executable,
+        "-m",
+        "scripts.build_verified_issue_set_merge_phase",
+        "--authority-json",
+        str(authority_path),
+        "--phase",
+        phase,
+        "--projection-convergence-json",
+        str(convergence_path),
+        "--comments-json",
+        str(comments_path),
+        "--pr-json",
+        str(pr_path),
+        "--output-json",
+        str(output_path),
+    ]
+    if mode is not None:
+        argv.extend(("--mode", mode))
+    if post_effect_operation_key is not None:
+        argv.extend(("--post-effect-operation-key", post_effect_operation_key))
+    if post_effect_deployment_json is not None:
+        argv.extend(("--post-effect-deployment-json", str(post_effect_deployment_json)))
+    if phase == "prepared":
+        assert final_observation is not None
+        final_path = tmp_path / f"{token}-final.json"
+        final_path.write_text(json.dumps(final_observation), encoding="utf-8")
+        argv.extend(("--final-projection-observation-json", str(final_path)))
+    if closed_issues is not None:
+        closed_path = tmp_path / f"{token}-closed.json"
+        closed_path.write_text(json.dumps(closed_issues), encoding="utf-8")
+        argv.extend(("--closed-issues-json", str(closed_path)))
+    if reopened_issues is not None:
+        reopened_path = tmp_path / f"{token}-reopened.json"
+        reopened_path.write_text(json.dumps(reopened_issues), encoding="utf-8")
+        argv.extend(("--reopened-issues-json", str(reopened_path)))
+    return subprocess.run(
+        argv,
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def test_manual_full_path_phase_cli_builds_continuous_v1_chain(tmp_path: Path) -> None:
+    plan = prepare_verified_merge(
+        context=_context(),
+        pr=_pr(),
+        live_closing_issues=[3820, 3823],
+        merge_readiness=_readiness(),
+    )
+    authority = plan["authority_receipt"]
+    assert isinstance(authority, dict)
+    neutral_pr = _pr(str(plan["neutralized_body"]))
+    convergence_kwargs = projection_phase_kwargs(authority, neutral_pr)
+    convergence = convergence_kwargs["projection_convergence_receipt"]
+    final_observation = convergence_kwargs["final_projection_observation"]
+    comments = [projection_convergence_comment(convergence_kwargs)]
+    merged_pr = {
+        **neutral_pr,
+        "state": "closed",
+        "merged": True,
+        "merged_at": "2026-07-16T10:00:00Z",
+        "merge_commit_sha": "b" * 40,
+    }
+    phase_inputs = {
+        "prepared": (neutral_pr, None),
+        "merged": (merged_pr, None),
+        "reconciled": (merged_pr, [3820, 3823]),
+        "restored": ({**merged_pr, "body": plan["original_body"]}, [3820, 3823]),
+    }
+    receipts: list[dict[str, object]] = []
+    for phase, (pr, closed) in phase_inputs.items():
+        completed = _run_phase_builder_cli(
+            tmp_path=tmp_path,
+            authority=authority,
+            comments=comments,
+            convergence=convergence,
+            phase=phase,
+            pr=pr,
+            closed_issues=closed,
+            final_observation=final_observation,
+            mode="manual",
+        )
+        assert completed.returncode == 0, completed.stderr
+        output = json.loads((tmp_path / f"{phase}-{len(comments)}-output.json").read_text())
+        receipt = output["phase_receipt"]
+        assert receipt["contract"] == "verified_issue_set_merge_phase.v1"
+        assert "post_effect_authority" not in receipt
+        receipts.append(receipt)
+        comments.append({"author_association": "OWNER", "body": output["phase_receipt_comment"]})
+
+    resolved = resolve_verified_merge_phase(comments, authority_receipt=authority, pr=phase_inputs["restored"][0])
+    assert resolved == receipts[-1]
+
+
+def test_consumer_v2_phase_cli_requires_exact_operation_key(tmp_path: Path) -> None:
+    plan = prepare_verified_merge(
+        context=_context(),
+        pr=_pr(),
+        live_closing_issues=[3820, 3823],
+        merge_readiness=_readiness(),
+    )
+    authority = plan["authority_receipt"]
+    assert isinstance(authority, dict)
+    neutral_pr = _pr(str(plan["neutralized_body"]))
+    convergence_kwargs = projection_phase_kwargs(authority, neutral_pr)
+    merged_pr = {
+        **neutral_pr,
+        "state": "closed",
+        "merged": True,
+        "merged_at": "2026-07-16T10:00:00Z",
+        "merge_commit_sha": "b" * 40,
+    }
+    completed = _run_phase_builder_cli(
+        tmp_path=tmp_path,
+        authority=authority,
+        comments=[projection_convergence_comment(convergence_kwargs)],
+        convergence=convergence_kwargs["projection_convergence_receipt"],
+        phase="reconciled",
+        pr=merged_pr,
+        closed_issues=[3820, 3823],
+    )
+    assert completed.returncode != 0
+    assert "exact outbox operation" in completed.stderr
+
+
+def test_manual_full_path_phase_cli_rejects_consumer_or_mixed_history(tmp_path: Path) -> None:
+    plan = prepare_verified_merge(
+        context=_context(),
+        pr=_pr(),
+        live_closing_issues=[3820, 3823],
+        merge_readiness=_readiness(),
+    )
+    authority = plan["authority_receipt"]
+    assert isinstance(authority, dict)
+    neutral_pr = _pr(str(plan["neutralized_body"]))
+    convergence_kwargs = projection_phase_kwargs(authority, neutral_pr)
+    merged_pr = {
+        **neutral_pr,
+        "state": "closed",
+        "merged": True,
+        "merged_at": "2026-07-16T10:00:00Z",
+        "merge_commit_sha": "b" * 40,
+    }
+    v2_predecessor = build_verified_merge_phase(
+        authority_receipt=authority,
+        phase="prepared",
+        pr=neutral_pr,
+        phase_version=2,
+        **convergence_kwargs,
+    )["phase_receipt_comment"]
+    comments = [
+        projection_convergence_comment(convergence_kwargs),
+        {"author_association": "OWNER", "body": v2_predecessor},
+    ]
+    completed = _run_phase_builder_cli(
+        tmp_path=tmp_path,
+        authority=authority,
+        comments=comments,
+        convergence=convergence_kwargs["projection_convergence_receipt"],
+        phase="merged",
+        pr=merged_pr,
+        mode="manual",
+    )
+    assert completed.returncode != 0
+    assert "manual mode" in completed.stderr
+
+    completed = _run_phase_builder_cli(
+        tmp_path=tmp_path,
+        authority=authority,
+        comments=[projection_convergence_comment(convergence_kwargs)],
+        convergence=convergence_kwargs["projection_convergence_receipt"],
+        phase="merged",
+        pr=merged_pr,
+        mode="manual",
+        post_effect_operation_key="f" * 64,
+    )
+    assert completed.returncode != 0
+    assert "post-effect" in completed.stderr
+
+
+def test_manual_full_path_phase_cli_requires_immediate_predecessor(tmp_path: Path) -> None:
+    plan = prepare_verified_merge(
+        context=_context(),
+        pr=_pr(),
+        live_closing_issues=[3820, 3823],
+        merge_readiness=_readiness(),
+    )
+    authority = plan["authority_receipt"]
+    assert isinstance(authority, dict)
+    neutral_pr = _pr(str(plan["neutralized_body"]))
+    convergence_kwargs = projection_phase_kwargs(authority, neutral_pr)
+    convergence = convergence_kwargs["projection_convergence_receipt"]
+    comments = [projection_convergence_comment(convergence_kwargs)]
+    prepared = _run_phase_builder_cli(
+        tmp_path=tmp_path,
+        authority=authority,
+        comments=comments,
+        convergence=convergence,
+        phase="prepared",
+        pr=neutral_pr,
+        final_observation=convergence_kwargs["final_projection_observation"],
+        mode="manual",
+    )
+    assert prepared.returncode == 0, prepared.stderr
+    prepared_output = json.loads(
+        (tmp_path / "prepared-1-output.json").read_text()
+    )
+    comments.append(
+        {
+            "author_association": "OWNER",
+            "body": prepared_output["phase_receipt_comment"],
+        }
+    )
+    merged_pr = {
+        **neutral_pr,
+        "state": "closed",
+        "merged": True,
+        "merged_at": "2026-07-16T10:00:00Z",
+        "merge_commit_sha": "b" * 40,
+    }
+    completed = _run_phase_builder_cli(
+        tmp_path=tmp_path,
+        authority=authority,
+        comments=comments,
+        convergence=convergence,
+        phase="reconciled",
+        pr=merged_pr,
+        closed_issues=[3820, 3823],
+        mode="manual",
+    )
+    assert completed.returncode != 0
+    assert "immediately preceding authenticated v1 phase" in completed.stderr
+
+
+def test_manual_full_path_phase_cli_preserves_reconciled_evidence(tmp_path: Path) -> None:
+    plan = prepare_verified_merge(
+        context=_context(),
+        pr=_pr(),
+        live_closing_issues=[3820, 3823],
+        merge_readiness=_readiness(),
+    )
+    authority = plan["authority_receipt"]
+    assert isinstance(authority, dict)
+    neutral_pr = _pr(str(plan["neutralized_body"]))
+    convergence_kwargs = projection_phase_kwargs(authority, neutral_pr)
+    convergence = convergence_kwargs["projection_convergence_receipt"]
+    comments = [projection_convergence_comment(convergence_kwargs)]
+    merged_pr = {
+        **neutral_pr,
+        "state": "closed",
+        "merged": True,
+        "merged_at": "2026-07-16T10:00:00Z",
+        "merge_commit_sha": "b" * 40,
+    }
+    for phase, pr, closed in (
+        ("prepared", neutral_pr, None),
+        ("merged", merged_pr, None),
+        ("reconciled", merged_pr, [3820, 3823]),
+    ):
+        completed = _run_phase_builder_cli(
+            tmp_path=tmp_path,
+            authority=authority,
+            comments=comments,
+            convergence=convergence,
+            phase=phase,
+            pr=pr,
+            closed_issues=closed,
+            final_observation=convergence_kwargs["final_projection_observation"],
+            mode="manual",
+        )
+        assert completed.returncode == 0, completed.stderr
+        output = json.loads(
+            (tmp_path / f"{phase}-{len(comments)}-output.json").read_text()
+        )
+        comments.append(
+            {
+                "author_association": "OWNER",
+                "body": output["phase_receipt_comment"],
+            }
+        )
+
+    mismatched_reconciled_pr = {
+        **merged_pr,
+        "merge_commit_sha": "c" * 40,
+    }
+    completed = _run_phase_builder_cli(
+        tmp_path=tmp_path,
+        authority=authority,
+        comments=comments,
+        convergence=convergence,
+        phase="reconciled",
+        pr=mismatched_reconciled_pr,
+        closed_issues=[3820, 3823],
+        mode="manual",
+    )
+    assert completed.returncode != 0
+    assert "preserve predecessor merge identity" in completed.stderr
+
+    restored_pr = {**merged_pr, "body": plan["original_body"]}
+    completed = _run_phase_builder_cli(
+        tmp_path=tmp_path,
+        authority=authority,
+        comments=comments,
+        convergence=convergence,
+        phase="restored",
+        pr=restored_pr,
+        closed_issues=[3820, 3823],
+        reopened_issues=[4999],
+        mode="manual",
+    )
+    assert completed.returncode != 0
+    assert "preserve reconciled evidence" in completed.stderr
+
+
+def test_consumer_phase_cli_rejects_manual_v1_history(tmp_path: Path) -> None:
+    plan = prepare_verified_merge(
+        context=_context(),
+        pr=_pr(),
+        live_closing_issues=[3820, 3823],
+        merge_readiness=_readiness(),
+    )
+    authority = plan["authority_receipt"]
+    assert isinstance(authority, dict)
+    neutral_pr = _pr(str(plan["neutralized_body"]))
+    convergence_kwargs = projection_phase_kwargs(authority, neutral_pr)
+    comments = [projection_convergence_comment(convergence_kwargs)]
+    prepared = _run_phase_builder_cli(
+        tmp_path=tmp_path,
+        authority=authority,
+        comments=comments,
+        convergence=convergence_kwargs["projection_convergence_receipt"],
+        phase="prepared",
+        pr=neutral_pr,
+        final_observation=convergence_kwargs["final_projection_observation"],
+        mode="manual",
+    )
+    assert prepared.returncode == 0, prepared.stderr
+    prepared_output = json.loads(
+        (tmp_path / "prepared-1-output.json").read_text()
+    )
+    comments.append(
+        {
+            "author_association": "OWNER",
+            "body": prepared_output["phase_receipt_comment"],
+        }
+    )
+    merged_pr = {
+        **neutral_pr,
+        "state": "closed",
+        "merged": True,
+        "merged_at": "2026-07-16T10:00:00Z",
+        "merge_commit_sha": "b" * 40,
+    }
+    completed = _run_phase_builder_cli(
+        tmp_path=tmp_path,
+        authority=authority,
+        comments=comments,
+        convergence=convergence_kwargs["projection_convergence_receipt"],
+        phase="merged",
+        pr=merged_pr,
+    )
+    assert completed.returncode != 0
+    assert "consumer mode refuses manual v1" in completed.stderr
+
+    deployment_path = tmp_path / "deployment.json"
+    deployment_path.write_text("{}", encoding="utf-8")
+    completed = _run_phase_builder_cli(
+        tmp_path=tmp_path,
+        authority=authority,
+        comments=[projection_convergence_comment(convergence_kwargs)],
+        convergence=convergence_kwargs["projection_convergence_receipt"],
+        phase="merged",
+        pr=merged_pr,
+        mode="manual",
+        post_effect_deployment_json=deployment_path,
+    )
+    assert completed.returncode != 0
+    assert "post-effect" in completed.stderr
+
+
+def test_consumer_phase_cli_rejects_manual_v1_across_authenticated_convergence_chains(
+    tmp_path: Path,
+) -> None:
+    plan = prepare_verified_merge(
+        context=_context(),
+        pr=_pr(),
+        live_closing_issues=[3820, 3823],
+        merge_readiness=_readiness(),
+    )
+    authority = plan["authority_receipt"]
+    assert isinstance(authority, dict)
+    neutral_pr = _pr(str(plan["neutralized_body"]))
+    first_convergence = projection_phase_kwargs(authority, neutral_pr)
+    comments = [projection_convergence_comment(first_convergence)]
+    prepared = _run_phase_builder_cli(
+        tmp_path=tmp_path,
+        authority=authority,
+        comments=comments,
+        convergence=first_convergence["projection_convergence_receipt"],
+        phase="prepared",
+        pr=neutral_pr,
+        final_observation=first_convergence["final_projection_observation"],
+        mode="manual",
+    )
+    assert prepared.returncode == 0, prepared.stderr
+    prepared_output = json.loads(
+        (tmp_path / "prepared-1-output.json").read_text()
+    )
+    comments.append(
+        {
+            "author_association": "OWNER",
+            "body": prepared_output["phase_receipt_comment"],
+        }
+    )
+
+    second_convergence = projection_phase_kwargs(
+        authority,
+        neutral_pr,
+        body_edit={
+            "node_id": "UCE_fixture_3822_second",
+            "edited_at": "2026-08-12T04:59:59Z",
+            "editor_login": "RasmusTho",
+            "editor_association": "OWNER",
+        },
+    )
+    comments.append(projection_convergence_comment(second_convergence))
+    merged_pr = {
+        **neutral_pr,
+        "state": "closed",
+        "merged": True,
+        "merged_at": "2026-07-16T10:00:00Z",
+        "merge_commit_sha": "b" * 40,
+    }
+    completed = _run_phase_builder_cli(
+        tmp_path=tmp_path,
+        authority=authority,
+        comments=comments,
+        convergence=second_convergence["projection_convergence_receipt"],
+        phase="merged",
+        pr=merged_pr,
+    )
+    assert completed.returncode != 0
+    assert "consumer mode refuses manual v1" in completed.stderr
+
+
+def test_resolver_rejects_same_authority_mixed_contracts_across_convergence_chains() -> None:
+    plan = prepare_verified_merge(
+        context=_context(),
+        pr=_pr(),
+        live_closing_issues=[3820, 3823],
+        merge_readiness=_readiness(),
+    )
+    authority = plan["authority_receipt"]
+    assert isinstance(authority, dict)
+    neutral_pr = _pr(str(plan["neutralized_body"]))
+    first_convergence = projection_phase_kwargs(authority, neutral_pr)
+    second_convergence = projection_phase_kwargs(
+        authority,
+        neutral_pr,
+        body_edit={
+            "node_id": "UCE_fixture_3822_second",
+            "edited_at": "2026-08-12T04:59:59Z",
+            "editor_login": "RasmusTho",
+            "editor_association": "OWNER",
+        },
+    )
+    v1_phase = build_verified_merge_phase(
+        authority_receipt=authority,
+        phase="prepared",
+        pr=neutral_pr,
+        phase_version=1,
+        **first_convergence,
+    )
+    v2_phase = build_verified_merge_phase(
+        authority_receipt=authority,
+        phase="prepared",
+        pr=neutral_pr,
+        phase_version=2,
+        **second_convergence,
+    )
+    comments = [
+        projection_convergence_comment(first_convergence),
+        projection_convergence_comment(second_convergence),
+        _trusted_comment(str(v1_phase["phase_receipt_comment"])),
+        _trusted_comment(str(v2_phase["phase_receipt_comment"])),
+    ]
+
+    assert (
+        resolve_verified_merge_projection_convergence_receipt(
+            comments,
+            authority_receipt=authority,
+            pr_contract=second_convergence["projection_convergence_receipt"][
+                "pr_contract"
+            ],
+        )
+        is None
+    )
+    assert (
+        resolve_verified_merge_phase(
+            comments,
+            authority_receipt=authority,
+            pr=neutral_pr,
+            current_body_edit=second_convergence["projection_convergence_receipt"][
+                "body_edit"
+            ],
+        )
+        is None
+    )
+
+
+def test_manual_mode_ignores_other_authority_v2_history(tmp_path: Path) -> None:
+    plan = prepare_verified_merge(
+        context=_context(),
+        pr=_pr(),
+        live_closing_issues=[3820, 3823],
+        merge_readiness=_readiness(),
+    )
+    authority = plan["authority_receipt"]
+    assert isinstance(authority, dict)
+    neutral_pr = _pr(str(plan["neutralized_body"]))
+    current_convergence = projection_phase_kwargs(authority, neutral_pr)
+
+    other_context = _context()
+    other_context["run_id"] = "vrun-other-authority"
+    other_context["head_sha"] = "c" * 40
+    other_pr = {**_pr(), "head": {"sha": "c" * 40}}
+    other_plan = prepare_verified_merge(
+        context=other_context,
+        pr=other_pr,
+        live_closing_issues=[3820, 3823],
+        merge_readiness=_readiness("c" * 40),
+    )
+    other_authority = other_plan["authority_receipt"]
+    assert isinstance(other_authority, dict)
+    other_neutral_pr = {**other_pr, "body": other_plan["neutralized_body"]}
+    other_convergence = projection_phase_kwargs(
+        other_authority, other_neutral_pr
+    )
+    other_v2_phase = build_verified_merge_phase(
+        authority_receipt=other_authority,
+        phase="prepared",
+        pr=other_neutral_pr,
+        phase_version=2,
+        **other_convergence,
+    )
+    comments = [
+        projection_convergence_comment(current_convergence),
+        _trusted_comment(str(other_plan["authority_receipt_comment"])),
+        projection_convergence_comment(other_convergence),
+        _trusted_comment(str(other_v2_phase["phase_receipt_comment"])),
+    ]
+    assert (
+        resolve_verified_merge_projection_convergence_receipt(
+            comments,
+            authority_receipt=authority,
+            pr_contract=current_convergence["projection_convergence_receipt"][
+                "pr_contract"
+            ],
+        )
+        is not None
+    )
+    completed = _run_phase_builder_cli(
+        tmp_path=tmp_path,
+        authority=authority,
+        comments=comments,
+        convergence=current_convergence["projection_convergence_receipt"],
+        phase="prepared",
+        pr=neutral_pr,
+        final_observation=current_convergence["final_projection_observation"],
+        mode="manual",
+    )
     assert completed.returncode == 0, completed.stderr
-    result = json.loads(output_path.read_text(encoding="utf-8"))
-    assert result["phase_receipt"]["phase"] == "restored"
-    assert result["phase_receipt"]["closed_issues"] == [3820, 3823]
+
+
+def test_consumer_phase_requires_immediate_v2_predecessor() -> None:
+    plan = prepare_verified_merge(
+        context=_context(),
+        pr=_pr(),
+        live_closing_issues=[3820, 3823],
+        merge_readiness=_readiness(),
+    )
+    authority = plan["authority_receipt"]
+    assert isinstance(authority, dict)
+    neutral_pr = _pr(str(plan["neutralized_body"]))
+    convergence = projection_phase_kwargs(authority, neutral_pr)
+    with pytest.raises(
+        ValueError, match="immediately preceding authenticated v2 phase"
+    ):
+        validate_consumer_phase_inputs(
+            [projection_convergence_comment(convergence)],
+            phase="merged",
+            authority_receipt=authority,
+            projection_convergence_receipt=convergence[
+                "projection_convergence_receipt"
+            ],
+            pr=neutral_pr,
+            closed_issues=[],
+            reopened_unauthorized_issues=[],
+        )
+
+
+def test_consumer_v2_transition_preserves_merge_reconcile_and_post_effect_identity() -> None:
+    plan = prepare_verified_merge(
+        context=_context(),
+        pr=_pr(),
+        live_closing_issues=[3820, 3823],
+        merge_readiness=_readiness(),
+    )
+    authority = plan["authority_receipt"]
+    assert isinstance(authority, dict)
+    neutral_pr = _pr(str(plan["neutralized_body"]))
+    convergence = projection_phase_kwargs(authority, neutral_pr)
+    merged_pr = {
+        **neutral_pr,
+        "state": "closed",
+        "merged": True,
+        "merged_at": "2026-07-16T10:00:00Z",
+        "merge_commit_sha": "b" * 40,
+    }
+    post_effect = post_effect_authority(authority, "b" * 40)
+    prepared = build_verified_merge_phase(
+        authority_receipt=authority,
+        phase="prepared",
+        pr=neutral_pr,
+        phase_version=2,
+        **convergence,
+    )
+    merged = build_verified_merge_phase(
+        authority_receipt=authority,
+        phase="merged",
+        pr=merged_pr,
+        phase_version=2,
+        **convergence,
+    )
+    reconciled = build_verified_merge_phase(
+        authority_receipt=authority,
+        phase="reconciled",
+        pr=merged_pr,
+        phase_version=2,
+        closed_issues=[3820, 3823],
+        reopened_unauthorized_issues=[4999],
+        post_effect_authority=post_effect,
+        **convergence,
+    )
+    comments = [
+        projection_convergence_comment(convergence),
+        _trusted_comment(str(prepared["phase_receipt_comment"])),
+        _trusted_comment(str(merged["phase_receipt_comment"])),
+        _trusted_comment(str(reconciled["phase_receipt_comment"])),
+    ]
+    restored_pr = {**merged_pr, "body": plan["original_body"]}
+    with pytest.raises(ValueError, match="preserve predecessor merge identity"):
+        validate_consumer_phase_inputs(
+            comments,
+            phase="restored",
+            authority_receipt=authority,
+            projection_convergence_receipt=convergence[
+                "projection_convergence_receipt"
+            ],
+            pr={**restored_pr, "merge_commit_sha": "c" * 40},
+            closed_issues=[3820, 3823],
+            reopened_unauthorized_issues=[4999],
+            post_effect_authority=post_effect,
+        )
+    with pytest.raises(ValueError, match="preserve reconciled evidence"):
+        validate_consumer_phase_inputs(
+            comments,
+            phase="restored",
+            authority_receipt=authority,
+            projection_convergence_receipt=convergence[
+                "projection_convergence_receipt"
+            ],
+            pr=restored_pr,
+            closed_issues=[3820],
+            reopened_unauthorized_issues=[4999],
+            post_effect_authority=post_effect,
+        )
+    with pytest.raises(ValueError, match="preserve reconciled post-effect authority"):
+        validate_consumer_phase_inputs(
+            comments,
+            phase="restored",
+            authority_receipt=authority,
+            projection_convergence_receipt=convergence[
+                "projection_convergence_receipt"
+            ],
+            pr=restored_pr,
+            closed_issues=[3820, 3823],
+            reopened_unauthorized_issues=[4999],
+            post_effect_authority={**post_effect, "operation_key": "a" * 64},
+        )
+    with pytest.raises(ValueError, match="preserve reconciled post-effect authority"):
+        validate_consumer_phase_inputs(
+            comments,
+            phase="restored",
+            authority_receipt=authority,
+            projection_convergence_receipt=convergence[
+                "projection_convergence_receipt"
+            ],
+            pr=restored_pr,
+            closed_issues=[3820, 3823],
+            reopened_unauthorized_issues=[4999],
+            post_effect_authority=None,
+        )
+    validate_consumer_phase_inputs(
+        comments,
+        phase="restored",
+        authority_receipt=authority,
+        projection_convergence_receipt=convergence["projection_convergence_receipt"],
+        pr=restored_pr,
+        closed_issues=[3820, 3823],
+        reopened_unauthorized_issues=[4999],
+        post_effect_authority=post_effect,
+    )
+
+
+def test_phase_validators_reject_second_authority_convergence_advancement() -> None:
+    plan = prepare_verified_merge(
+        context=_context(),
+        pr=_pr(),
+        live_closing_issues=[3820, 3823],
+        merge_readiness=_readiness(),
+    )
+    authority = plan["authority_receipt"]
+    assert isinstance(authority, dict)
+    neutral_pr = _pr(str(plan["neutralized_body"]))
+    merged_pr = {
+        **neutral_pr,
+        "state": "closed",
+        "merged": True,
+        "merged_at": "2026-07-16T10:00:00Z",
+        "merge_commit_sha": "b" * 40,
+    }
+
+    for phase_version in (1, 2):
+        first = projection_phase_kwargs(authority, neutral_pr)
+        second = projection_phase_kwargs(
+            authority,
+            neutral_pr,
+            body_edit={
+                "node_id": f"UCE_fixture_3822_second_v{phase_version}",
+                "edited_at": "2026-08-12T04:59:59Z",
+                "editor_login": "RasmusTho",
+                "editor_association": "OWNER",
+            },
+        )
+        first_prepared = build_verified_merge_phase(
+            authority_receipt=authority,
+            phase="prepared",
+            pr=neutral_pr,
+            phase_version=phase_version,
+            **first,
+        )
+        first_merged = build_verified_merge_phase(
+            authority_receipt=authority,
+            phase="merged",
+            pr=merged_pr,
+            phase_version=phase_version,
+            **first,
+        )
+        second_prepared = build_verified_merge_phase(
+            authority_receipt=authority,
+            phase="prepared",
+            pr=neutral_pr,
+            phase_version=phase_version,
+            **second,
+        )
+        comments = [
+            projection_convergence_comment(first),
+            projection_convergence_comment(second),
+            _trusted_comment(str(first_prepared["phase_receipt_comment"])),
+            _trusted_comment(str(first_merged["phase_receipt_comment"])),
+            _trusted_comment(str(second_prepared["phase_receipt_comment"])),
+        ]
+        kwargs = {
+            "comments": comments,
+            "phase": "merged",
+            "authority_receipt": authority,
+            "projection_convergence_receipt": second[
+                "projection_convergence_receipt"
+            ],
+            "pr": merged_pr,
+            "closed_issues": [],
+            "reopened_unauthorized_issues": [],
+        }
+        with pytest.raises(
+            ValueError,
+            match="one authority-scoped convergence chain may advance beyond prepared",
+        ):
+            if phase_version == 1:
+                validate_manual_phase_inputs(**kwargs)
+            else:
+                validate_consumer_phase_inputs(**kwargs)
+
+        # A prepared retry on the second authenticated convergence remains admissible.
+        prepared_kwargs = {**kwargs, "phase": "prepared", "pr": neutral_pr}
+        if phase_version == 1:
+            validate_manual_phase_inputs(**prepared_kwargs)
+        else:
+            validate_consumer_phase_inputs(**prepared_kwargs)
+
+
+@pytest.mark.parametrize("phase_version", [1, 2])
+def test_phase_candidate_parity_allows_idempotent_retry_and_rejects_conflict(
+    tmp_path: Path, phase_version: int
+) -> None:
+    plan = prepare_verified_merge(
+        context=_context(),
+        pr=_pr(),
+        live_closing_issues=[3820, 3823],
+        merge_readiness=_readiness(),
+    )
+    authority = plan["authority_receipt"]
+    assert isinstance(authority, dict)
+    neutral_pr = _pr(str(plan["neutralized_body"]))
+    convergence = projection_phase_kwargs(authority, neutral_pr)
+    prepared = build_verified_merge_phase(
+        authority_receipt=authority,
+        phase="prepared",
+        pr=neutral_pr,
+        phase_version=phase_version,
+        **convergence,
+    )
+    comments = [projection_convergence_comment(convergence)]
+    validate_phase_candidate_against_resolver(
+        comments,
+        authority_receipt=authority,
+        pr=neutral_pr,
+        current_body_edit=convergence["projection_convergence_receipt"]["body_edit"],
+        candidate=prepared,
+    )
+    idempotent_comments = [
+        *comments,
+        {"author_association": "OWNER", "body": prepared["phase_receipt_comment"]},
+    ]
+    validate_phase_candidate_against_resolver(
+        idempotent_comments,
+        authority_receipt=authority,
+        pr=neutral_pr,
+        current_body_edit=convergence["projection_convergence_receipt"]["body_edit"],
+        candidate=prepared,
+    )
+
+    merged_pr = {
+        **neutral_pr,
+        "state": "closed",
+        "merged": True,
+        "merged_at": "2026-07-16T10:00:00Z",
+        "merge_commit_sha": "b" * 40,
+    }
+    merged = build_verified_merge_phase(
+        authority_receipt=authority,
+        phase="merged",
+        pr=merged_pr,
+        phase_version=phase_version,
+        **convergence,
+    )
+    conflicting = build_verified_merge_phase(
+        authority_receipt=authority,
+        phase="merged",
+        pr={**merged_pr, "merge_commit_sha": "c" * 40},
+        phase_version=phase_version,
+        **convergence,
+    )
+    with pytest.raises(
+        ValueError,
+        match="does not match the authenticated resolver",
+    ):
+        validate_phase_candidate_against_resolver(
+            [
+                *comments,
+                {"author_association": "OWNER", "body": prepared["phase_receipt_comment"]},
+                {"author_association": "OWNER", "body": merged["phase_receipt_comment"]},
+            ],
+            authority_receipt=authority,
+            pr={**merged_pr, "merge_commit_sha": "c" * 40},
+            current_body_edit=convergence["projection_convergence_receipt"]["body_edit"],
+            candidate=conflicting,
+        )
+    if phase_version == 1:
+        completed = _run_phase_builder_cli(
+            tmp_path=tmp_path,
+            authority=authority,
+            comments=[
+                *comments,
+                {"author_association": "OWNER", "body": prepared["phase_receipt_comment"]},
+                {"author_association": "OWNER", "body": merged["phase_receipt_comment"]},
+            ],
+            convergence=convergence["projection_convergence_receipt"],
+            phase="merged",
+            pr={**merged_pr, "merge_commit_sha": "c" * 40},
+            mode="manual",
+        )
+        assert completed.returncode != 0
+        assert "authenticated resolver" in completed.stderr
+        assert not (tmp_path / "merged-3-output.json").exists()
+
+
+def test_v2_restored_candidate_parity_rejects_post_effect_drift() -> None:
+    plan = prepare_verified_merge(
+        context=_context(),
+        pr=_pr(),
+        live_closing_issues=[3820, 3823],
+        merge_readiness=_readiness(),
+    )
+    authority = plan["authority_receipt"]
+    assert isinstance(authority, dict)
+    neutral_pr = _pr(str(plan["neutralized_body"]))
+    merged_pr = {
+        **neutral_pr,
+        "state": "closed",
+        "merged": True,
+        "merged_at": "2026-07-16T10:00:00Z",
+        "merge_commit_sha": "b" * 40,
+    }
+    restored_pr = {**merged_pr, "body": plan["original_body"]}
+    convergence = projection_phase_kwargs(authority, neutral_pr)
+    proof = post_effect_authority(authority, "b" * 40)
+    phases = [
+        build_verified_merge_phase(
+            authority_receipt=authority,
+            phase=phase,
+            pr=neutral_pr if phase == "prepared" else merged_pr,
+            phase_version=2,
+            closed_issues=[3820, 3823] if phase == "reconciled" else [],
+            post_effect_authority=proof if phase == "reconciled" else None,
+            **convergence,
+        )
+        for phase in ("prepared", "merged", "reconciled")
+    ]
+    comments = [
+        projection_convergence_comment(convergence),
+        *[
+            {"author_association": "OWNER", "body": phase["phase_receipt_comment"]}
+            for phase in phases
+        ],
+    ]
+
+    def assert_rejected(post_effect: dict[str, object]) -> None:
+        candidate = build_verified_merge_phase(
+            authority_receipt=authority,
+            phase="restored",
+            pr=restored_pr,
+            phase_version=2,
+            closed_issues=[3820, 3823],
+            post_effect_authority=post_effect,
+            **convergence,
+        )
+        with pytest.raises(
+            ValueError, match="does not match the authenticated resolver"
+        ):
+            validate_phase_candidate_against_resolver(
+                comments,
+                authority_receipt=authority,
+                pr=restored_pr,
+                current_body_edit=convergence["projection_convergence_receipt"][
+                    "body_edit"
+                ],
+                candidate=candidate,
+            )
+
+    different_operation = {**proof, "operation_key": "e" * 64}
+    assert_rejected(different_operation)
+
+    changed_payload = copy.deepcopy(proof)
+    changed_payload["fencing_token"] = 2
+    changed_payload["pending_receipt_sequence"] = 3
+    changed_payload["reconciled_receipt_sequence"] = 4
+    changed_payload["deployment"] = {
+        **changed_payload["deployment"],
+        "source_sha": "d" * 40,
+    }
+    assert_rejected(changed_payload)
 
 
 def test_post_merge_race_reopens_only_closures_attributed_to_current_pr() -> None:
@@ -1381,6 +2813,256 @@ def test_neutralized_body_outliving_its_head_is_surfaced_as_restorable() -> None
     )
 
 
+def test_neutralized_body_transport_restores_authenticated_stranded_pr() -> None:
+    original_body = _body()
+    plan = prepare_verified_merge(
+        context=_context(),
+        pr=_pr(original_body),
+        live_closing_issues=[3820, 3823],
+        merge_readiness=_readiness(),
+    )
+    authority = plan["authority_receipt"]
+    assert isinstance(authority, dict)
+    transport_body = str(plan["neutralized_body"])
+    assert not transport_body.endswith("\n")
+    stranded_body = transport_body + "\n\n"
+    authority_comment = _trusted_comment(str(plan["authority_receipt_comment"]))
+    stranded_pr = _pr(stranded_body)
+
+    assert (
+        resolve_verified_merge_authority_receipt(
+            [authority_comment], pr=stranded_pr, repository=REPOSITORY
+        )
+        is None
+    )
+    restoration = resolve_neutralized_body_restoration(
+        [authority_comment], pr=stranded_pr, repository=REPOSITORY
+    )
+    assert restoration is not None
+    assert restoration["head_sha"] == HEAD
+    assert restoration["neutralized_head_sha"] == HEAD
+    assert restoration["neutralized_body_sha256"] == authority[
+        "neutralized_body_sha256"
+    ]
+    assert restoration["restore_body_sha256"] == authority["body_sha256"]
+    assert restoration["reason"] == "neutralized-body-transport-stranded"
+    assert restored_body_matches_authority(
+        original_body, restoration=restoration
+    )
+
+    untrusted = {**authority_comment, "author_association": "NONE"}
+    assert (
+        resolve_neutralized_body_restoration(
+            [untrusted], pr=stranded_pr, repository=REPOSITORY
+        )
+        is None
+    )
+    assert (
+        resolve_neutralized_body_restoration(
+            [authority_comment],
+            pr=_pr(stranded_body.replace("Refs #3900", "Refs #3901")),
+            repository=REPOSITORY,
+        )
+        is None
+    )
+    conflicting = copy.deepcopy(authority)
+    conflicting["body_sha256"] = "c" * 64
+    conflicting_comment = _trusted_comment(
+        "verified issue-set merge authority:\n```json\n"
+        + json.dumps(conflicting, sort_keys=True, separators=(",", ":"))
+        + "\n```"
+    )
+    assert (
+        resolve_neutralized_body_restoration(
+            [authority_comment, conflicting_comment],
+            pr=stranded_pr,
+            repository=REPOSITORY,
+        )
+        is None
+    )
+
+
+def _repository_case_recovery_fixture():
+    context = _context()
+    context["repository"] = REPOSITORY.lower()
+    plan = prepare_verified_merge(
+        context=context, pr=_pr(), live_closing_issues=[3820, 3823],
+        merge_readiness=_readiness(),
+    )
+    pr = {
+        **_pr(str(plan["neutralized_body"])),
+        "merged": False,
+        "base": {"repo": {"full_name": REPOSITORY}},
+        "html_url": f"https://github.com/{REPOSITORY}/pull/3822",
+    }
+    return plan, pr, [_trusted_comment(str(plan["authority_receipt_comment"]))]
+
+
+def _case_recovery(comments, pr, **overrides):
+    return classify_neutralized_body_state(
+        comments, pr=pr, repository=REPOSITORY,
+        **{
+            "expected_run_id": _context()["run_id"],
+            "expected_repair_budget": _context()["repair_budget"],
+            **overrides,
+        },
+    )
+
+
+def test_neutralized_repository_case_mismatch_is_restoration_only() -> None:
+    plan, pr, comments = _repository_case_recovery_fixture()
+    assert resolve_verified_merge_authority_receipt(
+        comments, pr=pr, repository=REPOSITORY,
+    ) is None
+    result = _case_recovery(comments, pr)
+    assert result["status"] == "restoration_required"
+    restoration = result["restoration"]
+    assert restoration["reason"] == "neutralized-repository-case-mismatch"
+    assert restoration["repository"] == REPOSITORY
+    assert restoration["restore_body_sha256"] == plan["authority_receipt"]["body_sha256"]
+    assert restoration["head_sha"] == restoration["neutralized_head_sha"] == HEAD
+    assert restoration["matching_attempts"] == 1
+    assert resolve_verified_merge_authority_receipt(
+        comments, pr=pr, repository=REPOSITORY,
+    ) is None
+    assert resolve_verified_merge_phase(
+        comments, authority_receipt=plan["authority_receipt"], pr=pr,
+    ) is None
+
+
+@pytest.mark.parametrize("fault", [
+    "missing-repo", "foreign-repo", "lowercase-live-repo", "foreign-url",
+    "missing-url", "missing-state", "missing-merged", "merged", "merged-at",
+    "draft", "head", "body", "second-lf", "crlf", "title-closer", "pr-number",
+    "missing-comments", "untrusted", "extra-key", "missing-key", "two-blocks",
+    "extra-raw-marker", "duplicate-key", "conflicting", "duplicate-comment",
+    "foreign-receipt", "noncase-receipt", "governing", "closing", "supporting",
+    "run", "accounting", "missing-run", "missing-accounting",
+    "prepared", "merged-phase", "malformed-phase", "untrusted-phase",
+])
+def test_repository_case_recovery_rejects_unproven_or_inflight_evidence(fault) -> None:
+    plan, pr, comments = _repository_case_recovery_fixture()
+    receipt = copy.deepcopy(plan["authority_receipt"])
+    overrides = {}
+    if fault == "missing-repo":
+        pr.pop("base")
+    elif fault in {"foreign-repo", "lowercase-live-repo"}:
+        pr["base"]["repo"]["full_name"] = (
+            "other/agentic-pkm-mvp" if fault == "foreign-repo" else REPOSITORY.lower()
+        )
+    elif fault == "foreign-url":
+        pr["html_url"] = "https://github.com/other/repo/pull/3822"
+    elif fault == "missing-url":
+        pr.pop("html_url")
+    elif fault == "missing-state":
+        pr.pop("state")
+    elif fault == "missing-merged":
+        pr.pop("merged")
+    elif fault == "merged":
+        pr["merged"] = True
+    elif fault == "merged-at":
+        pr["merged_at"] = "2026-09-08T08:00:00Z"
+    elif fault == "draft":
+        pr["draft"] = True
+    elif fault == "head":
+        pr["head"]["sha"] = NEXT_HEAD
+    elif fault == "body":
+        pr["body"] += "\ndrift"
+    elif fault == "second-lf":
+        pr["body"] += "\n\n"
+    elif fault == "crlf":
+        pr["body"] = pr["body"].replace("\n", "\r\n")
+    elif fault == "title-closer":
+        pr["title"] = "Fixes #3820"
+    elif fault == "pr-number":
+        pr["number"] = 3999
+    elif fault == "missing-comments":
+        comments.clear()
+    elif fault == "untrusted":
+        comments[0]["author_association"] = "NONE"
+    elif fault == "two-blocks":
+        comments[0]["body"] += "\n" + comments[0]["body"]
+    elif fault == "extra-raw-marker":
+        comments.append(_trusted_comment("verified issue-set merge authority:\n" + HEAD))
+    elif fault == "duplicate-key":
+        comments[0]["body"] = comments[0]["body"].replace(
+            '"repository":', '"repository":"other/repo","repository":',
+        )
+    elif fault == "duplicate-comment":
+        comments.append(copy.deepcopy(comments[0]))
+    elif fault in {"prepared", "merged-phase", "malformed-phase", "untrusted-phase"}:
+        comments.append(_trusted_comment(
+            'verified issue-set merge phase:\n```json\n'
+            + json.dumps({"phase": fault, "head_sha": HEAD, "run_id": receipt["run_id"]})
+            + '\n```'
+        ))
+        if fault == "malformed-phase":
+            comments[-1]["body"] = "verified issue-set merge phase:\nmalformed"
+        if fault == "untrusted-phase":
+            comments[-1]["author_association"] = "NONE"
+    elif fault == "missing-run":
+        overrides["expected_run_id"] = None
+    elif fault == "missing-accounting":
+        overrides["expected_repair_budget"] = None
+    else:
+        if fault == "extra-key":
+            receipt["extra"] = True
+        elif fault == "missing-key":
+            receipt.pop("body_sha256")
+        elif fault == "conflicting":
+            receipt["body_sha256"] = "c" * 64
+        elif fault == "foreign-receipt":
+            receipt["repository"] = "other/agentic-pkm-mvp"
+        elif fault == "noncase-receipt":
+            receipt["repository"] = REPOSITORY.lower() + "-other"
+        elif fault == "governing":
+            receipt["governing_issue"] = 3999
+        elif fault == "closing":
+            receipt["closing_issues"] = [3820]
+        elif fault == "supporting":
+            receipt["live_supporting_issues"] = [3820, 3823]
+        elif fault == "run":
+            receipt["run_id"] = "different-run"
+        elif fault == "accounting":
+            receipt["repair_budget"] = {}
+        comment = _trusted_comment(
+            "verified issue-set merge authority:\n```json\n"
+            + json.dumps(receipt, sort_keys=True, separators=(",", ":")) + "\n```"
+        )
+        comments = [*comments, comment] if fault == "conflicting" else [comment]
+    assert _case_recovery(comments, pr, **overrides)["status"] == "ambiguous_neutralized_body"
+
+
+def test_repository_case_recovery_preserves_trail_and_restarts_exact_authority() -> None:
+    plan, pr, comments = _repository_case_recovery_fixture()
+    snapshot = copy.deepcopy((plan, pr, comments))
+    restoration = _case_recovery(comments, pr)["restoration"]
+    assert restored_body_matches_authority(plan["original_body"], restoration=restoration)
+    assert not restored_body_matches_authority(plan["original_body"] + "drift", restoration=restoration)
+    assert (plan, pr, comments) == snapshot
+    restored = {**pr, "body": plan["original_body"]}
+    assert resolve_verified_merge_authority_receipt(
+        comments, pr=restored, repository=REPOSITORY,
+    ) is None
+    context = {**_context(), "run_id": "new-canonical-attempt"}
+    next_plan = prepare_verified_merge(
+        context=context, pr=restored, live_closing_issues=[3820, 3823],
+        merge_readiness=_readiness(),
+    )
+    next_comments = [*comments, _trusted_comment(str(next_plan["authority_receipt_comment"]))]
+    # Authenticate while the original canonical body is still live, before any effect.
+    assert resolve_verified_merge_authority_receipt(
+        next_comments, pr=restored, repository=REPOSITORY,
+        expected_run_id=context["run_id"], expected_repair_budget=context["repair_budget"],
+    ) == next_plan["authority_receipt"]
+    assert next_plan["authority_receipt"]["repair_budget"] == plan["authority_receipt"]["repair_budget"]
+    assert next_comments[:-1] == comments == snapshot[2]
+    assert resolve_verified_merge_authority_receipt(
+        comments, pr=restored, repository=REPOSITORY,
+        expected_run_id=context["run_id"], expected_repair_budget=context["repair_budget"],
+    ) is None
+
+
 def test_neutralized_body_restoration_cli_uses_production_resolver(
     tmp_path: Path,
 ) -> None:
@@ -1393,6 +3075,8 @@ def test_neutralized_body_restoration_cli_uses_production_resolver(
     pr_path = tmp_path / "pr.json"
     comments_path = tmp_path / "comments.json"
     output_path = tmp_path / "restoration.json"
+    budget_path = tmp_path / "budget.json"
+    budget_path.write_text(json.dumps(_context()["repair_budget"]), encoding="utf-8")
     comments_path.write_text(
         json.dumps([_trusted_comment(str(plan["authority_receipt_comment"]))]),
         encoding="utf-8",
@@ -1404,6 +3088,8 @@ def test_neutralized_body_restoration_cli_uses_production_resolver(
                 sys.executable,
                 "-m",
                 "scripts.resolve_neutralized_body_restoration",
+                "--expected-run-id", str(_context()["run_id"]),
+                "--expected-repair-budget-json", str(budget_path),
                 "--pr-json",
                 str(pr_path),
                 "--comments-json",
@@ -1469,6 +3155,29 @@ def test_neutralized_body_restoration_cli_uses_production_resolver(
         "restoration_required": False,
         "status": "ambiguous_neutralized_body",
     }
+
+
+    case_plan, case_pr, case_comments = _repository_case_recovery_fixture()
+    pr_path.write_text(json.dumps(case_pr), encoding="utf-8")
+    comments_path.write_text(json.dumps(case_comments), encoding="utf-8")
+    case_recovery = _run()
+    assert case_recovery.returncode == 2, case_recovery.stderr
+    payload = json.loads(output_path.read_text(encoding="utf-8"))
+    assert payload == _case_recovery(case_comments, case_pr)
+    candidate_path = tmp_path / "candidate.md"
+    candidate_path.write_text(str(case_plan["original_body"]), encoding="utf-8")
+    verified = subprocess.run(
+        [sys.executable, "-m", "scripts.verify_restored_pr_body",
+         "--restoration-json", str(output_path),
+         "--restored-body-file", str(candidate_path)],
+        cwd=REPO_ROOT, capture_output=True, text=True, check=False,
+    )
+    assert verified.returncode == 0, verified.stderr
+    pr_path.write_text(json.dumps({**case_pr, "body": case_plan["original_body"]}), encoding="utf-8")
+    assert _run().returncode == 0
+    pr_path.write_text(json.dumps(case_pr), encoding="utf-8")
+    budget_path.write_text("{}", encoding="utf-8")
+    assert _run().returncode == 3
 
 
 def test_neutralized_body_restoration_fails_closed_without_unambiguous_evidence() -> None:
@@ -2023,3 +3732,30 @@ def test_restored_body_proof_cli_uses_production_verifier(tmp_path: Path) -> Non
 
     assert refused.returncode == 1
     assert json.loads(refused.stdout)["restored_body_matches_authority"] is False
+
+
+def test_v2_phase_chain_requires_identical_deployed_post_effect_authority():
+    from tests.dispatcher.verified_merge_projection_helpers import post_effect_authority
+    plan = prepare_verified_merge(context=_context(), pr=_pr(), live_closing_issues=[3820, 3823],
+                                  merge_readiness=_readiness())
+    authority = plan["authority_receipt"]
+    neutral = _pr(str(plan["neutralized_body"]))
+    merged = {**neutral, "state": "closed", "merged": True, "merged_at": "2026-10-09T10:00:00Z", "merge_commit_sha": "b" * 40}
+    restored = {**merged, "body": plan["original_body"]}
+    proof = post_effect_authority(authority, merged["merge_commit_sha"])
+    kwargs = projection_phase_kwargs(authority, neutral)
+    phases = [build_verified_merge_phase(authority_receipt=authority, phase=name,
+        pr=neutral if name == "prepared" else restored if name == "restored" else merged,
+        closed_issues=[3820, 3823] if name in {"reconciled", "restored"} else [], phase_version=2,
+        post_effect_authority=proof if name in {"reconciled", "restored"} else None, **kwargs)
+        for name in ("prepared", "merged", "reconciled", "restored")]
+    comments = [projection_convergence_comment(kwargs)] + [_trusted_comment(p["phase_receipt_comment"]) for p in phases]
+    assert resolve_verified_merge_phase(comments, authority_receipt=authority, pr=restored) == phases[-1]["phase_receipt"]
+    for key, value in (("task_id", "foreign"), ("run_id", "foreign"), ("operation_key", "a" * 64),
+                       ("fencing_token", 2), ("pending_receipt_sequence", 3), ("reconciled_receipt_sequence", 2),
+                       ("deployment", {**proof["deployment"], "source_sha": "a" * 40})):
+        changed = copy.deepcopy(phases[-1]["phase_receipt"])
+        changed["post_effect_authority"][key] = value
+        mutated = comments[:-1] + [_trusted_comment("verified issue-set merge phase:\n```json\n" + json.dumps(changed) + "\n```")]
+        assert resolve_verified_merge_phase(mutated, authority_receipt=authority, pr=restored) is None
+    assert resolve_verified_merge_phase(comments[:2] + comments[3:], authority_receipt=authority, pr=restored) is None

@@ -1,6 +1,15 @@
 .PHONY: fmt lint test eval docs smoke ci-smoke setup-merge-driver hygiene-logs indexer-run transcribe qa cold-boot start verify verify-runtime doctor persist-runtime-repairs install-skills test-vault-init bootstrap-test-channel bootstrap-test-channel-config start-test-system test-bootstrap prepare-instance-ownership dev-up dev-down dev-start-full prod-up prod-down prod-start-full test-start-full test-up test-down deploy-dev deploy-test deploy-prod rollback-dev rollback-test rollback-prod check-test-channel check-prod-channel live-prod-probe live-prod-backup-probe dev-ui dev-ui-doctor test-ui test-ui-doctor prod-ui prod-ui-doctor dispatcher-init dispatcher-sync db-snapshot db-restore db-dump-prod
 
-PYTHON ?= $(shell if [ -x .venv/bin/python ]; then printf '%s' .venv/bin/python; elif command -v python3.12 >/dev/null 2>&1; then command -v python3.12; elif command -v python3 >/dev/null 2>&1; then command -v python3; elif command -v python >/dev/null 2>&1; then command -v python; fi)
+DEFAULT_PYTHON = $(shell if [ -x .venv/bin/python ]; then printf '%s' .venv/bin/python; elif command -v python3.12 >/dev/null 2>&1; then command -v python3.12; elif command -v python3 >/dev/null 2>&1; then command -v python3; elif command -v python >/dev/null 2>&1; then command -v python; fi)
+PYTHON ?= $(DEFAULT_PYTHON)
+# Validation needs target-specific tools; an executable partial venv is not
+# sufficient. Leave explicit command-line/environment overrides authoritative.
+# With no complete candidate, keep the default so the command fails visibly.
+python_with_modules = $(or $(shell for candidate in .venv/bin/python python3.12 python3 python; do if command -v "$$candidate" >/dev/null 2>&1 && "$$candidate" -c 'import $(1)$(if $(2),; import $(2))' >/dev/null 2>&1; then command -v "$$candidate"; break; fi; done),$(DEFAULT_PYTHON))
+ifeq ($(origin PYTHON),file)
+test: PYTHON = $(call python_with_modules,pytest)
+lint: PYTHON = $(call python_with_modules,ruff,mypy)
+endif
 # Test vault root for bootstrap / seeded test startup lanes. Honors an
 # explicit TEST_VAULT_ROOT make/env override first, then VAULT_ROOT_TEST, then
 # the repo-local scratch vault. Plain VAULT_ROOT is a runtime binding and may
@@ -266,7 +275,7 @@ deploy-test:
 	@bash scripts/deploy_channel.sh deploy test "$(SHA)"
 
 deploy-prod:
-	@bash scripts/deploy_channel.sh deploy prod "$(SHA)"
+	@bash scripts/deploy_channel.sh deploy prod "$(SHA)" --image-digest "$(IMAGE_DIGEST)" --promotion-plan "$(PROMOTION_PLAN)"
 
 rollback-dev:
 	@bash scripts/deploy_channel.sh rollback dev $(if $(SHA),"$(SHA)",)
@@ -290,11 +299,17 @@ check-prod-channel:
 		tests/ops/test_release_channel_isolation.py \
 		tests/ops/test_release_channel_startup_targets.py
 
-## live-prod-probe: invoke the prod-down backstop probe once for a manual spot-check
-## This hits the real PROBE_BASE_URL (default localhost:8000); it is NOT a pytest suite.
+## live-prod-probe: invoke the one-shot probe with explicit local prod defaults for a manual spot-check
+## Notification defaults to dry-run; override PROBE_ALERT_CHANNEL only when a host binding is available.
 ## For the channel-isolation pytest suites, use check-prod-channel / check-test-channel.
 live-prod-probe:
-	@$(PYTHON) ops/host-setup/mac-mini/prod_probe.py
+	@PROBE_ENVIRONMENT=prod \
+	PROBE_BASE_URL="$${PROBE_BASE_URL:-http://127.0.0.1:18000}" \
+	WORKER_HEARTBEAT_PATH="$${WORKER_HEARTBEAT_PATH:-$(CURDIR)/tmp/worker_heartbeat.json}" \
+	WORKER_HEARTBEAT_STALE_SECONDS="$${WORKER_HEARTBEAT_STALE_SECONDS:-60}" \
+	PROBE_STATE_FILE="$${PROBE_STATE_FILE:-$(CURDIR)/tmp/prod_probe_alert.state}" \
+	PROBE_ALERT_CHANNEL="$${PROBE_ALERT_CHANNEL:-none}" \
+	$(PYTHON) ops/host-setup/mac-mini/prod_probe.py
 
 ## live-prod-backup-probe: invoke the prod-backup watcher once for a manual spot-check
 ## Checks dump freshness on $$BACKUP_DIR, the FAIL/OK verdict, and status-file staleness.
@@ -394,10 +409,10 @@ alpha-e2e:
 
 dispatcher-init:
 	$(PYTHON) -m app.dispatcher init --json
-	@$(PYTHON) -m app.dispatcher pull --repo RasmusTho/agentic-pkm-mvp --repo RasmusTho/bifrost --json
+	@$(PYTHON) -m app.dispatcher pull --configured-repos --json
 
 dispatcher-sync:
-	$(PYTHON) -m app.dispatcher pull --repo RasmusTho/agentic-pkm-mvp --repo RasmusTho/bifrost --json
+	$(PYTHON) -m app.dispatcher pull --configured-repos --json
 
 # ── Dev/test DB snapshot & forensic dump ─────────────────────────────────────
 # These targets are dev-ergonomics and on-demand forensic tooling.
