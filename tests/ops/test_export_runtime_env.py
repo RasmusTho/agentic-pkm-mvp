@@ -824,6 +824,68 @@ def test_export_runtime_env_literal_values_reach_compose_and_defaults(
     assert json.loads(loaded.stdout) == supplied
 
 
+@pytest.mark.parametrize(
+    ("ollama_model", "expected"),
+    [("general-chat", "general-chat"), ("ollama-$CHAT", "ollama-$CHAT"), ("", "general-chat")],
+)
+def test_ollama_export_defines_llm_model_once(
+    tmp_path: Path, ollama_model: str, expected: str
+) -> None:
+    repo_root, out_path, env = _runtime_env_with_db(tmp_path)
+    env.update(
+        LLM_PROVIDER="ollama",
+        LLM_MODEL="general-chat",
+        OLLAMA_MODEL=ollama_model,
+        OLLAMA_URL="http://ollama:11434",
+        COMPOSE_PROJECT_NAME="pkm-dev",
+    )
+    subprocess.check_call(["bash", "scripts/export_runtime_env.sh"], cwd=repo_root, env=env)
+
+    lines = out_path.read_text(encoding="utf-8").splitlines()
+    models = [
+        compose_env_value(line.partition("=")[2]) for line in lines if line.startswith("LLM_MODEL=")
+    ]
+    assert models == [expected]
+
+
+@pytest.mark.parametrize("extra_settings", ["", "embedding: invalid\n"], ids=["compiled", "fallback"])
+def test_ollama_export_preserves_settings_model(tmp_path: Path, extra_settings: str) -> None:
+    repo_root, out_path, env = _runtime_env_with_db(tmp_path)
+    settings = Path(env["VAULT_ROOT"]) / "settings"
+    settings.mkdir()
+    (settings / "providers.md").write_text(
+        "```yaml settings\nllm:\n  default_chat:\n    kind: ollama\n    model: settings-chat # selected\n"
+        f"{extra_settings}```\n",
+        encoding="utf-8",
+    )
+    env.update(LLM_PROVIDER="", LLM_MODEL="", OLLAMA_MODEL="", OLLAMA_URL="http://ollama:11434")
+    subprocess.check_call(["bash", "scripts/export_runtime_env.sh"], cwd=repo_root, env=env)
+
+    lines = out_path.read_text(encoding="utf-8").splitlines()
+    assert "LLM_PROVIDER=ollama" in lines
+    models = [
+        compose_env_value(line.partition("=")[2]) for line in lines if line.startswith("LLM_MODEL=")
+    ]
+    assert models == ["settings-chat"]
+
+
+def test_ollama_export_has_no_duplicate_keys(tmp_path: Path) -> None:
+    repo_root, out_path, env = _runtime_env_with_db(tmp_path)
+    env.pop("OLLAMA_MODEL", None)
+    env.pop("LLM_MODEL", None)
+    env.update(
+        LLM_PROVIDER="ollama",
+        OLLAMA_URL="http://ollama:11434",
+        COMPOSE_PROJECT_NAME="pkm-test",
+    )
+    subprocess.check_call(["bash", "scripts/export_runtime_env.sh"], cwd=repo_root, env=env)
+
+    lines = out_path.read_text(encoding="utf-8").splitlines()
+    keys = [line.partition("=")[0] for line in lines if "=" in line]
+    assert "OLLAMA_MODEL" in keys
+    assert len(keys) == len(set(keys))
+
+
 def test_export_runtime_env_no_duplicate_provider_keys(tmp_path: Path) -> None:
     repo_root, out_path, env = _runtime_env_with_db(tmp_path)
     _write_default_provider_settings(Path(env["VAULT_ROOT"]))
