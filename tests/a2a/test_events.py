@@ -24,12 +24,11 @@ class AuditRecorder:
         self.records.append(kwargs)
 
 
-def test_emit_agent_request_event(monkeypatch) -> None:
+def test_emit_agent_request_event() -> None:
     recorder = AuditRecorder()
-    monkeypatch.setattr("app.a2a.events.audit_log", recorder)
 
     message = new_request(sender="Classifier", recipient="DeliberationAgent", intent="reason")
-    emit_agent_request_event(message, object_id="obj-1")
+    emit_agent_request_event(message, object_id="obj-1", audit=recorder)
 
     record = recorder.records.pop()
     assert record["action"] == AGENT_REQUEST_CREATED
@@ -37,19 +36,18 @@ def test_emit_agent_request_event(monkeypatch) -> None:
     assert record["details"]["intent"] == "reason"
 
 
-def test_emit_agent_response_and_error_events(monkeypatch) -> None:
+def test_emit_agent_response_and_error_events() -> None:
     recorder = AuditRecorder()
-    monkeypatch.setattr("app.a2a.events.audit_log", recorder)
 
     response = new_response(sender="DeliberationAgent", recipient="Classifier", status="ok")
-    emit_agent_response_event(response)
+    emit_agent_response_event(response, audit=recorder)
     error = new_error(
         sender="DeliberationAgent",
         recipient="Classifier",
         error_type="failed",
         error_message="no context",
     )
-    emit_agent_error_event(error)
+    emit_agent_error_event(error, audit=recorder)
 
     response_record = recorder.records.popleft()
     error_record = recorder.records.popleft()
@@ -60,11 +58,10 @@ def test_emit_agent_response_and_error_events(monkeypatch) -> None:
     assert error_record["details"]["error_type"] == "failed"
 
 
-def test_send_agent_request_returns_message_and_logs(monkeypatch) -> None:
+def test_send_agent_request_returns_message_and_logs() -> None:
     recorder = AuditRecorder()
-    monkeypatch.setattr("app.a2a.events.audit_log", recorder)
 
-    message = send_agent_request(sender="Projector", recipient="Reviewer", intent="package", object_id="obj-9")
+    message = send_agent_request(sender="Projector", recipient="Reviewer", intent="package", object_id="obj-9", audit=recorder)
 
     assert message.intent == "package"
     record = recorder.records.pop()

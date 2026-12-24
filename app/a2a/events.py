@@ -4,7 +4,7 @@ import logging
 from typing import Any
 
 from app.a2a.schema import AgentError, AgentMessageBase, AgentRequest, AgentResponse, new_request
-from app.agents.base.audit import audit_log
+from app.stores.audit import AuditEmitter, audit_log
 from app.events.types import AGENT_ERROR_CREATED, AGENT_REQUEST_CREATED, AGENT_RESPONSE_CREATED
 
 logger = logging.getLogger(__name__)
@@ -22,12 +22,17 @@ def _base_details(message: AgentMessageBase) -> dict[str, Any]:
     }
 
 
-def _emit(action: str, message: AgentMessageBase, *, object_id: str | None, extra: dict[str, Any] | None) -> None:
+def _emit(
+    action: str, message: AgentMessageBase, *, object_id: str | None,
+    extra: dict[str, Any] | None, audit: AuditEmitter | None,
+) -> None:
+    if audit is None:
+        return
     details = _base_details(message)
     if extra:
         details.update(extra)
     try:
-        audit_log(
+        audit(
             object_id=object_id,
             agent=message.sender,
             action=action,
@@ -40,23 +45,29 @@ def _emit(action: str, message: AgentMessageBase, *, object_id: str | None, extr
         )
 
 
-def emit_agent_request_event(message: AgentRequest, *, object_id: str | None = None) -> None:
+def emit_agent_request_event(
+    message: AgentRequest, *, object_id: str | None = None, audit: AuditEmitter | None = audit_log,
+) -> None:
     extra = {"intent": message.intent, "payload_size": len(message.payload or {})}
-    _emit(AGENT_REQUEST_CREATED, message, object_id=object_id, extra=extra)
+    _emit(AGENT_REQUEST_CREATED, message, object_id=object_id, extra=extra, audit=audit)
 
 
-def emit_agent_response_event(message: AgentResponse, *, object_id: str | None = None) -> None:
+def emit_agent_response_event(
+    message: AgentResponse, *, object_id: str | None = None, audit: AuditEmitter | None = audit_log,
+) -> None:
     extra = {"status": message.status, "payload_size": len(message.payload or {})}
-    _emit(AGENT_RESPONSE_CREATED, message, object_id=object_id, extra=extra)
+    _emit(AGENT_RESPONSE_CREATED, message, object_id=object_id, extra=extra, audit=audit)
 
 
-def emit_agent_error_event(message: AgentError, *, object_id: str | None = None) -> None:
+def emit_agent_error_event(
+    message: AgentError, *, object_id: str | None = None, audit: AuditEmitter | None = audit_log,
+) -> None:
     extra = {
         "error_type": message.error_type,
         "error_message": message.error_message,
         "payload_size": len(message.payload or {}),
     }
-    _emit(AGENT_ERROR_CREATED, message, object_id=object_id, extra=extra)
+    _emit(AGENT_ERROR_CREATED, message, object_id=object_id, extra=extra, audit=audit)
 
 
 def send_agent_request(
@@ -69,6 +80,7 @@ def send_agent_request(
     correlation_id: str | None = None,
     trace_id: str | None = None,
     object_id: str | None = None,
+    audit: AuditEmitter | None = audit_log,
 ) -> AgentRequest:
     request = new_request(
         sender=sender,
@@ -79,7 +91,7 @@ def send_agent_request(
         correlation_id=correlation_id,
         trace_id=trace_id,
     )
-    emit_agent_request_event(request, object_id=object_id)
+    emit_agent_request_event(request, object_id=object_id, audit=audit)
     return request
 
 

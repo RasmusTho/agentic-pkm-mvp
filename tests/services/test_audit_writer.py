@@ -30,7 +30,7 @@ from unittest.mock import MagicMock
 import pytest
 from psycopg import IntegrityError
 
-import app.services.audit as audit_module
+import app.stores.audit as audit_module
 from app.services.audit import audit_event
 
 
@@ -199,7 +199,7 @@ def test_audit_insert_failure_logs_error_non_fatal(
     monkeypatch.setattr(audit_module, "conn_rw", _failing_conn_rw)
 
     # The call must NOT raise — writer stays non-fatal.
-    with caplog.at_level(logging.ERROR, logger="app.services.audit"):
+    with caplog.at_level(logging.ERROR, logger="app.stores.audit"):
         result = audit_event(
             event="test.ac2.forced_failure",
             object_id=None,

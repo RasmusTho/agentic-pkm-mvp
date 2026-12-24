@@ -60,6 +60,10 @@ Current contract:
 - New request/response/error factory helpers must continue to expose both fields.
 - Audit emission mirrors both values into the logged details payload.
 - `trace_id` is also passed as the top-level audit trace when available.
+- A2A and relation producers use the shared `app.stores.audit.audit_log` owner by default.
+  An explicit `AuditEmitter` can replace it or `None` can disable output. The owner retains
+  the existing process cache, optional JSONL append and best-effort database audit behavior.
+  Relation linking remains owned by the relation store. A failed audit does not retry a link.
 
 Current limitation:
 
