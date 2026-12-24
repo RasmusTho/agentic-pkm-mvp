@@ -45,6 +45,11 @@ from app.cli.youtube_inbox_dev import youtube_inbox_dev
 from app.cli.youtube_auth import youtube_auth
 from app.cli.youtube_sources import youtube_sources
 from app.cli.youtube_sync import youtube_sync
+from app.cli.binding_lifecycle import (
+    binding_lifecycle_recover,
+    binding_reactivate,
+    binding_remove,
+)
 
 
 from app.config.paths import resolve_system_settings_path
@@ -345,6 +350,9 @@ cli.add_command(youtube_inbox_dev)
 cli.add_command(youtube_auth)
 cli.add_command(youtube_sources)
 cli.add_command(youtube_sync)
+cli.add_command(binding_remove)
+cli.add_command(binding_reactivate)
+cli.add_command(binding_lifecycle_recover)
 
 # ---------------------------------------------------------------------------
 # Canvas CLI group

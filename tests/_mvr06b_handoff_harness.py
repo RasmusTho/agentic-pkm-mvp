@@ -118,6 +118,9 @@ def mvr06b_instance(
     """An instance carried through the MVR-06B handoff by the production CLI."""
 
     runtime, first, extra = mvr06a_instance(tmp_path, extra_roots=extra_roots)
+    from app.cli.binding_lifecycle import production_binding_lifecycle_operations
+
+    runtime.binding_lifecycle_operations = production_binding_lifecycle_operations()
     bind_runtime_env(monkeypatch, runtime, watcher=watcher)
     receipt = handoff_through_cli(runtime)
     assert receipt["_exit_code"] == 0, receipt

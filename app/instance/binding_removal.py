@@ -751,9 +751,7 @@ def _production_rebuild(
         derive_idempotency_key,
         write_outbox_event,
     )
-    from app.watcher.registry import ingest_vault_changed_payload
-    from app.watcher.vault_watcher import _scan_md_files
-    from app.workers.outbox_worker import drain_binding_outbox
+    operations = runtime.require_binding_lifecycle_operations()
 
     snapshot = runtime.registry.load()
     verdict = _authorize_binding(snapshot, binding_id, runtime.registry.path)
@@ -774,13 +772,13 @@ def _production_rebuild(
     )
     durable_queue = _self_owned_database_is_named()
     digest = hashlib.sha256()
-    observed = _scan_md_files(frozen.root)
+    observed = operations.scan_markdown_files(frozen.root)
     with lifecycle_reconciler_admission(binding_id), frozen_binding_effect(frozen):
         for relative in sorted(observed):
             data = (frozen.root / relative).read_bytes()
             content_hash = hashlib.sha256(data).hexdigest()
             digest.update(relative.encode() + b"\x00" + bytes.fromhex(content_hash))
-            payload = ingest_vault_changed_payload(
+            payload = operations.ingest_changed_payload(
                 vault_root=frozen.root,
                 relative_path=Path(relative),
                 mtime=observed[relative],
@@ -803,7 +801,7 @@ def _production_rebuild(
                 required_db=durable_queue,
                 producer="shared.instance.binding_reactivation",
             )
-        drain = drain_binding_outbox(vault_root=frozen.root, binding_id=binding_id)
+        drain = operations.drain_outbox(vault_root=frozen.root, binding_id=binding_id)
         projections = _rebuild_vault_projections(frozen.root, binding_id)
     return {
         "files": len(observed),
