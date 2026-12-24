@@ -380,6 +380,9 @@ effort improved before adopting further changes.
 
 ## Current Protection Surface
 
+- Watcher observation, binding lifecycle, debrief and standing-question changes select
+  `tests/architecture/test_watcher_observations.py`. The watcher CLI, latency harness and runtime
+  loop retain their exact watcher test ownership; unrelated runtime files remain unowned by that route.
 - The exact CI contract target set includes `tests/architecture/test_module_layout.py` so changes
   to that source-tree import guard run it instead of failing as unowned. Unknown architecture
   siblings remain outside this exact route and mixed runtime changes retain their normal ownership.
