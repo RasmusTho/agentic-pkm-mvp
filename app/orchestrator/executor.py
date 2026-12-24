@@ -844,7 +844,7 @@ class MCPToolBinding(Protocol):
 
     def is_read_only(self, tool_name: str) -> bool: ...
 
-    def execute(
+    def execute_tool(
         self, *, tool_name: str, tool_args: Mapping[str, Any] | None,
         settings: Mapping[str, Any] | None = None,
     ) -> Dict[str, Any]: ...
@@ -1110,7 +1110,7 @@ class MockPlanExecutor(PlanExecutor):
         if not read_only and context.before_bound_effect is not None:
             context.before_bound_effect()
         try:
-            return binding.execute(
+            return binding.execute_tool(
                 tool_name=tool_name,
                 tool_args=args,
                 settings=context.tool_settings,

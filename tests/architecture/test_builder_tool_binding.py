@@ -130,7 +130,7 @@ assert not any(n == "app.builderops" or n.startswith("app.builderops.") for n in
         def is_read_only(self, tool_name: str) -> bool:
             return False
 
-        def execute(self, **kwargs: Any) -> dict[str, Any]:
+        def execute_tool(self, **kwargs: Any) -> dict[str, Any]:
             self.calls.append(kwargs)
             return {"status": "ok", "record": {"id": "substitute"}}
 
@@ -178,9 +178,9 @@ def test_builder_tool_binding_failure_boundary(tmp_path: Path, monkeypatch: pyte
     class LostResponse(BuilderOpsMCPBinding):
         calls = 0
 
-        def execute(self, **kwargs: Any) -> dict[str, Any]:
+        def execute_tool(self, **kwargs: Any) -> dict[str, Any]:
             self.calls += 1
-            super().execute(**kwargs)
+            super().execute_tool(**kwargs)
             raise RuntimeError("response lost")
 
     binding = LostResponse()
@@ -226,17 +226,17 @@ def _check_checkpoint_recovery(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
     class LostResponse(BuilderOpsMCPBinding):
         calls = 0
 
-        def execute(self, **kwargs: Any) -> dict[str, Any]:
+        def execute_tool(self, **kwargs: Any) -> dict[str, Any]:
             self.calls += 1
-            super().execute(**kwargs)
+            super().execute_tool(**kwargs)
             raise RuntimeError("response lost after commit")
 
     class ObservedBinding(BuilderOpsMCPBinding):
         calls = 0
 
-        def execute(self, **kwargs: Any) -> dict[str, Any]:
+        def execute_tool(self, **kwargs: Any) -> dict[str, Any]:
             self.calls += 1
-            return super().execute(**kwargs)
+            return super().execute_tool(**kwargs)
 
     lost = LostResponse()
     first = OrchestratorV2(
@@ -330,11 +330,11 @@ def _check_in_flight_scheduling(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
     class BlockingBinding(BuilderOpsMCPBinding):
         calls = 0
 
-        def execute(self, **kwargs: Any) -> dict[str, Any]:
+        def execute_tool(self, **kwargs: Any) -> dict[str, Any]:
             self.calls += 1
             started.set()
             assert release.wait(5), "scheduler did not release the in-flight tool"
-            return super().execute(**kwargs)
+            return super().execute_tool(**kwargs)
 
     class CoordinatedExecutor(MockPlanExecutor):
         def execute_step(self, step: PlanStep, context: Any) -> dict[str, Any]:
@@ -385,13 +385,13 @@ def _check_delayed_effects(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> N
     class DelayedBinding(BuilderOpsMCPBinding):
         calls = 0
 
-        def execute(self, **kwargs: Any) -> dict[str, Any]:
+        def execute_tool(self, **kwargs: Any) -> dict[str, Any]:
             self.calls += 1
             timer = Timer(0.2, release.set)
             timer.start()
             try:
                 assert release.wait(5)
-                return super().execute(**kwargs)
+                return super().execute_tool(**kwargs)
             finally:
                 timer.cancel()
 
@@ -424,11 +424,11 @@ def _check_delayed_effects(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> N
     class InFlightBinding(BuilderOpsMCPBinding):
         calls = 0
 
-        def execute(self, **kwargs: Any) -> dict[str, Any]:
+        def execute_tool(self, **kwargs: Any) -> dict[str, Any]:
             self.calls += 1
             started.set()
             assert release_failure.wait(5)
-            return super().execute(**kwargs)
+            return super().execute_tool(**kwargs)
 
     class FailingExecutor(MockPlanExecutor):
         def execute_step(self, step: PlanStep, context: Any) -> dict[str, Any]:
@@ -470,9 +470,9 @@ def _check_first_effect_checkpoint(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     class LostResponse(BuilderOpsMCPBinding):
         calls = 0
 
-        def execute(self, **kwargs: Any) -> dict[str, Any]:
+        def execute_tool(self, **kwargs: Any) -> dict[str, Any]:
             self.calls += 1
-            super().execute(**kwargs)
+            super().execute_tool(**kwargs)
             raise RuntimeError("response lost after first commit")
 
     binding = LostResponse()
@@ -593,7 +593,7 @@ def _check_overlapping_writes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
     calls_lock = Lock()
 
     class OverlappingBinding(BuilderOpsMCPBinding):
-        def execute(self, **kwargs: Any) -> dict[str, Any]:
+        def execute_tool(self, **kwargs: Any) -> dict[str, Any]:
             summary = kwargs["tool_args"]["summary"]
             with calls_lock:
                 calls.append(summary)
@@ -601,10 +601,10 @@ def _check_overlapping_writes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
             assert snapshot is not None and snapshot["completed_steps"] == []
             both_started.wait(timeout=5)
             if summary == "A":
-                super().execute(**kwargs)
+                super().execute_tool(**kwargs)
                 raise RuntimeError("lost response")
             assert release.wait(5)
-            return super().execute(**kwargs)
+            return super().execute_tool(**kwargs)
 
     original_error = runtime.emit_step_error
 

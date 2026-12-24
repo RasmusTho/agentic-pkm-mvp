@@ -162,7 +162,7 @@ class BuilderOpsMCPBinding:
             f"{BUILDEROPS_MCP_TOOL_PREFIX}read_record",
         )
 
-    def execute(
+    def execute_tool(
         self, *, tool_name: str, tool_args: Mapping[str, Any] | None,
         settings: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
