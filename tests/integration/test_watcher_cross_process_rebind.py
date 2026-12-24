@@ -49,6 +49,17 @@ from scripts.yaml_roundtrip import dump_frontmatter
 pytestmark = pytest.mark.not_pg
 
 
+def _scheduled_feature_operations() -> registry.ScheduledFeatureOperations:
+    """Compose the same feature providers as the watcher CLI."""
+    from app.cli import watcher as watcher_cli
+
+    return registry.ScheduledFeatureOperations(
+        briefing_tick=watcher_cli.scheduled_briefing_tick,
+        youtube_sync_tick=watcher_cli.run_scheduled_sync_tick,
+        journal_review_tick=watcher_cli.process_journal_reviews_tick,
+    )
+
+
 def _successful_reload(**kwargs: object) -> SettingsIngestionState:
     del kwargs
     return SettingsIngestionState(state="ok", source="vault")
@@ -1595,9 +1606,13 @@ def test_first_adoption_recovery_once_and_forever_defer_source_effects(
     before = _vault_file_bytes(vault_a)
 
     if entrypoint == "once":
-        registry.run_registry_once(config_path)
+        registry.run_registry_once(
+            config_path, scheduled_feature_operations=_scheduled_feature_operations()
+        )
     else:
-        registry.run_registry_forever(config_path, max_ticks=1)
+        registry.run_registry_forever(
+            config_path, max_ticks=1, scheduled_feature_operations=_scheduled_feature_operations()
+        )
 
     assert _vault_file_bytes(vault_a) == before
     assert candidate.exists()
@@ -1605,7 +1620,9 @@ def test_first_adoption_recovery_once_and_forever_defer_source_effects(
     assert _event_paths(tmp_path) == []
     assert not (tmp_path / "watcher-state/journal-review-outbox.jsonl").exists()
 
-    registry.run_registry_forever(config_path, max_ticks=1)
+    registry.run_registry_forever(
+        config_path, max_ticks=1, scheduled_feature_operations=_scheduled_feature_operations()
+    )
 
     assert not candidate.exists()
     assert (vault_a / "1_Calendar/Daily/2026-10-19.md").exists()
@@ -2487,6 +2504,7 @@ def test_refused_first_tick_after_clear_keeps_old_root_idle(
         return cycle
 
     def observe_tick(*args, **kwargs):
+        kwargs.setdefault("scheduled_feature_operations", _scheduled_feature_operations())
         result = original_tick(*args, **kwargs)
         summaries.append(result)
         return result
@@ -2518,19 +2536,18 @@ def test_refused_first_tick_after_clear_keeps_old_root_idle(
     monkeypatch.setattr(DormantSettingsRebindReconciler, "begin_cycle", observe_begin)
     monkeypatch.setattr(registry.run_registry_once, "__wrapped__", observe_tick)
     monkeypatch.setattr(SettingsRebindActivation, "_wait_for_stage", release_prepared_tick)
+    monkeypatch.setattr(
+        registry, "registry_scan_roots",
+        observe_source_call("registry_scan_roots", registry.registry_scan_roots),
+    )
+    from app.cli import watcher as watcher_cli
+
     for name in (
-        "registry_scan_roots",
         "scheduled_briefing_tick",
         "process_journal_reviews_tick",
-    ):
-        monkeypatch.setattr(registry, name, observe_source_call(name, getattr(registry, name)))
-    import app.knowledge_acquisition.sync_runtime as sync_runtime
-
-    monkeypatch.setattr(
-        sync_runtime,
         "run_scheduled_sync_tick",
-        observe_source_call("youtube_sync", sync_runtime.run_scheduled_sync_tick),
-    )
+    ):
+        monkeypatch.setattr(watcher_cli, name, observe_source_call(name, getattr(watcher_cli, name)))
 
     with _running_watcher(
         config_path,
