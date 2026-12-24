@@ -206,6 +206,10 @@ provisions the item once, interactively, so the value never enters argv, shell h
 activation: the running launchd job must separately be switched to this launcher from a release that
 contains it.
 
+The host bootstrap then starts `app.ops.model_access_executor`, which injects the runtime values and
+host-secret operations into the internal service. Do not start `app.model_access.codex_executor_service`
+directly; it cannot compose those host-owned operations and now refuses standalone startup.
+
 The Discord binding is granted only to the Heimdal-owned `heimdal-external-alerts` consumer on
 `dev`, `test`, and `prod`, and is one-way notification transport only. Creating, rotating, deleting,
 or live-validating the provider identity remains external operational work.

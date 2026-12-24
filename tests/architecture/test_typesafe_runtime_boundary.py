@@ -17,6 +17,7 @@ from app.model_access.codex_executor_service import create_codex_executor_app
 from app.model_access.product_judgment_contract import product_intent_request
 from app.model_access.typesafe_adapter import TypeSafeAdapter
 from app.model_access.typesafe_judgment_executor import PRODUCT_TYPESAFE_PROFILE_PATH, ProductTypeSafeExecutor
+from app.ops.model_access_executor import ModelAccessHostSecretOperations
 from app.ops.host_secret_contract import UndeclaredSecretConsumerError, load_host_secret_contract
 
 
@@ -65,13 +66,17 @@ def _executors(monkeypatch):
         return httpx2.Response(200, json={"model": payload["model"], "usage": {}, "answers": answers})
 
     builder = BuilderTypeSafeExecutor(
-        mode="accepted_dev", bws_reader=Reader(),
-        secret_controller=_FakeSecretController(),
+        mode="accepted_dev",
+        host_secret_operations=ModelAccessHostSecretOperations(
+            bws_reader=Reader(), controller=_FakeSecretController()
+        ),
         adapter=TypeSafeAdapter(transport_factory=lambda: httpx2.MockTransport(provider), max_request_bytes=12288),
     )
     product = ProductTypeSafeExecutor(
-        mode="accepted_dev", bws_reader=Reader(),
-        secret_controller=_FakeSecretController(),
+        mode="accepted_dev",
+        host_secret_operations=ModelAccessHostSecretOperations(
+            bws_reader=Reader(), controller=_FakeSecretController()
+        ),
         adapter=TypeSafeAdapter(transport_factory=lambda: httpx2.MockTransport(provider)),
     )
     return builder, product, lookups, sent, key
@@ -94,10 +99,21 @@ def test_runtime_key_stays_on_marr_and_callers_keep_separate_policy(monkeypatch)
 def test_product_and_builder_keep_separate_typesafe_authorities(monkeypatch):
     builder, product, lookups, sent, _ = _executors(monkeypatch)
     # A policy file owned by the other consumer cannot reach credential lookup.
-    wrong_builder = BuilderTypeSafeExecutor(mode="accepted_dev", profile_path=PRODUCT_TYPESAFE_PROFILE_PATH,
-                                            keychain_lookup=lambda *_: pytest.fail("wrong owner reached key"))
-    wrong_product = ProductTypeSafeExecutor(mode="accepted_dev", profile_path=BUILDER_TYPESAFE_PROFILE_PATH,
-                                            keychain_lookup=lambda *_: pytest.fail("wrong owner reached key"))
+    class RefuseSecretAccess:
+        def resolve_typesafe_provider_key(self):
+            pytest.fail("wrong owner reached provider key")
+
+        def consume_acceptance_once(self, _consumer, _directory):
+            pytest.fail("wrong owner reached one-use marker")
+
+    wrong_builder = BuilderTypeSafeExecutor(
+        mode="accepted_dev", profile_path=PRODUCT_TYPESAFE_PROFILE_PATH,
+        host_secret_operations=RefuseSecretAccess(),
+    )
+    wrong_product = ProductTypeSafeExecutor(
+        mode="accepted_dev", profile_path=BUILDER_TYPESAFE_PROFILE_PATH,
+        host_secret_operations=RefuseSecretAccess(),
+    )
     assert wrong_builder.execute(_request()).outcome == "unavailable_before_send"
     assert wrong_product.execute(product_intent_request("Synthetic")).outcome == "unavailable_before_send"
     root = Path(__file__).resolve().parents[2]
