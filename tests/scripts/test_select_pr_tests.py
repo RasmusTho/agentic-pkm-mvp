@@ -925,6 +925,7 @@ def test_binding_lifecycle_cli_selects_vault_owner_and_unknown_sibling_fails_clo
     assert selection.subsystems == ("vault",)
     assert selection.unowned_paths == ()
     assert "tests/architecture/test_lifecycle_drain.py" in selection.targets
+    assert "tests/architecture/test_reactivation_projections.py" in selection.targets
     assert any(
         target.startswith(
             "tests/integration/test_multi_vault_background_lifecycle.py::test_production_removal_and_reactivation_recover_after_every_durable_phase"
