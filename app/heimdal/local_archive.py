@@ -441,8 +441,11 @@ def _require_verified_archive_volume(
             volume_verifier=volume_verifier,
         )
     except Exception:
-        raise _ArchiveVolumePreEffectRefusal("archive_mount_unavailable") from None
-    return proof
+        pass
+    else:
+        return proof
+    # Raise outside the handler so platform errors cannot retain private paths.
+    raise _ArchiveVolumePreEffectRefusal("archive_mount_unavailable")
 
 
 def _bind_terminal_legacy_manifest(
