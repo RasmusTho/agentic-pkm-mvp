@@ -1046,6 +1046,9 @@ workflow receipts reject delayed red/green events. A terminal-evidence fingerpri
 metadata also rejects conflicting replays after a first green before any bug exists. Successful
 earlier reporting attempts remain authoritative after a failed or running rerun; unreadable or
 incomplete attempt history refuses Issue mutation.
+An edited rolling bug keeps working (#6837): when its body has no event block, the newest event in the
+bot's own comments is used, and with neither the new verdict restarts the history. A present but
+malformed block is still refused, and every refused run prints its fixed reason.
 Human-authored or other-channel Issues are not mutation targets. Generated bugs are failure intake;
 readiness requires a bounded repair contract. Actions failures remain visible in their workflow run
 and never gate main merges or replay deployment. This is repository support; live activation and

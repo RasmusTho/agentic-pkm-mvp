@@ -1660,7 +1660,64 @@ def test_channel_bug_conflicting_terminal_identity_is_refused():
 def test_channel_bug_cli_hides_api_and_payload_failures(monkeypatch, capsys):
     monkeypatch.setattr(sys, 'argv', ['postmerge_channel_bug.py', '--channel', 'dev', '--evidence', 'private-secret'])
     assert channel_bug.main() == 1
-    assert capsys.readouterr().out == '{"channel_bug": "refused"}\n'
+    assert capsys.readouterr().out == '{"channel_bug": "refused", "reason": "consumer_failed"}\n'
+
+
+def test_channel_bug_refusal_prints_reason(monkeypatch, capsys):
+    evidence = _channel_evidence(driver.Candidate(SHA, DIGEST, 123, 1, 456))
+    monkeypatch.setattr(sys, 'argv', ['postmerge_channel_bug.py', '--channel', 'dev',
+                                      '--evidence', json.dumps(evidence)])
+    monkeypatch.setenv('GITHUB_EVENT_NAME', 'push')
+    assert channel_bug.main() == 1
+    assert json.loads(capsys.readouterr().out) == {'channel_bug': 'refused', 'reason': 'workflow_authority_refused'}
+
+
+def _edited_channel_bug(edit):
+    github = _ChannelGithub()
+    red = github.add(driver.Candidate(SHA, DIGEST, 123, 1, 456))
+    green = github.add(driver.Candidate('c' * 40, DIGEST, 124, 1, 457))
+    github.reconcile(_channel_evidence(red))
+    issue = github.issues[0]
+    issue['body'] = edit(issue['body'])
+    return github, red, green
+
+
+@pytest.mark.parametrize('edit', [
+    lambda body: '<!-- postmerge-channel-bug:v1:dev -->\n## Context\n\nRewritten by hand.\n',
+    lambda body: '<!-- postmerge-channel-bug:v1:dev -->\r\n## Context\r\n\r\nRewritten by hand.\r\n',
+    # The GitHub web editor stores CRLF even when the text is unchanged.
+    lambda body: body.replace('\n', '\r\n'),
+], ids=['rewritten', 'rewritten_crlf', 'unchanged_crlf'])
+def test_green_verdict_survives_edited_issue_body(edit):
+    github, _, green = _edited_channel_bug(edit)
+    assert github.reconcile(_channel_evidence(green, verdict='passed')) == 'closed'
+    assert [row['state'] for row in github.issues] == ['closed']
+    assert len(github.comments[1]) == 1
+
+
+def test_edited_issue_body_uses_newest_bot_comment_and_ignores_humans():
+    github, red, green = _edited_channel_bug(
+        lambda body: '<!-- postmerge-channel-bug:v1:dev -->\n## Context\n\nRewritten by hand.\n')
+    newest = github.add(driver.Candidate('d' * 40, DIGEST, 125, 1, 458))
+    later = github.add(driver.Candidate('e' * 40, DIGEST, 126, 1, 459))
+    github.comments[1] += [
+        {'user': github.bot, 'body': channel_bug._evidence_body(_channel_evidence(newest), 'receipt')},
+        {'user': {'login': 'human', 'type': 'User'},
+         'body': channel_bug._evidence_body(_channel_evidence(later), 'receipt')},
+    ]
+    github.effects.clear()
+    assert github.reconcile(_channel_evidence(green, verdict='passed')) == 'stale'
+    assert not github.effects
+    # The human comment names this candidate as red; only bot evidence counts.
+    assert github.reconcile(_channel_evidence(later, verdict='passed')) == 'closed'
+
+
+def test_malformed_body_event_is_refused():
+    github, _, green = _edited_channel_bug(lambda body: body.replace('"verdict": "failed"', '"verdict": "edited"'))
+    github.effects.clear()
+    with pytest.raises(channel_bug.AlertRefused, match='owned_issue_evidence_refused'):
+        github.reconcile(_channel_evidence(green, verdict='passed'))
+    assert not github.effects
 
 
 def test_channel_bug_script_entrypoint_is_dependency_free(tmp_path):
