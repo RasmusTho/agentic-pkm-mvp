@@ -570,7 +570,8 @@ def _running_watcher(
                     # in-memory config under the same single-writer lock instead.
                     with watcher_registry._registry_writer_lock(loaded.state_dir):
                         watcher_registry.run_registry_once.__wrapped__(
-                            config_path, _loaded_config=loaded
+                            config_path, _loaded_config=loaded,
+                            ingest_changed_payload=observed_ingest_payload(),
                         )
                 if first_tick and first_tick_done is not None:
                     first_tick_done.set()
