@@ -1,11 +1,12 @@
 """Guarded, vault-canonical storage for human-terminal Question notes."""
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import re
 import uuid
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping
@@ -15,6 +16,7 @@ from jsonschema import Draft202012Validator, FormatChecker
 from app.knowledge.contracts import WriteReceipt
 from app.knowledge.errors import KnowledgeWriteConflict
 from app.knowledge.write_ops import read_note_text_with_version, write_note_relative
+from app.vault.manager import nearest_enclosing_vault_root
 from app.write_guard import DEFAULT_WRITE_GUARD, WriteGuard
 from scripts.yaml_roundtrip import dump_frontmatter, load_frontmatter
 
@@ -270,6 +272,56 @@ def parse_question_note(content: str) -> dict[str, Any]:
     return validate_question_note(metadata)
 
 
+def legacy_evidence_indices(content: str) -> tuple[int, ...]:
+    """Recognize only notes whose sole schema errors are missing evidence hashes."""
+    metadata, _ = load_frontmatter(content)
+    missing: list[int] = []
+    for error in _schema_validator().iter_errors(metadata):
+        if (
+            error.validator != "required"
+            or len(error.path) != 2
+            or error.path[0] != "evidence"
+            or set(error.validator_value).difference(error.instance) != {"content_hash"}
+        ):
+            return ()
+        missing.append(error.path[1])
+    return tuple(missing)
+
+
+@dataclass(frozen=True)
+class HistoricalEvidence:
+    """A trusted archive's match identity and digest, plus the original source bytes."""
+
+    scope: str
+    artifact_ref: str
+    source_stream: str
+    provenance_ref: str
+    matched_at: str
+    content_hash: str
+    raw_bytes: bytes = field(repr=False)
+
+    def matches(self, scope: str, entry: Mapping[str, str]) -> bool:
+        if (
+            self.scope != scope
+            or not self.artifact_ref.strip()
+            or not self.source_stream.strip()
+            or not self.provenance_ref.strip()
+            or self.provenance_ref != entry["provenance_ref"]
+            or self.artifact_ref != entry["artifact_ref"]
+            or self.source_stream != entry["source_stream"]
+            or self.matched_at != entry["matched_at"]
+            or hashlib.sha256(self.raw_bytes).hexdigest() != self.content_hash
+        ):
+            return False
+        # The old matcher accepted inline text or Path.read_text() with universal
+        # newlines. Only quote comparison can use the latter view, never the digest.
+        text = self.raw_bytes.decode("utf-8")
+        span = entry["quoted_span"]
+        return bool(span.strip()) and (
+            span in text or span in text.replace("\r\n", "\n").replace("\r", "\n")
+        )
+
+
 class QuestionStore:
     """The sole production seam for writes to Question notes.
 
@@ -321,6 +373,38 @@ class QuestionStore:
 
         content, version = read_note_text_with_version(self._path(question_id))
         return parse_question_note(content), version
+
+    def recover_legacy_evidence(
+        self,
+        question_id: str,
+        *,
+        expected_version: str,
+        observations: Mapping[int, HistoricalEvidence],
+    ) -> WriteReceipt:
+        """Fill only absent hashes for one explicitly reviewed note, all or nothing."""
+        path = self._path(question_id)
+        if (
+            path.resolve() != path
+            or nearest_enclosing_vault_root(path, search_root=self.vault_root) != self.vault_root
+        ):
+            raise ValueError("Recovery requires a canonical Question path in the selected vault")
+        content, version = read_note_text_with_version(path)
+        if version != expected_version:
+            raise KnowledgeWriteConflict("Question changed before legacy evidence recovery")
+        missing = legacy_evidence_indices(content)
+        if not missing or set(missing) != set(observations):
+            raise ValueError("Supply exactly the missing legacy evidence observations")
+        note, _ = load_frontmatter(content)
+        if note["question_id"] != question_id:
+            raise ValueError("Question identity does not match the recovery path")
+        for index in missing:
+            entry = note["evidence"][index]
+            source = observations[index]
+            if not source.matches(note["scope"], entry):
+                raise ValueError(f"Unverified historical observation for evidence[{index}]")
+            note["evidence"][index] = {**entry, "content_hash": source.content_hash}
+
+        return self._write(note, expected_version=version, recovery_from=content)
 
     def update_system_fields(
         self, question_id: str, updates: Mapping[str, Any]
@@ -465,20 +549,34 @@ class QuestionStore:
         return self.vault_root / question_note_path(question_id)
 
     def _write(
-        self, note: Mapping[str, Any], *, expected_version: str | None = None
+        self,
+        note: Mapping[str, Any],
+        *,
+        expected_version: str | None = None,
+        recovery_from: str | None = None,
     ) -> WriteReceipt:
         payload = validate_question_note(note)
         # This is the production seam assertion. It runs before serialisation,
         # path creation, or any filesystem mutation; write_note_relative repeats
         # the guard at the shared port as defense in depth.
         self.write_guard.assert_writes_allowed(WRITE_ACTION)
+        if recovery_from is None:
+            content = serialize_question_note(payload)
+        else:
+            # Preserve the exact suffix after load_frontmatter's closing delimiter,
+            # including any human-edited Markdown, blank lines and line endings.
+            suffix = recovery_from.split("---", 2)[2]
+            content = dump_frontmatter(payload, "").removesuffix("\n") + suffix
+            if parse_question_note(content) != payload:
+                raise ValueError("Recovered Question note did not round-trip")
         receipt = write_note_relative(
             question_note_path(payload["question_id"]),
-            serialize_question_note(payload),
+            content,
             vault_root=self.vault_root,
             action=WRITE_ACTION,
             write_guard=self.write_guard,
             expected_version=expected_version,
+            writer_identity="standing_questions.legacy_evidence_recovery" if recovery_from is not None else None,
         )
         return replace(receipt, operation=WRITE_ACTION)
 
@@ -486,12 +584,14 @@ class QuestionStore:
 __all__ = [
     "ANNOUNCED_LEAP_SECOND_TABLE_REVIEWED",
     "ANNOUNCED_LEAP_SECOND_UTC_DATES",
+    "HistoricalEvidence",
     "HumanOwnedFieldMutationError",
     "InvalidQuestionReviewTransition",
     "QUESTION_DIRECTORY",
     "QuestionStore",
     "Rfc3339DateTime",
     "WRITE_ACTION",
+    "legacy_evidence_indices",
     "mint_question_id",
     "parse_question_note",
     "parse_rfc3339_datetime",
