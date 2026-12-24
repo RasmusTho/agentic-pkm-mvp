@@ -2550,6 +2550,7 @@ class LinuxEffects:
         allow_legacy_mount_order: bool = False,
         current_state: bool = False,
         transitioning_writers: tuple[str, ...] = (),
+        source_installation: bool = False,
     ) -> SourceIdentityRuntimeSnapshot:
         """Bind installed writers and the exact candidate-child configuration."""
         cfg = self.config
@@ -2848,7 +2849,7 @@ class LinuxEffects:
 
             census_fingerprint, retained_state_fingerprint = strict_census(
                 rows, ids=ids, compose=compose_payload, channel=cfg.channel,
-                transitioning_writers=transitioning_writers,
+                transitioning_writers=transitioning_writers, source_installation=source_installation,
             )
             repeated = _command([
                 'docker', 'ps', '--all', '--no-trunc', '--filter',

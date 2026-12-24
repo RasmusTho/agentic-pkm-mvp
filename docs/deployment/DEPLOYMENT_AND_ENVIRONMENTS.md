@@ -2078,6 +2078,14 @@ its selected inputs. Missing or mismatched terminal requests, unproven owner/con
 transitioning writers, and changed configuration or census refuse before backup or service stop;
 later drift retains the existing exact-generation stop and unresolved-owner behavior. These
 repository checks do not qualify live installation or parent acceptance.
+
+The DEV/TEST source installer also counts the separately rendered ADR-0070 services
+(`remote-ingress`, `remote-mcp`, `remote-consent`) in the channel's Compose project.
+It leaves running and stopped containers in place and compares their identity, image,
+configuration, mounts and runtime state at every recheck. A changed or missing container
+fails the comparison. The installer still rejects duplicate services, the one-off
+`remote-admin` and any other service outside the app's Compose files.
+
 While holding the exclusive BWS reservation, it
 installs the candidate fixed launcher first through that handle. The new launcher's pre-import
 `ExecStopPost` path sees the
