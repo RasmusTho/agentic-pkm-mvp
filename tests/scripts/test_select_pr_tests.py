@@ -17,6 +17,43 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
 @pytest.mark.parametrize("path", (
+    "app/a2a/events.py",
+    "app/agents/base/audit.py",
+    "app/services/audit.py",
+    "app/stores/audit.py",
+    "app/stores/relation_candidates.py",
+    "app/promotion/gates.py",
+    "tests/architecture/test_audit_emission.py",
+))
+def test_audit_emission_selects_exact_owner_regressions(path: str) -> None:
+    selection = select_tests([path])
+    assert not selection.full_suite and not selection.unowned_paths
+    # Whole modules include both issue Verify nodes and the existing owner tests.
+    assert "tests/architecture/test_audit_emission.py" in selection.targets
+    if not path.startswith("tests/"):
+        assert "audit_emission" in selection.subsystems
+        assert {
+            "tests/architecture/test_exe_side_effect_routing.py",
+            "tests/a2a/test_events.py",
+            "tests/relations/test_index_contract.py",
+            "tests/promotion/test_relation_integration.py",
+            "tests/promotion/test_orphan_gate.py",
+            "tests/services/test_audit_event_timeout.py",
+            "tests/services/test_audit_writer.py",
+            "tests/orchestrator/test_orchestrator_a2a_errors.py",
+        } <= set(selection.targets)
+    assert select_tests([path, "requirements.txt"]).full_suite
+
+
+@pytest.mark.parametrize("path", (
+    "app/agents/base/unowned_audit.py",
+    "app/services/audit_other.py",
+))
+def test_audit_emission_does_not_claim_sibling_modules(path: str) -> None:
+    assert select_tests([path]).unowned_paths == (path,)
+
+
+@pytest.mark.parametrize("path", (
     "app/cli/latency_harness.py", "app/runtime/runtime_loop.py", "app/cli/watcher.py",
     "app/cli/uat.py", "app/cli/binding_lifecycle.py", "app/watcher/registry.py",
     "app/watcher/vault_watcher.py",

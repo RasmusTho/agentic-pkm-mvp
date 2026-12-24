@@ -505,6 +505,21 @@ SCOPED_EXECUTION_MAX_WORK_UNITS = 4
 SUBSYSTEMS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
     ("governance", (), CI_CONTRACT_TARGETS),
     (
+        "audit_emission",
+        (),
+        (
+            "tests/architecture/test_audit_emission.py",
+            "tests/architecture/test_exe_side_effect_routing.py",
+            "tests/a2a/test_events.py",
+            "tests/relations/test_index_contract.py",
+            "tests/promotion/test_relation_integration.py",
+            "tests/promotion/test_orphan_gate.py",
+            "tests/services/test_audit_event_timeout.py",
+            "tests/services/test_audit_writer.py",
+            "tests/orchestrator/test_orchestrator_a2a_errors.py",
+        ),
+    ),
+    (
         "builder_system",
         (
         "app/builderops/",
@@ -1538,6 +1553,17 @@ SUBSYSTEMS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
 
 EXACT_SUBSYSTEM_FILES: dict[str, frozenset[str]] = {
     "governance": CI_CONTRACT_PATHS,
+    # Audit ownership spans the shared sink, compatibility exports, and its
+    # direct producers. Keep these exact so unrelated siblings still fail closed.
+    "audit_emission": frozenset({
+        "app/a2a/events.py",
+        "app/agents/base/audit.py",
+        "app/services/audit.py",
+        "app/stores/audit.py",
+        "app/stores/relation_candidates.py",
+        "app/promotion/gates.py",
+        "tests/architecture/test_audit_emission.py",
+    }),
     # Native request admission and API assembly share this finite scope helper.
     # Unknown sibling config modules still fail closed. The two exact image
     # build inputs also retain deployment proof and normal runtime checks.
