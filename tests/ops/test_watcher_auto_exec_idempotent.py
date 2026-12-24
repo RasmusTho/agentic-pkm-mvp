@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from app.cli.watcher import question_observation_operations
+
 import hashlib
 import json
 from pathlib import Path
@@ -67,6 +69,7 @@ def test_auto_exec_disabled_no_mutation(tmp_path: Path, monkeypatch: pytest.Monk
 
     before = _note_digest(note_path)
     summary, _ = run_watcher_tick(
+        question_operations=question_observation_operations(),
         vault_root=vault,
         snapshot_path=tmp_path / "snapshot.json",
         skip_panel=False,
@@ -104,6 +107,7 @@ def test_auto_exec_policy_denied_never(tmp_path: Path, monkeypatch: pytest.Monke
 
     before = _note_digest(note_path)
     summary, messages = run_watcher_tick(
+        question_operations=question_observation_operations(),
         vault_root=vault,
         snapshot_path=tmp_path / "snapshot.json",
         skip_panel=False,
@@ -172,6 +176,7 @@ paths:
 
     before = _note_digest(note_path)
     summary, messages = run_watcher_tick(
+        question_operations=question_observation_operations(),
         vault_root=vault,
         snapshot_path=tmp_path / "snapshot.json",
         skip_panel=False,
@@ -229,6 +234,7 @@ paths:
     assert _DEDUP_QUEUE.try_acquire(dedup_key)
     try:
         summary, _ = run_watcher_tick(
+            question_operations=question_observation_operations(),
             vault_root=vault,
             snapshot_path=snapshot,
             skip_panel=False,
@@ -258,6 +264,7 @@ def test_auto_exec_enabled_two_runs_are_idempotent(tmp_path: Path, monkeypatch: 
 
     before = _note_digest(note_path)
     summary1, _ = run_watcher_tick(
+        question_operations=question_observation_operations(),
         vault_root=vault,
         snapshot_path=snapshot,
         skip_panel=False,
@@ -276,6 +283,7 @@ def test_auto_exec_enabled_two_runs_are_idempotent(tmp_path: Path, monkeypatch: 
     first_count = len(events_after_first)
 
     summary2, _ = run_watcher_tick(
+        question_operations=question_observation_operations(),
         vault_root=vault,
         snapshot_path=snapshot,
         skip_panel=False,
@@ -313,6 +321,7 @@ def test_auto_exec_blocked_by_write_guard(tmp_path: Path, monkeypatch: pytest.Mo
 
     before = _note_digest(note_path)
     summary, _ = run_watcher_tick(
+        question_operations=question_observation_operations(),
         vault_root=vault,
         snapshot_path=tmp_path / "snapshot.json",
         skip_panel=False,
@@ -357,6 +366,7 @@ def test_watcher_dedup_skip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> 
     try:
         before = _note_digest(note_path)
         summary, _ = run_watcher_tick(
+            question_operations=question_observation_operations(),
             vault_root=vault,
             snapshot_path=tmp_path / "snapshot.json",
             skip_panel=False,

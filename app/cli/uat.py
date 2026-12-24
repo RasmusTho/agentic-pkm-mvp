@@ -640,10 +640,13 @@ def run_vault_test_flow(
     snapshot_path.parent.mkdir(parents=True, exist_ok=True)
     outbox_path = Path(os.getenv("INDEX_OUTBOX_PATH", "index-outbox.jsonl"))
 
+    from app.cli.watcher import question_observation_operations
+
     original_scope = os.environ.get("WATCHER_SCOPE_GLOB")
     os.environ["WATCHER_SCOPE_GLOB"] = f"{target_subdir}/{folder}/*.md,{target_subdir}/{folder}/**/*.md"
     try:
         watcher_summary, watcher_messages = run_watcher_tick(
+            question_operations=question_observation_operations(),
             vault_root=resolved_root,
             snapshot_path=snapshot_path,
             skip_panel=not run_panels,
@@ -675,6 +678,7 @@ def run_vault_test_flow(
         os.environ["WATCHER_SCOPE_GLOB"] = f"{target_subdir}/{folder}/*.md,{target_subdir}/{folder}/**/*.md"
         try:
             rerun_watcher, rerun_messages = run_watcher_tick(
+                question_operations=question_observation_operations(),
                 vault_root=resolved_root,
                 snapshot_path=snapshot_path,
                 skip_panel=not run_panels,

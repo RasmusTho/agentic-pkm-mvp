@@ -34,7 +34,6 @@ from app.knowledge.errors import KnowledgeWriteConflict
 from app.knowledge.profile_authority import ProfileAuthorityConflict
 from app.knowledge.profile_authority_store import (
     assert_profile_note_ingestible,
-    is_profile_note_source,
 )
 from app.knowledge.write_ops import read_note_text_with_version
 from app.knowledge.write_ops import write_note_from_absolute
@@ -62,6 +61,32 @@ _DEDUP_QUEUE = DedupTaskQueue(SystemClock(), ttl_seconds=300.0)
 _DELETE_RECONCILIATION_RETRY_LIMIT = 3
 
 
+@dataclass(frozen=True)
+class QuestionObservationOperations:
+    """Feature-owned interpretation of passive watcher paths."""
+
+    tick_inputs: Callable[..., tuple[list[Any], dict[str, Any]]]
+    is_note_path: Callable[..., bool]
+    run_tick: Callable[..., Any]
+    rebuild_projection: Callable[..., Any]
+    binding_for_root: Callable[..., str]
+
+
+def _observe_changed_files(vault_root: Path, paths: Iterable[Path]) -> tuple[tuple[Path, bytes], ...]:
+    """Capture finite file facts for feature interpretation after ingest."""
+    root = vault_root.resolve()
+    observed: list[tuple[Path, bytes]] = []
+    for path in paths:
+        try:
+            canonical = path.resolve()
+            if not canonical.is_relative_to(root):
+                continue
+            observed.append((canonical, canonical.read_bytes()))
+        except (OSError, RuntimeError, ValueError):
+            continue
+    return tuple(observed)
+
+
 class OutboxPathError(ValueError):
     """Raised when the outbox path cannot be resolved."""
 
@@ -73,152 +98,6 @@ def _resolve_outbox_path(outbox_path: Path | None) -> Path | None:
     if env_path:
         return Path(env_path)
     return None
-
-
-def _standing_question_tick_inputs(
-    vault_root: Path, changed_paths: Iterable[Path]
-) -> tuple[list[Any], dict[str, Any]]:
-    """Build the read-side SQ inputs at the existing vault-ingest boundary.
-
-    The watcher already owns the changed-note read and is one of SQ-03's
-    declared existing evidence streams.  This adapter does not write source
-    notes or fetch external data; it supplies the match-then-refresh
-    composition with changed candidates and the complete, already-read source
-    map needed to re-draft a question without a second acquisition path.
-    """
-
-    from app.expansion.create import SourceInput
-    from app.standing_questions.evidence_matching import CandidateArtifact
-    from app.standing_questions.projection import iter_question_notes
-
-    candidates: list[CandidateArtifact] = []
-    sources: dict[str, SourceInput] = {}
-
-    def add_source(
-        artifact_ref: str,
-        provenance_ref: str,
-        text: str,
-        raw_bytes: bytes,
-        note_path: str,
-    ) -> None:
-        content_hash = hashlib.sha256(raw_bytes).hexdigest()
-        source = SourceInput(
-            object_id=provenance_ref,
-            note_path=note_path,
-            text=text,
-            review_state="reviewed",
-            raw_bytes=raw_bytes,
-        )
-        sources[provenance_ref] = source
-        sources[artifact_ref] = source
-        sources[f"content://sha256/{content_hash}"] = source
-
-    for path in changed_paths:
-        try:
-            canonical_path = path.expanduser().resolve()
-            if not canonical_path.is_relative_to(vault_root):
-                continue
-            relative = canonical_path.relative_to(vault_root)
-            if relative.parts and relative.parts[0] == "questions":
-                # Question notes are matcher targets, not evidence sources.
-                # Their own edits must not self-seed the evidence log.
-                continue
-            raw_bytes = canonical_path.read_bytes()
-            text = raw_bytes.decode("utf-8")
-            frontmatter, _body = load_frontmatter(text)
-        except (OSError, UnicodeError, ValueError):
-            continue
-        if not isinstance(frontmatter, dict):
-            continue
-        note_uuid = frontmatter.get("uuid") or frontmatter.get("id")
-        if is_profile_note_source(
-            vault_root, relative.as_posix(), str(note_uuid) if note_uuid else None
-        ):
-            # GOVPROF-02 owns the later approved profile projection. Generic
-            # watcher evidence must not expose proposal panels or profile text.
-            continue
-        scope = frontmatter.get("scope")
-        if not isinstance(scope, str) or not scope.strip():
-            # Scope is a hard matcher boundary; an unscoped source is not
-            # guessed into a Question scope.
-            continue
-        artifact_ref = f"vault://{relative.as_posix()}"
-        provenance_ref = f"outbox://ingest.vault.changed/{artifact_ref}"
-        candidates.append(
-            CandidateArtifact(
-                artifact_ref=artifact_ref,
-                source_stream="ingest.vault.changed",
-                scope=scope,
-                provenance_ref=provenance_ref,
-                content=text,
-                raw_bytes=raw_bytes,
-                content_hash=hashlib.sha256(raw_bytes).hexdigest(),
-            )
-        )
-        add_source(artifact_ref, provenance_ref, text, raw_bytes, relative.as_posix())
-
-    try:
-        question_notes = iter_question_notes(vault_root)
-    except Exception:
-        question_notes = []
-    for _path, note in question_notes:
-        for entry in note.get("evidence", []):
-            artifact_ref = entry.get("artifact_ref")
-            provenance_ref = entry.get("provenance_ref")
-            if not isinstance(artifact_ref, str) or not isinstance(provenance_ref, str):
-                continue
-            if not artifact_ref.startswith("vault://"):
-                continue
-            try:
-                relative = Path(artifact_ref[len("vault://") :])
-                source_path = (vault_root / relative).resolve()
-                if not source_path.is_relative_to(vault_root) or not source_path.is_file():
-                    continue
-                source_relative = source_path.relative_to(vault_root)
-                if source_relative.parts and source_relative.parts[0] == "questions":
-                    # Persisted evidence is replayed through this source map
-                    # too; reapply the same canonical exclusion as changed
-                    # paths so old self-references cannot return.
-                    continue
-                raw_bytes = source_path.read_bytes()
-                text = raw_bytes.decode("utf-8")
-                frontmatter, _body = load_frontmatter(text)
-                note_uuid = (
-                    frontmatter.get("uuid") or frontmatter.get("id")
-                    if isinstance(frontmatter, dict)
-                    else None
-                )
-                if is_profile_note_source(
-                    vault_root,
-                    source_relative.as_posix(),
-                    str(note_uuid) if note_uuid else None,
-                ):
-                    # Exclude prior persisted evidence aliases too, not only
-                    # newly changed Profile Notes.
-                    continue
-            except (OSError, UnicodeError, ValueError, RuntimeError):
-                continue
-            add_source(artifact_ref, provenance_ref, text, raw_bytes, relative.as_posix())
-
-    return candidates, sources
-
-
-def _is_standing_question_note_path(path: Path, *, vault_root: Path) -> bool:
-    """Whether a changed/deleted path is a canonical Question note in this vault."""
-
-    from app.standing_questions.question_store import QUESTION_DIRECTORY
-
-    try:
-        candidate = path if path.is_absolute() else vault_root / path
-        relative = candidate.expanduser().resolve().relative_to(vault_root.expanduser().resolve())
-    except (OSError, RuntimeError, ValueError):
-        return False
-    return (
-        len(relative.parts) == 2
-        and relative.parts[0] == QUESTION_DIRECTORY
-        and relative.name.startswith("sq-")
-        and relative.suffix == ".md"
-    )
 
 
 def _default_snapshot_path(vault_root: Path) -> Path:
@@ -762,6 +641,7 @@ def run_watcher_tick(
     force: bool,
     outbox_path: Path | None = None,
     tick_log_path: Path | None = None,
+    question_operations: QuestionObservationOperations | None = None,
 ) -> tuple[Summary, list[str]]:
     tick_start = time.time()
     try:
@@ -779,6 +659,8 @@ def run_watcher_tick(
         raise OutboxPathError(
             "Outbox path is required for watcher runs; set INDEX_OUTBOX_PATH or pass --outbox-path."
         )
+    if not dry_run and question_operations is None and (result.changed or result.deleted):
+        raise ValueError("Watcher question observation operations are required for changed or deleted notes.")
     action_mappings = load_panel_action_mappings()
     watcher_settings = load_watcher_settings(vault_root)
     allowed_action_ids = {aid for aid in watcher_settings.allowed_actions if aid}
@@ -830,14 +712,11 @@ def run_watcher_tick(
     standing_questions_retry_paths: list[Path] = []
 
     def _refresh_standing_questions_projection(paths: Iterable[Path]) -> None:
-        if dry_run or not runtime_database_is_named(os.environ):
+        if dry_run or question_operations is None or not runtime_database_is_named(os.environ):
             return
         try:
-            from app.instance.compatibility_binding import compatibility_binding_for_root
-            from app.standing_questions.projection import rebuild_standing_questions_projection
-
-            binding_id = compatibility_binding_for_root(vault_root)
-            projection = rebuild_standing_questions_projection(
+            binding_id = question_operations.binding_for_root(vault_root)
+            projection = question_operations.rebuild_projection(
                 vault_root,
                 vault_binding_id=binding_id,
             )
@@ -1048,7 +927,7 @@ def run_watcher_tick(
         question_deletions = [
             path
             for path in result.deleted
-            if _is_standing_question_note_path(path, vault_root=vault_root)
+            if question_operations is not None and question_operations.is_note_path(path, vault_root=vault_root)
         ]
         if question_deletions:
             _refresh_standing_questions_projection(question_deletions)
@@ -1106,15 +985,13 @@ def run_watcher_tick(
     # explicit production composition here, after ingest has read the changed
     # notes, so SQ-04 cannot be omitted by a watcher caller. The adapter is
     # read-only and conservative about missing scope/source data.
-    if not dry_run:
-        standing_candidates, standing_sources = _standing_question_tick_inputs(
-            vault_root, result.changed
+    if not dry_run and question_operations is not None:
+        standing_candidates, standing_sources = question_operations.tick_inputs(
+            vault_root, _observe_changed_files(vault_root, result.changed)
         )
         if standing_candidates:
             try:
-                from app.standing_questions.evidence_matching import run_standing_questions_tick
-
-                standing_tick = run_standing_questions_tick(
+                standing_tick = question_operations.run_tick(
                     vault_root=vault_root,
                     candidates=standing_candidates,
                     evidence_sources=standing_sources,
@@ -1142,13 +1019,13 @@ def run_watcher_tick(
                 summary["standing_questions_tick_error"] = str(exc)
                 standing_questions_retry_paths = list(result.changed)
         question_note_changed = any(
-            _is_standing_question_note_path(path, vault_root=vault_root)
+            question_operations.is_note_path(path, vault_root=vault_root)
             for path in result.changed
         )
         question_deletions = [
             path
             for path in result.deleted
-            if _is_standing_question_note_path(path, vault_root=vault_root)
+            if question_operations is not None and question_operations.is_note_path(path, vault_root=vault_root)
         ]
         if standing_candidates or question_note_changed or question_deletions:
             _refresh_standing_questions_projection([*result.changed, *question_deletions])
@@ -1371,6 +1248,7 @@ def run_watcher_daemon(
     sleep_fn: Callable[[float], None] = time.sleep,
     on_tick: Callable[[Summary, list[str]], None] | None = None,
     outbox_path: Path | None = None,
+    question_operations: QuestionObservationOperations | None = None,
 ) -> list[Summary]:
     """Run watcher ticks in a loop; intended for CLI daemon."""
 
@@ -1386,6 +1264,7 @@ def run_watcher_daemon(
             max_notes=max_notes,
             force=force,
             outbox_path=outbox_path,
+            question_operations=question_operations,
         )
         summaries.append(summary)
         if on_tick:

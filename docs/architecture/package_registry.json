@@ -702,12 +702,6 @@
     },
     {
       "rule": "execution-forward-only",
-      "importer": "app.watcher.registry",
-      "imported": "app.episode_debrief.evidence",
-      "tracking": "#6846"
-    },
-    {
-      "rule": "execution-forward-only",
       "importer": "app.watcher.relevance_tick",
       "imported": "app.relevance.attention_loop",
       "tracking": "#6846"
@@ -764,24 +758,6 @@
       "rule": "execution-forward-only",
       "importer": "app.watcher.vault_watcher",
       "imported": "app.agents.panel_agent.policy",
-      "tracking": "#6846"
-    },
-    {
-      "rule": "execution-forward-only",
-      "importer": "app.watcher.vault_watcher",
-      "imported": "app.standing_questions.evidence_matching",
-      "tracking": "#6846"
-    },
-    {
-      "rule": "execution-forward-only",
-      "importer": "app.watcher.vault_watcher",
-      "imported": "app.standing_questions.projection",
-      "tracking": "#6846"
-    },
-    {
-      "rule": "execution-forward-only",
-      "importer": "app.watcher.vault_watcher",
-      "imported": "app.standing_questions.question_store",
       "tracking": "#6846"
     },
     {

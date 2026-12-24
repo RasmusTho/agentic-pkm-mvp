@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from app.cli.watcher import question_observation_operations
+
 import importlib
 import uuid
 from pathlib import Path
@@ -229,6 +231,7 @@ def test_runtime_loop_cold_rebuild_restores_seeded_contract(
 
     snapshot_path = tmp_path / "snapshot.json"
     cfg = RuntimeLoopConfig(
+        question_operations=question_observation_operations(),
         snapshot_path=snapshot_path,
         max_notes=50,
         force=True,

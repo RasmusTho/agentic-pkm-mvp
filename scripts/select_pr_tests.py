@@ -782,6 +782,7 @@ SUBSYSTEMS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
             "scripts/run_live_watcher.sh",
             "tests/watcher/",
             "tests/sync/",
+            "tests/architecture/test_watcher_observations.py",
             "tests/e2e/test_runtime_loop_vault_test.py",
             "tests/e2e/test_watcher_registry_e2e.py",
             "tests/e2e/test_panel_watcher_e2e.py",
@@ -1128,6 +1129,7 @@ SUBSYSTEMS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
             "tests/episode_debrief",
             "tests/invariants",
             "tests/architecture/test_cross_scope_flow_schema.py",
+            "tests/architecture/test_watcher_observations.py",
         ),
     ),
     (
@@ -1202,7 +1204,7 @@ SUBSYSTEMS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
             "tests/standing_questions/",
             "docs/STANDING_QUESTIONS/",
         ),
-        ("tests/standing_questions",),
+        ("tests/standing_questions", "tests/architecture/test_watcher_observations.py"),
     ),
     (
         "media",

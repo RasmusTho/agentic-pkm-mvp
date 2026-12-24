@@ -22,3 +22,11 @@ def commitment_content_fingerprint(fields: Mapping[str, Any], body: str) -> str:
     normalized.pop("episode_ref", None)
     content = {"frontmatter": normalized, "body": strip_ai_status_block(strip_ai_panels(body)).strip()}
     return hashlib.sha256(json.dumps(content, sort_keys=True, ensure_ascii=False, default=str).encode()).hexdigest()
+
+
+def commitment_fingerprint_from_bytes(data: bytes) -> str:
+    """Interpret the exact observed note bytes using the debrief contract."""
+    from scripts.yaml_roundtrip import load_frontmatter
+
+    fields, body = load_frontmatter(data.decode("utf-8"))
+    return commitment_content_fingerprint(fields, body)

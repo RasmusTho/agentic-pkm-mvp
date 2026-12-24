@@ -194,9 +194,9 @@ def test_pending_profile_proposal_is_excluded_from_standing_question_context(
     )
     note_path.write_text(note_text, encoding="utf-8")
 
-    from app.watcher.vault_watcher import _standing_question_tick_inputs
+    from app.standing_questions.watcher_observations import standing_question_tick_inputs
 
-    candidates, sources = _standing_question_tick_inputs(root, [note_path])
+    candidates, sources = standing_question_tick_inputs(root, [note_path])
 
     assert candidates == []
     assert sources == {}
@@ -220,7 +220,7 @@ def test_pending_profile_proposal_is_excluded_from_standing_question_context(
             )
         ],
     )
-    replay_candidates, replay_sources = _standing_question_tick_inputs(root, [])
+    replay_candidates, replay_sources = standing_question_tick_inputs(root, [])
     assert replay_candidates == []
     assert replay_sources == {}
 
@@ -399,12 +399,12 @@ def test_moved_profile_note_with_legacy_identity_stays_out_of_standing_questions
     note_path.replace(moved_note)
 
     from app.knowledge.profile_authority_store import is_profile_note_source
-    from app.watcher.vault_watcher import _standing_question_tick_inputs
+    from app.standing_questions.watcher_observations import standing_question_tick_inputs
 
     assert is_profile_note_source(
         root, "Moved/Profile.md", "legacy-profile-id"
     )
-    candidates, sources = _standing_question_tick_inputs(root, [moved_note])
+    candidates, sources = standing_question_tick_inputs(root, [moved_note])
 
     assert candidates == []
     assert sources == {}
