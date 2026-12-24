@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+from threading import Event, Timer
 from typing import Any
 
 import pytest
@@ -15,7 +16,7 @@ from click.testing import CliRunner
 
 from app.builderops.boundary import BuilderOpsMCPBinding
 from app.builderops.store import SqliteBuilderOpsStore
-from app.orchestrator.executor import MockPlanExecutor
+from app.orchestrator.executor import MockPlanExecutor, StepExecutionError
 from app.orchestrator.runtime import Orchestrator
 from app.orchestrator.v2_runtime import CheckpointStore, OrchestratorV2
 from app.planner.schema import Plan, PlanMetadata, PlanStep
@@ -191,6 +192,8 @@ def test_builder_tool_binding_failure_boundary(tmp_path: Path, monkeypatch: pyte
     assert len(SqliteBuilderOpsStore(db).list_records("AgentWorklog")) == 1
 
     _check_checkpoint_recovery(tmp_path, monkeypatch)
+    _check_in_flight_scheduling(tmp_path, monkeypatch)
+    _check_delayed_effects(tmp_path, monkeypatch)
 
 
 class _SerializedCheckpoints(CheckpointStore):
@@ -304,6 +307,7 @@ def _check_checkpoint_recovery(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
         ).run_plan(Plan.model_validate_json(complete.model_dump_json()))
         assert next(r for r in result if r["step_id"] == "write")["status"] == "ok"
     assert counted.calls == 1
+
     assert len(SqliteBuilderOpsStore(tmp_path / "acknowledged.sqlite3").list_records()) == 1
 
     # An existing empty checkpoint is still a resume, even after its contents were emptied.
@@ -314,3 +318,143 @@ def _check_checkpoint_recovery(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
     ).run_plan(complete)
     assert next(r for r in result if r["step_id"] == "write")["error_type"] == "mcp_tool_error"
     assert counted.calls == 1
+
+
+def _check_in_flight_scheduling(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import app.orchestrator.v2_runtime as runtime
+
+    started, release = Event(), Event()
+
+    class BlockingBinding(BuilderOpsMCPBinding):
+        calls = 0
+
+        def execute(self, **kwargs: Any) -> dict[str, Any]:
+            self.calls += 1
+            started.set()
+            assert release.wait(5), "scheduler did not release the in-flight tool"
+            return super().execute(**kwargs)
+
+    class CoordinatedExecutor(MockPlanExecutor):
+        def execute_step(self, step: PlanStep, context: Any) -> dict[str, Any]:
+            if step.id == "prepare":
+                assert started.wait(5), "Builder tool was not scheduled in parallel"
+            return super().execute_step(step, context)
+
+    original_as_completed = runtime.as_completed
+    scheduling_rounds = 0
+
+    def observe_scheduling(futures: Any) -> Any:
+        nonlocal scheduling_rounds
+        scheduling_rounds += 1
+        if scheduling_rounds == 2:
+            release.set()
+        return original_as_completed(futures)
+
+    db = tmp_path / "parallel-builder.sqlite3"
+    plan = _plan(db)
+    plan.steps.append(PlanStep(id="prepare", kind="note", description="Independent"))
+    binding = BlockingBinding()
+    with monkeypatch.context() as patch:
+        patch.setattr(runtime, "as_completed", observe_scheduling)
+        results = OrchestratorV2(
+            executor=CoordinatedExecutor(mcp_tool_binding=binding),
+            max_workers=2, checkpoint_interval=1,
+            checkpoint_store=_SerializedCheckpoints(tmp_path / "parallel-checkpoint.json"),
+        ).run_plan(plan)
+    assert {r["step_id"]: r["status"] for r in results} == {"prepare": "ok", "write": "ok"}
+    assert binding.calls == 1
+    assert len(SqliteBuilderOpsStore(db).list_records("AgentWorklog")) == 1
+
+
+def _check_delayed_effects(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import app.orchestrator.v2_runtime as runtime
+
+    # A timeout can be observed while the owner is still working. The owner
+    # eventually commits, and neither retry nor checkpoint resume may repeat it.
+    db = tmp_path / "timeout-builder.sqlite3"
+    plan = _plan(db, retries=2)
+    plan.context["tool_settings"]["tool_timeout_seconds"] = 0.05
+    plan.steps.insert(0, PlanStep(id="prepare", kind="note", description="Prepare"))
+    plan.steps[1].depends_on = ["prepare"]
+    serialized = plan.model_dump_json()
+    checkpoint_path = tmp_path / "timeout-checkpoints.json"
+    release = Event()
+
+    class DelayedBinding(BuilderOpsMCPBinding):
+        calls = 0
+
+        def execute(self, **kwargs: Any) -> dict[str, Any]:
+            self.calls += 1
+            timer = Timer(0.2, release.set)
+            timer.start()
+            try:
+                assert release.wait(5)
+                return super().execute(**kwargs)
+            finally:
+                timer.cancel()
+
+    binding = DelayedBinding()
+    result = OrchestratorV2(
+        executor=MockPlanExecutor(mcp_tool_binding=binding),
+        checkpoint_store=_SerializedCheckpoints(checkpoint_path), checkpoint_interval=1,
+    ).run_plan(Plan.model_validate_json(serialized))
+    assert next(r for r in result if r["step_id"] == "write")["error_type"] == "tool_timeout"
+    assert binding.calls == 1
+    result = OrchestratorV2(
+        executor=MockPlanExecutor(mcp_tool_binding=binding),
+        checkpoint_store=_SerializedCheckpoints(checkpoint_path),
+    ).run_plan(Plan.model_validate_json(serialized))
+    assert next(r for r in result if r["step_id"] == "write")["error_type"] == "mcp_tool_error"
+    assert binding.calls == 1
+    assert len(SqliteBuilderOpsStore(db).list_records("AgentWorklog")) == 1
+
+    # A failed sibling cannot cancel an already-running effect. V2 waits for
+    # it, and resuming from the predecessor checkpoint refuses the write.
+    started, release_failure = Event(), Event()
+    db = tmp_path / "cancelled-builder.sqlite3"
+    plan = _plan(db)
+    plan.steps.insert(0, PlanStep(id="prepare", kind="note", description="Prepare"))
+    plan.steps[1].depends_on = ["prepare"]
+    plan.steps.append(PlanStep(id="fail", kind="note", description="Fail", depends_on=["prepare"]))
+    serialized = plan.model_dump_json()
+    checkpoint_path = tmp_path / "cancelled-checkpoints.json"
+
+    class InFlightBinding(BuilderOpsMCPBinding):
+        calls = 0
+
+        def execute(self, **kwargs: Any) -> dict[str, Any]:
+            self.calls += 1
+            started.set()
+            assert release_failure.wait(5)
+            return super().execute(**kwargs)
+
+    class FailingExecutor(MockPlanExecutor):
+        def execute_step(self, step: PlanStep, context: Any) -> dict[str, Any]:
+            if step.id == "fail":
+                assert started.wait(5)
+                raise StepExecutionError("synthetic sibling failure", error_type="fixture", retryable=False)
+            return super().execute_step(step, context)
+
+    original_error = runtime.emit_step_error
+
+    def observe_failure(**kwargs: Any) -> None:
+        original_error(**kwargs)
+        if kwargs["step"].id == "fail":
+            release_failure.set()
+
+    binding = InFlightBinding()
+    with monkeypatch.context() as patch:
+        patch.setattr(runtime, "emit_step_error", observe_failure)
+        result = OrchestratorV2(
+            executor=FailingExecutor(mcp_tool_binding=binding), max_workers=2,
+            checkpoint_store=_SerializedCheckpoints(checkpoint_path), checkpoint_interval=1,
+        ).run_plan(Plan.model_validate_json(serialized))
+    assert next(r for r in result if r["step_id"] == "fail")["error_type"] == "fixture"
+    assert binding.calls == 1
+    result = OrchestratorV2(
+        executor=MockPlanExecutor(mcp_tool_binding=binding),
+        checkpoint_store=_SerializedCheckpoints(checkpoint_path),
+    ).run_plan(Plan.model_validate_json(serialized))
+    assert next(r for r in result if r["step_id"] == "write")["error_type"] == "mcp_tool_error"
+    assert binding.calls == 1
+    assert len(SqliteBuilderOpsStore(db).list_records("AgentWorklog")) == 1

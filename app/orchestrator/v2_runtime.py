@@ -237,8 +237,11 @@ class OrchestratorV2:
                 if not executable and not pending_futures:
                     break
 
+                in_flight = {step_id for _, step_id in pending_futures.values()}
                 # Submit executable steps
                 for step_id in executable:
+                    if step_id in in_flight:
+                        continue
                     if time.monotonic() >= deadline:
                         step = graph.steps[step_id]
                         results.append({
