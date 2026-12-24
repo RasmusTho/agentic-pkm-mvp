@@ -259,4 +259,3 @@ def audit_log(
 def _audit_ring_snapshot() -> list[dict[str, Any]]:
     with _AUDIT_LOCK:
         return [json.loads(line) for line in _AUDIT_CACHE]
-
