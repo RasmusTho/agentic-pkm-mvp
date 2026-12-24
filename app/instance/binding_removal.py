@@ -854,6 +854,7 @@ class BindingReactivationCoordinator:
                     identity,
                 ):
                     raise RegistryError("another binding reactivation requires recovery first")
+                self.runtime.require_binding_lifecycle_operations()
                 return self._run(existing)
             removal = BindingRemovalCoordinator(self.runtime).journal.load()
             if removal is not None and removal["phase"] != "complete":
@@ -871,6 +872,7 @@ class BindingReactivationCoordinator:
             if len(matches) != 1:
                 raise RegistryError("root does not match exactly one removal tombstone")
             tombstone = matches[0]
+            self.runtime.require_binding_lifecycle_operations()
             intent = {
                 "schema": REACTIVATION_SCHEMA,
                 "reactivation_id": f"reactivation-{uuid4()}",
@@ -887,6 +889,7 @@ class BindingReactivationCoordinator:
             intent = self.journal.load()
             if intent is None or intent["phase"] == "complete":
                 return None
+            self.runtime.require_binding_lifecycle_operations()
             return self._run(intent)
 
     def _run(self, intent: dict[str, Any]) -> VaultRegistration:

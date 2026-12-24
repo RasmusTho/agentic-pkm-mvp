@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 from uuid import UUID
@@ -11,6 +14,7 @@ from uuid import UUID
 import pytest
 
 from app.instance.runtime import BindingLifecycleOperations
+from app.instance.vault_registry import CapabilityNotReadyError
 
 
 def _alternative_scan(vault_root: Path) -> dict[str, float]:
@@ -76,6 +80,141 @@ def _alternative_payload(
     return payload
 
 
+class _SyntheticDrainQueue:
+    """Independent in-memory outbox with explicit claim/effect/terminal recording."""
+
+    def __init__(self) -> None:
+        self.rows: dict[str, dict[str, Any]] = {}
+        self.effects: list[tuple[str, str, str]] = []
+
+    def write(
+        self,
+        event: Any,
+        *,
+        idempotency_key: str,
+        vault_binding_id: str | None,
+        producer: str | None,
+        **_kwargs: Any,
+    ) -> str:
+        if not idempotency_key or not vault_binding_id:
+            raise AssertionError("synthetic queue requires a stable key and binding")
+        if idempotency_key in self.rows:
+            return ""
+        self.rows[idempotency_key] = {
+            "id": idempotency_key,
+            "vault_binding_id": vault_binding_id,
+            "payload": dict(event.payload),
+            "producer": producer,
+            "phase": "pending",
+        }
+        return idempotency_key
+
+    def seed(self, row_id: str, binding_id: str, payload: dict[str, Any] | None = None) -> None:
+        self.rows[row_id] = {
+            "id": row_id,
+            "vault_binding_id": binding_id,
+            "payload": dict(payload or {}),
+            "producer": "synthetic.transfer-source",
+            "phase": "pending",
+        }
+
+    def pending_transfer_rows(
+        self, binding_id: str, *, include_compatibility: bool = False
+    ) -> list[dict[str, Any]]:
+        from app.instance.binding_ids import COMPATIBILITY_BINDING_ID
+
+        eligible = {binding_id}
+        if include_compatibility:
+            eligible.add(COMPATIBILITY_BINDING_ID)
+        return [
+            dict(row)
+            for row in sorted(self.rows.values(), key=lambda item: str(item["id"]))
+            if row["phase"] != "terminal" and row["vault_binding_id"] in eligible
+        ]
+
+    def _apply(self, row: dict[str, Any], provider: str) -> None:
+        if row["phase"] == "terminal":
+            return
+        self.effects.append((str(row["id"]), str(row["vault_binding_id"]), provider))
+        row["phase"] = "terminal"
+
+    def production_worker_tick(
+        self, *, vault_root: Path, _eligible_binding_ids: tuple[str, ...] | None = None
+    ) -> Any:
+        del vault_root
+        from app.workers.outbox_worker import WorkerTickResult
+
+        eligible = set(_eligible_binding_ids or ())
+        pending = [
+            row
+            for row in sorted(self.rows.values(), key=lambda item: str(item["id"]))
+            if row["phase"] != "terminal"
+            and (not eligible or row["vault_binding_id"] in eligible)
+        ]
+        if not pending:
+            return WorkerTickResult(state="idle", processed=0)
+        row_id = str(pending[0]["id"])
+        self._apply(self.rows[row_id], "production-worker")
+        return WorkerTickResult(state="processed", processed=1)
+
+    def alternate_drain(
+        self, *, vault_root: Path, binding_id: str, include_compatibility: bool = False
+    ) -> dict[str, Any]:
+        del vault_root
+        pending = self.pending_transfer_rows(
+            binding_id, include_compatibility=include_compatibility
+        )
+        terminal: list[str] = []
+        for row in pending:
+            row_id = str(row["id"])
+            self._apply(self.rows[row_id], "alternate-provider")
+            terminal.append(row_id)
+        return {
+            "schema": "binding-transfer-drain.v1",
+            "source_binding_id": binding_id,
+            "terminal_row_ids": terminal,
+            "unsettled": len(
+                self.pending_transfer_rows(
+                    binding_id, include_compatibility=include_compatibility
+                )
+            ),
+        }
+
+
+def _install_synthetic_outbox(
+    monkeypatch: pytest.MonkeyPatch, active_queue: list[_SyntheticDrainQueue | None]
+) -> None:
+    from app.outbox import durable
+    from app.services import outbox as outbox_service
+    from app.workers import outbox_worker
+
+    def write(event: Any, *args: Any, **kwargs: Any) -> str:
+        del args
+        queue = active_queue[0]
+        if queue is None:
+            raise AssertionError("synthetic outbox has no active isolated queue")
+        return queue.write(event, **kwargs)
+
+    def pending(binding_id: str, *, include_compatibility: bool = False) -> list[dict[str, Any]]:
+        queue = active_queue[0]
+        if queue is None:
+            raise AssertionError("synthetic outbox has no active isolated queue")
+        return queue.pending_transfer_rows(
+            binding_id, include_compatibility=include_compatibility
+        )
+
+    def worker_tick(**kwargs: Any) -> Any:
+        queue = active_queue[0]
+        if queue is None:
+            raise AssertionError("synthetic outbox has no active isolated queue")
+        return queue.production_worker_tick(**kwargs)
+
+    monkeypatch.setattr(outbox_service, "write_outbox_event", write)
+    monkeypatch.setattr(durable, "pending_transfer_rows", pending)
+    monkeypatch.setattr(durable, "queue_configured", lambda: False)
+    monkeypatch.setattr(outbox_worker, "run_once", worker_tick)
+
+
 def _traced_operations(
     operations: BindingLifecycleOperations, trace: dict[str, list[Any]]
 ) -> BindingLifecycleOperations:
@@ -97,7 +236,9 @@ def _traced_operations(
                 "include_compatibility": bool(kwargs.get("include_compatibility", False)),
             }
         )
-        return dict(operations.drain_outbox(**kwargs))
+        receipt = dict(operations.drain_outbox(**kwargs))
+        trace.setdefault("drain_receipts", []).append(receipt)
+        return receipt
 
     return BindingLifecycleOperations(
         scan_markdown_files=scan,
@@ -112,7 +253,6 @@ def test_lifecycle_drain_contract(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     from app.cli.binding_lifecycle import production_binding_lifecycle_operations
     from app.events.types import INGEST_VAULT_CHANGED
     from app.instance import binding_removal
-    from app.services import outbox as outbox_service
     from app.services.outbox import derive_idempotency_key
     from app.watcher.registry import ingest_vault_changed_payload
     from app.watcher.vault_watcher import _scan_md_files
@@ -129,31 +269,85 @@ def test_lifecycle_drain_contract(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
         assert graph.get_import_details(importer=importer, imported=imported) == []
 
     fixture_root = tmp_path / "return-imports"
-    fixture = fixture_root / "lifecycle_return_probe"
-    (fixture / "nested").mkdir(parents=True)
-    (fixture / "__init__.py").write_text("", encoding="utf-8")
-    (fixture / "nested" / "__init__.py").write_text("", encoding="utf-8")
-    (fixture / "consumer.py").write_text("", encoding="utf-8")
-    (fixture / "qualified.py").write_text(
-        "import lifecycle_return_probe.consumer as consumer\n", encoding="utf-8"
+    fixture_app = fixture_root / "app"
+    instance = fixture_app / "instance"
+    nested = instance / "nested"
+    watcher = fixture_app / "watcher"
+    workers = fixture_app / "workers"
+    for package in (fixture_app, instance, nested, watcher, workers):
+        package.mkdir(parents=True, exist_ok=True)
+        (package / "__init__.py").write_text("", encoding="utf-8")
+    (watcher / "registry.py").write_text("", encoding="utf-8")
+    (workers / "outbox_worker.py").write_text("", encoding="utf-8")
+    (instance / "qualified.py").write_text(
+        "import app.watcher.registry as registry\n", encoding="utf-8"
     )
-    (fixture / "fromlist.py").write_text(
-        "from lifecycle_return_probe import consumer\n", encoding="utf-8"
+    (instance / "fromlist.py").write_text(
+        "from app.workers import outbox_worker\n", encoding="utf-8"
     )
-    (fixture / "nested" / "relative.py").write_text(
-        "from .. import consumer\n", encoding="utf-8"
+    (nested / "relative.py").write_text(
+        "from ...watcher import registry\n", encoding="utf-8"
     )
-    monkeypatch.syspath_prepend(str(fixture_root))
-    injected = grimp.build_graph("lifecycle_return_probe", cache_dir=None)
-    for importer in (
-        "lifecycle_return_probe.qualified",
-        "lifecycle_return_probe.fromlist",
-        "lifecycle_return_probe.nested.relative",
-    ):
-        assert injected.get_import_details(
-            importer=importer, imported="lifecycle_return_probe.consumer"
-        ), f"Grimp missed injected return import from {importer}"
+    # Build these `app.*` imports in a clean interpreter so Grimp resolves the
+    # synthetic package root rather than this test process's already-loaded app.
+    layer_probe = """
+import json
+import grimp
+graph = grimp.build_graph("app", include_external_packages=False, cache_dir=None)
+modules = (
+    "app.instance.qualified",
+    "app.instance.fromlist",
+    "app.instance.nested.relative",
+)
+print(json.dumps(sorted([
+    [importer, imported]
+    for importer in modules
+    for imported in graph.find_modules_directly_imported_by(importer)
+    if imported in {"app.watcher.registry", "app.workers.outbox_worker"}
+])))
+"""
+    probe_env = dict(os.environ)
+    probe_env.pop("PYTHONPATH", None)
+    result = subprocess.run(
+        [sys.executable, "-c", layer_probe],
+        cwd=fixture_root,
+        env=probe_env,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    detected_edges = {tuple(row) for row in json.loads(result.stdout)}
+    assert detected_edges == {
+        ("app.instance.qualified", "app.watcher.registry"),
+        ("app.instance.fromlist", "app.workers.outbox_worker"),
+        ("app.instance.nested.relative", "app.watcher.registry"),
+    }
 
+    from scripts.package_registry import load_registry, violated_rule
+
+    registry = load_registry()
+    layer_violations = {
+        (violated_rule(registry, importer, imported), importer, imported)
+        for importer, imported in detected_edges
+    }
+    assert layer_violations == {
+        (
+            "memory-forward-only",
+            "app.instance.qualified",
+            "app.watcher.registry",
+        ),
+        (
+            "memory-forward-only",
+            "app.instance.fromlist",
+            "app.workers.outbox_worker",
+        ),
+        (
+            "memory-forward-only",
+            "app.instance.nested.relative",
+            "app.watcher.registry",
+        ),
+    }
     production = production_binding_lifecycle_operations()
     assert production.scan_markdown_files is _scan_md_files
     assert production.ingest_changed_payload is ingest_vault_changed_payload
@@ -180,82 +374,71 @@ def test_lifecycle_drain_contract(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     binding_id = second.vault_binding_id
     root = Path(second.path)
     real_operations = production_binding_lifecycle_operations()
-    alternate_drain_calls: list[dict[str, object]] = []
-
-    def alternate_drain(
-        *, vault_root: Path, binding_id: str, include_compatibility: bool = False
-    ) -> dict[str, Any]:
-        alternate_drain_calls.append(
-            {
-                "vault_root": str(Path(vault_root).resolve()),
-                "binding_id": binding_id,
-                "include_compatibility": include_compatibility,
-            }
-        )
-        return real_operations.drain_outbox(
-            vault_root=Path(vault_root).resolve(),
-            binding_id=str(binding_id),
-            include_compatibility=bool(include_compatibility),
-        )
-
-    alternate_operations = BindingLifecycleOperations(
-        scan_markdown_files=_alternative_scan,
-        ingest_changed_payload=_alternative_payload,
-        drain_outbox=alternate_drain,
-    )
-    captured: dict[str, list[dict[str, object]]] = {"real": [], "alternate": []}
-    active: list[str | None] = [None]
-    actual_write = outbox_service.write_outbox_event
-
-    def capture_write(event: Any, *args: Any, **kwargs: Any) -> Any:
-        name = active[0]
-        if name is not None and kwargs.get("producer") == "shared.instance.binding_reactivation":
-            captured[name].append(
-                {
-                    "key": kwargs["idempotency_key"],
-                    "binding_id": kwargs["vault_binding_id"],
-                    "payload": dict(event.payload),
-                }
-            )
-        return actual_write(event, *args, **kwargs)
-
-    monkeypatch.setattr(outbox_service, "write_outbox_event", capture_write)
+    runtime.remove(binding_id)
+    stores: dict[str, _SyntheticDrainQueue] = {}
     traces: dict[str, dict[str, list[Any]]] = {}
     reactivation_ids = {
         "real": UUID("00000000-0000-0000-0000-000000000001"),
         "alternate": UUID("00000000-0000-0000-0000-000000000002"),
     }
     epochs: dict[str, int] = {}
-    runtime.remove(binding_id)
-    for name, provider in (("real", real_operations), ("alternate", alternate_operations)):
+    for name in ("real", "alternate"):
         if name == "alternate":
             runtime.remove(binding_id)
-        trace: dict[str, list[Any]] = {"scanned_paths": [], "payloads": [], "drains": []}
+        store = _SyntheticDrainQueue()
+        stores[name] = store
+        active_queue: list[_SyntheticDrainQueue | None] = [store]
+        provider = (
+            real_operations
+            if name == "real"
+            else BindingLifecycleOperations(
+                scan_markdown_files=_alternative_scan,
+                ingest_changed_payload=_alternative_payload,
+                drain_outbox=store.alternate_drain,
+            )
+        )
+        trace: dict[str, list[Any]] = {
+            "scanned_paths": [],
+            "payloads": [],
+            "drains": [],
+            "drain_receipts": [],
+        }
         traces[name] = trace
         runtime.binding_lifecycle_operations = _traced_operations(provider, trace)
-        active[0] = name
         with monkeypatch.context() as scoped:
-            scoped.setattr(binding_removal, "uuid4", lambda value=reactivation_ids[name]: value)
-            registration = runtime.reactivate_removed(root)
-        active[0] = None
+            _install_synthetic_outbox(scoped, active_queue)
+            with scoped.context() as deterministic_id:
+                deterministic_id.setattr(
+                    binding_removal,
+                    "uuid4",
+                    lambda value=reactivation_ids[name]: value,
+                )
+                registration = runtime.reactivate_removed(root)
         epochs[name] = int(registration.extensions["contentEpoch"])
 
     assert traces["real"]["scanned_paths"] == traces["alternate"]["scanned_paths"]
     assert traces["real"]["payloads"] == traces["alternate"]["payloads"]
-    assert len(traces["real"]["scanned_paths"]) == len(traces["alternate"]["scanned_paths"]) == 1
+    assert len(traces["real"]["scanned_paths"]) == len(
+        traces["alternate"]["scanned_paths"]
+    ) == 1
     assert traces["real"]["drains"] == traces["alternate"]["drains"]
     assert traces["real"]["drains"][0]["binding_id"] == binding_id
     assert traces["real"]["drains"][0]["include_compatibility"] is False
-    assert len(captured["real"]) == len(captured["alternate"]) == len(
-        traces["real"]["scanned_paths"][0]
-    )
+    assert len(traces["real"]["drain_receipts"]) == len(
+        traces["alternate"]["drain_receipts"]
+    ) == 1
 
     normalized_rows: dict[str, list[tuple[str, str, str]]] = {}
+    normalized_receipts: dict[str, list[tuple[str, str, str]]] = {}
+    normalized_effects: dict[str, list[tuple[str, str, str]]] = {}
     for name in ("real", "alternate"):
         normalized_rows[name] = []
-        for row in captured[name]:
+        store = stores[name]
+        for row in store.rows.values():
+            if row["producer"] != "shared.instance.binding_reactivation":
+                continue
             payload = row["payload"]
-            binding = str(row["binding_id"])
+            binding = str(row["vault_binding_id"])
             relative_path = str(payload["relative_path"])
             content_hash = str(payload["hash"])
             expected_key = derive_idempotency_key(
@@ -263,37 +446,90 @@ def test_lifecycle_drain_contract(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
                 binding_id,
                 f"reactivation-{reactivation_ids[name]}:{epochs[name]}:{relative_path}:{content_hash}",
             )
-            assert row["key"] == expected_key
+            assert row["id"] == expected_key
             assert binding == binding_id
             normalized_rows[name].append((binding, relative_path, content_hash))
+        receipt = traces[name]["drain_receipts"][0]
+        assert receipt["source_binding_id"] == binding_id
+        assert receipt["unsettled"] == 0
+        normalized_receipts[name] = [
+            (
+                str(store.rows[row_id]["vault_binding_id"]),
+                str(store.rows[row_id]["payload"]["relative_path"]),
+                str(store.rows[row_id]["payload"]["hash"]),
+            )
+            for row_id in receipt["terminal_row_ids"]
+        ]
+        normalized_effects[name] = [
+            (
+                binding,
+                str(store.rows[row_id]["payload"]["relative_path"]),
+                str(store.rows[row_id]["payload"]["hash"]),
+            )
+            for row_id, binding, _provider_name in store.effects
+        ]
     assert normalized_rows["real"] == normalized_rows["alternate"]
+    assert normalized_receipts["real"] == normalized_receipts["alternate"]
+    assert normalized_effects["real"] == normalized_effects["alternate"]
+    assert all(row["phase"] == "terminal" for row in stores["real"].rows.values())
+    assert all(row["phase"] == "terminal" for row in stores["alternate"].rows.values())
 
     from tests._mvr05c_transfer_harness import transfer_pair
 
     transfer_traces: dict[str, dict[str, list[Any]]] = {}
+    transfer_stores: dict[str, _SyntheticDrainQueue] = {}
     transfer_compatibility: dict[str, bool] = {}
-    for name, use_alternate in (("real", False), ("alternate", True)):
+    for name in ("real", "alternate"):
         case_root = tmp_path / f"transfer-{name}"
         case_root.mkdir()
         source, destination, registration, stop_and_prove = transfer_pair(case_root, monkeypatch)
-        real_provider = production_binding_lifecycle_operations()
-        drain_calls: list[dict[str, object]] = []
-        if use_alternate:
-            provider = BindingLifecycleOperations(
+        store = _SyntheticDrainQueue()
+        transfer_stores[name] = store
+        store.seed("source-row", registration.vault_binding_id)
+        store.seed("compatibility-row", "compatibility-binding")
+        active_queue = [store]
+        from app.instance.binding_ids import COMPATIBILITY_BINDING_ID
+
+        compatibility_store = _SyntheticDrainQueue()
+        compatibility_store.seed("compatibility-selected-row", COMPATIBILITY_BINDING_ID)
+        if name == "real":
+            with monkeypatch.context() as compatibility_scope:
+                _install_synthetic_outbox(compatibility_scope, [compatibility_store])
+                compatibility_receipt = real_operations.drain_outbox(
+                    vault_root=Path(registration.path),
+                    binding_id=registration.vault_binding_id,
+                    include_compatibility=True,
+                )
+        else:
+            compatibility_receipt = compatibility_store.alternate_drain(
+                vault_root=Path(registration.path),
+                binding_id=registration.vault_binding_id,
+                include_compatibility=True,
+            )
+        assert compatibility_receipt["terminal_row_ids"] == ["compatibility-selected-row"]
+        assert compatibility_store.effects == [
+            (
+                "compatibility-selected-row",
+                COMPATIBILITY_BINDING_ID,
+                "production-worker" if name == "real" else "alternate-provider",
+            )
+        ]
+        provider = (
+            real_operations
+            if name == "real"
+            else BindingLifecycleOperations(
                 scan_markdown_files=_alternative_scan,
                 ingest_changed_payload=_alternative_payload,
-                drain_outbox=lambda **kwargs: real_provider.drain_outbox(
-                    vault_root=Path(kwargs["vault_root"]).resolve(),
-                    binding_id=str(kwargs["binding_id"]),
-                    include_compatibility=bool(kwargs.get("include_compatibility", False)),
-                ),
+                drain_outbox=store.alternate_drain,
             )
-        else:
-            provider = real_provider
-        trace = {"scanned_paths": [], "payloads": [], "drains": drain_calls}
+        )
+        drain_calls: list[dict[str, object]] = []
+        trace = {"scanned_paths": [], "payloads": [], "drains": drain_calls, "drain_receipts": []}
         transfer_traces[name] = trace
         source.binding_lifecycle_operations = _traced_operations(provider, trace)
-        source.transfer_to(destination, registration.vault_binding_id, stop_and_prove=stop_and_prove)
+        with monkeypatch.context() as scoped:
+            _install_synthetic_outbox(scoped, active_queue)
+            source.transfer_to(destination, registration.vault_binding_id, stop_and_prove=stop_and_prove)
         intent = json.loads((source.layout.root / "channel-transfer.json").read_text())
         transfer_compatibility[name] = bool(intent["compatibility_source"])
         assert len(drain_calls) == 2
@@ -307,17 +543,122 @@ def test_lifecycle_drain_contract(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
         ]
         assert intent["drain_receipt"]["source_binding_id"] == registration.vault_binding_id
         assert intent["final_drain_receipt"]["source_binding_id"] == registration.vault_binding_id
+        assert intent["drain_receipt"] == trace["drain_receipts"][0]
+        assert intent["final_drain_receipt"] == trace["drain_receipts"][1]
+        assert "source-row" in intent["drain_receipt"]["terminal_row_ids"]
+        assert "compatibility-row" not in intent["drain_receipt"]["terminal_row_ids"]
+        assert store.rows["compatibility-row"]["phase"] == "pending"
     assert transfer_compatibility["real"] == transfer_compatibility["alternate"]
-    assert len(transfer_traces["real"]["drains"]) == len(
-        transfer_traces["alternate"]["drains"]
-    ) == 2
+    normalize_transfer_receipts = lambda name: [
+        {
+            **receipt,
+            "source_binding_id": "same-source-binding",
+        }
+        for receipt in transfer_traces[name]["drain_receipts"]
+    ]
+    assert normalize_transfer_receipts("real") == normalize_transfer_receipts("alternate")
+    for name, provider in (("real", "production-worker"), ("alternate", "alternate-provider")):
+        assert [row[0] for row in transfer_stores[name].effects] == ["source-row"]
+        assert [row[2] for row in transfer_stores[name].effects] == [provider]
+
+
+
+class _SyntheticLifecycleQueue:
+    """Crashable claim receipt sink for the unchanged reactivation consumer."""
+
+    def __init__(self, mode: str) -> None:
+        self.mode = mode
+        self.rows: dict[str, dict[str, Any]] = {}
+        self.write_attempts: list[str] = []
+        self.effects: list[str] = []
+        self.drain_calls = 0
+        self.injected = False
+
+    def write(
+        self,
+        event: Any,
+        *,
+        idempotency_key: str,
+        vault_binding_id: str | None,
+        producer: str | None,
+        **_kwargs: Any,
+    ) -> str:
+        if not idempotency_key or not vault_binding_id:
+            raise AssertionError("synthetic queue requires stable lifecycle identity")
+        self.write_attempts.append(idempotency_key)
+        self.rows.setdefault(
+            idempotency_key,
+            {
+                "id": idempotency_key,
+                "binding_id": vault_binding_id,
+                "payload": dict(event.payload),
+                "producer": producer,
+                "phase": "pending",
+            },
+        )
+        return idempotency_key
+
+    def _effect_once(self, row: dict[str, Any]) -> None:
+        if row["id"] not in self.effects:
+            self.effects.append(str(row["id"]))
+
+    def drain(
+        self, *, vault_root: Path, binding_id: str, include_compatibility: bool = False
+    ) -> dict[str, Any]:
+        del vault_root
+        self.drain_calls += 1
+        if include_compatibility:
+            raise AssertionError("reactivation drain must remain binding scoped")
+        rows = [
+            row
+            for row in sorted(self.rows.values(), key=lambda item: str(item["id"]))
+            if row["binding_id"] == binding_id and row["phase"] != "terminal"
+        ]
+        if not self.injected and rows:
+            self.injected = True
+            first = rows[0]
+            if self.mode == "claimed-timeout":
+                first["phase"] = "claimed"
+                raise TimeoutError("synthetic claim holder timed out before effect")
+            if self.mode == "effect-outcome-timeout":
+                self._effect_once(first)
+                first["phase"] = "effect_outcome_durable"
+                raise TimeoutError("synthetic reply lost after durable effect receipt")
+            if self.mode == "indeterminate":
+                self._effect_once(first)
+                first["phase"] = "effect_reconciliation_required"
+                raise RuntimeError("synthetic effect outcome is indeterminate")
+            raise AssertionError(f"unknown synthetic failure mode: {self.mode}")
+
+        uncertain = [row for row in rows if row["phase"] == "effect_reconciliation_required"]
+        if uncertain:
+            raise RuntimeError("synthetic drain remains reconciliation-required")
+
+        terminal: list[str] = []
+        for row in rows:
+            if row["phase"] in {"pending", "claimed"}:
+                self._effect_once(row)
+            row["phase"] = "terminal"
+            terminal.append(str(row["id"]))
+        return {
+            "schema": "binding-transfer-drain.v1",
+            "source_binding_id": binding_id,
+            "terminal_row_ids": terminal,
+            "unsettled": 0,
+        }
+
+    def reconcile_indeterminate(self) -> None:
+        for row in self.rows.values():
+            if row["phase"] == "effect_reconciliation_required":
+                # Test authority supplies the exact durable outcome; the provider
+                # resumes receipt acknowledgement without applying the effect again.
+                row["phase"] = "effect_outcome_durable"
 
 
 def test_lifecycle_drain_failure_boundary(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from app.cli.binding_lifecycle import production_binding_lifecycle_operations
-    from app.instance.vault_registry import CapabilityNotReadyError
     from tests._mvr06b_handoff_harness import mvr06b_instance, stub_settings_reload
 
     runtime, _first, (second,) = mvr06b_instance(tmp_path, monkeypatch)
@@ -358,3 +699,70 @@ def test_lifecycle_drain_failure_boundary(
     assert recovered.vault_binding_id == binding_id
     assert recovered.extensions.get("lifecycleState") is None
     assert runtime.recover_reactivation() is None
+
+
+@pytest.mark.parametrize(
+    "mode,first_error",
+    (
+        ("claimed-timeout", TimeoutError),
+        ("effect-outcome-timeout", TimeoutError),
+        ("indeterminate", RuntimeError),
+    ),
+)
+def test_lifecycle_drain_partial_claim_timeout_and_indeterminate_recovery(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+    first_error: type[Exception],
+) -> None:
+    from app.cli.binding_lifecycle import production_binding_lifecycle_operations
+    from app.services import outbox as outbox_service
+    from tests._mvr06b_handoff_harness import mvr06b_instance, stub_settings_reload
+
+    runtime, _first, (second,) = mvr06b_instance(tmp_path, monkeypatch)
+    stub_settings_reload(monkeypatch)
+    binding_id = second.vault_binding_id
+    root = Path(second.path)
+    note = root / "uncertain-drain.md"
+    note.write_text("synthetic lifecycle drain source\n", encoding="utf-8")
+    runtime.remove(binding_id)
+
+    real = production_binding_lifecycle_operations()
+    queue = _SyntheticLifecycleQueue(mode)
+    runtime.binding_lifecycle_operations = BindingLifecycleOperations(
+        scan_markdown_files=real.scan_markdown_files,
+        ingest_changed_payload=real.ingest_changed_payload,
+        drain_outbox=queue.drain,
+    )
+    monkeypatch.setattr(outbox_service, "write_outbox_event", queue.write)
+
+    with pytest.raises(first_error):
+        runtime.reactivate_removed(root)
+    registration = runtime.registry.load().registrations[binding_id]
+    journal_path = runtime.layout.root / "binding-reactivation.json"
+    assert registration.extensions.get("lifecycleState") == "reactivating"
+    assert json.loads(journal_path.read_text(encoding="utf-8"))["phase"] == "derived_invalidated"
+
+    if mode == "indeterminate":
+        with pytest.raises(RuntimeError, match="reconciliation-required"):
+            runtime.recover_reactivation()
+        assert runtime.registry.load().registrations[binding_id].extensions.get(
+            "lifecycleState"
+        ) == "reactivating"
+        assert json.loads(journal_path.read_text(encoding="utf-8"))["phase"] == "derived_invalidated"
+        assert len(queue.effects) == 1
+        queue.reconcile_indeterminate()
+
+    recovered = runtime.recover_reactivation()
+    assert recovered is not None and recovered.vault_binding_id == binding_id
+    assert recovered.extensions.get("lifecycleState") is None
+    assert runtime.recover_reactivation() is None
+    assert json.loads(journal_path.read_text(encoding="utf-8"))["phase"] == "complete"
+
+    row_ids = set(queue.rows)
+    assert row_ids
+    assert set(queue.effects) == row_ids
+    assert len(queue.effects) == len(row_ids), "a completed or uncertain effect was replayed"
+    assert set(queue.write_attempts) == row_ids, "restart changed a durable idempotency key"
+    assert all(row["phase"] == "terminal" for row in queue.rows.values())
+    assert queue.drain_calls == (3 if mode == "indeterminate" else 2)

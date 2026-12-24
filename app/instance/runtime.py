@@ -984,11 +984,9 @@ class InstanceRegistryRuntime:
         self, destination: InstanceRegistryRuntime, vault_binding_id: str,
         *, stop_and_prove: Callable[[], DeploymentQuiescenceProof] | None = None,
     ) -> str:
-        self.require_binding_lifecycle_operations()
         return _ChannelTransferCoordinator(self, destination, stop_and_prove).transfer(vault_binding_id)
 
     def recover_transfer(self, destination: InstanceRegistryRuntime, *, stop_and_prove: Callable[[], DeploymentQuiescenceProof] | None = None) -> str:
-        self.require_binding_lifecycle_operations()
         return _ChannelTransferCoordinator(self, destination, stop_and_prove).recover()
 
     def relocate(
@@ -1042,13 +1040,11 @@ class InstanceRegistryRuntime:
     ) -> VaultRegistration:
         """MVR-06B same-channel tombstone reactivation with a full derived-state rebuild."""
 
-        self.require_binding_lifecycle_operations()
         from app.instance.binding_removal import BindingReactivationCoordinator
 
         return BindingReactivationCoordinator(self).reactivate_root(root)
 
     def recover_reactivation(self) -> VaultRegistration | None:
-        self.require_binding_lifecycle_operations()
         from app.instance.binding_removal import BindingReactivationCoordinator
 
         return BindingReactivationCoordinator(self).recover()
@@ -1422,6 +1418,7 @@ class _ChannelTransferCoordinator:
                 intent = self._load()
                 if intent["source_binding_id"] != binding_id:
                     raise RegistryError("another source transfer requires reconciliation")
+                self.source.require_binding_lifecycle_operations()
             else:
                 if (
                     self.lifecycle.stop_and_prove is None
@@ -1430,6 +1427,7 @@ class _ChannelTransferCoordinator:
                     raise CapabilityNotReadyError(
                         "source stopped-window lifecycle is required before transfer"
                     )
+                self.source.require_binding_lifecycle_operations()
                 source = self.source.require_initialized(binding_id)
                 destination_binding_id = f"binding-{uuid4()}"
                 self.source.ledger.require_transfer_destination(
@@ -1474,7 +1472,9 @@ class _ChannelTransferCoordinator:
     def recover(self) -> str:
         self._validate_participants()
         with self._locked():
-            return self._resume(self._load())
+            intent = self._load()
+            self.source.require_binding_lifecycle_operations()
+            return self._resume(intent)
 
     def _load(self) -> dict[str, Any]:
         from app.instance.instance_state import _read_private_json
