@@ -312,6 +312,9 @@ or policy gate. See `docs/CONTEXT_BUNDLES_RUNTIME/` and `docs/CONCEPTS/CONTEXT_B
 - The map also marks:
   - Internal interface abstractions (`VaultPort`, `KnowledgePort`, store protocols).
   - Representative internal functions used as runtime seams between modules.
+- Shared audit emission and its existing cache, optional JSONL and database persistence are owned
+  by `app.stores.audit`. A2A and relation producers use its typed emitter contract. The relation
+  index retains ownership of linking, and governance retains authority over admissibility.
 
 ## Layered cognitive/runtime architecture
 
