@@ -132,9 +132,9 @@ The executor supports deterministic tool execution for CI and development:
    - If `mock_result` is absent, the executor returns `{"status": "ok"}`.
 
 2. **Real vs. mock decision**:
-   - BuilderOps descriptors require an explicit binding. The binding enforces its enable flag
-     and an exact allowlist entry before invoking the owner. Missing bindings and disabled or
-     disallowed calls produce `mcp_tool_error`.
+   - BuilderOps descriptors require an explicit binding. The executor checks the binding's
+     enable flag and requires an exact allowlist entry before invoking the owner. Missing
+     bindings and disabled or disallowed calls produce `mcp_tool_error`.
    - `mcp.vault.append_note` uses `_should_use_real_tool(...)`. The setting-level check
      requires `mcp_vault_enable` or `mcp.enable` and, when configured, an allowlist
      containing the tool. Plan execution also applies structural R2 and its policy/WriteGuard
