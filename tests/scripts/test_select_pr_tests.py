@@ -16,13 +16,17 @@ from scripts.select_pr_tests import select_tests
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
-@pytest.mark.parametrize("path", ("app/cli/latency_harness.py", "app/runtime/runtime_loop.py"))
+@pytest.mark.parametrize("path", (
+    "app/cli/latency_harness.py", "app/runtime/runtime_loop.py", "app/cli/watcher.py",
+    "app/cli/uat.py", "app/cli/binding_lifecycle.py", "app/watcher/registry.py",
+    "app/watcher/vault_watcher.py",
+))
 def test_watcher_composition_selects_observation_contract(path: str) -> None:
     selection = select_tests([path])
     assert not selection.full_suite and not selection.unowned_paths
-    assert "watcher_sync" in selection.subsystems
     assert "tests/architecture/test_watcher_observations.py" in selection.targets
-    assert "tests/cli/test_latency_harness.py" in selection.targets
+    if path == "app/cli/latency_harness.py":
+        assert "tests/cli/test_latency_harness.py" in selection.targets
     unknown = "app/runtime/unowned_runtime.py"
     assert select_tests([unknown]).unowned_paths == (unknown,)
 

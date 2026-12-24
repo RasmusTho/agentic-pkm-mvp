@@ -657,6 +657,7 @@ SUBSYSTEMS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
             "tests/instance",
             "tests/architecture/test_lifecycle_drain.py",
             "tests/architecture/test_reactivation_projections.py",
+            "tests/architecture/test_watcher_observations.py",
             "tests/integration/test_multi_vault_background_lifecycle.py::test_binding_lifecycle_cli_removes_recovers_and_reactivates",
             "tests/integration/test_multi_vault_background_lifecycle.py::test_production_removal_and_reactivation_recover_after_every_durable_phase",
             "tests/integration/test_multi_vault_channel_transfer_lifecycle.py::test_production_transfer_recovers_after_every_durable_phase",
