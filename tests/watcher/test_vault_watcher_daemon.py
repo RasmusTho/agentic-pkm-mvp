@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from app.cli.watcher import question_observation_operations
+
 from pathlib import Path
 
 import pytest
@@ -34,6 +36,7 @@ content
     )
 
     summary, _ = run_watcher_tick(
+        question_operations=question_observation_operations(),
         vault_root=vault,
         snapshot_path=snapshot,
         skip_panel=True,
@@ -69,6 +72,7 @@ content
     sleeps: list[float] = []
 
     summaries = run_watcher_daemon(
+        question_operations=question_observation_operations(),
         vault_root=vault,
         snapshot_path=snapshot,
         skip_panel=True,
@@ -109,6 +113,7 @@ uuid: 00000000-0000-0000-0000-000000000000
     snapshot = tmp_path / "state" / "panel-candidate.json"
 
     summary, _ = run_watcher_tick(
+        question_operations=question_observation_operations(),
         vault_root=vault,
         snapshot_path=snapshot,
         skip_panel=True,

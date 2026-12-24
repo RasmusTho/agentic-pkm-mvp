@@ -657,6 +657,7 @@ SUBSYSTEMS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
             "tests/instance",
             "tests/architecture/test_lifecycle_drain.py",
             "tests/architecture/test_reactivation_projections.py",
+            "tests/architecture/test_watcher_observations.py",
             "tests/integration/test_multi_vault_background_lifecycle.py::test_binding_lifecycle_cli_removes_recovers_and_reactivates",
             "tests/integration/test_multi_vault_background_lifecycle.py::test_production_removal_and_reactivation_recover_after_every_durable_phase",
             "tests/integration/test_multi_vault_channel_transfer_lifecycle.py::test_production_transfer_recovers_after_every_durable_phase",
@@ -775,6 +776,8 @@ SUBSYSTEMS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
             # its CLI regressions live in tests/watcher (same single-file
             # granularity as runtime_health's app/cli/health.py).
             "app/cli/watcher.py",
+            "app/cli/latency_harness.py",
+            "app/runtime/runtime_loop.py",
             # The scripted vault UAT bootstrap mutates watcher ingest scope
             # and runs the watcher path; keep its CLI contract in the same
             # subsystem instead of failing closed as an unowned app module.
@@ -782,6 +785,8 @@ SUBSYSTEMS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
             "scripts/run_live_watcher.sh",
             "tests/watcher/",
             "tests/sync/",
+            "tests/architecture/test_watcher_observations.py",
+            "tests/cli/test_latency_harness.py",
             "tests/e2e/test_runtime_loop_vault_test.py",
             "tests/e2e/test_watcher_registry_e2e.py",
             "tests/e2e/test_panel_watcher_e2e.py",
@@ -790,6 +795,8 @@ SUBSYSTEMS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
             "tests/watcher",
             "tests/sync",
             "tests/cli/test_uat_seed_cli.py",
+            "tests/architecture/test_watcher_observations.py",
+            "tests/cli/test_latency_harness.py",
             *E2E_TARGETS["watcher_sync"],
         ),
     ),
@@ -1128,6 +1135,7 @@ SUBSYSTEMS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
             "tests/episode_debrief",
             "tests/invariants",
             "tests/architecture/test_cross_scope_flow_schema.py",
+            "tests/architecture/test_watcher_observations.py",
         ),
     ),
     (
@@ -1202,7 +1210,7 @@ SUBSYSTEMS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
             "tests/standing_questions/",
             "docs/STANDING_QUESTIONS/",
         ),
-        ("tests/standing_questions",),
+        ("tests/standing_questions", "tests/architecture/test_watcher_observations.py"),
     ),
     (
         "media",

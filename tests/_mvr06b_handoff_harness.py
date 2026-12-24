@@ -9,6 +9,8 @@ registry, intent, journal, or ledger directly.
 
 from __future__ import annotations
 
+from app.cli.watcher import observed_ingest_payload
+
 from pathlib import Path
 
 import pytest
@@ -240,7 +242,7 @@ def drive_watcher_during_waits(
 
     def wait_for_stage(activation, record, *, required_stage):
         for _ in range(3):
-            watcher_registry.run_registry_once(config_path)
+            watcher_registry.run_registry_once(config_path, ingest_changed_payload=observed_ingest_payload())
         original(activation, record, required_stage=required_stage)
         if required_stage == "acknowledged" and after_acknowledged is not None:
             after_acknowledged(record)

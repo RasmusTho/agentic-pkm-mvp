@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from app.cli.watcher import observed_ingest_payload
+
 import json
 import logging
 import os
@@ -650,7 +652,7 @@ def test_run_spec_tick_does_not_count_panel_when_emit_returns_none(tmp_path, mon
     monkeypatch.setattr("app.watcher.registry._panel_candidate_for_path", lambda *_: (True, True))
     monkeypatch.setattr("app.watcher.registry._auto_exec_enabled", lambda *_args, **_kwargs: True)
 
-    summary = _run_spec_tick(cfg, spec, state, now=note_path.stat().st_mtime + 1)
+    summary = _run_spec_tick(cfg, spec, state, now=note_path.stat().st_mtime + 1, ingest_changed_payload=observed_ingest_payload())
 
     assert summary["emitted_in_tick"] == 0
     assert state.intents_emitted == 0
@@ -706,17 +708,17 @@ def test_run_spec_tick_emits_second_panel_change_after_idle_tick(tmp_path, monke
     monkeypatch.setattr("app.watcher.registry._auto_exec_enabled", lambda *_args, **_kwargs: True)
 
     first_mtime = note_path.stat().st_mtime
-    first = _run_spec_tick(cfg, spec, state, now=first_mtime + 0.1)
+    first = _run_spec_tick(cfg, spec, state, now=first_mtime + 0.1, ingest_changed_payload=observed_ingest_payload())
     assert first["emitted_in_tick"] == 1
 
-    idle = _run_spec_tick(cfg, spec, state, now=first_mtime + 0.6)
+    idle = _run_spec_tick(cfg, spec, state, now=first_mtime + 0.6, ingest_changed_payload=observed_ingest_payload())
     assert idle["emitted_in_tick"] == 0
 
     note_path.write_text("%% AI %%\n- [x] Make this note evergreen <!--ai:id=promote.evergreen-->\n%% AI %%\n", encoding="utf-8")
     second_mtime = first_mtime + 2
     os.utime(note_path, (second_mtime, second_mtime))
 
-    second = _run_spec_tick(cfg, spec, state, now=first_mtime + 1.6)
+    second = _run_spec_tick(cfg, spec, state, now=first_mtime + 1.6, ingest_changed_payload=observed_ingest_payload())
     assert second["emitted_in_tick"] == 1
     assert emissions == [str(note_path.relative_to(vault)), str(note_path.relative_to(vault))]
 

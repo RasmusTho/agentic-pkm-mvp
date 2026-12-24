@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from app.cli.watcher import observed_ingest_payload
+
 from dataclasses import replace
 from datetime import date, datetime, timezone
 from pathlib import Path
@@ -81,6 +83,7 @@ def _run_cycle(
         process_panel_notes_inline=False,
         sync_cadence=sync_cadence or SyncTickCadence(),
         scheduled_feature_operations=operations,
+        ingest_changed_payload=observed_ingest_payload(),
     )
 
 

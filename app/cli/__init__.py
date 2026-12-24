@@ -2007,6 +2007,8 @@ def runtime_loop(
     except OutboxPathError as exc:
         raise click.ClickException(str(exc))
 
+    from app.cli.watcher import question_observation_operations
+
     cfg = RuntimeLoopConfig(
         snapshot_path=snapshot_path,
         poll_seconds=max(interval, 0) or 30,
@@ -2016,6 +2018,7 @@ def runtime_loop(
         dry_run=dry_run,
         run_panels=run_panels,
         run_promotion_consumer=consume_promotions,
+        question_operations=question_observation_operations(),
         outbox_path=resolved_outbox,
     )
 
@@ -2073,7 +2076,10 @@ def go_live_check(
     click.echo(f"Outbox path: {resolved_outbox if resolved_outbox is not None else '- (not set; dry-run)'}")
 
     try:
+        from app.cli.watcher import question_observation_operations
+
         summary, messages = run_watcher_tick(
+            question_operations=question_observation_operations(),
             vault_root=resolved_vault,
             snapshot_path=None,
             skip_panel=False,

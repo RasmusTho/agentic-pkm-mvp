@@ -16,18 +16,18 @@ def production_binding_lifecycle_operations() -> BindingLifecycleOperations:
     """Compose the canonical watcher/outbox adapters at the interaction boundary."""
 
     from app.instance.runtime import BindingLifecycleOperations
+    from app.cli.watcher import observed_ingest_payload
     from app.jobs.episodes_projection import rebuild_episodes_projection
     from app.standing_questions.projection import (
         QuestionsDirectoryMissingError,
         rebuild_standing_questions_projection,
     )
-    from app.watcher.registry import ingest_vault_changed_payload
     from app.watcher.vault_watcher import _scan_md_files
     from app.workers.outbox_worker import drain_binding_outbox
 
     return BindingLifecycleOperations(
         scan_markdown_files=_scan_md_files,
-        ingest_changed_payload=ingest_vault_changed_payload,
+        ingest_changed_payload=observed_ingest_payload(),
         drain_outbox=drain_binding_outbox,
         rebuild_episodes_projection=rebuild_episodes_projection,
         rebuild_standing_questions_projection=rebuild_standing_questions_projection,

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from app.cli.watcher import observed_ingest_payload
+
 import json
 from pathlib import Path
 
@@ -94,6 +96,7 @@ def test_registry_collect_suppresses_scoped_settings_control(tmp_path: Path) -> 
         panel_auto_exec_enabled=True,
         action_mappings={},
         process_panel_notes_inline=True,
+        ingest_changed_payload=observed_ingest_payload(),
     )
     assert emitted is None
     assert not cfg.outbox_path.exists()
@@ -125,6 +128,7 @@ def test_registry_deleted_settings_source_reloads_once(
         now=0.0,
         states={spec.name: state},
         handled_settings_sources=set(),
+        ingest_changed_payload=observed_ingest_payload(),
     )
 
     assert observed == [Path("settings/global.md")]
@@ -148,7 +152,7 @@ def test_scoped_daemon_does_not_accumulate_unbounded_tick_state(tmp_path: Path) 
     }
     state = WatcherState(files=historical_files, ticks_run=17, changed_detected=99, intents_emitted=23)
 
-    summary = registry._run_spec_tick(cfg, spec, state, now=1_700_000_000.0)
+    summary = registry._run_spec_tick(cfg, spec, state, now=1_700_000_000.0, ingest_changed_payload=observed_ingest_payload())
 
     assert summary["changed_in_tick"] == 2
     assert set(state.files) == {
@@ -193,6 +197,7 @@ def test_scoped_daemon_updates_heartbeat(tmp_path: Path, monkeypatch: pytest.Mon
         observation_only: bool = False,
         legacy_screen_retention_reader=None,
         screen_control_grant_revoker=None,
+        ingest_changed_payload=None,
     ) -> dict[str, object]:
         forwarded_callbacks.append((legacy_screen_retention_reader, screen_control_grant_revoker))
         del (
@@ -205,6 +210,7 @@ def test_scoped_daemon_updates_heartbeat(tmp_path: Path, monkeypatch: pytest.Mon
             retain_unemitted_observations,
             legacy_screen_retention_reader,
             screen_control_grant_revoker,
+            ingest_changed_payload,
         )
         assert allow_source_writeback is True
         assert observation_only is False
@@ -226,6 +232,7 @@ def test_scoped_daemon_updates_heartbeat(tmp_path: Path, monkeypatch: pytest.Mon
         max_ticks=2,
         legacy_screen_retention_reader=legacy_reader,
         screen_control_grant_revoker=grant_revoker,
+        ingest_changed_payload=observed_ingest_payload(),
     )
 
     assert heartbeat_calls == [100.0, 101.0]
@@ -254,8 +261,8 @@ def test_daemon_file_outputs_are_bounded(tmp_path: Path) -> None:
         }
     )
 
-    summary1 = registry._run_spec_tick(cfg, spec, state, now=1_700_000_100.0)
-    summary2 = registry._run_spec_tick(cfg, spec, state, now=1_700_000_110.0)
+    summary1 = registry._run_spec_tick(cfg, spec, state, now=1_700_000_100.0, ingest_changed_payload=observed_ingest_payload())
+    summary2 = registry._run_spec_tick(cfg, spec, state, now=1_700_000_110.0, ingest_changed_payload=observed_ingest_payload())
 
     assert summary1["changed_in_tick"] == 2
     assert summary2["changed_in_tick"] == 0
