@@ -302,3 +302,45 @@ def test_historical_terminal_reconciliation_rejects_revision_change(tmp_path, mo
     monkeypatch.setattr(supervisor, "_require_current_config", lambda: None)
     with pytest.raises(linux.PostgresDeployError):
         supervisor._reconcile_failed(operation_id, changed, False)
+
+
+_LEGACY_PIN_REVISION = "a" * 40
+_CANDIDATE_REVISION = "b" * 40
+
+
+def _write_pin(path, *tags: str):
+    path.write_text("".join(f"APP_IMAGE_TAG={tag}\n" for tag in tags) + "APP_IMAGE_DIGEST_SUFFIX=\n")
+    return path
+
+
+def test_compose_selected_revision_prefers_caller_image_override(tmp_path) -> None:
+    from app.ops.postgres_deploy_linux import compose_selected_revision
+
+    # The PROD migration token probe runs `APP_IMAGE_TAG=<target> compose run migrate`
+    # while the pin still names the legacy image: Compose runs the override (#6959).
+    pin = _write_pin(tmp_path / "prod.env", _LEGACY_PIN_REVISION)
+    assert compose_selected_revision(pin, {"APP_IMAGE_TAG": _CANDIDATE_REVISION}) == _CANDIDATE_REVISION
+
+
+def test_compose_selected_revision_falls_back_to_pin_and_fails_closed(tmp_path) -> None:
+    from app.ops.postgres_deploy_linux import compose_selected_revision
+
+    pin = _write_pin(tmp_path / "prod.env", _LEGACY_PIN_REVISION)
+    assert compose_selected_revision(pin, {}) == _LEGACY_PIN_REVISION
+    for malformed in ("", "dev-local", "--unsafe", _CANDIDATE_REVISION + "\n"):
+        with pytest.raises(PostgresDeployError):
+            compose_selected_revision(pin, {"APP_IMAGE_TAG": malformed})
+    ambiguous = _write_pin(tmp_path / "ambiguous.env", _LEGACY_PIN_REVISION, _CANDIDATE_REVISION)
+    with pytest.raises(PostgresDeployError):
+        compose_selected_revision(ambiguous, {})
+
+
+def test_guard_checks_file_protocol_of_the_image_compose_selects() -> None:
+    from pathlib import Path
+
+    from app.ops import postgres_deploy_linux as linux
+
+    source = Path(linux.__file__).read_text()
+    checkpoint = source.split("checkpoint['name'] = 'selected_image_file_protocol'", 1)[1]
+    checkpoint = checkpoint.split("checkpoint['name'] = 'database_target_binding'", 1)[0]
+    assert "require_file_protocol(cfg.root, compose_selected_revision(pin, os.environ))" in checkpoint
