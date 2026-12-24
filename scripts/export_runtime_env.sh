@@ -274,6 +274,7 @@ from __future__ import annotations
 import os
 import re
 from pathlib import Path
+from scripts.compose_env import compose_env_literal
 
 _operator_provider = os.environ.get("LLM_PROVIDER")
 if not (_operator_provider or "").strip():
@@ -372,9 +373,22 @@ if not provider:
 if provider:
     print(f"LLM_PROVIDER={provider}")
 
-model = (env.get("LLM_MODEL") or "").strip() or (getattr(llm_ref, "model", None) or "").strip()
-if model:
-    print(f"LLM_MODEL={model}")
+# Resolve both aliases from the same settings snapshot. The fallback parser
+# supplies only the plain LLM_MODEL, as it did before Ollama alias expansion.
+ollama_model = None
+if provider == "ollama":
+    ollama_model = env.get("OLLAMA_MODEL") or env.get("LLM_MODEL")
+    if not ollama_model and Providers is not None and isinstance(providers, Providers):
+        ollama_model = getattr(llm_ref, "model", None)
+
+if ollama_model:
+    literal = compose_env_literal(ollama_model)
+    print(f"OLLAMA_MODEL={literal}")
+    print(f"LLM_MODEL={literal}")
+else:
+    model = (env.get("LLM_MODEL") or "").strip() or (getattr(llm_ref, "model", None) or "").strip()
+    if model:
+        print(f"LLM_MODEL={model}")
 
 base_url = (env.get("OPENAI_BASE_URL") or "").strip() or (getattr(llm_ref, "base_url", None) or "").strip()
 if base_url:
@@ -595,10 +609,6 @@ base_url = (
 if not base_url:
     base_url = getattr(llm_ref, "base_url", None) if llm_ref else None
 
-model = os.getenv("OLLAMA_MODEL") or os.getenv("LLM_MODEL")
-if not model:
-    model = getattr(llm_ref, "model", None) if llm_ref else None
-
 embed_model = os.getenv("OLLAMA_EMBED_MODEL") or os.getenv("EMBED_MODEL")
 if not embed_model:
     embed_model = getattr(embed_ref, "model", None) if embed_ref else None
@@ -617,9 +627,6 @@ ollama_host = _strip_v1(base_url)
 if ollama_host:
     print(f"OLLAMA_HOST={compose_env_literal(ollama_host)}")
     print(f"OLLAMA_URL={compose_env_literal(ollama_host)}")
-if model:
-    print(f"OLLAMA_MODEL={compose_env_literal(model)}")
-    print(f"LLM_MODEL={compose_env_literal(model)}")
 if embed_model:
     print(f"OLLAMA_EMBED_MODEL={compose_env_literal(embed_model)}")
     print(f"EMBED_MODEL={compose_env_literal(embed_model)}")

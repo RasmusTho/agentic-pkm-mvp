@@ -11,6 +11,7 @@ deprecated ``app.store`` package (ADR-0013).
 from __future__ import annotations
 
 import json
+import logging
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -22,12 +23,25 @@ from app.db.replay_projection_schema import assert_replay_projection_schema
 from app.instance.binding_ids import COMPATIBILITY_BINDING_ID
 from app.standing_questions.question_store import (
     QUESTION_DIRECTORY,
+    legacy_evidence_indices,
     parse_question_note,
     parse_rfc3339_datetime,
 )
 from app.vault.manager import iter_vault_markdown_files
 
 STANDING_QUESTIONS_TABLE = "standing_questions"
+_LOGGER = logging.getLogger(__name__)
+
+
+class LegacyQuestionEvidenceError(RuntimeError):
+    """A complete projection requires explicit historical evidence recovery."""
+
+    def __init__(self, missing: dict[str, tuple[int, ...]]) -> None:
+        self.missing = missing
+        super().__init__(
+            f"Missing content_hash at Question evidence indices {missing}. "
+            "Use QuestionStore.recover_legacy_evidence with verified historical observations."
+        )
 
 
 class QuestionsDirectoryMissingError(FileNotFoundError):
@@ -76,11 +90,14 @@ def read_standing_questions_projection(vault_binding_id: str) -> list[dict[str, 
 
 def _read_question_notes(
     vault_root: Path | str,
+    *,
+    require_complete: bool = True,
 ) -> tuple[list[tuple[str, dict[str, Any]]], list[dict[str, Any]]]:
     """Parse every Question note under the vault's ``questions/`` directory.
 
     A note that fails frontmatter parsing or schema validation is skipped (collected,
     not raised) so one malformed file cannot abort the rebuild for every valid note.
+    Legacy evidence blocks projection replacement before any database operation.
     Raises :class:`QuestionsDirectoryMissingError` if the directory itself is absent.
     """
     resolved_root = Path(vault_root).expanduser().resolve()
@@ -91,6 +108,7 @@ def _read_question_notes(
         )
     notes: list[tuple[str, dict[str, Any]]] = []
     skipped: list[dict[str, Any]] = []
+    legacy: dict[str, tuple[int, ...]] = {}
     # Reuses the shared vault walker (#2522 nested-vault boundary) instead of a hand-rolled
     # glob, so a nested child vault's notes are never projected into the parent's table.
     for path in sorted(iter_vault_markdown_files(resolved_root, subtree_root=root)):
@@ -98,18 +116,29 @@ def _read_question_notes(
             continue
         source_path = path.relative_to(resolved_root).as_posix()
         try:
-            note = parse_question_note(path.read_text(encoding="utf-8"))
+            content = path.read_text(encoding="utf-8")
+            note = parse_question_note(content)
         except (ValueError, ValidationError) as exc:
+            if isinstance(exc, ValidationError) and (missing := legacy_evidence_indices(content)):
+                legacy[source_path] = missing
+                continue
             skipped.append({"note_path": source_path, "reason": str(exc)})
             continue
         notes.append((source_path, note))
+    if legacy:
+        error = LegacyQuestionEvidenceError(legacy)
+        if require_complete:
+            raise error
+        # Matching and refresh can still process healthy siblings independently.
+        _LOGGER.error("%s", error)
     return notes, skipped
 
 
-def iter_question_notes(vault_root: Path | str) -> list[tuple[str, dict[str, Any]]]:
-    """Return every schema-valid Question note under the vault. See
-    :func:`rebuild_standing_questions_projection` for how skipped notes are reported."""
-    notes, _skipped = _read_question_notes(vault_root)
+def iter_question_notes(
+    vault_root: Path | str, *, require_complete: bool = False
+) -> list[tuple[str, dict[str, Any]]]:
+    """Report legacy evidence and return healthy notes, or refuse a partial projection read."""
+    notes, _skipped = _read_question_notes(vault_root, require_complete=require_complete)
     return notes
 
 
@@ -233,7 +262,8 @@ def rebuild_standing_questions_projection(
 ) -> ProjectionRebuildSummary:
     """Replace every derived row with the canonical vault state in one transaction.
 
-    A malformed note is skipped, not fatal, to the rest of the rebuild. If the
+    Legacy evidence raises LegacyQuestionEvidenceError before replacement.
+    Other malformed notes are skipped and reported. If the
     ``questions/`` directory itself is missing, this raises instead of truncating the
     projection down to nothing -- see :class:`QuestionsDirectoryMissingError`.
     """
@@ -243,6 +273,7 @@ def rebuild_standing_questions_projection(
 
 
 __all__ = [
+    "LegacyQuestionEvidenceError",
     "ProjectionRebuildSummary",
     "QuestionsDirectoryMissingError",
     "STANDING_QUESTIONS_TABLE",

@@ -10,6 +10,7 @@ import pytest
 
 from app.instance.binding_ids import COMPATIBILITY_BINDING_ID
 from app.standing_questions.projection import (
+    LegacyQuestionEvidenceError,
     QuestionsDirectoryMissingError,
     _postgres_timestamptz_value,
     iter_question_notes,
@@ -18,6 +19,7 @@ from app.standing_questions.projection import (
 )
 from app.standing_questions.question_store import QuestionStore, parse_rfc3339_datetime
 from app.write_guard import WriteGuard
+from scripts.yaml_roundtrip import dump_frontmatter
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -237,6 +239,29 @@ def test_projection_rebuilds_from_vault(scratch_db: str, tmp_path: Path) -> None
     assert first.inserted == second.inserted == 1
     assert baseline == rebuilt
     assert rebuilt[0][0] == note["question_id"]
+
+
+@pytest.mark.pg
+def test_legacy_evidence_refusal_preserves_existing_projection(scratch_db: str, tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    note, _ = store.create_question(text="Keep my row?", scope="work", registered_via="explicit")
+    rebuild_standing_questions_projection(tmp_path)
+    before = read_standing_questions_projection(COMPATIBILITY_BINDING_ID)
+    assert [row["question_id"] for row in before] == [note["question_id"]]
+
+    note["evidence"] = [{
+        "artifact_ref": "note:legacy",
+        "source_stream": "vault.activity",
+        "matched_at": "2026-07-11T11:00:00Z",
+        "confidence_class": "high",
+        "provenance_ref": "receipt:legacy",
+        "quoted_span": "archived observation",
+    }]
+    path = tmp_path / "questions" / f"{note['question_id']}.md"
+    path.write_text(dump_frontmatter(note, note["text"]), encoding="utf-8")
+    with pytest.raises(LegacyQuestionEvidenceError):
+        rebuild_standing_questions_projection(tmp_path)
+    assert read_standing_questions_projection(COMPATIBILITY_BINDING_ID) == before
 
 
 @pytest.mark.pg
