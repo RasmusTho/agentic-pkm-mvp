@@ -1278,7 +1278,11 @@ def _check_youtube_sync(*, vault_context: Any = None) -> Dict[str, Any]:
 
         if vault_context is None:
             vault_context = resolve_active_vault_context()
-        payload = collect_youtube_sync_status(vault_context=vault_context)
+        from app.ops.host_secret_bootstrap import load_runtime_secret_values
+
+        payload = collect_youtube_sync_status(
+            vault_context=vault_context, runtime_secret_lookup=load_runtime_secret_values
+        )
     except Exception as exc:
         return _result(
             True,

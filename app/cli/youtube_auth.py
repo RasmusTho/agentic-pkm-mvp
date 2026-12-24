@@ -24,6 +24,7 @@ from app.knowledge_acquisition.youtube_oauth import (
 )
 from app.ops.host_secret_bootstrap import (
     HOST_SECRET_RUNTIME_ENV_FILE,
+    load_runtime_secret_values,
     materialize_consumer_environment,
 )
 from app.knowledge_acquisition.youtube_token_store import (
@@ -106,7 +107,7 @@ def _view() -> dict[str, object]:
             return {"status": "absent", "reason_code": "auth_missing", "scopes": [], "token_store": "encrypted"}
         if len(rows) != 1:
             return {**unavailable, "reason_code": "ambiguous_bindings"}
-        store = YouTubeTokenStore(read_only=True)
+        store = YouTubeTokenStore(read_only=True, runtime_secret_lookup=load_runtime_secret_values)
         result = youtube_account_status(rows[0].account_binding_id, binding_store=bindings, token_store=store)
         state = result.get("status")
         reason = result.get("reason_code")
@@ -158,7 +159,7 @@ def connect(target_environment: str) -> None:
             # Fail before device consent when the delivered encryption boundary
             # is absent or malformed; otherwise the flow would only fail after
             # Google consent, when the account is first persisted.
-            resolve_token_store_key(environment)
+            resolve_token_store_key(environment, runtime_secret_lookup=load_runtime_secret_values)
             services = build_youtube_inbox_dev_services(environment=environment)
             connection = services.binder.start_device_connection()
             click.echo(json.dumps({"status": "authorization_required", **connection.public_view()}, sort_keys=True))

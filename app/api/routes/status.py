@@ -10,7 +10,9 @@ router = APIRouter()
 
 @router.get("/status", response_model=SystemStatus)
 async def status() -> SystemStatus:
-    return get_system_status()
+    from app.ops.host_secret_bootstrap import load_runtime_secret_values
+
+    return get_system_status(runtime_secret_lookup=load_runtime_secret_values)
 
 
 __all__ = ["router"]
