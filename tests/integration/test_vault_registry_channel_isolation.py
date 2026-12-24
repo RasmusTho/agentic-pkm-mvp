@@ -605,6 +605,53 @@ def test_transfer_preserves_unknown_binding_refusal_before_missing_operations(tm
     assert not (source.layout.root / "channel-transfer.json").exists()
 
 
+@pytest.mark.parametrize("lease_mismatch", ["channel", "root"])
+def test_transfer_preserves_source_lease_guard_before_missing_operations(
+    tmp_path, lease_mismatch
+) -> None:
+    host_global = tmp_path / "host-global"
+    source = _runtime(tmp_path, "dev", host_global)
+    destination = _runtime(tmp_path, "test", host_global)
+    root = tmp_path / "vault"
+    root.mkdir()
+    registration = source.bootstrap_env_binding(vault_root=root, watcher_vault_path=root)
+    registration = source.complete_initialization(
+        registration.vault_binding_id,
+        vault_id="vault-transfer",
+        local_instance_id=registration.local_instance_id or "local-transfer",
+    )
+
+    with source.ledger._locked():
+        key = source.ledger._load_or_create_key_locked(allow_create=False)
+        current = source.ledger._load_or_create_ledger_locked(key, allow_create=False)
+        lease = current.leases[registration.vault_binding_id]
+        mismatch = {"channel_id": "wrong-channel"} if lease_mismatch == "channel" else {
+            "root_fingerprint": "wrong-root"
+        }
+        leases = {
+            **current.leases,
+            registration.vault_binding_id: replace(lease, **mismatch),
+        }
+        source.ledger._write_ledger_locked(replace(current, leases=leases), key)
+
+    source.binding_lifecycle_operations = None
+    before_source_registry = source.registry.load()
+    before_destination_registry = destination.registry.load()
+    before_ledger = source.ledger.load()
+
+    with pytest.raises(LedgerError, match="matching active ownership lease"):
+        source.transfer_to(
+            destination,
+            registration.vault_binding_id,
+            stop_and_prove=lambda: None,
+        )
+
+    assert source.registry.load() == before_source_registry
+    assert destination.registry.load() == before_destination_registry
+    assert source.ledger.load() == before_ledger
+    assert not (source.layout.root / "channel-transfer.json").exists()
+
+
 def test_direct_or_forged_transfer_call_cannot_skip_source_stopped_window(tmp_path) -> None:
     host_global = tmp_path / "host-global"
     source = _runtime(tmp_path, "dev", host_global)

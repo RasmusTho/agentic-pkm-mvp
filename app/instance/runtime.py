@@ -1437,10 +1437,12 @@ class _ChannelTransferCoordinator:
                 snapshot = self.source.registry.load()
                 if snapshot.registrations.get(binding_id) != source:
                     raise RegistryError("source changed while preparing transfer")
-                self.source.require_binding_lifecycle_operations()
                 with self.source.ledger.active_binding_fence(
                     binding_id, channel_id=self.source.layout.channel_id, root=Path(source.path)
                 ):
+                    # Preserve the source channel/root lease guard before reporting
+                    # a missing provider, then fail before the first registry write.
+                    self.source.require_binding_lifecycle_operations()
                     if "bindingRevision" not in source.extensions:
                         source = replace(
                             source,
