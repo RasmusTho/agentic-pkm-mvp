@@ -276,7 +276,7 @@ def build_production_operation_runtime(
     archive_configs: dict[str, ArchivalOperationServerConfig] = {}
     try:
         from app.config.environment import active_environment
-        from app.ops.heimdal_cold_volume import load_channel_archive_metadata, require_archive_volume_ready
+        from app.ops import heimdal_cold_volume
         from app.heimdal.local_archive import resolve_retention_window_days
         from app.heimdal import raw_read_gate, raw_store
         from app.heimdal.local_archive import OPERATION_RESTORE_SERVICE
@@ -287,7 +287,7 @@ def build_production_operation_runtime(
             raise ValueError("fixed operation reader unavailable")
         raw_store.resolve_raw_store_key()
         channel = active_environment()
-        require_archive_volume_ready(load_channel_archive_metadata(config_root=config_root, channel=channel), expected_channel=channel)
+        heimdal_cold_volume.require_archive_volume_ready(heimdal_cold_volume.load_channel_archive_metadata(config_root=config_root, channel=channel), expected_channel=channel)
         with context_bound_read_window(context, registry_store=registry) as roots:
             for selected_root in roots:
                 if registry.load().registrations[selected_root.vault_binding_id].extensions.get("status") != "initialized":
@@ -297,7 +297,7 @@ def build_production_operation_runtime(
                 except Exception:
                     continue
                 archive_configs[selected_root.vault_binding_id] = ArchivalOperationServerConfig(
-                    config_root, channel, selected_root.root)
+                    config_root, channel, selected_root.root, archive_volume=heimdal_cold_volume)
     except Exception:
         archive_configs.clear()
     if not archive_configs or (operation_id in {"artifact.archive", "artifact.restore"}

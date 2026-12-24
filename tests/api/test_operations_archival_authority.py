@@ -33,13 +33,14 @@ def archived_host(tmp_path, monkeypatch):
 
     def qualify(*args, **kwargs):
         proof = _volume_ready(archive_root)
-        raw_store.configure_cold_archive_root(archive_root, verified_volume=proof,
-                                             expected_archive_ref=_ARCHIVE_REF)
+        raw_store.configure_cold_archive_root(
+            archive_root, verified_volume=proof, expected_archive_ref=_ARCHIVE_REF,
+            volume_verifier=heimdal_cold_volume.is_verified_archive_volume_ready,
+        )
         return proof
 
-    for module in (heimdal_cold_volume, local_archive):
-        monkeypatch.setattr(module, "load_channel_archive_metadata", lambda **_: metadata)
-        monkeypatch.setattr(module, "require_archive_volume_ready", qualify)
+    monkeypatch.setattr(heimdal_cold_volume, "load_channel_archive_metadata", lambda **_: metadata)
+    monkeypatch.setattr(heimdal_cold_volume, "require_archive_volume_ready", qualify)
     monkeypatch.setenv("PKM_CONFIG_ROOT", str(tmp_path / "config"))
     yield host
     raw_store.reset_memory_raw_store()
