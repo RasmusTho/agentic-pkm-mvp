@@ -82,40 +82,68 @@ print(json.dumps(sorted((source, target)
         ("app.workers.nested.relative", targets[2]): "execution-forward-only",
     }
 
-    # Bind the actual production composition to recording feature operations. The
-    # alternate provider is passed to the same worker without changing its code.
-    from app.episode_debrief import synthesis
-    calls: list[object] = []
+    # Run real production providers against synthetic filesystem, store and
+    # outbox adapters, then independently implement the same operation surface.
+    from dataclasses import replace
+    from tests.workers.test_handler_idempotency_harness import (
+        _setup_debrief_trigger_created, _setup_panel_scan_requested,
+        _setup_promote_intent_created,
+    )
+    from app.promotion.consumer import reset_promotion_dedup_store
+    from app.stores import reset_store_backends
+    from app.objects import _MEMORY_STORE
+    from app.write_guard import DEFAULT_WRITE_GUARD
 
-    def refresh(**kwargs):
-        calls.append(("refresh", kwargs["note_uuid"], kwargs["vault_root"]))
-
-    def execute(note_uuid, **kwargs):
-        calls.append(("execute", note_uuid, kwargs["trace_id"], kwargs["trigger"],
-                      kwargs["producing_binding_id"]))
-        return SimpleNamespace(emitted_count=2)
-
-    def promote(payload, **kwargs):
-        calls.append(("promote", dict(payload), kwargs))
-
-    def synthesize(payload, **kwargs):
-        calls.append(("debrief", dict(payload), kwargs))
-        return {"status": "ok"}
-
-    monkeypatch.setattr(execution, "refresh_panel_note_object", refresh)
-    monkeypatch.setattr(execution, "run_panel_note_execution", execute)
-    monkeypatch.setattr(consumer, "consume_promotion_intent_payload", promote)
-    monkeypatch.setattr(synthesis, "synthesize_debrief", synthesize)
-    production = production_outbox_handlers()
-    substitute = worker.WorkerHandlers(refresh, execute, promote,
-        lambda payload, **kwargs: synthesize(payload, **kwargs))
     root = tmp_path / "vault"
     root.mkdir()
-    note = root / "note.md"
-    note.write_text("---\nuuid: 00000000-0000-0000-0000-000000000001\n---\n# Note\n")
+    monkeypatch.setenv("STORE_BACKEND", "memory")
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.delenv("DB_DSN", raising=False)
+    monkeypatch.delenv("WATCHER_VAULT_PATH", raising=False)
+    monkeypatch.setenv("VAULT_ROOT", str(root))
+    monkeypatch.setenv("INDEX_OUTBOX_PATH", str(tmp_path / "audit.jsonl"))
+    monkeypatch.setattr(DEFAULT_WRITE_GUARD, "snapshot_fn", lambda: {"state": "healthy"})
+    _MEMORY_STORE.clear()
+    reset_store_backends()
+    reset_promotion_dedup_store()
+    fixtures = (
+        (PANEL_SCAN_REQUESTED, _setup_panel_scan_requested(root, monkeypatch).payload),
+        (PROMOTE_INTENT_CREATED, _setup_promote_intent_created(root, monkeypatch).payload),
+        ("debrief.trigger.created", _setup_debrief_trigger_created(root, monkeypatch).payload),
+    )
+    calls: list[object] = []
+    real = production_outbox_handlers()
+
+    def trace(name, operation):
+        def call(*args, **kwargs):
+            calls.append((name, args, kwargs))
+            return operation(*args, **kwargs)
+        return call
+
+    observed = replace(
+        real,
+        refresh_panel=trace("refresh", real.refresh_panel),
+        execute_panel=trace("execute", real.execute_panel),
+        consume_promotion=trace("promote", real.consume_promotion),
+        synthesize_debrief=trace("debrief", real.synthesize_debrief),
+    )
+
+    def refresh(*args, **kwargs):
+        calls.append(("refresh", args, kwargs))
+
+    def execute(*args, **kwargs):
+        calls.append(("execute", args, kwargs))
+        return SimpleNamespace(emitted_count=0)
+
+    def promote(*args, **kwargs):
+        calls.append(("promote", args, kwargs))
+        return {"applied": 1}
+
+    def debrief(*args, **kwargs):
+        calls.append(("debrief", args, kwargs))
+
+    substitute = worker.WorkerHandlers(refresh, execute, promote, debrief)
     monkeypatch.setattr(worker, "_resolve_worker_binding_runtime", lambda _root: None)
-    monkeypatch.setattr(worker, "_assert_profile_ingestible", lambda *a, **k: None)
-    monkeypatch.setattr(worker, "resolve_canonical_object_id", lambda value: value)
     monkeypatch.setattr(worker, "_use_db_outbox", lambda: False)
 
     @contextmanager
@@ -126,15 +154,10 @@ print(json.dumps(sorted((source, target)
 
     monkeypatch.setattr(worker, "worker_effect_window", window)
     monkeypatch.setattr(worker, "ack_outbox", lambda row: calls.append(("ack", row)))
-    topics = (
-        (PANEL_SCAN_REQUESTED, {"vault_path": str(note), "relative_path": note.name}),
-        (PROMOTE_INTENT_CREATED, {"trace_id": "trace"}),
-        ("debrief.trigger.created", {"trace_id": "trace"}),
-    )
     results = []
-    for handlers in (production, substitute):
+    for handlers in (observed, substitute):
         calls.clear()
-        for topic, payload in topics:
+        for topic, payload in fixtures:
             message = {"id": topic, "topic": topic, "payload": payload}
             monkeypatch.setattr(worker, "poll_outbox_one", lambda message=message: message)
             result = worker.run_once(vault_root=root, handlers=handlers)
@@ -146,6 +169,11 @@ print(json.dumps(sorted((source, target)
         "enter", "promote", "ack", "exit",
         "enter", "debrief", "ack", "exit",
     ]
+    assert list((root / "_system/episode-debriefs").glob("*.md"))
+    assert _MEMORY_STORE
+    _MEMORY_STORE.clear()
+    reset_store_backends()
+    reset_promotion_dedup_store()
 
     # Store-atomic effects remain on the worker's fenced connection.
     atomic = []

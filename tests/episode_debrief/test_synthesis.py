@@ -8,6 +8,7 @@ from uuid import uuid4
 
 import pytest
 
+from app.cli.outbox_worker import production_outbox_handlers
 from app.activation.expansion_records import build_synthesis_note_proposal_posture
 from app.episode_debrief import synthesis
 from app.episode_debrief.trigger import debrief_id_for_episode
@@ -197,7 +198,11 @@ def test_write_guard_denies_before_any_durable_effect(episode):
 def test_real_worker_dispatch_consumes_trigger(episode):
     from app.workers.outbox_worker import _dispatch_topic
     db, _, payload, _ = episode
-    _dispatch_topic("debrief.trigger.created", payload, trace_id="debrief-test", message={"payload_schema": "debrief.trigger.created.v1"}, vault_root=db.root)
+    _dispatch_topic(
+        "debrief.trigger.created", payload, trace_id="debrief-test",
+        message={"payload_schema": "debrief.trigger.created.v1"}, vault_root=db.root,
+        handlers=production_outbox_handlers(),
+    )
     assert run(episode)["status"] == "already_debriefed"
 
 
@@ -436,7 +441,11 @@ def test_native_worker_consumes_compatibility_projection_trigger(episode, monkey
     shutil.copytree(decisions_receipts_dir(old_root), decisions_receipts_dir(db.root), dirs_exist_ok=True)
     db.tick()
     payload = db.execute("SELECT payload->'payload' FROM outbox WHERE topic='debrief.trigger.created' AND vault_binding_id=%s", (first.vault_binding_id,))[0][0]
-    _dispatch_topic('debrief.trigger.created', payload, trace_id='native', message={'vault_binding_id':first.vault_binding_id,'payload_schema':'debrief.trigger.created.v1'}, vault_root=db.root)
+    _dispatch_topic(
+        "debrief.trigger.created", payload, trace_id="native",
+        message={"vault_binding_id": first.vault_binding_id, "payload_schema": "debrief.trigger.created.v1"},
+        vault_root=db.root, handlers=production_outbox_handlers(),
+    )
     assert (db.root / '_system/episode-debriefs' / f'{debrief_id_for_episode(ep)}.md').exists()
 
 
@@ -525,8 +534,11 @@ def test_cold_worker_rebuilds_from_durable_index_port(episode, monkeypatch):
     monkeypatch.setattr(app.stores, 'get_vector_index', lambda:index)
     monkeypatch.setattr(hybrid, '_REBUILT_FROM_DURABLE_INDEX', False)
     hybrid._STORE.set_documents([])
-    _dispatch_topic('debrief.trigger.created', payload, trace_id='cold',
-        message={'vault_binding_id':COMPATIBILITY_BINDING_ID,'payload_schema':'debrief.trigger.created.v1'}, vault_root=db.root)
+    _dispatch_topic(
+        "debrief.trigger.created", payload, trace_id="cold",
+        message={"vault_binding_id": COMPATIBILITY_BINDING_ID, "payload_schema": "debrief.trigger.created.v1"},
+        vault_root=db.root, handlers=production_outbox_handlers(),
+    )
     assert reads == ['rows']
     assert (db.root / '_system/episode-debriefs' / f'{debrief_id_for_episode(ep)}.md').exists()
 
