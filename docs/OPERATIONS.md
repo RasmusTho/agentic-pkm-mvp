@@ -1446,6 +1446,11 @@ Use the [operator runbook](YOUTUBE_SOURCE_SYNC/OPERATOR_RUNBOOK.md) for setup an
 backoff, recovery, and cooperative deadline limits. This repository support is not live-provider
 acceptance and does not reopen the deferred subscription, backfill, or broad CLI/UI slices.
 
+The CLI and watcher supply the host runtime-file lookup to the OAuth client and encrypted
+token store. The host validates the private file and the store validates the key. See the
+[host provisioning contract](LOCAL_SECRET_PROVISIONING/README.md#non-production-youtube-oauth-boundary)
+for channel-scoped grants and refusal behavior.
+
 Detailed startup, local topology, and recovery procedures live in `docs/INFRASTRUCTURE.md`.
 Task-specific operator walkthroughs live in `docs/runbooks/`.
 
