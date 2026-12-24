@@ -419,6 +419,11 @@ The protected `settings_rebind.v1` transaction shares its durable receipt contra
 watcher remains the receipt producer. This boundary extraction preserves the existing receipt bytes
 and lifecycle authority.
 
+During tombstone reactivation, the instance coordinator keeps the binding sealed until the rescan
+and durable rebuild receipt complete. The CLI composes the episode and standing-question rebuild
+operations from their feature owners. Each replacement is scoped to the binding, and a missing
+questions directory is tolerated after invalidation.
+
 ### Architecture Statement: Bounded Agents on Shared Foundations
 - The architecture is expected to include multiple bounded agents with narrow responsibilities rather than one central general agent.
 - Shared scaffolding such as `AgentState`, LangGraph control patterns, common prompts, policies, and capabilities should provide the reusable foundation for those agents.

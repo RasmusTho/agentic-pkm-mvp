@@ -94,7 +94,7 @@ from app.instance.vault_registry import (
 
 
 if TYPE_CHECKING:
-    from app.instance.runtime import InstanceRegistryRuntime
+    from app.instance.runtime import BindingLifecycleOperations, InstanceRegistryRuntime
 
 
 def _configured_event_provenance() -> EventProvenance | None:
@@ -802,7 +802,7 @@ def _production_rebuild(
                 producer="shared.instance.binding_reactivation",
             )
         drain = operations.drain_outbox(vault_root=frozen.root, binding_id=binding_id)
-        projections = _rebuild_vault_projections(frozen.root, binding_id)
+        projections = _rebuild_vault_projections(frozen.root, binding_id, operations)
     return {
         "files": len(observed),
         "manifest_sha256": digest.hexdigest(),
@@ -812,21 +812,16 @@ def _production_rebuild(
     }
 
 
-def _rebuild_vault_projections(root: Path, binding_id: str) -> list[str]:
+def _rebuild_vault_projections(
+    root: Path, binding_id: str, operations: BindingLifecycleOperations
+) -> list[str]:
     """Replace the binding-scoped projections whose source of truth is the vault itself."""
-
     if not _database_configured():
         return []
-    from app.jobs.episodes_projection import rebuild_episodes_projection
-    from app.standing_questions.projection import (
-        QuestionsDirectoryMissingError,
-        rebuild_standing_questions_projection,
-    )
-
-    rebuild_episodes_projection(root, vault_binding_id=binding_id)
+    operations.rebuild_episodes_projection(root, vault_binding_id=binding_id)
     try:
-        rebuild_standing_questions_projection(root, vault_binding_id=binding_id)
-    except QuestionsDirectoryMissingError:
+        operations.rebuild_standing_questions_projection(root, vault_binding_id=binding_id)
+    except operations.questions_directory_missing_error:
         # A vault without questions/ has no source rows; invalidation already emptied them.
         return ["episodes"]
     return ["episodes", "standing_questions"]

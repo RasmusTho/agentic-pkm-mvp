@@ -7,6 +7,7 @@ import json
 import os
 import subprocess
 import sys
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 from uuid import UUID
@@ -240,7 +241,8 @@ def _traced_operations(
         trace.setdefault("drain_receipts", []).append(receipt)
         return receipt
 
-    return BindingLifecycleOperations(
+    return replace(
+        operations,
         scan_markdown_files=scan,
         ingest_changed_payload=payload,
         drain_outbox=drain,
@@ -391,7 +393,8 @@ print(json.dumps(sorted([
         provider = (
             real_operations
             if name == "real"
-            else BindingLifecycleOperations(
+            else replace(
+                real_operations,
                 scan_markdown_files=_alternative_scan,
                 ingest_changed_payload=_alternative_payload,
                 drain_outbox=store.alternate_drain,
@@ -517,7 +520,8 @@ print(json.dumps(sorted([
         provider = (
             real_operations
             if name == "real"
-            else BindingLifecycleOperations(
+            else replace(
+                real_operations,
                 scan_markdown_files=_alternative_scan,
                 ingest_changed_payload=_alternative_payload,
                 drain_outbox=store.alternate_drain,
@@ -718,7 +722,8 @@ def test_lifecycle_drain_failure_boundary(
     def fail_scan(_root: Path) -> dict[str, float]:
         raise OSError("synthetic scan outage")
 
-    runtime.binding_lifecycle_operations = BindingLifecycleOperations(
+    runtime.binding_lifecycle_operations = replace(
+        production,
         scan_markdown_files=fail_scan,
         ingest_changed_payload=production.ingest_changed_payload,
         drain_outbox=production.drain_outbox,
@@ -773,7 +778,8 @@ def test_lifecycle_drain_partial_claim_timeout_and_indeterminate_recovery(
     def install_provider(
         candidate: Any, provider_queue: _SyntheticLifecycleQueue
     ) -> None:
-        candidate.binding_lifecycle_operations = BindingLifecycleOperations(
+        candidate.binding_lifecycle_operations = replace(
+            real,
             scan_markdown_files=real.scan_markdown_files,
             ingest_changed_payload=real.ingest_changed_payload,
             drain_outbox=provider_queue.drain,

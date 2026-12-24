@@ -93,6 +93,9 @@ class BindingLifecycleOperations:
     scan_markdown_files: Callable[[Path], Mapping[str, float]]
     ingest_changed_payload: Callable[..., dict[str, object]]
     drain_outbox: Callable[..., Mapping[str, Any]]
+    rebuild_episodes_projection: Callable[..., object]
+    rebuild_standing_questions_projection: Callable[..., object]
+    questions_directory_missing_error: type[FileNotFoundError]
 
 
 def _require_binding_lifecycle_operations(

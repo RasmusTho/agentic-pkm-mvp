@@ -1183,19 +1183,7 @@
     {
       "rule": "memory-forward-only",
       "importer": "app.instance.binding_removal",
-      "imported": "app.jobs.episodes_projection",
-      "tracking": "#6846"
-    },
-    {
-      "rule": "memory-forward-only",
-      "importer": "app.instance.binding_removal",
       "imported": "app.services.outbox",
-      "tracking": "#6846"
-    },
-    {
-      "rule": "memory-forward-only",
-      "importer": "app.instance.binding_removal",
-      "imported": "app.standing_questions.projection",
       "tracking": "#6846"
     },
     {
