@@ -195,16 +195,17 @@ def test_pending_profile_proposal_is_excluded_from_standing_question_context(
     note_path.write_text(note_text, encoding="utf-8")
 
     from app.standing_questions.watcher_observations import standing_question_tick_inputs
+    from app.watcher.vault_watcher import _observe_changed_files
 
-    candidates, sources = standing_question_tick_inputs(root, [note_path])
+    candidates, sources = standing_question_tick_inputs(root, _observe_changed_files(root, [note_path]))
 
     assert candidates == []
     assert sources == {}
 
-    from app.standing_questions import projection
+    from app.standing_questions import watcher_observations
 
     monkeypatch.setattr(
-        projection,
+        watcher_observations,
         "iter_question_notes",
         lambda _root: [
             (
@@ -400,11 +401,12 @@ def test_moved_profile_note_with_legacy_identity_stays_out_of_standing_questions
 
     from app.knowledge.profile_authority_store import is_profile_note_source
     from app.standing_questions.watcher_observations import standing_question_tick_inputs
+    from app.watcher.vault_watcher import _observe_changed_files
 
     assert is_profile_note_source(
         root, "Moved/Profile.md", "legacy-profile-id"
     )
-    candidates, sources = standing_question_tick_inputs(root, [moved_note])
+    candidates, sources = standing_question_tick_inputs(root, _observe_changed_files(root, [moved_note]))
 
     assert candidates == []
     assert sources == {}
