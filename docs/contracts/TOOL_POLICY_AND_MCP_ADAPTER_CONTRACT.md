@@ -132,13 +132,14 @@ The executor supports deterministic tool execution for CI and development:
    - If `mock_result` is absent, the executor returns `{"status": "ok"}`.
 
 2. **Real vs. mock decision**:
-   - Currently only `mcp.vault.append_note` has a real implementation path.
-   - The decision to use real vs. mock is made in `_should_use_real_tool(...)` (line 250-263):
-     - If the tool is not `mcp.vault.append_note`, always return mock result.
-     - If the tool is `mcp.vault.append_note`:
-       - Check `settings.mcp_vault_enable` or `settings.mcp.enable` (feature flag).
-       - If `settings.allowed_mcp_tools` is configured, require it to include the tool as an additional gate.
-       - With no configured allowlist, the feature flag remains sufficient for this setting-level check; plan execution still applies structural R2 and its policy/WriteGuard authority check.
+   - BuilderOps descriptors require an explicit binding. The binding enforces its enable flag
+     and an exact allowlist entry before invoking the owner. Missing bindings and disabled or
+     disallowed calls produce `mcp_tool_error`.
+   - `mcp.vault.append_note` uses `_should_use_real_tool(...)`. The setting-level check
+     requires `mcp_vault_enable` or `mcp.enable` and, when configured, an allowlist
+     containing the tool. Plan execution also applies structural R2 and its policy/WriteGuard
+     authority check.
+   - Other MCP tools use the descriptor's mock result.
 
 3. **Determinism guarantee**:
    - Mock execution is deterministic: the same plan step with the same mock result always produces the same output.
@@ -179,8 +180,11 @@ The executor respects BuilderOps-specific settings when executing `mcp.builderop
 | Setting | Type | Meaning |
 | --- | --- | --- |
 | `builderops_db_path` | string path | Optional BuilderOps SQLite database path. If omitted, normal BuilderOps path resolution applies. |
-| `mcp_builderops_enable` | boolean-like | Feature flag to enable real BuilderOps tool execution. Disabled tools return deterministic mock payloads. |
-| `allowed_mcp_tools` | list (optional) | Further restricts BuilderOps tools in real mode when configured. |
+| `mcp_builderops_enable` | boolean-like | Required to enable BuilderOps tool execution through an explicit binding. Disabled tools return `mcp_tool_error`. |
+| `allowed_mcp_tools` | list | Must contain the exact BuilderOps tool ID. Missing or disallowed entries return `mcp_tool_error`. |
+
+BuilderOps validation failures retain their typed tool error. An uncertain mutation requires
+reconciliation before checkpoint resume. Read-only operations can resume.
 
 BuilderOps MCP tools are autonomous-agent-safe only for BuilderOps operational records. They do not
 execute promotions, create GitHub Issues, mutate repo docs, or change product/runtime truth.
