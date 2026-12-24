@@ -86,7 +86,6 @@ ALLOWLIST: frozenset[str] = frozenset(
         # search
         "app/search/service.py",
         # services
-        "app/services/audit.py",
         "app/services/indexer.py",
     ]
 )

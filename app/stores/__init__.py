@@ -7,6 +7,11 @@ from functools import lru_cache
 from typing import Literal, Tuple
 
 from app.db.dsn import resolve_dsn
+from app.db.store_backend_hint import (
+    clear_store_backend_hint,
+    record_store_backend_resolution,
+    resolved_store_backend_hint as resolved_store_backend_hint,
+)
 
 from .base import ObjectStore, RelationIndex, VectorIndex
 from .memory import MemoryObjectStore, MemoryRelationIndex, MemoryVectorIndex
@@ -16,7 +21,6 @@ logger = logging.getLogger(__name__)
 StoreClassification = Literal["durable", "rebuildable"]
 
 _OBJECT_STORE_REBUILD_SOURCE = "vault notes + companion notes via vault ingest/runtime projection"
-_LAST_RESOLVED_BACKEND: tuple[str, str, str] | None = None
 
 
 @dataclass(frozen=True)
@@ -58,7 +62,6 @@ def _require_pg_reachable(dsn: str) -> None:
 
 
 def _resolve_backend() -> str:
-    global _LAST_RESOLVED_BACKEND
     override = os.getenv("STORE_BACKEND")
     normalized_override = (override or "").strip().lower()
     dsn = resolve_dsn()
@@ -73,7 +76,7 @@ def _resolve_backend() -> str:
                 "to 'pg' or 'memory' (explicit opt-in to volatile state), or unset it to "
                 "resolve from DATABASE_URL/DB_DSN."
             )
-        _LAST_RESOLVED_BACKEND = (normalized_override, dsn, normalized_override)
+        record_store_backend_resolution(normalized_override, dsn, normalized_override)
         return normalized_override
 
     if not dsn:
@@ -83,7 +86,7 @@ def _resolve_backend() -> str:
         )
 
     _require_pg_reachable(dsn)
-    _LAST_RESOLVED_BACKEND = (normalized_override, dsn, "pg")
+    record_store_backend_resolution(normalized_override, dsn, "pg")
     return "pg"
 
 
@@ -113,18 +116,6 @@ def _store_instances() -> Tuple[ObjectStore, VectorIndex, RelationIndex]:
 
 def resolve_store_backend() -> str:
     return _resolve_backend()
-
-
-def resolved_store_backend_hint() -> str | None:
-    """Return the current store backend only if it is already known without probing."""
-    override = (os.getenv("STORE_BACKEND") or "").strip().lower()
-    dsn = resolve_dsn()
-    if _LAST_RESOLVED_BACKEND is None:
-        return None
-    cached_override, cached_dsn, backend = _LAST_RESOLVED_BACKEND
-    if (cached_override, cached_dsn) != (override, dsn):
-        return None
-    return backend
 
 
 def get_object_store() -> ObjectStore:
@@ -163,8 +154,7 @@ def get_relation_index() -> RelationIndex:
 
 
 def reset_store_backends() -> None:
-    global _LAST_RESOLVED_BACKEND
-    _LAST_RESOLVED_BACKEND = None
+    clear_store_backend_hint()
     for cache in (_memory_instances, _pg_instances):
         try:
             cache.cache_clear()

@@ -15,7 +15,7 @@ from app.db.db import COMPATIBILITY_BINDING_ID, conn_rw
 from app.events.models import Event, new_event
 from app.events.provenance import EventProvenance
 from app.settings import settings
-from app.stores import resolved_store_backend_hint
+from app.db.store_backend_hint import resolved_store_backend_hint
 
 logger = logging.getLogger(__name__)
 

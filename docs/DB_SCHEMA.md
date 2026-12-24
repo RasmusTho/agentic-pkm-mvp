@@ -632,7 +632,7 @@ Interpretation:
   `ON DELETE SET NULL (object_id)` so the audit row keeps binding provenance)
 - `agent` / `action` (`text`, `NOT NULL`), `ts` (`timestamptz`), `trace_id` (`text`),
   `details` (`jsonb`)
-- `app/services/audit.py` always supplies the compatibility binding. If its first insert finds no
+- `app/db/audit.py` always supplies the compatibility binding. If its first insert finds no
   canonical parent, the fallback preserves the attempted object identifier in
   `details.object_ref`, clears only `object_id`, and retains `vault_binding_id`.
 

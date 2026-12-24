@@ -14,7 +14,7 @@ import pytest
 from app.a2a.events import emit_agent_error_event, emit_agent_request_event, emit_agent_response_event, send_agent_request
 from app.a2a.schema import new_error, new_request, new_response
 from app.events.provenance import EventProvenance
-from app.stores import audit as owner
+import app.db.audit as owner
 from app.stores.memory import MemoryRelationIndex
 from app.stores.relation_candidates import RelationCandidate, register_relation_candidates
 from scripts import package_registry as registry
@@ -42,6 +42,33 @@ def _imports(source: str) -> set[str]:
             found.add(node.module)
             found.update(f"{node.module}.{alias.name}" for alias in node.names)
     return found
+
+
+def test_audit_backend_hint_tracks_resolver_without_probing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import app.stores as stores
+    import app.stores.pg as pg_store
+    import psycopg
+
+    probes: list[str] = []
+    resets: list[bool] = []
+    monkeypatch.setattr(stores, "_require_pg_reachable", lambda dsn: probes.append(dsn))
+    monkeypatch.setattr(pg_store, "truncate_pg_tables", lambda: resets.append(True))
+    monkeypatch.setattr(psycopg, "connect", lambda *args, **kwargs: pytest.fail("unexpected connection"))
+    monkeypatch.delenv("STORE_BACKEND", raising=False)
+    monkeypatch.setenv("DATABASE_URL", "postgresql://synthetic:synthetic@127.0.0.1:1/synthetic")
+    stores.reset_store_backends()
+    assert owner.resolved_store_backend_hint() is None
+    assert stores.resolve_store_backend() == "pg"
+    assert owner.resolved_store_backend_hint() == stores.resolved_store_backend_hint() == "pg"
+    assert len(probes) == 1
+    monkeypatch.setenv("DATABASE_URL", "postgresql://synthetic:synthetic@127.0.0.1:2/synthetic")
+    assert owner.resolved_store_backend_hint() is None
+    assert len(probes) == 1
+    stores.reset_store_backends()
+    assert owner.resolved_store_backend_hint() is None
+    assert len(resets) == 2 and len(probes) == 1
 
 
 def test_audit_emission_contract(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

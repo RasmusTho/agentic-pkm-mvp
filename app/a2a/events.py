@@ -4,7 +4,7 @@ import logging
 from typing import Any
 
 from app.a2a.schema import AgentError, AgentMessageBase, AgentRequest, AgentResponse, new_request
-from app.stores.audit import AuditEmitter, audit_log
+from app.services.audit import AuditEmitter, audit_log
 from app.events.types import AGENT_ERROR_CREATED, AGENT_REQUEST_CREATED, AGENT_RESPONSE_CREATED
 
 logger = logging.getLogger(__name__)

@@ -5,7 +5,7 @@ import os
 from typing import Any, Mapping
 from uuid import UUID
 
-from app.stores.audit import audit_log
+from app.services.audit import audit_log
 from app.events.types import PROMOTION_ORPHAN_OVERRIDE, RELATION_MISSING
 from app.stores import get_relation_index
 from app.stores.relation_candidates import extract_semantic_relations, register_relation_candidates

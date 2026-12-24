@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from typing import Iterable, Mapping, Sequence
 from uuid import UUID
 
-from app.stores.audit import AuditEmitter, audit_log
+from app.db.audit import AuditEmitter, audit_log
 from app.stores import get_relation_index
 from app.stores.base import RelationIndex
 
