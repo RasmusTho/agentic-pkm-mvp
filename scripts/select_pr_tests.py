@@ -775,6 +775,8 @@ SUBSYSTEMS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
             # its CLI regressions live in tests/watcher (same single-file
             # granularity as runtime_health's app/cli/health.py).
             "app/cli/watcher.py",
+            "app/cli/latency_harness.py",
+            "app/runtime/runtime_loop.py",
             # The scripted vault UAT bootstrap mutates watcher ingest scope
             # and runs the watcher path; keep its CLI contract in the same
             # subsystem instead of failing closed as an unowned app module.
@@ -783,6 +785,7 @@ SUBSYSTEMS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
             "tests/watcher/",
             "tests/sync/",
             "tests/architecture/test_watcher_observations.py",
+            "tests/cli/test_latency_harness.py",
             "tests/e2e/test_runtime_loop_vault_test.py",
             "tests/e2e/test_watcher_registry_e2e.py",
             "tests/e2e/test_panel_watcher_e2e.py",
@@ -791,6 +794,8 @@ SUBSYSTEMS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
             "tests/watcher",
             "tests/sync",
             "tests/cli/test_uat_seed_cli.py",
+            "tests/architecture/test_watcher_observations.py",
+            "tests/cli/test_latency_harness.py",
             *E2E_TARGETS["watcher_sync"],
         ),
     ),

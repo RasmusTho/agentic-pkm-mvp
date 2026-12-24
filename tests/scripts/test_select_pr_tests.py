@@ -16,6 +16,17 @@ from scripts.select_pr_tests import select_tests
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
+@pytest.mark.parametrize("path", ("app/cli/latency_harness.py", "app/runtime/runtime_loop.py"))
+def test_watcher_composition_selects_observation_contract(path: str) -> None:
+    selection = select_tests([path])
+    assert not selection.full_suite and not selection.unowned_paths
+    assert "watcher_sync" in selection.subsystems
+    assert "tests/architecture/test_watcher_observations.py" in selection.targets
+    assert "tests/cli/test_latency_harness.py" in selection.targets
+    unknown = "app/runtime/unowned_runtime.py"
+    assert select_tests([unknown]).unowned_paths == (unknown,)
+
+
 def test_operations_preparation_entrypoints_select_real_operations_proof() -> None:
     for path in ("app/cli/ops.py", "app/ops/native_operations_fixture.py"):
         selection = select_tests([path])

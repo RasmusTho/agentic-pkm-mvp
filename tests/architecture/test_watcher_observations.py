@@ -49,6 +49,14 @@ def _artifact(payload: dict, monkeypatch: pytest.MonkeyPatch):
     )
 
 
+def _assert_no_forbidden_edges(graph, forbidden: dict[str, tuple[str, ...]]) -> None:
+    for importer, providers in forbidden.items():
+        for provider in providers:
+            assert not graph.get_import_details(importer=importer, imported=provider), (
+                f"forbidden import: {importer} -> {provider}"
+            )
+
+
 def test_watcher_observations_contract(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import grimp
 
@@ -61,11 +69,11 @@ def test_watcher_observations_contract(tmp_path: Path, monkeypatch: pytest.Monke
             "app.standing_questions.watcher_observations",
         ),
     }
+    _assert_no_forbidden_edges(graph, forbidden)
     for importer, providers in forbidden.items():
         module = registry if importer == "app.watcher.registry" else vault_watcher
         source = Path(module.__file__).read_text(encoding="utf-8")
         for provider in providers:
-            assert not graph.get_import_details(importer=importer, imported=provider)
             assert provider not in source
 
     fixture = tmp_path / "import-fixture" / "observation_fixture"
@@ -81,9 +89,10 @@ def test_watcher_observations_contract(tmp_path: Path, monkeypatch: pytest.Monke
     monkeypatch.syspath_prepend(str(fixture.parent))
     injected = grimp.build_graph("observation_fixture", cache_dir=None)
     for module in ("qualified", "fromlist", "nested.relative"):
-        assert injected.get_import_details(
-            importer=f"observation_fixture.{module}", imported="observation_fixture.consumer"
-        )
+        with pytest.raises(AssertionError, match="forbidden import"):
+            _assert_no_forbidden_edges(injected, {
+                f"observation_fixture.{module}": ("observation_fixture.consumer",),
+            })
 
     root = tmp_path / "vault"
     source = _source(root)
@@ -124,10 +133,36 @@ def test_watcher_observations_contract(tmp_path: Path, monkeypatch: pytest.Monke
     calls = []
 
     def substitute(vault_root, observed):
+        # An independent provider for this fixture; it does not call the
+        # production question interpreter or alter the watcher.
+        from app.expansion.create import SourceInput
+        from app.standing_questions.evidence_matching import CandidateArtifact
+
         calls.append(observed)
-        return operations.tick_inputs(vault_root, observed)
+        candidates, sources = [], {}
+        for path, data in observed:
+            relative = path.relative_to(vault_root)
+            if relative != Path("Inbox/source.md"):
+                continue
+            text = data.decode("utf-8")
+            fields, _ = load_frontmatter(text)
+            digest = hashlib.sha256(data).hexdigest()
+            artifact = f"vault://{relative.as_posix()}"
+            provenance = f"outbox://ingest.vault.changed/{artifact}"
+            candidates.append(CandidateArtifact(
+                artifact_ref=artifact, provenance_ref=provenance,
+                source_stream="ingest.vault.changed", scope=fields["scope"],
+                content=text, raw_bytes=data, content_hash=digest,
+            ))
+            source = SourceInput(object_id=provenance, note_path=relative.as_posix(),
+                                 text=text, review_state="reviewed", raw_bytes=data)
+            for key in (artifact, provenance, f"content://sha256/{digest}"):
+                sources[key] = source
+        return candidates, sources
 
     replacement = replace(baseline, tick_inputs=substitute)
+    swapped_candidates, swapped_sources = substitute(root, observations)
+    assert swapped_candidates == candidates and swapped_sources == sources
     second = _tick(root, tmp_path / "replacement.json", replacement)
     assert calls and isinstance(calls[0], tuple)
     assert ticks[0] == ticks[1] == candidates
@@ -138,12 +173,14 @@ def test_watcher_observations_contract(tmp_path: Path, monkeypatch: pytest.Monke
     monkeypatch.setattr(registry, "append_jsonl_outbox_event",
                         lambda _path, event, **_kw: events.append(event))
     spec = registry.WatcherSpec("synthetic", "**/*.md", 0, 100, INGEST_VAULT_CHANGED)
-    registry._emit_watch_event(
-        spec=spec, cfg=SimpleNamespace(), outbox_path=tmp_path / "outbox",
-        vault_root=root, rel_path=Path("Inbox/source.md"), mtime=12.0, content_hash=digest,
-        state=WatcherState(), required_db=False, ingest_changed_payload=observed_ingest_payload(),
-    )
+    for _ in (baseline, replacement):
+        registry._emit_watch_event(
+            spec=spec, cfg=SimpleNamespace(), outbox_path=tmp_path / "outbox",
+            vault_root=root, rel_path=Path("Inbox/source.md"), mtime=12.0, content_hash=digest,
+            state=WatcherState(), required_db=False, ingest_changed_payload=observed_ingest_payload(),
+        )
     payload = events[0]["payload"]
+    assert events[1]["payload"] == payload
     fields, body = load_frontmatter(raw.decode())
     fingerprint = commitment_content_fingerprint(fields, body)
     assert payload == {
@@ -152,6 +189,7 @@ def test_watcher_observations_contract(tmp_path: Path, monkeypatch: pytest.Monke
         "extensions": {"episode_debrief_content_fingerprint": fingerprint},
     }
     artifact = _artifact(payload, monkeypatch)
+    assert _artifact(events[1]["payload"], monkeypatch) == artifact
     assert (artifact.content_hash, artifact.content_fingerprint, artifact.observed_at) == (
         digest, fingerprint, 12.0,
     )
