@@ -188,7 +188,26 @@ def test_archive_verification_failure_boundary(archive_fixture, tmp_path, monkey
         fixture.metadata, expected_channel="test", runner=fixture.runner
     )
     object.__setattr__(stale, "archive_generation", "0" * 64)
+    for requested_root, requested_ref in (
+        (tmp_path / "other", fixture.metadata.archive_id), (root, "other-archive"),
+    ):
+        with pytest.raises(local_archive.ArchiveDegradedError, match="archive_mount_unavailable"):
+            local_archive.relocate_raw_record(
+                record, archive_root=requested_root, archive_ref=requested_ref, now=now,
+                retention_window_days=30, key=_KEY, volume_ready=lambda: proof,
+                volume_verifier=platform.is_verified_archive_volume_ready,
+            )
+    old_generation = platform.require_archive_volume_ready(
+        fixture.metadata, expected_channel="test", runner=fixture.runner
+    )
+    new_generation = platform._issue_archive_volume_ready(
+        fixture.metadata.archive_id, root, _issuer=platform._ARCHIVE_VOLUME_READY_ISSUER,
+        archive_generation="f" * 64,
+    )
+    assert platform.is_verified_archive_volume_ready(new_generation, fixture.metadata.archive_id, root)
+    assert not platform.is_verified_archive_volume_ready(old_generation, fixture.metadata.archive_id, root)
     for candidate, requested_root, requested_ref in (
+        (old_generation, root, fixture.metadata.archive_id),
         (counterfeit, root, fixture.metadata.archive_id),
         (stale, root, fixture.metadata.archive_id),
         (proof, tmp_path / "other", fixture.metadata.archive_id),
