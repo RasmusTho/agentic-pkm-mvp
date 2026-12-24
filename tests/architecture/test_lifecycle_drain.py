@@ -140,8 +140,10 @@ class _SyntheticDrainQueue:
         row["phase"] = "terminal"
 
     def production_worker_tick(
-        self, *, vault_root: Path, _eligible_binding_ids: tuple[str, ...] | None = None
+        self, *, vault_root: Path, _eligible_binding_ids: tuple[str, ...] | None = None,
+        handlers: Any = None,
     ) -> Any:
+        assert handlers is not None
         del vault_root
         from app.workers.outbox_worker import WorkerTickResult
 
@@ -353,7 +355,8 @@ print(json.dumps(sorted([
     production = production_binding_lifecycle_operations()
     assert production.scan_markdown_files is _scan_md_files
     assert production.ingest_changed_payload is ingest_vault_changed_payload
-    assert production.drain_outbox is drain_binding_outbox
+    assert production.drain_outbox.func is drain_binding_outbox
+    assert production.drain_outbox.keywords["handlers"].refresh_panel is not None
 
     from app.cli import cli as application_cli
     from app.instance.runtime import main as instance_runtime_main

@@ -7,6 +7,7 @@ from typing import Any
 
 import pytest
 
+from app.cli.outbox_worker import production_outbox_handlers
 from app.agents.panel_agent import graph as panel_graph
 from app.cli.uat import seed_vault_test_notes
 from app.components.concurrency import IdempotencyGuard
@@ -274,7 +275,7 @@ def _dispatch_worker_records(records: list[dict[str, Any]], *, vault_root: Path)
         if event == INGEST_VAULT_CHANGED:
             outbox_worker.handle_ingest_vault_changed(payload, vault_root=vault_root)
         elif event == PANEL_SCAN_REQUESTED:
-            outbox_worker.handle_panel_scan_requested(payload, vault_root=vault_root)
+            outbox_worker.handle_panel_scan_requested(payload, vault_root=vault_root, handlers=production_outbox_handlers())
 
 
 def _run_chain(

@@ -3804,7 +3804,7 @@ def test_native_outbox_worker_blocks_quiescence_for_supported_python_aliases(
             ppid=1,
             pgid=controller_pid,
             start_token=writer_start_token,
-            argv=(python_executable, "-m", "app.workers.outbox_worker"),
+            argv=(python_executable, "-m", "app.cli.outbox_worker"),
         )
     ]
     monkeypatch.setattr(
@@ -3834,7 +3834,7 @@ def test_native_outbox_worker_blocks_quiescence_for_supported_python_aliases(
         ppid=1,
         pgid=controller_pid,
         start_token=controller_start_token,
-        argv=(python_executable, "-m", "app.workers.outbox_worker"),
+        argv=(python_executable, "-m", "app.cli.outbox_worker"),
     )
     assert writer_inventory._native_writers(
         controller_pid=controller_pid,

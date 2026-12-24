@@ -6,14 +6,13 @@ import logging
 import os
 import stat
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping
 from uuid import UUID
 
-from app.agents.panel_agent.execution import refresh_panel_note_object, run_panel_note_execution
 from app.components.concurrency import EventDedupStore
 from app.events.sync import SyncChainCorrelationData, SyncLatencySummaryEvent
 from app.events.types import (
@@ -136,6 +135,37 @@ _PANEL_LATENCY_SUMMARY_DEDUP = EventDedupStore()
 # Dead-letter reason for a dispatch-time schema violation (KERNEL-08, #2770).
 SCHEMA_VIOLATION_REASON = "schema_violation"
 INVALID_NOTE_UUID_REASON = "invalid_note_uuid"
+
+
+@dataclass(frozen=True)
+class WorkerHandlers:
+    """Feature operations supplied by the process or drain composition."""
+
+    refresh_panel: Callable[..., Any] | None = None
+    execute_panel: Callable[..., Any] | None = None
+    consume_promotion: Callable[..., Any] | None = None
+    synthesize_debrief: Callable[..., Any] | None = None
+
+
+class MissingWorkerHandler(RuntimeError):
+    """A supported topic cannot be dispatched without its configured operation."""
+
+
+def _require_handler(handlers: WorkerHandlers | None, name: str) -> Callable[..., Any]:
+    handler = getattr(handlers, name, None)
+    if handler is None:
+        raise MissingWorkerHandler(f"outbox worker handler is missing: {name}")
+    return handler
+
+
+def _require_topic_handlers(topic: str | None, handlers: WorkerHandlers | None) -> None:
+    if topic == PANEL_SCAN_REQUESTED:
+        _require_handler(handlers, "refresh_panel")
+        _require_handler(handlers, "execute_panel")
+    elif topic == PROMOTE_INTENT_CREATED:
+        _require_handler(handlers, "consume_promotion")
+    elif topic == "debrief.trigger.created":
+        _require_handler(handlers, "synthesize_debrief")
 
 
 class SchemaViolationDispatchError(RuntimeError):
@@ -482,6 +512,7 @@ def run_once(
     *,
     vault_root: Path | None = None,
     _eligible_binding_ids: tuple[str, ...] | None = None,
+    handlers: WorkerHandlers | None = None,
 ) -> WorkerTickResult:
     """Run a single worker tick, idling honestly when no vault is selected.
 
@@ -558,7 +589,7 @@ def run_once(
         try:
             _dispatch_topic(
                 topic, payload, trace_id=trace_id, message=message,
-                event_id=event_id, vault_root=resolved_root,
+                event_id=event_id, vault_root=resolved_root, handlers=handlers,
             )
         except InvalidPanelNoteUUIDDispatchError as uuid_exc:
             logger.warning(
@@ -647,7 +678,8 @@ _DRAIN_CLAIM_WAIT_SECONDS = 0.2
 
 
 def _drain_one_under_claims(
-    runtime: Any, binding_id: str, eligible: tuple[str, ...], *, vault_root: Path
+    runtime: Any, binding_id: str, eligible: tuple[str, ...], *, vault_root: Path,
+    handlers: WorkerHandlers | None,
 ) -> str:
     """MVR-06D: settle one source row of a transfer/reactivation drain through a claim.
 
@@ -687,6 +719,14 @@ def _drain_one_under_claims(
             )
             raise OutboxDrainBlocked("a source row needs effect reconciliation before draining")
         message = claim.message()
+        try:
+            _require_topic_handlers(claim.topic, handlers)
+        except MissingWorkerHandler:
+            if claim.attempts + 1 >= _resolve_max_dispatch_attempts():
+                claims.quarantine_claim(conn, claim, reason="dispatch_failed")
+            else:
+                claims.release_claim(conn, claim, failed=True)
+            raise
         claim = claims.mark_effect_pending(
             conn,
             claim,
@@ -710,19 +750,33 @@ def _drain_one_under_claims(
                 with claims.fenced_effect(
                     txn, claim, outcome=claims.OUTCOME_APPLIED,
                     receipt={"consumer_context": context, "claim_token": claim.token},
-                ):
-                    _dispatch_topic(
-                        claim.topic, payload, trace_id=trace_id, message=message,
-                        event_id=_event_id_from_message(message), vault_root=vault_root,
-                    )
+                ) as effect_conn:
+                    if claim.topic in STORE_ATOMIC_DISPATCH_TOPICS:
+                        dispatch_store_atomic_effect(
+                            claim.topic, payload, conn=effect_conn, trace_id=trace_id,
+                            source_vault_binding_id=claim.vault_binding_id, message=message,
+                        )
+                    else:
+                        _dispatch_topic(
+                            claim.topic, payload, trace_id=trace_id, message=message,
+                            event_id=_event_id_from_message(message), vault_root=vault_root,
+                            handlers=handlers,
+                        )
         except (InvalidPanelNoteUUIDDispatchError, SchemaViolationDispatchError) as exc:
             claims.quarantine_claim(conn, claim, reason="drain_dispatch_refused")
             logger.warning("drain quarantined row %s: %s", claim.row_id, exc)
             return "processed"
         except (claims.StaleClaimToken, claims.EffectAlreadyRecorded):
-            return "processed"  # another owner holds or settled this row
+            return "stale_claim_rejected"  # another owner holds or settled this row
         except Exception:
-            claims.release_claim(conn, claim, failed=True)
+            if claim.topic in STORE_ATOMIC_DISPATCH_TOPICS:
+                claims.release_claim(conn, claim, failed=True)
+            else:
+                # A rolled back store transaction cannot prove a file or external
+                # effect absent. Keep the row blocked until its outcome is reconciled.
+                claims.mark_reconciliation_required(
+                    conn, claim, reason="drain effect outcome is neither durable nor provably absent"
+                )
             raise
         finally:
             txn.close()
@@ -732,7 +786,10 @@ def _drain_one_under_claims(
         conn.close()
 
 
-def drain_binding_outbox(*, vault_root: Path, binding_id: str, include_compatibility: bool = False) -> dict[str, Any]:
+def drain_binding_outbox(
+    *, vault_root: Path, binding_id: str, include_compatibility: bool = False,
+    handlers: WorkerHandlers | None = None,
+) -> dict[str, Any]:
     """Settle source work through real dispatch/receipt/ack under its original ID."""
     from app.instance.settings_rebind import SettingsRebindStore
     from app.outbox.durable import pending_transfer_rows
@@ -755,14 +812,16 @@ def drain_binding_outbox(*, vault_root: Path, binding_id: str, include_compatibi
             return {"schema": "binding-transfer-drain.v1", "source_binding_id": binding_id,
                     "terminal_row_ids": settled, "unsettled": 0}
         if claim_aware:
-            state = _drain_one_under_claims(runtime, binding_id, eligible, vault_root=vault_root)
+            state = _drain_one_under_claims(
+                runtime, binding_id, eligible, vault_root=vault_root, handlers=handlers
+            )
             if state == "idle" and waits < _DRAIN_CLAIM_WAITS:
                 # A live many-binding claim owns the remaining row: let it settle.
                 waits += 1
                 time.sleep(_DRAIN_CLAIM_WAIT_SECONDS)
                 continue
         else:
-            state = run_once(vault_root=vault_root, _eligible_binding_ids=eligible).state
+            state = run_once(vault_root=vault_root, _eligible_binding_ids=eligible, handlers=handlers).state
         remaining = pending_transfer_rows(binding_id, include_compatibility=compatibility)
         previous_ids = {str(row["id"]) for row in pending}
         remaining_ids = {str(row["id"]) for row in remaining}
@@ -828,6 +887,7 @@ def _dispatch_topic(
     message: Mapping[str, Any],
     event_id: str = "",
     vault_root: Path | None = None,
+    handlers: WorkerHandlers | None = None,
 ) -> None:
     """Dispatch one outbox message to its real topic handler.
 
@@ -841,6 +901,7 @@ def _dispatch_topic(
     invalid payload against a registered schema must never partially process.
     """
     payload_schema = _validate_dispatch_payload(topic, payload, message=message)
+    _require_topic_handlers(topic, handlers)
     source_vault_binding_id = str(
         message.get("vault_binding_id") or COMPATIBILITY_BINDING_ID
     )
@@ -870,25 +931,21 @@ def _dispatch_topic(
             scan_requested_ts=event_timestamp,
             source_vault_binding_id=source_vault_binding_id,
             payload_schema=payload_schema,
+            handlers=handlers,
         )
     elif topic == PROMOTE_INTENT_CREATED:
-        from app.promotion.consumer import consume_promotion_intent_payload
-
-        consume_promotion_intent_payload(
+        consume_promotion = _require_handler(handlers, "consume_promotion")
+        consume_promotion(
             payload,
             trace_id=trace_id,
             event_id=event_id,
         )
     elif topic == "debrief.trigger.created":
-        from app.episode_debrief.synthesis import DebriefSynthesisError, synthesize_debrief
-
-        debrief_root = _resolve_optional_vault_root(vault_root)
-        if debrief_root is None:
-            raise DebriefSynthesisError("debrief requires a selected vault")
-        report = synthesize_debrief(payload, vault_root=debrief_root,
-                                    vault_binding_id=source_vault_binding_id)
-        if report["status"] == "blocked":
-            raise DebriefSynthesisError("debrief activation blocked: " + ", ".join(report["reasons"]))
+        synthesize = _require_handler(handlers, "synthesize_debrief")
+        synthesize(
+            payload, vault_root=_resolve_optional_vault_root(vault_root),
+            vault_binding_id=source_vault_binding_id,
+        )
     elif topic == NOTE_MOVE_WORKBENCH:
         handle_note_move_workbench(payload, trace_id=trace_id)
     elif topic == INDEX_EMBEDDING_REQUESTED:
@@ -1994,6 +2051,7 @@ def handle_panel_scan_requested(
     scan_requested_ts: str | None = None,
     source_vault_binding_id: str = COMPATIBILITY_BINDING_ID,
     payload_schema: str | None = None,
+    handlers: WorkerHandlers | None = None,
 ) -> WorkerPanelSummary:
     resolved_root = _resolve_vault_root(vault_root)
     note_path = _note_path_from_payload(payload, vault_root=resolved_root)
@@ -2071,7 +2129,9 @@ def handle_panel_scan_requested(
     # intent, and writeback work must use that canonical key.
     canonical_note_id = resolve_canonical_object_id(note_uuid)
 
-    refresh_panel_note_object(
+    refresh_panel = _require_handler(handlers, "refresh_panel")
+    execute_panel = _require_handler(handlers, "execute_panel")
+    refresh_panel(
         note_uuid=canonical_note_id,
         note_path=note_path,
         raw_text=raw_text,
@@ -2079,7 +2139,7 @@ def handle_panel_scan_requested(
         vault_root=resolved_root,
     )
 
-    execution = run_panel_note_execution(
+    execution = execute_panel(
         canonical_note_id,
         trace_id=trace_id,
         outbox_path=_outbox_audit_path(),
@@ -2555,6 +2615,7 @@ def run(
     heartbeat_interval: float | None = None,
     log_heartbeat_interval: float | None = None,
     stop_after_ticks: int | None = None,
+    handlers: WorkerHandlers | None = None,
 ) -> None:
     _ensure_logging_configured()
 
@@ -2795,6 +2856,7 @@ def run(
                             message=message,
                             event_id=event_id,
                             vault_root=tick_vault_root,
+                            handlers=handlers,
                         )
                     except InvalidPanelNoteUUIDDispatchError as uuid_exc:
                         errors_total += 1
@@ -2941,4 +3003,4 @@ _EVENT_DEDUP = _EventDedup()
 
 
 if __name__ == "__main__":
-    run()
+    raise SystemExit("Start the outbox worker with python -m app.cli.outbox_worker")

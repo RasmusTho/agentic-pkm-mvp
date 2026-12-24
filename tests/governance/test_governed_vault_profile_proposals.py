@@ -9,6 +9,7 @@ from uuid import UUID, uuid4
 
 import pytest
 
+from app.cli.outbox_worker import production_outbox_handlers
 from app.agents.panel.filters import strip_ai_panels
 from app.agents.panel_agent.execution import refresh_panel_note_object
 from app.agents.panel_agent.parser import find_panels, parse_panel
@@ -1094,10 +1095,10 @@ def test_post_exchange_write_conflict_stays_indeterminate_and_blocks_ingestion(
         outbox_worker, "handle_ingest_object_created", unexpected_ingest_effect
     )
     monkeypatch.setattr(
-        outbox_worker, "refresh_panel_note_object", unexpected_ingest_effect
+        "app.agents.panel_agent.execution.refresh_panel_note_object", unexpected_ingest_effect
     )
     monkeypatch.setattr(
-        outbox_worker, "run_panel_note_execution", unexpected_ingest_effect
+        "app.agents.panel_agent.execution.run_panel_note_execution", unexpected_ingest_effect
     )
     moved_relative = moved_note.relative_to(root).as_posix()
     with pytest.raises(ProfileAuthorityConflict, match="vault ingestion is blocked"):
@@ -1106,8 +1107,9 @@ def test_post_exchange_write_conflict_stays_indeterminate_and_blocks_ingestion(
         )
     with pytest.raises(ProfileAuthorityConflict, match="vault ingestion is blocked"):
         outbox_worker.handle_panel_scan_requested(
-            {"relative_path": moved_relative}, vault_root=root
-        )
+            {"relative_path": moved_relative}, vault_root=root,
+        handlers=production_outbox_handlers(),
+    )
 
     from app.knowledge.profile_authority_store import (
         ProfileAuthorityStore,

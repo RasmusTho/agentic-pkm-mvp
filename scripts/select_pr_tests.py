@@ -1543,6 +1543,8 @@ EXACT_SUBSYSTEM_FILES: dict[str, frozenset[str]] = {
     "outbox_worker": frozenset(
         {
             "app/services/companion_note.py",
+            "app/cli/outbox_worker.py",
+            "tests/architecture/test_worker_handlers.py",
             # The dependency-free topic contract is shared by queue admission
             # and worker execution; route only this exact leaf to both proofs.
             "app/outbox/dispatch_topics.py",

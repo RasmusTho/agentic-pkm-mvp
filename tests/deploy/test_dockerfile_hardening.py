@@ -247,7 +247,7 @@ def test_runtime_imported_scripts_modules_are_baked_into_image() -> None:
     Dockerfile.builderops and are intentionally outside this Product image
     closure.
     If the image bakes only the two .sh entrypoints, the worker
-    (`python -m app.workers.outbox_worker`), watcher (`python -m app.cli
+    (`python -m app.cli.outbox_worker`), watcher (`python -m app.cli
     watcher run`) and heimdal-capture-watch compose services all die at boot
     with ModuleNotFoundError: No module named 'scripts.yaml_roundtrip'
     (#3896 adversarial review). Derive the needed modules from the source so

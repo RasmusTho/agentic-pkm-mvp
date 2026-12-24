@@ -2092,7 +2092,7 @@ class NativeKernel:
         self._proc(
             "707",
             "1",
-            ("python3", "-m", "app.workers.outbox_worker"),
+            ("python3", "-m", "app.cli.outbox_worker"),
             {"PKM_ENVIRONMENT": "dev", "WORKER_HEARTBEAT_PATH": "/runtime/producer.json"},
             700,
             "/system.slice/worker.service",

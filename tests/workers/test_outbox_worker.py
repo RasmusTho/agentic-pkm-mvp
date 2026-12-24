@@ -24,6 +24,7 @@ from typing import Any
 
 import pytest
 
+from app.cli.outbox_worker import production_outbox_handlers
 from app.events.types import INGEST_VAULT_CHANGED, PROMOTE_INTENT_CREATED
 import app.workers.outbox_worker as outbox_worker
 
@@ -103,7 +104,7 @@ def test_run_once_uses_real_dispatch_table_for_supported_topics(
     def _fake_consume(payload: Any, **kwargs: Any) -> None:
         consumed.append({"payload": dict(payload), "kwargs": kwargs})
 
-    # The promotion consumer is imported lazily inside the dispatch path.
+    # The process composition binds the promotion consumer.
     import app.promotion.consumer as promotion_consumer
 
     monkeypatch.setattr(
@@ -113,7 +114,7 @@ def test_run_once_uses_real_dispatch_table_for_supported_topics(
     acked: list[str] = []
     monkeypatch.setattr(outbox_worker, "ack_outbox", lambda mid: acked.append(mid))
 
-    result = outbox_worker.run_once(vault_root=None)
+    result = outbox_worker.run_once(vault_root=None, handlers=production_outbox_handlers())
 
     # The real handler ran for the supported topic (not acked as "unsupported").
     assert len(consumed) == 1
@@ -151,13 +152,11 @@ def test_panel_scan_skips_read_only_derived_without_uuid(
         lambda *_args, **_kwargs: pytest.fail("derived artifact must not enqueue retry"),
     )
     monkeypatch.setattr(
-        outbox_worker,
-        "refresh_panel_note_object",
+        "app.agents.panel_agent.execution.refresh_panel_note_object",
         lambda *_args, **_kwargs: pytest.fail("derived artifact must not refresh panel state"),
     )
     monkeypatch.setattr(
-        outbox_worker,
-        "run_panel_note_execution",
+        "app.agents.panel_agent.execution.run_panel_note_execution",
         lambda *_args, **_kwargs: pytest.fail("derived artifact must not execute panel actions"),
     )
 
@@ -169,6 +168,7 @@ def test_panel_scan_skips_read_only_derived_without_uuid(
             "mtime": 123.0,
         },
         vault_root=vault_root,
+        handlers=production_outbox_handlers(),
     )
 
     assert summary.emitted == 0
@@ -221,27 +221,28 @@ def test_panel_scan_read_only_policy_is_exact(
 
     monkeypatch.setattr(outbox_worker, "resolve_canonical_object_id", lambda value: value)
     monkeypatch.setattr(
-        outbox_worker,
-        "refresh_panel_note_object",
+        "app.agents.panel_agent.execution.refresh_panel_note_object",
         lambda *, note_uuid, **_kwargs: refreshed.append(note_uuid),
     )
     monkeypatch.setattr(
-        outbox_worker,
-        "run_panel_note_execution",
+        "app.agents.panel_agent.execution.run_panel_note_execution",
         lambda note_uuid, **_kwargs: executed.append(note_uuid) or _Execution(),
     )
 
     derived_summary = outbox_worker.handle_panel_scan_requested(
         {"vault_path": str(skipped_with_uuid), "relative_path": skipped_with_uuid.name},
         vault_root=vault_root,
+        handlers=production_outbox_handlers(),
     )
     partial_summary = outbox_worker.handle_panel_scan_requested(
         {"vault_path": str(partial), "relative_path": partial.name},
         vault_root=vault_root,
+        handlers=production_outbox_handlers(),
     )
     editable_summary = outbox_worker.handle_panel_scan_requested(
         {"vault_path": str(editable), "relative_path": editable.name},
         vault_root=vault_root,
+        handlers=production_outbox_handlers(),
     )
 
     assert derived_summary.emitted == 0
@@ -450,7 +451,10 @@ def test_run_dead_letters_malformed_panel_note_uuid_without_worker_exit(
     heartbeats: list[dict[str, object]] = []
     monkeypatch.setattr(outbox_worker, "write_worker_heartbeat", lambda **kwargs: heartbeats.append(kwargs))
 
-    outbox_worker.run(interval=0.0, heartbeat_interval=0, log_heartbeat_interval=None, stop_after_ticks=2)
+    outbox_worker.run(
+        interval=0.0, heartbeat_interval=0, log_heartbeat_interval=None, stop_after_ticks=2,
+        handlers=production_outbox_handlers(),
+    )
 
     assert acked == ["row-panel-bad-uuid"]
     receipt = json.loads(audit_path.read_text(encoding="utf-8"))
@@ -585,6 +589,7 @@ def test_panel_scan_from_watcher_honours_watcher_gate(
     outbox_worker.handle_panel_scan_requested(
         {"vault_path": str(note_path), "relative_path": "Notes/gated.md", "hash": "h", "mtime": 1.0},
         vault_root=vault_root,
+        handlers=production_outbox_handlers(),
     )
 
     assert results, "the worker did not reach the panel runtime"

@@ -19,6 +19,7 @@ from pathlib import Path
 import pytest
 from click.testing import CliRunner
 
+from app.cli.outbox_worker import production_outbox_handlers
 from app.cli import cli
 from app.objects import DomainObject, ObjectStore
 from app.write_guard import DEFAULT_WRITE_GUARD
@@ -153,7 +154,7 @@ def test_worker_path_blocked(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
     from app.write_guard import WritesBlockedError
 
     with pytest.raises(WritesBlockedError):
-        outbox_worker.handle_panel_scan_requested(payload, vault_root=vault_root)
+        outbox_worker.handle_panel_scan_requested(payload, vault_root=vault_root, handlers=production_outbox_handlers())
 
     # No partial file mutation: checkbox removal / receipt writeback never
     # reached the vault file.

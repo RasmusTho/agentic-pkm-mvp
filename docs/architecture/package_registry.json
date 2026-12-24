@@ -785,18 +785,6 @@
       "tracking": "#6846"
     },
     {
-      "rule": "execution-forward-only",
-      "importer": "app.workers.outbox_worker",
-      "imported": "app.agents.panel_agent.execution",
-      "tracking": "#6846"
-    },
-    {
-      "rule": "execution-forward-only",
-      "importer": "app.workers.outbox_worker",
-      "imported": "app.episode_debrief.synthesis",
-      "tracking": "#6846"
-    },
-    {
       "rule": "foundation-leaf",
       "importer": "app.components.embeddings.legacy",
       "imported": "app.index.embeddings",

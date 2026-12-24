@@ -4002,7 +4002,7 @@ class LinuxRuntimeReader:
         if (
             worker.start_identity != binding.worker_start
             or worker.uid != self.scope.worker_uid
-            or worker.argv != (self.scope.worker_python, "-m", "app.workers.outbox_worker")
+            or worker.argv != (self.scope.worker_python, "-m", "app.cli.outbox_worker")
         ):
             raise Refusal("unsupported_or_changed_normal_outbox_worker_process")
         worker_path = values.get("WORKER_HEARTBEAT_PATH", "")
@@ -5907,7 +5907,7 @@ def discover_fixed_dev_producer(
         return tuple(item.decode() for item in raw[:-1].split(b"\0"))
 
     argv = worker_command(worker_pid)
-    if len(argv) != 3 or argv[1:] != ("-m", "app.workers.outbox_worker"):
+    if len(argv) != 3 or argv[1:] != ("-m", "app.cli.outbox_worker"):
         group = read("/proc/" + worker_pid + "/cgroup", 4096).decode().strip()
         if not group.startswith("0::/") or ".." in PurePosixPath(group[3:]).parts:
             raise Refusal("worker_container_requires_supported_cgroup_v2")
@@ -5919,7 +5919,7 @@ def discover_fixed_dev_producer(
         matches = []
         for pid in candidates:
             candidate = worker_command(pid)
-            if len(candidate) == 3 and candidate[1:] == ("-m", "app.workers.outbox_worker"):
+            if len(candidate) == 3 and candidate[1:] == ("-m", "app.cli.outbox_worker"):
                 matches.append((pid, candidate))
         if len(matches) != 1:
             raise Refusal("one_actual_outbox_worker_process_not_observed")
