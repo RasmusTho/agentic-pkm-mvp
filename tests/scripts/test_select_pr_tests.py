@@ -918,6 +918,30 @@ def test_youtube_auth_cli_change_has_a_ci_owner() -> None:
     assert "tests/cli/test_youtube_auth_connect_cli.py" in selection.targets
 
 
+def test_binding_lifecycle_cli_selects_vault_owner_and_unknown_sibling_fails_closed() -> None:
+    selection = select_tests(["app/cli/binding_lifecycle.py"])
+
+    assert selection.full_suite is False
+    assert selection.subsystems == ("vault",)
+    assert selection.unowned_paths == ()
+    assert "tests/architecture/test_lifecycle_drain.py" in selection.targets
+    assert any(
+        target.startswith(
+            "tests/integration/test_multi_vault_background_lifecycle.py::test_production_removal_and_reactivation_recover_after_every_durable_phase"
+        )
+        for target in selection.targets
+    )
+    assert any(
+        target.startswith(
+            "tests/integration/test_multi_vault_channel_transfer_lifecycle.py::test_production_transfer_recovers_after_every_durable_phase"
+        )
+        for target in selection.targets
+    )
+
+    unknown_sibling = "app/cli/binding_lifecycle_unowned.py"
+    assert select_tests([unknown_sibling]).unowned_paths == (unknown_sibling,)
+
+
 def test_watcher_change_defers_e2e_files_to_post_merge() -> None:
     selection = select_tests(["app/watcher/registry.py"])
 

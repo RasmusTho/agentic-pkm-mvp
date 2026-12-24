@@ -10,12 +10,16 @@ from tests.helpers.vault_settings import initialize_test_vault
 
 
 def transfer_pair(tmp_path, monkeypatch):
+    from app.cli.binding_lifecycle import production_binding_lifecycle_operations
+
     destination_root = tmp_path / "destination"
     destination_root.mkdir()
     destination, _ = fresh_no_vault_instance(destination_root)
+    destination.binding_lifecycle_operations = production_binding_lifecycle_operations()
     source_root = tmp_path / "source"
     source_root.mkdir()
     source = new_runtime(source_root)
+    source.binding_lifecycle_operations = production_binding_lifecycle_operations()
     source.ledger = OwnershipLedger(destination.ledger.root)
     root = source_root / "vault"
     root.mkdir()
@@ -60,6 +64,11 @@ def transfer_pair(tmp_path, monkeypatch):
 
 
 def reopen(runtime):
+    from app.cli.binding_lifecycle import production_binding_lifecycle_operations
+
     return InstanceRegistryRuntime.for_paths(
-        runtime.layout, runtime.ledger.root, initialize_layout=False
+        runtime.layout,
+        runtime.ledger.root,
+        binding_lifecycle_operations=production_binding_lifecycle_operations(),
+        initialize_layout=False,
     )

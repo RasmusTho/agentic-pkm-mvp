@@ -441,12 +441,16 @@ def _episode_closed(h: Harness) -> None:
 
 
 def _binding_reactivation(h: Harness) -> None:
+    from app.cli.binding_lifecycle import production_binding_lifecycle_operations
     from app.instance import binding_removal
     from app.instance.instance_state import InstanceStateLayout
     from app.instance.runtime import InstanceRegistryRuntime
-    from app.workers import outbox_worker
 
     registry_path = Path(os.environ["INSTANCE_VAULT_REGISTRY_PATH"])
+    operations = replace(
+        production_binding_lifecycle_operations(),
+        drain_outbox=lambda **_kwargs: {"terminal_row_ids": []},
+    )
     runtime = InstanceRegistryRuntime.for_paths(
         InstanceStateLayout(
             root=registry_path.parent,
@@ -454,10 +458,10 @@ def _binding_reactivation(h: Harness) -> None:
             registry_path=registry_path,
         ),
         Path(os.environ["INSTANCE_OWNERSHIP_ROOT"]),
+        binding_lifecycle_operations=operations,
         initialize_layout=False,
     )
     (h.root / "reactivated-note.md").write_text("rebuilt\n", encoding="utf-8")
-    h.mp.setattr(outbox_worker, "drain_binding_outbox", lambda **_k: {"terminal_row_ids": []})
     h.mp.setattr(binding_removal, "_rebuild_vault_projections", lambda *_a: [])
     binding_removal._production_rebuild(
         runtime,

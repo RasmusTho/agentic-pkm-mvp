@@ -901,10 +901,10 @@ def test_tombstone_reactivation_rebuilds_all_derived_state_before_healthy(
 
     rebuilt: list[tuple[str, str, str]] = []
     sealed_during_rebuild: list[bool] = []
-    real_drain = None
-    from app.workers import outbox_worker
+    from dataclasses import replace
 
-    real_drain = outbox_worker.drain_binding_outbox
+    operations = runtime.require_binding_lifecycle_operations()
+    real_drain = operations.drain_outbox
 
     def capture(event, conn=None, *, idempotency_key, vault_binding_id=None, required_db=False, producer=None):
         rebuilt.append((vault_binding_id, event.payload["relative_path"], producer))
@@ -928,7 +928,9 @@ def test_tombstone_reactivation_rebuilds_all_derived_state_before_healthy(
         )
 
     monkeypatch.setattr(outbox_module, "write_outbox_event", capture)
-    monkeypatch.setattr(outbox_worker, "drain_binding_outbox", drain)
+    monkeypatch.setattr(
+        runtime, "binding_lifecycle_operations", replace(operations, drain_outbox=drain)
+    )
 
     calls: list[str] = []
     families = list(binding_removal.DERIVED_PROJECTION_FAMILIES)

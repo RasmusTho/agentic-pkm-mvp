@@ -33,9 +33,12 @@ def instance_state_root(tmp_path: Path) -> Path:
 
 
 def new_runtime(tmp_path: Path, *, channel: str = "prod") -> InstanceRegistryRuntime:
+    from app.cli.binding_lifecycle import production_binding_lifecycle_operations
+
     return InstanceRegistryRuntime.for_paths(
         InstanceStateLayout.for_channel(instance_state_root(tmp_path), channel),
         tmp_path / "host-global",
+        binding_lifecycle_operations=production_binding_lifecycle_operations(),
     )
 
 
@@ -47,9 +50,12 @@ def reopen_runtime(
     Nothing in-memory carries over: this is the restart / force-recreate shape.
     """
 
+    from app.cli.binding_lifecycle import production_binding_lifecycle_operations
+
     return InstanceRegistryRuntime(
         InstanceStateLayout.for_channel(instance_state_root(tmp_path), channel),
         type(runtime.ledger)(runtime.ledger.root),
+        binding_lifecycle_operations=production_binding_lifecycle_operations(),
         initialize_layout=False,
     )
 

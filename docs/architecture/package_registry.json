@@ -1200,24 +1200,6 @@
     },
     {
       "rule": "memory-forward-only",
-      "importer": "app.instance.binding_removal",
-      "imported": "app.watcher.registry",
-      "tracking": "#6846"
-    },
-    {
-      "rule": "memory-forward-only",
-      "importer": "app.instance.binding_removal",
-      "imported": "app.watcher.vault_watcher",
-      "tracking": "#6846"
-    },
-    {
-      "rule": "memory-forward-only",
-      "importer": "app.instance.binding_removal",
-      "imported": "app.workers.outbox_worker",
-      "tracking": "#6846"
-    },
-    {
-      "rule": "memory-forward-only",
       "importer": "app.instance.context_bound_write",
       "imported": "app.services.outbox_producers",
       "tracking": "#6846"
@@ -1226,12 +1208,6 @@
       "rule": "memory-forward-only",
       "importer": "app.instance.default_vault",
       "imported": "app.services.outbox",
-      "tracking": "#6846"
-    },
-    {
-      "rule": "memory-forward-only",
-      "importer": "app.instance.runtime",
-      "imported": "app.workers.outbox_worker",
       "tracking": "#6846"
     },
     {

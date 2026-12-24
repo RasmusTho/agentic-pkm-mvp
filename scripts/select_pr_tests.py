@@ -614,6 +614,7 @@ SUBSYSTEMS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
         "vault",
         (
             "app/instance/",
+            "app/cli/binding_lifecycle.py",
             "app/knowledge/",
             "app/vault/",
             # ProfileAgent persists and writes the canonical owner-vault
@@ -654,6 +655,10 @@ SUBSYSTEMS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
         ),
         (
             "tests/instance",
+            "tests/architecture/test_lifecycle_drain.py",
+            "tests/integration/test_multi_vault_background_lifecycle.py::test_binding_lifecycle_cli_removes_recovers_and_reactivates",
+            "tests/integration/test_multi_vault_background_lifecycle.py::test_production_removal_and_reactivation_recover_after_every_durable_phase",
+            "tests/integration/test_multi_vault_channel_transfer_lifecycle.py::test_production_transfer_recovers_after_every_durable_phase",
             "tests/vault",
             "tests/knowledge",
             "tests/governance/test_governed_vault_profile_contract.py",
