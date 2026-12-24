@@ -35,11 +35,16 @@ def _owner_result(stage: TransitionStage) -> object:
 def test_operations_dispatch_to_governed_archival_providers(monkeypatch) -> None:
     calls: list[str] = []
     monkeypatch.setattr("app.operations.archival_operations.resolve_operation_restore_target", lambda raw_ref, *, service_reader: SimpleNamespace(raw_ref=raw_ref, artifact_id="raw-1", generation=7, representation_id="representation-1"))
-    monkeypatch.setattr("app.operations.archival_operations.run_single_record_archive_operation", lambda proof, **kwargs: calls.append(kwargs["request_id"]) or _owner_result(TransitionStage.RETIRED))
+    monkeypatch.setattr("app.operations.archival_operations.run_single_record_archive_operation", lambda proof, **kwargs: calls.append(kwargs) or _owner_result(TransitionStage.RETIRED))
     config = ArchivalOperationServerConfig(Path("/config"), "dev", Path("/vault"), archive_volume=heimdal_cold_volume)
     outcome = _kernel(config).execute(_request(ARCHIVE_OPERATION_ID), _delegation(ARCHIVE_OPERATION_ID))
     assert outcome.status is OperationStatus.SUCCEEDED
-    assert calls == ["request-1"]
+    assert len(calls) == 1
+    assert calls[0]["archive_volume"] is heimdal_cold_volume
+    assert calls[0] == {
+        "config_root": config.config_root, "channel": "dev", "vault_root": config.vault_root,
+        "request_id": "request-1", "archive_volume": heimdal_cold_volume, "effect_check": None,
+    }
 
 
 def test_archival_outcomes_preserve_liveness_generation_policy_and_receipts(monkeypatch) -> None:

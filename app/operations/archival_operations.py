@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from app.archival.contracts import ArtifactClass, LivenessState, TransitionStage
-from app.heimdal.archive_volume import ArchiveVolumeAuthority, ArchiveVolumeUnavailable
+from app.heimdal.archive_volume import ArchiveVolumeAuthority, ArchiveVolumePreEffectRefusal, ArchiveVolumeUnavailable
 from app.heimdal.retention import RetentionWindowMissingError
 from app.heimdal.local_archive import (
     OPERATION_RESTORE_SERVICE,
@@ -77,7 +77,7 @@ def _execute(request: OperationRequest, config: ArchivalOperationServerConfig) -
             result = run_single_record_restore_operation(proof, service_reader=config.restore_service, request_id=request.request_id, effect_check=config.effect_check)
     except OperationTargetRefused as exc:
         return OwnerExecutionResult(OperationStatus.REJECTED, warnings=(str(exc),))
-    except (ArchiveVolumeRefusedError, ArchiveVolumeUnavailable):
+    except (ArchiveVolumeRefusedError, ArchiveVolumePreEffectRefusal, ArchiveVolumeUnavailable):
         return OwnerExecutionResult(OperationStatus.REJECTED, warnings=("archive_volume_refused",))
     except ArchiveDegradedError as exc:
         if exc.reason in {"record_outside_archive_window", "retention_policy_unavailable"}:

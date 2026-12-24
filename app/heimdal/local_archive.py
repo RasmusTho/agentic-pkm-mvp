@@ -25,6 +25,7 @@ from app.heimdal.retention import RetentionWindowMissingError, resolve_retention
 from app.heimdal.archive_volume import (
     ArchiveVolumeAuthority,
     ArchiveVolumeProof,
+    ArchiveVolumePreEffectRefusal,
     ArchiveVolumeUnavailable,
     ArchiveVolumeVerifier,
 )
@@ -43,6 +44,10 @@ class ArchiveDegradedError(RuntimeError):
     def __init__(self, reason: str) -> None:
         self.reason = reason
         super().__init__(f"Heimdal local archive degraded: {reason}")
+
+
+class _ArchiveVolumePreEffectRefusal(ArchiveDegradedError, ArchiveVolumePreEffectRefusal):
+    """A refused volume before this relocation has any durable effect."""
 
 
 class ArchiveVolumeRefusedError(ArchiveDegradedError):
@@ -436,7 +441,7 @@ def _require_verified_archive_volume(
             volume_verifier=volume_verifier,
         )
     except Exception:
-        raise ArchiveDegradedError("archive_mount_unavailable") from None
+        raise _ArchiveVolumePreEffectRefusal("archive_mount_unavailable") from None
     return proof
 
 
@@ -541,6 +546,7 @@ def _relocate_raw_record_owner_native(
     key: Optional[bytes] = None,
     volume_ready: Callable[[], ArchiveVolumeProof],
     volume_verifier: ArchiveVolumeVerifier,
+    verified_volume_proof: ArchiveVolumeProof | None = None,
     requested_representation_id: str | None = None,
     requested_receipt_id: str | None = None,
     operation_binding: Mapping[str, object] | None = None,
@@ -548,12 +554,14 @@ def _relocate_raw_record_owner_native(
     effect_check: Callable[[], None] | None = None,
 ) -> ArchiveResult:
     """Copy, verify, receipt, then activate cold; fail closed on every error."""
-    volume_proof = _require_verified_archive_volume(
-        archive_root=archive_root,
-        archive_ref=archive_ref,
-        volume_ready=volume_ready,
-        volume_verifier=volume_verifier,
-    )
+    volume_proof = verified_volume_proof
+    if volume_proof is None:
+        volume_proof = _require_verified_archive_volume(
+            archive_root=archive_root,
+            archive_ref=archive_ref,
+            volume_ready=volume_ready,
+            volume_verifier=volume_verifier,
+        )
 
     objects, manifests = _ensure_archive_dirs(archive_root, effect_check=effect_check)
     with raw_liveness.raw_relocation_fence(
@@ -783,6 +791,9 @@ def _relocate_raw_record_owner_native(
                     )
                     _relocation_stage_hook("after_activation")
                     return ArchiveResult(receipt, ArchiveHealth(True, "ok"), active)
+                except ArchiveVolumePreEffectRefusal:
+                    # An archive write has already been attempted in this block.
+                    failure = ArchiveDegradedError("archive_relocation_failed")
                 except ArchiveDegradedError as exc:
                     failure = exc
                 except Exception:
@@ -889,11 +900,15 @@ def relocate_raw_record(
             )
         return cached_volume_proof
 
-    # A retry/replay may need to validate registered cold ciphertext before the
-    # owner action runs.  Re-establish the verified process binding first;
-    # owner-native mutation then reuses this exact capability proof.
-    if active_cold is not None or pending:
+    # Establish authority before entering the transition kernel. Existing cold
+    # reservations or terminal state may require recovery even if this check
+    # refuses, so preserve that uncertainty on a replay.
+    try:
         resolved_volume_ready()
+    except ArchiveVolumePreEffectRefusal:
+        if active_cold is not None or pending:
+            raise ArchiveDegradedError("archive_mount_unavailable") from None
+        raise
 
     def read_operation_manifest(representation_id: str) -> Mapping[str, object] | None:
         manifest_path = archive_root / "manifests" / f"{representation_id}.json"
@@ -910,22 +925,38 @@ def relocate_raw_record(
         operation_binding: Mapping[str, object],
         existing_manifest: Mapping[str, object] | None,
     ) -> ArchiveResult:
-        return _relocate_raw_record_owner_native(
-            record,
-            archive_root=archive_root,
-            archive_ref=archive_ref,
-            now=now,
-            retention_window_days=retention_window_days,
-            vault_root=vault_root,
-            key=key,
-            volume_ready=resolved_volume_ready,
-            volume_verifier=volume_verifier,
-            requested_representation_id=representation_id,
-            requested_receipt_id=receipt_id,
-            operation_binding=operation_binding,
-            existing_manifest=existing_manifest,
-            effect_check=effect_check,
-        )
+        try:
+            proof = _require_verified_archive_volume(
+                archive_root=archive_root,
+                archive_ref=archive_ref,
+                volume_ready=resolved_volume_ready,
+                volume_verifier=volume_verifier,
+            )
+        except ArchiveVolumePreEffectRefusal:
+            if active_cold is not None or pending:
+                raise ArchiveDegradedError("archive_mount_unavailable") from None
+            raise
+        try:
+            return _relocate_raw_record_owner_native(
+                record,
+                archive_root=archive_root,
+                archive_ref=archive_ref,
+                now=now,
+                retention_window_days=retention_window_days,
+                vault_root=vault_root,
+                key=key,
+                volume_ready=resolved_volume_ready,
+                volume_verifier=volume_verifier,
+                verified_volume_proof=proof,
+                requested_representation_id=representation_id,
+                requested_receipt_id=receipt_id,
+                operation_binding=operation_binding,
+                existing_manifest=existing_manifest,
+                effect_check=effect_check,
+            )
+        except ArchiveVolumePreEffectRefusal:
+            # Once the owner action starts, a prior write may have occurred.
+            raise ArchiveDegradedError("archive_relocation_failed") from None
 
     adapter = HeimdalRawMediaAdapter(
         record,

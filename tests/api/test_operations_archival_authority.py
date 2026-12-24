@@ -363,3 +363,32 @@ def test_restore_receipt_mutex_wait_rechecks_before_append(archived_host, monkey
     assert state["cleared"] and result.status_code == 200, result.text
     assert result.json()["status"] == "recovery_required", result.text
     assert not raw_read_gate.all_raw_read_receipts()
+
+
+def test_cold_volume_startup_binds_platform_verifier(tmp_path, monkeypatch):
+    """Startup passes the exact platform proof and verifier to the raw store."""
+    import app.api.app as api_app
+
+    metadata = SimpleNamespace(archive_id="synthetic-archive", mountpoint=tmp_path / "cold")
+    proof = object()
+    calls = []
+    monkeypatch.setenv("PKM_ENVIRONMENT", "prod")
+    monkeypatch.setenv("PKM_CONFIG_ROOT", str(tmp_path))
+    monkeypatch.setattr(raw_store, "revoke_cold_archive_binding", lambda: calls.append("revoke"))
+    def load(*, config_root, channel):
+        assert config_root == tmp_path and channel == "prod"
+        return metadata
+    def ready(value, *, expected_channel):
+        assert value is metadata and expected_channel == "prod"
+        return proof
+    def bind(root, **kwargs):
+        assert root == metadata.mountpoint
+        assert kwargs["verified_volume"] is proof
+        assert kwargs["expected_archive_ref"] == metadata.archive_id
+        assert kwargs["volume_verifier"] is heimdal_cold_volume.is_verified_archive_volume_ready
+        calls.append("bind")
+    monkeypatch.setattr(heimdal_cold_volume, "load_channel_archive_metadata", load)
+    monkeypatch.setattr(heimdal_cold_volume, "require_archive_volume_ready", ready)
+    monkeypatch.setattr(raw_store, "configure_cold_archive_root", bind)
+    api_app._run_cold_volume_startup_binding()
+    assert calls == ["revoke", "bind"]

@@ -14,6 +14,8 @@ from pathlib import Path
 import psycopg
 import pytest
 
+from app.ops import heimdal_cold_volume
+
 pytestmark = pytest.mark.pg
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -214,8 +216,7 @@ def _insert_runtime_raw(
 
 def _archive_runtime_raw(record, *, archive_root: Path, now: datetime):
     from app.heimdal import local_archive, raw_store
-    from app.ops import heimdal_cold_volume
-from app.ops.heimdal_cold_volume import (
+    from app.ops.heimdal_cold_volume import (
         _ARCHIVE_VOLUME_READY_ISSUER,
         _issue_archive_volume_ready,
     )

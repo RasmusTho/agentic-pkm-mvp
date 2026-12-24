@@ -10,6 +10,10 @@ class ArchiveVolumeUnavailable(RuntimeError):
     """The platform refused to establish archive volume authority."""
 
 
+class ArchiveVolumePreEffectRefusal(RuntimeError):
+    """The owner proved that archive relocation has not begun."""
+
+
 class ArchiveVolumeMetadata(Protocol):
     @property
     def archive_id(self) -> str: ...

@@ -13,11 +13,17 @@ import pytest
 
 from app.heimdal import local_archive, raw_read_gate, raw_store
 from app.ops import heimdal_cold_volume as platform
+from tests.api.test_operations_archival_authority import archived_host as api_archive_fixture
 from tests.heimdal.test_local_archive import _KEY, _age_memory_record, _insert
 from tests.heimdal.test_local_archive_retention import _write_retention_window
 from tests.heimdal.test_local_archive_volume import FakeRunner, _materialize_ready_fs, _metadata
 
 pytestmark = pytest.mark.not_pg
+
+
+@pytest.fixture
+def archived_host(tmp_path, monkeypatch):
+    yield from api_archive_fixture.__wrapped__(tmp_path, monkeypatch)
 
 
 @dataclass(frozen=True)
@@ -224,3 +230,61 @@ def test_archive_verification_failure_boundary(archive_fixture, tmp_path, monkey
     assert len(active) == 1 and active[0].storage_kind == "postgres_hot"
     assert not (root / "representations").exists()
     assert not (root / "manifests").exists()
+
+
+@pytest.mark.parametrize("failure", ["counterfeit", "late_refusal", "after_activation"])
+def test_archive_operation_refusal_and_recovery(archived_host, monkeypatch, failure):
+    """The real HTTP owner distinguishes definite refusal from a possible effect."""
+    from tests.api.test_operations_archival_authority import _command
+
+    host = archived_host
+    effects = []
+    original_ready = platform.require_archive_volume_ready
+    calls = []
+
+    def readiness(*args, **kwargs):
+        calls.append(True)
+        if failure == "counterfeit":
+            return SimpleNamespace(
+                ready=True, archive_ref=host.raw_record.id,
+                mountpoint=host.archive_root, archive_generation="a" * 64,
+            )
+        if failure == "late_refusal" and len(calls) == 3:
+            raise platform.ArchiveVolumeRefusedError()
+        return original_ready(*args, **kwargs)
+
+    monkeypatch.setattr(platform, "require_archive_volume_ready", readiness)
+    if failure == "after_activation":
+        def stage(stage_name):
+            if stage_name == "after_activation":
+                effects.append(stage_name)
+                raise local_archive._ArchiveVolumePreEffectRefusal("archive_mount_unavailable")
+        monkeypatch.setattr(local_archive, "_relocation_stage_hook", stage)
+    else:
+        def unexpected(*args, **kwargs):
+            effects.append("unexpected")
+            raise AssertionError("no relocation or recovery on definite refusal")
+        monkeypatch.setattr(local_archive, "_ensure_archive_dirs", unexpected)
+        monkeypatch.setattr(local_archive, "_durable_write", unexpected)
+        monkeypatch.setattr(raw_store, "register_cold_raw_representation", unexpected)
+        monkeypatch.setattr(raw_store, "activate_raw_representation", unexpected)
+
+    response = host.client.post("/api/operations", headers=host.headers, json=_command(host))
+    assert response.status_code == 200
+    payload = response.json()
+    active = [r.storage_kind for r in raw_store.all_raw_representations(host.raw_record.id) if r.active]
+    if failure == "after_activation":
+        assert effects == ["after_activation"]
+        assert active == ["encrypted_local_cold"]
+        assert payload["status"] == "recovery_required"
+        assert payload["receipt"]["payload"]["recovery"] == "read_receipt_before_retry"
+        assert list((host.archive_root / "manifests").glob("*.json"))
+    else:
+        if failure == "late_refusal":
+            assert len(calls) == 3
+        assert effects == [] and active == ["postgres_hot"]
+        assert payload["status"] == "rejected"
+        assert payload["receipt"]["payload"]["recovery"] is None
+        assert payload["receipt"]["payload"]["effect_id"] is None
+        assert not (host.archive_root / "representations").exists()
+        assert not (host.archive_root / "manifests").exists()
