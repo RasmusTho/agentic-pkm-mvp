@@ -15,6 +15,8 @@ from __future__ import annotations
 
 from collections import defaultdict
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
+from functools import partial
+from threading import Lock
 import time
 from typing import Any, Dict, List, Mapping, MutableMapping, Optional, Set
 
@@ -188,6 +190,22 @@ class OrchestratorV2:
 
         # Attempt to load checkpoint for resume
         checkpoint = self._load_checkpoint(plan)
+        checkpoint_lock = Lock()
+        last_saved_checkpoint = checkpoint
+
+        def prepare_bound_effect(snapshot_steps: set[str], snapshot_results: Dict[str, Any]) -> None:
+            nonlocal last_saved_checkpoint
+            with checkpoint_lock:
+                try:
+                    if last_saved_checkpoint is None:
+                        last_saved_checkpoint = self._save_checkpoint(plan, snapshot_steps, snapshot_results)
+                    if last_saved_checkpoint is None or self._load_checkpoint(plan) != last_saved_checkpoint:
+                        raise ValueError("checkpoint readback mismatch")
+                except Exception as exc:
+                    raise StepExecutionError(
+                        "checkpoint unavailable before bound tool execution",
+                        error_type="checkpoint_error", retryable=False,
+                    ) from exc
         if checkpoint:
             completed_steps = set(checkpoint.get("completed_steps", []))
             plan_results = checkpoint.get("step_results", {})
@@ -303,6 +321,10 @@ class OrchestratorV2:
                         sphere_memberships=sphere_memberships,
                         situated_identity=situated_identity,
                         resumed_from_checkpoint=checkpoint is not None,
+                        before_bound_effect=(
+                            partial(prepare_bound_effect, set(completed_steps), dict(plan_results))
+                            if self._checkpoint_store is not None else None
+                        ),
                     )
 
                     future = executor.submit(self._execute_step_safe, step, context)
@@ -335,7 +357,10 @@ class OrchestratorV2:
 
                             # Save checkpoint at configured interval
                             if len(completed_steps) % self._checkpoint_interval == 0:
-                                self._save_checkpoint(plan, completed_steps, plan_results)
+                                with checkpoint_lock:
+                                    last_saved_checkpoint = self._save_checkpoint(
+                                        plan, completed_steps, plan_results,
+                                    )
                         except StepExecutionError as exc:
                             error_message = str(exc)
                             error_type = getattr(exc, "error_type", None)
@@ -646,7 +671,9 @@ class OrchestratorV2:
         checkpoint_data = self._checkpoint_store.load_checkpoint(checkpoint_key)
         return checkpoint_data
 
-    def _save_checkpoint(self, plan: Plan, completed_steps: set[str], plan_results: Dict[str, Any]) -> None:
+    def _save_checkpoint(
+        self, plan: Plan, completed_steps: set[str], plan_results: Dict[str, Any],
+    ) -> Dict[str, Any] | None:
         """Save a checkpoint for recovery."""
         if not self._checkpoint_store:
             return
@@ -655,12 +682,13 @@ class OrchestratorV2:
         checkpoint_data = {
             "plan_id": plan.id,
             "completed_steps": sorted(list(completed_steps)),
-            "step_results": plan_results,
+            "step_results": dict(plan_results),
             "timestamp": time.time(),
         }
 
         self._checkpoint_store.save_checkpoint(checkpoint_key, checkpoint_data)
         self._emit_checkpoint_event(plan.id, len(completed_steps), plan.meta.trace_id)
+        return checkpoint_data
 
     def _emit_checkpoint_event(self, plan_id: str, step_count: int, trace_id: str | None) -> None:
         """Emit a checkpoint creation event."""

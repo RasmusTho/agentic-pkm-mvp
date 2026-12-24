@@ -8,7 +8,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
-from threading import Event, Timer
+from threading import Barrier, Event, Lock, Timer
 from typing import Any
 
 import pytest
@@ -194,6 +194,8 @@ def test_builder_tool_binding_failure_boundary(tmp_path: Path, monkeypatch: pyte
     _check_checkpoint_recovery(tmp_path, monkeypatch)
     _check_in_flight_scheduling(tmp_path, monkeypatch)
     _check_delayed_effects(tmp_path, monkeypatch)
+    _check_first_effect_checkpoint(tmp_path, monkeypatch)
+    _check_overlapping_writes(tmp_path, monkeypatch)
 
 
 class _SerializedCheckpoints(CheckpointStore):
@@ -458,3 +460,173 @@ def _check_delayed_effects(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> N
     assert next(r for r in result if r["step_id"] == "write")["error_type"] == "mcp_tool_error"
     assert binding.calls == 1
     assert len(SqliteBuilderOpsStore(db).list_records("AgentWorklog")) == 1
+
+
+def _check_first_effect_checkpoint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    db = tmp_path / "first-builder.sqlite3"
+    checkpoint_path = tmp_path / "first-checkpoint.json"
+    serialized = _plan(db, retries=2).model_dump_json()
+
+    class LostResponse(BuilderOpsMCPBinding):
+        calls = 0
+
+        def execute(self, **kwargs: Any) -> dict[str, Any]:
+            self.calls += 1
+            super().execute(**kwargs)
+            raise RuntimeError("response lost after first commit")
+
+    binding = LostResponse()
+    result = OrchestratorV2(
+        executor=MockPlanExecutor(mcp_tool_binding=binding),
+        checkpoint_store=_SerializedCheckpoints(checkpoint_path), checkpoint_interval=3,
+    ).run_plan(Plan.model_validate_json(serialized))
+    assert result[0]["error_type"] == "mcp_tool_error"
+    assert binding.calls == 1
+    snapshot = _SerializedCheckpoints(checkpoint_path).load_checkpoint("checkpoint-synthetic-builder-plan")
+    assert snapshot is not None and snapshot["completed_steps"] == []
+    for _ in range(2):
+        result = OrchestratorV2(
+            executor=MockPlanExecutor(mcp_tool_binding=binding),
+            checkpoint_store=_SerializedCheckpoints(checkpoint_path),
+        ).run_plan(Plan.model_validate_json(serialized))
+        assert result[0]["error_type"] == "mcp_tool_error"
+        assert "reconcile before resuming" in result[0]["error"]
+    assert binding.calls == 1
+    assert len(SqliteBuilderOpsStore(db).list_records("AgentWorklog")) == 1
+
+    class BadCheckpoint(CheckpointStore):
+        def __init__(self, mode: str) -> None:
+            self.mode = mode
+            self.saved: dict[str, Any] | None = None
+            self.save_attempts = 0
+
+        def save_checkpoint(self, key: str, data: dict[str, Any]) -> None:
+            self.save_attempts += 1
+            if self.mode == "save_error":
+                raise OSError("checkpoint unavailable")
+            self.saved = json.loads(json.dumps(data))
+
+        def load_checkpoint(self, key: str) -> dict[str, Any] | None:
+            if self.saved is None:
+                return None
+            if self.mode == "read_error":
+                raise OSError("checkpoint unreadable")
+            if self.mode == "missing":
+                return None
+            if self.mode == "empty":
+                return {}
+            if self.mode == "invalid":
+                return {"plan_id": "foreign"}
+            if self.mode == "stale":
+                return {**self.saved, "timestamp": 0}
+            return self.saved
+
+    for mode in ("save_error", "read_error", "missing", "empty", "invalid", "stale"):
+        target = tmp_path / (mode + ".sqlite3")
+        result = OrchestratorV2(
+            executor=MockPlanExecutor(mcp_tool_binding=binding),
+            checkpoint_store=BadCheckpoint(mode),
+        ).run_plan(_plan(target))
+        assert result[0]["error_type"] == "checkpoint_error"
+        assert not target.exists()
+    assert binding.calls == 1
+
+    # Caller and binding refusals take precedence over a broken checkpoint.
+    for mode in ("missing_binding", "disabled", "disallowed", "invalid_args", "policy"):
+        target = tmp_path / ("denied-" + mode + ".sqlite3")
+        denied = _plan(target)
+        executor = MockPlanExecutor(mcp_tool_binding=binding)
+        expected = "mcp_tool_error"
+        if mode == "missing_binding":
+            executor = MockPlanExecutor()
+        elif mode == "disabled":
+            denied.context["tool_settings"]["mcp_builderops_enable"] = False
+        elif mode == "disallowed":
+            denied.context["tool_settings"]["allowed_mcp_tools"] = []
+        elif mode == "invalid_args":
+            denied.steps[0].tool_args["summary"] = 123
+            expected = "invalid_tool_args"
+        else:
+            denied.steps[0].agent_id = "unknown-test-agent"
+            expected = "policy_denied"
+        store = BadCheckpoint("save_error")
+        with monkeypatch.context() as patch:
+            if mode == "policy":
+                patch.setenv("POLICY_ENFORCE", "1")
+            result = OrchestratorV2(executor=executor, checkpoint_store=store).run_plan(denied)
+        assert result[0]["error_type"] == expected
+        assert store.save_attempts == 0
+        assert not target.exists()
+    assert binding.calls == 1
+
+    # Read-only Builder and Product calls need no pre-effect checkpoint.
+    for tool, args in (
+        ("mcp.builderops.list_records", {}),
+        ("mcp.search.objects", {"query": "synthetic"}),
+    ):
+        plan = _plan(db)
+        plan.steps[0].tool = tool
+        plan.steps[0].tool_args = args
+        plan.context["tool_settings"]["allowed_mcp_tools"] = [tool]
+        result = OrchestratorV2(
+            executor=MockPlanExecutor(mcp_tool_binding=BuilderOpsMCPBinding()),
+            checkpoint_store=BadCheckpoint("save_error"), checkpoint_interval=99,
+        ).run_plan(plan)
+        assert result[0]["status"] == "ok"
+
+
+def _check_overlapping_writes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import app.orchestrator.v2_runtime as runtime
+
+    db = tmp_path / "overlap-builder.sqlite3"
+    checkpoint_path = tmp_path / "overlap-checkpoint.json"
+    plan = _plan(db)
+    plan.steps[0].id = "write-a"
+    plan.steps[0].tool_args["summary"] = "A"
+    second = plan.steps[0].model_copy(deep=True)
+    second.id = "write-b"
+    second.tool_args["summary"] = "B"
+    plan.steps.append(second)
+    serialized = plan.model_dump_json()
+    both_started, release = Barrier(2), Event()
+    calls: list[str] = []
+    calls_lock = Lock()
+
+    class OverlappingBinding(BuilderOpsMCPBinding):
+        def execute(self, **kwargs: Any) -> dict[str, Any]:
+            summary = kwargs["tool_args"]["summary"]
+            with calls_lock:
+                calls.append(summary)
+            snapshot = _SerializedCheckpoints(checkpoint_path).load_checkpoint("checkpoint-" + plan.id)
+            assert snapshot is not None and snapshot["completed_steps"] == []
+            both_started.wait(timeout=5)
+            if summary == "A":
+                super().execute(**kwargs)
+                raise RuntimeError("lost response")
+            assert release.wait(5)
+            return super().execute(**kwargs)
+
+    original_error = runtime.emit_step_error
+
+    def observe_failure(**kwargs: Any) -> None:
+        original_error(**kwargs)
+        if kwargs["step"].id == "write-a":
+            release.set()
+
+    binding = OverlappingBinding()
+    with monkeypatch.context() as patch:
+        patch.setattr(runtime, "emit_step_error", observe_failure)
+        result = OrchestratorV2(
+            executor=MockPlanExecutor(mcp_tool_binding=binding), max_workers=2,
+            checkpoint_store=_SerializedCheckpoints(checkpoint_path), checkpoint_interval=3,
+        ).run_plan(Plan.model_validate_json(serialized))
+    assert next(r for r in result if r["step_id"] == "write-a")["error_type"] == "mcp_tool_error"
+    assert sorted(calls) == ["A", "B"]
+    assert len(SqliteBuilderOpsStore(db).list_records("AgentWorklog")) == 2
+    result = OrchestratorV2(
+        executor=MockPlanExecutor(mcp_tool_binding=binding), max_workers=2,
+        checkpoint_store=_SerializedCheckpoints(checkpoint_path),
+    ).run_plan(Plan.model_validate_json(serialized))
+    assert any(r.get("error_type") == "mcp_tool_error" for r in result)
+    assert sorted(calls) == ["A", "B"]
+    assert len(SqliteBuilderOpsStore(db).list_records("AgentWorklog")) == 2

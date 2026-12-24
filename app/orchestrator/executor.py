@@ -825,6 +825,7 @@ class StepContext:
     sphere_memberships: list[str] = field(default_factory=list)
     situated_identity: str | None = None
     resumed_from_checkpoint: bool = False
+    before_bound_effect: Callable[[], None] | None = None
 
 
 class PlanExecutor(Protocol):
@@ -1100,11 +1101,14 @@ class MockPlanExecutor(PlanExecutor):
                 f"{binding.name} tool disabled or disallowed",
                 error_type="mcp_tool_error", retryable=False,
             )
-        if context.resumed_from_checkpoint and not binding.is_read_only(tool_name):
+        read_only = binding.is_read_only(tool_name)
+        if context.resumed_from_checkpoint and not read_only:
             raise StepExecutionError(
                 f"{binding.name} tool outcome unknown; reconcile before resuming",
                 error_type="mcp_tool_error", retryable=False,
             )
+        if not read_only and context.before_bound_effect is not None:
+            context.before_bound_effect()
         try:
             return binding.execute(
                 tool_name=tool_name,
