@@ -10,6 +10,7 @@ import click
 
 from app.heimdal.archive_capacity import build_archive_capacity_report
 from app.heimdal.local_archive import run_archive_pass
+from app.ops import heimdal_cold_volume
 from app.heimdal.time_spend import (
     TimeSpendProjectionError,
     rebuild_time_spend,
@@ -157,6 +158,7 @@ def archive_eligible(
         raise click.ClickException("PKM_CONFIG_ROOT must be absolute")
     try:
         receipt = run_archive_pass(
+            archive_volume=heimdal_cold_volume,
             vault_root=vault_root,
             config_root=resolved_config_root,
             channel=resolved_channel,

@@ -50,6 +50,7 @@ from app.heimdal.consent_ledger import (
     reset_memory_consent_ledger,
     revoke_consent,
 )
+from app.ops import heimdal_cold_volume
 from app.ops.heimdal_cold_volume import (
     _ARCHIVE_VOLUME_READY_ISSUER,
     _issue_archive_volume_ready,
@@ -119,9 +120,9 @@ def _archive_all(
     archive_root = tmp_path / "mounted-cold"
     archive_root.mkdir()
     metadata = SimpleNamespace(mountpoint=archive_root, archive_id=_ARCHIVE_REF, channel="test")
-    monkeypatch.setattr(local_archive, "load_channel_archive_metadata", lambda **_kwargs: metadata)
+    monkeypatch.setattr(heimdal_cold_volume, "load_channel_archive_metadata", lambda **_kwargs: metadata)
     monkeypatch.setattr(
-        local_archive,
+        heimdal_cold_volume,
         "require_archive_volume_ready",
         lambda *_args, **_kwargs: _issue_archive_volume_ready(
             _ARCHIVE_REF, archive_root, _issuer=_ARCHIVE_VOLUME_READY_ISSUER
@@ -129,6 +130,7 @@ def _archive_all(
     )
     monkeypatch.setattr(local_archive, "resolve_retention_window_days", lambda _root: 30)
     receipt = local_archive.run_archive_pass(
+        archive_volume=heimdal_cold_volume,
         vault_root=tmp_path, config_root=tmp_path, channel="test", now=now
     )
     assert receipt.healthy and receipt.archived_count == len(media_ingress.MEDIA_KINDS)
@@ -413,6 +415,7 @@ def test_archive_operation_binding_and_receipt_survive_process_loss(
     with pytest.raises(SimulatedProcessLoss):
         local_archive.relocate_raw_record(
             record,
+            volume_verifier=heimdal_cold_volume.is_verified_archive_volume_ready,
             archive_root=archive_root,
             archive_ref=_ARCHIVE_REF,
             now=now,
@@ -436,6 +439,7 @@ def test_archive_operation_binding_and_receipt_survive_process_loss(
     monkeypatch.setattr(local_archive, "_relocation_stage_hook", lambda _stage: None)
     recovered = local_archive.relocate_raw_record(
         record,
+        volume_verifier=heimdal_cold_volume.is_verified_archive_volume_ready,
         archive_root=archive_root,
         archive_ref=_ARCHIVE_REF,
         now=now,
@@ -487,6 +491,7 @@ def test_terminal_replay_returns_only_the_strictly_validated_owner_receipt(
     monkeypatch.setattr(local_archive, "_read_archive_manifest", mutate_after_strict_read)
     recovered = local_archive.relocate_raw_record(
         record,
+        volume_verifier=heimdal_cold_volume.is_verified_archive_volume_ready,
         archive_root=archive_root,
         archive_ref=_ARCHIVE_REF,
         now=datetime.now(timezone.utc),
@@ -528,6 +533,7 @@ def test_terminal_replay_requires_intact_bound_cold_ciphertext(
         with pytest.raises(TransitionConflict, match="HAR target ciphertext"):
             local_archive.relocate_raw_record(
                 record,
+                volume_verifier=heimdal_cold_volume.is_verified_archive_volume_ready,
                 archive_root=archive_root,
                 archive_ref=_ARCHIVE_REF,
                 now=datetime.now(timezone.utc),
@@ -582,6 +588,7 @@ def test_current_manifest_corruption_never_replays_terminal_success(
         with pytest.raises(TransitionConflict, match="current HAR"):
             local_archive.relocate_raw_record(
                 active,
+                volume_verifier=heimdal_cold_volume.is_verified_archive_volume_ready,
                 archive_root=archive_root,
                 archive_ref=_ARCHIVE_REF,
                 now=datetime.now(timezone.utc),
@@ -605,6 +612,7 @@ def test_current_manifest_corruption_never_replays_terminal_success(
     with pytest.raises(TransitionConflict, match="durable Heimdal operation binding differs"):
         local_archive.relocate_raw_record(
             active,
+            volume_verifier=heimdal_cold_volume.is_verified_archive_volume_ready,
             archive_root=archive_root,
             archive_ref=_ARCHIVE_REF,
             now=datetime.now(timezone.utc),
@@ -644,6 +652,7 @@ def test_operation_binding_crash_before_registration_reuses_exact_target(
     with pytest.raises(BindingProcessLoss):
         local_archive.relocate_raw_record(
             record,
+            volume_verifier=heimdal_cold_volume.is_verified_archive_volume_ready,
             archive_root=archive_root,
             archive_ref=_ARCHIVE_REF,
             now=now,
@@ -660,6 +669,7 @@ def test_operation_binding_crash_before_registration_reuses_exact_target(
     monkeypatch.setattr(local_archive, "_relocation_stage_hook", lambda _stage: None)
     recovered = local_archive.relocate_raw_record(
         record,
+        volume_verifier=heimdal_cold_volume.is_verified_archive_volume_ready,
         archive_root=archive_root,
         archive_ref=_ARCHIVE_REF,
         now=now,
@@ -697,6 +707,7 @@ def test_registered_pending_target_requires_readable_object_manifest(
     with pytest.raises(PendingProcessLoss):
         local_archive.relocate_raw_record(
             record,
+            volume_verifier=heimdal_cold_volume.is_verified_archive_volume_ready,
             archive_root=archive_root,
             archive_ref=_ARCHIVE_REF,
             now=now,
@@ -725,6 +736,7 @@ def test_registered_pending_target_requires_readable_object_manifest(
     with pytest.raises(TransitionConflict, match="current HAR manifest binding differs"):
         local_archive.relocate_raw_record(
             record,
+            volume_verifier=heimdal_cold_volume.is_verified_archive_volume_ready,
             archive_root=archive_root,
             archive_ref=_ARCHIVE_REF,
             now=now,
@@ -746,6 +758,7 @@ def test_registered_pending_target_requires_readable_object_manifest(
         ):
             local_archive.relocate_raw_record(
                 record,
+                volume_verifier=heimdal_cold_volume.is_verified_archive_volume_ready,
                 archive_root=archive_root,
                 archive_ref=_ARCHIVE_REF,
                 now=now,
@@ -797,6 +810,7 @@ def test_registered_terminal_target_requires_readable_object_manifest(
         ):
             local_archive.relocate_raw_record(
                 record,
+                volume_verifier=heimdal_cold_volume.is_verified_archive_volume_ready,
                 archive_root=archive_root,
                 archive_ref=_ARCHIVE_REF,
                 now=datetime.now(timezone.utc),
@@ -837,6 +851,7 @@ def test_pending_manifest_rejects_registered_row_generation_mismatch(
     with pytest.raises(PendingProcessLoss):
         local_archive.relocate_raw_record(
             record,
+            volume_verifier=heimdal_cold_volume.is_verified_archive_volume_ready,
             archive_root=archive_root,
             archive_ref=_ARCHIVE_REF,
             now=now,
@@ -861,6 +876,7 @@ def test_pending_manifest_rejects_registered_row_generation_mismatch(
     with pytest.raises(TransitionConflict, match="current HAR registered generation differs"):
         local_archive.relocate_raw_record(
             record,
+            volume_verifier=heimdal_cold_volume.is_verified_archive_volume_ready,
             archive_root=archive_root,
             archive_ref=_ARCHIVE_REF,
             now=now,
@@ -894,6 +910,7 @@ def test_terminal_manifest_rejects_registered_row_generation_mismatch(
     with pytest.raises(TransitionConflict, match="current HAR registered generation differs"):
         local_archive.relocate_raw_record(
             record,
+            volume_verifier=heimdal_cold_volume.is_verified_archive_volume_ready,
             archive_root=archive_root,
             archive_ref=_ARCHIVE_REF,
             now=datetime.now(timezone.utc),
@@ -927,6 +944,7 @@ def test_legacy_har_manifest_retry_upgrades_binding_without_fabricated_completio
     with pytest.raises(LegacyProcessLoss):
         local_archive.relocate_raw_record(
             record,
+            volume_verifier=heimdal_cold_volume.is_verified_archive_volume_ready,
             archive_root=archive_root,
             archive_ref=_ARCHIVE_REF,
             now=now,
@@ -970,6 +988,7 @@ def test_legacy_har_manifest_retry_upgrades_binding_without_fabricated_completio
         with pytest.raises(TransitionConflict, match="legacy HAR"):
             local_archive.relocate_raw_record(
                 record,
+                volume_verifier=heimdal_cold_volume.is_verified_archive_volume_ready,
                 archive_root=archive_root,
                 archive_ref=_ARCHIVE_REF,
                 now=now,
@@ -994,6 +1013,7 @@ def test_legacy_har_manifest_retry_upgrades_binding_without_fabricated_completio
     with pytest.raises(LegacyProcessLoss):
         local_archive.relocate_raw_record(
             record,
+            volume_verifier=heimdal_cold_volume.is_verified_archive_volume_ready,
             archive_root=archive_root,
             archive_ref=_ARCHIVE_REF,
             now=now,
@@ -1013,6 +1033,7 @@ def test_legacy_har_manifest_retry_upgrades_binding_without_fabricated_completio
     monkeypatch.setattr(local_archive, "_relocation_stage_hook", resumed_stages.append)
     recovered = local_archive.relocate_raw_record(
         record,
+        volume_verifier=heimdal_cold_volume.is_verified_archive_volume_ready,
         archive_root=archive_root,
         archive_ref=_ARCHIVE_REF,
         now=now,
@@ -1042,6 +1063,7 @@ def test_legacy_har_manifest_retry_upgrades_binding_without_fabricated_completio
     with pytest.raises(TransitionConflict, match="durable Heimdal operation binding differs"):
         local_archive.relocate_raw_record(
             record,
+            volume_verifier=heimdal_cold_volume.is_verified_archive_volume_ready,
             archive_root=archive_root,
             archive_ref=_ARCHIVE_REF,
             now=now,

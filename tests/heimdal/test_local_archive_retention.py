@@ -41,6 +41,7 @@ from app.heimdal.settings_notes import (
     read_settings_note,
     write_settings_note,
 )
+from app.ops import heimdal_cold_volume
 from app.ops.heimdal_cold_volume import _ARCHIVE_VOLUME_READY_ISSUER, _issue_archive_volume_ready
 from app.write_guard import WriteGuard
 from tests.helpers.vault_settings import set_test_screen_retention
@@ -112,6 +113,7 @@ def _age_record(record, *, now: datetime):
 def _archive(record, *, archive_root: Path, now: datetime):
     return local_archive.relocate_raw_record(
         record,
+        volume_verifier=heimdal_cold_volume.is_verified_archive_volume_ready,
         archive_root=archive_root,
         archive_ref=_ARCHIVE_REF,
         now=now,
@@ -279,6 +281,7 @@ def test_terminal_archive_replay_refuses_retiring_generation(tmp_path: Path) -> 
     with pytest.raises(local_archive.ArchiveDegradedError) as error:
         local_archive.relocate_raw_record(
             record,
+            volume_verifier=heimdal_cold_volume.is_verified_archive_volume_ready,
             archive_root=archive_root,
             archive_ref=_ARCHIVE_REF,
             now=now,
@@ -418,6 +421,7 @@ def test_screen_retry_finds_cross_reason_pending_receipt_by_modality(
     proof = _volume_ready(archive_root)
     raw_store.configure_cold_archive_root(
         archive_root,
+        volume_verifier=heimdal_cold_volume.is_verified_archive_volume_ready,
         verified_volume=proof,
         expected_archive_ref=_ARCHIVE_REF,
     )
@@ -499,6 +503,7 @@ def test_unmounted_cold_expiry_selects_metadata_and_leaves_retry_authority(
     proof = _volume_ready(archive_root)
     raw_store.configure_cold_archive_root(
         archive_root,
+        volume_verifier=heimdal_cold_volume.is_verified_archive_volume_ready,
         verified_volume=proof,
         expected_archive_ref=_ARCHIVE_REF,
     )
@@ -544,6 +549,7 @@ def test_pending_cleanup_never_retargets_same_identity_new_archive_generation(
     proof_b = _volume_ready(archive_b)
     raw_store.configure_cold_archive_root(
         archive_b,
+        volume_verifier=heimdal_cold_volume.is_verified_archive_volume_ready,
         verified_volume=proof_b,
         expected_archive_ref=_ARCHIVE_REF,
     )
@@ -567,6 +573,7 @@ def test_pending_cleanup_never_retargets_same_identity_new_archive_generation(
     proof_a = _volume_ready(archive_a)
     raw_store.configure_cold_archive_root(
         archive_a,
+        volume_verifier=heimdal_cold_volume.is_verified_archive_volume_ready,
         verified_volume=proof_a,
         expected_archive_ref=_ARCHIVE_REF,
     )
@@ -946,6 +953,7 @@ def test_cold_cleanup_crash_cuts_restart_idempotently_before_queue_progress(
     proof = _volume_ready(archive_root)
     raw_store.configure_cold_archive_root(
         archive_root,
+        volume_verifier=heimdal_cold_volume.is_verified_archive_volume_ready,
         verified_volume=proof,
         expected_archive_ref=_ARCHIVE_REF,
     )

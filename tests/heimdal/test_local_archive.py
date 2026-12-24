@@ -25,6 +25,7 @@ from app.heimdal.raw_store import (
 from app.heimdal.raw_read_gate import raw_ref_for, read_raw_record, reset_memory_raw_read_receipts
 from app.heimdal.raw_liveness import reset_memory_deletion_receipts
 from app.heimdal import raw_liveness
+from app.ops import heimdal_cold_volume
 from app.ops.heimdal_cold_volume import (
     _ARCHIVE_VOLUME_READY_ISSUER,
     _issue_archive_volume_ready,
@@ -64,9 +65,9 @@ def test_single_record_archive_translates_platform_volume_refusal(monkeypatch, t
     monkeypatch.setattr(local_archive.raw_read_gate, "revalidate_operation_target", lambda current, **_: current)
     monkeypatch.setattr(local_archive.raw_store, "resolve_active_raw_record", lambda _record_id: record)
     monkeypatch.setattr(local_archive.raw_store, "all_raw_representations", lambda _record_id: [active])
-    monkeypatch.setattr(local_archive, "load_channel_archive_metadata", lambda **_: metadata)
+    monkeypatch.setattr(heimdal_cold_volume, "load_channel_archive_metadata", lambda **_: metadata)
     monkeypatch.setattr(
-        local_archive,
+        heimdal_cold_volume,
         "require_archive_volume_ready",
         lambda *_args, **_kwargs: (_ for _ in ()).throw(ArchiveVolumeRefusedError("private detail")),
     )
@@ -74,6 +75,7 @@ def test_single_record_archive_translates_platform_volume_refusal(monkeypatch, t
     with pytest.raises(local_archive.ArchiveVolumeRefusedError) as error:
         local_archive.run_single_record_archive_operation(
             proof,
+            archive_volume=heimdal_cold_volume,
             config_root=tmp_path,
             channel="dev",
             vault_root=tmp_path,
@@ -102,13 +104,14 @@ def test_verified_volume_proof_cannot_be_reused_as_minting_authority(tmp_path: P
     forged_root = tmp_path / "forged"
     object.__setattr__(proof, "mountpoint", forged_root)
     with pytest.raises(raw_store.RawRepresentationDeletionError):
-        raw_store.configure_cold_archive_root(forged_root, verified_volume=proof)
+        raw_store.configure_cold_archive_root(forged_root, volume_verifier=heimdal_cold_volume.is_verified_archive_volume_ready, verified_volume=proof)
 
     object.__setattr__(proof, "mountpoint", tmp_path / "verified")
     object.__setattr__(proof, "archive_ref", "forged-archive")
     with pytest.raises(raw_store.RawRepresentationDeletionError):
         raw_store.configure_cold_archive_root(
             tmp_path / "verified",
+            volume_verifier=heimdal_cold_volume.is_verified_archive_volume_ready,
             verified_volume=proof,
             expected_archive_ref=_ARCHIVE_REF,
         )
@@ -189,18 +192,19 @@ def test_bounded_archive_pass_selects_and_relocates_eligible_hot_records(
         channel="test",
     )
     monkeypatch.setattr(
-        local_archive,
+        heimdal_cold_volume,
         "load_channel_archive_metadata",
         lambda **_kwargs: metadata,
     )
     monkeypatch.setattr(
-        local_archive,
+        heimdal_cold_volume,
         "require_archive_volume_ready",
         lambda *_args, **_kwargs: _test_volume_ready(_ARCHIVE_REF, archive_root),
     )
     monkeypatch.setattr(local_archive, "resolve_retention_window_days", lambda _root: 30)
 
     receipt = local_archive.run_archive_pass(
+        archive_volume=heimdal_cold_volume,
         vault_root=tmp_path,
         config_root=tmp_path,
         channel="test",
@@ -233,6 +237,7 @@ def test_bounded_archive_pass_selects_and_relocates_eligible_hot_records(
     # A scheduler replay skips the now-cold identity and drains the next
     # bounded hot generation without producing a duplicate inactive copy.
     replay = local_archive.run_archive_pass(
+        archive_volume=heimdal_cold_volume,
         vault_root=tmp_path,
         config_root=tmp_path,
         channel="test",
@@ -244,6 +249,7 @@ def test_bounded_archive_pass_selects_and_relocates_eligible_hot_records(
     assert replay.archived_count == 1
 
     complete_replay = local_archive.run_archive_pass(
+        archive_volume=heimdal_cold_volume,
         vault_root=tmp_path,
         config_root=tmp_path,
         channel="test",
@@ -278,14 +284,15 @@ def test_archive_pass_is_retryable_and_continues_after_one_volume_failure(
         return _test_volume_ready(_ARCHIVE_REF, archive_root)
 
     monkeypatch.setattr(
-        local_archive,
+        heimdal_cold_volume,
         "load_channel_archive_metadata",
         lambda **_kwargs: metadata,
     )
-    monkeypatch.setattr(local_archive, "require_archive_volume_ready", readiness)
+    monkeypatch.setattr(heimdal_cold_volume, "require_archive_volume_ready", readiness)
     monkeypatch.setattr(local_archive, "resolve_retention_window_days", lambda _root: 30)
 
     receipt = local_archive.run_archive_pass(
+        archive_volume=heimdal_cold_volume,
         vault_root=tmp_path,
         config_root=tmp_path,
         channel="test",
@@ -320,9 +327,10 @@ def test_archive_pass_refuses_overlap_before_volume_or_record_access(
         touched = True
         raise AssertionError("overlapping pass reached metadata")
 
-    monkeypatch.setattr(local_archive, "load_channel_archive_metadata", unexpected_metadata)
+    monkeypatch.setattr(heimdal_cold_volume, "load_channel_archive_metadata", unexpected_metadata)
     with raw_store.archive_relocation_lease():
         receipt = local_archive.run_archive_pass(
+            archive_volume=heimdal_cold_volume,
             vault_root=tmp_path,
             config_root=tmp_path,
             channel="test",
@@ -381,6 +389,7 @@ def test_verified_archive_receipt_precedes_hot_retirement(tmp_path: Path) -> Non
     archive_root.mkdir()
     result = local_archive.relocate_raw_record(
         record,
+        volume_verifier=heimdal_cold_volume.is_verified_archive_volume_ready,
         archive_root=archive_root,
         archive_ref=_ARCHIVE_REF,
         now=now,
@@ -426,6 +435,7 @@ def test_terminal_archive_replay_rebinds_cold_volume_after_restart(tmp_path: Pat
     archive_root.mkdir()
     first = local_archive.relocate_raw_record(
         record,
+        volume_verifier=heimdal_cold_volume.is_verified_archive_volume_ready,
         archive_root=archive_root,
         archive_ref=_ARCHIVE_REF,
         now=now,
@@ -437,6 +447,7 @@ def test_terminal_archive_replay_rebinds_cold_volume_after_restart(tmp_path: Pat
     raw_store.revoke_cold_archive_binding()
     replay = local_archive.relocate_raw_record(
         record,
+        volume_verifier=heimdal_cold_volume.is_verified_archive_volume_ready,
         archive_root=archive_root,
         archive_ref=_ARCHIVE_REF,
         now=now,
@@ -455,6 +466,7 @@ def test_terminal_pre_gaf_manifest_is_additively_bound_after_restart(tmp_path: P
     archive_root.mkdir()
     first = local_archive.relocate_raw_record(
         record,
+        volume_verifier=heimdal_cold_volume.is_verified_archive_volume_ready,
         archive_root=archive_root,
         archive_ref=_ARCHIVE_REF,
         now=now,
@@ -473,6 +485,7 @@ def test_terminal_pre_gaf_manifest_is_additively_bound_after_restart(tmp_path: P
 
     replay = local_archive.relocate_raw_record(
         record,
+        volume_verifier=heimdal_cold_volume.is_verified_archive_volume_ready,
         archive_root=archive_root,
         archive_ref=_ARCHIVE_REF,
         now=now + timedelta(days=31),
@@ -505,6 +518,7 @@ def test_verify_before_hot_representation_retire_and_fail_closed(
     with pytest.raises(local_archive.ArchiveDegradedError) as error:
         local_archive.relocate_raw_record(
             record,
+            volume_verifier=heimdal_cold_volume.is_verified_archive_volume_ready,
             archive_root=archive_root,
             archive_ref=_ARCHIVE_REF,
             now=now,
@@ -533,6 +547,7 @@ def test_verify_before_hot_representation_retire_and_fail_closed(
     monkeypatch.setattr(local_archive, "_durable_write", original_write)
     retried = local_archive.relocate_raw_record(
         record,
+        volume_verifier=heimdal_cold_volume.is_verified_archive_volume_ready,
         archive_root=archive_root,
         archive_ref=_ARCHIVE_REF,
         now=now,
@@ -564,6 +579,7 @@ def test_registration_checkpoint_after_effect_preserves_retry_manifest(
     with pytest.raises(local_archive.ArchiveDegradedError, match="archive_relocation_failed"):
         local_archive.relocate_raw_record(
             record,
+            volume_verifier=heimdal_cold_volume.is_verified_archive_volume_ready,
             archive_root=archive_root,
             archive_ref=_ARCHIVE_REF,
             now=now,
@@ -589,6 +605,7 @@ def test_registration_checkpoint_after_effect_preserves_retry_manifest(
     )
     retried = local_archive.relocate_raw_record(
         record,
+        volume_verifier=heimdal_cold_volume.is_verified_archive_volume_ready,
         archive_root=archive_root,
         archive_ref=_ARCHIVE_REF,
         now=now,
@@ -617,6 +634,7 @@ def test_verified_manifest_post_effect_failure_preserves_retryable_object(
     with pytest.raises(local_archive.ArchiveDegradedError, match="archive_relocation_failed"):
         local_archive.relocate_raw_record(
             record,
+            volume_verifier=heimdal_cold_volume.is_verified_archive_volume_ready,
             archive_root=archive_root,
             archive_ref=_ARCHIVE_REF,
             now=now,
@@ -639,6 +657,7 @@ def test_verified_manifest_post_effect_failure_preserves_retryable_object(
     monkeypatch.setattr(local_archive, "_durable_write", original_write)
     retried = local_archive.relocate_raw_record(
         record,
+        volume_verifier=heimdal_cold_volume.is_verified_archive_volume_ready,
         archive_root=archive_root,
         archive_ref=_ARCHIVE_REF,
         now=now,
@@ -668,6 +687,7 @@ def test_owner_writer_rechecks_missing_pending_manifest_inside_relocation_fence(
     with pytest.raises(PendingProcessLoss):
         local_archive.relocate_raw_record(
             record,
+            volume_verifier=heimdal_cold_volume.is_verified_archive_volume_ready,
             archive_root=archive_root,
             archive_ref=_ARCHIVE_REF,
             now=now,
@@ -696,6 +716,7 @@ def test_owner_writer_rechecks_missing_pending_manifest_inside_relocation_fence(
                 now=now,
                 retention_window_days=30,
                 key=_KEY,
+                volume_verifier=heimdal_cold_volume.is_verified_archive_volume_ready,
                 volume_ready=lambda: _test_volume_ready(_ARCHIVE_REF, archive_root),
                 requested_representation_id=pending.id,
                 requested_receipt_id=str(manifest["receipt_id"]),
@@ -716,6 +737,7 @@ def test_owner_writer_rechecks_missing_pending_manifest_inside_relocation_fence(
             now=now,
             retention_window_days=30,
             key=_KEY,
+            volume_verifier=heimdal_cold_volume.is_verified_archive_volume_ready,
             volume_ready=lambda: _test_volume_ready(_ARCHIVE_REF, archive_root),
             requested_representation_id=pending.id,
             requested_receipt_id=str(manifest["receipt_id"]),
@@ -736,6 +758,7 @@ def test_owner_writer_rechecks_missing_pending_manifest_inside_relocation_fence(
             now=now,
             retention_window_days=30,
             key=_KEY,
+            volume_verifier=heimdal_cold_volume.is_verified_archive_volume_ready,
             volume_ready=lambda: _test_volume_ready(_ARCHIVE_REF, archive_root),
             requested_representation_id=pending.id,
             requested_receipt_id=str(manifest["receipt_id"]),
@@ -763,6 +786,7 @@ def test_relocation_rejects_source_generation_drift_before_manifest_write(
     with pytest.raises(local_archive.ArchiveDegradedError, match="archive_manifest_invalid"):
         local_archive.relocate_raw_record(
             record,
+            volume_verifier=heimdal_cold_volume.is_verified_archive_volume_ready,
             archive_root=archive_root,
             archive_ref=_ARCHIVE_REF,
             now=now,
@@ -813,6 +837,7 @@ def test_relocation_reservation_fences_retention_and_crash_cleanup(
         try:
             local_archive.relocate_raw_record(
                 record,
+                volume_verifier=heimdal_cold_volume.is_verified_archive_volume_ready,
                 archive_root=archive_root,
                 archive_ref=_ARCHIVE_REF,
                 now=now,
@@ -876,6 +901,7 @@ def test_archive_receipts_are_redacted(tmp_path: Path) -> None:
     archive_root.mkdir()
     result = local_archive.relocate_raw_record(
         record,
+        volume_verifier=heimdal_cold_volume.is_verified_archive_volume_ready,
         archive_root=archive_root,
         archive_ref=_ARCHIVE_REF,
         now=now,
@@ -897,6 +923,7 @@ def test_archive_requires_verified_mount_and_redacts_failure(tmp_path: Path) -> 
     with pytest.raises(local_archive.ArchiveDegradedError, match="archive_mount_unavailable"):
         local_archive.relocate_raw_record(
             record,
+            volume_verifier=heimdal_cold_volume.is_verified_archive_volume_ready,
             archive_root=archive_root,
             archive_ref=_ARCHIVE_REF,
             now=now,
@@ -918,6 +945,7 @@ def test_archive_requires_verified_mount_and_redacts_failure(tmp_path: Path) -> 
         try:
             local_archive.relocate_raw_record(
                 record,
+                volume_verifier=heimdal_cold_volume.is_verified_archive_volume_ready,
                 archive_root=archive_root,
                 archive_ref=_ARCHIVE_REF,
                 now=now,
@@ -944,6 +972,7 @@ def test_archive_requires_verified_mount_and_redacts_failure(tmp_path: Path) -> 
         with pytest.raises(local_archive.ArchiveDegradedError) as mount_error:
             local_archive.relocate_raw_record(
                 record,
+                volume_verifier=heimdal_cold_volume.is_verified_archive_volume_ready,
                 archive_root=bad_root,
                 archive_ref=_ARCHIVE_REF,
                 now=now,
@@ -961,6 +990,7 @@ def test_archive_requires_verified_mount_and_redacts_failure(tmp_path: Path) -> 
     with pytest.raises(local_archive.ArchiveDegradedError, match="archive_mount_unavailable"):
         local_archive.relocate_raw_record(
             record,
+            volume_verifier=heimdal_cold_volume.is_verified_archive_volume_ready,
             archive_root=wrong_root,
             archive_ref=_ARCHIVE_REF,
             now=now,
@@ -972,6 +1002,7 @@ def test_archive_requires_verified_mount_and_redacts_failure(tmp_path: Path) -> 
     with pytest.raises(local_archive.ArchiveDegradedError) as callback_error:
         local_archive.relocate_raw_record(
             record,
+            volume_verifier=heimdal_cold_volume.is_verified_archive_volume_ready,
             archive_root=archive_root,
             archive_ref=_ARCHIVE_REF,
             now=now,
@@ -985,6 +1016,7 @@ def test_archive_requires_verified_mount_and_redacts_failure(tmp_path: Path) -> 
     with pytest.raises(local_archive.ArchiveDegradedError, match="archive_mount_unavailable"):
         local_archive.relocate_raw_record(
             record,
+            volume_verifier=heimdal_cold_volume.is_verified_archive_volume_ready,
             archive_root=archive_root,
             archive_ref="different-archive",
             now=now,
@@ -996,6 +1028,7 @@ def test_archive_requires_verified_mount_and_redacts_failure(tmp_path: Path) -> 
     with pytest.raises(local_archive.ArchiveDegradedError, match="archive_mount_unavailable"):
         local_archive.relocate_raw_record(
             record,
+            volume_verifier=heimdal_cold_volume.is_verified_archive_volume_ready,
             archive_root=archive_root,
             archive_ref=_ARCHIVE_REF,
             now=now,
@@ -1019,6 +1052,7 @@ def test_registration_failure_discards_unregistered_archive_artifacts(
     with pytest.raises(local_archive.ArchiveDegradedError, match="archive_relocation_failed"):
         local_archive.relocate_raw_record(
             record,
+            volume_verifier=heimdal_cold_volume.is_verified_archive_volume_ready,
             archive_root=archive_root,
             archive_ref=_ARCHIVE_REF,
             now=now,
@@ -1052,6 +1086,7 @@ def test_governed_cold_cleanup_removes_object_and_manifest(tmp_path: Path) -> No
     archive_root.mkdir()
     result = local_archive.relocate_raw_record(
         record,
+        volume_verifier=heimdal_cold_volume.is_verified_archive_volume_ready,
         archive_root=archive_root,
         archive_ref=_ARCHIVE_REF,
         now=now,
@@ -1075,6 +1110,7 @@ def test_scheduled_retention_retries_pending_cleanup_after_db_erasure(
     archive_root.mkdir()
     local_archive.relocate_raw_record(
         record,
+        volume_verifier=heimdal_cold_volume.is_verified_archive_volume_ready,
         archive_root=archive_root,
         archive_ref=_ARCHIVE_REF,
         now=now,
@@ -1135,6 +1171,7 @@ def test_cleanup_refuses_a_different_verified_archive_after_rebind(
 
     result = local_archive.relocate_raw_record(
         record,
+        volume_verifier=heimdal_cold_volume.is_verified_archive_volume_ready,
         archive_root=original_root,
         archive_ref=_ARCHIVE_REF,
         now=now,
@@ -1149,6 +1186,7 @@ def test_cleanup_refuses_a_different_verified_archive_after_rebind(
         if stage == "after_raw_delete":
             raw_store.configure_cold_archive_root(
                 replacement_root,
+                volume_verifier=heimdal_cold_volume.is_verified_archive_volume_ready,
                 verified_volume=replacement_proof,
                 expected_archive_ref=replacement_ref,
             )
@@ -1174,6 +1212,7 @@ def test_cleanup_refuses_a_different_verified_archive_after_rebind(
     monkeypatch.setattr(raw_liveness, "_retention_stage_hook", lambda _stage: None)
     raw_store.configure_cold_archive_root(
         original_root,
+        volume_verifier=heimdal_cold_volume.is_verified_archive_volume_ready,
         verified_volume=original_proof,
         expected_archive_ref=_ARCHIVE_REF,
     )
@@ -1217,6 +1256,7 @@ def test_pg_cursor_cold_cleanup_locks_rows_and_removes_files(tmp_path: Path) -> 
     )
     raw_store.configure_cold_archive_root(
         archive_root,
+        volume_verifier=heimdal_cold_volume.is_verified_archive_volume_ready,
         verified_volume=proof,
         expected_archive_ref=_ARCHIVE_REF,
     )
@@ -1280,6 +1320,7 @@ def test_pg_erasure_cleanup_receipt_reconciles_after_commit(tmp_path: Path) -> N
     )
     raw_store.configure_cold_archive_root(
         archive_root,
+        volume_verifier=heimdal_cold_volume.is_verified_archive_volume_ready,
         verified_volume=proof,
         expected_archive_ref=_ARCHIVE_REF,
     )

@@ -312,13 +312,14 @@ def _run_cold_volume_startup_binding() -> None:
         return
     try:
         from app.ops.heimdal_cold_volume import (
-            _channel_archive_metadata_authority,
+            load_channel_archive_metadata,
+            is_verified_archive_volume_ready,
             require_archive_volume_ready,
         )
 
         config_root = Path(os.getenv("PKM_CONFIG_ROOT", Path.cwd()))
         channel = os.getenv("PKM_ENVIRONMENT", "prod").lower()
-        _metadata_path, metadata = _channel_archive_metadata_authority(
+        metadata = load_channel_archive_metadata(
             config_root=config_root,
             channel=channel,
         )
@@ -334,6 +335,7 @@ def _run_cold_volume_startup_binding() -> None:
             metadata.mountpoint,
             verified_volume=volume_proof,
             expected_archive_ref=metadata.archive_id,
+            volume_verifier=is_verified_archive_volume_ready,
         )
     except Exception as exc:  # pragma: no cover - production host dependent
         raw_store.revoke_cold_archive_binding()

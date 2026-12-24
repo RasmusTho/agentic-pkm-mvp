@@ -78,6 +78,7 @@ from uuid import UUID, uuid4
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from app.heimdal._backend import resolve_heimdal_backend
+from app.heimdal.archive_volume import ArchiveVolumeVerifier
 
 _TABLE = "heimdal_raw_record"
 _REPRESENTATION_TABLE = "heimdal_raw_representation"
@@ -124,6 +125,7 @@ class _ColdArchiveBinding:
     archive_root: Path
     archive_token: str
     archive_generation: str
+    volume_verifier: ArchiveVolumeVerifier
 
 
 @dataclass(frozen=True)
@@ -374,21 +376,28 @@ def _cold_owner_constraint_is_ready(definition: str, validated: bool) -> bool:
 
 
 def _require_verified_cold_volume(
-    archive_root: Path, verified_volume: object, expected_archive_ref: str | None = None
+    archive_root: Path,
+    verified_volume: object,
+    expected_archive_ref: str | None = None,
+    *,
+    volume_verifier: ArchiveVolumeVerifier | None = None,
 ) -> None:
-    from app.ops.heimdal_cold_volume import (
-        ArchiveVolumeReady,
-        _is_verified_archive_volume_ready,
-    )
-
-    if (
-        not isinstance(verified_volume, ArchiveVolumeReady)
-        or not verified_volume.ready
-        or verified_volume.mountpoint != archive_root
-        or not _is_verified_archive_volume_ready(
-            verified_volume, expected_archive_ref, archive_root
+    if volume_verifier is None:
+        with _COLD_BINDING_LOCK:
+            binding = _verified_cold_archive_binding
+        volume_verifier = None if binding is None else binding.volume_verifier
+    try:
+        valid = (
+            volume_verifier is not None
+            and getattr(verified_volume, "ready", False) is True
+            and getattr(verified_volume, "mountpoint", None) == archive_root
+            and (expected_archive_ref is None or
+                 getattr(verified_volume, "archive_ref", None) == expected_archive_ref)
+            and volume_verifier(verified_volume, expected_archive_ref, archive_root) is True
         )
-    ):
+    except Exception:
+        valid = False
+    if not valid:
         raise RawRepresentationDeletionError("verified cold volume proof is required")
 
 
@@ -564,11 +573,12 @@ def configure_cold_archive_root(
     *,
     verified_volume: object,
     expected_archive_ref: str | None = None,
+    volume_verifier: ArchiveVolumeVerifier,
 ) -> None:
     """Bind the verified archive root for cold reads after process restart."""
     if not archive_root.is_absolute():
         raise ValueError("cold archive root must be absolute")
-    _require_verified_cold_volume(archive_root, verified_volume, expected_archive_ref)
+    _require_verified_cold_volume(archive_root, verified_volume, expected_archive_ref, volume_verifier=volume_verifier)
     archive_ref = str(getattr(verified_volume, "archive_ref", ""))
     archive_token = _archive_binding_token(archive_ref)
     archive_generation = str(getattr(verified_volume, "archive_generation", ""))
@@ -580,6 +590,7 @@ def configure_cold_archive_root(
             archive_root=archive_root,
             archive_token=archive_token,
             archive_generation=archive_generation,
+            volume_verifier=volume_verifier,
         )
         # A rebind revokes every cache entry minted under the prior capability.
         _cold_location_paths.clear()
