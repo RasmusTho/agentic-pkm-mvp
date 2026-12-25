@@ -131,7 +131,7 @@ if context:
         lines.append(f"{key}={compose_env_literal(value)}\n")
     candidate.write_text("".join(lines), encoding="utf-8")
 OPERATOR_CONTEXT
-  mv -f "$runtime_env_output_path" "$runtime_env_path"
+  python3 scripts/lib/runtime_env_writer.py publish "$runtime_env_path" "$runtime_env_output_path"
   trap - EXIT
 }
 
