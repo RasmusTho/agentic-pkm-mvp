@@ -904,6 +904,7 @@ SUBSYSTEMS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
             "tests/integration/test_product_total_loss.py",
             "tests/integration/test_projection_rebuild.py",
             "tests/services/test_write_guard.py",
+            "tests/store/test_membership_store.py",
             "tests/architecture",
             "tests/services/test_outbox_idempotency.py::test_save_object_content_change_emits_new_event",
         ),
@@ -1592,6 +1593,7 @@ EXACT_SUBSYSTEM_FILES: dict[str, frozenset[str]] = {
     # Plan conversion produces episode-bound object payloads.
     "properties": frozenset({"app/domain/plan.py"}),
     "store_ingest": frozenset({
+        "app/store/membership_store.py",
         "app/services/companion_note.py",
         "app/domain/object.py",
         "app/domain/plan.py",
