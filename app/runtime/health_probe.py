@@ -89,7 +89,12 @@ def _heartbeat_status(
         and reported_status == "background_lifecycle_failed"
         and ok
     )
-    if binding_blocked or lifecycle_failed:
+    singleton_blocked = (
+        name == "worker"
+        and reported_status == "singleton_reconciliation_required"
+        and ok
+    )
+    if binding_blocked or lifecycle_failed or singleton_blocked:
         ok = False
     paused_value = bool(raw.get("paused", False))
     watcher_degraded = name == "watcher" and (
@@ -108,6 +113,8 @@ def _heartbeat_status(
         "detail": (
             f"{name} blocked by pending binding-incompatible outbox rows"
             if binding_blocked
+            else f"{name} requires singleton effect reconciliation"
+            if singleton_blocked
             else f"{name} degraded (reported={reported_status or 'unknown'}, paused={paused_value})"
             + (f": {stop_reason}" if stop_reason else "")
             if watcher_degraded
@@ -121,6 +128,8 @@ def _heartbeat_status(
         "status": (
             "blocked_pending_mvr06"
             if binding_blocked
+            else "singleton_reconciliation_required"
+            if singleton_blocked
             else "background_lifecycle_failed"
             if lifecycle_failed
             else "degraded"

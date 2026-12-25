@@ -112,7 +112,8 @@ def test_run_once_uses_real_dispatch_table_for_supported_topics(
     )
 
     acked: list[str] = []
-    monkeypatch.setattr(outbox_worker, "ack_outbox", lambda mid: acked.append(mid))
+    monkeypatch.setattr(outbox_worker, "begin_singleton_effect_attempt", lambda *a: True)
+    monkeypatch.setattr(outbox_worker, "ack_outbox", lambda mid: acked.append(mid) or True)
 
     result = outbox_worker.run_once(vault_root=None, handlers=production_outbox_handlers())
 
@@ -442,6 +443,7 @@ def test_run_dead_letters_malformed_panel_note_uuid_without_worker_exit(
         polled = True
         return message
 
+    monkeypatch.setattr(outbox_worker, "begin_singleton_effect_attempt", lambda *a: True)
     monkeypatch.setattr(outbox_worker, "poll_outbox_one", poll_once)
     monkeypatch.setattr(outbox_worker, "bootstrap", lambda: None)
     monkeypatch.setenv("WORKER_HEARTBEAT_INTERVAL", "0")
@@ -470,6 +472,47 @@ def test_run_dead_letters_malformed_panel_note_uuid_without_worker_exit(
     assert heartbeats and heartbeats[-1]["processed_total"] == 1
     assert note.read_text(encoding="utf-8") == source
 
+
+
+def test_blocked_singleton_is_not_progress_and_does_not_starve_other_rows(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    monkeypatch.setenv("VAULT_ROOT", str(vault))
+    monkeypatch.setenv("STORE_BACKEND", "memory")
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.delenv("DB_DSN", raising=False)
+    monkeypatch.setattr(outbox_worker, "bootstrap", lambda: None)
+    monkeypatch.setattr(outbox_worker, "begin_singleton_effect_attempt", lambda *a: False)
+    rows = iter([
+        {"id": "blocked", "topic": PROMOTE_INTENT_CREATED, "payload": {}},
+        {"id": "other", "topic": INGEST_VAULT_CHANGED, "payload": {}},
+    ])
+    monkeypatch.setattr(outbox_worker, "poll_outbox_one", lambda *a, **k: next(rows))
+    dispatched: list[str] = []
+    acked: list[str] = []
+    beats: list[dict[str, Any]] = []
+
+    def dispatch(topic, payload, **kwargs):
+        dispatched.append(kwargs["message"]["id"])
+
+    def heartbeat(**kwargs):
+        beats.append({**kwargs, "processed_by_event": dict(kwargs["processed_by_event"])})
+
+    monkeypatch.setattr(outbox_worker, "_dispatch_topic", dispatch)
+    monkeypatch.setattr(outbox_worker, "ack_outbox", lambda mid: acked.append(mid))
+    monkeypatch.setattr(outbox_worker, "write_worker_heartbeat", heartbeat)
+    outbox_worker.run(
+        interval=0, heartbeat_interval=0, stop_after_ticks=2,
+        handlers=production_outbox_handlers(),
+    )
+    assert dispatched == acked == ["other"]
+    assert beats[0]["status"] == "singleton_reconciliation_required"
+    assert beats[0]["processed_total"] == 0
+    assert beats[0]["processed_by_event"] == {}
+    assert beats[1]["processed_total"] == 1
+    assert beats[1]["processed_by_event"] == {INGEST_VAULT_CHANGED: 1}
 
 def test_schema_violation_on_grandfathered_row_is_log_only_never_dead_lettered(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path

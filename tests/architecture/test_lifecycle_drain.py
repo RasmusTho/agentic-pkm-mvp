@@ -140,8 +140,10 @@ class _SyntheticDrainQueue:
         row["phase"] = "terminal"
 
     def production_worker_tick(
-        self, *, vault_root: Path, _eligible_binding_ids: tuple[str, ...] | None = None
+        self, *, vault_root: Path, _eligible_binding_ids: tuple[str, ...] | None = None,
+        handlers: Any,
     ) -> Any:
+        assert handlers is not None
         del vault_root
         from app.workers.outbox_worker import WorkerTickResult
 

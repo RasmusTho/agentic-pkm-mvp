@@ -9,15 +9,15 @@ from typing import TYPE_CHECKING, Callable
 import click
 
 if TYPE_CHECKING:
-    from functools import partial
-
-    from app.cli.outbox_worker import production_outbox_handlers
     from app.instance.runtime import BindingLifecycleOperations, InstanceRegistryRuntime
 
 
 def production_binding_lifecycle_operations() -> BindingLifecycleOperations:
     """Compose the canonical watcher/outbox adapters at the interaction boundary."""
 
+    from functools import partial
+
+    from app.cli.outbox_worker import production_outbox_handlers
     from app.instance.runtime import BindingLifecycleOperations
     from app.cli.watcher import observed_ingest_payload
     from app.jobs.episodes_projection import rebuild_episodes_projection

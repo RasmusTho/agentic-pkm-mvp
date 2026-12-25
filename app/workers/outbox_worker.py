@@ -622,8 +622,8 @@ def run_once(
             logger.error("%s", exc)
             return WorkerTickResult(state="singleton_reconciliation_required", processed=0)
         except InvalidPanelNoteUUIDDispatchError as uuid_exc:
-            if guarded:
-                raise
+            # This exception is raised by the worker's UUID check before
+            # either Panel operation is invoked.
             logger.warning(
                 "worker dead-lettered malformed panel note uuid topic=%s id=%s",
                 topic,
@@ -765,7 +765,7 @@ def _drain_one_under_claims(
             raise
         with worker_effect_window(message, runtime=runtime):
             try:
-                guarded = _begin_feature_effect(message, handlers)
+                _begin_feature_effect(message, handlers)
             except Exception:
                 claims.release_claim(conn, claim, failed=False)
                 raise
@@ -804,11 +804,7 @@ def _drain_one_under_claims(
                             handlers=handlers,
                         )
             except (InvalidPanelNoteUUIDDispatchError, SchemaViolationDispatchError) as exc:
-                if guarded:
-                    claims.mark_reconciliation_required(
-                        conn, claim, reason="guarded effect outcome is neither durable nor provably absent"
-                    )
-                    raise
+                # UUID/schema refusal occurs before any feature effect.
                 claims.quarantine_claim(conn, claim, reason="drain_dispatch_refused")
                 logger.warning("drain quarantined row %s: %s", claim.row_id, exc)
                 return "processed"
@@ -2804,6 +2800,7 @@ def run(
             # row instead of leaving it queued until a vault is selected.
             logger.debug("worker tick idled: no vault selected")
         handled_row = False
+        singleton_blocked = False
         try:
             from app.instance.background_supervisor import (
                 BackgroundBindingIdle,
@@ -2847,13 +2844,14 @@ def run(
                 # Reset here too: dedup/dead-letter paths ``continue`` past the sleep.
                 handled_row = True
                 idle_ticks = 0
-                processed_total += 1
-                WORKER_PROCESSED.inc()
                 topic = message.get("topic")
                 event_ts = time.time()
-                if topic:
-                    processed_by_event[topic] = processed_by_event.get(topic, 0) + 1
-                    last_processed[topic] = event_ts
+                if topic not in SINGLETON_EFFECT_TOPICS:
+                    processed_total += 1
+                    WORKER_PROCESSED.inc()
+                    if topic:
+                        processed_by_event[topic] = processed_by_event.get(topic, 0) + 1
+                        last_processed[topic] = event_ts
 
                 event_id = _event_id_from_message(message)
                 if topic not in SINGLETON_EFFECT_TOPICS and event_id and _EVENT_DEDUP.seen(event_id):
@@ -2909,8 +2907,7 @@ def run(
                     except SingletonEffectBlocked:
                         raise
                     except InvalidPanelNoteUUIDDispatchError as uuid_exc:
-                        if guarded:
-                            raise
+                        # The worker raises this only before Panel refresh/execution.
                         errors_total += 1
                         logger.warning(
                             "worker dead-lettered malformed panel note uuid topic=%s id=%s",
@@ -2929,6 +2926,12 @@ def run(
                                 message.get("vault_binding_id") or COMPATIBILITY_BINDING_ID
                             ),
                         )
+                        if guarded:
+                            processed_total += 1
+                            WORKER_PROCESSED.inc()
+                            if topic:
+                                processed_by_event[topic] = processed_by_event.get(topic, 0) + 1
+                                last_processed[topic] = time.time()
                         continue
                     except SchemaViolationDispatchError as schema_exc:
                         if guarded:
@@ -3004,9 +3007,15 @@ def run(
                     acknowledged = ack_outbox(message["id"])
                     if guarded and not acknowledged:
                         raise SingletonEffectBlocked("singleton effect acknowledgement was not recorded")
+                    if guarded:
+                        processed_total += 1
+                        WORKER_PROCESSED.inc()
+                        processed_by_event[topic] = processed_by_event.get(topic, 0) + 1
+                        last_processed[topic] = time.time()
         except SingletonEffectBlocked as exc:
             logger.error("%s", exc)
             handled_row = False
+            singleton_blocked = True
         except Exception:
             errors_total += 1
             logger.exception("worker loop failed")
@@ -3025,6 +3034,8 @@ def run(
                 status=(
                     "background_lifecycle_failed"
                     if lifecycle_blocked
+                    else "singleton_reconciliation_required"
+                    if singleton_blocked
                     else "blocked_pending_mvr06"
                     if binding_blocked_pending
                     else "running"

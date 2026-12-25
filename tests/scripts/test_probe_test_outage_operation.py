@@ -2012,6 +2012,7 @@ class NativeKernel:
             "/system.slice/worker.service",
             stderr=552,
         )
+        self.os.add("/sys/fs/cgroup/system.slice/worker.service/cgroup.procs", b"707\n", mode=0o444)
         self._proc(
             "808",
             "1",
@@ -2777,6 +2778,7 @@ def test_discovery_uses_actual_docker_projection_and_refuses_unsupported_binding
         "worker_stopped",
         "worker_foreign_project",
         "two_matching_workers",
+        "legacy_worker_alongside",
         "malformed_worker_list_id",
         "short_inspect_id",
         "heartbeat_setting_absent",
@@ -2815,6 +2817,11 @@ def test_discovery_uses_actual_docker_projection_and_refuses_unsupported_binding
                 second = json.loads(json.dumps(worker))
                 second["Id"] = "d" * 64
                 docker.containers.append(second)
+            elif case == "legacy_worker_alongside":
+                group = "/system.slice/worker.service"
+                kernel._proc("709", "1", ("python3", "-m", "app.workers.outbox_worker"),
+                             {}, 701, group)
+                kernel.os.files["/sys/fs/cgroup" + group + "/cgroup.procs"] += b"709\n"
             elif case == "malformed_worker_list_id":
                 worker["Id"] = "z" * 64
             elif case == "short_inspect_id":

@@ -1188,6 +1188,15 @@ def _suggested_actions(checks: dict[str, dict[str, Any]], runtime: dict[str, dic
                 "command_hint": "Inspect background-binding-list and run python -m app.cli binding-lifecycle-recover if a removal, reactivation, or relocation was interrupted",
             }
         )
+    elif worker_status == "singleton_reconciliation_required":
+        actions.append(
+            {
+                "id": "worker_singleton_reconciliation_required",
+                "severity": "required",
+                "message": "A singleton effect needs governed reconciliation before redelivery",
+                "command_hint": "Follow docs/EVENTS.md singleton effect reconciliation and stopped cutover",
+            }
+        )
     elif worker_status == "blocked_pending_mvr06":
         actions.append(
             {
