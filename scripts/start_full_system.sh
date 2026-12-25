@@ -2241,11 +2241,12 @@ layout_inbox=$(extract_layout_field inbox_folder)
 layout_system=$(extract_layout_field system_folder)
 layout_note=$(extract_layout_field layout_note)
 
+# The exporter may already have written these keys from the initial vault settings.
 if [ -n "$layout_inbox" ]; then
-  printf "VAULT_INBOX_DIR_REL=%s\n" "$layout_inbox" >> "$runtime_env_path"
+  upsert_runtime_env_value "$runtime_env_path" "VAULT_INBOX_DIR_REL" "$layout_inbox"
 fi
 if [ -n "$layout_system" ]; then
-  printf "VAULT_SYSTEM_DIR_REL=%s\n" "$layout_system" >> "$runtime_env_path"
+  upsert_runtime_env_value "$runtime_env_path" "VAULT_SYSTEM_DIR_REL" "$layout_system"
 fi
 if [ -n "$layout_inbox" ] && [ -z "${WATCHER_SCOPE_GLOB:-}" ]; then
   layout_scope_glob="$(derive_start_full_system_scope_glob "$layout_inbox")"

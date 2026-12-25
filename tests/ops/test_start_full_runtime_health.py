@@ -181,6 +181,8 @@ def _fake_docker_bin(bin_dir: Path, health: dict[str, object]) -> None:
             elif service == "api" and "app.cli store stats --json" in command:
                 print('{{"objects": 1, "vectors": 0}}')
             elif service == "api" and "vault-layout-ensure" in command:
+                if os.environ.get("STARTUP_HARNESS_LAYOUT_FAILURE") == "1":
+                    raise SystemExit(1)
                 print('{{"inbox_folder": "Inbox", "system_folder": "System", "layout_note": "System/vault.layout.md"}}')
             elif service == "api" and "vault-alpha-ingest" in command:
                 print('{{"ingested": 0, "skipped_locked": 0}}')
@@ -615,6 +617,59 @@ def test_runtime_verify_rejects_hard_health_failures(tmp_path: Path) -> None:
     assert result.returncode == 1
     assert "required health ok=true not met" in result.stdout
     assert "API_READY=false" in result.stdout
+
+
+@pytest.mark.parametrize(
+    ("channel", "initial_inbox", "initial_system", "scope", "layout_failure"),
+    [
+        ("dev", "Inbox", "System", "", False),
+        ("test", "Old Inbox", "Old System", "custom/**/*.md", False),
+        ("dev", "Old Inbox", "Old System", "custom/**/*.md", True),
+    ],
+    ids=["same-layout", "resolved-layout", "layout-unavailable"],
+)
+def test_startup_runtime_env_has_unique_layout_keys(
+    tmp_path: Path,
+    channel: str,
+    initial_inbox: str,
+    initial_system: str,
+    scope: str,
+    layout_failure: bool,
+) -> None:
+    health = _deferred_index_health()
+    health.update(ok=True, required_ok=True, checks={}, suggested_actions=[])
+    env = _runtime_env(tmp_path, health)
+    env.update(
+        PKM_ENVIRONMENT=channel,
+        COMPOSE_PROJECT_NAME=f"pkm-{channel}",
+        INSTANCE_OWNERSHIP_HOST_STATE_DIR=str(tmp_path / "ownership"),
+        SIGNBOARD_ROOT=str(tmp_path / "signboard"),
+        VAULT_INBOX_DIR_REL=initial_inbox,
+        VAULT_SYSTEM_DIR_REL=initial_system,
+        WATCHER_SCOPE_GLOB=scope,
+        STARTUP_HARNESS_LAYOUT_FAILURE=str(int(layout_failure)),
+    )
+    progress = Path(env["STARTUP_HARNESS_PROGRESS_PATH"])
+    result = run_runtime_start(
+        ["bash", "scripts/start_full_system.sh"],
+        cwd=REPO_ROOT,
+        env=env,
+        progress_path=progress,
+        total_timeout=STARTUP_FIXTURE_TIMEOUT_SECONDS,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "vault-layout-ensure" in progress.read_text(encoding="utf-8")
+
+    # Check keys before a mapping can hide duplicates. Keep values out of failure output.
+    lines = Path(env["RUNTIME_ENV_PATH"]).read_text(encoding="utf-8").splitlines()
+    keys = [line.partition("=")[0] for line in lines if "=" in line]
+    assert len(keys) == len(set(keys))
+    values = dict(line.split("=", 1) for line in lines if "=" in line)
+    assert values["VAULT_INBOX_DIR_REL"] == (initial_inbox if layout_failure else "Inbox")
+    assert values["VAULT_SYSTEM_DIR_REL"] == (initial_system if layout_failure else "System")
+    assert values["WATCHER_SCOPE_GLOB"] == (scope or "Inbox/*.md,Inbox/**/*.md")
+    assert values["LLM_MODEL"] == "mock"
+    assert values["WATCHER_TICK_LOG_PATH"]
 
 
 def test_launcher_tests_do_not_write_repo_runtime_env(tmp_path: Path) -> None:
