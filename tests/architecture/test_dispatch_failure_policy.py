@@ -158,14 +158,15 @@ def test_dispatch_failure_policy_failure_boundary(tmp_path, monkeypatch):
     events = _worker_tick_setup(monkeypatch, root)
     real = production_outbox_handlers()
 
-    class SentUncertain(RuntimeError):
-        indeterminate = True
-
-    sent = SentUncertain("response lost")
+    sent = EmbedDeadLetterError("response lost", indeterminate=True)
     transient = ConnectionError("connection")
-    # Both links, including cycles, must be inspected before any transient marker.
-    transient.__cause__ = RuntimeError("wrapper")
-    transient.__cause__.__context__ = sent
+    # Both links and group members, including cycles, precede transient evidence.
+    transient.__cause__ = ExceptionGroup("provider failures", [
+        RuntimeError("other failure"),
+        ExceptionGroup("nested", [sent]),
+    ])
+    transient.__context__ = RuntimeError("wrapper")
+    transient.__context__.__context__ = sent
     sent.__cause__ = transient
     assert classify_dispatch_failure(transient) is DispatchFailure.INDETERMINATE
     assert classify_dispatch_failure(ConnectionError("offline")) is DispatchFailure.TRANSIENT

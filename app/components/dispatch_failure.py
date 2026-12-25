@@ -73,6 +73,8 @@ def _iter_exception_chain(exc: BaseException) -> Iterator[BaseException]:
         for nested in (current.__cause__, current.__context__):
             if nested is not None:
                 pending.append(nested)
+        if isinstance(current, BaseExceptionGroup):
+            pending.extend(current.exceptions)
 
 
 def _matches_error_name(

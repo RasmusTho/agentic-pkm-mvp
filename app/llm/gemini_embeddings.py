@@ -64,9 +64,9 @@ class GeminiUnavailableError(RuntimeError):
 class GeminiTransientError(RuntimeError):
     """Raised for HTTP 429, 5xx, or network-level errors (retry-eligible).
 
-    Carries the ``is_transient = True`` marker so the embedding queue's
-    ``_is_transient_embed_error`` retries/backs-off these even though this is an
-    app-local class with no httpx response/chain (HTTP 429/5xx path). Response
+    Carries the ``is_transient = True`` marker so the shared dispatch failure
+    classifier can authorize backoff without an httpx response or chain.
+    Response
     failures retain their status code so the adaptive chunk-bisect seam can
     distinguish content-shaped provider 5xx errors from transport failures.
     """
