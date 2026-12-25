@@ -25,6 +25,7 @@ from typing import Any
 import pytest
 
 from app.cli.outbox_worker import production_outbox_handlers
+from app.components.dispatch_failure import DispatchFailure, classify_dispatch_failure
 from app.events.types import INGEST_VAULT_CHANGED, PROMOTE_INTENT_CREATED
 import app.workers.outbox_worker as outbox_worker
 
@@ -292,7 +293,7 @@ def test_store_schema_missing_is_transient_never_dead_letters() -> None:
     On a fresh stack the worker/watcher containers depend only on the db
     service while `alembic upgrade head` runs in the api/agent-service boot
     path, so the first dispatches can hit an unmigrated database. The
-    production classification site (`_is_transient_dispatch_error`) must treat
+    shared dispatch classification must treat
     `StoreSchemaMissingError` — raised by the assert-only store preflight —
     as transient so the row stays pending for crash-retry under supervision
     instead of burning the poison budget and dead-lettering ingest events.
@@ -303,7 +304,7 @@ def test_store_schema_missing_is_transient_never_dead_letters() -> None:
         "Missing store table(s) ['store_objects'] in the configured Postgres. "
         "Store schema is migration-owned (KERNEL-04, #2766): run 'alembic upgrade head'."
     )
-    assert outbox_worker._is_transient_dispatch_error(exc) is True
+    assert classify_dispatch_failure(exc) is DispatchFailure.TRANSIENT
 
     # Also transient when wrapped mid-chain, as handlers re-raise with context.
     try:
@@ -312,11 +313,11 @@ def test_store_schema_missing_is_transient_never_dead_letters() -> None:
         except StoreSchemaMissingError as inner:
             raise RuntimeError("handler wrapper") from inner
     except RuntimeError as wrapped:
-        assert outbox_worker._is_transient_dispatch_error(wrapped) is True
+        assert classify_dispatch_failure(wrapped) is DispatchFailure.TRANSIENT
 
     # Guard the boundary: a plain RuntimeError (poison payload class) must NOT
     # ride the schema-missing exemption.
-    assert outbox_worker._is_transient_dispatch_error(RuntimeError("boom")) is False
+    assert classify_dispatch_failure(RuntimeError("boom")) is DispatchFailure.PERMANENT
 
 
 def test_schema_violation_dead_letters_at_dispatch(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -364,7 +365,6 @@ def test_schema_violation_dead_letters_at_dispatch(monkeypatch: pytest.MonkeyPat
     def _fail_handler(*_a: Any, **_k: Any) -> None:  # pragma: no cover - must never run
         raise AssertionError("real topic handler must not run on a schema violation")
 
-    monkeypatch.setattr(outbox_worker, "process_indexer_event", _fail_handler)
 
     dead_letters: list[dict[str, Any]] = []
 
@@ -378,6 +378,7 @@ def test_schema_violation_dead_letters_at_dispatch(monkeypatch: pytest.MonkeyPat
         trace_id,
         error,
         source_vault_binding_id,
+        **_kwargs,
     ):
         dead_letters.append(
             {
@@ -394,7 +395,10 @@ def test_schema_violation_dead_letters_at_dispatch(monkeypatch: pytest.MonkeyPat
     acked: list[str] = []
     monkeypatch.setattr(outbox_worker, "ack_outbox", lambda mid: acked.append(mid))
 
-    outbox_worker.run(interval=0.0, heartbeat_interval=9999, log_heartbeat_interval=None, stop_after_ticks=2)
+    outbox_worker.run(
+        interval=0.0, heartbeat_interval=9999, log_heartbeat_interval=None,
+        stop_after_ticks=2, handlers=outbox_worker.WorkerHandlers(process_indexer_event=_fail_handler),
+    )
 
     assert len(dead_letters) == 1
     assert dead_letters[0]["topic"] == "index.embedding.requested"
@@ -554,11 +558,6 @@ def test_schema_violation_on_grandfathered_row_is_log_only_never_dead_lettered(
     monkeypatch.setattr(outbox_worker, "write_worker_heartbeat", lambda **_: None)
 
     handled: list[Any] = []
-    monkeypatch.setattr(
-        outbox_worker,
-        "process_indexer_event",
-        lambda evt: handled.append(evt),
-    )
 
     dead_letters: list[Any] = []
     monkeypatch.setattr(
@@ -570,7 +569,10 @@ def test_schema_violation_on_grandfathered_row_is_log_only_never_dead_lettered(
     acked: list[str] = []
     monkeypatch.setattr(outbox_worker, "ack_outbox", lambda mid: acked.append(mid))
 
-    outbox_worker.run(interval=0.0, heartbeat_interval=9999, log_heartbeat_interval=None, stop_after_ticks=2)
+    outbox_worker.run(
+        interval=0.0, heartbeat_interval=9999, log_heartbeat_interval=None,
+        stop_after_ticks=2, handlers=outbox_worker.WorkerHandlers(process_indexer_event=lambda evt: handled.append(evt)),
+    )
 
     assert dead_letters == []
     assert len(handled) == 1

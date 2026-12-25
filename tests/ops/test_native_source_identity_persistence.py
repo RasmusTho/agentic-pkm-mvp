@@ -96,7 +96,7 @@ def test_registry_operation_uses_only_canonical_ordinary_registry_identity_phase
     monkeypatch.setattr("app.ingest.vault_alpha.run_vault_alpha_ingest", forbidden)
     monkeypatch.setattr("app.workers.outbox_worker.handle_ingest_vault_changed", forbidden)
     monkeypatch.setattr("app.workers.outbox_worker.handle_ingest_object_created", forbidden)
-    monkeypatch.setattr("app.workers.outbox_worker.process_indexer_event", forbidden)
+    monkeypatch.setattr("app.indexer.consumer.process_event", forbidden)
     monkeypatch.setattr("app.workers.outbox_worker.write_outbox_event", forbidden)
 
     def metadata_phase(payload, **kwargs):

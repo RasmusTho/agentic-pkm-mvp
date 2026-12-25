@@ -6,7 +6,7 @@ import logging
 import os
 import stat
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -14,6 +14,7 @@ from typing import Any, Mapping
 from uuid import UUID
 
 from app.components.concurrency import EventDedupStore
+from app.components.dispatch_failure import DispatchFailure, classify_dispatch_failure
 from app.events.sync import SyncChainCorrelationData, SyncLatencySummaryEvent
 from app.events.types import (
     INGEST_OBJECT_CREATED,
@@ -36,7 +37,6 @@ from app.events.topic_schema_registry import (
     resolve_payload_schema_version,
     validate_topic_payload,
 )
-from app.indexer.consumer import process_event as process_indexer_event
 from app.instance.binding_ids import COMPATIBILITY_BINDING_ID
 from app.instance.scalar_binding_runtime import (
     resolve_background_worker_runtime,
@@ -147,6 +147,9 @@ class WorkerHandlers:
     execute_panel: Callable[..., Any] | None = None
     consume_promotion: Callable[..., Any] | None = None
     synthesize_debrief: Callable[..., Any] | None = None
+    process_indexer_event: Callable[..., Any] | None = None
+    draft_dead_letter_case: Callable[..., Any] | None = None
+    is_schema_violation_reason: Callable[..., bool] | None = None
 
 
 class MissingWorkerHandler(RuntimeError):
@@ -187,6 +190,8 @@ def _require_topic_handlers(topic: str | None, handlers: WorkerHandlers | None) 
     if topic == PANEL_SCAN_REQUESTED:
         _require_handler(handlers, "refresh_panel")
         _require_handler(handlers, "execute_panel")
+    elif topic == INDEX_EMBEDDING_REQUESTED:
+        _require_handler(handlers, "process_indexer_event")
     elif topic == PROMOTE_INTENT_CREATED:
         _require_handler(handlers, "consume_promotion")
     elif topic == "debrief.trigger.created":
@@ -252,53 +257,6 @@ _MAX_TRANSIENT_RETRY_ATTEMPTS = 3
 # many attempts is treated as poison rather than transient, which prevents the
 # `processed_total=0` head-of-line stall observed on dev+prod (#2252).
 _MAX_DISPATCH_ATTEMPTS = 5
-_TRANSIENT_OS_ERRNOS = {
-    errno.ECONNABORTED,
-    errno.ECONNREFUSED,
-    errno.ECONNRESET,
-    errno.EHOSTDOWN,
-    errno.EHOSTUNREACH,
-    errno.ENETDOWN,
-    errno.ENETRESET,
-    errno.ENETUNREACH,
-    errno.ETIMEDOUT,
-}
-_TRANSIENT_DB_ERROR_NAMES = {
-    "AdminShutdown",
-    "CannotConnectNow",
-    "ConnectionDoesNotExist",
-    "ConnectionException",
-    "ConnectionFailure",
-    "CrashShutdown",
-    "DatabaseDropped",
-    "InterfaceError",
-    "OperationalError",
-    "ProtocolViolation",
-    "QueryCanceled",
-    "SQLClientUnableToEstablishSQLConnection",
-    "SQLServerRejectedEstablishmentOfSQLConnection",
-    "TransactionResolutionUnknown",
-}
-_TRANSIENT_NETWORK_ERROR_NAMES = {
-    "ConnectError",
-    "ConnectTimeout",
-    "ConnectionError",
-    "MaxRetryError",
-    "NetworkError",
-    "NewConnectionError",
-    "PoolTimeout",
-    "ProxyError",
-    "ReadError",
-    "ReadTimeout",
-    "Timeout",
-    "TimeoutException",
-    "TransportError",
-    "WriteError",
-}
-_TRANSIENT_NETWORK_MODULE_PREFIXES = ("httpx", "requests", "urllib3")
-_TRANSIENT_HTTP_STATUS_CODES = {408, 429}
-
-
 def _resolve_max_dispatch_attempts() -> int:
     raw = os.getenv("WORKER_MAX_DISPATCH_ATTEMPTS")
     if raw is None:
@@ -336,85 +294,10 @@ def _idle_backoff_sleep(interval: float, idle_ticks: int, idle_max_sleep: float)
     return min(interval * (2 ** min(idle_ticks, 32)), idle_max_sleep)
 
 
-def _iter_exception_chain(exc: BaseException) -> Iterator[BaseException]:
-    seen: set[int] = set()
-    current: BaseException | None = exc
-    while current is not None and id(current) not in seen:
-        seen.add(id(current))
-        yield current
-        current = current.__cause__ or current.__context__
-
-
-def _matches_error_name(
-    exc: BaseException,
-    *,
-    module_prefixes: tuple[str, ...],
-    names: set[str],
-) -> bool:
-    for cls in type(exc).__mro__:
-        module = getattr(cls, "__module__", "")
-        name = getattr(cls, "__name__", "")
-        if name in names and module.startswith(module_prefixes):
-            return True
-    return False
-
-
-def _http_status_code(exc: BaseException) -> int | None:
-    response = getattr(exc, "response", None)
-    raw_status = getattr(response, "status_code", None)
-    if raw_status is None:
-        return None
-    try:
-        return int(raw_status)
-    except (TypeError, ValueError):
-        return None
-
-
-def _is_transient_dispatch_error(exc: BaseException) -> bool:
-    """Return true for retryable infra outages that must not spend poison budget."""
-    for current in _iter_exception_chain(exc):
-        # App-local transient errors mark themselves with `is_transient = True`:
-        # provider adapters (e.g. GeminiTransientError for HTTP 429/5xx, re-raised
-        # from the consumer path with dead_letter_on_exhaustion=False) and
-        # app.db.errors.StoreSchemaMissingError (KERNEL-04 #2766: store migrations
-        # not applied yet on a fresh stack — boot-ordering, crash-retry under
-        # supervision, never dead-letter). These carry no httpx response/chain, so
-        # without this the worker would poison-count and dead-letter a transient
-        # outage instead of keeping the row pending for retry (at-least-once
-        # durability). The marker protocol (not isinstance) keeps the worker free
-        # of app.db/app.stores imports, which layering guards forbid
-        # (tests/guard/test_no_direct_db_imports.py,
-        # tests/architecture/test_deprecated_store_callers.py).
-        if getattr(current, "is_transient", None) is True:
-            return True
-        if isinstance(current, TransientRetryEnqueueError):
-            return True
-        if isinstance(current, (ConnectionError, TimeoutError)):
-            return True
-        if isinstance(current, OSError) and current.errno in _TRANSIENT_OS_ERRNOS:
-            return True
-        if _matches_error_name(
-            current,
-            module_prefixes=("psycopg",),
-            names=_TRANSIENT_DB_ERROR_NAMES,
-        ):
-            return True
-        if _matches_error_name(
-            current,
-            module_prefixes=_TRANSIENT_NETWORK_MODULE_PREFIXES,
-            names=_TRANSIENT_NETWORK_ERROR_NAMES,
-        ):
-            return True
-        status_code = _http_status_code(current)
-        is_network_module = type(current).__module__.startswith(_TRANSIENT_NETWORK_MODULE_PREFIXES)
-        if status_code is not None and is_network_module:
-            if status_code >= 500 or status_code in _TRANSIENT_HTTP_STATUS_CODES:
-                return True
-    return False
-
-
 class TransientRetryEnqueueError(RuntimeError):
     """Raised when a transient retry cannot be persisted safely."""
+
+    is_transient = True
 
 
 @dataclass
@@ -658,9 +541,22 @@ def run_once(
                 topic=topic,
                 payload=payload,
                 reason=SCHEMA_VIOLATION_REASON,
+                handlers=handlers,
                 attempts=0,
                 trace_id=None if trace_id == "-" else trace_id,
                 error=str(schema_exc),
+                source_vault_binding_id=str(
+                    message.get("vault_binding_id") or COMPATIBILITY_BINDING_ID
+                ),
+            )
+            return WorkerTickResult(state="processed", processed=1)
+        except Exception as exc:
+            if guarded or classify_dispatch_failure(exc) is not DispatchFailure.INDETERMINATE:
+                raise
+            _dead_letter_and_ack(
+                message["id"], topic=topic, payload=payload,
+                reason="dispatch_indeterminate", attempts=0,
+                trace_id=None if trace_id == "-" else trace_id, error=str(exc),
                 source_vault_binding_id=str(
                     message.get("vault_binding_id") or COMPATIBILITY_BINDING_ID
                 ),
@@ -991,7 +887,7 @@ def _dispatch_topic(
     elif topic == NOTE_MOVE_WORKBENCH:
         handle_note_move_workbench(payload, trace_id=trace_id)
     elif topic == INDEX_EMBEDDING_REQUESTED:
-        process_indexer_event(
+        _require_handler(handlers, "process_indexer_event")(
             {
                 "event": INDEX_EMBEDDING_REQUESTED,
                 "payload": dict(payload),
@@ -1670,6 +1566,7 @@ def _dead_letter_outbox_message(
     error: str,
     conn: Any = None,
     source_vault_binding_id: str = COMPATIBILITY_BINDING_ID,
+    handlers: WorkerHandlers | None = None,
 ) -> None:
     """Audit a poison outbox row that exceeded the dispatch-attempt budget.
 
@@ -1739,6 +1636,7 @@ def _dead_letter_outbox_message(
             reason,
         )
     _draft_schema_violation_case(
+        handlers=handlers,
         topic=topic,
         reason=reason,
         event_id=_original_event_id(payload, None) or message_id,
@@ -1757,6 +1655,7 @@ def _dead_letter_and_ack(
     trace_id: str | None,
     error: str,
     source_vault_binding_id: str = COMPATIBILITY_BINDING_ID,
+    handlers: WorkerHandlers | None = None,
 ) -> None:
     """Write the dead-letter audit row and ack the poisoned row atomically (#3930).
 
@@ -1778,6 +1677,7 @@ def _dead_letter_and_ack(
             trace_id=trace_id,
             error=error,
             source_vault_binding_id=source_vault_binding_id,
+            handlers=handlers,
         )
         ack_outbox(message_id)
         return
@@ -1798,6 +1698,7 @@ def _dead_letter_and_ack(
                 error=error,
                 conn=conn,
                 source_vault_binding_id=source_vault_binding_id,
+                handlers=handlers,
             )
             ack_outbox(conn, message_id)
     finally:
@@ -1953,6 +1854,7 @@ def _draft_schema_violation_case(
     event_id: str,
     payload: Mapping[str, Any],
     trace_id: str | None,
+    handlers: WorkerHandlers | None = None,
 ) -> None:
     """Draft a schema-violation dead-letter as an eval-case candidate (KERNEL-15, #2777).
 
@@ -1962,14 +1864,14 @@ def _draft_schema_violation_case(
     is caught and logged, never re-raised.
     """
     try:
-        from app.eval.failure_capture import draft_dead_letter_case, is_schema_violation_reason
-
-        if not is_schema_violation_reason(reason):
+        if handlers is None or handlers.is_schema_violation_reason is None:
+            return
+        if not handlers.is_schema_violation_reason(reason):
             return
         vault_root = _resolve_optional_vault_root(None)
         if vault_root is None:
             return
-        draft_dead_letter_case(
+        _require_handler(handlers, "draft_dead_letter_case")(
             vault_root=vault_root,
             topic=topic or "",
             reason=reason,
@@ -2952,6 +2854,7 @@ def run(
                             topic=topic,
                             payload=payload,
                             reason=SCHEMA_VIOLATION_REASON,
+                            handlers=handlers,
                             attempts=0,
                             trace_id=None if trace_id == "-" else trace_id,
                             error=str(schema_exc),
@@ -2961,12 +2864,9 @@ def run(
                         )
                         continue
                     except Exception as handler_exc:
-                        if guarded or (
-                            topic in SINGLETON_EFFECT_TOPICS
-                            and isinstance(handler_exc, MissingWorkerHandler)
-                        ):
-                            # An admitted external effect may have happened. Leave
-                            # the durable attempt in place and preserve the error.
+                        if guarded or isinstance(handler_exc, MissingWorkerHandler):
+                            # Keep any admitted effect fenced. A missing handler is
+                            # a configuration refusal, never a poison-row failure.
                             raise
                         logger.exception(
                             "worker handler failed topic=%s trace_id=%s note_path=%s",
@@ -2974,7 +2874,21 @@ def run(
                             trace_id,
                             handler_note_path or "-",
                         )
-                        if _is_transient_dispatch_error(handler_exc):
+                        failure = classify_dispatch_failure(handler_exc)
+                        if failure is DispatchFailure.INDETERMINATE:
+                            # A sent request cannot safely be dispatched again.
+                            _dead_letter_and_ack(
+                                message["id"], topic=topic, payload=payload,
+                                reason="dispatch_indeterminate", attempts=0,
+                                trace_id=None if trace_id == "-" else trace_id,
+                                error=str(handler_exc),
+                                source_vault_binding_id=str(
+                                    message.get("vault_binding_id") or COMPATIBILITY_BINDING_ID
+                                ),
+                            )
+                            errors_total += 1
+                            continue
+                        if failure is DispatchFailure.TRANSIENT:
                             logger.warning(
                                 "worker transient handler failure; keeping outbox row pending "
                                 "topic=%s id=%s error=%s",

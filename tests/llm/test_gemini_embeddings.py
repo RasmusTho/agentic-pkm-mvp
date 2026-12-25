@@ -413,21 +413,21 @@ def test_gemini_transient_error_classified_transient_by_queue() -> None:
     """GeminiTransientError (HTTP 429/5xx — no httpx chain) must be recognized as
     transient by the embedding queue, so it is retried/backed-off rather than
     dead-lettered. Guards the adapter↔queue integration."""
-    from app.llm.embed_queue import _is_transient_embed_error
+    from app.components.dispatch_failure import DispatchFailure, classify_dispatch_failure
 
-    assert _is_transient_embed_error(GeminiTransientError("Gemini embedContent HTTP 503")) is True
+    assert classify_dispatch_failure(GeminiTransientError("Gemini embedContent HTTP 503")) is DispatchFailure.TRANSIENT
     # Chained form (e.g. wrapped) is also recognized via __cause__.
     wrapped = RuntimeError("outer")
     wrapped.__cause__ = GeminiTransientError("HTTP 429")
-    assert _is_transient_embed_error(wrapped) is True
+    assert classify_dispatch_failure(wrapped) is DispatchFailure.TRANSIENT
 
 
 def test_gemini_auth_and_unavailable_not_transient() -> None:
     """Auth/unavailable errors are non-transient — the queue must not retry them."""
-    from app.llm.embed_queue import _is_transient_embed_error
+    from app.components.dispatch_failure import DispatchFailure, classify_dispatch_failure
 
-    assert _is_transient_embed_error(GeminiAuthError("Gemini embedContent HTTP 403")) is False
-    assert _is_transient_embed_error(GeminiUnavailableError("no key")) is False
+    assert classify_dispatch_failure(GeminiAuthError("Gemini embedContent HTTP 403")) is DispatchFailure.PERMANENT
+    assert classify_dispatch_failure(GeminiUnavailableError("no key")) is DispatchFailure.PERMANENT
 
 
 def test_gemini_embed_one_ignores_non_gemini_model(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -650,12 +650,12 @@ def test_outbox_worker_classifies_gemini_transient_as_transient() -> None:
     """The OUTBOX WORKER classifier (not just the queue's) must honor is_transient, so a
     GeminiTransientError re-raised from the consumer path keeps the outbox row pending for
     retry instead of being poison-counted and dead-lettered (Codex P1 durability, #2302)."""
-    from app.workers.outbox_worker import _is_transient_dispatch_error
+    from app.components.dispatch_failure import DispatchFailure, classify_dispatch_failure
 
-    assert _is_transient_dispatch_error(GeminiTransientError("HTTP 503")) is True
+    assert classify_dispatch_failure(GeminiTransientError("HTTP 503")) is DispatchFailure.TRANSIENT
     # chained form
     wrapped = RuntimeError("dispatch failed")
     wrapped.__cause__ = GeminiTransientError("HTTP 429")
-    assert _is_transient_dispatch_error(wrapped) is True
+    assert classify_dispatch_failure(wrapped) is DispatchFailure.TRANSIENT
     # non-transient gemini errors are NOT kept pending (they are poison)
-    assert _is_transient_dispatch_error(GeminiAuthError("HTTP 403")) is False
+    assert classify_dispatch_failure(GeminiAuthError("HTTP 403")) is DispatchFailure.PERMANENT

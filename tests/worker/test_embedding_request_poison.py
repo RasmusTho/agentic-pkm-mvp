@@ -7,6 +7,7 @@ from uuid import UUID, uuid4
 
 import pytest
 
+from app.cli.outbox_worker import production_outbox_handlers
 from app.indexer import consumer
 from app.outbox.events import INDEX_EMBEDDING_REQUESTED
 from app.workers import outbox_worker
@@ -57,7 +58,10 @@ def test_missing_object_embedding_request_is_dropped_without_worker_crash(
     monkeypatch.setattr(outbox_worker, "poll_outbox_one", fake_poll)
     monkeypatch.setenv("WORKER_HEARTBEAT_INTERVAL", "9999")
 
-    outbox_worker.run(interval=0.0, heartbeat_interval=9999, log_heartbeat_interval=None, stop_after_ticks=2)
+    outbox_worker.run(
+        interval=0.0, heartbeat_interval=9999, log_heartbeat_interval=None,
+        stop_after_ticks=2, handlers=production_outbox_handlers(),
+    )
 
     assert acked == ["embed-missing-1"]
     assert dropped
