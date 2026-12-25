@@ -1028,6 +1028,13 @@ def _docker_legacy_owner_sources() -> tuple[list[LegacyOwnerRecord], list[str]]:
     fingerprints: list[str] = []
     stores: dict[tuple[str, str, str], bytes | None] = {}
     inspected_ids: set[str] = set()
+    # One app-local store is shared by every writer that mounts the same runtime
+    # tmp volume, but not every writer mounts the legacy /app/vault alias (the
+    # PROD watcher mounts the vault at its host path only). Such a writer cannot
+    # reach that root; it must still resolve through some writer reading the same
+    # store, so an alias no writer mounts stays fail-closed (#6964).
+    app_local_resolved: set[tuple[str, str, str]] = set()
+    app_local_unresolved: set[tuple[str, str, str]] = set()
     for item in payload:
         if not isinstance(item, dict):
             raise InventoryError("docker legacy owner source inventory is malformed")
@@ -1063,10 +1070,13 @@ def _docker_legacy_owner_sources() -> tuple[list[LegacyOwnerRecord], list[str]]:
             stores[store_key] = _docker_copy_file(container_id, store_path)
         raw_store = stores[store_key]
         if raw_store is not None:
+            store_digest = hashlib.sha256(raw_store).hexdigest()
             for root in _parse_app_local_roots(raw_store, domain=channel, source="docker_app_local"):
                 translated = _translate_container_root(root, mounts)
                 if translated is None:
-                    raise InventoryError("legacy app-local owner root has no host mount")
+                    app_local_unresolved.add((channel, store_digest, str(root)))
+                    continue
+                app_local_resolved.add((channel, store_digest, str(root)))
                 owners.append(LegacyOwnerRecord(channel, str(translated), source="docker_app_local"))
         fingerprints.append(
             hashlib.sha256(
@@ -1087,6 +1097,8 @@ def _docker_legacy_owner_sources() -> tuple[list[LegacyOwnerRecord], list[str]]:
         )
     if inspected_ids != set(ids):
         raise InventoryError("docker legacy owner source inventory is malformed")
+    if app_local_unresolved - app_local_resolved:
+        raise InventoryError("legacy app-local owner root has no host mount")
     return owners, sorted(fingerprints)
 
 
