@@ -1297,6 +1297,7 @@ SUBSYSTEMS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
         (
             "tests/workers",
             "tests/worker",
+            "tests/runtime/test_worker_dispatch_ingest_vault_changed.py",
             "tests/concurrency/test_event_dedup_store.py",
             "tests/services/test_outbox_idempotency.py",
             "tests/services/test_outbox_conn_binding.py",
@@ -1597,6 +1598,7 @@ EXACT_SUBSYSTEM_FILES: dict[str, frozenset[str]] = {
             "app/components/concurrency.py",
             "tests/concurrency/test_event_dedup_store.py",
             "tests/architecture/test_worker_handlers.py",
+            "tests/runtime/test_worker_dispatch_ingest_vault_changed.py",
             # The dependency-free topic contract is shared by queue admission
             # and worker execution; route only this exact leaf to both proofs.
             "app/outbox/dispatch_topics.py",

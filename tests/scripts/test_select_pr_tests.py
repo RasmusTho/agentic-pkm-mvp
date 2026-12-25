@@ -1383,6 +1383,26 @@ def test_outbox_dispatch_topic_leaf_selects_worker_and_admission_contracts() -> 
         assert select_tests([sibling]).unowned_paths == (sibling,)
 
 
+def test_outbox_panel_dispatch_module_selects_worker_coverage() -> None:
+    path = "tests/runtime/test_worker_dispatch_ingest_vault_changed.py"
+    selection = select_tests([path])
+    assert not selection.full_suite and not selection.unowned_paths
+    assert selection.subsystems == ("outbox_worker",)
+    assert path in selection.targets
+    assert set(selector.CI_INTEGRITY_TARGETS) <= set(selection.targets)
+    assert path in select_tests(["app/workers/outbox_worker.py"]).targets
+
+    result = subprocess.run(
+        [sys.executable, "scripts/select_pr_tests.py", "--changed-file", path],
+        cwd=REPO_ROOT, capture_output=True, text=True, check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "subsystems=outbox_worker" in result.stdout and path in result.stdout
+    sibling = "tests/runtime/test_worker_dispatch_ingest_vault_changed_extra.py"
+    assert select_tests([sibling]).unowned_paths == (sibling,)
+    assert select_tests([path, "app/alembic/versions/example.py"]).full_suite
+
+
 def test_outbox_preflight_module_selects_its_complete_regression_coverage() -> None:
     path = "tests/services/test_outbox_envelope_preflight.py"
     selection = select_tests([path])
