@@ -369,6 +369,8 @@ make start
 
 Runtime env export resolves LLM provider defaults from the settings model (`vault/@Settings/providers.md`)
 when raw env vars are not set. Operator env vars remain supported and override settings-derived values.
+An unused `OLLAMA_MODEL` default is ignored when the selected provider does not
+export it. Selected models and explicit operator context must remain single line.
 `OPENAI_BASE_URL`/`OPENAI_BASE` compatibility remains unchanged: explicit `OPENAI_BASE` wins, otherwise
 `OPENAI_BASE` is derived from `OPENAI_BASE_URL`.
 

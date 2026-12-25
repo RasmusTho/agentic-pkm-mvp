@@ -6,6 +6,13 @@ cd "$ROOT"
 
 # Reject raw values before channel/path normalization or startup diagnostics.
 python3 scripts/lib/runtime_env_writer.py validate-inputs || exit $?
+if [ -n "${OLLAMA_MODEL+x}" ]; then
+  # Preserve explicit operator context before defaults are loaded.
+  printf '%s' "$OLLAMA_MODEL" | python3 scripts/lib/runtime_env_writer.py validate-stdin || exit $?
+  _pkm_ollama_model_source=--ollama-model-operator
+else
+  _pkm_ollama_model_source=--ollama-model-default
+fi
 
 app_code_bind_overlay=""
 if [ "${APP_CODE_BIND_MOUNT:-1}" != "0" ]; then
@@ -1060,7 +1067,7 @@ if [ -z "$runtime_env_path" ]; then
 fi
 RUNTIME_ENV_PATH="$runtime_env_path"
 begin_start_full_runtime_env_writer "$runtime_env_path" || exit $?
-NO_VAULT_MODE="$NO_VAULT_MODE" bash scripts/export_runtime_env.sh
+NO_VAULT_MODE="$NO_VAULT_MODE" bash scripts/export_runtime_env.sh "$_pkm_ollama_model_source"
 # The production Compose overlay owns the migration gate and target identity.
 # Keep generated runtime.env channel-neutral: it is a shared service env-file
 # surface and must not carry production authority or a deploy-only token into
