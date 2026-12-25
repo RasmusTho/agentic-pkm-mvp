@@ -46,7 +46,7 @@ from app.services.outbox import (
     write_outbox_event,
 )
 from app.settings.env_defaults import env_str
-from app.settings.locations import LEGACY_COMPILED_DIR
+from app.config.locations import LEGACY_COMPILED_DIR
 from app.settings.panel_actions import PanelActionMapping, load_panel_action_mappings
 from app.settings.tiering import resolve_dev_lab_env_typed, resolve_dev_lab_env_value
 from app.settings.watcher_settings import load_watcher_settings, resolve_auto_exec_enabled

@@ -878,6 +878,10 @@ Since #6815 (owner decision 2026-12-12), `tests/deploy/test_deploy_channel_scrip
 
 The PG acceptance source read of `app/config/database.py` is a deploy retention trigger: changes
 to this shared runtime source keep both full-suite selection and deploy coverage on the PR path.
+The shared settings location and binding identifier modules also trigger full-suite selection.
+Their focused database input and settings location tests remain selectable as individual modules.
+The legacy membership store is an exact store-ingest owner and retains its PostgreSQL
+membership regression in the selected targets.
 
 The pre-install candidate Source RPC proof copies and loads
 `app/ops/bws_installation_lifecycle.py`, `app/ops/bws_installation_transaction.py` and

@@ -13,7 +13,7 @@ from psycopg import sql
 from psycopg.rows import dict_row
 
 from app.components.embeddings import EmbeddingIdentity, get_embedding_identity
-from app.db.db import COMPATIBILITY_BINDING_ID
+from app.domain.binding_ids import COMPATIBILITY_BINDING_ID
 from app.db.dsn import resolve_dsn
 from app.db.errors import StoreSchemaMissingError
 from app.embedding_config import coerce_floats, l2_normalize

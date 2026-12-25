@@ -14,6 +14,12 @@ Last verified against: app/stores/pg.py + app/alembic/versions/e6c4a2b8d1f3_mvr0
 # DB Schema (Current Reality)
 
 ## Source Of Truth
+
+Database connections resolve their input through `app/config/database.py` and
+`app/db/dsn.py`. An explicit connection input takes precedence, runtime configuration
+is resolved at connection time, and malformed input is refused before connecting.
+The binding identifier for legacy rows is owned by `app/domain/binding_ids.py`.
+The historical exports remain available for existing callers.
 - The **active store** tables (`store_objects`, `store_vector_index`, `store_relations`,
   `store_relation_memberships`, `vector_index_meta`) are **migration-owned** (KERNEL-04, #2766):
   Alembic revision `c2766a04d001` creates them, and `app/stores/pg.py::_ensure_tables()` is
@@ -751,7 +757,7 @@ could stall:
 | any other value | any | `RuntimeError` | `RuntimeError` |
 
 - **"Database named?"** is `app/config/database.py::explicit_runtime_database_url(os.environ)`, the
-  same resolution the connection performs (`conn_rw()` -> `_psycopg_dsn()` ->
+  same runtime resolution the connection performs (`conn_rw()` -> `resolve_runtime_dsn()` ->
   `resolve_runtime_database_url(os.environ)`). It is **not** just `DATABASE_URL`/`DB_DSN`: it is any
   key in `RUNTIME_DATABASE_ENV_KEYS` (`DATABASE_URL`, `DB_DSN`, `PKM_DB_NAME_DEV/TEST/PROD`,
   `POSTGRES_USER`, `POSTGRES_PASSWORD`, `PKM_DB_HOST`, `PKM_DB_PORT`). "No" means every input the

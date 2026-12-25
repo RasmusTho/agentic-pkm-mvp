@@ -6,7 +6,7 @@ from typing import List
 
 from app.knowledge.write_ops import write_note_from_absolute
 from app.settings.default_vault_layout import load_default_vault_layout
-from app.settings.locations import CANONICAL_SETTINGS_DIR_NAME
+from app.config.locations import CANONICAL_SETTINGS_DIR_NAME
 from app.vault.layout import ensure_vault_layout_report
 from app.vault.paths import resolve_vault_sources_dir_rel
 from app.write_guard import DEFAULT_WRITE_GUARD, WriteGuard

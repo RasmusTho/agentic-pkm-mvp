@@ -1036,6 +1036,10 @@ def test_runtime_health_change_has_a_ci_owner() -> None:
     assert "tests/health" in selection.targets
     assert "tests/invariants" in selection.targets
     assert "tests/api" in selection.targets
+    direct = select_tests(["tests/cli/test_health_contract_cli.py"])
+    assert "runtime_health" in direct.subsystems and not direct.unowned_paths
+    assert "tests/cli/test_health_contract_cli.py" in direct.targets
+    assert select_tests(["tests/cli/test_health_contract_cli_sibling.py"]).unowned_paths
 
 
 def test_relevance_runtime_and_regression_changes_select_relevance_coverage() -> None:

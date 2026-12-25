@@ -131,7 +131,8 @@ Primary source folder:
 `<vault>/settings/` is the only canonical per-vault settings root. During the
 bounded compatibility release, retired source locations remain readable with a
 warning; a canonical file shadows the corresponding legacy file and their
-contents are never merged.
+contents are never merged. The location rules live in `app/config/locations.py`.
+The historical `app.settings.locations` imports remain available for compatibility.
 
 Compiler:
 - `python -m app.cli settings compile`

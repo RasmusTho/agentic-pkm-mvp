@@ -341,6 +341,8 @@ The architecture is read across four distinct layers. Collapsing these layers â€
 **Infrastructure and runtime services layer**
 - Object store, vector index, DB outbox, companion API, and embedding providers form the infrastructure layer.
 - These services are rebuildable operational substrates that support the layers above.
+- Database connection inputs are resolved by the configuration and DSN owners. The shared
+  binding identifier lives in the domain contract, and database primitives consume it directly.
 - Their state is derived and transient relative to the human and system artifact surfaces.
 
 ## Layered reading model
