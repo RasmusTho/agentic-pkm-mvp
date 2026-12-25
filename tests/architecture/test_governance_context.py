@@ -253,7 +253,9 @@ def test_governance_context_failure_boundary(tmp_path: Path, monkeypatch: pytest
         return result
 
     monkeypatch.setattr(ActiveContextSelectionService, "resolve_request_context", resolve)
-    monkeypatch.setattr(capture._GOVERNED_WRITE_ADAPTER, "bind_context", bind)
+    # Restore the instance dictionary exactly; setattr on a bound method would
+    # leave a shadowing attribute after monkeypatch teardown.
+    monkeypatch.setitem(vars(capture._GOVERNED_WRITE_ADAPTER), "bind_context", bind)
     monkeypatch.setattr(RegistryBindingAuthorizer, "authorize", authorize)
     for case in (
         "lookalike", "degraded", "missing_permission", "denied_member", "disallowed_member",
