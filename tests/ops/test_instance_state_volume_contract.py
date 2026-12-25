@@ -3164,6 +3164,79 @@ def test_legacy_owner_producer_reads_stopped_compose_config_and_scalar_store(
     assert len(fingerprints) == 1
 
 
+def _shared_store_writer(container_id: str, service: str, mounts: list[dict]) -> dict:
+    return {
+        "Id": container_id,
+        "Config": {
+            "Labels": {
+                "com.docker.compose.project": "pkm-prod",
+                "com.docker.compose.service": service,
+            },
+            "Env": [],
+        },
+        "Mounts": mounts,
+    }
+
+
+_SHARED_ALIAS_STORE = (
+    "---\n"
+    "schema: design-handoff.app-local.v1\n"
+    "lastActiveVaultRef: path:/app/vault\n"
+    "knownVaults:\n"
+    "  path:/app/vault:\n"
+    "    path: /app/vault\n"
+    "---\n"
+    "# App Local Settings\n"
+).encode()
+
+
+def _patch_docker_inventory(monkeypatch, inspected: list[dict]) -> None:
+    def fake_checked(command, *, label, env=None):
+        del label, env
+        if command[:3] == ["docker", "ps", "-a"]:
+            return "".join(item["Id"] + "\n" for item in inspected)
+        if command[:2] == ["docker", "inspect"]:
+            return json.dumps(inspected)
+        raise AssertionError(command)
+
+    monkeypatch.setattr(writer_inventory, "_run_checked", fake_checked)
+    monkeypatch.setattr(writer_inventory, "_docker_copy_file", lambda *_: _SHARED_ALIAS_STORE)
+
+
+def test_legacy_owner_producer_accepts_shared_store_alias_mounted_by_another_writer(
+    tmp_path, monkeypatch
+) -> None:
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    identity = {"Type": "bind", "Source": str(vault), "Destination": str(vault)}
+    alias = {"Type": "bind", "Source": str(vault), "Destination": "/app/vault"}
+    # PROD (#6964): api mounts the legacy alias, watcher only the host path, and
+    # both read the same app-local store on the shared runtime tmp volume.
+    _patch_docker_inventory(monkeypatch, [
+        _shared_store_writer("a" * 64, "api", [identity, alias]),
+        _shared_store_writer("b" * 64, "watcher", [identity]),
+    ])
+
+    owners, _fingerprints = writer_inventory._docker_legacy_owner_sources()
+
+    assert owners == [
+        writer_inventory.LegacyOwnerRecord("prod", str(vault.resolve()), source="docker_app_local")
+    ]
+
+
+def test_legacy_owner_producer_refuses_store_alias_no_writer_mounts(tmp_path, monkeypatch) -> None:
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    identity = {"Type": "bind", "Source": str(vault), "Destination": str(vault)}
+    _patch_docker_inventory(monkeypatch, [
+        _shared_store_writer("a" * 64, "api", [identity]),
+        _shared_store_writer("b" * 64, "watcher", [identity]),
+    ])
+
+    with pytest.raises(writer_inventory.InventoryError, match="legacy app-local owner root has no host mount"):
+        writer_inventory._docker_legacy_owner_sources()
+
+
 def test_legacy_owner_producer_parses_canonical_quoted_app_local_paths() -> None:
     raw = (
         "---\n"
