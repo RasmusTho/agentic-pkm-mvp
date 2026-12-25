@@ -1010,6 +1010,7 @@ SUBSYSTEMS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
         (
             "tests/orchestrator",
             "tests/orchestration",
+            "tests/agents/planner",
             "tests/invariants/test_governed_effect_spine.py",
             "tests/execution/test_execution_request.py",
             "tests/governance/test_governed_write.py",
@@ -1581,7 +1582,13 @@ EXACT_SUBSYSTEM_FILES: dict[str, frozenset[str]] = {
     # workers and Alpha ingestion. A helper-only edit must execute all three
     # existing source-boundary owners without claiming sibling services.
     "watcher_sync": frozenset({"app/services/companion_note.py"}),
-    "store_ingest": frozenset({"app/services/companion_note.py"}),
+    # Plan conversion produces episode-bound object payloads.
+    "properties": frozenset({"app/domain/plan.py"}),
+    "store_ingest": frozenset({
+        "app/services/companion_note.py",
+        "app/domain/object.py",
+        "app/domain/plan.py",
+    }),
     "outbox_worker": frozenset(
         {
             "app/services/companion_note.py",
@@ -1631,7 +1638,7 @@ EXACT_SUBSYSTEM_FILES: dict[str, frozenset[str]] = {
     # boundary. Keep their ownership exact while routing them through the
     # existing orchestration target set.
     "orchestration": frozenset(
-        {"app/planner/provider.py", "app/planner/prompts.py"}
+        {"app/planner/provider.py", "app/planner/prompts.py", "app/domain/plan.py"}
     ),
     # The Panel CLI functional modules drive the panel runtime and promotion
     # consumer end to end. Own them exactly (#6504) so a direct edit runs them

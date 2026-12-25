@@ -10,7 +10,8 @@ should import from this package::
     from app.objects import VectorIndex, ScoredNeighbor
     from app.objects import resolve_store_backend
 
-``DomainObject`` and ``ObjectStore`` are owned here (KERNEL-03 removed the
+``DomainObject`` is a pure data contract in ``app.domain.object``; this package retains its
+public import path. ``ObjectStore`` is owned here (KERNEL-03 removed the
 legacy ``app.store.object_store`` module). Durable writes route exclusively
 through the ``app.stores`` provider seam (``resolve_object_store_port``);
 store failures propagate — there is no silent in-memory fallback.
@@ -24,12 +25,12 @@ remains as a bounded compatibility shim. See docs/CODE_INVENTORY.md.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 from datetime import datetime, timezone
 import threading
 from typing import Any, List, Optional
 from uuid import UUID
 
+from app.domain.object import DomainObject
 from app.events.models import new_trace_id
 from app.events.types import INGEST_OBJECT_CREATED
 from app.instance.binding_ids import COMPATIBILITY_BINDING_ID
@@ -37,15 +38,6 @@ from app.services.outbox import insert_object_and_outbox, payload_fingerprint
 from app.objects.relation_types import RelationEdge, GraphSlice, RelationIndex
 from app.store.vector_index import ScoredNeighbor, VectorIndex
 from app.stores import resolve_object_store_port, resolve_store_backend as resolve_store_backend
-
-
-@dataclass
-class DomainObject:
-    uuid: str
-    kind: str
-    payload: dict[str, Any]
-    source_ref: Optional[str]
-    created_at: datetime
 
 
 # In-process storage for the explicit memory backend. Durable backends always

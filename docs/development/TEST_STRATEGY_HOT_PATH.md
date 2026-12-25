@@ -719,6 +719,10 @@ effort improved before adopting further changes.
   `memory_retrieval` owner alongside the emitted-bundle route. It selects
   `tests/orientation` and `tests/api/test_orientation_consumes_bundle.py`, so a public role-bucket
   boundary change runs its route and projection proofs instead of failing closed as unowned.
+- The exact `app/domain/object.py` and `app/domain/plan.py` paths select the existing
+  `store_ingest` contracts; plan conversion also selects `orchestration` and
+  `properties` for its planner and episode provenance checks. Other
+  domain files remain unowned until assigned. The selector regression checks these routes.
 - The exact shared producer `app/objects/__init__.py` uses the same `store_ingest` selection: its
   canonical object-store facade writes through the store provider seam and emits ingest lifecycle
   events, and its selection includes the exact ObjectStore outbox-emission regression. The exact
