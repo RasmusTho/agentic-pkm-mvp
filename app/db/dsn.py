@@ -68,7 +68,11 @@ def looks_like_prod_dsn(conninfo: t.Optional[str] = None) -> bool:
     This is intentionally conservative: it errs toward flagging ambiguous DSNs
     as prod so the restore refuses rather than silently overwriting prod data.
     """
-    url = resolve_dsn(conninfo)
+    try:
+        url = resolve_dsn(conninfo)
+    except DatabaseUrlError:
+        # An unparseable target is unsafe for destructive operations.
+        return True
     if not url:
         return False
 

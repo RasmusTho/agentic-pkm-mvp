@@ -149,6 +149,7 @@ def test_database_inputs_failure_boundary(tmp_path: Path, monkeypatch: pytest.Mo
     attempted = []
     monkeypatch.setattr(db, "_connect", lambda *args, **kwargs: attempted.append((args, kwargs)))
     for value in ("not-a-url", "postgresql://host:bad/db", "postgresql://[broken/db", "sqlite:///db"):
+        assert dsn.looks_like_prod_dsn(value)
         monkeypatch.setenv("DATABASE_URL", value)
         with pytest.raises(DatabaseUrlError) as error:
             db.conn_ro()
