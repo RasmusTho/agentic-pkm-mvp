@@ -87,7 +87,7 @@ from app.observability.log import with_trace_id
 from app.cli.health import run_health
 from app.stores.plan_store import get_plan_store
 from app.settings.compiler import compile_all
-from app.settings.locations import LEGACY_COMPILED_DIR, canonical_settings_root
+from app.config.locations import LEGACY_COMPILED_DIR, canonical_settings_root
 from app.settings.migration import migrate_settings_location
 from app.settings.tiering import require_lab_profile
 from app.write_guard import WritesBlockedError

@@ -5,10 +5,8 @@ import os
 import psycopg
 from psycopg.rows import dict_row
 
-from app.config.database import resolve_runtime_database_url
-from app.db.dsn import connect as _connect, resolve_dsn
-from app.settings import settings
-from app.instance.binding_ids import COMPATIBILITY_BINDING_ID
+from app.db.binding_ids import COMPATIBILITY_BINDING_ID as COMPATIBILITY_BINDING_ID
+from app.db.dsn import connect as _connect, resolve_runtime_dsn
 
 _SCHEMA_INITIALIZED = False
 
@@ -472,18 +470,12 @@ def _autocreate_migration_owned_schema(conn: psycopg.Connection) -> None:
     assert_file_state_schema(conn)
 
 
-def _psycopg_dsn() -> str:
-    """Allow DATABASE_URL overrides while keeping Pydantic defaults."""
-    url = resolve_runtime_database_url(os.environ)
-    return resolve_dsn(url or settings.db_dsn)
-
-
-def conn_ro():
+def conn_ro(*, conninfo: str | None = None):
     """Return a read-only psycopg connection configured for dict-row results."""
-    return _connect(_psycopg_dsn(), autocommit=True, row_factory=dict_row)
+    return _connect(resolve_runtime_dsn(conninfo), autocommit=True, row_factory=dict_row)
 
 
-def conn_rw(*, connect_timeout: int | None = None):
+def conn_rw(*, connect_timeout: int | None = None, conninfo: str | None = None):
     """Return a read/write psycopg connection configured for dict-row results.
 
     Pass ``connect_timeout`` (seconds) to bound the underlying socket connect for
@@ -492,7 +484,7 @@ def conn_rw(*, connect_timeout: int | None = None):
     kwargs: dict[str, object] = {"row_factory": dict_row}
     if connect_timeout is not None:
         kwargs["connect_timeout"] = connect_timeout
-    conn = _connect(_psycopg_dsn(), **kwargs)
+    conn = _connect(resolve_runtime_dsn(conninfo), **kwargs)
     global _SCHEMA_INITIALIZED
     if not _SCHEMA_INITIALIZED:
         ensure_schema(conn)

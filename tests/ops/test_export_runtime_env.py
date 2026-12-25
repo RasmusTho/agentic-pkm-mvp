@@ -258,7 +258,7 @@ def _install_settings_location_import_failure(
     private-directory-symlink alternative here), it must instead
     RE-DELEGATE: locate and execute whatever real ``sitecustomize`` module
     this interpreter would have loaded absent the injected hook directory,
-    before installing the controlled ``app.settings.locations`` import
+    before installing the controlled ``app.config.locations`` import
     failure below.
     """
     hook_dir = tmp_path / "python-hook"
@@ -305,7 +305,7 @@ _fail_on = int(os.environ["PKM_SETTINGS_LOCATION_IMPORT_FAIL_ON"])
 
 class _FailSettingsLocations(importlib.abc.MetaPathFinder, importlib.abc.Loader):
     def find_spec(self, fullname, path=None, target=None):
-        if fullname != "app.settings.locations":
+        if fullname != "app.config.locations":
             return None
         count = int(_counter.read_text() if _counter.exists() else "0") + 1
         _counter.write_text(str(count))
@@ -482,14 +482,14 @@ def test_export_runtime_env_import_failure_paths_do_not_leave_unbound_location_h
             statement
             for statement in tree.body
             if isinstance(statement, ast.ImportFrom)
-            and statement.module == "app.settings.locations"
+            and statement.module == "app.config.locations"
         ]
         assert len(location_imports) == 1
         assert {
             alias.name for alias in location_imports[0].names
         } == {"LEGACY_COMPILED_DIR", "resolve_settings_file"}
         assert all(
-            "app.settings.locations" not in ast.unparse(node)
+            "app.config.locations" not in ast.unparse(node)
             for node in ast.walk(tree)
             if isinstance(node, ast.Try)
         )

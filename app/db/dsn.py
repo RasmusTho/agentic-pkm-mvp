@@ -3,15 +3,34 @@ import shlex
 import typing as t
 
 
-from app.config.database import normalize_database_url, resolve_database_url
+from app.config.database import (
+    DEFAULT_DATABASE_DSN,
+    DatabaseUrlError,
+    normalize_database_url,
+    resolve_database_url,
+    resolve_runtime_database_url,
+    validate_database_url,
+)
 
 
 def resolve_dsn(conninfo: t.Optional[str] = None) -> str:
-    return normalize_database_url(resolve_database_url(os.environ, conninfo, default=False), sqlalchemy=False)
+    resolved = resolve_database_url(os.environ, conninfo, default=False)
+    return normalize_database_url(validate_database_url(resolved), sqlalchemy=False)
 
 
 def resolve_sqlalchemy_url(conninfo: t.Optional[str] = None) -> str:
-    return normalize_database_url(resolve_database_url(os.environ, conninfo, default=False), sqlalchemy=True)
+    resolved = resolve_database_url(os.environ, conninfo, default=False)
+    return normalize_database_url(validate_database_url(resolved), sqlalchemy=True)
+
+
+def resolve_runtime_dsn(conninfo: str | None = None) -> str:
+    """Resolve the connection input at call time, preserving explicit overrides."""
+    if conninfo is not None:
+        if not conninfo.strip():
+            raise DatabaseUrlError()
+        return resolve_dsn(conninfo)
+    runtime_url = resolve_runtime_database_url(os.environ)
+    return resolve_dsn(runtime_url or DEFAULT_DATABASE_DSN)
 
 
 def dsn() -> str:

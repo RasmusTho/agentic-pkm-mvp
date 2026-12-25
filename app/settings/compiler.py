@@ -19,7 +19,7 @@ from app.events.bus import emit
 from app.components.settings.models_loader import load_models
 from app.receipts.settings_write import SettingsWriteReceipt, emit_settings_write_receipt
 from app.settings.panel_actions_settings import PanelActionsSettings, load_panel_actions_settings
-from app.settings.locations import canonical_settings_root, resolve_compiled_sources
+from app.config.locations import canonical_settings_root, resolve_compiled_sources
 from app.settings.watcher_settings import WatcherSettings, load_watcher_settings
 from .constraints import as_bool, clamp_int, enum_or_default
 from .docs import BEGIN, END, inject_reference, render_reference

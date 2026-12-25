@@ -65,7 +65,8 @@ FULL_SUITE_EXACT = {
     # broad non-PG lane rather than guessing one subsystem owner.
     "app/__init__.py",
     "app/config/paths.py",
-    # Canonical runtime DSN resolution. `app/db/db.py::_psycopg_dsn` (already a
+    "app/config/locations.py",
+    # Canonical runtime DSN resolution. `app/db/dsn.py::resolve_runtime_dsn` (already a
     # FULL_SUITE_PREFIX via app/db/) resolves every connection through this
     # module, and the self-owned outbox skip predicate resolves the same
     # question with it (#4214 D1) — so a change here can move any DB-touching
@@ -1560,6 +1561,11 @@ SUBSYSTEMS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
 
 EXACT_SUBSYSTEM_FILES: dict[str, frozenset[str]] = {
     "governance": CI_CONTRACT_PATHS,
+    "settings": frozenset({
+        "tests/architecture/test_database_inputs.py",
+        "tests/architecture/test_settings_single_location.py",
+        "tests/db/test_dsn.py",
+    }),
     # Audit ownership spans the shared sink, compatibility exports, and its
     # direct producers. Keep these exact so unrelated siblings still fail closed.
     "audit_emission": frozenset({

@@ -179,3 +179,28 @@ def test_a_single_binding_keeps_exactly_the_old_uniqueness(migrated_db: str) -> 
     assert rows == [("second",)], (
         "within one binding the upsert must behave exactly as the path-only key did"
     )
+
+def test_database_inputs_migrated_postgres(migrated_db: str) -> None:
+    """Exercise the real connection and migrated binding key with synthetic rows."""
+    from app.db import db
+    from app.db.binding_ids import COMPATIBILITY_BINDING_ID
+
+    with db.conn_rw(conninfo=migrated_db) as conn:
+        db.assert_file_state_schema(conn)
+        db.assert_objects_schema(conn)
+        path = "synthetic-6925-file-state.md"
+        with conn.cursor() as cur:
+            cur.execute("INSERT INTO public.file_state (path) VALUES (%s) RETURNING vault_binding_id", (path,))
+            assert cur.fetchone()["vault_binding_id"] == COMPATIBILITY_BINDING_ID
+            cur.execute(
+                "INSERT INTO public.file_state (vault_binding_id, path) VALUES (%s, %s)",
+                (BINDING_B, path),
+            )
+            cur.execute(
+                "SELECT vault_binding_id FROM public.file_state WHERE path = %s",
+                (path,),
+            )
+            assert {row["vault_binding_id"] for row in cur.fetchall()} == {
+                COMPATIBILITY_BINDING_ID, BINDING_B,
+            }
+        conn.rollback()
