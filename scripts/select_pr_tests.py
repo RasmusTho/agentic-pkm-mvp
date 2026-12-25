@@ -505,6 +505,26 @@ SCOPED_EXECUTION_MAX_WORK_UNITS = 4
 SUBSYSTEMS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
     ("governance", (), CI_CONTRACT_TARGETS),
     (
+        "audit_emission",
+        (),
+        (
+            "tests/architecture/test_audit_emission.py",
+            "tests/architecture/test_exe_side_effect_routing.py",
+            "tests/a2a/test_events.py",
+            "tests/relations/test_index_contract.py",
+            "tests/promotion/test_relation_integration.py",
+            "tests/promotion/test_orphan_gate.py",
+            "tests/services/test_audit_event_timeout.py",
+            "tests/services/test_audit_writer.py",
+            "tests/architecture/test_deprecated_store_callers.py",
+            "tests/architecture/test_multi_vault_projection_inventory.py",
+            "tests/architecture/test_durable_table_ownership.py",
+            "tests/guard/test_no_direct_db_imports.py",
+            "tests/stores/test_backend_auto_detection.py",
+            "tests/orchestrator/test_orchestrator_a2a_errors.py",
+        ),
+    ),
+    (
         "builder_system",
         (
         "app/builderops/",
@@ -657,6 +677,7 @@ SUBSYSTEMS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
             "tests/instance",
             "tests/architecture/test_lifecycle_drain.py",
             "tests/architecture/test_reactivation_projections.py",
+            "tests/architecture/test_watcher_observations.py",
             "tests/integration/test_multi_vault_background_lifecycle.py::test_binding_lifecycle_cli_removes_recovers_and_reactivates",
             "tests/integration/test_multi_vault_background_lifecycle.py::test_production_removal_and_reactivation_recover_after_every_durable_phase",
             "tests/integration/test_multi_vault_channel_transfer_lifecycle.py::test_production_transfer_recovers_after_every_durable_phase",
@@ -775,6 +796,8 @@ SUBSYSTEMS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
             # its CLI regressions live in tests/watcher (same single-file
             # granularity as runtime_health's app/cli/health.py).
             "app/cli/watcher.py",
+            "app/cli/latency_harness.py",
+            "app/runtime/runtime_loop.py",
             # The scripted vault UAT bootstrap mutates watcher ingest scope
             # and runs the watcher path; keep its CLI contract in the same
             # subsystem instead of failing closed as an unowned app module.
@@ -782,6 +805,8 @@ SUBSYSTEMS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
             "scripts/run_live_watcher.sh",
             "tests/watcher/",
             "tests/sync/",
+            "tests/architecture/test_watcher_observations.py",
+            "tests/cli/test_latency_harness.py",
             "tests/e2e/test_runtime_loop_vault_test.py",
             "tests/e2e/test_watcher_registry_e2e.py",
             "tests/e2e/test_panel_watcher_e2e.py",
@@ -790,6 +815,8 @@ SUBSYSTEMS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
             "tests/watcher",
             "tests/sync",
             "tests/cli/test_uat_seed_cli.py",
+            "tests/architecture/test_watcher_observations.py",
+            "tests/cli/test_latency_harness.py",
             *E2E_TARGETS["watcher_sync"],
         ),
     ),
@@ -1128,6 +1155,7 @@ SUBSYSTEMS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
             "tests/episode_debrief",
             "tests/invariants",
             "tests/architecture/test_cross_scope_flow_schema.py",
+            "tests/architecture/test_watcher_observations.py",
         ),
     ),
     (
@@ -1202,7 +1230,7 @@ SUBSYSTEMS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
             "tests/standing_questions/",
             "docs/STANDING_QUESTIONS/",
         ),
-        ("tests/standing_questions",),
+        ("tests/standing_questions", "tests/architecture/test_watcher_observations.py"),
     ),
     (
         "media",
@@ -1530,6 +1558,19 @@ SUBSYSTEMS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
 
 EXACT_SUBSYSTEM_FILES: dict[str, frozenset[str]] = {
     "governance": CI_CONTRACT_PATHS,
+    # Audit ownership spans the shared sink, compatibility exports, and its
+    # direct producers. Keep these exact so unrelated siblings still fail closed.
+    "audit_emission": frozenset({
+        "app/a2a/events.py",
+        "app/agents/base/audit.py",
+        "app/services/audit.py",
+        "app/db/audit.py",
+        "app/db/store_backend_hint.py",
+        "app/stores/__init__.py",
+        "app/stores/relation_candidates.py",
+        "app/promotion/gates.py",
+        "tests/architecture/test_audit_emission.py",
+    }),
     # Native request admission and API assembly share this finite scope helper.
     # Unknown sibling config modules still fail closed. The two exact image
     # build inputs also retain deployment proof and normal runtime checks.

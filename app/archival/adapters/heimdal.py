@@ -15,6 +15,7 @@ from datetime import datetime
 from typing import Callable, Mapping, Sequence
 from uuid import UUID, uuid4
 
+from app.heimdal.archive_volume import ArchiveVolumePreEffectRefusal
 from app.archival.contracts import (
     AccessAuthority,
     ArchivalReceipt,
@@ -259,6 +260,9 @@ class HeimdalRawMediaAdapter:
                 self._binding_payload(binding),
                 owner_manifest,
             )
+        except ArchiveVolumePreEffectRefusal:
+            # The owner has proved no relocation effect has started.
+            raise
         except Exception as exc:
             reason = getattr(exc, "reason", "archive_relocation_failed")
             self._failure_reason = str(reason)

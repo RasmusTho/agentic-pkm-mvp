@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from app.archival.contracts import ArtifactClass, LivenessState, TransitionStage
+from app.heimdal.archive_volume import ArchiveVolumeAuthority, ArchiveVolumePreEffectRefusal, ArchiveVolumeUnavailable
 from app.heimdal.retention import RetentionWindowMissingError
 from app.heimdal.local_archive import (
     OPERATION_RESTORE_SERVICE,
@@ -38,6 +39,7 @@ class ArchivalOperationServerConfig:
     vault_root: Path
     restore_service: str = OPERATION_RESTORE_SERVICE
     effect_check: Callable[[], None] | None = None
+    archive_volume: ArchiveVolumeAuthority | None = None
 
 
 def build_archival_operation_handlers(
@@ -68,12 +70,14 @@ def _execute(request: OperationRequest, config: ArchivalOperationServerConfig) -
         return OwnerExecutionResult(OperationStatus.CONFLICTED, warnings=("expected generation is stale",))
     try:
         if request.operation_id == ARCHIVE_OPERATION_ID:
-            result = run_single_record_archive_operation(proof, config_root=config.config_root, channel=config.channel, vault_root=config.vault_root, request_id=request.request_id, effect_check=config.effect_check)
+            if config.archive_volume is None:
+                raise ArchiveVolumeUnavailable("archive volume authority unavailable")
+            result = run_single_record_archive_operation(proof, config_root=config.config_root, channel=config.channel, vault_root=config.vault_root, request_id=request.request_id, archive_volume=config.archive_volume, effect_check=config.effect_check)
         else:
             result = run_single_record_restore_operation(proof, service_reader=config.restore_service, request_id=request.request_id, effect_check=config.effect_check)
     except OperationTargetRefused as exc:
         return OwnerExecutionResult(OperationStatus.REJECTED, warnings=(str(exc),))
-    except ArchiveVolumeRefusedError:
+    except (ArchiveVolumeRefusedError, ArchiveVolumePreEffectRefusal, ArchiveVolumeUnavailable):
         return OwnerExecutionResult(OperationStatus.REJECTED, warnings=("archive_volume_refused",))
     except ArchiveDegradedError as exc:
         if exc.reason in {"record_outside_archive_window", "retention_policy_unavailable"}:

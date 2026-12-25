@@ -13,7 +13,13 @@ from app.knowledge.multiwriter import is_conflict_artifact
 from app.knowledge.write_ops import write_note_from_absolute
 from app.settings.panel_actions import PanelActionMapping
 import app.watcher.vault_watcher as watcher_module
-from app.watcher.vault_watcher import VaultWatcher, compute_changes, load_snapshot, run_watcher_tick, save_snapshot
+from app.cli.watcher import question_observation_operations
+from app.standing_questions.watcher_observations import standing_question_tick_inputs
+from app.watcher.vault_watcher import VaultWatcher, compute_changes, load_snapshot, save_snapshot
+
+
+def run_watcher_tick(**kwargs):
+    return watcher_module.run_watcher_tick(question_operations=question_observation_operations(), **kwargs)
 
 
 def _write_note(base: Path, rel: str, content: str = "Body") -> Path:
@@ -167,9 +173,9 @@ def test_standing_question_inputs_exclude_question_path_aliases(tmp_path: Path) 
         encoding="utf-8",
     )
 
-    candidates, sources = watcher_module._standing_question_tick_inputs(
+    candidates, sources = standing_question_tick_inputs(
         vault,
-        [vault / "notes" / ".." / "questions" / "question-1.md"],
+        [(vault / "notes" / ".." / "questions" / "question-1.md", question_path.read_bytes())],
     )
 
     assert candidates == []

@@ -15,6 +15,24 @@ if [ -z "${PYTHON}" ]; then
   fi
 fi
 
+# The companion smoke is a browser check and needs no database. The repository's
+# pytest guard refuses any session whose inherited database selectors look like
+# production (tests/conftest.py, #4573), and the native PROD deploy worker
+# exports the credential-free PROD DSN to every child. Run these pytest calls
+# without inherited database selectors so the guard sees no database target.
+companion_smoke_pytest() {
+  local name
+  local -a scrub=()
+  while IFS= read -r name; do
+    case "${name}" in
+      DATABASE_URL|DB_DSN|BUILDEROPS_DATABASE_URL|DATABASE_PASSWORD_FILE|PKM_DB_*|POSTGRES_*|PG*)
+        scrub+=(-u "${name}")
+        ;;
+    esac
+  done < <(compgen -e)
+  env ${scrub[@]+"${scrub[@]}"} "${PYTHON}" -m pytest "$@"
+}
+
 preflight() {
   "${PYTHON}" -c '
 import sys
@@ -56,7 +74,7 @@ except Exception:
   # — and must fail loud pre-mutation, exactly like a missing pytest or an
   # import error (any other nonzero exit).
   local pytest_status=0 collect_output
-  collect_output="$("${PYTHON}" -m pytest \
+  collect_output="$(companion_smoke_pytest \
     "${ROOT}/tests/companion_ui/test_companion_ui_live_smoke.py" \
     --collect-only -q -ra 2>&1)" || pytest_status=$?
   case "${pytest_status}" in
@@ -103,7 +121,7 @@ run_channel() {
     COMPANION_UI_SMOKE_URL="${url}" \
     COMPANION_UI_EXPECTED_CHANNEL="${channel}" \
     COMPANION_UI_EXPECTED_SHA="${expected_sha}" \
-    "${PYTHON}" -m pytest tests/companion_ui/test_companion_ui_live_smoke.py -q
+    companion_smoke_pytest tests/companion_ui/test_companion_ui_live_smoke.py -q
   )
 }
 

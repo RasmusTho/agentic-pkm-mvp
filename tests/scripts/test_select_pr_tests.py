@@ -16,6 +16,69 @@ from scripts.select_pr_tests import select_tests
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
+@pytest.mark.parametrize("path", (
+    "app/a2a/events.py",
+    "app/agents/base/audit.py",
+    "app/services/audit.py",
+    "app/db/audit.py",
+    "app/db/store_backend_hint.py",
+    "app/stores/__init__.py",
+    "app/stores/relation_candidates.py",
+    "app/promotion/gates.py",
+    "tests/architecture/test_audit_emission.py",
+))
+def test_audit_emission_selects_exact_owner_regressions(path: str) -> None:
+    selection = select_tests([path])
+    if path.startswith("app/db/"):
+        # Shared DB sources retain the existing full-suite route.
+        assert selection.full_suite and not selection.unowned_paths
+        return
+    assert not selection.full_suite and not selection.unowned_paths
+    # Whole modules include both issue Verify nodes and the existing owner tests.
+    assert "tests/architecture/test_audit_emission.py" in selection.targets
+    if not path.startswith("tests/"):
+        assert "audit_emission" in selection.subsystems
+        assert {
+            "tests/architecture/test_exe_side_effect_routing.py",
+            "tests/a2a/test_events.py",
+            "tests/relations/test_index_contract.py",
+            "tests/promotion/test_relation_integration.py",
+            "tests/promotion/test_orphan_gate.py",
+            "tests/services/test_audit_event_timeout.py",
+            "tests/services/test_audit_writer.py",
+            "tests/architecture/test_deprecated_store_callers.py",
+            "tests/architecture/test_multi_vault_projection_inventory.py",
+            "tests/architecture/test_durable_table_ownership.py",
+            "tests/guard/test_no_direct_db_imports.py",
+            "tests/stores/test_backend_auto_detection.py",
+            "tests/orchestrator/test_orchestrator_a2a_errors.py",
+        } <= set(selection.targets)
+    assert select_tests([path, "requirements.txt"]).full_suite
+
+
+@pytest.mark.parametrize("path", (
+    "app/agents/base/unowned_audit.py",
+    "app/services/audit_other.py",
+))
+def test_audit_emission_does_not_claim_sibling_modules(path: str) -> None:
+    assert select_tests([path]).unowned_paths == (path,)
+
+
+@pytest.mark.parametrize("path", (
+    "app/cli/latency_harness.py", "app/runtime/runtime_loop.py", "app/cli/watcher.py",
+    "app/cli/uat.py", "app/cli/binding_lifecycle.py", "app/watcher/registry.py",
+    "app/watcher/vault_watcher.py",
+))
+def test_watcher_composition_selects_observation_contract(path: str) -> None:
+    selection = select_tests([path])
+    assert not selection.full_suite and not selection.unowned_paths
+    assert "tests/architecture/test_watcher_observations.py" in selection.targets
+    if path == "app/cli/latency_harness.py":
+        assert "tests/cli/test_latency_harness.py" in selection.targets
+    unknown = "app/runtime/unowned_runtime.py"
+    assert select_tests([unknown]).unowned_paths == (unknown,)
+
+
 def test_operations_preparation_entrypoints_select_real_operations_proof() -> None:
     for path in ("app/cli/ops.py", "app/ops/native_operations_fixture.py"):
         selection = select_tests([path])

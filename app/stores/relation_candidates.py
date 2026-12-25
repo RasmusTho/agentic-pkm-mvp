@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from typing import Iterable, Mapping, Sequence
 from uuid import UUID
 
-from app.agents.base.audit import audit_log
+from app.db.audit import AuditEmitter, audit_log
 from app.stores import get_relation_index
 from app.stores.base import RelationIndex
 
@@ -143,6 +143,7 @@ def register_relation_candidates(
     candidates: Iterable[RelationCandidate],
     *,
     relation_index: RelationIndex | None = None,
+    audit: AuditEmitter | None = audit_log,
 ) -> tuple[int, int]:
     rel_index = relation_index or get_relation_index()
     added = 0
@@ -154,13 +155,14 @@ def register_relation_candidates(
             dst = UUID(str(candidate.target))
         except Exception:
             missing += 1
-            audit_log(
-                object_id=str(src),
-                agent="promotion-gate",
-                action="relation.missing",
-                trace_id=None,
-                details={"target": candidate.target, "rel": rel_type, "source": candidate.source},
-            )
+            if audit is not None:
+                audit(
+                    object_id=str(src),
+                    agent="promotion-gate",
+                    action="relation.missing",
+                    trace_id=None,
+                    details={"target": candidate.target, "rel": rel_type, "source": candidate.source},
+                )
             continue
         dedupe_key = (dst, rel_type)
         if dedupe_key in seen:
@@ -171,13 +173,14 @@ def register_relation_candidates(
             payload["evidence"] = candidate.evidence
         rel_index.link(src, dst, rel=rel_type, payload=payload)
         added += 1
-        audit_log(
-            object_id=str(src),
-            agent="promotion-gate",
-            action="relation.added",
-            trace_id=None,
-            details={"dst": str(dst), "rel": rel_type, "source": candidate.source},
-        )
+        if audit is not None:
+            audit(
+                object_id=str(src),
+                agent="promotion-gate",
+                action="relation.added",
+                trace_id=None,
+                details={"dst": str(dst), "rel": rel_type, "source": candidate.source},
+            )
     return added, missing
 
 

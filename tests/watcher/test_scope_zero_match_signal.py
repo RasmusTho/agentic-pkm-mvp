@@ -13,6 +13,8 @@ Two legs:
 
 from __future__ import annotations
 
+from app.cli.watcher import observed_ingest_payload
+
 import logging
 from pathlib import Path
 from textwrap import dedent
@@ -80,7 +82,7 @@ def test_zero_match_sets_degraded_heartbeat(
 
     caplog.set_level(logging.WARNING, logger="app.watcher.registry")
 
-    summaries = registry.run_registry_once(config_path)
+    summaries = registry.run_registry_once(config_path, ingest_changed_payload=observed_ingest_payload())
     summary = summaries["ingest"]
     assert summary.get("scanned_files") == 2
     assert summary.get("scope_matched_files") == 0
@@ -99,7 +101,7 @@ def test_zero_match_sets_degraded_heartbeat(
     # Warning is emitted at most once per interval: a second consecutive tick
     # within the same window must not duplicate the warning.
     caplog.clear()
-    registry.run_registry_once(config_path)
+    registry.run_registry_once(config_path, ingest_changed_payload=observed_ingest_payload())
     messages_second = [rec.getMessage() for rec in caplog.records]
     assert not any("zero" in msg.lower() and "ingest" in msg for msg in messages_second)
 
@@ -116,7 +118,7 @@ def test_settings_sources_do_not_mask_scope_zero_match(
     _write_config(config_path)
     _base_env(monkeypatch, vault_root=vault_root, tmp_path=tmp_path, scope_glob="📥 Inbox/*.md")
 
-    summary = registry.run_registry_once(config_path)["ingest"]
+    summary = registry.run_registry_once(config_path, ingest_changed_payload=observed_ingest_payload())["ingest"]
 
     # Canonical settings remain a reloadable scan target outside this narrow
     # content scope, but they cannot suppress the zero-match health signal.
@@ -143,7 +145,7 @@ def test_missing_scope_prefix_warns(
     caplog.set_level(logging.WARNING, logger="app.watcher.registry")
 
     # Must not raise / crash the tick loop.
-    summaries = registry.run_registry_once(config_path)
+    summaries = registry.run_registry_once(config_path, ingest_changed_payload=observed_ingest_payload())
     summary = summaries["ingest"]
     assert summary.get("scope_status") == "missing_prefix"
 

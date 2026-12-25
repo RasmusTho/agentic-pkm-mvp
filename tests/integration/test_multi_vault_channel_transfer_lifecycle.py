@@ -1,5 +1,7 @@
 """Engine-driven source-owned transfer recovery; no hand-composed registry states."""
 
+from app.cli.watcher import observed_ingest_payload
+
 import json
 import multiprocessing
 import os
@@ -163,7 +165,7 @@ def test_transfer_preserves_enabled_watcher_as_idle_without_replacement(tmp_path
         monkeypatch, root=tmp_path, runtime=source, vault_a=Path(original.path)
     )
     monkeypatch.setenv("PKM_ENVIRONMENT", source.layout.channel_id)
-    watcher.run_registry_once(config)
+    watcher.run_registry_once(config, ingest_changed_payload=observed_ingest_payload())
     running = _running_watcher(config)
     errors = running.__enter__()
     stopped = False

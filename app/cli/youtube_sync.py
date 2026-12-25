@@ -214,9 +214,10 @@ def youtube_sync() -> None:
 @click.option("--json", "as_json", is_flag=True, help="Emit a JSON object.")
 def status(as_json: bool) -> None:
     from app.knowledge_acquisition.sync_observability import read_youtube_sync_status
+    from app.ops.host_secret_bootstrap import load_runtime_secret_values
 
     with _logging_off():
-        view = project_status(read_youtube_sync_status())
+        view = project_status(read_youtube_sync_status(runtime_secret_lookup=load_runtime_secret_values))
     click.echo(json.dumps(view, sort_keys=True) if as_json else _format(view))
     if not is_success(view):
         raise SystemExit(1)

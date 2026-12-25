@@ -34,7 +34,7 @@ from app.cli.rebuildability_doctor import rebuildability_doctor
 from app.cli.smoke import smoke as smoke_cli
 from app.cli.settings_validate import run_settings_validate
 from app.cli.settings_explain import build_settings_explain_payload, emit_settings_explain
-from app.cli.builderops import builderops as builderops_cli
+from app.cli.builderops import builderops as builderops_cli, builderops_plan_executor
 from app.cli.vault import vault as vault_cli
 from app.cli.ops import ops as ops_cli
 from app.cli.decisions import decisions as decisions_cli
@@ -81,7 +81,6 @@ from app.index.outbox import append_jsonl
 from app.services.outbox import derive_idempotency_key, payload_fingerprint, write_outbox_event
 from app.orchestrator.handler import OrchestratorContext, handle_event
 from app.orchestrator.runtime import Orchestrator
-from app.orchestrator.executor import MockPlanExecutor
 from app.a2a.schema import AgentRequest, new_response
 from app.media.transcribe import transcribe_source
 from app.observability.log import with_trace_id
@@ -273,7 +272,7 @@ def _render_mermaid_sequence(seq: LLMSequence) -> str:
 
 class _RecordingOrchestrator(Orchestrator):
     def __init__(self, *args, **kwargs) -> None:
-        executor = MockPlanExecutor()
+        executor = builderops_plan_executor()
         executor.register_handler("ingest-agent", self._mock_ingest_agent)
         kwargs.setdefault("executor", executor)
         super().__init__(*args, **kwargs)
@@ -1055,7 +1054,7 @@ def orchestrate_external(root_dir: Path, limit: int | None) -> None:
         ],
         goal="External ingest",
     )
-    orchestrator = Orchestrator()
+    orchestrator = Orchestrator(executor=builderops_plan_executor())
     results = orchestrator.run_plan(plan)
     click.echo(f"Plan {plan.id} results:")
     for entry in results:
@@ -1086,7 +1085,7 @@ def panel_orchestrate_plan(plan_id: str | None, note_uuid: str | None) -> None:
         click.echo("No matching plan found for execution.", err=True)
         raise SystemExit(1)
 
-    orchestrator = Orchestrator()
+    orchestrator = Orchestrator(executor=builderops_plan_executor())
     results = orchestrator.run_plan(plan)
     click.echo(f"Executed plan {plan.id} with {len(plan.steps)} step(s)")
     for entry in results:
@@ -1219,7 +1218,7 @@ def ask(question: str, vault_root: Path | None, enable_mcp_vault: bool) -> None:
     else:
         tool_settings["mcp_vault_enable"] = False
 
-    executor = MockPlanExecutor(handlers={"ingest-agent": _ingest_agent_stub})
+    executor = builderops_plan_executor(handlers={"ingest-agent": _ingest_agent_stub})
     orchestrator = _RecordingOrchestrator(executor=executor, tool_settings=tool_settings)
     settings: Dict[str, Any] = {"event_orchestrator_enable": True, "origin": "cli.ask"}
     planner_profiles_env = os.getenv("PLANNER_PROFILES_ENABLE")
@@ -1463,7 +1462,9 @@ def health_status(as_json: bool) -> None:
 
 @cli.command(help="Print a system status snapshot (Reality-MVP observability).")
 def status() -> None:
-    status = get_system_status()
+    from app.ops.host_secret_bootstrap import load_runtime_secret_values
+
+    status = get_system_status(runtime_secret_lookup=load_runtime_secret_values)
     baseline = getattr(status, "sot_baseline_version", status.sot_version)
     forward_line = getattr(status, "feature_line_version", None) or getattr(status, "sot_forward_line_version", None)
     label = getattr(status, "sot_label", "")
@@ -2007,6 +2008,8 @@ def runtime_loop(
     except OutboxPathError as exc:
         raise click.ClickException(str(exc))
 
+    from app.cli.watcher import question_observation_operations
+
     cfg = RuntimeLoopConfig(
         snapshot_path=snapshot_path,
         poll_seconds=max(interval, 0) or 30,
@@ -2016,6 +2019,7 @@ def runtime_loop(
         dry_run=dry_run,
         run_panels=run_panels,
         run_promotion_consumer=consume_promotions,
+        question_operations=question_observation_operations(),
         outbox_path=resolved_outbox,
     )
 
@@ -2073,7 +2077,10 @@ def go_live_check(
     click.echo(f"Outbox path: {resolved_outbox if resolved_outbox is not None else '- (not set; dry-run)'}")
 
     try:
+        from app.cli.watcher import question_observation_operations
+
         summary, messages = run_watcher_tick(
+            question_operations=question_observation_operations(),
             vault_root=resolved_vault,
             snapshot_path=None,
             skip_panel=False,

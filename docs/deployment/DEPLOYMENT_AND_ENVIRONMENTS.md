@@ -1046,6 +1046,9 @@ workflow receipts reject delayed red/green events. A terminal-evidence fingerpri
 metadata also rejects conflicting replays after a first green before any bug exists. Successful
 earlier reporting attempts remain authoritative after a failed or running rerun; unreadable or
 incomplete attempt history refuses Issue mutation.
+An edited rolling bug keeps working (#6837): when its body has no event block, the newest event in the
+bot's own comments is used, and with neither the new verdict restarts the history. A present but
+malformed block is still refused, and every refused run prints its fixed reason.
 Human-authored or other-channel Issues are not mutation targets. Generated bugs are failure intake;
 readiness requires a bounded repair contract. Actions failures remain visible in their workflow run
 and never gate main merges or replay deployment. This is repository support; live activation and
@@ -2078,6 +2081,14 @@ its selected inputs. Missing or mismatched terminal requests, unproven owner/con
 transitioning writers, and changed configuration or census refuse before backup or service stop;
 later drift retains the existing exact-generation stop and unresolved-owner behavior. These
 repository checks do not qualify live installation or parent acceptance.
+
+The DEV/TEST source installer also counts the separately rendered ADR-0070 services
+(`remote-ingress`, `remote-mcp`, `remote-consent`) in the channel's Compose project.
+It leaves running and stopped containers in place and compares their identity, image,
+configuration, mounts and runtime state at every recheck. A changed or missing container
+fails the comparison. The installer still rejects duplicate services, the one-off
+`remote-admin` and any other service outside the app's Compose files.
+
 While holding the exclusive BWS reservation, it
 installs the candidate fixed launcher first through that handle. The new launcher's pre-import
 `ExecStopPost` path sees the

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from app.cli.watcher import observed_ingest_payload
+
 import json
 from dataclasses import dataclass
 from pathlib import Path
@@ -128,7 +130,7 @@ def _run_tick(
     now: float,
 ) -> dict[str, object]:
     monkeypatch.setattr(registry.time, "time", lambda: now)
-    return registry._run_spec_tick(cfg, spec, state, now=now, process_panel_notes_inline=False)
+    return registry._run_spec_tick(cfg, spec, state, now=now, process_panel_notes_inline=False, ingest_changed_payload=observed_ingest_payload())
 
 
 def _read_records(path: Path) -> list[dict[str, Any]]:

@@ -2135,7 +2135,7 @@ def _current_writer_snapshot(effects: Any, request: dict[str, str]) -> _WriterSn
             except Exception:
                 _refuse_prebackup_gate("authority_cutover")
         snapshot = effects.source_identity_runtime_snapshot(
-            selected, require_running_capture=False, current_state=True,
+            selected, require_running_capture=False, current_state=True, source_installation=True,
         )
         if not effects.quiescent():
             _refuse()

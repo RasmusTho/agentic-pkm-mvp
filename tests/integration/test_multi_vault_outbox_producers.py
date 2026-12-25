@@ -11,6 +11,8 @@ point and captured at the connection, never constructed by the test.
 
 from __future__ import annotations
 
+from app.cli.watcher import observed_ingest_payload
+
 import os
 
 from dataclasses import replace
@@ -196,6 +198,7 @@ def _watcher_emit(h: Harness, emit_event: str) -> None:
         content_hash="hash",
         state=WatcherState(),
         required_db=True,
+        ingest_changed_payload=observed_ingest_payload(),
     )
 
 

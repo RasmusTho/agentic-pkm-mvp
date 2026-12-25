@@ -28,7 +28,7 @@ import sys
 import tempfile
 import threading
 import time
-from typing import Any, BinaryIO, Callable, Iterator, NoReturn, cast
+from typing import Any, BinaryIO, Callable, Iterator, Mapping, NoReturn, cast
 from uuid import UUID, uuid4
 from urllib.parse import urlencode, quote
 
@@ -503,6 +503,27 @@ def require_file_protocol(root: Path, revision: str) -> None:
         raise PostgresDeployError()
 
 
+def compose_selected_revision(pin: Path, environ: Mapping[str, str]) -> str:
+    """Return the app image revision Compose will select for this invocation.
+
+    Compose gives the caller environment precedence over the pin's env-file, so a
+    caller ``APP_IMAGE_TAG`` (the migration token probe runs the candidate this way
+    before the pin is written) is the image that runs. A set override must be one
+    exact revision; without one the pin must carry exactly one tag.
+    """
+    if 'APP_IMAGE_TAG' in environ:
+        revision = environ['APP_IMAGE_TAG']
+        if not re.fullmatch(r'[0-9a-f]{40}', revision):
+            raise PostgresDeployError()
+        return revision
+    from scripts.compose_env import compose_env_value
+    revisions = [compose_env_value(line.split('=', 1)[1]) for line in pin.read_text().splitlines()
+                 if line.startswith('APP_IMAGE_TAG=')]
+    if len(revisions) != 1:
+        raise PostgresDeployError()
+    return revisions[0]
+
+
 def inherited_worker_guard(channel: str, compose_command: str | None = None) -> None:
     import fcntl
     with _guard_failure_boundary() as checkpoint:
@@ -573,13 +594,8 @@ def inherited_worker_guard(channel: str, compose_command: str | None = None) -> 
             checkpoint['name'] = 'selected_image_file_protocol'
             # Automatic rollback may restore an older pin. It cannot recreate clients
             # from a legacy image that bypasses the file-aware resolver.
-            from scripts.compose_env import compose_env_value
             pin = cfg.root / 'config/deploy' / (channel + '.env')
-            revisions = [compose_env_value(line.split('=', 1)[1]) for line in pin.read_text().splitlines()
-                         if line.startswith('APP_IMAGE_TAG=')]
-            if len(revisions) != 1:
-                raise PostgresDeployError()
-            require_file_protocol(cfg.root, revisions[0])
+            require_file_protocol(cfg.root, compose_selected_revision(pin, os.environ))
         checkpoint['name'] = 'database_target_binding'
         target = database_target(effective_database_fields(cfg, os.environ))
         if os.environ.get('BWS_DATABASE_TARGET') != target or (target == 'external' and os.environ.get('COMPOSE_PROFILES')):
@@ -2550,6 +2566,7 @@ class LinuxEffects:
         allow_legacy_mount_order: bool = False,
         current_state: bool = False,
         transitioning_writers: tuple[str, ...] = (),
+        source_installation: bool = False,
     ) -> SourceIdentityRuntimeSnapshot:
         """Bind installed writers and the exact candidate-child configuration."""
         cfg = self.config
@@ -2848,7 +2865,7 @@ class LinuxEffects:
 
             census_fingerprint, retained_state_fingerprint = strict_census(
                 rows, ids=ids, compose=compose_payload, channel=cfg.channel,
-                transitioning_writers=transitioning_writers,
+                transitioning_writers=transitioning_writers, source_installation=source_installation,
             )
             repeated = _command([
                 'docker', 'ps', '--all', '--no-trunc', '--filter',

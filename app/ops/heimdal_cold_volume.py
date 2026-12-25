@@ -27,6 +27,7 @@ import sys
 import threading
 import unicodedata
 
+from app.heimdal.archive_volume import ArchiveVolumeUnavailable
 from app.ops.host_secret_bootstrap import (
     HOST_SECRET_BOOTSTRAP_CHANNEL,
     HOST_SECRET_BOOTSTRAP_CONSUMER,
@@ -96,7 +97,7 @@ _ONE_SHOT_DESCRIPTOR_AUTHORITY = object()
 _DETACH_AUTHORITY_ISSUER = object()
 
 
-class ArchiveVolumeRefusedError(RuntimeError):
+class ArchiveVolumeRefusedError(ArchiveVolumeUnavailable):
     """A redacted archive-volume refusal."""
 
 
@@ -206,6 +207,12 @@ _ARCHIVE_VOLUME_READY_ISSUER = object()
 
 
 _VERIFIED_VOLUME_PROOFS: dict[int, tuple[str, Path, str]] = {}
+_VERIFIED_VOLUME_PROOFS_LOCK = threading.RLock()
+
+
+def _forget_verified_archive_volume_proof(proof_id: int) -> None:
+    with _VERIFIED_VOLUME_PROOFS_LOCK:
+        _VERIFIED_VOLUME_PROOFS.pop(proof_id, None)
 
 
 @dataclass(frozen=True, init=False)
@@ -232,14 +239,20 @@ class ArchiveVolumeReady:
         object.__setattr__(self, "mountpoint", mountpoint)
         object.__setattr__(self, "archive_generation", archive_generation)
         proof_id = id(self)
-        _VERIFIED_VOLUME_PROOFS[proof_id] = (archive_ref, mountpoint, archive_generation)
-        weakref.finalize(self, _VERIFIED_VOLUME_PROOFS.pop, proof_id, None)
+        with _VERIFIED_VOLUME_PROOFS_LOCK:
+            # A newly verified generation revokes older proofs for this archive.
+            for old_id, binding in tuple(_VERIFIED_VOLUME_PROOFS.items()):
+                if binding[:2] == (archive_ref, mountpoint) and binding[2] != archive_generation:
+                    _VERIFIED_VOLUME_PROOFS.pop(old_id, None)
+            _VERIFIED_VOLUME_PROOFS[proof_id] = (archive_ref, mountpoint, archive_generation)
+        weakref.finalize(self, _forget_verified_archive_volume_proof, proof_id)
 
 
-def _is_verified_archive_volume_ready(
+def is_verified_archive_volume_ready(
     proof: object, expected_archive_ref: str | None, expected_mountpoint: Path
 ) -> bool:
-    binding = _VERIFIED_VOLUME_PROOFS.get(id(proof))
+    with _VERIFIED_VOLUME_PROOFS_LOCK:
+        binding = _VERIFIED_VOLUME_PROOFS.get(id(proof))
     return (
         isinstance(proof, ArchiveVolumeReady)
         and binding is not None
@@ -1396,6 +1409,7 @@ def require_archive_volume_ready(
         metadata.mountpoint,
         verified_volume=proof,
         expected_archive_ref=metadata.archive_id,
+        volume_verifier=is_verified_archive_volume_ready,
     )
     return proof
 
@@ -2104,6 +2118,7 @@ __all__ = [
     "PROVISIONING_FAILED",
     "attach_command",
     "create_command",
+    "is_verified_archive_volume_ready",
     "load_archive_metadata",
     "load_channel_archive_metadata",
     "mount_archive_volume",

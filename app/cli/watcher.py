@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+from functools import partial
 from pathlib import Path
 
 import click
@@ -11,6 +12,7 @@ from app.heimdal.screen_control import legacy_screen_retention, revoke_screen_co
 from app.journaling.review import process_journal_reviews_tick
 from app.knowledge_acquisition.sync_runtime import run_scheduled_sync_tick
 from app.observability.logging_setup import configure_json_logging
+from app.ops.host_secret_bootstrap import load_runtime_secret_values
 from app.runtime.runtime_loop import OutboxPathError, _resolve_watcher_run_log, resolve_outbox_path
 from app.settings.tiering import require_lab_profile
 from app.settings.validate import validate_settings
@@ -20,6 +22,7 @@ from app.watcher.events import emit_watcher_run_event
 from app.watcher.registry import (
     DEFAULT_REGISTRY_CONFIG_PATH,
     ScheduledFeatureOperations,
+    ingest_vault_changed_payload,
     load_registry_config,
     run_registry_forever,
 )
@@ -27,6 +30,30 @@ from app.watcher.vault_watcher import run_watcher_daemon, run_watcher_tick
 from app.watcher.watcher import run_once as watcher_run_once
 
 _TRUE_VALUES = {"1", "true", "yes", "on"}
+
+
+def question_observation_operations():
+    from app.instance.compatibility_binding import compatibility_binding_for_root
+    from app.standing_questions.evidence_matching import run_standing_questions_tick
+    from app.standing_questions.projection import rebuild_standing_questions_projection
+    from app.standing_questions.watcher_observations import (
+        is_standing_question_note_path, standing_question_tick_inputs,
+    )
+    from app.watcher.vault_watcher import QuestionObservationOperations
+
+    return QuestionObservationOperations(
+        tick_inputs=standing_question_tick_inputs,
+        is_note_path=is_standing_question_note_path,
+        run_tick=run_standing_questions_tick,
+        rebuild_projection=rebuild_standing_questions_projection,
+        binding_for_root=compatibility_binding_for_root,
+    )
+
+
+def observed_ingest_payload():
+    from app.episode_debrief.evidence import commitment_fingerprint_from_bytes
+
+    return partial(ingest_vault_changed_payload, fingerprint=commitment_fingerprint_from_bytes)
 
 
 def _as_bool(value: str | None) -> bool:
@@ -186,9 +213,12 @@ def watcher_run(config: Path, max_ticks: int | None) -> None:
             max_ticks=max_ticks,
             legacy_screen_retention_reader=legacy_screen_retention,
             screen_control_grant_revoker=revoke_screen_control_grants,
+            ingest_changed_payload=observed_ingest_payload(),
             scheduled_feature_operations=ScheduledFeatureOperations(
                 briefing_tick=scheduled_briefing_tick,
-                youtube_sync_tick=run_scheduled_sync_tick,
+                youtube_sync_tick=partial(
+                    run_scheduled_sync_tick, runtime_secret_lookup=load_runtime_secret_values
+                ),
                 journal_review_tick=process_journal_reviews_tick,
             ),
         )
@@ -275,6 +305,7 @@ def vault_watcher_run(
         max_notes=max_notes,
         force=force,
         outbox_path=outbox_path,
+        question_operations=question_observation_operations(),
     )
     for msg in messages:
         click.echo(msg)
@@ -394,6 +425,7 @@ def vault_watcher_daemon(
         cooldown_seconds=cooldown_seconds,
         on_tick=_log,
         outbox_path=outbox_path,
+        question_operations=question_observation_operations(),
     )
 
 __all__ = ["vault_watcher_run", "vault_watcher_daemon", "watcher_group"]

@@ -297,7 +297,10 @@ Per `docs/SECURITY.md`, ADR-0046 (zero secrets in the public tree), the private-
 
 - OAuth client credentials resolve from environment (`YOUTUBE_OAUTH_CLIENT_ID` /
   `YOUTUBE_OAUTH_CLIENT_SECRET`), provisioned per host through the local secret-provisioning
-  boundary (Keychain → process env). Settings/receipts may name the env vars, never their values.
+  boundary. CLI and watcher composition supply the host runtime-file lookup to the OAuth client
+  and token store. Explicit environment values take precedence. The host reader validates the
+  private runtime file, and the token store validates the encryption key before use. Settings
+  and receipts may name the env vars, never their values.
 - Tokens (refresh/access) live in an encrypted-at-rest token store file (AES-256-GCM via the
   existing `cryptography` dependency, mirroring `app/heimdal/raw_store.py`): path is an app-local
   binding (default under the channel runtime dir; never the vault, never the repo), key from

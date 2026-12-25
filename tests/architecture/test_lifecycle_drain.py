@@ -140,10 +140,8 @@ class _SyntheticDrainQueue:
         row["phase"] = "terminal"
 
     def production_worker_tick(
-        self, *, vault_root: Path, _eligible_binding_ids: tuple[str, ...] | None = None,
-        handlers: Any = None,
+        self, *, vault_root: Path, _eligible_binding_ids: tuple[str, ...] | None = None
     ) -> Any:
-        assert handlers is not None
         del vault_root
         from app.workers.outbox_worker import WorkerTickResult
 
@@ -258,7 +256,7 @@ def test_lifecycle_drain_contract(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     from app.events.types import INGEST_VAULT_CHANGED
     from app.instance import binding_removal
     from app.services.outbox import derive_idempotency_key
-    from app.watcher.registry import ingest_vault_changed_payload
+    from app.cli.watcher import observed_ingest_payload
     from app.watcher.vault_watcher import _scan_md_files
     from app.workers.outbox_worker import drain_binding_outbox
 
@@ -354,7 +352,8 @@ print(json.dumps(sorted([
     }
     production = production_binding_lifecycle_operations()
     assert production.scan_markdown_files is _scan_md_files
-    assert production.ingest_changed_payload is ingest_vault_changed_payload
+    assert production.ingest_changed_payload.func is observed_ingest_payload().func
+    assert production.ingest_changed_payload.keywords == observed_ingest_payload().keywords
     assert production.drain_outbox.func is drain_binding_outbox
     assert production.drain_outbox.keywords["handlers"].refresh_panel is not None
 

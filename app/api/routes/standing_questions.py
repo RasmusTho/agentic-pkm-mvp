@@ -32,6 +32,7 @@ from app.expansion.create import standing_question_acceptance_option_id
 from app.panel.checkbox_projection import CheckboxProjectionRequest, extract_panel_selectable_options
 from app.services.artifact_identity import resolve_note_artifact_identity
 from app.standing_questions.projection import (
+    LegacyQuestionEvidenceError,
     QuestionsDirectoryMissingError,
     iter_question_notes,
     read_standing_questions_projection,
@@ -273,7 +274,15 @@ def _projection_row_matches_note(
 
 def _current_projection_rows(vault_root: Path, binding_id: str) -> list[dict[str, Any]]:
     try:
-        canonical_notes = iter_question_notes(vault_root)
+        canonical_notes = iter_question_notes(vault_root, require_complete=True)
+    except LegacyQuestionEvidenceError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "error": "question_evidence_recovery_required",
+                "message": "Legacy Question evidence requires content_hash recovery before rebuild.",
+            },
+        ) from exc
     except QuestionsDirectoryMissingError:
         existing = _read_projection_rows(binding_id)
         if existing:

@@ -14,6 +14,8 @@ from pathlib import Path
 import psycopg
 import pytest
 
+from app.ops import heimdal_cold_volume
+
 pytestmark = pytest.mark.pg
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -227,6 +229,7 @@ def _archive_runtime_raw(record, *, archive_root: Path, now: datetime):
     )
     result = local_archive.relocate_raw_record(
         replace(record, ingested_at=now - timedelta(days=8)),
+        volume_verifier=heimdal_cold_volume.is_verified_archive_volume_ready,
         archive_root=archive_root,
         archive_ref=archive_ref,
         now=now,
@@ -1460,6 +1463,7 @@ def test_pg_relocation_reservation_fences_retention_and_crash_cleanup(
         try:
             local_archive.relocate_raw_record(
                 eligible,
+                volume_verifier=heimdal_cold_volume.is_verified_archive_volume_ready,
                 archive_root=archive_root,
                 archive_ref=archive_ref,
                 now=now,
@@ -1582,6 +1586,7 @@ def test_pg_archive_lock_keeps_cleanup_retryable_if_db_fence_is_lost(
         try:
             local_archive.relocate_raw_record(
                 eligible,
+                volume_verifier=heimdal_cold_volume.is_verified_archive_volume_ready,
                 archive_root=archive_root,
                 archive_ref=archive_ref,
                 now=now,
@@ -1687,6 +1692,7 @@ def test_pg_cleanup_refuses_a_different_verified_archive_after_rebind(
     try:
         result = local_archive.relocate_raw_record(
             eligible,
+            volume_verifier=heimdal_cold_volume.is_verified_archive_volume_ready,
             archive_root=original_root,
             archive_ref=original_ref,
             now=now,
@@ -1705,6 +1711,7 @@ def test_pg_cleanup_refuses_a_different_verified_archive_after_rebind(
             if stage == "after_raw_delete":
                 raw_store.configure_cold_archive_root(
                     replacement_root,
+                    volume_verifier=heimdal_cold_volume.is_verified_archive_volume_ready,
                     verified_volume=replacement_proof,
                     expected_archive_ref=replacement_ref,
                 )
@@ -1730,6 +1737,7 @@ def test_pg_cleanup_refuses_a_different_verified_archive_after_rebind(
         monkeypatch.setattr(raw_liveness, "_retention_stage_hook", lambda _stage: None)
         raw_store.configure_cold_archive_root(
             original_root,
+            volume_verifier=heimdal_cold_volume.is_verified_archive_volume_ready,
             verified_volume=original_proof,
             expected_archive_ref=original_ref,
         )
@@ -1931,6 +1939,7 @@ def test_pg_screen_retention_lease_then_postcommit_cleanup_restart_converges_met
     )
     raw_store.configure_cold_archive_root(
         archive_root,
+        volume_verifier=heimdal_cold_volume.is_verified_archive_volume_ready,
         verified_volume=proof,
         expected_archive_ref="pg-har05-archive",
     )
@@ -2054,6 +2063,7 @@ def test_pg_screen_cross_reason_pending_cleanup_restart_converges_by_modality(
     )
     raw_store.configure_cold_archive_root(
         archive_root,
+        volume_verifier=heimdal_cold_volume.is_verified_archive_volume_ready,
         verified_volume=proof,
         expected_archive_ref="pg-har05-archive",
     )
@@ -2992,6 +3002,7 @@ def test_pg_reserved_manifest_refuses_activation_but_authorizes_exact_cleanup(
     with pytest.raises(local_archive.ArchiveDegradedError, match="archive_relocation_failed"):
         local_archive.relocate_raw_record(
             replace(record, ingested_at=now - timedelta(days=8)),
+            volume_verifier=heimdal_cold_volume.is_verified_archive_volume_ready,
             archive_root=archive_root,
             archive_ref=archive_ref,
             now=now,
@@ -3097,6 +3108,7 @@ def test_pg_cold_cleanup_crash_cuts_restart_idempotently_before_queue_progress(
     )
     raw_store.configure_cold_archive_root(
         archive_root,
+        volume_verifier=heimdal_cold_volume.is_verified_archive_volume_ready,
         verified_volume=proof,
         expected_archive_ref="pg-har05-archive",
     )

@@ -15,9 +15,12 @@ from __future__ import annotations
 
 import logging
 from datetime import datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from app.knowledge_acquisition.sync_scheduler import SyncScheduler, TickOutcome
+
+if TYPE_CHECKING:
+    from app.knowledge_acquisition.youtube_token_store import RuntimeSecretLookup
 
 logger = logging.getLogger(__name__)
 
@@ -61,7 +64,7 @@ def is_youtube_sync_globally_enabled(vault_context: Any) -> bool:
     return bool(_setting(effective, ENABLED_KEY, False))
 
 
-def _build_api_client() -> Any:
+def _build_api_client(*, runtime_secret_lookup: RuntimeSecretLookup | None = None) -> Any:
     """Compose the YouTube API client for the single connected account.
 
     Returns ``None`` when no account is bound: that is a normal not-yet-set-up
@@ -88,8 +91,10 @@ def _build_api_client() -> Any:
 
     token_provider = TokenProvider(
         binding_id=bindings[0].account_binding_id,
-        token_store=YouTubeTokenStore(),
-        oauth_client=OAuthClient.from_env(http=httpx.Client()),
+        token_store=YouTubeTokenStore(runtime_secret_lookup=runtime_secret_lookup),
+        oauth_client=OAuthClient.from_env(
+            http=httpx.Client(), runtime_secret_lookup=runtime_secret_lookup
+        ),
         binding_store=binding_store,
         source_registry=SourceRegistry.for_runtime(),
     )
@@ -101,6 +106,7 @@ def run_scheduled_sync_tick(
     vault_context: Any,
     now: datetime | None = None,
     scheduler: SyncScheduler | None = None,
+    runtime_secret_lookup: RuntimeSecretLookup | None = None,
 ) -> TickOutcome:
     """One scheduled sync pass, or a reason code explaining why none ran."""
 
@@ -126,7 +132,7 @@ def run_scheduled_sync_tick(
         from app.knowledge_acquisition.source_registry import SourceRegistry
         from app.knowledge_acquisition.sync_state import for_runtime as state_for_runtime
 
-        api_client = _build_api_client()
+        api_client = _build_api_client(runtime_secret_lookup=runtime_secret_lookup)
         if api_client is None:
             return TickOutcome(reason="not_connected")
 

@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+from app.cli.watcher import observed_ingest_payload
+
 from dataclasses import replace
 from datetime import date, datetime, timezone
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -81,6 +84,7 @@ def _run_cycle(
         process_panel_notes_inline=False,
         sync_cadence=sync_cadence or SyncTickCadence(),
         scheduled_feature_operations=operations,
+        ingest_changed_payload=observed_ingest_payload(),
     )
 
 
@@ -140,7 +144,14 @@ def test_scheduled_features_contract(tmp_path: Path, monkeypatch: pytest.MonkeyP
     watcher_cli.watcher_run.callback(cfg.config_path, max_ticks=1)
     cli_operations = composed["scheduled_feature_operations"]
     assert cli_operations.briefing_tick is scheduled_briefing_tick
-    assert cli_operations.youtube_sync_tick is run_scheduled_sync_tick
+    from app.ops.host_secret_bootstrap import load_runtime_secret_values
+
+    assert isinstance(cli_operations.youtube_sync_tick, partial)
+    assert cli_operations.youtube_sync_tick.func is run_scheduled_sync_tick
+    assert cli_operations.youtube_sync_tick.args == ()
+    assert cli_operations.youtube_sync_tick.keywords == {
+        "runtime_secret_lookup": load_runtime_secret_values
+    }
     assert cli_operations.journal_review_tick is process_journal_reviews_tick
 
     context = _Context(str(cfg.vault_path))

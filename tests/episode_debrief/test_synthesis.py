@@ -340,13 +340,14 @@ def _install_watcher_binding(db, ep, doc, *, binding=None):
     from psycopg.types.json import Jsonb
     from app.instance.binding_ids import COMPATIBILITY_BINDING_ID
     from app.watcher.registry import ingest_vault_changed_payload
+    from app.episode_debrief.evidence import commitment_fingerprint_from_bytes
     binding = binding or COMPATIBILITY_BINDING_ID
     relative = doc['payload']['note_path']
     path = db.root / relative
     event = str(uuid4())
     payload = ingest_vault_changed_payload(vault_root=db.root, relative_path=Path(relative),
         mtime=datetime(2026, 10, 13, 9, tzinfo=timezone.utc).timestamp(),
-        content_hash=hashlib.sha256(path.read_bytes()).hexdigest(), watcher='fixture')
+        content_hash=hashlib.sha256(path.read_bytes()).hexdigest(), watcher='fixture', fingerprint=commitment_fingerprint_from_bytes)
     from app.events.topic_schema_registry import validate_topic_payload
     validate_topic_payload('ingest.vault.changed', payload)
     db.execute("INSERT INTO outbox(id,topic,payload,vault_binding_id) VALUES(%s,'ingest.vault.changed',%s,%s)", (event, Jsonb(payload), binding))
@@ -452,6 +453,7 @@ def test_native_worker_consumes_compatibility_projection_trigger(episode, monkey
 def _refresh_observation(db, path):
     # A revision is a new immutable event, never a rewrite of historical evidence.
     from app.watcher.registry import ingest_vault_changed_payload
+    from app.episode_debrief.evidence import commitment_fingerprint_from_bytes
     from psycopg.types.json import Jsonb
     import hashlib
     relative = str(path.relative_to(db.root))
@@ -459,7 +461,7 @@ def _refresh_observation(db, path):
     event = str(uuid4())
     payload = ingest_vault_changed_payload(vault_root=db.root, relative_path=Path(relative),
         mtime=datetime(2026,10,13,9,1,tzinfo=timezone.utc).timestamp(),
-        content_hash=hashlib.sha256(path.read_bytes()).hexdigest(), watcher='fixture')
+        content_hash=hashlib.sha256(path.read_bytes()).hexdigest(), watcher='fixture', fingerprint=commitment_fingerprint_from_bytes)
     db.execute("INSERT INTO outbox(id,topic,payload) VALUES(%s,'ingest.vault.changed',%s)", (event, Jsonb(payload)))
     db.execute("INSERT INTO episode_artifact_binding(vault_binding_id,artifact_ref,episode_id,scope,basis,confidence,binding_state,rule) VALUES('legacy-compatibility-binding',%s,%s,'work','time_overlap',1,'active','fixture')", ('vault.activity:'+event,ep))
 

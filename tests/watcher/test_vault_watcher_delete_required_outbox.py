@@ -22,6 +22,8 @@ writer preserves it, so a bare ``refresh_snapshot()`` cannot erase it.
 
 from __future__ import annotations
 
+from app.cli.watcher import question_observation_operations
+
 import json
 import time
 from datetime import datetime, timezone
@@ -38,6 +40,7 @@ pytestmark = pytest.mark.not_pg
 
 def _tick(vault: Path, snapshot_path: Path) -> tuple[dict[str, Any], list[str]]:
     return vault_watcher.run_watcher_tick(
+        question_operations=question_observation_operations(),
         vault_root=vault,
         snapshot_path=snapshot_path,
         skip_panel=True,
@@ -293,6 +296,7 @@ def test_terminal_delete_does_not_restart_after_limit_exit(
     extra = vault / "Concepts" / "extra.md"
     extra.write_text("changed", encoding="utf-8")
     terminal, _ = vault_watcher.run_watcher_tick(
+        question_operations=question_observation_operations(),
         vault_root=vault,
         snapshot_path=snapshot_path,
         skip_panel=True,
@@ -319,6 +323,7 @@ def test_limit_exit_keeps_changed_note_observable(
     note.write_text("changed", encoding="utf-8")
 
     limited, _ = vault_watcher.run_watcher_tick(
+        question_operations=question_observation_operations(),
         vault_root=vault,
         snapshot_path=snapshot_path,
         skip_panel=True,
