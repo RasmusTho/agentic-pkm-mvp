@@ -18,6 +18,7 @@ from app.domain import active_context_v1 as identity
 from app.governance.binding_authority import RegistryBindingAuthorizer
 from app.governance.governed_write import GovernedWriteAdapter, InvalidDecisionTokenError
 from app.instance.active_context_service import ActiveContextSelectionService
+from app.instance.context_bound_read import context_bound_read_window
 from app.vault import active_context_v1 as public_vault
 from scripts import package_registry as registry
 from tests._mvr03_principal_harness import principal_store, provisioned_instance
@@ -169,6 +170,13 @@ def test_governance_context_contract(tmp_path: Path, monkeypatch: pytest.MonkeyP
     assert not Path(second.path, "Inbox/inbox.md").exists()
     assert (tmp_path / "outbox.jsonl").read_text().count('"capture.inbox.appended"') == 2
 
+    # Historical revisionless contexts remain usable for the existing read path.
+    context = snapshots[-1]
+    legacy = replace(context, principal_context=replace(context.principal_context, revision=0))
+    with context_bound_read_window(legacy, registry_store=runtime.registry) as roots:
+        root = next(r.root for r in roots if r.vault_binding_id == first.vault_binding_id)
+        assert "Canonical producer" in (root / "Inbox/inbox.md").read_text()
+
 
 def test_governance_context_failure_boundary(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     runtime, first, second, client, headers = _setup(tmp_path, monkeypatch)
@@ -206,11 +214,28 @@ def test_governance_context_failure_boundary(tmp_path: Path, monkeypatch: pytest
             return replace(result, snapshot=replace(
                 result.snapshot, posture="degraded", degraded_reason="binding_unavailable"
             ))
+        if mode in {"unrevisioned_principal", "missing_revision", "wrong_revision"}:
+            principal = result.snapshot.principal_context
+            if mode == "unrevisioned_principal":
+                principal = public_vault.PrincipalContext(
+                    principal_id=principal.principal_id,
+                    principal_kind=principal.principal_kind,
+                    subject=principal.subject,
+                )
+            elif mode == "missing_revision":
+                principal = SimpleNamespace(
+                    principal_id=principal.principal_id,
+                    principal_kind=principal.principal_kind,
+                    subject=principal.subject,
+                )
+            else:
+                principal = replace(principal, revision=principal.revision + 1)
+            return replace(result, snapshot=replace(result.snapshot, principal_context=principal))
         return result
 
     def bind(self, grant, **kwargs):
         bound = original_bind(self, grant, **kwargs)
-        if mode == "stale_principal":
+        if mode in {"stale_principal", "unrevisioned_principal"}:
             principal_store(runtime).rotate_credential(
                 credential="synthetic-rotation", _capability=STORAGE_MUTATION_CAPABILITY
             )
@@ -226,7 +251,10 @@ def test_governance_context_failure_boundary(tmp_path: Path, monkeypatch: pytest
     monkeypatch.setattr(ActiveContextSelectionService, "resolve_request_context", resolve)
     monkeypatch.setattr(GovernedWriteAdapter, "bind_context", bind)
     monkeypatch.setattr(RegistryBindingAuthorizer, "authorize", authorize)
-    for case in ("lookalike", "degraded", "missing_permission", "denied_member", "disallowed_member", "stale_principal"):
+    for case in (
+        "lookalike", "degraded", "missing_permission", "denied_member", "disallowed_member",
+        "wrong_revision", "missing_revision", "unrevisioned_principal", "stale_principal",
+    ):
         mode = ""
         selection = client.post(
             "/api/companion/active-context/selection",
