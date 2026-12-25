@@ -496,6 +496,9 @@ The shared runtime-state linkage contract is intentionally narrow: it standardiz
 Tests: `tests/architecture/test_architecture_tests_validation.py::test_import_boundary_tests_dont_allow_escape_hatches`
 
 ## Concurrency & Idempotency
+- TypeSafe acceptance consumption locks the owner-only state directory during
+  marker creation, validation and fsync. Product and Builder retain separate
+  markers; interrupted or invalid publication fails closed before provider contact.
 - DedupTaskQueue keeps watcher auto-run tasks keyed by note+hash, feeding the `skipped_dedup` telemetry and preventing duplicate panel executions.
 - Event idempotency plus an EventDedupStore in the promotion consumer ensure `promote.intent.created` replays are no-ops; consumers still emit diagnostics when skipping duplicates.
 - Optimistic write guard and `DEFAULT_WRITE_GUARD` combined with the per-note opt-out (`ai_panel_auto_run: never` / `ai_panel.auto_run: never`) keep note updates deterministic and fail safe on version mismatches.
