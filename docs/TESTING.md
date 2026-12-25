@@ -610,8 +610,11 @@ deployed commit. The existing native channel owner must qualify the running
 TEST and DEV processes, image, resources, sidecar and original PG receipts.
 Both channels must identify the same immutable candidate. Each must already
 have an admitted synthetic binding and a committed, settled edit receipt from
-its original operations journey. The entrypoint never prepares or renews that
-admission, performs a live source mutation, or repeats an uncertain operation.
+its original operations journey. A separately authorized native restart is
+read through the existing retained-operation owner, which checks the original
+receipt, committed successor and actual replacement process on the same
+candidate. The entrypoint never prepares or renews that admission, performs a
+live source mutation, or repeats an uncertain operation.
 
 ```sh
 /opt/yggdrasil/bws-deploy-runtime/bin/python -m tests.operations.module_boundary_acceptance \

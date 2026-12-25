@@ -424,17 +424,65 @@ def scoped_read(client: Any, proof: dict[str, Any]) -> dict[str, Any]:
 def native_observation(native: NativeChannel, identity: dict[str, Any], client: Any) -> dict[str, Any]:
     native.identity = identity
     before = qualify_observation(native.observe(), identity)
+    restart_before = dict(native.restart_binding) if native.restart_binding else None
     result = scoped_read(client, before)
     after = qualify_observation(native.observe(), identity)
     if after != before:
         raise OperationsAcceptanceRefusal("native_observation_changed")
-    _, latest = native.candidate_identity()
+    _, latest = qualified_identity(native)
     require_same_candidate(identity, latest, identity["channel"])
+    if native.restart_binding != restart_before:
+        raise OperationsAcceptanceRefusal("native_process_changed_during_read")
     return result
 
 
+def native_configuration(native: NativeChannel) -> Any:
+    from app.ops.postgres_deploy_linux import LinuxConfig
+    return LinuxConfig.load(native.channel, require_runtime_env=False)
+
+
+def qualified_identity(native: NativeChannel) -> tuple[Path, dict[str, Any]]:
+    """Read the original or its separately committed native restart successor.
+
+    The retained owner verifies the original request, current successor,
+    actual process replacement and unchanged candidate. Never call admit(),
+    which may prepare a new native context.
+    """
+    config = native_configuration(native)
+    current = config.journal.read()
+    if current is None:
+        raise OperationsAcceptanceRefusal("current_committed_full_native_operation_required")
+    if current.operation_id == native.operation_id:
+        if native.restart_binding:
+            raise OperationsAcceptanceRefusal("retained_native_history_regressed")
+        root, identity = native.candidate_identity()
+        native.identity, native.repository = identity, root
+        return root, identity
+    previous = native.restart_binding
+    try:
+        binding = native._retained_admission(config)
+    except Exception:
+        native.restart_binding = previous
+        raise
+    if previous is not None and native.restart_binding != previous:
+        native.restart_binding = previous
+        raise OperationsAcceptanceRefusal("native_process_changed_during_read")
+    identity = binding["identity"]
+    require_identity(identity, channel=native.channel)
+    if identity["operation_id"] != native.operation_id or not native.restart_binding:
+        raise OperationsAcceptanceRefusal("foreign_or_changed_retained_native_context")
+    return config.root, identity
+
+
 def existing_pg_evidence(native: NativeChannel, identity: dict[str, Any]) -> dict[str, Any]:
-    _, receipt, _ = native._native()
+    if native.restart_binding:
+        # The current journal belongs to the verified restart. Read the
+        # original operation through the existing historical owner.
+        receipt, _ = native._native_record(native_configuration(native), identity["operation_id"], historical=True)
+    else:
+        _, receipt, _ = native._native()
+    if digest(receipt) != identity["native_receipt_sha256"]:
+        raise OperationsAcceptanceRefusal("native_original_receipt_changed")
     pg = receipt.get("pg_acceptance")
     require_pass(pg, identity["source_sha"], identity["image_digest"], identity["channel"], identity["operation_id"])
     if pg["resource_tree"] != identity["resource_tree"] or pg["app_image_id"] != identity["api_image_id"]:
@@ -447,11 +495,13 @@ def run(test_operation: str, dev_operation: str, root: Path) -> dict[str, Any]:
     started = time()
     channels = {channel: NativeChannel(channel, operation) for channel, operation in
                 (("test", test_operation), ("dev", dev_operation))}
-    identities = {channel: native.candidate_identity()[1] for channel, native in channels.items()}
+    identities = {channel: qualified_identity(native)[1] for channel, native in channels.items()}
     require_channel_pair(identities["test"], identities["dev"])
     pg = {channel: existing_pg_evidence(native, identities[channel]) for channel, native in channels.items()}
     # Both original contexts must qualify before any isolated synthetic effect.
     for channel, native in channels.items():
+        _, current = qualified_identity(native)
+        require_same_candidate(identities[channel], current, channel)
         qualify_observation(native_probe(native, identities[channel]), identities[channel])
     isolated = run_isolated(root, identities["test"])
     require_isolated_evidence(isolated, identities["test"])
@@ -473,6 +523,7 @@ def run(test_operation: str, dev_operation: str, root: Path) -> dict[str, Any]:
     return {"schema": "module-boundary-acceptance.v1", "status": "PASS" if accepted else "BLOCKED",
         "acceptance_basis": "qualified_live_observations_and_same_candidate_isolated_contracts",
         "identities": identities, "existing_native_pg": pg, "isolated": isolated, "live": live,
+        "native_restart_bindings": {channel: native.restart_binding for channel, native in channels.items()},
         "scenario_evidence": {
             "scoped_visibility_and_freshness": ["live:test", "isolated:two_scopes"],
             "rebind_or_drain_failure": ["isolated:rebind_or_drain_failure"],

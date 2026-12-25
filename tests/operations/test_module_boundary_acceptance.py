@@ -70,7 +70,233 @@ def scoped_fixture(binding_id, operation_id, sources=None, channel="test"):
             "source_store_index_links": {"checked": True, "status": "healthy", "sources": projected}}
 
 
+def _check_native_retained_path(tmp_path, monkeypatch):
+    """Run the actual native reader and caller against synthetic journal/IO ports."""
+    import json
+    from dataclasses import replace
+    from types import SimpleNamespace
+    from app.ops import native_operations_acceptance_runner as native_module
+    from app.ops.postgres_deploy import DeployPlan, DeployReceipt
+    from app.ops.postgres_deploy_linux import LinuxConfig
+    from app.ops.pg_acceptance import MINIMUM_SELECTED, PgAcceptanceError, identity as pg_identity
+
+    base = identity()
+    producer_name = "tests/operations/module_boundary_acceptance.py"
+    producer = tmp_path / producer_name
+    producer.parent.mkdir(parents=True)
+    producer.write_bytes(Path(acceptance.__file__).read_bytes())
+    base["producer_hashes"] = {producer_name: hashlib.sha256(producer.read_bytes()).hexdigest()}
+    operations = {channel: str(uuid4()) for channel in ("test", "dev")}
+    plans, configs, probes, source_text = {}, {}, {}, {}
+
+    def record(channel, operation, plan):
+        pg = {**pg_identity(plan.revision, plan.image_digest, channel, operation),
+              "result": "passed", "selected": MINIMUM_SELECTED, "passed": MINIMUM_SELECTED,
+              "resource_tree": base["resource_tree"], "app_image_id": base["api_image_id"],
+              "report_hash": "8" * 64}
+        return DeployReceipt(operation, channel, "deploy", "committed", "committed", pg_acceptance=pg)
+
+    class Journal:
+        def __init__(self, channel):
+            self.channel = channel
+            self.current = operations[channel]
+            self.receipts = {}
+            self.requests = {}
+            self.historical_reads = []
+
+        def read(self):
+            return self.receipts.get(self.current)
+
+        def current_request(self):
+            return self.requests.get(self.current)
+
+        def operation_receipt(self, operation):
+            self.historical_reads.append(operation)
+            return self.receipts.get(operation)
+
+        def operation_request(self, operation):
+            return self.requests.get(operation)
+
+    for channel, operation in operations.items():
+        plan = DeployPlan(channel, base["source_sha"], ("api", "companion-ui"), (),
+                          image_digest=base["image_digest"])
+        journal = Journal(channel)
+        journal.receipts[operation] = record(channel, operation, plan)
+        journal.requests[operation] = ({"operation_id": operation, "bootstrap": False}, plan)
+        configs[channel] = SimpleNamespace(root=tmp_path, journal=journal)
+        plans[channel] = plan
+
+    api_ids = {"test": "d" * 64, "dev": "7" * 64}
+    restarted_id = "9" * 64
+    process_changed = [False]
+
+    def running(self, root, revision, image_digest, receipt):
+        channel = receipt["channel"]
+        current = configs[channel].journal.current
+        api_id = api_ids[channel] if current == operations[channel] else restarted_id
+        if channel == "test" and process_changed[0]:
+            api_id = "6" * 64
+        return {"api": {"Id": api_id, "Image": base["api_image_id"], "Config": {"Labels": {}}},
+                "companion-ui": {"Id": "e" * 64, "Image": base["ui_image_id"]}}
+
+    def docker(argv, **kwargs):
+        assert argv[:2] == ["docker", "exec"] and argv[-1] == "probe"
+        channel = "test" if argv[2] in {api_ids["test"], restarted_id, "6" * 64} else "dev"
+        return json.dumps(probes[channel])
+
+    with monkeypatch.context() as patch:
+        patch.setattr(LinuxConfig, "load", lambda channel, **_: configs[channel])
+        patch.setattr(native_module.NativeChannel, "_qualified_running", running)
+        patch.setattr(native_module.NativeChannel, "_package", lambda *_: base["sidecar"])
+        patch.setattr(native_module.NativeChannel, "_resources",
+                      lambda *_: (base["resource_hashes"], base["producer_hashes"]))
+        patch.setattr(native_module.NativeChannel, "_git", lambda *_: base["resource_tree"])
+        patch.setattr(native_module, "command", docker)
+        identities = {}
+        for channel, operation in operations.items():
+            native = native_module.NativeChannel(channel, operation)
+            identities[channel] = native.candidate_identity()[1]
+            sources = source_templates(operation)
+            sources["edit"]["text"] += "Synthetic changed content.\n"
+            source_text[channel] = sources
+            probe = scoped_fixture("binding-" + channel, operation, sources, channel=channel)
+            probe["binding"]["identity"] = identities[channel]
+            probes[channel] = probe
+
+        # The separately authorized fixed successor is now current. The
+        # original request and receipt remain available through native history.
+        successor = identities["test"]["restart_operation_id"]
+        journal = configs["test"].journal
+        journal.receipts[successor] = record("test", successor, plans["test"])
+        journal.requests[successor] = ({"operation_id": successor, "bootstrap": False}, plans["test"])
+        journal.current = successor
+        starts, calls = [], []
+        swap_process = [False]
+
+        class Response:
+            def __init__(self, status, body):
+                self.status_code, self.body = status, body
+            def json(self):
+                return self.body
+
+        class Client:
+            def __init__(self, *, base_url, **kwargs):
+                self.channel = "test" if base_url.endswith("18002") else "dev"
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                pass
+            def post(self, path, *, json, **kwargs):
+                calls.append((self.channel, path))
+                binding = probes[self.channel]["binding"]
+                if path == "/api/companion/active-context/selection":
+                    return Response(201, {"context": binding["selection"], "context_selection_id": "opaque"})
+                assert path == "/api/operations" and json["operation_id"] == "artifact.read"
+                if self.channel == "test" and swap_process[0]:
+                    process_changed[0] = True
+                target = json["targets"][0]["artifact_id"]
+                role = next(role for role in ("read", "edit") if source_text[self.channel][role]["artifact_id"] == target)
+                source = source_text[self.channel][role]
+                context = binding["selection"]
+                return Response(200, {"status": "succeeded", "items": [{"resource_id": target, "payload": {
+                    "current_locator": source["path"], "body": source["text"],
+                    "vault_context": {"vault_binding_id": binding["binding_id"], "context_id": context["context_id"],
+                                      "context_generation": context["generation"]},
+                    "freshness": {"state": "source_read", "context_generation": context["generation"]}}}]})
+            def get(self, path, **kwargs):
+                calls.append((self.channel, "receipt"))
+                receipt = next(iter(probes[self.channel]["receipts"].values()))
+                return Response(200, receipt)
+
+        def isolated(_, ident):
+            starts.append(ident["source_sha"])
+            return {"status": "ISOLATED_PASS", "source_sha": ident["source_sha"],
+                "resource_tree": ident["resource_tree"], "image_id": ident["api_image_id"],
+                "isolation": "network-none-readonly-tmpfs", "junit_sha256": "8" * 64,
+                "started_at": 1, "finished_at": 2,
+                "cases": {name: {"status": "passed", "seconds": 0.1} for name in acceptance.ISOLATED_CASES}}
+
+        patch.setattr(acceptance, "run_isolated", isolated)
+        patch.setattr(acceptance.httpx, "Client", Client)
+        result = acceptance.run(operations["test"], operations["dev"], tmp_path)
+        assert result["status"] == "PASS"
+        assert result["native_restart_bindings"]["test"]["operation_id"] == successor
+        assert operations["test"] in journal.historical_reads
+        assert len(starts) == 1 and len(calls) == 8
+
+        # Retained qualification cannot silently adopt a later process under
+        # the same successor receipt.
+        native = native_module.NativeChannel("test", operations["test"])
+        acceptance.qualified_identity(native)
+        process_changed[0] = True
+        with pytest.raises(OperationsAcceptanceRefusal, match="native_process_changed_during_read"):
+            acceptance.qualified_identity(native)
+        process_changed[0] = False
+
+        # An unqualified process replacement during observation cannot pass.
+        starts.clear()
+        calls.clear()
+        swap_process[0] = True
+        blocked = acceptance.run(operations["test"], operations["dev"], tmp_path)
+        assert blocked["status"] == "BLOCKED" and blocked["live"]["test"]["status"] == "blocked"
+        assert blocked["source_replays"] == 0
+        swap_process[0] = process_changed[0] = False
+
+        # All failures below must precede isolated execution and Product contact.
+        starts.clear()
+        calls.clear()
+        original_probe = probes["test"]
+        from copy import deepcopy
+        for change in ("foreign_actor", "foreign_source", "uncertain", "missing_provision"):
+            bad = deepcopy(original_probe)
+            reference = next(iter(bad["receipts"]))
+            if change == "foreign_actor":
+                bad["binding"]["selection"]["principal_id"] = "foreign"
+            elif change == "foreign_source":
+                bad["sources"]["edit"]["artifact_id"] = "foreign"
+            elif change == "uncertain":
+                bad["receipts"][reference]["convergence"]["source_effect"] = "unknown"
+            else:
+                bad["binding"]["slots"] = []
+            probes["test"] = bad
+            with pytest.raises(OperationsAcceptanceRefusal):
+                acceptance.run(operations["test"], operations["dev"], tmp_path)
+            assert not starts and not calls
+        probes["test"] = original_probe
+
+        journal.current = str(uuid4())
+        with pytest.raises(OperationsAcceptanceRefusal):
+            acceptance.run(operations["test"], operations["dev"], tmp_path)
+        assert not starts and not calls
+        journal.current = successor
+        successor_receipt = journal.receipts[successor]
+        journal.receipts[successor] = replace(successor_receipt, terminal_result="failed")
+        with pytest.raises(OperationsAcceptanceRefusal):
+            acceptance.run(operations["test"], operations["dev"], tmp_path)
+        assert not starts and not calls
+        journal.receipts[successor] = successor_receipt
+
+        # A foreign candidate may have a valid individual native receipt.
+        dev_journal = configs["dev"].journal
+        dev_operation = operations["dev"]
+        foreign_plan = replace(plans["dev"], image_digest="sha256:" + "6" * 64)
+        dev_journal.receipts[dev_operation] = record("dev", dev_operation, foreign_plan)
+        dev_journal.requests[dev_operation] = ({"operation_id": dev_operation, "bootstrap": False}, foreign_plan)
+        with pytest.raises(OperationsAcceptanceRefusal, match="same_candidate_dev_required"):
+            acceptance.run(operations["test"], dev_operation, tmp_path)
+        assert not starts and not calls
+
+        # A corrupt original PG receipt is rejected by the real historical reader.
+        dev_journal.receipts[dev_operation] = record("dev", dev_operation, plans["dev"])
+        dev_journal.requests[dev_operation] = ({"operation_id": dev_operation, "bootstrap": False}, plans["dev"])
+        original = journal.receipts[operations["test"]]
+        journal.receipts[operations["test"]] = replace(original, pg_acceptance={**original.pg_acceptance, "result": "failed"})
+        with pytest.raises(PgAcceptanceError):
+            acceptance.run(operations["test"], dev_operation, tmp_path)
+        assert not starts and not calls
+
 def test_candidate_and_effect_qualification(monkeypatch, tmp_path):
+    _check_native_retained_path(tmp_path, monkeypatch)
     current = scoped_fixture("binding-a", str(uuid4()))
     ident = current["binding"]["identity"]
     dev = {**ident, "channel": "dev", "operation_id": str(uuid4())}
@@ -119,6 +345,7 @@ def test_candidate_and_effect_qualification(monkeypatch, tmp_path):
             return {**current, "native_doctor": {"checked": True, "status": "unhealthy"}}
 
     monkeypatch.setattr(acceptance, "NativeChannel", Native)
+    monkeypatch.setattr(acceptance, "qualified_identity", lambda native: native.candidate_identity())
     monkeypatch.setattr(acceptance, "existing_pg_evidence", lambda *_: {"synthetic": True})
     monkeypatch.setattr(acceptance, "run_isolated", lambda *_: {"status": "ISOLATED_PASS"})
     monkeypatch.setattr(acceptance.httpx, "Client", lambda **_: pytest.fail("contact before qualification"))
@@ -380,6 +607,7 @@ def test_same_candidate_receipt_completeness(tmp_path, monkeypatch):
     dev = scoped_fixture("binding-b", str(uuid4()), channel="dev")
     identities = {"test": ident, "dev": dev["binding"]["identity"]}
     class Native:
+        restart_binding = None
         def __init__(self, channel, operation):
             self.channel = channel
 
@@ -398,6 +626,7 @@ def test_same_candidate_receipt_completeness(tmp_path, monkeypatch):
             pass
 
     monkeypatch.setattr(acceptance, "NativeChannel", Native)
+    monkeypatch.setattr(acceptance, "qualified_identity", lambda native: native.candidate_identity())
     monkeypatch.setattr(acceptance, "existing_pg_evidence", lambda *_: {"synthetic": True})
     isolated = {"status": "ISOLATED_PASS", "source_sha": ident["source_sha"],
         "resource_tree": ident["resource_tree"], "image_id": ident["api_image_id"],
