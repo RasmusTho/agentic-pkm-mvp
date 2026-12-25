@@ -4,6 +4,9 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
+# Reject raw values before channel/path normalization or startup diagnostics.
+python3 scripts/lib/runtime_env_writer.py validate-inputs || exit $?
+
 app_code_bind_overlay=""
 if [ "${APP_CODE_BIND_MOUNT:-1}" != "0" ]; then
   app_code_bind_overlay=":docker-compose.app-bind.yml"
@@ -30,15 +33,16 @@ _pkm_channel_vault_root_set=0
 _pkm_initial_channel="${PKM_ENVIRONMENT:-${ENVIRONMENT:-${CHANNEL:-${PKM_CHANNEL:-}}}}"
 _pkm_initial_channel_lower="$(printf '%s' "${_pkm_initial_channel}" | tr '[:upper:]' '[:lower:]' | xargs 2>/dev/null || printf '%s' "${_pkm_initial_channel}")"
 if [ -n "${_pkm_initial_channel_lower:-}" ]; then
-  load_env_defaults_file ".env.${_pkm_initial_channel_lower}.local"
+  load_env_defaults_file ".env.${_pkm_initial_channel_lower}.local" runtime
   if [ -n "${VAULT_ROOT+x}" ]; then
     _pkm_channel_vault_root_set=1
   fi
 fi
 unset _pkm_initial_channel _pkm_initial_channel_lower
 
-load_env_defaults_file ".env"
-load_env_defaults_file "config/runtime.defaults.env"
+load_env_defaults_file ".env" runtime
+load_env_defaults_file "config/runtime.defaults.env" runtime
+python3 scripts/lib/runtime_env_writer.py validate-inputs || exit $?
 # Resolve the launcher channel once, using the same precedence and normalization
 # for MVR-03 loading, legacy-settings preflight, and instance-state preparation.
 # This keeps an explicit test-channel selector from being re-defaulted to dev.
@@ -52,7 +56,7 @@ case "${_pkm_resolved_channel:-}" in
     # effective-value semantics before loading the file into the environment.
     preflight_instance_state_deployment_legacy_settings \
       "${_pkm_resolved_channel}" "${_pkm_deploy_pin_file}" || exit $?
-    load_env_defaults_file "${_pkm_deploy_pin_file}"
+    load_env_defaults_file "${_pkm_deploy_pin_file}" runtime
     # The channel file, not ambient shell state, owns whether this topology is
     # proven loopback-local. Pin it exactly as deploy_channel.sh does so both
     # native producers feed the stopped-window wrapper the same declaration.
@@ -74,6 +78,7 @@ case "${_pkm_resolved_channel:-}" in
     ;;
 esac
 unset _pkm_deploy_pin_file _pkm_mvr03_loopback_listener
+python3 scripts/lib/runtime_env_writer.py validate-inputs || exit $?
 
 if [ "$_pkm_caller_vault_root_set" -eq 0 ] && [ "$_pkm_channel_vault_root_set" -eq 0 ]; then
   # A bare start with no caller- or channel-selected vault must stay in the
@@ -987,7 +992,7 @@ else
   # runtime env sets the container's VAULT_ROOT to /app/vault, so the mount
   # source must come from VAULT_HOST_ROOT, not VAULT_ROOT (issue #2141).
   export VAULT_HOST_ROOT="$vault_host_path"
-  apply_start_full_system_vault_defaults "$vault_host_path"
+  apply_start_full_system_vault_defaults "$vault_host_path" || exit $?
   # Legacy /app/vault compatibility mount (#2386, Slice 05D of #2311): the base
   # compose no longer binds /app/vault, so an explicitly bound vault includes the
   # docker-compose.legacy-vault.yml overlay here. It is appended ONLY on this
@@ -2229,10 +2234,16 @@ extract_layout_field() {
   LAYOUT_JSON="$layout_json" LAYOUT_KEY="$key" python - <<'PY'
 from __future__ import annotations
 import json, os, sys
+from scripts.compose_env import require_single_line
 try:
     raw = os.environ.get("LAYOUT_JSON", "")
     payload = json.loads(raw)
-    print(payload.get(os.environ.get("LAYOUT_KEY", ""), ""))
+    value = payload.get(os.environ.get("LAYOUT_KEY", ""), "")
+    try:
+        require_single_line(value)
+    except (TypeError, ValueError):
+        raise SystemExit("ERROR: runtime layout refused: invalid value") from None
+    print(value)
 except Exception as exc:
     print(f"INFO: optional preflight failed: {exc}", file=sys.stderr)
     sys.exit(0)

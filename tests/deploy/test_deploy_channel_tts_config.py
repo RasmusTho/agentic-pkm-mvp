@@ -27,7 +27,8 @@ def _write_runtime_env(root: Path, *lines: str, channel: str = "dev") -> Path:
     return runtime_env
 
 
-def test_governed_runtime_env_supplies_tts_selectors_to_compose(tmp_path: Path) -> None:
+@pytest.mark.parametrize("directory", ["machine-local-tts", "tts # $literal"])
+def test_governed_runtime_env_supplies_tts_selectors_to_compose(tmp_path: Path, directory: str) -> None:
     synthetic_root = tmp_path / "repo"
     (synthetic_root / "config/deploy").mkdir(parents=True)
     (synthetic_root / "scripts/lib").mkdir(parents=True)
@@ -36,21 +37,27 @@ def test_governed_runtime_env_supplies_tts_selectors_to_compose(tmp_path: Path) 
         "scripts/lib/instance_ownership_host_state.sh",
         "scripts/lib/signboard_root.sh",
         "scripts/compose_env.py",
+        "scripts/export_runtime_env.sh",
+        "scripts/lib/load_env_defaults.sh",
+        "scripts/lib/runtime_env_writer.py",
         "scripts/instance_state_writer_inventory.py",
     ):
         source = REPO_ROOT / relative
         destination = synthetic_root / relative
         destination.write_text(source.read_text(encoding="utf-8"), encoding="utf-8")
 
-    tts_root = tmp_path / "machine-local-tts"
+    tts_root = tmp_path / directory
     tts_root.mkdir()
-    _write_runtime_env(
-        synthetic_root,
-        "TTS_ENABLED=true",
-        f"TTS_HOST_ROOT={tts_root}",
+    runtime_env = synthetic_root / "generated/runtime.env"
+    subprocess.run(
+        ["bash", "scripts/export_runtime_env.sh"], cwd=synthetic_root, check=True,
+        env={"PATH": os.environ["PATH"], "HOME": str(tmp_path), "NO_VAULT_MODE": "1",
+             "LLM_PROVIDER": "mock", "TTS_ENABLED": "true", "TTS_HOST_ROOT": str(tts_root),
+             "RUNTIME_ENV_PATH": str(runtime_env), "PYTEST_CURRENT_TEST": "synthetic"},
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
     channel_env = synthetic_root / "config/deploy/dev.env"
-    channel_env.write_text("WATCHER_RUNTIME_ENV_FILE=./tmp/runtime.env\n", encoding="utf-8")
+    channel_env.write_text("WATCHER_RUNTIME_ENV_FILE=./generated/runtime.env\n", encoding="utf-8")
 
     capture = tmp_path / "compose-env.json"
     bin_dir = tmp_path / "bin"
@@ -106,11 +113,6 @@ def test_governed_runtime_env_supplies_tts_selectors_to_compose(tmp_path: Path) 
     assert evidence["host_root"] == str(tts_root)
     assert str(tts_root) not in " ".join(evidence["argv"])
     assert str(tts_root) not in result.stdout + result.stderr
-    exporter = (REPO_ROOT / "scripts/export_runtime_env.sh").read_text(encoding="utf-8")
-    assert exporter.count('"TTS_ENABLED=${TTS_ENABLED}"') == 1
-    assert exporter.count('"TTS_HOST_ROOT=${TTS_HOST_ROOT}"') == 1
-    assert 'printf "TTS_ENABLED=%s\\n"' in exporter
-    assert 'printf "TTS_HOST_ROOT=%s\\n"' in exporter
 
     def run_wrapper(*compose_arguments: str, command_env: dict[str, str] = env) -> subprocess.CompletedProcess[str]:
         wrapper_command = "\n".join(
@@ -521,12 +523,17 @@ def test_atomic_export_never_exposes_partial_tts_snapshot(tmp_path: Path) -> Non
 def test_exporter_branches_publish_tts_selectors_together(
     tmp_path: Path, no_vault_mode: bool
 ) -> None:
+    root = tmp_path / "repo"
+    for relative in ("scripts/export_runtime_env.sh", "scripts/compose_env.py",
+                     "scripts/lib/load_env_defaults.sh", "scripts/lib/runtime_env_writer.py",
+                     "scripts/lib/runtime_env_settings.py"):
+        destination = root / relative
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_text((REPO_ROOT / relative).read_text(encoding="utf-8"), encoding="utf-8")
     runtime_env = tmp_path / "runtime.env"
     tts_root = tmp_path / "machine-local-tts"
     tts_root.mkdir()
-    env = os.environ.copy()
-    env.pop("PYTEST_CURRENT_TEST", None)
-    env.pop("PYTEST_VERSION", None)
+    env = {"PATH": os.environ["PATH"], "HOME": str(tmp_path), "PYTHONPATH": str(REPO_ROOT)}
     env.update(
         {
             "RUNTIME_ENV_PATH": str(runtime_env),
@@ -547,7 +554,7 @@ def test_exporter_branches_publish_tts_selectors_together(
 
     result = subprocess.run(
         ["bash", "scripts/export_runtime_env.sh"],
-        cwd=REPO_ROOT,
+        cwd=root,
         env=env,
         check=False,
         stdout=subprocess.DEVNULL,

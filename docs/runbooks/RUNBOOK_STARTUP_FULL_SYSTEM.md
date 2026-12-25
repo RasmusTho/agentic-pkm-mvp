@@ -52,6 +52,12 @@ The repo provides several startup commands. Choose based on the channel and requ
 
 Full startups serialize writes to the selected `runtime.env`. A newer startup supersedes the earlier one; the earlier startup exits with status 75 before its next update or when finishing. Retry after the other startup finishes. Different targets use independent locks. The adjacent `.writer.lock` file is the stable lock point and may remain after the process exits; the kernel releases each write lock automatically. Do not remove the file while a startup may be using it.
 
+Runtime env values must be single line. The exporter rejects line separators in
+operator inputs and resolved settings before replacing the generated file. Layout
+and endpoint updates reject the same values before changing the target. Failures
+report the affected field or operation without printing its value; correct the
+input and retry startup.
+
 `make dev-start-full` and `make prod-start-full` also run the BuilderOps/dispatcher startup
 bootstrap before Compose services start. That bootstrap is operational coordination only: it can
 initialize local dispatcher/BuilderOps SQLite state and optionally pull the GitHub issue queue when

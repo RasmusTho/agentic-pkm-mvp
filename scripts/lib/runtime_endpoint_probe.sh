@@ -1,8 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+validate_runtime_endpoint_values() {
+  printf '%s\0' "$@" | python3 "$(dirname "${BASH_SOURCE[0]}")/runtime_env_writer.py" validate-stdin
+}
+
 normalize_ollama_base_url() {
   local raw="${1:-}"
+  validate_runtime_endpoint_values "$raw" || return $?
   python3 - "$raw" <<'PY'
 from __future__ import annotations
 
@@ -23,7 +28,8 @@ upsert_runtime_env_value() {
   local file_path="${1:?file path required}"
   local key="${2:?key required}"
   local value="${3:-}"
-  python3 "$(dirname "${BASH_SOURCE[0]}")/runtime_env_writer.py" upsert "$file_path" "$key" "$value"
+  # A terminating NUL distinguishes a complete value from an interrupted pipe.
+  printf '%s\0' "$value" | python3 "$(dirname "${BASH_SOURCE[0]}")/runtime_env_writer.py" upsert-stdin "$file_path" "$key"
 }
 
 probe_ollama_candidates_in_api_container() {
@@ -31,6 +37,8 @@ probe_ollama_candidates_in_api_container() {
   local model="${2:?model required}"
   shift 2
   local candidates_raw
+  # Validate each original value before joining it into the probe protocol.
+  validate_runtime_endpoint_values "$model" "$@" || return $?
   candidates_raw=$(printf '%s\n' "$@")
   docker exec -i "$container_id" env OLLAMA_CANDIDATES="$candidates_raw" OLLAMA_PROBE_MODEL="$model" python - <<'PY'
 from __future__ import annotations
@@ -158,20 +166,25 @@ auto_resolve_ollama_runtime_endpoint() {
   fi
   candidates+=("http://host.docker.internal:11434" "http://ollama:11434")
 
-  probe_json=$(probe_ollama_candidates_in_api_container "$api_container_id" "$model" "${candidates[@]}")
+  validate_runtime_endpoint_values "$model" "${candidates[@]}" || return $?
+  probe_json=$(probe_ollama_candidates_in_api_container "$api_container_id" "$model" "${candidates[@]}") || return $?
   chosen_base=$(OLLAMA_PROBE_JSON="$probe_json" python3 - <<'PY'
 from __future__ import annotations
 
 import json
 import os
+from scripts.compose_env import require_single_line
 
 payload = json.loads(os.environ.get("OLLAMA_PROBE_JSON", "{}"))
-print(payload.get("chosen_base") or "")
+try:
+    chosen = require_single_line(payload.get("chosen_base") or "")
+except (TypeError, ValueError):
+    raise SystemExit("ERROR: runtime endpoint refused: multiline value") from None
+print(chosen)
 PY
 )
   if [ -z "$chosen_base" ]; then
     echo "ERROR: could not find a reachable Ollama endpoint from inside the api container" >&2
-    echo "$probe_json" >&2
     return 1
   fi
 
