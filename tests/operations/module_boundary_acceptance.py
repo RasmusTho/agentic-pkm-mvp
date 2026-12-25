@@ -26,7 +26,7 @@ import xml.etree.ElementTree as ET
 
 import httpx
 
-from app.ops.native_operations_acceptance_runner import NativeChannel, PRODUCERS, command
+from app.ops.native_operations_acceptance_runner import BAKED, NativeChannel, PRODUCERS, command
 from app.ops.operations_acceptance import (
     OperationsAcceptanceRefusal, digest, require_identity, write_private,
 )
@@ -123,7 +123,9 @@ def parse_isolated_report(path: Path) -> dict[str, Any]:
 def materialize_candidate(root: Path, revision: str, destination: Path) -> str:
     """Materialize immutable Git blobs, checking every archived byte."""
     tree = require_local_candidate(root, revision)
-    paths = ("tests", "scripts", "conftest.py", "pytest.ini", "pyproject.toml", *PRODUCERS)
+    paths = ("tests", "scripts", "conftest.py", "pytest.ini", "pyproject.toml",
+             "docker-compose.scalar-rollback.yml", "ops/scalar-rollback/nginx.conf",
+             "docs/EPISODE_RESOLUTION_ENGINE/stream_registry.md", *BAKED, *PRODUCERS)
     records = git_read(root, "ls-tree", "-r", revision, "--", *paths)
     objects = {}
     for record in records.splitlines():
@@ -167,7 +169,7 @@ import hashlib, json, os, pathlib, sys
 manifest = json.load(sys.stdin)
 def verify():
     for name, expected in manifest["resource_hashes"].items():
-        for root in (pathlib.Path("/app"),):
+        for root in (pathlib.Path("/app"), pathlib.Path("/candidate")):
             path = root / name
             if path.is_symlink() or not path.is_file():
                 raise ValueError()
@@ -182,7 +184,7 @@ verify()
 os.chdir("/candidate")
 sys.path[:0] = ["/candidate", "/app"]
 import app
-if not pathlib.Path(app.__file__).is_relative_to("/app"):
+if not pathlib.Path(app.__file__).is_relative_to("/candidate"):
     raise ValueError()
 from tests.operations.module_boundary_acceptance import parse_isolated_report, SELECTOR
 import pytest
