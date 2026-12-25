@@ -2,11 +2,14 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import stat
 import subprocess
 import sys
 import textwrap
+import time
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -93,6 +96,7 @@ def _fake_docker_bin(bin_dir: Path, health: dict[str, object]) -> None:
         import os
         import subprocess
         import sys
+        import time
 
         HEALTH = {health_json!r}
 
@@ -181,6 +185,16 @@ def _fake_docker_bin(bin_dir: Path, health: dict[str, object]) -> None:
             elif service == "api" and "app.cli store stats --json" in command:
                 print('{{"objects": 1, "vectors": 0}}')
             elif service == "api" and "vault-layout-ensure" in command:
+                gate = os.environ.get("STARTUP_HARNESS_LAYOUT_GATE")
+                if gate:
+                    from pathlib import Path
+                    Path(gate + ".ready").touch()
+                    deadline = time.monotonic() + 180
+                    while not Path(gate + ".release").exists():
+                        if time.monotonic() > deadline:
+                            Path(gate + ".timeout").touch()
+                            raise SystemExit(1)
+                        time.sleep(0.02)
                 if os.environ.get("STARTUP_HARNESS_LAYOUT_FAILURE") == "1":
                     raise SystemExit(1)
                 print('{{"inbox_folder": "Inbox", "system_folder": "System", "layout_note": "System/vault.layout.md"}}')
@@ -320,7 +334,14 @@ def _read_optional_bytes(path: Path) -> bytes | None:
         return None
 
 
-def _runtime_env(tmp_path: Path, health: dict[str, object]) -> dict[str, str]:
+def _runtime_env(
+    tmp_path: Path, health: dict[str, object], *, isolated_repo: Path | None = None,
+) -> dict[str, str]:
+    ownership = tmp_path / "ownership"
+    ownership.mkdir(mode=0o700, exist_ok=True)
+    # macOS can inherit the temporary parent's group instead of the caller's.
+    if ownership.stat().st_gid != os.getgid():
+        os.chown(ownership, -1, os.getgid())
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     _fake_docker_bin(bin_dir, health)
@@ -332,10 +353,21 @@ def _runtime_env(tmp_path: Path, health: dict[str, object]) -> dict[str, str]:
     (vault / "Inbox").mkdir(parents=True)
     (vault / "System" / "vault.layout.md").write_text("---\n---\n", encoding="utf-8")
     (vault / "Inbox" / "note.md").write_text("hello\n", encoding="utf-8")
-    (REPO_ROOT / "tmp").mkdir(exist_ok=True)
-    (REPO_ROOT / "tmp" / "worker_heartbeat.json").write_text("{}", encoding="utf-8")
+    repo = isolated_repo or REPO_ROOT
+    (repo / "tmp").mkdir(exist_ok=True)
+    (repo / "tmp" / "worker_heartbeat.json").write_text("{}", encoding="utf-8")
 
-    env = os.environ.copy()
+    if isolated_repo:
+        home = tmp_path / "home"
+        home.mkdir()
+        env = {
+            "PATH": os.environ["PATH"], "HOME": str(home),
+            "PYTEST_CURRENT_TEST": "synthetic", "PYTHONDONTWRITEBYTECODE": "1",
+            "PYTHONNOUSERSITE": "1",
+            "PYTHONPATH": str(isolated_repo),
+        }
+    else:
+        env = os.environ.copy()
     for name in (
         "DESIGN_HANDOFF_APP_LOCAL_SETTINGS",
         "INSTANCE_LEGACY_OWNER_CONFIG_PATHS",
@@ -672,6 +704,240 @@ def test_startup_runtime_env_has_unique_layout_keys(
     assert values["WATCHER_TICK_LOG_PATH"]
 
 
+def _writer_env(root: Path, scope: str = "") -> dict[str, str]:
+    root.mkdir()
+    repo = root / "repo"
+    repo.mkdir()
+    (repo / "sitecustomize.py").write_text("", encoding="utf-8")
+    for path in [REPO_ROOT / name for name in ("scripts", "config", "app", "llm_contract")]:
+        (repo / path.name).symlink_to(path, target_is_directory=True)
+    for path in REPO_ROOT.glob("docker-compose*"):
+        if path.is_file():
+            (repo / path.name).symlink_to(path)
+    health = _deferred_index_health()
+    health.update(ok=True, required_ok=True, checks={}, suggested_actions=[])
+    env = _runtime_env(root, health, isolated_repo=repo)
+    env.update(
+        STARTUP_HARNESS_REPO_ROOT=str(repo),
+        PKM_ENVIRONMENT="dev",
+        COMPOSE_PROJECT_NAME="pkm-dev",
+        INSTANCE_OWNERSHIP_HOST_STATE_DIR=str(root / "ownership"),
+        SIGNBOARD_ROOT=str(root / "signboard"),
+        VAULT_INBOX_DIR_REL="Old Inbox",
+        VAULT_SYSTEM_DIR_REL="Old System",
+        WATCHER_SCOPE_GLOB=scope,
+    )
+    return env
+
+
+def _wait_for_layout(process: subprocess.Popen[bytes], gate: Path) -> None:
+    deadline = time.monotonic() + 120
+    while not Path(str(gate) + ".ready").exists():
+        assert process.poll() is None, "startup exited before layout rendezvous"
+        assert time.monotonic() < deadline, "layout rendezvous timed out"
+        time.sleep(0.02)
+
+
+def _finish_gated_writer(process: subprocess.Popen[bytes], gate: Path) -> None:
+    Path(str(gate) + ".release").touch()
+    _wait_writer(process)
+
+
+def _wait_writer(process: subprocess.Popen[bytes]) -> int:
+    try:
+        return process.wait(timeout=120)
+    except subprocess.TimeoutExpired:
+        os.killpg(process.pid, signal.SIGKILL)
+        process.wait()
+        raise
+
+
+def _start_writer(env: dict[str, str]) -> subprocess.Popen[bytes]:
+    repo = Path(env["STARTUP_HARNESS_REPO_ROOT"])
+    with (Path(env["HOME"]).parent / "startup.log").open("wb") as log:
+        return subprocess.Popen(
+            ["bash", "scripts/start_full_system.sh"], cwd=repo, env=env,
+            stdout=log, stderr=log, start_new_session=True,
+        )
+
+
+@pytest.mark.parametrize("first_scope", ["", "explicit/**/*.md"], ids=["derived", "explicit"])
+def test_concurrent_startup_runtime_env_keeps_unique_watcher_keys(
+    tmp_path: Path, first_scope: str,
+) -> None:
+    first = _writer_env(tmp_path / "first", first_scope)
+    second = _writer_env(tmp_path / "second", "other/**/*.md" if not first_scope else "")
+    second["RUNTIME_ENV_PATH"] = first["RUNTIME_ENV_PATH"]
+    gate = tmp_path / "layout"
+    first["STARTUP_HARNESS_LAYOUT_GATE"] = str(gate)
+    writer = _start_writer(first)
+    try:
+        _wait_for_layout(writer, gate)
+        contender = _start_writer(second)
+        contender_status = _wait_writer(contender)
+        assert contender_status == 0
+        winner = Path(first["RUNTIME_ENV_PATH"]).read_bytes()
+    finally:
+        _finish_gated_writer(writer, gate)
+    assert writer.returncode == 75
+    assert Path(first["RUNTIME_ENV_PATH"]).read_bytes() == winner
+    lines = Path(first["RUNTIME_ENV_PATH"]).read_text(encoding="utf-8").splitlines()
+    keys = [line.partition("=")[0] for line in lines if "=" in line]
+    assert len(keys) == len(set(keys))
+    values = dict(line.split("=", 1) for line in lines if "=" in line)
+    assert keys.count("WATCHER_TICK_LOG_PATH") == keys.count("WATCHER_SCOPE_GLOB") == 1
+    assert values["WATCHER_SCOPE_GLOB"] == (
+        second["WATCHER_SCOPE_GLOB"] or "Inbox/*.md,Inbox/**/*.md"
+    )
+    assert values["VAULT_INBOX_DIR_REL"] == "Inbox"
+
+
+def test_runtime_env_writer_isolation_and_recovery(tmp_path: Path) -> None:
+    first = _writer_env(tmp_path / "first")
+    second = _writer_env(tmp_path / "second", "separate/**/*.md")
+    gate = tmp_path / "layout"
+    first["STARTUP_HARNESS_LAYOUT_GATE"] = str(gate)
+    writer = _start_writer(first)
+    try:
+        _wait_for_layout(writer, gate)
+        assert _wait_writer(_start_writer(second)) == 0
+        assert writer.poll() is None
+        assert not Path(str(gate) + ".timeout").exists()
+    finally:
+        _finish_gated_writer(writer, gate)
+    assert writer.returncode == 0
+
+    # Fail the real launcher at its export boundary after it acquires the writer lock.
+    bash = Path(second["PATH"].split(os.pathsep)[0]) / "bash"
+    _write_executable(bash, '''
+        #!/bin/bash
+        if [ "${1:-}" = scripts/export_runtime_env.sh ]; then
+          exit 42
+        fi
+        exec /bin/bash "$@"
+    ''')
+    assert _wait_writer(_start_writer(second)) == 42
+    lock = Path(second["RUNTIME_ENV_PATH"] + ".writer.lock")
+    assert json.loads(lock.read_text(encoding="utf-8")) == {}
+    bash.unlink()
+    assert _wait_writer(_start_writer(second)) == 0
+
+    # An interrupted launcher leaves a reclaimable claim, even while its
+    # external child is still alive. A delayed write from that claim is fenced.
+    interrupted_gate = tmp_path / "interrupted"
+    first["STARTUP_HARNESS_LAYOUT_GATE"] = str(interrupted_gate)
+    interrupted = _start_writer(first)
+    try:
+        _wait_for_layout(interrupted, interrupted_gate)
+        target = Path(first["RUNTIME_ENV_PATH"])
+        claim = json.loads(Path(str(target) + ".writer.lock").read_text(encoding="utf-8"))
+        interrupted.kill()
+        interrupted.wait(timeout=10)
+        first.pop("STARTUP_HARNESS_LAYOUT_GATE")
+        assert _wait_writer(_start_writer(first)) == 0
+        before = target.read_bytes()
+        stale = subprocess.run(
+            ["python3", "scripts/lib/runtime_env_writer.py", "upsert", str(target),
+             "WATCHER_SCOPE_GLOB", "stale/**/*.md"],
+            cwd=Path(first["STARTUP_HARNESS_REPO_ROOT"]),
+            env={**first, "PKM_RUNTIME_ENV_WRITER_TOKEN": claim["token"]},
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10, check=False,
+        )
+        assert stale.returncode == 75
+        assert target.read_bytes() == before
+    finally:
+        Path(str(interrupted_gate) + ".release").touch()
+        if interrupted.poll() is None:
+            interrupted.kill()
+            interrupted.wait(timeout=10)
+        try:
+            os.killpg(interrupted.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+
+    for env, scope in ((first, "Inbox/*.md,Inbox/**/*.md"), (second, "separate/**/*.md")):
+        lines = Path(env["RUNTIME_ENV_PATH"]).read_text(encoding="utf-8").splitlines()
+        keys = [line.partition("=")[0] for line in lines if "=" in line]
+        assert len(keys) == len(set(keys))
+        values = dict(line.split("=", 1) for line in lines if "=" in line)
+        assert values["WATCHER_SCOPE_GLOB"] == scope
+    _assert_writer_fencing(tmp_path)
+
+
+def _assert_writer_fencing(root: Path) -> None:
+    target = root / "fencing.env"
+    candidate = root / "candidate.env"
+    helper = REPO_ROOT / "scripts/lib/runtime_env_writer.py"
+    env = {"PATH": os.environ["PATH"], "HOME": str(root), "PYTEST_CURRENT_TEST": "synthetic"}
+    old_token, new_token = "a" * 32, "b" * 32
+
+    def invoke(operation: str, *args: str, token: str = "") -> subprocess.CompletedProcess[str]:
+        child_env = dict(env)
+        if token:
+            child_env["PKM_RUNTIME_ENV_WRITER_TOKEN"] = token
+        return subprocess.run(
+            [sys.executable, str(helper), operation, str(target), *args],
+            env=child_env, capture_output=True, text=True, timeout=10, check=False,
+        )
+
+    candidate.write_text("KEY=original\n", encoding="utf-8")
+    assert invoke("claim", token=old_token).returncode == 0
+    assert invoke("publish", str(candidate), token=old_token).returncode == 0
+    candidate.write_text("KEY=replacement\n", encoding="utf-8")
+    assert invoke("claim", token=new_token).returncode == 0
+    assert invoke("publish", str(candidate), token=new_token).returncode == 0
+    candidate.write_text("KEY=standalone\n", encoding="utf-8")
+    assert invoke("upsert", "KEY", "stale", token=old_token).returncode == 75
+    assert invoke("release", token=old_token).returncode == 75
+    assert target.read_text(encoding="utf-8") == "KEY=replacement\n"
+
+    # Failure after fencing but before replacement leaves the complete file
+    # intact, and neither the old writer nor a later retry can append stale data.
+    assert invoke("claim", token=old_token).returncode == 0
+    assert invoke("publish", str(root / "missing.env"), token=old_token).returncode == 1
+    assert target.read_text(encoding="utf-8") == "KEY=replacement\n"
+    assert invoke("upsert", "KEY", "stale", token=new_token).returncode == 75
+    candidate.write_text("KEY=replacement\n", encoding="utf-8")
+    assert invoke("claim", token=new_token).returncode == 0
+    assert invoke("publish", str(candidate), token=new_token).returncode == 0
+    candidate.write_text("KEY=standalone\n", encoding="utf-8")
+
+    lock = Path(str(target) + ".writer.lock")
+    previous_lock = lock.read_bytes()
+    collision = subprocess.run(
+        [sys.executable, str(helper), "publish", str(lock), str(candidate)],
+        env=env, capture_output=True, timeout=10, check=False,
+    )
+    assert collision.returncode == 1
+    assert lock.read_bytes() == previous_lock
+    assert candidate.exists()
+
+    # A failed ownership update must not publish the standalone candidate.
+    from scripts.lib import runtime_env_writer as writer
+
+    with patch.dict(os.environ, {"PKM_RUNTIME_ENV_WRITER_TOKEN": ""}), patch.object(
+        writer, "_save_state", side_effect=OSError("synthetic state failure")
+    ):
+        with pytest.raises(OSError):
+            writer.publish(target, candidate)
+    assert target.read_text(encoding="utf-8") == "KEY=replacement\n"
+    assert candidate.exists()
+
+    # A standalone publication also fences the previous startup generation.
+    assert invoke("publish", str(candidate)).returncode == 0
+    assert invoke("upsert", "KEY", "stale", token=new_token).returncode == 75
+    assert target.read_text(encoding="utf-8") == "KEY=standalone\n"
+
+    target = root / "linked.env"
+    lock = Path(str(target) + ".writer.lock")
+    protected = root / "protected"
+    protected.write_text("untouched", encoding="utf-8")
+    os.link(protected, lock)
+    candidate.write_text("KEY=linked\n", encoding="utf-8")
+    assert invoke("publish", str(candidate), token=new_token).returncode == 1
+    assert protected.read_text(encoding="utf-8") == "untouched"
+
+
 def test_launcher_tests_do_not_write_repo_runtime_env(tmp_path: Path) -> None:
     """#4519 enforcement: a real launcher run leaves the repo's runtime env alone.
 
@@ -763,7 +1029,10 @@ def test_operator_invocation_still_writes_repo_runtime_env(tmp_path: Path) -> No
     """
     fake_root = tmp_path / "fake-repo"
     (fake_root / "scripts" / "lib").mkdir(parents=True)
-    for rel in ("scripts/export_runtime_env.sh", "scripts/lib/load_env_defaults.sh"):
+    for rel in (
+        "scripts/export_runtime_env.sh", "scripts/lib/load_env_defaults.sh",
+        "scripts/lib/runtime_env_writer.py",
+    ):
         (fake_root / rel).write_bytes((REPO_ROOT / rel).read_bytes())
 
     # The exporter's inline Python needs the interpreter that carries the app

@@ -1,6 +1,22 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Each publication installs a new generation. Later writes check that generation
+# under the file lock, so a superseded startup cannot modify the new file.
+begin_start_full_runtime_env_writer() {
+  runtime_env_writer_target="${1:?runtime env path required}"
+  PKM_RUNTIME_ENV_WRITER_TOKEN="$(python3 -c 'import secrets; print(secrets.token_hex(16))')" || return $?
+  export PKM_RUNTIME_ENV_WRITER_TOKEN
+  python3 scripts/lib/runtime_env_writer.py claim "$runtime_env_writer_target" || return $?
+}
+
+release_start_full_runtime_env_writer() {
+  if [ -n "${PKM_RUNTIME_ENV_WRITER_TOKEN:-}" ] && [ -n "${runtime_env_writer_target:-}" ]; then
+    python3 scripts/lib/runtime_env_writer.py release "$runtime_env_writer_target" || return $?
+    unset PKM_RUNTIME_ENV_WRITER_TOKEN runtime_env_writer_target
+  fi
+}
+
 resolve_start_full_system_python_bin() {
   local script_path script_dir repo_root
   if [ -n "${PYTHON:-}" ] && [ -x "${PYTHON:-}" ]; then

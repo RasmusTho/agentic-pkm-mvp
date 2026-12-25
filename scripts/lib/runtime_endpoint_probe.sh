@@ -23,34 +23,7 @@ upsert_runtime_env_value() {
   local file_path="${1:?file path required}"
   local key="${2:?key required}"
   local value="${3:-}"
-  python3 - "$file_path" "$key" "$value" <<'PY'
-from __future__ import annotations
-
-import sys
-from pathlib import Path
-
-path = Path(sys.argv[1])
-key = sys.argv[2]
-value = sys.argv[3]
-
-lines: list[str] = []
-if path.exists():
-    lines = path.read_text(encoding="utf-8").splitlines()
-
-needle = f"{key}="
-updated = False
-for idx, line in enumerate(lines):
-    if line.startswith(needle):
-        lines[idx] = f"{key}={value}"
-        updated = True
-        break
-
-if not updated:
-    lines.append(f"{key}={value}")
-
-path.parent.mkdir(parents=True, exist_ok=True)
-path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-PY
+  python3 "$(dirname "${BASH_SOURCE[0]}")/runtime_env_writer.py" upsert "$file_path" "$key" "$value"
 }
 
 probe_ollama_candidates_in_api_container() {
@@ -204,8 +177,8 @@ PY
 
   current_base=$(normalize_ollama_base_url "$configured_candidate")
   if [ "$chosen_base" != "$current_base" ]; then
-    upsert_runtime_env_value "$runtime_env_path" "OLLAMA_URL" "$chosen_base"
-    upsert_runtime_env_value "$runtime_env_path" "OLLAMA_HOST" "$chosen_base"
+    upsert_runtime_env_value "$runtime_env_path" "OLLAMA_URL" "$chosen_base" || return $?
+    upsert_runtime_env_value "$runtime_env_path" "OLLAMA_HOST" "$chosen_base" || return $?
     changed="1"
   fi
 
