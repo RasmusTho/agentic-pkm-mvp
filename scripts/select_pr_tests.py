@@ -659,6 +659,7 @@ SUBSYSTEMS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
             # Vault-layout hardcoded-literal fitness guard. Keep this exact
             # file owned without widening vault to all architecture tests.
             "tests/architecture/test_no_hardcoded_vault_layout.py",
+            "tests/architecture/test_governance_context.py",
             # MVR-05 deployment finalization is a vault/ownership authority
             # boundary. Keep its focused architecture regression owned without
             # widening vault to all architecture tests.
@@ -695,6 +696,7 @@ SUBSYSTEMS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
             "tests/services/test_vault_sync_delete_note_policy.py",
             "tests/watcher/test_vault_watcher_delete_required_outbox.py",
             "tests/architecture/test_no_hardcoded_vault_layout.py",
+            "tests/architecture/test_governance_context.py",
             "tests/architecture/test_mvr05_authority_recovery.py",
             "tests/architecture/test_sources_zone_writers.py",
             "tests/agents/test_merge_resolver.py",
@@ -1017,6 +1019,7 @@ SUBSYSTEMS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
             "tests/invariants/test_governed_effect_spine.py",
             "tests/execution/test_execution_request.py",
             "tests/governance/test_governed_write.py",
+            "tests/architecture/test_governance_context.py",
             "tests/planner/test_mock_planner.py",
             *E2E_TARGETS["orchestration"],
         ),
@@ -1642,6 +1645,9 @@ EXACT_SUBSYSTEM_FILES: dict[str, frozenset[str]] = {
     "vault": frozenset(
         {
             "app/path_utils.py",
+            "app/domain/active_context_v1.py",
+            "app/governance/binding_authority.py",
+            "tests/architecture/test_governance_context.py",
             "tests/agents/test_reviewer.py",
             "tests/agents/test_reviewer_single_note.py",
         }
@@ -1649,8 +1655,14 @@ EXACT_SUBSYSTEM_FILES: dict[str, frozenset[str]] = {
     # These two planner producers are part of the orchestration admission
     # boundary. Keep their ownership exact while routing them through the
     # existing orchestration target set.
+    # Shared context identity and GOV binding decisions participate in
+    # workspace selection and governed effect admission.
     "orchestration": frozenset(
-        {"app/planner/provider.py", "app/planner/prompts.py", "app/domain/plan.py"}
+        {
+            "app/planner/provider.py", "app/planner/prompts.py", "app/domain/plan.py",
+            "app/domain/active_context_v1.py", "app/governance/binding_authority.py",
+            "tests/architecture/test_governance_context.py",
+        }
     ),
     # The Panel CLI functional modules drive the panel runtime and promotion
     # consumer end to end. Own them exactly (#6504) so a direct edit runs them

@@ -1316,6 +1316,24 @@ def test_app_change_to_censused_file_selects_properties_subsystem() -> None:
     assert "tests/properties" in selection.targets
 
 
+def test_governance_context_selects_both_owners() -> None:
+    paths = (
+        "app/domain/active_context_v1.py",
+        "app/governance/binding_authority.py",
+        "tests/architecture/test_governance_context.py",
+    )
+    for path in paths:
+        selection = select_tests([path])
+        assert not selection.unowned_paths
+        assert {"vault", "orchestration"} <= set(selection.subsystems)
+        assert "tests/architecture/test_governance_context.py" in selection.targets
+    combined = select_tests(paths)
+    assert not combined.unowned_paths
+    assert {"vault", "orchestration"} <= set(combined.subsystems)
+    for sibling in ("app/domain/unowned.py", "app/governance/unowned.py"):
+        assert select_tests([sibling]).unowned_paths == (sibling,)
+
+
 def test_plan_data_selects_store_and_orchestration_regressions() -> None:
     plan = select_tests(["app/domain/plan.py"])
     obj = select_tests(["app/domain/object.py"])
