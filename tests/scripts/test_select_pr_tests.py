@@ -1320,13 +1320,19 @@ def test_governance_context_selects_both_owners() -> None:
     paths = (
         "app/domain/active_context_v1.py",
         "app/governance/binding_authority.py",
+        "app/instance/gov_revocation_inventory.py",
         "tests/architecture/test_governance_context.py",
+        "tests/architecture/test_multi_vault_projection_inventory.py",
     )
     for path in paths:
         selection = select_tests([path])
         assert not selection.unowned_paths
         assert {"vault", "orchestration"} <= set(selection.subsystems)
-        assert "tests/architecture/test_governance_context.py" in selection.targets
+        if path.startswith("app/"):
+            assert "tests/architecture/test_governance_context.py" in selection.targets
+            assert "tests/architecture/test_multi_vault_projection_inventory.py" in selection.targets
+        else:
+            assert path in selection.targets  # Test-only selection runs the changed test.
     combined = select_tests(paths)
     assert not combined.unowned_paths
     assert {"vault", "orchestration"} <= set(combined.subsystems)

@@ -660,6 +660,7 @@ SUBSYSTEMS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
             # file owned without widening vault to all architecture tests.
             "tests/architecture/test_no_hardcoded_vault_layout.py",
             "tests/architecture/test_governance_context.py",
+            "tests/architecture/test_multi_vault_projection_inventory.py",
             # MVR-05 deployment finalization is a vault/ownership authority
             # boundary. Keep its focused architecture regression owned without
             # widening vault to all architecture tests.
@@ -1020,6 +1021,7 @@ SUBSYSTEMS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
             "tests/execution/test_execution_request.py",
             "tests/governance/test_governed_write.py",
             "tests/architecture/test_governance_context.py",
+            "tests/architecture/test_multi_vault_projection_inventory.py",
             "tests/planner/test_mock_planner.py",
             *E2E_TARGETS["orchestration"],
         ),
@@ -1661,7 +1663,9 @@ EXACT_SUBSYSTEM_FILES: dict[str, frozenset[str]] = {
         {
             "app/planner/provider.py", "app/planner/prompts.py", "app/domain/plan.py",
             "app/domain/active_context_v1.py", "app/governance/binding_authority.py",
+            "app/instance/gov_revocation_inventory.py",
             "tests/architecture/test_governance_context.py",
+            "tests/architecture/test_multi_vault_projection_inventory.py",
         }
     ),
     # The Panel CLI functional modules drive the panel runtime and promotion

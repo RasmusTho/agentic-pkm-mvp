@@ -186,14 +186,17 @@ def test_governance_context_failure_boundary(tmp_path: Path, monkeypatch: pytest
     assert single.status_code == 201, single.text
     headers = {"X-Active-Context-Session": single.json()["context_selection_id"]}
     original_resolve = ActiveContextSelectionService.resolve_request_context
-    original_bind = GovernedWriteAdapter.bind_context
+    # Other API tests may have shadowed the adapter instance's bound method.
+    # Observe the actual production entrypoint, including after those tests run.
+    original_bind = capture._GOVERNED_WRITE_ADAPTER.bind_context
     original_authorize = RegistryBindingAuthorizer.authorize
     effects = []
     denied = []
+    rotated = []
 
     def forbidden(*args, **kwargs):
         effects.append((args, kwargs))
-        pytest.fail("a refused context reached storage, outbox, or projection")
+        pytest.fail(f"{mode}: a refused context reached storage, outbox, or projection")
 
     monkeypatch.setattr(capture, "append_note_relative", forbidden)
     monkeypatch.setattr(capture, "_emit_capture_event", forbidden)
@@ -233,12 +236,13 @@ def test_governance_context_failure_boundary(tmp_path: Path, monkeypatch: pytest
             return replace(result, snapshot=replace(result.snapshot, principal_context=principal))
         return result
 
-    def bind(self, grant, **kwargs):
-        bound = original_bind(self, grant, **kwargs)
-        if mode in {"stale_principal", "unrevisioned_principal"}:
+    def bind(grant, **kwargs):
+        bound = original_bind(grant, **kwargs)
+        if mode == "stale_principal":
             principal_store(runtime).rotate_credential(
                 credential="synthetic-rotation", _capability=STORAGE_MUTATION_CAPABILITY
             )
+            rotated.append(mode)
         return bound
 
     def authorize(self, request):
@@ -249,7 +253,7 @@ def test_governance_context_failure_boundary(tmp_path: Path, monkeypatch: pytest
         return result
 
     monkeypatch.setattr(ActiveContextSelectionService, "resolve_request_context", resolve)
-    monkeypatch.setattr(GovernedWriteAdapter, "bind_context", bind)
+    monkeypatch.setattr(capture._GOVERNED_WRITE_ADAPTER, "bind_context", bind)
     monkeypatch.setattr(RegistryBindingAuthorizer, "authorize", authorize)
     for case in (
         "lookalike", "degraded", "missing_permission", "denied_member", "disallowed_member",
@@ -275,8 +279,9 @@ def test_governance_context_failure_boundary(tmp_path: Path, monkeypatch: pytest
         assert not Path(second.path, "Inbox/inbox.md").exists()
         assert not (tmp_path / "outbox.jsonl").exists()
 
+    assert rotated == ["stale_principal"]
     assert denied and all(r.required_permission == "write" for r in denied)
     # Reject a structural imitation before a grant can be bound.
     sample = SimpleNamespace(require_effect_capable=lambda: None, binding_ids=(first.vault_binding_id,))
     with pytest.raises(InvalidDecisionTokenError, match="ActiveContextSetV1"):
-        original_bind(GovernedWriteAdapter(), None, context=sample, target_binding_id=first.vault_binding_id)
+        GovernedWriteAdapter().bind_context(None, context=sample, target_binding_id=first.vault_binding_id)
