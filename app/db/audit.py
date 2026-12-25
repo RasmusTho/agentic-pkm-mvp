@@ -11,7 +11,8 @@ from typing import Any, Protocol
 
 from psycopg import IntegrityError
 
-from app.db.db import COMPATIBILITY_BINDING_ID, conn_rw
+from app.domain.binding_ids import COMPATIBILITY_BINDING_ID
+from app.db.db import conn_rw
 from app.events.models import Event, new_event
 from app.events.provenance import EventProvenance
 from app.settings import settings

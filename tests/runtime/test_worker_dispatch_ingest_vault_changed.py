@@ -132,101 +132,105 @@ def test_worker_run_dispatches_ingest_object_deleted(
     assert acked == ["del-1"]
 
 
+def _prepare_panel_worker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    from app.instance import background_supervisor
+    from app.settings import ingestion
+
+    vault = tmp_path / "vault"
+    (vault / "Inbox").mkdir(parents=True)
+    monkeypatch.setattr(outbox_worker, "_resolve_optional_vault_root", lambda *_a, **_k: vault)
+    monkeypatch.setattr(outbox_worker, "_resolve_worker_binding_runtime", lambda *_a: None)
+    monkeypatch.setattr(outbox_worker, "begin_singleton_effect_attempt", lambda *_a: True)
+    monkeypatch.setattr(outbox_worker, "bootstrap", lambda: None)
+    monkeypatch.setattr(outbox_worker, "maybe_start_worker_metrics_server", lambda: None)
+    monkeypatch.setattr(outbox_worker, "write_worker_heartbeat", lambda **_: None)
+    monkeypatch.setattr(outbox_worker, "resolve_worker_heartbeat_path", lambda: tmp_path / "heartbeat")
+    monkeypatch.setattr(background_supervisor, "durable_background_root", lambda: (False, None))
+    monkeypatch.setattr(ingestion, "ingest_settings", lambda **_: None)
+    monkeypatch.setattr(outbox_worker, "_use_db_outbox", lambda: False)
+    monkeypatch.setattr(outbox_worker, "_outbox_audit_path", lambda: tmp_path / "outbox.jsonl")
+    return vault
+
+
 def test_worker_run_dispatches_panel_scan_requested(
-    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    vault = _prepare_panel_worker(tmp_path, monkeypatch)
+    note = vault / "Inbox" / "panel.md"
+    note.write_text("---\nuuid: 00000000-0000-0000-0000-000000000001\ntitle: Panel\n---\nBody\n", encoding="utf-8")
+    monkeypatch.setattr(outbox_worker, "resolve_canonical_object_id", lambda value: value)
+    monkeypatch.setattr(outbox_worker, "_assert_profile_ingestible", lambda *a, **k: None)
     called: list[dict] = []
+    operations: list[tuple[str, str]] = []
     acked: list[str] = []
 
-    def fake_handle(
-        payload,
-        *,
-        vault_root=None,
-        trace_id=None,
-        scan_requested_ts=None,
-        source_vault_binding_id=None,
-        payload_schema=None,
-    ):
+    def refresh_panel(*, note_uuid, note_path, raw_text, trace_id, vault_root):
+        operations.append(("refresh", trace_id))
+        assert note_path == note and vault_root == vault
+        assert note_uuid == "00000000-0000-0000-0000-000000000001"
+        assert "Body" in raw_text
+
+    def execute_panel(note_uuid, *, trace_id, **kwargs):
+        from types import SimpleNamespace
+
+        operations.append(("execute", trace_id))
+        assert kwargs["vault_root"] == vault and kwargs["trigger"] == "watcher"
+        return SimpleNamespace(emitted_count=0)
+
+    dispatch = outbox_worker._dispatch_topic
+
+    def observe_dispatch(topic, payload, **kwargs):
         called.append(dict(payload))
-        return outbox_worker.WorkerPanelSummary(emitted=0, deferred=False)
+        return dispatch(topic, payload, **kwargs)
 
-    monkeypatch.setattr(outbox_worker, "handle_panel_scan_requested", fake_handle)
-    monkeypatch.setattr(outbox_worker, "bootstrap", lambda: None)
+    monkeypatch.setattr(outbox_worker, "_dispatch_topic", observe_dispatch)
     monkeypatch.setattr(outbox_worker, "ack_outbox", lambda msg_id: acked.append(str(msg_id)) or True)
-    monkeypatch.setattr(outbox_worker, "write_worker_heartbeat", lambda **_: None)
-
-    messages = [
-        {
-            "id": "panel-1",
-            "topic": PANEL_SCAN_REQUESTED,
-            "payload": {
-                "vault_path": "/tmp/vault/Inbox/panel.md",
-                "relative_path": "Inbox/panel.md",
-                "event_id": "evt-panel-1",
-                "trace_id": "trace-panel-1",
-            },
-        }
-    ]
-
-    def fake_poll():
-        if messages:
-            return messages.pop(0)
-        return None
-
-    monkeypatch.setattr(outbox_worker, "poll_outbox_one", fake_poll)
-    monkeypatch.setenv("WORKER_HEARTBEAT_INTERVAL", "9999")
-
-    outbox_worker.run(interval=0.0, heartbeat_interval=9999, log_heartbeat_interval=None, stop_after_ticks=2)
-
-    assert called == [{"vault_path": "/tmp/vault/Inbox/panel.md", "relative_path": "Inbox/panel.md", "event_id": "evt-panel-1", "trace_id": "trace-panel-1"}]
+    messages = [{"id": "panel-1", "topic": PANEL_SCAN_REQUESTED, "payload": {
+        "vault_path": str(note), "relative_path": "Inbox/panel.md",
+        "event_id": "evt-panel-1", "trace_id": "trace-panel-1",
+    }}]
+    monkeypatch.setattr(outbox_worker, "poll_outbox_one", lambda: messages.pop(0) if messages else None)
+    handlers = outbox_worker.WorkerHandlers(refresh_panel=refresh_panel, execute_panel=execute_panel)
+    outbox_worker.run(interval=0.0, heartbeat_interval=9999, log_heartbeat_interval=None,
+                      stop_after_ticks=2, handlers=handlers)
+    assert called == [{"vault_path": str(note), "relative_path": "Inbox/panel.md",
+                       "event_id": "evt-panel-1", "trace_id": "trace-panel-1"}]
+    assert operations == [("refresh", "trace-panel-1"), ("execute", "trace-panel-1")]
     assert acked == ["panel-1"]
 
 
 def test_worker_run_acks_panel_scan_requested_after_retry_budget_exhausted(
-    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    vault = _prepare_panel_worker(tmp_path, monkeypatch)
     acked: list[str] = []
-
-    def fake_handle(
-        payload,
-        *,
-        vault_root=None,
-        trace_id=None,
-        scan_requested_ts=None,
-        source_vault_binding_id=None,
-        payload_schema=None,
-    ):
-        return outbox_worker.WorkerPanelSummary(emitted=0, deferred=False)
-
-    monkeypatch.setattr(outbox_worker, "handle_panel_scan_requested", fake_handle)
-    monkeypatch.setattr(outbox_worker, "bootstrap", lambda: None)
+    attempts: list[str] = []
+    monkeypatch.setattr(outbox_worker, "_stabilized_note_text", lambda _path: None)
+    monkeypatch.setattr(outbox_worker, "_queue_transient_retry", lambda *a, **k: attempts.append("retry") or False)
     monkeypatch.setattr(outbox_worker, "ack_outbox", lambda msg_id: acked.append(str(msg_id)) or True)
-    monkeypatch.setattr(outbox_worker, "write_worker_heartbeat", lambda **_: None)
 
-    messages = [
-        {
-            "id": "panel-exhausted-1",
-            "topic": PANEL_SCAN_REQUESTED,
-            "payload": {
-                "vault_path": "/tmp/vault/Inbox/panel.md",
-                "relative_path": "Inbox/panel.md",
-                "trace_id": "trace-panel-1",
-                "_worker_retry_count": 3,
-            },
-        }
-    ]
+    def unexpected_effect(*args, **kwargs):
+        pytest.fail("exhausted retry must not run a panel effect")
 
-    def fake_poll():
-        if messages:
-            return messages.pop(0)
-        return None
-
-    monkeypatch.setattr(outbox_worker, "poll_outbox_one", fake_poll)
-    monkeypatch.setenv("WORKER_HEARTBEAT_INTERVAL", "9999")
-
-    outbox_worker.run(interval=0.0, heartbeat_interval=9999, log_heartbeat_interval=None, stop_after_ticks=2)
-
+    messages = [{"id": "panel-exhausted-1", "topic": PANEL_SCAN_REQUESTED, "payload": {
+        "vault_path": str(vault / "Inbox" / "panel.md"), "relative_path": "Inbox/panel.md",
+        "trace_id": "trace-panel-1", "_worker_retry_count": 3,
+    }}]
+    monkeypatch.setattr(outbox_worker, "poll_outbox_one", lambda: messages.pop(0) if messages else None)
+    handlers = outbox_worker.WorkerHandlers(refresh_panel=unexpected_effect, execute_panel=unexpected_effect)
+    outbox_worker.run(interval=0.0, heartbeat_interval=9999, log_heartbeat_interval=None,
+                      stop_after_ticks=2, handlers=handlers)
+    assert attempts == ["retry"]
     assert acked == ["panel-exhausted-1"]
+
+
+def test_production_panel_operations_are_composed() -> None:
+    from app.agents.panel_agent import execution
+    from app.cli.outbox_worker import production_outbox_handlers
+
+    handlers = production_outbox_handlers()
+    assert handlers.refresh_panel is execution.refresh_panel_note_object
+    assert handlers.execute_panel is execution.run_panel_note_execution
 
 
 def test_worker_run_dispatches_index_embedding_requested(monkeypatch: pytest.MonkeyPatch) -> None:

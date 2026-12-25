@@ -50,7 +50,7 @@ from app.instance._storage_boundary import (
     RegistryError,
     _require_storage_mutation_capability,
 )
-from app.vault.active_context_v1 import AuthSubject, PrincipalContext, PrincipalKind
+from app.domain.active_context_v1 import AuthSubject, PrincipalContext, PrincipalKind
 
 LOCAL_OPERATOR_PRINCIPAL_SCHEMA = "agentic-pkm.local-operator-principal.v1"
 

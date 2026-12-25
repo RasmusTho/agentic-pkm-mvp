@@ -32,7 +32,7 @@ from app.config.environment import active_environment
 from app.config.paths import VaultRootMisconfiguredError, resolve_optional_vault_root
 from app.settings import compiler
 from app.settings import runtime
-from app.settings.locations import (
+from app.config.locations import (
     CANONICAL_SETTINGS_DIR_NAME,
     canonical_settings_root,
     resolve_compiled_sources,

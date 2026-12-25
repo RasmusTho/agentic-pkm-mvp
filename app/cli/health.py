@@ -21,6 +21,7 @@ from app.components.llm.fabric import (
 from app.components.llm.router import LLMRoute, LLMTaskIntent
 from app.services.companion_diagnostics import companion_diagnostics_summary
 from app.events.outbox import default_outbox_path
+from app.config.database import DatabaseUrlError
 from app.config.environment import active_environment
 from app.eval.llm_client import DEFAULT_MODE as DEFAULT_EVAL_MODE
 from app.knowledge.errors import KnowledgeConfigError
@@ -1061,7 +1062,10 @@ def _check_obsidian_dependencies() -> Dict[str, Any]:
 
 def _db_runtime_status() -> Dict[str, Any]:
     backend = (os.getenv("STORE_BACKEND") or "memory").strip().lower()
-    dsn_value = resolve_dsn()
+    try:
+        dsn_value = resolve_dsn()
+    except DatabaseUrlError:
+        return {"ok": False, "detail": "database connection configuration refused", "status": "fail"}
     if backend != "pg" and not dsn_value:
         return {"ok": True, "detail": "skipped (memory mode)", "status": "skipped"}
     if not dsn_value:

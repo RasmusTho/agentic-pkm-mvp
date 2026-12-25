@@ -50,6 +50,14 @@ The repo provides several startup commands. Choose based on the channel and requ
 
 **Rule:** for a dev startup, use `make dev-start-full` (vault defaults from `.env.dev.local`). For a prod startup, use `make prod-start-full` (vault defaults from `.env.prod.local`). For a test-channel startup, use `make test-start-full VAULT_ROOT=<path>`. These targets enforce channel identity and run the health-gate wait. `make alpha-up` and bare `scripts/start_full_system.sh` calls lack one or more of these guarantees.
 
+Full startups serialize writes to the selected `runtime.env`. A newer startup supersedes the earlier one; the earlier startup exits with status 75 before its next update or when finishing. Retry after the other startup finishes. Different targets use independent locks. The adjacent `.writer.lock` file is the stable lock point and may remain after the process exits; the kernel releases each write lock automatically. Do not remove the file while a startup may be using it.
+
+Runtime env values must be single line. The exporter rejects line separators in
+operator inputs and resolved settings before replacing the generated file. Layout
+and endpoint updates reject the same values before changing the target. Failures
+report the affected field or operation without printing its value; correct the
+input and retry startup.
+
 `make dev-start-full` and `make prod-start-full` also run the BuilderOps/dispatcher startup
 bootstrap before Compose services start. That bootstrap is operational coordination only: it can
 initialize local dispatcher/BuilderOps SQLite state and optionally pull the GitHub issue queue when

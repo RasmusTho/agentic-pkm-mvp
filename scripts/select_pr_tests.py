@@ -65,7 +65,9 @@ FULL_SUITE_EXACT = {
     # broad non-PG lane rather than guessing one subsystem owner.
     "app/__init__.py",
     "app/config/paths.py",
-    # Canonical runtime DSN resolution. `app/db/db.py::_psycopg_dsn` (already a
+    "app/config/locations.py",
+    "app/domain/binding_ids.py",
+    # Canonical runtime DSN resolution. `app/db/dsn.py::resolve_runtime_dsn` (already a
     # FULL_SUITE_PREFIX via app/db/) resolves every connection through this
     # module, and the self-owned outbox skip predicate resolves the same
     # question with it (#4214 D1) — so a change here can move any DB-touching
@@ -657,6 +659,8 @@ SUBSYSTEMS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
             # Vault-layout hardcoded-literal fitness guard. Keep this exact
             # file owned without widening vault to all architecture tests.
             "tests/architecture/test_no_hardcoded_vault_layout.py",
+            "tests/architecture/test_governance_context.py",
+            "tests/architecture/test_multi_vault_projection_inventory.py",
             # MVR-05 deployment finalization is a vault/ownership authority
             # boundary. Keep its focused architecture regression owned without
             # widening vault to all architecture tests.
@@ -693,6 +697,7 @@ SUBSYSTEMS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
             "tests/services/test_vault_sync_delete_note_policy.py",
             "tests/watcher/test_vault_watcher_delete_required_outbox.py",
             "tests/architecture/test_no_hardcoded_vault_layout.py",
+            "tests/architecture/test_governance_context.py",
             "tests/architecture/test_mvr05_authority_recovery.py",
             "tests/architecture/test_sources_zone_writers.py",
             "tests/agents/test_merge_resolver.py",
@@ -902,6 +907,7 @@ SUBSYSTEMS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
             "tests/integration/test_product_total_loss.py",
             "tests/integration/test_projection_rebuild.py",
             "tests/services/test_write_guard.py",
+            "tests/store/test_membership_store.py",
             "tests/architecture",
             "tests/services/test_outbox_idempotency.py::test_save_object_content_change_emits_new_event",
         ),
@@ -1010,9 +1016,12 @@ SUBSYSTEMS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
         (
             "tests/orchestrator",
             "tests/orchestration",
+            "tests/agents/planner",
             "tests/invariants/test_governed_effect_spine.py",
             "tests/execution/test_execution_request.py",
             "tests/governance/test_governed_write.py",
+            "tests/architecture/test_governance_context.py",
+            "tests/architecture/test_multi_vault_projection_inventory.py",
             "tests/planner/test_mock_planner.py",
             *E2E_TARGETS["orchestration"],
         ),
@@ -1296,6 +1305,7 @@ SUBSYSTEMS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
         (
             "tests/workers",
             "tests/worker",
+            "tests/runtime/test_worker_dispatch_ingest_vault_changed.py",
             "tests/concurrency/test_event_dedup_store.py",
             "tests/services/test_outbox_idempotency.py",
             "tests/services/test_outbox_conn_binding.py",
@@ -1558,7 +1568,13 @@ SUBSYSTEMS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
 
 
 EXACT_SUBSYSTEM_FILES: dict[str, frozenset[str]] = {
+    "runtime_health": frozenset({"tests/cli/test_health_contract_cli.py"}),
     "governance": CI_CONTRACT_PATHS,
+    "settings": frozenset({
+        "tests/architecture/test_database_inputs.py",
+        "tests/architecture/test_settings_single_location.py",
+        "tests/db/test_dsn.py",
+    }),
     # Audit ownership spans the shared sink, compatibility exports, and its
     # direct producers. Keep these exact so unrelated siblings still fail closed.
     "audit_emission": frozenset({
@@ -1581,7 +1597,14 @@ EXACT_SUBSYSTEM_FILES: dict[str, frozenset[str]] = {
     # workers and Alpha ingestion. A helper-only edit must execute all three
     # existing source-boundary owners without claiming sibling services.
     "watcher_sync": frozenset({"app/services/companion_note.py"}),
-    "store_ingest": frozenset({"app/services/companion_note.py"}),
+    # Plan conversion produces episode-bound object payloads.
+    "properties": frozenset({"app/domain/plan.py"}),
+    "store_ingest": frozenset({
+        "app/store/membership_store.py",
+        "app/services/companion_note.py",
+        "app/domain/object.py",
+        "app/domain/plan.py",
+    }),
     "outbox_worker": frozenset(
         {
             "app/services/companion_note.py",
@@ -1590,6 +1613,7 @@ EXACT_SUBSYSTEM_FILES: dict[str, frozenset[str]] = {
             "app/components/concurrency.py",
             "tests/concurrency/test_event_dedup_store.py",
             "tests/architecture/test_worker_handlers.py",
+            "tests/runtime/test_worker_dispatch_ingest_vault_changed.py",
             # The dependency-free topic contract is shared by queue admission
             # and worker execution; route only this exact leaf to both proofs.
             "app/outbox/dispatch_topics.py",
@@ -1623,6 +1647,9 @@ EXACT_SUBSYSTEM_FILES: dict[str, frozenset[str]] = {
     "vault": frozenset(
         {
             "app/path_utils.py",
+            "app/domain/active_context_v1.py",
+            "app/governance/binding_authority.py",
+            "tests/architecture/test_governance_context.py",
             "tests/agents/test_reviewer.py",
             "tests/agents/test_reviewer_single_note.py",
         }
@@ -1630,8 +1657,16 @@ EXACT_SUBSYSTEM_FILES: dict[str, frozenset[str]] = {
     # These two planner producers are part of the orchestration admission
     # boundary. Keep their ownership exact while routing them through the
     # existing orchestration target set.
+    # Shared context identity and GOV binding decisions participate in
+    # workspace selection and governed effect admission.
     "orchestration": frozenset(
-        {"app/planner/provider.py", "app/planner/prompts.py"}
+        {
+            "app/planner/provider.py", "app/planner/prompts.py", "app/domain/plan.py",
+            "app/domain/active_context_v1.py", "app/governance/binding_authority.py",
+            "app/instance/gov_revocation_inventory.py",
+            "tests/architecture/test_governance_context.py",
+            "tests/architecture/test_multi_vault_projection_inventory.py",
+        }
     ),
     # The Panel CLI functional modules drive the panel runtime and promotion
     # consumer end to end. Own them exactly (#6504) so a direct edit runs them

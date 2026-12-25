@@ -12,7 +12,7 @@ from app.receipts.settings_write import (
     settings_receipt_acceptance_precondition,
     settings_receipt_old_value,
 )
-from app.settings.locations import CANONICAL_SETTINGS_DIR_NAME, LEGACY_COMPILED_DIR
+from app.config.locations import CANONICAL_SETTINGS_DIR_NAME, LEGACY_COMPILED_DIR
 from app.settings.models import SCREEN_CONTROL_KEYS
 from app.vault.markdown_settings import (
     MarkdownSettingsDocument,

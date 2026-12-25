@@ -172,7 +172,7 @@ def test_start_full_system_derives_watcher_scope_from_layout_inbox() -> None:
     helper = Path("scripts/lib/start_full_system_env.sh").read_text(encoding="utf-8")
     assert 'layout_scope_glob="$(derive_start_full_system_scope_glob "$layout_inbox")"' in script
     assert "derive_start_full_system_scope_glob()" in helper
-    assert 'printf "WATCHER_SCOPE_GLOB=%s\\n" "$layout_scope_glob" >> "$runtime_env_path"' in script
+    assert 'upsert_runtime_env_value "$runtime_env_path" "WATCHER_SCOPE_GLOB" "$layout_scope_glob"' in script
 
 
 def test_start_full_system_staggers_worker_before_watcher() -> None:

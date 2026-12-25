@@ -72,7 +72,7 @@ if TYPE_CHECKING:
     from app.instance.background_authority import BackgroundRuntimeRoleStore
     from app.instance.binding_effect_lease import BindingEffectLeaseManager
     from app.instance.local_operator_principal import LocalOperatorPrincipalStore
-    from app.vault.active_context_v1 import ActiveContextSetV1
+    from app.domain.active_context_v1 import ActiveContextSetV1
 
 logger = logging.getLogger(__name__)
 
@@ -1128,7 +1128,7 @@ class BackgroundLifecycleSupervisor:
         role: Any,
         authorization_epoch: str | None,
     ) -> ActiveContextSetV1:
-        from app.vault.active_context_v1 import (
+        from app.domain.active_context_v1 import (
             ActiveContextBinding,
             ActiveContextSetV1,
             PrincipalContext,

@@ -205,7 +205,7 @@ def startup_entrypoint(
     repo = tmp_path / "startup-repo"
     (repo / "scripts").mkdir(parents=True)
     shutil.copytree(ROOT / "scripts/lib", repo / "scripts/lib")
-    for name in ("start_full_system.sh", "export_runtime_env.sh"):
+    for name in ("start_full_system.sh", "export_runtime_env.sh", "compose_env.py"):
         shutil.copy2(ROOT / "scripts" / name, repo / "scripts" / name)
     (repo / "config/deploy").mkdir(parents=True)
     for name in ("runtime.defaults.env", f"deploy/{channel}.env"):

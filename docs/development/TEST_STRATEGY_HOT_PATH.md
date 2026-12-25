@@ -673,6 +673,7 @@ effort improved before adopting further changes.
 - The `episodes` owner includes `app/episode_debrief/` and selects `tests/episode_debrief` alongside its existing episode and invariant targets. The selector CLI regression covers source-only trigger/store changes and the mixed runtime/test/spec shape; a similarly named sibling directory remains unowned and refused. PostgreSQL debrief acceptance still requires its explicit disposable-database proof; selecting the module does not claim that the `not pg` lane executed it.
 - Every `builder_system` match includes `tests/architecture/test_builderops_store_boundary.py` as an exact run target, not only as an ownership prefix. Ordinary `app/builderops/**` changes must execute the audited store-access guard so new direct-store sites cannot bypass it while their own subsystem tests remain green.
 - The `outbox_worker` owner includes `app/workers/outbox_binding_gate.py` alongside the worker implementation and `tests/workers/**`; changes to the binding admission/effect-window seam must select the worker regression lane instead of falling through to the fail-closed unowned-path result.
+- The `outbox_worker` owner selects the exact `tests/runtime/test_worker_dispatch_ingest_vault_changed.py` module for worker source changes and direct test edits. Its selector regression preserves unknown sibling refusal and full-suite routing.
 - The same owner selects the exact `app/cli/outbox_worker.py` composition, `app/outbox/dispatch_topics.py` contract and `app/components/concurrency.py` dedup store. The dedup store regression is `tests/concurrency/test_event_dedup_store.py`. Unknown sibling modules remain unowned.
   Its exact test ownership and target inventory also include
   `tests/services/test_outbox_envelope_preflight.py`, which covers the worker's
@@ -692,6 +693,10 @@ effort improved before adopting further changes.
   regressions. The selector regression checks each path independently, keeps unrelated siblings
   fail-closed and preserves broad selection for dependency changes.
 
+- The shared active-context identity, GOV binding authority and revocation inventory use the
+  existing `vault` and `orchestration` selector owners. Both select the governed context and
+  projection inventory regressions. `tests/scripts/test_select_pr_tests.py::test_governance_context_selects_both_owners`
+  checks each path and their union, while unknown domain and governance siblings remain unowned.
 - Every `vault` match includes `tests/architecture/test_no_hardcoded_vault_layout.py` as an exact run target, not only as an ownership prefix. Ordinary `app/vault/**` changes must execute the vault-layout guard without widening the subsystem to all architecture tests. The separator-only note-path helper at `app/path_utils.py` is also an exact `vault` owner: `app/vault/**` and `app/knowledge/**` already share this selector owner, so helper changes run both `tests/vault` and `tests/knowledge`. Its selector regression covers the helper together with its direct vault and knowledge consumers and proves a similarly named sibling remains unowned. The selector's `vault` ownership includes `app/agents/profile_agent/` and the `app/agents/reviewer/agent.py` path because they persist or read canonical vault-profile note content. These paths select the governed vault-profile contract/proposal tests and Reviewer tests; `tests/scripts/test_select_pr_tests.py::test_profile_authority_and_reviewer_paths_select_vault_regressions` guards that route and the no-unowned result.
 - The exact `app/cli/binding_lifecycle.py` composition module is owned by the existing `vault` selector. It selects the lifecycle drain architecture contract and production CLI/restart/transfer lifecycle regressions; `tests/scripts/test_select_pr_tests.py::test_binding_lifecycle_cli_selects_vault_owner_and_unknown_sibling_fails_closed` proves the exact mapping and keeps a same-prefix unknown module unowned.
 - The `properties` subsystem's trigger set is `tests/properties/` plus `PROPERTIES_CENSUSED_APP_SITES` in `scripts/select_pr_tests.py`: the exact `app/` files indexed by a (file, line)-keyed census registry in `tests/properties/_machinery.py` (`REGISTERED_MIRRORS`, `WRITE_FRONTMATTER_SITE_CLASSIFICATION`, `WRITE_MISSING_SITE_CLASSIFICATION`, `WRITE_NOTE_RELATIVE_SITE_CLASSIFICATION`, `STORE_PAYLOAD_SINK_CLASSIFICATION`). Without this, an ordinary edit to one of those files can shift a censused call site's line number without touching `tests/properties/` at all, so `tests/properties` would not run in that PR's affected-subsystem selection and the census would silently go stale until a later full-suite run caught it (#4269). This is additive: `properties` unions into whatever other subsystem already owns the same file (e.g. `store_ingest`, `promotion_panel`) rather than replacing it. Keep `PROPERTIES_CENSUSED_APP_SITES` in sync with those registries' key sets when either side changes.
@@ -719,6 +724,10 @@ effort improved before adopting further changes.
   `memory_retrieval` owner alongside the emitted-bundle route. It selects
   `tests/orientation` and `tests/api/test_orientation_consumes_bundle.py`, so a public role-bucket
   boundary change runs its route and projection proofs instead of failing closed as unowned.
+- The exact `app/domain/object.py` and `app/domain/plan.py` paths select the existing
+  `store_ingest` contracts; plan conversion also selects `orchestration` and
+  `properties` for its planner and episode provenance checks. Other
+  domain files remain unowned until assigned. The selector regression checks these routes.
 - The exact shared producer `app/objects/__init__.py` uses the same `store_ingest` selection: its
   canonical object-store facade writes through the store provider seam and emits ingest lifecycle
   events, and its selection includes the exact ObjectStore outbox-emission regression. The exact
@@ -873,6 +882,10 @@ Since #6815 (owner decision 2026-12-12), `tests/deploy/test_deploy_channel_scrip
 
 The PG acceptance source read of `app/config/database.py` is a deploy retention trigger: changes
 to this shared runtime source keep both full-suite selection and deploy coverage on the PR path.
+The shared settings location and binding identifier modules also trigger full-suite selection.
+Their focused database input and settings location tests remain selectable as individual modules.
+The legacy membership store is an exact store-ingest owner and retains its PostgreSQL
+membership regression in the selected targets.
 
 The pre-install candidate Source RPC proof copies and loads
 `app/ops/bws_installation_lifecycle.py`, `app/ops/bws_installation_transaction.py` and

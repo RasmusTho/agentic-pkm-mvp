@@ -11,7 +11,7 @@ SHELL_ROOTS = ("ops", "scripts", "tools")
 CONFIG_ROOTS = (".github", "config", "configs", "ops", "scripts", "tools")
 ALLOWED_COMPAT_LITERALS = {
     Path("app/settings/health_settings.py"): {"Settings/health.md"},
-    Path("app/settings/locations.py"): {
+    Path("app/config/locations.py"): {
         "@Settings",
         "_system/settings",
         "_system/settings/system-settings.yaml",
@@ -182,7 +182,7 @@ def test_settings_artifact_path_shapes() -> None:
 
 
 def test_compat_module_exemption_does_not_bypass_artifact_shape_gate() -> None:
-    relative = Path("app/settings/locations.py")
+    relative = Path("app/config/locations.py")
 
     assert not _python_path_violations(relative, 'legacy = Path("@Settings")')
     assert _python_path_violations(relative, 'legacy = Path("@Settings/rogue")')

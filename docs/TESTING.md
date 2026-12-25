@@ -602,6 +602,57 @@ writeback, is satisfied under `docs/development/PARENT_ISSUE_CLOSURE.md`. Move f
 adoption to a separate follow-up only after that proof; moving an unmet AC out of the checklist
 cannot manufacture completion. Promote current-state claims only from qualified live PASS.
 
+#### Module boundary acceptance
+
+The module boundary Builder entrypoint is `tests.operations.module_boundary_acceptance`.
+Run it on the qualified native Linux host from a clean checkout of the exact
+deployed commit. The existing native channel owner must qualify the running
+TEST and DEV processes, image, resources, sidecar and original PG receipts.
+Both channels must identify the same immutable candidate. Each must already
+have an admitted synthetic binding and a committed, settled edit receipt from
+its original operations journey. A separately authorized native restart is
+read through the existing retained-operation owner, which checks the original
+receipt, committed successor and actual replacement process on the same
+candidate. The entrypoint never prepares or renews that admission, performs a
+live source mutation, or repeats an uncertain operation.
+
+```sh
+/opt/yggdrasil/bws-deploy-runtime/bin/python -m tests.operations.module_boundary_acceptance \
+  --test-operation TEST_NATIVE_OPERATION_UUID --dev-operation DEV_NATIVE_OPERATION_UUID \
+  --output /var/lib/yggdrasil/bws-deploy/operations-acceptance-results/PRIVATE_NEW_RESULT
+```
+
+The output must be a new file in an existing owner-only directory outside the
+vault. The command prints only the status and receipt hash. It rechecks the
+native synthetic fixture, scope, source, projection and original receipt before
+opening a Product session. It reads both source roles through their selected
+context and checks the retained receipt. TEST and DEV are observed separately.
+
+The existing native profile admits one binding per context. The owner approved
+a separate isolated synthetic run for the two-binding and failure journeys.
+The entrypoint verifies the local image against the deployed SHA and digest,
+materializes the required test resources from verified Git blobs, and checks
+the baked image resources before and after executing the real Product contracts.
+The disposable container has no network, a read-only root and source mount,
+and temporary storage only. It cannot grant live authority. Its exact identity
+and isolation are checked before start and its owned container is removed after
+execution. No image is pulled and no shared service is stopped or changed.
+
+The isolated inventory covers independent scoped reads, freshness after a
+synthetic change, interrupted rebind without a duplicate effect, retained
+metadata and receipts, host refusal before archive movement, and disabled
+Builder tooling. A complete isolated result is bound to the same SHA, tree
+and image as the qualified channels. It cannot establish deployed channel
+identity or a deployed failure-path result on its own. The private receipt
+records the distinct evidence sources, per-case timings and remaining
+deployed-only gaps. Missing, skipped, failed or mismatched evidence prevents
+PASS. Only publish redacted status and candidate identity.
+
+If an operation or container start is uncertain, do not replay the source
+operation. Use the original native recovery owner and receipts. Container
+cleanup is limited to the exact owned disposable container. If ownership
+cannot be established, retain the blocker for the native operator to inspect.
+
 ## Dual Validation Model
 
 The repo uses two complementary validation tracks and they must not be collapsed into one gate.
@@ -1012,6 +1063,9 @@ Example commands:
 - Non-PG cases reset the in-process memory object, vector and relation stores before and after each test. A prior case's corpus or embedding identity must not change API responses or mocked embedding/evaluation requests. This memory-only isolation never truncates database tables or selects a model route; intentional identity mismatches within a case still fail before embedding dispatch. `tests/ci/test_api_memory_store_isolation.py` runs the affected API and embedding cases after a synthetic prior occupant to guard this boundary.
 
 ## Focused commands
+- TypeSafe acceptance marker publication uses synthetic temporary state to check
+  overlapping consumers and refusal after interrupted or unsafe publication:
+  `python3 scripts/run_with_host_lease.py --resource pytest-not-pg --execution-id <issue>:marker -- python3 -m pytest -q tests/architecture/test_executor_host_boundary.py`.
 - Single test:
   - `pytest -q tests/agents/test_normalizer.py`
 - Eval (opt-in):

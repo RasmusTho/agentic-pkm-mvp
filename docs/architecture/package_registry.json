@@ -822,12 +822,6 @@
     },
     {
       "rule": "foundation-leaf",
-      "importer": "app.domain.plan",
-      "imported": "app.objects",
-      "tracking": "#6846"
-    },
-    {
-      "rule": "foundation-leaf",
       "importer": "app.mcp.vault_tools",
       "imported": "app.instance.vault_carrier",
       "tracking": "#6846"
@@ -1208,12 +1202,6 @@
       "rule": "memory-forward-only",
       "importer": "app.receipts.youtube_sync_receipts",
       "imported": "app.knowledge_acquisition.source_registry",
-      "tracking": "#6846"
-    },
-    {
-      "rule": "memory-forward-only",
-      "importer": "app.stores.plan_store",
-      "imported": "app.planner.schema",
       "tracking": "#6846"
     },
     {

@@ -3,15 +3,34 @@ import shlex
 import typing as t
 
 
-from app.config.database import normalize_database_url, resolve_database_url
+from app.config.database import (
+    DEFAULT_DATABASE_DSN,
+    DatabaseUrlError,
+    normalize_database_url,
+    resolve_database_url,
+    resolve_runtime_database_url,
+    validate_database_url,
+)
 
 
 def resolve_dsn(conninfo: t.Optional[str] = None) -> str:
-    return normalize_database_url(resolve_database_url(os.environ, conninfo, default=False), sqlalchemy=False)
+    resolved = resolve_database_url(os.environ, conninfo, default=False)
+    return normalize_database_url(validate_database_url(resolved), sqlalchemy=False)
 
 
 def resolve_sqlalchemy_url(conninfo: t.Optional[str] = None) -> str:
-    return normalize_database_url(resolve_database_url(os.environ, conninfo, default=False), sqlalchemy=True)
+    resolved = resolve_database_url(os.environ, conninfo, default=False)
+    return normalize_database_url(validate_database_url(resolved), sqlalchemy=True)
+
+
+def resolve_runtime_dsn(conninfo: str | None = None) -> str:
+    """Resolve the connection input at call time, preserving explicit overrides."""
+    if conninfo is not None:
+        if not conninfo.strip():
+            raise DatabaseUrlError()
+        return resolve_dsn(conninfo)
+    runtime_url = resolve_runtime_database_url(os.environ)
+    return resolve_dsn(runtime_url or DEFAULT_DATABASE_DSN)
 
 
 def dsn() -> str:
@@ -49,7 +68,11 @@ def looks_like_prod_dsn(conninfo: t.Optional[str] = None) -> bool:
     This is intentionally conservative: it errs toward flagging ambiguous DSNs
     as prod so the restore refuses rather than silently overwriting prod data.
     """
-    url = resolve_dsn(conninfo)
+    try:
+        url = resolve_dsn(conninfo)
+    except DatabaseUrlError:
+        # An unparseable target is unsafe for destructive operations.
+        return True
     if not url:
         return False
 
@@ -102,7 +125,10 @@ def connect(conninfo: t.Optional[str] = None, **kwargs):
 def ping_postgres(*, timeout: float = 1.0, conninfo: t.Optional[str] = None) -> tuple[bool, str]:
     import psycopg  # noqa: PLC0415
 
-    dsn_value = resolve_dsn(conninfo)
+    try:
+        dsn_value = resolve_dsn(conninfo)
+    except DatabaseUrlError:
+        return False, "postgres unreachable (DatabaseUrlError)"
     if not dsn_value:
         return False, "missing dsn"
     try:

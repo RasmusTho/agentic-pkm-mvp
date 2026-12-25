@@ -4,6 +4,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -234,6 +235,24 @@ def _runtime_env_with_db(tmp_path: Path) -> tuple[Path, Path, dict[str, str]]:
     return repo_root, out_path, env
 
 
+def _synthetic_runtime_env_with_db(tmp_path: Path) -> tuple[Path, Path, dict[str, str]]:
+    source = Path(__file__).resolve().parents[2]
+    root = tmp_path / "synthetic-repo"
+    for relative in ("scripts/export_runtime_env.sh", "scripts/compose_env.py",
+                     "scripts/lib/load_env_defaults.sh", "scripts/lib/runtime_env_writer.py",
+                     "scripts/lib/runtime_env_settings.py"):
+        destination = root / relative
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source / relative, destination)
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    env = {"PATH": os.environ["PATH"], "HOME": str(tmp_path), "PYTHONPATH": str(source),
+           "VAULT_ROOT": str(vault), "RUNTIME_ENV_PATH": str(tmp_path / "runtime.env"),
+           "DATABASE_URL": "postgresql+psycopg://fixture:fixture@db/fixture",
+           "PYTEST_CURRENT_TEST": "synthetic"}
+    return root, tmp_path / "runtime.env", env
+
+
 def _install_settings_location_import_failure(
     tmp_path: Path, env: dict[str, str], *, fail_on_import: int
 ) -> None:
@@ -258,7 +277,7 @@ def _install_settings_location_import_failure(
     private-directory-symlink alternative here), it must instead
     RE-DELEGATE: locate and execute whatever real ``sitecustomize`` module
     this interpreter would have loaded absent the injected hook directory,
-    before installing the controlled ``app.settings.locations`` import
+    before installing the controlled ``app.config.locations`` import
     failure below.
     """
     hook_dir = tmp_path / "python-hook"
@@ -305,7 +324,7 @@ _fail_on = int(os.environ["PKM_SETTINGS_LOCATION_IMPORT_FAIL_ON"])
 
 class _FailSettingsLocations(importlib.abc.MetaPathFinder, importlib.abc.Loader):
     def find_spec(self, fullname, path=None, target=None):
-        if fullname != "app.settings.locations":
+        if fullname != "app.config.locations":
             return None
         count = int(_counter.read_text() if _counter.exists() else "0") + 1
         _counter.write_text(str(count))
@@ -482,14 +501,14 @@ def test_export_runtime_env_import_failure_paths_do_not_leave_unbound_location_h
             statement
             for statement in tree.body
             if isinstance(statement, ast.ImportFrom)
-            and statement.module == "app.settings.locations"
+            and statement.module == "app.config.locations"
         ]
         assert len(location_imports) == 1
         assert {
             alias.name for alias in location_imports[0].names
         } == {"LEGACY_COMPILED_DIR", "resolve_settings_file"}
         assert all(
-            "app.settings.locations" not in ast.unparse(node)
+            "app.config.locations" not in ast.unparse(node)
             for node in ast.walk(tree)
             if isinstance(node, ast.Try)
         )
@@ -719,6 +738,785 @@ def test_export_runtime_env_context_guard_preserves_atomic_target(
     assert out_path.stat().st_mode & 0o777 == 0o600
     assert not list(out_path.parent.glob(".runtime.env.*"))
     assert "private-synthetic-value" not in result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("kind", ["openai_compat", "ollama"])
+@pytest.mark.parametrize("field", ["model", "base_url"])
+@pytest.mark.parametrize("fallback", [False, True])
+def test_export_refuses_multiline_resolved_settings(
+    tmp_path: Path, kind: str, field: str, fallback: bool,
+) -> None:
+    repo_root, out_path, env = _synthetic_runtime_env_with_db(tmp_path)
+    previous = b"previous=preserved\n"
+    out_path.write_bytes(previous)
+    settings = Path(env["VAULT_ROOT"]) / "settings"
+    settings.mkdir()
+    values = {"model": "safe-model", "base_url": "http://synthetic.invalid/v1"}
+    values[field] = "private-canary\nUNEXPECTED_FIELD=1"
+    fence = chr(96) * 3
+    (settings / "providers.md").write_text(
+        f"{fence}yaml settings\nllm:\n  default_chat:\n"
+        f"    kind: {kind}\n    model: {json.dumps(values['model'])}\n"
+        f"    base_url: {json.dumps(values['base_url'])}\n"
+        f"{'embedding: invalid' if fallback else ''}\n{fence}\n",
+        encoding="utf-8",
+    )
+    env.update(LLM_PROVIDER="", LLM_MODEL="", OLLAMA_MODEL="", OPENAI_BASE_URL="",
+               OLLAMA_BASE_URL="", OLLAMA_URL="http://synthetic.invalid", OLLAMA_HOST="",
+               HOST_SECRET_PROVIDER="")
+    result = subprocess.run(
+        ["bash", "scripts/export_runtime_env.sh"], cwd=repo_root, env=env,
+        capture_output=True, text=True, check=False,
+    )
+    assert result.returncode != 0, "multiline setting was accepted"
+    assert "runtime provider settings refused" in result.stderr, "expected settings refusal"
+    assert out_path.read_bytes() == previous, "previous target changed"
+    assert "private-canary" not in result.stdout + result.stderr, "value disclosed"
+
+
+@pytest.mark.parametrize("kind", ["openai_compat", "ollama"])
+def test_export_refuses_yaml_block_scalar_newline(tmp_path: Path, kind: str) -> None:
+    repo_root, out_path, env = _synthetic_runtime_env_with_db(tmp_path)
+    previous = b"previous=preserved\n"
+    out_path.write_bytes(previous)
+    settings = Path(env["VAULT_ROOT"]) / "settings"
+    settings.mkdir()
+    fence = chr(96) * 3
+    (settings / "providers.md").write_text(
+        f"{fence}yaml settings\nllm:\n  default_chat:\n"
+        f"    kind: {kind}\n    base_url: http://synthetic.invalid\n"
+        f"    model: |\n      private-canary\n      UNEXPECTED_FIELD=1\n{fence}\n", encoding="utf-8",
+    )
+    env.update(LLM_PROVIDER="", LLM_MODEL="", OLLAMA_MODEL="", OPENAI_BASE_URL="",
+               OLLAMA_BASE_URL="", OLLAMA_URL="http://synthetic.invalid", HOST_SECRET_PROVIDER="")
+    result = subprocess.run(["bash", "scripts/export_runtime_env.sh"], cwd=repo_root, env=env,
+                            capture_output=True, text=True, check=False)
+    assert result.returncode != 0, "block scalar newline was accepted"
+    assert "runtime provider settings refused" in result.stderr, "expected settings refusal"
+    assert out_path.read_bytes() == previous, "previous target changed"
+    assert "private-canary" not in result.stdout + result.stderr, "value disclosed"
+
+
+@pytest.mark.parametrize("source", ["directory", "invalid-utf8"])
+def test_export_preserves_operator_values_with_unreadable_optional_settings(tmp_path: Path, source: str) -> None:
+    repo_root, out_path, env = _synthetic_runtime_env_with_db(tmp_path)
+    settings = Path(env["VAULT_ROOT"]) / "settings" / "providers.md"
+    settings.parent.mkdir()
+    if source == "directory":
+        settings.mkdir()
+    else:
+        settings.write_bytes(b"\xff")
+    env.update(LLM_PROVIDER="mock", LLM_MODEL="safe", HOST_SECRET_PROVIDER="")
+    result = subprocess.run(["bash", "scripts/export_runtime_env.sh"], cwd=repo_root, env=env,
+                            capture_output=True, text=True, check=False)
+    assert result.returncode == 0, "unused settings blocked export"
+    lines = out_path.read_text(encoding="utf-8").splitlines()
+    assert "LLM_PROVIDER=mock" in lines and "LLM_MODEL=safe" in lines
+
+
+@pytest.mark.parametrize("no_vault", [False, True])
+def test_export_preserves_single_line_provider(tmp_path: Path, no_vault: bool) -> None:
+    repo_root, out_path, env = _synthetic_runtime_env_with_db(tmp_path)
+    value = "custom # synthetic"
+    env.update(LLM_PROVIDER=value, NO_VAULT_MODE=str(int(no_vault)),
+               HOST_SECRET_PROVIDER="")
+    result = subprocess.run(["bash", "scripts/export_runtime_env.sh"], cwd=repo_root, env=env,
+                            capture_output=True, text=True, check=False)
+    assert result.returncode == 0, result.stderr
+    raw = next(line.split("=", 1)[1] for line in out_path.read_text().splitlines()
+               if line.startswith("LLM_PROVIDER="))
+    assert raw == value
+
+
+@pytest.mark.parametrize("quote", ["'", '"'])
+def test_export_refuses_multiline_quoted_defaults(tmp_path: Path, quote: str) -> None:
+    source = Path(__file__).resolve().parents[2]
+    root = tmp_path / "synthetic-repo"
+    for relative in ("scripts/export_runtime_env.sh", "scripts/compose_env.py",
+                     "scripts/lib/load_env_defaults.sh", "scripts/lib/runtime_env_writer.py"):
+        dest = root / relative
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source / relative, dest)
+    (root / ".env").write_text(f"TTS_HOST_ROOT={quote}private-canary\nTTS_ENABLED=true{quote}\n")
+    target = tmp_path / "runtime.env"
+    previous = b"previous=preserved\n"
+    target.write_bytes(previous)
+    env = {"PATH": os.environ["PATH"], "HOME": str(tmp_path), "RUNTIME_ENV_PATH": str(target),
+           "NO_VAULT_MODE": "1", "LLM_PROVIDER": "mock"}
+    result = subprocess.run(["bash", "scripts/export_runtime_env.sh"], cwd=root, env=env,
+                            capture_output=True, text=True, check=False)
+    assert result.returncode != 0, "multiline quoted default was accepted"
+    assert "line separator" in result.stderr, "expected defaults refusal"
+    assert target.read_bytes() == previous, "previous target changed"
+    assert "private-canary" not in result.stdout + result.stderr, "value disclosed"
+
+
+@pytest.mark.parametrize("key", ["llm.default_chat.model", "llm . default_chat . model"])
+def test_export_refuses_multiline_table_cell(tmp_path: Path, key: str) -> None:
+    repo_root, out_path, env = _synthetic_runtime_env_with_db(tmp_path)
+    previous = b"previous=preserved\n"
+    out_path.write_bytes(previous)
+    settings = Path(env["VAULT_ROOT"]) / "settings"
+    settings.mkdir()
+    (settings / "providers.md").write_text(
+        f"| llm.default_chat.kind | openai_compat |\n"
+        f"| {key} | private-canary\u2028UNEXPECTED_FIELD=1 |\n", encoding="utf-8",
+    )
+    env.update(LLM_PROVIDER="mock", LLM_MODEL="", HOST_SECRET_PROVIDER="")
+    result = subprocess.run(["bash", "scripts/export_runtime_env.sh"], cwd=repo_root, env=env,
+                            capture_output=True, text=True, check=False)
+    assert result.returncode != 0, "multiline table cell was accepted"
+    assert "runtime provider settings refused" in result.stderr, "expected settings refusal"
+    assert out_path.read_bytes() == previous, "previous target changed"
+    assert "private-canary" not in result.stdout + result.stderr, "value disclosed"
+
+
+def test_export_refuses_multiline_derived_dispatcher_path(tmp_path: Path) -> None:
+    root, target, env = _synthetic_runtime_env_with_db(tmp_path)
+    unsafe_root = root.with_name("repo\nEXTRA=1")
+    root.rename(unsafe_root)
+    previous = b"previous=preserved\n"
+    target.write_bytes(previous)
+    env.update(LLM_PROVIDER="mock")
+    result = subprocess.run(["bash", "scripts/export_runtime_env.sh"], cwd=unsafe_root, env=env,
+                            capture_output=True, text=True, check=False)
+    assert result.returncode != 0, "multiline derived path was accepted"
+    assert "runtime env value refused" in result.stderr, "expected path refusal"
+    assert target.read_bytes() == previous, "previous target changed"
+    assert "EXTRA=1" not in result.stdout + result.stderr, "value disclosed"
+
+
+@pytest.mark.parametrize("payload", [b"", b"partial", b"partial\0extra\0"])
+def test_runtime_env_update_rejects_incomplete_transport(tmp_path: Path, payload: bytes) -> None:
+    repo_root = Path(__file__).resolve().parents[2]
+    target = tmp_path / "runtime.env"
+    previous = b"KEY=previous\n"
+    target.write_bytes(previous)
+    env = {"PATH": os.environ["PATH"], "PKM_RUNTIME_ENV_WRITER_TOKEN": "a" * 32}
+    subprocess.run(["python3", "scripts/lib/runtime_env_writer.py", "claim", str(target)],
+                   cwd=repo_root, env=env, check=True)
+    result = subprocess.run(["python3", "scripts/lib/runtime_env_writer.py", "upsert-stdin", str(target), "KEY"],
+                            cwd=repo_root, env=env, input=payload, capture_output=True, check=False)
+    assert result.returncode != 0, "incomplete transport was accepted"
+    assert target.read_bytes() == previous, "previous target changed"
+
+
+def test_export_encodes_fallback_ollama_model(tmp_path: Path) -> None:
+    repo_root, out_path, env = _synthetic_runtime_env_with_db(tmp_path)
+    settings = Path(env["VAULT_ROOT"]) / "settings"
+    settings.mkdir()
+    fence = chr(96) * 3
+    value = "cost-$PLAN # fast"
+    (settings / "providers.md").write_text(
+        f"{fence}yaml settings\nllm:\n  default_chat:\n    kind: ollama\n"
+        f"    model: {json.dumps(value)}\nembedding: invalid\n{fence}\n", encoding="utf-8",
+    )
+    env.update(LLM_PROVIDER="", LLM_MODEL="", OLLAMA_MODEL="", OPENAI_BASE_URL="",
+               OLLAMA_BASE_URL="", OLLAMA_URL="http://synthetic.invalid", OLLAMA_HOST="",
+               HOST_SECRET_PROVIDER="")
+    result = subprocess.run(["bash", "scripts/export_runtime_env.sh"], cwd=repo_root, env=env,
+                            capture_output=True, text=True, check=False)
+    assert result.returncode == 0, result.stderr
+    raw = next(line.split("=", 1)[1] for line in out_path.read_text().splitlines()
+               if line.startswith("LLM_MODEL="))
+    assert compose_env_value(raw) == value
+
+
+def test_export_ignores_unused_provider_examples(tmp_path: Path) -> None:
+    root, target, env = _synthetic_runtime_env_with_db(tmp_path)
+    settings = Path(env["VAULT_ROOT"]) / "settings"
+    settings.mkdir()
+    fence = chr(96) * 3
+    (settings / "providers.md").write_text(
+        f"## Providers\n{fence}yaml settings\nllm:\n  default_chat:\n"
+        f"    kind: openai_compat\n    model: fixture-model\n{fence}\n"
+        f"{fence}yaml settings\n- unused example\n{fence}\n",
+        encoding="utf-8",
+    )
+    env.update(LLM_PROVIDER="", LLM_MODEL="")
+    result = subprocess.run(["bash", "scripts/export_runtime_env.sh"], cwd=root, env=env,
+                            capture_output=True, text=True, check=False)
+    assert result.returncode == 0, "valid selected provider was refused"
+    lines = target.read_text(encoding="utf-8").splitlines()
+    assert "LLM_PROVIDER=openai" in lines and "LLM_MODEL=fixture-model" in lines
+
+
+@pytest.mark.parametrize("source", ["direct", "merged", "invalid-tail"])
+def test_export_preserves_safe_yaml_values_after_parsing(tmp_path: Path, source: str) -> None:
+    root, target, env = _synthetic_runtime_env_with_db(tmp_path)
+    settings = Path(env["VAULT_ROOT"]) / "settings"
+    settings.mkdir()
+    fence = chr(96) * 3
+    if source == "merged":
+        fields = "    <<:\n      model: fixture\x85      base_url: http://synthetic.invalid\n"
+    else:
+        fields = "    model: fixture\x85    base_url: http://synthetic.invalid" + ("\x0b" if source == "invalid-tail" else "") + "\n"
+    (settings / "providers.md").write_text(
+        f"{fence}yaml settings\nllm:\n  default_chat:\n    kind: openai_compat\n{fields}{fence}\n", encoding="utf-8",
+    )
+    previous = b"previous=preserved\n"
+    target.write_bytes(previous)
+    env.update(LLM_PROVIDER="", LLM_MODEL="")
+    result = subprocess.run(["bash", "scripts/export_runtime_env.sh"], cwd=root, env=env,
+                            capture_output=True, text=True, check=False)
+    assert result.returncode == 0, "safe parsed value was refused"
+    lines = target.read_text(encoding="utf-8").splitlines()
+    assert "LLM_MODEL=fixture" in lines
+    assert not any(line.startswith("UNEXPECTED_FIELD=") for line in lines)
+
+
+def test_export_preserves_textual_fallback_model(tmp_path: Path) -> None:
+    root, target, env = _synthetic_runtime_env_with_db(tmp_path)
+    settings = Path(env["VAULT_ROOT"]) / "settings"
+    settings.mkdir()
+    fence = chr(96) * 3
+    (settings / "providers.md").write_text(
+        f"{fence}yaml settings\nllm:\n  default_chat:\n    kind: openai_compat\n"
+        f"    model: 2024-01-01\nembedding: invalid\n{fence}\n", encoding="utf-8",
+    )
+    env.update(LLM_PROVIDER="", LLM_MODEL="")
+    result = subprocess.run(["bash", "scripts/export_runtime_env.sh"], cwd=root, env=env,
+                            capture_output=True, text=True, check=False)
+    assert result.returncode == 0, "textual fallback model was refused"
+    assert "LLM_MODEL=2024-01-01" in target.read_text(encoding="utf-8").splitlines()
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+def test_export_preserves_yaml_folded_single_line_model(tmp_path: Path, fallback: bool) -> None:
+    root, target, env = _synthetic_runtime_env_with_db(tmp_path)
+    settings = Path(env["VAULT_ROOT"]) / "settings"
+    settings.mkdir()
+    fence = chr(96) * 3
+    (settings / "providers.md").write_text(
+        f'{fence}yaml settings\nllm:\n  default_chat:\n'
+        f'    kind: openai_compat\n    model: "fixture\n      model"\n'
+        f'{"embedding: invalid" if fallback else ""}\n{fence}\n', encoding="utf-8",
+    )
+    env.update(LLM_PROVIDER="", LLM_MODEL="")
+    result = subprocess.run(["bash", "scripts/export_runtime_env.sh"], cwd=root, env=env,
+                            capture_output=True, text=True, check=False)
+    assert result.returncode == 0, "valid folded model was refused"
+    raw = next(line.split("=", 1)[1] for line in target.read_text(encoding="utf-8").splitlines()
+               if line.startswith("LLM_MODEL="))
+    assert compose_env_value(raw) == "fixture model"
+
+
+@pytest.mark.parametrize("no_vault", [False, True])
+@pytest.mark.parametrize("fallback", [False, True])
+def test_export_ignores_overridden_multiline_provider_model(tmp_path: Path, no_vault: bool, fallback: bool) -> None:
+    root, target, env = _synthetic_runtime_env_with_db(tmp_path)
+    settings = Path(env["VAULT_ROOT"]) / "settings"
+    settings.mkdir()
+    fence = chr(96) * 3
+    (settings / "providers.md").write_text(
+        f'{fence}yaml settings\nllm:\n  default_chat:\n'
+        f'    kind: openai_compat\n    model: "private-canary\\nUNEXPECTED_FIELD=1"\n'
+        f'{"embedding: invalid" if fallback else ""}\n{fence}\n',
+        encoding="utf-8",
+    )
+    env.update(LLM_PROVIDER="mock", LLM_MODEL="safe", NO_VAULT_MODE=str(int(no_vault)))
+    result = subprocess.run(["bash", "scripts/export_runtime_env.sh"], cwd=root, env=env,
+                            capture_output=True, text=True, check=False)
+    assert result.returncode == 0, "overridden setting blocked export"
+    lines = target.read_text(encoding="utf-8").splitlines()
+    assert "LLM_PROVIDER=mock" in lines
+    if not no_vault:
+        assert "LLM_MODEL=safe" in lines
+    assert not any(line.startswith("UNEXPECTED_FIELD=") for line in lines)
+    assert "private-canary" not in result.stdout + result.stderr, "value disclosed"
+
+
+def test_export_preserves_compiler_trimmed_block_scalar(tmp_path: Path) -> None:
+    root, target, env = _synthetic_runtime_env_with_db(tmp_path)
+    settings = Path(env["VAULT_ROOT"]) / "settings"
+    settings.mkdir()
+    fence = chr(96) * 3
+    (settings / "providers.md").write_text(
+        f"{fence}yaml settings\nllm:\n  default_chat:\n"
+        f"    kind: openai_compat\n    model: |\n      fixture-model\n{fence}\n", encoding="utf-8",
+    )
+    env.update(LLM_PROVIDER="", LLM_MODEL="")
+    result = subprocess.run(["bash", "scripts/export_runtime_env.sh"], cwd=root, env=env,
+                            capture_output=True, text=True, check=False)
+    assert result.returncode == 0, "effective single-line model was refused"
+    assert "LLM_MODEL=fixture-model" in target.read_text(encoding="utf-8").splitlines()
+
+
+def test_export_preserves_safe_inline_fallback_value(tmp_path: Path) -> None:
+    root, target, env = _synthetic_runtime_env_with_db(tmp_path)
+    settings = Path(env["VAULT_ROOT"]) / "settings"
+    settings.mkdir()
+    fence = chr(96) * 3
+    (settings / "providers.md").write_text(
+        f"Example {fence}yaml settings\nllm:\n  default_chat:\n"
+        f"    kind: openai_compat\n    model: \"private-canary\x85UNEXPECTED_FIELD=1\"\n{fence}\n"
+        f"{fence}yaml settings\nembedding: invalid\n{fence}\n", encoding="utf-8",
+    )
+    previous = b"previous=preserved\n"
+    target.write_bytes(previous)
+    env.update(LLM_PROVIDER="", LLM_MODEL="")
+    result = subprocess.run(["bash", "scripts/export_runtime_env.sh"], cwd=root, env=env,
+                            capture_output=True, text=True, check=False)
+    assert result.returncode == 0, "safe parsed fallback was refused"
+    lines = target.read_text(encoding="utf-8").splitlines()
+    assert "LLM_MODEL=private-canary UNEXPECTED_FIELD=1" in lines
+    assert not any(line.startswith("UNEXPECTED_FIELD=") for line in lines)
+    assert "private-canary" not in result.stdout + result.stderr, "value disclosed"
+
+
+def test_export_preserves_safe_value_after_repeated_sections(tmp_path: Path) -> None:
+    root, target, env = _synthetic_runtime_env_with_db(tmp_path)
+    settings = Path(env["VAULT_ROOT"]) / "settings"
+    settings.mkdir()
+    fence = chr(96) * 3
+    (settings / "providers.md").write_text(
+        f'## A\n{fence}yaml settings\nllm:\n  default_chat:\n'
+        f'    kind: openai_compat\n    model: "private-canary\x85UNEXPECTED_FIELD=1"\n{fence}\n'
+        f'## B\n{fence}yaml settings\nllm:\n  default_chat:\n'
+        f'    kind: openai_compat\n    model: safe\n{fence}\n'
+        f'## B\n{fence}yaml settings\nllm:\n  default_chat: null\n{fence}\n'
+        f'## B\n{fence}yaml settings\nllm:\n  default_chat:\n'
+        f'    kind: openai_compat\n{fence}\n'
+        f'## Example\n{fence}yaml settings\n- unrelated example\n{fence}\n', encoding="utf-8",
+    )
+    previous = b"previous=preserved\n"
+    target.write_bytes(previous)
+    env.update(LLM_PROVIDER="", LLM_MODEL="")
+    result = subprocess.run(["bash", "scripts/export_runtime_env.sh"], cwd=root, env=env,
+                            capture_output=True, text=True, check=False)
+    assert result.returncode == 0, "safe effective value was refused"
+    lines = target.read_text(encoding="utf-8").splitlines()
+    assert "LLM_MODEL=private-canary UNEXPECTED_FIELD=1" in lines
+    assert not any(line.startswith("UNEXPECTED_FIELD=") for line in lines)
+    assert "private-canary" not in result.stdout + result.stderr, "value disclosed"
+
+
+def test_export_ignores_overridden_inline_sibling(tmp_path: Path) -> None:
+    root, target, env = _synthetic_runtime_env_with_db(tmp_path)
+    settings = Path(env["VAULT_ROOT"]) / "settings"
+    settings.mkdir()
+    fence = chr(96) * 3
+    (settings / "providers.md").write_text(
+        f'{fence}yaml settings\nllm: {{default_chat: {{kind: openai_compat, '
+        f'model: "private-canary\x85UNEXPECTED_FIELD=1"}}}}\n{fence}\n', encoding="utf-8",
+    )
+    env.update(LLM_PROVIDER="", LLM_MODEL="safe")
+    result = subprocess.run(["bash", "scripts/export_runtime_env.sh"], cwd=root, env=env,
+                            capture_output=True, text=True, check=False)
+    assert result.returncode == 0, "unused inline sibling blocked export"
+    assert "LLM_MODEL=safe" in target.read_text(encoding="utf-8").splitlines()
+    assert "private-canary" not in result.stdout + result.stderr, "value disclosed"
+
+
+def test_export_ignores_unusable_optional_provider_block(tmp_path: Path) -> None:
+    root, target, env = _synthetic_runtime_env_with_db(tmp_path)
+    settings = Path(env["VAULT_ROOT"]) / "settings"
+    settings.mkdir()
+    fence = chr(96) * 3
+    (settings / "providers.md").write_text(f"{fence}yaml settings\nllm: []\n{fence}\n")
+    env.update(LLM_PROVIDER="mock", LLM_MODEL="safe")
+    result = subprocess.run(["bash", "scripts/export_runtime_env.sh"], cwd=root, env=env,
+                            capture_output=True, text=True, check=False)
+    assert result.returncode == 0, "unused provider block blocked export"
+    assert "LLM_MODEL=safe" in target.read_text(encoding="utf-8").splitlines()
+
+
+def test_export_fallback_preserves_merged_provider_values(tmp_path: Path) -> None:
+    root, target, env = _synthetic_runtime_env_with_db(tmp_path)
+    settings = Path(env["VAULT_ROOT"]) / "settings"
+    settings.mkdir()
+    fence = chr(96) * 3
+    (settings / "providers.md").write_text(
+        f"{fence}yaml settings\nllm:\n  default_chat:\n"
+        f"    <<: {{kind: openai_compat, model: chosen, base_url: http://synthetic.invalid}}\n"
+        f"embedding: invalid\n{fence}\n"
+    )
+    env.update(LLM_PROVIDER="", LLM_MODEL="", OPENAI_BASE_URL="")
+    result = subprocess.run(["bash", "scripts/export_runtime_env.sh"], cwd=root, env=env,
+                            capture_output=True, text=True, check=False)
+    assert result.returncode == 0, "merged fallback was refused"
+    lines = target.read_text(encoding="utf-8").splitlines()
+    assert "LLM_PROVIDER=openai" in lines and "LLM_MODEL=chosen" in lines
+    assert "OPENAI_BASE_URL=http://synthetic.invalid" in lines
+
+
+def test_export_fallback_preserves_ollama_endpoint(tmp_path: Path) -> None:
+    root, target, env = _synthetic_runtime_env_with_db(tmp_path)
+    settings = Path(env["VAULT_ROOT"]) / "settings"
+    settings.mkdir()
+    fence = chr(96) * 3
+    (settings / "providers.md").write_text(
+        f"{fence}yaml settings\nllm:\n  default_chat:\n"
+        "    kind: ollama\n    model: chosen\n    base_url: http://synthetic.invalid\n"
+        f"embedding: invalid\n{fence}\n"
+    )
+    env.update(LLM_PROVIDER="", LLM_MODEL="")
+    result = subprocess.run(["bash", "scripts/export_runtime_env.sh"], cwd=root, env=env,
+                            capture_output=True, text=True, check=False)
+    assert result.returncode == 0, "selected fallback endpoint was refused"
+    lines = target.read_text(encoding="utf-8").splitlines()
+    assert "LLM_PROVIDER=ollama" in lines
+    assert "OLLAMA_HOST=http://synthetic.invalid" in lines
+    assert "OLLAMA_URL=http://synthetic.invalid" in lines
+
+
+def test_export_fallback_tolerates_unrelated_yaml_constructor_error(tmp_path: Path) -> None:
+    root, target, env = _synthetic_runtime_env_with_db(tmp_path)
+    settings = Path(env["VAULT_ROOT"]) / "settings"
+    settings.mkdir()
+    fence = chr(96) * 3
+    (settings / "providers.md").write_text(
+        f"{fence}yaml settings\nllm:\n  default_chat:\n"
+        f"    kind: openai_compat\n    model: chosen\nother: !!bool invalid\n{fence}\n"
+    )
+    env.update(LLM_PROVIDER="", LLM_MODEL="")
+    result = subprocess.run(["bash", "scripts/export_runtime_env.sh"], cwd=root, env=env,
+                            capture_output=True, text=True, check=False)
+    assert result.returncode == 0, "unrelated constructor error blocked export"
+    assert "LLM_MODEL=chosen" in target.read_text(encoding="utf-8").splitlines()
+
+
+@pytest.mark.parametrize("source", ["operator", "defaults"])
+def test_idle_export_ignores_unused_multiline_layout(tmp_path: Path, source: str) -> None:
+    root, target, env = _synthetic_runtime_env_with_db(tmp_path)
+    env.update(NO_VAULT_MODE="1", LLM_PROVIDER="mock")
+    if source == "operator":
+        env["VAULT_DESK_DIR_REL"] = "unused\nUNEXPECTED_FIELD=1"
+        env["WATCHER_SCOPE_GLOB"] = "unused\nUNEXPECTED_FIELD=1"
+    else:
+        (root / ".env").write_text(
+            "VAULT_DESK_DIR_REL='unused\nUNEXPECTED_FIELD=1'\n"
+            "WATCHER_SCOPE_GLOB='unused\nUNEXPECTED_FIELD=1'\n"
+        )
+    result = subprocess.run(["bash", "scripts/export_runtime_env.sh"], cwd=root, env=env,
+                            capture_output=True, text=True, check=False)
+    assert result.returncode == 0, "unused idle layout blocked export"
+    assert not any(line.startswith("UNEXPECTED_FIELD=") for line in target.read_text().splitlines())
+
+
+def test_export_ignores_overridden_multiline_model_alias(tmp_path: Path) -> None:
+    root, target, env = _synthetic_runtime_env_with_db(tmp_path)
+    env.update(LLM_PROVIDER="ollama", OLLAMA_MODEL="chosen", LLM_MODEL="unused\nUNEXPECTED_FIELD=1",
+               OLLAMA_URL="http://synthetic.invalid")
+    result = subprocess.run(["bash", "scripts/export_runtime_env.sh"], cwd=root, env=env,
+                            capture_output=True, text=True, check=False)
+    assert result.returncode == 0, "overridden model blocked export"
+    lines = target.read_text(encoding="utf-8").splitlines()
+    assert "LLM_MODEL=chosen" in lines and "OLLAMA_MODEL=chosen" in lines
+    assert not any(line.startswith("UNEXPECTED_FIELD=") for line in lines)
+
+
+def test_export_preserves_literal_leading_quote_in_runtime_path(tmp_path: Path) -> None:
+    root, _, env = _synthetic_runtime_env_with_db(tmp_path)
+    env.pop("RUNTIME_ENV_PATH")
+    env.update(LLM_PROVIDER="mock")
+    (root / ".env").write_text("RUNTIME_ENV_PATH='synthetic.env\n")
+    result = subprocess.run(["bash", "scripts/export_runtime_env.sh"], cwd=root, env=env,
+                            capture_output=True, text=True, check=False)
+    assert result.returncode == 0, "literal path was refused"
+    assert (root / "'synthetic.env").is_file()
+
+
+@pytest.mark.parametrize("overridden", [False, True])
+def test_export_fallback_tolerates_unrelated_malformed_yaml(tmp_path: Path, overridden: bool) -> None:
+    root, target, env = _synthetic_runtime_env_with_db(tmp_path)
+    settings = Path(env["VAULT_ROOT"]) / "settings"
+    settings.mkdir()
+    fence = chr(96) * 3
+    (settings / "providers.md").write_text(
+        f"{fence}yaml settings\nllm:\n  default_chat:\n"
+        f"    kind: openai_compat\n    model: chosen\nembedding: [\n{fence}\n"
+    )
+    env.update(LLM_PROVIDER="mock" if overridden else "", LLM_MODEL="safe" if overridden else "")
+    result = subprocess.run(["bash", "scripts/export_runtime_env.sh"], cwd=root, env=env,
+                            capture_output=True, text=True, check=False)
+    assert result.returncode == 0, "unrelated malformed setting blocked export"
+    lines = target.read_text(encoding="utf-8").splitlines()
+    assert ("LLM_MODEL=safe" if overridden else "LLM_MODEL=chosen") in lines
+    assert ("LLM_PROVIDER=mock" if overridden else "LLM_PROVIDER=openai") in lines
+
+
+def test_export_ignores_unused_unclosed_default(tmp_path: Path) -> None:
+    root, target, env = _synthetic_runtime_env_with_db(tmp_path)
+    (root / ".env").write_text("UNUSED='literal\nTTS_ENABLED=true\n")
+    env.update(LLM_PROVIDER="mock")
+    result = subprocess.run(["bash", "scripts/export_runtime_env.sh"], cwd=root, env=env,
+                            capture_output=True, text=True, check=False)
+    assert result.returncode == 0, "unused default blocked export"
+    assert "TTS_ENABLED=true" in target.read_text(encoding="utf-8").splitlines()
+
+
+@pytest.mark.parametrize("key", ["OLLAMA_BASE_URL", "DOCKER_OLLAMA_BASE_URL"])
+@pytest.mark.parametrize("active", [False, True])
+def test_export_checks_ollama_urls_only_when_used(tmp_path: Path, key: str, active: bool) -> None:
+    root, target, env = _synthetic_runtime_env_with_db(tmp_path)
+    previous = b"previous=preserved\n"
+    target.write_bytes(previous)
+    env.update(LLM_PROVIDER="ollama" if active else "mock", LLM_MODEL="safe",
+               OPENAI_BASE_URL="http://localhost:11434")
+    env[key] = "http://synthetic.invalid\nUNEXPECTED_FIELD=1"
+    result = subprocess.run(["bash", "scripts/export_runtime_env.sh"], cwd=root, env=env,
+                            capture_output=True, text=True, check=False)
+    if active:
+        assert result.returncode != 0, "selected multiline URL was accepted"
+        assert target.read_bytes() == previous
+    else:
+        assert result.returncode == 0, "inactive URL blocked export"
+        assert not any(line.startswith("UNEXPECTED_FIELD=") for line in target.read_text().splitlines())
+
+
+@pytest.mark.parametrize("key", ["OLLAMA_BASE_URL", "DOCKER_OLLAMA_BASE_URL", "OLLAMA_URL", "OLLAMA_HOST"])
+@pytest.mark.parametrize("active", [False, True])
+def test_export_checks_selected_multiline_ollama_defaults(tmp_path: Path, key: str, active: bool) -> None:
+    root, target, env = _synthetic_runtime_env_with_db(tmp_path)
+    (root / ".env").write_text(f"{key}='http://synthetic.invalid\nUNEXPECTED_FIELD=1'\n")
+    previous = b"previous=preserved\n"
+    target.write_bytes(previous)
+    env.update(LLM_PROVIDER="ollama" if active else "mock", LLM_MODEL="safe")
+    if key == "DOCKER_OLLAMA_BASE_URL":
+        env["OPENAI_BASE_URL"] = "http://localhost:11434"
+    result = subprocess.run(["bash", "scripts/export_runtime_env.sh"], cwd=root, env=env,
+                            capture_output=True, text=True, check=False)
+    if active:
+        assert result.returncode != 0, "selected multiline default was accepted"
+        assert target.read_bytes() == previous
+    else:
+        assert result.returncode == 0, "inactive multiline default blocked export"
+        assert not any(line.startswith("UNEXPECTED_FIELD=") for line in target.read_text().splitlines())
+
+
+@pytest.mark.parametrize("model", ["fixture-model", "fixture-model # selected", "|\n      private-canary"])
+def test_export_without_pyyaml_uses_bounded_fallback(tmp_path: Path, model: str) -> None:
+    root, target, env = _synthetic_runtime_env_with_db(tmp_path)
+    settings = Path(env["VAULT_ROOT"]) / "settings"
+    settings.mkdir()
+    fence = chr(96) * 3
+    (settings / "providers.md").write_text(
+        f"{fence}yaml settings\nllm:\n  default_chat:\n    kind: ollama\n"
+        f"    model: {model}\n{fence}\n", encoding="utf-8",
+    )
+    binary = tmp_path / "bin"
+    binary.mkdir()
+    python = binary / "python3"
+    python.write_text('#!/bin/sh\nexec "$REAL_PYTHON" -S "$@"\n')
+    python.chmod(0o755)
+    env.update(PATH=f"{binary}:{env['PATH']}", REAL_PYTHON=sys.executable, LLM_PROVIDER="", LLM_MODEL="",
+               OLLAMA_URL="http://synthetic.invalid")
+    previous = b"previous=preserved\n"
+    target.write_bytes(previous)
+    result = subprocess.run(["bash", "scripts/export_runtime_env.sh"], cwd=root, env=env,
+                            capture_output=True, text=True, check=False)
+    if model.startswith("fixture-model"):
+        assert result.returncode == 0, "plain fallback was refused"
+        assert "LLM_MODEL=fixture-model" in target.read_text(encoding="utf-8").splitlines()
+    else:
+        assert result.returncode != 0, "multiline fallback was accepted"
+        assert target.read_bytes() == previous, "previous target changed"
+        assert "private-canary" not in result.stdout + result.stderr, "value disclosed"
+
+
+@pytest.mark.parametrize("overridden", [False, True])
+def test_export_without_pyyaml_defers_unsupported_model(tmp_path: Path, overridden: bool) -> None:
+    root, target, env = _synthetic_runtime_env_with_db(tmp_path)
+    settings = Path(env["VAULT_ROOT"]) / "settings"
+    settings.mkdir()
+    fence = chr(96) * 3
+    (settings / "providers.md").write_text(
+        f'{fence}yaml settings\nllm:\n  default_chat:\n    kind: openai_compat\n'
+        f'    model: "fixture\\\\model"\n{fence}\n', encoding="utf-8",
+    )
+    binary = tmp_path / "bin"
+    binary.mkdir()
+    python = binary / "python3"
+    python.write_text('#!/bin/sh\nexec "$REAL_PYTHON" -S "$@"\n')
+    python.chmod(0o755)
+    env.update(PATH=f"{binary}:{env['PATH']}", REAL_PYTHON=sys.executable,
+               LLM_PROVIDER="mock" if overridden else "", LLM_MODEL="safe" if overridden else "")
+    previous = b"previous=preserved\n"
+    target.write_bytes(previous)
+    result = subprocess.run(["bash", "scripts/export_runtime_env.sh"], cwd=root, env=env,
+                            capture_output=True, text=True, check=False)
+    if overridden:
+        assert result.returncode == 0, "unused fallback model blocked export"
+        assert "LLM_MODEL=safe" in target.read_text(encoding="utf-8").splitlines()
+    else:
+        assert result.returncode != 0, "unsupported selected fallback model was accepted"
+        assert target.read_bytes() == previous, "previous target changed"
+
+
+@pytest.mark.parametrize("no_vault", [False, True])
+def test_export_preserves_single_line_host_values(tmp_path: Path, no_vault: bool) -> None:
+    repo_root, out_path, env = _synthetic_runtime_env_with_db(tmp_path)
+    value = 'a = "quoted" $literal # text'
+    env.update(LLM_PROVIDER="mock", NO_VAULT_MODE=str(int(no_vault)), HOST_SECRET_PROVIDER="",
+               TTS_HOST_ROOT=value, API_KEY=value)
+    subprocess.run(["bash", "scripts/export_runtime_env.sh"], cwd=repo_root, env=env, check=True,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    lines = out_path.read_text(encoding="utf-8").splitlines()
+    for key in ("TTS_HOST_ROOT", "API_KEY"):
+        matching = [line.partition("=")[2] for line in lines if line.startswith(key + "=")]
+        assert len(matching) == 1, "assignment count mismatch"
+        assert matching[0] == value, "host value serialization changed"
+
+
+@pytest.mark.parametrize("no_vault", [False, True])
+@pytest.mark.parametrize("extra_key", ["WATCHER_ENABLE", "UNEXPECTED_FIELD"])
+@pytest.mark.parametrize("separator", ["\n", "\r", "\v", "\f", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029"])
+def test_export_refuses_multiline_runtime_values(
+    tmp_path: Path, no_vault: bool, extra_key: str, separator: str
+) -> None:
+    repo_root, out_path, env = _synthetic_runtime_env_with_db(tmp_path)
+    previous = b"previous=preserved\n"
+    out_path.write_bytes(previous)
+    env.update(LLM_PROVIDER="mock", NO_VAULT_MODE=str(int(no_vault)), HOST_SECRET_PROVIDER="")
+    env["TTS_HOST_ROOT"] = f"/synthetic/private-canary{separator}{extra_key}=0"
+    result = subprocess.run(
+        ["bash", "scripts/export_runtime_env.sh"], cwd=repo_root, env=env,
+        capture_output=True, text=True, check=False,
+    )
+    assert result.returncode != 0, "multiline export was accepted"
+    assert out_path.read_bytes() == previous, "previous target changed"
+    assert "private-canary" not in result.stdout + result.stderr, "value disclosed"
+    assert not list(out_path.parent.glob(".runtime.env.*"))
+
+
+@pytest.mark.parametrize("separator", ["\r", "\v", "\f", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029"])
+def test_export_refuses_nonphysical_defaults_separators(tmp_path: Path, separator: str) -> None:
+    source = Path(__file__).resolve().parents[2]
+    root = tmp_path / "synthetic-repo"
+    for relative in (
+        "scripts/export_runtime_env.sh", "scripts/compose_env.py",
+        "scripts/lib/load_env_defaults.sh", "scripts/lib/runtime_env_writer.py",
+    ):
+        dest = root / relative
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source / relative, dest)
+    (root / ".env").write_text(
+        f"TTS_HOST_ROOT=/synthetic/private-canary{separator}TTS_ENABLED=true\n", encoding="utf-8",
+    )
+    target = tmp_path / "runtime.env"
+    previous = b"previous=preserved\n"
+    target.write_bytes(previous)
+    env = {"PATH": os.environ["PATH"], "HOME": str(tmp_path), "RUNTIME_ENV_PATH": str(target),
+           "NO_VAULT_MODE": "1", "LLM_PROVIDER": "mock"}
+    result = subprocess.run(["bash", "scripts/export_runtime_env.sh"], cwd=root, env=env,
+                            capture_output=True, text=True, check=False)
+    assert result.returncode != 0, "unsafe defaults were accepted"
+    assert "runtime environment defaults contain a line separator" in result.stderr, "expected refusal"
+    assert target.read_bytes() == previous, "previous target changed"
+    assert "private-canary" not in result.stdout + result.stderr, "value disclosed"
+
+
+@pytest.mark.parametrize("key", ["LLM_MODEL", "OPENAI_BASE_URL", "WATCHER_SCOPE_GLOB", "VAULT_ROOT"])
+def test_export_refuses_untrimmed_runtime_inputs(tmp_path: Path, key: str) -> None:
+    repo_root, out_path, env = _synthetic_runtime_env_with_db(tmp_path)
+    previous = b"previous=preserved\n"
+    out_path.write_bytes(previous)
+    env.update(LLM_PROVIDER="mock", HOST_SECRET_PROVIDER="")
+    env[key] = "\nprivate-canary=1"
+    result = subprocess.run(
+        ["bash", "scripts/export_runtime_env.sh"], cwd=repo_root, env=env,
+        capture_output=True, text=True, check=False,
+    )
+    assert result.returncode != 0, "multiline input was accepted"
+    assert out_path.read_bytes() == previous, "previous target changed"
+    assert "private-canary" not in result.stdout + result.stderr, "value disclosed"
+
+
+@pytest.mark.parametrize("separator", ["\n", "\r", "\v", "\f", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029"])
+def test_runtime_env_update_refuses_multiline_values(tmp_path: Path, separator: str) -> None:
+    helper = Path(__file__).resolve().parents[2] / "scripts/lib/runtime_env_writer.py"
+    target = tmp_path / "runtime.env"
+    previous = b"KEY=old\nOTHER=kept\n"
+    target.write_bytes(previous)
+    env = {"PATH": os.environ["PATH"], "PKM_RUNTIME_ENV_WRITER_TOKEN": "a" * 32}
+    subprocess.run(["python3", str(helper), "claim", str(target)], env=env, check=True)
+    result = subprocess.run(
+        ["python3", str(helper), "upsert", str(target), "KEY", f"private-canary{separator}OTHER=bad"],
+        env=env, capture_output=True, text=True, check=False,
+    )
+    assert result.returncode != 0, "multiline update was accepted"
+    assert target.read_bytes() == previous, "previous target changed"
+    assert "private-canary" not in result.stdout + result.stderr, "value disclosed"
+
+    value = 'a = "quoted" $literal # text'
+    subprocess.run(["python3", str(helper), "upsert", str(target), "KEY", value], env=env, check=True)
+    lines = target.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 2
+    assert compose_env_value(lines[0].partition("=")[2]) == value
+
+
+def test_endpoint_probe_refuses_multiline_resolved_value(tmp_path: Path) -> None:
+    repo_root = Path(__file__).resolve().parents[2]
+    target = tmp_path / "runtime.env"
+    previous = b"OLLAMA_URL=http://previous.invalid\n"
+    target.write_bytes(previous)
+    env = {"PATH": os.environ["PATH"], "PKM_RUNTIME_ENV_WRITER_TOKEN": "a" * 32,
+           "SYNTHETIC_PROBE": json.dumps({"chosen_base": "http://synthetic.invalid\nprivate-canary=1"}),
+           "TARGET": str(target)}
+    subprocess.run(["python3", "scripts/lib/runtime_env_writer.py", "claim", str(target)],
+                   cwd=repo_root, env=env, check=True)
+    result = subprocess.run(
+        ["bash", "-c", 'source scripts/lib/runtime_endpoint_probe.sh; '
+         'probe_ollama_candidates_in_api_container() { printf "%s" "$SYNTHETIC_PROBE"; }; '
+         'auto_resolve_ollama_runtime_endpoint "$TARGET" synthetic-api'],
+        cwd=repo_root, env=env, capture_output=True, text=True, check=False,
+    )
+    assert result.returncode != 0, "multiline endpoint was accepted"
+    assert target.read_bytes() == previous, "previous target changed"
+    assert "private-canary" not in result.stdout + result.stderr, "value disclosed"
+
+
+@pytest.mark.parametrize("key", ["OLLAMA_BASE_URL", "OLLAMA_EMBED_MODEL"])
+@pytest.mark.parametrize("suffix", ["\n", "\nprivate-canary=1"])
+def test_endpoint_probe_refuses_multiline_inputs_before_docker(
+    tmp_path: Path, key: str, suffix: str,
+) -> None:
+    repo_root = Path(__file__).resolve().parents[2]
+    target = tmp_path / "runtime.env"
+    previous = b"OLLAMA_URL=http://previous.invalid\n"
+    target.write_bytes(previous)
+    binary = tmp_path / "docker"
+    binary.write_text('#!/bin/sh\ntouch "$PROBE_MARKER"\nexit 1\n', encoding="utf-8")
+    binary.chmod(0o755)
+    marker = tmp_path / "docker-called"
+    env = {"PATH": f"{tmp_path}:{os.environ['PATH']}", "PKM_RUNTIME_ENV_WRITER_TOKEN": "a" * 32,
+           "TARGET": str(target), "PROBE_MARKER": str(marker),
+           key: "http://synthetic.invalid" + suffix}
+    subprocess.run(["python3", "scripts/lib/runtime_env_writer.py", "claim", str(target)],
+                   cwd=repo_root, env=env, check=True)
+    result = subprocess.run(
+        ["bash", "-c", 'source scripts/lib/runtime_endpoint_probe.sh; '
+         'auto_resolve_ollama_runtime_endpoint "$TARGET" synthetic-api'],
+        cwd=repo_root, env=env, capture_output=True, text=True, check=False,
+    )
+    assert result.returncode == 78, "expected input refusal"
+    assert not marker.exists(), "probe ran for invalid input"
+    assert target.read_bytes() == previous, "previous target changed"
+    assert "private-canary" not in result.stdout + result.stderr, "value disclosed"
+
+
+def test_runtime_writer_rejects_duplicate_snapshots_without_fencing_owner(tmp_path: Path) -> None:
+    from scripts.lib import runtime_env_writer as writer
+
+    target = tmp_path / "runtime.env"
+    candidate = tmp_path / "candidate.env"
+    target.write_text("export KEY = old\nOTHER=kept\n", encoding="utf-8")
+    candidate.write_text("KEY=one\nexport KEY=two\n", encoding="utf-8")
+    from unittest.mock import patch
+    with patch.dict(os.environ, {"PKM_RUNTIME_ENV_WRITER_TOKEN": "a" * 32}):
+        writer.claim(target)
+        with patch.dict(os.environ, {"PKM_RUNTIME_ENV_WRITER_TOKEN": ""}):
+            with pytest.raises(writer.DuplicateAssignment):
+                writer.publish(target, candidate)
+        writer.upsert(target, "KEY", "new")
+        lines = target.read_text(encoding="utf-8").splitlines()
+        assert lines == ["KEY=new", "OTHER=kept"], "update introduced duplicate"
+        target.write_text("KEY=one\nexport KEY=two\n", encoding="utf-8")
+        previous = target.read_bytes()
+        with pytest.raises(writer.DuplicateAssignment):
+            writer.upsert(target, "OTHER", "new")
+        assert target.read_bytes() == previous, "duplicate snapshot changed"
 
 
 @pytest.mark.skipif(shutil.which("docker") is None, reason="Docker Compose executable required")

@@ -4,12 +4,13 @@ set -euo pipefail
 load_env_defaults_file() {
   local env_file="${1:-}"
   local parser_path
+  local assignments
   [ -n "$env_file" ] || return 0
   [ -f "$env_file" ] || return 0
   parser_path="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/compose_env.py"
 
-  eval "$(
-    python3 - "$env_file" "$parser_path" <<'PY'
+  assignments="$(
+    python3 - "$env_file" "$parser_path" "${2:-}" <<'PY'
 from __future__ import annotations
 
 import importlib.util
@@ -74,11 +75,62 @@ else:
             value = value[: comment.start()].rstrip()
         return value
 
-pattern = re.compile(r"^(?:export[ \t]+)?([A-Za-z_][A-Za-z0-9_]*)[ \t]*=(.*)$")
+pattern = re.compile(r"^(?:export[ \t]+)?([A-Za-z_][A-Za-z0-9_]*)[ \t]*=(.*)$", re.S)
 
+def quote_closed(value: str) -> bool:
+    value = value.lstrip(" \t")
+    if value[:1] not in {"'", '"'}:
+        return True
+    quote, escaped = value[0], False
+    for index in range(1, len(value)):
+        char = value[index]
+        if quote == '"' and escaped:
+            escaped = False
+        elif quote == '"' and char == "\\":
+            escaped = True
+        elif char == quote:
+            suffix = value[index + 1:].lstrip(" \t")
+            return not suffix or suffix.startswith("#")
+    return False
 
-for raw_line in Path(sys.argv[1]).read_text(encoding="utf-8").splitlines():
-    line = raw_line.strip()
+try:
+    text = Path(sys.argv[1]).read_bytes().decode("utf-8")
+except (OSError, UnicodeError):
+    raise SystemExit("ERROR: environment defaults could not be read") from None
+if sys.argv[3] == "runtime":
+    # Check values that can reach the runtime exporter before parsing or
+    # trimming them. Unused defaults retain the ordinary loader behavior.
+    if not parser_path.is_file():
+        raise SystemExit("ERROR: runtime environment parser unavailable")
+    runtime_keys = set(parser.runtime_input_keys(os.environ))
+    record_keys = set(parser.RUNTIME_ENV_INPUT_KEYS) | {"LLM_MODEL", "OLLAMA_BASE_URL", "DOCKER_OLLAMA_BASE_URL", "OLLAMA_URL", "OLLAMA_HOST"}
+    normalized = text.replace("\r\n", "\n")
+    physical = normalized.split("\n")
+    records = []
+    index = 0
+    while index < len(physical):
+        raw_line = physical[index]
+        match = pattern.match(raw_line.lstrip(" \t"))
+        if match and match.group(1) in record_keys:
+            value = match.group(2)
+            if not quote_closed(value):
+                for end in range(index + 1, len(physical)):
+                    candidate = value + "\n" + "\n".join(physical[index + 1:end + 1])
+                    if quote_closed(candidate):
+                        raw_line += "\n" + "\n".join(physical[index + 1:end + 1])
+                        index = end
+                        break
+        records.append(raw_line)
+        index += 1
+    for raw_line in records:
+        match = pattern.match(raw_line.lstrip(" \t"))
+        if not match or match.group(1) not in runtime_keys or match.group(1) in os.environ:
+            continue
+        if any(char in match.group(2) for char in "\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029"):
+            raise SystemExit("ERROR: runtime environment defaults contain a line separator") from None
+
+for raw_line in (records if sys.argv[3] == "runtime" else text.splitlines()):
+    line = raw_line.strip(" \t") if sys.argv[3] == "runtime" else raw_line.strip()
     if not line or line.startswith("#"):
         continue
     match = pattern.match(line)
@@ -87,8 +139,14 @@ for raw_line in Path(sys.argv[1]).read_text(encoding="utf-8").splitlines():
     key, value = match.groups()
     if key in os.environ:
         continue
-    value = compose_env_value(value)
+    if sys.argv[3] == "runtime" and any(char in value for char in "\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029"):
+        # Keep the original value intact until its consumer decides whether
+        # it is selected; never split it into additional assignments.
+        pass
+    else:
+        value = compose_env_value(value)
     print(f"export {key}={shlex.quote(value)}")
 PY
-  )"
+  )" || return $?
+  eval "$assignments"
 }

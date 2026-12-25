@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 from collections.abc import Callable, Mapping
@@ -137,6 +138,10 @@ def consume_acceptance_once(
             or stat.S_IMODE(directory_info.st_mode) != 0o700
         ):
             raise AcceptanceMarkerError()
+        # Serialize creation and validation on the existing directory inode.
+        # Closing this descriptor releases the lock, including on process exit.
+        # An interrupted publication remains on disk and fails closed on retry.
+        fcntl.flock(directory_fd, fcntl.LOCK_EX)
         name = _MARKER_NAMES[consumer]
         try:
             marker_fd = os.open(

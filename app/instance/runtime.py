@@ -791,7 +791,8 @@ class InstanceRegistryRuntime:
         """
 
         from app.instance._storage_boundary import _STORAGE_MUTATION_CAPABILITY
-        from app.settings.locations import read_settings_mapping, resolve_settings_file
+        from app.settings.locations import read_settings_mapping
+        from app.config.locations import resolve_settings_file
 
         if (
             registration.extensions.get("provenance")
@@ -1690,7 +1691,7 @@ def _first_vault_content_complete(path: Path, *, require_contained_paths: bool =
     if not settings.is_dir():
         return False
     if require_contained_paths:
-        from app.settings.locations import resolve_settings_file
+        from app.config.locations import resolve_settings_file
 
         return all(resolve_settings_file(path, filename).is_file() for filename in required)
     return all((settings / filename).is_file() for filename in required)

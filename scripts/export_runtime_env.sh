@@ -32,6 +32,7 @@ print(json.dumps(context))
 OPERATOR_CONTEXT
 )"
 
+python3 scripts/lib/runtime_env_writer.py validate-inputs || exit $?
 source "scripts/lib/load_env_defaults.sh"
 if [ "${HOST_SECRET_PROVIDER:-}" = "bws" ]; then
   # Validate explicit inputs before loading them or creating an output file.
@@ -45,7 +46,7 @@ try:
 except Exception:
     raise SystemExit('BWS database environment refused') from None
 BWS_PREFLIGHT
-  load_env_defaults_file ".env"
+  load_env_defaults_file ".env" runtime
   case "${PKM_ENVIRONMENT:-${COMPOSE_PROJECT_NAME:-}}" in
     dev|pkm-dev) bws_database_name=app_dev ;;
     test|pkm-test) bws_database_name=app_test ;;
@@ -56,12 +57,15 @@ BWS_PREFLIGHT
   export DB_DSN="${DB_DSN:-${DATABASE_URL}}"
   # Mask the legacy synthetic password default before it is loaded.
   export POSTGRES_PASSWORD=""
-  load_env_defaults_file "config/runtime.defaults.env"
+  load_env_defaults_file "config/runtime.defaults.env" runtime
   unset POSTGRES_PASSWORD PGPASSWORD
 else
-  load_env_defaults_file ".env"
-  load_env_defaults_file "config/runtime.defaults.env"
+  load_env_defaults_file ".env" runtime
+  load_env_defaults_file "config/runtime.defaults.env" runtime
 fi
+
+# Check defaults as well as the original operator inputs.
+python3 scripts/lib/runtime_env_writer.py validate-inputs || exit $?
 
 # SIGNBOARD_ROOT is resolved by the launcher (start_full_system.sh) and only
 # forwarded here. This exporter deliberately runs no `app.*` import of its own:
@@ -131,7 +135,7 @@ if context:
         lines.append(f"{key}={compose_env_literal(value)}\n")
     candidate.write_text("".join(lines), encoding="utf-8")
 OPERATOR_CONTEXT
-  mv -f "$runtime_env_output_path" "$runtime_env_path"
+  python3 scripts/lib/runtime_env_writer.py publish "$runtime_env_path" "$runtime_env_output_path"
   trap - EXIT
 }
 
@@ -251,9 +255,12 @@ if [ -n "${DB_DSN:-}" ] && [ -z "${DATABASE_URL:-}" ]; then
 fi
 export DATABASE_URL DB_DSN
 
+dispatcher_host_state_dir="${DISPATCHER_HOST_STATE_DIR:-$ROOT/runtime/dispatcher}"
+printf '%s' "$dispatcher_host_state_dir" | python3 scripts/lib/runtime_env_writer.py validate-stdin || exit $?
+
 cat > "$runtime_env_output_path" <<ENV
 WATCHER_RUNTIME_ENV_FILE=$watcher_runtime_env_file
-DISPATCHER_HOST_STATE_DIR=${DISPATCHER_HOST_STATE_DIR:-$ROOT/runtime/dispatcher}
+DISPATCHER_HOST_STATE_DIR=$dispatcher_host_state_dir
 VAULT_HOST_ROOT=$vault_host_root
 VAULT_ROOT=$container_vault_root
 LOCAL_UID=$local_uid
@@ -274,14 +281,15 @@ from __future__ import annotations
 import os
 import re
 from pathlib import Path
-from scripts.compose_env import compose_env_literal
+from scripts.compose_env import compose_env_literal, require_single_line
+from scripts.lib.runtime_env_settings import read_provider_chat
 
 _operator_provider = os.environ.get("LLM_PROVIDER")
 if not (_operator_provider or "").strip():
     # Importing app.* enforces the runtime provider contract. This short-lived
     # exporter process must inspect settings before it can derive that value.
     os.environ["LLM_PROVIDER"] = "mock"
-from app.settings.locations import LEGACY_COMPILED_DIR, resolve_settings_file
+from app.config.locations import LEGACY_COMPILED_DIR, resolve_settings_file
 
 try:
     from app.settings.compiler import compile_file, merge
@@ -303,8 +311,6 @@ def _load_providers(vault_root: Path) -> object | None:
         "providers.md",
         legacy_paths=(LEGACY_COMPILED_DIR / "providers.md",),
     )
-    if not path.exists():
-        return None
     if compile_file is not None and merge is not None and Providers is not None:
         try:
             sections = compile_file(path)
@@ -316,35 +322,10 @@ def _load_providers(vault_root: Path) -> object | None:
         except Exception:
             pass
     try:
-        text = path.read_text(encoding="utf-8")
+        chat = read_provider_chat(path)
+        kind, model, base_url = (chat.get(key) for key in ("kind", "model", "base_url"))
     except Exception:
-        return None
-    m = re.search(r"```yaml settings\s*(.*?)```", text, re.S)
-    if not m:
-        return None
-    block = m.group(1)
-    kind = model = base_url = None
-    in_default_chat = False
-    for raw in block.splitlines():
-        line = raw.strip()
-        if not line or line.startswith("#"):
-            continue
-        if line.startswith("default_chat:"):
-            in_default_chat = True
-            continue
-        if not in_default_chat:
-            continue
-        key, _, value = line.partition(":")
-        if not _:
-            continue
-        value = value.strip().strip('"').strip("'")
-        key = key.strip()
-        if key == "kind":
-            kind = value
-        elif key == "model":
-            model = value
-        elif key == "base_url":
-            base_url = value
+        raise SystemExit("ERROR: runtime env export refused: invalid provider settings") from None
     if not kind:
         return None
     class _Ref:
@@ -364,11 +345,22 @@ def _load_providers(vault_root: Path) -> object | None:
 providers = _load_providers(Path(os.environ.get("VAULT_ROOT", "vault")))
 llm_ref = providers.llm.get("default_chat") if providers else None
 
+def checked(value: object) -> str | None:
+    if value is not None:
+        try:
+            if not isinstance(value, str):
+                raise ValueError
+            require_single_line(value)
+        except ValueError:
+            raise SystemExit("ERROR: runtime provider settings refused: invalid or multiline value") from None
+    return value
+
+
 env = os.environ
 
 provider = (env.get("LLM_PROVIDER") or "").strip()
 if not provider:
-    kind = (getattr(llm_ref, "kind", "") or "").strip().lower()
+    kind = (checked(getattr(llm_ref, "kind", "")) or "").strip().lower()
     provider = "openai" if kind in {"openai", "openai_compat"} else kind
 if provider:
     print(f"LLM_PROVIDER={provider}")
@@ -379,18 +371,19 @@ ollama_model = None
 if provider == "ollama":
     ollama_model = env.get("OLLAMA_MODEL") or env.get("LLM_MODEL")
     if not ollama_model and Providers is not None and isinstance(providers, Providers):
-        ollama_model = getattr(llm_ref, "model", None)
+        ollama_model = checked(getattr(llm_ref, "model", None))
 
 if ollama_model:
     literal = compose_env_literal(ollama_model)
     print(f"OLLAMA_MODEL={literal}")
     print(f"LLM_MODEL={literal}")
 else:
-    model = (env.get("LLM_MODEL") or "").strip() or (getattr(llm_ref, "model", None) or "").strip()
+    model = (checked(env.get("LLM_MODEL")) or "").strip() or (checked(getattr(llm_ref, "model", None)) or "").strip()
     if model:
-        print(f"LLM_MODEL={model}")
+        literal = compose_env_literal(model) if provider == "ollama" else model
+        print(f"LLM_MODEL={literal}")
 
-base_url = (env.get("OPENAI_BASE_URL") or "").strip() or (getattr(llm_ref, "base_url", None) or "").strip()
+base_url = (env.get("OPENAI_BASE_URL") or "").strip() or (checked(getattr(llm_ref, "base_url", None)) or "").strip()
 if base_url:
     print(f"OPENAI_BASE_URL={base_url}")
 PY
@@ -537,12 +530,12 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from scripts.compose_env import compose_env_literal
+from scripts.compose_env import compose_env_literal, require_single_line
 
 _operator_provider = os.environ.get("LLM_PROVIDER")
 if not (_operator_provider or "").strip():
     os.environ["LLM_PROVIDER"] = "mock"
-from app.settings.locations import LEGACY_COMPILED_DIR, resolve_settings_file
+from app.config.locations import LEGACY_COMPILED_DIR, resolve_settings_file
 
 try:
     from app.settings.compiler import compile_file, merge
@@ -571,8 +564,6 @@ def _load_providers(vault_root: Path) -> object | None:
         "providers.md",
         legacy_paths=(LEGACY_COMPILED_DIR / "providers.md",),
     )
-    if not path.exists():
-        return None
     if compile_file is not None and merge is not None and Providers is not None:
         try:
             sections = compile_file(path)
@@ -582,8 +573,15 @@ def _load_providers(vault_root: Path) -> object | None:
                     merge(payload, value)
             return Providers(**payload)
         except Exception:
-            return None
-    return None
+            pass
+    from types import SimpleNamespace
+    from scripts.lib.runtime_env_settings import read_provider_chat
+    try:
+        chat = read_provider_chat(path)
+    except Exception:
+        raise SystemExit("ERROR: runtime env export refused: invalid provider settings") from None
+    ref = SimpleNamespace(**{key: chat.get(key) for key in ("kind", "model", "base_url")})
+    return SimpleNamespace(llm={"default_chat": ref}, embedding={}) if chat else None
 
 
 vault_root = Path(os.environ.get("VAULT_ROOT", "vault"))
@@ -591,9 +589,25 @@ providers = _load_providers(vault_root)
 llm_ref = providers.llm.get("default_chat") if providers else None
 embed_ref = providers.embedding.get("default") if providers else None
 
+def checked(value: object) -> str | None:
+    if value is not None:
+        try:
+            if not isinstance(value, str):
+                raise ValueError
+            require_single_line(value)
+        except ValueError:
+            raise SystemExit("ERROR: runtime provider settings refused: invalid or multiline value") from None
+    return value
+
+
 def _operator_env(name: str) -> str | None:
-    value = (os.getenv(f"PKM_EXPORT_OPERATOR_{name}") or "").strip()
-    return value or None
+    value = os.getenv(f"PKM_EXPORT_OPERATOR_{name}") or ""
+    if not value.strip():
+        return None
+    try:
+        return require_single_line(value).strip()
+    except ValueError:
+        raise SystemExit("ERROR: runtime provider settings refused: invalid or multiline value") from None
 
 
 base_url = (
@@ -606,20 +620,29 @@ base_url = (
     or os.getenv("OLLAMA_HOST")
     or os.getenv("OPENAI_BASE_URL")
 )
+if base_url:
+    try:
+        require_single_line(base_url)
+    except ValueError:
+        raise SystemExit("ERROR: runtime provider settings refused: invalid or multiline value") from None
 if not base_url:
-    base_url = getattr(llm_ref, "base_url", None) if llm_ref else None
+    base_url = checked(getattr(llm_ref, "base_url", None)) if llm_ref else None
 
 embed_model = os.getenv("OLLAMA_EMBED_MODEL") or os.getenv("EMBED_MODEL")
 if not embed_model:
-    embed_model = getattr(embed_ref, "model", None) if embed_ref else None
+    embed_model = checked(getattr(embed_ref, "model", None)) if embed_ref else None
 
-docker_default_base = os.getenv("DOCKER_OLLAMA_BASE_URL", "").strip()
 if not base_url:
     raise SystemExit(
         "OLLAMA_BASE_URL, OLLAMA_URL, OLLAMA_HOST, or OPENAI_BASE_URL is required when LLM_PROVIDER=ollama"
     )
-if ("127.0.0.1" in base_url or "localhost" in base_url) and docker_default_base:
-    base_url = docker_default_base
+if "127.0.0.1" in base_url or "localhost" in base_url:
+    try:
+        docker_default_base = require_single_line(os.getenv("DOCKER_OLLAMA_BASE_URL", "")).strip()
+    except ValueError:
+        raise SystemExit("ERROR: runtime provider settings refused: invalid or multiline value") from None
+    if docker_default_base:
+        base_url = docker_default_base
 
 base_url = base_url.rstrip("/")
 ollama_host = _strip_v1(base_url)

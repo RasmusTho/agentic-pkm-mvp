@@ -16,7 +16,7 @@ from app.instance.vault_registry import (
     REGISTRY_AUTHORITY_DORMANT,
 )
 from app.knowledge.multiwriter import is_conflict_artifact
-from app.settings.locations import LEGACY_COMPILED_DIR, resolve_settings_file
+from app.config.locations import LEGACY_COMPILED_DIR, resolve_settings_file
 from app.vault.markdown_settings import MarkdownSettingsError, MarkdownSettingsStore
 from app.settings.models import DEFAULT_ASK_SYSTEM_PROMPT, ScreenControlSettings
 

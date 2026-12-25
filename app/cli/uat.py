@@ -22,7 +22,7 @@ from app.receipts.settings_write import (
     durable_settings_write_receipt_exists,
     emit_settings_write_receipt,
 )
-from app.settings.locations import canonical_settings_root, resolve_settings_file
+from app.config.locations import canonical_settings_root, resolve_settings_file
 from app.testing.runtime_contract import failing_check_names, write_contract_report
 from app.vault.layout import ensure_vault_layout, load_layout, normalize_md_filename
 from app.watcher.vault_watcher import VaultWatcher, run_watcher_tick
