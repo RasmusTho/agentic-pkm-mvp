@@ -689,19 +689,26 @@ def test_startup_runtime_env_has_unique_layout_keys(
         progress_path=progress,
         total_timeout=STARTUP_FIXTURE_TIMEOUT_SECONDS,
     )
-    assert result.returncode == 0, result.stderr
-    assert "vault-layout-ensure" in progress.read_text(encoding="utf-8")
+    status = result.returncode
+    assert status == 0, "startup failed"
+    _assert_runtime_value("vault-layout-ensure" in progress.read_text(encoding="utf-8"), True, "layout attempted")
 
     # Check keys before a mapping can hide duplicates. Keep values out of failure output.
     lines = Path(env["RUNTIME_ENV_PATH"]).read_text(encoding="utf-8").splitlines()
     keys = [line.partition("=")[0] for line in lines if "=" in line]
     assert len(keys) == len(set(keys))
     values = dict(line.split("=", 1) for line in lines if "=" in line)
-    assert values["VAULT_INBOX_DIR_REL"] == (initial_inbox if layout_failure else "Inbox")
-    assert values["VAULT_SYSTEM_DIR_REL"] == (initial_system if layout_failure else "System")
-    assert values["WATCHER_SCOPE_GLOB"] == (scope or "Inbox/*.md,Inbox/**/*.md")
-    assert values["LLM_MODEL"] == "mock"
-    assert values["WATCHER_TICK_LOG_PATH"]
+    _assert_runtime_value(values["VAULT_INBOX_DIR_REL"], initial_inbox if layout_failure else "Inbox", "inbox")
+    _assert_runtime_value(values["VAULT_SYSTEM_DIR_REL"], initial_system if layout_failure else "System", "system")
+    _assert_runtime_value(values["WATCHER_SCOPE_GLOB"], scope or "Inbox/*.md,Inbox/**/*.md", "scope")
+    _assert_runtime_value(values["LLM_MODEL"], "mock", "model")
+    _assert_runtime_value(bool(values["WATCHER_TICK_LOG_PATH"]), True, "tick path present")
+
+
+def _assert_runtime_value(actual: object, expected: object, field: str) -> None:
+    # Keep generated values out of pytest's assertion introspection and CI logs.
+    matches = actual == expected
+    assert matches, f"runtime {field} mismatch"
 
 
 def _writer_env(root: Path, scope: str = "") -> dict[str, str]:
@@ -780,16 +787,16 @@ def test_concurrent_startup_runtime_env_keeps_unique_watcher_keys(
     finally:
         _finish_gated_writer(writer, gate)
     assert writer.returncode == 75
-    assert Path(first["RUNTIME_ENV_PATH"]).read_bytes() == winner
+    _assert_runtime_value(Path(first["RUNTIME_ENV_PATH"]).read_bytes(), winner, "winner file")
     lines = Path(first["RUNTIME_ENV_PATH"]).read_text(encoding="utf-8").splitlines()
     keys = [line.partition("=")[0] for line in lines if "=" in line]
     assert len(keys) == len(set(keys))
     values = dict(line.split("=", 1) for line in lines if "=" in line)
     assert keys.count("WATCHER_TICK_LOG_PATH") == keys.count("WATCHER_SCOPE_GLOB") == 1
-    assert values["WATCHER_SCOPE_GLOB"] == (
-        second["WATCHER_SCOPE_GLOB"] or "Inbox/*.md,Inbox/**/*.md"
+    _assert_runtime_value(
+        values["WATCHER_SCOPE_GLOB"], second["WATCHER_SCOPE_GLOB"] or "Inbox/*.md,Inbox/**/*.md", "scope",
     )
-    assert values["VAULT_INBOX_DIR_REL"] == "Inbox"
+    _assert_runtime_value(values["VAULT_INBOX_DIR_REL"], "Inbox", "inbox")
 
 
 def test_runtime_env_writer_isolation_and_recovery(tmp_path: Path) -> None:
@@ -818,7 +825,7 @@ def test_runtime_env_writer_isolation_and_recovery(tmp_path: Path) -> None:
     ''')
     assert _wait_writer(_start_writer(second)) == 42
     lock = Path(second["RUNTIME_ENV_PATH"] + ".writer.lock")
-    assert json.loads(lock.read_text(encoding="utf-8")) == {}
+    _assert_runtime_value(json.loads(lock.read_text(encoding="utf-8")), {}, "released lock")
     bash.unlink()
     assert _wait_writer(_start_writer(second)) == 0
 
@@ -844,7 +851,7 @@ def test_runtime_env_writer_isolation_and_recovery(tmp_path: Path) -> None:
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10, check=False,
         )
         assert stale.returncode == 75
-        assert target.read_bytes() == before
+        _assert_runtime_value(target.read_bytes(), before, "recovered file")
     finally:
         Path(str(interrupted_gate) + ".release").touch()
         if interrupted.poll() is None:
@@ -860,7 +867,7 @@ def test_runtime_env_writer_isolation_and_recovery(tmp_path: Path) -> None:
         keys = [line.partition("=")[0] for line in lines if "=" in line]
         assert len(keys) == len(set(keys))
         values = dict(line.split("=", 1) for line in lines if "=" in line)
-        assert values["WATCHER_SCOPE_GLOB"] == scope
+        _assert_runtime_value(values["WATCHER_SCOPE_GLOB"], scope, "isolated scope")
     _assert_writer_fencing(tmp_path)
 
 
@@ -871,35 +878,35 @@ def _assert_writer_fencing(root: Path) -> None:
     env = {"PATH": os.environ["PATH"], "HOME": str(root), "PYTEST_CURRENT_TEST": "synthetic"}
     old_token, new_token = "a" * 32, "b" * 32
 
-    def invoke(operation: str, *args: str, token: str = "") -> subprocess.CompletedProcess[str]:
+    def invoke(operation: str, *args: str, token: str = "") -> int:
         child_env = dict(env)
         if token:
             child_env["PKM_RUNTIME_ENV_WRITER_TOKEN"] = token
         return subprocess.run(
             [sys.executable, str(helper), operation, str(target), *args],
             env=child_env, capture_output=True, text=True, timeout=10, check=False,
-        )
+        ).returncode
 
     candidate.write_text("KEY=original\n", encoding="utf-8")
-    assert invoke("claim", token=old_token).returncode == 0
-    assert invoke("publish", str(candidate), token=old_token).returncode == 0
+    assert invoke("claim", token=old_token) == 0
+    assert invoke("publish", str(candidate), token=old_token) == 0
     candidate.write_text("KEY=replacement\n", encoding="utf-8")
-    assert invoke("claim", token=new_token).returncode == 0
-    assert invoke("publish", str(candidate), token=new_token).returncode == 0
+    assert invoke("claim", token=new_token) == 0
+    assert invoke("publish", str(candidate), token=new_token) == 0
     candidate.write_text("KEY=standalone\n", encoding="utf-8")
-    assert invoke("upsert", "KEY", "stale", token=old_token).returncode == 75
-    assert invoke("release", token=old_token).returncode == 75
-    assert target.read_text(encoding="utf-8") == "KEY=replacement\n"
+    assert invoke("upsert", "KEY", "stale", token=old_token) == 75
+    assert invoke("release", token=old_token) == 75
+    _assert_runtime_value(target.read_text(encoding="utf-8"), "KEY=replacement\n", "replacement file")
 
     # Failure after fencing but before replacement leaves the complete file
     # intact, and neither the old writer nor a later retry can append stale data.
-    assert invoke("claim", token=old_token).returncode == 0
-    assert invoke("publish", str(root / "missing.env"), token=old_token).returncode == 1
-    assert target.read_text(encoding="utf-8") == "KEY=replacement\n"
-    assert invoke("upsert", "KEY", "stale", token=new_token).returncode == 75
+    assert invoke("claim", token=old_token) == 0
+    assert invoke("publish", str(root / "missing.env"), token=old_token) == 1
+    _assert_runtime_value(target.read_text(encoding="utf-8"), "KEY=replacement\n", "failed publication")
+    assert invoke("upsert", "KEY", "stale", token=new_token) == 75
     candidate.write_text("KEY=replacement\n", encoding="utf-8")
-    assert invoke("claim", token=new_token).returncode == 0
-    assert invoke("publish", str(candidate), token=new_token).returncode == 0
+    assert invoke("claim", token=new_token) == 0
+    assert invoke("publish", str(candidate), token=new_token) == 0
     candidate.write_text("KEY=standalone\n", encoding="utf-8")
 
     lock = Path(str(target) + ".writer.lock")
@@ -909,7 +916,7 @@ def _assert_writer_fencing(root: Path) -> None:
         env=env, capture_output=True, timeout=10, check=False,
     )
     assert collision.returncode == 1
-    assert lock.read_bytes() == previous_lock
+    _assert_runtime_value(lock.read_bytes(), previous_lock, "protected lock")
     assert candidate.exists()
 
     # A failed ownership update must not publish the standalone candidate.
@@ -920,13 +927,13 @@ def _assert_writer_fencing(root: Path) -> None:
     ):
         with pytest.raises(OSError):
             writer.publish(target, candidate)
-    assert target.read_text(encoding="utf-8") == "KEY=replacement\n"
+    _assert_runtime_value(target.read_text(encoding="utf-8"), "KEY=replacement\n", "failed state update")
     assert candidate.exists()
 
     # A standalone publication also fences the previous startup generation.
-    assert invoke("publish", str(candidate)).returncode == 0
-    assert invoke("upsert", "KEY", "stale", token=new_token).returncode == 75
-    assert target.read_text(encoding="utf-8") == "KEY=standalone\n"
+    assert invoke("publish", str(candidate)) == 0
+    assert invoke("upsert", "KEY", "stale", token=new_token) == 75
+    _assert_runtime_value(target.read_text(encoding="utf-8"), "KEY=standalone\n", "standalone file")
 
     target = root / "linked.env"
     lock = Path(str(target) + ".writer.lock")
@@ -934,8 +941,8 @@ def _assert_writer_fencing(root: Path) -> None:
     protected.write_text("untouched", encoding="utf-8")
     os.link(protected, lock)
     candidate.write_text("KEY=linked\n", encoding="utf-8")
-    assert invoke("publish", str(candidate), token=new_token).returncode == 1
-    assert protected.read_text(encoding="utf-8") == "untouched"
+    assert invoke("publish", str(candidate), token=new_token) == 1
+    _assert_runtime_value(protected.read_text(encoding="utf-8"), "untouched", "protected file")
 
 
 def test_launcher_tests_do_not_write_repo_runtime_env(tmp_path: Path) -> None:
