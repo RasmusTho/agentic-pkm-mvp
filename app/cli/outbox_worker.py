@@ -12,7 +12,7 @@ if TYPE_CHECKING:
 def production_outbox_handlers() -> WorkerHandlers:
     from app.agents.panel_agent.execution import refresh_panel_note_object, run_panel_note_execution
     from app.eval.failure_capture import draft_dead_letter_case, is_schema_violation_reason
-    from app.indexer.consumer import process_event as process_indexer_event
+    from app.indexer.consumer import prepare_index_embedding, process_event as process_indexer_event
     from app.episode_debrief.synthesis import DebriefSynthesisError, synthesize_debrief
     from app.promotion.consumer import consume_promotion_intent_payload
     from app.workers.outbox_worker import WorkerHandlers
@@ -30,6 +30,7 @@ def production_outbox_handlers() -> WorkerHandlers:
         consume_promotion=consume_promotion_intent_payload,
         synthesize_debrief=debrief,
         process_indexer_event=process_indexer_event,
+        prepare_index_embedding=prepare_index_embedding,
         draft_dead_letter_case=draft_dead_letter_case,
         is_schema_violation_reason=is_schema_violation_reason,
     )

@@ -7,7 +7,7 @@ import os
 import stat
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping
@@ -148,6 +148,7 @@ class WorkerHandlers:
     consume_promotion: Callable[..., Any] | None = None
     synthesize_debrief: Callable[..., Any] | None = None
     process_indexer_event: Callable[..., Any] | None = None
+    prepare_index_embedding: Callable[..., Any] | None = None
     draft_dead_letter_case: Callable[..., Any] | None = None
     is_schema_violation_reason: Callable[..., bool] | None = None
 
@@ -185,6 +186,22 @@ def _begin_feature_effect(
             f"singleton row {message['id']} needs effect reconciliation before dispatch"
         )
     return True
+
+def _index_dispatch_event(payload: Mapping[str, Any], trace_id: str) -> dict[str, Any]:
+    return {"event": INDEX_EMBEDDING_REQUESTED, "payload": dict(payload), "trace_id": trace_id}
+
+
+def _prepare_index_handler(message, payload, trace_id, handlers):
+    """Perform the read-only index preflight before consuming the durable attempt."""
+    if message.get("topic") != INDEX_EMBEDDING_REQUESTED or handlers is None:
+        return handlers
+    if handlers.prepare_index_embedding is None:
+        return handlers
+    _validate_dispatch_payload(INDEX_EMBEDDING_REQUESTED, payload, message=message)
+    process = _require_handler(handlers, "process_indexer_event")
+    prepared = handlers.prepare_index_embedding(_index_dispatch_event(payload, trace_id), process)
+    return replace(handlers, process_indexer_event=prepared)
+
 
 def _require_topic_handlers(topic: str | None, handlers: WorkerHandlers | None) -> None:
     if topic == PANEL_SCAN_REQUESTED:
@@ -496,10 +513,11 @@ def run_once(
     with worker_effect_window(message, runtime=binding_runtime):
         guarded = False
         try:
-            guarded = _begin_feature_effect(message, handlers)
+            dispatch_handlers = _prepare_index_handler(message, payload, trace_id, handlers)
+            guarded = _begin_feature_effect(message, dispatch_handlers)
             _dispatch_topic(
                 topic, payload, trace_id=trace_id, message=message,
-                event_id=event_id, vault_root=resolved_root, handlers=handlers,
+                event_id=event_id, vault_root=resolved_root, handlers=dispatch_handlers,
             )
         except SingletonEffectBlocked as exc:
             logger.error("%s", exc)
@@ -660,8 +678,11 @@ def _drain_one_under_claims(
             claims.release_claim(conn, claim, failed=False)
             raise
         with worker_effect_window(message, runtime=runtime):
+            payload = claim.payload
+            trace_id = payload.get("trace_id") or _trace_id_from_envelope(claim.event) or "-"
             try:
-                _begin_feature_effect(message, handlers)
+                dispatch_handlers = _prepare_index_handler(message, payload, trace_id, handlers)
+                _begin_feature_effect(message, dispatch_handlers)
             except Exception:
                 claims.release_claim(conn, claim, failed=False)
                 raise
@@ -677,8 +698,6 @@ def _drain_one_under_claims(
                     "consumer_context": context,
                 },
             )
-            payload = claim.payload
-            trace_id = payload.get("trace_id") or _trace_id_from_envelope(claim.event) or "-"
             txn = open_outbox_txn_conn()
             if txn is None:
                 claims.release_claim(conn, claim, failed=False)
@@ -697,7 +716,7 @@ def _drain_one_under_claims(
                         _dispatch_topic(
                             claim.topic, payload, trace_id=trace_id, message=message,
                             event_id=_event_id_from_message(message), vault_root=vault_root,
-                            handlers=handlers,
+                            handlers=dispatch_handlers,
                         )
             except (InvalidPanelNoteUUIDDispatchError, SchemaViolationDispatchError) as exc:
                 # UUID/schema refusal occurs before any feature effect.
@@ -887,13 +906,7 @@ def _dispatch_topic(
     elif topic == NOTE_MOVE_WORKBENCH:
         handle_note_move_workbench(payload, trace_id=trace_id)
     elif topic == INDEX_EMBEDDING_REQUESTED:
-        _require_handler(handlers, "process_indexer_event")(
-            {
-                "event": INDEX_EMBEDDING_REQUESTED,
-                "payload": dict(payload),
-                "trace_id": trace_id,
-            }
-        )
+        _require_handler(handlers, "process_indexer_event")(_index_dispatch_event(payload, trace_id))
     elif topic == KNOWLEDGE_ACQUISITION_STAGE_COMPLETED:
         handle_knowledge_acquisition_stage_completed(
             payload,
@@ -2794,7 +2807,8 @@ def run(
                 ), start_span("worker.consume", trace_id, {"topic": topic}):
                     guarded = False
                     try:
-                        guarded = _begin_feature_effect(message, handlers)
+                        dispatch_handlers = _prepare_index_handler(message, payload, trace_id, handlers)
+                        guarded = _begin_feature_effect(message, dispatch_handlers)
                         # Dispatch through the single shared table so run() and
                         # run_once cannot diverge on which topics are supported (#2407).
                         _dispatch_topic(
@@ -2804,7 +2818,7 @@ def run(
                             message=message,
                             event_id=event_id,
                             vault_root=tick_vault_root,
-                            handlers=handlers,
+                            handlers=dispatch_handlers,
                         )
                     except SingletonEffectBlocked:
                         raise

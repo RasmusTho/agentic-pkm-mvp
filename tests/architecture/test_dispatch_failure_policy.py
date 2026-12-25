@@ -137,7 +137,7 @@ def test_dispatch_failure_policy_contract(tmp_path, monkeypatch):
     def substitute_draft(**kwargs):
         events.append(("draft", kwargs))
 
-    substitute = replace(real, process_indexer_event=substitute_index,
+    substitute = replace(real, process_indexer_event=substitute_index, prepare_index_embedding=None,
                          draft_dead_letter_case=substitute_draft)
     assert _tick(monkeypatch, root, index_message, substitute).state == "processed"
     assert events == [
@@ -204,7 +204,7 @@ def test_dispatch_failure_policy_failure_boundary(tmp_path, monkeypatch):
 
     index_message = {"id": "uncertain-row", "topic": INDEX_EMBEDDING_REQUESTED,
                      "payload": {"object_id": _OBJECT_ID}}
-    handlers = replace(real, process_indexer_event=failing_index)
+    handlers = replace(real, process_indexer_event=failing_index, prepare_index_embedding=None)
     with pytest.raises(ConnectionError):
         _tick(monkeypatch, root, index_message, handlers)
     assert calls == ["sent", "sent", "worker-sent"]
@@ -242,7 +242,7 @@ def test_dispatch_failure_policy_failure_boundary(tmp_path, monkeypatch):
     messages = [_schema_message()]
     monkeypatch.setattr(worker, "poll_outbox_one", lambda **k: messages.pop(0) if messages else None)
     calls.clear()
-    handlers = replace(real, process_indexer_event=failing_index, draft_dead_letter_case=failing_draft)
+    handlers = replace(real, process_indexer_event=failing_index, prepare_index_embedding=None, draft_dead_letter_case=failing_draft)
     worker.run(interval=0, heartbeat_interval=9999, log_heartbeat_interval=None,
                stop_after_ticks=3, handlers=handlers)
     assert calls == ["draft"]
@@ -421,8 +421,12 @@ def _index_recovery_process(root):
         monkeypatch.setattr(DEFAULT_WRITE_GUARD, "snapshot_fn", lambda: {"state": "healthy"})
         monkeypatch.setattr(durable, "_open_conn", Connection)
         monkeypatch.setattr(worker, "begin_singleton_effect_attempt", durable.begin_singleton_effect_attempt)
-        monkeypatch.setattr(consumer, "ObjectStore", lambda: SimpleNamespace(get_object=lambda *_a, **_k:
-            SimpleNamespace(uuid=_OBJECT_ID, kind="note", payload={"content": "synthetic"}, source_ref="test")))
+        def get_object(*_a, **_k):
+            if (root / "lookup-fails").exists():
+                raise ConnectionError("object store unavailable")
+            return SimpleNamespace(uuid=_OBJECT_ID, kind="note", payload={"content": "synthetic"}, source_ref="test")
+
+        monkeypatch.setattr(consumer, "ObjectStore", lambda: SimpleNamespace(get_object=get_object))
         monkeypatch.setattr(consumer, "get_vector_index", lambda: SimpleNamespace(upsert=lambda **_k: None))
         monkeypatch.setattr(consumer, "get_embedding_identity", lambda **_k:
             SimpleNamespace(provider="synthetic", model="test", dim=2, normalize=False))
@@ -441,6 +445,9 @@ def _index_recovery_process(root):
         except OSError as exc:
             assert str(exc) == "ack response lost"
             return "ack_lost"
+        except RuntimeError as exc:
+            assert isinstance(exc.__cause__, ConnectionError)
+            return "lookup_failed"
 
 
 def _exercise_index_process_restart(tmp_path):
@@ -457,9 +464,17 @@ def _exercise_index_process_restart(tmp_path):
     code = ("from pathlib import Path; import sys; "
             "from tests.architecture.test_dispatch_failure_policy import _index_recovery_process; "
             "print(_index_recovery_process(Path(sys.argv[1])))")
-    results = [subprocess.run([sys.executable, "-c", code, str(root)], check=True,
-                              capture_output=True, text=True).stdout.strip() for _ in range(2)]
-    assert results == ["ack_lost", "singleton_reconciliation_required"]
+    def run_process():
+        return subprocess.run([sys.executable, "-c", code, str(root)], check=True,
+                              capture_output=True, text=True).stdout.strip()
+
+    (root / "lookup-fails").touch()
+    assert run_process() == "lookup_failed"
+    with sqlite3.connect(root / "guard.sqlite") as conn:
+        assert conn.execute("select attempts from outbox").fetchone() == (0,)
+    assert not (root / "sends.txt").exists()
+    (root / "lookup-fails").unlink()
+    assert [run_process(), run_process()] == ["ack_lost", "singleton_reconciliation_required"]
     assert (root / "sends.txt").read_text().splitlines() == ["synthetic"]
     with sqlite3.connect(root / "guard.sqlite") as conn:
         assert conn.execute("select attempts from outbox").fetchone() == (1,)

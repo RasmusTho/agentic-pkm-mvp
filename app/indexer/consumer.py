@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from functools import partial
 from typing import Any, Dict
 from uuid import UUID
 
@@ -26,6 +27,7 @@ from app.objects import ObjectStore
 from app.stores import get_vector_index
 
 logger = logging.getLogger(__name__)
+_NOT_PREPARED = object()
 
 
 def _extract_object_id(evt: Dict[str, Any]) -> str | None:
@@ -56,7 +58,25 @@ def _purge_vectors(idx: object, object_id: UUID, *, required: bool = False) -> i
         return 0
 
 
-def process_event(evt: Dict[str, Any]) -> None:
+def _load_index_object(evt: Dict[str, Any]):
+    object_id_raw = _extract_object_id(evt)
+    if not object_id_raw:
+        raise ValueError("index.embedding.requested missing payload.object_id")
+    store = ObjectStore()
+    try:
+        return store.get_object(object_id_raw, strict_backend=True)
+    except Exception as exc:
+        raise RuntimeError(
+            f"transient object-store lookup failure for embedding request: {object_id_raw}"
+        ) from exc
+
+
+def prepare_index_embedding(evt: Dict[str, Any], process):
+    """Read the source before the worker admits an effect, then bind that snapshot."""
+    return partial(process, prepared_object=_load_index_object(evt))
+
+
+def process_event(evt: Dict[str, Any], *, prepared_object=_NOT_PREPARED) -> None:
     event_type = str(evt.get("event") or "").strip()
 
     # Legacy: embedding-in-event records (deprecated).
@@ -109,13 +129,7 @@ def process_event(evt: Dict[str, Any]) -> None:
     if not object_id_raw:
         raise ValueError("index.embedding.requested missing payload.object_id")
 
-    store = ObjectStore()
-    try:
-        obj = store.get_object(object_id_raw, strict_backend=True)
-    except Exception as exc:
-        raise RuntimeError(
-            f"transient object-store lookup failure for embedding request: {object_id_raw}"
-        ) from exc
+    obj = _load_index_object(evt) if prepared_object is _NOT_PREPARED else prepared_object
     if obj is None:
         trace_id = str(evt.get("trace_id") or "").strip() or None
         logger.warning(
@@ -215,4 +229,4 @@ def process_event(evt: Dict[str, Any]) -> None:
     )
 
 
-__all__ = ["process_event"]
+__all__ = ["process_event", "prepare_index_embedding"]
