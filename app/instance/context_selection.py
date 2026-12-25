@@ -48,7 +48,7 @@ from app.governance.binding_authority import (
     BindingVerdict,
     snapshot_authorization_epoch,
 )
-from app.vault.active_context_v1 import (
+from app.domain.active_context_v1 import (
     ActiveContextBinding,
     ActiveContextSetV1,
     DimensionFilter,

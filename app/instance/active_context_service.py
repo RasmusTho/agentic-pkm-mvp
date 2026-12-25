@@ -51,7 +51,7 @@ from app.instance.vault_dimensions import (
     VaultDimensionService,
 )
 from app.instance.vault_registry import RegistrySnapshot, VaultRegistryStore
-from app.vault.active_context_v1 import (
+from app.domain.active_context_v1 import (
     CANONICAL_DEFAULT_SCOPE,
     AuthSubject,
     PrincipalContext,

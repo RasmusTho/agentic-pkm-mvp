@@ -17,7 +17,7 @@ from app.governance.governed_write import (
 from app.instance.active_context_service import build_authorizer
 from app.instance.context_bound_read import context_bound_read_window
 from app.instance.vault_registry import VaultRegistryStore
-from app.vault.active_context_v1 import ActiveContextSetV1
+from app.domain.active_context_v1 import ActiveContextSetV1, PrincipalContext
 from app.vault.manager import nearest_enclosing_vault_root
 
 
@@ -85,6 +85,17 @@ def context_bound_write_window(
     The selected set is never widened by target lookup. Legacy/unbound tokens
     cannot pass this gate. Live GOV/revision checks happen after lock acquisition.
     """
+    if not isinstance(context, ActiveContextSetV1):
+        raise InvalidDecisionTokenError("active context must be an ActiveContextSetV1")
+    principal = context.principal_context
+    # Revisionless legacy contexts may be read, but cannot fence a durable write
+    # against the principal record's existing revision and exclusive rotation lock.
+    if (
+        not isinstance(principal, PrincipalContext)
+        or type(principal.revision) is not int
+        or principal.revision < 1
+    ):
+        raise InvalidDecisionTokenError("governed write requires a revisioned principal")
     if context.expires_at is not None and context.expires_at <= time.time():
         raise InvalidDecisionTokenError("active context expired before write")
     require_selected_targets(context, (target_binding_id,))

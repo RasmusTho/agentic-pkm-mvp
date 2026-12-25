@@ -469,9 +469,12 @@ def _capture_to_inbox(
         ) from exc
 
     if context is not None:
-        grant = _GOVERNED_WRITE_ADAPTER.bind_context(
-            grant, context=context, target_binding_id=req.target_binding_id or "",
-        )
+        try:
+            grant = _GOVERNED_WRITE_ADAPTER.bind_context(
+                grant, context=context, target_binding_id=req.target_binding_id or "",
+            )
+        except InvalidDecisionTokenError as exc:
+            raise HTTPException(status_code=409, detail="active_context_write_unavailable") from exc
 
     # Deterministic writer — the governed append; its WriteReceipt is the
     # runtime acknowledgement.

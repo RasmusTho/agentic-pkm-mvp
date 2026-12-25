@@ -26,7 +26,7 @@ from app.instance.local_operator_principal import (
     PrincipalPreflightError,
 )
 from app.instance.vault_registry import VaultRegistryStore
-from app.vault.active_context_v1 import ActiveContextSetV1, DegradedContextError
+from app.domain.active_context_v1 import ActiveContextSetV1, DegradedContextError
 
 
 class ContextBoundReadError(RuntimeError):
