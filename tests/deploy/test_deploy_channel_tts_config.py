@@ -448,16 +448,18 @@ def test_atomic_export_never_exposes_partial_tts_snapshot(tmp_path: Path) -> Non
     release = tmp_path / "publish-release"
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
-    fake_mv = bin_dir / "mv"
-    fake_mv.write_text(
+    fake_python = bin_dir / "python3"
+    fake_python.write_text(
         "#!/usr/bin/env bash\n"
         "set -euo pipefail\n"
-        "touch \"${TTS_PUBLISH_MARKER:?}\"\n"
-        "while [ ! -f \"${TTS_PUBLISH_RELEASE:?}\" ]; do sleep 0.01; done\n"
-        "exec /bin/mv \"$@\"\n",
+        'if [ "${1:-}" = scripts/lib/runtime_env_writer.py ] && [ "${2:-}" = publish ]; then\n'
+        "  touch \"${TTS_PUBLISH_MARKER:?}\"\n"
+        "  while [ ! -f \"${TTS_PUBLISH_RELEASE:?}\" ]; do sleep 0.01; done\n"
+        "fi\n"
+        f"exec {shlex.quote(sys.executable)} \"$@\"\n",
         encoding="utf-8",
     )
-    fake_mv.chmod(0o755)
+    fake_python.chmod(0o755)
 
     export_env = os.environ.copy()
     export_env.pop("PYTEST_CURRENT_TEST", None)
