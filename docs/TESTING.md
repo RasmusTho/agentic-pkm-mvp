@@ -1012,6 +1012,9 @@ Example commands:
 - Non-PG cases reset the in-process memory object, vector and relation stores before and after each test. A prior case's corpus or embedding identity must not change API responses or mocked embedding/evaluation requests. This memory-only isolation never truncates database tables or selects a model route; intentional identity mismatches within a case still fail before embedding dispatch. `tests/ci/test_api_memory_store_isolation.py` runs the affected API and embedding cases after a synthetic prior occupant to guard this boundary.
 
 ## Focused commands
+- TypeSafe acceptance marker publication uses synthetic temporary state to check
+  overlapping consumers and refusal after interrupted or unsafe publication:
+  `python3 scripts/run_with_host_lease.py --resource pytest-not-pg --execution-id <issue>:marker -- python3 -m pytest -q tests/architecture/test_executor_host_boundary.py`.
 - Single test:
   - `pytest -q tests/agents/test_normalizer.py`
 - Eval (opt-in):
