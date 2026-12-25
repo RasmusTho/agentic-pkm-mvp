@@ -487,13 +487,15 @@ def test_singleton_writer_owns_reserved_metadata(monkeypatch):
         def fetchone(self):
             return ("row",)
 
-    for topic in (PROMOTE_INTENT_CREATED, "other.topic"):
-        event = new_event(event_type=topic, payload={}, meta={SINGLETON_GUARD_META: "forged"})
+    for topic in (PROMOTE_INTENT_CREATED, "index.embedding.requested", "other.topic"):
+        event = new_event(event_type=topic, payload={"object_id": "synthetic"} if topic == "index.embedding.requested" else {},
+                          meta={SINGLETON_GUARD_META: "forged"})
         durable.write_outbox_event(event, Connection(), idempotency_key="00000000-0000-0000-0000-000000000001",
                                    payload_schema=durable.LEGACY_UNTAGGED_V0 if topic == PROMOTE_INTENT_CREATED else None)
         assert event.meta[SINGLETON_GUARD_META] == "forged"
     assert written[0]["meta"][SINGLETON_GUARD_META] == SINGLETON_GUARD_VERSION
-    assert SINGLETON_GUARD_META not in written[1]["meta"]
+    assert written[1]["meta"][SINGLETON_GUARD_META] == SINGLETON_GUARD_VERSION
+    assert SINGLETON_GUARD_META not in written[2]["meta"]
 
 
 @contextmanager

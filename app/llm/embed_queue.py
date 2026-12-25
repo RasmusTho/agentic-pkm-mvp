@@ -3,8 +3,8 @@
 This module provides ``embed_with_retry`` — the single-object embed call that wraps
 ``_embed_single`` (which already handles chunking + mean-pooling per #2110) with
 exponential backoff on transient failures.  Transient classification reuses the same
-predicate and sets as ``_is_transient_dispatch_error`` in
-``app/workers/outbox_worker.py`` — the logic is imported, not duplicated.
+failure classification contract in
+``app.components.dispatch_failure``.
 
 Env vars (identical in dev/test/prod — no environment-conditional branching):
     EMBED_RETRY_MAX          — max attempts per object (default 3)
