@@ -17,8 +17,10 @@ Declare the active cognitive context as a versioned set of bindings rather than 
 
 ## Shipped V1 seam (MVR-03, #3857)
 
-`active_context_set.v1` is implemented in `app/vault/active_context_v1.py::ActiveContextSetV1`
-as one immutable, generation-stamped snapshot. The v0 adapter in
+`active_context_set.v1` is defined once in `app/domain/active_context_v1.py::ActiveContextSetV1`
+as one immutable, generation-stamped snapshot. The public Vault import
+`app.vault.active_context_v1.ActiveContextSetV1` exposes the same class identity; WSP and GOV
+consume the passive contract directly. The v0 adapter in
 `app/vault/active_context.py` remains the transitional projection for callers that still only
 hold a scalar `VaultContext`; V1 is the same seam versioned forward, not a rival type.
 
