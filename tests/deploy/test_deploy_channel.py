@@ -4351,7 +4351,10 @@ def test_bws_supervisor_runtime_failure_keeps_installed_launcher(tmp_path, failu
 
 def _bws_runtime_export_fixture(tmp_path):
     root = tmp_path / 'export'
-    for relative in ('scripts/export_runtime_env.sh', 'scripts/lib/load_env_defaults.sh', 'scripts/compose_env.py', 'config/runtime.defaults.env'):
+    for relative in (
+        'scripts/export_runtime_env.sh', 'scripts/lib/load_env_defaults.sh',
+        'scripts/lib/runtime_env_writer.py', 'scripts/compose_env.py', 'config/runtime.defaults.env',
+    ):
         destination = root / relative
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(REPO_ROOT / relative, destination)

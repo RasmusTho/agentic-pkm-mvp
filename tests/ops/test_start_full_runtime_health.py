@@ -2,11 +2,14 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import stat
 import subprocess
 import sys
 import textwrap
+import time
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -21,7 +24,7 @@ from tests.helpers.runtime_archive_gate import (
     assert_archive_gate_preceded_host_mutation,
     configure_ready_archive_gate,
 )
-from tests.helpers.runtime_start_harness import run_runtime_start
+from tests.helpers.runtime_start_harness import RuntimeStartHarnessTimeout, run_runtime_start
 from tests.helpers.instance_storage_capability import STORAGE_MUTATION_CAPABILITY
 
 
@@ -93,6 +96,7 @@ def _fake_docker_bin(bin_dir: Path, health: dict[str, object]) -> None:
         import os
         import subprocess
         import sys
+        import time
 
         HEALTH = {health_json!r}
 
@@ -181,6 +185,16 @@ def _fake_docker_bin(bin_dir: Path, health: dict[str, object]) -> None:
             elif service == "api" and "app.cli store stats --json" in command:
                 print('{{"objects": 1, "vectors": 0}}')
             elif service == "api" and "vault-layout-ensure" in command:
+                gate = os.environ.get("STARTUP_HARNESS_LAYOUT_GATE")
+                if gate:
+                    from pathlib import Path
+                    Path(gate + ".ready").touch()
+                    deadline = time.monotonic() + 180
+                    while not Path(gate + ".release").exists():
+                        if time.monotonic() > deadline:
+                            Path(gate + ".timeout").touch()
+                            raise SystemExit(1)
+                        time.sleep(0.02)
                 if os.environ.get("STARTUP_HARNESS_LAYOUT_FAILURE") == "1":
                     raise SystemExit(1)
                 print('{{"inbox_folder": "Inbox", "system_folder": "System", "layout_note": "System/vault.layout.md"}}')
@@ -320,7 +334,14 @@ def _read_optional_bytes(path: Path) -> bytes | None:
         return None
 
 
-def _runtime_env(tmp_path: Path, health: dict[str, object]) -> dict[str, str]:
+def _runtime_env(
+    tmp_path: Path, health: dict[str, object], *, isolated_repo: Path | None = None,
+) -> dict[str, str]:
+    ownership = tmp_path / "ownership"
+    ownership.mkdir(mode=0o700, exist_ok=True)
+    # macOS can inherit the temporary parent's group instead of the caller's.
+    if ownership.stat().st_gid != os.getgid():
+        os.chown(ownership, -1, os.getgid())
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     _fake_docker_bin(bin_dir, health)
@@ -332,10 +353,21 @@ def _runtime_env(tmp_path: Path, health: dict[str, object]) -> dict[str, str]:
     (vault / "Inbox").mkdir(parents=True)
     (vault / "System" / "vault.layout.md").write_text("---\n---\n", encoding="utf-8")
     (vault / "Inbox" / "note.md").write_text("hello\n", encoding="utf-8")
-    (REPO_ROOT / "tmp").mkdir(exist_ok=True)
-    (REPO_ROOT / "tmp" / "worker_heartbeat.json").write_text("{}", encoding="utf-8")
+    repo = isolated_repo or REPO_ROOT
+    (repo / "tmp").mkdir(exist_ok=True)
+    (repo / "tmp" / "worker_heartbeat.json").write_text("{}", encoding="utf-8")
 
-    env = os.environ.copy()
+    if isolated_repo:
+        home = tmp_path / "home"
+        home.mkdir()
+        env = {
+            "PATH": os.environ["PATH"], "HOME": str(home),
+            "PYTEST_CURRENT_TEST": "synthetic", "PYTHONDONTWRITEBYTECODE": "1",
+            "PYTHONNOUSERSITE": "1",
+            "PYTHONPATH": str(isolated_repo),
+        }
+    else:
+        env = os.environ.copy()
     for name in (
         "DESIGN_HANDOFF_APP_LOCAL_SETTINGS",
         "INSTANCE_LEGACY_OWNER_CONFIG_PATHS",
@@ -636,13 +668,10 @@ def test_startup_runtime_env_has_unique_layout_keys(
     scope: str,
     layout_failure: bool,
 ) -> None:
-    health = _deferred_index_health()
-    health.update(ok=True, required_ok=True, checks={}, suggested_actions=[])
-    env = _runtime_env(tmp_path, health)
+    env = _writer_env(tmp_path / "layout-case")
     env.update(
         PKM_ENVIRONMENT=channel,
         COMPOSE_PROJECT_NAME=f"pkm-{channel}",
-        INSTANCE_OWNERSHIP_HOST_STATE_DIR=str(tmp_path / "ownership"),
         SIGNBOARD_ROOT=str(tmp_path / "signboard"),
         VAULT_INBOX_DIR_REL=initial_inbox,
         VAULT_SYSTEM_DIR_REL=initial_system,
@@ -650,26 +679,317 @@ def test_startup_runtime_env_has_unique_layout_keys(
         STARTUP_HARNESS_LAYOUT_FAILURE=str(int(layout_failure)),
     )
     progress = Path(env["STARTUP_HARNESS_PROGRESS_PATH"])
-    result = run_runtime_start(
-        ["bash", "scripts/start_full_system.sh"],
-        cwd=REPO_ROOT,
-        env=env,
-        progress_path=progress,
-        total_timeout=STARTUP_FIXTURE_TIMEOUT_SECONDS,
-    )
-    assert result.returncode == 0, result.stderr
-    assert "vault-layout-ensure" in progress.read_text(encoding="utf-8")
+    try:
+        result = run_runtime_start(
+            ["bash", "scripts/start_full_system.sh"],
+            cwd=Path(env["STARTUP_HARNESS_REPO_ROOT"]),
+            env=env,
+            progress_path=progress,
+            total_timeout=STARTUP_FIXTURE_TIMEOUT_SECONDS,
+        )
+    except (RuntimeStartHarnessTimeout, OSError, ValueError, subprocess.SubprocessError):
+        raise RuntimeError("synthetic startup timed out") from None
+    status = result.returncode
+    assert status == 0, "startup failed"
+    _assert_runtime_match("vault-layout-ensure" in progress.read_text(encoding="utf-8"), "layout attempted")
 
     # Check keys before a mapping can hide duplicates. Keep values out of failure output.
     lines = Path(env["RUNTIME_ENV_PATH"]).read_text(encoding="utf-8").splitlines()
     keys = [line.partition("=")[0] for line in lines if "=" in line]
     assert len(keys) == len(set(keys))
     values = dict(line.split("=", 1) for line in lines if "=" in line)
-    assert values["VAULT_INBOX_DIR_REL"] == (initial_inbox if layout_failure else "Inbox")
-    assert values["VAULT_SYSTEM_DIR_REL"] == (initial_system if layout_failure else "System")
-    assert values["WATCHER_SCOPE_GLOB"] == (scope or "Inbox/*.md,Inbox/**/*.md")
-    assert values["LLM_MODEL"] == "mock"
-    assert values["WATCHER_TICK_LOG_PATH"]
+    _assert_runtime_match(values["VAULT_INBOX_DIR_REL"] == (initial_inbox if layout_failure else "Inbox"), "inbox")
+    _assert_runtime_match(values["VAULT_SYSTEM_DIR_REL"] == (initial_system if layout_failure else "System"), "system")
+    _assert_runtime_match(values["WATCHER_SCOPE_GLOB"] == (scope or "Inbox/*.md,Inbox/**/*.md"), "scope")
+    _assert_runtime_match(values["LLM_MODEL"] == "mock", "model")
+    _assert_runtime_match(bool(values["WATCHER_TICK_LOG_PATH"]), "tick path present")
+
+
+def _assert_runtime_match(matches: bool, field: str) -> None:
+    # Keep generated values out of pytest's assertion introspection and CI logs.
+    assert matches, f"runtime {field} mismatch"
+
+
+def _writer_env(root: Path, scope: str = "") -> dict[str, str]:
+    root.mkdir()
+    repo = root / "repo"
+    repo.mkdir()
+    (repo / "sitecustomize.py").write_text("", encoding="utf-8")
+    for path in [REPO_ROOT / name for name in ("scripts", "config", "app", "llm_contract")]:
+        (repo / path.name).symlink_to(path, target_is_directory=True)
+    for path in REPO_ROOT.glob("docker-compose*"):
+        if path.is_file():
+            (repo / path.name).symlink_to(path)
+    health = _deferred_index_health()
+    health.update(ok=True, required_ok=True, checks={}, suggested_actions=[])
+    env = _runtime_env(root, health, isolated_repo=repo)
+    env.update(
+        STARTUP_HARNESS_REPO_ROOT=str(repo),
+        PKM_ENVIRONMENT="dev",
+        COMPOSE_PROJECT_NAME="pkm-dev",
+        INSTANCE_OWNERSHIP_HOST_STATE_DIR=str(root / "ownership"),
+        SIGNBOARD_ROOT=str(root / "signboard"),
+        VAULT_INBOX_DIR_REL="Old Inbox",
+        VAULT_SYSTEM_DIR_REL="Old System",
+        WATCHER_SCOPE_GLOB=scope,
+    )
+    return env
+
+
+def _wait_for_layout(process: subprocess.Popen[bytes] | None, gate: Path) -> None:
+    if process is None:
+        raise RuntimeError("could not start synthetic writer")
+    deadline = time.monotonic() + 120
+    while not Path(str(gate) + ".ready").exists():
+        assert process.poll() is None, "startup exited before layout rendezvous"
+        assert time.monotonic() < deadline, "layout rendezvous timed out"
+        time.sleep(0.02)
+
+
+def _finish_gated_writer(process: subprocess.Popen[bytes] | None, gate: Path) -> None:
+    Path(str(gate) + ".release").touch()
+    _wait_writer(process)
+
+
+def _wait_writer(process: subprocess.Popen[bytes] | None) -> int:
+    if process is None:
+        return -1
+    try:
+        return process.wait(timeout=120)
+    except subprocess.TimeoutExpired:
+        os.killpg(process.pid, signal.SIGKILL)
+        process.wait()
+        raise
+
+
+def _start_writer(env: dict[str, str]) -> subprocess.Popen[bytes] | None:
+    repo = Path(env["STARTUP_HARNESS_REPO_ROOT"])
+    try:
+        with (Path(env["HOME"]).parent / "startup.log").open("wb") as log:
+            return subprocess.Popen(
+                ["bash", "scripts/start_full_system.sh"], cwd=repo, env=env,
+                stdout=log, stderr=log, start_new_session=True,
+            )
+    except (OSError, ValueError, subprocess.SubprocessError):
+        # Do not let subprocess tracebacks render the synthetic environment.
+        return None
+
+
+def _read_writer_state(path: Path) -> dict[str, str] | None:
+    try:
+        state = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, UnicodeError):
+        return None
+    if not isinstance(state, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in state.items()):
+        return None
+    return state
+
+
+def _synthetic_command_status(args: list[str], env: dict[str, str], cwd: Path | None = None) -> int:
+    try:
+        return subprocess.run(
+            args, env=env, cwd=cwd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            timeout=10, check=False,
+        ).returncode
+    except (OSError, ValueError, subprocess.SubprocessError):
+        # Return a status instead of exposing subprocess arguments or environment.
+        return -1
+
+
+@pytest.mark.parametrize("first_scope", ["", "explicit/**/*.md"], ids=["derived", "explicit"])
+def test_concurrent_startup_runtime_env_keeps_unique_watcher_keys(
+    tmp_path: Path, first_scope: str,
+) -> None:
+    first = _writer_env(tmp_path / "first", first_scope)
+    second = _writer_env(tmp_path / "second", "other/**/*.md" if not first_scope else "")
+    second["RUNTIME_ENV_PATH"] = first["RUNTIME_ENV_PATH"]
+    gate = tmp_path / "layout"
+    first["STARTUP_HARNESS_LAYOUT_GATE"] = str(gate)
+    writer = _start_writer(first)
+    try:
+        _wait_for_layout(writer, gate)
+        contender = _start_writer(second)
+        contender_status = _wait_writer(contender)
+        assert contender_status == 0
+        winner = Path(first["RUNTIME_ENV_PATH"]).read_bytes()
+    finally:
+        _finish_gated_writer(writer, gate)
+    assert writer.returncode == 75
+    _assert_runtime_match(Path(first["RUNTIME_ENV_PATH"]).read_bytes() == winner, "winner file")
+    lines = Path(first["RUNTIME_ENV_PATH"]).read_text(encoding="utf-8").splitlines()
+    keys = [line.partition("=")[0] for line in lines if "=" in line]
+    assert len(keys) == len(set(keys))
+    values = dict(line.split("=", 1) for line in lines if "=" in line)
+    assert keys.count("WATCHER_TICK_LOG_PATH") == keys.count("WATCHER_SCOPE_GLOB") == 1
+    _assert_runtime_match(
+        values["WATCHER_SCOPE_GLOB"] == (second["WATCHER_SCOPE_GLOB"] or "Inbox/*.md,Inbox/**/*.md"), "scope",
+    )
+    _assert_runtime_match(values["VAULT_INBOX_DIR_REL"] == "Inbox", "inbox")
+
+
+def test_runtime_env_writer_isolation_and_recovery(tmp_path: Path) -> None:
+    first = _writer_env(tmp_path / "first")
+    second = _writer_env(tmp_path / "second", "separate/**/*.md")
+    gate = tmp_path / "layout"
+    first["STARTUP_HARNESS_LAYOUT_GATE"] = str(gate)
+    writer = _start_writer(first)
+    try:
+        _wait_for_layout(writer, gate)
+        status = _wait_writer(_start_writer(second))
+        assert status == 0
+        assert writer.poll() is None
+        assert not Path(str(gate) + ".timeout").exists()
+    finally:
+        _finish_gated_writer(writer, gate)
+    assert writer.returncode == 0
+
+    # Fail the real launcher at its export boundary after it acquires the writer lock.
+    bash = Path(second["PATH"].split(os.pathsep)[0]) / "bash"
+    _write_executable(bash, '''
+        #!/bin/bash
+        if [ "${1:-}" = scripts/export_runtime_env.sh ]; then
+          exit 42
+        fi
+        exec /bin/bash "$@"
+    ''')
+    status = _wait_writer(_start_writer(second))
+    assert status == 42
+    lock = Path(second["RUNTIME_ENV_PATH"] + ".writer.lock")
+    _assert_runtime_match(_read_writer_state(lock) == {}, "released lock")
+    bash.unlink()
+    status = _wait_writer(_start_writer(second))
+    assert status == 0
+
+    # An interrupted launcher leaves a reclaimable claim, even while its
+    # external child is still alive. A delayed write from that claim is fenced.
+    interrupted_gate = tmp_path / "interrupted"
+    first["STARTUP_HARNESS_LAYOUT_GATE"] = str(interrupted_gate)
+    interrupted = _start_writer(first)
+    try:
+        _wait_for_layout(interrupted, interrupted_gate)
+        target = Path(first["RUNTIME_ENV_PATH"])
+        claim = _read_writer_state(Path(str(target) + ".writer.lock"))
+        if claim is None or "token" not in claim:
+            raise RuntimeError("invalid synthetic writer state")
+        interrupted.kill()
+        interrupted.wait(timeout=10)
+        first.pop("STARTUP_HARNESS_LAYOUT_GATE")
+        status = _wait_writer(_start_writer(first))
+        assert status == 0
+        before = target.read_bytes()
+        status = _synthetic_command_status(
+            ["python3", "scripts/lib/runtime_env_writer.py", "upsert", str(target),
+             "WATCHER_SCOPE_GLOB", "stale/**/*.md"],
+            {**first, "PKM_RUNTIME_ENV_WRITER_TOKEN": claim["token"]},
+            cwd=Path(first["STARTUP_HARNESS_REPO_ROOT"]),
+        )
+        assert status == 75
+        _assert_runtime_match(target.read_bytes() == before, "recovered file")
+    finally:
+        Path(str(interrupted_gate) + ".release").touch()
+        if interrupted is not None:
+            if interrupted.poll() is None:
+                interrupted.kill()
+                interrupted.wait(timeout=10)
+            try:
+                os.killpg(interrupted.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+
+    for env, scope in ((first, "Inbox/*.md,Inbox/**/*.md"), (second, "separate/**/*.md")):
+        lines = Path(env["RUNTIME_ENV_PATH"]).read_text(encoding="utf-8").splitlines()
+        keys = [line.partition("=")[0] for line in lines if "=" in line]
+        assert len(keys) == len(set(keys))
+        values = dict(line.split("=", 1) for line in lines if "=" in line)
+        _assert_runtime_match(values["WATCHER_SCOPE_GLOB"] == scope, "isolated scope")
+    _assert_writer_fencing(tmp_path)
+
+
+def _assert_writer_fencing(root: Path) -> None:
+    target = root / "fencing.env"
+    candidate = root / "candidate.env"
+    helper = REPO_ROOT / "scripts/lib/runtime_env_writer.py"
+    env = {"PATH": os.environ["PATH"], "HOME": str(root), "PYTEST_CURRENT_TEST": "synthetic"}
+    old_token, new_token = "a" * 32, "b" * 32
+
+    def invoke(operation: str, *args: str, token: str = "") -> int:
+        child_env = dict(env)
+        if token:
+            child_env["PKM_RUNTIME_ENV_WRITER_TOKEN"] = token
+        return _synthetic_command_status(
+            [sys.executable, str(helper), operation, str(target), *args], child_env,
+        )
+
+    candidate.write_text("KEY=original\n", encoding="utf-8")
+    status = invoke("claim", token=old_token)
+    assert status == 0
+    status = invoke("publish", str(candidate), token=old_token)
+    assert status == 0
+    candidate.write_text("KEY=replacement\n", encoding="utf-8")
+    status = invoke("claim", token=new_token)
+    assert status == 0
+    status = invoke("publish", str(candidate), token=new_token)
+    assert status == 0
+    candidate.write_text("KEY=standalone\n", encoding="utf-8")
+    status = invoke("upsert", "KEY", "stale", token=old_token)
+    assert status == 75
+    status = invoke("release", token=old_token)
+    assert status == 75
+    _assert_runtime_match(target.read_text(encoding="utf-8") == "KEY=replacement\n", "replacement file")
+
+    # Failure after fencing but before replacement leaves the complete file
+    # intact, and neither the old writer nor a later retry can append stale data.
+    status = invoke("claim", token=old_token)
+    assert status == 0
+    status = invoke("publish", str(root / "missing.env"), token=old_token)
+    assert status == 1
+    _assert_runtime_match(target.read_text(encoding="utf-8") == "KEY=replacement\n", "failed publication")
+    status = invoke("upsert", "KEY", "stale", token=new_token)
+    assert status == 75
+    candidate.write_text("KEY=replacement\n", encoding="utf-8")
+    status = invoke("claim", token=new_token)
+    assert status == 0
+    status = invoke("publish", str(candidate), token=new_token)
+    assert status == 0
+    candidate.write_text("KEY=standalone\n", encoding="utf-8")
+
+    lock = Path(str(target) + ".writer.lock")
+    previous_lock = lock.read_bytes()
+    status = _synthetic_command_status(
+        [sys.executable, str(helper), "publish", str(lock), str(candidate)],
+        env,
+    )
+    assert status == 1
+    _assert_runtime_match(lock.read_bytes() == previous_lock, "protected lock")
+    assert candidate.exists()
+
+    # A failed ownership update must not publish the standalone candidate.
+    from scripts.lib import runtime_env_writer as writer
+
+    with patch.dict(os.environ, {"PKM_RUNTIME_ENV_WRITER_TOKEN": ""}), patch.object(
+        writer, "_save_state", side_effect=OSError("synthetic state failure")
+    ):
+        with pytest.raises(OSError):
+            writer.publish(target, candidate)
+    _assert_runtime_match(target.read_text(encoding="utf-8") == "KEY=replacement\n", "failed state update")
+    assert candidate.exists()
+
+    # A standalone publication also fences the previous startup generation.
+    status = invoke("publish", str(candidate))
+    assert status == 0
+    status = invoke("upsert", "KEY", "stale", token=new_token)
+    assert status == 75
+    _assert_runtime_match(target.read_text(encoding="utf-8") == "KEY=standalone\n", "standalone file")
+
+    target = root / "linked.env"
+    lock = Path(str(target) + ".writer.lock")
+    protected = root / "protected"
+    protected.write_text("untouched", encoding="utf-8")
+    os.link(protected, lock)
+    candidate.write_text("KEY=linked\n", encoding="utf-8")
+    status = invoke("publish", str(candidate), token=new_token)
+    assert status == 1
+    _assert_runtime_match(protected.read_text(encoding="utf-8") == "untouched", "protected file")
 
 
 def test_launcher_tests_do_not_write_repo_runtime_env(tmp_path: Path) -> None:
@@ -763,7 +1083,10 @@ def test_operator_invocation_still_writes_repo_runtime_env(tmp_path: Path) -> No
     """
     fake_root = tmp_path / "fake-repo"
     (fake_root / "scripts" / "lib").mkdir(parents=True)
-    for rel in ("scripts/export_runtime_env.sh", "scripts/lib/load_env_defaults.sh"):
+    for rel in (
+        "scripts/export_runtime_env.sh", "scripts/lib/load_env_defaults.sh",
+        "scripts/lib/runtime_env_writer.py",
+    ):
         (fake_root / rel).write_bytes((REPO_ROOT / rel).read_bytes())
 
     # The exporter's inline Python needs the interpreter that carries the app
