@@ -758,10 +758,10 @@ def _drain_one_under_claims(
         try:
             _require_topic_handlers(claim.topic, handlers)
         except MissingWorkerHandler:
-            if claim.attempts + 1 >= _resolve_max_dispatch_attempts():
-                claims.quarantine_claim(conn, claim, reason="dispatch_failed")
-            else:
-                claims.release_claim(conn, claim, failed=True)
+            # No feature effect was admitted. Counting this configuration
+            # refusal would consume the durable singleton guard and prevent
+            # a safe first attempt after the handler is restored.
+            claims.release_claim(conn, claim, failed=False)
             raise
         with worker_effect_window(message, runtime=runtime):
             try:

@@ -240,7 +240,11 @@ def test_worker_handlers_failure_boundary(tmp_path: Path, monkeypatch: pytest.Mo
     monkeypatch.setattr(claims, "mark_effect_pending", lambda *a, **k: claim)
     monkeypatch.setattr(claims, "mark_reconciliation_required",
                         lambda *a, **k: events.append("reconciliation") or True)
-    monkeypatch.setattr(claims, "release_claim", lambda *a, **k: events.append("release"))
+    def release(_conn, _claim, *, failed):
+        claim.attempts += int(failed)
+        events.append(("release", failed))
+
+    monkeypatch.setattr(claims, "release_claim", release)
     monkeypatch.setattr(claims, "ack_claim", lambda *a, **k: events.append("ack"))
     monkeypatch.setattr(claims, "quarantine_claim", lambda *a, **k: events.append("quarantine"))
 
@@ -261,17 +265,33 @@ def test_worker_handlers_failure_boundary(tmp_path: Path, monkeypatch: pytest.Mo
         )
     assert events == ["effect", "reconciliation"]
 
-    # A missing operation fails before effect admission. A bounded retry is
-    # allowed, and the final failed attempt is quarantined.
+    # Missing configuration is a preflight refusal. It cannot consume the
+    # durable first-effect attempt or quarantine a row that was never run.
     events.clear()
     with pytest.raises(worker.MissingWorkerHandler):
         worker._drain_one_under_claims(None, "binding", ("binding",), vault_root=root, handlers=None)
-    assert events == ["release"]
+    assert events == [("release", False)] and claim.attempts == 0
+
+    def begin(_row, _topic):
+        if claim.attempts:
+            return False
+        claim.attempts += 1
+        return True
+
+    monkeypatch.setattr(worker, "begin_singleton_effect_attempt", begin)
+    events.clear()
+    assert worker._drain_one_under_claims(
+        None, "binding", ("binding",), vault_root=root,
+        handlers=worker.WorkerHandlers(synthesize_debrief=lambda *a, **k: events.append("effect")),
+    ) == "processed"
+    assert events == ["effect", "ack"] and claim.attempts == 1
+
     events.clear()
     claim.attempts = worker._resolve_max_dispatch_attempts() - 1
     with pytest.raises(worker.MissingWorkerHandler):
         worker._drain_one_under_claims(None, "binding", ("binding",), vault_root=root, handlers=None)
-    assert events == ["quarantine"]
+    assert events == [("release", False)]
+    assert claim.attempts == worker._resolve_max_dispatch_attempts() - 1
     claim.attempts = 0
 
     # A recovered external effect with no receipt cannot be dispatched again.
