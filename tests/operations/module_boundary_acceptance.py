@@ -126,9 +126,9 @@ def materialize_candidate(root: Path, revision: str, destination: Path) -> str:
     paths = ("tests", "scripts", "conftest.py", "pytest.ini", "pyproject.toml",
              "docker-compose.scalar-rollback.yml", "ops/scalar-rollback/nginx.conf",
              "docs/EPISODE_RESOLUTION_ENGINE/stream_registry.md", *BAKED, *PRODUCERS)
-    records = git_read(root, "ls-tree", "-r", revision, "--", *paths)
+    records = git_bytes(root, "ls-tree", "-rz", revision, "--", *paths).decode()
     objects = {}
-    for record in records.splitlines():
+    for record in filter(None, records.split("\0")):
         header, name = record.split("\t", 1)
         mode, kind, oid = header.split()
         if mode not in {"100644", "100755"} or kind != "blob":
