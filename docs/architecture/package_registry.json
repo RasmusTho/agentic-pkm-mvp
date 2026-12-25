@@ -456,12 +456,6 @@
   "baseline": [
     {
       "rule": "execution-forward-only",
-      "importer": "app.a2a.events",
-      "imported": "app.agents.base.audit",
-      "tracking": "#6846"
-    },
-    {
-      "rule": "execution-forward-only",
       "importer": "app.briefing.compose",
       "imported": "app.episodes.calendar_stream",
       "tracking": "#6846"
@@ -1238,12 +1232,6 @@
       "rule": "memory-forward-only",
       "importer": "app.stores.plan_store",
       "imported": "app.planner.schema",
-      "tracking": "#6846"
-    },
-    {
-      "rule": "memory-forward-only",
-      "importer": "app.stores.relation_candidates",
-      "imported": "app.agents.base.audit",
       "tracking": "#6846"
     },
     {

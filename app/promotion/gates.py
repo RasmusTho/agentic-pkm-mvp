@@ -5,7 +5,7 @@ import os
 from typing import Any, Mapping
 from uuid import UUID
 
-from app.agents.base.audit import audit_log
+from app.services.audit import audit_log
 from app.events.types import PROMOTION_ORPHAN_OVERRIDE, RELATION_MISSING
 from app.stores import get_relation_index
 from app.stores.relation_candidates import extract_semantic_relations, register_relation_candidates
@@ -92,7 +92,7 @@ def prepare_relations_for_promotion(
         )
         return 0
     candidates = extract_semantic_relations(metadata or {}, body or "")
-    added, _ = register_relation_candidates(oid, candidates, relation_index=rel_index)
+    added, _ = register_relation_candidates(oid, candidates, relation_index=rel_index, audit=audit_log)
     if require_flag and added == 0:
         audit_log(
             object_id=str(oid),
