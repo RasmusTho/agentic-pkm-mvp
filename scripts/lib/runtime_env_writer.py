@@ -14,9 +14,40 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator
 
+# The CLI is also invoked directly from scripts/lib, outside the package path.
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from scripts.compose_env import (
+    compose_env_literal, require_single_line, validate_runtime_inputs,
+)
+
 
 class WriterBusy(Exception):
     """A writer was superseded or the short file lock could not be acquired."""
+
+
+class DuplicateAssignment(ValueError):
+    """A runtime env snapshot contains more than one assignment for a key."""
+
+
+def _assignment_positions(lines: list[str]) -> dict[str, int]:
+    # Match the native reader, including its optional export prefix and spaces.
+    positions: dict[str, int] = {}
+    for index, line in enumerate(lines):
+        match = re.match(r"^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=", line.strip())
+        if match:
+            key = match.group(1)
+            if key in positions:
+                raise DuplicateAssignment
+            positions[key] = index
+    return positions
+
+
+def _snapshot_lines(path: Path) -> list[str]:
+    raw = path.read_bytes().decode("utf-8").replace("\r\n", "\n")
+    if any(char in raw for char in "\r\v\f\x1c\x1d\x1e\x85\u2028\u2029"):
+        raise ValueError("invalid runtime env separator")
+    return raw.removesuffix("\n").split("\n") if raw else []
 
 
 @contextmanager
@@ -88,7 +119,8 @@ def publish(target: Path, candidate: Path) -> None:
     with _locked_state(target) as (fd, state):
         if token:
             _require_owner(state)
-        else:
+        _assignment_positions(_snapshot_lines(candidate))
+        if not token:
             # Fence active startups before replacing the target. If this fails,
             # the previous file remains intact and the caller sees failure.
             _save_state(fd, {})
@@ -104,17 +136,17 @@ def claim(target: Path) -> None:
 
 
 def upsert(target: Path, key: str, value: str) -> None:
-    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key) or "\n" in value or "\r" in value:
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
         raise ValueError("invalid assignment")
+    require_single_line(value)
+    value = compose_env_literal(value)
     with _locked_state(target) as (_, state):
         _require_owner(state)
-        lines = target.read_text(encoding="utf-8").splitlines()
+        lines = _snapshot_lines(target)
+        positions = _assignment_positions(lines)
         needle = key + "="
-        found = [i for i, line in enumerate(lines) if line.startswith(needle)]
-        if len(found) > 1:
-            raise ValueError("duplicate assignment")
-        if found:
-            lines[found[0]] = needle + value
+        if key in positions:
+            lines[positions[key]] = needle + value
         else:
             lines.append(needle + value)
         mode = stat.S_IMODE(target.stat().st_mode)
@@ -137,6 +169,20 @@ def release(target: Path) -> None:
 
 def main() -> int:
     try:
+        if sys.argv[1:] == ["validate-inputs"]:
+            try:
+                validate_runtime_inputs(os.environ)
+            except ValueError as exc:
+                print(f"ERROR: runtime env input refused: {exc}", file=sys.stderr)
+                return 78
+            return 0
+        if sys.argv[1:] == ["validate-stdin"]:
+            try:
+                require_single_line(sys.stdin.read())
+            except ValueError:
+                print("ERROR: runtime env value refused: multiline value", file=sys.stderr)
+                return 78
+            return 0
         operation, raw_target, *args = sys.argv[1:]
         target = Path(raw_target)
         if operation == "claim":
@@ -145,6 +191,11 @@ def main() -> int:
             publish(target, Path(args[0]))
         elif operation == "upsert":
             upsert(target, args[0], args[1])
+        elif operation == "upsert-stdin":
+            data = sys.stdin.buffer.read()
+            if not data.endswith(b"\0") or b"\0" in data[:-1]:
+                raise ValueError("incomplete runtime env value")
+            upsert(target, args[0], data[:-1].decode("utf-8"))
         elif operation == "release":
             release(target)
         else:
@@ -152,6 +203,9 @@ def main() -> int:
     except WriterBusy:
         print("ERROR: runtime env was superseded or is busy; retry startup", file=sys.stderr)
         return 75
+    except DuplicateAssignment:
+        print("ERROR: runtime env contains duplicate assignments", file=sys.stderr)
+        return 1
     except (OSError, ValueError, IndexError, UnicodeError):
         print("ERROR: could not update the selected runtime env", file=sys.stderr)
         return 1

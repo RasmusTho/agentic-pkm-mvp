@@ -185,6 +185,11 @@ def _fake_docker_bin(bin_dir: Path, health: dict[str, object]) -> None:
             elif service == "api" and "app.cli store stats --json" in command:
                 print('{{"objects": 1, "vectors": 0}}')
             elif service == "api" and "vault-layout-ensure" in command:
+                if os.environ.get("STARTUP_HARNESS_LAYOUT_SNAPSHOT"):
+                    from pathlib import Path
+                    Path(os.environ["STARTUP_HARNESS_LAYOUT_SNAPSHOT"]).write_bytes(
+                        Path(os.environ["RUNTIME_ENV_PATH"]).read_bytes()
+                    )
                 gate = os.environ.get("STARTUP_HARNESS_LAYOUT_GATE")
                 if gate:
                     from pathlib import Path
@@ -197,6 +202,9 @@ def _fake_docker_bin(bin_dir: Path, health: dict[str, object]) -> None:
                         time.sleep(0.02)
                 if os.environ.get("STARTUP_HARNESS_LAYOUT_FAILURE") == "1":
                     raise SystemExit(1)
+                if os.environ.get("STARTUP_HARNESS_LAYOUT_JSON"):
+                    print(os.environ["STARTUP_HARNESS_LAYOUT_JSON"])
+                    raise SystemExit(0)
                 print('{{"inbox_folder": "Inbox", "system_folder": "System", "layout_note": "System/vault.layout.md"}}')
             elif service == "api" and "vault-alpha-ingest" in command:
                 print('{{"ingested": 0, "skipped_locked": 0}}')
@@ -710,6 +718,269 @@ def _assert_runtime_match(matches: bool, field: str) -> None:
     assert matches, f"runtime {field} mismatch"
 
 
+def test_startup_refuses_multiline_resolved_layout(tmp_path: Path) -> None:
+    env = _writer_env(tmp_path / "startup")
+    snapshot = tmp_path / "before-layout.env"
+    env["STARTUP_HARNESS_LAYOUT_SNAPSHOT"] = str(snapshot)
+    env["STARTUP_HARNESS_LAYOUT_JSON"] = json.dumps({
+        "inbox_folder": "private-canary\nUNEXPECTED_FIELD=1", "system_folder": "System",
+    })
+    process = _start_writer(env)
+    status = _wait_writer(process)
+    assert status != 0, "multiline layout was accepted"
+    assert snapshot.exists(), "layout path not reached"
+    _assert_runtime_match(Path(env["RUNTIME_ENV_PATH"]).read_bytes() == snapshot.read_bytes(),
+                          "rejected layout preserves snapshot")
+    log = (Path(env["HOME"]).parent / "startup.log").read_text(encoding="utf-8")
+    _assert_runtime_match("ERROR: runtime layout refused: invalid value" in log, "layout refusal")
+    _assert_runtime_match("private-canary" not in log, "no value in log")
+
+
+@pytest.mark.parametrize("key", ["DISPATCHER_HOST_STATE_DIR", "VAULT_ROOT", "SIGNBOARD_ROOT"])
+def test_startup_refuses_raw_multiline_inputs_before_writing(tmp_path: Path, key: str) -> None:
+    env = _writer_env(tmp_path / "startup")
+    target = Path(env["RUNTIME_ENV_PATH"])
+    previous = b"previous=preserved\n"
+    target.write_bytes(previous)
+    env[key] = "private-canary\n"
+    status = _wait_writer(_start_writer(env))
+    assert status == 78, "expected input refusal"
+    _assert_runtime_match(target.read_bytes() == previous, "previous target preserved")
+    _assert_runtime_match(not Path(str(target) + ".writer.lock").exists(), "no writer claim")
+    log = (Path(env["HOME"]).parent / "startup.log").read_text(encoding="utf-8")
+    _assert_runtime_match("ERROR: runtime env input refused" in log, "input refusal")
+    _assert_runtime_match("private-canary" not in log, "no value in log")
+
+
+@pytest.mark.parametrize("source", ["system-settings", "layout-note"])
+def test_startup_refuses_multiline_inferred_layout(tmp_path: Path, source: str) -> None:
+    env = _writer_env(tmp_path / "startup")
+    env.pop("VAULT_INBOX_DIR_REL", None)
+    vault = Path(env["VAULT_ROOT"])
+    if source == "system-settings":
+        settings = vault / "settings"
+        settings.mkdir()
+        (settings / "system-settings.md").write_text(
+            '---\npaths:\n  inbox_dir_rel: "private-canary\\nUNEXPECTED_FIELD=1"\n---\n',
+            encoding="utf-8",
+        )
+    else:
+        (vault / "System/vault.layout.md").write_text(
+            '---\ninbox_folder: |\n  private-canary\n---\n', encoding="utf-8",
+        )
+    target = Path(env["RUNTIME_ENV_PATH"])
+    previous = b"previous=preserved\n"
+    target.write_bytes(previous)
+    status = _wait_writer(_start_writer(env))
+    assert status != 0, "multiline inferred layout was accepted"
+    _assert_runtime_match(target.read_bytes() == previous, "previous target preserved")
+    log = (Path(env["HOME"]).parent / "startup.log").read_text(encoding="utf-8")
+    _assert_runtime_match("ERROR: runtime layout refused: multiline value" in log, "layout refusal")
+    _assert_runtime_match("private-canary" not in log, "no value in log")
+
+
+@pytest.mark.parametrize("source", ["explicit-note", "explicit-directory", "note-over-env", "layout-block", "unreadable"])
+def test_startup_refuses_selected_layout_source(tmp_path: Path, source: str) -> None:
+    env = _writer_env(tmp_path / "startup")
+    vault = Path(env["VAULT_ROOT"])
+    note = vault / "System/vault.layout.md"
+    if source in {"explicit-note", "explicit-directory"}:
+        note = vault / "Other/vault.layout.md"
+        note.parent.mkdir()
+        env["VAULT_LAYOUT_NOTE_REL"] = "Other/vault.layout.md"
+        if source == "explicit-directory":
+            note.mkdir()
+    elif source == "layout-block":
+        note.unlink()
+        env.pop("VAULT_INBOX_DIR_REL", None)
+        settings = vault / "settings"
+        settings.mkdir()
+        (settings / "system-settings.md").write_text(
+            '---\nlayout:\n  inbox_folder: "private-canary\\nUNEXPECTED_FIELD=1"\n---\n',
+            encoding="utf-8",
+        )
+    if source == "explicit-directory":
+        pass
+    elif source == "unreadable":
+        note.write_bytes(b"---\n\xff\n---\n")
+    elif source != "layout-block":
+        note.write_text('---\ninbox_folder: "private-canary\\nUNEXPECTED_FIELD=1"\n---\n', encoding="utf-8")
+    target = Path(env["RUNTIME_ENV_PATH"])
+    previous = b"previous=preserved\n"
+    target.write_bytes(previous)
+    status = _wait_writer(_start_writer(env))
+    assert status != 0, "invalid selected layout source was accepted"
+    _assert_runtime_match(target.read_bytes() == previous, "previous target preserved")
+    log = (Path(env["HOME"]).parent / "startup.log").read_text(encoding="utf-8")
+    _assert_runtime_match("ERROR: runtime layout" in log, "layout refusal")
+    _assert_runtime_match("private-canary" not in log, "no value in log")
+
+
+def test_startup_refuses_selected_note_when_other_has_null_folder(tmp_path: Path) -> None:
+    env = _writer_env(tmp_path / "startup")
+    vault = Path(env["VAULT_ROOT"])
+    (vault / "System/vault.layout.md").write_text(
+        '---\nsystem_folder: null\ninbox_folder: Inbox\ndesk_folder: Desk\n---\n', encoding="utf-8",
+    )
+    other = vault / "Other/vault.layout.md"
+    other.parent.mkdir()
+    other.write_text(
+        '---\nsystem_folder: Other\ninbox_folder: "private-canary\\nUNEXPECTED_FIELD=1"\ndesk_folder: Desk\n---\n',
+        encoding="utf-8",
+    )
+    target = Path(env["RUNTIME_ENV_PATH"])
+    previous = b"previous=preserved\n"
+    target.write_bytes(previous)
+    status = _wait_writer(_start_writer(env))
+    assert status != 0, "invalid selected layout was accepted"
+    _assert_runtime_match(target.read_bytes() == previous, "previous target preserved")
+    log = (Path(env["HOME"]).parent / "startup.log").read_text(encoding="utf-8")
+    _assert_runtime_match("ERROR: runtime layout" in log, "layout refusal")
+    _assert_runtime_match("private-canary" not in log, "no value in log")
+
+
+@pytest.mark.parametrize("source", ["multiline", "unreadable"])
+@pytest.mark.parametrize("selection", ["explicit", "preferred", "discovered", "preferred_without_inbox"])
+def test_layout_inference_ignores_unused_system_settings(tmp_path: Path, source: str, selection: str) -> None:
+    vault = tmp_path / "vault"
+    note = vault / "System/vault.layout.md"
+    note.parent.mkdir(parents=True)
+    note.write_text('---\nsystem_folder: System\ninbox_folder: Inbox\ndesk_folder: Desk\n---\n')
+    settings = vault / "settings/system-settings.md"
+    settings.parent.mkdir()
+    if source == "unreadable":
+        settings.mkdir()
+    else:
+        settings.write_text('---\npaths:\n  system_dir_rel: "private-canary\\nUNEXPECTED_FIELD=1"\n---\n')
+    env = {"PATH": os.environ["PATH"], "HOME": str(tmp_path), "VAULT_ROOT": str(vault),
+           "LLM_PROVIDER": "mock", "PYTHONPATH": str(REPO_ROOT), "VAULT_SYSTEM_DIR_REL": "System",
+           "VAULT_INBOX_DIR_REL": "Inbox"}
+    if selection == "explicit":
+        env["VAULT_LAYOUT_NOTE_REL"] = "System/vault.layout.md"
+    elif selection == "discovered":
+        env["VAULT_SYSTEM_DIR_REL"] = "Missing"
+    elif selection == "preferred_without_inbox" and source == "unreadable":
+        env.pop("VAULT_INBOX_DIR_REL")
+    elif selection == "preferred_without_inbox":
+        # A readable settings file can supply the missing inbox path, but its
+        # overridden system path must not be validated.
+        env.pop("VAULT_INBOX_DIR_REL")
+    result = subprocess.run(
+        ["bash", "-c", 'source scripts/lib/start_full_system_env.sh; infer_start_full_system_vault_layout_env "$VAULT_ROOT"'],
+        cwd=REPO_ROOT, env=env, capture_output=True, text=True, check=False,
+    )
+    assert result.returncode == 0, "unused settings blocked layout inference"
+    assert "VAULT_DESK_DIR_REL=Desk" in result.stdout.splitlines(), "selected layout changed"
+    assert "private-canary" not in result.stdout + result.stderr, "value disclosed"
+
+
+def test_layout_discovery_ignores_overridden_note_fields(tmp_path: Path) -> None:
+    vault = tmp_path / "vault"
+    selected = vault / "System/Nested/vault.layout.md"
+    selected.parent.mkdir(parents=True)
+    selected.write_text('---\nsystem_folder: System/Nested\ninbox_folder: Inbox\ndesk_folder: Desk\n---\n')
+    other = vault / "Other/vault.layout.md"
+    other.parent.mkdir()
+    other.write_text('---\nsystem_folder: "private-canary\\nUNEXPECTED_FIELD=1"\ndesk_folder: Desk\n---\n')
+    env = {"PATH": os.environ["PATH"], "HOME": str(tmp_path), "VAULT_ROOT": str(vault),
+           "LLM_PROVIDER": "mock", "PYTHONPATH": str(REPO_ROOT), "VAULT_SYSTEM_DIR_REL": "System/Nested",
+           "VAULT_INBOX_DIR_REL": "Inbox", "VAULT_LAYOUT_NOTE_REL": "System/Nested/vault.layout.md"}
+    result = subprocess.run(
+        ["bash", "-c", 'source scripts/lib/start_full_system_env.sh; infer_start_full_system_vault_layout_env "$VAULT_ROOT"'],
+        cwd=REPO_ROOT, env=env, capture_output=True, text=True, check=False,
+    )
+    assert result.returncode == 0, "overridden layout field blocked inference"
+    assert "VAULT_DESK_DIR_REL=Desk" in result.stdout.splitlines()
+    assert "private-canary" not in result.stdout + result.stderr, "value disclosed"
+
+
+def test_layout_inference_ignores_overridden_layout_defaults(tmp_path: Path) -> None:
+    vault = tmp_path / "vault"
+    settings = vault / "settings/system-settings.md"
+    settings.parent.mkdir(parents=True)
+    settings.write_text(
+        '---\nlayout:\n  system_folder: "private-canary\\nUNEXPECTED_FIELD=1"\n'
+        '  inbox_folder: Inbox\n  desk_folder: Desk\n---\n'
+    )
+    env = {"PATH": os.environ["PATH"], "HOME": str(tmp_path), "VAULT_ROOT": str(vault),
+           "LLM_PROVIDER": "mock", "PYTHONPATH": str(REPO_ROOT), "VAULT_SYSTEM_DIR_REL": "System",
+           "VAULT_INBOX_DIR_REL": "Inbox"}
+    result = subprocess.run(
+        ["bash", "-c", 'source scripts/lib/start_full_system_env.sh; infer_start_full_system_vault_layout_env "$VAULT_ROOT"'],
+        cwd=REPO_ROOT, env=env, capture_output=True, text=True, check=False,
+    )
+    assert result.returncode == 0, "overridden layout default blocked inference"
+    assert "private-canary" not in result.stdout + result.stderr, "value disclosed"
+
+
+@pytest.mark.parametrize("case", ["preferred-directory", "minimal-anchor", "minimal-ambiguous", "tagged-value",
+                                  "unused-malformed", "explicit-nested", "settings-directory", "yaml-separator",
+                                  "minimal-cr", "textual-zero"])
+def test_layout_inference_uses_selected_safe_fields(tmp_path: Path, case: str) -> None:
+    vault = tmp_path / "vault"
+    note = vault / "System/vault.layout.md"
+    note.parent.mkdir(parents=True)
+    env = {"PATH": os.environ["PATH"], "HOME": str(tmp_path), "VAULT_ROOT": str(vault),
+           "LLM_PROVIDER": "mock", "PYTHONPATH": str(REPO_ROOT)}
+    if case == "preferred-directory":
+        note.mkdir()
+        env["VAULT_SYSTEM_DIR_REL"] = "System"
+    elif case in {"minimal-anchor", "minimal-ambiguous", "minimal-cr"}:
+        if case == "minimal-cr":
+            note.write_text('---\nsystem_folder: System\ninbox_folder: Inbox\rdesk_folder: Injected\n---\n')
+        else:
+            note.write_text('---\nsystem_folder: System\ninbox_folder: &inbox |\n  private-canary\ndesk_folder: Desk\n---\n')
+        if case == "minimal-ambiguous":
+            other = vault / "Other/vault.layout.md"
+            other.parent.mkdir()
+            other.write_text('---\nsystem_folder: Other\n---\n')
+        binary = tmp_path / "bin"
+        binary.mkdir()
+        python = binary / "python"
+        python.write_text('#!/bin/sh\nexec "$REAL_PYTHON" -S "$@"\n')
+        python.chmod(0o755)
+        env.update(PATH=f"{binary}:{env['PATH']}", REAL_PYTHON=sys.executable)
+    elif case == "tagged-value":
+        note.write_text('---\nsystem_folder: System\ninbox_folder: !!int "private-canary\\nEXTRA=1"\ndesk_folder: Desk\n---\n')
+    elif case == "explicit-nested":
+        nested = vault / "System/Nested/vault.layout.md"
+        nested.parent.mkdir()
+        nested.write_text('---\nsystem_folder: System\ninbox_folder: Inbox\ndesk_folder: Desk\n---\n')
+        archive = vault / "Archive/vault.layout.md"
+        archive.parent.mkdir()
+        archive.write_bytes(b"---\n\xff\n---\n")
+        env.update(VAULT_LAYOUT_NOTE_REL="System/Nested/vault.layout.md", VAULT_SYSTEM_DIR_REL="System",
+                   VAULT_INBOX_DIR_REL="Inbox", VAULT_DESK_DIR_REL="Desk")
+    elif case == "settings-directory":
+        (vault / "settings/system-settings.md").mkdir(parents=True)
+        note.write_text('---\nsystem_folder: System\ninbox_folder: Inbox\ndesk_folder: Desk\n---\n')
+        env["VAULT_SYSTEM_DIR_REL"] = "System"
+    elif case == "yaml-separator":
+        note.write_text('---\nsystem_folder: System\ninbox_folder: Inbox\x85desk_folder: Desk\n---\n')
+    elif case == "textual-zero":
+        note.write_text('---\nsystem_folder: System\ninbox_folder: 00\ndesk_folder: Desk\n---\n')
+    else:
+        note.write_text('---\nsystem_folder: System\ninbox_folder: Inbox\ndesk_folder: Desk\n---\n')
+        bad = vault / "Bad/vault.layout.md"
+        bad.parent.mkdir()
+        bad.write_text('---\nsystem_folder: Bad\ninbox_folder: Bad\ndesk_folder: Bad\nignore_glob: [\n---\n')
+    result = subprocess.run(
+        ["bash", "-c", 'source scripts/lib/start_full_system_env.sh; infer_start_full_system_vault_layout_env "$VAULT_ROOT"'],
+        cwd=REPO_ROOT, env=env, capture_output=True, text=True, check=False,
+    )
+    if case in {"unused-malformed", "explicit-nested", "textual-zero", "settings-directory", "yaml-separator", "minimal-ambiguous"}:
+        assert result.returncode == 0, "unused malformed candidate blocked selection"
+        if case == "textual-zero":
+            assert "VAULT_INBOX_DIR_REL=00" in result.stdout.splitlines(), "folder spelling changed"
+        if case == "yaml-separator":
+            assert "VAULT_INBOX_DIR_REL=Inbox" in result.stdout.splitlines()
+            assert "VAULT_DESK_DIR_REL=Desk" in result.stdout.splitlines()
+    else:
+        assert result.returncode != 0, "invalid selected layout was accepted"
+        assert "ERROR: runtime layout" in result.stderr, "expected redacted refusal"
+    assert "private-canary" not in result.stdout + result.stderr, "value disclosed"
+
+
 def _writer_env(root: Path, scope: str = "") -> dict[str, str]:
     root.mkdir()
     repo = root / "repo"
@@ -734,6 +1005,22 @@ def _writer_env(root: Path, scope: str = "") -> dict[str, str]:
         WATCHER_SCOPE_GLOB=scope,
     )
     return env
+
+
+@pytest.mark.parametrize("invalid", ["[", "!!bool invalid"])
+def test_layout_inference_preserves_selected_folders_on_unrelated_yaml_error(tmp_path: Path, invalid: str) -> None:
+    vault = tmp_path / "vault"
+    note = vault / "System/vault.layout.md"
+    note.parent.mkdir(parents=True)
+    note.write_text(f"---\nsystem_folder: System\ninbox_folder: Mail\ndesk_folder: Desk\nignore_glob: {invalid}\n---\n")
+    env = {"PATH": os.environ["PATH"], "HOME": str(tmp_path), "VAULT_ROOT": str(vault),
+           "LLM_PROVIDER": "mock", "PYTHONPATH": str(REPO_ROOT)}
+    result = subprocess.run(
+        ["bash", "-c", 'source scripts/lib/start_full_system_env.sh; infer_start_full_system_vault_layout_env "$VAULT_ROOT"'],
+        cwd=REPO_ROOT, env=env, capture_output=True, text=True, check=False,
+    )
+    assert result.returncode == 0, "unrelated YAML error blocked layout"
+    assert "VAULT_INBOX_DIR_REL=Mail" in result.stdout.splitlines()
 
 
 def _wait_for_layout(process: subprocess.Popen[bytes] | None, gate: Path) -> None:
