@@ -4131,3 +4131,14 @@ def test_desktop_capture_paths_select_capture_tests(path: str) -> None:
     assert selection.unowned_paths == ()
     assert "tests/integration/test_desktop_audio_capture.py" in selection.targets
     assert "tests/governance/test_meeting_capture_start_gate.py" in selection.targets
+
+
+def test_outbox_composition_selects_worker_contract() -> None:
+    selection = select_tests([
+        "app/cli/outbox_worker.py",
+        "tests/architecture/test_worker_handlers.py",
+    ])
+    assert not selection.full_suite
+    assert selection.subsystems == ("outbox_worker",)
+    assert not selection.unowned_paths
+    assert "tests/workers" in selection.targets

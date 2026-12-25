@@ -428,7 +428,7 @@ services:
         else
           echo 'instance-state preflight module is unavailable outside an explicit rollback' >&2; exit 75;
         fi &&
-        exec python -m app.workers.outbox_worker
+        exec python -m app.cli.outbox_worker
     environment:
       INSTANCE_STATE_LEGACY_ROLLBACK: ${INSTANCE_STATE_LEGACY_ROLLBACK:-0}
       INSTANCE_VAULT_REGISTRY_PATH: /app/instance-state/agentic-pkm/vault-registry.md

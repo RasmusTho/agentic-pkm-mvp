@@ -24,6 +24,7 @@ from typing import Any
 
 import pytest
 
+from app.cli.outbox_worker import production_outbox_handlers
 from app.events.types import INGEST_VAULT_CHANGED, PROMOTE_INTENT_CREATED
 import app.workers.outbox_worker as outbox_worker
 
@@ -103,7 +104,7 @@ def test_run_once_uses_real_dispatch_table_for_supported_topics(
     def _fake_consume(payload: Any, **kwargs: Any) -> None:
         consumed.append({"payload": dict(payload), "kwargs": kwargs})
 
-    # The promotion consumer is imported lazily inside the dispatch path.
+    # The process composition binds the promotion consumer.
     import app.promotion.consumer as promotion_consumer
 
     monkeypatch.setattr(
@@ -111,9 +112,10 @@ def test_run_once_uses_real_dispatch_table_for_supported_topics(
     )
 
     acked: list[str] = []
-    monkeypatch.setattr(outbox_worker, "ack_outbox", lambda mid: acked.append(mid))
+    monkeypatch.setattr(outbox_worker, "begin_singleton_effect_attempt", lambda *a: True)
+    monkeypatch.setattr(outbox_worker, "ack_outbox", lambda mid: acked.append(mid) or True)
 
-    result = outbox_worker.run_once(vault_root=None)
+    result = outbox_worker.run_once(vault_root=None, handlers=production_outbox_handlers())
 
     # The real handler ran for the supported topic (not acked as "unsupported").
     assert len(consumed) == 1
@@ -151,13 +153,11 @@ def test_panel_scan_skips_read_only_derived_without_uuid(
         lambda *_args, **_kwargs: pytest.fail("derived artifact must not enqueue retry"),
     )
     monkeypatch.setattr(
-        outbox_worker,
-        "refresh_panel_note_object",
+        "app.agents.panel_agent.execution.refresh_panel_note_object",
         lambda *_args, **_kwargs: pytest.fail("derived artifact must not refresh panel state"),
     )
     monkeypatch.setattr(
-        outbox_worker,
-        "run_panel_note_execution",
+        "app.agents.panel_agent.execution.run_panel_note_execution",
         lambda *_args, **_kwargs: pytest.fail("derived artifact must not execute panel actions"),
     )
 
@@ -169,6 +169,7 @@ def test_panel_scan_skips_read_only_derived_without_uuid(
             "mtime": 123.0,
         },
         vault_root=vault_root,
+        handlers=production_outbox_handlers(),
     )
 
     assert summary.emitted == 0
@@ -221,27 +222,28 @@ def test_panel_scan_read_only_policy_is_exact(
 
     monkeypatch.setattr(outbox_worker, "resolve_canonical_object_id", lambda value: value)
     monkeypatch.setattr(
-        outbox_worker,
-        "refresh_panel_note_object",
+        "app.agents.panel_agent.execution.refresh_panel_note_object",
         lambda *, note_uuid, **_kwargs: refreshed.append(note_uuid),
     )
     monkeypatch.setattr(
-        outbox_worker,
-        "run_panel_note_execution",
+        "app.agents.panel_agent.execution.run_panel_note_execution",
         lambda note_uuid, **_kwargs: executed.append(note_uuid) or _Execution(),
     )
 
     derived_summary = outbox_worker.handle_panel_scan_requested(
         {"vault_path": str(skipped_with_uuid), "relative_path": skipped_with_uuid.name},
         vault_root=vault_root,
+        handlers=production_outbox_handlers(),
     )
     partial_summary = outbox_worker.handle_panel_scan_requested(
         {"vault_path": str(partial), "relative_path": partial.name},
         vault_root=vault_root,
+        handlers=production_outbox_handlers(),
     )
     editable_summary = outbox_worker.handle_panel_scan_requested(
         {"vault_path": str(editable), "relative_path": editable.name},
         vault_root=vault_root,
+        handlers=production_outbox_handlers(),
     )
 
     assert derived_summary.emitted == 0
@@ -441,6 +443,7 @@ def test_run_dead_letters_malformed_panel_note_uuid_without_worker_exit(
         polled = True
         return message
 
+    monkeypatch.setattr(outbox_worker, "begin_singleton_effect_attempt", lambda *a: True)
     monkeypatch.setattr(outbox_worker, "poll_outbox_one", poll_once)
     monkeypatch.setattr(outbox_worker, "bootstrap", lambda: None)
     monkeypatch.setenv("WORKER_HEARTBEAT_INTERVAL", "0")
@@ -450,7 +453,10 @@ def test_run_dead_letters_malformed_panel_note_uuid_without_worker_exit(
     heartbeats: list[dict[str, object]] = []
     monkeypatch.setattr(outbox_worker, "write_worker_heartbeat", lambda **kwargs: heartbeats.append(kwargs))
 
-    outbox_worker.run(interval=0.0, heartbeat_interval=0, log_heartbeat_interval=None, stop_after_ticks=2)
+    outbox_worker.run(
+        interval=0.0, heartbeat_interval=0, log_heartbeat_interval=None, stop_after_ticks=2,
+        handlers=production_outbox_handlers(),
+    )
 
     assert acked == ["row-panel-bad-uuid"]
     receipt = json.loads(audit_path.read_text(encoding="utf-8"))
@@ -466,6 +472,47 @@ def test_run_dead_letters_malformed_panel_note_uuid_without_worker_exit(
     assert heartbeats and heartbeats[-1]["processed_total"] == 1
     assert note.read_text(encoding="utf-8") == source
 
+
+
+def test_blocked_singleton_is_not_progress_and_does_not_starve_other_rows(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    monkeypatch.setenv("VAULT_ROOT", str(vault))
+    monkeypatch.setenv("STORE_BACKEND", "memory")
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.delenv("DB_DSN", raising=False)
+    monkeypatch.setattr(outbox_worker, "bootstrap", lambda: None)
+    monkeypatch.setattr(outbox_worker, "begin_singleton_effect_attempt", lambda *a: False)
+    rows = iter([
+        {"id": "blocked", "topic": PROMOTE_INTENT_CREATED, "payload": {}},
+        {"id": "other", "topic": INGEST_VAULT_CHANGED, "payload": {}},
+    ])
+    monkeypatch.setattr(outbox_worker, "poll_outbox_one", lambda *a, **k: next(rows))
+    dispatched: list[str] = []
+    acked: list[str] = []
+    beats: list[dict[str, Any]] = []
+
+    def dispatch(topic, payload, **kwargs):
+        dispatched.append(kwargs["message"]["id"])
+
+    def heartbeat(**kwargs):
+        beats.append({**kwargs, "processed_by_event": dict(kwargs["processed_by_event"])})
+
+    monkeypatch.setattr(outbox_worker, "_dispatch_topic", dispatch)
+    monkeypatch.setattr(outbox_worker, "ack_outbox", lambda mid: acked.append(mid))
+    monkeypatch.setattr(outbox_worker, "write_worker_heartbeat", heartbeat)
+    outbox_worker.run(
+        interval=0, heartbeat_interval=0, stop_after_ticks=2,
+        handlers=production_outbox_handlers(),
+    )
+    assert dispatched == acked == ["other"]
+    assert beats[0]["status"] == "singleton_reconciliation_required"
+    assert beats[0]["processed_total"] == 0
+    assert beats[0]["processed_by_event"] == {}
+    assert beats[1]["processed_total"] == 1
+    assert beats[1]["processed_by_event"] == {INGEST_VAULT_CHANGED: 1}
 
 def test_schema_violation_on_grandfathered_row_is_log_only_never_dead_lettered(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
@@ -585,6 +632,7 @@ def test_panel_scan_from_watcher_honours_watcher_gate(
     outbox_worker.handle_panel_scan_requested(
         {"vault_path": str(note_path), "relative_path": "Notes/gated.md", "hash": "h", "mtime": 1.0},
         vault_root=vault_root,
+        handlers=production_outbox_handlers(),
     )
 
     assert results, "the worker did not reach the panel runtime"

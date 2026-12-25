@@ -196,7 +196,7 @@ policy.
 ## Services
 - **db**: `pgvector/pgvector:pg16`, credentials `app/app`, database `app`, exposed on `127.0.0.1:15432`.
 - **api**: FastAPI app (`app.main:app`) listening on `8000` in-container, mapped to `18000` on the host.
-- **worker**: Background outbox consumer (`app.workers.outbox_worker`) sharing the same image and code as the API.
+- **worker**: Background outbox consumer (`app.cli.outbox_worker`) sharing the same image and code as the API.
 - **redis/agent**: May be present as historical/orphaned containers; not required for the current Reality-MVP path.
 
 ## Environment & Configuration
@@ -301,7 +301,7 @@ uvicorn app.main:app --reload --port 18000
 Optional worker metrics: the outbox worker exposes a Prometheus `/metrics` endpoint (via `prometheus_client`) only when `WORKER_METRICS_PORT` is set to a valid TCP port from `1` through `65535`; it stays off by default. The Prometheus scrape config expects port `9101`:
 
 ```bash
-WORKER_METRICS_PORT=9101 python -m app.workers.outbox_worker
+WORKER_METRICS_PORT=9101 python -m app.cli.outbox_worker
 ```
 
 The main compose file passes `WORKER_METRICS_PORT` through to the `worker` service (default empty = off); scraping a containerized worker additionally requires publishing that port from the container, so the host-run worker above is the simple path.

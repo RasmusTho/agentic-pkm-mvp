@@ -125,7 +125,37 @@ below; this contract does not remove the compatibility translator.
 Once the registry records `minimumRuntimeSchema=mvr-06d` (`background-many-binding-activate`),
 every worker consumes the outbox through `app/outbox/claims.py` and
 `app/workers/many_binding_dispatch.py` instead of the singleton poll. Before activation the
-singleton poll/ack path is unchanged and writes no claim field.
+singleton poll/ack path writes no claim field. The bounded legacy feature guard below
+uses the existing outbox attempt count.
+
+#### Legacy singleton feature effects
+
+The canonical outbox writer stamps the reserved envelope metadata key
+`legacy_singleton_effect_guard=attempt-v1` on new Panel scan, promotion intent and
+debrief trigger rows. It overwrites any caller-supplied value and removes the key
+for other topics. Payloads, event identities and binding authority remain unchanged.
+
+Inside the binding effect window, after schema and handler preflight, the singleton
+worker atomically increments the row's `attempts` from zero before invoking a
+feature effect. This committed attempt is the guard. A competing current worker
+cannot win the same update. A failed or ambiguous guard write refuses the effect.
+An unstamped row, including a historical zero-attempt row, or any previously
+attempted row remains pending for manual reconciliation. The worker never resets
+the count or retries an uncertain effect. Successful handler completion may ack
+the row; a lost response or failed ack leaves the guard in place across restart.
+Unresolved rows are polled after other eligible work and surface as blocked when
+no other work remains. The claim-aware transfer drain observes the same guard.
+MVR-06D claim admission and its activation floor remain unchanged.
+
+The operator must stop older singleton workers before the cutover. Their poll and
+ack code does not enforce this guard. Before enabling the new writer and worker,
+verify the stopped window and that no pending row already carries the reserved
+key, and reconcile historical pending feature rows using their actual effect
+evidence. Do not restamp or reset ambiguous rows. The canonical writer owns the
+reserved key; producers cannot supply it through the event metadata. A manual
+reconciliation decision must establish the actual effect and current binding
+authority before any separately authorized disposition. The diagnostic dead-letter
+sink provides no authority to replay or acknowledge a guarded row.
 
 - **Routing.** A claim names exactly one scope: the singleton `global` scope
   (`explicitly-global`; no binding lease is acquired or invented) or one vault binding, claimed

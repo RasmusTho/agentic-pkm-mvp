@@ -995,7 +995,7 @@ the [runtime receipt](https://github.com/RasmusTho/agentic-pkm-mvp/issues/6347#i
 - Ensure `.env` contains the desired secrets before running `docker compose up --build`.
 - Postgres data lives in the `postgres-data` volume; `docker compose down -v` wipes it.
 - The API container runs `scripts/start_api.sh` (migrations + `uvicorn`).
-- The worker runs `python -m app.workers.outbox_worker` (consumes DB outbox).
+- The worker runs `python -m app.cli.outbox_worker` (consumes DB outbox).
 - The watcher runs `python -m app.cli watcher run` (registry loop; emits `ingest.vault.changed` / `panel.scan.requested` DB outbox events and appends `watcher.run` audit rows to the JSONL event log).
 - Governed channel deploys run the `migrate` service as an explicit one-shot step before recreating
   long-lived services. When HAR-02's legacy raw-evidence backfill is present, that exact invocation

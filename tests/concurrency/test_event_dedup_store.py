@@ -15,3 +15,16 @@ def test_event_dedup_blocks_replay() -> None:
     handle("evt-1")
 
     assert handled == ["evt-1"]
+
+
+def test_contains_observes_without_marking_and_expires() -> None:
+    clock = FakeClock(start=0.0)
+    store = EventDedupStore(clock=clock, ttl_seconds=60.0)
+    assert not store.contains("evt-1")
+    assert not store.contains("evt-1")
+    assert not store.seen("evt-1")
+    assert store.contains("evt-1")
+    clock.advance(60.0)
+    assert not store.contains("evt-1")
+    assert not store.seen("evt-1")
+    assert not store.contains(None)

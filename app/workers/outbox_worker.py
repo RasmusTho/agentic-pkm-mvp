@@ -6,14 +6,13 @@ import logging
 import os
 import stat
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping
 from uuid import UUID
 
-from app.agents.panel_agent.execution import refresh_panel_note_object, run_panel_note_execution
 from app.components.concurrency import EventDedupStore
 from app.events.sync import SyncChainCorrelationData, SyncLatencySummaryEvent
 from app.events.types import (
@@ -83,6 +82,7 @@ from app.settings.runtime import get_settings_bundle
 from app.services.note_uuid import ensure_note_uuid, is_read_only_derived_artifact
 from app.outbox.durable import (
     ack_outbox,
+    begin_singleton_effect_attempt,
     bootstrap,
     bump_outbox_attempts,
     count_deferred_outbox_rows,
@@ -93,6 +93,7 @@ from app.outbox.durable import (
     write_outbox_event,
 )
 from app.outbox.claims import STORE_ATOMIC_DISPATCH_TOPICS
+from app.outbox.dispatch_topics import SINGLETON_EFFECT_TOPICS
 from app.outbox.diagnostics import append_jsonl_outbox_event
 from app.vault.paths import NoVaultSelectedError
 from app.events.models import new_event
@@ -136,6 +137,60 @@ _PANEL_LATENCY_SUMMARY_DEDUP = EventDedupStore()
 # Dead-letter reason for a dispatch-time schema violation (KERNEL-08, #2770).
 SCHEMA_VIOLATION_REASON = "schema_violation"
 INVALID_NOTE_UUID_REASON = "invalid_note_uuid"
+
+
+@dataclass(frozen=True)
+class WorkerHandlers:
+    """Feature operations supplied by the process or drain composition."""
+
+    refresh_panel: Callable[..., Any] | None = None
+    execute_panel: Callable[..., Any] | None = None
+    consume_promotion: Callable[..., Any] | None = None
+    synthesize_debrief: Callable[..., Any] | None = None
+
+
+class MissingWorkerHandler(RuntimeError):
+    """A supported topic cannot be dispatched without its configured operation."""
+
+
+def _require_handler(handlers: WorkerHandlers | None, name: str) -> Callable[..., Any]:
+    handler = getattr(handlers, name, None)
+    if handler is None:
+        raise MissingWorkerHandler(f"outbox worker handler is missing: {name}")
+    return handler
+
+
+class SingletonEffectBlocked(RuntimeError):
+    """The row lacks a safe first attempt or another owner already began it."""
+
+
+def _begin_feature_effect(
+    message: Mapping[str, Any], handlers: WorkerHandlers | None
+) -> bool:
+    topic = message.get("topic")
+    if topic not in SINGLETON_EFFECT_TOPICS:
+        return False
+    # Fail before consuming the attempt for structural or missing-handler errors.
+    _validate_dispatch_payload(topic, message.get("payload") or {}, message=message)
+    _require_topic_handlers(topic, handlers)
+    try:
+        admitted = begin_singleton_effect_attempt(str(message["id"]), topic)
+    except Exception as exc:
+        raise SingletonEffectBlocked("singleton effect guard could not be persisted") from exc
+    if not admitted:
+        raise SingletonEffectBlocked(
+            f"singleton row {message['id']} needs effect reconciliation before dispatch"
+        )
+    return True
+
+def _require_topic_handlers(topic: str | None, handlers: WorkerHandlers | None) -> None:
+    if topic == PANEL_SCAN_REQUESTED:
+        _require_handler(handlers, "refresh_panel")
+        _require_handler(handlers, "execute_panel")
+    elif topic == PROMOTE_INTENT_CREATED:
+        _require_handler(handlers, "consume_promotion")
+    elif topic == "debrief.trigger.created":
+        _require_handler(handlers, "synthesize_debrief")
 
 
 class SchemaViolationDispatchError(RuntimeError):
@@ -482,6 +537,7 @@ def run_once(
     *,
     vault_root: Path | None = None,
     _eligible_binding_ids: tuple[str, ...] | None = None,
+    handlers: WorkerHandlers | None = None,
 ) -> WorkerTickResult:
     """Run a single worker tick, idling honestly when no vault is selected.
 
@@ -555,12 +611,19 @@ def run_once(
     )
     event_id = _event_id_from_message(message)
     with worker_effect_window(message, runtime=binding_runtime):
+        guarded = False
         try:
+            guarded = _begin_feature_effect(message, handlers)
             _dispatch_topic(
                 topic, payload, trace_id=trace_id, message=message,
-                event_id=event_id, vault_root=resolved_root,
+                event_id=event_id, vault_root=resolved_root, handlers=handlers,
             )
+        except SingletonEffectBlocked as exc:
+            logger.error("%s", exc)
+            return WorkerTickResult(state="singleton_reconciliation_required", processed=0)
         except InvalidPanelNoteUUIDDispatchError as uuid_exc:
+            # This exception is raised by the worker's UUID check before
+            # either Panel operation is invoked.
             logger.warning(
                 "worker dead-lettered malformed panel note uuid topic=%s id=%s",
                 topic,
@@ -580,6 +643,8 @@ def run_once(
             )
             return WorkerTickResult(state="processed", processed=1)
         except SchemaViolationDispatchError as schema_exc:
+            if guarded:
+                raise
             # Immediate dead-letter (KERNEL-08, #2770): see the matching branch in
             # run()'s consume loop for the invariant (never transient, no retry budget).
             logger.warning(
@@ -601,7 +666,9 @@ def run_once(
                 ),
             )
             return WorkerTickResult(state="processed", processed=1)
-        ack_outbox(message["id"])
+        acknowledged = ack_outbox(message["id"])
+        if guarded and not acknowledged:
+            raise SingletonEffectBlocked("singleton effect acknowledgement was not recorded")
     return WorkerTickResult(state="processed", processed=1)
 
 
@@ -647,7 +714,8 @@ _DRAIN_CLAIM_WAIT_SECONDS = 0.2
 
 
 def _drain_one_under_claims(
-    runtime: Any, binding_id: str, eligible: tuple[str, ...], *, vault_root: Path
+    runtime: Any, binding_id: str, eligible: tuple[str, ...], *, vault_root: Path,
+    handlers: WorkerHandlers | None,
 ) -> str:
     """MVR-06D: settle one source row of a transfer/reactivation drain through a claim.
 
@@ -687,52 +755,83 @@ def _drain_one_under_claims(
             )
             raise OutboxDrainBlocked("a source row needs effect reconciliation before draining")
         message = claim.message()
-        claim = claims.mark_effect_pending(
-            conn,
-            claim,
-            {
-                "contract": SINGLETON_DRAIN_CONTRACT,
-                "kind": "singleton_drain",
-                "topic": claim.topic,
-                "vault_binding_id": claim.vault_binding_id,
-                "claim_token": claim.token,
-                "consumer_context": context,
-            },
-        )
-        payload = claim.payload
-        trace_id = payload.get("trace_id") or _trace_id_from_envelope(claim.event) or "-"
-        txn = open_outbox_txn_conn()
-        if txn is None:
-            claims.release_claim(conn, claim, failed=False)
-            raise RuntimeError("the claim-aware drain requires a transactional DB connection")
         try:
-            with worker_effect_window(message, runtime=runtime):
+            _require_topic_handlers(claim.topic, handlers)
+        except MissingWorkerHandler:
+            # No feature effect was admitted. Counting this configuration
+            # refusal would consume the durable singleton guard and prevent
+            # a safe first attempt after the handler is restored.
+            claims.release_claim(conn, claim, failed=False)
+            raise
+        with worker_effect_window(message, runtime=runtime):
+            try:
+                _begin_feature_effect(message, handlers)
+            except Exception:
+                claims.release_claim(conn, claim, failed=False)
+                raise
+            claim = claims.mark_effect_pending(
+                conn,
+                claim,
+                {
+                    "contract": SINGLETON_DRAIN_CONTRACT,
+                    "kind": "singleton_drain",
+                    "topic": claim.topic,
+                    "vault_binding_id": claim.vault_binding_id,
+                    "claim_token": claim.token,
+                    "consumer_context": context,
+                },
+            )
+            payload = claim.payload
+            trace_id = payload.get("trace_id") or _trace_id_from_envelope(claim.event) or "-"
+            txn = open_outbox_txn_conn()
+            if txn is None:
+                claims.release_claim(conn, claim, failed=False)
+                raise RuntimeError("the claim-aware drain requires a transactional DB connection")
+            try:
                 with claims.fenced_effect(
                     txn, claim, outcome=claims.OUTCOME_APPLIED,
                     receipt={"consumer_context": context, "claim_token": claim.token},
-                ):
-                    _dispatch_topic(
-                        claim.topic, payload, trace_id=trace_id, message=message,
-                        event_id=_event_id_from_message(message), vault_root=vault_root,
+                ) as effect_conn:
+                    if claim.topic in STORE_ATOMIC_DISPATCH_TOPICS:
+                        dispatch_store_atomic_effect(
+                            claim.topic, payload, conn=effect_conn, trace_id=trace_id,
+                            source_vault_binding_id=claim.vault_binding_id, message=message,
+                        )
+                    else:
+                        _dispatch_topic(
+                            claim.topic, payload, trace_id=trace_id, message=message,
+                            event_id=_event_id_from_message(message), vault_root=vault_root,
+                            handlers=handlers,
+                        )
+            except (InvalidPanelNoteUUIDDispatchError, SchemaViolationDispatchError) as exc:
+                # UUID/schema refusal occurs before any feature effect.
+                claims.quarantine_claim(conn, claim, reason="drain_dispatch_refused")
+                logger.warning("drain quarantined row %s: %s", claim.row_id, exc)
+                return "processed"
+            except (claims.StaleClaimToken, claims.EffectAlreadyRecorded):
+                return "stale_claim_rejected"  # another owner holds or settled this row
+            except Exception:
+                if claim.topic in STORE_ATOMIC_DISPATCH_TOPICS:
+                    claims.release_claim(conn, claim, failed=True)
+                else:
+                    # A rolled back store transaction cannot prove a file or external
+                    # effect absent. Keep the row blocked until its outcome is reconciled.
+                    claims.mark_reconciliation_required(
+                        conn, claim, reason="drain effect outcome is neither durable nor provably absent"
                     )
-        except (InvalidPanelNoteUUIDDispatchError, SchemaViolationDispatchError) as exc:
-            claims.quarantine_claim(conn, claim, reason="drain_dispatch_refused")
-            logger.warning("drain quarantined row %s: %s", claim.row_id, exc)
+                raise
+            finally:
+                txn.close()
+            claims.ack_claim(conn, claim, consumer_context=context)
             return "processed"
-        except (claims.StaleClaimToken, claims.EffectAlreadyRecorded):
-            return "processed"  # another owner holds or settled this row
-        except Exception:
-            claims.release_claim(conn, claim, failed=True)
-            raise
-        finally:
-            txn.close()
-        claims.ack_claim(conn, claim, consumer_context=context)
-        return "processed"
     finally:
         conn.close()
 
 
-def drain_binding_outbox(*, vault_root: Path, binding_id: str, include_compatibility: bool = False) -> dict[str, Any]:
+def drain_binding_outbox(
+    *, vault_root: Path, binding_id: str, include_compatibility: bool = False,
+    handlers: WorkerHandlers | None = None,
+) -> dict[str, Any]:
     """Settle source work through real dispatch/receipt/ack under its original ID."""
     from app.instance.settings_rebind import SettingsRebindStore
     from app.outbox.durable import pending_transfer_rows
@@ -755,14 +854,16 @@ def drain_binding_outbox(*, vault_root: Path, binding_id: str, include_compatibi
             return {"schema": "binding-transfer-drain.v1", "source_binding_id": binding_id,
                     "terminal_row_ids": settled, "unsettled": 0}
         if claim_aware:
-            state = _drain_one_under_claims(runtime, binding_id, eligible, vault_root=vault_root)
+            state = _drain_one_under_claims(
+                runtime, binding_id, eligible, vault_root=vault_root, handlers=handlers
+            )
             if state == "idle" and waits < _DRAIN_CLAIM_WAITS:
                 # A live many-binding claim owns the remaining row: let it settle.
                 waits += 1
                 time.sleep(_DRAIN_CLAIM_WAIT_SECONDS)
                 continue
         else:
-            state = run_once(vault_root=vault_root, _eligible_binding_ids=eligible).state
+            state = run_once(vault_root=vault_root, _eligible_binding_ids=eligible, handlers=handlers).state
         remaining = pending_transfer_rows(binding_id, include_compatibility=compatibility)
         previous_ids = {str(row["id"]) for row in pending}
         remaining_ids = {str(row["id"]) for row in remaining}
@@ -828,6 +929,7 @@ def _dispatch_topic(
     message: Mapping[str, Any],
     event_id: str = "",
     vault_root: Path | None = None,
+    handlers: WorkerHandlers | None = None,
 ) -> None:
     """Dispatch one outbox message to its real topic handler.
 
@@ -841,6 +943,7 @@ def _dispatch_topic(
     invalid payload against a registered schema must never partially process.
     """
     payload_schema = _validate_dispatch_payload(topic, payload, message=message)
+    _require_topic_handlers(topic, handlers)
     source_vault_binding_id = str(
         message.get("vault_binding_id") or COMPATIBILITY_BINDING_ID
     )
@@ -870,25 +973,21 @@ def _dispatch_topic(
             scan_requested_ts=event_timestamp,
             source_vault_binding_id=source_vault_binding_id,
             payload_schema=payload_schema,
+            handlers=handlers,
         )
     elif topic == PROMOTE_INTENT_CREATED:
-        from app.promotion.consumer import consume_promotion_intent_payload
-
-        consume_promotion_intent_payload(
+        consume_promotion = _require_handler(handlers, "consume_promotion")
+        consume_promotion(
             payload,
             trace_id=trace_id,
             event_id=event_id,
         )
     elif topic == "debrief.trigger.created":
-        from app.episode_debrief.synthesis import DebriefSynthesisError, synthesize_debrief
-
-        debrief_root = _resolve_optional_vault_root(vault_root)
-        if debrief_root is None:
-            raise DebriefSynthesisError("debrief requires a selected vault")
-        report = synthesize_debrief(payload, vault_root=debrief_root,
-                                    vault_binding_id=source_vault_binding_id)
-        if report["status"] == "blocked":
-            raise DebriefSynthesisError("debrief activation blocked: " + ", ".join(report["reasons"]))
+        synthesize = _require_handler(handlers, "synthesize_debrief")
+        synthesize(
+            payload, vault_root=_resolve_optional_vault_root(vault_root),
+            vault_binding_id=source_vault_binding_id,
+        )
     elif topic == NOTE_MOVE_WORKBENCH:
         handle_note_move_workbench(payload, trace_id=trace_id)
     elif topic == INDEX_EMBEDDING_REQUESTED:
@@ -1994,6 +2093,7 @@ def handle_panel_scan_requested(
     scan_requested_ts: str | None = None,
     source_vault_binding_id: str = COMPATIBILITY_BINDING_ID,
     payload_schema: str | None = None,
+    handlers: WorkerHandlers | None = None,
 ) -> WorkerPanelSummary:
     resolved_root = _resolve_vault_root(vault_root)
     note_path = _note_path_from_payload(payload, vault_root=resolved_root)
@@ -2071,7 +2171,9 @@ def handle_panel_scan_requested(
     # intent, and writeback work must use that canonical key.
     canonical_note_id = resolve_canonical_object_id(note_uuid)
 
-    refresh_panel_note_object(
+    refresh_panel = _require_handler(handlers, "refresh_panel")
+    execute_panel = _require_handler(handlers, "execute_panel")
+    refresh_panel(
         note_uuid=canonical_note_id,
         note_path=note_path,
         raw_text=raw_text,
@@ -2079,7 +2181,7 @@ def handle_panel_scan_requested(
         vault_root=resolved_root,
     )
 
-    execution = run_panel_note_execution(
+    execution = execute_panel(
         canonical_note_id,
         trace_id=trace_id,
         outbox_path=_outbox_audit_path(),
@@ -2555,6 +2657,7 @@ def run(
     heartbeat_interval: float | None = None,
     log_heartbeat_interval: float | None = None,
     stop_after_ticks: int | None = None,
+    handlers: WorkerHandlers | None = None,
 ) -> None:
     _ensure_logging_configured()
 
@@ -2697,6 +2800,7 @@ def run(
             # row instead of leaving it queued until a vault is selected.
             logger.debug("worker tick idled: no vault selected")
         handled_row = False
+        singleton_blocked = False
         try:
             from app.instance.background_supervisor import (
                 BackgroundBindingIdle,
@@ -2740,16 +2844,17 @@ def run(
                 # Reset here too: dedup/dead-letter paths ``continue`` past the sleep.
                 handled_row = True
                 idle_ticks = 0
-                processed_total += 1
-                WORKER_PROCESSED.inc()
                 topic = message.get("topic")
                 event_ts = time.time()
-                if topic:
-                    processed_by_event[topic] = processed_by_event.get(topic, 0) + 1
-                    last_processed[topic] = event_ts
+                if topic not in SINGLETON_EFFECT_TOPICS:
+                    processed_total += 1
+                    WORKER_PROCESSED.inc()
+                    if topic:
+                        processed_by_event[topic] = processed_by_event.get(topic, 0) + 1
+                        last_processed[topic] = event_ts
 
                 event_id = _event_id_from_message(message)
-                if event_id and _EVENT_DEDUP.seen(event_id):
+                if topic not in SINGLETON_EFFECT_TOPICS and event_id and _EVENT_DEDUP.seen(event_id):
                     # Known-duplicate no-op (#2963): this event_id was already
                     # dispatched earlier in this process lifetime. Ack the row so it advances
                     # instead of leaving it queued. poll_outbox_one always returns
@@ -2785,7 +2890,9 @@ def run(
                 with worker_effect_window(
                     message, runtime=binding_runtime
                 ), start_span("worker.consume", trace_id, {"topic": topic}):
+                    guarded = False
                     try:
+                        guarded = _begin_feature_effect(message, handlers)
                         # Dispatch through the single shared table so run() and
                         # run_once cannot diverge on which topics are supported (#2407).
                         _dispatch_topic(
@@ -2795,8 +2902,12 @@ def run(
                             message=message,
                             event_id=event_id,
                             vault_root=tick_vault_root,
+                            handlers=handlers,
                         )
+                    except SingletonEffectBlocked:
+                        raise
                     except InvalidPanelNoteUUIDDispatchError as uuid_exc:
+                        # The worker raises this only before Panel refresh/execution.
                         errors_total += 1
                         logger.warning(
                             "worker dead-lettered malformed panel note uuid topic=%s id=%s",
@@ -2815,8 +2926,16 @@ def run(
                                 message.get("vault_binding_id") or COMPATIBILITY_BINDING_ID
                             ),
                         )
+                        if guarded:
+                            processed_total += 1
+                            WORKER_PROCESSED.inc()
+                            if topic:
+                                processed_by_event[topic] = processed_by_event.get(topic, 0) + 1
+                                last_processed[topic] = time.time()
                         continue
                     except SchemaViolationDispatchError as schema_exc:
+                        if guarded:
+                            raise
                         # Immediate dead-letter (KERNEL-08, #2770): a registered-schema
                         # violation is never transient and never worth a retry budget —
                         # the payload is structurally invalid, not intermittently
@@ -2842,6 +2961,13 @@ def run(
                         )
                         continue
                     except Exception as handler_exc:
+                        if guarded or (
+                            topic in SINGLETON_EFFECT_TOPICS
+                            and isinstance(handler_exc, MissingWorkerHandler)
+                        ):
+                            # An admitted external effect may have happened. Leave
+                            # the durable attempt in place and preserve the error.
+                            raise
                         logger.exception(
                             "worker handler failed topic=%s trace_id=%s note_path=%s",
                             topic,
@@ -2878,7 +3004,18 @@ def run(
                         # the supervised worker restarts and retries (at-least-once).
                         raise
 
-                    ack_outbox(message["id"])
+                    acknowledged = ack_outbox(message["id"])
+                    if guarded and not acknowledged:
+                        raise SingletonEffectBlocked("singleton effect acknowledgement was not recorded")
+                    if guarded:
+                        processed_total += 1
+                        WORKER_PROCESSED.inc()
+                        processed_by_event[topic] = processed_by_event.get(topic, 0) + 1
+                        last_processed[topic] = time.time()
+        except SingletonEffectBlocked as exc:
+            logger.error("%s", exc)
+            handled_row = False
+            singleton_blocked = True
         except Exception:
             errors_total += 1
             logger.exception("worker loop failed")
@@ -2897,6 +3034,8 @@ def run(
                 status=(
                     "background_lifecycle_failed"
                     if lifecycle_blocked
+                    else "singleton_reconciliation_required"
+                    if singleton_blocked
                     else "blocked_pending_mvr06"
                     if binding_blocked_pending
                     else "running"
@@ -2941,4 +3080,4 @@ _EVENT_DEDUP = _EventDedup()
 
 
 if __name__ == "__main__":
-    run()
+    raise SystemExit("Start the outbox worker with python -m app.cli.outbox_worker")

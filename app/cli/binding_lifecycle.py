@@ -15,6 +15,9 @@ if TYPE_CHECKING:
 def production_binding_lifecycle_operations() -> BindingLifecycleOperations:
     """Compose the canonical watcher/outbox adapters at the interaction boundary."""
 
+    from functools import partial
+
+    from app.cli.outbox_worker import production_outbox_handlers
     from app.instance.runtime import BindingLifecycleOperations
     from app.cli.watcher import observed_ingest_payload
     from app.jobs.episodes_projection import rebuild_episodes_projection
@@ -28,7 +31,7 @@ def production_binding_lifecycle_operations() -> BindingLifecycleOperations:
     return BindingLifecycleOperations(
         scan_markdown_files=_scan_md_files,
         ingest_changed_payload=observed_ingest_payload(),
-        drain_outbox=drain_binding_outbox,
+        drain_outbox=partial(drain_binding_outbox, handlers=production_outbox_handlers()),
         rebuild_episodes_projection=rebuild_episodes_projection,
         rebuild_standing_questions_projection=rebuild_standing_questions_projection,
         questions_directory_missing_error=QuestionsDirectoryMissingError,

@@ -10,6 +10,7 @@ from uuid import UUID
 import pytest
 
 from app import objects
+from app.cli.outbox_worker import production_outbox_handlers
 from app.components.embeddings import EmbeddingIdentity
 from app.events.models import new_event
 from app.events.types import INGEST_OBJECT_CREATED, INGEST_OBJECT_DELETED, INGEST_VAULT_CHANGED, PANEL_SCAN_REQUESTED
@@ -73,7 +74,10 @@ def source_payload(vault: Path, note: Path) -> dict[str, object]:
 def dispatch(topic: str, payload: dict[str, object]) -> None:
     envelope = new_event(event_type=topic, payload=payload)
     message = {"id": "queued-boundary-event", "topic": topic, "payload": payload, "event": envelope}
-    outbox_worker._dispatch_topic(topic, payload, trace_id="boundary-trace", message=message)
+    outbox_worker._dispatch_topic(
+        topic, payload, trace_id="boundary-trace", message=message,
+        handlers=production_outbox_handlers(),
+    )
 
 
 def assert_source_publication(index: MemoryVectorIndex, body: str = SOURCE_BODY) -> None:
@@ -112,7 +116,7 @@ def test_queued_companion_events_do_not_publish_source_metadata(
 
     monkeypatch.setattr(outbox_worker, "_stabilized_note_text", read_note)
     monkeypatch.setattr(outbox_worker, "write_companion", lambda *_a: writes.append(_a))
-    monkeypatch.setattr(outbox_worker, "run_panel_note_execution", lambda *_a, **_kw: SimpleNamespace(emitted_count=0))
+    monkeypatch.setattr("app.agents.panel_agent.execution.run_panel_note_execution", lambda *_a, **_kw: SimpleNamespace(emitted_count=0))
 
     payload = source_payload(vault, companion)
     if locator == "relative":

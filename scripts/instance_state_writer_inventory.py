@@ -1772,7 +1772,8 @@ def _native_role(
     if executable == "celery":
         return "celery"
     if PYTHON_RE.fullmatch(executable) and len(argv) >= 3 and argv[1] == "-m":
-        if argv[2] == "app.workers.outbox_worker":
+        if argv[2] in {"app.cli.outbox_worker", "app.workers.outbox_worker"}:
+            # An older running image remains a writer during a process migration.
             return "outbox-worker"
         if argv[2] == "uvicorn":
             return "uvicorn"
