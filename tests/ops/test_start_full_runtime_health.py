@@ -672,7 +672,6 @@ def test_startup_runtime_env_has_unique_layout_keys(
     env.update(
         PKM_ENVIRONMENT=channel,
         COMPOSE_PROJECT_NAME=f"pkm-{channel}",
-        INSTANCE_OWNERSHIP_HOST_STATE_DIR=str(tmp_path / "ownership"),
         SIGNBOARD_ROOT=str(tmp_path / "signboard"),
         VAULT_INBOX_DIR_REL=initial_inbox,
         VAULT_SYSTEM_DIR_REL=initial_system,
@@ -688,7 +687,7 @@ def test_startup_runtime_env_has_unique_layout_keys(
             progress_path=progress,
             total_timeout=STARTUP_FIXTURE_TIMEOUT_SECONDS,
         )
-    except RuntimeStartHarnessTimeout:
+    except (RuntimeStartHarnessTimeout, OSError, ValueError, subprocess.SubprocessError):
         raise RuntimeError("synthetic startup timed out") from None
     status = result.returncode
     assert status == 0, "startup failed"
@@ -737,7 +736,9 @@ def _writer_env(root: Path, scope: str = "") -> dict[str, str]:
     return env
 
 
-def _wait_for_layout(process: subprocess.Popen[bytes], gate: Path) -> None:
+def _wait_for_layout(process: subprocess.Popen[bytes] | None, gate: Path) -> None:
+    if process is None:
+        raise RuntimeError("could not start synthetic writer")
     deadline = time.monotonic() + 120
     while not Path(str(gate) + ".ready").exists():
         assert process.poll() is None, "startup exited before layout rendezvous"
@@ -745,12 +746,14 @@ def _wait_for_layout(process: subprocess.Popen[bytes], gate: Path) -> None:
         time.sleep(0.02)
 
 
-def _finish_gated_writer(process: subprocess.Popen[bytes], gate: Path) -> None:
+def _finish_gated_writer(process: subprocess.Popen[bytes] | None, gate: Path) -> None:
     Path(str(gate) + ".release").touch()
     _wait_writer(process)
 
 
-def _wait_writer(process: subprocess.Popen[bytes]) -> int:
+def _wait_writer(process: subprocess.Popen[bytes] | None) -> int:
+    if process is None:
+        return -1
     try:
         return process.wait(timeout=120)
     except subprocess.TimeoutExpired:
@@ -759,13 +762,38 @@ def _wait_writer(process: subprocess.Popen[bytes]) -> int:
         raise
 
 
-def _start_writer(env: dict[str, str]) -> subprocess.Popen[bytes]:
+def _start_writer(env: dict[str, str]) -> subprocess.Popen[bytes] | None:
     repo = Path(env["STARTUP_HARNESS_REPO_ROOT"])
-    with (Path(env["HOME"]).parent / "startup.log").open("wb") as log:
-        return subprocess.Popen(
-            ["bash", "scripts/start_full_system.sh"], cwd=repo, env=env,
-            stdout=log, stderr=log, start_new_session=True,
-        )
+    try:
+        with (Path(env["HOME"]).parent / "startup.log").open("wb") as log:
+            return subprocess.Popen(
+                ["bash", "scripts/start_full_system.sh"], cwd=repo, env=env,
+                stdout=log, stderr=log, start_new_session=True,
+            )
+    except (OSError, ValueError, subprocess.SubprocessError):
+        # Do not let subprocess tracebacks render the synthetic environment.
+        return None
+
+
+def _read_writer_state(path: Path) -> dict[str, str] | None:
+    try:
+        state = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, UnicodeError):
+        return None
+    if not isinstance(state, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in state.items()):
+        return None
+    return state
+
+
+def _synthetic_command_status(args: list[str], env: dict[str, str], cwd: Path | None = None) -> int:
+    try:
+        return subprocess.run(
+            args, env=env, cwd=cwd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            timeout=10, check=False,
+        ).returncode
+    except (OSError, ValueError, subprocess.SubprocessError):
+        # Return a status instead of exposing subprocess arguments or environment.
+        return -1
 
 
 @pytest.mark.parametrize("first_scope", ["", "explicit/**/*.md"], ids=["derived", "explicit"])
@@ -827,7 +855,7 @@ def test_runtime_env_writer_isolation_and_recovery(tmp_path: Path) -> None:
     status = _wait_writer(_start_writer(second))
     assert status == 42
     lock = Path(second["RUNTIME_ENV_PATH"] + ".writer.lock")
-    _assert_runtime_match(json.loads(lock.read_text(encoding="utf-8")) == {}, "released lock")
+    _assert_runtime_match(_read_writer_state(lock) == {}, "released lock")
     bash.unlink()
     status = _wait_writer(_start_writer(second))
     assert status == 0
@@ -840,32 +868,33 @@ def test_runtime_env_writer_isolation_and_recovery(tmp_path: Path) -> None:
     try:
         _wait_for_layout(interrupted, interrupted_gate)
         target = Path(first["RUNTIME_ENV_PATH"])
-        claim = json.loads(Path(str(target) + ".writer.lock").read_text(encoding="utf-8"))
+        claim = _read_writer_state(Path(str(target) + ".writer.lock"))
+        if claim is None or "token" not in claim:
+            raise RuntimeError("invalid synthetic writer state")
         interrupted.kill()
         interrupted.wait(timeout=10)
         first.pop("STARTUP_HARNESS_LAYOUT_GATE")
         status = _wait_writer(_start_writer(first))
         assert status == 0
         before = target.read_bytes()
-        stale = subprocess.run(
+        status = _synthetic_command_status(
             ["python3", "scripts/lib/runtime_env_writer.py", "upsert", str(target),
              "WATCHER_SCOPE_GLOB", "stale/**/*.md"],
+            {**first, "PKM_RUNTIME_ENV_WRITER_TOKEN": claim["token"]},
             cwd=Path(first["STARTUP_HARNESS_REPO_ROOT"]),
-            env={**first, "PKM_RUNTIME_ENV_WRITER_TOKEN": claim["token"]},
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10, check=False,
         )
-        status = stale.returncode
         assert status == 75
         _assert_runtime_match(target.read_bytes() == before, "recovered file")
     finally:
         Path(str(interrupted_gate) + ".release").touch()
-        if interrupted.poll() is None:
-            interrupted.kill()
-            interrupted.wait(timeout=10)
-        try:
-            os.killpg(interrupted.pid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
+        if interrupted is not None:
+            if interrupted.poll() is None:
+                interrupted.kill()
+                interrupted.wait(timeout=10)
+            try:
+                os.killpg(interrupted.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
 
     for env, scope in ((first, "Inbox/*.md,Inbox/**/*.md"), (second, "separate/**/*.md")):
         lines = Path(env["RUNTIME_ENV_PATH"]).read_text(encoding="utf-8").splitlines()
@@ -887,10 +916,9 @@ def _assert_writer_fencing(root: Path) -> None:
         child_env = dict(env)
         if token:
             child_env["PKM_RUNTIME_ENV_WRITER_TOKEN"] = token
-        return subprocess.run(
-            [sys.executable, str(helper), operation, str(target), *args],
-            env=child_env, capture_output=True, text=True, timeout=10, check=False,
-        ).returncode
+        return _synthetic_command_status(
+            [sys.executable, str(helper), operation, str(target), *args], child_env,
+        )
 
     candidate.write_text("KEY=original\n", encoding="utf-8")
     status = invoke("claim", token=old_token)
@@ -927,11 +955,10 @@ def _assert_writer_fencing(root: Path) -> None:
 
     lock = Path(str(target) + ".writer.lock")
     previous_lock = lock.read_bytes()
-    collision = subprocess.run(
+    status = _synthetic_command_status(
         [sys.executable, str(helper), "publish", str(lock), str(candidate)],
-        env=env, capture_output=True, timeout=10, check=False,
+        env,
     )
-    status = collision.returncode
     assert status == 1
     _assert_runtime_match(lock.read_bytes() == previous_lock, "protected lock")
     assert candidate.exists()
