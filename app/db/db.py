@@ -5,7 +5,7 @@ import os
 import psycopg
 from psycopg.rows import dict_row
 
-from app.db.binding_ids import COMPATIBILITY_BINDING_ID as COMPATIBILITY_BINDING_ID
+from app.domain.binding_ids import COMPATIBILITY_BINDING_ID as COMPATIBILITY_BINDING_ID
 from app.db.dsn import connect as _connect, resolve_runtime_dsn
 
 _SCHEMA_INITIALIZED = False

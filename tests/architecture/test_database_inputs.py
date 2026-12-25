@@ -18,7 +18,7 @@ from app.config.database import (
 )
 from app.config.locations import canonical_settings_root, resolve_settings_file
 from app.db import db, dsn
-from app.db.binding_ids import COMPATIBILITY_BINDING_ID
+from app.domain.binding_ids import COMPATIBILITY_BINDING_ID
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -63,7 +63,7 @@ def test_database_inputs_contract(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
         ("app/config/locations.py", ("app.settings",)),
         ("app/db/db.py", ("app.settings", "app.instance")),
         ("app/db/dsn.py", ("app.settings", "app.instance")),
-        ("app/db/binding_ids.py", ("app.settings", "app.instance")),
+        ("app/domain/binding_ids.py", ("app.settings", "app.instance", "app.db")),
     ):
         assert not _forbidden_imports((ROOT / relative).read_text(), forbidden), relative
 

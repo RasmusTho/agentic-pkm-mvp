@@ -183,7 +183,7 @@ def test_a_single_binding_keeps_exactly_the_old_uniqueness(migrated_db: str) -> 
 def test_database_inputs_migrated_postgres(migrated_db: str) -> None:
     """Exercise the real connection and migrated binding key with synthetic rows."""
     from app.db import db
-    from app.db.binding_ids import COMPATIBILITY_BINDING_ID
+    from app.domain.binding_ids import COMPATIBILITY_BINDING_ID
 
     with db.conn_rw(conninfo=migrated_db) as conn:
         db.assert_file_state_schema(conn)

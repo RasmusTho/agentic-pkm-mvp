@@ -18,7 +18,7 @@ Last verified against: app/stores/pg.py + app/alembic/versions/e6c4a2b8d1f3_mvr0
 Database connections resolve their input through `app/config/database.py` and
 `app/db/dsn.py`. An explicit connection input takes precedence, runtime configuration
 is resolved at connection time, and malformed input is refused before connecting.
-The binding identifier for legacy rows is owned by `app/db/binding_ids.py`.
+The binding identifier for legacy rows is owned by `app/domain/binding_ids.py`.
 The historical exports remain available for existing callers.
 - The **active store** tables (`store_objects`, `store_vector_index`, `store_relations`,
   `store_relation_memberships`, `vector_index_meta`) are **migration-owned** (KERNEL-04, #2766):

@@ -1,4 +1,4 @@
-"""Stable identifiers for binding-scoped database rows."""
+"""Stable identifiers for binding-scoped data."""
 
 
 # The single namespace for rows inherited from the scalar runtime. Migration

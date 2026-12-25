@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 from typing import Optional
 from uuid import uuid4
 
-from app.db.binding_ids import COMPATIBILITY_BINDING_ID
+from app.domain.binding_ids import COMPATIBILITY_BINDING_ID
 from app.db.db import conn_rw
 def _resolve_binding_id(vault_binding_id: str | None) -> str:
     """Keep scalar-era callers on compatibility until MVR-05B routes context."""

@@ -66,6 +66,7 @@ FULL_SUITE_EXACT = {
     "app/__init__.py",
     "app/config/paths.py",
     "app/config/locations.py",
+    "app/domain/binding_ids.py",
     # Canonical runtime DSN resolution. `app/db/dsn.py::resolve_runtime_dsn` (already a
     # FULL_SUITE_PREFIX via app/db/) resolves every connection through this
     # module, and the self-owned outbox skip predicate resolves the same

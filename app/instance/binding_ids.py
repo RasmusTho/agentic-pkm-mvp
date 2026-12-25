@@ -1,7 +1,7 @@
 """Binding identifiers shared across storage-neutral runtime seams."""
 
 # Preserve the historical public import path for the database-owned identifier.
-from app.db.binding_ids import COMPATIBILITY_BINDING_ID as COMPATIBILITY_BINDING_ID
+from app.domain.binding_ids import COMPATIBILITY_BINDING_ID as COMPATIBILITY_BINDING_ID
 
 # MVR-05A7 (#4581): fail-safe attribution for an outbox row whose partially
 # upgraded shape proves that it is not a plain scalar-era row but carries no
