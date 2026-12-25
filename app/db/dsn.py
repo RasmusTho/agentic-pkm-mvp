@@ -125,7 +125,10 @@ def connect(conninfo: t.Optional[str] = None, **kwargs):
 def ping_postgres(*, timeout: float = 1.0, conninfo: t.Optional[str] = None) -> tuple[bool, str]:
     import psycopg  # noqa: PLC0415
 
-    dsn_value = resolve_dsn(conninfo)
+    try:
+        dsn_value = resolve_dsn(conninfo)
+    except DatabaseUrlError:
+        return False, "postgres unreachable (DatabaseUrlError)"
     if not dsn_value:
         return False, "missing dsn"
     try:
