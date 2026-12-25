@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import logging
-from functools import partial
+from collections.abc import Callable
 from typing import Any, Dict
 from uuid import UUID
 
@@ -27,7 +27,6 @@ from app.objects import ObjectStore
 from app.stores import get_vector_index
 
 logger = logging.getLogger(__name__)
-_NOT_PREPARED = object()
 
 
 def _extract_object_id(evt: Dict[str, Any]) -> str | None:
@@ -58,25 +57,16 @@ def _purge_vectors(idx: object, object_id: UUID, *, required: bool = False) -> i
         return 0
 
 
-def _load_index_object(evt: Dict[str, Any]):
-    object_id_raw = _extract_object_id(evt)
-    if not object_id_raw:
-        raise ValueError("index.embedding.requested missing payload.object_id")
-    store = ObjectStore()
-    try:
-        return store.get_object(object_id_raw, strict_backend=True)
-    except Exception as exc:
-        raise RuntimeError(
-            f"transient object-store lookup failure for embedding request: {object_id_raw}"
-        ) from exc
+def process_event(evt: Dict[str, Any], *, before_effect: Callable[[], None] | None = None) -> None:
+    admitted = False
 
+    def admit_effect() -> None:
+        nonlocal admitted
+        if not admitted:
+            if before_effect is not None:
+                before_effect()
+            admitted = True
 
-def prepare_index_embedding(evt: Dict[str, Any], process):
-    """Read the source before the worker admits an effect, then bind that snapshot."""
-    return partial(process, prepared_object=_load_index_object(evt))
-
-
-def process_event(evt: Dict[str, Any], *, prepared_object=_NOT_PREPARED) -> None:
     event_type = str(evt.get("event") or "").strip()
 
     # Legacy: embedding-in-event records (deprecated).
@@ -129,8 +119,15 @@ def process_event(evt: Dict[str, Any], *, prepared_object=_NOT_PREPARED) -> None
     if not object_id_raw:
         raise ValueError("index.embedding.requested missing payload.object_id")
 
-    obj = _load_index_object(evt) if prepared_object is _NOT_PREPARED else prepared_object
+    store = ObjectStore()
+    try:
+        obj = store.get_object(object_id_raw, strict_backend=True)
+    except Exception as exc:
+        raise RuntimeError(
+            f"transient object-store lookup failure for embedding request: {object_id_raw}"
+        ) from exc
     if obj is None:
+        admit_effect()
         trace_id = str(evt.get("trace_id") or "").strip() or None
         logger.warning(
             "index embedding request dropped (missing object) object_id=%s trace_id=%s",
@@ -149,6 +146,7 @@ def process_event(evt: Dict[str, Any], *, prepared_object=_NOT_PREPARED) -> None
     text = _extract_text(obj_payload)
     idx = get_vector_index()
     if not text:
+        admit_effect()
         _purge_vectors(idx, obj_uuid, required=True)
         return
 
@@ -160,6 +158,7 @@ def process_event(evt: Dict[str, Any], *, prepared_object=_NOT_PREPARED) -> None
     is_fallback = False
     try:
         ensure_index_primary_identity(idx, identity)
+        admit_effect()
         embedding, actual_identity, is_fallback = embed_with_fallback(
             text,
             primary_identity=identity,
@@ -167,6 +166,7 @@ def process_event(evt: Dict[str, Any], *, prepared_object=_NOT_PREPARED) -> None
             primary_embed_callable=lambda: embedder.embed_text(text),
         )
     except EmbedDeadLetterError as exc:
+        admit_effect()
         outbox_events.emit_index_embedding_failed(
             object_id=obj_uuid,
             trace_id=trace_id,
@@ -178,6 +178,7 @@ def process_event(evt: Dict[str, Any], *, prepared_object=_NOT_PREPARED) -> None
         )
         return
     except IndexEmbeddingIdentityMismatch as exc:
+        admit_effect()
         outbox_events.emit_index_embedding_failed(
             object_id=obj_uuid,
             trace_id=trace_id,
@@ -229,4 +230,4 @@ def process_event(evt: Dict[str, Any], *, prepared_object=_NOT_PREPARED) -> None
     )
 
 
-__all__ = ["process_event", "prepare_index_embedding"]
+__all__ = ["process_event"]

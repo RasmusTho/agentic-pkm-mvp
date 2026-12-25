@@ -131,13 +131,14 @@ def test_dispatch_failure_policy_contract(tmp_path, monkeypatch):
     assert "schema_violation" in drafts[0].read_text()
     events.clear()
 
-    def substitute_index(event):
+    def substitute_index(event, *, before_effect):
+        before_effect()
         events.append(("index", event))
 
     def substitute_draft(**kwargs):
         events.append(("draft", kwargs))
 
-    substitute = replace(real, process_indexer_event=substitute_index, prepare_index_embedding=None,
+    substitute = replace(real, process_indexer_event=substitute_index,
                          draft_dead_letter_case=substitute_draft)
     assert _tick(monkeypatch, root, index_message, substitute).state == "processed"
     assert events == [
@@ -198,13 +199,14 @@ def test_dispatch_failure_policy_failure_boundary(tmp_path, monkeypatch):
         )
     assert fallback_failure.value.indeterminate and calls == ["sent", "sent"]
 
-    def failing_index(_event):
+    def failing_index(_event, *, before_effect):
+        before_effect()
         calls.append("worker-sent")
         raise transient
 
     index_message = {"id": "uncertain-row", "topic": INDEX_EMBEDDING_REQUESTED,
                      "payload": {"object_id": _OBJECT_ID}}
-    handlers = replace(real, process_indexer_event=failing_index, prepare_index_embedding=None)
+    handlers = replace(real, process_indexer_event=failing_index)
     with pytest.raises(ConnectionError):
         _tick(monkeypatch, root, index_message, handlers)
     assert calls == ["sent", "sent", "worker-sent"]
@@ -242,7 +244,7 @@ def test_dispatch_failure_policy_failure_boundary(tmp_path, monkeypatch):
     messages = [_schema_message()]
     monkeypatch.setattr(worker, "poll_outbox_one", lambda **k: messages.pop(0) if messages else None)
     calls.clear()
-    handlers = replace(real, process_indexer_event=failing_index, prepare_index_embedding=None, draft_dead_letter_case=failing_draft)
+    handlers = replace(real, process_indexer_event=failing_index, draft_dead_letter_case=failing_draft)
     worker.run(interval=0, heartbeat_interval=9999, log_heartbeat_interval=None,
                stop_after_ticks=3, handlers=handlers)
     assert calls == ["draft"]
@@ -386,7 +388,10 @@ def _exercise_index_recovery(tmp_path, monkeypatch):
 def _index_recovery_process(root):
     import sqlite3
 
+    from contextlib import nullcontext
+
     from app.outbox import durable
+    from app.stores import pg
     from app.write_guard import DEFAULT_WRITE_GUARD
 
     class Connection:
@@ -427,11 +432,27 @@ def _index_recovery_process(root):
             return SimpleNamespace(uuid=_OBJECT_ID, kind="note", payload={"content": "synthetic"}, source_ref="test")
 
         monkeypatch.setattr(consumer, "ObjectStore", lambda: SimpleNamespace(get_object=get_object))
-        monkeypatch.setattr(consumer, "get_vector_index", lambda: SimpleNamespace(upsert=lambda **_k: None))
+        index = object.__new__(pg.PgVectorIndex)
+        index.vault_binding_id = "synthetic"
+
+        class Cursor:
+            def execute(self, *_a):
+                pass
+
+            def fetchone(self):
+                return None
+
+        def connect():
+            if (root / "identity-fails").exists():
+                raise ConnectionError("identity store unavailable")
+            return nullcontext(SimpleNamespace(cursor=lambda: nullcontext(Cursor())))
+
+        monkeypatch.setattr(pg, "_ensure_tables", lambda: None)
+        monkeypatch.setattr(pg, "_connect", connect)
+        monkeypatch.setattr(consumer, "get_vector_index", lambda: index)
         monkeypatch.setattr(consumer, "get_embedding_identity", lambda **_k:
             SimpleNamespace(provider="synthetic", model="test", dim=2, normalize=False))
         monkeypatch.setattr(consumer, "get_embeddings_client", lambda *_a: Embedder())
-        monkeypatch.setattr(consumer, "ensure_index_primary_identity", lambda *_a: None)
         monkeypatch.setattr(consumer.outbox_events, "emit_index_embedding_failed", lambda **_k: None)
         message = {"id": "index-row", "topic": INDEX_EMBEDDING_REQUESTED, "payload": {"object_id": _OBJECT_ID}}
         monkeypatch.setattr(worker, "poll_outbox_one", lambda: message)
@@ -443,9 +464,13 @@ def _index_recovery_process(root):
         try:
             return worker.run_once(vault_root=root, handlers=production_outbox_handlers()).state
         except OSError as exc:
+            if isinstance(exc, ConnectionError) and (root / "identity-fails").exists():
+                return "identity_failed"
             assert str(exc) == "ack response lost"
             return "ack_lost"
         except RuntimeError as exc:
+            if isinstance(exc, ConnectionError) and (root / "identity-fails").exists():
+                return "identity_failed"
             assert isinstance(exc.__cause__, ConnectionError)
             return "lookup_failed"
 
@@ -474,6 +499,12 @@ def _exercise_index_process_restart(tmp_path):
         assert conn.execute("select attempts from outbox").fetchone() == (0,)
     assert not (root / "sends.txt").exists()
     (root / "lookup-fails").unlink()
+    (root / "identity-fails").touch()
+    assert run_process() == "identity_failed"
+    with sqlite3.connect(root / "guard.sqlite") as conn:
+        assert conn.execute("select attempts from outbox").fetchone() == (0,)
+    assert not (root / "sends.txt").exists()
+    (root / "identity-fails").unlink()
     assert [run_process(), run_process()] == ["ack_lost", "singleton_reconciliation_required"]
     assert (root / "sends.txt").read_text().splitlines() == ["synthetic"]
     with sqlite3.connect(root / "guard.sqlite") as conn:

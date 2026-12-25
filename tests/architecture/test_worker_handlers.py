@@ -501,3 +501,57 @@ def test_singleton_writer_owns_reserved_metadata(monkeypatch):
 @contextmanager
 def _window():
     yield
+
+
+def test_index_drain_admits_only_at_effect_boundary(monkeypatch, tmp_path):
+    from app.outbox import claims, durable
+
+    events = []
+    claim = SimpleNamespace(topic="index.embedding.requested", vault_binding_id="binding", token=1, row_id="row")
+    message = {"id": "row", "topic": claim.topic, "payload": {"object_id": "11111111-1111-1111-1111-111111111111"}}
+    monkeypatch.setattr(worker, "begin_singleton_effect_attempt", lambda *_: events.append("guard") or True)
+    monkeypatch.setattr(claims, "mark_effect_pending", lambda _conn, current, _desc: events.append("pending") or current)
+    monkeypatch.setattr(claims, "release_claim", lambda *_a, **_k: events.append("release"))
+    monkeypatch.setattr(claims, "mark_reconciliation_required", lambda *_a, **_k: events.append("reconcile"))
+    monkeypatch.setattr(claims, "ack_claim", lambda *_a, **_k: events.append("ack"))
+    monkeypatch.setattr(durable, "open_outbox_txn_conn", lambda: SimpleNamespace(close=lambda: events.append("close")))
+
+    @contextmanager
+    def fenced(*_a, **_k):
+        events.append("fence")
+        try:
+            yield None
+        except BaseException:
+            events.append("rollback")
+            raise
+        else:
+            events.append("commit")
+
+    monkeypatch.setattr(claims, "fenced_effect", fenced)
+    mode = ["read-fails"]
+
+    def process(_event, *, before_effect):
+        events.append("read")
+        if mode[0] == "read-fails":
+            raise ConnectionError("read failed")
+        before_effect()
+        events.append("send")
+        if mode[0] == "send-fails":
+            raise TimeoutError("response lost")
+
+    def drain():
+        return worker._drain_index_effect(object(), claim, message, message["payload"], "trace", tmp_path,
+                                         worker.WorkerHandlers(process_indexer_event=process), {"owner": "test"})
+
+    with pytest.raises(ConnectionError):
+        drain()
+    assert events == ["read", "release"]
+    events.clear()
+    mode[0] = "send-fails"
+    with pytest.raises(TimeoutError):
+        drain()
+    assert events == ["read", "guard", "pending", "fence", "send", "rollback", "reconcile", "close"]
+    events.clear()
+    mode[0] = "success"
+    assert drain() == "processed"
+    assert events == ["read", "guard", "pending", "fence", "send", "commit", "close", "ack"]

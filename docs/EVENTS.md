@@ -137,9 +137,10 @@ value and removes the key
 for other topics. Payloads, event identities and binding authority remain unchanged.
 
 Inside the binding effect window, after schema and handler preflight, the indexer
-reads the source object without performing an effect. A failed read leaves the attempt
-untouched for a safe retry. The worker passes that same snapshot to the indexer after
-admission. The singleton worker atomically increments the row's `attempts` from zero before invoking a
+reads the source and checks the primary identity before requesting admission. A failed
+read leaves the attempt untouched for a safe retry. The worker provides the indexer
+with the admission operation, which runs before a provider request, vector purge or
+failed-event write. The singleton worker atomically increments the row's `attempts` from zero before invoking a
 feature effect, including the index provider request. This committed attempt is the guard.
 A competing current worker
 cannot win the same update. A failed or ambiguous guard write refuses the effect.

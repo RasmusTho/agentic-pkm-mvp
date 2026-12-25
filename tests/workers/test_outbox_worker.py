@@ -393,7 +393,7 @@ def test_schema_violation_dead_letters_at_dispatch(monkeypatch: pytest.MonkeyPat
     monkeypatch.setattr(outbox_worker, "_dead_letter_outbox_message", _capture_dead_letter)
 
     acked: list[str] = []
-    monkeypatch.setattr(outbox_worker, "ack_outbox", lambda mid: acked.append(mid))
+    monkeypatch.setattr(outbox_worker, "ack_outbox", lambda mid: acked.append(mid) or True)
 
     outbox_worker.run(
         interval=0.0, heartbeat_interval=9999, log_heartbeat_interval=None,
@@ -505,7 +505,7 @@ def test_blocked_singleton_is_not_progress_and_does_not_starve_other_rows(
         beats.append({**kwargs, "processed_by_event": dict(kwargs["processed_by_event"])})
 
     monkeypatch.setattr(outbox_worker, "_dispatch_topic", dispatch)
-    monkeypatch.setattr(outbox_worker, "ack_outbox", lambda mid: acked.append(mid))
+    monkeypatch.setattr(outbox_worker, "ack_outbox", lambda mid: acked.append(mid) or True)
     monkeypatch.setattr(outbox_worker, "write_worker_heartbeat", heartbeat)
     outbox_worker.run(
         interval=0, heartbeat_interval=0, stop_after_ticks=2,
@@ -558,6 +558,7 @@ def test_schema_violation_on_grandfathered_row_is_log_only_never_dead_lettered(
     monkeypatch.setattr(outbox_worker, "write_worker_heartbeat", lambda **_: None)
 
     handled: list[Any] = []
+    monkeypatch.setattr(outbox_worker, "begin_singleton_effect_attempt", lambda *_: True)
 
     dead_letters: list[Any] = []
     monkeypatch.setattr(
@@ -567,11 +568,11 @@ def test_schema_violation_on_grandfathered_row_is_log_only_never_dead_lettered(
     )
 
     acked: list[str] = []
-    monkeypatch.setattr(outbox_worker, "ack_outbox", lambda mid: acked.append(mid))
+    monkeypatch.setattr(outbox_worker, "ack_outbox", lambda mid: acked.append(mid) or True)
 
     outbox_worker.run(
         interval=0.0, heartbeat_interval=9999, log_heartbeat_interval=None,
-        stop_after_ticks=2, handlers=outbox_worker.WorkerHandlers(process_indexer_event=lambda evt: handled.append(evt)),
+        stop_after_ticks=2, handlers=outbox_worker.WorkerHandlers(process_indexer_event=lambda evt, *, before_effect: (before_effect(), handled.append(evt))),
     )
 
     assert dead_letters == []
