@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import json
 import subprocess
 import sys
 from datetime import datetime, timezone
@@ -11,6 +12,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from jsonschema import Draft202012Validator
 from pydantic import BaseModel, Field
 
 from app.domain.plan import Plan as DomainPlan, PlanStep as DomainStep
@@ -239,6 +241,37 @@ def test_plan_persistence_failure_boundary(monkeypatch: pytest.MonkeyPatch) -> N
     ):
         with pytest.raises((ValueError, TypeError)):
             DomainPlan.from_object({"uuid": "p", "payload": payload})
+
+    definitions = json.loads((ROOT / "schemas/_defs.schema.json").read_text())["$defs"]
+    episode_schema = Draft202012Validator({"$defs": definitions, "$ref": "#/$defs/episode_ref"})
+    for episode_ref in ("unbound", "pending", ["episode-1", "episode-2"]):
+        assert episode_schema.is_valid(episode_ref)
+        restored = DomainPlan.from_object(
+            {"uuid": "p", "payload": {"plan": {"uuid": "p"}, "episode_ref": episode_ref}}
+        )
+        assert restored.to_object().payload["episode_ref"] == episode_ref
+    assert (
+        DomainPlan.from_object({"uuid": "p", "payload": {"plan": {"uuid": "p"}}}).episode_ref
+        == "unbound"
+    )
+    for episode_ref in (None, "", "bogus", [], [""], ["episode-1", ""], [1], {}):
+        assert not episode_schema.is_valid(episode_ref)
+        with pytest.raises(ValueError, match="episode reference"):
+            DomainPlan.from_object(
+                {"uuid": "p", "payload": {"plan": {"uuid": "p"}, "episode_ref": episode_ref}}
+            )
+        # Direct construction and later mutation must not emit invalid provenance.
+        direct = DomainPlan(
+            uuid="p", parent_plan=None, depth=0, goal="g", status="planned", episode_ref=episode_ref
+        )
+        with pytest.raises(ValueError, match="episode reference"):
+            direct.to_object()
+    direct = DomainPlan(
+        uuid="p", parent_plan=None, depth=0, goal="g", status="planned", episode_ref=["episode-1"]
+    )
+    direct.episode_ref.append("")
+    with pytest.raises(ValueError, match="episode reference"):
+        direct.to_object()
 
     store = MemoryPlanStore[Any]()
     first = Plan(

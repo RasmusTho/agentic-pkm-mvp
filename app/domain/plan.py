@@ -15,6 +15,15 @@ class _Unset:
 _UNSET = _Unset()
 
 
+def _validated_episode_ref(value: Any) -> str | list[str]:
+    """Accept the episode_ref shapes in schemas/_defs.schema.json."""
+    if isinstance(value, str) and value in {"unbound", "pending"}:
+        return value
+    if isinstance(value, list) and value and all(isinstance(item, str) and item for item in value):
+        return list(value)
+    raise ValueError("invalid plan episode reference")
+
+
 PlanStatus = Literal["planned", "in_progress", "done", "failed"]
 PlanStepKind = Literal["composite", "primitive"]
 PlanStepState = Literal["pending", "in_progress", "done", "failed"]
@@ -157,11 +166,9 @@ class Plan:
 
         created_at = timestamp(frontmatter.get("created") if created_at is None else created_at)
         updated_at = timestamp(frontmatter.get("updated")) or created_at
-        episode_ref = payload.get("episode_ref", "unbound")
-        if not isinstance(episode_ref, (str, list)) or (
-            isinstance(episode_ref, list) and not all(isinstance(item, str) for item in episode_ref)
-        ):
-            raise ValueError("invalid plan episode reference")
+        # Absent provenance on legacy objects is honestly unbound; an explicit
+        # invalid value must never be normalized into a valid binding.
+        episode_ref = _validated_episode_ref(payload.get("episode_ref", "unbound"))
         raw_steps = plan_payload.get("steps", [])
         if not isinstance(raw_steps, list):
             raise ValueError("plan steps must be a list")
@@ -189,7 +196,7 @@ class Plan:
             created_at=created_at,
             updated_at=updated_at,
             trace_id=payload.get("trace_id", frontmatter.get("trace_id")),
-            episode_ref=list(episode_ref) if isinstance(episode_ref, list) else episode_ref,
+            episode_ref=episode_ref,
         )
 
     def to_object(
@@ -226,9 +233,7 @@ class Plan:
             "frontmatter": frontmatter,
             "plan": plan_payload,
             # New plans have no lived Episode; preserve a binding when reading an existing one.
-            "episode_ref": list(self.episode_ref)
-            if isinstance(self.episode_ref, list)
-            else self.episode_ref,
+            "episode_ref": _validated_episode_ref(self.episode_ref),
         }
         if self.trace_id is not None:
             payload["trace_id"] = self.trace_id
