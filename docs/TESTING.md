@@ -604,41 +604,51 @@ cannot manufacture completion. Promote current-state claims only from qualified 
 
 #### Module boundary acceptance
 
-The read-only Builder entrypoint is `tests.operations.module_boundary_acceptance`.
-It requires the qualified native Linux runtime and original private operations
-receipts for two independently scoped TEST bindings and one DEV binding. The
-existing native channel owner must qualify the running candidate and process on
-both channels. The same source SHA, image, resources and sidecar must match.
-The TEST receipts must identify distinct bindings under the same principal and
-instance. The DEV receipt is checked against the first TEST receipt.
+The module boundary Builder entrypoint is `tests.operations.module_boundary_acceptance`.
+Run it on the qualified native Linux host from a clean checkout of the exact
+deployed commit. The existing native channel owner must qualify the running
+TEST and DEV processes, image, resources, sidecar and original PG receipts.
+Both channels must identify the same immutable candidate. Each must already
+have an admitted synthetic binding and a committed, settled edit receipt from
+its original operations journey. The entrypoint never prepares or renews that
+admission, performs a live source mutation, or repeats an uncertain operation.
 
 ```sh
 /opt/yggdrasil/bws-deploy-runtime/bin/python -m tests.operations.module_boundary_acceptance \
   --test-operation TEST_NATIVE_OPERATION_UUID --dev-operation DEV_NATIVE_OPERATION_UUID \
-  --test-receipt PRIVATE_TEST_A_RECEIPT --test-receipt PRIVATE_TEST_B_RECEIPT \
-  --dev-receipt PRIVATE_DEV_RECEIPT --output PRIVATE_NEW_RESULT
+  --output /var/lib/yggdrasil/bws-deploy/operations-acceptance-results/PRIVATE_NEW_RESULT
 ```
 
 The output must be a new file in an existing owner-only directory outside the
 vault. The command prints only the status and receipt hash. It rechecks the
-original receipt artifacts and candidate before scoped reads. It compares
-the current source bytes and retained native edit receipt with the original
-projection and operation evidence. It never issues a source mutation, rebind,
-archive, tool execution, deployment or recovery. A changed candidate, missing
-authority, missing receipt or uncertain effect refuses the affected path.
-Do not repeat an uncertain source operation. Use its original native recovery
-owner and receipts.
+native synthetic fixture, scope, source, projection and original receipt before
+opening a Product session. It reads both source roles through their selected
+context and checks the retained receipt. TEST and DEV are observed separately.
 
-The current native operations profile admits one binding per context and has no
-rebind-failure, host-refusal or Product-orchestrator execution authority. The
-entrypoint therefore reports those deployed scenarios as blocked. Isolated
-Product contract evidence in
-`tests/operations/test_module_boundary_acceptance.py` exercises the real
-scoped read, lifecycle, archival and Builder consumer boundaries with temporary
-synthetic fixtures. Those tests are pre-merge evidence and cannot establish
-deployed PASS. A qualified deployed result requires separately authorized
-original evidence for each remaining scenario. Keep original results and
-timings private and publish only redacted status and candidate identity.
+The existing native profile admits one binding per context. The owner approved
+a separate isolated synthetic run for the two-binding and failure journeys.
+The entrypoint verifies the local image against the deployed SHA and digest,
+materializes the required test resources from verified Git blobs, and checks
+the baked image resources before and after executing the real Product contracts.
+The disposable container has no network, a read-only root and source mount,
+and temporary storage only. It cannot grant live authority. Its exact identity
+and isolation are checked before start and its owned container is removed after
+execution. No image is pulled and no shared service is stopped or changed.
+
+The isolated inventory covers independent scoped reads, freshness after a
+synthetic change, interrupted rebind without a duplicate effect, retained
+metadata and receipts, host refusal before archive movement, and disabled
+Builder tooling. A complete isolated result is bound to the same SHA, tree
+and image as the qualified channels. It cannot establish deployed channel
+identity or a deployed failure-path result on its own. The private receipt
+records the distinct evidence sources, per-case timings and remaining
+deployed-only gaps. Missing, skipped, failed or mismatched evidence prevents
+PASS. Only publish redacted status and candidate identity.
+
+If an operation or container start is uncertain, do not replay the source
+operation. Use the original native recovery owner and receipts. Container
+cleanup is limited to the exact owned disposable container. If ownership
+cannot be established, retain the blocker for the native operator to inspect.
 
 ## Dual Validation Model
 

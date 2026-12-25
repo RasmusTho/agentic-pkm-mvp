@@ -35,8 +35,10 @@ def identity(channel="test"):
     }
 
 
-def scoped_fixture(binding_id, operation_id, sources=None):
+def scoped_fixture(binding_id, operation_id, sources=None, channel="test"):
+    synthetic_qualification = sources is None
     sources = source_templates(operation_id) if sources is None else sources
+    current = {**identity(channel), "operation_id": operation_id}
     inventory = {role: {k: row[k] for k in ("artifact_id", "path", "seed_sha256")}
                  for role, row in sources.items()}
     projected = {
@@ -46,60 +48,82 @@ def scoped_fixture(binding_id, operation_id, sources=None):
                "index_locator_match": True, "link_read_checked": True}
         for role in ("read", "edit")
     }
-    return {"status": "PASS", "binding": {"identity": identity(), "binding_id": binding_id,
-            "principal_id": "synthetic-operator", "instance_identity": "synthetic-instance",
-            "source_inventory": inventory},
-            "observations": [{"id": "source_store_index_links", "proof": {"sources": projected}}]}
+    if synthetic_qualification:
+        projected["edit"]["source_sha256"] = "9" * 64
+    selection = {"principal_id": "synthetic-operator", "instance_identity": "synthetic-instance",
+                 "vault_binding_ids": [binding_id], "context_id": "synthetic-context", "generation": 1}
+    slot = "edit" if channel == "test" else "dev-smoke"
+    target = inventory["edit"]["artifact_id"]
+    receipt_id = "acceptance:" + operation_id + ":" + slot
+    receipt = {"request_id": receipt_id, "operation_id": "artifact.update",
+               "receipt": {"status": "committed"}, "convergence": {"source_effect": "committed"},
+               "context": {"active_context_ref": "synthetic-context", "vault_generation": "1"},
+               "items": [{"resource_id": target, "resulting_version": projected["edit"]["source_sha256"]}]}
+    binding = {"identity": current, "binding_id": binding_id, "principal_id": selection["principal_id"],
+               "instance_identity": selection["instance_identity"], "selection": selection,
+               "slots": [{"id": slot, "intent": {"operation_id": "artifact.update",
+                         "targets": [{"artifact_id": target}]}}], "source_inventory": inventory}
+    from app.ops.operations_acceptance import digest
+    return {"binding": binding, "sources": projected, "receipts": {receipt_id: receipt},
+            "native_doctor": {"checked": True, "status": "healthy"},
+            "native_invariants": {"checked": True, "status": "healthy", "receipt_hashes": {receipt_id: digest(receipt)}},
+            "source_store_index_links": {"checked": True, "status": "healthy", "sources": projected}}
 
 
 def test_candidate_and_effect_qualification(monkeypatch, tmp_path):
-    current = identity()
-    first = scoped_fixture("binding-a", str(uuid4()))
-    second = scoped_fixture("binding-b", str(uuid4()))
-    acceptance.require_bindings([first, second], current, "test")
-    for bad in (
-        [first], [first, first],
-        [first, {**second, "status": "BLOCKED"}],
-        [first, {**second, "binding": {**second["binding"], "principal_id": "other"}}],
-        [first, {**second, "binding": {**second["binding"], "identity": {
-            **second["binding"]["identity"], "source_sha": "9" * 40}}}],
-        [first, {**second, "binding": {**second["binding"], "identity": {
-            **second["binding"]["identity"], "api_container_id": "8" * 64}}}],
-        [first, {**second, "binding": {**second["binding"], "identity": {
-            **second["binding"]["identity"], "execution_kind": "premerge"}}}],
-    ):
+    current = scoped_fixture("binding-a", str(uuid4()))
+    ident = current["binding"]["identity"]
+    dev = {**ident, "channel": "dev", "operation_id": str(uuid4())}
+    acceptance.require_channel_pair(ident, dev)
+    acceptance.require_same_candidate(ident, ident, "test")
+    assert acceptance.qualify_observation(current, ident)["binding"]["binding_id"] == "binding-a"
+    from copy import deepcopy
+    for field in ("source_sha", "image_digest", "resource_tree", "api_container_id"):
+        changed = {**ident, field: "9" * (64 if field == "api_container_id" else 40)}
         with pytest.raises(OperationsAcceptanceRefusal):
-            acceptance.require_bindings(bad, current, "test")
+            acceptance.require_same_candidate(changed, ident, "test")
+    with pytest.raises(OperationsAcceptanceRefusal):
+        acceptance.require_channel_pair(ident, {**dev, "execution_kind": "premerge"})
+    with pytest.raises(OperationsAcceptanceRefusal):
+        acceptance.require_channel_pair(ident, {**dev, "source_sha": "9" * 40})
+    for change in ("unhealthy", "missing_authority", "wrong_scope", "uncertain", "stale", "foreign_receipt", "wrong_version"):
+        bad = deepcopy(current)
+        reference = next(iter(bad["receipts"]))
+        if change == "unhealthy":
+            bad["native_doctor"]["status"] = "unhealthy"
+        elif change == "missing_authority":
+            bad["binding"]["slots"] = []
+        elif change == "wrong_scope":
+            bad["binding"]["selection"]["vault_binding_ids"] = ["other"]
+        elif change == "uncertain":
+            bad["receipts"][reference]["convergence"]["source_effect"] = "unknown"
+        elif change == "stale":
+            bad["sources"]["edit"]["source_sha256"] = bad["binding"]["source_inventory"]["edit"]["seed_sha256"]
+        elif change == "wrong_version":
+            bad["receipts"][reference]["items"][0]["resulting_version"] = "0" * 64
+            bad["native_invariants"]["receipt_hashes"][reference] = acceptance.digest(bad["receipts"][reference])
+        else:
+            bad["native_invariants"]["receipt_hashes"][reference] = "0" * 64
+        with pytest.raises(OperationsAcceptanceRefusal):
+            acceptance.qualify_observation(bad, ident)
 
-    # The real entrypoint must refuse a bad original before opening a Product
-    # client. Only the native identity and receipt ports are substituted.
+    # A refused probe never opens the Product client or issues a source effect.
     class Native:
         def __init__(self, channel, operation):
             self.channel = channel
 
         def candidate_identity(self):
-            return tmp_path, {**current, "channel": self.channel}
+            return tmp_path, ident if self.channel == "test" else dev
+
+        def observe(self):
+            return {**current, "native_doctor": {"checked": True, "status": "unhealthy"}}
 
     monkeypatch.setattr(acceptance, "NativeChannel", Native)
-    monkeypatch.setattr(acceptance, "require_producer", lambda *_: None)
-    monkeypatch.setattr(acceptance, "read_original_test_receipt", lambda _: first)
+    monkeypatch.setattr(acceptance, "existing_pg_evidence", lambda *_: {"synthetic": True})
+    monkeypatch.setattr(acceptance, "run_isolated", lambda *_: {"status": "ISOLATED_PASS"})
     monkeypatch.setattr(acceptance.httpx, "Client", lambda **_: pytest.fail("contact before qualification"))
-    with pytest.raises(OperationsAcceptanceRefusal, match="independent_same_instance_bindings_required"):
-        acceptance.run("test-op", "dev-op", [tmp_path / "a", tmp_path / "b"], tmp_path / "dev")
-
-    # Two historical receipts cannot authorize a second current binding.
-    # The native probe is read-only and a mismatch stops before any session.
-    class CurrentNative(Native):
-        def observe(self):
-            return {"binding": first["binding"]}
-
-    monkeypatch.setattr(acceptance, "NativeChannel", CurrentNative)
-    monkeypatch.setattr(acceptance, "read_original_test_receipt",
-                        lambda path: first if path.name == "a" else second)
-    dev = {**first, "binding": {**first["binding"], "identity": {**current, "channel": "dev"}}}
-    monkeypatch.setattr(acceptance, "read_dev_receipt", lambda *_: dev)
     with pytest.raises(OperationsAcceptanceRefusal, match="current_native_synthetic_binding_unqualified"):
-        acceptance.run("test-op", "dev-op", [tmp_path / "a", tmp_path / "b"], tmp_path / "dev")
+        acceptance.run("test-op", "dev-op", tmp_path)
 
 
 def _isolated_scoped_reads(tmp_path, monkeypatch):
@@ -138,19 +162,23 @@ def _isolated_scoped_reads(tmp_path, monkeypatch):
         results = [acceptance.scoped_sources(client, receipt)[0] for receipt in fixtures]
         assert results[0]["read"]["artifact_id"] != results[1]["read"]["artifact_id"]
         # The real Product read is checked against the original source hash.
-        broken = scoped_fixture(first.vault_binding_id, str(uuid4()))
-        broken["binding"] = fixtures[0]["binding"]
-        broken["observations"] = fixtures[0]["observations"]
-        broken["observations"][0]["proof"]["sources"]["edit"]["source_sha256"] = "0" * 64
+        from copy import deepcopy
+        broken = deepcopy(fixtures[0])
+        broken["sources"]["edit"]["source_sha256"] = "0" * 64
         with pytest.raises(OperationsAcceptanceRefusal, match="scoped_source_or_freshness_mismatch"):
             acceptance.scoped_sources(client, broken)
+        foreign = deepcopy(fixtures[0])
+        foreign["sources"] = fixtures[1]["sources"]
+        with pytest.raises(OperationsAcceptanceRefusal, match="scoped_read_unavailable"):
+            acceptance.scoped_sources(client, foreign)
 
 
 def _isolated_rebind_failure(tmp_path, monkeypatch):
-    from tests._mvr06b_handoff_harness import mvr06b_instance, pick, stub_settings_reload, supervisor
+    from tests._mvr06b_handoff_harness import background_ids, mvr06b_instance, pick, stub_settings_reload, supervisor
 
     runtime, first, (second,) = mvr06b_instance(tmp_path, monkeypatch)
-    stub_settings_reload(monkeypatch)
+    reloads = stub_settings_reload(monkeypatch)
+    faults = []
     owner = supervisor(runtime)
     old = owner.start()
     original = runtime.open_settings_rebind_store().read()
@@ -158,6 +186,7 @@ def _isolated_rebind_failure(tmp_path, monkeypatch):
 
     def fail_before_commit(stage):
         if stage == "acknowledge":
+            faults.append(stage)
             raise RuntimeError("synthetic acknowledgement failure")
 
     monkeypatch.setattr("app.instance.settings_rebind._activation_fault_point", fail_before_commit)
@@ -169,6 +198,10 @@ def _isolated_rebind_failure(tmp_path, monkeypatch):
     with owner.effect() as lifecycle:
         assert lifecycle.binding_id == first.vault_binding_id
     assert owner.reconcile().binding_id == first.vault_binding_id
+    assert owner.reconcile().binding_id == first.vault_binding_id
+    assert background_ids(runtime) == (first.vault_binding_id,)
+    assert faults == ["acknowledge"]
+    assert all(path != Path(second.path) for path in reloads)
 
 
 def _isolated_archive_refusal(tmp_path, monkeypatch):
@@ -202,9 +235,11 @@ def _isolated_builder_disabled(tmp_path, monkeypatch):
     from app.builderops.boundary import BuilderOpsMCPBinding
     from app.orchestrator.executor import MockPlanExecutor
     from app.orchestrator.runtime import Orchestrator
-    from tests.architecture.test_builder_tool_binding import _isolate, _plan
+    from tests.architecture.test_builder_tool_binding import _plan
 
-    _isolate(monkeypatch)
+    monkeypatch.setenv("STORE_BACKEND", "memory")
+    monkeypatch.delenv("AUDIT_LOG_PATH", raising=False)
+    monkeypatch.delenv("MCP_VAULT_ENABLE", raising=False)
     db = tmp_path / "builder.sqlite3"
     class ForbiddenBinding(BuilderOpsMCPBinding):
         def execute_tool(self, **kwargs):
@@ -217,25 +252,184 @@ def _isolated_builder_disabled(tmp_path, monkeypatch):
     assert not db.exists()
 
 
-def test_scoped_runtime_journeys(tmp_path, monkeypatch):
-    _isolated_scoped_reads(tmp_path / "scoped", monkeypatch)
-    _isolated_rebind_failure(tmp_path / "rebind", monkeypatch)
-    _isolated_archive_refusal(tmp_path / "archive", monkeypatch)
-    _isolated_builder_disabled(tmp_path / "builder", monkeypatch)
+def _isolated_receipts(tmp_path, monkeypatch):
+    from app.api.native_operations_acceptance import native_probe
+    from tests.operations import _operations_acceptance_harness as harness
+
+    monkeypatch.setattr(harness, "identity", lambda channel: {
+        **identity(channel), "execution_kind": "premerge", "operation_id": harness.OPERATION})
+    instance = harness.host(tmp_path, monkeypatch, channel="dev")
+    slot = instance.binding["slots"][0]
+    selection = instance.binding["selection"]
+    command = {**slot["intent"], "request_id": "acceptance:" + harness.OPERATION + ":dev-smoke",
+               "active_context_ref": selection["context_id"], "vault_generation": str(selection["generation"]),
+               "target_binding_id": instance.binding_id}
+    response = instance.client.post("/api/operations", json=command, headers=instance.headers)
+    assert response.status_code == 200
+    assert response.json()["receipt"]["status"] == "committed"
+    assert response.json()["context"]["active_context_ref"] == selection["context_id"]
+    assert response.json()["context"]["vault_generation"] == str(selection["generation"])
+    assert response.json()["items"][0]["resulting_version"] is not None
+    harness.seed_derived(instance)
+    observed = native_probe(instance.runtime.registry.path)
+    receipt = observed["receipts"][command["request_id"]]
+    # Exercise the native payload shape under a synthetic deployed identity.
+    from copy import deepcopy
+    qualified = deepcopy(observed)
+    qualified["binding"]["identity"]["execution_kind"] = "deployed"
+    acceptance.qualify_observation(qualified, qualified["binding"]["identity"])
+    proof = {"binding": observed["binding"], "sources": {r: observed["sources"][r] for r in ("read", "edit")},
+             "original_receipt": receipt}
+    result = acceptance.scoped_read(instance.client, proof)
+    assert result["original_receipt_sha256"] == acceptance.digest(receipt)
+    with pytest.raises(OperationsAcceptanceRefusal, match="retained_receipt_unavailable"):
+        acceptance.scoped_read(instance.client, {**proof, "original_receipt": {**receipt, "status": "changed"}})
+
+
+@pytest.mark.parametrize("scenario", acceptance.SCENARIOS)
+def test_scoped_runtime_journeys(tmp_path, monkeypatch, scenario):
+    journeys = {
+        "scoped_visibility_and_freshness": _isolated_scoped_reads,
+        "rebind_or_drain_failure": _isolated_rebind_failure,
+        "retained_metadata_and_receipts": _isolated_receipts,
+        "host_refusal_before_archive": _isolated_archive_refusal,
+        "disabled_builder_tooling": _isolated_builder_disabled,
+    }
+    root = tmp_path / scenario
+    root.mkdir()
+    journeys[scenario](root, monkeypatch)
+
+
+def _check_isolated_dispatch(tmp_path, monkeypatch, ident, isolated):
+    """Exercise the real dispatcher with only the Docker and process ports replaced."""
+    import json
+    from subprocess import CompletedProcess
+
+    calls = []
+    state = {}
+
+    def docker(argv):
+        calls.append(argv[1])
+        if argv[1:3] == ["image", "inspect"]:
+            return json.dumps({"id": ident["api_image_id"], "revision": ident["source_sha"],
+                "digests": ["example@" + ident["image_digest"]], "volumes": None})
+        if argv[1] == "create":
+            assert "--pull=never" in argv and "--read-only" in argv
+            assert argv[argv.index("--network") + 1] == "none"
+            assert argv[argv.index("--cap-drop") + 1] == "ALL"
+            state["name"] = argv[argv.index("--name") + 1]
+            mount = argv[argv.index("--mount") + 1]
+            state["source"] = mount.split("src=", 1)[1].split(",dst=", 1)[0]
+            return "a" * 64
+        if argv[1] == "inspect":
+            return json.dumps({"id": "a" * 64, "name": "/" + state["name"], "owner": state["name"],
+                "image": ident["api_image_id"], "network": "none", "readonly": True, "capdrop": ["ALL"],
+                "privileged": False, "ports": None, "security": ["no-new-privileges"],
+                "tmpfs": {"/tmp": "rw"}, "state": "exited", "exit": 0,
+                "mounts": [{"Type": "bind", "Source": state["source"], "Destination": "/candidate", "RW": False}]})
+        if argv[1] == "rm":
+            assert argv[-1] == "a" * 64
+            return ""
+        pytest.fail("unexpected Docker action")
+
+    def start(argv, **kwargs):
+        assert argv[-5:] == ["docker", "start", "--attach", "--interactive", "a" * 64]
+        assert json.loads(kwargs["input"])["resource_hashes"] == ident["resource_hashes"]
+        proof = {key: isolated[key] for key in ("cases", "junit_sha256")}
+        return CompletedProcess(argv, 0, "YGG_MODULE_BOUNDARY=" + json.dumps(proof), "")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(acceptance, "require_local_candidate", lambda *_: ident["resource_tree"])
+        patch.setattr(acceptance, "materialize_candidate", lambda *_: ident["resource_tree"])
+        patch.setattr(acceptance, "command", docker)
+        patch.setattr(acceptance.subprocess, "run", start)
+        result = acceptance.run_isolated(tmp_path, ident)
+        acceptance.require_isolated_evidence(result, ident)
+        assert calls.count("create") == 1 and calls.count("rm") == 1
+        calls.clear()
+        patch.setattr(acceptance.subprocess, "run", lambda argv, **_: CompletedProcess(argv, 1, "", ""))
+        with pytest.raises(OperationsAcceptanceRefusal, match="isolated_execution_failed"):
+            acceptance.run_isolated(tmp_path, ident)
+        assert calls.count("create") == 1 and calls.count("rm") == 1
 
 
 def test_same_candidate_receipt_completeness(tmp_path, monkeypatch):
-    first = scoped_fixture("binding-a", str(uuid4()))
-    current = first["binding"]["identity"]
-    acceptance.require_same_candidate(current, current, "test")
-    for field in ("source_sha", "image_digest", "resource_tree", "api_container_id"):
-        changed = {**current, field: "9" * (64 if field == "api_container_id" else 40)}
+    import json
+    from xml.etree import ElementTree as ET
+
+    report = tmp_path / "report.xml"
+    root = ET.Element("testsuite")
+    for name in acceptance.ISOLATED_CASES:
+        ET.SubElement(root, "testcase", name=name, time="0.1")
+    report.write_bytes(ET.tostring(root))
+    result = acceptance.parse_isolated_report(report)
+    assert set(result["cases"]) == set(acceptance.ISOLATED_CASES)
+    for tag in ("skipped", "failure", "error"):
+        node = ET.SubElement(root[0], tag)
+        report.write_bytes(ET.tostring(root))
         with pytest.raises(OperationsAcceptanceRefusal):
-            acceptance.require_same_candidate(changed, current, "test")
+            acceptance.parse_isolated_report(report)
+        root[0].remove(node)
+    root.remove(root[0])
+    report.write_bytes(ET.tostring(root))
     with pytest.raises(OperationsAcceptanceRefusal):
-        acceptance.require_same_candidate({**current, "execution_kind": "premerge"}, current, "test")
-    first["observations"][0]["proof"]["sources"]["read"]["store_index_match"] = False
-    with pytest.raises(OperationsAcceptanceRefusal, match="original_scoped_projection_unqualified"):
-        acceptance.source_evidence(first, "read")
+        acceptance.parse_isolated_report(report)
+
+    current = scoped_fixture("binding-a", str(uuid4()))
+    ident = current["binding"]["identity"]
+    dev = scoped_fixture("binding-b", str(uuid4()), channel="dev")
+    identities = {"test": ident, "dev": dev["binding"]["identity"]}
+    class Native:
+        def __init__(self, channel, operation):
+            self.channel = channel
+
+        def candidate_identity(self):
+            return tmp_path, identities[self.channel]
+
+        def observe(self):
+            return current if self.channel == "test" else dev
+
+    class Client:
+        def __init__(self, **kwargs):
+            pass
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            pass
+
+    monkeypatch.setattr(acceptance, "NativeChannel", Native)
+    monkeypatch.setattr(acceptance, "existing_pg_evidence", lambda *_: {"synthetic": True})
+    isolated = {"status": "ISOLATED_PASS", "source_sha": ident["source_sha"],
+        "resource_tree": ident["resource_tree"], "image_id": ident["api_image_id"],
+        "isolation": "network-none-readonly-tmpfs", "junit_sha256": "8" * 64,
+        "started_at": 1, "finished_at": 2,
+        "cases": {name: {"status": "passed"} for name in acceptance.ISOLATED_CASES}}
+    _check_isolated_dispatch(tmp_path, monkeypatch, ident, isolated)
+    monkeypatch.setattr(acceptance, "run_isolated", lambda *_: isolated)
+    monkeypatch.setattr(acceptance.httpx, "Client", Client)
+    monkeypatch.setattr(acceptance, "scoped_read", lambda _, proof: {"binding_id": proof["binding"]["binding_id"]})
+    passed = acceptance.run("test-op", "dev-op", tmp_path)
+    assert passed["status"] == "PASS" and len(passed["live"]) == 2
+    assert passed["isolated"]["status"] == "ISOLATED_PASS"
+    for bad in ({**isolated, "status": "BLOCKED"}, {**isolated, "source_sha": "9" * 40},
+                {**isolated, "cases": {}}, {**isolated, "image_id": "sha256:" + "9" * 64}):
+        with pytest.raises(OperationsAcceptanceRefusal):
+            acceptance.require_isolated_evidence(bad, ident)
+    identities["dev"] = {**identities["dev"], "image_digest": "sha256:" + "9" * 64}
+    with pytest.raises(OperationsAcceptanceRefusal, match="same_candidate_dev_required"):
+        acceptance.run("test-op", "dev-op", tmp_path)
+    # No receipt may be reused across a different running process.
     with pytest.raises(OperationsAcceptanceRefusal):
-        acceptance.read_dev_receipt(tmp_path / "missing.json", {})
+        acceptance.require_same_candidate({**ident, "api_container_id": "9" * 64}, ident, "test")
+    assert json.dumps(passed)
+    monkeypatch.setattr(acceptance, "PRIVATE_ROOT", tmp_path)
+    tmp_path.chmod(0o700)
+    destination = tmp_path / "receipt.json"
+    acceptance.require_private_destination(destination)
+    destination.write_text("synthetic")
+    with pytest.raises(OperationsAcceptanceRefusal, match="private_output_required"):
+        acceptance.require_private_destination(destination)
+    link = tmp_path / "link"
+    link.symlink_to(tmp_path, target_is_directory=True)
+    with pytest.raises(OperationsAcceptanceRefusal, match="private_output_required"):
+        acceptance.require_private_destination(link / "new.json")
