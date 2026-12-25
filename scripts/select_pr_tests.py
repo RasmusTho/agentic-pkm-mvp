@@ -1563,6 +1563,7 @@ SUBSYSTEMS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
 
 
 EXACT_SUBSYSTEM_FILES: dict[str, frozenset[str]] = {
+    "runtime_health": frozenset({"tests/cli/test_health_contract_cli.py"}),
     "governance": CI_CONTRACT_PATHS,
     "settings": frozenset({
         "tests/architecture/test_database_inputs.py",
