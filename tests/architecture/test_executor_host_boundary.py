@@ -5,8 +5,12 @@ from __future__ import annotations
 import ast
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+import fcntl
 import json
+import os
 from pathlib import Path
+import stat
+import threading
 
 import httpx2
 import pytest
@@ -270,6 +274,125 @@ def test_executor_host_boundary_contract(tmp_path: Path, monkeypatch: pytest.Mon
         encoding="utf-8"
     )
     assert '"$PYTHON" -m app.ops.model_access_executor' in launcher
+
+
+def test_concurrent_marker_publication_is_single_use(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.model_access import typesafe_acceptance_marker as marker
+
+    created = threading.Event()
+    resume = threading.Event()
+    second_observed = threading.Event()
+    role = threading.local()
+    write_all = marker._write_all
+    flock = fcntl.flock
+
+    def pause_before_write(fd: int, raw: bytes) -> None:
+        created.set()
+        if not resume.wait(10):
+            raise AssertionError("publication was not resumed")
+        write_all(fd, raw)
+
+    def observe_lock(fd: int, operation: int) -> None:
+        if getattr(role, "second", False):
+            second_observed.set()
+        flock(fd, operation)
+
+    monkeypatch.setattr(marker, "_write_all", pause_before_write)
+    monkeypatch.setattr(fcntl, "flock", observe_lock)
+    operations = ModelAccessHostSecretOperations()
+    state = tmp_path / "acceptance-state"
+
+    def second_consumer() -> bool:
+        role.second = True
+        try:
+            return operations.consume_acceptance_once("product", state)
+        finally:
+            second_observed.set()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(operations.consume_acceptance_once, "product", state)
+        try:
+            assert created.wait(10)
+            second = pool.submit(second_consumer)
+            assert second_observed.wait(10)
+        finally:
+            resume.set()
+        assert first.result(timeout=10) is True
+        assert second.result(timeout=10) is False
+    assert not operations.consume_acceptance_once("product", state)
+    assert operations.consume_acceptance_once("builder", state)
+
+
+@pytest.mark.parametrize("damage", ["empty", "invalid", "permissions", "hardlink", "symlink", "directory"])
+def test_unsafe_acceptance_evidence_remains_refused(tmp_path: Path, damage: str) -> None:
+    from app.model_access.typesafe_acceptance_marker import AcceptanceMarkerError
+
+    operations = ModelAccessHostSecretOperations()
+    state = tmp_path / "acceptance-state"
+    assert operations.consume_acceptance_once("product", state)
+    path = state / "product.acceptance.json"
+    if damage == "empty":
+        path.write_bytes(b"")
+    elif damage == "invalid":
+        path.write_bytes(b'{"state":"consumed"}')
+    elif damage == "permissions":
+        path.chmod(0o644)
+    elif damage == "hardlink":
+        os.link(path, tmp_path / "other-link")
+    elif damage == "symlink":
+        target = tmp_path / "other-marker"
+        path.rename(target)
+        path.symlink_to(target)
+    else:
+        state.chmod(0o755)
+    with pytest.raises(AcceptanceMarkerError):
+        operations.consume_acceptance_once("product", state)
+
+
+@pytest.mark.parametrize("failure", ["partial_write", "file_fsync", "directory_fsync"])
+def test_uncertain_acceptance_publication_cannot_be_retried(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    from app.model_access import typesafe_acceptance_marker as marker
+
+    operations = ModelAccessHostSecretOperations()
+    state = tmp_path / "acceptance-state"
+    write_all = marker._write_all
+    fsync = os.fsync
+    written = False
+    failed = False
+
+    def interrupted_write(fd: int, raw: bytes) -> None:
+        nonlocal written
+        if failure == "partial_write":
+            os.write(fd, raw[:3])
+            raise OSError("synthetic interrupted write")
+        write_all(fd, raw)
+        written = True
+
+    def interrupted_fsync(fd: int) -> None:
+        nonlocal failed
+        is_directory = stat.S_ISDIR(os.fstat(fd).st_mode)
+        if written and not failed and (
+            (failure == "file_fsync" and not is_directory)
+            or (failure == "directory_fsync" and is_directory)
+        ):
+            failed = True
+            raise OSError("synthetic fsync failure")
+        fsync(fd)
+
+    monkeypatch.setattr(marker, "_write_all", interrupted_write)
+    monkeypatch.setattr(os, "fsync", interrupted_fsync)
+    with pytest.raises(marker.AcceptanceMarkerError):
+        operations.consume_acceptance_once("product", state)
+    if failure == "partial_write":
+        with pytest.raises(marker.AcceptanceMarkerError):
+            operations.consume_acceptance_once("product", state)
+    else:
+        assert failed
+        assert not operations.consume_acceptance_once("product", state)
 
 
 def test_executor_host_boundary_failure_boundary(
