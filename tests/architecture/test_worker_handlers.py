@@ -145,6 +145,7 @@ print(json.dumps(sorted((source, target)
     substitute = worker.WorkerHandlers(refresh, execute, promote, debrief)
     monkeypatch.setattr(worker, "_resolve_worker_binding_runtime", lambda _root: None)
     monkeypatch.setattr(worker, "_use_db_outbox", lambda: False)
+    monkeypatch.setattr(worker, "begin_singleton_effect_attempt", lambda *a: True)
 
     @contextmanager
     def window(message, *, runtime):
@@ -153,7 +154,7 @@ print(json.dumps(sorted((source, target)
         calls.append(("exit", message["topic"]))
 
     monkeypatch.setattr(worker, "worker_effect_window", window)
-    monkeypatch.setattr(worker, "ack_outbox", lambda row: calls.append(("ack", row)))
+    monkeypatch.setattr(worker, "ack_outbox", lambda row: calls.append(("ack", row)) or True)
     results = []
     for handlers in (observed, substitute):
         calls.clear()
@@ -198,6 +199,7 @@ def test_worker_handlers_failure_boundary(tmp_path: Path, monkeypatch: pytest.Mo
     monkeypatch.setattr(worker, "_resolve_worker_binding_runtime", lambda _root: None)
     monkeypatch.setattr(worker, "poll_outbox_one", lambda: message)
     monkeypatch.setattr(worker, "ack_outbox", acked.append)
+    monkeypatch.setattr(worker, "begin_singleton_effect_attempt", lambda *a: True)
     monkeypatch.setattr(worker, "worker_effect_window", lambda *a, **k: _window())
     with pytest.raises(worker.MissingWorkerHandler):
         worker.run_once(vault_root=root)
@@ -298,6 +300,180 @@ def test_worker_handlers_failure_boundary(tmp_path: Path, monkeypatch: pytest.Mo
         handlers=worker.WorkerHandlers(synthesize_debrief=uncertain),
     ) == "stale_claim_rejected"
     assert events == []
+
+    _exercise_durable_singleton_guard(tmp_path, monkeypatch)
+
+
+def _exercise_durable_singleton_guard(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event, Lock
+
+    from app.outbox import durable
+    from app.promotion import consumer
+    from app.objects import _MEMORY_STORE
+    from app.stores import reset_store_backends
+    from app.write_guard import DEFAULT_WRITE_GUARD
+    from tests.workers.test_handler_idempotency_harness import _setup_promote_intent_created
+
+    root = tmp_path / "guard-vault"
+    root.mkdir()
+    monkeypatch.setenv("STORE_BACKEND", "memory")
+    monkeypatch.setenv("VAULT_ROOT", str(root))
+    monkeypatch.setenv("INDEX_OUTBOX_PATH", str(tmp_path / "audit.jsonl"))
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.delenv("DB_DSN", raising=False)
+    monkeypatch.delenv("WATCHER_VAULT_PATH", raising=False)
+    monkeypatch.setattr(DEFAULT_WRITE_GUARD, "snapshot_fn", lambda: {"state": "healthy"})
+    _MEMORY_STORE.clear()
+    reset_store_backends()
+    consumer.reset_promotion_dedup_store()
+    payload = _setup_promote_intent_created(root, monkeypatch).payload
+    message = {"id": "row", "topic": PROMOTE_INTENT_CREATED, "payload": payload}
+    state = {"attempts": 0, "stamp": "attempt-v1", "delivered": False, "failure": None}
+    lock = Lock()
+
+    class Connection:
+        def cursor(self):
+            return self
+
+        def execute(self, sql, params):
+            assert "attempts = attempts + 1" in sql and "attempts = 0" in sql
+            assert "legacy_singleton_effect_guard" in sql
+            row_id, topic, version = params
+            assert (row_id, topic) == ("row", PROMOTE_INTENT_CREATED)
+            with lock:
+                self.row = None
+                if state["failure"] == "before":
+                    raise OSError("guard unavailable before commit")
+                if state["failure"] == "after":
+                    state["attempts"] = 1
+                    raise OSError("guard commit response lost")
+                if state["attempts"] == 0 and not state["delivered"] and state["stamp"] == version:
+                    state["attempts"] = 1
+                    self.row = (1,)
+
+        def fetchone(self):
+            return self.row
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(durable, "_open_conn", Connection)
+    monkeypatch.setattr(worker, "begin_singleton_effect_attempt", durable.begin_singleton_effect_attempt)
+    monkeypatch.setattr(worker, "_resolve_worker_binding_runtime", lambda _root: None)
+    monkeypatch.setattr(worker, "poll_outbox_one", lambda: message)
+    monkeypatch.setattr(worker, "worker_effect_window", lambda *a, **k: _window())
+    monkeypatch.setattr(worker, "ack_outbox", lambda *_: pytest.fail("uncertain effect was acknowledged"))
+    dead_letter_and_ack = worker._dead_letter_and_ack
+    monkeypatch.setattr(worker, "_dead_letter_and_ack", lambda *a, **k: pytest.fail("uncertain effect was dropped"))
+    entered, finish = Event(), Event()
+    emitted = []
+
+    def lost_response(*args):
+        emitted.append(args[0])
+        entered.set()
+        assert finish.wait(5)
+        raise TimeoutError("promotion receipt response lost")
+
+    monkeypatch.setattr(consumer, "_emit_db_event", lost_response)
+    handlers = production_outbox_handlers()
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(worker.run_once, vault_root=root, handlers=handlers)
+        assert entered.wait(5)
+        competing = pool.submit(worker.run_once, vault_root=root, handlers=handlers).result(timeout=5)
+        assert competing.state == "singleton_reconciliation_required" and competing.processed == 0
+        finish.set()
+        with pytest.raises(TimeoutError, match="response lost"):
+            first.result(timeout=5)
+    assert state["attempts"] == 1 and len(emitted) == 1
+    assert _MEMORY_STORE
+    note = Path(payload["note"]["path"])
+    after = note.read_bytes()
+    store_after = repr(_MEMORY_STORE)
+    # Even if the existing dead-letter transaction fails to commit, the
+    # independently committed guard remains. Exercise the real transaction wrapper.
+    @contextmanager
+    def failed_transaction():
+        yield
+        raise OSError("quarantine commit failed")
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(worker, "_dead_letter_and_ack", dead_letter_and_ack)
+        scoped.setattr(worker, "open_outbox_txn_conn", lambda: SimpleNamespace(
+            transaction=failed_transaction, close=lambda: None))
+        scoped.setattr(worker, "_dead_letter_outbox_message", lambda *a, **k: None)
+        scoped.setattr(worker, "ack_outbox", lambda *a, **k: True)
+        with pytest.raises(OSError, match="quarantine commit failed"):
+            worker._dead_letter_and_ack("row", topic=PROMOTE_INTENT_CREATED,
+                payload=payload, reason="uncertain", attempts=1, trace_id=None, error="lost")
+    for restart in (False, True):
+        if restart:
+            consumer.reset_promotion_dedup_store()
+        result = worker.run_once(vault_root=root, handlers=handlers)
+        assert result.state == "singleton_reconciliation_required" and result.processed == 0
+        assert note.read_bytes() == after and repr(_MEMORY_STORE) == store_after
+        assert len(emitted) == 1
+
+    # Legacy rows with no writer stamp remain blocked even at attempts=0.
+    state.update(attempts=0, stamp=None)
+    assert worker.run_once(vault_root=root, handlers=handlers).state == "singleton_reconciliation_required"
+    assert state["attempts"] == 0 and len(emitted) == 1
+
+    # A failed guard commit is safe to retry only when it actually did not
+    # commit. An ambiguous commit remains blocked even if the caller got an error.
+    state.update(attempts=0, stamp="attempt-v1", failure="before")
+    assert worker.run_once(vault_root=root, handlers=handlers).state == "singleton_reconciliation_required"
+    assert state["attempts"] == 0 and len(emitted) == 1
+    state["failure"] = "after"
+    assert worker.run_once(vault_root=root, handlers=handlers).state == "singleton_reconciliation_required"
+    state["failure"] = None
+    assert worker.run_once(vault_root=root, handlers=handlers).state == "singleton_reconciliation_required"
+    assert state["attempts"] == 1 and len(emitted) == 1
+
+    # A pre-commit failure can be retried safely after the writer recovers.
+    state.update(attempts=0, failure="before")
+    assert worker.run_once(vault_root=root, handlers=handlers).state == "singleton_reconciliation_required"
+    state["failure"] = None
+    calls = []
+    safe = worker.WorkerHandlers(consume_promotion=lambda *a, **k: calls.append("effect"))
+    with monkeypatch.context() as scoped:
+        scoped.setattr(worker, "ack_outbox", lambda row: state.update(delivered=True) or True)
+        result = worker.run_once(vault_root=root, handlers=safe)
+    assert result.state == "processed" and state["delivered"] and calls == ["effect"]
+    _MEMORY_STORE.clear()
+    reset_store_backends()
+    consumer.reset_promotion_dedup_store()
+
+
+def test_singleton_writer_owns_reserved_metadata(monkeypatch):
+    from app.events.models import new_event
+    from app.instance.binding_ids import COMPATIBILITY_BINDING_ID
+    from app.outbox import durable
+    from app.outbox.dispatch_topics import SINGLETON_GUARD_META, SINGLETON_GUARD_VERSION
+
+    monkeypatch.setattr(durable, "_resolve_outbox_vault_binding_id", lambda _: COMPATIBILITY_BINDING_ID)
+    monkeypatch.setattr(durable, "resolve_scalar_binding_runtime", lambda **_: None)
+    monkeypatch.setattr(durable, "current_emission_context", lambda: None)
+    written = []
+
+    class Connection:
+        def cursor(self):
+            return self
+
+        def execute(self, sql, params):
+            assert "insert into outbox" in sql
+            written.append(json.loads(params[2]))
+
+        def fetchone(self):
+            return ("row",)
+
+    for topic in (PROMOTE_INTENT_CREATED, "other.topic"):
+        event = new_event(event_type=topic, payload={}, meta={SINGLETON_GUARD_META: "forged"})
+        durable.write_outbox_event(event, Connection(), idempotency_key="00000000-0000-0000-0000-000000000001",
+                                   payload_schema=durable.LEGACY_UNTAGGED_V0 if topic == PROMOTE_INTENT_CREATED else None)
+        assert event.meta[SINGLETON_GUARD_META] == "forged"
+    assert written[0]["meta"][SINGLETON_GUARD_META] == SINGLETON_GUARD_VERSION
+    assert SINGLETON_GUARD_META not in written[1]["meta"]
 
 
 @contextmanager

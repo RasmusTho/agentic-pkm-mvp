@@ -30,6 +30,9 @@ from app.instance.binding_ids import (
     OUTBOX_QUARANTINE_BINDING_ID,
 )
 from app.instance.scalar_binding_runtime import resolve_scalar_binding_runtime
+from app.outbox.dispatch_topics import (
+    SINGLETON_EFFECT_TOPICS, SINGLETON_GUARD_META, SINGLETON_GUARD_VERSION,
+)
 from app.outbox.producers import (
     CONTEXT_ACTIVE,
     CONTEXT_BINDING_RUNTIME,
@@ -1127,6 +1130,13 @@ def write_outbox_event(
             )
         }
     )
+    # Only this canonical writer may stamp the reserved internal guard. Never
+    # inherit a producer-supplied value, including on unrelated topics.
+    meta = dict(envelope.meta or {})
+    meta.pop(SINGLETON_GUARD_META, None)
+    if envelope.event_type in SINGLETON_EFFECT_TOPICS:
+        meta[SINGLETON_GUARD_META] = SINGLETON_GUARD_VERSION
+    envelope = envelope.model_copy(update={"meta": meta})
     if is_registered_topic(envelope.event_type):
         envelope = _validate_and_stamp_schema(envelope, payload_schema)
     elif payload_schema is not None:
@@ -1394,7 +1404,6 @@ def poll_outbox_one(
             sql = (
                 "select id, topic, payload, vault_binding_id from outbox "
                 "where delivered_at is null and vault_binding_id <> %s "
-                "order by created_at asc limit 1"
             )
             params: tuple[object, ...] = (OUTBOX_QUARANTINE_BINDING_ID,)
         else:
@@ -1430,7 +1439,16 @@ def poll_outbox_one(
                     str(required_binding_stamp["vault_root"]),
                     *_COMPLETE_ENVELOPE_PARAMS,
                 )
-            sql += "order by created_at asc limit 1"
+        # Keep unresolved guarded rows visible without letting them starve
+        # unrelated work. If only blocked rows remain, the worker reports refusal.
+        topics = tuple(sorted(SINGLETON_EFFECT_TOPICS))
+        placeholders = ", ".join("%s" for _ in topics)
+        sql += (
+            f"order by case when topic in ({placeholders}) and "
+            "(attempts <> 0 or payload #>> '{meta,legacy_singleton_effect_guard}' "
+            "is distinct from %s) then 1 else 0 end, created_at asc limit 1"
+        )
+        params = (*params, *topics, SINGLETON_GUARD_VERSION)
         cur = _exec(conn, sql, params)
         row = cur.fetchone()
         if not row:
@@ -1494,6 +1512,30 @@ def count_deferred_outbox_rows(
     finally:
         if close:
             conn.close()
+
+
+def begin_singleton_effect_attempt(message_id: str, topic: str) -> bool:
+    """Durably count the first guarded attempt before a legacy external effect.
+
+    A single autocommit compare-and-set fences concurrent current workers.
+    Unstamped history and any previous attempt require manual reconciliation.
+    A failed or ambiguous commit never authorizes the caller to run the effect.
+    This does not write MVR-06D claim or quarantine state.
+    """
+    if topic not in SINGLETON_EFFECT_TOPICS:
+        raise ValueError("topic has no legacy singleton effect guard")
+    conn = _open_conn()
+    try:
+        cur = _exec(
+            conn,
+            "update outbox set attempts = attempts + 1 "
+            "where id = %s and topic = %s and delivered_at is null and attempts = 0 "
+            "and payload #>> '{meta,legacy_singleton_effect_guard}' = %s returning attempts",
+            (message_id, topic, SINGLETON_GUARD_VERSION),
+        )
+        return cur.fetchone() is not None
+    finally:
+        conn.close()
 
 
 def bump_outbox_attempts(*args, **kwargs) -> int:

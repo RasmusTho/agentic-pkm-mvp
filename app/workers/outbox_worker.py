@@ -82,6 +82,7 @@ from app.settings.runtime import get_settings_bundle
 from app.services.note_uuid import ensure_note_uuid, is_read_only_derived_artifact
 from app.outbox.durable import (
     ack_outbox,
+    begin_singleton_effect_attempt,
     bootstrap,
     bump_outbox_attempts,
     count_deferred_outbox_rows,
@@ -92,6 +93,7 @@ from app.outbox.durable import (
     write_outbox_event,
 )
 from app.outbox.claims import STORE_ATOMIC_DISPATCH_TOPICS
+from app.outbox.dispatch_topics import SINGLETON_EFFECT_TOPICS
 from app.outbox.diagnostics import append_jsonl_outbox_event
 from app.vault.paths import NoVaultSelectedError
 from app.events.models import new_event
@@ -157,6 +159,29 @@ def _require_handler(handlers: WorkerHandlers | None, name: str) -> Callable[...
         raise MissingWorkerHandler(f"outbox worker handler is missing: {name}")
     return handler
 
+
+class SingletonEffectBlocked(RuntimeError):
+    """The row lacks a safe first attempt or another owner already began it."""
+
+
+def _begin_feature_effect(
+    message: Mapping[str, Any], handlers: WorkerHandlers | None
+) -> bool:
+    topic = message.get("topic")
+    if topic not in SINGLETON_EFFECT_TOPICS:
+        return False
+    # Fail before consuming the attempt for structural or missing-handler errors.
+    _validate_dispatch_payload(topic, message.get("payload") or {}, message=message)
+    _require_topic_handlers(topic, handlers)
+    try:
+        admitted = begin_singleton_effect_attempt(str(message["id"]), topic)
+    except Exception as exc:
+        raise SingletonEffectBlocked("singleton effect guard could not be persisted") from exc
+    if not admitted:
+        raise SingletonEffectBlocked(
+            f"singleton row {message['id']} needs effect reconciliation before dispatch"
+        )
+    return True
 
 def _require_topic_handlers(topic: str | None, handlers: WorkerHandlers | None) -> None:
     if topic == PANEL_SCAN_REQUESTED:
@@ -586,12 +611,19 @@ def run_once(
     )
     event_id = _event_id_from_message(message)
     with worker_effect_window(message, runtime=binding_runtime):
+        guarded = False
         try:
+            guarded = _begin_feature_effect(message, handlers)
             _dispatch_topic(
                 topic, payload, trace_id=trace_id, message=message,
                 event_id=event_id, vault_root=resolved_root, handlers=handlers,
             )
+        except SingletonEffectBlocked as exc:
+            logger.error("%s", exc)
+            return WorkerTickResult(state="singleton_reconciliation_required", processed=0)
         except InvalidPanelNoteUUIDDispatchError as uuid_exc:
+            if guarded:
+                raise
             logger.warning(
                 "worker dead-lettered malformed panel note uuid topic=%s id=%s",
                 topic,
@@ -611,6 +643,8 @@ def run_once(
             )
             return WorkerTickResult(state="processed", processed=1)
         except SchemaViolationDispatchError as schema_exc:
+            if guarded:
+                raise
             # Immediate dead-letter (KERNEL-08, #2770): see the matching branch in
             # run()'s consume loop for the invariant (never transient, no retry budget).
             logger.warning(
@@ -632,7 +666,9 @@ def run_once(
                 ),
             )
             return WorkerTickResult(state="processed", processed=1)
-        ack_outbox(message["id"])
+        acknowledged = ack_outbox(message["id"])
+        if guarded and not acknowledged:
+            raise SingletonEffectBlocked("singleton effect acknowledgement was not recorded")
     return WorkerTickResult(state="processed", processed=1)
 
 
@@ -727,26 +763,31 @@ def _drain_one_under_claims(
             else:
                 claims.release_claim(conn, claim, failed=True)
             raise
-        claim = claims.mark_effect_pending(
-            conn,
-            claim,
-            {
-                "contract": SINGLETON_DRAIN_CONTRACT,
-                "kind": "singleton_drain",
-                "topic": claim.topic,
-                "vault_binding_id": claim.vault_binding_id,
-                "claim_token": claim.token,
-                "consumer_context": context,
-            },
-        )
-        payload = claim.payload
-        trace_id = payload.get("trace_id") or _trace_id_from_envelope(claim.event) or "-"
-        txn = open_outbox_txn_conn()
-        if txn is None:
-            claims.release_claim(conn, claim, failed=False)
-            raise RuntimeError("the claim-aware drain requires a transactional DB connection")
-        try:
-            with worker_effect_window(message, runtime=runtime):
+        with worker_effect_window(message, runtime=runtime):
+            try:
+                guarded = _begin_feature_effect(message, handlers)
+            except Exception:
+                claims.release_claim(conn, claim, failed=False)
+                raise
+            claim = claims.mark_effect_pending(
+                conn,
+                claim,
+                {
+                    "contract": SINGLETON_DRAIN_CONTRACT,
+                    "kind": "singleton_drain",
+                    "topic": claim.topic,
+                    "vault_binding_id": claim.vault_binding_id,
+                    "claim_token": claim.token,
+                    "consumer_context": context,
+                },
+            )
+            payload = claim.payload
+            trace_id = payload.get("trace_id") or _trace_id_from_envelope(claim.event) or "-"
+            txn = open_outbox_txn_conn()
+            if txn is None:
+                claims.release_claim(conn, claim, failed=False)
+                raise RuntimeError("the claim-aware drain requires a transactional DB connection")
+            try:
                 with claims.fenced_effect(
                     txn, claim, outcome=claims.OUTCOME_APPLIED,
                     receipt={"consumer_context": context, "claim_token": claim.token},
@@ -762,26 +803,31 @@ def _drain_one_under_claims(
                             event_id=_event_id_from_message(message), vault_root=vault_root,
                             handlers=handlers,
                         )
-        except (InvalidPanelNoteUUIDDispatchError, SchemaViolationDispatchError) as exc:
-            claims.quarantine_claim(conn, claim, reason="drain_dispatch_refused")
-            logger.warning("drain quarantined row %s: %s", claim.row_id, exc)
+            except (InvalidPanelNoteUUIDDispatchError, SchemaViolationDispatchError) as exc:
+                if guarded:
+                    claims.mark_reconciliation_required(
+                        conn, claim, reason="guarded effect outcome is neither durable nor provably absent"
+                    )
+                    raise
+                claims.quarantine_claim(conn, claim, reason="drain_dispatch_refused")
+                logger.warning("drain quarantined row %s: %s", claim.row_id, exc)
+                return "processed"
+            except (claims.StaleClaimToken, claims.EffectAlreadyRecorded):
+                return "stale_claim_rejected"  # another owner holds or settled this row
+            except Exception:
+                if claim.topic in STORE_ATOMIC_DISPATCH_TOPICS:
+                    claims.release_claim(conn, claim, failed=True)
+                else:
+                    # A rolled back store transaction cannot prove a file or external
+                    # effect absent. Keep the row blocked until its outcome is reconciled.
+                    claims.mark_reconciliation_required(
+                        conn, claim, reason="drain effect outcome is neither durable nor provably absent"
+                    )
+                raise
+            finally:
+                txn.close()
+            claims.ack_claim(conn, claim, consumer_context=context)
             return "processed"
-        except (claims.StaleClaimToken, claims.EffectAlreadyRecorded):
-            return "stale_claim_rejected"  # another owner holds or settled this row
-        except Exception:
-            if claim.topic in STORE_ATOMIC_DISPATCH_TOPICS:
-                claims.release_claim(conn, claim, failed=True)
-            else:
-                # A rolled back store transaction cannot prove a file or external
-                # effect absent. Keep the row blocked until its outcome is reconciled.
-                claims.mark_reconciliation_required(
-                    conn, claim, reason="drain effect outcome is neither durable nor provably absent"
-                )
-            raise
-        finally:
-            txn.close()
-        claims.ack_claim(conn, claim, consumer_context=context)
-        return "processed"
     finally:
         conn.close()
 
@@ -2810,7 +2856,7 @@ def run(
                     last_processed[topic] = event_ts
 
                 event_id = _event_id_from_message(message)
-                if event_id and _EVENT_DEDUP.seen(event_id):
+                if topic not in SINGLETON_EFFECT_TOPICS and event_id and _EVENT_DEDUP.seen(event_id):
                     # Known-duplicate no-op (#2963): this event_id was already
                     # dispatched earlier in this process lifetime. Ack the row so it advances
                     # instead of leaving it queued. poll_outbox_one always returns
@@ -2846,7 +2892,9 @@ def run(
                 with worker_effect_window(
                     message, runtime=binding_runtime
                 ), start_span("worker.consume", trace_id, {"topic": topic}):
+                    guarded = False
                     try:
+                        guarded = _begin_feature_effect(message, handlers)
                         # Dispatch through the single shared table so run() and
                         # run_once cannot diverge on which topics are supported (#2407).
                         _dispatch_topic(
@@ -2858,7 +2906,11 @@ def run(
                             vault_root=tick_vault_root,
                             handlers=handlers,
                         )
+                    except SingletonEffectBlocked:
+                        raise
                     except InvalidPanelNoteUUIDDispatchError as uuid_exc:
+                        if guarded:
+                            raise
                         errors_total += 1
                         logger.warning(
                             "worker dead-lettered malformed panel note uuid topic=%s id=%s",
@@ -2879,6 +2931,8 @@ def run(
                         )
                         continue
                     except SchemaViolationDispatchError as schema_exc:
+                        if guarded:
+                            raise
                         # Immediate dead-letter (KERNEL-08, #2770): a registered-schema
                         # violation is never transient and never worth a retry budget —
                         # the payload is structurally invalid, not intermittently
@@ -2904,6 +2958,13 @@ def run(
                         )
                         continue
                     except Exception as handler_exc:
+                        if guarded or (
+                            topic in SINGLETON_EFFECT_TOPICS
+                            and isinstance(handler_exc, MissingWorkerHandler)
+                        ):
+                            # An admitted external effect may have happened. Leave
+                            # the durable attempt in place and preserve the error.
+                            raise
                         logger.exception(
                             "worker handler failed topic=%s trace_id=%s note_path=%s",
                             topic,
@@ -2940,7 +3001,12 @@ def run(
                         # the supervised worker restarts and retries (at-least-once).
                         raise
 
-                    ack_outbox(message["id"])
+                    acknowledged = ack_outbox(message["id"])
+                    if guarded and not acknowledged:
+                        raise SingletonEffectBlocked("singleton effect acknowledgement was not recorded")
+        except SingletonEffectBlocked as exc:
+            logger.error("%s", exc)
+            handled_row = False
         except Exception:
             errors_total += 1
             logger.exception("worker loop failed")

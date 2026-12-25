@@ -32,3 +32,12 @@ def unadmitted_topics() -> tuple[str, ...]:
     """Handled topics without a reconcilable MVR-06D effect contract."""
 
     return tuple(sorted(HANDLED_DISPATCH_TOPICS - STORE_ATOMIC_DISPATCH_TOPICS))
+
+
+# These legacy singleton handlers can write outside the outbox transaction.
+# The canonical writer stamps new rows and the singleton admits one attempt.
+SINGLETON_EFFECT_TOPICS = frozenset({
+    "panel.scan.requested", "promote.intent.created", "debrief.trigger.created",
+})
+SINGLETON_GUARD_META = "legacy_singleton_effect_guard"
+SINGLETON_GUARD_VERSION = "attempt-v1"

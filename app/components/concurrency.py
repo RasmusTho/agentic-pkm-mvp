@@ -60,6 +60,14 @@ class EventDedupStore:
         self._ttl = float(ttl_seconds)
         self._entries: Dict[str, float] = {}
 
+    def contains(self, event_id: str | None) -> bool:
+        if not event_id:
+            return False
+        now = self._clock.now()
+        self._purge(now)
+        expires_at = self._entries.get(event_id)
+        return expires_at is not None and expires_at > now
+
     def seen(self, event_id: str | None) -> bool:
         if not event_id:
             return False
