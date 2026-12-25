@@ -221,6 +221,16 @@ def test_plan_persistence_failure_boundary(monkeypatch: pytest.MonkeyPatch) -> N
     assert plain.to_object().payload["episode_ref"] == "unbound"
     assert DomainPlan.from_object(plain.to_object()).uuid == "p"
     for payload in (
+        None,
+        [],
+        "",
+        0,
+        {"plan": []},
+        {"plan": None},
+        {"plan": [], "goal": "outer-fallback", "steps": [{"id": "s", "kind": "primitive"}]},
+        {"plan": {}, "frontmatter": []},
+        {"plan": {"steps": {}}},
+        {"plan": {"steps": None}},
         {"plan": ["bad"]},
         {"plan": {"steps": ["bad"]}},
         {"plan": {"depth": "bad"}},
@@ -245,6 +255,16 @@ def test_plan_persistence_failure_boundary(monkeypatch: pytest.MonkeyPatch) -> N
     for malformed in (
         SimpleNamespace(id="p", trigger=None),
         SimpleNamespace(id="p", meta=None, trigger=None),
+        SimpleNamespace(
+            id="p",
+            meta=SimpleNamespace(source_object_uuid=""),
+            trigger=SimpleNamespace(event_id="e2"),
+        ),
+        SimpleNamespace(
+            id="p",
+            meta=SimpleNamespace(source_object_uuid="  "),
+            trigger=SimpleNamespace(event_id="e2"),
+        ),
         SimpleNamespace(id="", meta=first.meta, trigger=None),
         SimpleNamespace(id="p", meta=first.meta, trigger=SimpleNamespace(event_id=42)),
     ):

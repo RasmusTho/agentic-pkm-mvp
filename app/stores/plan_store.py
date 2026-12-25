@@ -58,8 +58,8 @@ class MemoryPlanStore(PlanStore[PlanT]):
             raise ValueError("plan is missing persistence metadata") from exc
         if not isinstance(plan_id, str) or not plan_id:
             raise ValueError("plan identifier must be a nonempty string")
-        if not isinstance(object_id, str):
-            raise ValueError("plan source object identifier must be a string")
+        if not isinstance(object_id, str) or not object_id.strip():
+            raise ValueError("plan source object identifier must be a nonempty string")
         if event_id is not None and not isinstance(event_id, str):
             raise ValueError("plan event identifier must be a string")
 

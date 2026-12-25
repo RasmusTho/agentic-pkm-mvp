@@ -130,12 +130,12 @@ class Plan:
         payload: Dict[str, Any]
         uuid_value: Optional[str]
         if isinstance(obj, DomainObject):
-            payload = obj.payload or {}
+            payload = obj.payload
             uuid_value = obj.uuid
             source_ref = obj.source_ref
             created_at: datetime | None = obj.created_at
         elif isinstance(obj, dict):
-            payload = obj.get("payload") or {}
+            payload = obj.get("payload", {})
             uuid_value = obj.get("uuid")
             source_ref = obj.get("source_ref")
             created_at = obj.get("created_at")
@@ -143,8 +143,8 @@ class Plan:
             raise TypeError("expected a domain object or object dictionary")
         if not isinstance(payload, dict):
             raise ValueError("plan object payload must be a dictionary")
-        plan_payload = payload.get("plan") or payload
-        frontmatter = payload.get("frontmatter") or {}
+        plan_payload = payload.get("plan", payload)
+        frontmatter = payload.get("frontmatter", {})
         if not isinstance(plan_payload, dict) or not isinstance(frontmatter, dict):
             raise ValueError("plan and frontmatter must be dictionaries")
 
@@ -155,7 +155,7 @@ class Plan:
                 return datetime.fromisoformat(value)
             raise ValueError("invalid plan timestamp")
 
-        created_at = timestamp(created_at or frontmatter.get("created"))
+        created_at = timestamp(frontmatter.get("created") if created_at is None else created_at)
         updated_at = timestamp(frontmatter.get("updated")) or created_at
         episode_ref = payload.get("episode_ref", "unbound")
         if not isinstance(episode_ref, (str, list)) or (
@@ -163,6 +163,8 @@ class Plan:
         ):
             raise ValueError("invalid plan episode reference")
         raw_steps = plan_payload.get("steps", [])
+        if not isinstance(raw_steps, list):
+            raise ValueError("plan steps must be a list")
         steps: List[PlanStep] = []
         for step in raw_steps:
             if isinstance(step, PlanStep):
