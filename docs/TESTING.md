@@ -602,6 +602,44 @@ writeback, is satisfied under `docs/development/PARENT_ISSUE_CLOSURE.md`. Move f
 adoption to a separate follow-up only after that proof; moving an unmet AC out of the checklist
 cannot manufacture completion. Promote current-state claims only from qualified live PASS.
 
+#### Module boundary acceptance
+
+The read-only Builder entrypoint is `tests.operations.module_boundary_acceptance`.
+It requires the qualified native Linux runtime and original private operations
+receipts for two independently scoped TEST bindings and one DEV binding. The
+existing native channel owner must qualify the running candidate and process on
+both channels. The same source SHA, image, resources and sidecar must match.
+The TEST receipts must identify distinct bindings under the same principal and
+instance. The DEV receipt is checked against the first TEST receipt.
+
+```sh
+/opt/yggdrasil/bws-deploy-runtime/bin/python -m tests.operations.module_boundary_acceptance \
+  --test-operation TEST_NATIVE_OPERATION_UUID --dev-operation DEV_NATIVE_OPERATION_UUID \
+  --test-receipt PRIVATE_TEST_A_RECEIPT --test-receipt PRIVATE_TEST_B_RECEIPT \
+  --dev-receipt PRIVATE_DEV_RECEIPT --output PRIVATE_NEW_RESULT
+```
+
+The output must be a new file in an existing owner-only directory outside the
+vault. The command prints only the status and receipt hash. It rechecks the
+original receipt artifacts and candidate before scoped reads. It compares
+the current source bytes and retained native edit receipt with the original
+projection and operation evidence. It never issues a source mutation, rebind,
+archive, tool execution, deployment or recovery. A changed candidate, missing
+authority, missing receipt or uncertain effect refuses the affected path.
+Do not repeat an uncertain source operation. Use its original native recovery
+owner and receipts.
+
+The current native operations profile admits one binding per context and has no
+rebind-failure, host-refusal or Product-orchestrator execution authority. The
+entrypoint therefore reports those deployed scenarios as blocked. Isolated
+Product contract evidence in
+`tests/operations/test_module_boundary_acceptance.py` exercises the real
+scoped read, lifecycle, archival and Builder consumer boundaries with temporary
+synthetic fixtures. Those tests are pre-merge evidence and cannot establish
+deployed PASS. A qualified deployed result requires separately authorized
+original evidence for each remaining scenario. Keep original results and
+timings private and publish only redacted status and candidate identity.
+
 ## Dual Validation Model
 
 The repo uses two complementary validation tracks and they must not be collapsed into one gate.
