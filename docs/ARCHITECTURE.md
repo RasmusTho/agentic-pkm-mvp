@@ -733,6 +733,10 @@ remaining named mutation adapters retain their bounded compatibility bridge. The
 transfer contract is owned by `docs/contracts/GOVERNED_WRITE_PROTOCOL.md`.
 
 All current runtime surfaces build on the same Store abstraction (ObjectStore, VectorIndex, RelationIndex), event envelope, and vault-first write boundary.
+The pure `DomainObject` data contract lives in `app.domain.object`; `app.objects`
+retains its public import and owns the persistence facade. The in-process plan store
+indexes only plan, source and event identifiers, independently of the planner model.
+Domain plan conversion preserves provenance without invoking the store or emitting events.
 
 ## Current vs Planned Status
 

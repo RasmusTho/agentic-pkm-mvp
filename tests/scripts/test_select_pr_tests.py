@@ -1312,6 +1312,17 @@ def test_app_change_to_censused_file_selects_properties_subsystem() -> None:
     assert "tests/properties" in selection.targets
 
 
+def test_plan_data_selects_store_and_orchestration_regressions() -> None:
+    plan = select_tests(["app/domain/plan.py"])
+    obj = select_tests(["app/domain/object.py"])
+    assert plan.unowned_paths == () and obj.unowned_paths == ()
+    assert {"store_ingest", "orchestration", "properties"} <= set(plan.subsystems)
+    assert "store_ingest" in obj.subsystems
+    assert "tests/stores" in plan.targets and "tests/orchestrator" in plan.targets
+    assert "tests/agents/planner" in plan.targets and "tests/properties" in plan.targets
+    assert select_tests(["app/domain/unowned.py"]).unowned_paths == ("app/domain/unowned.py",)
+
+
 def test_object_store_module_selects_store_ingest_regressions() -> None:
     """The shared object-store producer belongs to the store/ingest contracts."""
     selection = select_tests(["app/objects/__init__.py"])
