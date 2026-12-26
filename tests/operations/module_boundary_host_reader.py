@@ -12,7 +12,7 @@ import io
 import json
 import math
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import resource
 import stat
@@ -152,6 +152,50 @@ class HostChannel(NativeChannel):
         if set(producers) != set(PRODUCERS) or not resources:
             raise OperationsAcceptanceRefusal("host_producer_unqualified")
         return resources, producers
+
+    def _running(self, revision, image_digest):
+        # The native reader's UI DNS probe normally starts Python in the
+        # container's working directory. Isolate imports from all candidate
+        # files and site hooks while preserving the same gateway checks.
+        observed = {}
+        for service in ("api", "companion-ui"):
+            identifiers = command(["docker", "ps", "-q", "--no-trunc", "--filter",
+                "label=com.docker.compose.project=pkm-" + self.channel, "--filter",
+                "label=com.docker.compose.service=" + service]).split()
+            if len(identifiers) != 1 or re.fullmatch(r"[0-9a-f]{64}", identifiers[0]) is None:
+                raise OperationsAcceptanceRefusal("host_native_unqualified")
+            rows = json.loads(command(["docker", "inspect", identifiers[0]]))
+            if len(rows) != 1:
+                raise OperationsAcceptanceRefusal("host_native_unqualified")
+            row = rows[0]
+            labels = row["Config"].get("Labels", {})
+            images = json.loads(command(["docker", "image", "inspect", row["Image"]]))
+            if (not row["State"]["Running"] or labels.get("org.opencontainers.image.revision") != revision
+                or labels.get("com.docker.compose.project") != "pkm-" + self.channel
+                or labels.get("com.docker.compose.service") != service or len(images) != 1
+                or not any(ref.endswith("@" + image_digest) for ref in images[0].get("RepoDigests", []))):
+                raise OperationsAcceptanceRefusal("host_native_unqualified")
+            for mount in row.get("Mounts", []):
+                destination = PurePosixPath(mount.get("Destination", "/"))
+                if any(PurePosixPath("/app/" + name).is_relative_to(destination)
+                       or destination.is_relative_to(PurePosixPath("/app/" + name)) for name in BAKED):
+                    raise OperationsAcceptanceRefusal("host_native_unqualified")
+            environment = dict(entry.split("=", 1) for entry in row["Config"].get("Env", []) if "=" in entry)
+            if (row["Config"].get("Entrypoint") is not None or environment.get("PKM_ENVIRONMENT") != self.channel
+                or environment.get("PKM_ACTIVATION_SCOPE", "full") != "full"
+                or environment.get("VCS_REF") != revision):
+                raise OperationsAcceptanceRefusal("host_native_unqualified")
+            observed[service] = row
+        from app.ops.native_channel_probe import validate_native_gateway
+        api_port, ui_port = ((18001, 8111) if self.channel == "dev" else (18002, 8112))
+        values = {"channel": self.channel, "expected_sha": revision,
+                  "api_url": f"http://127.0.0.1:{api_port}", "ui_url": f"http://127.0.0.1:{ui_port}"}
+        probe = ("import json,socket;print(json.dumps(sorted({x[4][0] for x in "
+                 "socket.getaddrinfo('api',8000,type=socket.SOCK_STREAM)})))")
+        resolved = json.loads(command(["docker", "exec", "--workdir", "/", observed["companion-ui"]["Id"],
+            "/usr/local/bin/python", "-I", "-S", "-B", "-c", probe]))
+        validate_native_gateway(values, observed["api"], observed["companion-ui"], resolved)
+        return observed
 
     def _qualified_running(self, root, revision, image_digest, receipt):
         installed_launch(root)

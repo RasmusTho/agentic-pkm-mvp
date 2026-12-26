@@ -115,8 +115,9 @@ def _fixture_hosts(tmp_path, monkeypatch):
         assert args[0] == channel
         calls.append((channel, args[4], args[2]))
         if failures.get("call") == (channel, args[4]):
-            return subprocess.CompletedProcess(argv, 1, "", "")
-        return subprocess.CompletedProcess(argv, 0, json.dumps(reader.serve(*args, tmp_path)), "")
+            return subprocess.CompletedProcess(argv, 1)
+        kwargs["stdout"].write(json.dumps(reader.serve(*args, tmp_path)).encode())
+        return subprocess.CompletedProcess(argv, 0)
 
     def container(root, ident, run, channel, mode):
         assert root == tmp_path
@@ -233,6 +234,7 @@ def test_per_host_runner_contract(tmp_path, monkeypatch):
     revision = _commit(candidate, "candidate")
     _git(root, "fetch", "-q", str(candidate), "HEAD")
     native = reader.HostChannel("test", str(uuid4()))
+    _check_running_probe(native, monkeypatch)
     resources, producers = native._resources(root, revision)
     assert producers["Dockerfile"] == hashlib.sha256(b"candidate Dockerfile\n").hexdigest()
     assert resources["app/example.py"]
@@ -303,6 +305,41 @@ def test_per_host_runner_contract(tmp_path, monkeypatch):
     assert "projection_sha256" in proof["result"]
     monkeypatch.undo()
     _check_bootstrap(tmp_path / "boot")
+
+
+def _check_running_probe(native, monkeypatch):
+    from app.ops import native_channel_probe
+
+    revision, image = "a" * 40, "sha256:" + "b" * 64
+    calls = []
+    rows = {}
+    for service, identifier in (("api", "c" * 64), ("companion-ui", "d" * 64)):
+        rows[identifier] = {"Id": identifier, "Image": image, "State": {"Running": True}, "Mounts": [],
+            "Config": {"Labels": {"org.opencontainers.image.revision": revision,
+                "com.docker.compose.project": "pkm-test", "com.docker.compose.service": service},
+                "Entrypoint": None, "Env": ["PKM_ENVIRONMENT=test", "VCS_REF=" + revision]}}
+
+    def command(argv):
+        calls.append(argv)
+        if argv[:2] == ["docker", "ps"]:
+            return ("c" if argv[-1].endswith("=api") else "d") * 64
+        if argv[:2] == ["docker", "inspect"]:
+            return json.dumps([rows[argv[-1]]])
+        if argv[:3] == ["docker", "image", "inspect"]:
+            return json.dumps([{"RepoDigests": ["image@" + image]}])
+        assert argv[:5] == ["docker", "exec", "--workdir", "/", "d" * 64]
+        assert argv[5:10] == ["/usr/local/bin/python", "-I", "-S", "-B", "-c"]
+        return '["172.20.0.2"]'
+
+    with monkeypatch.context() as patch:
+        patch.setattr(reader, "command", command)
+        patch.setattr(native_channel_probe, "validate_native_gateway",
+                      lambda values, api, ui, resolved: resolved == ["172.20.0.2"] or pytest.fail("DNS"))
+        assert set(native._running(revision, image)) == {"api", "companion-ui"}
+        assert any(argv[:2] == ["docker", "exec"] for argv in calls)
+        rows["c" * 64]["Mounts"] = [{"Destination": "/app/app"}]
+        with pytest.raises(OperationsAcceptanceRefusal):
+            native._running(revision, image)
 
 
 def _check_bootstrap(directory):

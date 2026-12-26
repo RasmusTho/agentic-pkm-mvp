@@ -7,8 +7,10 @@ import json
 import os
 from pathlib import Path
 import re
+import resource
 import shlex
 import subprocess
+import tempfile
 from typing import Any
 from uuid import UUID
 
@@ -17,7 +19,7 @@ from tests.operations.module_boundary_transport import ROUTES, _unique_object
 
 SCHEMA = "module-boundary-host-observation.v1"
 READER_PATH = "tests/operations/module_boundary_host_reader.py"
-READER_SHA256 = "b8666d4ab2c416821e0cc8c2630735ffc48faa1ea9418d2aa2b54e56c67cfdbc"
+READER_SHA256 = "4108783395fd4ae1ab5a954852f456faa16c2f9cffd1e18706ff50c92132d695"
 BOOT_FAILURES = frozenset("host_boot_" + phase for phase in
                           ("arguments", "config", "installed_reader", "operator_reader"))
 HOST_FAILURES = BOOT_FAILURES | frozenset({
@@ -156,6 +158,10 @@ def reader_payload(revision: str) -> str:
         raise OperationsAcceptanceRefusal("host_producer_unqualified") from None
 
 
+def _limit_output() -> None:
+    resource.setrlimit(resource.RLIMIT_FSIZE, (2 * 1024 * 1024, 2 * 1024 * 1024))
+
+
 def host_transport(channel: str, operation: str, run: str, revision: str,
                    stage: str, binding: str = "none") -> dict[str, Any]:
     arguments(channel, operation, run, revision, stage, binding)
@@ -170,12 +176,17 @@ def host_transport(channel: str, operation: str, run: str, revision: str,
             "-o", "ForwardAgent=no", "-o", "ClearAllForwardings=yes", "-o", "PermitLocalCommand=no",
             "-o", "ConnectTimeout=10", "-o", "ConnectionAttempts=1", "--", ROUTES[channel], remote]
     try:
-        result = subprocess.run(argv, stdin=subprocess.DEVNULL, env=environment, capture_output=True,
-                                text=True, timeout=1500 if stage in ("isolate", "synthetic") else 600,
-                                check=False)
-        if result.stderr or len(result.stdout) > 2 * 1024 * 1024:
+        with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
+            result = subprocess.run(argv, stdin=subprocess.DEVNULL, env=environment, stdout=stdout, stderr=stderr,
+                                    timeout=1500 if stage in ("isolate", "synthetic") else 600,
+                                    check=False, preexec_fn=_limit_output)
+            stdout.seek(0)
+            stderr.seek(0)
+            output = stdout.read(2 * 1024 * 1024 + 1)
+            errors = stderr.read(2 * 1024 * 1024 + 1)
+        if errors or len(output) > 2 * 1024 * 1024:
             raise ValueError()
-        envelope = json.loads(result.stdout, object_pairs_hook=_unique_object)
+        envelope = json.loads(output, object_pairs_hook=_unique_object)
         if (set(envelope) == {"status", "reason"} and envelope["status"] == "BLOCKED"
             and envelope["reason"] in HOST_FAILURES):
             raise OperationsAcceptanceRefusal(envelope["reason"])
