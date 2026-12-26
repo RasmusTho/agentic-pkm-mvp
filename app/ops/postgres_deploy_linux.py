@@ -1331,7 +1331,7 @@ def _capture_watch_configured(config: LinuxConfig) -> bool:
 
 def _pin_value(config: LinuxConfig, key: str) -> str:
     pin = config.root / 'config/deploy' / (config.channel + '.env')
-    return _channel_values(pin, {key}, syntax='plain-raw').get(key, '') if pin.exists() else ''
+    return _channel_values(pin, {key}, syntax='plain-line').get(key, '') if pin.exists() else ''
 
 
 def _migration_baseline(config: LinuxConfig, target_revision: str, *, automatic: bool = False) -> str:

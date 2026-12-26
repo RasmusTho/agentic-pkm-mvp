@@ -111,10 +111,16 @@ if channel_mode:
         logical_records = parser.channel_records(text)
     except (ValueError, LookupError):
         raise SystemExit("ERROR: channel defaults contain an unterminated quoted value or invalid record") from None
-    # Keep the existing launcher assignment syntax for exports. Other
-    # Compose keys still delimit records and participate in duplicate checks.
-    records = [f"{key}={value}" for key, value, raw in logical_records
-               if key is not None and value is not None and pattern.match(raw.lstrip(" \t"))]
+    # Retain original headers and values. The existing launcher quote
+    # grammar determines which declarations it may export.
+    records = []
+    for key, value, raw in logical_records:
+        normalized = raw.replace("\r\n", "\n").removesuffix("\n")
+        match = pattern.match(normalized.lstrip(" \t"))
+        if match and not quote_closed(match.group(2)):
+            raise SystemExit("ERROR: runtime environment defaults contain an unterminated quoted value")
+        records.append(normalized)
+
 elif runtime_mode:
     # Check values that can reach the runtime exporter before parsing or
     # trimming them. Unused defaults retain the ordinary loader behavior.

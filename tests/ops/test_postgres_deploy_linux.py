@@ -530,3 +530,66 @@ def test_native_cutover_requires_original_literal_listener(tmp_path, declaration
     _validate_deploy_channel_settings(config, principal_cutover=False)
     with pytest.raises(PostgresDeployError):
         _validate_deploy_channel_settings(config, principal_cutover=True)
+
+
+@pytest.mark.parametrize("channel", ["dev", "test"])
+@pytest.mark.parametrize("key", ["DATABASE_URL", "DB_DSN"])
+@pytest.mark.parametrize("separator", ["\u00a0", "\u2003"])
+def test_native_compose_keeps_unicode_separated_database_target(tmp_path, monkeypatch, channel, key, separator):
+    from types import SimpleNamespace
+    from app.ops.postgres_deploy_linux import LinuxEffects
+
+    deploy = tmp_path / "config/deploy"
+    deploy.mkdir(parents=True)
+    (deploy / f"{channel}.env").write_text(
+        f"OTHER='unused\n{key}=postgresql://app@forged.invalid:5432/app\nend'\n"
+        f"{key}{separator}=postgresql://app@other.invalid:5432/app\n"
+    )
+    runtime = tmp_path / ("tmp-test" if channel == "test" else "tmp")
+    runtime.mkdir()
+    (runtime / "runtime.env").write_text("DATABASE_URL=postgresql://app@db:5432/app\n")
+    for name in ("DATABASE_URL", "DB_DSN", "POSTGRES_PASSWORD", "PGPASSWORD", "PGPASSFILE",
+                 "PGSERVICE", "PGSERVICEFILE", "XDG_STATE_HOME"):
+        monkeypatch.delenv(name, raising=False)
+    cfg = SimpleNamespace(root=tmp_path, channel=channel, uid=1000, gid=1000,
+                          password_file=tmp_path / "synthetic-password")
+    argv, env = LinuxEffects(cfg).source_compose_invocation()
+    assert env["BWS_DATABASE_TARGET"] == "external"
+    assert "docker-compose.bws-external.yml" in " ".join(argv)
+
+
+@pytest.mark.parametrize("ending", [b"\n", b"\r\n"])
+def test_native_pin_baseline_removes_only_line_terminator(tmp_path, ending):
+    from types import SimpleNamespace
+    from app.ops.postgres_deploy_linux import _migration_baseline
+
+    deploy = tmp_path / "config/deploy"
+    deploy.mkdir(parents=True)
+    (deploy / "dev.env").write_bytes(
+        b"OTHER='unused\nAPP_IMAGE_TAG=" + b"b" * 40 + b"\nend'\nAPP_IMAGE_TAG=" + b"a" * 40 + ending
+    )
+    cfg = SimpleNamespace(root=tmp_path, channel="dev")
+    assert _migration_baseline(cfg, "b" * 40) == "a" * 40
+
+
+def test_native_channel_database_keeps_existing_value_decoding(tmp_path):
+    from app.ops.postgres_deploy_linux import _channel_values
+
+    pin = tmp_path / "dev.env"
+    pin.write_text("DATABASE_URL=\u2003postgresql://app@db:5432/app\n", encoding="utf-8")
+    assert _channel_values(pin, {"DATABASE_URL"})["DATABASE_URL"] == "postgresql://app@db:5432/app"
+
+
+@pytest.mark.parametrize("value", [
+    "\u2003/app/tmp/agentic-pkm/app-local.md",
+    "/app/tmp/agentic-pkm/app-local.md\u2003 # comment",
+])
+def test_native_legacy_path_does_not_trim_non_posix_whitespace(tmp_path, value):
+    from types import SimpleNamespace
+    from app.ops.postgres_deploy_linux import _validate_deploy_channel_settings
+
+    deploy = tmp_path / "config/deploy"
+    deploy.mkdir(parents=True)
+    (deploy / "dev.env").write_text(f"DESIGN_HANDOFF_APP_LOCAL_SETTINGS={value}\n", encoding="utf-8")
+    with pytest.raises(PostgresDeployError):
+        _validate_deploy_channel_settings(SimpleNamespace(root=tmp_path, channel="dev"), principal_cutover=False)

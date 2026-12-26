@@ -209,12 +209,22 @@ _instance_state_deployment_env_value() {
   local key="${2:?env key required}"
   local record_mode="${3:-legacy}"
   [ -f "${env_file}" ] || return 0
+  local expected_match=""
   if [ "${record_mode}" = logical ]; then
-    "${PYTHON:-python3}" "${_instance_state_deployment_lib_dir}/../compose_env.py" \
-      channel-value "${env_file}" "${key}"
-    return $?
+    local headers
+    headers="$("${PYTHON:-python3}" "${_instance_state_deployment_lib_dir}/../compose_env.py" \
+      channel-record-lines "${env_file}" "${key}")" || return $?
+    expected_match="${headers%%$'\n'*}"
+    if [[ "${headers}" == *$'\n'* ]]; then
+      headers="${headers#*$'\n'}"
+    else
+      headers=""
+    fi
+    # Keep the existing awk value handling and locale for genuine headers.
+    env_file=<(printf '%s\n' "${headers}")
+    record_mode=legacy
   fi
-  awk -v key="${key}" '
+  awk -v key="${key}" -v expected_match="${expected_match}" '
     {
       line = $0
       sub(/^[[:space:]]+/, "", line)
@@ -251,6 +261,7 @@ _instance_state_deployment_env_value() {
     }
     END {
       if (matches > 1) exit 2
+      if (expected_match == "1" && matches == 0) exit 3
       if (matches == 1) print value
     }
   ' "${env_file}"

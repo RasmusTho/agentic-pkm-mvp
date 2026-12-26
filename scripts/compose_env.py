@@ -117,9 +117,9 @@ def compose_env_value(raw_value: str) -> str:
 
 
 _CHANNEL_ASSIGNMENT = re.compile(
-    r"^[^\S\n]*(?:export[ \t\r]+)?([\w.\[\]-]+)[ \t\r\u00a0]*[=:](.*)", re.S
+    r"^[^\S\n]*(?:export[^\S\n]+)?([\w.\[\]-]+)[^\S\n]*[=:](.*)", re.S
 )
-_CHANNEL_BARE_KEY = re.compile(r"^[^\S\n]*(?:export[ \t\r]+)?([\w.\[\]-]+)[ \t\r\u00a0]*$")
+_CHANNEL_BARE_KEY = re.compile(r"^[^\S\n]*(?:export[^\S\n]+)?([\w.\[\]-]+)[^\S\n]*$")
 _PIN_IMAGE_KEYS = frozenset({
     "APP_IMAGE_REPOSITORY", "APP_IMAGE_TAG", "APP_IMAGE_DIGEST_SUFFIX", "DEPLOY_ACTIVATION_SCOPE",
 })
@@ -148,7 +148,7 @@ def _channel_quote_closed(value: str) -> bool:
         elif char == "\\":
             escaped = True
         elif char == quote:
-            suffix = value[index + 1:].lstrip()
+            suffix = value[index + 1:].lstrip(" \t")
             if suffix and not suffix.startswith("#"):
                 raise ValueError("invalid channel record")
             return True
@@ -206,20 +206,25 @@ def channel_value(
     if value is None or any(char in value for char in "\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029"):
         raise ValueError("invalid channel setting")
     first_line = raw.split("\n", 1)[0]
-    if syntax in {"plain", "plain-raw"}:
+    if syntax in {"plain", "plain-raw", "plain-line"}:
         if not first_line.startswith(key + "="):
             return None
     elif syntax in {"assignment", "assignment-raw"}:
-        if not re.match(r"^[ \t]*(?:export[ \t]+)?" + re.escape(key) + r"[ \t]*=", first_line):
+        if not re.match(r"^\s*(?:export\s+)?" + re.escape(key) + r"\s*=", first_line):
             return None
     else:
         raise ValueError("invalid channel setting syntax")
-    if syntax == "plain-raw":
-        return first_line.split("=", 1)[1]
+    if syntax in {"plain-raw", "plain-line"}:
+        value = first_line.split("=", 1)[1]
+        return value.removesuffix("\r") if syntax == "plain-line" and raw.endswith("\r\n") else value
     if syntax == "assignment-raw":
         return value.strip(" \t\r")
-    if value != value.strip() and value.strip() != value.strip(" \t\r"):
-        raise ValueError("invalid channel setting")
+    # The legacy shell reader preserves non-POSIX whitespace in paths.
+    # Other decoded selectors use the existing compose_env_value semantics.
+    if key == "DESIGN_HANDOFF_APP_LOCAL_SETTINGS":
+        uncommented = re.split(r"[ \t]+#", value, maxsplit=1)[0]
+        if uncommented.strip() != uncommented.strip(" \t\r\u00a0"):
+            raise ValueError("invalid channel setting")
     decoded = compose_env_value(value)
     if any((ord(char) < 32 and char != "\t") or ord(char) == 127 for char in decoded):
         raise ValueError("invalid channel setting")
@@ -279,7 +284,17 @@ def _channel_command(arguments: list[str]) -> int:
             "channel-value": "assignment", "channel-plain-value": "plain",
             "channel-raw-value": "plain-raw", "channel-assignment-raw": "assignment-raw",
         }
-        if operation in syntaxes and len(rest) in {1, 2}:
+        if operation == "channel-record-lines" and len(rest) == 1:
+            # The legacy shell reader owns its original value interpretation.
+            # Validate the selected record, then pass only original headers.
+            selected = channel_value(records, rest[0])
+            import sys
+
+            # The shell reader refuses a header that its locale cannot interpret.
+            sys.stdout.buffer.write(b"1\n" if selected is not None else b"0\n")
+            for _, _, raw in records:
+                sys.stdout.buffer.write(raw.split("\n", 1)[0].encode("utf-8") + b"\n")
+        elif operation in syntaxes and len(rest) in {1, 2}:
             value = channel_value(records, rest[0], syntax=syntaxes[operation])
             if value is not None:
                 print(value)

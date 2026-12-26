@@ -4734,3 +4734,37 @@ def test_deploy_rejects_noncanonical_unicode_legacy_path(tmp_path: Path) -> None
     assert result.returncode == 78, result.stdout + result.stderr
     assert pin.read_text() == before
     assert not (tmp_path / "docker-called").exists()
+
+
+@pytest.mark.parametrize("separator", ["\u00a0", "\u2003"])
+def test_deploy_rejects_unicode_separated_noncanonical_legacy_path(tmp_path: Path, separator: str) -> None:
+    root, env, sha = _deploy_harness(tmp_path)
+    pin = root / "config/deploy/dev.env"
+    before = (f"APP_IMAGE_TAG={sha}\nOTHER='unused\n"
+              f"DESIGN_HANDOFF_APP_LOCAL_SETTINGS{separator}=/forged\nend'\n"
+              f"DESIGN_HANDOFF_APP_LOCAL_SETTINGS{separator}=/app/alternate.md\n")
+    pin.write_text(before, encoding="utf-8")
+    result = _run_deploy(root, env, sha)
+    assert result.returncode == 78, result.stdout + result.stderr
+    assert pin.read_text(encoding="utf-8") == before
+    assert not (tmp_path / "docker-called").exists()
+
+
+def test_channel_legacy_reader_preserves_existing_nbsp_handling(tmp_path: Path) -> None:
+    pin = tmp_path / "dev.env"
+    pin.write_text(
+        "OTHER='unused\nDESIGN_HANDOFF_APP_LOCAL_SETTINGS=/forged\nend'\n"
+        "DESIGN_HANDOFF_APP_LOCAL_SETTINGS=\u00a0/app/tmp/agentic-pkm/app-local.md\n",
+        encoding="utf-8",
+    )
+    from scripts.compose_env import validate_channel_pin
+
+    validate_channel_pin(pin.read_text(encoding="utf-8"))
+    result = subprocess.run(
+        ["bash", "-c", 'source "$1"; _instance_state_deployment_env_value "$2" DESIGN_HANDOFF_APP_LOCAL_SETTINGS logical',
+         "_", str(REPO_ROOT / "scripts/lib/instance_state_deployment.sh"), str(pin)],
+        env={"PATH": os.environ["PATH"], "PYTHON": sys.executable, "LC_ALL": "en_US.UTF-8"},
+        capture_output=True, text=True,
+    )
+    assert result.returncode == 0
+    assert result.stdout.strip() == "/app/tmp/agentic-pkm/app-local.md"
