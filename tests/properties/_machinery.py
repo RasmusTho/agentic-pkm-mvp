@@ -519,7 +519,7 @@ WRITE_FRONTMATTER_SITE_CLASSIFICATION: dict[tuple[str, int], str] = {
 # closed so moving a write from ``write_frontmatter`` cannot make it disappear
 # from the WriteGuard inventory.
 WRITE_MISSING_SITE_CLASSIFICATION: dict[tuple[str, int], str] = {
-    ("app/vault/manager.py", 805): (
+    ("app/vault/manager.py", 802): (
         "bootstrap: VaultManager.initialize_vault is the explicit human/operator "
         "pre-selection initialization transition; O_EXCL preserves existing owner files. "
         "Line drifted 496 -> 621 -> 623 -> 704 -> 714 -> 720 (site unchanged) when #3164 added the "
@@ -527,7 +527,8 @@ WRITE_MISSING_SITE_CLASSIFICATION: dict[tuple[str, int], str] = {
         "SETTINGS-05C added the activation seam above the manager. Current main has the same "
         "site at line 739; #5996 adds fourteen lines above it, moving it to 753. "
         "#3336 adds the process-local selection window above the unchanged "
-        "bootstrap site, moving it to 771."
+        "bootstrap site, moving it to 771. #6963 shortens the composition comment, "
+        "moving the same bootstrap call from 805 to 802."
     ),
     ("app/vault/settings_service.py", 889): (
         "guarded: _scaffold_missing_settings_file asserts DEFAULT_WRITE_GUARD."
