@@ -741,3 +741,30 @@ def test_native_ignores_control_data_inside_quoted_record(tmp_path, quote, separ
         "DATABASE_URL=postgresql://app@db:5432/app\n"
     ).encode())
     assert database_input_files(SimpleNamespace(root=tmp_path, channel="dev"))[0] == deploy / "dev.env"
+
+
+@pytest.mark.parametrize("leading", ["\v", "\f", "\x85"])
+@pytest.mark.parametrize("quote", ["'", '"'])
+def test_native_keeps_compose_quoted_selectors_opaque(tmp_path, leading, quote):
+    from types import SimpleNamespace
+    from app.ops.postgres_deploy_linux import compose_selected_revision, database_input_files, effective_database_fields
+    from scripts.compose_env import channel_selected_values
+
+    deploy = tmp_path / "config/deploy"
+    deploy.mkdir(parents=True)
+    (tmp_path / "tmp").mkdir()
+    (tmp_path / "tmp/runtime.env").write_text("")
+    text = (
+        f"OTHER={leading}{quote}note\nAPP_IMAGE_TAG={_CANDIDATE_REVISION}\n"
+        "DATABASE_URL=postgresql://app@wrong:5432/app_dev\nWATCHER_RUNTIME_ENV_FILE=./missing.env\n"
+        f"VAULT_HOST_ROOT=/fixture/decoy\n# end{quote}\n"
+        f"APP_IMAGE_TAG={_LEGACY_PIN_REVISION}\nDATABASE_URL=postgresql://app@db:5432/app_dev\n"
+        "WATCHER_RUNTIME_ENV_FILE=./tmp/runtime.env\nVAULT_HOST_ROOT=/fixture/real\n"
+    )
+    pin = deploy / "dev.env"
+    pin.write_bytes(text.encode())
+    config = SimpleNamespace(root=tmp_path, channel="dev")
+    assert compose_selected_revision(pin, {}) == _LEGACY_PIN_REVISION
+    assert database_input_files(config)[1] == tmp_path / "tmp/runtime.env"
+    assert effective_database_fields(config, {})["host"] == "db"
+    assert channel_selected_values(text, {"VAULT_HOST_ROOT"})["VAULT_HOST_ROOT"] == "/fixture/real"

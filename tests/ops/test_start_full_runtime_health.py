@@ -1890,3 +1890,35 @@ def test_startup_preserves_bom_before_channel_records(tmp_path: Path, first_reco
     env["STARTUP_HARNESS_ENV_OBSERVATION"] = str(observation)
     assert _wait_writer(_start_writer(env)) == 0
     assert observation.exists()
+
+
+@pytest.mark.parametrize("leading", ["\v", "\f", "\x85"])
+@pytest.mark.parametrize("quote", ["'", '"'])
+@pytest.mark.parametrize("listener_present", [False, True])
+def test_startup_keeps_compose_quoted_continuations_opaque(tmp_path, leading, quote, listener_present):
+    env = _prepare_idle_writer(tmp_path)
+    repo = Path(env["STARTUP_HARNESS_REPO_ROOT"])
+    config = repo / "config"
+    config.unlink()
+    (config / "deploy").mkdir(parents=True)
+    (config / "runtime.defaults.env").symlink_to(REPO_ROOT / "config/runtime.defaults.env")
+    record = (
+        f"OTHER={leading}{quote}note\nMVR03_PRINCIPAL_LOOPBACK_LISTENER=1\n"
+        "MVR03_PRINCIPAL_CUTOVER=1\nMVR06_BACKGROUND_CUTOVER=1\n"
+        f"# end{quote}\n"
+    )
+    if listener_present:
+        record += "MVR03_PRINCIPAL_LOOPBACK_LISTENER=0\n"
+    (config / "deploy/dev.env").write_bytes(record.encode())
+    observation = tmp_path / "docker-env.jsonl"
+    env["STARTUP_HARNESS_ENV_OBSERVATION"] = str(observation)
+    status = _wait_writer(_start_writer(env))
+    if not listener_present:
+        assert status == 78, "quoted listener supplied missing authority"
+        assert not observation.exists()
+    else:
+        assert status == 0, "valid listener was refused"
+        observed = [json.loads(line) for line in observation.read_text().splitlines()]
+        assert observed
+        assert all(row["MVR03_PRINCIPAL_LOOPBACK_LISTENER"] == "0" and
+                   row["MVR03_PRINCIPAL_CUTOVER"] is None for row in observed)

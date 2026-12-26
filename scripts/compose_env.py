@@ -139,24 +139,35 @@ _PIN_PROTECTED_KEYS = _PIN_CONTROL_KEYS | _PIN_INVENTORY_KEYS | {
 }
 
 
-def _channel_quote_closed(value: str) -> bool:
-    # Compose recognizes these whitespace characters before the opening quote.
-    value = value.lstrip(" \t\r\u00a0")
-    if value[:1] not in {"'", '"'}:
-        return True
-    quote, escaped = value[0], False
-    for index in range(1, len(value)):
+_COMPOSE_QUOTE_PREFIX = " \t\r\v\f\x85\u00a0"
+_COMPOSE_QUOTE_SUFFIX = _COMPOSE_QUOTE_PREFIX + "\n\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000"
+
+
+def _channel_value_boundary(value: str) -> tuple[bool, str]:
+    # Compose recognizes a narrower set of whitespace before an opening quote
+    # than before a comment following a closing quote.
+    unprefixed = value.lstrip(_COMPOSE_QUOTE_PREFIX)
+    if unprefixed[:1] not in {"'", '"'}:
+        comment = re.search(r"[ \t]+#", value)
+        return True, value[:comment.start()] if comment else value
+    start = len(value) - len(unprefixed)
+    quote, escaped = value[start], False
+    for index in range(start + 1, len(value)):
         char = value[index]
         if escaped:
             escaped = False
         elif char == "\\":
             escaped = True
         elif char == quote:
-            suffix = value[index + 1:].lstrip()
+            suffix = value[index + 1:].lstrip(_COMPOSE_QUOTE_SUFFIX)
             if suffix and not suffix.startswith("#"):
                 raise ValueError("invalid channel record")
-            return True
-    return False
+            return True, value[:index + 1] if suffix.startswith("#") else value
+    return False, value
+
+
+def _channel_quote_closed(value: str) -> bool:
+    return _channel_value_boundary(value)[0]
 
 
 def _invalid_channel_control(value: str) -> bool:
@@ -202,7 +213,7 @@ def channel_records(text: str) -> list[tuple[str | None, str | None, str]]:
                 if lines[index].endswith("\r\n"):
                     continuation = continuation[:-1]
                 value += "\n" + continuation
-            if key in _PIN_PROTECTED_KEYS and _invalid_channel_control(value):
+            if key in _PIN_PROTECTED_KEYS and _invalid_channel_control(_channel_value_boundary(value)[1]):
                 raise ValueError("invalid channel setting")
             records.append((key, value, raw))
         else:
@@ -238,7 +249,7 @@ def channel_value(
     if not matches:
         return None
     value, raw = matches[0]
-    if value is None or _invalid_channel_control(value):
+    if value is None or _invalid_channel_control(_channel_value_boundary(value)[1]):
         raise ValueError("invalid channel setting")
     first_line = raw.split("\n", 1)[0]
     header = _CHANNEL_ASSIGNMENT.match(first_line.removeprefix("\ufeff"))
@@ -263,9 +274,17 @@ def channel_value(
             if not match:
                 raise ValueError("invalid channel image identity")
             return match.group(1)
+        # The literal reader retains a CRLF terminator as a trailing CR.
+        # It must remain literal so it cannot become a cutover opt-in.
+        checked = value.removesuffix("\r") if syntax == "plain-raw" and raw.endswith("\r\n") else value
+        if _invalid_channel_control(checked):
+            raise ValueError("invalid channel setting")
         return value
     if syntax == "assignment-raw":
-        return value.strip(" \t\r")
+        value = value.strip(" \t\r")
+        if _invalid_channel_control(value):
+            raise ValueError("invalid channel setting")
+        return value
     # The legacy shell reader preserves non-POSIX whitespace in paths.
     # Other decoded selectors use the existing compose_env_value semantics.
     if key == "DESIGN_HANDOFF_APP_LOCAL_SETTINGS":

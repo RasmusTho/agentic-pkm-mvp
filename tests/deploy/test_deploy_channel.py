@@ -4995,3 +4995,88 @@ def test_channel_rejects_control_data_in_additional_protected_settings(key: str)
         for record in (f'{key}="fixture{character}value"\n', f"{character}{key}=fixture\n"):
             with pytest.raises(ValueError):
                 channel_records(record)
+
+
+@pytest.mark.parametrize("channel", ["dev", "test"])
+@pytest.mark.parametrize("leading", ["\v", "\f", "\x85"])
+@pytest.mark.parametrize("quote", ["'", '"'])
+def test_deploy_keeps_compose_quoted_selectors_opaque(tmp_path, channel, leading, quote):
+    root, env, sha = _deploy_harness(tmp_path)
+    for name in ("start_full_system.sh", "export_runtime_env.sh"):
+        (root / "scripts" / name).write_text("# synthetic producer\n")
+    pin = root / f"config/deploy/{channel}.env"
+    pin.write_bytes((
+        f"OTHER={leading}{quote}note\nMVR03_PRINCIPAL_LOOPBACK_LISTENER=1\n"
+        "MVR03_PRINCIPAL_CUTOVER=1\nAPP_IMAGE_TAG=" + "b" * 40 + "\n"
+        f"VAULT_HOST_ROOT=/fixture/decoy\n# end{quote}\n"
+        f"APP_IMAGE_TAG={sha}\nMVR03_PRINCIPAL_LOOPBACK_LISTENER=0\nWATCHER_RUNTIME_ENV_FILE=./tmp/runtime.env\n"
+    ).encode())
+    env["MVR03_PRINCIPAL_CUTOVER"] = "1"
+    observation = tmp_path / "pin-observation"
+    env["FAKE_PIN_OBSERVATION"] = str(observation)
+    result = _run_deploy(root, env, sha, channel=channel)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "listener=0 " in observation.read_text()
+
+
+@pytest.mark.parametrize("channel", ["dev", "test"])
+@pytest.mark.parametrize("leading", ["\v", "\f", "\x85"])
+@pytest.mark.parametrize("quote", ["'", '"'])
+def test_rollback_refuses_quoted_only_image_identity(tmp_path, channel, leading, quote):
+    root, env, previous_sha = _deploy_harness(tmp_path)
+    (root / "next.py").write_text("# synthetic candidate\n")
+    subprocess.run(["git", "add", "next.py"], cwd=root, check=True)
+    subprocess.run(["git", "commit", "-qm", "synthetic candidate"], cwd=root, check=True)
+    current_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+    pin = root / f"config/deploy/{channel}.env"
+    previous = root / f"config/deploy/{channel}.previous.env"
+    pin.write_text(f"APP_IMAGE_TAG={current_sha}\n")
+    previous.write_bytes((
+        f"OTHER={leading}{quote}note\nAPP_IMAGE_TAG={previous_sha}\n"
+        f"APP_IMAGE_DIGEST_SUFFIX=@sha256:{'a' * 64}\n# end{quote}\n"
+    ).encode())
+    before = pin.read_bytes(), previous.read_bytes()
+    result = subprocess.run(
+        ["bash", "scripts/deploy_channel.sh", "rollback", channel, "--dry-run"],
+        cwd=root, env=env, capture_output=True, text=True, check=False,
+    )
+    assert result.returncode == 78, result.stdout + result.stderr
+    assert (pin.read_bytes(), previous.read_bytes()) == before
+    assert not (tmp_path / "docker-called").exists()
+
+
+@pytest.mark.parametrize("channel", ["dev", "test"])
+@pytest.mark.parametrize("quote", ["", "'", '"'])
+def test_deploy_and_rollback_accept_control_bytes_in_inline_comments(tmp_path, channel, quote):
+    root, env, previous_sha = _deploy_harness(tmp_path)
+    path = f"/app/{'tmp-test' if channel == 'test' else 'tmp'}/agentic-pkm/app-local.md"
+    comment = " # synthetic \x1b[32mOK\x1b[0m"
+    pin = root / f"config/deploy/{channel}.env"
+    pin.write_text(
+        f"APP_IMAGE_TAG={previous_sha}\nDESIGN_HANDOFF_APP_LOCAL_SETTINGS={quote}{path}{quote}{comment}\n"
+        "WATCHER_RUNTIME_ENV_FILE=./tmp/runtime.env\n"
+    )
+    deployed = _run_deploy(root, env, previous_sha, channel=channel)
+    assert deployed.returncode == 0, deployed.stdout + deployed.stderr
+    # Rollback has its own synthetic pre-floor history. A completed deploy
+    # installs a floor and requires separate scalar rollback credentials.
+    rollback_fixture = tmp_path / "rollback"
+    rollback_fixture.mkdir()
+    root, env, previous_sha = _deploy_harness(rollback_fixture)
+    (root / "next.py").write_text("# synthetic candidate\n")
+    subprocess.run(["git", "add", "next.py"], cwd=root, check=True)
+    subprocess.run(["git", "commit", "-qm", "synthetic candidate"], cwd=root, check=True)
+    current_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+    pin.write_text(
+        f"APP_IMAGE_TAG={current_sha}\nDESIGN_HANDOFF_APP_LOCAL_SETTINGS={quote}{path}{quote}{comment}\n"
+        "WATCHER_RUNTIME_ENV_FILE=./tmp/runtime.env\n"
+    )
+    previous = root / f"config/deploy/{channel}.previous.env"
+    previous.write_text(
+        f"APP_IMAGE_TAG={previous_sha}\nAPP_IMAGE_DIGEST_SUFFIX=@sha256:{'a' * 64}\n"
+        f"DESIGN_HANDOFF_APP_LOCAL_SETTINGS={quote}{path}{quote}{comment}\n"
+        "WATCHER_RUNTIME_ENV_FILE=./tmp/runtime.env\n"
+    )
+    rolled_back = _run_rollback(root, env, previous_sha, channel=channel)
+    assert rolled_back.returncode == 0, rolled_back.stdout + rolled_back.stderr
+    assert "synthetic" not in deployed.stdout + deployed.stderr + rolled_back.stdout + rolled_back.stderr
