@@ -21,7 +21,8 @@ from pathlib import Path
 import sys
 
 parser_path = Path(sys.argv[2])
-runtime_mode = sys.argv[3] in {"runtime", "runtime-launcher"}
+channel_mode = sys.argv[3] == "channel-runtime-launcher"
+runtime_mode = sys.argv[3] in {"runtime", "runtime-launcher"} or channel_mode
 if parser_path.is_file():
     spec = importlib.util.spec_from_file_location("compose_env", parser_path)
     if spec is None or spec.loader is None:
@@ -99,13 +100,22 @@ try:
 except (OSError, UnicodeError):
     raise SystemExit("ERROR: environment defaults could not be read") from None
 if runtime_mode:
-    # Check values that can reach the runtime exporter before parsing or
-    # trimming them. Unused defaults retain the ordinary loader behavior.
     if not parser_path.is_file():
         raise SystemExit("ERROR: runtime environment parser unavailable")
     runtime_keys = set(parser.runtime_input_keys(
-        os.environ, defer_vault_layout=sys.argv[3] == "runtime-launcher",
+        os.environ, defer_vault_layout=channel_mode or sys.argv[3] == "runtime-launcher",
     ))
+if channel_mode:
+    try:
+        logical_records = parser.channel_records(text)
+    except ValueError:
+        raise SystemExit("ERROR: channel defaults contain an unterminated quoted value or invalid record") from None
+    # Export only shell identifiers. Other Compose keys still delimit records.
+    records = [f"{key}={value}" for key, value, _ in logical_records
+               if key is not None and value is not None and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key)]
+elif runtime_mode:
+    # Check values that can reach the runtime exporter before parsing or
+    # trimming them. Unused defaults retain the ordinary loader behavior.
     normalized = text.replace("\r\n", "\n")
     physical = normalized.split("\n")
     records = []
@@ -134,6 +144,7 @@ if runtime_mode:
                         raise SystemExit("ERROR: runtime environment defaults contain an unterminated quoted value")
         records.append(raw_line)
         index += 1
+if runtime_mode:
     for raw_line in records:
         match = pattern.match(raw_line.lstrip(" \t"))
         if not match or match.group(1) not in runtime_keys or match.group(1) in os.environ:

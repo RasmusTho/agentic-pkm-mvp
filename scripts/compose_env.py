@@ -60,6 +60,8 @@ def _decode_double_quoted(value: str) -> str:
         if escaped:
             if character in {'"', "\\"}:
                 decoded.append(character)
+            elif character in {"n", "r", "t"}:
+                decoded.append({"n": "\n", "r": "\r", "t": "\t"}[character])
             else:
                 decoded.extend(("\\", character))
             escaped = False
@@ -97,10 +99,10 @@ def compose_env_value(raw_value: str) -> str:
         escaped = False
         for index in range(1, len(value)):
             character = value[index]
-            if quote == '"' and escaped:
+            if escaped:
                 escaped = False
                 continue
-            if quote == '"' and character == "\\":
+            if character == "\\":
                 escaped = True
                 continue
             if character != quote:
@@ -108,7 +110,7 @@ def compose_env_value(raw_value: str) -> str:
             suffix = value[index + 1 :].lstrip()
             if not suffix or suffix.startswith("#"):
                 quoted = value[1:index]
-                return _decode_double_quoted(quoted) if quote == '"' else quoted
+                return _decode_double_quoted(quoted) if quote == '"' else quoted.replace("\\'", "'")
             break
         return value
     comment = re.search(r"[ \t]+#", value)
@@ -118,9 +120,9 @@ def compose_env_value(raw_value: str) -> str:
 
 
 _CHANNEL_ASSIGNMENT = re.compile(
-    r"^[ \t]*(?:export[ \t]+)?([A-Za-z0-9_][A-Za-z0-9_.-]*)[ \t]*(?:=|:[ \t]+)(.*)", re.S
+    r"^[^\S\r\n]*(?:export[^\S\r\n]+)?([A-Za-z0-9_][A-Za-z0-9_.-]*)[^\S\r\n]*(?:=|:[^\S\r\n]+)(.*)", re.S
 )
-_CHANNEL_BARE_KEY = re.compile(r"^[ \t]*(?:export[ \t]+)?([A-Za-z0-9_][A-Za-z0-9_.-]*)[ \t]*$")
+_CHANNEL_BARE_KEY = re.compile(r"^[^\S\r\n]*(?:export[^\S\r\n]+)?([A-Za-z0-9_][A-Za-z0-9_.-]*)[^\S\r\n]*$")
 _PIN_IMAGE_KEYS = frozenset({
     "APP_IMAGE_REPOSITORY", "APP_IMAGE_TAG", "APP_IMAGE_DIGEST_SUFFIX", "DEPLOY_ACTIVATION_SCOPE",
 })
@@ -129,10 +131,15 @@ _PIN_CONTROL_KEYS = _PIN_IMAGE_KEYS | {
     "WATCHER_RUNTIME_ENV_FILE", "LLM_PROVIDER", "VAULT_HOST_ROOT",
     "DEVUI_VM102_RECEIPT_HOST_DIR", "YOUTUBE_RUNTIME_ENV_FILE_API", "YOUTUBE_RUNTIME_ENV_FILE_WATCHER",
 }
+_PIN_INVENTORY_KEYS = frozenset({
+    "VAULT_HOST_ROOT", "VAULT_ROOT", "VAULT_ROOT_DEV", "VAULT_ROOT_TEST", "VAULT_ROOT_PROD",
+    "WATCHER_VAULT_PATH", "WATCHER_RUNTIME_ENV_FILE", "DESIGN_HANDOFF_APP_LOCAL_SETTINGS",
+})
 
 
 def _channel_quote_closed(value: str) -> bool:
-    value = value.lstrip(" \t")
+    # Compose accepts Unicode whitespace before a quoted value as well.
+    value = value.lstrip()
     if value[:1] not in {"'", '"'}:
         return True
     quote, escaped = value[0], False
@@ -143,7 +150,7 @@ def _channel_quote_closed(value: str) -> bool:
         elif char == "\\":
             escaped = True
         elif char == quote:
-            suffix = value[index + 1:].lstrip(" \t")
+            suffix = value[index + 1:].lstrip()
             if suffix and not suffix.startswith("#"):
                 raise ValueError("invalid channel record")
             return True
@@ -192,7 +199,8 @@ def channel_value(records: list[tuple[str | None, str | None, str]], key: str) -
     value = matches[0]
     if value is None or any(char in value for char in "\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029"):
         raise ValueError("invalid channel setting")
-    return compose_env_value(value)
+    decoded = compose_env_value(value)
+    return require_single_line(decoded)
 
 
 def channel_interpolation_values(text: str) -> dict[str, str]:
@@ -209,6 +217,18 @@ def channel_selected_values(text: str, keys: set[str] | frozenset[str]) -> dict[
     return {key: value for key in keys if (value := channel_value(records, key)) is not None}
 
 
+def validate_channel_pin(text: str, *, validate_revision: bool = True) -> None:
+    """Validate protected declarations before any deployment or recovery effects."""
+    records = channel_records(text)
+    values = {key: channel_value(records, key) for key in _PIN_CONTROL_KEYS | _PIN_INVENTORY_KEYS}
+    digest = values["APP_IMAGE_DIGEST_SUFFIX"]
+    if digest and not re.fullmatch(r"@sha256:[0-9a-f]{64}", digest):
+        raise ValueError("invalid channel image digest")
+    revision = values["APP_IMAGE_TAG"]
+    if validate_revision and revision is not None and not re.fullmatch(r"[0-9a-f]{40}", revision):
+        raise ValueError("invalid channel image revision")
+
+
 def _channel_command(arguments: list[str]) -> int:
     try:
         operation, filename, *rest = arguments
@@ -220,10 +240,7 @@ def _channel_command(arguments: list[str]) -> int:
             elif len(rest) == 2:
                 print(rest[1])
         elif operation in {"channel-strip-pin", "channel-validate-pin"} and not rest:
-            for key in _PIN_CONTROL_KEYS:
-                value = channel_value(records, key)
-                if key == "APP_IMAGE_DIGEST_SUFFIX" and value and not re.fullmatch(r"@sha256:[0-9a-f]{64}", value):
-                    raise ValueError("invalid channel image digest")
+            validate_channel_pin("".join(raw for _, _, raw in records), validate_revision=operation == "channel-validate-pin")
             if operation == "channel-strip-pin":
                 import sys
 

@@ -150,7 +150,7 @@ cui_load_channel_env() {
     # visible to the same preflight used by the full launcher.
     source "${root}/scripts/lib/instance_state_deployment.sh"
     preflight_instance_state_deployment_legacy_settings "${CUI_CHANNEL}" "${deploy_pin_file}" logical || return $?
-    load_env_defaults_file "${deploy_pin_file}" runtime-launcher || return $?
+    load_env_defaults_file "${deploy_pin_file}" channel-runtime-launcher || return $?
   fi
   # A .env.<channel>.local (or the operator shell) may pin the documented
   # channel-scoped root instead of plain VAULT_ROOT; promote it so the launcher

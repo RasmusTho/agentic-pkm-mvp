@@ -1860,7 +1860,9 @@ def test_deploy_preflights_duplicate_legacy_settings_before_pin_or_compose_mutat
 
 
 @pytest.mark.parametrize("quote", ["'", '"'])
-@pytest.mark.parametrize("record_prefix", ["OTHER_SETTING=", "other.setting: ", "other-setting="])
+@pytest.mark.parametrize("record_prefix", [
+    "OTHER_SETTING=", "other.setting: ", "other-setting=", "OTHER_SETTING=\u00a0", "\u00a0OTHER_SETTING=",
+])
 def test_deploy_uses_logical_channel_directives(tmp_path: Path, quote: str, record_prefix: str) -> None:
     root, env, sha = _deploy_harness(tmp_path)
     # The cutover producer check requires these paths. No fixture executes them.
@@ -1899,6 +1901,8 @@ def test_deploy_uses_logical_channel_directives(tmp_path: Path, quote: str, reco
         "DEPLOY_ACTIVATION_SCOPE=full\nDEPLOY_ACTIVATION_SCOPE=text-capture\n",
         "MVR03_PRINCIPAL_LOOPBACK_LISTENER=0\nAPP_IMAGE_TAG=duplicate\n",
         "MVR03_PRINCIPAL_LOOPBACK_LISTENER=1\x00\n",
+        "MVR03_PRINCIPAL_LOOPBACK_LISTENER=0\nVAULT_ROOT=first\nVAULT_ROOT=second\n",
+        'MVR03_PRINCIPAL_LOOPBACK_LISTENER="0\\n1"\n',
     ],
 )
 def test_deploy_refuses_ambiguous_channel_directives(tmp_path: Path, records: str) -> None:
@@ -1916,7 +1920,9 @@ def test_deploy_refuses_ambiguous_channel_directives(tmp_path: Path, records: st
     assert "unsafe" not in result.stdout + result.stderr
 
 
-@pytest.mark.parametrize("previous", ["APP_IMAGE_DIGEST_SUFFIX=@\n", "OTHER='unterminated\n"])
+@pytest.mark.parametrize("previous", [
+    "APP_IMAGE_DIGEST_SUFFIX=@\n", "OTHER='unterminated\n", "APP_IMAGE_TAG='HEAD'\n",
+])
 def test_deploy_refuses_invalid_previous_pin_before_mutation(tmp_path: Path, previous: str) -> None:
     root, env, sha = _deploy_harness(tmp_path)
     pin = root / "config/deploy/dev.env"

@@ -436,7 +436,18 @@ def _runtime_env_file_path(value: Any) -> Path:
 
 
 def database_input_files(cfg: LinuxConfig) -> list[Path]:
+    from scripts.compose_env import validate_channel_pin
+
     pin = cfg.root / 'config/deploy' / (cfg.channel + '.env')
+    previous_pin = cfg.root / 'config/deploy' / (cfg.channel + '.previous.env')
+    # Native preparation can start the database before the shell deploy preflight.
+    # Refuse the same protected declarations and rollback selectors at that boundary.
+    try:
+        for path in (pin, previous_pin):
+            if path.exists():
+                validate_channel_pin(path.read_bytes().decode('utf-8'))
+    except (OSError, UnicodeError, ValueError, LookupError):
+        raise PostgresDeployError() from None
     configured_runtime = getattr(cfg, 'runtime_env_file', None)
     if configured_runtime is not None:
         return [pin, _runtime_env_file_path(configured_runtime)]

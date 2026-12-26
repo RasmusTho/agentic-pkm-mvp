@@ -363,6 +363,30 @@ def test_native_deploy_uses_logical_channel_records(tmp_path) -> None:
     assert effective_database_fields(config, {})["host"] == "db"
 
 
+@pytest.mark.parametrize(('slot', 'invalid'), [
+    ('dev.env', 'MVR03_PRINCIPAL_LOOPBACK_LISTENER=0\nMVR03_PRINCIPAL_LOOPBACK_LISTENER=1\n'),
+    ('dev.env', 'VAULT_ROOT=first\nVAULT_ROOT=second\n'),
+    ('dev.previous.env', 'APP_IMAGE_DIGEST_SUFFIX=@\n'),
+    ('dev.previous.env', "APP_IMAGE_TAG='HEAD'\n"),
+])
+def test_native_plan_refuses_invalid_channel_pins_before_effects(tmp_path, monkeypatch, slot, invalid):
+    from types import SimpleNamespace
+    from app.ops import postgres_deploy_linux as linux
+
+    deploy = tmp_path / 'config/deploy'
+    deploy.mkdir(parents=True)
+    (deploy / 'dev.env').write_text('APP_IMAGE_TAG=' + 'a' * 40 + '\n')
+    (deploy / slot).write_text(invalid)
+    config = SimpleNamespace(root=tmp_path, channel='dev')
+    effects = linux.LinuxEffects(config)
+    monkeypatch.setattr(linux, 'require_file_protocol', lambda *_: pytest.fail('passed pin preflight'))
+    monkeypatch.setattr(effects, 'compose', lambda *_a, **_kw: pytest.fail('compose effect'))
+    plan = DeployPlan('dev', 'b' * 40, tuple(DATABASE_CONSUMERS.values()),
+                      (*DATABASE_CONSUMERS, 'heimdal-api-ingress'), False)
+    with pytest.raises(PostgresDeployError):
+        effects.validate_plan(plan)
+
+
 def test_guard_checks_file_protocol_of_the_image_compose_selects() -> None:
     from pathlib import Path
 
