@@ -1155,6 +1155,11 @@ def _compatible_retained_plan(
         return None
     if retained[0].get('bootstrap') is not bootstrap:
         return None
+    return _historical_consumer_profile(historical, requested)
+
+
+def _historical_consumer_profile(historical: DeployPlan, requested: DeployPlan) -> DeployPlan | None:
+    """Check the same consumer-only transition on the VM and on host readback."""
     # A retained legacy profile is read-only evidence. It can never be
     # adopted as the current requested plan for reconciliation or cleanup;
     # doing so would turn an old terminal ID into a new acceptance path.
@@ -4597,7 +4602,7 @@ class DeploymentSupervisor:
         if previous is None:
             raise PostgresDeployError()
         # A host upgrade may ask to read back a retained terminal operation
-        # using the current non-production consumer profile. Preserve the
+        # using the current channel consumer profile. Preserve the
         # journal-bound historical plan and fingerprint exactly; this branch is
         # read-only and must never bind, clean up, or replay an old operation.
         retained = self.config.journal.operation_request(operation_id)
@@ -6139,7 +6144,7 @@ class SshDeployRemote:
         historical_payload = response.get('historical_plan')
         if historical_payload is not None:
             profile = DeployPlan.from_payload(historical_payload)
-            if profile.channel not in {'dev', 'test'} or set(profile.consumers) != _base_deploy_consumers(profile.channel):
+            if _historical_consumer_profile(profile, plan) is None:
                 raise PostgresDeployError()
         receipt.require_profile(profile)
         if (receipt.operation_id != operation_id or receipt.channel != plan.channel

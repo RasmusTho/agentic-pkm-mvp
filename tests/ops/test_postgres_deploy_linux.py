@@ -192,23 +192,26 @@ def test_retained_historical_nonproduction_plan_requires_exact_terminal_binding(
     effects.validate_plan(plan)
 
 
-def test_historical_terminal_reconciliation_preserves_old_consumer_fingerprint(tmp_path, monkeypatch) -> None:
+@pytest.mark.parametrize("channel", ["dev", "test", "prod"])
+def test_historical_terminal_reconciliation_preserves_old_consumer_fingerprint(tmp_path, monkeypatch, channel) -> None:
     from types import SimpleNamespace
     from uuid import uuid4
     from app.ops import postgres_deploy_linux as linux
 
     operation_id = str(uuid4())
     historical = DeployPlan(
-        "dev", "a" * 40, tuple(DATABASE_CONSUMERS.values()),
+        channel, "a" * 40, tuple(DATABASE_CONSUMERS.values()),
         (*DATABASE_CONSUMERS, "heimdal-api-ingress"),
-        image_digest="sha256:" + "b" * 64, automatic=True,
+        image_digest="sha256:" + "b" * 64, automatic=channel != "prod",
+        promotion_plan="/tmp/approved.md" if channel == "prod" else None,
     )
     current = DeployPlan(
-        "dev", "a" * 40, tuple(DATABASE_CONSUMERS.values()),
-        (*DATABASE_CONSUMERS, "heimdal-api-ingress", *youtube_runtime_consumers("dev")),
-        image_digest="sha256:" + "b" * 64, automatic=True,
+        channel, "a" * 40, tuple(DATABASE_CONSUMERS.values()),
+        (*DATABASE_CONSUMERS, "heimdal-api-ingress", *youtube_runtime_consumers(channel)),
+        image_digest="sha256:" + "b" * 64, automatic=channel != "prod",
+        promotion_plan="/tmp/approved.md" if channel == "prod" else None,
     )
-    receipt = DeployReceipt(operation_id, "dev", "deploy", "aborted", "aborted")
+    receipt = DeployReceipt(operation_id, channel, "deploy", "aborted", "aborted")
 
     class _Journal:
         def read(self, **_kwargs):
@@ -225,13 +228,30 @@ def test_historical_terminal_reconciliation_preserves_old_consumer_fingerprint(t
         def bind_request(self, *_args, **_kwargs):
             raise AssertionError("historical readback must not rebind the request")
 
-    config = SimpleNamespace(channel="dev", root=tmp_path, journal=_Journal())
+    config = SimpleNamespace(channel=channel, root=tmp_path, journal=_Journal())
     supervisor = linux.DeploymentSupervisor(config)
     monkeypatch.setattr(supervisor, "_require_current_config", lambda: None)
     response = supervisor._reconcile_failed(operation_id, current, False)
 
     assert response["receipt"] == receipt.payload()
     assert response["historical_plan"] == historical.payload()
+
+    from dataclasses import replace
+    import json
+
+    remote = linux.SshDeployRemote("ygg-" + channel)
+    wire_response = json.loads(json.dumps(response))
+    monkeypatch.setattr(remote, "_request", lambda *_args: wire_response)
+    assert remote.reconcile_failed(operation_id, current) == receipt
+    for changed in (
+        replace(historical, revision="c" * 40),
+        replace(historical, image_digest="sha256:" + "d" * 64),
+        replace(historical, ack_forward_only=True),
+        replace(historical, consumers=historical.consumers[:-1]),
+    ):
+        wire_response["historical_plan"] = json.loads(json.dumps(changed.payload()))
+        with pytest.raises(PostgresDeployError):
+            remote.reconcile_failed(operation_id, current)
 
 
 def test_host_reconciliation_accepts_consumer_only_plan_upgrade(tmp_path) -> None:

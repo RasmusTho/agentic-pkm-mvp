@@ -108,8 +108,8 @@ def youtube_runtime_consumers(channel: str) -> tuple[str, ...]:
 def is_legacy_youtube_consumer_upgrade(
     channel: str, historical: object, requested: object,
 ) -> bool:
-    """Recognize only the bounded pre-YouTube non-production profile upgrade."""
-    if channel not in {"dev", "test"}:
+    """Recognize only the bounded pre-YouTube channel profile upgrade."""
+    if channel not in CHANNEL_PROJECTS:
         return False
     base = frozenset((*DATABASE_CONSUMERS, "heimdal-api-ingress"))
     if (
