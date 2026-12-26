@@ -58,13 +58,17 @@ try:
             "-c", "core.hooksPath=/dev/null", "-C", str(directory), *args],
             env=env, capture_output=True, check=True, timeout=120).stdout
 
-    namespaces = ("app", "tests", "mimer_runtime", "llm_contract")
+    namespaces = ("app", "tests", "mimer_runtime", "llm_contract", "scripts")
+    script_modules = ("scripts", "scripts.yaml_roundtrip")
     class RepositoryLoader(importlib.abc.MetaPathFinder, importlib.abc.Loader):
         def __init__(self, directory, installed):
             self.directory, self.installed = directory, installed
         def find_spec(self, fullname, path=None, target=None):
             if fullname.split(".")[0] not in namespaces:
                 return None
+            # Only the shared YAML helper is admitted from the scripts package.
+            if fullname.split(".")[0] == "scripts" and fullname not in script_modules:
+                raise ModuleNotFoundError(fullname)
             base = self.directory.joinpath(*fullname.split("."))
             package = base.is_dir()
             source = base / "__init__.py" if package else base.with_suffix(".py")
