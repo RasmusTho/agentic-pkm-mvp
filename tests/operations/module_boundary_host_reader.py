@@ -68,17 +68,26 @@ def git_blob_hashes(root, objects):
         check=True, timeout=300)
     stream = io.BytesIO(result.stdout)
     hashes = {}
-    for oid in ids:
-        header = stream.readline().decode().strip().split()
-        if len(header) != 3 or header[:2] != [oid, "blob"]:
+    # Git computes its own object IDs using its collision detection. SHA256
+    # binds the resulting exact bytes to the installed and archived files.
+    with tempfile.TemporaryDirectory(prefix="module-boundary-git-") as directory:
+        for index, oid in enumerate(ids):
+            header = stream.readline().decode().strip().split()
+            if len(header) != 3 or header[:2] != [oid, "blob"]:
+                raise OperationsAcceptanceRefusal("host_producer_unqualified")
+            size = int(header[2])
+            content = stream.read(size)
+            if len(content) != size or stream.read(1) != b"\n":
+                raise OperationsAcceptanceRefusal("host_producer_unqualified")
+            hashes[oid] = hashlib.sha256(content).hexdigest()
+            (Path(directory) / str(index)).write_bytes(content)
+        if stream.read(1):
             raise OperationsAcceptanceRefusal("host_producer_unqualified")
-        size = int(header[2])
-        content = stream.read(size)
-        if len(content) != size or stream.read(1) != b"\n" or blob_id(content) != oid:
+        checked = subprocess.run(["git", "hash-object", "--no-filters", "--stdin-paths"],
+            cwd=directory, input="".join(str(i) + "\n" for i in range(len(ids))).encode(),
+            env=ENV, capture_output=True, check=True, timeout=300).stdout.decode().splitlines()
+        if checked != ids:
             raise OperationsAcceptanceRefusal("host_producer_unqualified")
-        hashes[oid] = hashlib.sha256(content).hexdigest()
-    if stream.read(1):
-        raise OperationsAcceptanceRefusal("host_producer_unqualified")
     return hashes
 
 
@@ -106,10 +115,6 @@ def trusted_bytes(root, name):
         raise OperationsAcceptanceRefusal("host_producer_unqualified") from None
 
 
-def blob_id(data):
-    return hashlib.sha1(b"blob " + str(len(data)).encode() + b"\0" + data).hexdigest()
-
-
 def installed_launch(root):
     try:
         if git_text(root, "rev-parse", "HEAD") != PINNED_ROOT:
@@ -119,7 +124,7 @@ def installed_launch(root):
             if git_text(root, "rev-parse", commit + ":" + name) != oid:
                 raise ValueError()
             data = trusted_bytes(root, name)
-            if blob_id(data) != oid:
+            if hashlib.sha256(data).hexdigest() != git_blob_hashes(root, [oid])[oid]:
                 raise ValueError()
             result[name] = {"commit": commit, "blob": oid, "sha256": hashlib.sha256(data).hexdigest()}
         return result
@@ -252,6 +257,7 @@ def materialize(root, revision, destination):
             or ".." in path.parts or ".git" in path.parts):
             raise OperationsAcceptanceRefusal("isolated_candidate_unqualified")
         objects[name] = (mode, oid)
+    hashes = git_blob_hashes(root, (oid for _, oid in objects.values()))
     archive = git(root, "archive", "--format=tar", revision, "--", *paths)
     seen = set()
     with tarfile.open(fileobj=io.BytesIO(archive)) as stream:
@@ -263,7 +269,7 @@ def materialize(root, revision, destination):
                 raise OperationsAcceptanceRefusal("isolated_candidate_unqualified")
             mode, oid = objects[name]
             data = stream.extractfile(member).read()
-            if blob_id(data) != oid:
+            if hashlib.sha256(data).hexdigest() != hashes[oid]:
                 raise OperationsAcceptanceRefusal("isolated_candidate_unqualified")
             target = destination / name
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -367,7 +373,9 @@ def run_container(root, identity, run, channel, mode):
         raise OperationsAcceptanceRefusal("isolated_image_unqualified")
     # The lease executable is installed, root-owned and pinned. Never execute
     # a candidate script on the host, even if it is in the qualified Git tree.
-    if blob_id(trusted_bytes(root, LEASE_SCRIPT)) != git_text(root, "rev-parse", PINNED_ROOT + ":" + LEASE_SCRIPT):
+    lease_oid = git_text(root, "rev-parse", PINNED_ROOT + ":" + LEASE_SCRIPT)
+    lease_hash = hashlib.sha256(trusted_bytes(root, LEASE_SCRIPT)).hexdigest()
+    if lease_hash != git_blob_hashes(root, [lease_oid])[lease_oid]:
         raise OperationsAcceptanceRefusal("host_producer_unqualified")
     started = time()
     name = "ygg-module-boundary-" + uuid4().hex
