@@ -158,16 +158,18 @@ def test_missing_channel_env_clears_inherited_vault_root(tmp_path: Path) -> None
     assert "VAULT_HOST_ROOT_AFTER=[]" in r.stdout
 
 
+def _install_env_loader(root: Path) -> None:
+    (root / "scripts/lib").mkdir(parents=True)
+    for relative in ("scripts/lib/load_env_defaults.sh", "scripts/compose_env.py"):
+        shutil.copy(REPO_ROOT / relative, root / relative)
+
+
 def test_present_channel_env_overrides_inherited_vault_root(tmp_path: Path) -> None:
     # With .env.<channel>.local present AND an ambient VAULT_ROOT exported, the
     # channel file must win. load_env_defaults_file is defaults-only, so the
     # ambient value is cleared first; otherwise `VAULT_ROOT=/x make test-ui`
     # mounts the wrong vault for the channel (Codex P1 on PR #2652).
-    (tmp_path / "scripts" / "lib").mkdir(parents=True)
-    shutil.copy(
-        REPO_ROOT / "scripts/lib/load_env_defaults.sh",
-        tmp_path / "scripts/lib/load_env_defaults.sh",
-    )
+    _install_env_loader(tmp_path)
     (tmp_path / ".env.test.local").write_text(
         "VAULT_ROOT=/tmp/Bifrost-from-file\n", encoding="utf-8"
     )
@@ -185,11 +187,7 @@ def test_present_channel_env_overrides_inherited_vault_root(tmp_path: Path) -> N
 
 
 def _load_env_with_file(tmp_path: Path, env_contents: str) -> subprocess.CompletedProcess[str]:
-    (tmp_path / "scripts" / "lib").mkdir(parents=True)
-    shutil.copy(
-        REPO_ROOT / "scripts/lib/load_env_defaults.sh",
-        tmp_path / "scripts/lib/load_env_defaults.sh",
-    )
+    _install_env_loader(tmp_path)
     (tmp_path / ".env.test.local").write_text(env_contents, encoding="utf-8")
     snippet = (
         f'cui_repo_root() {{ printf "%s" "{tmp_path}"; }}\n'

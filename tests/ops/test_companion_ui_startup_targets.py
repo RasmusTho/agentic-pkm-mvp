@@ -132,6 +132,7 @@ def _load_private_guard_config(tmp_path: Path, channel: str, env_text: str = "")
     lib_dir.mkdir(parents=True)
     for name in ("companion_ui_startup.sh", "load_env_defaults.sh"):
         shutil.copy2(REPO_ROOT / "scripts" / "lib" / name, lib_dir / name)
+    shutil.copy2(REPO_ROOT / "scripts/compose_env.py", lib_dir.parent / "compose_env.py")
     if env_text:
         (tmp_path / f".env.{channel}.local").write_text(env_text, encoding="utf-8")
 
