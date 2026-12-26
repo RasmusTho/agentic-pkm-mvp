@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
@@ -43,6 +44,116 @@ def _make_split_file_fixture(root: Path) -> pr.Registry:
     _write(root, "app/beta/first.py", "")
     _write(root, "app/beta/second.py", "import app.alpha.second\n")
     return _registry(("alpha", "foundation"), ("beta", "foundation"))
+
+
+def _make_all_app_fixture(root: Path) -> pr.Registry:
+    for package in ("alpha", "beta"):
+        _write(root, f"app/{package}/__init__.py", "")
+    _write(root, "app/alpha/first.py", "def load():\n    import app.beta.first\n")
+    _write(root, "app/beta/first.py", "import app.alpha.first\nimport app.bridge\n")
+    _write(root, "app/bridge.py", "import app.alpha.second\n")
+    _write(root, "app/alpha/second.py", "import app.beta.second\n")
+    _write(root, "app/beta/second.py", "import app.alpha.second\nimport app.alpha.first\n")
+    return _registry(("alpha", "foundation"), ("beta", "foundation"))
+
+
+def test_all_app_projection_contract(tmp_path: Path) -> None:
+    registry = _make_all_app_fixture(tmp_path)
+    report = pr.cycle_report(registry, tmp_path)
+    graph = report["all_app_module_graph"]
+    members = [
+        "app.alpha.first",
+        "app.alpha.second",
+        "app.beta.first",
+        "app.beta.second",
+        "app.bridge",
+    ]
+    assert graph["largest_component_size"] == 5
+    assert graph["components"][0]["members"] == members
+    assert graph["node_count"] == report["module_graph"]["node_count"] + 2  # app and bridge
+    assert graph["edge_count"] == report["all_app_module_edge_count"] == 7
+    assert report["module_graph"]["edge_count"] == 5
+    assert report["module_graph"]["largest_component_size"] == 2
+    assert report["package_graph"]["edge_count"] == 2
+    assert graph["edges"] == report["all_app_module_edges"]
+    path_edges = [
+        edge
+        for path in graph["components"][0]["shortest_return_paths"]
+        for edge in path["path_edges"]
+    ]
+    assert any(
+        edge["from"] == "app.alpha.first"
+        and edge["to"] == "app.beta.first"
+        and edge["source_locations"]
+        == [{"importer": "app.alpha.first", "imported": "app.beta.first", "line": 2}]
+        for edge in path_edges
+    )
+    split = _make_split_file_fixture(tmp_path / "split")
+    split_report = pr.cycle_report(split, tmp_path / "split")
+    assert split_report["package_graph"]["largest_component_size"] == 2
+    assert split_report["all_app_module_graph"]["largest_component_size"] == 0
+
+
+def test_all_app_projection_comparison_and_compatibility(tmp_path: Path) -> None:
+    registry = _make_all_app_fixture(tmp_path)
+    _write(
+        tmp_path,
+        "docs/architecture/package_registry.json",
+        json.dumps(
+            {
+                "contract": "package_registry.v1",
+                "packages": {
+                    name: {"layer": "foundation", "status": "canonical", "owner": "builder-system"}
+                    for name in ("alpha", "beta")
+                },
+            }
+        ),
+    )
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "add", "app", "docs"], cwd=tmp_path, check=True)
+    subprocess.run(
+        [
+            "git",
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-qm",
+            "fixture",
+        ],
+        cwd=tmp_path,
+        check=True,
+    )
+    before = pr.cycle_report(registry, tmp_path)
+    _write(tmp_path, "app/bridge.py", "")
+    after = pr.cycle_report(registry, tmp_path)
+    graph = after["all_app_module_graph"]
+    assert graph["largest_component_size"] == 2
+    assert [component["members"] for component in graph["components"]] == [
+        ["app.alpha.first", "app.beta.first"],
+        ["app.alpha.second", "app.beta.second"],
+    ]
+    assert after["unregistered_module_cycles"] == []
+    revision = pr.cycle_report_at_revision("HEAD", tmp_path)
+    old_v1 = json.loads(json.dumps(before))
+    del old_v1["all_app_module_graph"]
+    changes = pr.compare_cycle_reports(old_v1, after)
+    assert changes == pr.compare_cycle_reports(revision, after)
+    delta = changes["all_app_module_graph"]
+    assert delta["removed"] == [["app.bridge", "app.alpha.second"]]
+    assert delta["added_count"] == 0
+    assert delta["component_changes"]["removed"] == [
+        ["app.alpha.first", "app.alpha.second", "app.beta.first", "app.beta.second", "app.bridge"]
+    ]
+    assert delta["component_changes"]["added_count"] == 2
+    del old_v1["all_app_module_edges"]
+    assert pr.compare_cycle_reports(old_v1, after)["all_app_module_graph"]["available"] is False
+    _write(tmp_path, "app/beta/first.py", "import app.bridge\n")
+    _write(tmp_path, "app/beta/second.py", "import app.alpha.first\n")
+    empty = pr.cycle_report(registry, tmp_path)["all_app_module_graph"]
+    assert empty["largest_component_size"] == 0
+    assert empty["components"] == []
 
 
 def test_package_cycle_report_contract(tmp_path: Path) -> None:
