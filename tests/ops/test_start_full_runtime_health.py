@@ -1626,7 +1626,8 @@ def test_startup_channel_reader_keeps_legacy_deploy_behavior(tmp_path: Path) -> 
     assert logical.returncode == 0 and logical.stdout.strip() == b"canonical", "startup reader split a record"
 
 
-def test_companion_rejects_duplicate_channel_pin_before_loading(tmp_path: Path) -> None:
+@pytest.mark.parametrize("override", [False, True])
+def test_companion_rejects_duplicate_channel_pin_before_loading(tmp_path: Path, override: bool) -> None:
     repo = tmp_path / "repo"
     lib = repo / "scripts/lib"
     lib.mkdir(parents=True)
@@ -1639,11 +1640,27 @@ def test_companion_rejects_duplicate_channel_pin_before_loading(tmp_path: Path) 
         "DESIGN_HANDOFF_APP_LOCAL_SETTINGS=bad\n"
         "DESIGN_HANDOFF_APP_LOCAL_SETTINGS=/app/tmp/agentic-pkm/app-local.md\n", encoding="utf-8",
     )
+    if override:
+        (repo / ".env.dev.local").write_text(
+            "DESIGN_HANDOFF_APP_LOCAL_SETTINGS=/app/tmp/agentic-pkm/app-local.md\n", encoding="utf-8",
+        )
     result = subprocess.run(
         ["bash", "-c", "set -e; source scripts/lib/companion_ui_startup.sh; CUI_CHANNEL=dev; cui_load_channel_env"],
         cwd=repo, env={"PATH": os.environ["PATH"], "HOME": str(tmp_path)}, capture_output=True, check=False,
     )
     assert result.returncode == 78 and b"duplicate DESIGN_HANDOFF_APP_LOCAL_SETTINGS" in result.stderr
+
+
+@pytest.mark.parametrize("mode", ["runtime", "runtime-launcher"])
+def test_runtime_defaults_refuse_unterminated_record_with_assignments(tmp_path: Path, mode: str) -> None:
+    defaults = tmp_path / "defaults.env"
+    defaults.write_text("OTHER_SETTING='unfinished\nMVR03_PRINCIPAL_CUTOVER=1\n", encoding="utf-8")
+    result = subprocess.run(
+        ["bash", "-c", 'source scripts/lib/load_env_defaults.sh; load_env_defaults_file "$1" "$2"',
+         "_", str(defaults), mode], cwd=REPO_ROOT,
+        env={"PATH": os.environ["PATH"], "HOME": str(tmp_path)}, capture_output=True, check=False,
+    )
+    assert result.returncode != 0 and b"unterminated quoted value" in result.stderr
 
 
 @pytest.mark.parametrize("operator_model", [False, True])

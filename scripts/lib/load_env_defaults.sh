@@ -124,6 +124,12 @@ if runtime_mode:
                         raw_line += "\n" + "\n".join(physical[index + 1:end + 1])
                         index = end
                         break
+                else:
+                    # A final literal leading quote (for example a runtime
+                    # path) remains supported. Never split an unterminated
+                    # value into subsequent assignments.
+                    if any(line.strip(" \t") for line in physical[index + 1:]):
+                        raise SystemExit("ERROR: runtime environment defaults contain an unterminated quoted value")
         records.append(raw_line)
         index += 1
     for raw_line in records:

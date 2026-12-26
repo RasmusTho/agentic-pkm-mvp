@@ -370,6 +370,23 @@ preflight_instance_state_deployment_legacy_settings() {
   local channel_env_file="${2:-}"
   local record_mode="${3:-legacy}"
   local legacy_path=""
+  local parser_rc=0
+  # Startup checks the pin itself even when an environment override wins.
+  # The deployment path retains its existing precedence and reader behavior.
+  if [ "${record_mode}" = logical ] && [ -f "${channel_env_file}" ]; then
+    if _instance_state_deployment_env_value \
+      "${channel_env_file}" DESIGN_HANDOFF_APP_LOCAL_SETTINGS logical >/dev/null; then
+      :
+    else
+      parser_rc=$?
+      if [ "${parser_rc}" -eq 2 ]; then
+        echo "instance state deployment: duplicate DESIGN_HANDOFF_APP_LOCAL_SETTINGS declarations; refusing before initialization" >&2
+      else
+        echo "instance state deployment: channel legacy settings configuration could not be read; refusing before initialization" >&2
+      fi
+      return 78
+    fi
+  fi
   if ! legacy_path="$(_instance_state_deployment_effective_legacy_path \
     "${channel}" "${channel_env_file}" "${record_mode}")"; then
     return 78
