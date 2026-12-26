@@ -623,8 +623,9 @@ python3 -m tests.operations.module_boundary_acceptance \
   --output "$HOME/Library/Application Support/AgenticPKM/operations-acceptance-results/PRIVATE_NEW_RESULT"
 ```
 
-For the TARS split placement, run the command on Demerzel from a clean
-checkout of the exact candidate qualified on both channels. The output
+For the TARS split placement, run the command on the operator workstation with
+the existing TARS SSH profile, from a clean checkout of the exact candidate
+qualified on both channels. The output
 directory must already exist, be owned by the operator and have mode 0700.
 The fixed `ygg-test` and `ygg-dev` SSH routes use strict host key checking,
 disable forwarding and execute the existing native readers on their owning
