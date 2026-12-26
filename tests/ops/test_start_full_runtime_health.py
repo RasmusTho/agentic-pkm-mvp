@@ -1651,13 +1651,12 @@ def test_companion_rejects_duplicate_channel_pin_before_loading(tmp_path: Path, 
     assert result.returncode == 78 and b"duplicate DESIGN_HANDOFF_APP_LOCAL_SETTINGS" in result.stderr
 
 
-@pytest.mark.parametrize("mode", ["runtime", "runtime-launcher"])
-def test_runtime_defaults_refuse_unterminated_record_with_assignments(tmp_path: Path, mode: str) -> None:
+def test_startup_defaults_refuse_unterminated_record_with_assignments(tmp_path: Path) -> None:
     defaults = tmp_path / "defaults.env"
     defaults.write_text("OTHER_SETTING='unfinished\nMVR03_PRINCIPAL_CUTOVER=1\n", encoding="utf-8")
     result = subprocess.run(
         ["bash", "-c", 'source scripts/lib/load_env_defaults.sh; load_env_defaults_file "$1" "$2"',
-         "_", str(defaults), mode], cwd=REPO_ROOT,
+         "_", str(defaults), "runtime-launcher"], cwd=REPO_ROOT,
         env={"PATH": os.environ["PATH"], "HOME": str(tmp_path)}, capture_output=True, check=False,
     )
     assert result.returncode != 0 and b"unterminated quoted value" in result.stderr

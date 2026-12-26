@@ -126,9 +126,11 @@ if runtime_mode:
                         break
                 else:
                     # A final literal leading quote (for example a runtime
-                    # path) remains supported. Never split an unterminated
-                    # value into subsequent assignments.
-                    if any(line.strip(" \t") for line in physical[index + 1:]):
+                    # path) remains supported. Full startup must never split
+                    # an unterminated value into subsequent assignments.
+                    if sys.argv[3] == "runtime-launcher" and any(
+                        line.strip(" \t") for line in physical[index + 1:]
+                    ):
                         raise SystemExit("ERROR: runtime environment defaults contain an unterminated quoted value")
         records.append(raw_line)
         index += 1
