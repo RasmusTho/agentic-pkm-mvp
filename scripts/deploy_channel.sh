@@ -1228,14 +1228,28 @@ retire_scalar_rollback_services() {
 remote_mcp_pending_plan_path() {
   # #6879: the plan of a deploy that retired remote MCP stays on the host until a restore
   # succeeds. A later deploy that finds nothing running then still knows what ran before,
-  # even after several failed deploys in a row. The plan names no secret values.
-  local dir="${REMOTE_MCP_RESTORE_STATE_DIR:-${XDG_STATE_HOME:-${HOME:?HOME is required}/.local/state}/agentic-pkm/remote-mcp-restore}"
+  # even after several failed deploys in a row. The plan names no secret values. Without a
+  # state root (no HOME) nothing is kept, and the deploy behaves as before #6879.
+  local dir="${REMOTE_MCP_RESTORE_STATE_DIR:-}"
+  if [ -z "${dir}" ]; then
+    if [ -n "${XDG_STATE_HOME:-}" ]; then
+      dir="${XDG_STATE_HOME}/agentic-pkm/remote-mcp-restore"
+    elif [ -n "${HOME:-}" ]; then
+      dir="${HOME}/.local/state/agentic-pkm/remote-mcp-restore"
+    else
+      return 0
+    fi
+  fi
   printf '%s/%s.json\n' "${dir}" "${channel}"
 }
 
 persist_remote_mcp_pending_plan() {
   local pending dir staged
   pending="$(remote_mcp_pending_plan_path)" || return $?
+  if [ -z "${pending}" ]; then
+    echo "remote MCP capture: no state root; the plan is kept for this deploy only" >&2
+    return 0
+  fi
   dir="$(dirname -- "${pending}")"
   (umask 077 && mkdir -p -- "${dir}") || return $?
   staged="$(mktemp "${dir}/.pending.XXXXXX")" || return $?
@@ -1248,7 +1262,7 @@ persist_remote_mcp_pending_plan() {
 clear_remote_mcp_pending_plan() {
   local pending
   pending="$(remote_mcp_pending_plan_path)" || return $?
-  rm -f -- "${pending}"
+  [ -z "${pending}" ] || rm -f -- "${pending}"
 }
 
 capture_remote_mcp_services() {
@@ -1278,7 +1292,7 @@ capture_remote_mcp_services() {
       deploy_failure_reason remote_mcp_capture_failed
       return "${rc}"
     }
-    [ -s "${pending}" ] || return 0
+    [ -n "${pending}" ] && [ -s "${pending}" ] || return 0
     REMOTE_MCP_PLAN_FILE="$(mktemp "${TMPDIR:-/tmp}/remote-mcp-plan.XXXXXX")" &&
       cat -- "${pending}" >"${REMOTE_MCP_PLAN_FILE}" || {
       rc=$?

@@ -12188,3 +12188,17 @@ def test_unneeded_remote_mcp_plan_is_dropped_when_nothing_was_retired(tmp_path: 
     assert running.exists()
     assert not (tmp_path / "remote-mcp-restore/dev.json").exists()
     assert "YGGDRASIL_DEPLOY_NOTICE" not in result.stderr
+
+
+def test_remote_mcp_restore_works_without_a_state_root(tmp_path: Path) -> None:
+    """Without HOME or a state dir the plan is not kept, and the deploy still restores (#6879)."""
+    root, env, sha, redeploy_log, running = _remote_mcp_harness(tmp_path, running=True)
+    for key in ("REMOTE_MCP_RESTORE_STATE_DIR", "XDG_STATE_HOME", "HOME"):
+        env.pop(key, None)
+
+    result = _run_deploy(root, env, sha)
+
+    assert result.returncode == 0, result.stderr
+    assert "the plan is kept for this deploy only" in result.stderr
+    assert _redeploy_calls(redeploy_log) == ["capture", "restore"]
+    assert running.exists()
