@@ -157,9 +157,7 @@ def _channel_quote_closed(value: str) -> bool:
 
 def channel_records(text: str) -> list[tuple[str | None, str | None, str]]:
     """Keep quoted channel records intact, including their original bytes after decoding."""
-    if any(ord(char) < 32 and char not in "\t\r\n" for char in text) or any(
-        char in text for char in "\x7f\x85\u2028\u2029"
-    ):
+    if any(ord(char) < 32 and char not in "\t\r\n" for char in text) or "\x7f" in text:
         raise ValueError("invalid channel record")
     parts = text.split("\n")
     lines = [part + "\n" for part in parts[:-1]] + ([parts[-1]] if parts[-1] else [])
@@ -201,19 +199,21 @@ def channel_records(text: str) -> list[tuple[str | None, str | None, str]]:
                 raise ValueError("invalid channel record")
             records.append((bare.group(1) if bare else None, None, raw))
         index += 1
-    # Some consumers treat a bare CR as a boundary. Only inspect it outside
-    # quoted values, whose contents remain opaque to channel selection.
+    # Some consumers treat these characters as line boundaries. Quoted
+    # contents remain opaque to channel selection, including across LF.
     protected = _PIN_CONTROL_KEYS | _PIN_INVENTORY_KEYS | {
         "POSTGRES_PASSWORD", "PGPASSWORD", "PGPASSFILE", "PGSERVICE", "PGSERVICEFILE",
         "INSTANCE_OWNERSHIP_HOST_STATE_DIR",
     }
     for _, _, raw in records:
-        for separator in re.finditer(r"\r(?!\n)([^\r\n]*)", raw):
+        for separator in re.finditer(r"\r(?!\n)|[\x85\u2028\u2029]", raw):
             prefix = raw[:separator.start()].removeprefix("\ufeff")
             assignment = _CHANNEL_ASSIGNMENT.match(prefix)
             if assignment and not _channel_quote_closed(assignment.group(2)):
                 continue
-            following = _CHANNEL_ASSIGNMENT.match(separator.group(1))
+            if separator.group() != "\r":
+                raise ValueError("invalid channel record")
+            following = _CHANNEL_ASSIGNMENT.match(raw[separator.end():])
             if following and following.group(1) in protected:
                 raise ValueError("invalid channel setting header")
     return records

@@ -698,3 +698,18 @@ def test_native_ignores_protected_looking_cr_inside_quoted_record(tmp_path, quot
         "MVR03_PRINCIPAL_LOOPBACK_LISTENER=0\n"
     ).encode())
     assert database_input_files(SimpleNamespace(root=tmp_path, channel="dev"))[0] == deploy / "dev.env"
+
+
+@pytest.mark.parametrize("quote", ["'", '"'])
+@pytest.mark.parametrize("separator", ["\x85", "\u2028", "\u2029"])
+def test_native_ignores_unicode_separator_inside_quoted_record(tmp_path, quote, separator):
+    from types import SimpleNamespace
+    from app.ops.postgres_deploy_linux import database_input_files
+
+    deploy = tmp_path / "config/deploy"
+    deploy.mkdir(parents=True)
+    (deploy / "dev.env").write_bytes((
+        f"OTHER={quote}copied{separator}DATABASE_URL=postgresql://app@other.invalid:5432/app\nend{quote}\n"
+        "DATABASE_URL=postgresql://app@db:5432/app\n"
+    ).encode())
+    assert database_input_files(SimpleNamespace(root=tmp_path, channel="dev"))[0] == deploy / "dev.env"

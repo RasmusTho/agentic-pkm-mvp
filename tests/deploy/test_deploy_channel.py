@@ -4884,3 +4884,64 @@ def test_deploy_ignores_bare_cr_inside_quoted_record(tmp_path: Path, channel: st
     assert result.returncode == 0, result.stdout + result.stderr
     assert "listener=0 " in observation.read_text()
     assert "listener=1 " not in observation.read_text()
+
+
+@pytest.mark.parametrize("channel", ["dev", "test"])
+@pytest.mark.parametrize("quote", ["'", '"'])
+@pytest.mark.parametrize("separator", ["\x85", "\u2028", "\u2029"])
+def test_deploy_preserves_unicode_separator_in_quoted_record(
+    tmp_path: Path, channel: str, quote: str, separator: str,
+) -> None:
+    root, env, sha = _deploy_harness(tmp_path)
+    for name in ("start_full_system.sh", "export_runtime_env.sh"):
+        (root / "scripts" / name).write_text("# synthetic producer\n")
+    pin = root / f"config/deploy/{channel}.env"
+    pin.write_bytes((
+        f"OTHER={quote}copied{separator}MVR03_PRINCIPAL_LOOPBACK_LISTENER=1\nend{quote}\n"
+        f"APP_IMAGE_TAG={sha}\nMVR03_PRINCIPAL_LOOPBACK_LISTENER=0\nWATCHER_RUNTIME_ENV_FILE=./tmp/runtime.env\n"
+    ).encode())
+    env["MVR03_PRINCIPAL_CUTOVER"] = "1"
+    observation = tmp_path / "pin-observation"
+    env["FAKE_PIN_OBSERVATION"] = str(observation)
+    result = _run_deploy(root, env, sha, channel=channel)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "listener=0 " in observation.read_text()
+    assert "listener=1 " not in observation.read_text()
+
+
+@pytest.mark.parametrize("channel", ["dev", "test"])
+@pytest.mark.parametrize("quote", ["'", '"'])
+@pytest.mark.parametrize("separator", ["\x85", "\u2028", "\u2029"])
+def test_rollback_preserves_unicode_separator_in_quoted_record(
+    tmp_path: Path, channel: str, quote: str, separator: str,
+) -> None:
+    root, env, previous_sha = _deploy_harness(tmp_path)
+    (root / "next.py").write_text("# synthetic candidate\n")
+    subprocess.run(["git", "add", "next.py"], cwd=root, check=True)
+    subprocess.run(["git", "commit", "-qm", "synthetic candidate"], cwd=root, check=True)
+    current_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+    pin = root / f"config/deploy/{channel}.env"
+    previous = root / f"config/deploy/{channel}.previous.env"
+    pin.write_text(f"APP_IMAGE_TAG={current_sha}\n")
+    previous.write_bytes((
+        f"OTHER={quote}copied{separator}APP_IMAGE_TAG={'b' * 40}\nend{quote}\n"
+        f"APP_IMAGE_TAG={previous_sha}\nAPP_IMAGE_DIGEST_SUFFIX=@sha256:{'a' * 64}\n"
+    ).encode())
+    result = _run_rollback(root, env, previous_sha, channel=channel)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert f"APP_IMAGE_TAG={previous_sha}" in pin.read_text()
+    receipt = json.loads((root / f"ops/deployments/{channel}-latest.json").read_text())
+    assert receipt["image_digest"] == "sha256:" + "a" * 64
+
+
+@pytest.mark.parametrize("separator", ["\x85", "\u2028", "\u2029"])
+@pytest.mark.parametrize("record", [
+    "OTHER=plain{separator}MVR03_PRINCIPAL_LOOPBACK_LISTENER=1\n",
+    "# comment{separator}DATABASE_URL=postgresql://app@other.invalid/db\n",
+    'DATABASE_URL="postgresql://app@db/{separator}other"\n',
+])
+def test_channel_refuses_unicode_separator_outside_unrelated_quotes(separator: str, record: str) -> None:
+    from scripts.compose_env import validate_channel_pin
+
+    with pytest.raises(ValueError):
+        validate_channel_pin(record.format(separator=separator))
