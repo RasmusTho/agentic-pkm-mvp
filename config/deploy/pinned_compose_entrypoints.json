@@ -1,0 +1,273 @@
+{
+  "schema": "pinned-compose-entrypoints.v1",
+  "roots": [
+    {
+      "revision": "83bd61d2d8a8b7beb598a7629f9d59775f4f4b1d",
+      "used_by": [
+        "dev",
+        "test"
+      ],
+      "entrypoints": [
+        {
+          "service": "api",
+          "kind": "module",
+          "target": "app.instance.runtime",
+          "words": [
+            "preflight"
+          ],
+          "working_dir": "/app"
+        },
+        {
+          "service": "api",
+          "kind": "module",
+          "target": "app.ops.native_source_bootstrap",
+          "words": [],
+          "working_dir": "/app"
+        },
+        {
+          "service": "api",
+          "kind": "script",
+          "target": "/app/scripts/start_api.sh",
+          "words": [],
+          "working_dir": "/app"
+        },
+        {
+          "service": "companion-ui",
+          "kind": "module",
+          "target": "companion_ui.workspace.serve_dev_page",
+          "words": [],
+          "working_dir": "/app/companion-ui/companion-app"
+        },
+        {
+          "service": "heimdal-capture-watch",
+          "kind": "module",
+          "target": "app.instance.runtime",
+          "words": [
+            "preflight"
+          ],
+          "working_dir": "/app"
+        },
+        {
+          "service": "heimdal-capture-watch",
+          "kind": "module",
+          "target": "app.cli",
+          "words": [
+            "heimdal",
+            "capture-watch"
+          ],
+          "working_dir": "/app"
+        },
+        {
+          "service": "instance-state-init",
+          "kind": "script",
+          "target": "/app/scripts/prepare_instance_state_permissions.sh",
+          "words": [],
+          "working_dir": "/app"
+        },
+        {
+          "service": "migrate",
+          "kind": "script",
+          "target": "/app/scripts/run_migrations.sh",
+          "words": [],
+          "working_dir": "/app"
+        },
+        {
+          "service": "source-identity-db-witness",
+          "kind": "module",
+          "target": "app.ops.native_source_identity_diagnostics",
+          "words": [
+            "database-witness"
+          ],
+          "working_dir": "/app"
+        },
+        {
+          "service": "watcher",
+          "kind": "module",
+          "target": "app.instance.runtime",
+          "words": [
+            "preflight"
+          ],
+          "working_dir": "/app"
+        },
+        {
+          "service": "watcher",
+          "kind": "module",
+          "target": "app.cli",
+          "words": [
+            "watcher",
+            "run"
+          ],
+          "working_dir": "/app"
+        },
+        {
+          "service": "watcher",
+          "kind": "module",
+          "target": "app.runtime.health_probe",
+          "words": [
+            "watcher"
+          ],
+          "working_dir": "/app"
+        },
+        {
+          "service": "worker",
+          "kind": "module",
+          "target": "app.instance.runtime",
+          "words": [
+            "preflight"
+          ],
+          "working_dir": "/app"
+        },
+        {
+          "service": "worker",
+          "kind": "module",
+          "target": "app.workers.outbox_worker",
+          "words": [],
+          "working_dir": "/app"
+        },
+        {
+          "service": "worker",
+          "kind": "module",
+          "target": "app.runtime.health_probe",
+          "words": [
+            "worker"
+          ],
+          "working_dir": "/app"
+        }
+      ]
+    },
+    {
+      "revision": "a73d399a334308ddd99cfbe111c70af6be5ba9a7",
+      "used_by": [
+        "dev",
+        "test"
+      ],
+      "entrypoints": [
+        {
+          "service": "api",
+          "kind": "module",
+          "target": "app.instance.runtime",
+          "words": [
+            "preflight"
+          ],
+          "working_dir": "/app"
+        },
+        {
+          "service": "api",
+          "kind": "module",
+          "target": "app.ops.native_source_bootstrap",
+          "words": [],
+          "working_dir": "/app"
+        },
+        {
+          "service": "api",
+          "kind": "script",
+          "target": "/app/scripts/start_api.sh",
+          "words": [],
+          "working_dir": "/app"
+        },
+        {
+          "service": "companion-ui",
+          "kind": "module",
+          "target": "companion_ui.workspace.serve_dev_page",
+          "words": [],
+          "working_dir": "/app/companion-ui/companion-app"
+        },
+        {
+          "service": "heimdal-capture-watch",
+          "kind": "module",
+          "target": "app.instance.runtime",
+          "words": [
+            "preflight"
+          ],
+          "working_dir": "/app"
+        },
+        {
+          "service": "heimdal-capture-watch",
+          "kind": "module",
+          "target": "app.cli",
+          "words": [
+            "heimdal",
+            "capture-watch"
+          ],
+          "working_dir": "/app"
+        },
+        {
+          "service": "instance-state-init",
+          "kind": "script",
+          "target": "/app/scripts/prepare_instance_state_permissions.sh",
+          "words": [],
+          "working_dir": "/app"
+        },
+        {
+          "service": "migrate",
+          "kind": "script",
+          "target": "/app/scripts/run_migrations.sh",
+          "words": [],
+          "working_dir": "/app"
+        },
+        {
+          "service": "source-identity-db-witness",
+          "kind": "module",
+          "target": "app.ops.native_source_identity_diagnostics",
+          "words": [
+            "database-witness"
+          ],
+          "working_dir": "/app"
+        },
+        {
+          "service": "watcher",
+          "kind": "module",
+          "target": "app.instance.runtime",
+          "words": [
+            "preflight"
+          ],
+          "working_dir": "/app"
+        },
+        {
+          "service": "watcher",
+          "kind": "module",
+          "target": "app.cli",
+          "words": [
+            "watcher",
+            "run"
+          ],
+          "working_dir": "/app"
+        },
+        {
+          "service": "watcher",
+          "kind": "module",
+          "target": "app.runtime.health_probe",
+          "words": [
+            "watcher"
+          ],
+          "working_dir": "/app"
+        },
+        {
+          "service": "worker",
+          "kind": "module",
+          "target": "app.instance.runtime",
+          "words": [
+            "preflight"
+          ],
+          "working_dir": "/app"
+        },
+        {
+          "service": "worker",
+          "kind": "module",
+          "target": "app.workers.outbox_worker",
+          "words": [],
+          "working_dir": "/app"
+        },
+        {
+          "service": "worker",
+          "kind": "module",
+          "target": "app.runtime.health_probe",
+          "words": [
+            "worker"
+          ],
+          "working_dir": "/app"
+        }
+      ]
+    }
+  ]
+}

@@ -1434,7 +1434,33 @@ pull_channel_images() {
     services+=(heimdal-capture-watch)
   fi
   services+=(companion-ui)
-  compose pull "${services[@]}"
+  # One retry (#6878): a registry or network hiccup should not fail a whole deploy.
+  if ! compose pull "${services[@]}"; then
+    echo "image pull failed; retrying once" >&2
+    sleep "${DEPLOY_IMAGE_PULL_RETRY_DELAY_SECONDS:-15}"
+    compose pull "${services[@]}"
+  fi
+}
+
+print_failed_service_log_tails() {
+  # #6878: before a rollback recreates them, print the last lines of each channel service's
+  # log, so the supervisor can keep them (bounded and redacted) as evidence for this
+  # operation. Supervised deploys only by default; this never changes the outcome.
+  local lines="${DEPLOY_SERVICE_LOG_TAIL_LINES:-}" service cid
+  if [ -z "${lines}" ]; then
+    lines=0
+    [ -z "${BWS_DEPLOY_OPERATION_ID:-}" ] || lines=40
+  fi
+  case "${lines}" in ''|*[!0-9]*) return 0 ;; esac
+  [ "${lines}" -gt 0 ] || return 0
+  [ "${lines}" -le 200 ] || lines=200
+  for service in api worker watcher companion-ui; do
+    # --all: a crashed, exited container is the one whose log matters most.
+    cid="$(compose ps -q --all "${service}" 2>/dev/null | head -n 1)" || cid=""
+    [ -n "${cid}" ] || continue
+    echo "service log tail: ${service}" >&2
+    docker logs --tail "${lines}" "${cid}" 2>&1 | _deploy_channel_whole_word_lines | sed 's/^/  | /' >&2 || true
+  done
 }
 
 scalar_rollback_gateway_auth_gate() {
@@ -1596,6 +1622,7 @@ rollback_runtime_complete_wait() {
 rollback_failed_startup() {
   local reason="$1" original_status="$2" forward_only_count="0"
   local current_floor_state="" inspection_rc=0 target_floor_state=""
+  print_failed_service_log_tails || true
   if [ "${NATIVE_SOURCE_QUIESCENT:-1}" != 1 ]; then
     echo 'native source producer quiescence is unproven; retaining target pin and pending operation without restarting runtime writers' >&2
     return 0

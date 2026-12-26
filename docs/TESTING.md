@@ -605,7 +605,7 @@ cannot manufacture completion. Promote current-state claims only from qualified 
 #### Module boundary acceptance
 
 The module boundary Builder entrypoint is `tests.operations.module_boundary_acceptance`.
-Run it on the qualified native Linux host from a clean checkout of the exact
+Run it on a qualified native Linux host from a clean checkout of the exact
 deployed commit. The existing native channel owner must qualify the running
 TEST and DEV processes, image, resources, sidecar and original PG receipts.
 Both channels must identify the same immutable candidate. Each must already
@@ -617,10 +617,31 @@ candidate. The entrypoint never prepares or renews that admission, performs a
 live source mutation, or repeats an uncertain operation.
 
 ```sh
-/opt/yggdrasil/bws-deploy-runtime/bin/python -m tests.operations.module_boundary_acceptance \
+python3 -m tests.operations.module_boundary_acceptance \
+  --transport split \
   --test-operation TEST_NATIVE_OPERATION_UUID --dev-operation DEV_NATIVE_OPERATION_UUID \
-  --output /var/lib/yggdrasil/bws-deploy/operations-acceptance-results/PRIVATE_NEW_RESULT
+  --output "$HOME/Library/Application Support/AgenticPKM/operations-acceptance-results/PRIVATE_NEW_RESULT"
 ```
+
+For the TARS split placement, run the command on the operator workstation with
+the existing TARS SSH profile, from a clean checkout of the exact candidate
+qualified on both channels. The output
+directory must already exist, be owned by the operator and have mode 0700.
+The fixed `ygg-test` and `ygg-dev` SSH routes use strict host key checking,
+disable forwarding and execute the existing native readers on their owning
+guests. The installed root-owned native reader first qualifies the original
+committed operation and running candidate, including the installed producer
+bytes. Only then does it materialize the authorized Git tree in private
+temporary storage. The deployed checkout is never changed. The coordinator
+accepts only authenticated responses for its run, candidate and channel.
+Each guest opens its own loopback Product client. Both original operations
+and their matching candidate must qualify before the isolated run, which
+executes on TEST using its local Docker and host lease. Both channels are
+qualified again after the observations. The caller needs existing native
+operator authority; no additional SSH or sudo permissions are granted.
+For a qualified single host with both channel configurations, omit
+`--transport split` and use the native Linux Python and result directory to
+retain the local route.
 
 The output must be a new file in an existing owner-only directory outside the
 vault. The command prints only the status and receipt hash. It rechecks the
@@ -637,6 +658,9 @@ The disposable container has no network, a read-only root and source mount,
 and temporary storage only. It cannot grant live authority. Its exact identity
 and isolation are checked before start and its owned container is removed after
 execution. No image is pulled and no shared service is stopped or changed.
+The seven isolated cases are selected by exact node ID. The temporary working
+directory and fixed candidate import path also apply to native binding child
+processes; the image must declare no volumes.
 
 The isolated inventory covers independent scoped reads, freshness after a
 synthetic change, interrupted rebind without a duplicate effect, retained
@@ -652,6 +676,15 @@ If an operation or container start is uncertain, do not replay the source
 operation. Use the original native recovery owner and receipts. Container
 cleanup is limited to the exact owned disposable container. If ownership
 cannot be established, retain the blocker for the native operator to inspect.
+The split command writes an owner-only progress file alongside the requested
+output. After an interruption at a completed boundary, repeat the same command
+with `--resume`. It requalifies both native operations and re-observes completed
+channels through their authenticated routes. Resume starts a new correlated
+run and repeats the isolated synthetic cases; stored progress cannot supply
+evidence. An in-flight step or changed candidate refuses resume and requires
+native reconciliation; do not delete the
+progress file to retry an uncertain step. Keep both files private. No
+user-supplied observation files are accepted.
 
 ## Dual Validation Model
 

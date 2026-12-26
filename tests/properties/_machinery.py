@@ -465,8 +465,8 @@ WRITE_FRONTMATTER_SITE_CLASSIFICATION: dict[tuple[str, int], str] = {
         "census's own directly-related-repair convention when #3451 bound "
         "write_frontmatter to the exact NoteRead version."
     ),
-    ("app/vault/manager.py", 1025): (
-        "guarded: _ensure_frontmatter_id asserts DEFAULT_WRITE_GUARD."
+    ("app/vault/manager.py", 1022): (
+        "guarded: _ensure_frontmatter_id asserts its configured write guard's "
         "assert_writes_allowed('vault.identity_heal') immediately before this "
         "call (#2910 identity-heal fix); a denying/raising guard raises before "
         "reaching this line. Line drifted 716 -> 841 -> 843 -> 924 -> 928 -> 934 -> 940 -> 944 (site unchanged) when "
@@ -474,7 +474,8 @@ WRITE_FRONTMATTER_SITE_CLASSIFICATION: dict[tuple[str, int], str] = {
         "Current main has the same site at line 959; #5996 adds fourteen lines "
         "above the method (including the dormant selection producer), moving it "
         "to 973. #3336 adds the process-local selection window above the "
-        "unchanged guarded site, moving it to 991."
+        "unchanged guarded site, moving it to 991. #6963 shortens the "
+        "composition comment, moving the same guarded call from 1025 to 1022."
     ),
     ("app/vault/settings_service.py", 761): (
         "guarded for runtime-gating definitions: SettingsService.update_setting asserts "
@@ -518,7 +519,7 @@ WRITE_FRONTMATTER_SITE_CLASSIFICATION: dict[tuple[str, int], str] = {
 # closed so moving a write from ``write_frontmatter`` cannot make it disappear
 # from the WriteGuard inventory.
 WRITE_MISSING_SITE_CLASSIFICATION: dict[tuple[str, int], str] = {
-    ("app/vault/manager.py", 805): (
+    ("app/vault/manager.py", 802): (
         "bootstrap: VaultManager.initialize_vault is the explicit human/operator "
         "pre-selection initialization transition; O_EXCL preserves existing owner files. "
         "Line drifted 496 -> 621 -> 623 -> 704 -> 714 -> 720 (site unchanged) when #3164 added the "
@@ -526,7 +527,8 @@ WRITE_MISSING_SITE_CLASSIFICATION: dict[tuple[str, int], str] = {
         "SETTINGS-05C added the activation seam above the manager. Current main has the same "
         "site at line 739; #5996 adds fourteen lines above it, moving it to 753. "
         "#3336 adds the process-local selection window above the unchanged "
-        "bootstrap site, moving it to 771."
+        "bootstrap site, moving it to 771. #6963 shortens the composition comment, "
+        "moving the same bootstrap call from 805 to 802."
     ),
     ("app/vault/settings_service.py", 889): (
         "guarded: _scaffold_missing_settings_file asserts DEFAULT_WRITE_GUARD."

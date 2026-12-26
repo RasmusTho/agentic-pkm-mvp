@@ -41,6 +41,10 @@ ALWAYS_TARGETS = (
     # agents, MCP, CLI). Scoping it to its own files would skip exactly the PRs
     # that add a global vault lookup to a guarded entrypoint (#6136 review).
     "tests/architecture/test_multi_vault_context_boundaries.py",
+    # DEV and TEST start each candidate under older pinned Compose roots. The PR that renames or
+    # retires an entrypoint those roots run can live in any owned subsystem, and tests/deploy is
+    # deferred on the PR path, so this cheap census runs on every scoped PR (#6992).
+    "tests/architecture/test_pinned_compose_entrypoints.py",
 )
 
 PR_MARKER_EXPRESSION = (
@@ -835,6 +839,8 @@ SUBSYSTEMS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
             # (health-contract CLI + authority spine) and the health-focused
             # tests/observability modules listed in the targets below.
             "app/health_contract.py",
+            # Shared snapshot policy is consumed by health and write admission.
+            "app/health_snapshot.py",
             "docker-compose.yaml",
             "tests/health/",
             "tests/invariants/test_health_probe.py",
@@ -856,6 +862,8 @@ SUBSYSTEMS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
             "tests/observability/test_health_incidents.py",
             "tests/observability/test_health_state_machine.py",
             "tests/observability/test_status_bounded_reads.py",
+            "tests/test_write_guard.py",
+            "tests/architecture/test_write_guard_health_boundary.py",
         ),
     ),
     (
@@ -894,6 +902,8 @@ SUBSYSTEMS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
             # guard while readiness is unready; keep this exact producer on
             # the Product total-loss integration and guard contract.
             "app/write_guard.py",
+            "app/write_guard_policy.py",
+            "app/health_snapshot.py",
             "tests/stores/",
             "tests/ingest/",
             "tests/integration/test_product_total_loss.py",
@@ -907,6 +917,8 @@ SUBSYSTEMS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
             "tests/integration/test_product_total_loss.py",
             "tests/integration/test_projection_rebuild.py",
             "tests/services/test_write_guard.py",
+            "tests/test_write_guard.py",
+            "tests/architecture/test_write_guard_health_boundary.py",
             "tests/store/test_membership_store.py",
             "tests/architecture",
             "tests/services/test_outbox_idempotency.py::test_save_object_content_change_emits_new_event",

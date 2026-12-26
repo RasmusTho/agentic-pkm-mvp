@@ -718,6 +718,10 @@ effort improved before adopting further changes.
   intentionally excludes live-Postgres tests; a PR that changes a Postgres store or vault ingest
   path must record its explicit `pg`/integrated-runtime validation separately rather than treating
   the selected CI result as database-path evidence.
+- `app/health_snapshot.py` selects both `runtime_health` and `store_ingest`;
+  `app/write_guard_policy.py` selects `store_ingest`. Both owners run the write
+  guard and provider boundary regressions. The selector test verifies the exact
+  paths and refuses similarly named unowned modules.
 - The shared `app/cli.py` entrypoint is a full-suite trigger because command wiring and shared
   imports can affect every runtime subsystem. The event diagnostic CLI
   (`app/cli/events_doctor.py`) and legacy event producer (`app/outbox/legacy_events.py`) are
@@ -877,6 +881,15 @@ effort improved before adopting further changes.
 - Direct repair PRs are classified by the surfaces they touch, not by whether they carry a governing issue.
 - Failing required checks must be classified, not ignored as out-of-scope.
 - A required check that is stale, missing, or unrelated to the current head SHA is a blocking classification problem, not a silent pass.
+
+## Pinned Compose entrypoints
+
+`tests/architecture/test_pinned_compose_entrypoints.py` is an always-run PR target
+(`scripts/select_pr_tests.py :: ALWAYS_TARGETS`). It checks the tree against the launch
+commands of the Compose roots that DEV and TEST pin, recorded in
+`config/deploy/pinned_compose_entrypoints.json` (#6992). It catches before merge the entrypoint
+rename that made eleven DEV deploys fail at the health stage on 2026-12-25. The census reads
+source and runs `--help` for the pinned `app.cli` command paths, so it takes a few seconds.
 
 ## Post-merge heavy tests
 
