@@ -1,8 +1,11 @@
-"""Fixed SSH transport for the per-host disposable acceptance profile."""
+"""Fixed SSH transport; guest Git code never runs with host privileges."""
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 import os
+from pathlib import Path
 import re
 import shlex
 import subprocess
@@ -13,10 +16,10 @@ from app.ops.operations_acceptance import OperationsAcceptanceRefusal
 from tests.operations.module_boundary_transport import ROUTES, _unique_object
 
 SCHEMA = "module-boundary-host-observation.v1"
+READER_PATH = "tests/operations/module_boundary_host_reader.py"
+READER_SHA256 = "b8666d4ab2c416821e0cc8c2630735ffc48faa1ea9418d2aa2b54e56c67cfdbc"
 BOOT_FAILURES = frozenset("host_boot_" + phase for phase in
-                          ("arguments", "config", "installed_reader", "native_record",
-                           "launch", "snapshot", "candidate"))
-# The remote endpoint may return only these fixed, content-free refusals.
+                          ("arguments", "config", "installed_reader", "operator_reader"))
 HOST_FAILURES = BOOT_FAILURES | frozenset({
     "host_launch_unqualified", "host_producer_unqualified", "host_native_unqualified",
     "host_synthetic_unqualified", "host_synthetic_uncertain", "host_synthetic_failed",
@@ -41,15 +44,15 @@ def arguments(channel: str, operation: str, run: str, revision: str,
         raise OperationsAcceptanceRefusal("native_route_arguments_invalid") from None
 
 
-# Runs as the installed root-owned reader. Candidate Python is loaded only
-# from a private, byte-verified Git snapshot. No caller-supplied paths or code.
+# Only the separately pinned operator reader is executed with host authority.
+# The guest's candidate tree is never imported or executed by this bootstrap.
 BOOTSTRAP = r"""
-import hashlib, importlib.abc, importlib.util, io, json, os, re, socket, stat, subprocess, sys, tarfile, tempfile
+import base64, hashlib, importlib.abc, importlib.util, json, os, re, socket, stat, sys
 from pathlib import Path
 from uuid import UUID
 phase = "arguments"
 try:
-    channel, operation, run, revision, stage, binding = sys.argv[1:]
+    channel, operation, run, revision, stage, binding, encoded_reader = sys.argv[1:]
     if (channel not in ("test", "dev") or socket.gethostname().split(".")[0] != "ygg-" + channel
         or str(UUID(operation)) != operation or str(UUID(run)) != run
         or re.fullmatch(r"[0-9a-f]{40}", revision) is None or os.geteuid() != 0
@@ -72,26 +75,18 @@ try:
         root = Path(json.load(stream)["root"])
     if not root.is_absolute() or root.resolve() != root:
         raise ValueError()
-    env = {"PATH": "/usr/local/bin:/usr/bin:/bin", "LANG": "C.UTF-8",
-           "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
-           "GIT_NO_REPLACE_OBJECTS": "1", "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0"}
     os.environ.clear()
-    os.environ.update(env)
-    def git(directory, *args):
-        return subprocess.run(["git", "--no-replace-objects", "-c", "core.fsmonitor=false",
-            "-c", "core.hooksPath=/dev/null", "-C", str(directory), *args],
-            env=env, capture_output=True, check=True, timeout=120).stdout
-
-    namespaces = ("app", "tests", "mimer_runtime", "llm_contract", "scripts")
-    class RepositoryLoader(importlib.abc.MetaPathFinder, importlib.abc.Loader):
-        def __init__(self, directory, installed):
-            self.directory, self.installed = directory, installed
+    os.environ.update({"PATH": "/usr/local/bin:/usr/bin:/bin", "LANG": "C.UTF-8",
+        "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_NO_REPLACE_OBJECTS": "1",
+        "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0"})
+    namespaces = ("app", "mimer_runtime", "llm_contract", "scripts")
+    class InstalledLoader(importlib.abc.MetaPathFinder, importlib.abc.Loader):
         def find_spec(self, fullname, path=None, target=None):
             if fullname.split(".")[0] not in namespaces:
                 return None
             if fullname.split(".")[0] == "scripts" and fullname not in ("scripts", "scripts.yaml_roundtrip"):
                 raise ModuleNotFoundError(fullname)
-            base = self.directory.joinpath(*fullname.split("."))
+            base = root.joinpath(*fullname.split("."))
             package = base.is_dir()
             source = base / "__init__.py" if package else base.with_suffix(".py")
             if not package and not source.is_file():
@@ -100,7 +95,7 @@ try:
         def create_module(self, spec):
             return None
         def exec_module(self, module):
-            base = self.directory.joinpath(*module.__name__.split("."))
+            base = root.joinpath(*module.__name__.split("."))
             package = base.is_dir()
             source = base / "__init__.py" if package else base.with_suffix(".py")
             if source.resolve() != source:
@@ -112,110 +107,61 @@ try:
             fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
             with os.fdopen(fd, "rb") as stream:
                 info = os.fstat(stream.fileno())
-                if (not stat.S_ISREG(info.st_mode) or info.st_size > 16 * 1024 * 1024
-                    or (self.installed and (info.st_uid != 0 or info.st_mode & 0o022 or info.st_nlink != 1))):
+                if (not stat.S_ISREG(info.st_mode) or info.st_size > 16 * 1024 * 1024 or info.st_uid != 0
+                    or info.st_mode & 0o022 or info.st_nlink != 1):
                     raise ValueError()
                 data = stream.read()
-            if self.installed:
-                for parent in source.parents:
-                    info = parent.stat()
-                    if info.st_uid != 0 or info.st_mode & 0o022:
-                        raise ValueError()
-                    if parent == self.directory:
-                        break
+            for parent in source.parents:
+                info = parent.stat()
+                if info.st_uid != 0 or info.st_mode & 0o022:
+                    raise ValueError()
+                if parent == root:
+                    break
             module.__file__ = str(source)
             exec(compile(data, str(source), "exec"), module.__dict__)
     phase = "installed_reader"
     if any(name.split(".")[0] in namespaces for name in sys.modules):
         raise ValueError()
-    installed_loader = RepositoryLoader(root, True)
-    sys.meta_path.insert(0, installed_loader)
-    from app.ops.native_operations_acceptance_runner import NativeChannel
-    from app.ops.postgres_deploy_linux import LinuxConfig
-    phase = "native_record"
-    native = NativeChannel(channel, operation)
-    actual_root, receipt, plan = native._native()
-    if actual_root != root or plan["revision"] != revision or receipt["operation_id"] != operation:
+    sys.meta_path.insert(0, InstalledLoader())
+    phase = "operator_reader"
+    reader = base64.b64decode(encoded_reader, validate=True)
+    if len(reader) > 65536 or hashlib.sha256(reader).hexdigest() != "7ce5dea87bcc2d02b893eee7f559de7d931e25eb4c8a3ec682a8e0d7bdf12788":
         raise ValueError()
-    phase = "launch"
-    pinned = "a73d399a334308ddd99cfbe111c70af6be5ba9a7"
-    launch = {"Dockerfile": (pinned, "d204ad2c24c47c2b5378f6a17345384ad6d4fa05"),
-              "docker-compose.yaml": ("03a8ce561753633544608170732ba37e6fa5f1b7", "a5a1bb40a88430c00f05b633d5cfca29db8bdb7b")}
-    if git(root, "rev-parse", "HEAD").decode().strip() != pinned:
-        raise ValueError()
-    for name, (commit, oid) in launch.items():
-        path = root / name
-        if path.resolve() != path or git(root, "rev-parse", commit + ":" + name).decode().strip() != oid:
-            raise ValueError()
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        with os.fdopen(fd, "rb") as stream:
-            info = os.fstat(stream.fileno())
-            if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_nlink != 1
-                or info.st_mode & 0o022 or info.st_size > 1024 * 1024):
-                raise ValueError()
-            data = stream.read()
-        if hashlib.sha1(b"blob " + str(len(data)).encode() + b"\0" + data).hexdigest() != oid:
-            raise ValueError()
-    phase = "snapshot"
-    with tempfile.TemporaryDirectory(prefix="ygg-host-candidate-") as directory:
-        snapshot = Path(directory).resolve() / "candidate"
-        snapshot.mkdir(mode=0o700)
-        objects = {}
-        for record in filter(None, git(root, "ls-tree", "-rz", revision).decode().split("\0")):
-            header, name = record.split("\t", 1)
-            mode, kind, oid = header.split()
-            path = Path(name)
-            if (mode not in ("100644", "100755") or kind != "blob" or path.is_absolute()
-                or ".." in path.parts or ".git" in path.parts):
-                raise ValueError()
-            objects[name] = (mode, oid)
-        archive = git(root, "archive", "--format=tar", revision)
-        seen = set()
-        with tarfile.open(fileobj=io.BytesIO(archive)) as stream:
-            for member in stream:
-                name = member.name.rstrip("/")
-                if member.isdir():
-                    continue
-                if not member.isfile() or name not in objects or name in seen:
-                    raise ValueError()
-                mode, oid = objects[name]
-                data = stream.extractfile(member).read()
-                if hashlib.sha1(b"blob " + str(len(data)).encode() + b"\0" + data).hexdigest() != oid:
-                    raise ValueError()
-                target = snapshot / name
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_bytes(data)
-                target.chmod(0o755 if mode == "100755" else 0o644)
-                seen.add(name)
-        if seen != set(objects):
-            raise ValueError()
-        git(snapshot, "init", "-q", "--template=")
-        object_dir = git(root, "rev-parse", "--path-format=absolute", "--git-path", "objects").decode().strip()
-        (snapshot / ".git/objects/info/alternates").write_text(object_dir + "\n")
-        git(snapshot, "update-ref", "--no-deref", "HEAD", revision)
-        git(snapshot, "read-tree", revision)
-        if git(snapshot, "status", "--porcelain", "--untracked-files=normal"):
-            raise ValueError()
-        phase = "candidate"
-        sys.meta_path.remove(installed_loader)
-        for name in list(sys.modules):
-            if name.split(".")[0] in namespaces:
-                del sys.modules[name]
-        sys.meta_path.insert(0, RepositoryLoader(snapshot, False))
-        from tests.operations.module_boundary_hosts import host_endpoint
-        host_endpoint(channel, operation, run, revision, stage, binding, root, snapshot)
+    scope = {"__name__": "pinned_operator_reader"}
+    exec(compile(reader, "<pinned-operator-reader>", "exec"), scope)
+    print(json.dumps(scope["serve"](channel, operation, run, revision, stage, binding, root), sort_keys=True))
 except Exception:
     print(json.dumps({"status": "BLOCKED", "reason": "host_boot_" + phase}))
     sys.exit(1)
-"""
+""".replace("7ce5dea87bcc2d02b893eee7f559de7d931e25eb4c8a3ec682a8e0d7bdf12788", READER_SHA256)
+
+
+def reader_payload(revision: str) -> str:
+    """Read only the operator checkout's pinned Git blob, never guest bytes."""
+    root = Path(__file__).resolve().parents[2]
+    env = {"PATH": "/usr/local/bin:/usr/bin:/bin", "LANG": "C.UTF-8",
+           "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+           "GIT_NO_REPLACE_OBJECTS": "1", "GIT_TERMINAL_PROMPT": "0"}
+    try:
+        def git(*args):
+            return subprocess.run(["git", "--no-replace-objects", "-c", "core.fsmonitor=false", "-C", str(root),
+                *args], env=env, capture_output=True, check=True, timeout=30).stdout
+        if git("rev-parse", "HEAD").decode().strip() != revision:
+            raise ValueError()
+        data = git("show", revision + ":" + READER_PATH)
+        if hashlib.sha256(data).hexdigest() != READER_SHA256:
+            raise ValueError()
+        return base64.b64encode(data).decode("ascii")
+    except (OSError, ValueError, subprocess.SubprocessError):
+        raise OperationsAcceptanceRefusal("host_producer_unqualified") from None
 
 
 def host_transport(channel: str, operation: str, run: str, revision: str,
                    stage: str, binding: str = "none") -> dict[str, Any]:
     arguments(channel, operation, run, revision, stage, binding)
     remote = shlex.join(["sudo", "-n", "/opt/yggdrasil/bws-deploy-runtime/bin/python",
-                         "-I", "-B", "-c", BOOTSTRAP, channel, operation, run, revision, stage, binding])
-    # Linux limits each shell argument to 128 KiB; leave room for shell and SSH.
+                         "-I", "-B", "-c", BOOTSTRAP, channel, operation, run, revision, stage, binding,
+                         reader_payload(revision)])
     if len(remote.encode()) >= 100_000:
         raise OperationsAcceptanceRefusal("native_route_arguments_invalid")
     environment = {key: os.environ[key] for key in ("HOME", "USER", "LOGNAME", "PATH", "SSH_AUTH_SOCK")

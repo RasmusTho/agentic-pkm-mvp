@@ -1,6 +1,7 @@
 """Contract tests for the per-host disposable acceptance route."""
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
@@ -17,6 +18,7 @@ import pytest
 from app.ops.operations_acceptance import OperationsAcceptanceRefusal
 from tests.operations import module_boundary_acceptance as acceptance
 from tests.operations import module_boundary_host_transport as transport
+from tests.operations import module_boundary_host_reader as reader
 from tests.operations import module_boundary_hosts as hosts
 from tests.operations.test_module_boundary_acceptance import identity
 
@@ -37,7 +39,7 @@ def _synthetic_root(tmp_path, monkeypatch):
     root = tmp_path.resolve() / "installed"
     root.mkdir()
     _git(root, "init", "-q")
-    paths = (*hosts.PRODUCERS, "app/example.py", "mimer_runtime", "llm_contract", "companion-ui/companion-app",
+    paths = (*reader.PRODUCERS, "app/example.py", "mimer_runtime", "llm_contract", "companion-ui/companion-app",
              "schemas", "config", "configs", "vault", "docs/settings", "alembic.ini", "conftest.py", "pytest.ini",
              "pyproject.toml", "scripts/run_with_host_lease.py", "docker-compose.scalar-rollback.yml", "ops/scalar-rollback/nginx.conf",
              "docs/EPISODE_RESOLUTION_ENGINE/stream_registry.md", "tests/operations/module_boundary_acceptance.py")
@@ -47,9 +49,9 @@ def _synthetic_root(tmp_path, monkeypatch):
         path.write_text("services:\n  api:\n    command: [python, $$TEST]\n" if name == "docker-compose.yaml"
                         else "installed " + name + "\n")
     pinned = _commit(root, "installed")
-    launch = {name: (pinned, _git(root, "rev-parse", "HEAD:" + name)) for name in hosts.LAUNCH}
-    monkeypatch.setattr(hosts, "PINNED_ROOT", pinned)
-    monkeypatch.setattr(hosts, "LAUNCH", launch)
+    launch = {name: (pinned, _git(root, "rev-parse", "HEAD:" + name)) for name in reader.LAUNCH}
+    monkeypatch.setattr(reader, "PINNED_ROOT", pinned)
+    monkeypatch.setattr(reader, "LAUNCH", launch)
     original_fstat, original_stat = os.fstat, Path.stat
 
     def as_root(info):
@@ -70,11 +72,11 @@ def _pg(ident):
 
 def _launch():
     return {name: {"commit": commit, "blob": blob, "sha256": "9" * 64}
-            for name, (commit, blob) in hosts.LAUNCH.items()}
+            for name, (commit, blob) in reader.LAUNCH.items()}
 
 
 def _synthetic_proof(ident, run, channel):
-    selected = hosts.synthetic_run(run, channel)
+    selected = reader.synthetic_run(run, channel)
     return {"status": "SYNTHETIC_PASS", "source_sha": ident["source_sha"],
             "resource_tree": ident["resource_tree"], "image_id": ident["api_image_id"],
             "isolation": "network-none-readonly-tmpfs", "started_at": 1, "finished_at": 2,
@@ -96,7 +98,7 @@ def _fixture_hosts(tmp_path, monkeypatch):
         "junit_sha256": "8" * 64, "cases": {name: {"status": "passed", "seconds": 0.1}
                                             for name in acceptance.ISOLATED_CASES}}
 
-    def qualify(channel, operation, revision, root, snapshot):
+    def qualify(channel, operation, revision, root):
         assert operation == operations[channel] and revision == identities[channel]["source_sha"]
         return identities[channel], _pg(identities[channel]), _launch()
 
@@ -108,32 +110,24 @@ def _fixture_hosts(tmp_path, monkeypatch):
         remote = shlex.split(argv[-1])
         assert remote[:6] == ["sudo", "-n", "/opt/yggdrasil/bws-deploy-runtime/bin/python", "-I", "-B", "-c"]
         assert remote[6] == transport.BOOTSTRAP
-        args = remote[7:]
+        assert hashlib.sha256(base64.b64decode(remote[-1])).hexdigest() == transport.READER_SHA256
+        args = remote[7:-1]
         assert args[0] == channel
         calls.append((channel, args[4], args[2]))
         if failures.get("call") == (channel, args[4]):
             return subprocess.CompletedProcess(argv, 1, "", "")
-        result = SimpleNamespace(stdout="")
-        from contextlib import redirect_stdout
-        import io
-        stream = io.StringIO()
-        with redirect_stdout(stream):
-            hosts.host_endpoint(*args, tmp_path, tmp_path)
-        result.stdout = stream.getvalue()
-        return subprocess.CompletedProcess(argv, 0, result.stdout, "")
+        return subprocess.CompletedProcess(argv, 0, json.dumps(reader.serve(*args, tmp_path)), "")
 
-    def isolate(snapshot, ident, *, lease_root):
-        assert lease_root == tmp_path
-        assert calls[:2] == [("test", "qualify", calls[0][2]), ("dev", "qualify", calls[0][2])]
-        return isolated
-
-    def synthetic(snapshot, root, ident, run, channel):
+    def container(root, ident, run, channel, mode):
         assert root == tmp_path
-        return _synthetic_proof(ident, run, channel)
+        if mode == "isolate":
+            assert calls[:2] == [("test", "qualify", calls[0][2]), ("dev", "qualify", calls[0][2])]
+        return isolated if mode == "isolate" else _synthetic_proof(ident, run, channel)
 
-    monkeypatch.setattr(hosts, "qualify_host", qualify)
-    monkeypatch.setattr(hosts, "run_synthetic", synthetic)
-    monkeypatch.setattr(acceptance, "run_isolated", isolate)
+    payload = (Path(reader.__file__).read_bytes())
+    monkeypatch.setattr(transport, "reader_payload", lambda _: base64.b64encode(payload).decode())
+    monkeypatch.setattr(reader, "qualify_host", qualify)
+    monkeypatch.setattr(reader, "run_container", container)
     monkeypatch.setattr(transport, "subprocess", SimpleNamespace(run=ssh, DEVNULL=subprocess.DEVNULL,
         SubprocessError=subprocess.SubprocessError))
     monkeypatch.setattr(acceptance, "require_local_candidate", lambda *_: identities["test"]["resource_tree"])
@@ -170,7 +164,7 @@ def test_per_host_module_refusal(tmp_path, monkeypatch):
     real_git_read = acceptance.git_read
     operations, identities, calls, failures = _fixture_hosts(tmp_path, monkeypatch)
     run, revision = str(uuid4()), identities["test"]["source_sha"]
-    binding = hosts.host_binding(identities["test"], _pg(identities["test"]), _launch())
+    binding = reader.host_binding(identities["test"], _pg(identities["test"]), _launch())
     row = transport.host_transport("test", operations["test"], run, revision, "synthetic", binding + binding)
     for mutate in (
         lambda r: r.update(run=str(uuid4())),
@@ -214,20 +208,20 @@ def test_per_host_module_refusal(tmp_path, monkeypatch):
     identities["dev"]["image_digest"] = saved
     monkeypatch.setattr(acceptance, "git_read", real_git_read)
     root = _synthetic_root(tmp_path, monkeypatch)
-    installed = hosts.installed_launch(root)
-    assert installed["Dockerfile"]["blob"] == hosts.LAUNCH["Dockerfile"][1]
+    installed = reader.installed_launch(root)
+    assert installed["Dockerfile"]["blob"] == reader.LAUNCH["Dockerfile"][1]
     (root / "docker-compose.yaml").write_text("drift")
     with pytest.raises(OperationsAcceptanceRefusal, match="host_launch_unqualified"):
-        hosts.installed_launch(root)
+        reader.installed_launch(root)
     (root / "docker-compose.yaml").write_text("services:\n  api:\n    command: [python, $$TEST]\n")
     (root / "Dockerfile").chmod(0o666)
     with pytest.raises(OperationsAcceptanceRefusal):
-        hosts.installed_launch(root)
+        reader.installed_launch(root)
     (root / "Dockerfile").chmod(0o644)
     (root / "Dockerfile").rename(root / "original")
     (root / "Dockerfile").symlink_to(root / "original")
     with pytest.raises(OperationsAcceptanceRefusal):
-        hosts.installed_launch(root)
+        reader.installed_launch(root)
 
 
 def test_per_host_runner_contract(tmp_path, monkeypatch):
@@ -237,7 +231,8 @@ def test_per_host_runner_contract(tmp_path, monkeypatch):
     (candidate / "Dockerfile").write_text("candidate Dockerfile\n")
     (candidate / "docker-compose.yaml").write_text("candidate Compose\n")
     revision = _commit(candidate, "candidate")
-    native = hosts.HostChannel("test", str(uuid4()), candidate)
+    _git(root, "fetch", "-q", str(candidate), "HEAD")
+    native = reader.HostChannel("test", str(uuid4()))
     resources, producers = native._resources(root, revision)
     assert producers["Dockerfile"] == hashlib.sha256(b"candidate Dockerfile\n").hexdigest()
     assert resources["app/example.py"]
@@ -248,17 +243,12 @@ def test_per_host_runner_contract(tmp_path, monkeypatch):
     receipt = {"pg_acceptance": {"app_image_id": "sha256:" + "f" * 64}}
     assert native._qualified_running(root, revision, "unused", receipt) == running
     running["api"]["Config"]["Cmd"] = ["unqualified"]
-    with pytest.raises(OperationsAcceptanceRefusal, match="actual_native_program_or_image_mismatch"):
+    with pytest.raises(OperationsAcceptanceRefusal):
         native._qualified_running(root, revision, "unused", receipt)
-    (root / hosts.PRODUCERS[-1]).write_text("changed")
+    (root / reader.PRODUCERS[-1]).write_text("changed")
     with pytest.raises(OperationsAcceptanceRefusal, match="host_producer_unqualified"):
         native._resources(root, revision)
-    (root / hosts.PRODUCERS[-1]).write_text("installed " + hosts.PRODUCERS[-1] + "\n")
-    (candidate / "Dockerfile").write_text("uncommitted")
-    with pytest.raises(OperationsAcceptanceRefusal):
-        native._resources(root, revision)
-    _git(candidate, "restore", "Dockerfile")
-
+    (root / reader.PRODUCERS[-1]).write_text("installed " + reader.PRODUCERS[-1] + "\n")
     ident = {**identity(), "source_sha": revision, "resource_tree": _git(candidate, "rev-parse", "HEAD^{tree}"),
              "resource_hashes": resources, "producer_hashes": producers}
     run = str(uuid4())
@@ -272,8 +262,11 @@ def test_per_host_runner_contract(tmp_path, monkeypatch):
         if argv[:2] == ["docker", "create"]:
             assert "--pull=never" in argv and "--read-only" in argv and "none" in argv
             assert "--cap-drop" in argv and "ALL" in argv and "--security-opt" in argv
-            assert hosts.SYNTHETIC_NODE in hosts.SYNTHETIC_PROGRAM
-            assert argv[-1] == hosts.SYNTHETIC_PROGRAM
+            assert argv[argv.index("--user") + 1] == "65534:65534"
+            assert argv[-1] == reader.CONTAINER_PROGRAM
+            mount = argv[argv.index("--mount") + 1]
+            source = Path(mount.split("src=", 1)[1].split(",dst=", 1)[0])
+            assert not (source / ".git").exists() and source.stat().st_mode & 0o005 == 0o005
             events.append("created")
             return "a" * 64
         if argv[:2] == ["docker", "rm"]:
@@ -285,28 +278,29 @@ def test_per_host_runner_contract(tmp_path, monkeypatch):
     def lease(argv, **kwargs):
         if argv[0] == sys.executable and "--resource" in argv:
             assert kwargs["cwd"] == root
+            assert str(root / reader.LEASE_SCRIPT) in argv and "-I" in argv
             assert argv[argv.index("--resource") + 1] == "pytest-not-pg"
             manifest = json.loads(kwargs["input"])
-            assert manifest["channel"] == "dev" and manifest["run"] == hosts.synthetic_run(run, "dev")
-            proof = _synthetic_proof(ident, run, "dev")
+            assert manifest["channel"] == "dev" and manifest["run"] == reader.synthetic_run(run, "dev")
+            product = _synthetic_proof(ident, run, "dev")["result"]
+            kwargs["stdout"].write(b"YGG_MODULE_RESULT=" + json.dumps({
+                "product": product, "junit_sha256": "8" * 64,
+                "cases": {"test_synthetic_product_journey": {"status": "passed", "seconds": 1.0}}}).encode() + b"\n")
             events.append("leased")
-            return subprocess.CompletedProcess(argv, 0, "YGG_MODULE_PRODUCT=" + json.dumps(
-                {k: proof[k] for k in ("result", "junit_sha256")}) + "\n", "")
+            return subprocess.CompletedProcess(argv, 0)
         return original_run(argv, **kwargs)
 
-    def state(identifier, name, image, source, *, ownership_only=False):
+    def state(identifier, name, image, source, ownership_only=False):
         assert identifier == "a" * 64 and image == ident["api_image_id"]
         return {"state": "exited", "exit": 0}
 
-    monkeypatch.setattr(hosts, "command", docker)
-    monkeypatch.setattr(hosts.subprocess, "run", lease)
-    monkeypatch.setattr(acceptance, "isolated_container_state", state)
-    proof = hosts.run_synthetic(candidate, root, ident, run, "dev")
+    monkeypatch.setattr(reader, "command", docker)
+    monkeypatch.setattr(reader.subprocess, "run", lease)
+    monkeypatch.setattr(reader, "container_state", state)
+    proof = reader.run_container(root, ident, run, "dev", "synthetic")
     assert proof["result"]["receipt_retrieved"] and events == ["created", "leased", "removed"]
-    assert "pytest.main" in hosts.SYNTHETIC_PROGRAM and "verify()\n" in hosts.SYNTHETIC_PROGRAM
+    assert "pytest.main" in reader.CONTAINER_PROGRAM and "test_synthetic_product_journey" in reader.CONTAINER_PROGRAM
     assert "projection_sha256" in proof["result"]
-    # Run the actual bootstrap, source loader and Git materialization against
-    # a synthetic installed owner, without connecting to a guest.
     monkeypatch.undo()
     _check_bootstrap(tmp_path / "boot")
 
@@ -315,63 +309,42 @@ def _check_bootstrap(directory):
     directory.mkdir()
     root = directory.resolve() / "installed"
     root.mkdir()
-    _git(root, "init", "-q")
     files = {
-        "Dockerfile": "synthetic Dockerfile\n", "docker-compose.yaml": "synthetic compose\n",
         "app/__init__.py": "", "app/ops/__init__.py": "",
-        "app/ops/native_operations_acceptance_runner.py": """
-import os
-from pathlib import Path
-class NativeChannel:
-    def __init__(self, channel, operation): self.operation = operation
-    def _native(self):
-        root = Path(__file__).resolve().parents[2]
-        return root, {"operation_id": self.operation}, {"revision": (root / "native-revision").read_text()}
-""",
-        "app/ops/postgres_deploy_linux.py": "class LinuxConfig: pass\n",
-        "tests/__init__.py": "", "tests/operations/__init__.py": "",
-        "tests/operations/module_boundary_hosts.py": """
-from pathlib import Path
-def host_endpoint(channel, operation, run, revision, stage, binding, root, snapshot):
-    assert Path(__file__).resolve().is_relative_to(snapshot)
-    assert root != snapshot
-    print("synthetic verified candidate")
-""",
+        "app/ops/native_operations_acceptance_runner.py": 'MARKER = "installed native reader"\n',
+        "tests/operations/module_boundary_hosts.py": 'raise ValueError("guest candidate executed")\n',
     }
     for name, value in files.items():
         path = root / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(value)
-    pinned = _commit(root, "installed")
-    docker = _git(root, "rev-parse", "HEAD:Dockerfile")
-    compose = _git(root, "rev-parse", "HEAD:docker-compose.yaml")
-    (root / "candidate-marker").write_text("candidate")
-    revision = _commit(root, "candidate")
-    _git(root, "update-ref", "--no-deref", "HEAD", pinned)
-    (root / "native-revision").write_text(revision)
-    (root / "tests/operations/module_boundary_hosts.py").write_text("raise ValueError('installed must not execute')\n")
     config_dir = directory.resolve() / "config"
     config_dir.mkdir()
     config = config_dir / "test.json"
     config.write_text(json.dumps({"root": str(root)}))
     config.chmod(0o600)
+    # The real bootstrap executes only the separately pinned operator reader.
+    payload = (b'from app.ops.native_operations_acceptance_runner import MARKER\n'
+               b'def serve(*args): return {"marker": MARKER}\n')
+    pin = hashlib.sha256(payload).hexdigest()
     program = ('import socket; socket.gethostname = lambda: "ygg-test"\n' + transport.BOOTSTRAP
         .replace('Path("/etc/yggdrasil/bws-deploy")', f"Path({str(config_dir)!r})")
         .replace("info.st_uid != 0", "info.st_uid != os.getuid()")
         .replace("os.geteuid() != 0", "False")
-        .replace(hosts.PINNED_ROOT, pinned)
-        .replace("03a8ce561753633544608170732ba37e6fa5f1b7", pinned)
-        .replace(hosts.LAUNCH["Dockerfile"][1], docker)
-        .replace(hosts.LAUNCH["docker-compose.yaml"][1], compose))
-    env = dict(os.environ)
-    operation = str(uuid4())
+        .replace(transport.READER_SHA256, pin))
 
-    def execute():
-        return subprocess.run([sys.executable, "-I", "-B", "-c", program, "test", operation,
-            str(uuid4()), revision, "qualify", "none"], env=env, capture_output=True, text=True, timeout=60)
+    def execute(data):
+        return subprocess.run([sys.executable, "-I", "-B", "-c", program, "test", str(uuid4()), str(uuid4()),
+            "a" * 40, "qualify", "none", base64.b64encode(data).decode()], capture_output=True, text=True, timeout=30)
 
-    accepted = execute()
+    accepted = execute(payload)
     assert accepted.returncode == 0, accepted.stdout + accepted.stderr
-    assert "synthetic verified candidate" in accepted.stdout
-    (root / "Dockerfile").write_text("untrusted")
-    assert execute().returncode != 0
+    assert json.loads(accepted.stdout) == {"marker": "installed native reader"}
+    assert execute(payload + b"\nraise ValueError()\n").returncode != 0
+    installed = root / "app/ops/native_operations_acceptance_runner.py"
+    installed.chmod(0o666)
+    assert execute(payload).returncode != 0
+    installed.chmod(0o644)
+    installed.rename(installed.with_suffix(".original"))
+    installed.symlink_to(installed.with_suffix(".original"))
+    assert execute(payload).returncode != 0
