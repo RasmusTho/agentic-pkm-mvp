@@ -114,6 +114,14 @@ def _fake_docker_bin(bin_dir: Path, health: dict[str, object]) -> None:
                 print(f"pkm-dev-{{service}}-1    {{service}}   running")
 
         args = sys.argv[1:]
+        observation_path = os.environ.get("STARTUP_HARNESS_ENV_OBSERVATION")
+        if observation_path:
+            with open(observation_path, "a", encoding="utf-8") as handle:
+                handle.write(json.dumps({{
+                    key: os.environ.get(key) for key in (
+                        "UNEXPECTED_FIELD", "TTS_ENABLED", "MVR03_PRINCIPAL_LOOPBACK_LISTENER"
+                    )
+                }}) + "\\n")
         progress_path = os.environ.get("STARTUP_HARNESS_PROGRESS_PATH")
         if progress_path:
             with open(progress_path, "a", encoding="utf-8") as handle:
@@ -1450,20 +1458,7 @@ _LAYOUT_INPUTS = (
 )
 
 
-def _set_multiline_layout(env: dict[str, str], source: str, keys: tuple[str, ...]) -> None:
-    if source == "caller":
-        env.update({key: "private-canary\nUNEXPECTED_FIELD=1" for key in keys})
-    else:
-        repo = Path(env["STARTUP_HARNESS_REPO_ROOT"])
-        filename = ".env" if source == "base" else ".env.dev.local"
-        (repo / filename).write_text(
-            "".join(f"{key}='private-canary\nUNEXPECTED_FIELD=1'\n" for key in keys),
-            encoding="utf-8",
-        )
-
-
-@pytest.mark.parametrize("source", ["caller", "base", "channel"])
-def test_idle_startup_ignores_unused_multiline_layout(tmp_path: Path, source: str) -> None:
+def _prepare_idle_writer(tmp_path: Path) -> dict[str, str]:
     env = _writer_env(tmp_path / "startup")
     runtime = InstanceRegistryRuntime.for_paths(
         InstanceStateLayout.for_channel(tmp_path / "instance-state", "test"),
@@ -1473,6 +1468,29 @@ def test_idle_startup_ignores_unused_multiline_layout(tmp_path: Path, source: st
     env["STARTUP_HARNESS_SETTINGS_REBIND_REGISTRY"] = str(runtime.registry.path)
     for key in (*_LAYOUT_INPUTS, "VAULT_ROOT", "NO_VAULT_MODE"):
         env.pop(key, None)
+    return env
+
+
+def _set_multiline_layout(env: dict[str, str], source: str, keys: tuple[str, ...]) -> None:
+    if source == "caller":
+        env.update({key: "private-canary\nTTS_ENABLED=1\nUNEXPECTED_FIELD=1" for key in keys})
+    else:
+        repo = Path(env["STARTUP_HARNESS_REPO_ROOT"])
+        filename = ".env" if source == "base" else ".env.dev.local"
+        (repo / filename).write_text(
+            "".join(f"{key}='private-canary\nTTS_ENABLED=1\nUNEXPECTED_FIELD=1'\n" for key in keys),
+            encoding="utf-8",
+        )
+
+
+@pytest.mark.parametrize("source", ["caller", "base", "channel", "invalid-legacy-flag"])
+def test_idle_startup_ignores_unused_multiline_layout(tmp_path: Path, source: str) -> None:
+    env = _prepare_idle_writer(tmp_path)
+    observation = tmp_path / "docker-env.jsonl"
+    env["STARTUP_HARNESS_ENV_OBSERVATION"] = str(observation)
+    if source == "invalid-legacy-flag":
+        env["ALLOW_LEGACY_VAULT"] = "invalid"
+        source = "caller"
     _set_multiline_layout(env, source, _LAYOUT_INPUTS)
     status = _wait_writer(_start_writer(env))
     assert status == 0, "unused layout blocked idle startup"
@@ -1480,7 +1498,10 @@ def test_idle_startup_ignores_unused_multiline_layout(tmp_path: Path, source: st
     keys = [line.partition("=")[0] for line in lines if "=" in line]
     assert len(keys) == len(set(keys))
     assert "WATCHER_ENABLE=0" in lines
-    assert not set(keys).intersection((*_LAYOUT_INPUTS, "UNEXPECTED_FIELD", "VAULT_ROOT"))
+    assert not set(keys).intersection((*_LAYOUT_INPUTS, "TTS_ENABLED", "UNEXPECTED_FIELD", "VAULT_ROOT"))
+    observed = [json.loads(line) for line in observation.read_text(encoding="utf-8").splitlines()]
+    assert observed, "fake Docker was not called"
+    assert all(row["TTS_ENABLED"] is None and row["UNEXPECTED_FIELD"] is None for row in observed)
     log = (Path(env["HOME"]).parent / "startup.log").read_text(encoding="utf-8")
     _assert_runtime_match("private-canary" not in log, "no unused value in log")
 
@@ -1501,6 +1522,7 @@ def test_bound_startup_refuses_multiline_layout(tmp_path: Path, source: str, key
     assert status == 78, "expected bound input refusal"
     _assert_runtime_match(target.read_bytes() == previous, "previous target preserved")
     _assert_runtime_match(not Path(str(target) + ".writer.lock").exists(), "no writer claim")
+    _assert_runtime_match(not Path(env["STARTUP_HARNESS_PROGRESS_PATH"]).exists(), "no Docker before refusal")
     log = (Path(env["HOME"]).parent / "startup.log").read_text(encoding="utf-8")
     _assert_runtime_match("ERROR: runtime env input refused" in log or
                           "ERROR: runtime environment defaults" in log, "input refusal")
@@ -1529,3 +1551,77 @@ def test_bound_startup_validates_layout_for_selected_vault(tmp_path: Path, bindi
     _assert_runtime_match(not Path(str(target) + ".writer.lock").exists(), "no writer claim")
     log = (Path(env["HOME"]).parent / "startup.log").read_text(encoding="utf-8")
     _assert_runtime_match("private-canary" not in log, "no refused value in log")
+
+
+def test_missing_selected_vault_is_not_idle(tmp_path: Path) -> None:
+    env = _writer_env(tmp_path / "startup")
+    env["VAULT_ROOT"] = str(tmp_path / "missing-vault")
+    env["NO_VAULT_MODE"] = "1"
+    target = Path(env["RUNTIME_ENV_PATH"])
+    target.write_bytes(b"previous=preserved\n")
+    assert _wait_writer(_start_writer(env)) == 1, "missing vault was accepted"
+    _assert_runtime_match(target.read_bytes() == b"previous=preserved\n", "previous target preserved")
+    log = (Path(env["HOME"]).parent / "startup.log").read_text(encoding="utf-8")
+    _assert_runtime_match("ERROR: Vault root is missing" in log, "missing vault refusal")
+
+
+def test_idle_startup_reads_channel_pin_as_logical_records(tmp_path: Path) -> None:
+    env = _prepare_idle_writer(tmp_path)
+    repo = Path(env["STARTUP_HARNESS_REPO_ROOT"])
+    config = repo / "config"
+    config.unlink()
+    (config / "deploy").mkdir(parents=True)
+    (config / "runtime.defaults.env").symlink_to(REPO_ROOT / "config/runtime.defaults.env")
+    pin = (REPO_ROOT / "config/deploy/dev.env").read_text(encoding="utf-8")
+    (config / "deploy/dev.env").write_text(
+        "VAULT_INBOX_DIR_REL='unused\nMVR03_PRINCIPAL_LOOPBACK_LISTENER=1\nUNEXPECTED_FIELD=1'\n" + pin,
+        encoding="utf-8",
+    )
+    observation = tmp_path / "docker-env.jsonl"
+    env["STARTUP_HARNESS_ENV_OBSERVATION"] = str(observation)
+    assert _wait_writer(_start_writer(env)) == 0, "idle startup failed"
+    observed = [json.loads(line) for line in observation.read_text(encoding="utf-8").splitlines()]
+    assert observed, "fake Docker was not called"
+    assert all(row["MVR03_PRINCIPAL_LOOPBACK_LISTENER"] == "0" and
+               row["UNEXPECTED_FIELD"] is None for row in observed)
+
+
+@pytest.mark.parametrize("wrapper", ["prod", "companion"])
+def test_channel_wrappers_preserve_multiline_layout_records(tmp_path: Path, wrapper: str) -> None:
+    repo = tmp_path / "repo"
+    lib = repo / "scripts/lib"
+    lib.mkdir(parents=True)
+    (repo / "scripts/prod").mkdir()
+    (lib / "load_env_defaults.sh").symlink_to(REPO_ROOT / "scripts/lib/load_env_defaults.sh")
+    (repo / "scripts/compose_env.py").symlink_to(REPO_ROOT / "scripts/compose_env.py")
+    for relative in ("scripts/prod/start_midgard_stack.sh", "scripts/lib/companion_ui_startup.sh"):
+        (repo / relative).write_bytes((REPO_ROOT / relative).read_bytes())
+    (lib / "heimdal_cold_volume_preflight.sh").write_text("heimdal_cold_volume_preflight() { :; }\n")
+    start = repo / "scripts/start_full_system.sh"
+    start.write_text('#!/usr/bin/env bash\nexec python3 "$SYNTHETIC_PROBE_SCRIPT"\n')
+    start.chmod(0o700)
+    vault = tmp_path / "Midgard"
+    vault.mkdir()
+    channel = "prod" if wrapper == "prod" else "dev"
+    (repo / f".env.{channel}.local").write_text(
+        f"VAULT_ROOT='{vault}'\nVAULT_INBOX_DIR_REL='unused\nTTS_ENABLED=1\nUNEXPECTED_FIELD=1'\n",
+        encoding="utf-8",
+    )
+    probe = tmp_path / "probe.py"
+    result_path = tmp_path / "probe.json"
+    probe.write_text(
+        'import json, os\nfrom pathlib import Path\n'
+        'Path(os.environ["SYNTHETIC_PROBE_RESULT"]).write_text(json.dumps({'
+        'key: os.environ.get(key) for key in ("TTS_ENABLED", "UNEXPECTED_FIELD", "VAULT_INBOX_DIR_REL")'
+        '}))\n', encoding="utf-8",
+    )
+    env = {"PATH": os.environ["PATH"], "HOME": str(tmp_path), "SYNTHETIC_PROBE_SCRIPT": str(probe),
+           "SYNTHETIC_PROBE_RESULT": str(result_path)}
+    command = (["bash", "scripts/prod/start_midgard_stack.sh"] if wrapper == "prod" else
+               ["bash", "-c", 'source scripts/lib/companion_ui_startup.sh; CUI_CHANNEL=dev; '
+                'cui_load_channel_env; python3 "$SYNTHETIC_PROBE_SCRIPT"'])
+    result = subprocess.run(command, cwd=repo, env=env, capture_output=True, check=False)
+    assert result.returncode == 0, "synthetic wrapper failed"
+    observed = json.loads(result_path.read_text(encoding="utf-8"))
+    assert observed["TTS_ENABLED"] is None and observed["UNEXPECTED_FIELD"] is None
+    assert "\nTTS_ENABLED=1\n" in observed["VAULT_INBOX_DIR_REL"]

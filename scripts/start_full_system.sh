@@ -69,8 +69,10 @@ case "${_pkm_resolved_channel:-}" in
     # proven loopback-local. Pin it exactly as deploy_channel.sh does so both
     # native producers feed the stopped-window wrapper the same declaration.
     _pkm_mvr03_loopback_listener="$(
-      awk -F= '/^MVR03_PRINCIPAL_LOOPBACK_LISTENER=/{print $2; exit}' "${_pkm_deploy_pin_file}"
-    )"
+      unset MVR03_PRINCIPAL_LOOPBACK_LISTENER
+      load_env_defaults_file "${_pkm_deploy_pin_file}" runtime-launcher || exit $?
+      printf '%s' "${MVR03_PRINCIPAL_LOOPBACK_LISTENER:-}"
+    )" || exit $?
     case "${_pkm_mvr03_loopback_listener}" in
       0|1)
         export MVR03_PRINCIPAL_LOOPBACK_LISTENER="${_pkm_mvr03_loopback_listener}"
@@ -99,8 +101,12 @@ fi
 # Resolve the same binding used below, including the legacy fallback. Never
 # trust a caller's NO_VAULT_MODE to decide whether active inputs are safe.
 NO_VAULT_MODE=0
-if [ -z "${VAULT_ROOT:-}" ] && [ "${ALLOW_LEGACY_VAULT:-0}" -ne 1 ]; then
-  NO_VAULT_MODE=1
+if [ -z "${VAULT_ROOT:-}" ]; then
+  if [ "${ALLOW_LEGACY_VAULT:-0}" -eq 1 ]; then
+    NO_VAULT_MODE=0 # The legacy vault is selected below.
+  else
+    NO_VAULT_MODE=1
+  fi
 fi
 NO_VAULT_MODE="$NO_VAULT_MODE" python3 scripts/lib/runtime_env_writer.py validate-inputs || exit $?
 if [ "$NO_VAULT_MODE" -eq 1 ]; then
@@ -2934,7 +2940,7 @@ runtime_verify_channel="$(printf "%s" "${PKM_ENVIRONMENT:-${ENVIRONMENT:-${CHANN
 if [ "${VERIFY_ACTIVE:-0}" -ne 1 ] && [ "$index_rebuild_status" = "required" ] && [ "$runtime_verify_channel" = "dev" ]; then
   runtime_verify_allow_deferred_index_rebuild=1
 fi
-if ! RUNTIME_ENV_PATH="$runtime_env_path" API_BASE_URL="$API_BASE_URL" RUNTIME_VERIFY_ALLOW_DEFERRED_INDEX_REBUILD="$runtime_verify_allow_deferred_index_rebuild" bash scripts/verify_runtime_stack.sh; then
+if ! NO_VAULT_MODE="$NO_VAULT_MODE" RUNTIME_ENV_PATH="$runtime_env_path" API_BASE_URL="$API_BASE_URL" RUNTIME_VERIFY_ALLOW_DEFERRED_INDEX_REBUILD="$runtime_verify_allow_deferred_index_rebuild" bash scripts/verify_runtime_stack.sh; then
   EXIT_REASON="runtime_verify_failed"
   EXIT_CODE=1
   export EXIT_REASON EXIT_CODE

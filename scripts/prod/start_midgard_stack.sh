@@ -12,7 +12,7 @@ if [ ! -f "$env_file" ]; then
 fi
 
 source "scripts/lib/load_env_defaults.sh"
-load_env_defaults_file "$env_file"
+load_env_defaults_file "$env_file" runtime-launcher
 source "scripts/lib/heimdal_cold_volume_preflight.sh"
 
 if [ -z "${VAULT_ROOT:-}" ]; then
