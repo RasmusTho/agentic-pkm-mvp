@@ -1853,6 +1853,35 @@ def test_startup_channel_refuses_encoded_listener_authority(tmp_path: Path) -> N
     assert result.returncode != 0
 
 
+@pytest.mark.parametrize("locale", ["C", "en_US.UTF-8"])
+@pytest.mark.parametrize("separator", ["\u00a0", "\u2003"])
+def test_startup_preserves_legacy_listener_header_authority(tmp_path, locale, separator):
+    env = _prepare_idle_writer(tmp_path)
+    repo = Path(env["STARTUP_HARNESS_REPO_ROOT"])
+    config = repo / "config"
+    config.unlink()
+    (config / "deploy").mkdir(parents=True)
+    (config / "runtime.defaults.env").symlink_to(REPO_ROOT / "config/runtime.defaults.env")
+    pin = config / "deploy/dev.env"
+    pin.write_text(f"MVR03_PRINCIPAL_LOOPBACK_LISTENER{separator}=1\n", encoding="utf-8")
+    env["LC_ALL"] = locale
+    observation = tmp_path / "docker-env.jsonl"
+    env["STARTUP_HARNESS_ENV_OBSERVATION"] = str(observation)
+    baseline = subprocess.run(
+        ["bash", "-c", 'source scripts/lib/instance_state_deployment.sh; '
+         '_instance_state_deployment_env_value "$1" MVR03_PRINCIPAL_LOOPBACK_LISTENER',
+         "_", str(pin)], cwd=REPO_ROOT, env=env, capture_output=True, check=False,
+    )
+    status = _wait_writer(_start_writer(env))
+    if baseline.stdout.strip() == b"1":
+        assert status == 0
+        observed = [json.loads(line) for line in observation.read_text().splitlines()]
+        assert observed and all(row["MVR03_PRINCIPAL_LOOPBACK_LISTENER"] == "1" for row in observed)
+    else:
+        assert status == 78
+        assert not observation.exists()
+
+
 @pytest.mark.parametrize(("key", "value", "message"), [
     ("MVR03_PRINCIPAL_CUTOVER", '"1"\u00a0 # comment', "unterminated quoted value"),
     ("MVR06_BACKGROUND_CUTOVER", '"1"\u00a0 # comment', "unterminated quoted value"),

@@ -355,13 +355,17 @@ def _channel_command(arguments: list[str]) -> int:
             "channel-image-tag": "image-tag", "channel-image-digest": "image-digest",
         }
         if operation == "channel-record-lines" and len(rest) == 1:
-            # The shell owns the legacy value interpretation. Normalize only
-            # its selected header so awk's locale cannot hide a declaration.
+            # The legacy path reader owns its value interpretation. Its
+            # selected header is normalized so awk cannot hide a declaration.
+            # Other selectors retain their original locale-sensitive headers.
             selected = channel_value(records, rest[0])
             import sys
 
             sys.stdout.buffer.write(b"1\n" if selected is not None else b"0\n")
-            if selected is not None:
+            if rest[0] != "DESIGN_HANDOFF_APP_LOCAL_SETTINGS":
+                for _, _, raw in records:
+                    sys.stdout.buffer.write(raw.split("\n", 1)[0].encode("utf-8") + b"\n")
+            elif selected is not None:
                 for key, _, raw in records:
                     if key == rest[0]:
                         header = _CHANNEL_ASSIGNMENT.match(raw.split("\n", 1)[0])
