@@ -1705,6 +1705,7 @@ def test_channel_wrappers_preserve_multiline_layout_records(tmp_path: Path, wrap
     lib.mkdir(parents=True)
     (repo / "scripts/prod").mkdir()
     (lib / "load_env_defaults.sh").symlink_to(REPO_ROOT / "scripts/lib/load_env_defaults.sh")
+    (lib / "runtime_env_writer.py").symlink_to(REPO_ROOT / "scripts/lib/runtime_env_writer.py")
     (repo / "scripts/compose_env.py").symlink_to(REPO_ROOT / "scripts/compose_env.py")
     for relative in ("scripts/prod/start_midgard_stack.sh", "scripts/lib/companion_ui_startup.sh"):
         (repo / relative).write_bytes((REPO_ROOT / relative).read_bytes())

@@ -90,11 +90,16 @@ cui_require_config() {
 # the scoped name — so without this, `make {dev,test}-ui` would idle on a valid
 # channel override (#2005). An explicit base VAULT_ROOT always wins (no-op then).
 cui_promote_channel_scoped_vault_root() {
-  [ -z "${VAULT_ROOT:-}" ] || return 0
-  local scoped_name scoped_val
-  scoped_name="VAULT_ROOT_$(printf '%s' "${CUI_CHANNEL:-}" | tr '[:lower:]' '[:upper:]')"
-  scoped_val="${!scoped_name:-}"
+  local scoped_name="" scoped_val
+  if [ -n "${VAULT_ROOT:-}" ]; then
+    scoped_val="${VAULT_ROOT}"
+  else
+    scoped_name="VAULT_ROOT_$(printf '%s' "${CUI_CHANNEL:-}" | tr '[:lower:]' '[:upper:]')"
+    scoped_val="${!scoped_name:-}"
+  fi
   [ -n "${scoped_val}" ] || return 0
+  printf '%s' "${scoped_val}" | python3 "${_CUI_STARTUP_LIB_DIR}/runtime_env_writer.py" validate-stdin || return $?
+  [ -n "${scoped_name}" ] || return 0
   export VAULT_ROOT="${scoped_val}"
   cui_log "using channel-scoped ${scoped_name} as VAULT_ROOT for ${CUI_CHANNEL} ('${scoped_val}')"
 }
@@ -150,7 +155,7 @@ cui_load_channel_env() {
   # A .env.<channel>.local (or the operator shell) may pin the documented
   # channel-scoped root instead of plain VAULT_ROOT; promote it so the launcher
   # honors it rather than idling (matches the resolver + test tooling).
-  cui_promote_channel_scoped_vault_root
+  cui_promote_channel_scoped_vault_root || return $?
   cui_apply_private_vault_guard_config
   if [ -z "${ollama_model_set}" ] && [ -n "${OLLAMA_MODEL+x}" ]; then
     export _PKM_STARTUP_OLLAMA_MODEL_DEFAULT="${OLLAMA_MODEL}"
@@ -486,7 +491,7 @@ cui_print_summary() {
 cui_run_start() {
   local root _archive_helper
   cui_log "canonical startup begin"
-  cui_load_channel_env
+  cui_load_channel_env || return $?
   cui_require_config
   cui_guard_vault_name
   root="$(cui_repo_root)"
@@ -555,7 +560,7 @@ cui_run_doctor() {
   env_file=".env.${CUI_CHANNEL}.local"
   # Use exactly the same private-side vault and guard-config resolution as the
   # launcher. A doctor must never validate an ambient shell identity instead.
-  cui_load_channel_env
+  cui_load_channel_env || return $?
   cui_require_config
   if [ -f "${root}/${env_file}" ]; then
     echo "  [ok]   ${env_file} present"
