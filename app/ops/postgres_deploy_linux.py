@@ -4340,7 +4340,8 @@ class LinuxEffects:
                 and re.fullmatch(r'sha256:[0-9a-f]{64}', owner_marker.get('image_digest', '')) is not None
             )
             if (journal is None or journal.channel != self.config.channel
-                or self.config.channel not in {'dev', 'test'}
+                or (self.config.channel not in {'dev', 'test'}
+                    and not (self.config.channel == 'prod' and karakeep))
                 or not (
                     qualification or karakeep or source_persistence or source_diagnostic
                     or operator_identity_restoration or bws_source_installation

@@ -471,7 +471,7 @@ def _validate_bws_contract(
         ("dev", "model-access-executor", "openai.api-key")
     } | {
         (channel, consumer, secret)
-        for channel in ("dev", "test")
+        for channel in CHANNEL_PROJECTS
         for consumer, secrets in KARAKEEP_GRANTS.items()
         for secret in secrets
     } | {

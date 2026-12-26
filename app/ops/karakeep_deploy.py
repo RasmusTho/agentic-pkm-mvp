@@ -1,4 +1,4 @@
-"""Private non-prod Karakeep lifecycle through the existing BWS supervisor.
+"""Private Karakeep lifecycle through the existing BWS supervisor.
 
 The host controller and VM DeployJournal retain operation authority. A lost
 worker leaves its nonterminal receipt pending; neither health nor a timeout
@@ -25,7 +25,7 @@ from uuid import UUID, uuid4
 import yaml
 
 from app.ops.host_secret_bootstrap import _resolve_bws_consumer_values, validate_secret_value
-from app.ops.host_secret_contract import load_host_secret_contract
+from app.ops.host_secret_contract import CHANNEL_PROJECTS, load_host_secret_contract
 from app.ops.postgres_deploy import DeployJournal, DeployReceipt
 from app.ops.postgres_deploy_host import _configured_host_admin, require_qualification
 from app.ops.postgres_deploy_linux import LinuxConfig, LinuxEffects, _private_json, rpc
@@ -75,7 +75,7 @@ class KarakeepPlan:
     revision: str
 
     def validate(self) -> None:
-        if self.channel not in {'dev', 'test'} or not isinstance(self.revision, str) or not re.fullmatch(
+        if self.channel not in CHANNEL_PROJECTS or not isinstance(self.revision, str) or not re.fullmatch(
             r'[0-9a-f]{40}', self.revision
         ):
             raise KarakeepDeployError()
@@ -124,7 +124,7 @@ def _valid_request(data: dict[str, Any], channel: str) -> tuple[str, KarakeepPla
 
 class KarakeepEffects:
     def __init__(self, config: LinuxConfig) -> None:
-        if config.channel not in {'dev', 'test'}:
+        if config.channel not in CHANNEL_PROJECTS:
             raise KarakeepDeployError()
         self.config = config
         self.runtime = Path('/run/yggdrasil/karakeep') / config.channel
@@ -542,7 +542,7 @@ class SshKarakeepRemote:
 
 def deploy_from_host(admin: SecretAdmin, remote: SshKarakeepRemote, plan: KarakeepPlan,
                      *, qualified: Any, operation_id: str | None = None) -> DeployReceipt:
-    plan.validate()  # prod refusal precedes admission, provider lookup, and SSH.
+    plan.validate()
     try:
         receipt = None
         with admin.controller.deploy_operation(plan.channel, allow_bootstrap=False,
@@ -593,7 +593,7 @@ def _installation_journal(channel: str) -> DeployJournal:
 
 
 def boot(channel: str) -> None:
-    if channel not in {'dev', 'test'}:
+    if channel not in CHANNEL_PROJECTS:
         raise KarakeepDeployError()
     _require_vm_root()
     journal = _installation_journal(channel)
@@ -622,7 +622,7 @@ def main(argv: list[str] | None = None) -> int:
     from app.ops.secret_admin import _ValueFreeParser
     try:
         parser = _ValueFreeParser(prog='karakeep-deploy')
-        parser.add_argument('channel', choices=('dev', 'test'))
+        parser.add_argument('channel', choices=tuple(CHANNEL_PROJECTS))
         parser.add_argument('--revision', required=True)
         parser.add_argument('--operation-id')
         args = parser.parse_args(argv)

@@ -848,7 +848,7 @@ def test_route_file_consumers_is_local_metadata_only(route_tripwires, capsys):
 
 @pytest.mark.parametrize('argv', [
     ('prod', '--consumer', 'marr-server-dev'),
-    ('prod', '--consumer', 'karakeep-service-web'),
+    ('staging', '--consumer', 'karakeep-service-web'),
     ('dev', '--consumer', 'undeclared-route-consumer'),
     ('staging', '--consumer', 'postgres-api'),
     ('staging', '--consumer', 'heimdal-api-ingress'),
