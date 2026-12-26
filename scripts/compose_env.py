@@ -38,12 +38,14 @@ def validate_runtime_inputs(values: Mapping[str, str]) -> None:
 
 
 def runtime_input_keys(values: Mapping[str, str]) -> tuple[str, ...]:
+    # The exporter validates the Ollama model when selected. Explicit operator
+    # context is validated separately before defaults are loaded.
+    unused = {"OLLAMA_MODEL"}
     # Idle exports never emit vault layout or watcher scope values.
     if values.get("NO_VAULT_MODE") == "1":
-        unused = {"VAULT_LAYOUT_NOTE_REL", "VAULT_SYSTEM_DIR_REL", "VAULT_INBOX_DIR_REL",
-                  "VAULT_DESK_DIR_REL", "WATCHER_SCOPE_GLOB"}
-        return tuple(key for key in RUNTIME_ENV_INPUT_KEYS if key not in unused)
-    return RUNTIME_ENV_INPUT_KEYS
+        unused.update({"VAULT_LAYOUT_NOTE_REL", "VAULT_SYSTEM_DIR_REL", "VAULT_INBOX_DIR_REL",
+                       "VAULT_DESK_DIR_REL", "WATCHER_SCOPE_GLOB"})
+    return tuple(key for key in RUNTIME_ENV_INPUT_KEYS if key not in unused)
 
 
 def _decode_double_quoted(value: str) -> str:

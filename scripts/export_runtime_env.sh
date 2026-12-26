@@ -14,16 +14,20 @@ export PKM_EXPORT_OPERATOR_OPENAI_BASE_URL="${OPENAI_BASE_URL:-}"
 # Capture presence as well as value before loading defaults. An explicit empty
 # capture selector must stay empty, and inactive provider aliases remain owned
 # by the operator during an unrelated TTS regeneration (#6035).
-operator_runtime_context="$(python3 - <<'OPERATOR_CONTEXT'
+operator_runtime_context="$(python3 - "${1:-}" <<'OPERATOR_CONTEXT'
 import json
 import os
 import sys
 
+source = sys.argv[1]
+if source not in {"", "--ollama-model-default", "--ollama-model-operator"}:
+    raise SystemExit("ERROR: invalid runtime export argument")
 keys = (
     "EMBED_MAX_INPUT_CHARS", "EMBED_MODEL", "HEIMDAL_CAPTURE_WATCH_DIR",
     "OLLAMA_EMBED_MODEL", "OLLAMA_HOST", "OLLAMA_MODEL", "OLLAMA_URL",
 )
-context = {key: os.environ[key] for key in keys if key in os.environ}
+context = {key: os.environ[key] for key in keys if key in os.environ
+           and not (key == "OLLAMA_MODEL" and source == "--ollama-model-default")}
 for key, value in context.items():
     if any(separator in value for separator in "\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029"):
         print(f"Runtime operator context refused: multiline {key}", file=sys.stderr)
@@ -369,7 +373,7 @@ if provider:
 # supplies only the plain LLM_MODEL, as it did before Ollama alias expansion.
 ollama_model = None
 if provider == "ollama":
-    ollama_model = env.get("OLLAMA_MODEL") or env.get("LLM_MODEL")
+    ollama_model = checked(env.get("OLLAMA_MODEL") or env.get("LLM_MODEL"))
     if not ollama_model and Providers is not None and isinstance(providers, Providers):
         ollama_model = checked(getattr(llm_ref, "model", None))
 
