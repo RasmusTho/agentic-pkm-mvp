@@ -263,6 +263,11 @@ Connector/Watcher/Inbox decisions (architecture alternatives, watcher matrix, in
   `timestamp`, `payload`, `meta`, and version metadata for new/changed families) defined in
   `app/events/schema.py` and enforced by architecture tests; emitters should write via outbox
   helpers to preserve the contract.
+- The worker owns acknowledgement and dead-letter handling. Composition supplies the index
+  and evaluation operations, while a shared failure classifier gives an uncertain send priority
+  over transient causes. The existing singleton outbox guard prevents another index effect after
+  an uncertain send or lost acknowledgement. Safe pre-dispatch failures remain retryable.
+  The guard and cutover rules are specified in `docs/EVENTS.md :: Legacy singleton feature effects`.
 - Read-only Browser, promotion-receipt queries and materialized-memory recall traverse complete DB-before-JSONL receipt history incrementally with a read-only server cursor, bounded batches and LF-only JSONL records; consumer predicates precede retention while matching history, duplicate/order and source-failure semantics remain intact. This projection writes no receipt or source and adds no history tail or byte cap; its contract is owned by `docs/VAULT_BROWSER_CAPABILITY_CONTRACT.md` and `docs/CONCEPTS/RECEIPT_TRACE_ACCOUNTABILITY_CONTRACT.md`.
 
 ## System-of-systems view
