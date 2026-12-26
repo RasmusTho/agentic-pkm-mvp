@@ -19,6 +19,7 @@ import time
 from typing import TYPE_CHECKING, Any, Protocol
 from uuid import UUID, uuid4
 
+from app.ops.deploy_output_evidence import MAX_LINES as _OUTPUT_MAX_LINES, MAX_TOTAL_CHARS as _OUTPUT_MAX_TOTAL_CHARS
 from app.config.database import resolve_database_url, normalize_database_url
 from app.ops.bws_secret_admin import SecretCopy
 from app.ops.bws_secret_reader import BwsItemAbsent
@@ -1286,13 +1287,12 @@ class DeployJournal:
         A file of its own, private to the host like every journal file. The lines come
         from ``app.ops.deploy_output_evidence.redacted_tail``; a retry keeps the first.
         """
-        from app.ops.deploy_output_evidence import MAX_LINES, MAX_TOTAL_CHARS
-        if (type(lines) is not list or len(lines) > MAX_LINES
+        if (type(lines) is not list or len(lines) > _OUTPUT_MAX_LINES
                 or any(type(line) is not str for line in lines)
-                or sum(len(line) + 1 for line in lines) > MAX_TOTAL_CHARS):
+                or sum(len(line) + 1 for line in lines) > _OUTPUT_MAX_TOTAL_CHARS):
             raise PostgresDeployError()
         name = self._operation_name(operation_id, 'deploy-output')
-        if self._read_json(name, limit=4 * MAX_TOTAL_CHARS) is not None:
+        if self._read_json(name, limit=4 * _OUTPUT_MAX_TOTAL_CHARS) is not None:
             return
         self._write_json(name, {'operation_id': operation_id, 'channel': self.channel, 'lines': lines})
 
