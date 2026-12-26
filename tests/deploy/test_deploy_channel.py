@@ -4888,8 +4888,8 @@ def test_deploy_ignores_bare_cr_inside_quoted_record(tmp_path: Path, channel: st
 
 @pytest.mark.parametrize("channel", ["dev", "test"])
 @pytest.mark.parametrize("quote", ["'", '"'])
-@pytest.mark.parametrize("separator", ["\v", "\f", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029"])
-def test_deploy_preserves_splitline_separator_in_quoted_record(
+@pytest.mark.parametrize("separator", ["\v", "\f", "\x1c", "\x1d", "\x1e", "\x1b", "\x85", "\u2028", "\u2029"])
+def test_deploy_preserves_control_data_in_quoted_record(
     tmp_path: Path, channel: str, quote: str, separator: str,
 ) -> None:
     root, env, sha = _deploy_harness(tmp_path)
@@ -4911,8 +4911,8 @@ def test_deploy_preserves_splitline_separator_in_quoted_record(
 
 @pytest.mark.parametrize("channel", ["dev", "test"])
 @pytest.mark.parametrize("quote", ["'", '"'])
-@pytest.mark.parametrize("separator", ["\v", "\f", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029"])
-def test_rollback_preserves_splitline_separator_in_quoted_record(
+@pytest.mark.parametrize("separator", ["\v", "\f", "\x1c", "\x1d", "\x1e", "\x1b", "\x85", "\u2028", "\u2029"])
+def test_rollback_preserves_control_data_in_quoted_record(
     tmp_path: Path, channel: str, quote: str, separator: str,
 ) -> None:
     root, env, previous_sha = _deploy_harness(tmp_path)
@@ -4945,3 +4945,53 @@ def test_channel_refuses_splitline_separator_outside_unrelated_quotes(separator:
 
     with pytest.raises(ValueError):
         validate_channel_pin(record.format(separator=separator))
+
+
+@pytest.mark.parametrize("code", [
+    *(value for value in range(1, 32) if value not in (9, 10, 13)), 127, 0x85, 0x2028, 0x2029,
+])
+def test_channel_preserves_unrelated_control_data_and_refuses_protected_values(code: int) -> None:
+    from scripts.compose_env import channel_records, channel_value, validate_channel_pin
+
+    character = chr(code)
+    text = (
+        f"# note{character}suffix\nOTHER=prefix{character}suffix\n"
+        f'QUOTED="prefix{character}MVR03_PRINCIPAL_LOOPBACK_LISTENER=1\nready"\n'
+        "MVR03_PRINCIPAL_LOOPBACK_LISTENER=0\n"
+    )
+    if character.isspace():
+        text = f"{character}\n" + text
+    records = channel_records(text)
+    assert "".join(raw for _, _, raw in records) == text
+    assert channel_value(records, "MVR03_PRINCIPAL_LOOPBACK_LISTENER") == "0"
+    validate_channel_pin(text, validate_revision=False)
+
+    for value in (f"0{character}", f'"0{character}"'):
+        with pytest.raises(ValueError):
+            validate_channel_pin(f"MVR03_PRINCIPAL_LOOPBACK_LISTENER={value}\n", validate_revision=False)
+    with pytest.raises(ValueError):
+        validate_channel_pin(f"{character}MVR03_PRINCIPAL_LOOPBACK_LISTENER=1\n", validate_revision=False)
+
+
+@pytest.mark.parametrize("record", [
+    "# note\0suffix\n", "OTHER=prefix\0suffix\n", 'OTHER="prefix\0suffix\nready"\n',
+])
+def test_channel_rejects_nul_in_any_record(record: str) -> None:
+    from scripts.compose_env import validate_channel_pin
+
+    with pytest.raises(ValueError):
+        validate_channel_pin(record, validate_revision=False)
+
+
+@pytest.mark.parametrize("key", [
+    "POSTGRES_PASSWORD", "PGPASSWORD", "PGPASSFILE", "PGSERVICE", "PGSERVICEFILE",
+    "INSTANCE_OWNERSHIP_HOST_STATE_DIR",
+])
+def test_channel_rejects_control_data_in_additional_protected_settings(key: str) -> None:
+    from scripts.compose_env import channel_records
+
+    for code in [*(value for value in range(1, 32) if value not in (9, 10, 13)), 127, 0x85, 0x2028, 0x2029]:
+        character = chr(code)
+        for record in (f'{key}="fixture{character}value"\n', f"{character}{key}=fixture\n"):
+            with pytest.raises(ValueError):
+                channel_records(record)

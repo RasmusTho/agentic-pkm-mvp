@@ -133,6 +133,10 @@ _PIN_INVENTORY_KEYS = frozenset({
     "VAULT_HOST_ROOT", "VAULT_ROOT", "VAULT_ROOT_DEV", "VAULT_ROOT_TEST", "VAULT_ROOT_PROD",
     "WATCHER_VAULT_PATH", "WATCHER_RUNTIME_ENV_FILE", "DESIGN_HANDOFF_APP_LOCAL_SETTINGS",
 })
+_PIN_PROTECTED_KEYS = _PIN_CONTROL_KEYS | _PIN_INVENTORY_KEYS | {
+    "POSTGRES_PASSWORD", "PGPASSWORD", "PGPASSFILE", "PGSERVICE", "PGSERVICEFILE",
+    "INSTANCE_OWNERSHIP_HOST_STATE_DIR",
+}
 
 
 def _channel_quote_closed(value: str) -> bool:
@@ -155,9 +159,18 @@ def _channel_quote_closed(value: str) -> bool:
     return False
 
 
+def _invalid_channel_control(value: str) -> bool:
+    return any(
+        (ord(char) < 32 and char != "\t") or ord(char) == 127 or char in "\x85\u2028\u2029"
+        for char in value
+    )
+
+
 def channel_records(text: str) -> list[tuple[str | None, str | None, str]]:
     """Keep quoted channel records intact, including their original bytes after decoding."""
-    if any(ord(char) < 32 and char not in "\t\r\n\v\f\x1c\x1d\x1e" for char in text) or "\x7f" in text:
+    # NUL cannot be carried into a process environment. Other control bytes
+    # may be literal data in unrelated records or comments.
+    if "\0" in text:
         raise ValueError("invalid channel record")
     parts = text.split("\n")
     lines = [part + "\n" for part in parts[:-1]] + ([parts[-1]] if parts[-1] else [])
@@ -175,8 +188,8 @@ def channel_records(text: str) -> list[tuple[str | None, str | None, str]]:
         match = _CHANNEL_ASSIGNMENT.match(line)
         if match:
             key, value = match.groups()
-            if key in _PIN_CONTROL_KEYS | _PIN_INVENTORY_KEYS and (
-                "\r" in line[:match.start(2)] or raw.startswith("\ufeff")
+            if key in _PIN_PROTECTED_KEYS and (
+                _invalid_channel_control(line[:match.start(2)]) or raw.startswith("\ufeff")
             ):
                 raise ValueError("invalid channel setting header")
             while not _channel_quote_closed(value):
@@ -189,6 +202,8 @@ def channel_records(text: str) -> list[tuple[str | None, str | None, str]]:
                 if lines[index].endswith("\r\n"):
                     continuation = continuation[:-1]
                 value += "\n" + continuation
+            if key in _PIN_PROTECTED_KEYS and _invalid_channel_control(value):
+                raise ValueError("invalid channel setting")
             records.append((key, value, raw))
         else:
             bare = _CHANNEL_BARE_KEY.fullmatch(line)
@@ -201,20 +216,14 @@ def channel_records(text: str) -> list[tuple[str | None, str | None, str]]:
         index += 1
     # Some consumers treat these characters as line boundaries. Quoted
     # contents remain opaque to channel selection, including across LF.
-    protected = _PIN_CONTROL_KEYS | _PIN_INVENTORY_KEYS | {
-        "POSTGRES_PASSWORD", "PGPASSWORD", "PGPASSFILE", "PGSERVICE", "PGSERVICEFILE",
-        "INSTANCE_OWNERSHIP_HOST_STATE_DIR",
-    }
     for _, _, raw in records:
         for separator in re.finditer(r"\r(?!\n)|[\v\f\x1c-\x1e\x85\u2028\u2029]", raw):
             prefix = raw[:separator.start()].removeprefix("\ufeff")
             assignment = _CHANNEL_ASSIGNMENT.match(prefix)
             if assignment and not _channel_quote_closed(assignment.group(2)):
                 continue
-            if separator.group() != "\r":
-                raise ValueError("invalid channel record")
             following = _CHANNEL_ASSIGNMENT.match(raw[separator.end():])
-            if following and following.group(1) in protected:
+            if following and following.group(1) in _PIN_PROTECTED_KEYS:
                 raise ValueError("invalid channel setting header")
     return records
 
@@ -229,7 +238,7 @@ def channel_value(
     if not matches:
         return None
     value, raw = matches[0]
-    if value is None or any(char in value for char in "\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029"):
+    if value is None or _invalid_channel_control(value):
         raise ValueError("invalid channel setting")
     first_line = raw.split("\n", 1)[0]
     header = _CHANNEL_ASSIGNMENT.match(first_line.removeprefix("\ufeff"))
