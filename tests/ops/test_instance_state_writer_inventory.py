@@ -78,6 +78,24 @@ def test_read_env_bytes_matches_compose_quoted_comment_rules() -> None:
     }
 
 
+def test_legacy_inventory_does_not_follow_quoted_channel_directives(tmp_path: Path) -> None:
+    deploy = tmp_path / "config/deploy"
+    deploy.mkdir(parents=True)
+    runtime = tmp_path / "runtime.env"
+    runtime.write_text("OTHER=ok\n", encoding="utf-8")
+    (deploy / "dev.env").write_text(
+        "other.setting: 'unused\n"
+        "WATCHER_RUNTIME_ENV_FILE=./missing.env\n"
+        "DESIGN_HANDOFF_APP_LOCAL_SETTINGS=/missing.md\n"
+        "VAULT_HOST_ROOT=/missing-vault\n"
+        "end'\n"
+        f"WATCHER_RUNTIME_ENV_FILE={runtime}\n",
+        encoding="utf-8",
+    )
+    owners, _ = writer_inventory._config_legacy_owner_sources(tmp_path, active_channel="dev")
+    assert not owners
+
+
 def test_docker_copy_file_reads_a_complete_tar_after_member_scan(monkeypatch) -> None:
     """Colima's docker-cp tar output remains readable after validation."""
 

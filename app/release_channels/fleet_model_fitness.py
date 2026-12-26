@@ -139,18 +139,19 @@ def _default_http_get_json(url: str) -> dict[str, Any]:
     return data
 
 
-def _read_channel_pin(root: Path, channel: str) -> str:
+def _read_channel_pin(root: Path, channel: str) -> dict[str, str]:
+    from scripts.compose_env import channel_selected_values
+
     pin_file = root / "config" / "deploy" / f"{channel}.env"
     try:
-        lines = pin_file.read_text(encoding="utf-8").splitlines()
-    except OSError as exc:
-        raise FleetModelInspectionError(f"cannot read channel pin file {pin_file}") from exc
-    for line in lines:
-        if line.startswith("APP_IMAGE_TAG="):
-            pin = line.split("=", 1)[1].strip()
-            if pin:
-                return pin
-    raise FleetModelInspectionError(f"missing APP_IMAGE_TAG in {pin_file}")
+        values = channel_selected_values(pin_file.read_bytes().decode("utf-8"), {
+            "APP_IMAGE_TAG", "APP_IMAGE_REPOSITORY", "APP_IMAGE_DIGEST_SUFFIX",
+        })
+    except (OSError, UnicodeError, ValueError, LookupError):
+        raise FleetModelInspectionError("invalid channel image pin") from None
+    if not values.get("APP_IMAGE_TAG"):
+        raise FleetModelInspectionError("missing channel image tag")
+    return values
 
 
 def _image_tag(image: str) -> str:
@@ -274,10 +275,10 @@ def check_fleet_model_fitness(
 
     root_path = Path(root)
     spec = CHANNEL_SPECS[channel]
-    pin = _read_channel_pin(root_path, channel)
-    lines = (root_path / 'config/deploy' / (channel + '.env')).read_text().splitlines()
-    suffixes = [line.split('=', 1)[1] for line in lines if line.startswith('APP_IMAGE_DIGEST_SUFFIX=')]
-    repositories = [line.split('=', 1)[1] for line in lines if line.startswith('APP_IMAGE_REPOSITORY=')]
+    values = _read_channel_pin(root_path, channel)
+    pin = values["APP_IMAGE_TAG"]
+    suffixes = [values["APP_IMAGE_DIGEST_SUFFIX"]] if "APP_IMAGE_DIGEST_SUFFIX" in values else []
+    repositories = [values["APP_IMAGE_REPOSITORY"]] if "APP_IMAGE_REPOSITORY" in values else []
     digest_ref = None
     expected_image_id = None
     if len(suffixes) > 1:

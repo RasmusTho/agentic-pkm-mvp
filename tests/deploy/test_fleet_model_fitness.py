@@ -16,6 +16,23 @@ from app.release_channels.fleet_model_fitness import (
 PIN = "314632235404cae1c51dc92b5f37174aa02b5fb0"
 
 
+def test_fleet_pin_ignores_quoted_image_fields(tmp_path: Path) -> None:
+    root = _root_with_pin(tmp_path)
+    (root / "config/deploy/prod.env").write_text(
+        "other.setting: 'unused\n"
+        "APP_IMAGE_TAG=forged\n"
+        "APP_IMAGE_DIGEST_SUFFIX=@forged\n"
+        "APP_IMAGE_REPOSITORY=forged\n"
+        f"end'\nAPP_IMAGE_TAG={PIN}\n",
+        encoding="utf-8",
+    )
+    result = check_fleet_model_fitness(
+        "prod", root=root, require_pinned=True,
+        docker_runner=_docker_runner(_all_services()), http_get_json=_http_runner(),
+    )
+    assert result.ok, result.violations
+
+
 def test_digest_pin_checks_actual_container_image_id(tmp_path: Path) -> None:
     root = _root_with_pin(tmp_path)
     digest = 'sha256:' + 'b' * 64

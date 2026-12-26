@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping
+from pathlib import Path
 
 
 RUNTIME_ENV_INPUT_KEYS = (
@@ -114,3 +115,132 @@ def compose_env_value(raw_value: str) -> str:
     if comment:
         value = value[: comment.start()].rstrip()
     return value
+
+
+_CHANNEL_ASSIGNMENT = re.compile(
+    r"^[ \t]*(?:export[ \t]+)?([A-Za-z0-9_][A-Za-z0-9_.-]*)[ \t]*(?:=|:[ \t]+)(.*)", re.S
+)
+_CHANNEL_BARE_KEY = re.compile(r"^[ \t]*(?:export[ \t]+)?([A-Za-z0-9_][A-Za-z0-9_.-]*)[ \t]*$")
+_PIN_IMAGE_KEYS = frozenset({
+    "APP_IMAGE_REPOSITORY", "APP_IMAGE_TAG", "APP_IMAGE_DIGEST_SUFFIX", "DEPLOY_ACTIVATION_SCOPE",
+})
+_PIN_CONTROL_KEYS = _PIN_IMAGE_KEYS | {
+    "MVR03_PRINCIPAL_LOOPBACK_LISTENER", "DESIGN_HANDOFF_APP_LOCAL_SETTINGS",
+    "WATCHER_RUNTIME_ENV_FILE", "LLM_PROVIDER", "VAULT_HOST_ROOT",
+    "DEVUI_VM102_RECEIPT_HOST_DIR", "YOUTUBE_RUNTIME_ENV_FILE_API", "YOUTUBE_RUNTIME_ENV_FILE_WATCHER",
+}
+
+
+def _channel_quote_closed(value: str) -> bool:
+    value = value.lstrip(" \t")
+    if value[:1] not in {"'", '"'}:
+        return True
+    quote, escaped = value[0], False
+    for index in range(1, len(value)):
+        char = value[index]
+        if escaped:
+            escaped = False
+        elif char == "\\":
+            escaped = True
+        elif char == quote:
+            suffix = value[index + 1:].lstrip(" \t")
+            if suffix and not suffix.startswith("#"):
+                raise ValueError("invalid channel record")
+            return True
+    return False
+
+
+def channel_records(text: str) -> list[tuple[str | None, str | None, str]]:
+    """Keep quoted channel records intact, including their original bytes after decoding."""
+    if any(ord(char) < 32 and char not in "\t\r\n" for char in text) or any(
+        char in text for char in "\x7f\x85\u2028\u2029"
+    ):
+        raise ValueError("invalid channel record")
+    parts = text.split("\n")
+    lines = [part + "\n" for part in parts[:-1]] + ([parts[-1]] if parts[-1] else [])
+    records: list[tuple[str | None, str | None, str]] = []
+    index = 0
+    while index < len(lines):
+        raw = lines[index]
+        line = raw.rstrip("\r\n")
+        match = _CHANNEL_ASSIGNMENT.match(line)
+        if match:
+            key, value = match.groups()
+            while not _channel_quote_closed(value):
+                index += 1
+                if index == len(lines):
+                    raise ValueError("unterminated channel record")
+                raw += lines[index]
+                value += "\n" + lines[index].rstrip("\r\n")
+            records.append((key, value, raw))
+        else:
+            bare = _CHANNEL_BARE_KEY.fullmatch(line)
+            if not bare and line.strip() and not line.lstrip().startswith("#"):
+                raise ValueError("invalid channel record")
+            records.append((bare.group(1) if bare else None, None, raw))
+        index += 1
+    return records
+
+
+def channel_value(records: list[tuple[str | None, str | None, str]], key: str) -> str | None:
+    """Resolve a single protected channel setting, refusing ambiguous or multiline values."""
+    matches = [value for name, value, _ in records if name == key]
+    if len(matches) > 1:
+        raise LookupError("duplicate channel setting")
+    if not matches:
+        return None
+    value = matches[0]
+    if value is None or any(char in value for char in "\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029"):
+        raise ValueError("invalid channel setting")
+    return compose_env_value(value)
+
+
+def channel_interpolation_values(text: str) -> dict[str, str]:
+    """Read the channel's interpolation source without treating continuations as keys."""
+    return {
+        key: compose_env_value(value)
+        for key, value, _ in channel_records(text)
+        if key is not None and value is not None
+    }
+
+
+def channel_selected_values(text: str, keys: set[str] | frozenset[str]) -> dict[str, str]:
+    records = channel_records(text)
+    return {key: value for key in keys if (value := channel_value(records, key)) is not None}
+
+
+def _channel_command(arguments: list[str]) -> int:
+    try:
+        operation, filename, *rest = arguments
+        records = channel_records(Path(filename).read_bytes().decode("utf-8"))
+        if operation == "channel-value" and len(rest) in {1, 2}:
+            value = channel_value(records, rest[0])
+            if value is not None:
+                print(value)
+            elif len(rest) == 2:
+                print(rest[1])
+        elif operation in {"channel-strip-pin", "channel-validate-pin"} and not rest:
+            for key in _PIN_CONTROL_KEYS:
+                value = channel_value(records, key)
+                if key == "APP_IMAGE_DIGEST_SUFFIX" and value and not re.fullmatch(r"@sha256:[0-9a-f]{64}", value):
+                    raise ValueError("invalid channel image digest")
+            if operation == "channel-strip-pin":
+                import sys
+
+                preserved = "".join(raw for key, _, raw in records if key not in _PIN_IMAGE_KEYS)
+                if preserved and not preserved.endswith("\n"):
+                    preserved += "\n"
+                sys.stdout.buffer.write(preserved.encode())
+        else:
+            return 3
+    except LookupError:
+        return 2
+    except (OSError, UnicodeError, ValueError):
+        return 3
+    return 0
+
+
+if __name__ == "__main__":
+    import sys
+
+    raise SystemExit(_channel_command(sys.argv[1:]))

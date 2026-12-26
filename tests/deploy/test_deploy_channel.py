@@ -442,6 +442,16 @@ ctypes.CDLL = _cdll
 set -eu
 touch {docker_marker!s}
 printf 'docker %s\\n' "$*" >> "${{FAKE_DEPLOY_EVENT_LOG:?}}"
+if [ -n "${{FAKE_PIN_OBSERVATION:-}}" ]; then
+  printf 'listener=%s runtime=%s\\n' "${{MVR03_PRINCIPAL_LOOPBACK_LISTENER:-unset}}" \
+    "${{WATCHER_RUNTIME_ENV_FILE:-unset}}" >> "${{FAKE_PIN_OBSERVATION}}"
+  for argument in "$@"; do
+    case "${{argument}}" in
+      *agentic-pkm-signboard-override.*)
+        grep '^      PKM_ACTIVATION_SCOPE:' "${{argument}}" >> "${{FAKE_PIN_OBSERVATION}}" || true ;;
+    esac
+  done
+fi
 if [ "${{FAKE_CAPTURE_RUNTIME_IDENTITY:-0}}" = "1" ] && [[ "$*" == compose* ]]; then
   printf 'compose identity uid=%s gid=%s cmd=%s\\n' \
     "${{LOCAL_UID:-unset}}" "${{LOCAL_GID:-unset}}" "$*" \
@@ -451,6 +461,9 @@ if [ -n "${{FAKE_DOCKER_FAIL_MATCH:-}}" ] && [[ "$*" == *"${{FAKE_DOCKER_FAIL_MA
   exit 24
 fi
 case "$*" in
+  *"principal-cutover"*)
+    printf '%s\\n' '{{"floor_advanced":false,"floor_recorded":true}}'
+    ;;
   *"run --rm --no-deps -T -e MIGRATION_GATE_TOKEN_ONLY=1 migrate"*)
     probe_selector=1
     printf 'migration-token-image=%s:%s%s\\n' "${{APP_IMAGE_REPOSITORY:-unset}}" "${{APP_IMAGE_TAG:-unset}}" "${{APP_IMAGE_DIGEST_SUFFIX:-}}" >> "${{FAKE_DEPLOY_EVENT_LOG:?}}"
@@ -1844,6 +1857,112 @@ def test_deploy_preflights_duplicate_legacy_settings_before_pin_or_compose_mutat
     assert _deploy_events(env) == ["archive-preflight dev"]
     assert not (tmp_path / "docker-called").exists()
     assert not (root / "config/deploy/dev.env.lock").exists()
+
+
+@pytest.mark.parametrize("quote", ["'", '"'])
+@pytest.mark.parametrize("record_prefix", ["OTHER_SETTING=", "other.setting: ", "other-setting="])
+def test_deploy_uses_logical_channel_directives(tmp_path: Path, quote: str, record_prefix: str) -> None:
+    root, env, sha = _deploy_harness(tmp_path)
+    # The cutover producer check requires these paths. No fixture executes them.
+    for name in ("start_full_system.sh", "export_runtime_env.sh"):
+        (root / "scripts" / name).write_text("# synthetic producer\n", encoding="utf-8")
+    pin = root / "config/deploy/dev.env"
+    pin.write_text(
+        f"{record_prefix}{quote}unused\n"
+        "MVR03_PRINCIPAL_LOOPBACK_LISTENER=1\n"
+        "DESIGN_HANDOFF_APP_LOCAL_SETTINGS=ignored\n"
+        f"end{quote}\n"
+        f"APP_IMAGE_TAG={sha}\n"
+        "MVR03_PRINCIPAL_LOOPBACK_LISTENER=0\n"
+        "DESIGN_HANDOFF_APP_LOCAL_SETTINGS=/app/tmp/agentic-pkm/app-local.md\n",
+        encoding="utf-8",
+    )
+    env["MVR03_PRINCIPAL_CUTOVER"] = "1"
+    observation = tmp_path / "pin-observation"
+    env["FAKE_PIN_OBSERVATION"] = str(observation)
+    result = _run_deploy(root, env, sha)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "listener=0 " in observation.read_text(encoding="utf-8")
+    assert "listener=1 " not in observation.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    "records",
+    [
+        "OTHER_SETTING='unused\nMVR03_PRINCIPAL_LOOPBACK_LISTENER=1\nend'\n",
+        "OTHER_SETTING=\"unused\nMVR03_PRINCIPAL_LOOPBACK_LISTENER=1\n",
+        "MVR03_PRINCIPAL_LOOPBACK_LISTENER=0\nMVR03_PRINCIPAL_LOOPBACK_LISTENER=1\n",
+        "DESIGN_HANDOFF_APP_LOCAL_SETTINGS=/app/tmp/agentic-pkm/app-local.md\n"
+        "DESIGN_HANDOFF_APP_LOCAL_SETTINGS=unsafe\n",
+        "MVR03_PRINCIPAL_LOOPBACK_LISTENER='0\n1'\n",
+        "MVR03_PRINCIPAL_LOOPBACK_LISTENER=0\n"
+        "DEPLOY_ACTIVATION_SCOPE=full\nDEPLOY_ACTIVATION_SCOPE=text-capture\n",
+        "MVR03_PRINCIPAL_LOOPBACK_LISTENER=0\nAPP_IMAGE_TAG=duplicate\n",
+        "MVR03_PRINCIPAL_LOOPBACK_LISTENER=1\x00\n",
+    ],
+)
+def test_deploy_refuses_ambiguous_channel_directives(tmp_path: Path, records: str) -> None:
+    root, env, sha = _deploy_harness(tmp_path)
+    pin = root / "config/deploy/dev.env"
+    before = f"APP_IMAGE_TAG={sha}\n" + records
+    pin.write_text(before, encoding="utf-8")
+    env["MVR03_PRINCIPAL_CUTOVER"] = "1"
+    result = _run_deploy(root, env, sha)
+    assert result.returncode == 78, result.stdout + result.stderr
+    assert pin.read_text(encoding="utf-8") == before
+    assert not (tmp_path / "docker-called").exists()
+    assert not (root / "config/deploy/dev.previous.env").exists()
+    assert "unused" not in result.stdout + result.stderr
+    assert "unsafe" not in result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("previous", ["APP_IMAGE_DIGEST_SUFFIX=@\n", "OTHER='unterminated\n"])
+def test_deploy_refuses_invalid_previous_pin_before_mutation(tmp_path: Path, previous: str) -> None:
+    root, env, sha = _deploy_harness(tmp_path)
+    pin = root / "config/deploy/dev.env"
+    pin.write_text(f"APP_IMAGE_TAG={sha}\n", encoding="utf-8")
+    previous_pin = root / "config/deploy/dev.previous.env"
+    previous_pin.write_text(previous, encoding="utf-8")
+    result = _run_deploy(root, env, sha)
+    assert result.returncode == 78
+    assert pin.read_text(encoding="utf-8") == f"APP_IMAGE_TAG={sha}\n"
+    assert previous_pin.read_text(encoding="utf-8") == previous
+    assert not (root / "config/deploy/dev.migration-pending.env").exists()
+    assert not (tmp_path / "docker-called").exists()
+
+
+def test_deploy_preserves_multiline_channel_pin_records(tmp_path: Path) -> None:
+    root, env, previous_sha = _deploy_harness(tmp_path)
+    subprocess.run(["git", "commit", "--allow-empty", "-qm", "next fixture"], cwd=root, check=True)
+    sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+    env["FAKE_SHA"] = sha
+    pin = root / "config/deploy/dev.env"
+    record = (
+        "OTHER_SETTING='unused\n"
+        "APP_IMAGE_TAG=forged\n"
+        "APP_IMAGE_DIGEST_SUFFIX=@forged\n"
+        "APP_IMAGE_REPOSITORY=forged\n"
+        "DEPLOY_ACTIVATION_SCOPE=text-capture\n"
+        "WATCHER_RUNTIME_ENV_FILE=./wrong.env\n"
+        "LLM_PROVIDER=forged\n"
+        "end'\n"
+    )
+    pin.write_text(record + f"APP_IMAGE_TAG={previous_sha}\n", encoding="utf-8")
+    observation = tmp_path / "pin-observation"
+    env["FAKE_PIN_OBSERVATION"] = str(observation)
+    result = _run_deploy(root, env, sha)
+    assert result.returncode == 0, result.stdout + result.stderr
+    updated = pin.read_text(encoding="utf-8")
+    assert record in updated
+    assert f"APP_IMAGE_TAG={sha}\n" in updated
+    assert "APP_IMAGE_TAG=forged\n" in updated
+    assert "APP_IMAGE_TAG=forged\n" not in (root / "config/deploy/dev.previous.env").read_text(
+        encoding="utf-8"
+    ).replace(record, "")
+    observed = observation.read_text(encoding="utf-8")
+    assert "PKM_ACTIVATION_SCOPE: \"full\"" in observed
+    assert f"runtime={root}/" not in observed  # Compose receives the private runtime snapshot.
+    assert "wrong.env" not in observed
 
 
 def test_deploy_passes_configured_canonical_legacy_settings_to_init(
@@ -3444,6 +3563,33 @@ def test_dev_deploy_preflight_rejects_environment_override_clobbering_env_file(
     # No pin mutation: the pin file is never created/written before the block.
     assert not (root / "config/deploy/dev.env").exists()
     assert not (root / "config/deploy/dev.previous.env").exists()
+    assert not (tmp_path / "docker-called").exists()
+
+
+def test_deploy_preflight_ignores_quoted_interpolation_decoys(tmp_path: Path) -> None:
+    from scripts.prod_deploy_retry_preflight import _parse_simple_env_file
+
+    root, env, sha = _deploy_harness(tmp_path)
+    _configure_dev_test_environment_clobber_preflight(
+        root, env, tmp_path, channel="dev", overlay_content=_HEIMDAL_CLOBBER_OVERLAY
+    )
+    pin = root / "config/deploy/dev.env"
+    content = (
+        "OTHER_SETTING=\"unused\n"
+        "HEIMDAL_CAPTURE_WATCH_DIR=/forged\n"
+        "DATABASE_URL=forged\n"
+        "end\"\n"
+        f"APP_IMAGE_TAG={sha}\n"
+    )
+    pin.write_text(content, encoding="utf-8")
+    prod_pin = root / "config/deploy/prod.env"
+    prod_pin.write_text(content, encoding="utf-8")
+    assert "DATABASE_URL" not in _parse_simple_env_file(prod_pin)
+
+    result = _run_deploy(root, env, sha)
+    assert result.returncode != 0
+    assert "dev/test environment clobber preflight: blocked" in result.stdout
+    assert pin.read_text(encoding="utf-8") == content
     assert not (tmp_path / "docker-called").exists()
 
 

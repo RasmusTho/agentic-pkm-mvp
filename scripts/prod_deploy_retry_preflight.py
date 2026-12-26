@@ -173,36 +173,10 @@ def _repo_root() -> Path:
 
 
 def _parse_simple_env_file(path: Path) -> dict[str, str]:
-    """Minimal ``KEY=VALUE`` parser for the channel pin file.
+    """Read the channel's interpolation source as logical dotenv records."""
+    from scripts.compose_env import channel_interpolation_values
 
-    Mirrors the pin file's own writer (``write_pin()`` in
-    ``scripts/deploy_channel.sh``, which only ever emits a leading comment
-    plus ``KEY=VALUE`` lines) and is a close enough model of Compose's
-    ``--env-file`` interpolation-source format for this narrow, read-only
-    need: comments (``#``) and blank lines are skipped, and a bare ``KEY``
-    line (no ``=``) is skipped rather than treated as an empty-string
-    contribution. This is deliberately not the full ``env_file:`` CHAIN
-    semantics ``channel_isolation_preflight.py`` implements (bare-key-as-
-    winning-unset, required-layer fail-closed, multi-layer precedence) --
-    ``--env-file`` is a flat interpolation source, not a layered container
-    env injection, and the pin file is a single file, not a chain.
-    """
-    result: dict[str, str] = {}
-    try:
-        text = path.read_text(encoding="utf-8")
-    except OSError:
-        return result
-    for line in text.splitlines():
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#"):
-            continue
-        key, sep, value = stripped.partition("=")
-        if not sep:
-            continue
-        key = key.strip()
-        if key:
-            result[key] = value.strip()
-    return result
+    return channel_interpolation_values(path.read_bytes().decode("utf-8"))
 
 
 def _interpolation_environ(repo_root: Path) -> dict[str, str] | None:
@@ -455,6 +429,14 @@ def _bws_connection_dsn(dsn: str) -> str:
 
 def main(argv: list[str]) -> int:
     del argv  # no arguments accepted; env-driven like the rest of deploy_channel.sh's gates
+
+    pin_path = _repo_root() / "config" / "deploy" / "prod.env"
+    if pin_path.is_file():
+        try:
+            _parse_simple_env_file(pin_path)
+        except (OSError, UnicodeError, ValueError):
+            print(json.dumps({"status": "blocked", "reason": "invalid_channel_pin"}, sort_keys=True))
+            return 1
 
     dsn = _resolve_prod_dsn()
     if not dsn:

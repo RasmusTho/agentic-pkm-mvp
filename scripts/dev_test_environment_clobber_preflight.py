@@ -92,21 +92,16 @@ def _deploy_env_file_interpolation_environ(
     """
     # Imported lazily like main()'s checker import: sys.path gains the repo
     # root only once _repo_root() has run.
-    from app.release_channels.channel_isolation_preflight import (
-        _parse_env_file_text,
-    )
+    from scripts.compose_env import channel_interpolation_values
 
     merged: dict[str, str] = {}
     env_file = root / "config" / "deploy" / f"{channel}.env"
     try:
         text = env_file.read_text(encoding="utf-8")
-    except OSError:
+    except FileNotFoundError:
         text = ""
     if text:
-        parsed = _parse_env_file_text(text)
-        merged.update(
-            {key: value for key, value in parsed.items() if value is not None}
-        )
+        merged.update(channel_interpolation_values(text))
     merged.update(os.environ)
 
     # ``deploy_channel_compose`` resolves this selector before calling
@@ -153,10 +148,15 @@ def main(argv: list[str], root: Path | None = None) -> int:
     # selected `--env-file config/deploy/<channel>.env` under the invoking
     # shell, and no repo-root `.env` contribution at all (a `--env-file`
     # replaces it) — see the module docstring (#4613).
+    try:
+        environ = _deploy_env_file_interpolation_environ(root, channel)
+    except (OSError, UnicodeError, ValueError):
+        print(json.dumps({"status": "blocked", "channel": channel, "reason": "invalid_channel_pin"}))
+        return 1
     result = check_environment_env_file_clobber(
         compose_path,
         channel,
-        environ=_deploy_env_file_interpolation_environ(root, channel),
+        environ=environ,
         load_dotenv=False,
     )
 

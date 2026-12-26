@@ -2,7 +2,6 @@
 
 _instance_state_deployment_lib_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "${_instance_state_deployment_lib_dir}/instance_ownership_host_state.sh"
-unset _instance_state_deployment_lib_dir
 
 # Best-effort self-release of the host-global deployment lease this producer
 # claimed when it began. Called only on a failure path after that successful
@@ -210,38 +209,16 @@ _instance_state_deployment_env_value() {
   local key="${2:?env key required}"
   local record_mode="${3:-legacy}"
   [ -f "${env_file}" ] || return 0
-  awk -v key="${key}" -v logical="${record_mode}" '
-    # A quoted dotenv record may span physical lines. Never interpret a
-    # continuation as a second assignment to the requested channel key.
-    function quote_closed(value, q, start,    pos, char, escaped, suffix) {
-      for (pos = start; pos <= length(value); pos++) {
-        char = substr(value, pos, 1)
-        if (escaped) { escaped = 0; continue }
-        if (char == "\\") { escaped = 1; continue }
-        if (char == q) {
-          suffix = substr(value, pos + 1)
-          sub(/^[[:space:]]+/, "", suffix)
-          return suffix == "" || substr(suffix, 1, 1) == "#"
-        }
-      }
-      return 0
-    }
+  if [ "${record_mode}" = logical ]; then
+    "${PYTHON:-python3}" "${_instance_state_deployment_lib_dir}/../compose_env.py" \
+      channel-value "${env_file}" "${key}"
+    return $?
+  fi
+  awk -v key="${key}" '
     {
       line = $0
-      if (logical == "logical" && record_quote != "") {
-        if (quote_closed(line, record_quote, 1)) record_quote = ""
-        next
-      }
       sub(/^[[:space:]]+/, "", line)
       sub(/^export[[:space:]]+/, "", line)
-      if (logical == "logical" && match(line, /^[A-Za-z_][A-Za-z0-9_]*[[:space:]]*=/)) {
-        record_value = substr(line, RLENGTH + 1)
-        sub(/^[[:space:]]+/, "", record_value)
-        record_start = substr(record_value, 1, 1)
-        if ((record_start == "\"" || record_start == "\047") && !quote_closed(record_value, record_start, 2)) {
-          record_quote = record_start
-        }
-      }
     }
     match(line, "^" key "[[:space:]]*=") == 1 {
       matches += 1
@@ -273,7 +250,6 @@ _instance_state_deployment_env_value() {
       }
     }
     END {
-      if (logical == "logical" && record_quote != "") exit 3
       if (matches > 1) exit 2
       if (matches == 1) print value
     }
@@ -371,8 +347,7 @@ preflight_instance_state_deployment_legacy_settings() {
   local record_mode="${3:-legacy}"
   local legacy_path=""
   local parser_rc=0
-  # Startup checks the pin itself even when an environment override wins.
-  # The deployment path retains its existing precedence and reader behavior.
+  # Check the pin even when an environment override wins in logical mode.
   if [ "${record_mode}" = logical ] && [ -f "${channel_env_file}" ]; then
     if _instance_state_deployment_env_value \
       "${channel_env_file}" DESIGN_HANDOFF_APP_LOCAL_SETTINGS logical >/dev/null; then
@@ -473,6 +448,7 @@ prepare_instance_state_deployment() {
   local channel="$2"
   local channel_env_file="${3:-}"
   local preparation_mode="${4:-ordinary}"
+  local record_mode="${5:-legacy}"
   local inventory_python="${PYTHON:-python3}"
   case "${preparation_mode}:${channel}" in
     ordinary:*) ;;
@@ -499,7 +475,7 @@ prepare_instance_state_deployment() {
   local mvr05_effective_compose_path mvr05_fence_plan_host_path mvr05_fence_plan_source_path
   local -a native_inventory_args=()
   if ! legacy_path="$(_instance_state_deployment_effective_legacy_path \
-    "${channel}" "${channel_env_file}")"; then
+    "${channel}" "${channel_env_file}" "${record_mode}")"; then
     return 78
   fi
   if [ "${preparation_mode}" = test-dormant-ownership ]; then

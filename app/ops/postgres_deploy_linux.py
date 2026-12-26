@@ -386,21 +386,22 @@ def _command(argv: list[str], *, cwd: Path | None = None, env: dict[str, str] | 
     return result.stdout
 
 
+def _channel_values(path: Path, keys: set[str]) -> dict[str, str]:
+    from scripts.compose_env import channel_selected_values
+
+    try:
+        return channel_selected_values(path.read_bytes().decode("utf-8"), keys)
+    except (OSError, UnicodeError, ValueError, LookupError):
+        raise PostgresDeployError() from None
+
+
 def validate_database_inputs(environment: Any, paths: list[Path]) -> None:
-    from scripts.compose_env import compose_env_value
+    keys = {'DATABASE_URL', 'DB_DSN', 'POSTGRES_PASSWORD', 'PGPASSWORD',
+            'PGPASSFILE', 'PGSERVICE', 'PGSERVICEFILE'}
     sources = [dict(environment)]
     for path in paths:
-        if not path.exists():
-            continue
-        values = {}
-        for line in path.read_text().splitlines():
-            match = re.match(r'^(?:export\s+)?(DATABASE_URL|DB_DSN|POSTGRES_PASSWORD|PGPASSWORD|PGPASSFILE|PGSERVICE|PGSERVICEFILE)\s*=(.*)$', line.strip())
-            if match:
-                key, raw = match.groups()
-                if key in values:
-                    raise PostgresDeployError()
-                values[key] = compose_env_value(raw)
-        sources.append(values)
+        if path.exists():
+            sources.append(_channel_values(path, keys))
     for source in sources:
         for key in ('POSTGRES_PASSWORD', 'PGPASSWORD', 'PGPASSFILE', 'PGSERVICE', 'PGSERVICEFILE'):
             if source.get(key):
@@ -435,27 +436,13 @@ def _runtime_env_file_path(value: Any) -> Path:
 
 
 def database_input_files(cfg: LinuxConfig) -> list[Path]:
-    from scripts.compose_env import compose_env_value
     pin = cfg.root / 'config/deploy' / (cfg.channel + '.env')
     configured_runtime = getattr(cfg, 'runtime_env_file', None)
     if configured_runtime is not None:
         return [pin, _runtime_env_file_path(configured_runtime)]
     runtime = './tmp-test/runtime.env' if cfg.channel == 'test' else './tmp/runtime.env'
-    try:
-        lines = pin.read_text(encoding='utf-8').splitlines()
-    except FileNotFoundError:
-        lines = []
-    except (OSError, UnicodeError):
-        raise PostgresDeployError() from None
-    for line in lines:
-        if line.startswith('WATCHER_RUNTIME_ENV_FILE='):
-            selected_runtime = compose_env_value(line.split('=', 1)[1])
-            if selected_runtime:
-                runtime = selected_runtime
-            # Match deploy_channel_compose.sh::_deploy_channel_env_value,
-            # which deliberately resolves the first declaration and falls
-            # back to the channel default when its value is empty.
-            break
+    if pin.exists():
+        runtime = _channel_values(pin, {'WATCHER_RUNTIME_ENV_FILE'}).get('WATCHER_RUNTIME_ENV_FILE') or runtime
     path = Path(runtime)
     return [pin, path if path.is_absolute() else cfg.root / path]
 
@@ -466,18 +453,11 @@ def effective_database_fields(config: LinuxConfig, environment: Any) -> dict[str
     Explicit process overrides precede the pin and generated runtime file; within
     each source DATABASE_URL precedes DB_DSN. Both aliases are validated first.
     """
-    from scripts.compose_env import compose_env_value
     paths = database_input_files(config)
     validate_database_inputs(environment, paths)
     sources = [dict(environment)]
     for path in paths:
-        source = {}
-        if path.exists():
-            for line in path.read_text().splitlines():
-                match = re.match(r'^(?:export\s+)?(DATABASE_URL|DB_DSN)\s*=(.*)$', line.strip())
-                if match:
-                    source[match[1]] = compose_env_value(match[2])
-        sources.append(source)
+        sources.append(_channel_values(path, {'DATABASE_URL', 'DB_DSN'}) if path.exists() else {})
     explicit = next((source.get('DATABASE_URL') or source.get('DB_DSN')
                      for source in sources if source.get('DATABASE_URL') or source.get('DB_DSN')), None)
     fields = credential_free_database_fields(explicit) if explicit else {}
@@ -525,12 +505,10 @@ def compose_selected_revision(pin: Path, environ: Mapping[str, str]) -> str:
         if not re.fullmatch(r'[0-9a-f]{40}', revision):
             raise PostgresDeployError()
         return revision
-    from scripts.compose_env import compose_env_value
-    revisions = [compose_env_value(line.split('=', 1)[1]) for line in pin.read_text().splitlines()
-                 if line.startswith('APP_IMAGE_TAG=')]
-    if len(revisions) != 1:
+    revision = _channel_values(pin, {'APP_IMAGE_TAG'}).get('APP_IMAGE_TAG', '')
+    if not re.fullmatch(r'[0-9a-f]{40}', revision):
         raise PostgresDeployError()
-    return revisions[0]
+    return revision
 
 
 def inherited_worker_guard(channel: str, compose_command: str | None = None) -> None:
@@ -1232,19 +1210,9 @@ def require_existing_authority_binding(data: dict[str, Any]) -> None:
 
 def require_cutover_target_config(config: LinuxConfig, selected: AuthorityCutover) -> None:
     """Match the shell's pin-before-runtime selected source, without selecting it."""
-    from scripts.compose_env import compose_env_value
-
-    sources = []
-    for path in database_input_files(config):
-        values: dict[str, str] = {}
-        for line in path.read_text(encoding='utf-8').splitlines():
-            key, separator, value = line.partition('=')
-            if separator and key in {'VAULT_HOST_ROOT', 'VAULT_ROOT', 'VAULT_ROOT_' + config.channel.upper(),
-                                     'WATCHER_VAULT_PATH', 'INSTANCE_OWNERSHIP_HOST_STATE_DIR'}:
-                if key in values:
-                    raise PostgresDeployError()
-                values[key] = compose_env_value(value)
-        sources.append(values)
+    keys = {'VAULT_HOST_ROOT', 'VAULT_ROOT', 'VAULT_ROOT_' + config.channel.upper(),
+            'WATCHER_VAULT_PATH', 'INSTANCE_OWNERSHIP_HOST_STATE_DIR'}
+    sources = [_channel_values(path, keys) for path in database_input_files(config)]
     root = sources[0].get('VAULT_HOST_ROOT') or sources[1].get('VAULT_HOST_ROOT')
     if root != selected.root:
         raise PostgresDeployError()
@@ -1266,7 +1234,6 @@ def _git_bytes(root: Path, *args: str) -> bytes:
 
 def _capture_watch_configured(config: LinuxConfig) -> bool:
     """Mirror deploy_channel.sh's fail-closed runtime-file selection."""
-    from scripts.compose_env import compose_env_value
 
     runtime_path = database_input_files(config)[1]
     try:
@@ -1277,29 +1244,13 @@ def _capture_watch_configured(config: LinuxConfig) -> bool:
         raise PostgresDeployError() from None
     if not runtime_path.is_file() or not os.access(runtime_path, os.R_OK):
         raise PostgresDeployError()
-    try:
-        lines = runtime_path.read_text(encoding='utf-8').splitlines()
-    except (OSError, UnicodeError):
-        raise PostgresDeployError() from None
-    values = [line[len('HEIMDAL_CAPTURE_WATCH_DIR='):]
-              for line in lines if line.startswith('HEIMDAL_CAPTURE_WATCH_DIR=')]
-    if len(values) > 1:
-        raise PostgresDeployError()
-    return bool(values and compose_env_value(values[0]).strip())
+    return bool(_channel_values(runtime_path, {'HEIMDAL_CAPTURE_WATCH_DIR'})
+                .get('HEIMDAL_CAPTURE_WATCH_DIR', '').strip())
 
 
 def _pin_value(config: LinuxConfig, key: str) -> str:
     pin = config.root / 'config/deploy' / (config.channel + '.env')
-    try:
-        lines = pin.read_text(encoding='utf-8').splitlines()
-    except FileNotFoundError:
-        return ''
-    except (OSError, UnicodeError):
-        raise PostgresDeployError() from None
-    values = [line[len(key) + 1:] for line in lines if line.startswith(key + '=')]
-    if len(values) > 1:
-        raise PostgresDeployError()
-    return values[0] if values else ''
+    return _channel_values(pin, {key}).get(key, '') if pin.exists() else ''
 
 
 def _migration_baseline(config: LinuxConfig, target_revision: str, *, automatic: bool = False) -> str:
@@ -2587,24 +2538,8 @@ class LinuxEffects:
             raise PostgresDeployError()
 
         def env_values(path: Path) -> dict[str, str]:
-            from scripts.compose_env import compose_env_value
-
-            values: dict[str, str] = {}
-            try:
-                lines = path.read_text(encoding='utf-8').splitlines()
-            except (OSError, UnicodeError):
-                raise PostgresDeployError() from None
-            for line in lines:
-                match = re.match(
-                    r'^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=(.*)$',
-                    line.strip(),
-                )
-                if match:
-                    key, raw = match.groups()
-                    if key in values:
-                        raise PostgresDeployError()
-                    values[key] = compose_env_value(raw)
-            return values
+            return _channel_values(path, {'VAULT_HOST_ROOT', 'VAULT_ROOT', 'VAULT_ROOT_' + cfg.channel.upper(),
+                'WATCHER_VAULT_PATH', 'LLM_PROVIDER', 'EMBED_PROVIDER', 'EMBED_MODEL', 'STORE_BACKEND'})
 
         pin_path, runtime_path = database_input_files(cfg)
         defaults_path = cfg.root / 'config/runtime.defaults.env'
@@ -3342,13 +3277,10 @@ class LinuxEffects:
         # Read only the two already-governed selectors. Never forward a channel
         # env file, its credentials or ambient caller TTS values to the image.
         runtime_path = _runtime_env_file_path(self.config.runtime_env_file)
-        selectors: dict[str, str] = {}
-        for line in runtime_path.read_text().splitlines():
-            key, separator, value = line.partition('=')
-            if separator and key in {'TTS_ENABLED', 'TTS_HOST_ROOT'}:
-                if key in selectors:
-                    raise NativeWebRefusal('selected_tts_configuration_ambiguous')
-                selectors[key] = value
+        try:
+            selectors = _channel_values(runtime_path, {'TTS_ENABLED', 'TTS_HOST_ROOT'})
+        except PostgresDeployError:
+            raise NativeWebRefusal('selected_tts_configuration_ambiguous') from None
         root = Path(selectors.get('TTS_HOST_ROOT', ''))
         if selectors.get('TTS_ENABLED') != 'true' or not root.is_absolute() or not root.is_dir():
             raise NativeWebRefusal('selected_local_tts_unavailable')

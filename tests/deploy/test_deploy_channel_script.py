@@ -260,15 +260,14 @@ def test_pin_write_preserves_channel_runtime_env() -> None:
     write_pin = text.split("write_pin() {", 1)[1].split("\n}\n", 1)[0]
 
     assert "APP_IMAGE_REPOSITORY=%s\\nAPP_IMAGE_TAG=%s\\n" in write_pin
-    assert '$1 != "APP_IMAGE_REPOSITORY" && $1 != "APP_IMAGE_TAG"' in write_pin
     assert '>>"${tmp_file}"' in write_pin
     assert 'mv "${tmp_file}" "${file}"' in write_pin
     assert '"$(mktemp "${file}.tmp.XXXXXX")" || return $?' in write_pin
-    assert "awk -F=" in write_pin and "rc=$?" in write_pin
+    assert "channel-strip-pin" in write_pin and "rc=$?" in write_pin
     assert write_pin.count('>>"${tmp_file}" || {') == 2
 
 
-@pytest.mark.parametrize(("failing_command", "failure_status"), [("mktemp", 92), ("awk", 92), ("printf", 93)])
+@pytest.mark.parametrize(("failing_command", "failure_status"), [("mktemp", 92), ("parser", 92), ("printf", 93)])
 def test_pin_write_propagates_file_write_failures_inside_conditional_call(
     tmp_path: Path, failing_command: str, failure_status: int
 ) -> None:
@@ -279,7 +278,7 @@ def test_pin_write_propagates_file_write_failures_inside_conditional_call(
     pin_file.write_text(original_pin, encoding="utf-8")
     fake_bin = tmp_path / "bin"
     fake_bin.mkdir()
-    if failing_command != "printf":
+    if failing_command in {"mktemp", "parser"}:
         fake_command = fake_bin / failing_command
         fake_command.write_text(f"#!/usr/bin/env bash\nexit {failure_status}\n", encoding="utf-8")
         fake_command.chmod(0o755)
@@ -287,7 +286,10 @@ def test_pin_write_propagates_file_write_failures_inside_conditional_call(
     harness.write_text(
         "#!/usr/bin/env bash\n"
         "set -euo pipefail\n"
+        f"ROOT={str(REPO_ROOT)!r}\n"
+        f"PYTHON={sys.executable!r}\n"
         f"{write_pin}"
+        + (f"PYTHON={str(fake_bin / 'parser')!r}\n" if failing_command == "parser" else "")
         + (
             "printf() { builtin printf \"$@\"; return 93; }\n"
             if failing_command == "printf"
@@ -297,7 +299,7 @@ def test_pin_write_propagates_file_write_failures_inside_conditional_call(
         "image_repository=example.invalid/target\n"
         f"pin_file={str(pin_file)!r}\n"
         "if write_pin \"${pin_file}\" new; then\n"
-        "  echo 'write_pin reported success after awk failure' >&2\n"
+        "  echo 'write_pin reported success after failure' >&2\n"
         "  exit 99\n"
         "else\n"
         "  rc=$?\n"

@@ -335,6 +335,34 @@ def test_compose_selected_revision_falls_back_to_pin_and_fails_closed(tmp_path) 
         compose_selected_revision(ambiguous, {})
 
 
+def test_native_deploy_uses_logical_channel_records(tmp_path) -> None:
+    from types import SimpleNamespace
+    from app.ops.postgres_deploy_linux import (
+        _migration_baseline, compose_selected_revision, database_input_files, effective_database_fields,
+    )
+
+    deploy = tmp_path / "config/deploy"
+    deploy.mkdir(parents=True)
+    pin = deploy / "dev.env"
+    pin.write_text(
+        "other-key: 'unused\n"
+        f"APP_IMAGE_TAG={_CANDIDATE_REVISION}\n"
+        "DATABASE_URL=postgresql://app@wrong:5432/app_dev\n"
+        "WATCHER_RUNTIME_ENV_FILE=./missing.env\n"
+        "end'\n"
+        f"APP_IMAGE_TAG={_LEGACY_PIN_REVISION}\n"
+        "DATABASE_URL=postgresql://app@db:5432/app_dev\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "tmp").mkdir()
+    (tmp_path / "tmp/runtime.env").write_text("", encoding="utf-8")
+    config = SimpleNamespace(root=tmp_path, channel="dev")
+    assert compose_selected_revision(pin, {}) == _LEGACY_PIN_REVISION
+    assert _migration_baseline(config, _CANDIDATE_REVISION) == _LEGACY_PIN_REVISION
+    assert database_input_files(config)[1] == tmp_path / "tmp/runtime.env"
+    assert effective_database_fields(config, {})["host"] == "db"
+
+
 def test_guard_checks_file_protocol_of_the_image_compose_selects() -> None:
     from pathlib import Path
 

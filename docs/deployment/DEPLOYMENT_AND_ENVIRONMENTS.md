@@ -1537,6 +1537,14 @@ does not establish a usable answer path.
 
 The deploy procedure is the same shape for every channel; only the pin target and the migration-ack posture differ (`prod` is the strictest). It assumes the build-once/promote model above.
 
+Channel pins are read as logical dotenv records. Lines inside a quoted multiline
+value cannot declare a listener, legacy settings path, image, activation scope,
+or runtime file. Deployment rejects malformed quoted records and ambiguous
+protected declarations before changing the pin or invoking Compose. Pin updates
+preserve unrelated records, including their quoted continuations. The same
+record boundaries apply when resolving the channel file for deploy preflights.
+Explicit environment overrides retain their existing precedence.
+
 The DEV and TEST channel overlays configure Docker's `json-file` driver with a
 `50m` maximum file size and three files for each base Compose service. The
 post-merge PG and heavy acceptance runners apply the same policy to their own
