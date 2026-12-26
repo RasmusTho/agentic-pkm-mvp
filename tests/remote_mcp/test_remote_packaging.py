@@ -135,8 +135,10 @@ def test_remote_overlay_binds_loopback_or_uds_only():
     for mount in api["Mounts"]:
         assert targets[mount["Destination"]]["read_only"] is (mount["RW"] is False)
     assert targets["/app/instance-state"]["source"] == "pkm-example_instance-state"
-    for key in ("ports", "healthcheck", "depends_on", "build"):
+    for key in ("ports", "depends_on", "build"):
         assert key not in ingress
+    # Not the API's copied probe: its own socket (#7001).
+    assert ingress["healthcheck"]["test"][-1].endswith("/run/ingress.sock")
 
     for name in ("remote-mcp", "remote-consent"):
         service = services[name]
@@ -349,3 +351,38 @@ def test_overlay_validates_with_docker_compose(tmp_path):
         check=False,
     )
     assert result.returncode == 0, result.stderr
+
+
+def test_remote_services_probe_their_own_listener():
+    """#7001: no service may inherit the image's API probe of :8000/readyz."""
+    import socket
+    import subprocess
+    import sys
+
+    from app.remote_mcp.compose_overlay import INGRESS_SOCKET
+
+    services = _render()["services"]
+    expected = {"remote-ingress": INGRESS_SOCKET, "remote-mcp": "18471", "remote-consent": "18472"}
+    for name, target in expected.items():
+        test = services[name]["healthcheck"]["test"]
+        assert test[:3] == ["CMD", "python", "-c"] and test[-1] == target, name
+        assert "8000" not in " ".join(test) and "readyz" not in " ".join(test)
+
+    # The probes really pass against a live listener and fail without one.
+    probe = services["remote-mcp"]["healthcheck"]["test"][3]
+    with socket.socket() as server:
+        server.bind(("127.0.0.1", 0))
+        server.listen()
+        port = str(server.getsockname()[1])
+        assert subprocess.run([sys.executable, "-c", probe, port], check=False).returncode == 0
+    assert subprocess.run([sys.executable, "-c", probe, port], check=False,
+                          stderr=subprocess.DEVNULL).returncode != 0
+    uds_probe = services["remote-ingress"]["healthcheck"]["test"][3]
+    import tempfile
+
+    with tempfile.TemporaryDirectory(dir="/tmp") as short:  # AF_UNIX paths are short on macOS
+        path = f"{short}/s.sock"
+        with socket.socket(socket.AF_UNIX) as server:
+            server.bind(path)
+            server.listen()
+            assert subprocess.run([sys.executable, "-c", uds_probe, path], check=False).returncode == 0
