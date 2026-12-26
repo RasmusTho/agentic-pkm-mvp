@@ -88,8 +88,6 @@ class NativeShellBoundary:
             shutil.copy2(REPO / relative, destination)
         shutil.copytree(REPO / 'scripts/lib', root / 'scripts/lib')
         (root / 'config/tts-disabled').mkdir()
-        pin = root / 'config/deploy' / (native.cfg.channel + '.env')
-        pin.write_text(pin.read_text() + 'MVR03_PRINCIPAL_LOOPBACK_LISTENER=0\n')
         native.cfg.runtime_env_file.write_text(native.cfg.runtime_env_file.read_text()
             + f'LOCAL_UID={os.getuid()}\nLOCAL_GID={os.getgid()}\nTTS_ENABLED=false\n'
             + 'API_KEY=synthetic-product-auth-key\nCOMPANION_UI_PROXY_HOSTS=companion-ui\n')

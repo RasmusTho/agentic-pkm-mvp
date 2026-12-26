@@ -386,22 +386,41 @@ def _command(argv: list[str], *, cwd: Path | None = None, env: dict[str, str] | 
     return result.stdout
 
 
-def _channel_values(path: Path, keys: set[str], *, literal: bool = False) -> dict[str, str]:
+def _channel_values(path: Path, keys: set[str]) -> dict[str, str]:
     from scripts.compose_env import channel_selected_values
 
     try:
-        return channel_selected_values(path.read_bytes().decode("utf-8"), keys, literal=literal)
+        return channel_selected_values(path.read_bytes().decode("utf-8"), keys)
     except (OSError, UnicodeError, ValueError, LookupError):
         raise PostgresDeployError() from None
+
+
+def _runtime_values(path: Path, keys: set[str]) -> dict[str, str]:
+    """Read generated runtime settings with the existing bounded decoder."""
+    from scripts.compose_env import compose_env_value
+
+    values: dict[str, str] = {}
+    try:
+        lines = path.read_text(encoding='utf-8').splitlines()
+    except (OSError, UnicodeError):
+        raise PostgresDeployError() from None
+    for line in lines:
+        match = re.match(r'^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=(.*)$', line.strip())
+        if match and match.group(1) in keys:
+            key, raw = match.groups()
+            if key in values:
+                raise PostgresDeployError()
+            values[key] = compose_env_value(raw)
+    return values
 
 
 def validate_database_inputs(environment: Any, paths: list[Path]) -> None:
     keys = {'DATABASE_URL', 'DB_DSN', 'POSTGRES_PASSWORD', 'PGPASSWORD',
             'PGPASSFILE', 'PGSERVICE', 'PGSERVICEFILE'}
     sources = [dict(environment)]
-    for path in paths:
+    for index, path in enumerate(paths):
         if path.exists():
-            sources.append(_channel_values(path, keys))
+            sources.append((_channel_values if index == 0 else _runtime_values)(path, keys))
     for source in sources:
         for key in ('POSTGRES_PASSWORD', 'PGPASSWORD', 'PGPASSFILE', 'PGSERVICE', 'PGSERVICEFILE'):
             if source.get(key):
@@ -468,6 +487,10 @@ def _validate_deploy_channel_settings(config: LinuxConfig, *, principal_cutover:
     values = _channel_values(pin, {
         'DEPLOY_ACTIVATION_SCOPE', 'DESIGN_HANDOFF_APP_LOCAL_SETTINGS', 'MVR03_PRINCIPAL_LOOPBACK_LISTENER',
     }) if pin.exists() else {}
+    if config.channel == 'prod' and pin.exists():
+        aliases = _channel_values(pin, {'YOUTUBE_RUNTIME_ENV_FILE_API', 'YOUTUBE_RUNTIME_ENV_FILE_WATCHER'})
+        if any(value not in {'', '/dev/null'} for value in aliases.values()):
+            raise PostgresDeployError()
     try:
         validate_activation_scope(values.get('DEPLOY_ACTIVATION_SCOPE', 'full'), config.channel)
     except ValueError:
@@ -489,8 +512,9 @@ def effective_database_fields(config: LinuxConfig, environment: Any) -> dict[str
     paths = database_input_files(config)
     validate_database_inputs(environment, paths)
     sources = [dict(environment)]
-    for path in paths:
-        sources.append(_channel_values(path, {'DATABASE_URL', 'DB_DSN'}) if path.exists() else {})
+    for index, path in enumerate(paths):
+        reader = _channel_values if index == 0 else _runtime_values
+        sources.append(reader(path, {'DATABASE_URL', 'DB_DSN'}) if path.exists() else {})
     explicit = next((source.get('DATABASE_URL') or source.get('DB_DSN')
                      for source in sources if source.get('DATABASE_URL') or source.get('DB_DSN')), None)
     fields = credential_free_database_fields(explicit) if explicit else {}
@@ -1245,7 +1269,21 @@ def require_cutover_target_config(config: LinuxConfig, selected: AuthorityCutove
     """Match the shell's pin-before-runtime selected source, without selecting it."""
     keys = {'VAULT_HOST_ROOT', 'VAULT_ROOT', 'VAULT_ROOT_' + config.channel.upper(),
             'WATCHER_VAULT_PATH', 'INSTANCE_OWNERSHIP_HOST_STATE_DIR'}
-    sources = [_channel_values(path, keys) for path in database_input_files(config)]
+    from scripts.compose_env import compose_env_value
+
+    pin, runtime = database_input_files(config)
+    runtime_values: dict[str, str] = {}
+    try:
+        lines = runtime.read_text(encoding='utf-8').splitlines()
+    except (OSError, UnicodeError):
+        raise PostgresDeployError() from None
+    for line in lines:
+        key, separator, value = line.partition('=')
+        if separator and key in keys:
+            if key in runtime_values:
+                raise PostgresDeployError()
+            runtime_values[key] = compose_env_value(value)
+    sources = [_channel_values(pin, keys), runtime_values]
     root = sources[0].get('VAULT_HOST_ROOT') or sources[1].get('VAULT_HOST_ROOT')
     if root != selected.root:
         raise PostgresDeployError()
@@ -1267,6 +1305,7 @@ def _git_bytes(root: Path, *args: str) -> bytes:
 
 def _capture_watch_configured(config: LinuxConfig) -> bool:
     """Mirror deploy_channel.sh's fail-closed runtime-file selection."""
+    from scripts.compose_env import compose_env_value
 
     runtime_path = database_input_files(config)[1]
     try:
@@ -1277,8 +1316,15 @@ def _capture_watch_configured(config: LinuxConfig) -> bool:
         raise PostgresDeployError() from None
     if not runtime_path.is_file() or not os.access(runtime_path, os.R_OK):
         raise PostgresDeployError()
-    return bool(_channel_values(runtime_path, {'HEIMDAL_CAPTURE_WATCH_DIR'})
-                .get('HEIMDAL_CAPTURE_WATCH_DIR', '').strip())
+    try:
+        lines = runtime_path.read_text(encoding='utf-8').splitlines()
+    except (OSError, UnicodeError):
+        raise PostgresDeployError() from None
+    values = [line[len('HEIMDAL_CAPTURE_WATCH_DIR='):]
+              for line in lines if line.startswith('HEIMDAL_CAPTURE_WATCH_DIR=')]
+    if len(values) > 1:
+        raise PostgresDeployError()
+    return bool(values and compose_env_value(values[0]).strip())
 
 
 def _pin_value(config: LinuxConfig, key: str) -> str:
@@ -2572,14 +2618,32 @@ class LinuxEffects:
             raise PostgresDeployError()
 
         def env_values(path: Path) -> dict[str, str]:
-            return _channel_values(path, {'VAULT_HOST_ROOT', 'VAULT_ROOT', 'VAULT_ROOT_' + cfg.channel.upper(),
-                'WATCHER_VAULT_PATH', 'LLM_PROVIDER', 'EMBED_PROVIDER', 'EMBED_MODEL', 'STORE_BACKEND'})
+            if path == cfg.root / 'config/deploy' / (cfg.channel + '.env'):
+                return _channel_values(path, {'VAULT_HOST_ROOT', 'VAULT_ROOT', 'VAULT_ROOT_' + cfg.channel.upper(),
+                    'WATCHER_VAULT_PATH', 'LLM_PROVIDER', 'EMBED_PROVIDER', 'EMBED_MODEL', 'STORE_BACKEND'})
+            from scripts.compose_env import compose_env_value
+
+            values: dict[str, str] = {}
+            try:
+                lines = path.read_text(encoding='utf-8').splitlines()
+            except (OSError, UnicodeError):
+                raise PostgresDeployError() from None
+            for line in lines:
+                match = re.match(
+                    r'^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=(.*)$',
+                    line.strip(),
+                )
+                if match:
+                    key, raw = match.groups()
+                    if key in values:
+                        raise PostgresDeployError()
+                    values[key] = compose_env_value(raw)
+            return values
 
         pin_path, runtime_path = database_input_files(cfg)
         defaults_path = cfg.root / 'config/runtime.defaults.env'
         pin_values = env_values(pin_path)
         runtime_values = env_values(runtime_path)
-        runtime_values.update(_channel_values(runtime_path, {'VAULT_HOST_ROOT'}, literal=True))
         defaults_values = env_values(defaults_path)
         selected_host_root = pin_values.get('VAULT_HOST_ROOT') or runtime_values.get('VAULT_HOST_ROOT', '')
         selected_root = selected.root if selected is not None else selected_host_root
@@ -3312,10 +3376,13 @@ class LinuxEffects:
         # Read only the two already-governed selectors. Never forward a channel
         # env file, its credentials or ambient caller TTS values to the image.
         runtime_path = _runtime_env_file_path(self.config.runtime_env_file)
-        try:
-            selectors = _channel_values(runtime_path, {'TTS_ENABLED', 'TTS_HOST_ROOT'}, literal=True)
-        except PostgresDeployError:
-            raise NativeWebRefusal('selected_tts_configuration_ambiguous') from None
+        selectors: dict[str, str] = {}
+        for line in runtime_path.read_text().splitlines():
+            key, separator, value = line.partition('=')
+            if separator and key in {'TTS_ENABLED', 'TTS_HOST_ROOT'}:
+                if key in selectors:
+                    raise NativeWebRefusal('selected_tts_configuration_ambiguous')
+                selectors[key] = value
         root = Path(selectors.get('TTS_HOST_ROOT', ''))
         if selectors.get('TTS_ENABLED') != 'true' or not root.is_absolute() or not root.is_dir():
             raise NativeWebRefusal('selected_local_tts_unavailable')

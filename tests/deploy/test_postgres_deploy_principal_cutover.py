@@ -48,7 +48,7 @@ def native(tmp_path, monkeypatch, request, admitted_bws_caller):
     (root / 'config/deploy').mkdir(parents=True)
     runtime = root / 'runtime.env'
     runtime.write_text('DATABASE_URL=postgresql://app@fixture-db:5432/app_' + channel + '\n')
-    (root / 'config/deploy' / (channel + '.env')).write_text('APP_IMAGE_TAG=' + SHA + '\n')
+    (root / 'config/deploy' / (channel + '.env')).write_text('APP_IMAGE_TAG=' + SHA + '\nMVR03_PRINCIPAL_LOOPBACK_LISTENER=0\n')
     sources = tmp_path / 'sources'
     sources.mkdir(mode=0o700)
     owner = tmp_path / 'ownership'
@@ -180,7 +180,7 @@ def test_native_principal_cutover_is_explicit_and_request_bound(native, tmp_path
         with patch.object(subprocess, 'run', native.real_run):
             objects, native.sha = _repository(tmp_path)
         (native.cfg.root / 'config/deploy' / (native.cfg.channel + '.env')).write_text(
-            'APP_IMAGE_TAG=' + native.sha + '\n')
+            'APP_IMAGE_TAG=' + native.sha + '\nMVR03_PRINCIPAL_LOOPBACK_LISTENER=0\n')
 
         def git_port(_runner, *arguments):
             return native.real_run(['git', '-C', str(objects), *arguments],

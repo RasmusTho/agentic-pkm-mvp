@@ -673,18 +673,25 @@ def _run_checked(command: Sequence[str], *, label: str, env: dict[str, str] | No
     return result.stdout
 
 
-def _read_env_bytes(raw: bytes) -> dict[str, str]:
-    from scripts.compose_env import channel_interpolation_values, channel_selected_values
+def _read_env_bytes(raw: bytes, *, channel_pin: bool = False) -> dict[str, str]:
+    from scripts.compose_env import channel_interpolation_values, compose_env_value
 
     try:
         text = raw.decode("utf-8")
-        protected = {"VAULT_HOST_ROOT", "VAULT_ROOT", "VAULT_ROOT_DEV", "VAULT_ROOT_TEST",
-                     "VAULT_ROOT_PROD", "WATCHER_VAULT_PATH", "WATCHER_RUNTIME_ENV_FILE",
-                     "DESIGN_HANDOFF_APP_LOCAL_SETTINGS"}
-        channel_selected_values(text, protected)
-        return channel_interpolation_values(text)
+        if channel_pin:
+            return channel_interpolation_values(text)
     except (UnicodeError, ValueError, LookupError):
         raise InventoryError("legacy owner config source is invalid") from None
+    # Other sources retain their existing value interpretation.
+    values: dict[str, str] = {}
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        match = re.match(r"^(?:export[ \t]+)?([A-Za-z_][A-Za-z0-9_]*)[ \t]*=(.*)$", line)
+        if match:
+            values[match.group(1)] = compose_env_value(match.group(2))
+    return values
 
 
 class _AppLocalMalformed(RuntimeError):
@@ -1154,7 +1161,7 @@ def _config_legacy_owner_sources(
         )
         if raw is None:
             continue
-        values = _read_env_bytes(raw)
+        values = _read_env_bytes(raw, channel_pin=path == root / "config/deploy" / f"{channel}.env")
         for owner_root in _roots_from_values(values, channel=channel):
             owners.append(LegacyOwnerRecord(channel, str(owner_root), source="config_env"))
         runtime_ref = values.get("WATCHER_RUNTIME_ENV_FILE", "").strip()

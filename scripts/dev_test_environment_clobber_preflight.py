@@ -104,16 +104,12 @@ def _deploy_env_file_interpolation_environ(
     merged.update(pin_values)
     merged.update(os.environ)
 
-    # The wrapper selects from the pin, ignoring an ambient selector, and
-    # exports its channel-specific default for both absent and empty values.
-    if os.environ.get("HOST_SECRET_PROVIDER") == "bws":
-        selected = os.environ.get("BWS_DEPLOY_RUNTIME_ENV_FILE", "")
-        if not selected.startswith("/"):
-            raise ValueError("invalid runtime selector")
-    else:
-        selected = pin_values.get("WATCHER_RUNTIME_ENV_FILE")
-        selected = selected or _RUNTIME_ENV_DEFAULTS[channel]
-    merged["WATCHER_RUNTIME_ENV_FILE"] = selected
+    # ``deploy_channel_compose`` resolves this selector before calling
+    # Compose, then exports the selected value. The channel deploy env file
+    # may override it, but when it does not the test channel must still use
+    # its wrapper-derived ``tmp-test`` default rather than the base-compose
+    # expression's dev-shaped fallback.
+    merged.setdefault("WATCHER_RUNTIME_ENV_FILE", _RUNTIME_ENV_DEFAULTS[channel])
     return merged
 
 

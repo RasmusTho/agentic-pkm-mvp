@@ -271,7 +271,7 @@ import os
 import sys
 
 sys.path.insert(0, os.environ["DEPLOY_REPO_ROOT"])
-from scripts.compose_env import channel_selected_values
+from scripts.compose_env import compose_env_value
 
 path = Path(os.environ["RUNTIME_ENV_FILE"])
 try:
@@ -288,12 +288,16 @@ if not path.is_file() or not os.access(path, os.R_OK):
     raise SystemExit(0)
 
 try:
-    values = channel_selected_values(path.read_bytes().decode("utf-8"), {"HEIMDAL_CAPTURE_WATCH_DIR"})
-except (OSError, UnicodeError, ValueError, LookupError):
+    lines = path.read_text(encoding="utf-8").splitlines()
+except (OSError, UnicodeError):
     print("blocked")
     raise SystemExit(0)
 
-if values.get("HEIMDAL_CAPTURE_WATCH_DIR", "").strip():
+values = [compose_env_value(line[len("HEIMDAL_CAPTURE_WATCH_DIR="):]) for line in lines
+          if line.startswith("HEIMDAL_CAPTURE_WATCH_DIR=")]
+if len(values) > 1:
+    print("blocked")
+elif values and values[0].strip():
     print("configured")
 else:
     print("disabled")

@@ -45,15 +45,21 @@ _deploy_channel_env_value() {
     [ -z "${default}" ] || printf '%s\n' "${default}"
     return 0
   fi
+  local operation=channel-value
+  # These selectors historically use literal host values when exported to
+  # Compose, including a space and # in an unquoted host path.
+  case "${key}" in
+    LLM_PROVIDER|VAULT_HOST_ROOT|DEVUI_VM102_RECEIPT_HOST_DIR) operation=channel-raw-value ;;
+  esac
   "${PYTHON:-python3}" "${_deploy_channel_compose_lib_dir}/../compose_env.py" \
-    channel-value "${file_path}" "${key}" "${default}"
+    "${operation}" "${file_path}" "${key}" "${default}"
 }
 
 # The runtime exporter writes these governed selectors literally, including
 # spaces and # in host paths. Do not apply Compose inline-comment decoding.
 _deploy_channel_runtime_value() {
-  "${PYTHON:-python3}" "${_deploy_channel_compose_lib_dir}/../compose_env.py" \
-    runtime-value "${1:?runtime env file required}" "${2:?env key required}"
+  local file_path="${1:?runtime env file required}" key="${2:?env key required}"
+  awk -v key="${key}" 'index($0, key "=") == 1 { print substr($0, length(key) + 2); exit }' "${file_path}"
 }
 
 _deploy_channel_resolve_runtime_env_file() {

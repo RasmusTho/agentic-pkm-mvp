@@ -1804,3 +1804,27 @@ def test_channel_wrappers_preserve_multiline_layout_records(tmp_path: Path, wrap
     assert observed["TTS_ENABLED"] is None and observed["UNEXPECTED_FIELD"] is None
     assert "\nTTS_ENABLED=1\n" in observed["VAULT_INBOX_DIR_REL"]
     assert observed["OLLAMA_MODEL"] is None and "\nmodel continuation\n" in observed["_PKM_STARTUP_OLLAMA_MODEL_DEFAULT"]
+
+
+@pytest.mark.parametrize("key", ["MVR03_PRINCIPAL_CUTOVER", "MVR06_BACKGROUND_CUTOVER"])
+def test_startup_channel_rejects_residual_carriage_return_before_cutover(tmp_path: Path, key: str) -> None:
+    defaults = tmp_path / "defaults.env"
+    defaults.write_bytes(f"{key}=1\r\r\n".encode())
+    result = subprocess.run(
+        ["bash", "-c", 'source scripts/lib/load_env_defaults.sh; load_env_defaults_file "$1" channel-runtime-launcher',
+         "_", str(defaults)], cwd=REPO_ROOT, env={"PATH": os.environ["PATH"], "HOME": str(tmp_path)},
+        capture_output=True, check=False,
+    )
+    assert result.returncode != 0
+    assert key.encode() not in result.stdout + result.stderr
+
+
+def test_startup_channel_accepts_crlf_record_terminators(tmp_path: Path) -> None:
+    defaults = tmp_path / "defaults.env"
+    defaults.write_bytes(b"MVR03_PRINCIPAL_CUTOVER=1\r\n")
+    result = subprocess.run(
+        ["bash", "-c", 'source scripts/lib/load_env_defaults.sh; load_env_defaults_file "$1" channel-runtime-launcher; '
+         'printf %s "$MVR03_PRINCIPAL_CUTOVER"', "_", str(defaults)], cwd=REPO_ROOT,
+        env={"PATH": os.environ["PATH"], "HOME": str(tmp_path)}, capture_output=True, check=False,
+    )
+    assert result.returncode == 0 and result.stdout == b"1"

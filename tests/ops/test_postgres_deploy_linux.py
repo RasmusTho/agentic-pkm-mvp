@@ -450,3 +450,21 @@ def test_guard_checks_file_protocol_of_the_image_compose_selects() -> None:
     checkpoint = source.split("checkpoint['name'] = 'selected_image_file_protocol'", 1)[1]
     checkpoint = checkpoint.split("checkpoint['name'] = 'database_target_binding'", 1)[0]
     assert "require_file_protocol(cfg.root, compose_selected_revision(pin, os.environ))" in checkpoint
+
+
+@pytest.mark.parametrize("key", ["YOUTUBE_RUNTIME_ENV_FILE_API", "YOUTUBE_RUNTIME_ENV_FILE_WATCHER"])
+def test_native_prod_refuses_channel_alias_before_effects(tmp_path, key):
+    from types import SimpleNamespace
+    from app.ops import postgres_deploy_linux as linux
+
+    deploy = tmp_path / "config/deploy"
+    deploy.mkdir(parents=True)
+    (deploy / "prod.env").write_text(
+        "OTHER='unused\n" + key + "=/forged\nend'\n"
+        + f"export {key} = /fixture/wrong.env\n"
+    )
+    config = SimpleNamespace(root=tmp_path, channel="prod")
+    with pytest.raises(PostgresDeployError):
+        linux._validate_deploy_channel_settings(config, principal_cutover=False)
+    (deploy / "prod.env").write_text(f"{key}=/dev/null\n")
+    linux._validate_deploy_channel_settings(config, principal_cutover=False)
