@@ -5,6 +5,7 @@ import hashlib
 import logging
 import os
 import stat
+import sys
 import time
 from collections.abc import Callable
 from contextlib import ExitStack
@@ -3096,4 +3097,6 @@ _EVENT_DEDUP = _EventDedup()
 
 
 if __name__ == "__main__":
-    raise SystemExit("Start the outbox worker with python -m app.cli.outbox_worker")
+    # Older pinned Compose roots still launch this module. Replace the process
+    # so signals reach the canonical worker and only the CLI composes handlers.
+    os.execv(sys.executable, [sys.executable, "-m", "app.cli.outbox_worker", *sys.argv[1:]])
