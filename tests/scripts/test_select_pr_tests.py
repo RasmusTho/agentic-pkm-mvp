@@ -215,6 +215,21 @@ def test_companion_note_helper_selects_source_boundary_coverage() -> None:
     assert "subsystems=watcher_sync,store_ingest,outbox_worker" in result.stdout
 
 
+def test_health_snapshot_and_write_policy_select_boundary_coverage() -> None:
+    paths = ["app/health_snapshot.py", "app/write_guard_policy.py"]
+    selection = select_tests(paths)
+    assert not selection.full_suite and not selection.unowned_paths
+    assert selection.subsystems == ("runtime_health", "store_ingest")
+    assert {
+        "tests/health",
+        "tests/test_write_guard.py",
+        "tests/architecture/test_write_guard_health_boundary.py",
+        "tests/services/test_write_guard.py",
+    } <= set(selection.targets)
+    for sibling in ("app/health_snapshot_extra.py", "app/write_guard_policy_extra.py"):
+        assert select_tests([*paths, sibling]).unowned_paths == (sibling,)
+
+
 @pytest.mark.parametrize(
     "path",
     (
