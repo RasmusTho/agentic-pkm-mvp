@@ -87,6 +87,7 @@ from app.outbox.durable import (
     ack_outbox,
     begin_singleton_effect_attempt,
     bootstrap,
+    bump_index_preflight_attempts,
     bump_outbox_attempts,
     count_deferred_outbox_rows,
     derive_idempotency_key,
@@ -608,6 +609,8 @@ def run_once(
         except Exception as exc:
             if guarded or classify_dispatch_failure(exc) is not DispatchFailure.INDETERMINATE:
                 raise
+            if isinstance(guarded, _IndexEffectAdmission):
+                guarded()
             _dead_letter_and_ack(
                 message["id"], topic=topic, payload=payload,
                 reason="dispatch_indeterminate", attempts=0,
@@ -1818,6 +1821,7 @@ def _record_failed_dispatch(
     trace_id: str | None,
     error: BaseException,
     source_vault_binding_id: str = COMPATIBILITY_BINDING_ID,
+    index_preflight: bool = False,
 ) -> bool:
     """Record one failed dispatch: bump the poison budget, dead-letter at the cap.
 
@@ -1838,6 +1842,8 @@ def _record_failed_dispatch(
     reason = f"dispatch_failed:{type(error).__name__}"
     conn = open_outbox_txn_conn()
     if conn is None:
+        if index_preflight:
+            raise SingletonEffectBlocked("index preflight failure could not be recorded safely")
         attempts = 0
         try:
             attempts = bump_outbox_attempts(message_id)
@@ -1864,8 +1870,15 @@ def _record_failed_dispatch(
     try:
         attempts = 0
         try:
-            attempts = bump_outbox_attempts(conn, message_id)
+            attempts = (
+                bump_index_preflight_attempts(conn, str(message_id))
+                if index_preflight else bump_outbox_attempts(conn, message_id)
+            )
+            if index_preflight and not attempts:
+                raise SingletonEffectBlocked("index preflight row requires reconciliation")
         except Exception:
+            if index_preflight:
+                raise
             logger.exception(
                 "worker failed to record dispatch attempt topic=%s id=%s",
                 topic,
@@ -2979,6 +2992,8 @@ def run(
                         )
                         failure = classify_dispatch_failure(handler_exc)
                         if failure is DispatchFailure.INDETERMINATE:
+                            if isinstance(guarded, _IndexEffectAdmission):
+                                guarded()
                             # A sent request cannot safely be dispatched again.
                             _dead_letter_and_ack(
                                 message["id"], topic=topic, payload=payload,
@@ -3011,6 +3026,7 @@ def run(
                             payload=payload,
                             trace_id=None if trace_id == "-" else trace_id,
                             error=handler_exc,
+                            index_preflight=isinstance(guarded, _IndexEffectAdmission),
                             source_vault_binding_id=str(
                                 message.get("vault_binding_id") or COMPATIBILITY_BINDING_ID
                             ),

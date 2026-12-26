@@ -155,7 +155,138 @@ def test_dispatch_failure_policy_contract(tmp_path, monkeypatch):
     assert events[2] == ("ack", "schema-row")
 
 
+def _exercise_index_preflight_poison(tmp_path, monkeypatch):
+    import sqlite3
+
+    from app.components.llm.router import LLMRouteError
+    from app.outbox import durable
+    from app.outbox.dispatch_topics import (
+        INDEX_EFFECT_STARTED, INDEX_PREFLIGHT_FAILED, SINGLETON_GUARD_VERSION,
+    )
+    from app.settings import ingestion
+    from app.write_guard import DEFAULT_WRITE_GUARD
+
+    root = tmp_path / "preflight"
+    root.mkdir()
+    db = root / "guard.sqlite"
+    with sqlite3.connect(db) as conn:
+        conn.execute("create table outbox (id text, topic text, delivered_at text, attempts integer, stamp text)")
+        conn.execute("insert into outbox values (?, ?, null, 0, ?)",
+                     ("index-row", INDEX_EMBEDDING_REQUESTED, SINGLETON_GUARD_VERSION))
+
+    class Connection:
+        def __init__(self, autocommit=False):
+            self.conn = sqlite3.connect(db, isolation_level=None if autocommit else "")
+
+        def cursor(self):
+            return self
+
+        def execute(self, sql, params):
+            sql = sql.replace(
+                "payload = jsonb_set(payload, '{meta,legacy_singleton_effect_guard}', to_jsonb(%s::text), false)",
+                "stamp = %s",
+            ).replace("payload #>> '{meta,legacy_singleton_effect_guard}'", "stamp")
+            self.result = self.conn.execute(sql.replace("%s", "?"), params)
+
+        def fetchone(self):
+            return self.result.fetchone()
+
+        def commit(self):
+            self.conn.commit()
+
+        def rollback(self):
+            self.conn.rollback()
+
+        def close(self):
+            self.conn.close()
+
+    _worker_tick_setup(monkeypatch, root)
+    monkeypatch.setattr(DEFAULT_WRITE_GUARD, "snapshot_fn", lambda: {"state": "healthy"})
+    monkeypatch.setattr(worker, "bootstrap", lambda: None)
+    monkeypatch.setattr(worker, "_ensure_logging_configured", lambda: None)
+    monkeypatch.setattr(worker, "maybe_start_worker_metrics_server", lambda: None)
+    monkeypatch.setattr(worker, "_resolve_optional_vault_root", lambda *_: root)
+    monkeypatch.setattr(worker, "_many_binding_supervisor", lambda: None)
+    monkeypatch.setattr(worker, "require_upgrade_drained", lambda *_: None)
+    monkeypatch.setattr(worker, "write_worker_heartbeat", lambda **_: None)
+    monkeypatch.setattr(ingestion, "ingest_settings", lambda **_: None)
+    monkeypatch.setattr(durable, "_open_conn", lambda: Connection(True))
+    monkeypatch.setattr(worker, "open_outbox_txn_conn", Connection)
+    monkeypatch.setattr(worker, "begin_singleton_effect_attempt", durable.begin_singleton_effect_attempt)
+    monkeypatch.setenv("WORKER_MAX_DISPATCH_ATTEMPTS", "2")
+    message = {"id": "index-row", "topic": INDEX_EMBEDDING_REQUESTED,
+               "payload": {"object_id": _OBJECT_ID}}
+    monkeypatch.setattr(worker, "poll_outbox_one", lambda: message)
+    monkeypatch.setattr(consumer, "ObjectStore", lambda: SimpleNamespace(get_object=lambda *_a, **_k:
+        SimpleNamespace(uuid=_OBJECT_ID, kind="note", payload={"content": "synthetic"}, source_ref="test")))
+    monkeypatch.setattr(consumer, "get_vector_index", lambda: SimpleNamespace(upsert=lambda **_k: None))
+    monkeypatch.setattr(consumer, "get_embedding_identity", lambda **_k:
+        SimpleNamespace(provider="synthetic", model="test", dim=2, normalize=False))
+    monkeypatch.setattr(consumer, "ensure_index_primary_identity", lambda *_: None)
+    monkeypatch.setattr(consumer.outbox_events, "emit_index_embedding_created", lambda **_: None)
+    monkeypatch.setattr(consumer, "get_embeddings_client", lambda *_: (_ for _ in ()).throw(
+        LLMRouteError("synthetic invalid route")))
+    audits = []
+    monkeypatch.setattr(worker, "_dead_letter_outbox_message", lambda *a, **k: audits.append(k["attempts"]))
+
+    def ack(*args):
+        if len(args) == 1:
+            raise OSError("ack lost")
+        conn, row = args
+        conn.conn.execute("update outbox set delivered_at='done' where id=?", (row,))
+        return True
+
+    monkeypatch.setattr(worker, "ack_outbox", ack)
+    def row_state():
+        with sqlite3.connect(db) as conn:
+            return conn.execute("select attempts, stamp, delivered_at from outbox").fetchone()
+
+    with pytest.raises(LLMRouteError):
+        worker.run(interval=0, stop_after_ticks=1, handlers=production_outbox_handlers())
+    assert row_state() == (1, INDEX_PREFLIGHT_FAILED, None)
+
+    sends = []
+    monkeypatch.setattr(consumer, "get_embeddings_client", lambda *_: SimpleNamespace(
+        embed_text=lambda text: sends.append(text) or [0.25, 0.75], close=lambda: None))
+    with pytest.raises(OSError, match="ack lost"):
+        worker.run_once(vault_root=root, handlers=production_outbox_handlers())
+    assert row_state() == (2, INDEX_EFFECT_STARTED, None)
+    assert worker.run_once(vault_root=root, handlers=production_outbox_handlers()).state == "singleton_reconciliation_required"
+    conn = Connection(True)
+    try:
+        assert durable.bump_index_preflight_attempts(conn, "index-row") == 0
+    finally:
+        conn.close()
+    assert sends == ["synthetic"]
+
+    # A permanent preflight failure still exhausts the existing poison budget.
+    with sqlite3.connect(db) as conn:
+        conn.execute("update outbox set attempts=0, stamp=?, delivered_at=null", (SINGLETON_GUARD_VERSION,))
+    monkeypatch.setattr(consumer, "get_embeddings_client", lambda *_: (_ for _ in ()).throw(
+        LLMRouteError("synthetic invalid route")))
+    with pytest.raises(LLMRouteError):
+        worker.run(interval=0, stop_after_ticks=1, handlers=production_outbox_handlers())
+    worker.run(interval=0, stop_after_ticks=1, handlers=production_outbox_handlers())
+    assert row_state() == (2, INDEX_PREFLIGHT_FAILED, "done")
+    assert audits == [2] and sends == ["synthetic"]
+
+    # Unknown or inconsistent history cannot be converted into a preflight failure.
+    for attempts, stamp in ((0, None), (1, SINGLETON_GUARD_VERSION), (0, INDEX_PREFLIGHT_FAILED),
+                            (1, INDEX_EFFECT_STARTED), (0, "forged")):
+        with sqlite3.connect(db) as conn:
+            conn.execute("update outbox set attempts=?, stamp=?, delivered_at=null", (attempts, stamp))
+        conn = Connection(True)
+        try:
+            assert durable.bump_index_preflight_attempts(conn, "index-row") == 0
+        finally:
+            conn.close()
+        assert not durable.begin_singleton_effect_attempt("index-row", INDEX_EMBEDDING_REQUESTED)
+        assert row_state() == (attempts, stamp, None)
+
+
 def test_dispatch_failure_policy_failure_boundary(tmp_path, monkeypatch):
+    with monkeypatch.context() as preflight_patch:
+        _exercise_index_preflight_poison(tmp_path, preflight_patch)
     _exercise_index_process_restart(tmp_path)
     with monkeypatch.context() as guard_patch:
         _exercise_index_recovery(tmp_path, guard_patch)
@@ -284,17 +415,19 @@ def _exercise_index_recovery(tmp_path, monkeypatch):
 
         def execute(self, sql, params):
             assert "attempts = 0" in sql and "legacy_singleton_effect_guard" in sql
-            row, topic, version = params
+            target, row, topic, version, preflight = params
             assert (row, topic) == ("index-row", INDEX_EMBEDDING_REQUESTED)
             with lock:
                 self.result = None
                 if state["failure"] == "before":
                     raise OSError("guard unavailable")
-                if state["attempts"] == 0 and state["stamp"] == version:
-                    state["attempts"] = 1
+                if ((state["attempts"] == 0 and state["stamp"] == version)
+                    or (state["attempts"] > 0 and state["stamp"] == preflight)):
+                    state["attempts"] += 1
+                    state["stamp"] = target
                     if state["failure"] == "after":
                         raise OSError("guard response lost")
-                    self.result = (1,)
+                    self.result = (state["attempts"],)
 
         def fetchone(self):
             return self.result
@@ -358,7 +491,7 @@ def _exercise_index_recovery(tmp_path, monkeypatch):
     assert worker.run_once(vault_root=root, handlers=handlers).state == "singleton_reconciliation_required"
 
     # A missing handler is refused before the durable attempt.
-    state.update(attempts=0)
+    state.update(attempts=0, stamp=SINGLETON_GUARD_VERSION)
     with pytest.raises(worker.MissingWorkerHandler):
         worker.run_once(vault_root=root, handlers=replace(handlers, process_indexer_event=None))
     assert state["attempts"] == 0
@@ -379,7 +512,7 @@ def _exercise_index_recovery(tmp_path, monkeypatch):
     assert sends == ["synthetic"] and state["attempts"] == 1
 
     # Proven safe retries occur within the same guarded invocation.
-    state.update(attempts=0)
+    state.update(attempts=0, stamp=SINGLETON_GUARD_VERSION)
     sends.clear()
     mode[0] = "retry"
     assert worker.run_once(vault_root=root, handlers=handlers).state == "processed"
@@ -404,6 +537,10 @@ def _index_recovery_process(root):
 
         def execute(self, sql, params):
             assert "attempts = 0" in sql and "legacy_singleton_effect_guard" in sql
+            sql = sql.replace(
+                "payload = jsonb_set(payload, '{meta,legacy_singleton_effect_guard}', to_jsonb(%s::text), false)",
+                "stamp = %s",
+            )
             sql = sql.replace("payload #>> '{meta,legacy_singleton_effect_guard}'", "stamp")
             self.result = self.conn.execute(sql.replace("%s", "?"), params).fetchone()
 

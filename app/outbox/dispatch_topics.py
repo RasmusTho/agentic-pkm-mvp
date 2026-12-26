@@ -42,3 +42,6 @@ SINGLETON_EFFECT_TOPICS = frozenset({
 })
 SINGLETON_GUARD_META = "legacy_singleton_effect_guard"
 SINGLETON_GUARD_VERSION = "attempt-v1"
+INDEX_SINGLETON_EFFECT_TOPIC = "index.embedding.requested"
+INDEX_PREFLIGHT_FAILED = "preflight-failed-v1"
+INDEX_EFFECT_STARTED = "effect-started-v1"
