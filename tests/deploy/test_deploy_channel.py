@@ -4888,8 +4888,8 @@ def test_deploy_ignores_bare_cr_inside_quoted_record(tmp_path: Path, channel: st
 
 @pytest.mark.parametrize("channel", ["dev", "test"])
 @pytest.mark.parametrize("quote", ["'", '"'])
-@pytest.mark.parametrize("separator", ["\x85", "\u2028", "\u2029"])
-def test_deploy_preserves_unicode_separator_in_quoted_record(
+@pytest.mark.parametrize("separator", ["\v", "\f", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029"])
+def test_deploy_preserves_splitline_separator_in_quoted_record(
     tmp_path: Path, channel: str, quote: str, separator: str,
 ) -> None:
     root, env, sha = _deploy_harness(tmp_path)
@@ -4911,8 +4911,8 @@ def test_deploy_preserves_unicode_separator_in_quoted_record(
 
 @pytest.mark.parametrize("channel", ["dev", "test"])
 @pytest.mark.parametrize("quote", ["'", '"'])
-@pytest.mark.parametrize("separator", ["\x85", "\u2028", "\u2029"])
-def test_rollback_preserves_unicode_separator_in_quoted_record(
+@pytest.mark.parametrize("separator", ["\v", "\f", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029"])
+def test_rollback_preserves_splitline_separator_in_quoted_record(
     tmp_path: Path, channel: str, quote: str, separator: str,
 ) -> None:
     root, env, previous_sha = _deploy_harness(tmp_path)
@@ -4934,13 +4934,13 @@ def test_rollback_preserves_unicode_separator_in_quoted_record(
     assert receipt["image_digest"] == "sha256:" + "a" * 64
 
 
-@pytest.mark.parametrize("separator", ["\x85", "\u2028", "\u2029"])
+@pytest.mark.parametrize("separator", ["\v", "\f", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029"])
 @pytest.mark.parametrize("record", [
     "OTHER=plain{separator}MVR03_PRINCIPAL_LOOPBACK_LISTENER=1\n",
     "# comment{separator}DATABASE_URL=postgresql://app@other.invalid/db\n",
     'DATABASE_URL="postgresql://app@db/{separator}other"\n',
 ])
-def test_channel_refuses_unicode_separator_outside_unrelated_quotes(separator: str, record: str) -> None:
+def test_channel_refuses_splitline_separator_outside_unrelated_quotes(separator: str, record: str) -> None:
     from scripts.compose_env import validate_channel_pin
 
     with pytest.raises(ValueError):

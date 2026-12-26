@@ -157,7 +157,7 @@ def _channel_quote_closed(value: str) -> bool:
 
 def channel_records(text: str) -> list[tuple[str | None, str | None, str]]:
     """Keep quoted channel records intact, including their original bytes after decoding."""
-    if any(ord(char) < 32 and char not in "\t\r\n" for char in text) or "\x7f" in text:
+    if any(ord(char) < 32 and char not in "\t\r\n\v\f\x1c\x1d\x1e" for char in text) or "\x7f" in text:
         raise ValueError("invalid channel record")
     parts = text.split("\n")
     lines = [part + "\n" for part in parts[:-1]] + ([parts[-1]] if parts[-1] else [])
@@ -206,7 +206,7 @@ def channel_records(text: str) -> list[tuple[str | None, str | None, str]]:
         "INSTANCE_OWNERSHIP_HOST_STATE_DIR",
     }
     for _, _, raw in records:
-        for separator in re.finditer(r"\r(?!\n)|[\x85\u2028\u2029]", raw):
+        for separator in re.finditer(r"\r(?!\n)|[\v\f\x1c-\x1e\x85\u2028\u2029]", raw):
             prefix = raw[:separator.start()].removeprefix("\ufeff")
             assignment = _CHANNEL_ASSIGNMENT.match(prefix)
             if assignment and not _channel_quote_closed(assignment.group(2)):

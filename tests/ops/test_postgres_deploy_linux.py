@@ -701,8 +701,8 @@ def test_native_ignores_protected_looking_cr_inside_quoted_record(tmp_path, quot
 
 
 @pytest.mark.parametrize("quote", ["'", '"'])
-@pytest.mark.parametrize("separator", ["\x85", "\u2028", "\u2029"])
-def test_native_ignores_unicode_separator_inside_quoted_record(tmp_path, quote, separator):
+@pytest.mark.parametrize("separator", ["\v", "\f", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029"])
+def test_native_ignores_splitline_separator_inside_quoted_record(tmp_path, quote, separator):
     from types import SimpleNamespace
     from app.ops.postgres_deploy_linux import database_input_files
 
