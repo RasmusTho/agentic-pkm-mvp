@@ -119,6 +119,10 @@ def native(tmp_path, monkeypatch, request, admitted_bws_caller):
         elif argv[0] == 'docker':
             assert 'ps' in argv
             output = '[]' if '--format' in argv and 'json' in argv else ''
+        elif argv[:2] == ['bash', '-c'] and argv[2] == (
+            'source "$1"; preflight_instance_state_deployment_legacy_settings "$2" "$3" logical'
+        ):
+            return state.real_run(argv, **kwargs)
         elif argv[:2] == ['bash', str(root / 'scripts/deploy_channel.sh')]:
             plan = cfg.journal.bound_plan(cfg.journal.read().operation_id)
             assert argv[2:] == ['deploy', channel, state.sha, '--image-digest', DIGEST,
@@ -266,6 +270,62 @@ def test_native_worker_rejects_unusable_channel_selectors_before_effects(
     monkeypatch.setattr(linux.LinuxEffects, 'quiescent', lambda _: True)
     result = host.main(_cli(native, cutover=False))
     if accepted:
+        assert result == 0
+        assert effects == ['materialize', 'start-db']
+        assert native.cfg.journal.read().stage == 'committed'
+    else:
+        assert result == 78
+        assert effects == []
+        assert native.cfg.journal.read().stage == 'aborted'
+
+
+@pytest.mark.parametrize('locale', ['C', 'en_US.UTF-8'])
+@pytest.mark.parametrize('form', ['header', 'unsafe-header', 'quoted-comment'])
+def test_native_worker_checks_legacy_path_before_effects(native, monkeypatch, locale, form):
+    import sys
+
+    (native.cfg.root / 'scripts').symlink_to(REPO / 'scripts', target_is_directory=True)
+    pin = native.cfg.root / 'config/deploy' / (native.cfg.channel + '.env')
+    canonical = ('/app/tmp-test' if native.cfg.channel == 'test' else '/app/tmp') + '/agentic-pkm/app-local.md'
+    setting = {
+        'header': f'DESIGN_HANDOFF_APP_LOCAL_SETTINGS\u00a0={canonical}',
+        'unsafe-header': 'DESIGN_HANDOFF_APP_LOCAL_SETTINGS\u00a0=/app/alternate.md',
+        'quoted-comment': f'DESIGN_HANDOFF_APP_LOCAL_SETTINGS="{canonical}"\u00a0# synthetic',
+    }[form]
+    with pin.open('a', encoding='utf-8') as stream:
+        stream.write(setting + '\n')
+    monkeypatch.setenv('LC_ALL', locale)
+    effects = []
+    materialize = linux.LinuxEffects.materialize
+
+    def observe_materialize(self, password):
+        effects.append('materialize')
+        return materialize(self, password)
+
+    monkeypatch.setattr(linux.LinuxEffects, 'materialize', observe_materialize)
+    monkeypatch.setattr(linux.LinuxEffects, 'initialized', lambda _: True)
+    monkeypatch.setattr(linux.LinuxEffects, 'local_database', lambda _: True)
+    monkeypatch.setattr(linux.LinuxEffects, 'database_running', lambda _: False)
+    monkeypatch.setattr(linux.LinuxEffects, 'start_database_only', lambda _: effects.append('start-db'))
+    monkeypatch.setattr(linux.LinuxEffects, 'authenticate', lambda _: None)
+    monkeypatch.setattr(linux.LinuxEffects, 'quiescent', lambda _: True)
+    shell_args = ['bash', '-c',
+                  'source "$1"; preflight_instance_state_deployment_legacy_settings "$2" "$3" logical',
+                  '_', str(REPO / 'scripts/lib/instance_state_deployment.sh'), native.cfg.channel, str(pin)]
+    shell_env = {**os.environ, 'PYTHON': sys.executable}
+    shell = native.real_run(shell_args, env=shell_env, capture_output=True, text=True)
+
+    def wrapper(_argv, **kwargs):
+        return native.real_run(shell_args, env={**kwargs['env'], 'PYTHON': sys.executable},
+                               capture_output=True, text=True)
+
+    native.wrapper = wrapper
+    result = host.main(_cli(native, cutover=False))
+    if form == 'header':
+        assert shell.returncode == 0
+    if form == 'unsafe-header':
+        assert shell.returncode != 0
+    if shell.returncode == 0:
         assert result == 0
         assert effects == ['materialize', 'start-db']
         assert native.cfg.journal.read().stage == 'committed'

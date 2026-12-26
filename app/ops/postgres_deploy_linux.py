@@ -521,6 +521,15 @@ def _validate_deploy_channel_settings(config: LinuxConfig, *, principal_cutover:
     legacy = os.environ.get('DESIGN_HANDOFF_APP_LOCAL_SETTINGS', values.get('DESIGN_HANDOFF_APP_LOCAL_SETTINGS', ''))
     if (legacy or canonical) != canonical:
         raise PostgresDeployError()
+    if 'DESIGN_HANDOFF_APP_LOCAL_SETTINGS' in values:
+        # The shell retains its locale-dependent legacy value handling. Run
+        # that same read-only preflight before native preparation has effects.
+        _command(
+            ['bash', '-c',
+             'source "$1"; preflight_instance_state_deployment_legacy_settings "$2" "$3" logical',
+             '_', str(config.root / 'scripts/lib/instance_state_deployment.sh'), config.channel, str(pin)],
+            cwd=config.root, env={**os.environ, 'PYTHON': sys.executable},
+        )
     if principal_cutover and values.get('MVR03_PRINCIPAL_LOOPBACK_LISTENER') not in {'0', '1'}:
         raise PostgresDeployError()
 

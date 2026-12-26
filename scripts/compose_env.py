@@ -355,15 +355,19 @@ def _channel_command(arguments: list[str]) -> int:
             "channel-image-tag": "image-tag", "channel-image-digest": "image-digest",
         }
         if operation == "channel-record-lines" and len(rest) == 1:
-            # The legacy shell reader owns its original value interpretation.
-            # Validate the selected record, then pass only original headers.
+            # The shell owns the legacy value interpretation. Normalize only
+            # its selected header so awk's locale cannot hide a declaration.
             selected = channel_value(records, rest[0])
             import sys
 
-            # The shell reader refuses a header that its locale cannot interpret.
             sys.stdout.buffer.write(b"1\n" if selected is not None else b"0\n")
-            for _, _, raw in records:
-                sys.stdout.buffer.write(raw.split("\n", 1)[0].encode("utf-8") + b"\n")
+            if selected is not None:
+                for key, _, raw in records:
+                    if key == rest[0]:
+                        header = _CHANNEL_ASSIGNMENT.match(raw.split("\n", 1)[0])
+                        if header is None:
+                            raise ValueError("invalid channel setting header")
+                        sys.stdout.buffer.write((key + "=" + header.group(2)).encode("utf-8") + b"\n")
         elif operation in syntaxes and len(rest) in {1, 2}:
             value = channel_value(records, rest[0], syntax=syntaxes[operation])
             if value is not None:

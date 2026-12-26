@@ -451,9 +451,11 @@ def test_native_plan_refuses_invalid_deploy_selections_before_effects(tmp_path, 
 
 
 def test_native_plan_keeps_explicit_legacy_override_and_valid_cutover(tmp_path, monkeypatch):
+    from pathlib import Path
     from types import SimpleNamespace
     from app.ops import postgres_deploy_linux as linux
 
+    (tmp_path / 'scripts').symlink_to(Path(__file__).resolve().parents[2] / 'scripts', target_is_directory=True)
     deploy = tmp_path / 'config/deploy'
     deploy.mkdir(parents=True)
     (deploy / 'dev.env').write_text(
