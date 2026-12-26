@@ -7,7 +7,6 @@ import base64
 import hashlib
 import json
 import threading
-import time
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
@@ -139,20 +138,13 @@ def owner_writer(tmp_path, control_plane_store, monkeypatch):  # noqa: F811
     return OwnerWriter(tmp_path, control_plane_store, monkeypatch)
 
 
-# The harness readiness window (``readiness_ttl_seconds``). The producer aligns observation
-# windows to multiples of it in UTC, so a test that records readiness just before an edge and
-# submits just after it sees a new observation and one more record (#7003).
-READINESS_WINDOW_SECONDS = 3600
-READINESS_EDGE_MARGIN_SECONDS = 120
+class BifrostReadinessClock(datetime):
+    """Keep the producer inside one UTC window for the lifetime of a test."""
 
-
-def wait_out_readiness_window_edge(*, clock=time.time, sleep=time.sleep,
-                                   window=READINESS_WINDOW_SECONDS,
-                                   margin=READINESS_EDGE_MARGIN_SECONDS) -> None:
-    """Start a Bifrost writer only when the whole test fits inside one readiness window."""
-    remaining = window - clock() % window
-    if remaining < margin:
-        sleep(remaining + 1)
+    @classmethod
+    def now(cls, tz=None):
+        fixed = datetime(2024, 1, 1, 0, 30, tzinfo=timezone.utc)
+        return fixed.astimezone(tz) if tz is not None else fixed.replace(tzinfo=None)
 
 
 class BifrostWriter(OwnerWriter):
@@ -167,7 +159,10 @@ class BifrostWriter(OwnerWriter):
         from tests.builderops.test_issue_delivery_effect_executor import _bifrost_candidate_request
 
         monkeypatch.setenv("BUILDEROPS_RATE_LIMIT_PER_MINUTE", "10000")
-        wait_out_readiness_window_edge()
+        # Only the source producer uses this clock. The service, database and
+        # native timeout keep their real clocks. monkeypatch restores it after
+        # the test, including when a test constructs multiple writers.
+        monkeypatch.setattr(owner_fact_producers, "datetime", BifrostReadinessClock)
         previews = []
         h = self.harness = build(bifrost=True, documentation_owner=True, issue_body=BODY,
             preview_observer=lambda value: previews.append(copy.deepcopy(value)))
@@ -218,7 +213,7 @@ class BifrostWriter(OwnerWriter):
         h.transport.readbacks = ["applied"] * 4
         result = dispatch_issue_sessions(h.approval["context"]["dispatch_plan"], _production_adapter(h),
                                         expected_plan_hash=h.approval["context"]["expected_plan_hash"])
-        assert result["stopped_reason"] == "worker-handoff", result
+        assert result["stopped_reason"] == "worker-handoff", result["sessions"]
         assert h.transport.apply_calls == 4
         self.head, self.merge = h.source_state["head"], h.source_state["merge_sha"]
         source.update(state="closed", state_reason="completed", closed_at="2026-09-17T18:00:00Z", closed_by={"login": "fixture-owner"})
@@ -1016,13 +1011,31 @@ def test_restart_reconciles_written_fact_before_projection(owner_writer, monkeyp
     assert w.read("first").status_code == 503
 
 
-def test_bifrost_writer_waits_out_the_readiness_window_edge(issue_delivery_production_harness):
-    slept = []
-    wait_out_readiness_window_edge(clock=lambda: 7200 - 30, sleep=slept.append)
-    assert slept == [31]
-    wait_out_readiness_window_edge(clock=lambda: 7200 + 600, sleep=slept.append)
-    assert slept == [31]
-    # The constant is the harness's real window.
-    h = issue_delivery_production_harness(bifrost=True, documentation_owner=True)
-    config = h.source_state["documents"][h.approval["repository"]]["owner_documentation"]
-    assert config["readiness_ttl_seconds"] == READINESS_WINDOW_SECONDS
+def test_bifrost_readiness_window_edge_without_wait(issue_delivery_production_harness, monkeypatch):
+    from app.builderops import owner_fact_producers as producer
+
+    class WallClock(datetime):
+        instant = datetime.fromtimestamp(3480.25, timezone.utc)
+
+        @classmethod
+        def now(cls, tz=None):
+            return cls.instant.astimezone(tz) if tz is not None else cls.instant.replace(tzinfo=None)
+
+    original_clock = producer.datetime
+    with monkeypatch.context() as scoped:
+        # Start at the former wait threshold and advance the simulated wall
+        # clock through the edge while the producer stays in its own window.
+        scoped.setattr(producer, "datetime", WallClock)
+        writer = BifrostWriter(issue_delivery_production_harness, scoped)
+        before = writer.binding()
+        receipt_id = before["readiness_receipt_ref"]["id"]
+        counts = tuple(writer.count(table) for table in ("builderops_records", "builderops_receipts", "builderops_outbox"))
+        WallClock.instant = datetime.fromtimestamp(3600.25, timezone.utc)
+        assert producer.datetime.now(timezone.utc) == BifrostReadinessClock.now(timezone.utc)
+        assert writer.binding() == before
+        assert tuple(writer.count(table) for table in ("builderops_records", "builderops_receipts", "builderops_outbox")) == counts
+        receipt = writer.store.get_owner_readiness(writer.repository, receipt_id, writer.subject)
+        window = receipt["receipt_body"]["evidence"]["observation_window"]
+        ttl = writer.harness.source_state["documents"][writer.repository]["owner_documentation"]["readiness_ttl_seconds"]
+        assert ttl == 3600 and window["end"] - window["start"] == ttl
+    assert producer.datetime is original_clock
