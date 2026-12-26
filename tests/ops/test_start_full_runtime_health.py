@@ -1854,8 +1854,8 @@ def test_startup_channel_refuses_encoded_listener_authority(tmp_path: Path) -> N
 
 
 @pytest.mark.parametrize(("key", "value", "message"), [
-    ("MVR03_PRINCIPAL_CUTOVER", '"1"\u00a0 # comment', "channel legacy settings configuration could not be read"),
-    ("MVR06_BACKGROUND_CUTOVER", '"1"\u00a0 # comment', "channel legacy settings configuration could not be read"),
+    ("MVR03_PRINCIPAL_CUTOVER", '"1"\u00a0 # comment', "unterminated quoted value"),
+    ("MVR06_BACKGROUND_CUTOVER", '"1"\u00a0 # comment', "unterminated quoted value"),
     ("MVR03_PRINCIPAL_LOOPBACK_LISTENER", "1\u2003 # comment", "MVR03_PRINCIPAL_LOOPBACK_LISTENER is missing"),
 ])
 def test_startup_does_not_promote_unicode_whitespace_to_authority(tmp_path, key, value, message):
@@ -1873,3 +1873,19 @@ def test_startup_does_not_promote_unicode_whitespace_to_authority(tmp_path, key,
     assert _wait_writer(_start_writer(env)) != 0
     assert message in (Path(env["HOME"]).parent / "startup.log").read_text()
     assert not observation.exists()
+
+
+def test_startup_preserves_bom_comment_before_channel_settings(tmp_path: Path) -> None:
+    env = _prepare_idle_writer(tmp_path)
+    repo = Path(env["STARTUP_HARNESS_REPO_ROOT"])
+    config = repo / "config"
+    config.unlink()
+    (config / "deploy").mkdir(parents=True)
+    (config / "runtime.defaults.env").symlink_to(REPO_ROOT / "config/runtime.defaults.env")
+    (config / "deploy/dev.env").write_text(
+        "\ufeff# metadata\nMVR03_PRINCIPAL_LOOPBACK_LISTENER=0\n", encoding="utf-8",
+    )
+    observation = tmp_path / "docker-env.jsonl"
+    env["STARTUP_HARNESS_ENV_OBSERVATION"] = str(observation)
+    assert _wait_writer(_start_writer(env)) == 0
+    assert observation.exists()

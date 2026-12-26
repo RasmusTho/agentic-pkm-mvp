@@ -114,11 +114,13 @@ if channel_mode:
     # Retain original headers and values. The existing launcher quote
     # grammar determines which declarations it may export.
     records = []
-    for key, value, raw in logical_records:
+    for index, (key, value, raw) in enumerate(logical_records):
         normalized = raw.replace("\r\n", "\n").removesuffix("\n")
         match = pattern.match(normalized.lstrip(" \t"))
         if match and not quote_closed(match.group(2)):
-            raise SystemExit("ERROR: runtime environment defaults contain an unterminated quoted value")
+            later_records = any(item[2].strip(" \t\r\n") for item in logical_records[index + 1:])
+            if match.group(1) in {"MVR03_PRINCIPAL_CUTOVER", "MVR06_BACKGROUND_CUTOVER"} or later_records:
+                raise SystemExit("ERROR: runtime environment defaults contain an unterminated quoted value")
         records.append(normalized)
 
 elif runtime_mode:

@@ -148,7 +148,7 @@ def _channel_quote_closed(value: str) -> bool:
         elif char == "\\":
             escaped = True
         elif char == quote:
-            suffix = value[index + 1:].lstrip(" \t")
+            suffix = value[index + 1:].lstrip()
             if suffix and not suffix.startswith("#"):
                 raise ValueError("invalid channel record")
             return True
@@ -186,7 +186,10 @@ def channel_records(text: str) -> list[tuple[str | None, str | None, str]]:
             records.append((key, value, raw))
         else:
             bare = _CHANNEL_BARE_KEY.fullmatch(line)
-            if not bare and line.strip() and not line.lstrip().startswith("#"):
+            comment = line.lstrip().startswith("#") or (
+                index == 0 and line.startswith("\ufeff") and line[1:].lstrip().startswith("#")
+            )
+            if not bare and line.strip() and not comment:
                 raise ValueError("invalid channel record")
             records.append((bare.group(1) if bare else None, None, raw))
         index += 1

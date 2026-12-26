@@ -593,3 +593,16 @@ def test_native_legacy_path_does_not_trim_non_posix_whitespace(tmp_path, value):
     (deploy / "dev.env").write_text(f"DESIGN_HANDOFF_APP_LOCAL_SETTINGS={value}\n", encoding="utf-8")
     with pytest.raises(PostgresDeployError):
         _validate_deploy_channel_settings(SimpleNamespace(root=tmp_path, channel="dev"), principal_cutover=False)
+
+
+def test_native_accepts_existing_quoted_comment_and_bom_in_previous_pin(tmp_path):
+    from types import SimpleNamespace
+    from app.ops.postgres_deploy_linux import database_input_files
+
+    deploy = tmp_path / "config/deploy"
+    deploy.mkdir(parents=True)
+    (deploy / "dev.env").write_text("APP_IMAGE_TAG=" + "a" * 40 + "\n")
+    (deploy / "dev.previous.env").write_text(
+        '\ufeff# metadata\nOTHER="note"\u00a0 # comment\nAPP_IMAGE_TAG=' + "b" * 40 + "\n", encoding="utf-8",
+    )
+    assert database_input_files(SimpleNamespace(root=tmp_path, channel="dev"))[0] == deploy / "dev.env"

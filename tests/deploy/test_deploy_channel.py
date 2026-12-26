@@ -4768,3 +4768,52 @@ def test_channel_legacy_reader_preserves_existing_nbsp_handling(tmp_path: Path) 
     )
     assert result.returncode == 0
     assert result.stdout.strip() == "/app/tmp/agentic-pkm/app-local.md"
+
+
+@pytest.mark.parametrize("channel", ["dev", "test"])
+def test_rollback_preserves_quoted_comments_and_bom_without_disclosing_tag_comment(tmp_path: Path, channel: str) -> None:
+    root, env, previous_sha = _deploy_harness(tmp_path)
+    (root / "next.py").write_text("# Synthetic candidate\n")
+    subprocess.run(["git", "add", "next.py"], cwd=root, check=True)
+    subprocess.run(["git", "commit", "-qm", "synthetic candidate"], cwd=root, check=True)
+    current_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+    pin = root / f"config/deploy/{channel}.env"
+    previous = root / f"config/deploy/{channel}.previous.env"
+    pin.write_text(
+        '\ufeff# metadata\n' + f'APP_IMAGE_TAG={current_sha} # label="synthetic-detail"\n',
+        encoding="utf-8",
+    )
+    previous.write_text(
+        '\ufeff# metadata\nOTHER="note"\u00a0 # comment\n'
+        + f'APP_IMAGE_TAG={previous_sha}\nAPP_IMAGE_DIGEST_SUFFIX=@sha256:{"a" * 64}\n',
+        encoding="utf-8",
+    )
+    before = pin.read_bytes(), previous.read_bytes()
+    result = subprocess.run(
+        ["bash", "scripts/deploy_channel.sh", "rollback", channel, "--dry-run"],
+        cwd=root, env=env, capture_output=True, text=True, check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert f"current={current_sha} target={previous_sha}" in result.stdout
+    assert "synthetic-detail" not in result.stdout + result.stderr
+    assert (pin.read_bytes(), previous.read_bytes()) == before
+    assert not (tmp_path / "docker-called").exists()
+
+
+def test_rollback_records_only_validated_digest_from_pin(tmp_path: Path) -> None:
+    root, env, previous_sha = _deploy_harness(tmp_path)
+    (root / "next.py").write_text("# Synthetic candidate\n")
+    subprocess.run(["git", "add", "next.py"], cwd=root, check=True)
+    subprocess.run(["git", "commit", "-qm", "synthetic candidate"], cwd=root, check=True)
+    current_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+    digest = "sha256:" + "a" * 64
+    (root / "config/deploy/dev.env").write_text(f"APP_IMAGE_TAG={current_sha}\n")
+    (root / "config/deploy/dev.previous.env").write_text(
+        f'APP_IMAGE_TAG={previous_sha}\nAPP_IMAGE_DIGEST_SUFFIX=@{digest} # label="synthetic-detail"\n'
+    )
+    result = _run_rollback(root, env, previous_sha)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "synthetic-detail" not in result.stdout + result.stderr
+    receipt = json.loads((root / "ops/deployments/dev-latest.json").read_text())
+    assert receipt["image_digest"] == digest
+    assert "synthetic-detail" not in (root / "config/deploy/dev.env").read_text()
