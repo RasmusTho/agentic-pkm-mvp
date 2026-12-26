@@ -1,6 +1,35 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+_deploy_channel_whole_word_lines() {
+  # Bound evidence lines without cutting inside a word (#6878): a cut token would be too
+  # short for the supervisor's redaction patterns to recognise, so its start could be kept.
+  awk '{
+    if (length($0) > 2000) {
+      line = substr($0, 1, 2000)
+      sub(/[^[:space:]]*$/, "", line)
+      print line "[cut]"
+    } else {
+      print
+    }
+  }'
+}
+
+_deploy_channel_governed_failure_tail() {
+  # #6878: a supervised deploy keeps the last stderr lines of a failed governed Compose
+  # command, so the failing step's own message is not lost. The supervisor redacts and
+  # bounds them before it keeps them for the operation; interactive runs print nothing.
+  local file="${1:-}" lines="${DEPLOY_GOVERNED_FAILURE_TAIL_LINES:-}"
+  if [ -z "${lines}" ]; then
+    lines=0
+    [ -z "${BWS_DEPLOY_OPERATION_ID:-}" ] || lines=20
+  fi
+  case "${lines}" in ''|*[!0-9]*) return 0 ;; esac
+  [ "${lines}" -gt 0 ] && [ -s "${file}" ] || return 0
+  [ "${lines}" -le 100 ] || lines=100
+  tail -n "${lines}" -- "${file}" | _deploy_channel_whole_word_lines | sed 's/^/  | /' >&2 || true
+}
+
 _deploy_channel_compose_lib_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "${_deploy_channel_compose_lib_dir}/instance_ownership_host_state.sh"
 source "${_deploy_channel_compose_lib_dir}/signboard_root.sh"
@@ -1489,6 +1518,7 @@ deploy_channel_compose() {
       set -e
       if [ "${compose_rc}" -ne 0 ]; then
         echo "governed compose command failed: output=redacted" >&2
+        _deploy_channel_governed_failure_tail "${compose_stderr_file}"
         return "${compose_rc}"
       fi
       if ! "${PYTHON:-python3}" "${root}/scripts/instance_state_writer_inventory.py" \
@@ -1512,6 +1542,7 @@ deploy_channel_compose() {
       set -e
       if [ "${compose_rc}" -ne 0 ]; then
         echo "governed compose command failed: output=redacted" >&2
+        _deploy_channel_governed_failure_tail "${compose_stderr_file}"
         return "${compose_rc}"
       fi
       if ! _deploy_channel_redact_native_embedding_identity "${compose_stdout_file}"; then
@@ -1543,6 +1574,7 @@ raise SystemExit(wait_for_owned_child(sys.argv[1:], timeout=COMPOSE_TIMEOUT_SECO
       set -e
       if [ "${compose_rc}" -ne 0 ]; then
         echo "governed compose command failed: output=redacted" >&2
+        _deploy_channel_governed_failure_tail "${compose_stderr_file}"
         return "${compose_rc}"
       fi
       if [ "${1:-}" = "ps" ]; then
