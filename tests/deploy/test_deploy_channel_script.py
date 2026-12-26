@@ -3343,7 +3343,8 @@ def test_vm_capture_watch_selection_uses_runtime_input_and_fails_on_ambiguity(tm
         'WATCHER_RUNTIME_ENV_FILE=./alternate.env\n',
         encoding='utf-8',
     )
-    assert linux._capture_watch_configured(cfg) is True
+    with pytest.raises(PostgresDeployError):
+        linux._capture_watch_configured(cfg)
     pin.write_text('WATCHER_RUNTIME_ENV_FILE=./runtime.env\n', encoding='utf-8')
     runtime.write_text('HEIMDAL_CAPTURE_WATCH_DIR=/first\nHEIMDAL_CAPTURE_WATCH_DIR=/second\n', encoding='utf-8')
     with pytest.raises(PostgresDeployError):

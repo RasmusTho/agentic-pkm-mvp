@@ -386,11 +386,11 @@ def _command(argv: list[str], *, cwd: Path | None = None, env: dict[str, str] | 
     return result.stdout
 
 
-def _channel_values(path: Path, keys: set[str]) -> dict[str, str]:
+def _channel_values(path: Path, keys: set[str], *, literal: bool = False) -> dict[str, str]:
     from scripts.compose_env import channel_selected_values
 
     try:
-        return channel_selected_values(path.read_bytes().decode("utf-8"), keys)
+        return channel_selected_values(path.read_bytes().decode("utf-8"), keys, literal=literal)
     except (OSError, UnicodeError, ValueError, LookupError):
         raise PostgresDeployError() from None
 
@@ -2579,6 +2579,7 @@ class LinuxEffects:
         defaults_path = cfg.root / 'config/runtime.defaults.env'
         pin_values = env_values(pin_path)
         runtime_values = env_values(runtime_path)
+        runtime_values.update(_channel_values(runtime_path, {'VAULT_HOST_ROOT'}, literal=True))
         defaults_values = env_values(defaults_path)
         selected_host_root = pin_values.get('VAULT_HOST_ROOT') or runtime_values.get('VAULT_HOST_ROOT', '')
         selected_root = selected.root if selected is not None else selected_host_root
@@ -3312,7 +3313,7 @@ class LinuxEffects:
         # env file, its credentials or ambient caller TTS values to the image.
         runtime_path = _runtime_env_file_path(self.config.runtime_env_file)
         try:
-            selectors = _channel_values(runtime_path, {'TTS_ENABLED', 'TTS_HOST_ROOT'})
+            selectors = _channel_values(runtime_path, {'TTS_ENABLED', 'TTS_HOST_ROOT'}, literal=True)
         except PostgresDeployError:
             raise NativeWebRefusal('selected_tts_configuration_ambiguous') from None
         root = Path(selectors.get('TTS_HOST_ROOT', ''))

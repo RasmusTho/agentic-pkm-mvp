@@ -428,7 +428,13 @@ resolve_target_sha() {
     return 0
   fi
   if [ "${action}" = "rollback" ] && [ -f "${previous_pin_file}" ]; then
-    read_pin "${previous_pin_file}"
+    local previous_target
+    previous_target="$(read_pin "${previous_pin_file}")" || return 78
+    if ! [[ "${previous_target}" =~ ^[0-9a-f]{40}$ ]]; then
+      echo "previous channel pin image identity refused" >&2
+      return 78
+    fi
+    printf '%s\n' "${previous_target}"
     return 0
   fi
   if [ "${action}" = "rollback" ] && [ "${dry_run}" = "1" ]; then

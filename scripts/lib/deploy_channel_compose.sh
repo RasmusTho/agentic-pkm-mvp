@@ -49,6 +49,13 @@ _deploy_channel_env_value() {
     channel-value "${file_path}" "${key}" "${default}"
 }
 
+# The runtime exporter writes these governed selectors literally, including
+# spaces and # in host paths. Do not apply Compose inline-comment decoding.
+_deploy_channel_runtime_value() {
+  "${PYTHON:-python3}" "${_deploy_channel_compose_lib_dir}/../compose_env.py" \
+    runtime-value "${1:?runtime env file required}" "${2:?env key required}"
+}
+
 _deploy_channel_resolve_runtime_env_file() {
   local root="${1:?repo root required}"
   local channel="${2:?channel required}"
@@ -1188,7 +1195,7 @@ deploy_channel_compose() {
   llm_provider="$(_deploy_channel_env_value "${channel_env_file}" LLM_PROVIDER)" || return 78
   runtime_llm_provider=""
   if [ -n "${runtime_env_file}" ] && [ -f "${runtime_env_file}" ]; then
-    runtime_llm_provider="$(_deploy_channel_env_value "${runtime_env_file}" LLM_PROVIDER)" || return 78
+    runtime_llm_provider="$(_deploy_channel_runtime_value "${runtime_env_file}" LLM_PROVIDER)" || return 78
   fi
   if [ -n "${runtime_llm_provider}" ]; then
     llm_provider="${runtime_llm_provider}"
@@ -1196,12 +1203,12 @@ deploy_channel_compose() {
 
   vault_host_root="$(_deploy_channel_env_value "${channel_env_file}" VAULT_HOST_ROOT)" || return 78
   if [ -z "${vault_host_root}" ] && [ -n "${runtime_env_file}" ] && [ -f "${runtime_env_file}" ]; then
-    vault_host_root="$(_deploy_channel_env_value "${runtime_env_file}" VAULT_HOST_ROOT)" || return 78
+    vault_host_root="$(_deploy_channel_runtime_value "${runtime_env_file}" VAULT_HOST_ROOT)" || return 78
   fi
 
   receipt_host_dir="$(_deploy_channel_env_value "${channel_env_file}" DEVUI_VM102_RECEIPT_HOST_DIR)" || return 78
   if [ -z "${receipt_host_dir}" ] && [ -n "${runtime_env_file}" ] && [ -f "${runtime_env_file}" ]; then
-    receipt_host_dir="$(_deploy_channel_env_value "${runtime_env_file}" DEVUI_VM102_RECEIPT_HOST_DIR)" || return 78
+    receipt_host_dir="$(_deploy_channel_runtime_value "${runtime_env_file}" DEVUI_VM102_RECEIPT_HOST_DIR)" || return 78
   fi
   if [ "${action:-deploy}" != "rollback" ] && [ -n "${receipt_host_dir}" ]; then
     if [ ! -d "${receipt_host_dir}" ] || [ ! -r "${receipt_host_dir}" ] || [ ! -x "${receipt_host_dir}" ]; then

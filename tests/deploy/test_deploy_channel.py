@@ -4694,3 +4694,99 @@ def test_deploy_and_native_refuse_duplicate_capture_watch(tmp_path: Path) -> Non
     assert "capture-watch config preflight: blocked" in result.stderr
     assert "/first" not in result.stderr and "/second" not in result.stderr
     assert not (tmp_path / "docker-called").exists()
+
+
+def test_generated_runtime_host_paths_remain_literal(tmp_path: Path) -> None:
+    from app.ops.postgres_deploy_linux import _channel_values
+
+    root = tmp_path / "checkout"
+    root.mkdir()
+    host_path = tmp_path / "Work # Archive"
+    host_path.mkdir()
+    runtime = tmp_path / "runtime.env"
+    runtime.write_text(f"VAULT_HOST_ROOT={host_path}\nTTS_ENABLED=true\nTTS_HOST_ROOT={host_path}\n")
+    pin = tmp_path / "dev.env"
+    pin.write_text("")
+    assert _channel_values(runtime, {"VAULT_HOST_ROOT", "TTS_HOST_ROOT"}, literal=True) == {
+        "VAULT_HOST_ROOT": str(host_path), "TTS_HOST_ROOT": str(host_path)
+    }
+    script = """
+source "$1"
+_deploy_channel_runtime_value "$2" VAULT_HOST_ROOT
+deploy_channel_tts_config_preflight "$3" dev "$4"
+printf 'tts=%s\\n' "$DEPLOY_TTS_HOST_ROOT"
+"""
+    env = {"PATH": os.environ["PATH"], "PYTHON": sys.executable,
+           "HOST_SECRET_PROVIDER": "bws", "BWS_DEPLOY_RUNTIME_ENV_FILE": str(runtime),
+           "TMPDIR": str(tmp_path)}
+    result = subprocess.run(
+        ["bash", "-c", script, "bash", str(REPO_ROOT / "scripts/lib/deploy_channel_compose.sh"),
+         str(runtime), str(root), str(pin)],
+        env=env, capture_output=True, text=True,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout.splitlines()[0] == str(host_path)
+    assert result.stdout.splitlines()[-1] == f"tts={host_path}"
+
+
+@pytest.mark.parametrize("selector", ["", "WATCHER_RUNTIME_ENV_FILE=\n"])
+def test_dev_test_preflight_uses_wrapper_selected_runtime(tmp_path: Path, monkeypatch, selector: str) -> None:
+    from scripts.dev_test_environment_clobber_preflight import _deploy_env_file_interpolation_environ, main
+
+    root, _env, sha = _deploy_harness(tmp_path)
+    _configure_dev_test_environment_clobber_preflight(
+        root, _env, tmp_path, channel="test", overlay_content=_LAYOUT_NOTE_CLOBBER_OVERLAY
+    )
+    pin = root / "config/deploy/test.env"
+    pin.write_text(f"APP_IMAGE_TAG={sha}\n{selector}")
+    monkeypatch.setenv("HOST_SECRET_PROVIDER", "keychain")
+    monkeypatch.setenv("WATCHER_RUNTIME_ENV_FILE", "./tmp/runtime.env")
+    assert _deploy_env_file_interpolation_environ(root, "test")["WATCHER_RUNTIME_ENV_FILE"] == "./tmp-test/runtime.env"
+    assert main(["test"], root=root) == 1
+
+
+def test_implicit_rollback_requires_real_previous_image_identity(tmp_path: Path) -> None:
+    root, env, sha = _deploy_harness(tmp_path)
+    current = root / "config/deploy/dev.env"
+    current.write_text(f"APP_IMAGE_TAG={sha}\n")
+    previous = root / "config/deploy/dev.previous.env"
+    before = f"OTHER='unused\nAPP_IMAGE_TAG={sha}\nend'\n"
+    previous.write_text(before)
+    result = subprocess.run(
+        ["bash", "scripts/deploy_channel.sh", "rollback", "dev", "--dry-run"],
+        cwd=root, env=env, capture_output=True, text=True,
+    )
+    assert result.returncode == 78, result.stdout + result.stderr
+    assert "previous channel pin image identity refused" in result.stderr
+    assert previous.read_text() == before
+    assert current.read_text() == f"APP_IMAGE_TAG={sha}\n"
+    assert not (tmp_path / "docker-called").exists()
+
+
+@pytest.mark.parametrize("runtime_text", [
+    "export HEIMDAL_CAPTURE_WATCH_DIR = ${NEVER_SET:-}\n",
+    "HEIMDAL_CAPTURE_WATCH_DIR=/first\nHEIMDAL_CAPTURE_WATCH_DIR=/second\n",
+])
+def test_deploy_and_native_refuse_ambiguous_capture_selector(tmp_path: Path, runtime_text: str) -> None:
+    from types import SimpleNamespace
+    from app.ops.postgres_deploy import PostgresDeployError
+    from app.ops.postgres_deploy_linux import _capture_watch_configured
+
+    root, env, sha = _deploy_harness(tmp_path)
+    runtime = root / "tmp/runtime.env"
+    runtime.write_text(runtime_text)
+    with pytest.raises(PostgresDeployError):
+        _capture_watch_configured(SimpleNamespace(root=root, channel="dev", runtime_env_file=runtime))
+    result = _run_deploy(root, env, sha)
+    assert result.returncode == 78, result.stdout + result.stderr
+    assert "capture-watch config preflight: blocked" in result.stderr
+    assert not (tmp_path / "docker-called").exists()
+
+
+def test_channel_pin_refuses_duplicate_capture_selector() -> None:
+    from scripts.compose_env import validate_channel_pin
+
+    with pytest.raises(LookupError):
+        validate_channel_pin("HEIMDAL_CAPTURE_WATCH_DIR=/first\nexport HEIMDAL_CAPTURE_WATCH_DIR=/second\n")
+    with pytest.raises(ValueError):
+        validate_channel_pin("HEIMDAL_CAPTURE_WATCH_DIR=${NEVER_SET:-}\n")

@@ -151,6 +151,7 @@ _PIN_CONTROL_KEYS = _PIN_IMAGE_KEYS | {
     "MVR03_PRINCIPAL_LOOPBACK_LISTENER", "MVR03_PRINCIPAL_CUTOVER", "MVR06_BACKGROUND_CUTOVER",
     "DESIGN_HANDOFF_APP_LOCAL_SETTINGS",
     "WATCHER_RUNTIME_ENV_FILE", "LLM_PROVIDER", "VAULT_HOST_ROOT", "DATABASE_URL", "DB_DSN",
+    "HEIMDAL_CAPTURE_WATCH_DIR",
     "DEVUI_VM102_RECEIPT_HOST_DIR", "YOUTUBE_RUNTIME_ENV_FILE_API", "YOUTUBE_RUNTIME_ENV_FILE_WATCHER",
 }
 _PIN_INVENTORY_KEYS = frozenset({
@@ -211,7 +212,7 @@ def channel_records(text: str) -> list[tuple[str | None, str | None, str]]:
     return records
 
 
-def channel_value(records: list[tuple[str | None, str | None, str]], key: str) -> str | None:
+def channel_value(records: list[tuple[str | None, str | None, str]], key: str, *, literal: bool = False) -> str | None:
     """Resolve a single protected channel setting, refusing ambiguous or multiline values."""
     matches = [value for name, value, _ in records if name == key]
     if len(matches) > 1:
@@ -221,7 +222,12 @@ def channel_value(records: list[tuple[str | None, str | None, str]], key: str) -
     value = matches[0]
     if value is None or any(char in value for char in "\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029"):
         raise ValueError("invalid channel setting")
-    decoded = compose_env_value(value, channel=True)
+    # Capture selection is an effect boundary. Compose may expand a variable
+    # to empty (or to a different path), so caller-dependent expressions cannot
+    # safely determine whether the consumer is enabled here.
+    if key == "HEIMDAL_CAPTURE_WATCH_DIR" and "$" in value and not value.lstrip(" \t\r\u00a0").startswith("'"):
+        raise ValueError("ambiguous channel setting")
+    decoded = value if literal else compose_env_value(value, channel=True)
     if any((ord(char) < 32 and char != "\t") or ord(char) == 127 for char in decoded):
         raise ValueError("invalid channel setting")
     return require_single_line(decoded)
@@ -239,9 +245,11 @@ def channel_interpolation_values(text: str) -> dict[str, str]:
     }
 
 
-def channel_selected_values(text: str, keys: set[str] | frozenset[str]) -> dict[str, str]:
+def channel_selected_values(
+    text: str, keys: set[str] | frozenset[str], *, literal: bool = False
+) -> dict[str, str]:
     records = channel_records(text)
-    return {key: value for key in keys if (value := channel_value(records, key)) is not None}
+    return {key: value for key in keys if (value := channel_value(records, key, literal=literal)) is not None}
 
 
 def validate_channel_pin(text: str, *, validate_revision: bool = True) -> None:
@@ -265,8 +273,8 @@ def _channel_command(arguments: list[str]) -> int:
     try:
         operation, filename, *rest = arguments
         records = channel_records(Path(filename).read_bytes().decode("utf-8"))
-        if operation == "channel-value" and len(rest) in {1, 2}:
-            value = channel_value(records, rest[0])
+        if operation in {"channel-value", "runtime-value"} and len(rest) in {1, 2}:
+            value = channel_value(records, rest[0], literal=operation == "runtime-value")
             if value is not None:
                 print(value)
             elif len(rest) == 2:
