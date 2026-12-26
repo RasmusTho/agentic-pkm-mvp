@@ -528,6 +528,8 @@ _DEPLOY_TOOLING = {
     "docker-compose.dev.yml": (b"services: {dev: {}}\n", 0o644),
     "docker-compose.test.yml": (b"services: {test: {}}\n", 0o644),
     "scripts/deploy_channel.sh": (b"#!/usr/bin/env bash\nset -euo pipefail\n", 0o755),
+    "scripts/lib/deploy_channel_compose.sh": (b"# old compose reader\n", 0o644),
+    "scripts/lib/instance_state_deployment.sh": (b"# old state reader\n", 0o644),
 }
 
 
@@ -539,7 +541,7 @@ def _write_deploy_tooling(root: Path) -> None:
         target.chmod(mode)
 
 
-def _empty_control_manifest_case(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> SimpleNamespace:
+def _empty_control_manifest_case(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *, channel: str = "dev") -> SimpleNamespace:
     monkeypatch.setattr(transaction, "_OWNER_UID", os.geteuid())
     monkeypatch.setattr(transaction, "_OWNER_GID", os.getegid())
     app_root = _owned_dir(tmp_path / "target" / "application")
@@ -591,8 +593,8 @@ def _empty_control_manifest_case(monkeypatch: pytest.MonkeyPatch, tmp_path: Path
         return descriptor
 
     monkeypatch.setattr(transaction, "_open_absolute_directory", open_root)
-    config = SimpleNamespace(channel="dev", root=app_root)
-    request = {"operation_id": str(uuid.uuid4()), "channel": "dev", "candidate_sha": "c" * 40,
+    config = SimpleNamespace(channel=channel, root=app_root)
+    request = {"operation_id": str(uuid.uuid4()), "channel": channel, "candidate_sha": "c" * 40,
                "image_digest": "sha256:" + "b" * 64}
     profile = transaction._old_disk_state(config, request)
     roots, backup = transaction._roots(config, profile)
@@ -1170,6 +1172,67 @@ def test_manifest_carries_changed_deploy_tooling(monkeypatch, tmp_path):
     control_module = importlib.import_module("app.ops.bws_control_installation")
     roots = {name: case.roots[name] for name in proof["changed_roots"]}
     control_module._source_manifest(roots, changes, payloads, case.backup)
+
+
+_CHANNEL_READERS = (
+    "scripts/lib/deploy_channel_compose.sh",
+    "scripts/lib/instance_state_deployment.sh",
+)
+
+
+@pytest.mark.parametrize("channel", ["dev", "test"])
+def test_manifest_carries_channel_reader_libraries(monkeypatch, tmp_path, channel):
+    case = _empty_control_manifest_case(monkeypatch, tmp_path, channel=channel)
+    first, second = _CHANNEL_READERS
+    # An unchanged reader is not included in the transaction.
+    case.candidate_tooling[first] = (b"# candidate compose reader\n", 0o644)
+    changes, payloads, _proof = case.invoke()
+    readers = {change.path: change for change in changes if change.path in _CHANNEL_READERS}
+    assert set(readers) == {first}
+    assert ("application", second) not in payloads
+
+    case.candidate_tooling[second] = (b"# candidate state reader\n", 0o644)
+    changes, payloads, proof = case.invoke()
+    readers = {change.path: change for change in changes if change.path in _CHANNEL_READERS}
+    assert set(readers) == set(_CHANNEL_READERS)
+    for path, change in readers.items():
+        candidate, mode = case.candidate_tooling[path]
+        old, old_mode = _DEPLOY_TOOLING[path]
+        assert change.root == "application"
+        assert change.before_sha256 == hashlib.sha256(old).hexdigest()
+        assert change.after_sha256 == hashlib.sha256(candidate).hexdigest()
+        assert change.before_mode == old_mode == change.mode == mode == 0o644
+        assert payloads[("application", path)] == candidate
+    control_module = importlib.import_module("app.ops.bws_control_installation")
+    roots = {name: case.roots[name] for name in proof["changed_roots"]}
+    control_module._source_manifest(roots, changes, payloads, case.backup)
+
+
+@pytest.mark.parametrize("reader", _CHANNEL_READERS)
+@pytest.mark.parametrize("fault", ["missing", "symlink", "mode", "candidate_mode",
+                                    "candidate_missing", "candidate_empty", "candidate_nul"])
+def test_manifest_refuses_unsafe_channel_reader_libraries(monkeypatch, tmp_path, reader, fault):
+    case = _empty_control_manifest_case(monkeypatch, tmp_path)
+    target = case.app_root / reader
+    if fault == "missing":
+        target.unlink()
+    elif fault == "symlink":
+        target.rename(tmp_path / "held-reader")
+        target.symlink_to(tmp_path / "held-reader")
+    elif fault == "mode":
+        target.chmod(0o755)
+    elif fault == "candidate_mode":
+        case.candidate_tooling[reader] = (b"# candidate\n", 0o755)
+    elif fault == "candidate_missing":
+        case.candidate_tooling[reader] = (None, 0o644)
+    elif fault == "candidate_empty":
+        case.candidate_tooling[reader] = (b"", 0o644)
+    else:
+        case.candidate_tooling[reader] = (b"# invalid\x00reader", 0o644)
+
+    with pytest.raises(RuntimeError, match="bws_installation_transaction_refused"):
+        case.invoke()
+    assert not list(Path(case.backup.path).iterdir())
 
 
 @pytest.mark.parametrize("fault", ["missing", "symlink", "mode", "candidate_mode", "candidate_empty"])

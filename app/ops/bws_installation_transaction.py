@@ -59,6 +59,8 @@ _DEPLOY_TOOLING_MODES = {
     "docker-compose.dev.yml": 0o644,
     "docker-compose.test.yml": 0o644,
     "scripts/deploy_channel.sh": 0o755,
+    "scripts/lib/deploy_channel_compose.sh": 0o644,
+    "scripts/lib/instance_state_deployment.sh": 0o644,
 }
 _CANDIDATE_CLEAN_PATHS = ("app", "scripts", "docker-compose.yaml", "docker-compose.dev.yml",
                           "docker-compose.test.yml", _CONTRACT.as_posix())
@@ -1824,11 +1826,11 @@ def candidate_manifest(
         changes.append(Change("application", _CONTRACT.as_posix(), _sha(old_contract), old_contract_mode,
                               _sha(candidate_contract), 0o644))
 
-        # The supervisor also runs these non-Python files from the application
-        # root. Left behind, an old Compose file or deploy script would keep
-        # driving every later deployment with the previous revision's rules.
+        # The entrypoint and its two sourced readers must come from the same
+        # candidate as the Compose files. Replace only existing fixed targets.
         for tooling_path in ("docker-compose.yaml", f"docker-compose.{profile['channel']}.yml",
-                             "scripts/deploy_channel.sh"):
+                             "scripts/deploy_channel.sh", "scripts/lib/deploy_channel_compose.sh",
+                             "scripts/lib/instance_state_deployment.sh"):
             old_tooling, tooling_mode = _read_relative(app_fd, tooling_path)
             candidate_tooling = git_show(revision, tooling_path)
             if (type(candidate_tooling) is not bytes or not candidate_tooling

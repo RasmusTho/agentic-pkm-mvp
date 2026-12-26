@@ -386,6 +386,33 @@ def test_manifest_admits_only_fixed_deploy_tooling(case, root, path, mode, exist
             module._source_manifest(roots, (change,), {(root, path): data}, backup)
 
 
+@pytest.mark.parametrize("path", [
+    "scripts/lib/deploy_channel_compose.sh",
+    "scripts/lib/instance_state_deployment.sh",
+])
+def test_channel_reader_library_installation_boundary(case, path):
+    module, _paths, args = case
+    data = b"# synthetic reader\n"
+    old_hash = digest(b"# previous reader\n")
+    for root, target, mode, before in (
+        ("application", path, 0o644, old_hash),
+        ("application", path, 0o755, old_hash),
+        ("application", path, 0o600, old_hash),
+        ("application", path, 0o644, None),
+        ("control", path, 0o644, old_hash),
+        ("application", "scripts/lib/unrelated_reader.sh", 0o644, old_hash),
+        ("application", "scripts/lib/../lib/deploy_channel_compose.sh", 0o644, old_hash),
+    ):
+        change = module.Change(root, target, before, 0o644 if before else None, digest(data), mode)
+        roots = {root: args["roots"][root]}
+        payloads = {(root, target): data}
+        if (root, target, mode, before) == ("application", path, 0o644, old_hash):
+            module._source_manifest(roots, (change,), payloads, args["backup_root"])
+        else:
+            with pytest.raises(module.InstallationRefused):
+                module._source_manifest(roots, (change,), payloads, args["backup_root"])
+
+
 @pytest.mark.parametrize("fault", [
     "traversal", "absolute", "double_slash", "backslash", "extra_payload", "duplicate", "wrong_kind",
     "control_json", "control_scripts", "other_launcher", "bad_hash", "hash_mismatch", "bad_before", "bad_mode", "absence_mode",

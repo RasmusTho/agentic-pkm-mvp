@@ -1600,6 +1600,18 @@ and security exposure boundaries remain in force.
 
 ### Native source preflight and recovery
 
+The authenticated DEV/TEST source transaction includes
+`scripts/lib/deploy_channel_compose.sh` and
+`scripts/lib/instance_state_deployment.sh` with `scripts/deploy_channel.sh`.
+The two readers are existing application-root targets at mode `0644`. Changed
+bytes are backed up, installed and read back through the same handle, with the
+same compensation rules. Unchanged readers are omitted. Missing, unsafe or
+wrong-mode readers refuse before service or backup effects. The installer uses
+the same fixed target list and permissions for its supported channels. The
+current DEV/TEST RPC lacks PROD shared-caller fencing and PROD stop-hook write
+prevention. It cannot authorize or install to PROD, which remains subject to
+the separate protected promotion and operator gates.
+
 The native deployment request supports an explicit DEV/TEST-only
 `--activation-scope text-capture` on the existing automatic, existing-secrets-only
 host command. The default is `full`; its retained request representation and
