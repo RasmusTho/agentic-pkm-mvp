@@ -930,6 +930,122 @@ def test_split_host_module_boundary_refusal(tmp_path, monkeypatch):
     _check_native_bootstrap_authority(tmp_path)
 
 
+def test_split_bootstrap_imports_native_reader(tmp_path):
+    """Run the real import chain and Git materialization with synthetic native I/O."""
+    import json
+    import os
+    import py_compile
+    import shutil
+    import subprocess
+    import sys
+
+    from tests.operations.module_boundary_transport import BOOTSTRAP
+
+    repo = Path(__file__).resolve().parents[2]
+    root = tmp_path.resolve() / "installed"
+    root.mkdir()
+    tracked = subprocess.run(
+        ["git", "-C", str(repo), "ls-files", "-z", "--", "app", "mimer_runtime", "llm_contract"],
+        check=True, capture_output=True,
+    ).stdout.decode().split("\0")
+    for name in filter(None, [*tracked, "scripts/__init__.py", "scripts/yaml_roundtrip.py",
+                               "tests/operations/module_boundary_transport.py"]):
+        source, target = repo / name, root / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source, target)
+    helper = root / "scripts/yaml_roundtrip.py"
+    (root / "scripts/unqualified.py").write_text("VALUE = 1\n")
+    with helper.open("a") as stream:
+        stream.write('\nSOURCE_MARKER = "candidate"\n')
+    transport = root / "tests/operations/module_boundary_transport.py"
+    with transport.open("a") as stream:
+        stream.write("""
+def native_endpoint(*args):
+    from scripts import yaml_roundtrip
+    from app.heimdal import settings_notes
+    try:
+        import scripts.unqualified
+    except ModuleNotFoundError:
+        pass
+    else:
+        raise AssertionError("unqualified script imported")
+    assert yaml_roundtrip.SOURCE_MARKER == "candidate"
+    assert Path(yaml_roundtrip.__file__).is_relative_to(Path(__file__).resolve().parents[2])
+    assert Path(settings_notes.__file__).is_relative_to(Path(__file__).resolve().parents[2])
+    Path(os.environ["CANDIDATE_MARKER"]).write_text(yaml_roundtrip.SOURCE_MARKER)
+""")
+    env = {**os.environ, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull}
+
+    def git(*args):
+        return subprocess.run(["git", "-C", str(root), *args], env=env, check=True,
+                              capture_output=True, text=True).stdout.strip()
+
+    git("init", "-q")
+    git("add", ".")
+    git("-c", "user.name=Synthetic", "-c", "user.email=synthetic@example.invalid", "commit", "-qm", "candidate")
+    revision = git("rev-parse", "HEAD")
+    git("rm", "scripts/yaml_roundtrip.py")
+    git("-c", "user.name=Synthetic", "-c", "user.email=synthetic@example.invalid", "commit", "-qm", "missing helper")
+    missing_revision = git("rev-parse", "HEAD")
+    shutil.copyfile(repo / "scripts/yaml_roundtrip.py", helper)
+    with helper.open("a") as stream:
+        stream.write('\nSOURCE_MARKER = "candidate"\n')
+    py_compile.compile(str(helper), doraise=True)
+    timestamp = helper.stat().st_mtime_ns
+    helper.write_text(helper.read_text().replace('SOURCE_MARKER = "candidate"', 'SOURCE_MARKER = "installed"'))
+    os.utime(helper, ns=(timestamp, timestamp))
+
+    config_dir = tmp_path.resolve() / "config"
+    config_dir.mkdir()
+    config = config_dir / "test.json"
+    operation = str(uuid4())
+    config.write_text(json.dumps({"root": str(root)}))
+    config.chmod(0o600)
+    marker = tmp_path.resolve() / "executed"
+    env["CANDIDATE_MARKER"] = str(marker)
+    # Keep the real imports, source checks, Git archive and module switch intact.
+    # Substitute only host identity, config location and native observation I/O.
+    program = ('import socket; socket.gethostname = lambda: "ygg-test"\n' + BOOTSTRAP
+        .replace('Path("/etc/yggdrasil/bws-deploy")', f"Path({str(config_dir)!r})")
+        .replace("info.st_uid != 0", "info.st_uid != os.getuid()")
+        .replace("os.geteuid() != 0", "False")
+        .replace("except Exception:\n    print", "except Exception:\n    import traceback; traceback.print_exc()\n    print")
+        .replace("native = NativeChannel(channel, operation)", """
+    from types import SimpleNamespace
+    assert sys.modules["scripts.yaml_roundtrip"].SOURCE_MARKER == "installed"
+    assert "app.heimdal.settings_notes" in sys.modules
+    LinuxConfig.load = lambda *a, **kw: SimpleNamespace(root=root,
+        journal=SimpleNamespace(read=lambda: SimpleNamespace(operation_id=operation)))
+    NativeChannel.candidate_identity = lambda self: (root, {"source_sha": revision,
+        "operation_id": operation, "execution_kind": "deployed"})
+    NativeChannel.observe = lambda self: {"binding": {"synthetic": True}}
+    native = NativeChannel(channel, operation)"""))
+
+    def execute(sha=revision, code=program):
+        return subprocess.run([sys.executable, "-I", "-B", "-c", code, "test", operation,
+            str(uuid4()), sha, "qualify", "none"], env=env, capture_output=True, text=True, timeout=60)
+
+    accepted = execute()
+    assert accepted.returncode == 0, accepted.stdout + accepted.stderr
+    assert marker.read_text() == "candidate"
+    marker.unlink()
+    assert execute(missing_revision).returncode != 0 and not marker.exists()
+    assert execute("9" * 40).returncode != 0 and not marker.exists()
+    ambient = ('import sys, types; sys.modules["scripts"] = types.ModuleType("scripts")\n' + program)
+    assert execute(code=ambient).returncode != 0 and not marker.exists()
+    helper.chmod(0o666)
+    assert execute().returncode != 0 and not marker.exists()
+    helper.chmod(0o644)
+    helper.parent.chmod(0o777)
+    assert execute().returncode != 0 and not marker.exists()
+    helper.parent.chmod(0o755)
+    helper.rename(helper.with_suffix(".original"))
+    helper.symlink_to(helper.with_suffix(".original"))
+    assert execute().returncode != 0 and not marker.exists()
+    helper.unlink()
+    assert execute().returncode != 0 and not marker.exists()
+
+
 def _check_native_bootstrap_authority(tmp_path):
     """Run the actual bootstrap against a synthetic installed owner and Git tree."""
     import json

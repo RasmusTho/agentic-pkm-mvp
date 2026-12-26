@@ -31,14 +31,15 @@ services:
       MIGRATION_GATE_TOKEN_ONLY: "0"
 
   api:
-    # Replace the base env-file list so a shell or prod.env cannot inject the
-    # non-production YouTube handles into a production service.
+    # Dedicated native handles are validated by the PROD Compose wrapper.
     env_file: !override
       - ./config/runtime.defaults.env
       - path: ${WATCHER_RUNTIME_ENV_FILE:-./tmp/runtime.env}
         required: false
       - path: ${HOST_SECRET_RUNTIME_ENV_FILE_API:-/dev/null}
         required: false
+      - path: ${YOUTUBE_RUNTIME_ENV_FILE_API:-/dev/null}
+        required: true
     environment:
       # Product task policy selects the route (Luna for chat/planning and
       # Ollama for embeddings). Keep a harmless import-time default while
@@ -109,6 +110,8 @@ services:
       - ./config/runtime.defaults.env
       - path: ${WATCHER_RUNTIME_ENV_FILE:-./tmp/runtime.env}
         required: false
+      - path: ${YOUTUBE_RUNTIME_ENV_FILE_WATCHER:-/dev/null}
+        required: true
     environment:
       LLM_PROVIDER: mock
       LLM_PROVIDER_ENFORCE: "0"

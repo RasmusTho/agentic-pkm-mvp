@@ -74,10 +74,14 @@ def test_check_scopes_required_set_to_selected_consumers(setup, capsys):
     'secret',
     ['youtube.oauth-client-id', 'youtube.oauth-client-secret', 'youtube.token-store-key'],
 )
-def test_youtube_secret_writer_rejects_prod(setup, secret):
+def test_youtube_secret_writer_uses_shared_client_and_local_store(setup, secret):
     admin, provider, _ = setup
-    with pytest.raises(SecretAdminError):
-        admin._identity('prod', secret)
+    for channel in ('dev', 'test', 'prod'):
+        if secret == 'youtube.token-store-key':
+            project = 'prod' if channel == 'prod' else 'non-prod'
+            assert admin._identity(channel, secret) == (channel + '/' + secret, (project,))
+        else:
+            assert admin._identity(channel, secret) == ('shared/' + secret, ('non-prod', 'prod'))
     assert provider.calls == []
 
 
@@ -92,7 +96,7 @@ def test_inactive_optional_provider_credentials_do_not_block_check(setup):
 
 def test_youtube_partial_group_is_missing_before_deploy_admission(setup):
     admin, provider, _ = setup
-    provider.seed('dev/youtube.oauth-client-id', '1234567890.apps.googleusercontent.com', ('non-prod',))
+    provider.seed('shared/youtube.oauth-client-id', '1234567890.apps.googleusercontent.com', ('non-prod', 'prod'))
 
     statuses = admin.check('dev', ['youtube-runtime-api'])
 
@@ -105,8 +109,8 @@ def test_youtube_partial_group_is_missing_before_deploy_admission(setup):
 
 def test_youtube_auth_cli_check_refuses_bws_store(setup):
     admin, provider, _ = setup
-    provider.seed('dev/youtube.oauth-client-id', 'client', ('non-prod',))
-    provider.seed('dev/youtube.oauth-client-secret', 'secret', ('non-prod',))
+    provider.seed('shared/youtube.oauth-client-id', 'client', ('non-prod', 'prod'))
+    provider.seed('shared/youtube.oauth-client-secret', 'secret', ('non-prod', 'prod'))
     provider.seed('dev/youtube.token-store-key', '0' * 64, ('non-prod',))
 
     with pytest.raises(SecretAdminError):
@@ -856,3 +860,19 @@ def test_route_undeclared_consumer_refuses_without_provider_access(route_tripwir
     assert out == ''
     assert 'no secret operation was started' in err
     assert 'pending' not in err
+
+
+def test_youtube_store_preparation_is_idempotent_and_preserves_existing_keys(setup, capsys):
+    admin, provider, _ = setup
+    for channel in ('dev', 'test', 'prod'):
+        assert main(['prepare-youtube-store', channel], admin=admin) == 0
+        identity = channel + '/youtube.token-store-key'
+        project = 'prod' if channel == 'prod' else 'non-prod'
+        saved = provider.values[project, identity]
+        assert len(bytes.fromhex(saved.value)) == 32
+        assert main(['prepare-youtube-store', channel], admin=admin) == 0
+        assert provider.values[project, identity] is saved
+        with pytest.raises(SecretAdminError):
+            admin.import_stdin(channel, 'youtube.token-store-key', StringIO('ab' * 32))
+        assert saved.value not in capsys.readouterr().out
+        assert provider.values[project, identity] is saved
