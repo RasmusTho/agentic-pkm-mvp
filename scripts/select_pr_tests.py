@@ -1207,6 +1207,7 @@ SUBSYSTEMS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
         (
             "tests/components/embeddings",
             "tests/components/llm",
+            "tests/architecture/test_dispatch_failure_policy.py",
             "tests/components/reasoning",
             "tests/index/test_identity_migration.py",
             "tests/agents/test_set_evaluator.py",
@@ -1305,6 +1306,7 @@ SUBSYSTEMS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
         (
             "tests/workers",
             "tests/worker",
+            "tests/architecture/test_dispatch_failure_policy.py",
             "tests/runtime/test_worker_dispatch_ingest_vault_changed.py",
             "tests/concurrency/test_event_dedup_store.py",
             "tests/services/test_outbox_idempotency.py",
@@ -1608,6 +1610,8 @@ EXACT_SUBSYSTEM_FILES: dict[str, frozenset[str]] = {
     "outbox_worker": frozenset(
         {
             "app/services/companion_note.py",
+            "app/components/dispatch_failure.py",
+            "tests/architecture/test_dispatch_failure_policy.py",
             "app/cli/outbox_worker.py",
             # Promotion's success-only dedup uses this shared store.
             "app/components/concurrency.py",
@@ -1624,6 +1628,7 @@ EXACT_SUBSYSTEM_FILES: dict[str, frozenset[str]] = {
     ),
     "llm_eval": frozenset(
         {
+            "app/components/dispatch_failure.py",
             "app/components/reasoning/facade.py",
             # The Product embedding probe now resolves clients through the LLM
             # fabric; keep the CLI entrypoint on the same focused coverage.
