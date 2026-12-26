@@ -54,6 +54,26 @@ def runtime_input_keys(values: Mapping[str, str], *, defer_vault_layout: bool = 
 
 
 def _decode_double_quoted(value: str) -> str:
+    # Preserve the existing bounded decoding used outside channel pins.
+    decoded: list[str] = []
+    escaped = False
+    for character in value:
+        if escaped:
+            if character in {'"', "\\"}:
+                decoded.append(character)
+            else:
+                decoded.extend(("\\", character))
+            escaped = False
+        elif character == "\\":
+            escaped = True
+        else:
+            decoded.append(character)
+    if escaped:
+        decoded.append("\\")
+    return "".join(decoded).replace("$$", "$")
+
+
+def _decode_channel_double_quoted(value: str) -> str:
     escapes = {'"': '"', "\\": "\\", "$": "$$", "a": "\a", "b": "\b", "f": "\f",
                "n": "\n", "r": "\r", "t": "\t", "v": "\v"}
 
@@ -89,19 +109,19 @@ def compose_env_literal(value: str) -> str:
     return value
 
 
-def compose_env_value(raw_value: str) -> str:
+def compose_env_value(raw_value: str, *, channel: bool = False) -> str:
     """Parse the bounded dotenv value forms accepted by the Compose launcher."""
 
-    value = raw_value.lstrip(" \t\r\u00a0").rstrip()
+    value = raw_value.lstrip(" \t\r\u00a0").rstrip() if channel else raw_value.strip()
     if value[:1] in {"'", '"'}:
         quote = value[0]
         escaped = False
         for index in range(1, len(value)):
             character = value[index]
-            if escaped:
+            if (channel or quote == '"') and escaped:
                 escaped = False
                 continue
-            if character == "\\":
+            if (channel or quote == '"') and character == "\\":
                 escaped = True
                 continue
             if character != quote:
@@ -109,10 +129,12 @@ def compose_env_value(raw_value: str) -> str:
             suffix = value[index + 1 :].lstrip()
             if not suffix or suffix.startswith("#"):
                 quoted = value[1:index]
-                return _decode_double_quoted(quoted) if quote == '"' else quoted.replace("\\'", "'")
+                if quote == '"':
+                    return _decode_channel_double_quoted(quoted) if channel else _decode_double_quoted(quoted)
+                return quoted.replace("\\'", "'") if channel else quoted
             break
         return value
-    comment = re.search(r" #", value)
+    comment = re.search(r" #" if channel else r"[ \t]+#", value)
     if comment:
         value = value[: comment.start()].rstrip()
     return value
@@ -199,7 +221,7 @@ def channel_value(records: list[tuple[str | None, str | None, str]], key: str) -
     value = matches[0]
     if value is None or any(char in value for char in "\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029"):
         raise ValueError("invalid channel setting")
-    decoded = compose_env_value(value)
+    decoded = compose_env_value(value, channel=True)
     if any((ord(char) < 32 and char != "\t") or ord(char) == 127 for char in decoded):
         raise ValueError("invalid channel setting")
     return require_single_line(decoded)
@@ -208,7 +230,7 @@ def channel_value(records: list[tuple[str | None, str | None, str]], key: str) -
 def channel_interpolation_values(text: str) -> dict[str, str]:
     """Read the channel's interpolation source without treating continuations as keys."""
     return {
-        key: compose_env_value(value)
+        key: compose_env_value(value, channel=True)
         for key, value, _ in channel_records(text)
         if key is not None and value is not None
     }

@@ -1699,6 +1699,17 @@ def test_startup_channel_refuses_encoded_cutover_authority(tmp_path: Path, key: 
     assert key.encode() not in result.stdout + result.stderr
 
 
+def test_nonchannel_defaults_keep_existing_escape_semantics(tmp_path: Path) -> None:
+    defaults = tmp_path / "defaults.env"
+    defaults.write_text('MVR03_PRINCIPAL_CUTOVER="\\0061"\n', encoding="utf-8")
+    result = subprocess.run(
+        ["bash", "-c", 'source scripts/lib/load_env_defaults.sh; load_env_defaults_file "$1" runtime-launcher; '
+         'printf %s "$MVR03_PRINCIPAL_CUTOVER"', "_", str(defaults)], cwd=REPO_ROOT,
+        env={"PATH": os.environ["PATH"], "HOME": str(tmp_path)}, capture_output=True, check=False,
+    )
+    assert result.returncode == 0 and result.stdout == b"\\0061"
+
+
 def _stub_prod_vault_name_check(bin_dir: Path) -> None:
     # These probes exercise model and layout loading, not the prod name guard.
     grep = bin_dir / "grep"
