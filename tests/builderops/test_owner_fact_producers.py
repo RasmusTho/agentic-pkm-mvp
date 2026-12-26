@@ -7,6 +7,7 @@ import base64
 import hashlib
 import json
 import threading
+import time
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
@@ -138,6 +139,22 @@ def owner_writer(tmp_path, control_plane_store, monkeypatch):  # noqa: F811
     return OwnerWriter(tmp_path, control_plane_store, monkeypatch)
 
 
+# The harness readiness window (``readiness_ttl_seconds``). The producer aligns observation
+# windows to multiples of it in UTC, so a test that records readiness just before an edge and
+# submits just after it sees a new observation and one more record (#7003).
+READINESS_WINDOW_SECONDS = 3600
+READINESS_EDGE_MARGIN_SECONDS = 120
+
+
+def wait_out_readiness_window_edge(*, clock=time.time, sleep=time.sleep,
+                                   window=READINESS_WINDOW_SECONDS,
+                                   margin=READINESS_EDGE_MARGIN_SECONDS) -> None:
+    """Start a Bifrost writer only when the whole test fits inside one readiness window."""
+    remaining = window - clock() % window
+    if remaining < margin:
+        sleep(remaining + 1)
+
+
 class BifrostWriter(OwnerWriter):
     """Real v2 delivery, authenticated clients/store, substituted external IO."""
 
@@ -150,6 +167,7 @@ class BifrostWriter(OwnerWriter):
         from tests.builderops.test_issue_delivery_effect_executor import _bifrost_candidate_request
 
         monkeypatch.setenv("BUILDEROPS_RATE_LIMIT_PER_MINUTE", "10000")
+        wait_out_readiness_window_edge()
         previews = []
         h = self.harness = build(bifrost=True, documentation_owner=True, issue_body=BODY,
             preview_observer=lambda value: previews.append(copy.deepcopy(value)))
@@ -996,3 +1014,15 @@ def test_restart_reconciles_written_fact_before_projection(owner_writer, monkeyp
     assert w.read().status_code == 503
     assert w.submit(request).status_code == 503
     assert w.read("first").status_code == 503
+
+
+def test_bifrost_writer_waits_out_the_readiness_window_edge(issue_delivery_production_harness):
+    slept = []
+    wait_out_readiness_window_edge(clock=lambda: 7200 - 30, sleep=slept.append)
+    assert slept == [31]
+    wait_out_readiness_window_edge(clock=lambda: 7200 + 600, sleep=slept.append)
+    assert slept == [31]
+    # The constant is the harness's real window.
+    h = issue_delivery_production_harness(bifrost=True, documentation_owner=True)
+    config = h.source_state["documents"][h.approval["repository"]]["owner_documentation"]
+    assert config["readiness_ttl_seconds"] == READINESS_WINDOW_SECONDS
