@@ -68,11 +68,8 @@ case "${_pkm_resolved_channel:-}" in
     # The channel file, not ambient shell state, owns whether this topology is
     # proven loopback-local. Pin it exactly as deploy_channel.sh does so both
     # native producers feed the stopped-window wrapper the same declaration.
-    _pkm_mvr03_loopback_listener="$(
-      unset MVR03_PRINCIPAL_LOOPBACK_LISTENER
-      load_env_defaults_file "${_pkm_deploy_pin_file}" runtime-launcher || exit $?
-      printf '%s' "${MVR03_PRINCIPAL_LOOPBACK_LISTENER:-}"
-    )" || exit $?
+    _pkm_mvr03_loopback_listener="$(_instance_state_deployment_env_value \
+      "${_pkm_deploy_pin_file}" MVR03_PRINCIPAL_LOOPBACK_LISTENER)" || exit 78
     case "${_pkm_mvr03_loopback_listener}" in
       0|1)
         export MVR03_PRINCIPAL_LOOPBACK_LISTENER="${_pkm_mvr03_loopback_listener}"

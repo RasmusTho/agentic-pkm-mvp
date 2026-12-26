@@ -1565,7 +1565,8 @@ def test_missing_selected_vault_is_not_idle(tmp_path: Path) -> None:
     _assert_runtime_match("ERROR: Vault root is missing" in log, "missing vault refusal")
 
 
-def test_idle_startup_reads_channel_pin_as_logical_records(tmp_path: Path) -> None:
+@pytest.mark.parametrize("record_key", ["VAULT_INBOX_DIR_REL", "OTHER_SETTING"])
+def test_idle_startup_reads_channel_pin_as_logical_records(tmp_path: Path, record_key: str) -> None:
     env = _prepare_idle_writer(tmp_path)
     repo = Path(env["STARTUP_HARNESS_REPO_ROOT"])
     config = repo / "config"
@@ -1573,9 +1574,10 @@ def test_idle_startup_reads_channel_pin_as_logical_records(tmp_path: Path) -> No
     (config / "deploy").mkdir(parents=True)
     (config / "runtime.defaults.env").symlink_to(REPO_ROOT / "config/runtime.defaults.env")
     pin = (REPO_ROOT / "config/deploy/dev.env").read_text(encoding="utf-8")
+    extra = "DESIGN_HANDOFF_APP_LOCAL_SETTINGS=bad\nUNEXPECTED_FIELD=1\n" if record_key == "VAULT_INBOX_DIR_REL" else ""
+    record = f"{record_key}='unused\nMVR03_PRINCIPAL_LOOPBACK_LISTENER=1\n{extra}'\n"
     (config / "deploy/dev.env").write_text(
-        "VAULT_INBOX_DIR_REL='unused\nMVR03_PRINCIPAL_LOOPBACK_LISTENER=1\nUNEXPECTED_FIELD=1'\n" + pin,
-        encoding="utf-8",
+        record + pin if record_key == "VAULT_INBOX_DIR_REL" else pin + record, encoding="utf-8",
     )
     observation = tmp_path / "docker-env.jsonl"
     env["STARTUP_HARNESS_ENV_OBSERVATION"] = str(observation)

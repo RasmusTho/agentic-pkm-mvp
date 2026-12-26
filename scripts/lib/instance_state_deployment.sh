@@ -210,10 +210,37 @@ _instance_state_deployment_env_value() {
   local key="${2:?env key required}"
   [ -f "${env_file}" ] || return 0
   awk -v key="${key}" '
+    # A quoted dotenv record may span physical lines. Never interpret a
+    # continuation as a second assignment to the requested channel key.
+    function quote_closed(value, q, start,    pos, char, escaped, suffix) {
+      for (pos = start; pos <= length(value); pos++) {
+        char = substr(value, pos, 1)
+        if (q == "\"" && escaped) { escaped = 0; continue }
+        if (q == "\"" && char == "\\") { escaped = 1; continue }
+        if (char == q) {
+          suffix = substr(value, pos + 1)
+          sub(/^[[:space:]]+/, "", suffix)
+          return suffix == "" || substr(suffix, 1, 1) == "#"
+        }
+      }
+      return 0
+    }
     {
       line = $0
+      if (record_quote != "") {
+        if (quote_closed(line, record_quote, 1)) record_quote = ""
+        next
+      }
       sub(/^[[:space:]]+/, "", line)
       sub(/^export[[:space:]]+/, "", line)
+      if (match(line, /^[A-Za-z_][A-Za-z0-9_]*[[:space:]]*=/)) {
+        record_value = substr(line, RLENGTH + 1)
+        sub(/^[[:space:]]+/, "", record_value)
+        record_start = substr(record_value, 1, 1)
+        if ((record_start == "\"" || record_start == "\047") && !quote_closed(record_value, record_start, 2)) {
+          record_quote = record_start
+        }
+      }
     }
     match(line, "^" key "[[:space:]]*=") == 1 {
       matches += 1
@@ -245,6 +272,7 @@ _instance_state_deployment_env_value() {
       }
     }
     END {
+      if (record_quote != "") exit 3
       if (matches > 1) exit 2
       if (matches == 1) print value
     }
