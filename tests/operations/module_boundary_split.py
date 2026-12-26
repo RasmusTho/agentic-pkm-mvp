@@ -51,7 +51,7 @@ def qualified_response(response: dict[str, Any], channel: str, operation: str,
             or pg["resource_tree"] != identity["resource_tree"] or pg["app_image_id"] != identity["api_image_id"]
             or re.fullmatch(r"[0-9a-f]{64}", response["observation_sha256"]) is None
             or (stage == "qualify" and response["proof"] is not None)
-            or (stage == "observe" and not isinstance(response["proof"], dict))):
+            or (stage in ("observe", "isolate") and not isinstance(response["proof"], dict))):
             raise ValueError()
         if restart is not None and (not isinstance(restart, dict)
             or restart.get("operation_id") != identity["restart_operation_id"]
@@ -62,6 +62,10 @@ def qualified_response(response: dict[str, Any], channel: str, operation: str,
         if stage == "observe" and qualification_binding(
             identity, pg, restart, response["observation_sha256"]
         ) != binding:
+            raise ValueError()
+        if stage == "isolate" and (channel != "test" or qualification_binding(
+            identity, pg, restart, response["observation_sha256"]
+        ) != binding[:64]):
             raise ValueError()
         return response
     except (KeyError, TypeError, ValueError):
@@ -121,10 +125,14 @@ def run_split(test_operation: str, dev_operation: str, root: Path, output: Path,
                 state["phase"] = phase
             write_private(progress, state)
 
-        # Both originals qualify before the isolated synthetic effects. On a
-        # resumed run all evidence is freshly produced for the new run ID.
+        # Both originals qualify before the TEST-local isolated effects. The
+        # coordinator has authenticated both replies before issuing this fixed
+        # operation. No remote result file or command is supplied.
         transition("isolated")
-        isolated = acceptance.run_isolated(root, qualifications["test"]["identity"])
+        isolate_binding = bindings["test"] + bindings["dev"]
+        response = native_transport("test", operations["test"], run, revision, "isolate", isolate_binding)
+        response = qualified_response(response, "test", operations["test"], run, revision, "isolate", isolate_binding)
+        isolated = response["proof"]
         acceptance.require_isolated_evidence(isolated, qualifications["test"]["identity"])
         state["isolated"] = isolated
         transition(None, "isolated")
@@ -134,6 +142,14 @@ def run_split(test_operation: str, dev_operation: str, root: Path, output: Path,
             response = qualified_response(response, channel, operation, run, revision, "observe", bindings[channel])
             state["live"][channel] = response["proof"]
             transition(None, channel + "_observed")
+        # A channel can change while the other one is being observed. Recheck
+        # both authenticated bindings before accepting the combined result.
+        for channel, operation in operations.items():
+            response = native_transport(channel, operation, run, revision, "qualify")
+            latest = qualified_response(response, channel, operation, run, revision, "qualify", "none")
+            if qualification_binding(latest["identity"], latest["pg"], latest["restart"],
+                                     latest["observation_sha256"]) != bindings[channel]:
+                raise OperationsAcceptanceRefusal("native_qualification_changed")
         acceptance.require_local_candidate(root, revision, tree)
         identities = {c: row["identity"] for c, row in qualifications.items()}
         result = {"schema": "module-boundary-acceptance.v1", "status": "PASS", "run": run,

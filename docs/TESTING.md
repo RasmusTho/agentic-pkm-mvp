@@ -617,24 +617,30 @@ candidate. The entrypoint never prepares or renews that admission, performs a
 live source mutation, or repeats an uncertain operation.
 
 ```sh
-/opt/yggdrasil/bws-deploy-runtime/bin/python -m tests.operations.module_boundary_acceptance \
+python3 -m tests.operations.module_boundary_acceptance \
   --transport split \
   --test-operation TEST_NATIVE_OPERATION_UUID --dev-operation DEV_NATIVE_OPERATION_UUID \
-  --output /var/lib/yggdrasil/bws-deploy/operations-acceptance-results/PRIVATE_NEW_RESULT
+  --output "$HOME/Library/Application Support/AgenticPKM/operations-acceptance-results/PRIVATE_NEW_RESULT"
 ```
 
-For the TARS split placement, run the command on the qualified TEST guest.
+For the TARS split placement, run the command on Demerzel from a clean
+checkout of the exact candidate qualified on both channels. The output
+directory must already exist, be owned by the operator and have mode 0700.
 The fixed `ygg-test` and `ygg-dev` SSH routes use strict host key checking,
 disable forwarding and execute the existing native readers on their owning
-guests. The reader checks the guest, root-owned channel configuration, exact
-Git revision and imported repository source before qualifying the original
-operation. The coordinator accepts only authenticated responses for its run,
-candidate and channel. Each guest opens its own loopback Product client.
-Both original operations and their matching candidate must qualify before the
-isolated run. The caller needs the existing native operator authority and
-local Docker access; no additional SSH or sudo permissions are granted.
+guests. The installed root-owned native reader first qualifies the original
+committed operation and running candidate, including the installed producer
+bytes. Only then does it materialize the authorized Git tree in private
+temporary storage. The deployed checkout is never changed. The coordinator
+accepts only authenticated responses for its run, candidate and channel.
+Each guest opens its own loopback Product client. Both original operations
+and their matching candidate must qualify before the isolated run, which
+executes on TEST using its local Docker and host lease. Both channels are
+qualified again after the observations. The caller needs existing native
+operator authority; no additional SSH or sudo permissions are granted.
 For a qualified single host with both channel configurations, omit
-`--transport split` to retain the local route.
+`--transport split` and use the native Linux Python and result directory to
+retain the local route.
 
 The output must be a new file in an existing owner-only directory outside the
 vault. The command prints only the status and receipt hash. It rechecks the

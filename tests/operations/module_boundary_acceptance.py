@@ -53,7 +53,9 @@ ISOLATED_CASES = (
     "test_scoped_runtime_journeys[disabled_builder_tooling]",
     "test_same_candidate_receipt_completeness",
 )
-PRIVATE_ROOT = Path("/var/lib/yggdrasil/bws-deploy/operations-acceptance-results")
+PRIVATE_ROOT = (Path.home() / "Library/Application Support/AgenticPKM/operations-acceptance-results"
+                if sys.platform == "darwin" else
+                Path("/var/lib/yggdrasil/bws-deploy/operations-acceptance-results"))
 
 
 def require_same_candidate(identity: dict[str, Any], current: dict[str, Any], channel: str) -> None:
