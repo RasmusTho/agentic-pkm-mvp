@@ -62,6 +62,29 @@ class OverlayError(ValueError):
     """The running API cannot carry the remote profile."""
 
 
+def _healthcheck(code: str, argument: str) -> dict[str, Any]:
+    """A connect-only probe of the service's own listener (#7001).
+
+    Without one, each service inherits the image's API probe of ``127.0.0.1:8000/readyz``, which
+    none of them serves, and stays ``unhealthy`` for good. The probes send nothing and read no
+    credential.
+    """
+    return {
+        "test": ["CMD", "python", "-c", code, argument],
+        "interval": "30s",
+        "timeout": "10s",
+        "start_period": "20s",
+        "retries": 3,
+    }
+
+
+_UDS_PROBE = (
+    "import socket, sys; s = socket.socket(socket.AF_UNIX); s.settimeout(5); "
+    "s.connect(sys.argv[1]); s.close()"
+)
+_TCP_PROBE = "import socket, sys; socket.create_connection(('127.0.0.1', int(sys.argv[1])), 5).close()"
+
+
 def _bind(source: str, target: str, *, read_only: bool) -> dict[str, Any]:
     return {
         "type": "bind",
@@ -211,9 +234,10 @@ def render_overlay(
         " --consumer api"
         f" && exec python -m app.api.remote_ingress --uds {INGRESS_SOCKET} --grant-path {GRANT_PATH}",
     ]
+    ingress["healthcheck"] = _healthcheck(_UDS_PROBE, INGRESS_SOCKET)
     api = {"logging": ingress["logging"]} if "logging" in ingress else {}
 
-    def light(command: list[str], volumes: list[dict[str, Any]]) -> dict[str, Any]:
+    def light(command: list[str], volumes: list[dict[str, Any]], port: int) -> dict[str, Any]:
         service: dict[str, Any] = {
             "image": image,
             "user": user,
@@ -225,6 +249,7 @@ def render_overlay(
             "environment": {"PYTHONUNBUFFERED": "1", "PYTHONDONTWRITEBYTECODE": "1"},
             "volumes": volumes,
             "command": command,
+            "healthcheck": _healthcheck(_TCP_PROBE, str(port)),
             **copy.deepcopy(_HARDENING),
         }
         if "logging" in api:
@@ -251,6 +276,7 @@ def render_overlay(
             mount("credential", read_only=True),
             mount("run", read_only=False),
         ],
+        public_port,
     )
     consent = light(
         [
@@ -265,6 +291,7 @@ def render_overlay(
             OAUTH_CONFIG_PATH,
         ],
         [mount("oauth", read_only=False), mount("grant", read_only=True)],
+        consent_port,
     )
     # The one-off operator container: the only place the grant, credential and OAuth files are
     # writable. No network, and no log driver, so nothing it prints lands in a container log.
