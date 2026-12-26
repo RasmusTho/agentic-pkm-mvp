@@ -372,6 +372,11 @@ merge only; the protection was restored identically 22 seconds later. The new `s
 into `main` with a merge commit that changed no file. From then on a PR to `stable` whose head is on
 `main` skips only `pr-contract`'s commit scan (#6847).
 
+The next promotion (#6938) recorded TEST source `9e543afcc` on `stable` as merge commit
+`01f1206b3`. Both parents were already on `main`, but candidate admission requires the merge
+commit itself. The reconciliation in #7006 joined that history without changing the tree of
+its `main` parent. The resulting candidate still needs DEV and TEST qualification.
+
 **Reproducibility invariant.** A checkout must remain reconstructible from committed Git state,
 with a clean working tree. `prod_ref_fitness.py` retains that read-only guard, now defaulting to
 `stable`. This checkout fitness result does not qualify generated M or replace pinned C/D evidence:
