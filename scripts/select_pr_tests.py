@@ -41,6 +41,10 @@ ALWAYS_TARGETS = (
     # agents, MCP, CLI). Scoping it to its own files would skip exactly the PRs
     # that add a global vault lookup to a guarded entrypoint (#6136 review).
     "tests/architecture/test_multi_vault_context_boundaries.py",
+    # DEV and TEST start each candidate under older pinned Compose roots. The PR that renames or
+    # retires an entrypoint those roots run can live in any owned subsystem, and tests/deploy is
+    # deferred on the PR path, so this cheap census runs on every scoped PR (#6992).
+    "tests/architecture/test_pinned_compose_entrypoints.py",
 )
 
 PR_MARKER_EXPRESSION = (
