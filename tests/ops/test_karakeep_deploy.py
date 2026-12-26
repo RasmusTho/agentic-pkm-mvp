@@ -34,8 +34,9 @@ API = 'canary-issued-karakeep-api-key-123456789'
 
 class Provider:
     def __init__(self, channel='dev'):
-        self.values = {('non-prod', channel + '/karakeep.session-token'): SESSION,
-                       ('non-prod', channel + '/karakeep.search-token'): SEARCH}
+        project = 'prod' if channel == 'prod' else 'non-prod'
+        self.values = {(project, channel + '/karakeep.session-token'): SESSION,
+                       (project, channel + '/karakeep.search-token'): SEARCH}
         self.calls = []
 
     def lookup(self, project, identity):
@@ -56,26 +57,27 @@ class Provider:
 
 
 @pytest.fixture
-def runtime(tmp_path, monkeypatch):
+def runtime(tmp_path, monkeypatch, request):
+    channel = getattr(request, "param", "dev")
     root = tmp_path / 'checkout'
     root.mkdir()
     (root / 'config/deploy').mkdir(parents=True)
     manifest = (ROOT / 'docker-compose.karakeep.yml').read_text()
     (root / 'docker-compose.karakeep.yml').write_text(manifest)
-    config = LinuxConfig('dev', root, tmp_path / 'data', 1000, 1000,
+    config = LinuxConfig(channel, root, tmp_path / 'data', 1000, 1000,
                          str(uuid4()), str(uuid4()))
     effects = kd.KarakeepEffects(config)
-    effects.runtime = tmp_path / 'run/dev'
-    effects.journal = DeployJournal(tmp_path / 'journal', 'dev')
+    effects.runtime = tmp_path / 'run' / channel
+    effects.journal = DeployJournal(tmp_path / 'journal', channel)
     effects.unit_directory = tmp_path / 'units'
     effects.unit_directory.mkdir()
-    provider = Provider()
+    provider = Provider(channel)
     monkeypatch.setattr(LinuxConfig, 'reader', lambda self: provider)
-    monkeypatch.setattr(kd.socket, 'gethostname', lambda: 'ygg-dev')
-    settings = {'channel': 'dev', 'server_url': 'http://127.0.0.1:13000',
+    monkeypatch.setattr(kd.socket, 'gethostname', lambda: 'ygg-' + channel)
+    settings = {'channel': channel, 'server_url': 'http://127.0.0.1:13000',
                 'qualification_ref': 'https://github.com/RasmusTho/agentic-pkm-mvp/issues/3367#issuecomment-1',
                 'qualified_at': datetime.now(timezone.utc).isoformat()}
-    monkeypatch.setattr(kd, '_private_json', lambda path: settings if path.name == 'dev.json'
+    monkeypatch.setattr(kd, '_private_json', lambda path: settings if path.name == channel + '.json'
                         else json.loads(path.read_text()))
     state = SimpleNamespace(running=False, calls=[], fail=False, inspected=[], filesystem='tmpfs', restart='on-failure')
 
@@ -110,7 +112,7 @@ def runtime(tmp_path, monkeypatch):
             assert API not in web + search
             assert SESSION in web and SESSION not in search and SEARCH in web + search
             assert shape['services']['karakeep']['ports'] == ['127.0.0.1:3000:3000']
-            assert (root / 'config/deploy/dev.env.lock/bws-owner').exists()
+            assert (root / f'config/deploy/{channel}.env.lock/bws-owner').exists()
             state.running = True
             if state.fail:
                 raise RuntimeError(API)
@@ -130,7 +132,7 @@ def runtime(tmp_path, monkeypatch):
 
     return SimpleNamespace(effects=effects, supervisor=supervisor, owner=owner, remote=Remote(), admin=admin,
                            provider=provider, state=state, settings=settings,
-                           plan=kd.KarakeepPlan('dev', REVISION))
+                           plan=kd.KarakeepPlan(channel, REVISION))
 
 
 def deploy(runtime, **options):
@@ -138,12 +140,12 @@ def deploy(runtime, **options):
                                qualified=lambda: None, **options)
 
 
-def test_declared_consumers_are_nonprod_and_service_does_not_require_api_token(runtime):
+def test_declared_consumers_are_scoped_and_service_does_not_require_api_token(runtime):
     contract = load_host_secret_contract()
-    for channel in ('dev', 'test'):
+    for channel in ('dev', 'test', 'prod'):
         for consumer, secrets in KARAKEEP_GRANTS.items():
             assert {secret for ch, name, secret in contract.allowed if ch == channel and name == consumer} == secrets
-    for channel, consumer, secret in [('prod', 'karakeep-service-web', 'karakeep.session-token'),
+    for channel, consumer, secret in [('prod', 'karakeep-service-search', 'karakeep.session-token'),
                                      ('dev', 'heimdal-api-ingress', 'karakeep.api-key'),
                                      ('dev', 'mimer-worker-main', 'karakeep.api-key')]:
         with pytest.raises(ValueError):
@@ -156,6 +158,10 @@ def test_declared_consumers_are_nonprod_and_service_does_not_require_api_token(r
     with pytest.raises(HostSecretBootstrapError):
         resolve_host_secret_values(channel='dev', consumer='heimdal-karakeep-fetch', provider='keychain',
                                    keychain_lookup=lambda *args: API)
+    runtime.provider.values['prod', 'prod/karakeep.api-key'] = API
+    assert resolve_host_secret_values(channel='prod', consumer='heimdal-karakeep-fetch', provider='bws',
+                                      bws_reader=runtime.provider, controller=runtime.admin.controller) == {
+        'karakeep.api-key': API}
     runtime.provider.values['non-prod', 'dev/karakeep.api-key'] = API
     resolved = resolve_host_secret_values(channel='dev', consumer='heimdal-karakeep-fetch', provider='bws',
                                           bws_reader=runtime.provider, controller=runtime.admin.controller)
@@ -163,13 +169,17 @@ def test_declared_consumers_are_nonprod_and_service_does_not_require_api_token(r
     assert contract.binding_for('karakeep.api-key') == 'KARAKEEP_API_TOKEN'
 
 
+@pytest.mark.parametrize('runtime', ['dev', 'test', 'prod'], indirect=True)
 def test_deploy_preflight_precedes_mutation_and_isolates_private_channels(runtime):
-    runtime.provider.values.pop(('non-prod', 'dev/karakeep.search-token'))
+    channel = runtime.plan.channel
+    project = 'prod' if channel == 'prod' else 'non-prod'
+    key = (project, channel + '/karakeep.search-token')
+    runtime.provider.values.pop(key)
     with pytest.raises(kd.KarakeepDeployError):
         deploy(runtime)
     assert not runtime.state.calls
     assert not runtime.effects.runtime.exists()
-    runtime.provider.values['non-prod', 'dev/karakeep.search-token'] = SEARCH
+    runtime.provider.values[key] = SEARCH
     runtime.settings['server_url'] = 'http://0.0.0.0:3000'
     with pytest.raises(kd.KarakeepDeployError):
         deploy(runtime)
@@ -180,25 +190,27 @@ def test_deploy_preflight_precedes_mutation_and_isolates_private_channels(runtim
     calls = [argv for argv, _ in runtime.state.calls]
     assert calls.index(['karakeep-preflight']) < calls.index(['karakeep-deploy'])
     compose = next(argv for argv in calls if 'up' in argv)
-    assert compose[compose.index('--project-name') + 1] == 'karakeep-dev'
+    assert compose[compose.index('--project-name') + 1] == 'karakeep-' + channel
+    assert all(p == project and identity.startswith(channel + '/') for _, p, identity in runtime.provider.calls)
     cfg = runtime.effects.config
-    other = kd.KarakeepEffects(LinuxConfig('test', cfg.root, cfg.data_directory, cfg.uid, cfg.gid,
+    alternate = 'test' if channel != 'test' else 'prod'
+    other = kd.KarakeepEffects(LinuxConfig(alternate, cfg.root, cfg.data_directory, cfg.uid, cfg.gid,
                                           cfg.organization_id, cfg.project_id))
-    assert other.project == 'karakeep-test' and other.runtime != runtime.effects.runtime
+    assert other.project == 'karakeep-' + alternate and other.runtime != runtime.effects.runtime
     assert all('Config.Env' not in str(argv) for argv in runtime.state.inspected)
     runtime.provider.calls.clear()
     runtime.state.calls.clear()
     with pytest.raises(kd.KarakeepDeployError):
-        kd.deploy_from_host(runtime.admin, runtime.remote, kd.KarakeepPlan('prod', REVISION), qualified=lambda: None)
+        kd.deploy_from_host(runtime.admin, runtime.remote, kd.KarakeepPlan('staging', REVISION), qualified=lambda: None)
     assert not runtime.provider.calls and not runtime.state.calls
 
 
-def test_account_setup_password_is_separate_nonprod_and_not_required_by_service(runtime):
+def test_account_setup_password_is_separate_and_not_required_by_service(runtime):
     contract = load_host_secret_contract()
     assert contract.kind_for('karakeep.account-pass') == 'password'
     assert deploy(runtime).terminal_result == 'committed'
     assert not any('account-pass' in identity for _, _, identity in runtime.provider.calls)
-    for channel in ('dev', 'test'):
+    for channel in ('dev', 'test', 'prod'):
         password = 'fixture account recovery password'
         runtime.admin.import_stdin(channel, 'karakeep.account-pass', StringIO(password))
         resolved = resolve_host_secret_values(channel=channel, consumer='karakeep-account-setup', provider='bws',
@@ -210,13 +222,40 @@ def test_account_setup_password_is_separate_nonprod_and_not_required_by_service(
                 contract.require_declared(channel=channel, consumer='karakeep-account-setup', secret=secret)
     runtime.provider.calls.clear()
     with pytest.raises(SecretAdminError):
-        runtime.admin.import_stdin('prod', 'karakeep.account-pass', StringIO(password))
+        runtime.admin.import_stdin('staging', 'karakeep.account-pass', StringIO(password))
     with pytest.raises(HostSecretBootstrapError):
-        resolve_host_secret_values(channel='prod', consumer='karakeep-account-setup', provider='bws',
+        resolve_host_secret_values(channel='staging', consumer='karakeep-account-setup', provider='bws',
                                    bws_reader=runtime.provider, controller=runtime.admin.controller)
     assert not runtime.provider.calls
 
 
+@pytest.mark.parametrize('runtime', ['prod'], indirect=True)
+def test_prod_cli_requires_qualification_and_limits_lock_admission(runtime, monkeypatch):
+    monkeypatch.setattr(kd, '_configured_host_admin', lambda: runtime.provider)
+    monkeypatch.setattr(kd, 'SecretAdmin', lambda provider: runtime.admin)
+    monkeypatch.setattr(kd, 'SshKarakeepRemote', lambda: runtime.remote)
+    argv = ['prod', '--revision', REVISION]
+    assert kd.main(argv) == 78  # missing controller qualification
+    assert not runtime.provider.calls and not runtime.state.calls
+    monkeypatch.setattr(kd, 'require_qualification', lambda controller: None)
+    with monkeypatch.context() as wrong_host:
+        wrong_host.setattr(kd.socket, 'gethostname', lambda: 'ygg-test')
+        assert kd.main(argv) == 78
+        assert not runtime.effects.runtime.exists()
+    runtime.settings['channel'] = 'test'
+    assert kd.main(argv) == 78
+    assert not runtime.effects.runtime.exists()
+    runtime.settings['channel'] = 'prod'
+    lock = LinuxEffects(runtime.effects.config)
+    lock.operation_id = str(uuid4())
+    marker = {'channel': 'prod', 'operation_id': lock.operation_id, 'kind': 'source-identity-diagnostic'}
+    with pytest.raises(PostgresDeployError):
+        with lock.channel_lock(journal=runtime.effects.journal, owner_marker=marker):
+            pytest.fail('unrelated PROD lock admitted')
+    assert kd.main(argv) == 0
+
+
+@pytest.mark.parametrize('runtime', ['dev', 'prod'], indirect=True)
 def test_secret_delivery_is_scoped_ephemeral_and_rehydrated(runtime, monkeypatch):
     first = deploy(runtime)
     web, search = runtime.effects.runtime / 'web.env', runtime.effects.runtime / 'search.env'
@@ -233,14 +272,15 @@ def test_secret_delivery_is_scoped_ephemeral_and_rehydrated(runtime, monkeypatch
     monkeypatch.setattr(kd, '_require_vm_root', lambda: None)
     monkeypatch.setattr(kd, '_installation_journal', lambda channel: runtime.effects.journal)
     monkeypatch.setattr(kd, 'rpc', lambda channel, request: runtime.supervisor.request(request))
-    kd.boot('dev')  # actual unit call-site flow, not just a worker-method assertion
+    kd.boot(runtime.plan.channel)  # actual unit call-site flow, not just a worker-method assertion
     assert SESSION in web.read_text() and search.read_text() == 'MEILI_MASTER_KEY=' + SEARCH + '\n'
     assert runtime.effects.journal.read() == first
     latest = runtime.effects.boot_journal.read()
     assert latest.terminal_result == 'committed' and latest.operation_id != first.operation_id
-    assert not (runtime.effects.config.root / 'config/deploy/dev.env.lock').exists()
+    assert not (runtime.effects.config.root / f'config/deploy/{runtime.plan.channel}.env.lock').exists()
 
 
+@pytest.mark.parametrize('runtime', ['dev', 'prod'], indirect=True)
 def test_rerun_preserves_data_and_unknown_outcome_blocks_duplicate(runtime):
     first = deploy(runtime)
     initial = dict(runtime.provider.values)
@@ -255,7 +295,7 @@ def test_rerun_preserves_data_and_unknown_outcome_blocks_duplicate(runtime):
     assert API not in str(error.value)
     pending = runtime.effects.journal.read()
     assert pending.stage == 'activating' and pending.terminal_result is None
-    assert (runtime.effects.config.root / 'config/deploy/dev.env.lock').exists()
+    assert (runtime.effects.config.root / f'config/deploy/{runtime.plan.channel}.env.lock').exists()
     before = sum('up' in argv for argv, _ in runtime.state.calls)
     with pytest.raises(kd.KarakeepDeployError):
         deploy(runtime)
@@ -266,7 +306,7 @@ def test_rerun_preserves_data_and_unknown_outcome_blocks_duplicate(runtime):
     assert lost.request({'action': 'karakeep-status', 'operation_id': pending.operation_id,
                          'plan': runtime.plan.payload()}) == {'unknown': True}
     with pytest.raises(HostSecretAdmissionError):
-        runtime.admin.controller.admit('check', 'dev').__enter__()
+        runtime.admin.controller.admit('check', runtime.plan.channel).__enter__()
 
 
 def test_boot_refuses_busy_channel_lock_without_compose_or_lock_retirement(runtime, monkeypatch):
@@ -295,6 +335,28 @@ def test_boot_refuses_busy_channel_lock_without_compose_or_lock_retirement(runti
     assert runtime.effects.boot_journal.read().terminal_result == 'committed'
 
 
+def qualify_controller(controller):
+    controller.directory.mkdir(mode=0o700, exist_ok=True)
+    receipt = controller.directory / 'qualification.json'
+    receipt.write_text(json.dumps({
+        'controller': str(controller.directory), 'sole_writer_approved': True,
+        'credentials_restricted': True,
+        'live_receipt': 'https://github.com/RasmusTho/agentic-pkm-mvp/issues/5667#issuecomment-1',
+    }))
+    receipt.chmod(0o600)
+
+
+@pytest.mark.parametrize('runtime', ['prod'], indirect=True)
+def test_prod_explicit_id_is_recovery_only(runtime):
+    operation_id = str(uuid4())
+    with pytest.raises(kd.KarakeepDeployError):
+        deploy(runtime, operation_id=operation_id)
+    with pytest.raises(HostSecretAdmissionError):
+        with runtime.admin.controller.deploy_operation('prod', allow_bootstrap=False, operation_id=operation_id):
+            pytest.fail('explicit PROD mutation admitted')
+    assert not runtime.provider.calls and not runtime.state.calls
+
+
 def test_controller_prepares_only_absent_service_keys_and_never_invents_api_token(tmp_path, capsys):
     provider = Provider()
     provider.values.clear()
@@ -311,7 +373,26 @@ def test_controller_prepares_only_absent_service_keys_and_never_invents_api_toke
     provider.calls.clear()
     assert secrets_main(['prepare-karakeep', 'prod'], admin=admin) == 1
     assert not provider.calls
-    assert all(value not in str(capsys.readouterr()) for value in retained.values())
+    qualify_controller(admin.controller)
+    assert secrets_main(['prepare-karakeep', 'prod'], admin=admin) == 0
+    prepared = dict(provider.values)
+    assert prepared.items() >= retained.items()
+    assert prepared.keys() - retained.keys() == {
+        ('prod', 'prod/karakeep.session-token'), ('prod', 'prod/karakeep.search-token')}
+    assert len(set(prepared.values())) == 4
+    assert secrets_main(['prepare-karakeep', 'prod'], admin=admin) == 0
+    assert provider.values == prepared
+    assert all(p == 'prod' and name.startswith('prod/') for _, p, name in provider.calls)
+    output = str(capsys.readouterr())
+    assert all(value not in output for value in prepared.values())
+
+
+def test_prepare_refuses_invalid_retained_key_before_any_write(runtime):
+    qualify_controller(runtime.admin.controller)
+    runtime.provider.values['prod', 'prod/karakeep.search-token'] = ''
+    assert secrets_main(['prepare-karakeep', 'prod'], admin=runtime.admin) == 1
+    assert all(action == 'read' for action, _, _ in runtime.provider.calls)
+    assert ('prod', 'prod/karakeep.session-token') not in runtime.provider.values
 
 
 def test_subprocess_boundary_scrubs_ambient_secrets_and_errors(monkeypatch):
@@ -328,7 +409,7 @@ def test_subprocess_boundary_scrubs_ambient_secrets_and_errors(monkeypatch):
     assert API not in str(observed) and SESSION not in str(observed)
 
 
-def test_existing_supervisor_dispatches_only_matching_nonprod_channel(runtime, monkeypatch):
+def test_existing_supervisor_dispatches_only_matching_channel(runtime, monkeypatch):
     owner = DeploymentSupervisor(runtime.effects.config)
     monkeypatch.setattr(owner, '_require_current_config', lambda: None)
     owner.karakeep = runtime.supervisor
@@ -384,6 +465,7 @@ def test_production_callers_bound_persistent_immediate_pending_without_replay(ru
     assert len({request['operation_id'] for request in boot_requests}) == 1
 
 
+@pytest.mark.parametrize('runtime', ['dev', 'prod'], indirect=True)
 def test_lost_install_ack_remains_reconcilable_after_successful_boot(runtime, monkeypatch):
     request = runtime.remote.request
     def lose_ack(action, operation_id, plan):
@@ -396,21 +478,21 @@ def test_lost_install_ack_remains_reconcilable_after_successful_boot(runtime, mo
     with pytest.raises(kd.KarakeepDeployError):
         deploy(runtime)
     installed = runtime.effects.journal.read()
-    binding = (runtime.effects.journal.directory / 'dev.request.json').read_bytes()
+    binding = (runtime.effects.journal.directory / f'{runtime.plan.channel}.request.json').read_bytes()
     with pytest.raises(HostSecretAdmissionError):
-        runtime.admin.controller.admit('check', 'dev').__enter__()
+        runtime.admin.controller.admit('check', runtime.plan.channel).__enter__()
     monkeypatch.setattr(kd, '_require_vm_root', lambda: None)
     monkeypatch.setattr(kd, '_installation_journal', lambda channel: runtime.effects.journal)
     monkeypatch.setattr(kd, 'rpc', lambda channel, data: runtime.supervisor.request(data))
     for path in runtime.effects.runtime.iterdir():
         path.unlink()
-    kd.boot('dev')
+    kd.boot(runtime.plan.channel)
     assert runtime.effects.journal.read() == installed
-    assert (runtime.effects.journal.directory / 'dev.request.json').read_bytes() == binding
+    assert (runtime.effects.journal.directory / f'{runtime.plan.channel}.request.json').read_bytes() == binding
     assert runtime.effects.boot_journal.read().terminal_result == 'committed'
     recovered = deploy(runtime, operation_id=installed.operation_id)
     assert recovered == installed
-    assert runtime.admin.check('dev', kd.SERVICE_CONSUMERS) == [
+    assert runtime.admin.check(runtime.plan.channel, kd.SERVICE_CONSUMERS) == [
         {'secret': 'karakeep.search-token', 'status': 'ok'},
         {'secret': 'karakeep.session-token', 'status': 'ok'},
     ]
@@ -450,7 +532,7 @@ def test_non_tmpfs_preflight_refuses_before_lookup_or_runtime_write(runtime):
     assert not runtime.effects.journal.directory.exists()
 
 
-def test_bws_provider_boundaries_refuse_all_karakeep_prod_identities_before_auth(tmp_path, monkeypatch):
+def test_bws_provider_boundaries_refuse_wrong_karakeep_projects_before_auth(tmp_path, monkeypatch):
     from app.ops import bws_secret_reader
     auth = []
     monkeypatch.setattr(bws_secret_reader, '_read_token', lambda config: auth.append('token') or API)
@@ -463,9 +545,9 @@ def test_bws_provider_boundaries_refuse_all_karakeep_prod_identities_before_auth
                            client_factory=lambda: auth.append('admin-auth'))
     for secret in ('karakeep.session-token', 'karakeep.search-token', 'karakeep.api-key', 'karakeep.account-pass'):
         with pytest.raises(BwsLookupError):
-            reader.lookup('prod', 'prod/' + secret)
+            reader.lookup('prod', 'test/' + secret)
         with pytest.raises(SecretAdminError):
-            admin.read('prod', 'prod/' + secret)
+            admin.read('non-prod', 'prod/' + secret)
     assert auth == []
 
 
@@ -516,6 +598,7 @@ def test_terminal_boot_cleanup_crash_reconciles_prior_id_before_next_boot(runtim
     assert not marker.parent.exists()
 
 
+@pytest.mark.parametrize('runtime', ['dev', 'prod'], indirect=True)
 def test_terminal_install_cleanup_crash_reconciles_host_without_duplicate_deploy(runtime, monkeypatch):
     retire = LinuxEffects.retire_reconciled_channel_lock
     def interrupted(handle, **options):
@@ -526,7 +609,7 @@ def test_terminal_install_cleanup_crash_reconciles_host_without_duplicate_deploy
     if runtime.supervisor.worker:
         runtime.supervisor.worker.join(1)
     installed = runtime.effects.journal.read()
-    marker = runtime.effects.config.root / 'config/deploy/dev.env.lock/bws-owner'
+    marker = runtime.effects.config.root / f'config/deploy/{runtime.plan.channel}.env.lock/bws-owner'
     assert installed.terminal_result == 'committed' and marker.exists()
     monkeypatch.setattr(LinuxEffects, 'retire_reconciled_channel_lock', staticmethod(retire))
     restarted = kd.KarakeepSupervisor(runtime.effects, runtime.owner._require_current_config)
@@ -535,7 +618,7 @@ def test_terminal_install_cleanup_crash_reconciles_host_without_duplicate_deploy
     assert deploy(runtime, operation_id=installed.operation_id) == installed
     assert not marker.parent.exists()
     assert sum('up' in argv for argv, _ in runtime.state.calls) == 1
-    assert runtime.admin.check('dev', kd.SERVICE_CONSUMERS)[0]['status'] == 'ok'
+    assert runtime.admin.check(runtime.plan.channel, kd.SERVICE_CONSUMERS)[0]['status'] == 'ok'
 
 
 def test_detached_terminal_cleanup_loss_does_not_block_fresh_boot(runtime, monkeypatch):

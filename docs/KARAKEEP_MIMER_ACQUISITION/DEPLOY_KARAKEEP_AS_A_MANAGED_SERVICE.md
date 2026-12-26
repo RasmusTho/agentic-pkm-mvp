@@ -14,8 +14,8 @@ can_parallelize_with: [FETCH_KARAKEEP_READING_EVIDENCE]
 ## Purpose
 
 Make the selected self-hosted source operable and observable without turning machine-specific endpoint
-or credential values into repo truth. The supported non-production roles are `ygg-dev` and
-`ygg-test`; Demerzel/Mac mini is the authenticated controller. Repository delivery establishes the
+or credential values into repo truth. The supported private roles are `ygg-dev`, `ygg-test` and
+`ygg-prod`; Demerzel/Mac mini is the authenticated controller. Repository delivery establishes the
 deployment path, not a live installation or the KMA-06 source-to-candidate acceptance on #3367.
 
 ## What This Task Does
@@ -31,12 +31,12 @@ A standard service lifecycle can start, stop, inspect, update, and restore Karak
 does not run unless health is green; Mimer consumption of already-published evidence remains
 available when the service is down. Logs and rendered configuration are secret-safe.
 
-### Test-channel placement and prerequisites
+### Private channel placement and prerequisites
 
-Issue #6014 adds `scripts/karakeep-deploy <dev|test> --revision <installed-control-checkout-SHA>`.
+Use `scripts/karakeep-deploy <dev|test|prod> --revision <installed-control-checkout-SHA>`.
 The command selects the exact SSH alias, holds the existing host-secret controller admission,
 checks only the two service consumers, and calls the existing root-only BWS supervisor socket.
-`prod` is refused before secret resolution or SSH. It never moves a Mimer channel pin or starts a
+The command never moves a Mimer channel pin or starts a
 Product worker. Install the reviewed code in the existing root-owned control checkout and refresh
 the installed launcher from `scripts/postgres_deploy_service.py` before requesting Karakeep actions.
 The existing supervised encrypted-reader unit must be active with its channel configuration;
@@ -53,11 +53,11 @@ qualification, selected credential status, and the scope of the authorization wi
 credential values. Actual preflight also checks the host role, local Docker socket, unchanged
 manifest at the selected revision, project containers/volumes and exclusive loopback port ownership.
 `server_url` may name only an observed SSH local forwarding route on loopback with a port in
-1024–65535; it does not change the host's loopback-only port-3000 publication. DEV and TEST browser
-tunnels can use separate local ports. Docker and Compose commands receive no reader credential.
+1024–65535; it does not change the host's loopback-only port-3000 publication. Use a distinct local port
+for each simultaneous browser tunnel. Docker and Compose commands receive no reader credential.
 
 The finite BWS bindings in `config/secrets/host_secret_contract.json` are channel identities under
-the existing `non-prod` project. All grants below exist only on `dev` and `test`:
+the `non-prod` project for DEV and TEST and the `prod` project for PROD. Each channel has these grants.
 
 | Identity | Consumer | Delivery / purpose |
 | --- | --- | --- |
@@ -67,7 +67,13 @@ the existing `non-prod` project. All grants below exist only on `dev` and `test`
 | `karakeep.account-pass` | `karakeep-account-setup` | Password for subsequent authorized account setup/recovery only |
 
 On the controller, `scripts/secrets prepare-karakeep dev` creates only absent service keys through
-the existing writer; reruns preserve them. Repeat with `test` for independent channel identities.
+the existing writer; reruns preserve them. Use the same command with `test` or `prod` on first setup.
+PROD preparation requires controller qualification. Before preparing PROD, confirm the database is new or its original keys are present. For an
+existing installation with missing keys, stop and recover its own keys from custody. Never copy
+session, search or encryption keys, credentials or volumes between installations.
+After qualification and preparation, run `scripts/karakeep-deploy prod --revision <installed-control-checkout-SHA>`.
+Check the committed receipt, both healthy containers, private forwarding and supervised restart
+with retained data. This does not enable scheduled acquisition.
 No acquisition API key or account password is required to start the service. Existing malformed
 keys refuse preparation; imports cannot replace retained service keys. Generic `generate`/`rotate`
 policy remains unchanged. Account password and issuer-generated API key imports use
@@ -78,8 +84,8 @@ Git. Karakeep issues the account and API key after service startup; account/issu
 implemented by this service module.
 
 For separately authorized setup/recovery, the operator may use public
-`resolve_host_secret_values(channel=<dev|test>, consumer="karakeep-account-setup", provider="bws", ...)`
-with the existing non-prod reader and an admitted check operation. It returns only that consumer's
+`resolve_host_secret_values(channel=<dev|test|prod>, consumer="karakeep-account-setup", provider="bws", ...)`
+with the matching channel reader and an admitted check operation. It returns only that consumer's
 logical password value in memory and grants no issuer call or write. Normal BWS writes still use
 `scripts/secrets import --stdin`. Initial setup may keep the generated password in memory, obtain
 issuer success, then import it; API-key issuance/import is separate. Do not use the generic
@@ -104,7 +110,7 @@ health behavior prevent an unavailable or half-upgraded source from looking like
 ## SBS Impact
 
 Platform and Operations owns the service lifecycle; Heimdal/EBF owns source acquisition and
-Security owns secret custody. The boundary change adds finite non-production consumer grants;
+Security owns secret custody. The boundary change adds finite channel consumer grants;
 Mimer continues to consume published evidence only. No Product semantic or public-ingress change.
 
 ## Restart / Durability Posture
@@ -121,7 +127,7 @@ when its daemon restarts ([Docker restart policy](https://docs.docker.com/engine
 The governed unit alone admits daemon/VM startup after reader and journal checks. Its Docker
 dependency/restart binding and Docker/multi-user enablement ensure rehydration is not bypassed by
 retained container environments. Preflight also rejects a retained autonomous-restart policy.
-Compose uses projects `karakeep-dev` and `karakeep-test`, so actual volume
+Compose uses projects `karakeep-dev`, `karakeep-test` and `karakeep-prod`, so actual volume
 names have the corresponding project prefix. The web and search env handles are distinct root-owned
 mode-0600 files in mode-0700 `/run/yggdrasil/karakeep/<channel>`; no persistent ordinary env file is
 filled from [`config/karakeep.env.example`](../../config/karakeep.env.example). The standard Docker
@@ -139,7 +145,8 @@ persists the activating boundary before systemd/Compose effects and records comm
 both service health states, private bindings, images/volumes and the web probe pass. Loss after
 activation retains the pending receipt and channel lock; neither healthy containers nor a timeout
 clear it. A rerun reconciles the exact operation ID and immutable request, without creating another
-worker. Caller observation has a ten-minute window with backoff; expiry returns a typed pending
+worker. On PROD, omit `--operation-id` for fresh work. Supply it only for recovery of an existing
+operation on that channel. Caller observation has a ten-minute window with backoff; expiry returns a typed pending
 failure and releases the caller's lock handle without clearing durable admission. A later status
 request can still join the same operation. Unknown state requires authoritative recovery of that original operation; there is no
 force/retry override or automatic compensation.
@@ -183,6 +190,10 @@ value-free tombstone; it cannot occupy the admission slot or become another acto
   owner-controlled backup destination. Verify a nonempty archive with `tar tzf` before accepting
   it; protect source data backups separately from BWS custody. Resume through the reviewed lifecycle
   and verify health plus retained bookmarks. This slice adds no archive/restore command.
+- **Withdraw PROD activation.** After reconciling any pending operation, take the channel lock
+  under authorized maintenance, disable the `yggdrasil-karakeep-prod.service` boot unit and stop
+  both services in `karakeep-prod`. Verify the loopback listener is gone. Preserve both volumes,
+  the journal and original PROD keys. Requalify before reactivation. Leave Mimer pins unchanged.
 - **Update / rollback:** image upgrade and data restoration are outside #6014. Review a pinned
   manifest/lifecycle change and take a verified backup before any future version change. Rollback
   requires an authorized known-good version compatible with retained data; if restoration is needed,

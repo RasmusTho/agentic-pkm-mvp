@@ -5,7 +5,8 @@ Owner: Runtime / operator playbook
 Temporal class: operational
 Review cadence: event-driven
 Source of truth: mixed
-Last reviewed: 2026-11-02 (#6549 Model Access source support and activation boundary; #6479 fixed operations acceptance entrypoint and pending deployed-proof boundary; source only; prior #6447/#6384/#5337 evidence retained)
+Last reviewed: 2026-12-26 (#7012 Karakeep service eligibility only, no live acceptance)
+Prior review: 2026-11-02 (#6549 Model Access source support and activation boundary; #6479 fixed operations acceptance entrypoint and pending deployed-proof boundary; source only; prior #6447/#6384/#5337 evidence retained)
 Current infrastructure observation reference: 2026-10-21, `yggdrasil-infra/CURRENT_STATUS.md`; this is not a new deployment, release or functional-acceptance receipt.
 Infrastructure reference review: 2026-10-21; other sections retain their individual verification dates.
 Local Colima startup entry reviewed 2026-10-24 against scripts/start_full_system.sh, tests/ops/test_colima_runtime_readiness.py and the isolated/default runtime receipts on Issue #4899; no TARS verification or placement change.
@@ -1398,18 +1399,21 @@ are evidence only and provide no reactivation or fallback authority.
   read-later source (Heimdal's external source dependency; ADR-0049 §1). It pins the
   `karakeep`/`meilisearch` images, declares the durable `karakeep-data` / `karakeep-meilisearch-data`
   volumes, health-checks both services, and binds to loopback only — there is no public ingress.
-- `scripts/karakeep-deploy <dev|test> --revision <installed-control-checkout-SHA>` operates the
-  exact existing `ygg-dev` or `ygg-test` role through authenticated SSH and the root-only encrypted
+- `scripts/karakeep-deploy <dev|test|prod> --revision <installed-control-checkout-SHA>` operates the
+  selected `ygg-dev`, `ygg-test` or `ygg-prod` role through authenticated SSH and the root-only encrypted
   BWS reader supervisor. The existing controller qualification and a current redacted #3367
   operations receipt bind private host/config inputs outside Git. Demerzel is the controller;
-  local Compose on the Mac mini is not TEST deployment. Production is refused before lookup/SSH.
-- Finite dev/test BWS consumers are `karakeep-service-web` (session/search tokens),
+  local Compose on the Mac mini is not TEST deployment. PROD activation is independent
+  of Mimer release. The service uses the `prod` BWS project on PROD and `non-prod` on DEV and TEST.
+- Channel-local BWS consumers are `karakeep-service-web` (session/search tokens),
   `karakeep-service-search` (search token), `heimdal-karakeep-fetch` (issuer-created API key), and
   `karakeep-account-setup` (account password only). `scripts/secrets prepare-karakeep <channel>`
   creates absent service keys through the normal writer and preserves existing credentials.
+  PROD preparation requires controller qualification. Recover missing keys for existing data
+  from that installation’s custody. Never copy credentials or data between databases.
   Service startup does not require the account password or API key. Account/API-key issuance
   remains subsequent authorized operational work; Mimer receives no source token or endpoint.
-- Projects/volumes are isolated as `karakeep-dev` and `karakeep-test`. Separate root-owned
+- Projects/volumes are isolated as `karakeep-dev`, `karakeep-test` and `karakeep-prod`. Separate root-owned
   mode-0600 handles under `/run/yggdrasil/karakeep/<channel>` deliver only each service's credentials;
   boot/restart rehydrates through the existing reader and VM channel lock. The template is reference
   only; do not create persistent ordinary credential env files. Never print unfiltered Docker
@@ -1424,7 +1428,7 @@ are evidence only and provide no reactivation or fallback authority.
   refusal is durable in the same DeployJournal's finite refusal namespace; exact-ID status returns
   `aborted` without replacing installation/boot proof, borrowing their lock, or replaying effects.
 - Backup / update / rollback steps (and their verification checks) live in
-  `docs/KARAKEEP_MIMER_ACQUISITION/DEPLOY_KARAKEEP_AS_A_MANAGED_SERVICE.md :: Restart / Durability Posture`.
+  `docs/KARAKEEP_MIMER_ACQUISITION/DEPLOY_KARAKEEP_AS_A_MANAGED_SERVICE.md :: Backup / update / rollback runbook`.
   They may be used only after the exact host/private route is qualified. Archive/restore and version
   upgrades require separate maintenance authority and remain outside this implementation slice.
 - `app.heimdal.karakeep_service.assert_fetch_ready` is the fail-loud gate: Heimdal acquisition is

@@ -153,15 +153,18 @@ declared for `dev`, `test`, and `prod` in
 ADR-0064 declared-API-key scope. It declares the credential boundary but does not authorize provider
 selection, calls, CKM access, or fallback.
 
-Karakeep's BWS-only declarations are channel-scoped under `non-prod` on `dev` and `test`:
+Karakeep's BWS-only declarations are channel-scoped under `non-prod` on `dev` and `test` and
+under `prod` on `prod`. For a new PROD database run `scripts/secrets prepare-karakeep prod`
+on the qualified controller to create missing service keys. Reruns preserve retained keys. Recover missing
+keys for existing data from that installation’s custody. Never copy another channel’s keys.
 `karakeep.session-token` goes only to `karakeep-service-web`, `karakeep.search-token` only to
 that web consumer and `karakeep-service-search`, `karakeep.api-key` only to
 `heimdal-karakeep-fetch`, and the password-kind `karakeep.account-pass` only to
-`karakeep-account-setup`. There is no production, Mimer, unrelated consumer or Keychain fallback
+`karakeep-account-setup`. There is no Mimer, unrelated consumer or Keychain fallback
 grant. Service startup selects only the web/search consumers; account/API-key issuance follows
 startup as separately authorized operational work. The finite preparation and ephemeral delivery
 procedure is owned by
-`docs/KARAKEEP_MIMER_ACQUISITION/DEPLOY_KARAKEEP_AS_A_MANAGED_SERVICE.md :: Test-channel placement and prerequisites`.
+`docs/KARAKEEP_MIMER_ACQUISITION/DEPLOY_KARAKEEP_AS_A_MANAGED_SERVICE.md :: Private channel placement and prerequisites`.
 These are repository bindings, not live installation or KMA-06 acceptance evidence.
 
 The MARR-only `typesafe.api-key` repository binding resolves the exact
