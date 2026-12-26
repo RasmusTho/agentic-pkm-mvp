@@ -545,8 +545,10 @@ def deploy_from_host(admin: SecretAdmin, remote: SshKarakeepRemote, plan: Karake
     plan.validate()
     try:
         receipt = None
-        with admin.controller.deploy_operation(plan.channel, allow_bootstrap=False,
-                                               operation_id=operation_id) as (operation, resumed):
+        with admin.controller.deploy_operation(
+            plan.channel, allow_bootstrap=False, operation_id=operation_id,
+            reconciliation_only=plan.channel == 'prod' and operation_id is not None,
+        ) as (operation, resumed):
             qualified()
             if resumed:
                 response = remote.request('karakeep-status', operation.operation_id, plan)

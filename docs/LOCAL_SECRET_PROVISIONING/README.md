@@ -155,7 +155,7 @@ selection, calls, CKM access, or fallback.
 
 Karakeep's BWS-only declarations are channel-scoped under `non-prod` on `dev` and `test` and
 under `prod` on `prod`. For a new PROD database run `scripts/secrets prepare-karakeep prod`
-on the controller to create missing service keys. Reruns preserve retained keys. Recover missing
+on the qualified controller to create missing service keys. Reruns preserve retained keys. Recover missing
 keys for existing data from that installation’s custody. Never copy another channel’s keys.
 `karakeep.session-token` goes only to `karakeep-service-web`, `karakeep.search-token` only to
 that web consumer and `karakeep-service-search`, `karakeep.api-key` only to

@@ -327,6 +327,10 @@ class SecretAdmin:
         rechecks under its own lock and refuses a changed retained key, so another
         cooperating writer between these calls cannot be overwritten.
         """
+        if channel == 'prod':
+            from app.ops.postgres_deploy_host import require_qualification
+
+            require_qualification(self.controller)
         # Validate both retained identities before creating either missing key.
         statuses = self.check(channel, ('karakeep-service-web', 'karakeep-service-search'))
         if any(row['status'] not in {'ok', 'missing'} for row in statuses):

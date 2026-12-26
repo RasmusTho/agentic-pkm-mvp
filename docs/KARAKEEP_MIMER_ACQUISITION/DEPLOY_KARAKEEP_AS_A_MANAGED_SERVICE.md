@@ -68,7 +68,7 @@ the `non-prod` project for DEV and TEST and the `prod` project for PROD. Each ch
 
 On the controller, `scripts/secrets prepare-karakeep dev` creates only absent service keys through
 the existing writer; reruns preserve them. Use the same command with `test` or `prod` on first setup.
-Before preparing PROD, confirm the database is new or its original keys are present. For an
+PROD preparation requires controller qualification. Before preparing PROD, confirm the database is new or its original keys are present. For an
 existing installation with missing keys, stop and recover its own keys from custody. Never copy
 session, search or encryption keys, credentials or volumes between installations.
 After qualification and preparation, run `scripts/karakeep-deploy prod --revision <installed-control-checkout-SHA>`.
@@ -145,7 +145,8 @@ persists the activating boundary before systemd/Compose effects and records comm
 both service health states, private bindings, images/volumes and the web probe pass. Loss after
 activation retains the pending receipt and channel lock; neither healthy containers nor a timeout
 clear it. A rerun reconciles the exact operation ID and immutable request, without creating another
-worker. Caller observation has a ten-minute window with backoff; expiry returns a typed pending
+worker. On PROD, omit `--operation-id` for fresh work. Supply it only for recovery of an existing
+operation on that channel. Caller observation has a ten-minute window with backoff; expiry returns a typed pending
 failure and releases the caller's lock handle without clearing durable admission. A later status
 request can still join the same operation. Unknown state requires authoritative recovery of that original operation; there is no
 force/retry override or automatic compensation.
