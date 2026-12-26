@@ -1932,6 +1932,7 @@ def test_channel_pin_uses_compose_escape_and_delimiter_semantics() -> None:
     assert channel_selected_values(text, {"MVR03_PRINCIPAL_LOOPBACK_LISTENER"}) == {
         "MVR03_PRINCIPAL_LOOPBACK_LISTENER": "0",
     }
+    assert channel_selected_values(r'SETTING="x\0y"', {"SETTING"}) == {"SETTING": "x\\y"}
     for value in (r'"\0000"', r'"\a"', r'"\v"'):
         with pytest.raises(ValueError):
             channel_selected_values(f"SETTING={value}\n", {"SETTING"})

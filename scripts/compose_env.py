@@ -65,7 +65,9 @@ def _decode_double_quoted(value: str) -> str:
             number = int(escape[1:], 8)
             if number <= 255:
                 return chr(number)
-        return match.group()
+        # Compose removes the leading zero before attempting octal decoding,
+        # including when the resulting sequence is too short or out of range.
+        return "\\" + escape[1:]
 
     decoded = re.sub(r'\\(?:[abcfnrtv$"\\]|0[0-9]{0,3})', decode, value)
     # Compose consumes $$ as one literal dollar in double-quoted env values.
