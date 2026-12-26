@@ -98,7 +98,9 @@ def _compose_loader() -> type:
             return loader.construct_mapping(node, deep=True)
         if isinstance(node, yaml.SequenceNode):
             return loader.construct_sequence(node, deep=True)
-        return loader.construct_scalar(node)
+        if isinstance(node, yaml.ScalarNode):
+            return loader.construct_scalar(node)
+        return None
 
     ComposeLoader.add_multi_constructor("!", untagged)
     return ComposeLoader
@@ -137,7 +139,8 @@ def extract_entrypoints(compose_texts: Iterable[str]) -> list[Entrypoint]:
     found: dict[tuple[Any, ...], Entrypoint] = {}
     for service, spec in sorted(_merge_services(compose_texts).items()):
         working_dir = _ENV.sub(lambda m: m.group(1), str(spec.get("working_dir") or CONTAINER_APP_ROOT))
-        healthcheck = spec.get("healthcheck") if isinstance(spec.get("healthcheck"), dict) else {}
+        raw_healthcheck = spec.get("healthcheck")
+        healthcheck: dict[str, Any] = raw_healthcheck if isinstance(raw_healthcheck, dict) else {}
         text = " ".join(_command_text(spec.get(key)) for key in ("entrypoint", "command"))
         text += " " + _command_text(healthcheck.get("test"))
         for match in _MODULE.finditer(text):
@@ -197,7 +200,7 @@ def _check_module(candidate: Path, entry: Entrypoint, probe_commands: bool) -> s
         return MISSING
     if path.name != "__main__.py":
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-        guards = [node for node in tree.body if _is_main_guard(node)]
+        guards = [node for node in tree.body if isinstance(node, ast.If) and _is_main_guard(node)]
         if not guards:
             return NOT_RUNNABLE
         if all(_only_exits(guard.body) for guard in guards):
@@ -285,7 +288,7 @@ def main(argv: list[str] | None = None) -> int:
     snap.add_argument("--root", action="append", required=True, metavar="REVISION=CHANNEL[,CHANNEL]")
     args = parser.parse_args(argv)
     if args.action == "snapshot":
-        roots = {}
+        roots: dict[str, tuple[list[str], list[Entrypoint]]] = {}
         for spec in args.root:
             revision, _, used_by = spec.partition("=")
             roots[revision] = (sorted(filter(None, used_by.split(","))), root_entrypoints(args.repo, revision))
