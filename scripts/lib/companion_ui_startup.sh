@@ -138,7 +138,7 @@ cui_load_channel_env() {
     # load_env_defaults_file runs in a subshell for the parser; re-load into this
     # shell by re-sourcing in the repo root so exported keys persist.
     cd "${root}" || cui_die "cannot cd to repo root ${root}"
-    load_env_defaults_file "${env_file}" runtime-launcher
+    load_env_defaults_file "${env_file}" runtime-launcher || return $?
   else
     cui_warn "no ${env_file} in repo root (${root}) — no-vault idle boot; create it from .env.example to pin a ${CUI_CHANNEL} vault."
   fi
@@ -150,7 +150,7 @@ cui_load_channel_env() {
     # visible to the same preflight used by the full launcher.
     source "${root}/scripts/lib/instance_state_deployment.sh"
     preflight_instance_state_deployment_legacy_settings "${CUI_CHANNEL}" "${deploy_pin_file}" logical || return $?
-    load_env_defaults_file "${deploy_pin_file}" runtime-launcher
+    load_env_defaults_file "${deploy_pin_file}" runtime-launcher || return $?
   fi
   # A .env.<channel>.local (or the operator shell) may pin the documented
   # channel-scoped root instead of plain VAULT_ROOT; promote it so the launcher

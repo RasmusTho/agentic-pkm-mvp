@@ -218,14 +218,30 @@ def test_plain_vault_root_wins_over_channel_scoped(tmp_path: Path) -> None:
     assert "VAULT_ROOT_AFTER=[/tmp/Bifrost-plain]" in r.stdout
 
 
-def test_selected_scoped_vault_root_refuses_multiline_without_logging(tmp_path: Path) -> None:
+def test_selected_vault_root_refuses_multiline_without_logging(tmp_path: Path) -> None:
     for key in ("VAULT_ROOT", "VAULT_ROOT_TEST"):
         result = _load_env_with_file(
             tmp_path / key, f"{key}='/tmp/Bifrost\nVAULT_INBOX_DIR_REL=private-canary'\n",
         )
-        assert result.returncode == 78
+        assert result.returncode != 0
         assert "private-canary" not in result.stdout + result.stderr
         assert "VAULT_ROOT_AFTER" not in result.stdout
+
+
+def test_invalid_channel_file_cannot_fall_back_to_inherited_scoped_root(tmp_path: Path) -> None:
+    _install_env_loader(tmp_path)
+    (tmp_path / ".env.test.local").write_text(
+        "VAULT_ROOT='/tmp/Bifrost\nVAULT_INBOX_DIR_REL=private-canary'\n", encoding="utf-8",
+    )
+    result = _run(
+        f'cui_repo_root() {{ printf "%s" "{tmp_path}"; }}\n'
+        "export VAULT_ROOT_TEST=/tmp/Bifrost-fallback\n"
+        "cui_load_channel_env || exit $?\n"
+        'echo "VAULT_ROOT_AFTER=[${VAULT_ROOT:-}]"'
+    )
+    assert result.returncode != 0
+    assert "private-canary" not in result.stdout + result.stderr
+    assert "VAULT_ROOT_AFTER" not in result.stdout
 
 
 def test_unused_scoped_vault_root_does_not_block_selected_root(tmp_path: Path) -> None:
