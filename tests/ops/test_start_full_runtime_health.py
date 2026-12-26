@@ -1607,6 +1607,78 @@ def test_runtime_defaults_do_not_export_quoted_continuations(tmp_path: Path, mod
     assert result.returncode == 0, "quoted continuation changed the cutover directive"
 
 
+def test_startup_channel_reader_keeps_legacy_deploy_behavior(tmp_path: Path) -> None:
+    pin = tmp_path / "pin.env"
+    pin.write_text(
+        "DESIGN_HANDOFF_APP_LOCAL_SETTINGS=canonical\nOTHER_SETTING='unused\n"
+        "DESIGN_HANDOFF_APP_LOCAL_SETTINGS=forged\n'\n", encoding="utf-8",
+    )
+    command = 'source scripts/lib/instance_state_deployment.sh; _instance_state_deployment_env_value "$1" DESIGN_HANDOFF_APP_LOCAL_SETTINGS'
+    env = {"PATH": os.environ["PATH"], "HOME": str(tmp_path)}
+    legacy = subprocess.run(["bash", "-c", command, "_", str(pin)], cwd=REPO_ROOT, env=env,
+                            capture_output=True, check=False)
+    logical = subprocess.run(["bash", "-c", command + " logical", "_", str(pin)], cwd=REPO_ROOT, env=env,
+                             capture_output=True, check=False)
+    assert legacy.returncode == 2, "default deployment reader changed"
+    assert logical.returncode == 0 and logical.stdout.strip() == b"canonical", "startup reader split a record"
+
+
+def test_companion_rejects_duplicate_channel_pin_before_loading(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    lib = repo / "scripts/lib"
+    lib.mkdir(parents=True)
+    (repo / "scripts/compose_env.py").symlink_to(REPO_ROOT / "scripts/compose_env.py")
+    for name in ("load_env_defaults.sh", "instance_state_deployment.sh", "instance_ownership_host_state.sh"):
+        (lib / name).symlink_to(REPO_ROOT / "scripts/lib" / name)
+    (lib / "companion_ui_startup.sh").write_bytes((REPO_ROOT / "scripts/lib/companion_ui_startup.sh").read_bytes())
+    (repo / "config/deploy").mkdir(parents=True)
+    (repo / "config/deploy/dev.env").write_text(
+        "DESIGN_HANDOFF_APP_LOCAL_SETTINGS=bad\n"
+        "DESIGN_HANDOFF_APP_LOCAL_SETTINGS=/app/tmp/agentic-pkm/app-local.md\n", encoding="utf-8",
+    )
+    result = subprocess.run(
+        ["bash", "-c", "set -e; source scripts/lib/companion_ui_startup.sh; CUI_CHANNEL=dev; cui_load_channel_env"],
+        cwd=repo, env={"PATH": os.environ["PATH"], "HOME": str(tmp_path)}, capture_output=True, check=False,
+    )
+    assert result.returncode == 78 and b"duplicate DESIGN_HANDOFF_APP_LOCAL_SETTINGS" in result.stderr
+
+
+@pytest.mark.parametrize("operator_model", [False, True])
+def test_prod_wrapper_preserves_ollama_model_source(tmp_path: Path, operator_model: bool) -> None:
+    repo = tmp_path / "repo"
+    lib = repo / "scripts/lib"
+    lib.mkdir(parents=True)
+    (repo / "scripts/prod").mkdir()
+    (repo / "scripts/prod/start_midgard_stack.sh").write_bytes(
+        (REPO_ROOT / "scripts/prod/start_midgard_stack.sh").read_bytes()
+    )
+    for name in ("load_env_defaults.sh", "runtime_env_writer.py"):
+        (lib / name).symlink_to(REPO_ROOT / "scripts/lib" / name)
+    (lib / "heimdal_cold_volume_preflight.sh").write_text("heimdal_cold_volume_preflight() { :; }\n")
+    (repo / "scripts/compose_env.py").symlink_to(REPO_ROOT / "scripts/compose_env.py")
+    start = repo / "scripts/start_full_system.sh"
+    start.write_bytes((REPO_ROOT / "scripts/start_full_system.sh").read_bytes())
+    start.chmod(0o700)
+    vault = tmp_path / "Midgard"
+    vault.mkdir()
+    (repo / ".env.prod.local").write_text(
+        f"VAULT_ROOT='{vault}'\nOLLAMA_MODEL='unused\nUNEXPECTED_FIELD=1\n'\n", encoding="utf-8",
+    )
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    for name, target in (("bash", "/bin/bash"), ("dirname", "/usr/bin/dirname"),
+                         ("basename", "/usr/bin/basename"), ("tr", "/usr/bin/tr"),
+                         ("grep", "/usr/bin/grep"), ("python3", sys.executable)):
+        (bin_dir / name).symlink_to(target)
+    env = {"PATH": str(bin_dir), "HOME": str(tmp_path), "LLM_PROVIDER": "mock"}
+    if operator_model:
+        env["OLLAMA_MODEL"] = "private-canary\nUNEXPECTED_FIELD=1"
+    result = subprocess.run(["/bin/bash", "scripts/prod/start_midgard_stack.sh"], cwd=repo, env=env,
+                            capture_output=True, check=False)
+    # Docker is intentionally absent: 127 proves the launcher passed input validation.
+    assert result.returncode == (78 if operator_model else 127), "model source was misclassified"
+
+
 @pytest.mark.parametrize("wrapper", ["prod", "companion"])
 def test_channel_wrappers_preserve_multiline_layout_records(tmp_path: Path, wrapper: str) -> None:
     repo = tmp_path / "repo"
@@ -1625,7 +1697,8 @@ def test_channel_wrappers_preserve_multiline_layout_records(tmp_path: Path, wrap
     vault.mkdir()
     channel = "prod" if wrapper == "prod" else "dev"
     (repo / f".env.{channel}.local").write_text(
-        f"VAULT_ROOT='{vault}'\nVAULT_INBOX_DIR_REL='unused\nTTS_ENABLED=1\nUNEXPECTED_FIELD=1'\n",
+        f"VAULT_ROOT='{vault}'\nVAULT_INBOX_DIR_REL='unused\nTTS_ENABLED=1\nUNEXPECTED_FIELD=1'\n"
+        "OLLAMA_MODEL='unused\nmodel continuation\n'\n",
         encoding="utf-8",
     )
     probe = tmp_path / "probe.py"
@@ -1633,7 +1706,8 @@ def test_channel_wrappers_preserve_multiline_layout_records(tmp_path: Path, wrap
     probe.write_text(
         'import json, os\nfrom pathlib import Path\n'
         'Path(os.environ["SYNTHETIC_PROBE_RESULT"]).write_text(json.dumps({'
-        'key: os.environ.get(key) for key in ("TTS_ENABLED", "UNEXPECTED_FIELD", "VAULT_INBOX_DIR_REL")'
+        'key: os.environ.get(key) for key in ("TTS_ENABLED", "UNEXPECTED_FIELD", "VAULT_INBOX_DIR_REL", '
+        '"OLLAMA_MODEL", "_PKM_STARTUP_OLLAMA_MODEL_DEFAULT")'
         '}))\n', encoding="utf-8",
     )
     env = {"PATH": os.environ["PATH"], "HOME": str(tmp_path), "SYNTHETIC_PROBE_SCRIPT": str(probe),
@@ -1646,3 +1720,4 @@ def test_channel_wrappers_preserve_multiline_layout_records(tmp_path: Path, wrap
     observed = json.loads(result_path.read_text(encoding="utf-8"))
     assert observed["TTS_ENABLED"] is None and observed["UNEXPECTED_FIELD"] is None
     assert "\nTTS_ENABLED=1\n" in observed["VAULT_INBOX_DIR_REL"]
+    assert observed["OLLAMA_MODEL"] is None and "\nmodel continuation\n" in observed["_PKM_STARTUP_OLLAMA_MODEL_DEFAULT"]

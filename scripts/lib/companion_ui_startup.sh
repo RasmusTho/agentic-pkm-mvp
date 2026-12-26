@@ -110,7 +110,8 @@ cui_apply_private_vault_guard_config() {
 }
 
 cui_load_channel_env() {
-  local root env_file deploy_pin_file
+  local root env_file deploy_pin_file ollama_model_set
+  ollama_model_set="${OLLAMA_MODEL+x}"
   root="$(cui_repo_root)"
   env_file=".env.${CUI_CHANNEL}.local"
   deploy_pin_file="config/deploy/${CUI_CHANNEL}.env"
@@ -140,6 +141,10 @@ cui_load_channel_env() {
     # shellcheck source=/dev/null
     source "${root}/scripts/lib/load_env_defaults.sh"
     cd "${root}" || cui_die "cannot cd to repo root ${root}"
+    # Check the pin before loading it, while duplicate declarations are still
+    # visible to the same preflight used by the full launcher.
+    source "${root}/scripts/lib/instance_state_deployment.sh"
+    preflight_instance_state_deployment_legacy_settings "${CUI_CHANNEL}" "${deploy_pin_file}" logical || return $?
     load_env_defaults_file "${deploy_pin_file}" runtime-launcher
   fi
   # A .env.<channel>.local (or the operator shell) may pin the documented
@@ -147,6 +152,10 @@ cui_load_channel_env() {
   # honors it rather than idling (matches the resolver + test tooling).
   cui_promote_channel_scoped_vault_root
   cui_apply_private_vault_guard_config
+  if [ -z "${ollama_model_set}" ] && [ -n "${OLLAMA_MODEL+x}" ]; then
+    export _PKM_STARTUP_OLLAMA_MODEL_DEFAULT="${OLLAMA_MODEL}"
+    unset OLLAMA_MODEL
+  fi
 }
 
 # Resolves the channel vault posture. Read-only. Honors no-vault idle boot

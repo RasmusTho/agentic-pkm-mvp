@@ -13,7 +13,13 @@ if [ -n "${OLLAMA_MODEL+x}" ]; then
   _pkm_ollama_model_source=--ollama-model-operator
 else
   _pkm_ollama_model_source=--ollama-model-default
+  # Wrappers may have loaded a default before invoking this launcher. Keep it
+  # distinct from an explicit operator value until the exporter selects it.
+  if [ -n "${_PKM_STARTUP_OLLAMA_MODEL_DEFAULT+x}" ]; then
+    export OLLAMA_MODEL="${_PKM_STARTUP_OLLAMA_MODEL_DEFAULT}"
+  fi
 fi
+unset _PKM_STARTUP_OLLAMA_MODEL_DEFAULT
 
 app_code_bind_overlay=""
 if [ "${APP_CODE_BIND_MOUNT:-1}" != "0" ]; then
@@ -63,13 +69,13 @@ case "${_pkm_resolved_channel:-}" in
     # caller/base defaults. This preserves duplicate detection and Compose's
     # effective-value semantics before loading the file into the environment.
     preflight_instance_state_deployment_legacy_settings \
-      "${_pkm_resolved_channel}" "${_pkm_deploy_pin_file}" || exit $?
+      "${_pkm_resolved_channel}" "${_pkm_deploy_pin_file}" logical || exit $?
     load_env_defaults_file "${_pkm_deploy_pin_file}" runtime-launcher
     # The channel file, not ambient shell state, owns whether this topology is
     # proven loopback-local. Pin it exactly as deploy_channel.sh does so both
     # native producers feed the stopped-window wrapper the same declaration.
     _pkm_mvr03_loopback_listener="$(_instance_state_deployment_env_value \
-      "${_pkm_deploy_pin_file}" MVR03_PRINCIPAL_LOOPBACK_LISTENER)" || exit 78
+      "${_pkm_deploy_pin_file}" MVR03_PRINCIPAL_LOOPBACK_LISTENER logical)" || exit 78
     case "${_pkm_mvr03_loopback_listener}" in
       0|1)
         export MVR03_PRINCIPAL_LOOPBACK_LISTENER="${_pkm_mvr03_loopback_listener}"
