@@ -193,15 +193,32 @@ def channel_records(text: str) -> list[tuple[str | None, str | None, str]]:
     return records
 
 
-def channel_value(records: list[tuple[str | None, str | None, str]], key: str) -> str | None:
-    """Resolve a single protected channel setting, refusing ambiguous or multiline values."""
-    matches = [value for name, value, _ in records if name == key]
+def channel_value(
+    records: list[tuple[str | None, str | None, str]], key: str, *, syntax: str = "assignment",
+) -> str | None:
+    """Resolve a protected setting using the selected consumer's original syntax."""
+    matches = [(value, raw) for name, value, raw in records if name == key]
     if len(matches) > 1:
         raise LookupError("duplicate channel setting")
     if not matches:
         return None
-    value = matches[0]
+    value, raw = matches[0]
     if value is None or any(char in value for char in "\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029"):
+        raise ValueError("invalid channel setting")
+    first_line = raw.split("\n", 1)[0]
+    if syntax in {"plain", "plain-raw"}:
+        if not first_line.startswith(key + "="):
+            return None
+    elif syntax in {"assignment", "assignment-raw"}:
+        if not re.match(r"^[ \t]*(?:export[ \t]+)?" + re.escape(key) + r"[ \t]*=", first_line):
+            return None
+    else:
+        raise ValueError("invalid channel setting syntax")
+    if syntax == "plain-raw":
+        return first_line.split("=", 1)[1]
+    if syntax == "assignment-raw":
+        return value.strip(" \t\r")
+    if value != value.strip() and value.strip() != value.strip(" \t\r"):
         raise ValueError("invalid channel setting")
     decoded = compose_env_value(value)
     if any((ord(char) < 32 and char != "\t") or ord(char) == 127 for char in decoded):
@@ -224,9 +241,11 @@ def channel_interpolation_values(text: str) -> dict[str, str]:
     return result
 
 
-def channel_selected_values(text: str, keys: set[str] | frozenset[str]) -> dict[str, str]:
+def channel_selected_values(
+    text: str, keys: set[str] | frozenset[str], *, syntax: str = "assignment",
+) -> dict[str, str]:
     records = channel_records(text)
-    return {key: value for key in keys if (value := channel_value(records, key)) is not None}
+    return {key: value for key in keys if (value := channel_value(records, key, syntax=syntax)) is not None}
 
 
 def validate_channel_pin(text: str, *, validate_revision: bool = True) -> None:
@@ -243,12 +262,6 @@ def validate_channel_pin(text: str, *, validate_revision: bool = True) -> None:
                 value = re.split(r"[ \t]+#", value, maxsplit=1)[0]
             if "\\" in value:
                 raise ValueError("invalid channel cutover setting")
-            # The deploy listener has always required a literal KEY=0 or
-            # KEY=1. New assignment forms cannot grant topology authority.
-            if key == "MVR03_PRINCIPAL_LOOPBACK_LISTENER" and not re.fullmatch(
-                r"MVR03_PRINCIPAL_LOOPBACK_LISTENER=[01]\n?", raw
-            ):
-                raise ValueError("invalid channel listener setting")
     values = {key: channel_value(records, key) for key in _PIN_CONTROL_KEYS | _PIN_INVENTORY_KEYS}
     digest = values["APP_IMAGE_DIGEST_SUFFIX"]
     if digest and not re.fullmatch(r"@sha256:[0-9a-f]{64}", digest):
@@ -262,13 +275,12 @@ def _channel_command(arguments: list[str]) -> int:
     try:
         operation, filename, *rest = arguments
         records = channel_records(Path(filename).read_bytes().decode("utf-8"))
-        if operation in {"channel-value", "channel-raw-value"} and len(rest) in {1, 2}:
-            value = channel_value(records, rest[0])
-            if value is not None and operation == "channel-raw-value":
-                # These shell selectors previously read only literal KEY= lines.
-                # Newly recognized forms must not change the selected host value.
-                _, raw_value, raw = next(record for record in records if record[0] == rest[0])
-                value = raw_value if raw.startswith(rest[0] + "=") else None
+        syntaxes = {
+            "channel-value": "assignment", "channel-plain-value": "plain",
+            "channel-raw-value": "plain-raw", "channel-assignment-raw": "assignment-raw",
+        }
+        if operation in syntaxes and len(rest) in {1, 2}:
+            value = channel_value(records, rest[0], syntax=syntaxes[operation])
             if value is not None:
                 print(value)
             elif len(rest) == 2:

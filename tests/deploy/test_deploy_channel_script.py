@@ -3104,7 +3104,7 @@ def test_bws_deploy_selects_only_active_secret_consumers(tmp_path, monkeypatch):
     base = DeployPlan('test', 'a' * 40, tuple(DATABASE_CONSUMERS.values()),
                       (*DATABASE_CONSUMERS, 'heimdal-api-ingress'))
     monkeypatch.setattr(linux, 'database_input_files', lambda _cfg: [root / 'pin', root / 'runtime'])
-    monkeypatch.setattr(linux, 'validate_database_inputs', lambda *_args: None)
+    monkeypatch.setattr(linux, 'validate_database_inputs', lambda *_args, **_kwargs: None)
     monkeypatch.setattr(linux, 'require_file_protocol', lambda *_args: None)
     selected_state = {'capture': False, 'migration': False}
     monkeypatch.setattr(linux, '_capture_watch_configured', lambda _cfg: selected_state['capture'])
@@ -3222,7 +3222,7 @@ def test_missing_active_raw_key_stops_supervisor_before_activation(
     monkeypatch.setattr(
         linux, 'database_input_files', lambda _config: [root / 'pin', root / 'runtime']
     )
-    monkeypatch.setattr(linux, 'validate_database_inputs', lambda *_args: None)
+    monkeypatch.setattr(linux, 'validate_database_inputs', lambda *_args, **_kwargs: None)
     monkeypatch.setattr(linux, 'require_file_protocol', lambda *_args: None)
     monkeypatch.setattr(linux, '_capture_watch_configured', lambda _config: True)
     monkeypatch.setattr(
@@ -3288,7 +3288,7 @@ def test_bws_host_and_vm_preflight_use_active_secret_consumers(tmp_path, monkeyp
 
     cfg = SimpleNamespace(channel='test', root=tmp_path)
     monkeypatch.setattr(linux, 'database_input_files', lambda _cfg: [tmp_path / 'pin', tmp_path / 'runtime'])
-    monkeypatch.setattr(linux, 'validate_database_inputs', lambda *_args: None)
+    monkeypatch.setattr(linux, 'validate_database_inputs', lambda *_args, **_kwargs: None)
     monkeypatch.setattr(linux, 'require_file_protocol', lambda *_args: None)
     monkeypatch.setattr(linux, '_capture_watch_configured', lambda _cfg: False)
     migration_pending = {'value': False}

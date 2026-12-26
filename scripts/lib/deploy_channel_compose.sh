@@ -45,11 +45,14 @@ _deploy_channel_env_value() {
     [ -z "${default}" ] || printf '%s\n' "${default}"
     return 0
   fi
+  # Preserve the syntax and decoding used by each selector before records
+  # were made logical. Continuations never become independent assignments.
   local operation=channel-value
-  # These selectors historically use literal host values when exported to
-  # Compose, including a space and # in an unquoted host path.
   case "${key}" in
-    LLM_PROVIDER|VAULT_HOST_ROOT|DEVUI_VM102_RECEIPT_HOST_DIR) operation=channel-raw-value ;;
+    WATCHER_RUNTIME_ENV_FILE) operation=channel-plain-value ;;
+    APP_IMAGE_TAG|APP_IMAGE_DIGEST_SUFFIX|DEPLOY_ACTIVATION_SCOPE|MVR03_PRINCIPAL_LOOPBACK_LISTENER|LLM_PROVIDER|VAULT_HOST_ROOT|DEVUI_VM102_RECEIPT_HOST_DIR)
+      operation=channel-raw-value ;;
+    YOUTUBE_RUNTIME_ENV_FILE_API|YOUTUBE_RUNTIME_ENV_FILE_WATCHER) operation=channel-assignment-raw ;;
   esac
   "${PYTHON:-python3}" "${_deploy_channel_compose_lib_dir}/../compose_env.py" \
     "${operation}" "${file_path}" "${key}" "${default}"

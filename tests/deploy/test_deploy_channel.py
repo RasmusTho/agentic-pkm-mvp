@@ -1926,17 +1926,15 @@ def test_deploy_refuses_ambiguous_channel_directives(tmp_path: Path, records: st
     assert "unsafe" not in result.stdout + result.stderr
 
 
-def test_channel_pin_uses_compose_escape_and_delimiter_semantics() -> None:
-    from scripts.compose_env import channel_selected_values
+def test_channel_pin_preserves_existing_value_syntax() -> None:
+    from scripts.compose_env import channel_selected_values, validate_channel_pin
 
     text = 'MVR03_PRINCIPAL_LOOPBACK_LISTENER:"\\0060"\n'
-    assert channel_selected_values(text, {"MVR03_PRINCIPAL_LOOPBACK_LISTENER"}) == {
-        "MVR03_PRINCIPAL_LOOPBACK_LISTENER": "0",
-    }
-    assert channel_selected_values(r'SETTING="x\0y"', {"SETTING"}) == {"SETTING": "x\\y"}
+    assert channel_selected_values(text, {"MVR03_PRINCIPAL_LOOPBACK_LISTENER"}) == {}
+    assert channel_selected_values(r'SETTING="x\0y"', {"SETTING"}) == {"SETTING": r"x\0y"}
     for value in (r'"\0000"', r'"\a"', r'"\v"'):
         with pytest.raises(ValueError):
-            channel_selected_values(f"SETTING={value}\n", {"SETTING"})
+            validate_channel_pin(f"MVR03_PRINCIPAL_CUTOVER={value}\n")
 
 
 def test_deploy_refuses_nonregular_pin_before_mutation(tmp_path: Path) -> None:
@@ -4703,3 +4701,36 @@ def test_prod_interpolation_does_not_promote_exported_database_expression() -> N
 
     values = channel_interpolation_values("DB_DSN=postgresql://app@db/app\nexport DATABASE_URL=${DB_DSN}\n")
     assert values == {"DB_DSN": "postgresql://app@db/app"}
+
+
+@pytest.mark.parametrize(("key", "declaration", "expected"), [
+    ("WATCHER_RUNTIME_ENV_FILE", "export WATCHER_RUNTIME_ENV_FILE=./alternate.env", ""),
+    ("WATCHER_RUNTIME_ENV_FILE", "WATCHER_RUNTIME_ENV_FILE: ./alternate.env", ""),
+    ("DEPLOY_ACTIVATION_SCOPE", "DEPLOY_ACTIVATION_SCOPE: text-capture", "full"),
+    ("APP_IMAGE_DIGEST_SUFFIX", "export APP_IMAGE_DIGEST_SUFFIX=@sha256:" + "a" * 64, ""),
+    ("MVR03_PRINCIPAL_LOOPBACK_LISTENER", "MVR03_PRINCIPAL_LOOPBACK_LISTENER: 1", ""),
+    ("MVR03_PRINCIPAL_LOOPBACK_LISTENER", "MVR03_PRINCIPAL_LOOPBACK_LISTENER=0 # public", "0 # public"),
+    ("MVR03_PRINCIPAL_LOOPBACK_LISTENER", "MVR03_PRINCIPAL_LOOPBACK_LISTENER=0\r", "0\r"),
+])
+def test_deploy_pin_keeps_selector_authority(tmp_path: Path, key: str, declaration: str, expected: str) -> None:
+    pin = tmp_path / "dev.env"
+    pin.write_bytes(("OTHER='unused\n" + key + "=forged\nend'\n" + declaration + "\n").encode())
+    result = subprocess.run(
+        ["bash", "-c", 'source "$1"; _deploy_channel_env_value "$2" "$3" "$4"',
+         "_", str(REPO_ROOT / "scripts/lib/deploy_channel_compose.sh"), str(pin), key,
+         "full" if key == "DEPLOY_ACTIVATION_SCOPE" else ""],
+        env={"PATH": os.environ["PATH"], "PYTHON": sys.executable}, capture_output=True,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == (expected + "\n").encode()
+
+
+def test_deploy_rejects_noncanonical_unicode_legacy_path(tmp_path: Path) -> None:
+    root, env, sha = _deploy_harness(tmp_path)
+    pin = root / "config/deploy/dev.env"
+    before = f"APP_IMAGE_TAG={sha}\nDESIGN_HANDOFF_APP_LOCAL_SETTINGS=\u2003/app/tmp/agentic-pkm/app-local.md\n"
+    pin.write_text(before)
+    result = _run_deploy(root, env, sha)
+    assert result.returncode == 78, result.stdout + result.stderr
+    assert pin.read_text() == before
+    assert not (tmp_path / "docker-called").exists()

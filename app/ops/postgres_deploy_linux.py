@@ -386,11 +386,11 @@ def _command(argv: list[str], *, cwd: Path | None = None, env: dict[str, str] | 
     return result.stdout
 
 
-def _channel_values(path: Path, keys: set[str]) -> dict[str, str]:
+def _channel_values(path: Path, keys: set[str], *, syntax: str = "assignment") -> dict[str, str]:
     from scripts.compose_env import channel_selected_values
 
     try:
-        return channel_selected_values(path.read_bytes().decode("utf-8"), keys)
+        return channel_selected_values(path.read_bytes().decode("utf-8"), keys, syntax=syntax)
     except (OSError, UnicodeError, ValueError, LookupError):
         raise PostgresDeployError() from None
 
@@ -474,7 +474,7 @@ def database_input_files(cfg: LinuxConfig) -> list[Path]:
         return [pin, _runtime_env_file_path(configured_runtime)]
     runtime = './tmp-test/runtime.env' if cfg.channel == 'test' else './tmp/runtime.env'
     if pin.exists():
-        runtime = _channel_values(pin, {'WATCHER_RUNTIME_ENV_FILE'}).get('WATCHER_RUNTIME_ENV_FILE') or runtime
+        runtime = _channel_values(pin, {'WATCHER_RUNTIME_ENV_FILE'}, syntax='plain').get('WATCHER_RUNTIME_ENV_FILE') or runtime
     path = Path(runtime)
     return [pin, path if path.is_absolute() else cfg.root / path]
 
@@ -485,10 +485,12 @@ def _validate_deploy_channel_settings(config: LinuxConfig, *, principal_cutover:
 
     pin = config.root / 'config/deploy' / (config.channel + '.env')
     values = _channel_values(pin, {
-        'DEPLOY_ACTIVATION_SCOPE', 'DESIGN_HANDOFF_APP_LOCAL_SETTINGS', 'MVR03_PRINCIPAL_LOOPBACK_LISTENER',
-    }) if pin.exists() else {}
+        'DEPLOY_ACTIVATION_SCOPE', 'MVR03_PRINCIPAL_LOOPBACK_LISTENER',
+    }, syntax='plain-raw') if pin.exists() else {}
+    if pin.exists():
+        values.update(_channel_values(pin, {'DESIGN_HANDOFF_APP_LOCAL_SETTINGS'}))
     if config.channel == 'prod' and pin.exists():
-        aliases = _channel_values(pin, {'YOUTUBE_RUNTIME_ENV_FILE_API', 'YOUTUBE_RUNTIME_ENV_FILE_WATCHER'})
+        aliases = _channel_values(pin, {'YOUTUBE_RUNTIME_ENV_FILE_API', 'YOUTUBE_RUNTIME_ENV_FILE_WATCHER'}, syntax='assignment-raw')
         if any(value not in {'', '/dev/null'} for value in aliases.values()):
             raise PostgresDeployError()
     try:
@@ -562,7 +564,7 @@ def compose_selected_revision(pin: Path, environ: Mapping[str, str]) -> str:
         if not re.fullmatch(r'[0-9a-f]{40}', revision):
             raise PostgresDeployError()
         return revision
-    revision = _channel_values(pin, {'APP_IMAGE_TAG'}).get('APP_IMAGE_TAG', '')
+    revision = _channel_values(pin, {'APP_IMAGE_TAG'}, syntax='plain').get('APP_IMAGE_TAG', '')
     if not re.fullmatch(r'[0-9a-f]{40}', revision):
         raise PostgresDeployError()
     return revision
@@ -1283,7 +1285,7 @@ def require_cutover_target_config(config: LinuxConfig, selected: AuthorityCutove
             if key in runtime_values:
                 raise PostgresDeployError()
             runtime_values[key] = compose_env_value(value)
-    sources = [_channel_values(pin, keys), runtime_values]
+    sources = [_channel_values(pin, keys, syntax='plain'), runtime_values]
     root = sources[0].get('VAULT_HOST_ROOT') or sources[1].get('VAULT_HOST_ROOT')
     if root != selected.root:
         raise PostgresDeployError()
@@ -1329,7 +1331,7 @@ def _capture_watch_configured(config: LinuxConfig) -> bool:
 
 def _pin_value(config: LinuxConfig, key: str) -> str:
     pin = config.root / 'config/deploy' / (config.channel + '.env')
-    return _channel_values(pin, {key}).get(key, '') if pin.exists() else ''
+    return _channel_values(pin, {key}, syntax='plain-raw').get(key, '') if pin.exists() else ''
 
 
 def _migration_baseline(config: LinuxConfig, target_revision: str, *, automatic: bool = False) -> str:

@@ -114,7 +114,7 @@ def _deploy_env_file_interpolation_environ(
         if not selected.startswith("/"):
             raise ValueError("invalid runtime selector")
     else:
-        selected = channel_selected_values(text, {"WATCHER_RUNTIME_ENV_FILE"}).get("WATCHER_RUNTIME_ENV_FILE") if text else None
+        selected = channel_selected_values(text, {"WATCHER_RUNTIME_ENV_FILE"}, syntax="plain").get("WATCHER_RUNTIME_ENV_FILE") if text else None
         selected = selected or _RUNTIME_ENV_DEFAULTS[channel]
     merged["WATCHER_RUNTIME_ENV_FILE"] = selected
     return merged
