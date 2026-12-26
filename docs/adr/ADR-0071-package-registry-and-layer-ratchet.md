@@ -65,6 +65,21 @@ ratchet as the first step towards shrinking the system to something manageable.
    - `tests/architecture/test_package_registry.py` and `tests/architecture/test_code_inventory.py`
      keep the registry, the generated files and the live import graph in agreement.
 
+6. **Diagnostic cycle projections.** `python3 scripts/package_registry.py cycle-report` scans
+   direct imports, including function-local imports, once. `package_graph` collapses registered
+   packages and excludes imports within the same package; `module_graph` retains modules in
+   registered packages; `all_app_module_graph` includes all scanned `app` modules, including
+   top-level modules outside the registry. Each reports unique directed edges, cyclic strongly
+   connected components, their members and shortest return paths with import locations. Multiple
+   import sites do not add edges. The existing `unregistered_module_cycles` remains a filtered
+   diagnostic and does not describe the largest full graph component.
+   Compare with `python3 scripts/package_registry.py cycle-report --compare-revision <git-ref>`,
+   or save the JSON output and pass it to `--compare-to <report.json>`. Comparisons list edge
+   deltas separately from changes in cyclic component membership. Older v1 reports with
+   `all_app_module_edges` can supply membership changes from those edges; when that field is
+   absent the full graph comparison is unavailable. These measurements do not change layer
+   enforcement or the baseline.
+
 ## Layer assignment
 
 The first assignment keeps each package where the existing interaction-protected contract grouped
