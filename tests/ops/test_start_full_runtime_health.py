@@ -1663,6 +1663,29 @@ def test_startup_defaults_refuse_unterminated_record_with_assignments(tmp_path: 
     assert result.returncode != 0 and b"unterminated quoted value" in result.stderr
 
 
+def test_startup_channel_refuses_duplicate_cutover_declarations(tmp_path: Path) -> None:
+    defaults = tmp_path / "defaults.env"
+    defaults.write_text("MVR03_PRINCIPAL_CUTOVER=0\nMVR03_PRINCIPAL_CUTOVER: 1\n", encoding="utf-8")
+    result = subprocess.run(
+        ["bash", "-c", 'source scripts/lib/load_env_defaults.sh; load_env_defaults_file "$1" channel-runtime-launcher',
+         "_", str(defaults)], cwd=REPO_ROOT, env={"PATH": os.environ["PATH"], "HOME": str(tmp_path)},
+        capture_output=True, check=False,
+    )
+    assert result.returncode != 0
+    assert b"MVR03_PRINCIPAL_CUTOVER" not in result.stdout + result.stderr
+
+
+def test_startup_channel_does_not_enable_cutover_from_new_assignment_syntax(tmp_path: Path) -> None:
+    defaults = tmp_path / "defaults.env"
+    defaults.write_text("MVR03_PRINCIPAL_CUTOVER: 1\n", encoding="utf-8")
+    result = subprocess.run(
+        ["bash", "-c", 'source scripts/lib/load_env_defaults.sh; load_env_defaults_file "$1" channel-runtime-launcher; '
+         'test -z "${MVR03_PRINCIPAL_CUTOVER+x}"', "_", str(defaults)], cwd=REPO_ROOT,
+        env={"PATH": os.environ["PATH"], "HOME": str(tmp_path)}, capture_output=True, check=False,
+    )
+    assert result.returncode == 0
+
+
 def _stub_prod_vault_name_check(bin_dir: Path) -> None:
     # These probes exercise model and layout loading, not the prod name guard.
     grep = bin_dir / "grep"

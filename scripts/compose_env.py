@@ -60,8 +60,9 @@ def _decode_double_quoted(value: str) -> str:
         if escaped:
             if character in {'"', "\\"}:
                 decoded.append(character)
-            elif character in {"n", "r", "t"}:
-                decoded.append({"n": "\n", "r": "\r", "t": "\t"}[character])
+            elif character in {"a", "b", "f", "n", "r", "t", "v"}:
+                decoded.append({"a": "\a", "b": "\b", "f": "\f", "n": "\n", "r": "\r",
+                                "t": "\t", "v": "\v"}[character])
             else:
                 decoded.extend(("\\", character))
             escaped = False
@@ -93,7 +94,7 @@ def compose_env_literal(value: str) -> str:
 def compose_env_value(raw_value: str) -> str:
     """Parse the bounded dotenv value forms accepted by the Compose launcher."""
 
-    value = raw_value.strip()
+    value = raw_value.lstrip(" \t\u00a0").rstrip()
     if value[:1] in {"'", '"'}:
         quote = value[0]
         escaped = False
@@ -113,7 +114,7 @@ def compose_env_value(raw_value: str) -> str:
                 return _decode_double_quoted(quoted) if quote == '"' else quoted.replace("\\'", "'")
             break
         return value
-    comment = re.search(r"[ \t]+#", value)
+    comment = re.search(r" #", value)
     if comment:
         value = value[: comment.start()].rstrip()
     return value
@@ -127,7 +128,7 @@ _PIN_IMAGE_KEYS = frozenset({
     "APP_IMAGE_REPOSITORY", "APP_IMAGE_TAG", "APP_IMAGE_DIGEST_SUFFIX", "DEPLOY_ACTIVATION_SCOPE",
 })
 _PIN_CONTROL_KEYS = _PIN_IMAGE_KEYS | {
-    "MVR03_PRINCIPAL_LOOPBACK_LISTENER", "DESIGN_HANDOFF_APP_LOCAL_SETTINGS",
+    "MVR03_PRINCIPAL_LOOPBACK_LISTENER", "MVR03_PRINCIPAL_CUTOVER", "DESIGN_HANDOFF_APP_LOCAL_SETTINGS",
     "WATCHER_RUNTIME_ENV_FILE", "LLM_PROVIDER", "VAULT_HOST_ROOT",
     "DEVUI_VM102_RECEIPT_HOST_DIR", "YOUTUBE_RUNTIME_ENV_FILE_API", "YOUTUBE_RUNTIME_ENV_FILE_WATCHER",
 }
@@ -138,8 +139,8 @@ _PIN_INVENTORY_KEYS = frozenset({
 
 
 def _channel_quote_closed(value: str) -> bool:
-    # Compose accepts Unicode whitespace before a quoted value as well.
-    value = value.lstrip()
+    # Compose recognizes space, tab and NBSP before the opening quote.
+    value = value.lstrip(" \t\u00a0")
     if value[:1] not in {"'", '"'}:
         return True
     quote, escaped = value[0], False
@@ -200,6 +201,8 @@ def channel_value(records: list[tuple[str | None, str | None, str]], key: str) -
     if value is None or any(char in value for char in "\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029"):
         raise ValueError("invalid channel setting")
     decoded = compose_env_value(value)
+    if any((ord(char) < 32 and char != "\t") or ord(char) == 127 for char in decoded):
+        raise ValueError("invalid channel setting")
     return require_single_line(decoded)
 
 

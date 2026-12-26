@@ -107,12 +107,14 @@ if runtime_mode:
     ))
 if channel_mode:
     try:
+        parser.validate_channel_pin(text, validate_revision=False)
         logical_records = parser.channel_records(text)
-    except ValueError:
+    except (ValueError, LookupError):
         raise SystemExit("ERROR: channel defaults contain an unterminated quoted value or invalid record") from None
-    # Export only shell identifiers. Other Compose keys still delimit records.
-    records = [f"{key}={value}" for key, value, _ in logical_records
-               if key is not None and value is not None and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key)]
+    # Keep the existing launcher assignment syntax for exports. Other
+    # Compose keys still delimit records and participate in duplicate checks.
+    records = [f"{key}={value}" for key, value, raw in logical_records
+               if key is not None and value is not None and pattern.match(raw.lstrip(" \t"))]
 elif runtime_mode:
     # Check values that can reach the runtime exporter before parsing or
     # trimming them. Unused defaults retain the ordinary loader behavior.

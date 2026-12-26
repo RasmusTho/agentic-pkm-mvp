@@ -444,7 +444,9 @@ def database_input_files(cfg: LinuxConfig) -> list[Path]:
     # Refuse the same protected declarations and rollback selectors at that boundary.
     try:
         for path in (pin, previous_pin):
-            if path.exists():
+            if path.is_symlink() or path.exists():
+                if path.is_symlink() or not path.is_file():
+                    raise ValueError('invalid channel pin source')
                 validate_channel_pin(path.read_bytes().decode('utf-8'))
     except (OSError, UnicodeError, ValueError, LookupError):
         raise PostgresDeployError() from None
@@ -456,6 +458,26 @@ def database_input_files(cfg: LinuxConfig) -> list[Path]:
         runtime = _channel_values(pin, {'WATCHER_RUNTIME_ENV_FILE'}).get('WATCHER_RUNTIME_ENV_FILE') or runtime
     path = Path(runtime)
     return [pin, path if path.is_absolute() else cfg.root / path]
+
+
+def _validate_deploy_channel_settings(config: LinuxConfig, *, principal_cutover: bool) -> None:
+    """Apply the shell's channel selections before native preparation has effects."""
+    from app.config.activation_scope import validate_activation_scope
+
+    pin = config.root / 'config/deploy' / (config.channel + '.env')
+    values = _channel_values(pin, {
+        'DEPLOY_ACTIVATION_SCOPE', 'DESIGN_HANDOFF_APP_LOCAL_SETTINGS', 'MVR03_PRINCIPAL_LOOPBACK_LISTENER',
+    }) if pin.exists() else {}
+    try:
+        validate_activation_scope(values.get('DEPLOY_ACTIVATION_SCOPE', 'full'), config.channel)
+    except ValueError:
+        raise PostgresDeployError() from None
+    canonical = '/app/tmp-test/agentic-pkm/app-local.md' if config.channel == 'test' else '/app/tmp/agentic-pkm/app-local.md'
+    legacy = os.environ.get('DESIGN_HANDOFF_APP_LOCAL_SETTINGS', values.get('DESIGN_HANDOFF_APP_LOCAL_SETTINGS', ''))
+    if (legacy or canonical) != canonical:
+        raise PostgresDeployError()
+    if principal_cutover and values.get('MVR03_PRINCIPAL_LOOPBACK_LISTENER') not in {'0', '1'}:
+        raise PostgresDeployError()
 
 
 def effective_database_fields(config: LinuxConfig, environment: Any) -> dict[str, str]:
@@ -1694,6 +1716,7 @@ class LinuxEffects:
                 and not _is_authenticated_historical_terminal_plan(self, plan))):
             raise PostgresDeployError()
         validate_database_inputs(os.environ, database_input_files(self.config))
+        _validate_deploy_channel_settings(self.config, principal_cutover=plan.principal_cutover)
         if plan.automatic:
             if self.lock_fd is None:
                 raise PostgresDeployError()

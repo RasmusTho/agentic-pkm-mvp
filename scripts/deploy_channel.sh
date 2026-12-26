@@ -346,6 +346,12 @@ if [ "${action}" = "deploy" ]; then
   preflight_instance_state_deployment_legacy_settings "${channel}" "${pin_file}" logical || exit $?
 fi
 for channel_pin in "${pin_file}" "${previous_pin_file}"; do
+  if [ -L "${channel_pin}" ] || [ -e "${channel_pin}" ]; then
+    [ -f "${channel_pin}" ] && [ ! -L "${channel_pin}" ] || {
+      echo "channel pin configuration refused" >&2
+      exit 78
+    }
+  fi
   [ -f "${channel_pin}" ] || continue
   if ! "${PYTHON}" "${ROOT}/scripts/compose_env.py" channel-validate-pin "${channel_pin}"; then
     echo "channel pin configuration refused" >&2

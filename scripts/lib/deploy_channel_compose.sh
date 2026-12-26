@@ -38,6 +38,9 @@ _deploy_channel_env_value() {
   local file_path="${1:?env file required}"
   local key="${2:?env key required}"
   local default="${3:-}"
+  if [ -L "${file_path}" ] || [ -e "${file_path}" ]; then
+    [ -f "${file_path}" ] || return 78
+  fi
   if [ ! -f "${file_path}" ]; then
     [ -z "${default}" ] || printf '%s\n' "${default}"
     return 0

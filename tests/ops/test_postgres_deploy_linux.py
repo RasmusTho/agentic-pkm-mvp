@@ -387,6 +387,60 @@ def test_native_plan_refuses_invalid_channel_pins_before_effects(tmp_path, monke
         effects.validate_plan(plan)
 
 
+@pytest.mark.parametrize(('pin_settings', 'cutover'), [
+    ('MVR03_PRINCIPAL_LOOPBACK_LISTENER=2\n', True),
+    ('', True),
+    ('DESIGN_HANDOFF_APP_LOCAL_SETTINGS=/app/alternate.md\n', False),
+    ('DEPLOY_ACTIVATION_SCOPE=unknown\n', False),
+])
+def test_native_plan_refuses_invalid_deploy_selections_before_effects(tmp_path, monkeypatch, pin_settings, cutover):
+    from types import SimpleNamespace
+    from app.ops import postgres_deploy_linux as linux
+
+    deploy = tmp_path / 'config/deploy'
+    deploy.mkdir(parents=True)
+    (deploy / 'dev.env').write_text('APP_IMAGE_TAG=' + 'a' * 40 + '\n' + pin_settings)
+    monkeypatch.delenv('DESIGN_HANDOFF_APP_LOCAL_SETTINGS', raising=False)
+    config = SimpleNamespace(root=tmp_path, channel='dev')
+    effects = linux.LinuxEffects(config)
+    monkeypatch.setattr(linux, 'require_file_protocol', lambda *_: pytest.fail('passed pin preflight'))
+    monkeypatch.setattr(effects, 'compose', lambda *_a, **_kw: pytest.fail('compose effect'))
+    plan = DeployPlan('dev', 'b' * 40, tuple(DATABASE_CONSUMERS.values()),
+                      (*DATABASE_CONSUMERS, 'heimdal-api-ingress'), False,
+                      image_digest='sha256:' + 'c' * 64, principal_cutover=cutover)
+    plan.validate()
+    check = linux._validate_deploy_channel_settings
+    observed = []
+
+    def observe(*args, **kwargs):
+        observed.append(True)
+        return check(*args, **kwargs)
+
+    monkeypatch.setattr(linux, '_validate_deploy_channel_settings', observe)
+    with pytest.raises(PostgresDeployError):
+        effects.validate_plan(plan)
+    assert observed == [True]
+
+
+def test_native_plan_keeps_explicit_legacy_override_and_valid_cutover(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from app.ops import postgres_deploy_linux as linux
+
+    deploy = tmp_path / 'config/deploy'
+    deploy.mkdir(parents=True)
+    (deploy / 'dev.env').write_text(
+        'APP_IMAGE_TAG=' + 'a' * 40 + '\nMVR03_PRINCIPAL_LOOPBACK_LISTENER=0\n'
+        'DESIGN_HANDOFF_APP_LOCAL_SETTINGS=/app/alternate.md\n'
+    )
+    monkeypatch.setenv('DESIGN_HANDOFF_APP_LOCAL_SETTINGS', '/app/tmp/agentic-pkm/app-local.md')
+    monkeypatch.setattr(linux, 'require_file_protocol', lambda *_: None)
+    effects = linux.LinuxEffects(SimpleNamespace(root=tmp_path, channel='dev'))
+    plan = DeployPlan('dev', 'b' * 40, tuple(DATABASE_CONSUMERS.values()),
+                      (*DATABASE_CONSUMERS, 'heimdal-api-ingress'), False,
+                      image_digest='sha256:' + 'c' * 64, principal_cutover=True)
+    effects.validate_plan(plan)
+
+
 def test_guard_checks_file_protocol_of_the_image_compose_selects() -> None:
     from pathlib import Path
 

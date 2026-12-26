@@ -1903,6 +1903,9 @@ def test_deploy_uses_logical_channel_directives(tmp_path: Path, quote: str, reco
         "MVR03_PRINCIPAL_LOOPBACK_LISTENER=1\x00\n",
         "MVR03_PRINCIPAL_LOOPBACK_LISTENER=0\nVAULT_ROOT=first\nVAULT_ROOT=second\n",
         'MVR03_PRINCIPAL_LOOPBACK_LISTENER="0\\n1"\n',
+        "MVR03_PRINCIPAL_LOOPBACK_LISTENER=0\nOTHER=\u2003'note\n"
+        "MVR03_PRINCIPAL_LOOPBACK_LISTENER=1\n# end'\n",
+        "MVR03_PRINCIPAL_LOOPBACK_LISTENER=1\t#comment\n",
     ],
 )
 def test_deploy_refuses_ambiguous_channel_directives(tmp_path: Path, records: str) -> None:
@@ -1918,6 +1921,18 @@ def test_deploy_refuses_ambiguous_channel_directives(tmp_path: Path, records: st
     assert not (root / "config/deploy/dev.previous.env").exists()
     assert "unused" not in result.stdout + result.stderr
     assert "unsafe" not in result.stdout + result.stderr
+
+
+def test_deploy_refuses_nonregular_pin_before_mutation(tmp_path: Path) -> None:
+    root, env, sha = _deploy_harness(tmp_path)
+    pin = root / "config/deploy/dev.env"
+    pin.parent.mkdir(parents=True, exist_ok=True)
+    pin.mkdir()
+    result = _run_deploy(root, env, sha)
+    assert result.returncode == 78
+    assert pin.is_dir()
+    assert not (tmp_path / "docker-called").exists()
+    assert not (root / "config/deploy/dev.env.lock").exists()
 
 
 @pytest.mark.parametrize("previous", [
