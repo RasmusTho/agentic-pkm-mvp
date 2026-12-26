@@ -1,6 +1,20 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+_deploy_channel_whole_word_lines() {
+  # Bound evidence lines without cutting inside a word (#6878): a cut token would be too
+  # short for the supervisor's redaction patterns to recognise, so its start could be kept.
+  awk '{
+    if (length($0) > 2000) {
+      line = substr($0, 1, 2000)
+      sub(/[^[:space:]]*$/, "", line)
+      print line "[cut]"
+    } else {
+      print
+    }
+  }'
+}
+
 _deploy_channel_governed_failure_tail() {
   # #6878: a supervised deploy keeps the last stderr lines of a failed governed Compose
   # command, so the failing step's own message is not lost. The supervisor redacts and
@@ -13,7 +27,7 @@ _deploy_channel_governed_failure_tail() {
   case "${lines}" in ''|*[!0-9]*) return 0 ;; esac
   [ "${lines}" -gt 0 ] && [ -s "${file}" ] || return 0
   [ "${lines}" -le 100 ] || lines=100
-  tail -n "${lines}" -- "${file}" | cut -c1-240 | sed 's/^/  | /' >&2 || true
+  tail -n "${lines}" -- "${file}" | _deploy_channel_whole_word_lines | sed 's/^/  | /' >&2 || true
 }
 
 _deploy_channel_compose_lib_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

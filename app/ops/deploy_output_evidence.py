@@ -9,7 +9,8 @@ tails the script prints before a rollback.
 Redaction is deliberately broad, because the text can come from anything the script ran,
 container logs included. It removes every ``NAME=value`` value, secret-like ``key: value``
 pairs, URL user info, database DSNs, known token shapes and other long opaque strings. Git SHAs
-and ``sha256:`` digests are kept because they identify what was deployed.
+and ``sha256:`` digests are kept because they identify what was deployed. The script never
+cuts a line inside a word, so no partial secret reaches this module (#6878).
 """
 
 from __future__ import annotations
@@ -31,7 +32,7 @@ _CODE_VALUE = re.compile(r"[a-z0-9_.:-]{1,64}")
 _ASSIGNMENT = re.compile(r"\b([A-Za-z_][A-Za-z0-9_.-]*)=(\"[^\"]*\"|'[^']*'|\S+)")
 _SECRET_PAIR = re.compile(
     r"(?i)\b([\w.-]*(?:password|passwd|secret|token|api[_-]?key|authorization|bearer|dsn|"
-    r"credential|private[_-]?key|cookie)[\w.-]*)(\"?\s*[:]\s*)(\"[^\"]*\"|'[^']*'|\S+)"
+    r"credential|private[_-]?key|key|cookie)[\w.-]*)(\"?\s*[:]\s*)(\"[^\"]*\"|'[^']*'|\S+)"
 )
 _BEARER = re.compile(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}")
 _DSN = re.compile(r"(?i)\b(postgres(?:ql)?|mysql|redis|amqp|mongodb(?:\+srv)?)://\S+")
@@ -42,7 +43,9 @@ _TOKEN = re.compile(
     r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,})"
 )
 _OPAQUE = re.compile(r"(?<![A-Za-z0-9+/_:-])[A-Za-z0-9+/_-]{32,}={0,2}(?![A-Za-z0-9+/_-])")
-_HEX_IDENTITY = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}|[0-9a-f]{12}")
+# Git SHAs and container IDs. A 64-hex value is kept only as a ``sha256:`` digest: secret
+# keys are often 64 hex characters too.
+_HEX_IDENTITY = re.compile(r"[0-9a-f]{40}|[0-9a-f]{12}")
 
 
 def _keep_opaque(match: re.Match[str]) -> str:

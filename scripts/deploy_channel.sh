@@ -1372,10 +1372,11 @@ print_failed_service_log_tails() {
   [ "${lines}" -gt 0 ] || return 0
   [ "${lines}" -le 200 ] || lines=200
   for service in api worker watcher companion-ui; do
-    cid="$(compose ps -q "${service}" 2>/dev/null | head -n 1)" || cid=""
+    # --all: a crashed, exited container is the one whose log matters most.
+    cid="$(compose ps -q --all "${service}" 2>/dev/null | head -n 1)" || cid=""
     [ -n "${cid}" ] || continue
     echo "service log tail: ${service}" >&2
-    docker logs --tail "${lines}" "${cid}" 2>&1 | cut -c1-240 | sed 's/^/  | /' >&2 || true
+    docker logs --tail "${lines}" "${cid}" 2>&1 | _deploy_channel_whole_word_lines | sed 's/^/  | /' >&2 || true
   done
 }
 

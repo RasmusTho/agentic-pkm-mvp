@@ -12028,7 +12028,7 @@ def _failing_docker(tmp_path: Path, env: dict[str, str], *, fail: tuple[str, ...
     docker = bin_dir / "docker"
     docker.write_text(f"""#!/usr/bin/env bash
 case "$*" in
-{cases}{once}  "logs --tail "*) printf '%s\\n' {json.dumps(logs)}; exit 0 ;;
+{cases}{once}  "logs --tail "*) printf '%b\\n' {json.dumps(logs)}; exit 0 ;;
 esac
 exec {str(real_docker)!r} "$@"
 """, encoding="utf-8")
@@ -12042,7 +12042,7 @@ def test_instance_prepare_failure_retains_bounded_redacted_output(tmp_path: Path
     root, env, sha = _deploy_harness(tmp_path)
     _seed_previous_pin(root, sha)
     _failing_docker(tmp_path, env, fail=("deployment-prove",),
-                    logs="worker exited: DB_PASSWORD=pw-canary")
+                    logs="worker exited: DB_PASSWORD=pw-canary\n" + "x" * 1990 + " " + "Q" * 40)
     env["DEPLOY_SERVICE_LOG_TAIL_LINES"] = "5"
     env["DEPLOY_GOVERNED_FAILURE_TAIL_LINES"] = "5"
 
@@ -12057,6 +12057,8 @@ def test_instance_prepare_failure_retains_bounded_redacted_output(tmp_path: Path
     assert "service log tail: worker" in text
     assert "worker exited: DB_PASSWORD=[redacted]" in text
     assert "pw-canary" not in text
+    # A line longer than the script's bound loses its last, partial word, not half a token.
+    assert "[cut]" in result.stderr and "QQQQ" not in result.stderr
     assert tail[-1] == "YGGDRASIL_DEPLOY_FAILURE_REASON=deployment_prove"
 
 

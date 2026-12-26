@@ -17,6 +17,9 @@ from app.ops import deploy_output_evidence as evidence
     ("token ghp_" + "A" * 30, "ghp_" + "A" * 30),
     ("opaque " + "Zm9vYmFy" * 6 + "==", "Zm9vYmFy" * 6),
     ("--password=pw-canary", "pw-canary"),
+    ("HEIMDAL_RAW_STORE_KEY: " + "3f" * 32, "3f" * 32),
+    ('{"raw_store_key": "abc-canary"}', "abc-canary"),
+    ("bare " + "ab" * 32, "ab" * 32),
 ])
 def test_private_values_are_redacted(line: str, secret: str) -> None:
     redacted = evidence.redact_line(line)
