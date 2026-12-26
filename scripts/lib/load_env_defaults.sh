@@ -85,9 +85,9 @@ def quote_closed(value: str) -> bool:
     quote, escaped = value[0], False
     for index in range(1, len(value)):
         char = value[index]
-        if quote == '"' and escaped:
+        if escaped:
             escaped = False
-        elif quote == '"' and char == "\\":
+        elif char == "\\":
             escaped = True
         elif char == quote:
             suffix = value[index + 1:].lstrip(" \t")

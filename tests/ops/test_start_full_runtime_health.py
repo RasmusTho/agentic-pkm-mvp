@@ -1592,10 +1592,13 @@ def test_idle_startup_reads_channel_pin_as_logical_records(tmp_path: Path, recor
 
 @pytest.mark.parametrize("mode", ["runtime", "runtime-launcher"])
 @pytest.mark.parametrize("directive", ["0", "1"])
-def test_runtime_defaults_do_not_export_quoted_continuations(tmp_path: Path, mode: str, directive: str) -> None:
+@pytest.mark.parametrize("prefix", ["unused", "it\\'s", "escaped\\'"])
+def test_runtime_defaults_do_not_export_quoted_continuations(
+    tmp_path: Path, mode: str, directive: str, prefix: str,
+) -> None:
     defaults = tmp_path / "defaults.env"
     defaults.write_text(
-        f"MVR03_PRINCIPAL_CUTOVER={directive}\nOTHER_SETTING='unused\n"
+        f"MVR03_PRINCIPAL_CUTOVER={directive}\nOTHER_SETTING='{prefix}\n"
         f"MVR03_PRINCIPAL_CUTOVER={1 - int(directive)}\n'\n",
         encoding="utf-8",
     )
@@ -1610,7 +1613,7 @@ def test_runtime_defaults_do_not_export_quoted_continuations(tmp_path: Path, mod
 def test_startup_channel_reader_keeps_legacy_deploy_behavior(tmp_path: Path) -> None:
     pin = tmp_path / "pin.env"
     pin.write_text(
-        "DESIGN_HANDOFF_APP_LOCAL_SETTINGS=canonical\nOTHER_SETTING='unused\n"
+        "DESIGN_HANDOFF_APP_LOCAL_SETTINGS=canonical\nOTHER_SETTING='escaped\\'\n"
         "DESIGN_HANDOFF_APP_LOCAL_SETTINGS=forged\n'\n", encoding="utf-8",
     )
     command = 'source scripts/lib/instance_state_deployment.sh; _instance_state_deployment_env_value "$1" DESIGN_HANDOFF_APP_LOCAL_SETTINGS'

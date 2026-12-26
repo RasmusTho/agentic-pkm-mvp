@@ -216,8 +216,8 @@ _instance_state_deployment_env_value() {
     function quote_closed(value, q, start,    pos, char, escaped, suffix) {
       for (pos = start; pos <= length(value); pos++) {
         char = substr(value, pos, 1)
-        if (q == "\"" && escaped) { escaped = 0; continue }
-        if (q == "\"" && char == "\\") { escaped = 1; continue }
+        if (escaped) { escaped = 0; continue }
+        if (char == "\\") { escaped = 1; continue }
         if (char == q) {
           suffix = substr(value, pos + 1)
           sub(/^[[:space:]]+/, "", suffix)
