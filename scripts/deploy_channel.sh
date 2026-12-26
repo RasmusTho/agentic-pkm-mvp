@@ -21,6 +21,7 @@ DEPLOY_NOTICE=""
 REMOTE_MCP_PLAN_FILE=""
 REMOTE_MCP_RESTORE_RESULT=""
 REMOTE_MCP_RETIRED=0
+REMOTE_MCP_PLAN_FRESH=0
 deploy_failure_reason() {
   [ -n "${DEPLOY_FAILURE_REASON}" ] || DEPLOY_FAILURE_REASON="${1:-}"
 }
@@ -52,6 +53,13 @@ deploy_channel_exit() {
   fi
   if [ -n "${REMOTE_MCP_PLAN_FILE:-}" ] && [ "${BASH_SUBSHELL}" -eq 0 ]; then
     rm -f -- "${REMOTE_MCP_PLAN_FILE}" >/dev/null 2>&1 || true
+  fi
+  # A plan this run captured while the services still ran, and never needed because nothing
+  # retired them, must not outlive the run: the owner may stop remote MCP before the next
+  # deploy, which must then leave it stopped (#6879).
+  if [ "${REMOTE_MCP_PLAN_FRESH}" = 1 ] && [ "${REMOTE_MCP_RETIRED}" != 1 ] && \
+      [ "${BASH_SUBSHELL}" -eq 0 ]; then
+    clear_remote_mcp_pending_plan >/dev/null 2>&1 || true
   fi
   deploy_channel_failure_diagnostic "${status}"
 }
@@ -1299,6 +1307,7 @@ capture_remote_mcp_services() {
     deploy_failure_reason remote_mcp_capture_failed
     return "${rc}"
   }
+  REMOTE_MCP_PLAN_FRESH=1
 }
 
 restore_remote_mcp_services() {
@@ -1559,6 +1568,17 @@ assert not any(row.get("Service") in {"worker", "watcher", "heimdal-capture-watc
   fi
 }
 
+rollback_runtime_complete_wait() {
+  # Freshly recreated services report health "starting" until their first healthcheck.
+  # Poll within the deploy's health budget instead of judging one early snapshot (#6879).
+  local deadline=$((SECONDS + ${health_timeout:-60}))
+  while :; do
+    rollback_runtime_complete_gate && return 0
+    [ "${SECONDS}" -lt "${deadline}" ] || return 1
+    sleep 2
+  done
+}
+
 rollback_failed_startup() {
   local reason="$1" original_status="$2" forward_only_count="0"
   local current_floor_state="" inspection_rc=0 target_floor_state=""
@@ -1650,6 +1670,8 @@ rollback_failed_startup() {
     fi
     # Use the same recovery rule as explicit rollback: keep valid references,
     # with legacy empty bindings only for missing/invalid optional input.
+    # The recreate below retires remote MCP in its subshell; record that here (#6879).
+    REMOTE_MCP_RETIRED=1
     if ! (
       action=rollback
       MVR01C_SCALAR_ROLLBACK=0 INSTANCE_STATE_LEGACY_ROLLBACK=1 \
@@ -1657,7 +1679,7 @@ rollback_failed_startup() {
     ); then
       echo "rollback recreate failed for previous pin ${current_sha}" >&2
     else
-      if ! rollback_runtime_complete_gate; then
+      if ! rollback_runtime_complete_wait; then
         echo "rollback runtime incomplete for previous pin ${current_sha}; retaining pending operation" >&2
       elif ! (restore_remote_mcp_services); then
         # Subshell: the original failure keeps its own reason. The kept plan lets the next

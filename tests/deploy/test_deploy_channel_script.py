@@ -12025,6 +12025,7 @@ def _remote_mcp_harness(tmp_path: Path, *, running: bool, restore_rc: int = 0) -
     rows = "\\n".join(json.dumps({"Service": service, "State": "running", "Health": "healthy",
                                   "Command": "private-canary"})
                       for service in ("api", "worker", "watcher"))
+    starting = rows.replace('"Health": "healthy"', '"Health": "starting"', 1)
     docker = bin_dir / "docker"
     docker.write_text(f"""#!/usr/bin/env bash
 case "$*" in
@@ -12045,6 +12046,14 @@ case "$*" in
     ;;
   compose*" ps --all --format json")
     printf 'docker %s\\n' "$*" >> "${{FAKE_DEPLOY_EVENT_LOG:?}}"
+    if [ -n "${{FAKE_PS_STARTING_COUNT:-}}" ]; then
+      seen=0; [ ! -f {str(tmp_path / "ps-count")!r} ] || seen="$(cat {str(tmp_path / "ps-count")!r})"
+      printf '%s\\n' "$((seen + 1))" > {str(tmp_path / "ps-count")!r}
+      if [ "${{seen}}" -lt "${{FAKE_PS_STARTING_COUNT}}" ]; then
+        printf '{starting}\\n'
+        exit 0
+      fi
+    fi
     printf '{rows}\\n'
     exit 0
     ;;
@@ -12146,4 +12155,36 @@ def test_deploy_without_remote_mcp_keeps_no_plan(tmp_path: Path) -> None:
     assert result.returncode == 73
     assert _redeploy_calls(redeploy_log) == []
     assert not (tmp_path / "remote-mcp-restore").exists()
+    assert "YGGDRASIL_DEPLOY_NOTICE" not in result.stderr
+
+
+def test_rollback_waits_for_starting_services_before_restoring_remote_mcp(tmp_path: Path) -> None:
+    root, env, sha, redeploy_log, running = _remote_mcp_harness(tmp_path, running=True)
+    env["FAKE_POSTDEPLOY_SMOKE"] = "fail"
+    env["FAKE_PS_STARTING_COUNT"] = "1"
+    env["DEPLOY_HEALTH_TIMEOUT_SECONDS"] = "10"
+
+    result = _run_deploy(root, env, sha)
+
+    assert result.returncode == 73
+    assert "rollback runtime incomplete" not in result.stderr
+    assert _redeploy_calls(redeploy_log) == ["capture", "restore"]
+    assert running.exists()
+
+
+def test_unneeded_remote_mcp_plan_is_dropped_when_nothing_was_retired(tmp_path: Path) -> None:
+    """A deploy that stops before it retires anything leaves no plan to restart MCP later."""
+    root, env, sha, redeploy_log, running = _remote_mcp_harness(tmp_path, running=True)
+    # The pin write fails: no service, remote MCP included, has been touched yet.
+    env["FAKE_MV_FAIL_MATCH"] = "config/deploy/dev.env"
+    env["FAKE_MV_COUNTER_FILE"] = str(tmp_path / "mv-count")
+
+    result = _run_deploy(root, env, sha)
+
+    assert result.returncode != 0
+    assert not any("com.docker.compose.service=remote-mcp" in event and "ps -aq" in event
+                   for event in _deploy_events(env))
+    assert _redeploy_calls(redeploy_log) == ["capture"]
+    assert running.exists()
+    assert not (tmp_path / "remote-mcp-restore/dev.json").exists()
     assert "YGGDRASIL_DEPLOY_NOTICE" not in result.stderr
