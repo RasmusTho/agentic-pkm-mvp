@@ -718,6 +718,10 @@ effort improved before adopting further changes.
   intentionally excludes live-Postgres tests; a PR that changes a Postgres store or vault ingest
   path must record its explicit `pg`/integrated-runtime validation separately rather than treating
   the selected CI result as database-path evidence.
+- `app/health_snapshot.py` selects both `runtime_health` and `store_ingest`;
+  `app/write_guard_policy.py` selects `store_ingest`. Both owners run the write
+  guard and provider boundary regressions. The selector test verifies the exact
+  paths and refuses similarly named unowned modules.
 - The shared `app/cli.py` entrypoint is a full-suite trigger because command wiring and shared
   imports can affect every runtime subsystem. The event diagnostic CLI
   (`app/cli/events_doctor.py`) and legacy event producer (`app/outbox/legacy_events.py`) are

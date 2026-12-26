@@ -135,6 +135,14 @@ python -m app.cli health status --json
 - Runtime processing is driven by the DB outbox; `INDEX_OUTBOX_PATH` remains the append-only audit log. Clearing the JSONL file only affects audit/diagnostics and does not reset the DB queue.
 - There is no `health explain` command in this release; use `python -m app.cli health status --json` (plus the health incident log) to understand why a state transition occurred.
 
+Write policy consumes a snapshot through `HealthSnapshotProvider` in
+`app/health_snapshot.py`. `app/write_guard.py` composes the production
+`DEFAULT_CONTRACT.evaluate` with the independent write policy; callers can
+still supply a snapshot function to `WriteGuard`. Evaluation errors propagate
+before writes. Only the configured subset of `yggdrasil.scaffold`,
+`vault.layout_ensure` and `product.source_backed_rebuild` bypasses evaluation,
+so a new vault can be provisioned before health can be evaluated.
+
 ## Dead-letter signal
 
 The contract snapshot surfaces the dead-letter queue state (KERNEL-12 / #2774, audit invariant I-E4) so a "quietly does nothing" pipeline stall is loud instead of invisible:
@@ -233,7 +241,7 @@ Fields returned under `authority_spine`:
 
 All values are bounded status strings; no raw state, path, secret, token, or traceback is exposed. The sanitization gate in `_sanitize_health_value()` applies to `authority_spine` exactly as it does to every other health field.
 
-The `write_guard` field reflects the current cached `HealthContract` state without evaluating the WriteGuard or running the full health contract diagnostics. It transitions to `blocked` whenever the runtime enters a `safe_mode` or `unhealthy` state (see `app/health_contract.py:WRITE_BLOCKED_STATES`).
+The `write_guard` field reflects the current cached `HealthContract` state without evaluating the WriteGuard or running the full health contract diagnostics. It transitions to `blocked` whenever the runtime enters a `safe_mode` or `unhealthy` state (see `app/health_snapshot.py:WRITE_BLOCKED_STATES`).
 ## Runtime health
 
 ### Background lifecycle supervisor (shipped, MVR-06B / #3864)

@@ -16,6 +16,7 @@ from app.config.environment import active_environment
 from app.config.paths import VaultRootMisconfiguredError, resolve_optional_vault_root
 from app.db.dsn import ping_postgres
 from app.events.outbox import default_outbox_path, event_name, latest_trace_story, normalize_timestamp
+from app.health_snapshot import WRITE_BLOCKED_STATES
 from app.index.doctor import diagnose_index
 from app.settings.health_settings import HealthThresholds, load_health_settings
 from app.stores import get_object_store, resolve_store_backend
@@ -376,7 +377,6 @@ def _read_tail_records(path: Path | None = None) -> list[dict[str, Any]] | None:
         logger.warning("Outbox tail read failed for %s", target, exc_info=True)
         return None
 
-WRITE_BLOCKED_STATES = {"safe_mode", "unhealthy"}
 INCIDENT_STATES = {"degraded", "unhealthy", "safe_mode"}
 
 

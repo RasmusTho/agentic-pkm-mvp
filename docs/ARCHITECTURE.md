@@ -595,6 +595,11 @@ does not establish deployment, live acceptance, or full cross-surface parity.
 - Absence of `sphere_membership` data is a normal state and must preserve current runtime behavior.
 - Panel/UI sections are a control surface and MUST NOT be indexed as knowledge.
 - When writes are blocked (WriteGuard / `safe_mode`), reviewed notes MUST NOT be mutated without explicit intent/APPLY.
+- Write enforcement consumes a health snapshot provider through
+  `app.write_guard_policy`; `app.write_guard` composes the production health
+  evaluator. Injected Vault policies can run without loading health diagnostics.
+  The guard owns write admission and only the configured subset of the named
+  bootstrap actions bypasses evaluation. See [Health](HEALTH.md) for the contract.
 
 ## Reality-MVP Orientation
 - Primary focus: make ingestion of the real Obsidian vault stable, add a minimal external ingest path, expose a reliable ASK API, and ship observability plus an interim GUI so the system is usable end to end.
