@@ -1828,3 +1828,26 @@ def test_startup_channel_accepts_crlf_record_terminators(tmp_path: Path) -> None
         env={"PATH": os.environ["PATH"], "HOME": str(tmp_path)}, capture_output=True, check=False,
     )
     assert result.returncode == 0 and result.stdout == b"1"
+
+
+@pytest.mark.parametrize("key", ["MVR03_PRINCIPAL_CUTOVER", "MVR06_BACKGROUND_CUTOVER"])
+def test_startup_channel_ignores_backslashes_in_cutover_comments(tmp_path: Path, key: str) -> None:
+    defaults = tmp_path / "defaults.env"
+    defaults.write_text(f"{key}=0 # C:\\fixture\n")
+    result = subprocess.run(
+        ["bash", "-c", 'source scripts/lib/load_env_defaults.sh; load_env_defaults_file "$1" channel-runtime-launcher; '
+         'printf %s "${!2}"', "_", str(defaults), key], cwd=REPO_ROOT,
+        env={"PATH": os.environ["PATH"], "HOME": str(tmp_path)}, capture_output=True, check=False,
+    )
+    assert result.returncode == 0 and result.stdout == b"0"
+
+
+def test_startup_channel_refuses_encoded_listener_authority(tmp_path: Path) -> None:
+    defaults = tmp_path / "defaults.env"
+    defaults.write_text('MVR03_PRINCIPAL_LOOPBACK_LISTENER="\\0061"\n')
+    result = subprocess.run(
+        ["bash", "-c", 'source scripts/lib/load_env_defaults.sh; load_env_defaults_file "$1" channel-runtime-launcher',
+         "_", str(defaults)], cwd=REPO_ROOT, env={"PATH": os.environ["PATH"], "HOME": str(tmp_path)},
+        capture_output=True, check=False,
+    )
+    assert result.returncode != 0

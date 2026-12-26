@@ -468,3 +468,15 @@ def test_native_prod_refuses_channel_alias_before_effects(tmp_path, key):
         linux._validate_deploy_channel_settings(config, principal_cutover=False)
     (deploy / "prod.env").write_text(f"{key}=/dev/null\n")
     linux._validate_deploy_channel_settings(config, principal_cutover=False)
+
+
+def test_ordinary_runtime_database_validation_keeps_existing_input_rules(tmp_path):
+    from app.config.database import DatabaseCredentialError
+    from app.ops.postgres_deploy_linux import validate_database_inputs
+
+    defaults = tmp_path / ".env"
+    defaults.write_text("other.setting: 'unused\nDATABASE_URL=postgresql://app:synthetic@db/app\nend'\n")
+    with pytest.raises(DatabaseCredentialError):
+        validate_database_inputs({}, [defaults])
+    defaults.write_text("OTHER='literal leading quote\n")
+    validate_database_inputs({}, [defaults])

@@ -92,7 +92,7 @@ def _deploy_env_file_interpolation_environ(
     """
     # Imported lazily like main()'s checker import: sys.path gains the repo
     # root only once _repo_root() has run.
-    from scripts.compose_env import channel_interpolation_values
+    from scripts.compose_env import channel_interpolation_values, channel_selected_values
 
     merged: dict[str, str] = {}
     env_file = root / "config" / "deploy" / f"{channel}.env"
@@ -109,7 +109,14 @@ def _deploy_env_file_interpolation_environ(
     # may override it, but when it does not the test channel must still use
     # its wrapper-derived ``tmp-test`` default rather than the base-compose
     # expression's dev-shaped fallback.
-    merged.setdefault("WATCHER_RUNTIME_ENV_FILE", _RUNTIME_ENV_DEFAULTS[channel])
+    if os.environ.get("HOST_SECRET_PROVIDER") == "bws":
+        selected = os.environ.get("BWS_DEPLOY_RUNTIME_ENV_FILE", "")
+        if not selected.startswith("/"):
+            raise ValueError("invalid runtime selector")
+    else:
+        selected = channel_selected_values(text, {"WATCHER_RUNTIME_ENV_FILE"}).get("WATCHER_RUNTIME_ENV_FILE") if text else None
+        selected = selected or _RUNTIME_ENV_DEFAULTS[channel]
+    merged["WATCHER_RUNTIME_ENV_FILE"] = selected
     return merged
 
 

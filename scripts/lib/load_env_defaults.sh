@@ -169,7 +169,7 @@ for raw_line in (records if runtime_mode else text.splitlines()):
         # it is selected; never split it into additional assignments.
         pass
     else:
-        value = parser.compose_env_value(value, channel=True) if channel_mode else compose_env_value(value)
+        value = compose_env_value(value)
     print(f"export {key}={shlex.quote(value)}")
 PY
   )" || return $?

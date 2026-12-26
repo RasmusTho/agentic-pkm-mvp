@@ -4602,7 +4602,7 @@ def test_channel_preserves_unknown_double_quote_escapes(tmp_path: Path) -> None:
     pin = tmp_path / "channel.env"
     pin.write_bytes(text.encode())
     assert channel_selected_values(text, {"WATCHER_RUNTIME_ENV_FILE"}) == {"WATCHER_RUNTIME_ENV_FILE": expected}
-    assert channel_interpolation_values(text)["WATCHER_RUNTIME_ENV_FILE"] == expected
+    assert channel_interpolation_values(text)["WATCHER_RUNTIME_ENV_FILE"] == '"./tmp/team\\capture.env"'
     assert _channel_values(pin, {"WATCHER_RUNTIME_ENV_FILE"})["WATCHER_RUNTIME_ENV_FILE"] == expected
 
 
@@ -4671,3 +4671,35 @@ def test_deploy_pin_preserves_literal_host_selector(tmp_path: Path) -> None:
         env={"PATH": os.environ["PATH"], "PYTHON": sys.executable}, capture_output=True, text=True,
     )
     assert result.returncode == 0 and result.stdout == "/fixture/Work # Archive\n"
+
+
+def test_deploy_pin_does_not_promote_new_host_selector_syntax(tmp_path: Path) -> None:
+    pin = tmp_path / "dev.env"
+    pin.write_text("export VAULT_HOST_ROOT=/fixture/vault # active\n")
+    result = subprocess.run(
+        ["bash", "-c", 'source "$1"; _deploy_channel_env_value "$2" VAULT_HOST_ROOT',
+         "_", str(REPO_ROOT / "scripts/lib/deploy_channel_compose.sh"), str(pin)],
+        env={"PATH": os.environ["PATH"], "PYTHON": sys.executable}, capture_output=True, text=True,
+    )
+    assert result.returncode == 0 and result.stdout.strip() == ""
+
+
+def test_test_preflight_uses_default_for_exported_empty_selector(tmp_path: Path, monkeypatch) -> None:
+    from scripts.dev_test_environment_clobber_preflight import _deploy_env_file_interpolation_environ, main
+
+    root, env, sha = _deploy_harness(tmp_path)
+    _configure_dev_test_environment_clobber_preflight(
+        root, env, tmp_path, channel="test", overlay_content=_LAYOUT_NOTE_CLOBBER_OVERLAY
+    )
+    (root / "config/deploy/test.env").write_text(f"APP_IMAGE_TAG={sha}\nexport WATCHER_RUNTIME_ENV_FILE=\n")
+    monkeypatch.setenv("HOST_SECRET_PROVIDER", "keychain")
+    monkeypatch.delenv("WATCHER_RUNTIME_ENV_FILE", raising=False)
+    assert _deploy_env_file_interpolation_environ(root, "test")["WATCHER_RUNTIME_ENV_FILE"] == "./tmp-test/runtime.env"
+    assert main(["test"], root=root) == 1
+
+
+def test_prod_interpolation_does_not_promote_exported_database_expression() -> None:
+    from scripts.compose_env import channel_interpolation_values
+
+    values = channel_interpolation_values("DB_DSN=postgresql://app@db/app\nexport DATABASE_URL=${DB_DSN}\n")
+    assert values == {"DB_DSN": "postgresql://app@db/app"}

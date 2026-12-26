@@ -73,28 +73,6 @@ def _decode_double_quoted(value: str) -> str:
     return "".join(decoded).replace("$$", "$")
 
 
-def _decode_channel_double_quoted(value: str) -> str:
-    escapes = {'"': '"', "\\": "\\", "$": "$$", "a": "\a", "b": "\b", "f": "\f",
-               "n": "\n", "r": "\r", "t": "\t", "v": "\v"}
-
-    def decode(match: re.Match[str]) -> str:
-        escape = match.group()[1:]
-        if escape in escapes:
-            return escapes[escape]
-        if len(escape) == 4 and escape.startswith("0") and all(char in "01234567" for char in escape):
-            number = int(escape[1:], 8)
-            if number <= 255:
-                return chr(number)
-        # Compose removes the leading zero before attempting octal decoding,
-        # including when the resulting sequence is too short or out of range.
-        return "\\" + escape[1:]
-
-    decoded = re.sub(r'\\(?:[abfnrtv$"\\]|0[0-9]{0,3})', decode, value)
-    # Compose consumes $$ as one literal dollar in double-quoted env values.
-    # This bounded reader does not expand caller-dependent variable references.
-    return decoded.replace("$$", "$")
-
-
 def compose_env_literal(value: str) -> str:
     """Encode literal caller data for ordinary Compose env-file consumers."""
     require_single_line(value)
@@ -109,19 +87,19 @@ def compose_env_literal(value: str) -> str:
     return value
 
 
-def compose_env_value(raw_value: str, *, channel: bool = False) -> str:
+def compose_env_value(raw_value: str) -> str:
     """Parse the bounded dotenv value forms accepted by the Compose launcher."""
 
-    value = raw_value.lstrip(" \t\r\u00a0").rstrip() if channel else raw_value.strip()
+    value = raw_value.strip()
     if value[:1] in {"'", '"'}:
         quote = value[0]
         escaped = False
         for index in range(1, len(value)):
             character = value[index]
-            if (channel or quote == '"') and escaped:
+            if quote == '"' and escaped:
                 escaped = False
                 continue
-            if (channel or quote == '"') and character == "\\":
+            if quote == '"' and character == "\\":
                 escaped = True
                 continue
             if character != quote:
@@ -129,12 +107,10 @@ def compose_env_value(raw_value: str, *, channel: bool = False) -> str:
             suffix = value[index + 1 :].lstrip()
             if not suffix or suffix.startswith("#"):
                 quoted = value[1:index]
-                if quote == '"':
-                    return _decode_channel_double_quoted(quoted) if channel else _decode_double_quoted(quoted)
-                return quoted.replace("\\'", "'") if channel else quoted
+                return _decode_double_quoted(quoted) if quote == '"' else quoted
             break
         return value
-    comment = re.search(r" #" if channel else r"[ \t]+#", value)
+    comment = re.search(r"[ \t]+#", value)
     if comment:
         value = value[: comment.start()].rstrip()
     return value
@@ -227,14 +203,14 @@ def channel_value(records: list[tuple[str | None, str | None, str]], key: str) -
     value = matches[0]
     if value is None or any(char in value for char in "\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029"):
         raise ValueError("invalid channel setting")
-    decoded = compose_env_value(value, channel=True)
+    decoded = compose_env_value(value)
     if any((ord(char) < 32 and char != "\t") or ord(char) == 127 for char in decoded):
         raise ValueError("invalid channel setting")
     return require_single_line(decoded)
 
 
 def channel_interpolation_values(text: str) -> dict[str, str]:
-    """Read the channel's interpolation source without treating continuations as keys."""
+    """Keep the preflight's existing key/value interpretation on logical records."""
     records = channel_records(text)
     for key in _PIN_CONTROL_KEYS | _PIN_INVENTORY_KEYS:
         channel_value(records, key)
@@ -242,16 +218,9 @@ def channel_interpolation_values(text: str) -> dict[str, str]:
     for key, value, raw in records:
         if key is None or value is None:
             continue
-        if key in _PIN_CONTROL_KEYS | _PIN_INVENTORY_KEYS:
-            selected = channel_value(records, key)
-            if selected is not None:
-                result[key] = selected
-        else:
-            # The existing interpolation preflights accept plain KEY=VALUE
-            # declarations. Keep that interpretation for unrelated settings.
-            original_key, separator, _ = raw.partition("=")
-            if separator and original_key.strip() == key:
-                result[key] = value.strip()
+        original_key, separator, _ = raw.partition("=")
+        if separator and original_key.strip() == key:
+            result[key] = value.strip()
     return result
 
 
@@ -265,9 +234,21 @@ def validate_channel_pin(text: str, *, validate_revision: bool = True) -> None:
     records = channel_records(text)
     # Cutover opt-ins must retain their literal authorization semantics. New
     # dotenv escape decoding must never turn an old non-boolean into 1.
-    for key, raw_value, _ in records:
-        if key in {"MVR03_PRINCIPAL_CUTOVER", "MVR06_BACKGROUND_CUTOVER"} and raw_value and "\\" in raw_value:
-            raise ValueError("invalid channel cutover setting")
+    for key, raw_value, raw in records:
+        if key in {"MVR03_PRINCIPAL_CUTOVER", "MVR06_BACKGROUND_CUTOVER", "MVR03_PRINCIPAL_LOOPBACK_LISTENER"} and raw_value:
+            value = raw_value.lstrip(" \t\r\u00a0")
+            if value[:1] in {"'", '"'}:
+                value = value[1:].split(value[0], 1)[0]
+            else:
+                value = re.split(r"[ \t]+#", value, maxsplit=1)[0]
+            if "\\" in value:
+                raise ValueError("invalid channel cutover setting")
+            # The deploy listener has always required a literal KEY=0 or
+            # KEY=1. New assignment forms cannot grant topology authority.
+            if key == "MVR03_PRINCIPAL_LOOPBACK_LISTENER" and not re.fullmatch(
+                r"MVR03_PRINCIPAL_LOOPBACK_LISTENER=[01]\n?", raw
+            ):
+                raise ValueError("invalid channel listener setting")
     values = {key: channel_value(records, key) for key in _PIN_CONTROL_KEYS | _PIN_INVENTORY_KEYS}
     digest = values["APP_IMAGE_DIGEST_SUFFIX"]
     if digest and not re.fullmatch(r"@sha256:[0-9a-f]{64}", digest):
@@ -284,7 +265,10 @@ def _channel_command(arguments: list[str]) -> int:
         if operation in {"channel-value", "channel-raw-value"} and len(rest) in {1, 2}:
             value = channel_value(records, rest[0])
             if value is not None and operation == "channel-raw-value":
-                value = next(raw_value for key, raw_value, _ in records if key == rest[0])
+                # These shell selectors previously read only literal KEY= lines.
+                # Newly recognized forms must not change the selected host value.
+                _, raw_value, raw = next(record for record in records if record[0] == rest[0])
+                value = raw_value if raw.startswith(rest[0] + "=") else None
             if value is not None:
                 print(value)
             elif len(rest) == 2:

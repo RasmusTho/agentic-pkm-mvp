@@ -674,17 +674,21 @@ def _run_checked(command: Sequence[str], *, label: str, env: dict[str, str] | No
 
 
 def _read_env_bytes(raw: bytes, *, channel_pin: bool = False) -> dict[str, str]:
-    from scripts.compose_env import channel_interpolation_values, compose_env_value
+    from scripts.compose_env import channel_records, channel_selected_values, compose_env_value
 
     try:
         text = raw.decode("utf-8")
         if channel_pin:
-            return channel_interpolation_values(text)
+            channel_selected_values(text, {"VAULT_HOST_ROOT", "VAULT_ROOT", "VAULT_ROOT_DEV", "VAULT_ROOT_TEST",
+                "VAULT_ROOT_PROD", "WATCHER_VAULT_PATH", "WATCHER_RUNTIME_ENV_FILE", "DESIGN_HANDOFF_APP_LOCAL_SETTINGS"})
+            lines = [raw.split("\n", 1)[0] for _, _, raw in channel_records(text)]
+        else:
+            lines = text.splitlines()
     except (UnicodeError, ValueError, LookupError):
         raise InventoryError("legacy owner config source is invalid") from None
     # Other sources retain their existing value interpretation.
     values: dict[str, str] = {}
-    for raw_line in text.splitlines():
+    for raw_line in lines:
         line = raw_line.strip()
         if not line or line.startswith("#"):
             continue

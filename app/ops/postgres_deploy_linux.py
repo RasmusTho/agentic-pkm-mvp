@@ -414,13 +414,13 @@ def _runtime_values(path: Path, keys: set[str]) -> dict[str, str]:
     return values
 
 
-def validate_database_inputs(environment: Any, paths: list[Path]) -> None:
+def validate_database_inputs(environment: Any, paths: list[Path], *, channel_pin: bool = False) -> None:
     keys = {'DATABASE_URL', 'DB_DSN', 'POSTGRES_PASSWORD', 'PGPASSWORD',
             'PGPASSFILE', 'PGSERVICE', 'PGSERVICEFILE'}
     sources = [dict(environment)]
     for index, path in enumerate(paths):
         if path.exists():
-            sources.append((_channel_values if index == 0 else _runtime_values)(path, keys))
+            sources.append((_channel_values if channel_pin and index == 0 else _runtime_values)(path, keys))
     for source in sources:
         for key in ('POSTGRES_PASSWORD', 'PGPASSWORD', 'PGPASSFILE', 'PGSERVICE', 'PGSERVICEFILE'):
             if source.get(key):
@@ -510,7 +510,7 @@ def effective_database_fields(config: LinuxConfig, environment: Any) -> dict[str
     each source DATABASE_URL precedes DB_DSN. Both aliases are validated first.
     """
     paths = database_input_files(config)
-    validate_database_inputs(environment, paths)
+    validate_database_inputs(environment, paths, channel_pin=True)
     sources = [dict(environment)]
     for index, path in enumerate(paths):
         reader = _channel_values if index == 0 else _runtime_values
@@ -647,7 +647,7 @@ def inherited_worker_guard(channel: str, compose_command: str | None = None) -> 
         checkpoint['name'] = 'password_source_read'
         PasswordSource(cfg).verify()
         checkpoint['name'] = 'credential_free_database_input'
-        validate_database_inputs(os.environ, database_input_files(cfg))
+        validate_database_inputs(os.environ, database_input_files(cfg), channel_pin=True)
         checkpoint['name'] = 'selected_bws_consumer_scope'
         # Recheck the same selected scope before every Compose call, including
         # calls made by the preserved migration/pin/rollback machinery.
@@ -1761,7 +1761,7 @@ class LinuxEffects:
             or (strict_admission and plan.channel != 'prod' and legacy_shape
                 and not _is_authenticated_historical_terminal_plan(self, plan))):
             raise PostgresDeployError()
-        validate_database_inputs(os.environ, database_input_files(self.config))
+        validate_database_inputs(os.environ, database_input_files(self.config), channel_pin=True)
         _validate_deploy_channel_settings(self.config, principal_cutover=plan.principal_cutover)
         if plan.automatic:
             if self.lock_fd is None:
