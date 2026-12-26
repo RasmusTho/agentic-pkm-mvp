@@ -8,7 +8,6 @@ restricted disposable container below.
 from __future__ import annotations
 
 import hashlib
-import io
 import json
 import math
 import os
@@ -49,10 +48,31 @@ ENV = {"PATH": "/usr/local/bin:/usr/bin:/bin", "LANG": "C.UTF-8",
        "GIT_NO_REPLACE_OBJECTS": "1", "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0"}
 
 
+MAX_GIT_FILES = 12000
+MAX_GIT_BYTES = 128 * 1024 * 1024
+MAX_ARCHIVE_BYTES = 160 * 1024 * 1024
+
+
+def git_command(root, *args):
+    return ["git", "--no-replace-objects", "-c", "core.fsmonitor=false",
+            "-c", "core.hooksPath=/dev/null", "-C", str(root), *args]
+
+
+def git_to_file(root, args, output, limit, data=None):
+    def limit_output():
+        _, hard = resource.getrlimit(resource.RLIMIT_FSIZE)
+        cap = limit if hard == resource.RLIM_INFINITY else min(limit, hard)
+        resource.setrlimit(resource.RLIMIT_FSIZE, (cap, cap))
+
+    subprocess.run(git_command(root, *args), input=data, stdout=output, stderr=subprocess.DEVNULL,
+                   env=ENV, check=True, timeout=300, preexec_fn=limit_output)
+    output.seek(0)
+
+
 def git(root, *args):
-    return subprocess.run(["git", "--no-replace-objects", "-c", "core.fsmonitor=false",
-        "-c", "core.hooksPath=/dev/null", "-C", str(root), *args], env=ENV,
-        capture_output=True, check=True, timeout=120).stdout
+    with tempfile.TemporaryFile() as output:
+        git_to_file(root, args, output, 16 * 1024 * 1024)
+        return output.read()
 
 
 def git_text(root, *args):
@@ -62,18 +82,30 @@ def git_text(root, *args):
 def git_blob_hashes(root, objects):
     """Hash exact Git blobs in one bounded batch without invoking guest code."""
     ids = list(dict.fromkeys(objects))
-    result = subprocess.run(["git", "--no-replace-objects", "-c", "core.fsmonitor=false",
-        "-c", "core.hooksPath=/dev/null", "-C", str(root), "cat-file", "--batch"],
-        input=("".join(oid + "\n" for oid in ids)).encode(), env=ENV, capture_output=True,
-        check=True, timeout=300)
-    stream = io.BytesIO(result.stdout)
+    if len(ids) > MAX_GIT_FILES or any(re.fullmatch(r"[0-9a-f]{40}", oid) is None for oid in ids):
+        raise OperationsAcceptanceRefusal("host_producer_unqualified")
+    data = "".join(oid + "\n" for oid in ids).encode()
+    sizes = subprocess.run(git_command(root, "cat-file", "--batch-check"), input=data,
+        env=ENV, capture_output=True, check=True, timeout=300).stdout.decode().splitlines()
+    total = 0
+    expected_sizes = {}
+    for oid, line in zip(ids, sizes, strict=True):
+        parts = line.split()
+        if len(parts) != 3 or parts[:2] != [oid, "blob"] or not parts[2].isdigit():
+            raise OperationsAcceptanceRefusal("host_producer_unqualified")
+        size = int(parts[2])
+        expected_sizes[oid] = size
+        total += size
+        if size > 16 * 1024 * 1024 or total > MAX_GIT_BYTES:
+            raise OperationsAcceptanceRefusal("host_producer_unqualified")
     hashes = {}
     # Git computes its own object IDs using its collision detection. SHA256
     # binds the resulting exact bytes to the installed and archived files.
-    with tempfile.TemporaryDirectory(prefix="module-boundary-git-") as directory:
+    with tempfile.TemporaryDirectory(prefix="module-boundary-git-") as directory, tempfile.TemporaryFile() as stream:
+        git_to_file(root, ("cat-file", "--batch"), stream, MAX_GIT_BYTES + MAX_GIT_FILES * 128, data)
         for index, oid in enumerate(ids):
             header = stream.readline().decode().strip().split()
-            if len(header) != 3 or header[:2] != [oid, "blob"]:
+            if len(header) != 3 or header[:2] != [oid, "blob"] or header[2] != str(expected_sizes[oid]):
                 raise OperationsAcceptanceRefusal("host_producer_unqualified")
             size = int(header[2])
             content = stream.read(size)
@@ -257,25 +289,28 @@ def materialize(root, revision, destination):
             or ".." in path.parts or ".git" in path.parts):
             raise OperationsAcceptanceRefusal("isolated_candidate_unqualified")
         objects[name] = (mode, oid)
+        if len(objects) > MAX_GIT_FILES:
+            raise OperationsAcceptanceRefusal("isolated_candidate_unqualified")
     hashes = git_blob_hashes(root, (oid for _, oid in objects.values()))
-    archive = git(root, "archive", "--format=tar", revision, "--", *paths)
     seen = set()
-    with tarfile.open(fileobj=io.BytesIO(archive)) as stream:
-        for member in stream:
-            name = member.name.rstrip("/")
-            if member.isdir():
-                continue
-            if not member.isfile() or name not in objects or name in seen:
-                raise OperationsAcceptanceRefusal("isolated_candidate_unqualified")
-            mode, oid = objects[name]
-            data = stream.extractfile(member).read()
-            if hashlib.sha256(data).hexdigest() != hashes[oid]:
-                raise OperationsAcceptanceRefusal("isolated_candidate_unqualified")
-            target = destination / name
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(data)
-            target.chmod(0o755 if mode == "100755" else 0o644)
-            seen.add(name)
+    with tempfile.TemporaryFile() as archive:
+        git_to_file(root, ("archive", "--format=tar", revision, "--", *paths), archive, MAX_ARCHIVE_BYTES)
+        with tarfile.open(fileobj=archive) as stream:
+            for member in stream:
+                name = member.name.rstrip("/")
+                if member.isdir():
+                    continue
+                if not member.isfile() or member.size > 16 * 1024 * 1024 or name not in objects or name in seen:
+                    raise OperationsAcceptanceRefusal("isolated_candidate_unqualified")
+                mode, oid = objects[name]
+                data = stream.extractfile(member).read()
+                if hashlib.sha256(data).hexdigest() != hashes[oid]:
+                    raise OperationsAcceptanceRefusal("isolated_candidate_unqualified")
+                target = destination / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(data)
+                target.chmod(0o755 if mode == "100755" else 0o644)
+                seen.add(name)
     if seen != set(objects):
         raise OperationsAcceptanceRefusal("isolated_candidate_unqualified")
 

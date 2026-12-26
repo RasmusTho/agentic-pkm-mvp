@@ -230,16 +230,21 @@ def test_per_host_runner_contract(tmp_path, monkeypatch):
     # A Git object returned under a false ID must not qualify its bytes.
     real_run = subprocess.run
     oid = _git(root, "rev-parse", "HEAD:Dockerfile")
-    corrupt = b"corrupt object"
+    corrupt = b"x" * int(_git(root, "cat-file", "-s", oid))
 
     def corrupt_batch(argv, **kwargs):
         if "cat-file" in argv and "--batch" in argv:
             data = f"{oid} blob {len(corrupt)}\n".encode() + corrupt + b"\n"
-            return subprocess.CompletedProcess(argv, 0, stdout=data)
+            kwargs["stdout"].write(data)
+            return subprocess.CompletedProcess(argv, 0)
         return real_run(argv, **kwargs)
 
     with monkeypatch.context() as patch:
         patch.setattr(subprocess, "run", corrupt_batch)
+        with pytest.raises(OperationsAcceptanceRefusal, match="host_producer_unqualified"):
+            reader.git_blob_hashes(root, [oid])
+    with monkeypatch.context() as patch:
+        patch.setattr(reader, "MAX_GIT_BYTES", 1)
         with pytest.raises(OperationsAcceptanceRefusal, match="host_producer_unqualified"):
             reader.git_blob_hashes(root, [oid])
     candidate = tmp_path.resolve() / "candidate"
