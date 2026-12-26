@@ -1442,3 +1442,90 @@ def test_startup_ignores_unused_multiline_ollama_model_default(tmp_path: Path) -
     assert len(keys) == len(set(keys))
     _assert_runtime_match("LLM_PROVIDER=mock" in lines, "provider")
     assert "OLLAMA_MODEL" not in keys and "UNEXPECTED_FIELD" not in keys
+
+
+_LAYOUT_INPUTS = (
+    "VAULT_LAYOUT_NOTE_REL", "VAULT_SYSTEM_DIR_REL", "VAULT_INBOX_DIR_REL",
+    "VAULT_DESK_DIR_REL", "WATCHER_SCOPE_GLOB",
+)
+
+
+def _set_multiline_layout(env: dict[str, str], source: str, keys: tuple[str, ...]) -> None:
+    if source == "caller":
+        env.update({key: "private-canary\nUNEXPECTED_FIELD=1" for key in keys})
+    else:
+        repo = Path(env["STARTUP_HARNESS_REPO_ROOT"])
+        filename = ".env" if source == "base" else ".env.dev.local"
+        (repo / filename).write_text(
+            "".join(f"{key}='private-canary\nUNEXPECTED_FIELD=1'\n" for key in keys),
+            encoding="utf-8",
+        )
+
+
+@pytest.mark.parametrize("source", ["caller", "base", "channel"])
+def test_idle_startup_ignores_unused_multiline_layout(tmp_path: Path, source: str) -> None:
+    env = _writer_env(tmp_path / "startup")
+    runtime = InstanceRegistryRuntime.for_paths(
+        InstanceStateLayout.for_channel(tmp_path / "instance-state", "test"),
+        tmp_path / "startup" / "ownership",
+    )
+    _install_dormant_settings_rebind(runtime.registry, binding_id=None, _capability=STORAGE_MUTATION_CAPABILITY)
+    env["STARTUP_HARNESS_SETTINGS_REBIND_REGISTRY"] = str(runtime.registry.path)
+    for key in (*_LAYOUT_INPUTS, "VAULT_ROOT", "NO_VAULT_MODE"):
+        env.pop(key, None)
+    _set_multiline_layout(env, source, _LAYOUT_INPUTS)
+    status = _wait_writer(_start_writer(env))
+    assert status == 0, "unused layout blocked idle startup"
+    lines = Path(env["RUNTIME_ENV_PATH"]).read_text(encoding="utf-8").splitlines()
+    keys = [line.partition("=")[0] for line in lines if "=" in line]
+    assert len(keys) == len(set(keys))
+    assert "WATCHER_ENABLE=0" in lines
+    assert not set(keys).intersection((*_LAYOUT_INPUTS, "UNEXPECTED_FIELD", "VAULT_ROOT"))
+    log = (Path(env["HOME"]).parent / "startup.log").read_text(encoding="utf-8")
+    _assert_runtime_match("private-canary" not in log, "no unused value in log")
+
+
+@pytest.mark.parametrize("source", ["caller", "base", "channel"])
+@pytest.mark.parametrize("key", _LAYOUT_INPUTS)
+def test_bound_startup_refuses_multiline_layout(tmp_path: Path, source: str, key: str) -> None:
+    env = _writer_env(tmp_path / "startup")
+    for field in _LAYOUT_INPUTS:
+        env.pop(field, None)
+    # A caller cannot turn off validation of a selected vault by claiming idle mode.
+    env["NO_VAULT_MODE"] = "1"
+    _set_multiline_layout(env, source, (key,))
+    target = Path(env["RUNTIME_ENV_PATH"])
+    previous = b"previous=preserved\n"
+    target.write_bytes(previous)
+    status = _wait_writer(_start_writer(env))
+    assert status == 78, "expected bound input refusal"
+    _assert_runtime_match(target.read_bytes() == previous, "previous target preserved")
+    _assert_runtime_match(not Path(str(target) + ".writer.lock").exists(), "no writer claim")
+    log = (Path(env["HOME"]).parent / "startup.log").read_text(encoding="utf-8")
+    _assert_runtime_match("ERROR: runtime env input refused" in log or
+                          "ERROR: runtime environment defaults" in log, "input refusal")
+    _assert_runtime_match("private-canary" not in log, "no refused value in log")
+
+
+@pytest.mark.parametrize("binding", ["channel", "legacy"])
+def test_bound_startup_validates_layout_for_selected_vault(tmp_path: Path, binding: str) -> None:
+    env = _writer_env(tmp_path / "startup")
+    repo = Path(env["STARTUP_HARNESS_REPO_ROOT"])
+    vault = Path(env.pop("VAULT_ROOT"))
+    for field in _LAYOUT_INPUTS:
+        env.pop(field, None)
+    if binding == "channel":
+        (repo / ".env.dev.local").write_text(f"VAULT_ROOT='{vault}'\n", encoding="utf-8")
+    else:
+        (repo / "vault").symlink_to(vault, target_is_directory=True)
+        env["ALLOW_LEGACY_VAULT"] = "1"
+    env["NO_VAULT_MODE"] = "1"
+    _set_multiline_layout(env, "caller", ("WATCHER_SCOPE_GLOB",))
+    target = Path(env["RUNTIME_ENV_PATH"])
+    previous = b"previous=preserved\n"
+    target.write_bytes(previous)
+    assert _wait_writer(_start_writer(env)) == 78, "expected selected-vault refusal"
+    _assert_runtime_match(target.read_bytes() == previous, "previous target preserved")
+    _assert_runtime_match(not Path(str(target) + ".writer.lock").exists(), "no writer claim")
+    log = (Path(env["HOME"]).parent / "startup.log").read_text(encoding="utf-8")
+    _assert_runtime_match("private-canary" not in log, "no refused value in log")

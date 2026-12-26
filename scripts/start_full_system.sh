@@ -4,8 +4,9 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
-# Reject raw values before channel/path normalization or startup diagnostics.
-python3 scripts/lib/runtime_env_writer.py validate-inputs || exit $?
+# Reject raw values before normalization or diagnostics. Layout and scope are
+# validated after the launcher resolves whether a vault is actually bound.
+python3 scripts/lib/runtime_env_writer.py validate-inputs --defer-vault-layout || exit $?
 if [ -n "${OLLAMA_MODEL+x}" ]; then
   # Preserve explicit operator context before defaults are loaded.
   printf '%s' "$OLLAMA_MODEL" | python3 scripts/lib/runtime_env_writer.py validate-stdin || exit $?
@@ -40,16 +41,16 @@ _pkm_channel_vault_root_set=0
 _pkm_initial_channel="${PKM_ENVIRONMENT:-${ENVIRONMENT:-${CHANNEL:-${PKM_CHANNEL:-}}}}"
 _pkm_initial_channel_lower="$(printf '%s' "${_pkm_initial_channel}" | tr '[:upper:]' '[:lower:]' | xargs 2>/dev/null || printf '%s' "${_pkm_initial_channel}")"
 if [ -n "${_pkm_initial_channel_lower:-}" ]; then
-  load_env_defaults_file ".env.${_pkm_initial_channel_lower}.local" runtime
+  load_env_defaults_file ".env.${_pkm_initial_channel_lower}.local" runtime-launcher
   if [ -n "${VAULT_ROOT+x}" ]; then
     _pkm_channel_vault_root_set=1
   fi
 fi
 unset _pkm_initial_channel _pkm_initial_channel_lower
 
-load_env_defaults_file ".env" runtime
-load_env_defaults_file "config/runtime.defaults.env" runtime
-python3 scripts/lib/runtime_env_writer.py validate-inputs || exit $?
+load_env_defaults_file ".env" runtime-launcher
+load_env_defaults_file "config/runtime.defaults.env" runtime-launcher
+python3 scripts/lib/runtime_env_writer.py validate-inputs --defer-vault-layout || exit $?
 # Resolve the launcher channel once, using the same precedence and normalization
 # for MVR-03 loading, legacy-settings preflight, and instance-state preparation.
 # This keeps an explicit test-channel selector from being re-defaulted to dev.
@@ -63,7 +64,7 @@ case "${_pkm_resolved_channel:-}" in
     # effective-value semantics before loading the file into the environment.
     preflight_instance_state_deployment_legacy_settings \
       "${_pkm_resolved_channel}" "${_pkm_deploy_pin_file}" || exit $?
-    load_env_defaults_file "${_pkm_deploy_pin_file}" runtime
+    load_env_defaults_file "${_pkm_deploy_pin_file}" runtime-launcher
     # The channel file, not ambient shell state, owns whether this topology is
     # proven loopback-local. Pin it exactly as deploy_channel.sh does so both
     # native producers feed the stopped-window wrapper the same declaration.
@@ -85,7 +86,7 @@ case "${_pkm_resolved_channel:-}" in
     ;;
 esac
 unset _pkm_deploy_pin_file _pkm_mvr03_loopback_listener
-python3 scripts/lib/runtime_env_writer.py validate-inputs || exit $?
+python3 scripts/lib/runtime_env_writer.py validate-inputs --defer-vault-layout || exit $?
 
 if [ "$_pkm_caller_vault_root_set" -eq 0 ] && [ "$_pkm_channel_vault_root_set" -eq 0 ]; then
   # A bare start with no caller- or channel-selected vault must stay in the
@@ -93,6 +94,18 @@ if [ "$_pkm_caller_vault_root_set" -eq 0 ] && [ "$_pkm_channel_vault_root_set" -
   # (LLM, DB, ports), but it must not silently bind an operator vault.
   unset VAULT_ROOT
   unset VAULT_HOST_ROOT
+fi
+
+# Resolve the same binding used below, including the legacy fallback. Never
+# trust a caller's NO_VAULT_MODE to decide whether active inputs are safe.
+NO_VAULT_MODE=0
+if [ -z "${VAULT_ROOT:-}" ] && [ "${ALLOW_LEGACY_VAULT:-0}" -ne 1 ]; then
+  NO_VAULT_MODE=1
+fi
+NO_VAULT_MODE="$NO_VAULT_MODE" python3 scripts/lib/runtime_env_writer.py validate-inputs || exit $?
+if [ "$NO_VAULT_MODE" -eq 1 ]; then
+  # Inactive values must not reach layout inference or downstream consumers.
+  unset VAULT_LAYOUT_NOTE_REL VAULT_SYSTEM_DIR_REL VAULT_INBOX_DIR_REL VAULT_DESK_DIR_REL WATCHER_SCOPE_GLOB
 fi
 
 compose_up_build_args=("--build")
@@ -964,13 +977,10 @@ startup_log_path="$startup_log_dir/startup-$(date -u +"%Y%m%dT%H%M%SZ").log"
 #   - VAULT_ROOT set but missing  -> FAIL LOUD (exit 1) — unchanged regression
 #                                    guard (open-vault-on-missing-vault).
 #   - VAULT_ROOT set and present  -> normal vault bring-up.
-NO_VAULT_MODE=0
 vault_host_path="${VAULT_ROOT:-}"
 if [ -z "$vault_host_path" ]; then
   if [ "$ALLOW_LEGACY_VAULT" -eq 1 ]; then
     vault_host_path="./vault"
-  else
-    NO_VAULT_MODE=1
   fi
 fi
 if [ "$NO_VAULT_MODE" -eq 1 ]; then

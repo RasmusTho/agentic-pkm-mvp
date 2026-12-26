@@ -169,9 +169,9 @@ def release(target: Path) -> None:
 
 def main() -> int:
     try:
-        if sys.argv[1:] == ["validate-inputs"]:
+        if sys.argv[1:] in (["validate-inputs"], ["validate-inputs", "--defer-vault-layout"]):
             try:
-                validate_runtime_inputs(os.environ)
+                validate_runtime_inputs(os.environ, defer_vault_layout=len(sys.argv) > 2)
             except ValueError as exc:
                 print(f"ERROR: runtime env input refused: {exc}", file=sys.stderr)
                 return 78

@@ -21,6 +21,7 @@ from pathlib import Path
 import sys
 
 parser_path = Path(sys.argv[2])
+runtime_mode = sys.argv[3] in {"runtime", "runtime-launcher"}
 if parser_path.is_file():
     spec = importlib.util.spec_from_file_location("compose_env", parser_path)
     if spec is None or spec.loader is None:
@@ -97,12 +98,14 @@ try:
     text = Path(sys.argv[1]).read_bytes().decode("utf-8")
 except (OSError, UnicodeError):
     raise SystemExit("ERROR: environment defaults could not be read") from None
-if sys.argv[3] == "runtime":
+if runtime_mode:
     # Check values that can reach the runtime exporter before parsing or
     # trimming them. Unused defaults retain the ordinary loader behavior.
     if not parser_path.is_file():
         raise SystemExit("ERROR: runtime environment parser unavailable")
-    runtime_keys = set(parser.runtime_input_keys(os.environ))
+    runtime_keys = set(parser.runtime_input_keys(
+        os.environ, defer_vault_layout=sys.argv[3] == "runtime-launcher",
+    ))
     record_keys = set(parser.RUNTIME_ENV_INPUT_KEYS) | {"LLM_MODEL", "OLLAMA_BASE_URL", "DOCKER_OLLAMA_BASE_URL", "OLLAMA_URL", "OLLAMA_HOST"}
     normalized = text.replace("\r\n", "\n")
     physical = normalized.split("\n")
@@ -129,8 +132,8 @@ if sys.argv[3] == "runtime":
         if any(char in match.group(2) for char in "\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029"):
             raise SystemExit("ERROR: runtime environment defaults contain a line separator") from None
 
-for raw_line in (records if sys.argv[3] == "runtime" else text.splitlines()):
-    line = raw_line.strip(" \t") if sys.argv[3] == "runtime" else raw_line.strip()
+for raw_line in (records if runtime_mode else text.splitlines()):
+    line = raw_line.strip(" \t") if runtime_mode else raw_line.strip()
     if not line or line.startswith("#"):
         continue
     match = pattern.match(line)
@@ -139,7 +142,7 @@ for raw_line in (records if sys.argv[3] == "runtime" else text.splitlines()):
     key, value = match.groups()
     if key in os.environ:
         continue
-    if sys.argv[3] == "runtime" and any(char in value for char in "\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029"):
+    if runtime_mode and any(char in value for char in "\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029"):
         # Keep the original value intact until its consumer decides whether
         # it is selected; never split it into additional assignments.
         pass
