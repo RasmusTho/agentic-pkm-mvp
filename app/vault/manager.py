@@ -21,7 +21,7 @@ from app.vault.markdown_settings import MarkdownSettingsError, MarkdownSettingsS
 from app.settings.models import DEFAULT_ASK_SYSTEM_PROMPT, ScreenControlSettings
 
 if TYPE_CHECKING:
-    from app.write_guard import WriteGuard
+    from app.write_guard_policy import WriteGuardPolicy
 
 
 VaultStatus = Literal["none", "selected", "missing", "invalid", "uninitialized"]
@@ -449,15 +449,13 @@ class VaultManager:
         *,
         app_local_store: AppLocalSettingsStore | None = None,
         markdown_store: MarkdownSettingsStore | None = None,
-        write_guard: "WriteGuard | None" = None,
+        write_guard: "WriteGuardPolicy | None" = None,
     ) -> None:
         self.app_local_store = app_local_store or AppLocalSettingsStore()
         self.markdown_store = markdown_store or MarkdownSettingsStore()
-        # Imported lazily (not at module level): app.write_guard ->
-        # health_contract -> settings.health_settings -> app.vault.paths ->
-        # app.vault.manager closes a circular import back to this module
-        # (the same pattern #2909/#2910 documented for other WG call sites
-        # that sit deep in the settings/health import graph).
+        # Compose the production default only when no policy is supplied.
+        # Health diagnostics also read vault settings, so keep that
+        # composition out of the injected consumer's import path.
         if write_guard is None:
             from app.write_guard import DEFAULT_WRITE_GUARD
 
@@ -643,8 +641,7 @@ class VaultManager:
         as a runtime id and never written back, whatever the machine role.
         Receipt-bound readers can require persisted ids to reject this fallback.
         """
-        # Lazy import: see the constructor's comment on the write_guard cycle.
-        from app.write_guard import WritesBlockedError
+        from app.write_guard_policy import WritesBlockedError
 
         expanded = vault_path.expanduser()
         if not expanded.exists():
