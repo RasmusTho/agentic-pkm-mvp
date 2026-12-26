@@ -442,6 +442,9 @@ ctypes.CDLL = _cdll
 set -eu
 touch {docker_marker!s}
 printf 'docker %s\\n' "$*" >> "${{FAKE_DEPLOY_EVENT_LOG:?}}"
+if [ -n "${{FAKE_CAPTURE_WATCH_OBSERVATION:-}}" ]; then
+  printf '%s\\n' "${{DEPLOY_CAPTURE_WATCH_CONFIGURED:-unset}}" >> "${{FAKE_CAPTURE_WATCH_OBSERVATION}}"
+fi
 if [ -n "${{FAKE_PIN_OBSERVATION:-}}" ]; then
   printf 'listener=%s runtime=%s\\n' "${{MVR03_PRINCIPAL_LOOPBACK_LISTENER:-unset}}" \
     "${{WATCHER_RUNTIME_ENV_FILE:-unset}}" >> "${{FAKE_PIN_OBSERVATION}}"
@@ -4591,3 +4594,103 @@ def test_bws_compose_initialization_matches_empty_target_proof(tmp_path, channel
     environment = rendered['services']['db']['environment']
     assert environment['POSTGRES_USER'] == 'app'
     assert environment['POSTGRES_DB'] == database
+
+
+def test_channel_preserves_unknown_double_quote_escapes(tmp_path: Path) -> None:
+    from app.ops.postgres_deploy_linux import _channel_values
+    from scripts.compose_env import channel_interpolation_values, channel_selected_values
+
+    text = 'WATCHER_RUNTIME_ENV_FILE="./tmp/team\\capture.env"\n'
+    expected = "./tmp/team\\capture.env"
+    pin = tmp_path / "channel.env"
+    pin.write_bytes(text.encode())
+    assert channel_selected_values(text, {"WATCHER_RUNTIME_ENV_FILE"}) == {"WATCHER_RUNTIME_ENV_FILE": expected}
+    assert channel_interpolation_values(text)["WATCHER_RUNTIME_ENV_FILE"] == expected
+    assert _channel_values(pin, {"WATCHER_RUNTIME_ENV_FILE"})["WATCHER_RUNTIME_ENV_FILE"] == expected
+
+
+@pytest.mark.parametrize("channel", ["dev", "test"])
+def test_clobber_preflight_preserves_bare_carriage_return_in_record(tmp_path: Path, channel: str) -> None:
+    root, env, sha = _deploy_harness(tmp_path)
+    _configure_dev_test_environment_clobber_preflight(
+        root, env, tmp_path, channel=channel, overlay_content=_LAYOUT_NOTE_CLOBBER_OVERLAY
+    )
+    pin = root / f"config/deploy/{channel}.env"
+    before = f"APP_IMAGE_TAG={sha}\nOTHER=unused\rWATCHER_RUNTIME_ENV_FILE=./wrong.env\n".encode()
+    pin.write_bytes(before)
+
+    result = _run_deploy(root, env, sha, channel=channel)
+
+    assert result.returncode != 0, result.stdout + result.stderr
+    assert "dev/test environment clobber preflight: blocked" in result.stdout
+    assert pin.read_bytes() == before
+    assert not (tmp_path / "docker-called").exists()
+
+
+@pytest.mark.parametrize(("runtime_text", "configured"), [
+    ("OTHER='unused\nHEIMDAL_CAPTURE_WATCH_DIR=/forged\nend'\n", False),
+    ("  export HEIMDAL_CAPTURE_WATCH_DIR = /fixture/capture\n", True),
+    ("OTHER=unused\rHEIMDAL_CAPTURE_WATCH_DIR=/forged\n", False),
+])
+def test_deploy_capture_watch_uses_native_logical_records(
+    tmp_path: Path, runtime_text: str, configured: bool
+) -> None:
+    from types import SimpleNamespace
+    from app.ops.postgres_deploy_linux import _capture_watch_configured
+
+    root, env, sha = _deploy_harness(tmp_path)
+    runtime = root / "tmp/runtime.env"
+    runtime.write_bytes(runtime_text.encode())
+    config = SimpleNamespace(root=root, channel="dev", runtime_env_file=runtime)
+    assert _capture_watch_configured(config) is configured
+    observation = tmp_path / "capture-watch-observation"
+    env["FAKE_CAPTURE_WATCH_OBSERVATION"] = str(observation)
+
+    result = _run_deploy(root, env, sha)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert observation.read_text().splitlines()[-1] == str(int(configured))
+
+
+@pytest.mark.parametrize("key", ["DATABASE_URL", "DB_DSN"])
+def test_duplicate_database_pin_blocks_all_preflights(tmp_path: Path, monkeypatch, capsys, key: str) -> None:
+    from scripts import dev_test_environment_clobber_preflight as dev
+    from scripts import prod_deploy_retry_preflight as prod
+    from scripts.compose_env import channel_interpolation_values
+
+    root, env, sha = _deploy_harness(tmp_path)
+    content = f"APP_IMAGE_TAG={sha}\n{key}=first\n  export {key} = second\n"
+    pin = root / "config/deploy/dev.env"
+    pin.write_text(content)
+    (root / "config/deploy/prod.env").write_text(content)
+    (root / "docker-compose.dev.yml").write_text(_HEIMDAL_FIXED_OVERLAY)
+    monkeypatch.setattr(dev, "_repo_root", lambda: root)
+    monkeypatch.setattr(prod, "_repo_root", lambda: root)
+    with pytest.raises(LookupError):
+        channel_interpolation_values(content)
+    assert dev.main(["dev"], root=root) == 1
+    assert '"reason": "invalid_channel_pin"' in capsys.readouterr().out
+    assert prod.main([]) == 1
+    assert '"reason": "invalid_channel_pin"' in capsys.readouterr().out
+    result = _run_deploy(root, env, sha)
+    assert result.returncode == 78, result.stdout + result.stderr
+    assert pin.read_text() == content
+    assert not (tmp_path / "docker-called").exists()
+
+
+def test_deploy_and_native_refuse_duplicate_capture_watch(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+    from app.ops.postgres_deploy import PostgresDeployError
+    from app.ops.postgres_deploy_linux import _capture_watch_configured
+
+    root, env, sha = _deploy_harness(tmp_path)
+    runtime = root / "tmp/runtime.env"
+    runtime.write_text("HEIMDAL_CAPTURE_WATCH_DIR=/first\nexport HEIMDAL_CAPTURE_WATCH_DIR=/second\n")
+    with pytest.raises(PostgresDeployError):
+        _capture_watch_configured(SimpleNamespace(root=root, channel="dev", runtime_env_file=runtime))
+
+    result = _run_deploy(root, env, sha)
+    assert result.returncode == 78, result.stdout + result.stderr
+    assert "capture-watch config preflight: blocked" in result.stderr
+    assert "/first" not in result.stderr and "/second" not in result.stderr
+    assert not (tmp_path / "docker-called").exists()

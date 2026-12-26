@@ -97,7 +97,7 @@ def _deploy_env_file_interpolation_environ(
     merged: dict[str, str] = {}
     env_file = root / "config" / "deploy" / f"{channel}.env"
     try:
-        text = env_file.read_text(encoding="utf-8")
+        text = env_file.read_bytes().decode("utf-8")
     except FileNotFoundError:
         text = ""
     if text:
@@ -150,7 +150,7 @@ def main(argv: list[str], root: Path | None = None) -> int:
     # replaces it) — see the module docstring (#4613).
     try:
         environ = _deploy_env_file_interpolation_environ(root, channel)
-    except (OSError, UnicodeError, ValueError):
+    except (OSError, UnicodeError, ValueError, LookupError):
         print(json.dumps({"status": "blocked", "channel": channel, "reason": "invalid_channel_pin"}))
         return 1
     result = check_environment_env_file_clobber(

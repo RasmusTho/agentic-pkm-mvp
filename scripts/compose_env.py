@@ -89,7 +89,7 @@ def _decode_channel_double_quoted(value: str) -> str:
         # including when the resulting sequence is too short or out of range.
         return "\\" + escape[1:]
 
-    decoded = re.sub(r'\\(?:[abcfnrtv$"\\]|0[0-9]{0,3})', decode, value)
+    decoded = re.sub(r'\\(?:[abfnrtv$"\\]|0[0-9]{0,3})', decode, value)
     # Compose consumes $$ as one literal dollar in double-quoted env values.
     # This bounded reader does not expand caller-dependent variable references.
     return decoded.replace("$$", "$")
@@ -150,7 +150,7 @@ _PIN_IMAGE_KEYS = frozenset({
 _PIN_CONTROL_KEYS = _PIN_IMAGE_KEYS | {
     "MVR03_PRINCIPAL_LOOPBACK_LISTENER", "MVR03_PRINCIPAL_CUTOVER", "MVR06_BACKGROUND_CUTOVER",
     "DESIGN_HANDOFF_APP_LOCAL_SETTINGS",
-    "WATCHER_RUNTIME_ENV_FILE", "LLM_PROVIDER", "VAULT_HOST_ROOT",
+    "WATCHER_RUNTIME_ENV_FILE", "LLM_PROVIDER", "VAULT_HOST_ROOT", "DATABASE_URL", "DB_DSN",
     "DEVUI_VM102_RECEIPT_HOST_DIR", "YOUTUBE_RUNTIME_ENV_FILE_API", "YOUTUBE_RUNTIME_ENV_FILE_WATCHER",
 }
 _PIN_INVENTORY_KEYS = frozenset({
@@ -229,9 +229,12 @@ def channel_value(records: list[tuple[str | None, str | None, str]], key: str) -
 
 def channel_interpolation_values(text: str) -> dict[str, str]:
     """Read the channel's interpolation source without treating continuations as keys."""
+    records = channel_records(text)
+    for key in _PIN_CONTROL_KEYS | _PIN_INVENTORY_KEYS:
+        channel_value(records, key)
     return {
         key: compose_env_value(value, channel=True)
-        for key, value, _ in channel_records(text)
+        for key, value, _ in records
         if key is not None and value is not None
     }
 

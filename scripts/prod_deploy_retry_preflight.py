@@ -434,7 +434,7 @@ def main(argv: list[str]) -> int:
     if pin_path.is_file():
         try:
             _parse_simple_env_file(pin_path)
-        except (OSError, UnicodeError, ValueError):
+        except (OSError, UnicodeError, ValueError, LookupError):
             print(json.dumps({"status": "blocked", "reason": "invalid_channel_pin"}, sort_keys=True))
             return 1
 
