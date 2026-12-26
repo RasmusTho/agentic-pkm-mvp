@@ -391,3 +391,22 @@ def test_live_probe_outlasts_a_slow_but_correct_answer(
 
     assert fleet_model_fitness._default_http_get_json("http://127.0.0.1/x") == {"ok": True}
     assert limits and limits[0] >= 10
+
+
+@pytest.mark.parametrize("key", ["APP_IMAGE_TAG", "APP_IMAGE_DIGEST_SUFFIX"])
+def test_fleet_refuses_tab_before_image_comment(tmp_path: Path, key: str) -> None:
+    root = _root_with_pin(tmp_path)
+    identity = PIN if key == "APP_IMAGE_TAG" else "@sha256:" + "a" * 64
+    pin = root / "config/deploy/prod.env"
+    pin.write_text(
+        f"APP_IMAGE_TAG={PIN}\n" if key != "APP_IMAGE_TAG" else "",
+        encoding="utf-8",
+    )
+    with pin.open("a", encoding="utf-8") as handle:
+        handle.write(f"{key}={identity}\t# label\n")
+    with pytest.raises(FleetModelInspectionError):
+        check_fleet_model_fitness(
+            "prod", root=root, require_pinned=True,
+            docker_runner=lambda _: pytest.fail("invalid image reached Docker"),
+            http_get_json=lambda _: pytest.fail("invalid image reached HTTP"),
+        )

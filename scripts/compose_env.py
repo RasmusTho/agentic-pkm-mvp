@@ -161,16 +161,6 @@ def channel_records(text: str) -> list[tuple[str | None, str | None, str]]:
         char in text for char in "\x7f\x85\u2028\u2029"
     ):
         raise ValueError("invalid channel record")
-    # A bare CR is a line boundary for some existing consumers. It must not
-    # conceal a protected declaration from the logical-record reader.
-    protected = _PIN_CONTROL_KEYS | _PIN_INVENTORY_KEYS | {
-        "POSTGRES_PASSWORD", "PGPASSWORD", "PGPASSFILE", "PGSERVICE", "PGSERVICEFILE",
-        "INSTANCE_OWNERSHIP_HOST_STATE_DIR",
-    }
-    for fragment in re.findall(r"\r(?!\n)([^\r\n]*)", text):
-        match = _CHANNEL_ASSIGNMENT.match(fragment)
-        if match and match.group(1) in protected:
-            raise ValueError("invalid channel setting header")
     parts = text.split("\n")
     lines = [part + "\n" for part in parts[:-1]] + ([parts[-1]] if parts[-1] else [])
     records: list[tuple[str | None, str | None, str]] = []
@@ -211,6 +201,21 @@ def channel_records(text: str) -> list[tuple[str | None, str | None, str]]:
                 raise ValueError("invalid channel record")
             records.append((bare.group(1) if bare else None, None, raw))
         index += 1
+    # Some consumers treat a bare CR as a boundary. Only inspect it outside
+    # quoted values, whose contents remain opaque to channel selection.
+    protected = _PIN_CONTROL_KEYS | _PIN_INVENTORY_KEYS | {
+        "POSTGRES_PASSWORD", "PGPASSWORD", "PGPASSFILE", "PGSERVICE", "PGSERVICEFILE",
+        "INSTANCE_OWNERSHIP_HOST_STATE_DIR",
+    }
+    for _, _, raw in records:
+        for separator in re.finditer(r"\r(?!\n)([^\r\n]*)", raw):
+            prefix = raw[:separator.start()].removeprefix("\ufeff")
+            assignment = _CHANNEL_ASSIGNMENT.match(prefix)
+            if assignment and not _channel_quote_closed(assignment.group(2)):
+                continue
+            following = _CHANNEL_ASSIGNMENT.match(separator.group(1))
+            if following and following.group(1) in protected:
+                raise ValueError("invalid channel setting header")
     return records
 
 

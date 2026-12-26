@@ -4864,3 +4864,23 @@ def test_rollback_refuses_tab_before_image_comment(tmp_path: Path, channel: str,
     assert result.returncode == 78
     assert (pin.read_bytes(), previous.read_bytes()) == before
     assert not (tmp_path / "docker-called").exists()
+
+
+@pytest.mark.parametrize("channel", ["dev", "test"])
+@pytest.mark.parametrize("quote", ["'", '"'])
+def test_deploy_ignores_bare_cr_inside_quoted_record(tmp_path: Path, channel: str, quote: str) -> None:
+    root, env, sha = _deploy_harness(tmp_path)
+    for name in ("start_full_system.sh", "export_runtime_env.sh"):
+        (root / "scripts" / name).write_text("# synthetic producer\n")
+    pin = root / f"config/deploy/{channel}.env"
+    pin.write_bytes((
+        f"OTHER={quote}copied\rMVR03_PRINCIPAL_LOOPBACK_LISTENER=1\nend{quote}\n"
+        f"APP_IMAGE_TAG={sha}\nMVR03_PRINCIPAL_LOOPBACK_LISTENER=0\nWATCHER_RUNTIME_ENV_FILE=./tmp/runtime.env\n"
+    ).encode())
+    env["MVR03_PRINCIPAL_CUTOVER"] = "1"
+    observation = tmp_path / "pin-observation"
+    env["FAKE_PIN_OBSERVATION"] = str(observation)
+    result = _run_deploy(root, env, sha, channel=channel)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "listener=0 " in observation.read_text()
+    assert "listener=1 " not in observation.read_text()

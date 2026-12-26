@@ -140,13 +140,20 @@ def _default_http_get_json(url: str) -> dict[str, Any]:
 
 
 def _read_channel_pin(root: Path, channel: str) -> dict[str, str]:
-    from scripts.compose_env import channel_selected_values
+    from scripts.compose_env import channel_records, channel_value
 
     pin_file = root / "config" / "deploy" / f"{channel}.env"
     try:
-        values = channel_selected_values(pin_file.read_bytes().decode("utf-8"), {
-            "APP_IMAGE_TAG", "APP_IMAGE_REPOSITORY", "APP_IMAGE_DIGEST_SUFFIX",
-        })
+        records = channel_records(pin_file.read_bytes().decode("utf-8"))
+        values = {}
+        for key, syntax in (
+            ("APP_IMAGE_TAG", "image-tag"),
+            ("APP_IMAGE_REPOSITORY", "plain-line"),
+            ("APP_IMAGE_DIGEST_SUFFIX", "image-digest"),
+        ):
+            value = channel_value(records, key, syntax=syntax)
+            if value is not None:
+                values[key] = value
     except (OSError, UnicodeError, ValueError, LookupError):
         raise FleetModelInspectionError("invalid channel image pin") from None
     if not values.get("APP_IMAGE_TAG"):

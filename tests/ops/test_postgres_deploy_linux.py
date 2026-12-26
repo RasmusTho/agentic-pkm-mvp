@@ -684,3 +684,17 @@ def test_native_rejects_tab_before_image_comment(tmp_path, key):
     (deploy / "dev.env").write_text(f"{key}={identity}\t# label\n")
     with pytest.raises(PostgresDeployError):
         database_input_files(SimpleNamespace(root=tmp_path, channel="dev"))
+
+
+@pytest.mark.parametrize("quote", ["'", '"'])
+def test_native_ignores_protected_looking_cr_inside_quoted_record(tmp_path, quote):
+    from types import SimpleNamespace
+    from app.ops.postgres_deploy_linux import database_input_files
+
+    deploy = tmp_path / "config/deploy"
+    deploy.mkdir(parents=True)
+    (deploy / "dev.env").write_bytes((
+        f"OTHER={quote}copied\rMVR03_PRINCIPAL_LOOPBACK_LISTENER=1\nend{quote}\n"
+        "MVR03_PRINCIPAL_LOOPBACK_LISTENER=0\n"
+    ).encode())
+    assert database_input_files(SimpleNamespace(root=tmp_path, channel="dev"))[0] == deploy / "dev.env"
