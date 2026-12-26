@@ -1906,6 +1906,8 @@ def test_deploy_uses_logical_channel_directives(tmp_path: Path, quote: str, reco
         "MVR03_PRINCIPAL_LOOPBACK_LISTENER=0\nOTHER=\u2003'note\n"
         "MVR03_PRINCIPAL_LOOPBACK_LISTENER=1\n# end'\n",
         "MVR03_PRINCIPAL_LOOPBACK_LISTENER=1\t#comment\n",
+        "MVR03_PRINCIPAL_LOOPBACK_LISTENER\u2003=0\n",
+        "MVR03_PRINCIPAL_LOOPBACK_LISTENER: \u20030\n",
     ],
 )
 def test_deploy_refuses_ambiguous_channel_directives(tmp_path: Path, records: str) -> None:
@@ -1921,6 +1923,18 @@ def test_deploy_refuses_ambiguous_channel_directives(tmp_path: Path, records: st
     assert not (root / "config/deploy/dev.previous.env").exists()
     assert "unused" not in result.stdout + result.stderr
     assert "unsafe" not in result.stdout + result.stderr
+
+
+def test_channel_pin_uses_compose_escape_and_delimiter_semantics() -> None:
+    from scripts.compose_env import channel_selected_values
+
+    text = 'MVR03_PRINCIPAL_LOOPBACK_LISTENER:"\\0060"\n'
+    assert channel_selected_values(text, {"MVR03_PRINCIPAL_LOOPBACK_LISTENER"}) == {
+        "MVR03_PRINCIPAL_LOOPBACK_LISTENER": "0",
+    }
+    for value in (r'"\0000"', r'"\a"', r'"\v"'):
+        with pytest.raises(ValueError):
+            channel_selected_values(f"SETTING={value}\n", {"SETTING"})
 
 
 def test_deploy_refuses_nonregular_pin_before_mutation(tmp_path: Path) -> None:

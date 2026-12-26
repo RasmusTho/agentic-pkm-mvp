@@ -54,27 +54,23 @@ def runtime_input_keys(values: Mapping[str, str], *, defer_vault_layout: bool = 
 
 
 def _decode_double_quoted(value: str) -> str:
-    decoded: list[str] = []
-    escaped = False
-    for character in value:
-        if escaped:
-            if character in {'"', "\\"}:
-                decoded.append(character)
-            elif character in {"a", "b", "f", "n", "r", "t", "v"}:
-                decoded.append({"a": "\a", "b": "\b", "f": "\f", "n": "\n", "r": "\r",
-                                "t": "\t", "v": "\v"}[character])
-            else:
-                decoded.extend(("\\", character))
-            escaped = False
-        elif character == "\\":
-            escaped = True
-        else:
-            decoded.append(character)
-    if escaped:
-        decoded.append("\\")
+    escapes = {'"': '"', "\\": "\\", "$": "$$", "a": "\a", "b": "\b", "f": "\f",
+               "n": "\n", "r": "\r", "t": "\t", "v": "\v"}
+
+    def decode(match: re.Match[str]) -> str:
+        escape = match.group()[1:]
+        if escape in escapes:
+            return escapes[escape]
+        if len(escape) == 4 and escape.startswith("0") and all(char in "01234567" for char in escape):
+            number = int(escape[1:], 8)
+            if number <= 255:
+                return chr(number)
+        return match.group()
+
+    decoded = re.sub(r'\\(?:[abcfnrtv$"\\]|0[0-9]{0,3})', decode, value)
     # Compose consumes $$ as one literal dollar in double-quoted env values.
     # This bounded reader does not expand caller-dependent variable references.
-    return "".join(decoded).replace("$$", "$")
+    return decoded.replace("$$", "$")
 
 
 def compose_env_literal(value: str) -> str:
@@ -121,9 +117,9 @@ def compose_env_value(raw_value: str) -> str:
 
 
 _CHANNEL_ASSIGNMENT = re.compile(
-    r"^[^\S\r\n]*(?:export[^\S\r\n]+)?([A-Za-z0-9_][A-Za-z0-9_.-]*)[^\S\r\n]*(?:=|:[^\S\r\n]+)(.*)", re.S
+    r"^[^\S\r\n]*(?:export[ \t]+)?([\w.\[\]-]+)[ \t\u00a0]*[=:](.*)", re.S
 )
-_CHANNEL_BARE_KEY = re.compile(r"^[^\S\r\n]*(?:export[^\S\r\n]+)?([A-Za-z0-9_][A-Za-z0-9_.-]*)[^\S\r\n]*$")
+_CHANNEL_BARE_KEY = re.compile(r"^[^\S\r\n]*(?:export[ \t]+)?([\w.\[\]-]+)[ \t\u00a0]*$")
 _PIN_IMAGE_KEYS = frozenset({
     "APP_IMAGE_REPOSITORY", "APP_IMAGE_TAG", "APP_IMAGE_DIGEST_SUFFIX", "DEPLOY_ACTIVATION_SCOPE",
 })
