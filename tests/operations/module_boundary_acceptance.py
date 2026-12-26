@@ -53,7 +53,9 @@ ISOLATED_CASES = (
     "test_scoped_runtime_journeys[disabled_builder_tooling]",
     "test_same_candidate_receipt_completeness",
 )
-PRIVATE_ROOT = Path("/var/lib/yggdrasil/bws-deploy/operations-acceptance-results")
+PRIVATE_ROOT = (Path.home() / "Library/Application Support/AgenticPKM/operations-acceptance-results"
+                if sys.platform == "darwin" else
+                Path("/var/lib/yggdrasil/bws-deploy/operations-acceptance-results"))
 
 
 def require_same_candidate(identity: dict[str, Any], current: dict[str, Any], channel: str) -> None:
@@ -181,15 +183,16 @@ def verify():
             if hashlib.file_digest(stream, "sha256").hexdigest() != expected:
                 raise ValueError()
 verify()
-os.chdir("/candidate")
+os.chdir("/tmp")
 sys.path[:0] = ["/candidate", "/app"]
 import app
 if not pathlib.Path(app.__file__).is_relative_to("/candidate"):
     raise ValueError()
-from tests.operations.module_boundary_acceptance import parse_isolated_report, SELECTOR
+from tests.operations.module_boundary_acceptance import parse_isolated_report, SELECTOR, ISOLATED_CASES
 import pytest
 code = pytest.main(["-p", "pytest_asyncio.plugin", "-p", "anyio.pytest_plugin",
-    "--import-mode=importlib", "-q", SELECTOR, "--junitxml=/tmp/boundary.xml",
+    "--import-mode=importlib", "-q", *["/candidate/" + SELECTOR + "::" + name for name in ISOLATED_CASES],
+    "--junitxml=/tmp/boundary.xml",
     "-o", "cache_dir=/tmp/pytest-cache", "--basetemp=/tmp/boundary-tests"])
 verify()
 if code:
@@ -230,7 +233,7 @@ def isolated_container_state(identifier: str, name: str, image: str, source: Pat
         raise OperationsAcceptanceRefusal("isolated_container_unqualified") from None
 
 
-def run_isolated(root: Path, identity: dict[str, Any]) -> dict[str, Any]:
+def run_isolated(root: Path, identity: dict[str, Any], *, lease_root: Path | None = None) -> dict[str, Any]:
     """Run the exact image and Git snapshot in a networkless disposable container."""
     from uuid import uuid4
     revision, tree, image = identity["source_sha"], identity["resource_tree"], identity["api_image_id"]
@@ -239,7 +242,7 @@ def run_isolated(root: Path, identity: dict[str, Any]) -> dict[str, Any]:
         raise OperationsAcceptanceRefusal("isolated_image_unqualified")
     image_info = json.loads(command(["docker", "image", "inspect", "--format",
         '{"id":{{json .Id}},"revision":{{json (index .Config.Labels "org.opencontainers.image.revision")}},'
-        '"digests":{{json .RepoDigests}},"volumes":{{json .Config.Volumes}}}', image]))
+        '"digests":{{json .RepoDigests}},"volumes":{{json (index .Config "Volumes")}}}', image]))
     if (image_info.get("id") != image or image_info.get("revision") != revision or image_info.get("volumes")
         or not any(ref.endswith("@" + identity["image_digest"]) for ref in image_info.get("digests") or [])):
         raise OperationsAcceptanceRefusal("isolated_image_unqualified")
@@ -257,7 +260,7 @@ def run_isolated(root: Path, identity: dict[str, Any]) -> dict[str, Any]:
             "--user", f"{os.geteuid()}:{os.getegid()}", "--tmpfs", "/tmp:rw,nosuid,nodev,size=1g",
             "--mount", f"type=bind,src={source},dst=/candidate,readonly", "--entrypoint", "/usr/bin/env",
             image, "-i", "PATH=/usr/local/bin:/usr/bin:/bin", "HOME=/tmp", "TMPDIR=/tmp",
-            "PYTHONDONTWRITEBYTECODE=1", "PYTEST_DISABLE_PLUGIN_AUTOLOAD=1",
+            "PYTHONPATH=/candidate", "PYTHONSAFEPATH=1", "PYTHONDONTWRITEBYTECODE=1", "PYTEST_DISABLE_PLUGIN_AUTOLOAD=1",
             "STORE_BACKEND=memory", "PKM_ENVIRONMENT=test", "LLM_PROVIDER=mock",
             "python", "-I", "-B", "-c", ISOLATED_PROGRAM]).strip()
         if re.fullmatch(r"[0-9a-f]{64}", identifier) is None:
@@ -268,13 +271,15 @@ def run_isolated(root: Path, identity: dict[str, Any]) -> dict[str, Any]:
         try:
             isolated_container_state(identifier, name, image, source)
             manifest = {key: identity[key] for key in ("resource_hashes", "producer_hashes")}
-            argv = [sys.executable, "scripts/run_with_host_lease.py", "--resource", "pytest-not-pg",
+            argv = [sys.executable, str(root / "scripts/run_with_host_lease.py"), "--resource", "pytest-not-pg",
                 "--execution-id", "module-boundary-" + revision[:12], "--wait-seconds", "120", "--",
                 "docker", "start", "--attach", "--interactive", identifier]
             env = {"PATH": "/usr/local/bin:/usr/bin:/bin", "LANG": "C.UTF-8",
                    "PYTHONDONTWRITEBYTECODE": "1"}
             try:
-                result = subprocess.run(argv, cwd=root, env=env, input=json.dumps(manifest),
+                # The native checkout owns the shared repo-common lease. The
+                # private snapshot has a separate Git common directory.
+                result = subprocess.run(argv, cwd=lease_root or root, env=env, input=json.dumps(manifest),
                     capture_output=True, text=True, timeout=720, check=False)
             except (OSError, subprocess.TimeoutExpired):
                 raise OperationsAcceptanceRefusal("isolated_execution_uncertain") from None
@@ -364,7 +369,7 @@ def qualify_observation(observed: dict[str, Any], identity: dict[str, Any]) -> d
         raise OperationsAcceptanceRefusal("current_native_synthetic_binding_unqualified") from None
 
 
-def scoped_sources(client: Any, proof: dict[str, Any]) -> tuple[dict[str, Any], dict[str, str]]:
+def scoped_sources(client: Any, proof: dict[str, Any], run_id: str | None = None) -> tuple[dict[str, Any], dict[str, str]]:
     """Observe only the native-qualified synthetic source and receipt."""
     binding = proof["binding"]
     issued = client.post("/api/companion/active-context/selection", json={"vault_binding_ids": [binding["binding_id"]]})
@@ -380,7 +385,7 @@ def scoped_sources(client: Any, proof: dict[str, Any]) -> tuple[dict[str, Any], 
     sources = {}
     for role, expected in proof["sources"].items():
         command = {"operation_id": "artifact.read",
-            "request_id": "module-boundary-read:" + binding["identity"]["operation_id"] + ":" + role,
+            "request_id": "module-boundary-read:" + (run_id + ":" if run_id else "") + binding["identity"]["operation_id"] + ":" + role,
             "active_context_ref": context["context_id"], "vault_generation": str(context["generation"]),
             "target_binding_id": binding["binding_id"], "arguments": {},
             "targets": [{"artifact_id": expected["artifact_id"]}]}
@@ -406,8 +411,8 @@ def scoped_sources(client: Any, proof: dict[str, Any]) -> tuple[dict[str, Any], 
     return sources, headers
 
 
-def scoped_read(client: Any, proof: dict[str, Any]) -> dict[str, Any]:
-    sources, headers = scoped_sources(client, proof)
+def scoped_read(client: Any, proof: dict[str, Any], run_id: str | None = None) -> dict[str, Any]:
+    sources, headers = scoped_sources(client, proof, run_id) if run_id else scoped_sources(client, proof)
     binding = proof["binding"]
     original = proof["original_receipt"]
     reference = original.get("request_id")
@@ -421,11 +426,14 @@ def scoped_read(client: Any, proof: dict[str, Any]) -> dict[str, Any]:
             "original_receipt_sha256": digest(original)}
 
 
-def native_observation(native: NativeChannel, identity: dict[str, Any], client: Any) -> dict[str, Any]:
+def native_observation(native: NativeChannel, identity: dict[str, Any], client: Any,
+                       run_id: str | None = None, observation_sha256: str | None = None) -> dict[str, Any]:
     native.identity = identity
     before = qualify_observation(native.observe(), identity)
+    if observation_sha256 is not None and digest(before) != observation_sha256:
+        raise OperationsAcceptanceRefusal("native_observation_changed")
     restart_before = dict(native.restart_binding) if native.restart_binding else None
-    result = scoped_read(client, before)
+    result = scoped_read(client, before, run_id) if run_id else scoped_read(client, before)
     after = qualify_observation(native.observe(), identity)
     if after != before:
         raise OperationsAcceptanceRefusal("native_observation_changed")
@@ -559,11 +567,20 @@ def main() -> int:
     parser.add_argument("--test-operation", required=True)
     parser.add_argument("--dev-operation", required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--transport", choices=("local", "split"), default="local")
+    parser.add_argument("--resume", action="store_true", help="resume a completed split boundary")
     args = parser.parse_args()
     try:
         require_private_destination(args.output)
-        result = run(args.test_operation, args.dev_operation, Path(__file__).resolve().parents[2])
-        write_private(args.output, result, create=True)
+        root = Path(__file__).resolve().parents[2]
+        if args.transport == "split":
+            from tests.operations.module_boundary_split import run_split
+            result = run_split(args.test_operation, args.dev_operation, root, args.output, resume=args.resume)
+        else:
+            if args.resume:
+                raise OperationsAcceptanceRefusal("split_transport_required")
+            result = run(args.test_operation, args.dev_operation, root)
+            write_private(args.output, result, create=True)
         print(json.dumps({"status": result["status"], "receipt_sha256": digest(result)}))
         return 0 if result["status"] == "PASS" else 1
     except Exception as exc:

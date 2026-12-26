@@ -662,3 +662,358 @@ def test_same_candidate_receipt_completeness(tmp_path, monkeypatch):
     link.symlink_to(tmp_path, target_is_directory=True)
     with pytest.raises(OperationsAcceptanceRefusal, match="private_output_required"):
         acceptance.require_private_destination(link / "new.json")
+
+
+def test_isolated_readonly_image_invocation(tmp_path, monkeypatch):
+    """Exercise the assembled Docker invocation without a host Docker daemon."""
+    import json
+    from types import SimpleNamespace
+
+    ident = identity()
+    calls = []
+    image = {"id": ident["api_image_id"], "revision": ident["source_sha"],
+             "digests": ["example@" + ident["image_digest"]], "volumes": None}
+    monkeypatch.setattr(acceptance, "require_local_candidate", lambda *_: ident["resource_tree"])
+    monkeypatch.setattr(acceptance, "materialize_candidate", lambda *_: ident["resource_tree"])
+    monkeypatch.setattr(acceptance, "isolated_container_state", lambda *_, **kw: {"state": "exited", "exit": 0})
+
+    def command(argv):
+        calls.append(argv)
+        if argv[1:3] == ["image", "inspect"]:
+            assert 'index .Config "Volumes"' in argv[4]
+            return json.dumps(image)
+        if argv[1] == "create":
+            return "a" * 64
+        assert argv[1:3] == ["rm", "--force"]
+        return ""
+
+    def execute(argv, **kwargs):
+        calls.append(argv)
+        assert "--resource" in argv and "pytest-not-pg" in argv
+        assert argv[1] == str(tmp_path / "scripts/run_with_host_lease.py")
+        assert kwargs["cwd"] == tmp_path / "native-root"
+        proof = {"cases": {name: {"status": "passed", "seconds": 0.1} for name in acceptance.ISOLATED_CASES},
+                 "junit_sha256": "8" * 64}
+        return SimpleNamespace(returncode=0, stdout="YGG_MODULE_BOUNDARY=" + json.dumps(proof))
+
+    monkeypatch.setattr(acceptance, "command", command)
+    monkeypatch.setattr(acceptance.subprocess, "run", execute)
+    proof = acceptance.run_isolated(tmp_path, ident, lease_root=tmp_path / "native-root")
+    acceptance.require_isolated_evidence(proof, ident)
+    create = next(argv for argv in calls if argv[:2] == ["docker", "create"])
+    assert "--read-only" in create and create[create.index("--network") + 1] == "none"
+    assert "PYTHONPATH=/candidate" in create and "PYTHONSAFEPATH=1" in create
+    assert create[-5:] == ["python", "-I", "-B", "-c", acceptance.ISOLATED_PROGRAM]
+    assert 'os.chdir("/tmp")' in acceptance.ISOLATED_PROGRAM
+    assert "for name in ISOLATED_CASES" in acceptance.ISOLATED_PROGRAM
+    compile(acceptance.ISOLATED_PROGRAM, "<isolated>", "exec")
+    calls.clear()
+    image["volumes"] = {"/data": {}}
+    with pytest.raises(OperationsAcceptanceRefusal, match="isolated_image_unqualified"):
+        acceptance.run_isolated(tmp_path, ident)
+    assert len(calls) == 1
+
+
+def _split_hosts(tmp_path, monkeypatch):
+    """Two independent synthetic hosts; only their SSH and Product ports are fake."""
+    import contextlib
+    import io
+    import shlex
+    import subprocess
+    from tests.operations import module_boundary_transport as transport
+    from tests.operations import module_boundary_split as split
+
+    operations = {channel: str(uuid4()) for channel in ("test", "dev")}
+    fixtures, bodies = {}, {}
+    for channel, operation in operations.items():
+        sources = source_templates(operation)
+        fixture = scoped_fixture("binding-" + channel, operation, channel=channel)
+        body = {role: sources[role]["text"] + (" changed" if role == "edit" else "") for role in ("read", "edit")}
+        fixture["sources"]["edit"]["source_sha256"] = hashlib.sha256(body["edit"].encode()).hexdigest()
+        reference = next(iter(fixture["receipts"]))
+        fixture["receipts"][reference]["items"][0]["resulting_version"] = fixture["sources"]["edit"]["source_sha256"]
+        fixture["native_invariants"]["receipt_hashes"][reference] = acceptance.digest(fixture["receipts"][reference])
+        fixtures[channel], bodies[channel] = fixture, body
+    state = {"host": None, "calls": [], "reads": [], "isolated": 0, "failure": None}
+
+    class Native:
+        restart_binding = None
+        def __init__(self, channel, operation):
+            assert state["host"] == channel and operations[channel] == operation
+            self.channel, self.operation = channel, operation
+
+        def observe(self):
+            assert state["host"] == self.channel
+            return fixtures[self.channel]
+
+    def qualified(native):
+        assert state["host"] == native.channel
+        return tmp_path, fixtures[native.channel]["binding"]["identity"]
+
+    def pg(native, ident):
+        return {"source_sha": ident["source_sha"], "image_digest": ident["image_digest"],
+                "resource_tree": ident["resource_tree"], "app_image_id": ident["api_image_id"],
+                "selected": 10, "passed": 10, "report_hash": "8" * 64}
+
+    def response(code, value):
+        return SimpleNamespace(status_code=code, json=lambda: value)
+
+    class Client:
+        def __init__(self, *, base_url, **kwargs):
+            self.channel = "test" if base_url.endswith("18002") else "dev"
+            assert state["host"] == self.channel
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            pass
+        def post(self, path, *, json, **kwargs):
+            binding = fixtures[self.channel]["binding"]
+            if path == "/api/companion/active-context/selection":
+                assert json["vault_binding_ids"] == [binding["binding_id"]]
+                return response(201, {"context": binding["selection"], "context_selection_id": "private-carrier"})
+            assert path == "/api/operations" and json["operation_id"] == "artifact.read"
+            state["reads"].append(json["request_id"])
+            role = json["request_id"].rsplit(":", 1)[-1]
+            source = fixtures[self.channel]["sources"][role]
+            selection = binding["selection"]
+            return response(200, {"status": "succeeded", "items": [{"resource_id": source["artifact_id"],
+                "payload": {"current_locator": source["path"], "body": bodies[self.channel][role],
+                    "vault_context": {"vault_binding_id": binding["binding_id"], "context_id": selection["context_id"],
+                                      "context_generation": selection["generation"]},
+                    "freshness": {"state": "source_read", "context_generation": selection["generation"]}}}]})
+        def get(self, path, **kwargs):
+            from urllib.parse import unquote
+            receipt = next(iter(fixtures[self.channel]["receipts"].values()))
+            assert unquote(path).endswith(receipt["request_id"])
+            return response(200, receipt)
+
+    def ssh(argv, **kwargs):
+        assert argv[0] == "/usr/bin/ssh" and "StrictHostKeyChecking=yes" in argv
+        assert "ForwardAgent=no" in argv and "ClearAllForwardings=yes" in argv
+        channel = {"ygg-test": "test", "ygg-dev": "dev"}[argv[-2]]
+        remote = shlex.split(argv[-1])
+        assert remote[:6] == ["sudo", "-n", "/opt/yggdrasil/bws-deploy-runtime/bin/python", "-I", "-B", "-c"]
+        assert remote[6] == transport.BOOTSTRAP
+        args = remote[7:]
+        assert args[0] == channel
+        state["calls"].append((channel, args[4], args[2]))
+        if state["failure"] == (channel, args[4]):
+            return subprocess.CompletedProcess(argv, 1, "", "")
+        state["host"] = channel
+        try:
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                fixture = fixtures[channel]
+                installed = {"identity": fixture["binding"]["identity"], "restart": None,
+                             "binding_sha256": acceptance.digest(fixture["binding"])}
+                transport.native_endpoint(*args, installed)
+            return subprocess.CompletedProcess(argv, 0, output.getvalue(), "")
+        finally:
+            state["host"] = None
+
+    ident = fixtures["test"]["binding"]["identity"]
+    isolated = {"status": "ISOLATED_PASS", "source_sha": ident["source_sha"],
+        "resource_tree": ident["resource_tree"], "image_id": ident["api_image_id"],
+        "isolation": "network-none-readonly-tmpfs", "junit_sha256": "8" * 64,
+        "started_at": 1, "finished_at": 2,
+        "cases": {name: {"status": "passed"} for name in acceptance.ISOLATED_CASES}}
+    def isolate(*args, **kwargs):
+        assert kwargs["lease_root"] == tmp_path
+        state["isolated"] += 1
+        assert [x[:2] for x in state["calls"][:2]] == [("test", "qualify"), ("dev", "qualify")]
+        return isolated
+
+    monkeypatch.setattr(acceptance, "NativeChannel", Native)
+    monkeypatch.setattr(acceptance, "qualified_identity", qualified)
+    monkeypatch.setattr(acceptance, "existing_pg_evidence", pg)
+    monkeypatch.setattr(acceptance, "require_local_candidate", lambda *_: ident["resource_tree"])
+    monkeypatch.setattr(acceptance, "git_read", lambda *_: ident["source_sha"])
+    monkeypatch.setattr(acceptance, "run_isolated", isolate)
+    monkeypatch.setattr(acceptance.httpx, "Client", Client)
+    monkeypatch.setattr(transport.subprocess, "run", ssh)
+    monkeypatch.setattr(acceptance, "PRIVATE_ROOT", tmp_path)
+    tmp_path.chmod(0o700)
+    return operations, fixtures, state, split, transport
+
+
+def test_split_host_module_boundary_acceptance(tmp_path, monkeypatch, capsys):
+    import json
+    import sys
+    operations, _, state, _, _ = _split_hosts(tmp_path, monkeypatch)
+    output = tmp_path / "receipt.json"
+    monkeypatch.setattr(sys, "argv", ["module_boundary_acceptance", "--transport", "split",
+        "--test-operation", operations["test"], "--dev-operation", operations["dev"], "--output", str(output)])
+    assert acceptance.main() == 0
+    summary = json.loads(capsys.readouterr().out)
+    receipt = json.loads(output.read_text())
+    assert summary == {"status": "PASS", "receipt_sha256": acceptance.digest(receipt)}
+    assert state["isolated"] == 1
+    assert [row[:2] for row in state["calls"]] == [
+        ("test", "qualify"), ("dev", "qualify"), ("test", "isolate"),
+        ("test", "observe"), ("dev", "observe"), ("test", "qualify"), ("dev", "qualify")]
+    assert len({row[2] for row in state["calls"]}) == 1
+    assert len(state["reads"]) == 4 and all(receipt["run"] in request for request in state["reads"])
+    assert receipt["live"]["test"]["proof"]["binding_id"] == "binding-test"
+    assert receipt["live"]["dev"]["proof"]["binding_id"] == "binding-dev"
+    assert output.stat().st_mode & 0o777 == 0o600
+
+
+def test_split_host_module_boundary_refusal(tmp_path, monkeypatch):
+    from copy import deepcopy
+    operations, fixtures, state, split, transport = _split_hosts(tmp_path, monkeypatch)
+    output = tmp_path / "receipt.json"
+    run = str(uuid4())
+    revision = fixtures["test"]["binding"]["identity"]["source_sha"]
+    with pytest.raises(OperationsAcceptanceRefusal):
+        transport.native_transport("prod", operations["test"], run, revision, "qualify")
+    response = transport.native_transport("test", operations["test"], run, revision, "qualify")
+    for key, value in (("run", str(uuid4())), ("channel", "dev"), ("operation", str(uuid4())),
+                       ("revision", "9" * 40), ("observation_sha256", "bad")):
+        bad = {**response, key: value}
+        with pytest.raises(OperationsAcceptanceRefusal):
+            split.qualified_response(bad, "test", operations["test"], run, revision, "qualify", "none")
+    state["calls"].clear()
+    state["failure"] = ("dev", "qualify")
+    with pytest.raises(OperationsAcceptanceRefusal):
+        split.run_split(operations["test"], operations["dev"], tmp_path, output)
+    assert state["isolated"] == 0 and not state["reads"]
+    state["failure"] = None
+    original = deepcopy(fixtures["dev"])
+    fixtures["dev"]["native_invariants"]["status"] = "unhealthy"
+    with pytest.raises(OperationsAcceptanceRefusal):
+        split.run_split(operations["test"], operations["dev"], tmp_path, output)
+    fixtures["dev"] = original
+    state["failure"] = ("dev", "observe")
+    with pytest.raises(OperationsAcceptanceRefusal):
+        split.run_split(operations["test"], operations["dev"], tmp_path, output)
+    assert state["isolated"] == 1
+    calls = len(state["calls"])
+    state["failure"] = None
+    with pytest.raises(OperationsAcceptanceRefusal, match="partial_run_requires_native_reconciliation"):
+        split.run_split(operations["test"], operations["dev"], tmp_path, output, resume=True)
+    assert len(state["calls"]) == calls
+
+    # A completed boundary can start a new run, but its stored proofs cannot
+    # be promoted into that run, even if the private checkpoint is modified.
+    output = tmp_path / "recovery.json"
+    write = split.write_private
+    def interrupt(path, value, **kwargs):
+        write(path, value, **kwargs)
+        if value.get("phase") == "test_observed" and value.get("in_flight") is None:
+            raise RuntimeError("synthetic interruption")
+    monkeypatch.setattr(split, "write_private", interrupt)
+    with pytest.raises(RuntimeError, match="synthetic interruption"):
+        split.run_split(operations["test"], operations["dev"], tmp_path, output)
+    progress = output.with_name(output.name + ".progress")
+    saved = split.read_private(progress)
+    saved["isolated"] = {"status": "FORGED"}
+    saved["live"] = {"test": {"binding_id": "forged"}}
+    write(progress, saved)
+    monkeypatch.setattr(split, "write_private", write)
+    result = split.run_split(operations["test"], operations["dev"], tmp_path, output, resume=True)
+    assert result["run"] != saved["run"] and result["predecessor"]["run"] == saved["run"]
+    assert result["isolated"]["status"] == "ISOLATED_PASS"
+    assert result["live"]["test"]["proof"]["binding_id"] == "binding-test"
+    # Drift on TEST after its read but during DEV must not yield PASS.
+    output = tmp_path / "drift.json"
+    original_endpoint = transport.native_endpoint
+    def drift(*args):
+        original_endpoint(*args)
+        if args[0] == "dev" and args[4] == "observe":
+            fixtures["test"]["binding"]["identity"] = {
+                **fixtures["test"]["binding"]["identity"], "api_container_id": "9" * 64}
+    monkeypatch.setattr(transport, "native_endpoint", drift)
+    with pytest.raises(OperationsAcceptanceRefusal):
+        split.run_split(operations["test"], operations["dev"], tmp_path, output)
+    assert not output.exists()
+    monkeypatch.undo()
+    _check_native_bootstrap_authority(tmp_path)
+
+
+def _check_native_bootstrap_authority(tmp_path):
+    """Run the actual bootstrap against a synthetic installed owner and Git tree."""
+    import json
+    import os
+    import subprocess
+    import sys
+    from tests.operations.module_boundary_transport import BOOTSTRAP
+
+    tmp_path = tmp_path.resolve()
+    root = tmp_path / "installed"
+    root.mkdir()
+    files = {
+        "app/__init__.py": "",
+        "app/ops/__init__.py": "",
+        "app/ops/operations_acceptance.py": (
+            "import hashlib, json\ndef digest(x): return hashlib.sha256(json.dumps(x, sort_keys=True).encode()).hexdigest()\n"),
+        "app/ops/postgres_deploy_linux.py": """
+import json, os
+from pathlib import Path
+from types import SimpleNamespace
+class LinuxConfig:
+    @classmethod
+    def load(cls, *args, **kwargs):
+        data = json.loads(Path(os.environ["SYNTHETIC_CONFIG"]).read_text())
+        return SimpleNamespace(root=Path(data["root"]),
+            journal=SimpleNamespace(read=lambda: SimpleNamespace(operation_id=data["operation"])))
+""",
+        "app/ops/native_operations_acceptance_runner.py": """
+import json, os
+from pathlib import Path
+class NativeChannel:
+    restart_binding = None
+    def __init__(self, channel, operation): pass
+    def candidate_identity(self):
+        data = json.loads(Path(os.environ["SYNTHETIC_CONFIG"]).read_text())
+        return Path(data["root"]), {"source_sha": data["revision"], "operation_id": data["operation"],
+                                    "execution_kind": "deployed"}
+    def observe(self): return {"binding": {"synthetic": True}}
+""",
+        "tests/operations/module_boundary_transport.py": """
+import os
+from pathlib import Path
+def native_endpoint(*args):
+    Path(os.environ["CANDIDATE_MARKER"]).write_text("authorized")
+    print("synthetic candidate executed")
+""",
+    }
+    for name, contents in files.items():
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(contents)
+    env = {**os.environ, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull}
+    def git(*args):
+        return subprocess.run(["git", "-C", str(root), *args], env=env, check=True,
+                              capture_output=True, text=True).stdout.strip()
+    git("init", "-q")
+    git("add", ".")
+    git("-c", "user.name=Synthetic", "-c", "user.email=synthetic@example.invalid", "commit", "-qm", "candidate")
+    revision = git("rev-parse", "HEAD")
+    (root / "note").write_text("new installed HEAD")
+    git("add", "note")
+    git("-c", "user.name=Synthetic", "-c", "user.email=synthetic@example.invalid", "commit", "-qm", "installed")
+    # The installed native owner can have a separately installed version.
+    with (root / "app/ops/postgres_deploy_linux.py").open("a") as stream:
+        stream.write("\n# installed owner differs from Git\n")
+    config_dir = tmp_path / "config"
+    config_dir.mkdir()
+    config = config_dir / "test.json"
+    operation = str(uuid4())
+    config.write_text(json.dumps({"root": str(root), "operation": operation, "revision": revision}))
+    config.chmod(0o600)
+    marker = tmp_path / "executed"
+    env.update(SYNTHETIC_CONFIG=str(config), CANDIDATE_MARKER=str(marker))
+    # Change only the OS identity and config location for the synthetic host.
+    program = ('import socket; socket.gethostname = lambda: "ygg-test"\n' + BOOTSTRAP
+        .replace('Path("/etc/yggdrasil/bws-deploy")', f"Path({str(config_dir)!r})")
+        .replace("info.st_uid != 0", "info.st_uid != os.getuid()")
+        .replace("os.geteuid() != 0", "False")
+        .replace("except Exception:\n    print", "except Exception:\n    import traceback; traceback.print_exc()\n    print"))
+    def execute(sha):
+        return subprocess.run([sys.executable, "-I", "-B", "-c", program, "test", operation,
+            str(uuid4()), sha, "qualify", "none"], env=env, capture_output=True, text=True, timeout=60)
+    rejected = execute("9" * 40)
+    assert rejected.returncode != 0 and not marker.exists()
+    accepted = execute(revision)
+    assert accepted.returncode == 0, accepted.stdout + accepted.stderr
+    assert marker.read_text() == "authorized" and "synthetic candidate executed" in accepted.stdout

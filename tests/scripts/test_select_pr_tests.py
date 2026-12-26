@@ -80,7 +80,9 @@ def test_watcher_composition_selects_observation_contract(path: str) -> None:
 
 
 def test_operations_preparation_entrypoints_select_real_operations_proof() -> None:
-    for path in ("app/cli/ops.py", "app/ops/native_operations_fixture.py"):
+    for path in ("app/cli/ops.py", "app/ops/native_operations_fixture.py",
+                 "tests/operations/module_boundary_split.py",
+                 "tests/operations/module_boundary_transport.py"):
         selection = select_tests([path])
 
         assert selection.full_suite is False
