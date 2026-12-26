@@ -34,7 +34,7 @@ def _inputs(tmp_path):
     if not all(values):
         raise ValueError("synthetic_inputs_incomplete")
     channel, run, output = values
-    if channel not in {"test", "dev"} or str(UUID(run)) != run or not Path(output).is_absolute():
+    if channel not in {"test", "dev"} or str(UUID(run)) != run or Path(output).parent != Path("/tmp"):
         raise ValueError("synthetic_inputs_invalid")
     return channel, run, Path(output)
 
@@ -61,10 +61,18 @@ def _instance(root, patch, channel):
     patch.setenv("INSTANCE_OWNERSHIP_ROOT", str(runtime.ledger.root))
     patch.setenv("INDEX_OUTBOX_PATH", str(root / "outbox.jsonl"))
     patch.setenv("STORE_SCHEMA_AUTOCREATE", "false")
+    patch.setenv("STORE_BACKEND", "memory")
+    patch.setenv("LLM_PROVIDER", "mock")
+    patch.setenv("LLM_FORCE_PROVIDER", "mock")
+    patch.setenv("LLM_FORCE_MODEL", "mock")
+    patch.setenv("EMBED_PRIMARY_PROVIDER", "mock")
+    patch.setenv("EMBED_PROFILE", "deterministic")
+    patch.setenv("COMPANION_CREATE_COOLDOWN_SECONDS", "0")
     patch.delenv("PKM_CONFIG_ROOT", raising=False)
     patch.setattr(capture, "_offer_question_registration_proposal", lambda **_: None)
     active_context_selection.reset_selection_store_for_tests()
-    notes = vault / "Notes"
+    from app.vault.layout import load_layout
+    notes = vault / load_layout(vault).desk_folder
     notes.mkdir()
     artifacts = {}
     for role in ("read", "edit"):
@@ -82,7 +90,7 @@ def _instance(root, patch, channel):
     headers = {"X-Active-Context-Session": selection["context_selection_id"]}
     base = {"active_context_ref": context["context_id"], "vault_generation": str(context["generation"]),
             "target_binding_id": registration.vault_binding_id}
-    return client, headers, base, context, artifacts
+    return client, headers, base, context, artifacts, vault
 
 
 def _read(client, headers, base, artifact, request_id):
@@ -99,7 +107,7 @@ def _checked_read(client, headers, base, context, artifact, path, request_id):
     item = result["items"][0]
     payload = item["payload"]
     assert item["resource_id"] == artifact
-    assert payload["current_locator"] == "Notes/" + path.name
+    assert payload["current_locator"] == path.parent.name + "/" + path.name
     assert payload["body"].encode() == path.read_bytes()
     assert payload["vault_context"]["vault_binding_id"] == base["target_binding_id"]
     assert payload["vault_context"]["context_id"] == context["context_id"]
@@ -124,13 +132,53 @@ def _update(client, headers, base, artifact, request_id, version, body):
     return response.json()
 
 
+def _projections(vault, artifacts, binding):
+    from app.index.artifact_metadata import compute_indexed_content_hash
+    from app.index.doctor import diagnose_index, inspect_source_projections
+    from app.ingest.vault_alpha import run_vault_alpha_ingest_paths
+
+    summary = run_vault_alpha_ingest_paths(vault, [path for _, path in artifacts.values()], force=True)
+    assert summary.errors == 0 and summary.vector_projection_errors == 0 and summary.ingested == len(artifacts)
+    observed = inspect_source_projections(tuple(UUID(identity) for identity, _ in artifacts.values()),
+                                          vault_binding_id=binding)
+    doctor = diagnose_index(use_cache=False)
+    assert doctor["status"] in {"ok", "warn"} and not doctor["rebuild_required"]
+    evidence = {}
+    for role, (identity, path) in artifacts.items():
+        row = observed[identity]
+        source_text = path.read_text().split("---", 2)[-1].strip()
+        def locator(value):
+            if not isinstance(value, str):
+                return None
+            value = value.removeprefix("vault://")
+            candidate = Path(value)
+            if candidate.is_absolute():
+                try:
+                    candidate = candidate.relative_to(vault)
+                except ValueError:
+                    return None
+            return candidate.as_posix()
+        expected = path.relative_to(vault).as_posix()
+        assert source_text and source_text in row["object_text"]
+        assert row["store_content_hash"] == row["index_content_hash"] == compute_indexed_content_hash(source_text)
+        assert locator(row["store_source_ref"]) == expected
+        assert locator(row["index_source_ref"]) == expected
+        assert not any(row["neighbors"].values()) and "[[" not in source_text
+        evidence[role] = {"store": row["store_content_hash"], "index": row["index_content_hash"],
+            "links": digest({"memberships": row["memberships"], "neighbors": row["neighbors"]}),
+            "source": _hash(path.read_bytes()), "locators_match": True}
+    return digest({"sources": evidence, "doctor_status": doctor["status"]})
+
+
 def test_synthetic_product_journey(tmp_path, monkeypatch):
     started = time.monotonic()
     channel, run, output = _inputs(tmp_path)
-    client, headers, base, context, artifacts = _instance(tmp_path / "instance", monkeypatch, channel)
+    client, headers, base, context, artifacts, vault = _instance(tmp_path / "instance", monkeypatch, channel)
     read_id, read_path = artifacts["read"]
     edit_id, edit_path = artifacts["edit"]
     before_read, before_edit = read_path.read_bytes(), edit_path.read_bytes()
+    before_projection = _projections(vault, artifacts, base["target_binding_id"])
+    assert read_path.read_bytes() == before_read and edit_path.read_bytes() == before_edit
     _checked_read(client, headers, base, context, read_id, read_path, run + "-read-before")
     version = _checked_read(client, headers, base, context, edit_id, edit_path, run + "-edit-before")
     precondition = client.post("/api/operations/preconditions", headers=headers, json={**base,
@@ -157,11 +205,15 @@ def test_synthetic_product_journey(tmp_path, monkeypatch):
     assert final_version != version
     assert result["items"][0]["resource_id"] == edit_id
     assert result["items"][0]["resulting_version"] == final_version
+    projection_hash = _projections(vault, artifacts, base["target_binding_id"])
+    assert projection_hash != before_projection
+    assert read_path.read_bytes() == before_read and edit_path.read_bytes() == after_edit
     receipt_hash = _receipt(client, headers, reference, result)
     evidence = {"channel": channel, "run_id": run, "elapsed_seconds": time.monotonic() - started,
         "source_sha256": {"read": _hash(before_read), "edit_before": _hash(before_edit),
                           "edit_after": _hash(after_edit)},
-        "receipt_ref": reference, "receipt_sha256": receipt_hash, "receipt_retrieved": True}
+        "receipt_ref": reference, "receipt_sha256": receipt_hash, "receipt_retrieved": True,
+        "projection_sha256": projection_hash}
     fd = os.open(output, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "w") as stream:
         json.dump(evidence, stream, sort_keys=True)
@@ -169,7 +221,7 @@ def test_synthetic_product_journey(tmp_path, monkeypatch):
 
 def test_synthetic_product_refusal(tmp_path, monkeypatch):
     channel, run = "test", str(uuid4())
-    client, headers, base, context, artifacts = _instance(tmp_path / "instance", monkeypatch, channel)
+    client, headers, base, context, artifacts, _vault = _instance(tmp_path / "instance", monkeypatch, channel)
     edit_id, edit_path = artifacts["edit"]
     before = edit_path.read_bytes()
     version = _checked_read(client, headers, base, context, edit_id, edit_path, run + "-read")
