@@ -1744,15 +1744,15 @@ STORE_PAYLOAD_SINK_CLASSIFICATION: dict[tuple[str, int], str] = {
         "-> store_vector_index. Line shifted 726 -> 727 when #5820 routed Product embedding "
         "through the portal client."
     ),
-    ("app/indexer/consumer.py", 92): (
-        "carries_via_indexed_unit_builder: legacy embedding-in-event path; payload = "
-        "build_indexed_unit_payload(...) -> idx.upsert -> store_vector_index. Line shifted "
-        "88 -> 92 when #5820 routed Product embedding through the portal client."
+    ("app/indexer/consumer.py", 102): (
+        "carries_via_indexed_unit_builder: legacy embedding-in-event payload is built "
+        "by build_indexed_unit_payload before idx.upsert. Line shifted 92 -> 102 "
+        "when #6916 added the pre-effect admission callback."
     ),
-    ("app/indexer/consumer.py", 199): (
-        "carries_via_indexed_unit_builder: INDEX_EMBEDDING_REQUESTED path; upsert_kwargs['payload'] "
-        "= build_indexed_unit_payload(payload=dict(obj.payload)) -> store_vector_index. Line shifted "
-        "180 -> 199 when #5820 routed Product embedding through the portal client."
+    ("app/indexer/consumer.py", 214): (
+        "carries_via_indexed_unit_builder: INDEX_EMBEDDING_REQUESTED upsert_kwargs['payload'] "
+        "is built by build_indexed_unit_payload. Line shifted 199 -> 214 "
+        "when #6916 moved admission to the first effect."
     ),
     ("app/search/service.py", 317): (
         "carries_via_indexed_unit_builder: ingest_object's internal idx.upsert; payload_out = "
