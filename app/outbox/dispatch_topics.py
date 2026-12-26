@@ -38,6 +38,10 @@ def unadmitted_topics() -> tuple[str, ...]:
 # The canonical writer stamps new rows and the singleton admits one attempt.
 SINGLETON_EFFECT_TOPICS = frozenset({
     "panel.scan.requested", "promote.intent.created", "debrief.trigger.created",
+    "index.embedding.requested",
 })
 SINGLETON_GUARD_META = "legacy_singleton_effect_guard"
 SINGLETON_GUARD_VERSION = "attempt-v1"
+INDEX_SINGLETON_EFFECT_TOPIC = "index.embedding.requested"
+INDEX_PREFLIGHT_FAILED = "preflight-failed-v1"
+INDEX_EFFECT_STARTED = "effect-started-v1"

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from typing import Any, Dict
 from uuid import UUID
 
@@ -56,7 +57,16 @@ def _purge_vectors(idx: object, object_id: UUID, *, required: bool = False) -> i
         return 0
 
 
-def process_event(evt: Dict[str, Any]) -> None:
+def process_event(evt: Dict[str, Any], *, before_effect: Callable[[], None] | None = None) -> None:
+    admitted = False
+
+    def admit_effect() -> None:
+        nonlocal admitted
+        if not admitted:
+            if before_effect is not None:
+                before_effect()
+            admitted = True
+
     event_type = str(evt.get("event") or "").strip()
 
     # Legacy: embedding-in-event records (deprecated).
@@ -117,6 +127,7 @@ def process_event(evt: Dict[str, Any]) -> None:
             f"transient object-store lookup failure for embedding request: {object_id_raw}"
         ) from exc
     if obj is None:
+        admit_effect()
         trace_id = str(evt.get("trace_id") or "").strip() or None
         logger.warning(
             "index embedding request dropped (missing object) object_id=%s trace_id=%s",
@@ -135,6 +146,7 @@ def process_event(evt: Dict[str, Any]) -> None:
     text = _extract_text(obj_payload)
     idx = get_vector_index()
     if not text:
+        admit_effect()
         _purge_vectors(idx, obj_uuid, required=True)
         return
 
@@ -146,6 +158,7 @@ def process_event(evt: Dict[str, Any]) -> None:
     is_fallback = False
     try:
         ensure_index_primary_identity(idx, identity)
+        admit_effect()
         embedding, actual_identity, is_fallback = embed_with_fallback(
             text,
             primary_identity=identity,
@@ -153,6 +166,7 @@ def process_event(evt: Dict[str, Any]) -> None:
             primary_embed_callable=lambda: embedder.embed_text(text),
         )
     except EmbedDeadLetterError as exc:
+        admit_effect()
         outbox_events.emit_index_embedding_failed(
             object_id=obj_uuid,
             trace_id=trace_id,
@@ -164,6 +178,7 @@ def process_event(evt: Dict[str, Any]) -> None:
         )
         return
     except IndexEmbeddingIdentityMismatch as exc:
+        admit_effect()
         outbox_events.emit_index_embedding_failed(
             object_id=obj_uuid,
             trace_id=trace_id,

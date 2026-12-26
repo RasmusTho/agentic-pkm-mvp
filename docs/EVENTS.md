@@ -131,27 +131,49 @@ uses the existing outbox attempt count.
 #### Legacy singleton feature effects
 
 The canonical outbox writer stamps the reserved envelope metadata key
-`legacy_singleton_effect_guard=attempt-v1` on new Panel scan, promotion intent and
-debrief trigger rows. It overwrites any caller-supplied value and removes the key
+`legacy_singleton_effect_guard=attempt-v1` on new Panel scan, promotion intent,
+debrief trigger and index embedding request rows. It overwrites any caller-supplied
+value and removes the key
 for other topics. Payloads, event identities and binding authority remain unchanged.
 
-Inside the binding effect window, after schema and handler preflight, the singleton
-worker atomically increments the row's `attempts` from zero before invoking a
-feature effect. This committed attempt is the guard. A competing current worker
-cannot win the same update. A failed or ambiguous guard write refuses the effect.
-An unstamped row, including a historical zero-attempt row, or any previously
-attempted row remains pending for manual reconciliation. The worker never resets
-the count or retries an uncertain effect. Successful handler completion may ack
-the row; a lost response or failed ack leaves the guard in place across restart.
+Inside the binding effect window, after schema and handler preflight, the indexer
+reads the source and checks the primary identity before requesting admission.
+The worker provides the indexer with the admission operation, which runs before
+a provider request, vector purge or failed-event write. A transient preflight
+failure leaves the row untouched. A permanent preflight failure in the daemon
+uses the existing poison budget and records `preflight-failed-v1` on the same
+row in the same transaction. The budget cap dead-letters and acknowledges the
+row using the existing bookkeeping path.
+
+For index requests, the initial `attempt-v1` stamp requires zero attempts.
+A `preflight-failed-v1` stamp requires a positive count and proves only
+pre-effect failures. The atomic admission update changes either valid state
+to `effect-started-v1` and increments the count before the effect. This state
+cannot be reopened by a retry, poison update or transfer drain. Unknown stamps,
+inconsistent counts and unstamped history require reconciliation. Other guarded
+topics retain their original zero-attempt admission rule. A failed or ambiguous
+guard write refuses the effect. A lost provider response or failed acknowledgement
+leaves the started state in place across restart.
+
 Unresolved rows are polled after other eligible work and surface as blocked when
 no other work remains. The claim-aware transfer drain observes the same guard.
-MVR-06D claim admission and its activation floor remain unchanged.
+Provider retries proven to be before dispatch may run within the guarded index
+invocation. MVR-06D claim admission and its activation floor remain unchanged.
 
 The operator must stop older singleton workers before the cutover. Their poll and
 ack code does not enforce this guard. Before enabling the new writer and worker,
 verify the stopped window and that no pending row already carries the reserved
-key, and reconcile historical pending feature rows using their actual effect
-evidence. Do not restamp or reset ambiguous rows. The canonical writer owns the
+key, regardless of its value or topic. The following read-only check must return
+zero before enabling the writer and worker.
+
+```sql
+select count(*) from outbox
+where delivered_at is null
+  and (payload #> '{meta,legacy_singleton_effect_guard}') is not null;
+```
+
+Reconcile historical pending feature and index request rows using their actual
+effect evidence. Do not restamp or reset ambiguous rows. The canonical writer owns the
 reserved key; producers cannot supply it through the event metadata. A manual
 reconciliation decision must establish the actual effect and current binding
 authority before any separately authorized disposition. The diagnostic dead-letter

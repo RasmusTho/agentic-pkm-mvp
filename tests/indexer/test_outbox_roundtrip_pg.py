@@ -215,6 +215,80 @@ def _vector_index_rows_with_embedding(dsn: str) -> list[tuple]:
 
 
 @pytest.mark.pg
+def test_index_singleton_preflight_and_effect_are_exclusive(tmp_path, monkeypatch) -> None:
+    """The real PostgreSQL row fence survives poison retries and concurrent workers."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from app.events.models import new_event
+    from app.instance.binding_ids import COMPATIBILITY_BINDING_ID
+    from app.outbox import durable
+    from app.outbox.dispatch_topics import (
+        INDEX_EFFECT_STARTED, INDEX_PREFLIGHT_FAILED, INDEX_SINGLETON_EFFECT_TOPIC,
+        SINGLETON_GUARD_META, SINGLETON_GUARD_VERSION,
+    )
+
+    if not _pg_available():
+        pytest.skip("Postgres backend not available")
+    base_dsn, schema = _configure_isolated_pg_test(tmp_path, monkeypatch)
+    dsn = os.environ["DATABASE_URL"]
+    monkeypatch.setattr(durable, "resolve_scalar_binding_runtime", lambda **_: None)
+    try:
+        event = new_event(
+            event_type=INDEX_SINGLETON_EFFECT_TOPIC, payload={"object_id": str(uuid4())},
+            meta={SINGLETON_GUARD_META: "forged"},
+        )
+        with psycopg.connect(dsn) as conn:
+            row = durable.write_outbox_event(
+                event, conn, idempotency_key=str(uuid4()),
+                vault_binding_id=COMPATIBILITY_BINDING_ID,
+                producer="shared.index.embedding_requested",
+            )
+            assert row
+        def state():
+            with psycopg.connect(dsn) as conn:
+                return conn.execute(
+                    "select attempts, payload #>> '{meta,legacy_singleton_effect_guard}' "
+                    "from outbox where id=%s", (row,),
+                ).fetchone()
+
+        def preflight():
+            with psycopg.connect(dsn) as conn:
+                return durable.bump_index_preflight_attempts(conn, str(row))
+
+        assert state() == (0, SINGLETON_GUARD_VERSION)
+        assert preflight() == 1
+        assert state() == (1, INDEX_PREFLIGHT_FAILED)
+
+        def compete(i):
+            if i % 2:
+                return "effect", durable.begin_singleton_effect_attempt(str(row), INDEX_SINGLETON_EFFECT_TOPIC)
+            return "preflight", preflight()
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            outcomes = list(pool.map(compete, range(16)))
+        assert sum(bool(value) for kind, value in outcomes if kind == "effect") == 1
+        preflight_wins = sum(bool(value) for kind, value in outcomes if kind == "preflight")
+        assert state() == (2 + preflight_wins, INDEX_EFFECT_STARTED)
+        assert preflight() == 0
+        assert not durable.begin_singleton_effect_attempt(str(row), INDEX_SINGLETON_EFFECT_TOPIC)
+
+        # A started row must not starve a later preflight-retryable row.
+        with psycopg.connect(dsn) as conn:
+            next_row = durable.write_outbox_event(
+                new_event(event_type=INDEX_SINGLETON_EFFECT_TOPIC, payload={"object_id": str(uuid4())}),
+                conn, idempotency_key=str(uuid4()), vault_binding_id=COMPATIBILITY_BINDING_ID,
+                producer="shared.index.embedding_requested",
+            )
+            assert next_row
+            assert durable.bump_index_preflight_attempts(conn, str(next_row)) == 1
+        with psycopg.connect(dsn) as conn:
+            assert durable.poll_outbox_one(conn)["id"] == str(next_row)
+    finally:
+        _reset_store_backend_cache_only()
+        _drop_schema(base_dsn, schema)
+
+
+@pytest.mark.pg
 def test_outbox_roundtrip_embeds(tmp_path, monkeypatch) -> None:
     """Gate-0 spine: vault save -> request event -> DB-outbox drain -> durable rows.
 

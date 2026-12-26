@@ -4201,3 +4201,19 @@ def test_outbox_composition_selects_worker_contract() -> None:
     assert selection.subsystems == ("outbox_worker",)
     assert not selection.unowned_paths
     assert "tests/workers" in selection.targets
+
+
+def test_dispatch_failure_selects_both_queue_owners_and_contract() -> None:
+    path = "app/components/dispatch_failure.py"
+    selection = select_tests([path])
+    assert not selection.full_suite and not selection.unowned_paths
+    assert {"llm_eval", "outbox_worker"} <= set(selection.subsystems)
+    assert "tests/architecture/test_dispatch_failure_policy.py" in selection.targets
+    assert "tests/llm" in selection.targets
+    assert "tests/workers" in selection.targets
+    result = subprocess.run(
+        [sys.executable, "scripts/select_pr_tests.py", "--changed-file", path],
+        cwd=REPO_ROOT, capture_output=True, text=True, check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "tests/architecture/test_dispatch_failure_policy.py" in result.stdout

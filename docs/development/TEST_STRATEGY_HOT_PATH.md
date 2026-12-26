@@ -673,6 +673,10 @@ effort improved before adopting further changes.
 - The `episodes` owner includes `app/episode_debrief/` and selects `tests/episode_debrief` alongside its existing episode and invariant targets. The selector CLI regression covers source-only trigger/store changes and the mixed runtime/test/spec shape; a similarly named sibling directory remains unowned and refused. PostgreSQL debrief acceptance still requires its explicit disposable-database proof; selecting the module does not claim that the `not pg` lane executed it.
 - Every `builder_system` match includes `tests/architecture/test_builderops_store_boundary.py` as an exact run target, not only as an ownership prefix. Ordinary `app/builderops/**` changes must execute the audited store-access guard so new direct-store sites cannot bypass it while their own subsystem tests remain green.
 - The `outbox_worker` owner includes `app/workers/outbox_binding_gate.py` alongside the worker implementation and `tests/workers/**`; changes to the binding admission/effect-window seam must select the worker regression lane instead of falling through to the fail-closed unowned-path result.
+- The shared `app/components/dispatch_failure.py` belongs to both `llm_eval` and
+  `outbox_worker`. Both owners select `tests/architecture/test_dispatch_failure_policy.py`
+  for the shared classifier and queue boundaries. The selector regression checks both routes
+  and the actual CLI, while unknown sibling paths remain unowned.
 - The `outbox_worker` owner selects the exact `tests/runtime/test_worker_dispatch_ingest_vault_changed.py` module for worker source changes and direct test edits. Its selector regression preserves unknown sibling refusal and full-suite routing.
 - The same owner selects the exact `app/cli/outbox_worker.py` composition, `app/outbox/dispatch_topics.py` contract and `app/components/concurrency.py` dedup store. The dedup store regression is `tests/concurrency/test_event_dedup_store.py`. Unknown sibling modules remain unowned.
   Its exact test ownership and target inventory also include

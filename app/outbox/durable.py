@@ -31,6 +31,7 @@ from app.instance.binding_ids import (
 )
 from app.instance.scalar_binding_runtime import resolve_scalar_binding_runtime
 from app.outbox.dispatch_topics import (
+    INDEX_EFFECT_STARTED, INDEX_PREFLIGHT_FAILED, INDEX_SINGLETON_EFFECT_TOPIC,
     SINGLETON_EFFECT_TOPICS, SINGLETON_GUARD_META, SINGLETON_GUARD_VERSION,
 )
 from app.outbox.producers import (
@@ -1445,10 +1446,13 @@ def poll_outbox_one(
         placeholders = ", ".join("%s" for _ in topics)
         sql += (
             f"order by case when topic in ({placeholders}) and "
-            "(attempts <> 0 or payload #>> '{meta,legacy_singleton_effect_guard}' "
-            "is distinct from %s) then 1 else 0 end, created_at asc limit 1"
+            "((attempts = 0 and payload #>> '{meta,legacy_singleton_effect_guard}' = %s) "
+            "or (topic = %s and attempts > 0 and "
+            "payload #>> '{meta,legacy_singleton_effect_guard}' = %s)) "
+            "is not true then 1 else 0 end, created_at asc limit 1"
         )
-        params = (*params, *topics, SINGLETON_GUARD_VERSION)
+        params = (*params, *topics, SINGLETON_GUARD_VERSION,
+                  INDEX_SINGLETON_EFFECT_TOPIC, INDEX_PREFLIGHT_FAILED)
         cur = _exec(conn, sql, params)
         row = cur.fetchone()
         if not row:
@@ -1514,11 +1518,33 @@ def count_deferred_outbox_rows(
             conn.close()
 
 
+def _advance_index_singleton_guard(conn: Any, message_id: str, state: str) -> int:
+    """Advance only a provably pre-effect index row, under the row lock."""
+    cur = _exec(
+        conn,
+        "update outbox set attempts = attempts + 1, "
+        "payload = jsonb_set(payload, '{meta,legacy_singleton_effect_guard}', to_jsonb(%s::text), false) "
+        "where id = %s and topic = %s and delivered_at is null and "
+        "((attempts = 0 and payload #>> '{meta,legacy_singleton_effect_guard}' = %s) "
+        "or (attempts > 0 and payload #>> '{meta,legacy_singleton_effect_guard}' = %s)) "
+        "returning attempts",
+        (state, message_id, INDEX_SINGLETON_EFFECT_TOPIC, SINGLETON_GUARD_VERSION, INDEX_PREFLIGHT_FAILED),
+    )
+    row = cur.fetchone()
+    return int(_row_value(row, 0, "attempts")) if row else 0
+
+
+def bump_index_preflight_attempts(conn: Any, message_id: str) -> int:
+    """Count a proven pre-effect poison failure in the caller's transaction."""
+    return _advance_index_singleton_guard(conn, message_id, INDEX_PREFLIGHT_FAILED)
+
+
 def begin_singleton_effect_attempt(message_id: str, topic: str) -> bool:
     """Durably count the first guarded attempt before a legacy external effect.
 
     A single autocommit compare-and-set fences concurrent current workers.
-    Unstamped history and any previous attempt require manual reconciliation.
+    Index rows can have proven pre-effect failures. Any started effect or
+    unrecognized history requires manual reconciliation.
     A failed or ambiguous commit never authorizes the caller to run the effect.
     This does not write MVR-06D claim or quarantine state.
     """
@@ -1526,6 +1552,8 @@ def begin_singleton_effect_attempt(message_id: str, topic: str) -> bool:
         raise ValueError("topic has no legacy singleton effect guard")
     conn = _open_conn()
     try:
+        if topic == INDEX_SINGLETON_EFFECT_TOPIC:
+            return bool(_advance_index_singleton_guard(conn, message_id, INDEX_EFFECT_STARTED))
         cur = _exec(
             conn,
             "update outbox set attempts = attempts + 1 "
