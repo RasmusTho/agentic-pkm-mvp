@@ -92,7 +92,7 @@ def compose_env_literal(value: str) -> str:
 def compose_env_value(raw_value: str) -> str:
     """Parse the bounded dotenv value forms accepted by the Compose launcher."""
 
-    value = raw_value.lstrip(" \t\u00a0").rstrip()
+    value = raw_value.lstrip(" \t\r\u00a0").rstrip()
     if value[:1] in {"'", '"'}:
         quote = value[0]
         escaped = False
@@ -119,14 +119,15 @@ def compose_env_value(raw_value: str) -> str:
 
 
 _CHANNEL_ASSIGNMENT = re.compile(
-    r"^[^\S\r\n]*(?:export[ \t]+)?([\w.\[\]-]+)[ \t\u00a0]*[=:](.*)", re.S
+    r"^[^\S\n]*(?:export[ \t\r]+)?([\w.\[\]-]+)[ \t\r\u00a0]*[=:](.*)", re.S
 )
-_CHANNEL_BARE_KEY = re.compile(r"^[^\S\r\n]*(?:export[ \t]+)?([\w.\[\]-]+)[ \t\u00a0]*$")
+_CHANNEL_BARE_KEY = re.compile(r"^[^\S\n]*(?:export[ \t\r]+)?([\w.\[\]-]+)[ \t\r\u00a0]*$")
 _PIN_IMAGE_KEYS = frozenset({
     "APP_IMAGE_REPOSITORY", "APP_IMAGE_TAG", "APP_IMAGE_DIGEST_SUFFIX", "DEPLOY_ACTIVATION_SCOPE",
 })
 _PIN_CONTROL_KEYS = _PIN_IMAGE_KEYS | {
-    "MVR03_PRINCIPAL_LOOPBACK_LISTENER", "MVR03_PRINCIPAL_CUTOVER", "DESIGN_HANDOFF_APP_LOCAL_SETTINGS",
+    "MVR03_PRINCIPAL_LOOPBACK_LISTENER", "MVR03_PRINCIPAL_CUTOVER", "MVR06_BACKGROUND_CUTOVER",
+    "DESIGN_HANDOFF_APP_LOCAL_SETTINGS",
     "WATCHER_RUNTIME_ENV_FILE", "LLM_PROVIDER", "VAULT_HOST_ROOT",
     "DEVUI_VM102_RECEIPT_HOST_DIR", "YOUTUBE_RUNTIME_ENV_FILE_API", "YOUTUBE_RUNTIME_ENV_FILE_WATCHER",
 }
@@ -137,8 +138,8 @@ _PIN_INVENTORY_KEYS = frozenset({
 
 
 def _channel_quote_closed(value: str) -> bool:
-    # Compose recognizes space, tab and NBSP before the opening quote.
-    value = value.lstrip(" \t\u00a0")
+    # Compose recognizes these whitespace characters before the opening quote.
+    value = value.lstrip(" \t\r\u00a0")
     if value[:1] not in {"'", '"'}:
         return True
     quote, escaped = value[0], False
@@ -221,6 +222,11 @@ def channel_selected_values(text: str, keys: set[str] | frozenset[str]) -> dict[
 def validate_channel_pin(text: str, *, validate_revision: bool = True) -> None:
     """Validate protected declarations before any deployment or recovery effects."""
     records = channel_records(text)
+    # Cutover opt-ins must retain their literal authorization semantics. New
+    # dotenv escape decoding must never turn an old non-boolean into 1.
+    for key, raw_value, _ in records:
+        if key in {"MVR03_PRINCIPAL_CUTOVER", "MVR06_BACKGROUND_CUTOVER"} and raw_value and "\\" in raw_value:
+            raise ValueError("invalid channel cutover setting")
     values = {key: channel_value(records, key) for key in _PIN_CONTROL_KEYS | _PIN_INVENTORY_KEYS}
     digest = values["APP_IMAGE_DIGEST_SUFFIX"]
     if digest and not re.fullmatch(r"@sha256:[0-9a-f]{64}", digest):

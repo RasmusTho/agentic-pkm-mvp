@@ -1862,6 +1862,7 @@ def test_deploy_preflights_duplicate_legacy_settings_before_pin_or_compose_mutat
 @pytest.mark.parametrize("quote", ["'", '"'])
 @pytest.mark.parametrize("record_prefix", [
     "OTHER_SETTING=", "other.setting: ", "other-setting=", "OTHER_SETTING=\u00a0", "\u00a0OTHER_SETTING=",
+    "OTHER_SETTING=\r",
 ])
 def test_deploy_uses_logical_channel_directives(tmp_path: Path, quote: str, record_prefix: str) -> None:
     root, env, sha = _deploy_harness(tmp_path)
