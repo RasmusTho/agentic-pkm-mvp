@@ -106,7 +106,6 @@ if runtime_mode:
     runtime_keys = set(parser.runtime_input_keys(
         os.environ, defer_vault_layout=sys.argv[3] == "runtime-launcher",
     ))
-    record_keys = set(parser.RUNTIME_ENV_INPUT_KEYS) | {"LLM_MODEL", "OLLAMA_BASE_URL", "DOCKER_OLLAMA_BASE_URL", "OLLAMA_URL", "OLLAMA_HOST"}
     normalized = text.replace("\r\n", "\n")
     physical = normalized.split("\n")
     records = []
@@ -114,7 +113,9 @@ if runtime_mode:
     while index < len(physical):
         raw_line = physical[index]
         match = pattern.match(raw_line.lstrip(" \t"))
-        if match and match.group(1) in record_keys:
+        # Even an unrelated quoted value can contain a line that looks like
+        # a runtime directive. Keep every quoted record together in runtime mode.
+        if match:
             value = match.group(2)
             if not quote_closed(value):
                 for end in range(index + 1, len(physical)):

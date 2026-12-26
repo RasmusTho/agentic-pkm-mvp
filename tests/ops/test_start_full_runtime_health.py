@@ -119,7 +119,8 @@ def _fake_docker_bin(bin_dir: Path, health: dict[str, object]) -> None:
             with open(observation_path, "a", encoding="utf-8") as handle:
                 handle.write(json.dumps({{
                     key: os.environ.get(key) for key in (
-                        "UNEXPECTED_FIELD", "TTS_ENABLED", "MVR03_PRINCIPAL_LOOPBACK_LISTENER"
+                        "UNEXPECTED_FIELD", "TTS_ENABLED", "MVR03_PRINCIPAL_LOOPBACK_LISTENER",
+                        "MVR03_PRINCIPAL_CUTOVER"
                     )
                 }}) + "\\n")
         progress_path = os.environ.get("STARTUP_HARNESS_PROGRESS_PATH")
@@ -1575,7 +1576,8 @@ def test_idle_startup_reads_channel_pin_as_logical_records(tmp_path: Path, recor
     (config / "runtime.defaults.env").symlink_to(REPO_ROOT / "config/runtime.defaults.env")
     pin = (REPO_ROOT / "config/deploy/dev.env").read_text(encoding="utf-8")
     extra = "DESIGN_HANDOFF_APP_LOCAL_SETTINGS=bad\nUNEXPECTED_FIELD=1\n" if record_key == "VAULT_INBOX_DIR_REL" else ""
-    record = f"{record_key}='unused\nMVR03_PRINCIPAL_LOOPBACK_LISTENER=1\n{extra}'\n"
+    record = (f"{record_key}='unused\nMVR03_PRINCIPAL_LOOPBACK_LISTENER=1\n"
+              f"MVR03_PRINCIPAL_CUTOVER=1\n{extra}'\n")
     (config / "deploy/dev.env").write_text(
         record + pin if record_key == "VAULT_INBOX_DIR_REL" else pin + record, encoding="utf-8",
     )
@@ -1584,8 +1586,25 @@ def test_idle_startup_reads_channel_pin_as_logical_records(tmp_path: Path, recor
     assert _wait_writer(_start_writer(env)) == 0, "idle startup failed"
     observed = [json.loads(line) for line in observation.read_text(encoding="utf-8").splitlines()]
     assert observed, "fake Docker was not called"
-    assert all(row["MVR03_PRINCIPAL_LOOPBACK_LISTENER"] == "0" and
+    assert all(row["MVR03_PRINCIPAL_LOOPBACK_LISTENER"] == "0" and row["MVR03_PRINCIPAL_CUTOVER"] is None and
                row["UNEXPECTED_FIELD"] is None for row in observed)
+
+
+@pytest.mark.parametrize("mode", ["runtime", "runtime-launcher"])
+@pytest.mark.parametrize("directive", ["0", "1"])
+def test_runtime_defaults_do_not_export_quoted_continuations(tmp_path: Path, mode: str, directive: str) -> None:
+    defaults = tmp_path / "defaults.env"
+    defaults.write_text(
+        f"MVR03_PRINCIPAL_CUTOVER={directive}\nOTHER_SETTING='unused\n"
+        f"MVR03_PRINCIPAL_CUTOVER={1 - int(directive)}\n'\n",
+        encoding="utf-8",
+    )
+    result = subprocess.run(
+        ["bash", "-c", 'source scripts/lib/load_env_defaults.sh; load_env_defaults_file "$1" "$2"; '
+         'test "${MVR03_PRINCIPAL_CUTOVER:-}" = "$3"', "_", str(defaults), mode, directive],
+        cwd=REPO_ROOT, env={"PATH": os.environ["PATH"], "HOME": str(tmp_path)}, capture_output=True, check=False,
+    )
+    assert result.returncode == 0, "quoted continuation changed the cutover directive"
 
 
 @pytest.mark.parametrize("wrapper", ["prod", "companion"])
