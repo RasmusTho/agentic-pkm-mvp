@@ -968,7 +968,7 @@ def main(argv: list[str] | None = None) -> int:
             raise PostgresDeployError()
         # The controller can inspect DB credentials and the API's degrade-visibly
         # binding. VM-only consumers are selected from VM runtime/migration state.
-        # Ordinary host deploys carry the complete non-production runtime
+        # Ordinary host deploys carry the complete channel runtime
         # consumer parity. Explicit authority/principal cutovers are retained
         # existing-authority operations and keep their historical DB/API
         # consumer shape; they do not create a YouTube runtime secret layer.

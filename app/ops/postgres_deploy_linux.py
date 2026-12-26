@@ -1718,18 +1718,12 @@ class LinuxEffects:
         strict_admission = bool(self.operation_id) and not (
             plan.authority_cutover is not None or plan.principal_cutover
         )
-        if plan.channel == 'prod' or plan.authority_cutover is not None or plan.principal_cutover:
-            # Cutover/recovery helpers are authenticated existing-authority
-            # paths and do not acquire a new YouTube runtime group. A regular
-            # non-production request must always carry the complete parity set.
+        # Exact terminal history remains readable without admitting a new
+        # operation that omits an entire runtime consumer group.
+        if not strict_admission or _is_authenticated_historical_terminal_plan(self, plan):
             allowed_consumer_sets.add(_base_deploy_consumers(plan.channel))
-        elif _is_authenticated_historical_terminal_plan(self, plan) or not strict_admission:
-            allowed_consumer_sets.add(_base_deploy_consumers(plan.channel))
-        legacy_shape = consumer_set == _base_deploy_consumers(plan.channel)
         if (set(plan.services) != set(DATABASE_CONSUMERS.values())
-            or consumer_set not in allowed_consumer_sets
-            or (strict_admission and plan.channel != 'prod' and legacy_shape
-                and not _is_authenticated_historical_terminal_plan(self, plan))):
+            or consumer_set not in allowed_consumer_sets):
             raise PostgresDeployError()
         validate_database_inputs(os.environ, database_input_files(self.config))
         if plan.automatic:
@@ -3246,7 +3240,7 @@ class LinuxEffects:
                    'heimdal-capture-watch': 'HOST_SECRET_RUNTIME_ENV_FILE',
                    'heimdal-raw-migrate': 'BWS_MIGRATE_SECRET_ENV_FILE'}
         if (
-            plan.channel in {'dev', 'test'}
+            youtube_runtime_consumers(plan.channel)
             and set(youtube_runtime_consumers(plan.channel)) <= set(self.active_consumers)
         ):
             handles.update({

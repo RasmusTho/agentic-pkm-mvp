@@ -17,26 +17,27 @@ class _Reader:
 
     def lookup(self, project: str, identity: str) -> str:
         self.lookups.append((project, identity))
-        if identity == "dev/postgres.password":
+        if identity.endswith("/postgres.password"):
             return "fixture-postgres-password"
-        if identity == "dev/youtube.oauth-client-id":
+        if identity == "shared/youtube.oauth-client-id":
             return "fixture-client-id"
-        if identity == "dev/youtube.oauth-client-secret":
+        if identity == "shared/youtube.oauth-client-secret":
             return "fixture-client-secret"
-        if identity == "dev/youtube.token-store-key":
+        if identity.endswith("/youtube.token-store-key"):
             return "0" * 64
         raise BwsItemAbsent()
 
 
-def test_youtube_nonprod_delivery_preserves_native_consumer_boundary() -> None:
+@pytest.mark.parametrize("channel", ["dev", "test", "prod"])
+def test_youtube_runtime_delivery_preserves_native_consumer_boundary(channel: str) -> None:
     revision = "a" * 40
     consumers = (
         *DATABASE_CONSUMERS,
         "heimdal-api-ingress",
-        *youtube_runtime_consumers("dev"),
+        *youtube_runtime_consumers(channel),
     )
     plan = DeployPlan(
-        "dev",
+        channel,
         revision,
         tuple(DATABASE_CONSUMERS.values()),
         consumers,
@@ -54,11 +55,12 @@ def test_youtube_nonprod_delivery_preserves_native_consumer_boundary() -> None:
     assert values["youtube-runtime-watcher"] == values["youtube-runtime-api"]
     assert "youtube-runtime-worker" not in values
     assert all("youtube." not in value for value in values["postgres-api"])
-    assert all(
-        identity.startswith("dev/")
-        for _project, identity in reader.lookups
-        if identity.startswith("dev/youtube.")
-    )
+    assert {project for project, _ in reader.lookups} == {"prod" if channel == "prod" else "non-prod"}
+    assert {identity for _, identity in reader.lookups if "/youtube." in identity} == {
+        "shared/youtube.oauth-client-id",
+        "shared/youtube.oauth-client-secret",
+        f"{channel}/youtube.token-store-key",
+    }
 
 
 def test_test_recovery_v2_marker_accepts_legacy_candidate_upgrade(tmp_path) -> None:
@@ -110,8 +112,8 @@ def test_test_recovery_v2_marker_accepts_legacy_candidate_upgrade(tmp_path) -> N
     assert marker["repair"]["candidate_plan_object"] == current_plan
 
 
-@pytest.mark.parametrize("channel", ["prod"])
-def test_youtube_native_grants_are_not_declared_for_prod(channel: str) -> None:
+@pytest.mark.parametrize("channel", ["unknown", "production", ""])
+def test_youtube_native_grants_reject_unknown_channels(channel: str) -> None:
     assert youtube_runtime_consumers(channel) == ()
 
 
@@ -136,7 +138,7 @@ def test_new_nonproduction_native_plan_requires_youtube_consumer_parity(tmp_path
         effects.validate_plan(legacy)
 
 
-def test_new_production_native_plan_keeps_legacy_consumer_shape(tmp_path, monkeypatch) -> None:
+def test_new_production_native_plan_requires_both_youtube_consumers(tmp_path, monkeypatch) -> None:
     from types import SimpleNamespace
     from uuid import uuid4
     from app.ops import postgres_deploy_linux as linux
@@ -152,7 +154,13 @@ def test_new_production_native_plan_keeps_legacy_consumer_shape(tmp_path, monkey
         "prod", "a" * 40, tuple(DATABASE_CONSUMERS.values()),
         (*DATABASE_CONSUMERS, "heimdal-api-ingress"), False,
     )
-    effects.validate_plan(plan)
+    from dataclasses import replace
+
+    with pytest.raises(PostgresDeployError):
+        effects.validate_plan(plan)
+    with pytest.raises(PostgresDeployError):
+        effects.validate_plan(replace(plan, consumers=(*plan.consumers, "youtube-runtime-api")))
+    effects.validate_plan(replace(plan, consumers=(*plan.consumers, *youtube_runtime_consumers("prod"))))
 
 
 def test_retained_historical_nonproduction_plan_requires_exact_terminal_binding(tmp_path, monkeypatch) -> None:

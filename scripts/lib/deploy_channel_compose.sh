@@ -962,7 +962,7 @@ _deploy_channel_needs_api_ingress_secret() {
   return 1
 }
 
-# YouTube runtime consumers are deliberately non-production only. A bare
+# The local Keychain bootstrap is limited to DEV and TEST. A bare
 # Compose invocation remains valid when all three declarations are absent;
 # partial or malformed material is handed to the fail-closed bootstrap and
 # therefore aborts before any service starts.
@@ -1041,6 +1041,23 @@ PY
   fi
   echo "deploy: YouTube runtime secret layer unavailable; continuing without it when unconfigured" >&2
   return 1
+}
+
+# Only the native supervisor may supply the pair. Keep the existing BWS
+# inherited-lock guard below and refuse substitutions from channel files.
+_deploy_channel_prod_youtube_handles() {
+  local api="${YOUTUBE_RUNTIME_ENV_FILE_API:-/dev/null}"
+  local watcher="${YOUTUBE_RUNTIME_ENV_FILE_WATCHER:-/dev/null}"
+  if [ "${api}" != /dev/null ] || [ "${watcher}" != /dev/null ]; then
+    if [ "${HOST_SECRET_PROVIDER:-}" != bws ] || [ -z "${BWS_DEPLOY_LOCK_FD:-}" ] ||
+       [ "${api}" != /run/yggdrasil/postgres/prod/youtube-runtime-api.env ] ||
+       [ "${watcher}" != /run/yggdrasil/postgres/prod/youtube-runtime-watcher.env ]; then
+      echo "deploy: invalid native PROD YouTube handles" >&2
+      return 78
+    fi
+  fi
+  export YOUTUBE_RUNTIME_ENV_FILE_API="${api}"
+  export YOUTUBE_RUNTIME_ENV_FILE_WATCHER="${watcher}"
 }
 
 _deploy_channel_reject_prod_youtube_aliases() {
@@ -1182,15 +1199,9 @@ deploy_channel_compose() {
   local -a compose_args
   DEPLOY_CHANNEL_COMPOSE_GUARD_REFUSED=0
   unset DEPLOY_CHANNEL_COMPOSE_GUARD_REFUSAL_FILE
-  # Secret-file aliases are authorized only for the non-production YouTube
-  # consumers. Never let a stale parent shell feed them into PROD Compose.
   if [ "${channel}" = "prod" ]; then
     _deploy_channel_reject_prod_youtube_aliases "${channel_env_file}" || return $?
-    # Force the interpolation source as well as the ambient shell to the
-    # inert file. Compose's --env-file has higher precedence than an unset
-    # variable, so merely unsetting inherited aliases is insufficient.
-    export YOUTUBE_RUNTIME_ENV_FILE_API=/dev/null
-    export YOUTUBE_RUNTIME_ENV_FILE_WATCHER=/dev/null
+    _deploy_channel_prod_youtube_handles || return $?
   fi
   compose_args=(-f "${root}/docker-compose.yaml" -f "${root}/${compose_overlay}")
 

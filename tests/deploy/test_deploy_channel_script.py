@@ -12301,3 +12301,49 @@ def test_image_pull_fails_after_one_retry(tmp_path: Path) -> None:
     assert result.returncode == 24
     assert "YGGDRASIL_DEPLOY_FAILURE_STAGE=image_pull" in result.stderr
     assert sum(" pull api worker" in event for event in _deploy_events(env)) == 2
+
+
+@pytest.mark.parametrize(
+    ("provider", "lock", "api", "watcher", "expected"),
+    [
+        ("", "", "", "", 0),
+        ("bws", "9", "api", "watcher", 0),
+        ("bws", "", "api", "watcher", 78),
+        ("", "9", "api", "watcher", 78),
+        ("bws", "9", "api", "", 78),
+        ("bws", "9", "watcher", "api", 78),
+        ("bws", "9", "api", "../test/youtube-runtime-watcher.env", 78),
+    ],
+)
+def test_prod_youtube_handles_are_exact_and_paired(provider, lock, api, watcher, expected):
+    def handle(name):
+        if name in {"api", "watcher"}:
+            return f"/run/yggdrasil/postgres/prod/youtube-runtime-{name}.env"
+        return name
+
+    result = subprocess.run(
+        ["bash", "-c", 'source "$1"; _deploy_channel_prod_youtube_handles || exit $?; '
+         'printf "%s %s" "$YOUTUBE_RUNTIME_ENV_FILE_API" "$YOUTUBE_RUNTIME_ENV_FILE_WATCHER"',
+         "_", str(REPO_ROOT / "scripts/lib/deploy_channel_compose.sh")],
+        env={"PATH": os.environ["PATH"], "HOST_SECRET_PROVIDER": provider, "BWS_DEPLOY_LOCK_FD": lock,
+             "YOUTUBE_RUNTIME_ENV_FILE_API": handle(api), "YOUTUBE_RUNTIME_ENV_FILE_WATCHER": handle(watcher)},
+        text=True, capture_output=True,
+    )
+    assert result.returncode == expected
+    if not expected:
+        assert result.stdout == f"{handle(api) or '/dev/null'} {handle(watcher) or '/dev/null'}"
+
+
+def test_prod_youtube_compose_override_keeps_service_boundaries():
+    services = yaml.safe_load(
+        (REPO_ROOT / "docker-compose.prod.yml").read_text().replace("!override", "").replace("!reset", "")
+    )["services"]
+    handles = {
+        service: [entry for entry in config.get("env_file", []) if "YOUTUBE_RUNTIME_ENV_FILE" in str(entry)]
+        for service, config in services.items()
+    }
+    assert {name for name, entries in handles.items() if entries} == {"api", "watcher"}
+    for service in ("api", "watcher"):
+        assert handles[service] == [
+            {"path": "${YOUTUBE_RUNTIME_ENV_FILE_" + service.upper() + ":-/dev/null}", "required": True}
+        ]

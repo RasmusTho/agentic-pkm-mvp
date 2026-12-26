@@ -223,7 +223,7 @@ services:
       # sufficient; the plane performs GET requests only and persists nothing.
       - path: ${HOST_SECRET_RUNTIME_ENV_FILE_API:-/dev/null}
         required: false
-      # Optional non-production YouTube OAuth layer. The governed host
+      # Optional YouTube OAuth layer. The governed host
       # boundary supplies the file handle; values never enter tracked config.
       - path: ${YOUTUBE_RUNTIME_ENV_FILE_API:-/dev/null}
         required: false
