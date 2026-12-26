@@ -1078,6 +1078,41 @@ _deploy_channel_reject_prod_youtube_aliases() {
   done
 }
 
+# Resolve the same literal selectors before pin mutation and at Compose use.
+# Bash's dynamic scope supplies the three output variables to the caller.
+_deploy_channel_resolve_compose_selectors() {
+  local channel_env_file="${1:?channel env file required}"
+  local runtime_env_file="${2:?runtime env file required}"
+  local runtime_llm_provider=""
+
+  if [ -f "${runtime_env_file}" ]; then
+    runtime_llm_provider="$(_deploy_channel_runtime_value "${runtime_env_file}" LLM_PROVIDER)" || return 78
+  fi
+  if [ -n "${runtime_llm_provider}" ]; then
+    llm_provider="${runtime_llm_provider}"
+  else
+    llm_provider="$(_deploy_channel_env_value "${channel_env_file}" LLM_PROVIDER)" || return 78
+  fi
+
+  vault_host_root="$(_deploy_channel_env_value "${channel_env_file}" VAULT_HOST_ROOT)" || return 78
+  if [ -z "${vault_host_root}" ] && [ -f "${runtime_env_file}" ]; then
+    vault_host_root="$(_deploy_channel_runtime_value "${runtime_env_file}" VAULT_HOST_ROOT)" || return 78
+  fi
+
+  receipt_host_dir=""
+  if [ "${action:-deploy}" != "rollback" ]; then
+    receipt_host_dir="$(_deploy_channel_env_value "${channel_env_file}" DEVUI_VM102_RECEIPT_HOST_DIR)" || return 78
+    if [ -z "${receipt_host_dir}" ] && [ -f "${runtime_env_file}" ]; then
+      receipt_host_dir="$(_deploy_channel_runtime_value "${runtime_env_file}" DEVUI_VM102_RECEIPT_HOST_DIR)" || return 78
+    fi
+  fi
+}
+
+deploy_channel_compose_selectors_preflight() {
+  local llm_provider vault_host_root receipt_host_dir
+  _deploy_channel_resolve_compose_selectors "$@"
+}
+
 _deploy_channel_principal_cutover_receipt_requested() {
   local arg
   for arg in "$@"; do
@@ -1186,7 +1221,7 @@ deploy_channel_compose() {
   local channel_env_file="${5:?channel env file required}"
   shift 5
 
-  local runtime_env_ref runtime_env_file llm_provider runtime_llm_provider
+  local runtime_env_ref runtime_env_file llm_provider
   local vault_host_root vault_container_root receipt_host_dir guard_refusal_file="${DEPLOY_CHANNEL_COMPOSE_GUARD_REFUSAL_FILE:-}"
   local model_access_env_file="/etc/yggdrasil/model-access/runtime.env"
   local -a compose_args
@@ -1214,24 +1249,7 @@ deploy_channel_compose() {
   # otherwise base Compose's service env_file chain would forward every MARR
   # entry and bypass the explicit four-key environment mapping.
 
-  llm_provider="$(_deploy_channel_env_value "${channel_env_file}" LLM_PROVIDER)" || return 78
-  runtime_llm_provider=""
-  if [ -n "${runtime_env_file}" ] && [ -f "${runtime_env_file}" ]; then
-    runtime_llm_provider="$(_deploy_channel_runtime_value "${runtime_env_file}" LLM_PROVIDER)" || return 78
-  fi
-  if [ -n "${runtime_llm_provider}" ]; then
-    llm_provider="${runtime_llm_provider}"
-  fi
-
-  vault_host_root="$(_deploy_channel_env_value "${channel_env_file}" VAULT_HOST_ROOT)" || return 78
-  if [ -z "${vault_host_root}" ] && [ -n "${runtime_env_file}" ] && [ -f "${runtime_env_file}" ]; then
-    vault_host_root="$(_deploy_channel_runtime_value "${runtime_env_file}" VAULT_HOST_ROOT)" || return 78
-  fi
-
-  receipt_host_dir="$(_deploy_channel_env_value "${channel_env_file}" DEVUI_VM102_RECEIPT_HOST_DIR)" || return 78
-  if [ -z "${receipt_host_dir}" ] && [ -n "${runtime_env_file}" ] && [ -f "${runtime_env_file}" ]; then
-    receipt_host_dir="$(_deploy_channel_runtime_value "${runtime_env_file}" DEVUI_VM102_RECEIPT_HOST_DIR)" || return 78
-  fi
+  _deploy_channel_resolve_compose_selectors "${channel_env_file}" "${runtime_env_file}" || return 78
   if [ "${action:-deploy}" != "rollback" ] && [ -n "${receipt_host_dir}" ]; then
     if [ ! -d "${receipt_host_dir}" ] || [ ! -r "${receipt_host_dir}" ] || [ ! -x "${receipt_host_dir}" ]; then
       echo "VM-102 receipt source preflight: blocked reason=unavailable" >&2

@@ -5080,3 +5080,78 @@ def test_deploy_and_rollback_accept_control_bytes_in_inline_comments(tmp_path, c
     rolled_back = _run_rollback(root, env, previous_sha, channel=channel)
     assert rolled_back.returncode == 0, rolled_back.stdout + rolled_back.stderr
     assert "synthetic" not in deployed.stdout + deployed.stderr + rolled_back.stdout + rolled_back.stderr
+
+
+@pytest.mark.parametrize("channel", ["dev", "test"])
+@pytest.mark.parametrize(("action", "key"), [
+    ("deploy", "LLM_PROVIDER"), ("rollback", "LLM_PROVIDER"),
+    ("deploy", "VAULT_HOST_ROOT"), ("rollback", "VAULT_HOST_ROOT"),
+    ("deploy", "DEVUI_VM102_RECEIPT_HOST_DIR"),
+])
+def test_literal_selector_refusal_preserves_both_pins_before_effects(tmp_path, channel, action, key):
+    root, env, previous_sha = _deploy_harness(tmp_path)
+    (root / "next.py").write_text("# synthetic candidate\n")
+    subprocess.run(["git", "add", "next.py"], cwd=root, check=True)
+    subprocess.run(["git", "commit", "-qm", "synthetic candidate"], cwd=root, check=True)
+    current_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+    pin = root / f"config/deploy/{channel}.env"
+    previous = root / f"config/deploy/{channel}.previous.env"
+    value = "mock" if key == "LLM_PROVIDER" else "/fixture/root"
+    pin.write_text(
+        f"APP_IMAGE_TAG={current_sha if action == 'rollback' else previous_sha}\n"
+        f"{key}={value} # synthetic \x1b[32mOK\x1b[0m\nWATCHER_RUNTIME_ENV_FILE=./tmp/runtime.env\n"
+    )
+    previous.write_text(f"APP_IMAGE_TAG={previous_sha}\n")
+    before = pin.read_bytes(), previous.read_bytes()
+    result = (_run_rollback(root, env, previous_sha, channel=channel) if action == "rollback"
+              else _run_deploy(root, env, current_sha, channel=channel))
+    assert result.returncode == 78, result.stdout + result.stderr
+    assert (pin.read_bytes(), previous.read_bytes()) == before
+    assert not (tmp_path / "docker-called").exists()
+    assert "synthetic" not in result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("channel", ["dev", "test"])
+@pytest.mark.parametrize("action", ["deploy", "rollback"])
+def test_runtime_provider_override_preserves_literal_comment_compatibility(tmp_path, channel, action):
+    root, env, previous_sha = _deploy_harness(tmp_path)
+    runtime = root / "tmp/runtime.env"
+    with runtime.open("a") as handle:
+        handle.write("LLM_PROVIDER=mock\n")
+    (root / "next.py").write_text("# synthetic candidate\n")
+    subprocess.run(["git", "add", "next.py"], cwd=root, check=True)
+    subprocess.run(["git", "commit", "-qm", "synthetic candidate"], cwd=root, check=True)
+    current_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+    if action == "deploy":
+        env["FAKE_SHA"] = current_sha
+    pin = root / f"config/deploy/{channel}.env"
+    previous = root / f"config/deploy/{channel}.previous.env"
+    pin.write_text(
+        f"APP_IMAGE_TAG={current_sha if action == 'rollback' else previous_sha}\n"
+        "LLM_PROVIDER=mock # synthetic \x1b[32mOK\x1b[0m\nWATCHER_RUNTIME_ENV_FILE=./tmp/runtime.env\n"
+    )
+    previous.write_text(f"APP_IMAGE_TAG={previous_sha}\n")
+    result = (_run_rollback(root, env, previous_sha, channel=channel) if action == "rollback"
+              else _run_deploy(root, env, current_sha, channel=channel))
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert f"APP_IMAGE_TAG={previous_sha if action == 'rollback' else current_sha}" in pin.read_text()
+    assert "synthetic" not in result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("channel", ["dev", "test"])
+def test_rollback_ignores_unused_receipt_selector(tmp_path, channel):
+    root, env, previous_sha = _deploy_harness(tmp_path)
+    (root / "next.py").write_text("# synthetic candidate\n")
+    subprocess.run(["git", "add", "next.py"], cwd=root, check=True)
+    subprocess.run(["git", "commit", "-qm", "synthetic candidate"], cwd=root, check=True)
+    current_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+    pin = root / f"config/deploy/{channel}.env"
+    previous = root / f"config/deploy/{channel}.previous.env"
+    pin.write_text(
+        f"APP_IMAGE_TAG={current_sha}\nDEVUI_VM102_RECEIPT_HOST_DIR=/fixture/root # \x1b[0m\n"
+        "WATCHER_RUNTIME_ENV_FILE=./tmp/runtime.env\n"
+    )
+    previous.write_text(f"APP_IMAGE_TAG={previous_sha}\n")
+    result = _run_rollback(root, env, previous_sha, channel=channel)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert f"APP_IMAGE_TAG={previous_sha}" in pin.read_text()

@@ -359,6 +359,8 @@ for channel_pin in "${pin_file}" "${previous_pin_file}"; do
   fi
 done
 unset channel_pin
+deploy_channel_compose_selectors_preflight \
+  "${pin_file}" "${DEPLOY_CHANNEL_RUNTIME_ENV_FILE}" || exit $?
 
 # Pin the topology declaration from the governed channel file before the
 # shared deployment wrapper runs. Do not inherit an ambient shell value across

@@ -484,9 +484,9 @@ def _validate_deploy_channel_settings(config: LinuxConfig, *, principal_cutover:
     from app.config.activation_scope import validate_activation_scope
 
     pin = config.root / 'config/deploy' / (config.channel + '.env')
-    values = _channel_values(pin, {
-        'DEPLOY_ACTIVATION_SCOPE', 'MVR03_PRINCIPAL_LOOPBACK_LISTENER',
-    }, syntax='plain-raw') if pin.exists() else {}
+    values = _channel_values(pin, {'DEPLOY_ACTIVATION_SCOPE'}, syntax='plain-raw') if pin.exists() else {}
+    if principal_cutover and pin.exists():
+        values.update(_channel_values(pin, {'MVR03_PRINCIPAL_LOOPBACK_LISTENER'}, syntax='plain-raw'))
     if pin.exists():
         values.update(_channel_values(pin, {'DESIGN_HANDOFF_APP_LOCAL_SETTINGS'}))
     if config.channel == 'prod' and pin.exists():

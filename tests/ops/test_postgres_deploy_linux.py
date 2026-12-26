@@ -768,3 +768,20 @@ def test_native_keeps_compose_quoted_selectors_opaque(tmp_path, leading, quote):
     assert database_input_files(config)[1] == tmp_path / "tmp/runtime.env"
     assert effective_database_fields(config, {})["host"] == "db"
     assert channel_selected_values(text, {"VAULT_HOST_ROOT"})["VAULT_HOST_ROOT"] == "/fixture/real"
+
+
+@pytest.mark.parametrize("channel", ["dev", "test"])
+@pytest.mark.parametrize("quote", ["", "'", '"'])
+def test_native_listener_comment_only_requires_literal_for_cutover(tmp_path, channel, quote):
+    from types import SimpleNamespace
+    from app.ops.postgres_deploy_linux import _validate_deploy_channel_settings
+
+    deploy = tmp_path / "config/deploy"
+    deploy.mkdir(parents=True)
+    (deploy / f"{channel}.env").write_text(
+        f"MVR03_PRINCIPAL_LOOPBACK_LISTENER={quote}0{quote} # synthetic \x1b[0m\n"
+    )
+    config = SimpleNamespace(root=tmp_path, channel=channel)
+    _validate_deploy_channel_settings(config, principal_cutover=False)
+    with pytest.raises(PostgresDeployError):
+        _validate_deploy_channel_settings(config, principal_cutover=True)
