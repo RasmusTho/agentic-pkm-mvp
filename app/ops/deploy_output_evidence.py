@@ -29,10 +29,14 @@ _CODE_KEYS = frozenset({
     "command", "output", "request", "receipt", "enabled", "path_class",
 })
 _CODE_VALUE = re.compile(r"[a-z0-9_.:-]{1,64}")
-_ASSIGNMENT = re.compile(r"\b([A-Za-z_][A-Za-z0-9_.-]*)=(\"[^\"]*\"|'[^']*'|\S+)")
+# A value runs across adjacent quoted and unquoted parts, as a shell joins them
+# (``'a'\\''b'``), and a double-quoted part ends only at an unescaped quote. Nothing of a
+# value is left behind after its first quote.
+_VALUE = r"((?:\"(?:[^\"\\]|\\.)*\"?|'[^']*'?|\\.|[^\s'\"\\])+)"
+_ASSIGNMENT = re.compile(r"\b([A-Za-z_][A-Za-z0-9_.-]*)=" + _VALUE)
 _SECRET_PAIR = re.compile(
     r"(?i)\b([\w.-]*(?:password|passwd|secret|token|api[_-]?key|authorization|bearer|dsn|"
-    r"credential|private[_-]?key|key|cookie)[\w.-]*)(\"?\s*[:]\s*)(\"[^\"]*\"|'[^']*'|\S+)"
+    r"credential|private[_-]?key|key|cookie)[\w.-]*)([\"']?\s*(?:=>?|:)\s*)" + _VALUE
 )
 _BEARER = re.compile(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}")
 _DSN = re.compile(r"(?i)\b(postgres(?:ql)?|mysql|redis|amqp|mongodb(?:\+srv)?)://\S+")

@@ -20,6 +20,14 @@ from app.ops import deploy_output_evidence as evidence
     ("HEIMDAL_RAW_STORE_KEY: " + "3f" * 32, "3f" * 32),
     ('{"raw_store_key": "abc-canary"}', "abc-canary"),
     ("bare " + "ab" * 32, "ab" * 32),
+    ("{'password': 'pw-canary'}", "pw-canary"),
+    ("{'db_password': \"pw-canary\"}", "pw-canary"),
+    ('{"password": "pw\\"esc-canary"}', "esc-canary"),
+    ("PASSWORD='pw\\'esc-canary'", "esc-canary"),
+    ("TOKEN=\"tok\\\" esc-canary\"", "esc-canary"),
+    ("+ DB_PASSWORD='hunt'\\''er2-canary'", "er2-canary"),
+    ("password = hunter2-canary", "hunter2-canary"),
+    ("token => abc-canary", "abc-canary"),
 ])
 def test_private_values_are_redacted(line: str, secret: str) -> None:
     redacted = evidence.redact_line(line)
