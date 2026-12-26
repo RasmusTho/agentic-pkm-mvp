@@ -3117,6 +3117,19 @@ back the app deploy: the deploy commits, journals the fixed notice
 `remote_mcp_restore: failed` (`restored` on success; absent where none was running). Exited remote containers are removed, not kept. When a deploy
 fails and keeps its target without a rollback, the services stay removed: use steps 1 and 5.
 
+The captured plan is also kept on the host, at
+`${REMOTE_MCP_RESTORE_STATE_DIR:-$XDG_STATE_HOME/agentic-pkm/remote-mcp-restore}/<channel>.json`
+(`~/.local/state` when `XDG_STATE_HOME` is unset), until a restore in the deploy or its rollback
+succeeds (#6879). It holds the same value-free fields. A later deploy that finds none of the
+services running uses that plan, so several failed deploys in a row do not lose the record that
+remote MCP ran. A failed deploy that removed the services and did not restore them journals the
+same notice next to its failure. A plan that a deploy captured but never needed, because it
+failed before it removed the services, is dropped when that deploy exits. To turn the profile off
+while a restore is pending, also delete that file, or the next deploy starts the services again.
+The automatic rollback's completeness check reads only service, state and health from
+`compose ps`, and waits within the deploy's health budget while a service is still `starting`;
+every other column stays private.
+
 **Enable (DEV/TEST qualification, after the owner go-ahead).** Run on the channel host, with the
 release tree of the running image for the renderer:
 

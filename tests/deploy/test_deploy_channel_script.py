@@ -12012,6 +12012,198 @@ fi
         assert not any(event.startswith("tailnet-bindings ") for event in _deploy_events(env))
 
 
+def _remote_mcp_harness(tmp_path: Path, *, running: bool, restore_rc: int = 0) -> tuple[Path, dict[str, str], str, Path, Path]:
+    """Deploy harness where remote MCP may run and the redeploy helper is observable (#6879)."""
+    root, env, sha = _deploy_harness(tmp_path)
+    _seed_previous_pin(root, sha)
+    bin_dir = tmp_path / "remote-mcp-bin"
+    bin_dir.mkdir()
+    real_docker = Path(env["PATH"].split(os.pathsep)[0]) / "docker"
+    running_flag = tmp_path / "remote-mcp-running"
+    if running:
+        running_flag.touch()
+    rows = "\\n".join(json.dumps({"Service": service, "State": "running", "Health": "healthy",
+                                  "Command": "private-canary"})
+                      for service in ("api", "worker", "watcher"))
+    starting = rows.replace('"Health": "healthy"', '"Health": "starting"', 1)
+    docker = bin_dir / "docker"
+    docker.write_text(f"""#!/usr/bin/env bash
+case "$*" in
+  "ps -q "*"com.docker.compose.service=remote-"*"status=running"*)
+    printf 'docker %s\\n' "$*" >> "${{FAKE_DEPLOY_EVENT_LOG:?}}"
+    [ -f {str(running_flag)!r} ] && printf '%064d\\n' 7
+    exit 0
+    ;;
+  "ps -aq "*"com.docker.compose.service=remote-mcp"*)
+    printf 'docker %s\\n' "$*" >> "${{FAKE_DEPLOY_EVENT_LOG:?}}"
+    [ -f {str(running_flag)!r} ] && printf '%064d\\n' 7
+    exit 0
+    ;;
+  "rm -f "*)
+    printf 'docker %s\\n' "$*" >> "${{FAKE_DEPLOY_EVENT_LOG:?}}"
+    rm -f {str(running_flag)!r}
+    exit 0
+    ;;
+  compose*" ps --all --format json")
+    printf 'docker %s\\n' "$*" >> "${{FAKE_DEPLOY_EVENT_LOG:?}}"
+    if [ -n "${{FAKE_PS_STARTING_COUNT:-}}" ]; then
+      seen=0; [ ! -f {str(tmp_path / "ps-count")!r} ] || seen="$(cat {str(tmp_path / "ps-count")!r})"
+      printf '%s\\n' "$((seen + 1))" > {str(tmp_path / "ps-count")!r}
+      if [ "${{seen}}" -lt "${{FAKE_PS_STARTING_COUNT}}" ]; then
+        printf '{starting}\\n'
+        exit 0
+      fi
+    fi
+    printf '{rows}\\n'
+    exit 0
+    ;;
+esac
+exec {str(real_docker)!r} "$@"
+""", encoding="utf-8")
+    docker.chmod(0o755)
+    redeploy_log = tmp_path / "redeploy.log"
+    python = bin_dir / "python"
+    python.write_text(f"""#!/usr/bin/env bash
+if [ "${{1:-}}" = "-m" ] && [ "${{2:-}}" = "app.remote_mcp.redeploy" ]; then
+  printf '%s\\n' "$3" >> {str(redeploy_log)!r}
+  case "$3" in
+    capture) printf '{{"schema":"fixture-plan"}}\\n' > "$7" ;;
+    restore)
+      [ "${{FAKE_REMOTE_MCP_RESTORE_RC:-0}}" = 0 ] || exit "${{FAKE_REMOTE_MCP_RESTORE_RC}}"
+      touch {str(running_flag)!r}
+      ;;
+  esac
+  exit 0
+fi
+exec {env["PYTHON"]!r} "$@"
+""", encoding="utf-8")
+    python.chmod(0o755)
+    env["PATH"] = f"{bin_dir}{os.pathsep}{env['PATH']}"
+    env["PYTHON"] = str(python)
+    env["FAKE_REMOTE_MCP_RESTORE_RC"] = str(restore_rc)
+    env["REMOTE_MCP_RESTORE_STATE_DIR"] = str(tmp_path / "remote-mcp-restore")
+    return root, env, sha, redeploy_log, running_flag
+
+
+def _redeploy_calls(log: Path) -> list[str]:
+    return log.read_text(encoding="utf-8").split() if log.exists() else []
+
+
+def test_failed_deploy_rollback_restores_retired_remote_mcp(tmp_path: Path) -> None:
+    root, env, sha, redeploy_log, running = _remote_mcp_harness(tmp_path, running=True)
+    env["FAKE_POSTDEPLOY_SMOKE"] = "fail"
+
+    result = _run_deploy(root, env, sha)
+
+    assert result.returncode == 73
+    assert "rollback runtime incomplete" not in result.stderr
+    assert _redeploy_calls(redeploy_log) == ["capture", "restore"]
+    assert running.exists()
+    # Restored: nothing is carried to the next deploy, and no notice is raised.
+    assert not (tmp_path / "remote-mcp-restore/dev.json").exists()
+    assert "YGGDRASIL_DEPLOY_NOTICE" not in result.stderr
+    assert "private-canary" not in result.stdout + result.stderr
+
+
+def test_rollback_remote_mcp_restore_failure_is_recorded(tmp_path: Path) -> None:
+    root, env, sha, redeploy_log, running = _remote_mcp_harness(tmp_path, running=True, restore_rc=5)
+    env["FAKE_POSTDEPLOY_SMOKE"] = "fail"
+
+    result = _run_deploy(root, env, sha)
+
+    assert result.returncode == 73
+    assert _redeploy_calls(redeploy_log) == ["capture", "restore"]
+    assert not running.exists()
+    assert result.stderr.count("YGGDRASIL_DEPLOY_NOTICE=remote_mcp_restore_failed") == 1
+    assert "YGGDRASIL_DEPLOY_FAILURE_STAGE=ui_smoke" in result.stderr
+    assert (tmp_path / "remote-mcp-restore/dev.json").read_text(encoding="utf-8").startswith('{"schema"')
+
+
+def test_remote_mcp_plan_survives_consecutive_failed_deploys(tmp_path: Path) -> None:
+    """Several failed deploys in a row keep the record that remote MCP was running."""
+    root, env, sha, redeploy_log, running = _remote_mcp_harness(tmp_path, running=True, restore_rc=5)
+    env["FAKE_POSTDEPLOY_SMOKE"] = "fail"
+    pending = tmp_path / "remote-mcp-restore/dev.json"
+
+    for _ in range(2):
+        result = _run_deploy(root, env, sha)
+        assert result.returncode == 73
+        assert not running.exists()
+        assert pending.is_file()
+        assert "YGGDRASIL_DEPLOY_NOTICE=remote_mcp_restore_failed" in result.stderr
+    # The second deploy found nothing running and carried the first deploy's plan.
+    assert _redeploy_calls(redeploy_log) == ["capture", "restore", "restore"]
+    assert "carrying the plan of an earlier deploy" in result.stderr
+
+    env["FAKE_POSTDEPLOY_SMOKE"] = "pass"
+    env["FAKE_REMOTE_MCP_RESTORE_RC"] = "0"
+    result = _run_deploy(root, env, sha)
+
+    assert result.returncode == 0, result.stderr
+    assert _redeploy_calls(redeploy_log)[-1] == "restore"
+    assert running.exists()
+    assert not pending.exists()
+    assert "YGGDRASIL_DEPLOY_NOTICE" not in result.stderr
+
+
+def test_deploy_without_remote_mcp_keeps_no_plan(tmp_path: Path) -> None:
+    root, env, sha, redeploy_log, running = _remote_mcp_harness(tmp_path, running=False)
+    env["FAKE_POSTDEPLOY_SMOKE"] = "fail"
+
+    result = _run_deploy(root, env, sha)
+
+    assert result.returncode == 73
+    assert _redeploy_calls(redeploy_log) == []
+    assert not (tmp_path / "remote-mcp-restore").exists()
+    assert "YGGDRASIL_DEPLOY_NOTICE" not in result.stderr
+
+
+def test_rollback_waits_for_starting_services_before_restoring_remote_mcp(tmp_path: Path) -> None:
+    root, env, sha, redeploy_log, running = _remote_mcp_harness(tmp_path, running=True)
+    env["FAKE_POSTDEPLOY_SMOKE"] = "fail"
+    env["FAKE_PS_STARTING_COUNT"] = "1"
+    env["DEPLOY_HEALTH_TIMEOUT_SECONDS"] = "10"
+
+    result = _run_deploy(root, env, sha)
+
+    assert result.returncode == 73
+    assert "rollback runtime incomplete" not in result.stderr
+    assert _redeploy_calls(redeploy_log) == ["capture", "restore"]
+    assert running.exists()
+
+
+def test_unneeded_remote_mcp_plan_is_dropped_when_nothing_was_retired(tmp_path: Path) -> None:
+    """A deploy that stops before it retires anything leaves no plan to restart MCP later."""
+    root, env, sha, redeploy_log, running = _remote_mcp_harness(tmp_path, running=True)
+    # The pin write fails: no service, remote MCP included, has been touched yet.
+    env["FAKE_MV_FAIL_MATCH"] = "config/deploy/dev.env"
+    env["FAKE_MV_COUNTER_FILE"] = str(tmp_path / "mv-count")
+
+    result = _run_deploy(root, env, sha)
+
+    assert result.returncode != 0
+    assert not any("com.docker.compose.service=remote-mcp" in event and "ps -aq" in event
+                   for event in _deploy_events(env))
+    assert _redeploy_calls(redeploy_log) == ["capture"]
+    assert running.exists()
+    assert not (tmp_path / "remote-mcp-restore/dev.json").exists()
+    assert "YGGDRASIL_DEPLOY_NOTICE" not in result.stderr
+
+
+def test_remote_mcp_restore_works_without_a_state_root(tmp_path: Path) -> None:
+    """Without HOME or a state dir the plan is not kept, and the deploy still restores (#6879)."""
+    root, env, sha, redeploy_log, running = _remote_mcp_harness(tmp_path, running=True)
+    for key in ("REMOTE_MCP_RESTORE_STATE_DIR", "XDG_STATE_HOME", "HOME"):
+        env.pop(key, None)
+
+    result = _run_deploy(root, env, sha)
+
+    assert result.returncode == 0, result.stderr
+    assert "the plan is kept for this deploy only" in result.stderr
+    assert _redeploy_calls(redeploy_log) == ["capture", "restore"]
+    assert running.exists()
+
+
 def _failing_docker(tmp_path: Path, env: dict[str, str], *, fail: tuple[str, ...],
                     fail_once: tuple[str, ...] = (), logs: str = "") -> None:
     """Fail exact docker calls in front of the harness stub (#6878)."""

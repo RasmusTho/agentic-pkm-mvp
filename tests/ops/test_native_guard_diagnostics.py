@@ -318,6 +318,27 @@ def test_committed_deploy_notice_is_allowlisted(
     ).encode("ascii") for code in expected]
 
 
+def test_failed_deploy_journals_remote_mcp_notice_with_its_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A rolled-back deploy that left remote MCP down says so next to its failure (#6879)."""
+    from app.ops import postgres_deploy_linux as linux
+
+    emitted: list[bytes] = []
+    monkeypatch.setattr(linux, "_emit_native_diagnostic", emitted.append)
+    monkeypatch.setattr(linux.subprocess, "run", lambda *args, **kwargs: subprocess.CompletedProcess(
+        args, 73, "", "secret-canary\nYGGDRASIL_DEPLOY_FAILURE_STAGE=ui_smoke\n"
+        "YGGDRASIL_DEPLOY_NOTICE=remote_mcp_restore_failed\n"))
+    with pytest.raises(linux.PostgresDeployError):
+        linux._command(["private-child"], deploy_diagnostics=True)
+    assert emitted == [
+        b"PRIORITY=4\nSYSLOG_IDENTIFIER=yggdrasil-bws-deploy\n"
+        b"MESSAGE=native deployment notice: class=remote_mcp_restore_failed\n",
+        b"PRIORITY=3\nSYSLOG_IDENTIFIER=yggdrasil-bws-deploy\n"
+        b"MESSAGE=native deployment failure: stage=ui_smoke class=command_failed\n",
+    ]
+
+
 def test_supervised_instance_prepare_failure_records_step(
     monkeypatch: pytest.MonkeyPatch, tmp_path,
 ) -> None:
