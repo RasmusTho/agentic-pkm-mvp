@@ -5067,6 +5067,7 @@ def test_deploy_and_rollback_accept_control_bytes_in_inline_comments(tmp_path, c
     subprocess.run(["git", "add", "next.py"], cwd=root, check=True)
     subprocess.run(["git", "commit", "-qm", "synthetic candidate"], cwd=root, check=True)
     current_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+    pin = root / f"config/deploy/{channel}.env"
     pin.write_text(
         f"APP_IMAGE_TAG={current_sha}\nDESIGN_HANDOFF_APP_LOCAL_SETTINGS={quote}{path}{quote}{comment}\n"
         "WATCHER_RUNTIME_ENV_FILE=./tmp/runtime.env\n"

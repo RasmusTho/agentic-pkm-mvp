@@ -1029,6 +1029,10 @@ the [runtime receipt](https://github.com/RasmusTho/agentic-pkm-mvp/issues/6347#i
   control while host-global instance-ownership state stays owned by the configured runtime UID/GID;
   see [Deployment and environments](deployment/DEPLOYMENT_AND_ENVIRONMENTS.md#root-owned-image-bake-vs-host-uid-remapped-runtime-user-2991-3047)
   for the canonical path, ownership, and receipt contract.
+- Channel deployment reads quoted multiline pin values as single records. Apparent directives
+  inside those values cannot select a listener or override a real setting. See the
+  [Deploy procedure](deployment/DEPLOYMENT_AND_ENVIRONMENTS.md#deploy-procedure) for preflight
+  and pin preservation behavior.
 - Native Linux BWS activation runs a fixed source-only API one-shot after migrations and before
   normal service recreation, using the existing source-backed producer in the same target,
   selected vault, PostgreSQL credentials delivered through files and transient API consumer
