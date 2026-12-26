@@ -241,7 +241,7 @@ def native_endpoint(channel: str, operation: str, run: str, revision: str,
 
     _arguments(channel, operation, run, revision, stage, binding)
     native = acceptance.NativeChannel(channel, operation)
-    _, identity = acceptance.qualified_identity(native)
+    native_root, identity = acceptance.qualified_identity(native)
     snapshot = Path(__file__).resolve().parents[2]
     acceptance.require_local_candidate(snapshot, revision)
     if (identity["source_sha"] != revision or identity["operation_id"] != operation
@@ -258,7 +258,7 @@ def native_endpoint(channel: str, operation: str, run: str, revision: str,
     if stage == "isolate":
         if binding[:64] != qualified:
             raise OperationsAcceptanceRefusal("native_qualification_changed")
-        proof = acceptance.run_isolated(snapshot, identity)
+        proof = acceptance.run_isolated(snapshot, identity, lease_root=native_root)
     elif stage == "observe":
         if binding != qualified:
             raise OperationsAcceptanceRefusal("native_qualification_changed")

@@ -233,7 +233,7 @@ def isolated_container_state(identifier: str, name: str, image: str, source: Pat
         raise OperationsAcceptanceRefusal("isolated_container_unqualified") from None
 
 
-def run_isolated(root: Path, identity: dict[str, Any]) -> dict[str, Any]:
+def run_isolated(root: Path, identity: dict[str, Any], *, lease_root: Path | None = None) -> dict[str, Any]:
     """Run the exact image and Git snapshot in a networkless disposable container."""
     from uuid import uuid4
     revision, tree, image = identity["source_sha"], identity["resource_tree"], identity["api_image_id"]
@@ -271,13 +271,15 @@ def run_isolated(root: Path, identity: dict[str, Any]) -> dict[str, Any]:
         try:
             isolated_container_state(identifier, name, image, source)
             manifest = {key: identity[key] for key in ("resource_hashes", "producer_hashes")}
-            argv = [sys.executable, "scripts/run_with_host_lease.py", "--resource", "pytest-not-pg",
+            argv = [sys.executable, str(root / "scripts/run_with_host_lease.py"), "--resource", "pytest-not-pg",
                 "--execution-id", "module-boundary-" + revision[:12], "--wait-seconds", "120", "--",
                 "docker", "start", "--attach", "--interactive", identifier]
             env = {"PATH": "/usr/local/bin:/usr/bin:/bin", "LANG": "C.UTF-8",
                    "PYTHONDONTWRITEBYTECODE": "1"}
             try:
-                result = subprocess.run(argv, cwd=root, env=env, input=json.dumps(manifest),
+                # The native checkout owns the shared repo-common lease. The
+                # private snapshot has a separate Git common directory.
+                result = subprocess.run(argv, cwd=lease_root or root, env=env, input=json.dumps(manifest),
                     capture_output=True, text=True, timeout=720, check=False)
             except (OSError, subprocess.TimeoutExpired):
                 raise OperationsAcceptanceRefusal("isolated_execution_uncertain") from None

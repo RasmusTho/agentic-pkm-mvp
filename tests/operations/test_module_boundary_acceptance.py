@@ -690,13 +690,15 @@ def test_isolated_readonly_image_invocation(tmp_path, monkeypatch):
     def execute(argv, **kwargs):
         calls.append(argv)
         assert "--resource" in argv and "pytest-not-pg" in argv
+        assert argv[1] == str(tmp_path / "scripts/run_with_host_lease.py")
+        assert kwargs["cwd"] == tmp_path / "native-root"
         proof = {"cases": {name: {"status": "passed", "seconds": 0.1} for name in acceptance.ISOLATED_CASES},
                  "junit_sha256": "8" * 64}
         return SimpleNamespace(returncode=0, stdout="YGG_MODULE_BOUNDARY=" + json.dumps(proof))
 
     monkeypatch.setattr(acceptance, "command", command)
     monkeypatch.setattr(acceptance.subprocess, "run", execute)
-    proof = acceptance.run_isolated(tmp_path, ident)
+    proof = acceptance.run_isolated(tmp_path, ident, lease_root=tmp_path / "native-root")
     acceptance.require_isolated_evidence(proof, ident)
     create = next(argv for argv in calls if argv[:2] == ["docker", "create"])
     assert "--read-only" in create and create[create.index("--network") + 1] == "none"
@@ -815,7 +817,8 @@ def _split_hosts(tmp_path, monkeypatch):
         "isolation": "network-none-readonly-tmpfs", "junit_sha256": "8" * 64,
         "started_at": 1, "finished_at": 2,
         "cases": {name: {"status": "passed"} for name in acceptance.ISOLATED_CASES}}
-    def isolate(*args):
+    def isolate(*args, **kwargs):
+        assert kwargs["lease_root"] == tmp_path
         state["isolated"] += 1
         assert [x[:2] for x in state["calls"][:2]] == [("test", "qualify"), ("dev", "qualify")]
         return isolated
