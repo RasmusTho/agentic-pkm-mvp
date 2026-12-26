@@ -1698,3 +1698,38 @@ def test_export_runtime_env_no_duplicate_provider_keys(tmp_path: Path) -> None:
     assert sum(1 for line in lines if line.startswith("LLM_PROVIDER=")) == 1
     assert sum(1 for line in lines if line.startswith("LLM_MODEL=")) == 1
     assert sum(1 for line in lines if line.startswith("OPENAI_BASE_URL=")) == 1
+
+
+@pytest.mark.parametrize("no_vault", [False, True])
+def test_export_ignores_unused_multiline_ollama_model_default(tmp_path: Path, no_vault: bool) -> None:
+    root, target, env = _synthetic_runtime_env_with_db(tmp_path)
+    (root / ".env").write_text("OLLAMA_MODEL='unused\nUNEXPECTED_FIELD=1'\n", encoding="utf-8")
+    env.update(LLM_PROVIDER="mock", NO_VAULT_MODE=str(int(no_vault)))
+    result = subprocess.run(["bash", "scripts/export_runtime_env.sh"], cwd=root, env=env,
+                            capture_output=True, text=True, check=False)
+    assert result.returncode == 0, "unused default blocked export"
+    lines = target.read_text(encoding="utf-8").splitlines()
+    keys = [line.partition("=")[0] for line in lines if "=" in line]
+    assert len(keys) == len(set(keys))
+    assert "LLM_PROVIDER=mock" in lines
+    assert "OLLAMA_MODEL" not in keys and "UNEXPECTED_FIELD" not in keys
+
+
+def test_export_validates_selected_ollama_model_default(tmp_path: Path) -> None:
+    root, target, env = _synthetic_runtime_env_with_db(tmp_path)
+    (root / ".env").write_text("OLLAMA_MODEL='private-canary\nUNEXPECTED_FIELD=1'\n", encoding="utf-8")
+    previous = b"previous=preserved\n"
+    target.write_bytes(previous)
+    env.update(LLM_PROVIDER="ollama", OLLAMA_URL="http://synthetic.invalid")
+    result = subprocess.run(["bash", "scripts/export_runtime_env.sh"], cwd=root, env=env,
+                            capture_output=True, text=True, check=False)
+    assert result.returncode != 0, "selected multiline model was accepted"
+    assert target.read_bytes() == previous, "previous target changed"
+    assert "private-canary" not in result.stdout + result.stderr, "value disclosed"
+    env["OLLAMA_MODEL"] = "explicit-model"
+    result = subprocess.run(["bash", "scripts/export_runtime_env.sh"], cwd=root, env=env,
+                            capture_output=True, text=True, check=False)
+    assert result.returncode == 0, "explicit model did not override default"
+    lines = target.read_text(encoding="utf-8").splitlines()
+    assert "OLLAMA_MODEL=explicit-model" in lines and "LLM_MODEL=explicit-model" in lines
+    assert not any(line.startswith("UNEXPECTED_FIELD=") for line in lines)

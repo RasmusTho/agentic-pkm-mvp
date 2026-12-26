@@ -1428,3 +1428,17 @@ def test_operator_invocation_still_writes_repo_runtime_env(tmp_path: Path) -> No
     content = written.read_text(encoding="utf-8")
     assert f"VAULT_HOST_ROOT={vault}" in content
     assert "VAULT_ROOT=/app/vault" in content
+
+
+def test_startup_ignores_unused_multiline_ollama_model_default(tmp_path: Path) -> None:
+    env = _writer_env(tmp_path / "startup")
+    repo = Path(env["STARTUP_HARNESS_REPO_ROOT"])
+    (repo / ".env").write_text("OLLAMA_MODEL='unused\nUNEXPECTED_FIELD=1'\n", encoding="utf-8")
+    env["LLM_PROVIDER"] = "mock"
+    status = _wait_writer(_start_writer(env))
+    assert status == 0, "unused default blocked startup"
+    lines = Path(env["RUNTIME_ENV_PATH"]).read_text(encoding="utf-8").splitlines()
+    keys = [line.partition("=")[0] for line in lines if "=" in line]
+    assert len(keys) == len(set(keys))
+    _assert_runtime_match("LLM_PROVIDER=mock" in lines, "provider")
+    assert "OLLAMA_MODEL" not in keys and "UNEXPECTED_FIELD" not in keys
