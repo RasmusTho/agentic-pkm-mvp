@@ -999,6 +999,15 @@ the [runtime receipt](https://github.com/RasmusTho/agentic-pkm-mvp/issues/6347#i
   Pinned Compose deployments that still invoke `python -m app.workers.outbox_worker`
   replace that process with the same CLI entrypoint. Retire this compatibility path
   once all channel deployment roots and rollback configurations use the CLI directly.
+- DEV and TEST start every candidate under the Compose files of their installed deploy root,
+  not the candidate's own (#6992). `config/deploy/pinned_compose_entrypoints.json` lists the
+  entrypoints those roots run, and `tests/architecture/test_pinned_compose_entrypoints.py`
+  refuses a PR whose tree no longer provides one (`pinned_entrypoint_missing`,
+  `pinned_entrypoint_exits`, `pinned_entrypoint_not_runnable`,
+  `pinned_entrypoint_command_missing`, `pinned_entrypoint_script_missing`). When a deploy root
+  is reinstalled, regenerate the list with
+  `python -m app.ops.pinned_compose_entrypoints snapshot --root <sha>=dev,test` for every root
+  still in use; a compatibility shim can go only after no listed root runs it.
 - The watcher runs `python -m app.cli watcher run` (registry loop; emits `ingest.vault.changed` / `panel.scan.requested` DB outbox events and appends `watcher.run` audit rows to the JSONL event log).
 - Governed channel deploys run the `migrate` service as an explicit one-shot step before recreating
   long-lived services. When HAR-02's legacy raw-evidence backfill is present, that exact invocation
