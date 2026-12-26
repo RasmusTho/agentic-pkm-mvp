@@ -7,7 +7,6 @@ from dataclasses import replace
 from types import SimpleNamespace
 from uuid import UUID
 
-import grimp
 import pytest
 
 from app.cli.outbox_worker import production_outbox_handlers
@@ -73,6 +72,8 @@ def _tick(monkeypatch, root, message, handlers):
 
 
 def test_dispatch_failure_policy_contract(tmp_path, monkeypatch):
+    import grimp
+
     graph = grimp.build_graph("app", include_external_packages=False, cache_dir=None)
     assert not _forbidden_edges(graph)
     graph.add_import(importer="app.llm.embed_queue", imported="app.workers.outbox_worker")

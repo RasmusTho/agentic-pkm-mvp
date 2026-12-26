@@ -94,7 +94,7 @@ from app.outbox.durable import (
     poll_outbox_one,
     write_outbox_event,
 )
-from app.outbox.claims import STORE_ATOMIC_DISPATCH_TOPICS
+from app.outbox.claims import OutboxClaim, STORE_ATOMIC_DISPATCH_TOPICS
 from app.outbox.dispatch_topics import SINGLETON_EFFECT_TOPICS
 from app.outbox.diagnostics import append_jsonl_outbox_event
 from app.vault.paths import NoVaultSelectedError
@@ -216,12 +216,17 @@ class _IndexEffectAdmission:
             raise MissingWorkerHandler("index handler returned without admitting its effect")
 
 
-def _index_handlers(message, handlers, admission):
+def _index_handlers(
+    message: Mapping[str, Any], handlers: WorkerHandlers | None, admission: _IndexEffectAdmission
+) -> WorkerHandlers:
     process = _require_handler(handlers, "process_indexer_event")
+    assert handlers is not None
     return replace(handlers, process_indexer_event=partial(process, before_effect=admission))
 
 
-def _dispatch_admission(message, handlers):
+def _dispatch_admission(
+    message: Mapping[str, Any], handlers: WorkerHandlers | None
+) -> tuple[WorkerHandlers | None, _IndexEffectAdmission | bool]:
     if message.get("topic") == INDEX_EMBEDDING_REQUESTED:
         _validate_dispatch_payload(INDEX_EMBEDDING_REQUESTED, message.get("payload") or {}, message=message)
         admission = _IndexEffectAdmission(message, handlers)
@@ -229,7 +234,7 @@ def _dispatch_admission(message, handlers):
     return handlers, _begin_feature_effect(message, handlers)
 
 
-def _require_index_admission(guarded) -> None:
+def _require_index_admission(guarded: _IndexEffectAdmission | bool) -> None:
     if isinstance(guarded, _IndexEffectAdmission):
         guarded.require()
 
@@ -542,7 +547,7 @@ def run_once(
     )
     event_id = _event_id_from_message(message)
     with worker_effect_window(message, runtime=binding_runtime):
-        guarded = False
+        guarded: _IndexEffectAdmission | bool = False
         try:
             dispatch_handlers, guarded = _dispatch_admission(message, handlers)
             _dispatch_topic(
@@ -658,7 +663,16 @@ _DRAIN_CLAIM_WAITS = 50
 _DRAIN_CLAIM_WAIT_SECONDS = 0.2
 
 
-def _drain_index_effect(conn, claim, message, payload, trace_id, vault_root, handlers, context):
+def _drain_index_effect(
+    conn: Any,
+    claim: OutboxClaim,
+    message: Mapping[str, Any],
+    payload: Mapping[str, Any],
+    trace_id: str,
+    vault_root: Path,
+    handlers: WorkerHandlers | None,
+    context: Mapping[str, Any],
+) -> str:
     from app.outbox import claims
     from app.outbox.durable import open_outbox_txn_conn
 
@@ -666,7 +680,7 @@ def _drain_index_effect(conn, claim, message, payload, trace_id, vault_root, han
     admission = _IndexEffectAdmission(message, handlers)
     try:
         with ExitStack() as effects:
-            def enter_effect():
+            def enter_effect() -> None:
                 nonlocal claim, txn
                 claim = claims.mark_effect_pending(conn, claim, {
                     "contract": SINGLETON_DRAIN_CONTRACT, "kind": "singleton_drain",
@@ -2879,7 +2893,7 @@ def run(
                 with worker_effect_window(
                     message, runtime=binding_runtime
                 ), start_span("worker.consume", trace_id, {"topic": topic}):
-                    guarded = False
+                    guarded: _IndexEffectAdmission | bool = False
                     try:
                         dispatch_handlers, guarded = _dispatch_admission(message, handlers)
                         # Dispatch through the single shared table so run() and
