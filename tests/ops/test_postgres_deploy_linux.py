@@ -606,3 +606,55 @@ def test_native_accepts_existing_quoted_comment_and_bom_in_previous_pin(tmp_path
         '\ufeff# metadata\nOTHER="note"\u00a0 # comment\nAPP_IMAGE_TAG=' + "b" * 40 + "\n", encoding="utf-8",
     )
     assert database_input_files(SimpleNamespace(root=tmp_path, channel="dev"))[0] == deploy / "dev.env"
+
+
+@pytest.mark.parametrize("channel", ["dev", "test"])
+@pytest.mark.parametrize("key", ["DATABASE_URL", "DB_DSN", "VAULT_HOST_ROOT"])
+def test_native_rejects_carriage_return_in_protected_header(tmp_path, channel, key):
+    from types import SimpleNamespace
+    from app.ops.postgres_deploy_linux import database_input_files
+
+    deploy = tmp_path / "config/deploy"
+    deploy.mkdir(parents=True)
+    (deploy / f"{channel}.env").write_bytes(f"{key}\r=/fixture/alternate\n".encode())
+    with pytest.raises(PostgresDeployError):
+        database_input_files(SimpleNamespace(root=tmp_path, channel=channel))
+
+
+@pytest.mark.parametrize("suffix", ["  ", ' # label="synthetic-detail"'])
+@pytest.mark.parametrize("ending", [b"\n", b"\r\n"])
+def test_native_migration_baseline_uses_validated_image_identity(tmp_path, monkeypatch, suffix, ending):
+    import subprocess
+    from types import SimpleNamespace
+    from app.ops import postgres_deploy_linux as linux
+
+    def git(*args):
+        return subprocess.check_output(
+            ["git", "-c", "user.name=Synthetic", "-c", "user.email=synthetic@example.invalid",
+             "-c", "commit.gpgsign=false", *args], cwd=tmp_path, text=True,
+        ).strip()
+
+    git("init", "-q")
+    (tmp_path / "source").write_text("baseline")
+    git("add", "source")
+    git("commit", "-qm", "baseline")
+    baseline = git("rev-parse", "HEAD")
+    (tmp_path / "source").write_text("target")
+    git("add", "source")
+    git("commit", "-qm", "target")
+    target = git("rev-parse", "HEAD")
+    deploy = tmp_path / "config/deploy"
+    deploy.mkdir(parents=True)
+    (deploy / "dev.env").write_bytes(f"APP_IMAGE_TAG={baseline}{suffix}".encode() + ending)
+    config = SimpleNamespace(root=tmp_path, channel="dev")
+    calls = []
+    original = linux._git_bytes
+
+    def observe(root, *args):
+        calls.append(args[0])
+        return original(root, *args)
+
+    monkeypatch.setattr(linux, "_git_bytes", observe)
+    assert linux._migration_baseline(config, target) == baseline
+    assert not linux._raw_representation_migration_pending(config, target)
+    assert "diff" in calls and "ls-tree" not in calls

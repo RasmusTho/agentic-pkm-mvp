@@ -380,17 +380,9 @@ if [ "${action}" = "deploy" ] && [ "${MVR03_PRINCIPAL_CUTOVER:-0}" = "1" ]; then
 fi
 
 read_pin() {
-  local file="$1" value
-  local pattern='^([0-9a-f]{40})([[:blank:]]+#.*)?[[:blank:]]*$'
+  local file="$1"
   [ -f "${file}" ] || return 1
-  value="$(_deploy_channel_env_value "${file}" APP_IMAGE_TAG)" || return 78
-  value="${value%$'\r'}"
-  [ -n "${value}" ] || return 0
-  if [[ "${value}" =~ ${pattern} ]]; then
-    printf '%s\n' "${BASH_REMATCH[1]}"
-  else
-    return 78
-  fi
+  _deploy_channel_env_value "${file}" APP_IMAGE_TAG
 }
 
 read_pin_digest() {

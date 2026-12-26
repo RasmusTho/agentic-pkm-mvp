@@ -1875,7 +1875,8 @@ def test_startup_does_not_promote_unicode_whitespace_to_authority(tmp_path, key,
     assert not observation.exists()
 
 
-def test_startup_preserves_bom_comment_before_channel_settings(tmp_path: Path) -> None:
+@pytest.mark.parametrize("first_record", ["# metadata", 'OTHER="note"', ""])
+def test_startup_preserves_bom_before_channel_records(tmp_path: Path, first_record: str) -> None:
     env = _prepare_idle_writer(tmp_path)
     repo = Path(env["STARTUP_HARNESS_REPO_ROOT"])
     config = repo / "config"
@@ -1883,7 +1884,7 @@ def test_startup_preserves_bom_comment_before_channel_settings(tmp_path: Path) -
     (config / "deploy").mkdir(parents=True)
     (config / "runtime.defaults.env").symlink_to(REPO_ROOT / "config/runtime.defaults.env")
     (config / "deploy/dev.env").write_text(
-        "\ufeff# metadata\nMVR03_PRINCIPAL_LOOPBACK_LISTENER=0\n", encoding="utf-8",
+        f"\ufeff{first_record}\nMVR03_PRINCIPAL_LOOPBACK_LISTENER=0\n", encoding="utf-8",
     )
     observation = tmp_path / "docker-env.jsonl"
     env["STARTUP_HARNESS_ENV_OBSERVATION"] = str(observation)

@@ -4771,7 +4771,8 @@ def test_channel_legacy_reader_preserves_existing_nbsp_handling(tmp_path: Path) 
 
 
 @pytest.mark.parametrize("channel", ["dev", "test"])
-def test_rollback_preserves_quoted_comments_and_bom_without_disclosing_tag_comment(tmp_path: Path, channel: str) -> None:
+@pytest.mark.parametrize("first_record", ["# metadata", 'OTHER="note"', ""])
+def test_rollback_preserves_quoted_comments_and_bom_without_disclosing_tag_comment(tmp_path: Path, channel: str, first_record: str) -> None:
     root, env, previous_sha = _deploy_harness(tmp_path)
     (root / "next.py").write_text("# Synthetic candidate\n")
     subprocess.run(["git", "add", "next.py"], cwd=root, check=True)
@@ -4780,11 +4781,11 @@ def test_rollback_preserves_quoted_comments_and_bom_without_disclosing_tag_comme
     pin = root / f"config/deploy/{channel}.env"
     previous = root / f"config/deploy/{channel}.previous.env"
     pin.write_text(
-        '\ufeff# metadata\n' + f'APP_IMAGE_TAG={current_sha} # label="synthetic-detail"\n',
+        f'\ufeff{first_record}\n' + f'APP_IMAGE_TAG={current_sha} # label="synthetic-detail"\n',
         encoding="utf-8",
     )
     previous.write_text(
-        '\ufeff# metadata\nOTHER="note"\u00a0 # comment\n'
+        f'\ufeff{first_record}\nOTHER="note"\u00a0 # comment\n'
         + f'APP_IMAGE_TAG={previous_sha}\nAPP_IMAGE_DIGEST_SUFFIX=@sha256:{"a" * 64}\n',
         encoding="utf-8",
     )
@@ -4817,3 +4818,15 @@ def test_rollback_records_only_validated_digest_from_pin(tmp_path: Path) -> None
     receipt = json.loads((root / "ops/deployments/dev-latest.json").read_text())
     assert receipt["image_digest"] == digest
     assert "synthetic-detail" not in (root / "config/deploy/dev.env").read_text()
+
+
+@pytest.mark.parametrize("key", ["DATABASE_URL", "DB_DSN", "VAULT_HOST_ROOT"])
+def test_deploy_refuses_carriage_return_in_protected_header(tmp_path: Path, key: str) -> None:
+    root, env, sha = _deploy_harness(tmp_path)
+    pin = root / "config/deploy/dev.env"
+    before = f"APP_IMAGE_TAG={sha}\n{key}\r=/fixture/alternate\n"
+    pin.write_bytes(before.encode())
+    result = _run_deploy(root, env, sha)
+    assert result.returncode == 78
+    assert pin.read_bytes() == before.encode()
+    assert not (tmp_path / "docker-called").exists()

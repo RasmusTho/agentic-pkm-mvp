@@ -170,9 +170,17 @@ def channel_records(text: str) -> list[tuple[str | None, str | None, str]]:
         line = raw[:-1] if raw.endswith("\n") else raw
         if raw.endswith("\r\n"):
             line = line[:-1]
+        # A BOM can prefix the first record without becoming part of its key.
+        # Keep the original bytes so rewrites preserve it.
+        if index == 0:
+            line = line.removeprefix("\ufeff")
         match = _CHANNEL_ASSIGNMENT.match(line)
         if match:
             key, value = match.groups()
+            if key in _PIN_CONTROL_KEYS | _PIN_INVENTORY_KEYS and (
+                "\r" in line[:match.start(2)] or raw.startswith("\ufeff")
+            ):
+                raise ValueError("invalid channel setting header")
             while not _channel_quote_closed(value):
                 index += 1
                 if index == len(lines):
@@ -209,7 +217,10 @@ def channel_value(
     if value is None or any(char in value for char in "\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029"):
         raise ValueError("invalid channel setting")
     first_line = raw.split("\n", 1)[0]
-    if syntax in {"plain", "plain-raw", "plain-line"}:
+    header = _CHANNEL_ASSIGNMENT.match(first_line.removeprefix("\ufeff"))
+    if first_line.startswith("\ufeff") or (header and "\r" in header.string[:header.start(2)]):
+        raise ValueError("invalid channel setting header")
+    if syntax in {"plain", "plain-raw", "plain-line", "image-tag"}:
         if not first_line.startswith(key + "="):
             return None
     elif syntax in {"assignment", "assignment-raw"}:
@@ -217,9 +228,16 @@ def channel_value(
             return None
     else:
         raise ValueError("invalid channel setting syntax")
-    if syntax in {"plain-raw", "plain-line"}:
+    if syntax in {"plain-raw", "plain-line", "image-tag"}:
         value = first_line.split("=", 1)[1]
-        return value.removesuffix("\r") if syntax == "plain-line" and raw.endswith("\r\n") else value
+        if syntax in {"plain-line", "image-tag"} and raw.endswith("\r\n"):
+            value = value.removesuffix("\r")
+        if syntax == "image-tag" and value:
+            match = re.fullmatch(r"([0-9a-f]{40})(?:[ \t]+#.*)?[ \t]*", value)
+            if not match:
+                raise ValueError("invalid channel image revision")
+            return match.group(1)
+        return value
     if syntax == "assignment-raw":
         return value.strip(" \t\r")
     # The legacy shell reader preserves non-POSIX whitespace in paths.
@@ -286,6 +304,7 @@ def _channel_command(arguments: list[str]) -> int:
         syntaxes = {
             "channel-value": "assignment", "channel-plain-value": "plain",
             "channel-raw-value": "plain-raw", "channel-assignment-raw": "assignment-raw",
+            "channel-image-tag": "image-tag",
         }
         if operation == "channel-record-lines" and len(rest) == 1:
             # The legacy shell reader owns its original value interpretation.
