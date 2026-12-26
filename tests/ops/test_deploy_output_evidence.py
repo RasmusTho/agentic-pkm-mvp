@@ -25,6 +25,9 @@ from app.ops import deploy_output_evidence as evidence
     ('{"password": "pw\\"esc-canary"}', "esc-canary"),
     ("PASSWORD='pw\\'esc-canary'", "esc-canary"),
     ("TOKEN=\"tok\\\" esc-canary\"", "esc-canary"),
+    ("+ DB_PASSWORD='hunt'\\''er2-canary'", "er2-canary"),
+    ("password = hunter2-canary", "hunter2-canary"),
+    ("token => abc-canary", "abc-canary"),
 ])
 def test_private_values_are_redacted(line: str, secret: str) -> None:
     redacted = evidence.redact_line(line)
