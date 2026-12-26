@@ -1,4 +1,4 @@
-"""Read-only YouTube account status for operators."""
+"""YouTube account status and explicit device connection for operators."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ from app.cli.youtube_inbox_dev import (
     _safe_cli_failure,
     build_youtube_inbox_dev_services,
 )
-from app.config.environment import ENV_DEV, ENV_TEST, active_environment
+from app.config.environment import ENV_DEV, ENV_PROD, ENV_TEST, active_environment
 from app.knowledge_acquisition.youtube_account_binding import AccountBindingStore
 from app.knowledge_acquisition.youtube_oauth import (
     DeviceAuthorizationPending,
@@ -41,13 +41,13 @@ _YOUTUBE_RUNTIME_BINDINGS = (
 
 
 def _require_connect_environment(target: str) -> None:
-    if target not in {ENV_DEV, ENV_TEST}:
-        raise click.ClickException("YouTube OAuth connect is limited to dev or test")
+    if target not in {ENV_DEV, ENV_TEST, ENV_PROD} or not os.getenv("PKM_ENVIRONMENT", "").strip():
+        raise click.ClickException("youtube-auth connect requires explicit PKM_ENVIRONMENT")
     try:
         current = active_environment()
     except ValueError as exc:
         raise click.ClickException(
-            "youtube-auth connect requires PKM_ENVIRONMENT=dev or PKM_ENVIRONMENT=test"
+            "youtube-auth connect requires PKM_ENVIRONMENT set to dev, test or prod"
         ) from exc
     if current != target:
         raise click.ClickException(
@@ -67,11 +67,13 @@ def _youtube_runtime_secret_environment(
             raise click.ClickException(
                 "YouTube runtime secret handoff is incomplete; refusing to connect"
             )
-        # A running API/worker process already received the declared channel
+        # A running API process already received the declared channel
         # handoff from native/BWS delivery. Reuse that exact boundary instead
-        # of attempting a macOS Keychain lookup from a Linux TEST container.
+        # of attempting a macOS Keychain lookup from a Linux runtime.
         yield inherited
         return
+    if channel == ENV_PROD:
+        raise click.ClickException("PROD requires the native YouTube API runtime handoff")
     if inherited.get(HOST_SECRET_RUNTIME_ENV_FILE):
         # Native/Compose may provide the declared env-file pointer rather than
         # copying bindings into the process environment. The consumer loader
@@ -141,13 +143,13 @@ def status(as_json: bool) -> None:
         raise click.exceptions.Exit(1)
 
 
-@youtube_auth.command(name="connect", help="Connect one non-production account with device OAuth.")
+@youtube_auth.command(name="connect", help="Connect one account with device OAuth.")
 @click.option(
     "--environment",
     "target_environment",
-    type=click.Choice([ENV_DEV, ENV_TEST], case_sensitive=True),
+    type=click.Choice([ENV_DEV, ENV_TEST, ENV_PROD], case_sensitive=True),
     required=True,
-    help="The isolated non-production channel whose OAuth state is being changed.",
+    help="The channel whose OAuth state is being changed.",
 )
 def connect(target_environment: str) -> None:
     """Run the existing device binder through the declared host-secret boundary."""

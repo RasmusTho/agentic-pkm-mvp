@@ -1155,6 +1155,11 @@ def _compatible_retained_plan(
         return None
     if retained[0].get('bootstrap') is not bootstrap:
         return None
+    return _historical_consumer_profile(historical, requested)
+
+
+def _historical_consumer_profile(historical: DeployPlan, requested: DeployPlan) -> DeployPlan | None:
+    """Check the same consumer-only transition on the VM and on host readback."""
     # A retained legacy profile is read-only evidence. It can never be
     # adopted as the current requested plan for reconciliation or cleanup;
     # doing so would turn an old terminal ID into a new acceptance path.
@@ -1718,18 +1723,12 @@ class LinuxEffects:
         strict_admission = bool(self.operation_id) and not (
             plan.authority_cutover is not None or plan.principal_cutover
         )
-        if plan.channel == 'prod' or plan.authority_cutover is not None or plan.principal_cutover:
-            # Cutover/recovery helpers are authenticated existing-authority
-            # paths and do not acquire a new YouTube runtime group. A regular
-            # non-production request must always carry the complete parity set.
+        # Exact terminal history remains readable without admitting a new
+        # operation that omits an entire runtime consumer group.
+        if not strict_admission or _is_authenticated_historical_terminal_plan(self, plan):
             allowed_consumer_sets.add(_base_deploy_consumers(plan.channel))
-        elif _is_authenticated_historical_terminal_plan(self, plan) or not strict_admission:
-            allowed_consumer_sets.add(_base_deploy_consumers(plan.channel))
-        legacy_shape = consumer_set == _base_deploy_consumers(plan.channel)
         if (set(plan.services) != set(DATABASE_CONSUMERS.values())
-            or consumer_set not in allowed_consumer_sets
-            or (strict_admission and plan.channel != 'prod' and legacy_shape
-                and not _is_authenticated_historical_terminal_plan(self, plan))):
+            or consumer_set not in allowed_consumer_sets):
             raise PostgresDeployError()
         validate_database_inputs(os.environ, database_input_files(self.config))
         if plan.automatic:
@@ -3246,7 +3245,7 @@ class LinuxEffects:
                    'heimdal-capture-watch': 'HOST_SECRET_RUNTIME_ENV_FILE',
                    'heimdal-raw-migrate': 'BWS_MIGRATE_SECRET_ENV_FILE'}
         if (
-            plan.channel in {'dev', 'test'}
+            youtube_runtime_consumers(plan.channel)
             and set(youtube_runtime_consumers(plan.channel)) <= set(self.active_consumers)
         ):
             handles.update({
@@ -4603,7 +4602,7 @@ class DeploymentSupervisor:
         if previous is None:
             raise PostgresDeployError()
         # A host upgrade may ask to read back a retained terminal operation
-        # using the current non-production consumer profile. Preserve the
+        # using the current channel consumer profile. Preserve the
         # journal-bound historical plan and fingerprint exactly; this branch is
         # read-only and must never bind, clean up, or replay an old operation.
         retained = self.config.journal.operation_request(operation_id)
@@ -6145,7 +6144,7 @@ class SshDeployRemote:
         historical_payload = response.get('historical_plan')
         if historical_payload is not None:
             profile = DeployPlan.from_payload(historical_payload)
-            if profile.channel not in {'dev', 'test'} or set(profile.consumers) != _base_deploy_consumers(profile.channel):
+            if _historical_consumer_profile(profile, plan) is None:
                 raise PostgresDeployError()
         receipt.require_profile(profile)
         if (receipt.operation_id != operation_id or receipt.channel != plan.channel

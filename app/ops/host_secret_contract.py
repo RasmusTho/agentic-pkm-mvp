@@ -64,11 +64,10 @@ BWS_IDENTITIES = {
     "karakeep.search-token": "channel",
     "karakeep.api-key": "channel",
     "karakeep.account-pass": "channel",
-    # The same OAuth client may be provisioned into both non-production
-    # channels, but the records stay channel-scoped so an unconfigured channel
-    # cannot inherit a sibling's optional group.
-    "youtube.oauth-client-id": "channel",
-    "youtube.oauth-client-secret": "channel",
+    # One Google client across channel projects. The local store key must
+    # continue to decrypt the tokens persisted on its own volume.
+    "youtube.oauth-client-id": "shared",
+    "youtube.oauth-client-secret": "shared",
     "youtube.token-store-key": "channel",
 }
 BWS_MACHINE_ACCOUNTS = {
@@ -103,14 +102,14 @@ _KEYCHAIN_ONLY_GRANTS = frozenset(
 
 
 def youtube_runtime_consumers(channel: str) -> tuple[str, ...]:
-    return tuple(YOUTUBE_BWS_CONSUMER_GRANTS) if channel in {"dev", "test"} else ()
+    return tuple(YOUTUBE_BWS_CONSUMER_GRANTS) if channel in CHANNEL_PROJECTS else ()
 
 
 def is_legacy_youtube_consumer_upgrade(
     channel: str, historical: object, requested: object,
 ) -> bool:
-    """Recognize only the bounded pre-YouTube non-production profile upgrade."""
-    if channel not in {"dev", "test"}:
+    """Recognize only the bounded pre-YouTube channel profile upgrade."""
+    if channel not in CHANNEL_PROJECTS:
         return False
     base = frozenset((*DATABASE_CONSUMERS, "heimdal-api-ingress"))
     if (
@@ -477,7 +476,7 @@ def _validate_bws_contract(
         for secret in secrets
     } | {
         (channel, consumer, secret)
-        for channel in ("dev", "test")
+        for channel in CHANNEL_PROJECTS
         for consumer, secrets in YOUTUBE_BWS_CONSUMER_GRANTS.items()
         for secret in secrets
     }

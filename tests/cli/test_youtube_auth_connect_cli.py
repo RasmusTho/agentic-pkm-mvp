@@ -1,4 +1,4 @@
-"""Non-production YouTube connect uses the existing binder and host boundary."""
+"""YouTube connect uses the existing binder and host boundary."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import importlib
 from pathlib import Path
 from typing import Any, Iterator
 
+import pytest
 from click.testing import CliRunner
 
 from app.cli import cli
@@ -51,7 +52,7 @@ class _Binder:
         connection.cancel()
 
 
-def test_nonprod_connect_uses_existing_binder_and_refuses_prod(monkeypatch, tmp_path: Path) -> None:
+def test_connect_uses_existing_binder_and_checks_environment(monkeypatch, tmp_path: Path) -> None:
     contexts: list[tuple[str, str]] = []
     environments: list[dict[str, str]] = []
     monkeypatch.setattr(auth_cli.sys, "platform", "darwin")
@@ -115,11 +116,12 @@ def test_nonprod_connect_uses_existing_binder_and_refuses_prod(monkeypatch, tmp_
     assert calls == ["existing-binder-composition"]
 
 
-def test_nonprod_connect_reuses_declared_runtime_handoff(monkeypatch) -> None:
+@pytest.mark.parametrize("channel", ["dev", "test", "prod"])
+def test_connect_reuses_declared_runtime_handoff(monkeypatch, channel) -> None:
     environments: list[dict[str, str]] = []
 
     def materialize_unexpected(**_kwargs):
-        raise AssertionError("TEST runtime must reuse its delivered handoff")
+        raise AssertionError("Native runtime must reuse its delivered handoff")
 
     class _Services:
         binder = _Binder()
@@ -134,9 +136,9 @@ def test_nonprod_connect_reuses_declared_runtime_handoff(monkeypatch) -> None:
 
     result = CliRunner().invoke(
         cli,
-        ["youtube-auth", "connect", "--environment", "test"],
+        ["youtube-auth", "connect", "--environment", channel],
         env={
-            "PKM_ENVIRONMENT": "test",
+            "PKM_ENVIRONMENT": channel,
             "HOST_SECRET_PROVIDER": "bws",
             "YOUTUBE_OAUTH_CLIENT_ID": "delivered-client",
             "YOUTUBE_OAUTH_CLIENT_SECRET": "delivered-secret",
@@ -148,6 +150,17 @@ def test_nonprod_connect_reuses_declared_runtime_handoff(monkeypatch) -> None:
     assert environments[0]["YOUTUBE_OAUTH_CLIENT_ID"] == "delivered-client"
     assert environments[0]["YOUTUBE_OAUTH_CLIENT_SECRET"] == "delivered-secret"
     assert environments[0]["YOUTUBE_TOKEN_STORE_KEY"] == "00" * 32
+
+
+@pytest.mark.parametrize("channel", ["", "dev", "test", "other"])
+def test_prod_requires_explicit_matching_runtime(channel, monkeypatch):
+    monkeypatch.delenv("PKM_SETTINGS_PROFILE", raising=False)
+    result = CliRunner().invoke(
+        cli, ["youtube-auth", "connect", "--environment", "prod"],
+        env={"PKM_ENVIRONMENT": channel, "YOUTUBE_OAUTH_CLIENT_ID": "partial"},
+    )
+    assert result.exit_code != 0
+    assert "PKM_ENVIRONMENT" in result.output
 
 
 def test_nonprod_connect_validates_token_store_key_before_device_flow(monkeypatch) -> None:
