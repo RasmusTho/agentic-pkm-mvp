@@ -485,6 +485,26 @@ def _validate_deploy_channel_settings(config: LinuxConfig, *, principal_cutover:
 
     pin = config.root / 'config/deploy' / (config.channel + '.env')
     values = _channel_values(pin, {'DEPLOY_ACTIVATION_SCOPE'}, syntax='plain-raw') if pin.exists() else {}
+    if pin.exists():
+        # Match the shell's literal selector reads before the worker can
+        # materialize credentials or start PostgreSQL. Only the runtime
+        # provider takes precedence over its channel value.
+        runtime = database_input_files(config)[1]
+        runtime_provider = b''
+        if runtime.is_file():
+            try:
+                with runtime.open('rb') as stream:
+                    runtime_provider = next(
+                        (line[len(b'LLM_PROVIDER='):].removesuffix(b'\n')
+                         for line in stream if line.startswith(b'LLM_PROVIDER=')),
+                        b'',
+                    )
+            except OSError:
+                raise PostgresDeployError() from None
+        selectors = {'VAULT_HOST_ROOT', 'DEVUI_VM102_RECEIPT_HOST_DIR'}
+        if not runtime_provider:
+            selectors.add('LLM_PROVIDER')
+        _channel_values(pin, selectors, syntax='plain-raw')
     if principal_cutover and pin.exists():
         values.update(_channel_values(pin, {'MVR03_PRINCIPAL_LOOPBACK_LISTENER'}, syntax='plain-raw'))
     if pin.exists():
