@@ -658,3 +658,29 @@ def test_native_migration_baseline_uses_validated_image_identity(tmp_path, monke
     assert linux._migration_baseline(config, target) == baseline
     assert not linux._raw_representation_migration_pending(config, target)
     assert "diff" in calls and "ls-tree" not in calls
+
+
+@pytest.mark.parametrize("channel", ["dev", "test"])
+@pytest.mark.parametrize("key", ["DATABASE_URL", "DB_DSN", "VAULT_HOST_ROOT"])
+def test_native_rejects_protected_declaration_after_bare_cr(tmp_path, channel, key):
+    from types import SimpleNamespace
+    from app.ops.postgres_deploy_linux import database_input_files
+
+    deploy = tmp_path / "config/deploy"
+    deploy.mkdir(parents=True)
+    (deploy / f"{channel}.env").write_bytes(f"# note\r{key}=/fixture/alternate\n".encode())
+    with pytest.raises(PostgresDeployError):
+        database_input_files(SimpleNamespace(root=tmp_path, channel=channel))
+
+
+@pytest.mark.parametrize("key", ["APP_IMAGE_TAG", "APP_IMAGE_DIGEST_SUFFIX"])
+def test_native_rejects_tab_before_image_comment(tmp_path, key):
+    from types import SimpleNamespace
+    from app.ops.postgres_deploy_linux import database_input_files
+
+    deploy = tmp_path / "config/deploy"
+    deploy.mkdir(parents=True)
+    identity = "a" * 40 if key == "APP_IMAGE_TAG" else "@sha256:" + "a" * 64
+    (deploy / "dev.env").write_text(f"{key}={identity}\t# label\n")
+    with pytest.raises(PostgresDeployError):
+        database_input_files(SimpleNamespace(root=tmp_path, channel="dev"))

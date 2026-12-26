@@ -4617,7 +4617,7 @@ def test_clobber_preflight_preserves_bare_carriage_return_in_record(tmp_path: Pa
     result = _run_deploy(root, env, sha, channel=channel)
 
     assert result.returncode != 0, result.stdout + result.stderr
-    assert "dev/test environment clobber preflight: blocked" in result.stdout
+    assert "channel runtime env selection refused" in result.stderr
     assert pin.read_bytes() == before
     assert not (tmp_path / "docker-called").exists()
 
@@ -4829,4 +4829,38 @@ def test_deploy_refuses_carriage_return_in_protected_header(tmp_path: Path, key:
     result = _run_deploy(root, env, sha)
     assert result.returncode == 78
     assert pin.read_bytes() == before.encode()
+    assert not (tmp_path / "docker-called").exists()
+
+
+@pytest.mark.parametrize("channel", ["dev", "test"])
+@pytest.mark.parametrize("key", ["DATABASE_URL", "DB_DSN", "VAULT_HOST_ROOT"])
+def test_deploy_refuses_protected_declaration_after_bare_cr(tmp_path: Path, channel: str, key: str) -> None:
+    root, env, sha = _deploy_harness(tmp_path)
+    pin = root / f"config/deploy/{channel}.env"
+    before = f"APP_IMAGE_TAG={sha}\n# note\r{key}=/fixture/alternate\n".encode()
+    pin.write_bytes(before)
+    result = _run_deploy(root, env, sha, channel=channel)
+    assert result.returncode == 78
+    assert pin.read_bytes() == before
+    assert not (tmp_path / "docker-called").exists()
+
+
+@pytest.mark.parametrize("channel", ["dev", "test"])
+@pytest.mark.parametrize("key", ["APP_IMAGE_TAG", "APP_IMAGE_DIGEST_SUFFIX"])
+def test_rollback_refuses_tab_before_image_comment(tmp_path: Path, channel: str, key: str) -> None:
+    root, env, sha = _deploy_harness(tmp_path)
+    pin = root / f"config/deploy/{channel}.env"
+    previous = root / f"config/deploy/{channel}.previous.env"
+    pin.write_text(f"APP_IMAGE_TAG={sha}\n")
+    identity = sha if key == "APP_IMAGE_TAG" else "@sha256:" + "a" * 64
+    previous.write_text(f"APP_IMAGE_TAG={sha}\n" if key != "APP_IMAGE_TAG" else "")
+    with previous.open("a") as handle:
+        handle.write(f"{key}={identity}\t# label\n")
+    before = pin.read_bytes(), previous.read_bytes()
+    result = subprocess.run(
+        ["bash", "scripts/deploy_channel.sh", "rollback", channel, "--dry-run"],
+        cwd=root, env=env, capture_output=True, text=True, check=False,
+    )
+    assert result.returncode == 78
+    assert (pin.read_bytes(), previous.read_bytes()) == before
     assert not (tmp_path / "docker-called").exists()

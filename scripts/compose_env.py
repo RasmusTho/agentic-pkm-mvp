@@ -161,6 +161,16 @@ def channel_records(text: str) -> list[tuple[str | None, str | None, str]]:
         char in text for char in "\x7f\x85\u2028\u2029"
     ):
         raise ValueError("invalid channel record")
+    # A bare CR is a line boundary for some existing consumers. It must not
+    # conceal a protected declaration from the logical-record reader.
+    protected = _PIN_CONTROL_KEYS | _PIN_INVENTORY_KEYS | {
+        "POSTGRES_PASSWORD", "PGPASSWORD", "PGPASSFILE", "PGSERVICE", "PGSERVICEFILE",
+        "INSTANCE_OWNERSHIP_HOST_STATE_DIR",
+    }
+    for fragment in re.findall(r"\r(?!\n)([^\r\n]*)", text):
+        match = _CHANNEL_ASSIGNMENT.match(fragment)
+        if match and match.group(1) in protected:
+            raise ValueError("invalid channel setting header")
     parts = text.split("\n")
     lines = [part + "\n" for part in parts[:-1]] + ([parts[-1]] if parts[-1] else [])
     records: list[tuple[str | None, str | None, str]] = []
@@ -220,7 +230,7 @@ def channel_value(
     header = _CHANNEL_ASSIGNMENT.match(first_line.removeprefix("\ufeff"))
     if first_line.startswith("\ufeff") or (header and "\r" in header.string[:header.start(2)]):
         raise ValueError("invalid channel setting header")
-    if syntax in {"plain", "plain-raw", "plain-line", "image-tag"}:
+    if syntax in {"plain", "plain-raw", "plain-line", "image-tag", "image-digest"}:
         if not first_line.startswith(key + "="):
             return None
     elif syntax in {"assignment", "assignment-raw"}:
@@ -228,14 +238,16 @@ def channel_value(
             return None
     else:
         raise ValueError("invalid channel setting syntax")
-    if syntax in {"plain-raw", "plain-line", "image-tag"}:
+    if syntax in {"plain-raw", "plain-line", "image-tag", "image-digest"}:
         value = first_line.split("=", 1)[1]
-        if syntax in {"plain-line", "image-tag"} and raw.endswith("\r\n"):
+        if syntax in {"plain-line", "image-tag", "image-digest"} and raw.endswith("\r\n"):
             value = value.removesuffix("\r")
-        if syntax == "image-tag" and value:
-            match = re.fullmatch(r"([0-9a-f]{40})(?:[ \t]+#.*)?[ \t]*", value)
+        if syntax in {"image-tag", "image-digest"} and value:
+            identity = r"[0-9a-f]{40}" if syntax == "image-tag" else r"@sha256:[0-9a-f]{64}"
+            # Compose treats a tab before # as value data, not a comment.
+            match = re.fullmatch(r"(" + identity + r")(?: +#.*)? *", value)
             if not match:
-                raise ValueError("invalid channel image revision")
+                raise ValueError("invalid channel image identity")
             return match.group(1)
         return value
     if syntax == "assignment-raw":
@@ -289,6 +301,9 @@ def validate_channel_pin(text: str, *, validate_revision: bool = True) -> None:
             if "\\" in value:
                 raise ValueError("invalid channel cutover setting")
     values = {key: channel_value(records, key) for key in _PIN_CONTROL_KEYS | _PIN_INVENTORY_KEYS}
+    if validate_revision:
+        channel_value(records, "APP_IMAGE_TAG", syntax="image-tag")
+    channel_value(records, "APP_IMAGE_DIGEST_SUFFIX", syntax="image-digest")
     digest = values["APP_IMAGE_DIGEST_SUFFIX"]
     if digest and not re.fullmatch(r"@sha256:[0-9a-f]{64}", digest):
         raise ValueError("invalid channel image digest")
@@ -304,7 +319,7 @@ def _channel_command(arguments: list[str]) -> int:
         syntaxes = {
             "channel-value": "assignment", "channel-plain-value": "plain",
             "channel-raw-value": "plain-raw", "channel-assignment-raw": "assignment-raw",
-            "channel-image-tag": "image-tag",
+            "channel-image-tag": "image-tag", "channel-image-digest": "image-digest",
         }
         if operation == "channel-record-lines" and len(rest) == 1:
             # The legacy shell reader owns its original value interpretation.

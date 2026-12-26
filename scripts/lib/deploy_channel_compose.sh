@@ -51,7 +51,8 @@ _deploy_channel_env_value() {
   case "${key}" in
     WATCHER_RUNTIME_ENV_FILE) operation=channel-plain-value ;;
     APP_IMAGE_TAG) operation=channel-image-tag ;;
-    APP_IMAGE_DIGEST_SUFFIX|DEPLOY_ACTIVATION_SCOPE|MVR03_PRINCIPAL_LOOPBACK_LISTENER|LLM_PROVIDER|VAULT_HOST_ROOT|DEVUI_VM102_RECEIPT_HOST_DIR)
+    APP_IMAGE_DIGEST_SUFFIX) operation=channel-image-digest ;;
+    DEPLOY_ACTIVATION_SCOPE|MVR03_PRINCIPAL_LOOPBACK_LISTENER|LLM_PROVIDER|VAULT_HOST_ROOT|DEVUI_VM102_RECEIPT_HOST_DIR)
       operation=channel-raw-value ;;
     YOUTUBE_RUNTIME_ENV_FILE_API|YOUTUBE_RUNTIME_ENV_FILE_WATCHER) operation=channel-assignment-raw ;;
   esac

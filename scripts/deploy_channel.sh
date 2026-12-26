@@ -387,15 +387,8 @@ read_pin() {
 
 read_pin_digest() {
   local file="$1" digest
-  local pattern='^(@sha256:[0-9a-f]{64})([[:blank:]]+#.*)?[[:blank:]]*$'
   digest="$(_deploy_channel_env_value "${file}" APP_IMAGE_DIGEST_SUFFIX)" || return 78
-  digest="${digest%$'\r'}"
-  [ -n "${digest}" ] || return 0
-  if [[ "${digest}" =~ ${pattern} ]]; then
-    printf '%s\n' "${BASH_REMATCH[1]#@}"
-  else
-    return 78
-  fi
+  printf '%s\n' "${digest#@}"
 }
 
 write_pin() {
