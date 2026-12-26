@@ -2954,7 +2954,21 @@ every other stage accepts the step names of `prepare_instance_state_deployment` 
 derives its trusted unit metadata; callers supply no trusted fields, raw output, arguments,
 environment, endpoints, paths, or secret values. Socket absence, refusal, or saturation remains
 best-effort diagnostic loss and never changes the original refusal, pending operation, lock, or
-same-ID reconciliation authority. Repository tests prove the null-stream/Unix-socket boundary;
+same-ID reconciliation authority. A stage and class say where a deploy failed, not why. A failed
+deploy child therefore also leaves `<operation>.deploy-output.json` in the channel journal
+directory (owner-only, like every journal file; #6878). It holds the last 200 non-empty stderr
+lines, each at most 240 characters and at most 24,000 characters in all, after
+`app.ops.deploy_output_evidence` has removed every `NAME=value` value, secret-like `key: value`
+pairs, URL user info, database DSNs, known token shapes and other long opaque strings. Fixed
+diagnostic codes, git SHAs and `sha256:` digests stay. That tail includes two kinds of evidence
+that are otherwise discarded. First, the last 20 stderr lines of a failed governed Compose
+command (`DEPLOY_GOVERNED_FAILURE_TAIL_LINES`). Second, before an automatic rollback recreates
+the services, the last 40 log lines of `api`, `worker`, `watcher` and `companion-ui`
+(`DEPLOY_SERVICE_LOG_TAIL_LINES`). Both default to on only for supervised operations
+(`BWS_DEPLOY_OPERATION_ID` set). A failed lease release after `deployment_begin` appears there as
+its warning line. `pull_channel_images` retries a failed pull once, after
+`DEPLOY_IMAGE_PULL_RETRY_DELAY_SECONDS` (15 s by default), before the deploy fails at `image_pull`.
+Repository tests prove the null-stream/Unix-socket boundary;
 Live qualification establishes visibility and unit attribution in the existing service namespace
 after an authorized host-tool update; code merge alone does not establish that proof.
 Managed deployment children receive `PYTHON` bound to the running supervisor's `sys.executable`,

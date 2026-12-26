@@ -12010,3 +12010,100 @@ fi
         assert result.returncode == 78
         assert "model-access runtime env preflight: blocked" in result.stderr
         assert not any(event.startswith("tailnet-bindings ") for event in _deploy_events(env))
+
+
+def _failing_docker(tmp_path: Path, env: dict[str, str], *, fail: tuple[str, ...],
+                    fail_once: tuple[str, ...] = (), logs: str = "") -> None:
+    """Fail exact docker calls in front of the harness stub (#6878)."""
+    bin_dir = tmp_path / "failing-docker-bin"
+    bin_dir.mkdir()
+    real_docker = Path(env["PATH"].split(os.pathsep)[0]) / "docker"
+    cases = "".join(
+        f'  *{json.dumps(match)}*) printf "docker %s\\n" "$*" >> "$FAKE_DEPLOY_EVENT_LOG"; '
+        f'echo "fixture failure for {match}" >&2; exit 24 ;;\n' for match in fail)
+    once = "".join(
+        f'  *{json.dumps(match)}*) if [ ! -f "{tmp_path}/once-{index}" ]; then touch "{tmp_path}/once-{index}"; '
+        f'printf "docker %s\\n" "$*" >> "$FAKE_DEPLOY_EVENT_LOG"; exit 24; fi ;;\n'
+        for index, match in enumerate(fail_once))
+    docker = bin_dir / "docker"
+    docker.write_text(f"""#!/usr/bin/env bash
+case "$*" in
+{cases}{once}  "logs --tail "*) printf '%s\\n' {json.dumps(logs)}; exit 0 ;;
+esac
+exec {str(real_docker)!r} "$@"
+""", encoding="utf-8")
+    docker.chmod(0o755)
+    env["PATH"] = f"{bin_dir}{os.pathsep}{env['PATH']}"
+
+
+def test_instance_prepare_failure_retains_bounded_redacted_output(tmp_path: Path) -> None:
+    from app.ops.deploy_output_evidence import redacted_tail
+
+    root, env, sha = _deploy_harness(tmp_path)
+    _seed_previous_pin(root, sha)
+    _failing_docker(tmp_path, env, fail=("deployment-prove",),
+                    logs="worker exited: DB_PASSWORD=pw-canary")
+    env["DEPLOY_SERVICE_LOG_TAIL_LINES"] = "5"
+    env["DEPLOY_GOVERNED_FAILURE_TAIL_LINES"] = "5"
+
+    result = _run_deploy(root, env, sha)
+
+    assert result.returncode == 24
+    assert "YGGDRASIL_DEPLOY_FAILURE_REASON=deployment_prove" in result.stderr
+    tail = redacted_tail(result.stderr)
+    text = "\n".join(tail)
+    # The failing command's own message and each service's last log lines are kept.
+    assert "fixture failure for deployment-prove" in text
+    assert "service log tail: worker" in text
+    assert "worker exited: DB_PASSWORD=[redacted]" in text
+    assert "pw-canary" not in text
+    assert tail[-1] == "YGGDRASIL_DEPLOY_FAILURE_REASON=deployment_prove"
+
+
+def test_instance_prepare_failure_after_begin_releases_lease(tmp_path: Path) -> None:
+    from app.ops.deploy_output_evidence import redacted_tail
+
+    root, env, sha = _deploy_harness(tmp_path)
+    _seed_previous_pin(root, sha)
+    _failing_docker(tmp_path, env, fail=("deployment-prove",))
+
+    result = _run_deploy(root, env, sha)
+
+    assert result.returncode == 24
+    assert any("deployment-release" in event for event in _deploy_events(env))
+    assert "failed to release the abandoned host-global deployment lease" not in result.stderr
+
+    # When the release itself fails, the retained output says why the lease stayed.
+    root, env, sha = _deploy_harness(tmp_path / "release-fails")
+    _seed_previous_pin(root, sha)
+    _failing_docker(tmp_path / "release-fails", env, fail=("deployment-prove", "deployment-release"))
+
+    result = _run_deploy(root, env, sha)
+
+    assert result.returncode == 24
+    assert "warning: failed to release the abandoned host-global deployment lease" in redacted_tail(result.stderr)
+
+
+def test_image_pull_is_retried_once(tmp_path: Path) -> None:
+    root, env, sha = _deploy_harness(tmp_path)
+    _failing_docker(tmp_path, env, fail=(), fail_once=(" pull api worker",))
+    env["DEPLOY_IMAGE_PULL_RETRY_DELAY_SECONDS"] = "0"
+
+    result = _run_deploy(root, env, sha)
+
+    assert result.returncode == 0, result.stderr
+    assert "image pull failed; retrying once" in result.stderr
+    assert sum(" pull api worker" in event for event in _deploy_events(env)) == 2
+
+
+def test_image_pull_fails_after_one_retry(tmp_path: Path) -> None:
+    root, env, sha = _deploy_harness(tmp_path)
+    _seed_previous_pin(root, sha)
+    _failing_docker(tmp_path, env, fail=(" pull api worker",))
+    env["DEPLOY_IMAGE_PULL_RETRY_DELAY_SECONDS"] = "0"
+
+    result = _run_deploy(root, env, sha)
+
+    assert result.returncode == 24
+    assert "YGGDRASIL_DEPLOY_FAILURE_STAGE=image_pull" in result.stderr
+    assert sum(" pull api worker" in event for event in _deploy_events(env)) == 2
