@@ -221,6 +221,10 @@ def test_production_write_refusal_and_bootstrap_limits(tmp_path, monkeypatch):
     ):
         with pytest.raises(ValueError):
             guard.assert_writes_allowed(action)
+    with pytest.raises(ValueError):
+        WriteGuard(broken, bootstrap_actions=("yggdrasil.scaffold.extra",)).assert_writes_allowed(
+            "yggdrasil.scaffold.extra"
+        )
     restricted = WriteGuard(
         lambda: {"state": "unhealthy", "reason": "restricted"},
         bootstrap_actions=("vault.layout_ensure",),

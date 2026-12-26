@@ -30,7 +30,7 @@ class WriteGuardPolicy:
         bootstrap_actions: Iterable[str] = DEFAULT_BOOTSTRAP_ACTIONS,
     ) -> None:
         self.snapshot_fn = snapshot_fn
-        self.bootstrap_actions: frozenset[str] = frozenset(bootstrap_actions)
+        self.bootstrap_actions = frozenset(bootstrap_actions) & DEFAULT_BOOTSTRAP_ACTIONS
 
     def assert_writes_allowed(self, action: str) -> None:
         # Check the exact allowlist before evaluation: a fresh vault may not

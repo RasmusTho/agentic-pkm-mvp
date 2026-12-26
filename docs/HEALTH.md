@@ -139,9 +139,9 @@ Write policy consumes a snapshot through `HealthSnapshotProvider` in
 `app/health_snapshot.py`. `app/write_guard.py` composes the production
 `DEFAULT_CONTRACT.evaluate` with the independent write policy; callers can
 still supply a snapshot function to `WriteGuard`. Evaluation errors propagate
-before writes. Only the exact actions configured in the guard's bootstrap
-allowlist bypass evaluation, so a new vault can be provisioned before health
-can be evaluated.
+before writes. Only the configured subset of `yggdrasil.scaffold`,
+`vault.layout_ensure` and `product.source_backed_rebuild` bypasses evaluation,
+so a new vault can be provisioned before health can be evaluated.
 
 ## Dead-letter signal
 
