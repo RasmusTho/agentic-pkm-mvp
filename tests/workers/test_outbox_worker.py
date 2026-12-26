@@ -19,6 +19,9 @@ These tests lock in two guarantees for #2407:
 from __future__ import annotations
 
 import json
+import os
+import runpy
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -29,6 +32,20 @@ from app.events.types import INGEST_VAULT_CHANGED, PROMOTE_INTENT_CREATED
 import app.workers.outbox_worker as outbox_worker
 
 pytestmark = pytest.mark.not_pg
+
+
+def test_legacy_worker_launch_execs_canonical_entrypoint(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Pinned Compose roots still launch the old module during image upgrades."""
+    def capture_exec(path: str, argv: list[str]) -> None:
+        assert path == sys.executable
+        assert argv == [sys.executable, "-m", "app.cli.outbox_worker"]
+        raise SystemExit(0)
+
+    monkeypatch.setattr(os, "execv", capture_exec)
+    monkeypatch.setattr(sys, "argv", [outbox_worker.__file__])
+    with pytest.raises(SystemExit) as stopped:
+        runpy.run_path(outbox_worker.__file__, run_name="__main__")
+    assert stopped.value.code == 0
 
 
 def test_run_idles_without_vault_before_dispatching_vault_bound_rows(
