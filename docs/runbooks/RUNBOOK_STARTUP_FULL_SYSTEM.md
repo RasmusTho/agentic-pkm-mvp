@@ -58,6 +58,11 @@ and endpoint updates reject the same values before changing the target. Failures
 report the affected field or operation without printing its value; correct the
 input and retry startup.
 
+When startup resolves to no-vault idle mode, unused vault layout selectors and
+`WATCHER_SCOPE_GLOB` are ignored, including multiline defaults. A selected vault
+still requires these inputs to be single line, even if the caller set
+`NO_VAULT_MODE`. Other startup inputs retain their normal validation.
+
 `make dev-start-full` and `make prod-start-full` also run the BuilderOps/dispatcher startup
 bootstrap before Compose services start. That bootstrap is operational coordination only: it can
 initialize local dispatcher/BuilderOps SQLite state and optionally pull the GitHub issue queue when

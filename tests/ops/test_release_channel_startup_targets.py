@@ -609,6 +609,7 @@ def test_prod_start_wrapper_executes_archive_gate_before_runtime(
         "scripts/prod/start_midgard_stack.sh",
         "scripts/lib/load_env_defaults.sh",
         "scripts/lib/heimdal_cold_volume_preflight.sh",
+        "scripts/compose_env.py",
     ):
         destination = root / relative
         destination.parent.mkdir(parents=True, exist_ok=True)

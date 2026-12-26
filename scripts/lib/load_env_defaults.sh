@@ -21,6 +21,7 @@ from pathlib import Path
 import sys
 
 parser_path = Path(sys.argv[2])
+runtime_mode = sys.argv[3] in {"runtime", "runtime-launcher"}
 if parser_path.is_file():
     spec = importlib.util.spec_from_file_location("compose_env", parser_path)
     if spec is None or spec.loader is None:
@@ -84,9 +85,9 @@ def quote_closed(value: str) -> bool:
     quote, escaped = value[0], False
     for index in range(1, len(value)):
         char = value[index]
-        if quote == '"' and escaped:
+        if escaped:
             escaped = False
-        elif quote == '"' and char == "\\":
+        elif char == "\\":
             escaped = True
         elif char == quote:
             suffix = value[index + 1:].lstrip(" \t")
@@ -97,13 +98,14 @@ try:
     text = Path(sys.argv[1]).read_bytes().decode("utf-8")
 except (OSError, UnicodeError):
     raise SystemExit("ERROR: environment defaults could not be read") from None
-if sys.argv[3] == "runtime":
+if runtime_mode:
     # Check values that can reach the runtime exporter before parsing or
     # trimming them. Unused defaults retain the ordinary loader behavior.
     if not parser_path.is_file():
         raise SystemExit("ERROR: runtime environment parser unavailable")
-    runtime_keys = set(parser.runtime_input_keys(os.environ))
-    record_keys = set(parser.RUNTIME_ENV_INPUT_KEYS) | {"LLM_MODEL", "OLLAMA_BASE_URL", "DOCKER_OLLAMA_BASE_URL", "OLLAMA_URL", "OLLAMA_HOST"}
+    runtime_keys = set(parser.runtime_input_keys(
+        os.environ, defer_vault_layout=sys.argv[3] == "runtime-launcher",
+    ))
     normalized = text.replace("\r\n", "\n")
     physical = normalized.split("\n")
     records = []
@@ -111,7 +113,9 @@ if sys.argv[3] == "runtime":
     while index < len(physical):
         raw_line = physical[index]
         match = pattern.match(raw_line.lstrip(" \t"))
-        if match and match.group(1) in record_keys:
+        # Even an unrelated quoted value can contain a line that looks like
+        # a runtime directive. Keep every quoted record together in runtime mode.
+        if match:
             value = match.group(2)
             if not quote_closed(value):
                 for end in range(index + 1, len(physical)):
@@ -120,6 +124,14 @@ if sys.argv[3] == "runtime":
                         raw_line += "\n" + "\n".join(physical[index + 1:end + 1])
                         index = end
                         break
+                else:
+                    # A final literal leading quote (for example a runtime
+                    # path) remains supported. Full startup must never split
+                    # an unterminated value into subsequent assignments.
+                    if sys.argv[3] == "runtime-launcher" and any(
+                        line.strip(" \t") for line in physical[index + 1:]
+                    ):
+                        raise SystemExit("ERROR: runtime environment defaults contain an unterminated quoted value")
         records.append(raw_line)
         index += 1
     for raw_line in records:
@@ -129,8 +141,8 @@ if sys.argv[3] == "runtime":
         if any(char in match.group(2) for char in "\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029"):
             raise SystemExit("ERROR: runtime environment defaults contain a line separator") from None
 
-for raw_line in (records if sys.argv[3] == "runtime" else text.splitlines()):
-    line = raw_line.strip(" \t") if sys.argv[3] == "runtime" else raw_line.strip()
+for raw_line in (records if runtime_mode else text.splitlines()):
+    line = raw_line.strip(" \t") if runtime_mode else raw_line.strip()
     if not line or line.startswith("#"):
         continue
     match = pattern.match(line)
@@ -139,7 +151,7 @@ for raw_line in (records if sys.argv[3] == "runtime" else text.splitlines()):
     key, value = match.groups()
     if key in os.environ:
         continue
-    if sys.argv[3] == "runtime" and any(char in value for char in "\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029"):
+    if runtime_mode and any(char in value for char in "\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029"):
         # Keep the original value intact until its consumer decides whether
         # it is selected; never split it into additional assignments.
         pass

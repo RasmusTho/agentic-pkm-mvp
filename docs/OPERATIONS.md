@@ -1146,6 +1146,9 @@ the [runtime receipt](https://github.com/RasmusTho/agentic-pkm-mvp/issues/6347#i
   activation/qualification gates remain.
 - Legacy dev stacks may include agent/redis containers; they are not part of the runtime start-system path.
 - `scripts/start_full_system.sh` is the supported startup wrapper. It now auto-probes Ollama reachability from inside the containerized runtime and persists the selected Docker-reachable endpoint into `tmp/runtime.env` before declaring startup healthy.
+- When startup resolves to no-vault idle mode, unused vault layout selectors and
+  `WATCHER_SCOPE_GLOB` are ignored. A selected vault still requires single-line values; see the
+  [startup runbook](runbooks/RUNBOOK_STARTUP_FULL_SYSTEM.md#startup-command-semantics) for validation and recovery.
 - Local Colima startup verifies its explicit resource profile, context/socket binding, persistent
   substrate, containerd readiness and exact durable container inventory before BuilderOps helpers,
   flight recording or Compose can run. Disk refusal still runs first. Use the

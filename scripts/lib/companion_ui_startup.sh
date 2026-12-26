@@ -90,11 +90,16 @@ cui_require_config() {
 # the scoped name — so without this, `make {dev,test}-ui` would idle on a valid
 # channel override (#2005). An explicit base VAULT_ROOT always wins (no-op then).
 cui_promote_channel_scoped_vault_root() {
-  [ -z "${VAULT_ROOT:-}" ] || return 0
-  local scoped_name scoped_val
-  scoped_name="VAULT_ROOT_$(printf '%s' "${CUI_CHANNEL:-}" | tr '[:lower:]' '[:upper:]')"
-  scoped_val="${!scoped_name:-}"
+  local scoped_name="" scoped_val
+  if [ -n "${VAULT_ROOT:-}" ]; then
+    scoped_val="${VAULT_ROOT}"
+  else
+    scoped_name="VAULT_ROOT_$(printf '%s' "${CUI_CHANNEL:-}" | tr '[:lower:]' '[:upper:]')"
+    scoped_val="${!scoped_name:-}"
+  fi
   [ -n "${scoped_val}" ] || return 0
+  printf '%s' "${scoped_val}" | python3 "${_CUI_STARTUP_LIB_DIR}/runtime_env_writer.py" validate-stdin || return $?
+  [ -n "${scoped_name}" ] || return 0
   export VAULT_ROOT="${scoped_val}"
   cui_log "using channel-scoped ${scoped_name} as VAULT_ROOT for ${CUI_CHANNEL} ('${scoped_val}')"
 }
@@ -110,7 +115,8 @@ cui_apply_private_vault_guard_config() {
 }
 
 cui_load_channel_env() {
-  local root env_file deploy_pin_file
+  local root env_file deploy_pin_file ollama_model_set
+  ollama_model_set="${OLLAMA_MODEL+x}"
   root="$(cui_repo_root)"
   env_file=".env.${CUI_CHANNEL}.local"
   deploy_pin_file="config/deploy/${CUI_CHANNEL}.env"
@@ -129,11 +135,10 @@ cui_load_channel_env() {
   if [ -f "${root}/${env_file}" ]; then
     # shellcheck source=/dev/null
     source "${root}/scripts/lib/load_env_defaults.sh"
-    ( cd "${root}" && load_env_defaults_file "${env_file}" ) >/dev/null 2>&1 || true
     # load_env_defaults_file runs in a subshell for the parser; re-load into this
     # shell by re-sourcing in the repo root so exported keys persist.
     cd "${root}" || cui_die "cannot cd to repo root ${root}"
-    load_env_defaults_file "${env_file}"
+    load_env_defaults_file "${env_file}" runtime-launcher || return $?
   else
     cui_warn "no ${env_file} in repo root (${root}) — no-vault idle boot; create it from .env.example to pin a ${CUI_CHANNEL} vault."
   fi
@@ -141,13 +146,21 @@ cui_load_channel_env() {
     # shellcheck source=/dev/null
     source "${root}/scripts/lib/load_env_defaults.sh"
     cd "${root}" || cui_die "cannot cd to repo root ${root}"
-    load_env_defaults_file "${deploy_pin_file}"
+    # Check the pin before loading it, while duplicate declarations are still
+    # visible to the same preflight used by the full launcher.
+    source "${root}/scripts/lib/instance_state_deployment.sh"
+    preflight_instance_state_deployment_legacy_settings "${CUI_CHANNEL}" "${deploy_pin_file}" logical || return $?
+    load_env_defaults_file "${deploy_pin_file}" runtime-launcher || return $?
   fi
   # A .env.<channel>.local (or the operator shell) may pin the documented
   # channel-scoped root instead of plain VAULT_ROOT; promote it so the launcher
   # honors it rather than idling (matches the resolver + test tooling).
-  cui_promote_channel_scoped_vault_root
+  cui_promote_channel_scoped_vault_root || return $?
   cui_apply_private_vault_guard_config
+  if [ -z "${ollama_model_set}" ] && [ -n "${OLLAMA_MODEL+x}" ]; then
+    export _PKM_STARTUP_OLLAMA_MODEL_DEFAULT="${OLLAMA_MODEL}"
+    unset OLLAMA_MODEL
+  fi
 }
 
 # Resolves the channel vault posture. Read-only. Honors no-vault idle boot
@@ -478,7 +491,7 @@ cui_print_summary() {
 cui_run_start() {
   local root _archive_helper
   cui_log "canonical startup begin"
-  cui_load_channel_env
+  cui_load_channel_env || return $?
   cui_require_config
   cui_guard_vault_name
   root="$(cui_repo_root)"
@@ -547,7 +560,7 @@ cui_run_doctor() {
   env_file=".env.${CUI_CHANNEL}.local"
   # Use exactly the same private-side vault and guard-config resolution as the
   # launcher. A doctor must never validate an ambient shell identity instead.
-  cui_load_channel_env
+  cui_load_channel_env || return $?
   cui_require_config
   if [ -f "${root}/${env_file}" ]; then
     echo "  [ok]   ${env_file} present"

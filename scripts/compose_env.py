@@ -19,6 +19,11 @@ RUNTIME_ENV_INPUT_KEYS = (
     "HEIMDAL_CAPTURE_WATCH_DIR", "HEIMDAL_RAW_READ_ALLOWLIST", "HEIMDAL_CAPTURE_INTERVAL_SECONDS",
 )
 
+VAULT_LAYOUT_INPUT_KEYS = frozenset({
+    "VAULT_LAYOUT_NOTE_REL", "VAULT_SYSTEM_DIR_REL", "VAULT_INBOX_DIR_REL",
+    "VAULT_DESK_DIR_REL", "WATCHER_SCOPE_GLOB",
+})
+
 
 def require_single_line(value: str) -> str:
     """Reject every separator recognized by str.splitlines before transformation."""
@@ -27,9 +32,9 @@ def require_single_line(value: str) -> str:
     return value
 
 
-def validate_runtime_inputs(values: Mapping[str, str]) -> None:
+def validate_runtime_inputs(values: Mapping[str, str], *, defer_vault_layout: bool = False) -> None:
     """Validate original values before launchers normalize or render them."""
-    for key in runtime_input_keys(values):
+    for key in runtime_input_keys(values, defer_vault_layout=defer_vault_layout):
         if key in values:
             try:
                 require_single_line(values[key])
@@ -37,14 +42,13 @@ def validate_runtime_inputs(values: Mapping[str, str]) -> None:
                 raise ValueError(f"multiline {key}") from None
 
 
-def runtime_input_keys(values: Mapping[str, str]) -> tuple[str, ...]:
+def runtime_input_keys(values: Mapping[str, str], *, defer_vault_layout: bool = False) -> tuple[str, ...]:
     # The exporter validates the Ollama model when selected. Explicit operator
     # context is validated separately before defaults are loaded.
     unused = {"OLLAMA_MODEL"}
     # Idle exports never emit vault layout or watcher scope values.
-    if values.get("NO_VAULT_MODE") == "1":
-        unused.update({"VAULT_LAYOUT_NOTE_REL", "VAULT_SYSTEM_DIR_REL", "VAULT_INBOX_DIR_REL",
-                       "VAULT_DESK_DIR_REL", "WATCHER_SCOPE_GLOB"})
+    if defer_vault_layout or values.get("NO_VAULT_MODE") == "1":
+        unused.update(VAULT_LAYOUT_INPUT_KEYS)
     return tuple(key for key in RUNTIME_ENV_INPUT_KEYS if key not in unused)
 
 
