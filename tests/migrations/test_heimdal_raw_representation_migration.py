@@ -754,6 +754,7 @@ def test_current_upgrade_refuses_unbound_cold_locations_without_rewriting_them(
 def test_current_upgrade_preserves_bound_har04_cold_row_until_verified_reconciliation(
     scratch_db_factory,
     monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
     tmp_path: Path,
 ) -> None:
     dsn = scratch_db_factory()
@@ -837,6 +838,16 @@ def test_current_upgrade_preserves_bound_har04_cold_row_until_verified_reconcili
     monkeypatch.delenv("STORE_SCHEMA_AUTOCREATE", raising=False)
     monkeypatch.setenv("HEIMDAL_RAW_STORE_KEY", _KEY.hex())
     from app.heimdal import raw_store
+
+    # Reconciliation uses the verifier bound at archive startup. Exercise
+    # ciphertext validation with a verified mount, independent of test order.
+    request.addfinalizer(raw_store.revoke_cold_archive_binding)
+    raw_store.configure_cold_archive_root(
+        archive_root,
+        verified_volume=proof,
+        expected_archive_ref=archive_ref,
+        volume_verifier=heimdal_cold_volume.is_verified_archive_volume_ready,
+    )
 
     object_path.write_bytes(b"tampered-legacy-ciphertext")
     with pytest.raises(raw_store.RawRepresentationUnavailableError):
