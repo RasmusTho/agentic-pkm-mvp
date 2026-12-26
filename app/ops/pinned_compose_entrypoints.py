@@ -11,6 +11,8 @@ This module records which entrypoints the pinned roots run (a snapshot committed
 * ``python -m <module>``: the module exists where the service's working directory puts it, it has a
   ``__main__`` block, and that block does not only exit;
 * ``python -m app.cli <words>``: the Click command path still exists (``--help`` exits 0);
+* ``python -m <module> <words>`` for any other module: each word is still a string literal in
+  that module, where its argument parser or dispatch names it;
 * ``bash /app/<script>``: the script exists, unless the root mounts it into the container.
 
 A refusal carries a named reason, so a broken launch is seen before merge instead of as a health
@@ -200,6 +202,12 @@ def _check_module(candidate: Path, entry: Entrypoint, probe_commands: bool) -> s
             return NOT_RUNNABLE
         if all(_only_exits(guard.body) for guard in guards):
             return EXITS
+        if entry.target not in CLICK_MODULES and entry.words:
+            # Running these modules can start real work, so their subcommands are read, not run.
+            literals = {node.value for node in ast.walk(tree)
+                        if isinstance(node, ast.Constant) and isinstance(node.value, str)}
+            if not set(entry.words) <= literals:
+                return COMMAND_MISSING
     if probe_commands and entry.words and entry.target in CLICK_MODULES:
         env = dict(os.environ, PYTHONPATH=str(base), PYTHONDONTWRITEBYTECODE="1")
         result = subprocess.run(

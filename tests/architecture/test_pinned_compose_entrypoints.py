@@ -84,3 +84,19 @@ def test_snapshot_matches_the_pinned_roots() -> None:
         checked += 1
     if checked == 0:
         pytest.skip("no pinned root revision in this clone's history")
+
+
+def test_renamed_subcommand_of_a_pinned_module_is_refused(tmp_path: Path) -> None:
+    entry = pinned.Entrypoint("worker", "module", "app.instance.runtime", ("preflight",))
+    _write(tmp_path / "app/instance/runtime.py",
+           "import argparse\n"
+           "def main():\n"
+           "    parser = argparse.ArgumentParser()\n"
+           "    parser.add_subparsers().add_parser('check')\n"
+           "if __name__ == '__main__':\n"
+           "    main()\n")
+    assert [r.reason for r in pinned.check_candidate(tmp_path, [entry])] == [pinned.COMMAND_MISSING]
+
+    (tmp_path / "app/instance/runtime.py").write_text(
+        (tmp_path / "app/instance/runtime.py").read_text().replace("'check'", "'preflight'"))
+    assert pinned.check_candidate(tmp_path, [entry]) == []
