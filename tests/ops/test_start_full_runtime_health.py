@@ -1662,6 +1662,17 @@ def test_startup_defaults_refuse_unterminated_record_with_assignments(tmp_path: 
     assert result.returncode != 0 and b"unterminated quoted value" in result.stderr
 
 
+def _stub_prod_vault_name_check(bin_dir: Path) -> None:
+    # These probes exercise model and layout loading, not the prod name guard.
+    grep = bin_dir / "grep"
+    grep.write_text(
+        '#!/bin/sh\ncase "${2:-}" in\n'
+        "  'midg(å|a)rd') /bin/cat >/dev/null; exit 0 ;;\n"
+        'esac\nexec /usr/bin/grep "$@"\n', encoding="utf-8",
+    )
+    grep.chmod(0o700)
+
+
 @pytest.mark.parametrize("operator_model", [False, True])
 def test_prod_wrapper_preserves_ollama_model_source(tmp_path: Path, operator_model: bool) -> None:
     repo = tmp_path / "repo"
@@ -1678,7 +1689,7 @@ def test_prod_wrapper_preserves_ollama_model_source(tmp_path: Path, operator_mod
     start = repo / "scripts/start_full_system.sh"
     start.write_bytes((REPO_ROOT / "scripts/start_full_system.sh").read_bytes())
     start.chmod(0o700)
-    vault = tmp_path / "Midgard"
+    vault = tmp_path / "ExampleVault"
     vault.mkdir()
     (repo / ".env.prod.local").write_text(
         f"VAULT_ROOT='{vault}'\nOLLAMA_MODEL='unused\nUNEXPECTED_FIELD=1\n'\n", encoding="utf-8",
@@ -1687,8 +1698,9 @@ def test_prod_wrapper_preserves_ollama_model_source(tmp_path: Path, operator_mod
     bin_dir.mkdir()
     for name, target in (("bash", "/bin/bash"), ("dirname", "/usr/bin/dirname"),
                          ("basename", "/usr/bin/basename"), ("tr", "/usr/bin/tr"),
-                         ("grep", "/usr/bin/grep"), ("python3", sys.executable)):
+                         ("python3", sys.executable)):
         (bin_dir / name).symlink_to(target)
+    _stub_prod_vault_name_check(bin_dir)
     env = {"PATH": str(bin_dir), "HOME": str(tmp_path), "LLM_PROVIDER": "mock"}
     if operator_model:
         env["OLLAMA_MODEL"] = "private-canary\nUNEXPECTED_FIELD=1"
@@ -1713,7 +1725,7 @@ def test_channel_wrappers_preserve_multiline_layout_records(tmp_path: Path, wrap
     start = repo / "scripts/start_full_system.sh"
     start.write_text('#!/usr/bin/env bash\nexec python3 "$SYNTHETIC_PROBE_SCRIPT"\n')
     start.chmod(0o700)
-    vault = tmp_path / "Midgard"
+    vault = tmp_path / "ExampleVault"
     vault.mkdir()
     channel = "prod" if wrapper == "prod" else "dev"
     (repo / f".env.{channel}.local").write_text(
@@ -1730,7 +1742,10 @@ def test_channel_wrappers_preserve_multiline_layout_records(tmp_path: Path, wrap
         '"OLLAMA_MODEL", "_PKM_STARTUP_OLLAMA_MODEL_DEFAULT")'
         '}))\n', encoding="utf-8",
     )
-    env = {"PATH": os.environ["PATH"], "HOME": str(tmp_path), "SYNTHETIC_PROBE_SCRIPT": str(probe),
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    _stub_prod_vault_name_check(bin_dir)
+    env = {"PATH": f"{bin_dir}:{os.environ['PATH']}", "HOME": str(tmp_path), "SYNTHETIC_PROBE_SCRIPT": str(probe),
            "SYNTHETIC_PROBE_RESULT": str(result_path)}
     command = (["bash", "scripts/prod/start_midgard_stack.sh"] if wrapper == "prod" else
                ["bash", "-c", 'source scripts/lib/companion_ui_startup.sh; CUI_CHANNEL=dev; '
