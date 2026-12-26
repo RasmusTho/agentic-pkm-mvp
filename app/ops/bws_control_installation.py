@@ -149,6 +149,8 @@ _DEPLOY_TOOLING_MODES: Mapping[str, int] = {
     "docker-compose.dev.yml": 0o644,
     "docker-compose.test.yml": 0o644,
     "scripts/deploy_channel.sh": 0o755,
+    "scripts/lib/deploy_channel_compose.sh": 0o644,
+    "scripts/lib/instance_state_deployment.sh": 0o644,
 }
 # Reserve a conservative sum of transient descriptors in the fixed source
 # lifecycle: one retained runtime FD, all seven parent-side descriptors that
