@@ -20,6 +20,7 @@ DEPLOY_FAILURE_REASON=""
 DEPLOY_NOTICE=""
 REMOTE_MCP_PLAN_FILE=""
 REMOTE_MCP_RESTORE_RESULT=""
+REMOTE_MCP_RETIRED=0
 deploy_failure_reason() {
   [ -n "${DEPLOY_FAILURE_REASON}" ] || DEPLOY_FAILURE_REASON="${1:-}"
 }
@@ -28,6 +29,12 @@ deploy_channel_failure_diagnostic() {
     printf 'YGGDRASIL_DEPLOY_FAILURE_STAGE=%s\n' "${DEPLOY_FAILURE_STAGE}" >&2
     if [ -n "${DEPLOY_FAILURE_REASON}" ] && [ "${DEPLOY_FAILURE_STAGE}" != source_projection ]; then
       printf 'YGGDRASIL_DEPLOY_FAILURE_REASON=%s\n' "${DEPLOY_FAILURE_REASON}" >&2
+    fi
+    # A failed deploy that retired remote MCP and never restored it says so (#6879): a
+    # successful restore, in the deploy or its rollback, removes the kept plan.
+    if [ "${REMOTE_MCP_RETIRED}" = 1 ] && [ -n "${channel:-}" ] && \
+        [ -s "$(remote_mcp_pending_plan_path 2>/dev/null)" ]; then
+      printf 'YGGDRASIL_DEPLOY_NOTICE=%s\n' remote_mcp_restore_failed >&2
     fi
   elif [ "${1}" -eq 0 ] && [ "${BASH_SUBSHELL}" -eq 0 ] && [ -n "${DEPLOY_NOTICE}" ]; then
     printf 'YGGDRASIL_DEPLOY_NOTICE=%s\n' "${DEPLOY_NOTICE}" >&2
@@ -1210,11 +1217,38 @@ retire_scalar_rollback_services() {
   done
 }
 
+remote_mcp_pending_plan_path() {
+  # #6879: the plan of a deploy that retired remote MCP stays on the host until a restore
+  # succeeds. A later deploy that finds nothing running then still knows what ran before,
+  # even after several failed deploys in a row. The plan names no secret values.
+  local dir="${REMOTE_MCP_RESTORE_STATE_DIR:-${XDG_STATE_HOME:-${HOME:?HOME is required}/.local/state}/agentic-pkm/remote-mcp-restore}"
+  printf '%s/%s.json\n' "${dir}" "${channel}"
+}
+
+persist_remote_mcp_pending_plan() {
+  local pending dir staged
+  pending="$(remote_mcp_pending_plan_path)" || return $?
+  dir="$(dirname -- "${pending}")"
+  (umask 077 && mkdir -p -- "${dir}") || return $?
+  staged="$(mktemp "${dir}/.pending.XXXXXX")" || return $?
+  if ! cat -- "${REMOTE_MCP_PLAN_FILE}" >"${staged}" || ! mv -f -- "${staged}" "${pending}"; then
+    rm -f -- "${staged}" >/dev/null 2>&1 || true
+    return 1
+  fi
+}
+
+clear_remote_mcp_pending_plan() {
+  local pending
+  pending="$(remote_mcp_pending_plan_path)" || return $?
+  rm -f -- "${pending}"
+}
+
 capture_remote_mcp_services() {
   # #6823: record which remote services are running before the deploy removes them, so the
   # deploy can start exactly those again on the new API. A channel where none runs gets an
-  # empty plan, and the restore does nothing there.
-  local service container_ids rc=0 running=0
+  # empty plan, and the restore does nothing there, unless an earlier deploy retired them and
+  # never restored them (#6879): then that deploy's plan is carried forward.
+  local service container_ids rc=0 running=0 pending
   [ -z "${REMOTE_MCP_PLAN_FILE}" ] || return 0
   for service in remote-ingress remote-mcp remote-consent; do
     container_ids="$(
@@ -1230,7 +1264,23 @@ capture_remote_mcp_services() {
     fi
     [ -z "${container_ids}" ] || running=1
   done
-  [ "${running}" = 1 ] || return 0
+  if [ "${running}" != 1 ]; then
+    pending="$(remote_mcp_pending_plan_path)" || {
+      rc=$?
+      deploy_failure_reason remote_mcp_capture_failed
+      return "${rc}"
+    }
+    [ -s "${pending}" ] || return 0
+    REMOTE_MCP_PLAN_FILE="$(mktemp "${TMPDIR:-/tmp}/remote-mcp-plan.XXXXXX")" &&
+      cat -- "${pending}" >"${REMOTE_MCP_PLAN_FILE}" || {
+      rc=$?
+      echo "remote MCP capture: the earlier deploy's plan could not be read" >&2
+      deploy_failure_reason remote_mcp_capture_failed
+      return "${rc}"
+    }
+    echo "remote MCP capture: none running; carrying the plan of an earlier deploy that retired them" >&2
+    return 0
+  fi
   REMOTE_MCP_PLAN_FILE="$(mktemp "${TMPDIR:-/tmp}/remote-mcp-plan.XXXXXX")" || {
     rc=$?
     deploy_failure_reason remote_mcp_capture_failed
@@ -1240,6 +1290,12 @@ capture_remote_mcp_services() {
     capture --project "${compose_project}" --out "${REMOTE_MCP_PLAN_FILE}" >/dev/null || {
     rc=$?
     echo "remote MCP capture failed; nothing was stopped" >&2
+    deploy_failure_reason remote_mcp_capture_failed
+    return "${rc}"
+  }
+  persist_remote_mcp_pending_plan || {
+    rc=$?
+    echo "remote MCP capture: the plan could not be kept on the host; nothing was stopped" >&2
     deploy_failure_reason remote_mcp_capture_failed
     return "${rc}"
   }
@@ -1257,6 +1313,9 @@ restore_remote_mcp_services() {
     REMOTE_MCP_RESTORE_RESULT=failed
   else
     REMOTE_MCP_RESTORE_RESULT=restored
+    # Restored: no later deploy needs this plan. A failed removal only means the next
+    # deploy restores the same services again, which is harmless.
+    clear_remote_mcp_pending_plan >/dev/null 2>&1 || true
   fi
   return "${rc}"
 }
@@ -1278,6 +1337,7 @@ retire_remote_mcp_services() {
   # deploy that captured them (capture_remote_mcp_services) starts the same ones again on the
   # new API before its receipt (#6823); otherwise the operator re-renders and restarts them.
   local service container_ids cid rc=0
+  REMOTE_MCP_RETIRED=1
   for service in remote-mcp remote-consent remote-ingress remote-admin; do
     container_ids="$(
       docker ps -aq \
@@ -1600,7 +1660,8 @@ rollback_failed_startup() {
       if ! rollback_runtime_complete_gate; then
         echo "rollback runtime incomplete for previous pin ${current_sha}; retaining pending operation" >&2
       elif ! (restore_remote_mcp_services); then
-        # Subshell: the original failure keeps its own reason.
+        # Subshell: the original failure keeps its own reason. The kept plan lets the next
+        # deploy restore them, and the exit notice says they are down (#6879).
         echo "remote MCP services were not restored after rollback to ${current_sha}" >&2
       fi
     fi

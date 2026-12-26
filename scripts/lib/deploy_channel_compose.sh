@@ -1545,7 +1545,36 @@ raise SystemExit(wait_for_owned_child(sys.argv[1:], timeout=COMPOSE_TIMEOUT_SECO
         echo "governed compose command failed: output=redacted" >&2
         return "${compose_rc}"
       fi
-      if [ "${1:-}" = "ps" ]; then
+      if [ "${1:-}" = "ps" ] && [ "$#" -eq 4 ] && [ "${2:-}" = "--all" ] && \
+          [ "${3:-}" = "--format" ] && [ "${4:-}" = "json" ]; then
+        # The rollback completeness gate reads only service, state and health
+        # (#6879). Pass exactly those fields; every other column stays private.
+        if ! "${PYTHON:-python3}" - "${compose_stdout_file}" <<'PY'
+import json
+import sys
+
+raw = open(sys.argv[1], encoding="utf-8").read().strip()
+try:
+    rows = json.loads(raw) if raw.startswith("[") else [json.loads(line) for line in raw.splitlines() if line.strip()]
+except ValueError:
+    raise SystemExit(1)
+if not isinstance(rows, list):
+    raise SystemExit(1)
+kept = []
+for row in rows:
+    if not isinstance(row, dict):
+        raise SystemExit(1)
+    fields = {key: row.get(key, "") for key in ("Service", "State", "Health")}
+    if not all(isinstance(value, str) and len(value) <= 64 and value.isprintable() for value in fields.values()):
+        raise SystemExit(1)
+    kept.append(json.dumps(fields, sort_keys=True))
+print("\n".join(kept))
+PY
+        then
+          echo "governed compose output blocked: command=ps output=invalid" >&2
+          return 92
+        fi
+      elif [ "${1:-}" = "ps" ]; then
         if [ "${2:-}" != "-q" ] || ! awk '
           NF && $0 !~ /^[0-9a-f]{12,64}$/ { invalid = 1 }
           END { exit invalid }
