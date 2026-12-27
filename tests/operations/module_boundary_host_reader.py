@@ -22,7 +22,9 @@ import tempfile
 from time import time
 from uuid import UUID, uuid4, uuid5
 
-from app.ops.native_operations_acceptance_runner import BAKED, PRODUCERS, NativeChannel, command
+from app.ops.native_operations_acceptance_runner import (
+    BAKED, BROWSER_PROBE, PACKAGE_PROBE, PRODUCERS, SDK_PYTHON, NativeChannel, command,
+)
 from app.ops.operations_acceptance import OperationsAcceptanceRefusal, digest
 from app.ops.pg_acceptance import require_pass
 
@@ -166,6 +168,32 @@ def installed_launch(root):
 
 class HostChannel(NativeChannel):
     """Keep installed launch provenance separate from candidate resources."""
+    def _git(self, root, *args):
+        return git(root, *args).decode().strip()
+
+    def _package(self, root, revision):
+        # Preserve the native installed probes, but qualify every candidate
+        # sidecar blob with the same bounded Git identity check as resources.
+        package = json.loads(command([str(SDK_PYTHON), "-I", "-c", PACKAGE_PROBE]))
+        records = git(root, "ls-tree", "-rz", revision, "--", "mimer-mcp-sidecar/mimer_mcp_sidecar")
+        entries = []
+        for record in filter(None, records.decode().split("\0")):
+            header, name = record.split("\t", 1)
+            mode, kind, oid = header.split()
+            if mode not in ("100644", "100755") or kind != "blob":
+                raise OperationsAcceptanceRefusal("sidecar_source_resource_unqualified")
+            entries.append((name.removeprefix("mimer-mcp-sidecar/"), oid))
+        hashes = git_blob_hashes(root, (oid for _, oid in entries))
+        files = {name: hashes[oid] for name, oid in entries}
+        if not files or package.get("distribution") != "mimer-mcp-sidecar" or package.get("files") != files:
+            raise OperationsAcceptanceRefusal("installed_sidecar_differs_from_candidate")
+        version = re.fullmatch(r"1\.([0-9]+)\.[0-9]+", str(package.get("sdk_version")))
+        if version is None or int(version[1]) < 29:
+            raise OperationsAcceptanceRefusal("official_sdk_version_outside_distribution_contract")
+        package["browser"] = json.loads(command([str(SDK_PYTHON), "-I", "-c", BROWSER_PROBE]))
+        package["source_sha"] = revision
+        return package
+
     def _resources(self, root, revision):
         installed_launch(root)
         resources, producers = {}, {}

@@ -42,7 +42,8 @@ def _synthetic_root(tmp_path, monkeypatch):
     paths = (*reader.PRODUCERS, "app/example.py", "mimer_runtime", "llm_contract", "companion-ui/companion-app",
              "schemas", "config", "configs", "vault", "docs/settings", "alembic.ini", "conftest.py", "pytest.ini",
              "pyproject.toml", "scripts/run_with_host_lease.py", "docker-compose.scalar-rollback.yml", "ops/scalar-rollback/nginx.conf",
-             "docs/EPISODE_RESOLUTION_ENGINE/stream_registry.md", "tests/operations/module_boundary_acceptance.py")
+             "docs/EPISODE_RESOLUTION_ENGINE/stream_registry.md", "tests/operations/module_boundary_acceptance.py",
+             "mimer-mcp-sidecar/mimer_mcp_sidecar/__init__.py")
     for name in paths:
         path = root / name
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -254,6 +255,23 @@ def test_per_host_runner_contract(tmp_path, monkeypatch):
     revision = _commit(candidate, "candidate")
     _git(root, "fetch", "-q", str(candidate), "HEAD")
     native = reader.HostChannel("test", str(uuid4()))
+    sidecar_path = "mimer_mcp_sidecar/__init__.py"
+    sidecar_hash = hashlib.sha256((root / "mimer-mcp-sidecar" / sidecar_path).read_bytes()).hexdigest()
+    package = {"distribution": "mimer-mcp-sidecar", "sdk_version": "1.29.0", "files": {sidecar_path: sidecar_hash}}
+
+    def installed_probe(argv):
+        if argv[-1] == reader.PACKAGE_PROBE:
+            return json.dumps(package)
+        if argv[-1] == reader.BROWSER_PROBE:
+            return json.dumps({"playwright": "fixture"})
+        raise AssertionError()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(reader, "command", installed_probe)
+        assert native._package(root, revision)["files"] == package["files"]
+        package["files"][sidecar_path] = "0" * 64
+        with pytest.raises(OperationsAcceptanceRefusal, match="installed_sidecar_differs_from_candidate"):
+            native._package(root, revision)
     _check_running_probe(native, monkeypatch)
     resources, producers = native._resources(root, revision)
     assert producers["Dockerfile"] == hashlib.sha256(b"candidate Dockerfile\n").hexdigest()

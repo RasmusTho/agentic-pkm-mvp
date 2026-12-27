@@ -19,7 +19,7 @@ from tests.operations.module_boundary_transport import ROUTES, _unique_object
 
 SCHEMA = "module-boundary-host-observation.v1"
 READER_PATH = "tests/operations/module_boundary_host_reader.py"
-READER_SHA256 = "c34a8ba41c19c13cb591981307087689749b6bd1d9797d962b7fffacf1471ff1"
+READER_SHA256 = "08057a3b5def319c68f96bb3394ed92003e0671b47444528aff4db8fa39b2886"
 BOOT_FAILURES = frozenset("host_boot_" + phase for phase in
                           ("arguments", "config", "installed_reader", "operator_reader"))
 HOST_FAILURES = BOOT_FAILURES | frozenset({
