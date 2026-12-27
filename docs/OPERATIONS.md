@@ -584,9 +584,10 @@ See `docs/EPISODE_RESOLUTION_ENGINE/README.md` for the owner contract.
   `docs/runbooks/PROD_GO_LIVE_ACCEPTANCE.md`. Treat release channels as an operator-governed
   capability with outstanding feature acceptance, not as a fully accepted baseline workflow.
 
-  Normal production promotion uses protected `stable` authority (#6228): the exact current green
-  TEST source C and immutable image D, a signed functional PASS, and explicit approval of the
-  concrete plan. `make deploy-prod SHA=<C> IMAGE_DIGEST=<D> PROMOTION_PLAN=<absolute-path>` and the
+  Normal production promotion uses protected `stable` authority (#6228): TEST-qualified source C
+  and immutable image D, a fresh signed functional PASS, and explicit approval of the concrete plan.
+  C must be equal to or an ancestor of current `test`, so a later TEST advance can proceed during
+  promotion. Stable identity and the protected merge remain subject to the existing checks. `make deploy-prod SHA=<C> IMAGE_DIGEST=<D> PROMOTION_PLAN=<absolute-path>` and the
   native host adapter enforce admission before effects. Protected merge M is authority evidence;
   the running version remains C/D. The operator's read context must supply full required stable
   protection and Actions evidence on the execution host; controller credentials do not imply

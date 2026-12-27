@@ -6,8 +6,8 @@ description: "Produce a promotion plan that diffs the current TEST-qualified can
 # Prepare Promotion
 
 > **Status: current source promotion policy (ADR-0068 D4, Issue #6228).**
-> `stable` is the production promotion authority. Normal advancement requires the exact current
-> `test` candidate C, trusted green TEST evidence, a durable functional PASS, and explicit approval
+> `stable` is the production promotion authority. Normal advancement requires TEST-qualified
+> candidate C, an ancestor of or equal to current `test`, trusted green TEST evidence, a durable functional PASS, and explicit approval
 > of the concrete plan. Protected merge M records stable authority; it does not qualify a new
 > source version or image. Production deploys the tested source C and immutable digest D.
 > Repository support does not establish a running-prod observation or physical cutover. Current
@@ -50,7 +50,7 @@ Before planning, resolve the target channel's deployment model:
 ## What this skill does
 
 1. Resolves the current protected `stable` baseline S; reads running-prod identity separately.
-2. Resolves the exact current `test` candidate C and its trusted green TEST and build-once image D evidence. An older test-passed candidate or arbitrary `main` HEAD is ineligible.
+2. Resolves the TEST-qualified candidate C and its trusted green TEST and build-once image D evidence. C must remain an ancestor of or equal to current `test`.
 3. Diffs the two refs and enumerates every PR merged since `stable`.
 4. For each included PR: extracts title, link, and any associated GitHub Issue; checks whether ACs are marked satisfied on the Issue; notes any open verification gaps.
 5. Enumerates migration files committed since `stable` that have not yet been applied to the prod DB (`app` DB, compose project `pkm-prod`, port 15432). For each migration: reads its reversibility marker (per `docs/RELEASE_CHANNELS/DEFINE_MIGRATION_REVERSIBILITY_CLASSIFICATION.md`) and flags forward-only ones explicitly.
@@ -90,7 +90,7 @@ records the independently verified protected PR and M; it cannot change C/D or S
 - `docs/RELEASE_CHANNELS/` is present on `main` (docs capability PR merged; originally PR #602). If those docs are not on `main`, do not run this skill.
 - `make prod-up` is running and the prod Postgres container is healthy on port 15432.
 - The protected `origin/stable` ref resolves without ambiguity (`git rev-parse origin/stable` succeeds).
-- The target is the exact current green `test` candidate; no default to `main` or `HEAD`.
+- The target is the qualified C/D bound by the functional PASS; no default to `main` or `HEAD`.
 - A signed functional PASS from `promote-to-test`, its check report and trust registry, and a production admission context bind C/D to S. PG smoke or a green deployment verdict alone is insufficient.
 - The selected prod vault is initialized for the vault-settings foundation (`python -m app.cli vault preflight --path <prod vault>` reports `initialized`). If it reports `uninitialized`, the plan must carry a `python -m app.cli vault init --path <prod vault>` step before execute (idempotent; reviews the scaffolded `paths.md`/`companion-ui.md` against the real vault).
 

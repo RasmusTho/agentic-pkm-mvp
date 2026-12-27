@@ -6,8 +6,8 @@ description: "Execute an explicitly approved current-TEST promotion plan through
 # Execute Promotion
 
 > **Status: current source promotion policy (ADR-0068 D4, Issue #6228).**
-> `stable` is the production promotion authority. Normal advancement requires the exact current
-> `test` candidate C, trusted green TEST evidence, a durable functional PASS, and explicit approval
+> `stable` is the production promotion authority. Normal advancement requires a TEST-qualified
+> candidate C ancestral to or equal to current `test`, trusted green TEST evidence, a durable functional PASS, and explicit approval
 > of the concrete plan. Protected merge M records stable authority; it does not qualify a new
 > source version or image. Production deploys the tested source C and immutable digest D.
 > Repository support does not establish a running-prod observation or physical cutover. Current
@@ -27,7 +27,7 @@ Run the existing read-only admission entrypoint from the authoritative source ch
 python -m app.release_channels.stable_promotion --plan <plan> --phase promotion
 ```
 
-It checks the complete reviewed plan and human approval; exact current `test` C; trusted green DEV
+It checks the complete reviewed plan and human approval; TEST-qualified C ancestral to or equal to current `test`; trusted green DEV
 and TEST artifacts; the build-once C/D image provenance; durable signed functional PASS and report;
 the existing STARTUP trust registry, freshness, revocation, immutable source and migration checks;
 stable protection; current baseline S; and S ancestry of C. A missing, stale or unavailable input is
@@ -41,7 +41,7 @@ stable PR**. Do not deploy untested M, weaken stable protection, or infer that a
 transition occurred. Existing restart/recovery procedures are not new promotion authority.
 
 If S is not an ancestor of C, stop before effects. A separately reviewed reconciliation must land
-in `main` and pass the complete DEV/TEST route before that new current TEST candidate is eligible.
+in `main` and pass the complete DEV/TEST route before that new candidate is eligible.
 Never force stable, guess a baseline, or qualify an integration commit merely by matching trees.
 
 ## Protected stable advancement
@@ -60,16 +60,16 @@ proves the PR head is already on `main` (#6847): those commits passed the scan o
    `python -m app.release_channels.channel_isolation_preflight <prod-checkout>/docker-compose.prod.yml prod`.
    Verify project `pkm-prod`, environment `prod`, DB `app`/15432, initialized real vault and the
    reviewed migration/config delta. Do not use a dev/test checkout or vault.
-3. With the exact current C as PR head, open the governed PR to stable. Wait for all required checks
+3. With the approved C as PR head, open the governed PR to stable. Wait for all required checks
    per `_shared/CI_WAIT_CONTRACT.md`. Re-run promotion admission and verify exact PR head C after
-   the wait, immediately before the operator-authorized expected-head merge. A changed TEST/S, stale
+   the wait, immediately before the operator-authorized expected-head merge. A divergent TEST ref, changed S, stale
    receipt, changed plan or PR head requires refusal and fresh preparation. The operator merges
    under existing stable protection; plan preparation alone does not grant merge approval.
 4. Read back the merged PR and current stable M. Require the same repository, base `stable`, head C,
    merge SHA M, M parents exactly `[S, C]`, and tree M equal to tree C. Record only the independently
    verified PR number and M in the existing plan's `execution` fields. Those output fields cannot
    change the approved C, D, S, migration narrative or model. Squash, rebase, additional merge edits,
-   a changed current TEST, or a changed stable frontier fail closed.
+   a TEST ref no longer descended from C, or a changed stable frontier fail closed.
 
 M establishes protected stable authority only. C remains the source/runtime version and D remains
 its TEST-qualified immutable image. Do not build, retag or silently qualify a new M artifact.

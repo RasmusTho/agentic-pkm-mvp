@@ -29,7 +29,7 @@ This task produces the promotion-plan contract as a docs artifact under `docs/RE
 
 A promotion plan has these required sections:
 
-- **Promotion target** — exact current green TEST source C and its immutable digest D, and the current protected `stable` baseline S being replaced.
+- **Promotion target** — TEST-qualified source C and its immutable digest D, and the current protected `stable` baseline S being replaced.
 - **Code delta** — ordered list of PRs included, each annotated with: PR title, PR link, AC status (satisfied / partial / unverified), verification receipt pointer, and any known-regression notes.
 - **Migration delta** — schema and data migrations from S to C to apply to prod's active (`app` DB, compose project `pkm-prod`), each classified as **reversible** or **forward-only** per `DEFINE_MIGRATION_REVERSIBILITY_CLASSIFICATION`. Physical execution retains this boundary and every acknowledgment gate.
 - **Config / settings delta** — settings changes that take effect in prod after promotion (watcher policies, env vars, operator-visible defaults).
@@ -39,15 +39,16 @@ A promotion plan has these required sections:
 
 The plan is written as a single markdown file in a known location (e.g. `ops/promotions/YYYY-MM-DD-<sha>.md`). After `execute-promotion` completes, the plan is retained as the promotion receipt.
 
-## Current TEST and protected stable evidence
+## TEST-qualified candidate and protected stable evidence
 
 Issue #6228 adopts this plan as the existing durable carrier for production admission; it introduces
 no additional registry. The seven reviewed sections remain required. `Test evidence` adds one
 `<!-- stable-promotion -->` JSON block with these closed fields:
 
 - `candidate`: `sha` C, `digest` D, and positive `run_id`, `run_attempt`, `artifact_id` for the existing
-  build-once main-image producer. C must equal the exact current controller-owned `test` ref and
-  retain trusted green DEV and TEST evidence. A prior PASS candidate is insufficient.
+  build-once main-image producer. C must be equal to or an ancestor of the current controller-owned
+  `test` ref and retain trusted green DEV and TEST evidence for C/D and a fresh signed functional
+  PASS. A descendant advancing `test` preserves eligibility while all other gates pass.
 - `stable_baseline`: S, freshly read from the protected canonical stable ref before its PR; S must
   be an ancestor of C. Divergence requires separately authorized reconciliation and a fresh TEST
   qualification, never a force push or tree-only equivalence.
@@ -67,7 +68,7 @@ no additional registry. The seven reviewed sections remain required. `Test evide
   approval. Editing reviewed code/config/migration/risk narrative or inputs invalidates approval.
 - `execution`: initially empty; after protected PR merge records only `pull_request` (number) and
   `stable_sha` M. The consumer independently checks same repository, stable base, C head, merge M,
-  M's parents exactly `[S, C]`, unchanged tree, required protection and unchanged TEST/stable refs.
+  M's parents exactly `[S, C]`, unchanged tree, required protection, stable identity and C ancestry of current TEST.
   This output is excluded from the approval digest because it cannot change the approved inputs.
 
 M authorizes the protected stable transition only. The physical deployment remains source C and
