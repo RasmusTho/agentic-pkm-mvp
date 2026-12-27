@@ -5,7 +5,7 @@ installation operation holds the exclusive reservation until its exact terminal
 receipt is durable. A non-empty owner marker after interruption is a refusal;
 it is never adopted, cleared, or replayed.
 
-This is deliberately limited to the existing DEV/TEST BWS launcher boundary.
+All BWS channels share the fence. Only DEV/TEST can own an installation.
 It does not qualify a channel, prove the process census, or authorize effects.
 """
 from __future__ import annotations
@@ -416,7 +416,7 @@ def _open_directory(path: Path) -> tuple[int, os.stat_result]:
 
 
 def _open_runtime_directory(*, create: bool) -> tuple[int, os.stat_result]:
-    """Create only the fixed private state leaf on first admitted DEV/TEST use."""
+    """Create only the fixed private state leaf on first admitted use."""
     path = _RUNTIME_DIRECTORY
     if not create:
         return _open_directory(path)
@@ -1009,7 +1009,7 @@ def _open_lock(parent_fd: int, name: str, *, create: bool) -> tuple[int, os.stat
         _refuse()
 
 
-def _owner_marker(parent_fd: int, channel: str) -> bytes:
+def _owner_marker(parent_fd: int, channel: str) -> bytes | None:
     descriptor = None
     name = f"{channel}.source-installation.lock"
     try:
@@ -1017,7 +1017,7 @@ def _owner_marker(parent_fd: int, channel: str) -> bytes:
             descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | _CLOEXEC,
                                  dir_fd=parent_fd)
         except FileNotFoundError:
-            return b""
+            return None
         info = os.fstat(descriptor)
         named = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
         if ((info.st_dev, info.st_ino) != (named.st_dev, named.st_ino)
@@ -1063,8 +1063,12 @@ def _require_exclusive_lock(parent_fd: int, name: str, identity: tuple[int, int]
                 _refuse()
 
 
-def _require_terminal_channel_owners(parent_fd: int) -> None:
-    """Reject a crashed DEV or TEST owner even after its flock was released."""
+def _require_terminal_channel_owners(parent_fd: int, *, require_prod: bool = False) -> None:
+    """Reject a crashed owner even after its flock was released."""
+    # PROD may share the fence but cannot publish an owner or a receipt.
+    prod = _owner_marker(parent_fd, "prod")
+    if prod or (require_prod and prod is None):
+        _refuse()
     for channel in ("dev", "test"):
         raw = _owner_marker(parent_fd, channel)
         if not raw:
@@ -1355,10 +1359,8 @@ def reconcile_installation_operation(
 
 
 def cleanup_must_skip(channel: str) -> bool:
-    """Prove that this DEV/TEST ExecStopPost must take its no-write branch."""
-    if channel == "prod":
-        return False
-    if channel not in {"dev", "test"}:
+    """Skip ExecStopPost writes unless the installation state is proven safe."""
+    if channel not in {"dev", "test", "prod"}:
         _refuse()
     parent = descriptor = None
     exclusive_acquired = False
@@ -1388,7 +1390,7 @@ def cleanup_must_skip(channel: str) -> bool:
                     or (named.st_dev, named.st_ino) != (info.st_dev, info.st_ino)
                     or os.pread(descriptor, 1, 0)):
                 return True
-            _require_terminal_channel_owners(parent)
+            _require_terminal_channel_owners(parent, require_prod=channel == "prod")
         except InstallationAdmissionRefused:
             # Missing/ambiguous evidence retains ownership; it never allows the
             # stop hook to perform its ordinary source cleanup.
@@ -1687,6 +1689,8 @@ class InstallationAdmission:
             )
             _verify_live_caller(self.caller_identity)
         elif content:
+            if self.channel == "prod":
+                _refuse()
             receipt = _terminal_receipt(_owner_record(content, self.channel))
             if receipt["status"] not in _ADMISSION_TERMINAL_STATUSES:
                 _refuse()
@@ -1918,9 +1922,12 @@ def installation_admission(
     bundle_name: str | None = None,
     caller_checkout: Path | None = None,
     image_pull: bool = False,
+    cleanup: bool = False,
 ) -> Iterator[InstallationAdmission]:
-    """Hold one fixed DEV/TEST caller reservation without adopting old state."""
-    if (channel not in {"dev", "test"} or mode not in {"shared", "exclusive"}
+    """Hold a caller reservation without adopting old state or granting PROD ownership."""
+    if (channel not in {"dev", "test", "prod"} or mode not in {"shared", "exclusive"}
+            or (channel == "prod" and mode != "shared")
+            or type(cleanup) is not bool or (cleanup and mode != "shared")
             or type(image_pull) is not bool or (image_pull and mode != "exclusive")):
         _refuse()
     if mode == "exclusive":
@@ -1946,13 +1953,14 @@ def installation_admission(
     ) if mode == "exclusive" else None
     parent = global_fd = lock_fd = None
     lease = None
+    admitted = False
     try:
-        parent, parent_info = _open_runtime_directory(create=True)
-        global_fd, global_info = _open_lock(parent, _GLOBAL_LOCK, create=True)
+        parent, parent_info = _open_runtime_directory(create=not cleanup)
+        global_fd, global_info = _open_lock(parent, _GLOBAL_LOCK, create=not cleanup)
         operation = fcntl.LOCK_SH if mode == "shared" else fcntl.LOCK_EX
         fcntl.flock(global_fd, operation | fcntl.LOCK_NB)
         name = f"{channel}.source-installation.lock"
-        lock_fd, lock_info = _open_lock(parent, name, create=True)
+        lock_fd, lock_info = _open_lock(parent, name, create=not cleanup)
         fcntl.flock(lock_fd, operation | fcntl.LOCK_NB)
         lease = InstallationAdmission(
             channel, mode, operation_id, candidate_sha, image_digest, bundle_name,
@@ -2008,10 +2016,15 @@ def installation_admission(
                     _refuse()
                 os.fsync(lease._lock_fd)
                 lease._verify_lock(owner=True)
+        admitted = True
         yield lease
         if mode == "exclusive" and not lease._completed:
             _refuse()
     except Exception:
+        # Keep the existing PROD caller error contract (including the finite
+        # reconcile-unknown refusal). Admission failures still fail closed.
+        if admitted and channel == "prod":
+            raise
         if lease is not None:
             try:
                 lease.close()
@@ -2032,12 +2045,7 @@ def installation_admission(
 
 
 @contextmanager
-def shared_caller_reservation(channel: str) -> Iterator[None]:
-    """Reserve one ordinary supported BWS caller; PROD is outside this fence."""
-    if channel in {"dev", "test"}:
-        with installation_admission(channel, mode="shared"):
-            yield
-    elif channel == "prod":
+def shared_caller_reservation(channel: str, *, cleanup: bool = False) -> Iterator[None]:
+    """Reserve ordinary BWS work. A stop hook must never create missing state."""
+    with installation_admission(channel, mode="shared", cleanup=cleanup):
         yield
-    else:
-        _refuse()
