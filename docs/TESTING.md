@@ -686,6 +686,45 @@ native reconciliation; do not delete the
 progress file to retry an uncertain step. Keep both files private. No
 user-supplied observation files are accepted.
 
+#### Per-host disposable Product acceptance
+
+For the separately authorized per-host profile, use a clean checkout of the
+exact candidate running on both guests. On the operator workstation, with the
+existing TARS SSH profile and native operator authority:
+
+```sh
+python3 -m tests.operations.module_boundary_hosts \
+  --test-operation TEST_NATIVE_OPERATION_UUID --dev-operation DEV_NATIVE_OPERATION_UUID \
+  --output "$HOME/Library/Application Support/AgenticPKM/operations-acceptance-results/PRIVATE_NEW_RESULT"
+```
+
+The existing output directory must be owned by the operator with mode 0700;
+the result and adjacent progress file are private. The command qualifies the
+original committed full operations and their PG receipts, actual API and
+companion processes, gateway, sidecar, image, Git resources and installed
+producers on both guests. The installed Dockerfile and Compose bytes are
+qualified separately against their pinned Git provenance and root ownership.
+Every other installed producer must match the candidate. A different launch
+file, candidate, process or incomplete receipt refuses acceptance.
+
+Each host runs the actual Product read and edit journey in its own fresh
+networkless, read-only container using the same qualified image and verified
+candidate snapshot. Each journey has its own synthetic instance, source,
+projection and retrieved receipt. The seven exact isolated TEST cases remain
+required. Direct service observations before and after the disposable work
+prove process and channel identity; the synthetic results prove only the
+disposable Product behavior. No shared vault, binding setup, deployment or
+production data is involved. The private receipt binds the two sources of
+evidence and records timings. Publish only redacted status and candidate
+identity.
+
+The runner removes only its owned disposable containers and temporary
+snapshots. An interrupted or uncertain step leaves the private progress file
+as a recovery fence. Use the same command with `--resume` only at a completed
+boundary; it starts a fresh correlated run and requalifies both guests. An
+in-flight step refuses resume and requires native reconciliation. Do not delete
+the progress file or replay an uncertain operation.
+
 ## Dual Validation Model
 
 The repo uses two complementary validation tracks and they must not be collapsed into one gate.
