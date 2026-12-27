@@ -55,7 +55,7 @@ def assert_refused_before_journal(host, reason):
     # Exercise the actual supervised entrypoint with only the journal substituted.
     host.effects.config = SimpleNamespace(**vars(host.cfg), journal=journal)
     operation = SimpleNamespace(effects=host.effects, operation_id='fixture-operation',
-                                plan=SimpleNamespace(channel='prod', revision=host.sha, image_digest=host.digest), bootstrap=False)
+                                plan=SimpleNamespace(channel='prod', revision=host.sha, image_digest=host.digest, activation_scope='full'), bootstrap=False)
     with pytest.raises(native.NativeHostConfigurationError) as error:
         SupervisedOperation._run_locked(operation)
     assert error.value.reason == reason
@@ -107,7 +107,7 @@ def test_invalid_host_configuration_refused_with_reason(host, monkeypatch, inval
 
 def test_native_host_configuration_preserves_current_pin_and_receipt(host):
     before = host.pin.read_bytes(), host.receipt.read_bytes()
-    host.effects.require_native_host_configuration(host.sha, host.digest)
+    host.effects.require_native_host_configuration(host.sha, host.digest, 'full')
     assert (host.pin.read_bytes(), host.receipt.read_bytes()) == before
     host.receipt.unlink()
     assert_refused_before_journal(host, 'channel_pin_receipt_refused')
@@ -143,16 +143,18 @@ def test_interrupted_deploy_retains_last_good_pin_and_receipt(host):
     host.pin.write_text(f'APP_IMAGE_TAG={target}\nAPP_IMAGE_DIGEST_SUFFIX=@sha256:{"d" * 64}\n')
     pending = host.pin.with_name('prod.migration-pending.env')
     pending.write_text(f'FROM_SHA={host.sha}\nTARGET_SHA={target}\nACK_FORWARD_ONLY=0\n')
-    host.effects.require_native_host_configuration(target, 'sha256:' + 'd' * 64)
+    host.effects.require_native_host_configuration(target, 'sha256:' + 'd' * 64, 'full')
     with pytest.raises(native.NativeHostConfigurationError):
-        host.effects.require_native_host_configuration('e' * 40, 'sha256:' + 'd' * 64)
+        host.effects.require_native_host_configuration('e' * 40, 'sha256:' + 'd' * 64, 'full')
     with pytest.raises(native.NativeHostConfigurationError):
-        host.effects.require_native_host_configuration(target, 'sha256:' + 'e' * 64)
+        host.effects.require_native_host_configuration(target, 'sha256:' + 'e' * 64, 'full')
+    with pytest.raises(native.NativeHostConfigurationError):
+        host.effects.require_native_host_configuration(target, 'sha256:' + 'd' * 64, 'text-capture')
     pending.write_text(f'FROM_SHA={"e" * 40}\nTARGET_SHA={target}\nACK_FORWARD_ONLY=0\n')
     with pytest.raises(native.NativeHostConfigurationError):
-        host.effects.require_native_host_configuration(target, 'sha256:' + 'd' * 64)
+        host.effects.require_native_host_configuration(target, 'sha256:' + 'd' * 64, 'full')
     pending.unlink()
-    host.effects.require_native_host_configuration(target, 'sha256:' + 'd' * 64)
+    host.effects.require_native_host_configuration(target, 'sha256:' + 'd' * 64, 'full')
     previous.unlink()
     with pytest.raises(native.NativeHostConfigurationError):
-        host.effects.require_native_host_configuration(target, 'sha256:' + 'd' * 64)
+        host.effects.require_native_host_configuration(target, 'sha256:' + 'd' * 64, 'full')

@@ -68,7 +68,9 @@ def require_ownership_ledger(root: Path, uid: int, gid: int) -> None:
         raise NativeHostConfigurationError('ownership_ledger_invalid') from None
 
 
-def require_retained_channel_state(root: Path, channel: str, target_revision: str, target_digest: str | None) -> None:
+def require_retained_channel_state(
+    root: Path, channel: str, target_revision: str, target_digest: str | None, target_scope: str,
+) -> None:
     """Require the last good receipt and its pin, including a governed interrupted deploy."""
     from scripts.compose_env import channel_records, channel_value
 
@@ -100,6 +102,10 @@ def require_retained_channel_state(root: Path, channel: str, target_revision: st
             # Only the exact failed target may resume against its last-good pin.
             if (sha != target_revision or not target_digest or digest != '@' + target_digest
                     or read_pin(pins / (channel + '.previous.env')) != retained):
+                raise ValueError
+            current_records = channel_records((pins / (channel + '.env')).read_bytes().decode('utf-8'))
+            current_scope = channel_value(current_records, 'DEPLOY_ACTIVATION_SCOPE', syntax='plain-line') or 'full'
+            if current_scope != target_scope:
                 raise ValueError
             pending = pins / (channel + '.migration-pending.env')
             if pending.is_symlink():
