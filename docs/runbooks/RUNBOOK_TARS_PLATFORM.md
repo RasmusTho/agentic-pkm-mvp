@@ -137,6 +137,8 @@ supervisor only in an authorized window with no deployment in flight.
 A new tooling root must retain the channel's current and previous deploy pins,
 any migration-pending marker, and the latest deployment receipt from the original
 root. Preserve their bytes and permissions using the authorized host transfer
-procedure. The PROD worker refuses a missing or inconsistent current pin and receipt.
+procedure. The PROD worker refuses a missing or inconsistent current pin and receipt. An interrupted
+deploy may retain an advanced current pin. A same-target retry requires the previous pin
+to match the last-good receipt and any pending migration marker to match that lineage.
 Never substitute the repository's initial pin or fabricate a receipt. A refusal is
 reported in the native journal with a bounded reason and no connection values.

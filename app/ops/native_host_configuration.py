@@ -68,28 +68,54 @@ def require_ownership_ledger(root: Path, uid: int, gid: int) -> None:
         raise NativeHostConfigurationError('ownership_ledger_invalid') from None
 
 
-def require_retained_channel_state(root: Path, channel: str) -> None:
-    """Refuse a new tooling root without the existing current pin and deploy receipt."""
+def require_retained_channel_state(root: Path, channel: str, target_revision: str) -> None:
+    """Require the last good receipt and its pin, including a governed interrupted deploy."""
     from scripts.compose_env import channel_records, channel_value
 
-    try:
-        pin = root / 'config/deploy' / (channel + '.env')
-        receipt_path = root / 'ops/deployments' / (channel + '-latest.json')
-        if any(path.is_symlink() or not path.is_file() for path in (pin, receipt_path)):
+    def read_pin(path: Path) -> tuple[str | None, str | None]:
+        if path.is_symlink() or not path.is_file():
             raise ValueError
-        records = channel_records(pin.read_bytes().decode('utf-8'))
-        sha = channel_value(records, 'APP_IMAGE_TAG', syntax='image-tag')
-        digest = channel_value(records, 'APP_IMAGE_DIGEST_SUFFIX', syntax='image-digest')
+        records = channel_records(path.read_bytes().decode('utf-8'))
+        return (channel_value(records, 'APP_IMAGE_TAG', syntax='image-tag'),
+                channel_value(records, 'APP_IMAGE_DIGEST_SUFFIX', syntax='image-digest'))
+
+    try:
+        pins = root / 'config/deploy'
+        sha, digest = read_pin(pins / (channel + '.env'))
+        receipt_path = root / 'ops/deployments' / (channel + '-latest.json')
+        if receipt_path.is_symlink() or not receipt_path.is_file():
+            raise ValueError
         receipt = json.loads(receipt_path.read_text(encoding='utf-8'))
         fitness = receipt.get('fleet_model_fitness')
         if (not isinstance(sha, str) or re.fullmatch(r'[0-9a-f]{40}', sha) is None
                 or not isinstance(digest, str) or re.fullmatch(r'@sha256:[0-9a-f]{64}', digest) is None
-                or receipt.get('channel') != channel or receipt.get('sha') != sha
-                or receipt.get('image_digest') != digest[1:]
+                or receipt.get('channel') != channel
                 or not isinstance(fitness, dict) or fitness.get('guard') != 'fleet_model_fitness.v1'
                 or fitness.get('channel') != channel or fitness.get('model') != 'pinned-image'
                 or fitness.get('ok') is not True):
             raise ValueError
+        retained = (receipt.get('sha'), '@' + str(receipt.get('image_digest')))
+        if (sha, digest) != retained:
+            # The shell advances the current pin before migrations and the receipt.
+            # Only the exact failed target may resume against its last-good pin.
+            if sha != target_revision or read_pin(pins / (channel + '.previous.env')) != retained:
+                raise ValueError
+            pending = pins / (channel + '.migration-pending.env')
+            if pending.is_symlink():
+                raise ValueError
+            if pending.exists():
+                if not pending.is_file():
+                    raise ValueError
+                fields: dict[str, str] = {}
+                for line in pending.read_text(encoding='utf-8').splitlines():
+                    key, sep, value = line.partition('=')
+                    if not sep or key not in {'FROM_SHA', 'TARGET_SHA', 'ACK_FORWARD_ONLY'} or key in fields:
+                        raise ValueError
+                    fields[key] = value
+                if (set(fields) != {'FROM_SHA', 'TARGET_SHA', 'ACK_FORWARD_ONLY'}
+                        or fields['FROM_SHA'] != retained[0] or fields['TARGET_SHA'] != sha
+                        or fields['ACK_FORWARD_ONLY'] not in {'0', '1'}):
+                    raise ValueError
     except (OSError, UnicodeError, ValueError, LookupError, TypeError, AttributeError):
         raise NativeHostConfigurationError('channel_pin_receipt_refused') from None
 
