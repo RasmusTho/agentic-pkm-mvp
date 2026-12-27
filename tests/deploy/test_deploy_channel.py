@@ -1903,6 +1903,8 @@ def test_deploy_uses_logical_channel_directives(tmp_path: Path, quote: str, reco
         "MVR03_PRINCIPAL_LOOPBACK_LISTENER=0\nAPP_IMAGE_TAG=duplicate\n",
         "MVR03_PRINCIPAL_LOOPBACK_LISTENER=1\x00\n",
         "MVR03_PRINCIPAL_LOOPBACK_LISTENER=0\nVAULT_ROOT=first\nVAULT_ROOT=second\n",
+        "MVR03_PRINCIPAL_LOOPBACK_LISTENER=0\n"
+        "INSTANCE_OWNERSHIP_HOST_STATE_DIR=first\nINSTANCE_OWNERSHIP_HOST_STATE_DIR=second\n",
         'MVR03_PRINCIPAL_LOOPBACK_LISTENER="0\\n1"\n',
         "MVR03_PRINCIPAL_LOOPBACK_LISTENER=0\nOTHER=\u2003'note\n"
         "MVR03_PRINCIPAL_LOOPBACK_LISTENER=1\n# end'\n",
@@ -1927,7 +1929,13 @@ def test_deploy_refuses_ambiguous_channel_directives(tmp_path: Path, records: st
 
 
 def test_channel_pin_preserves_existing_value_syntax() -> None:
-    from scripts.compose_env import channel_selected_values, validate_channel_pin
+    from scripts.compose_env import _PIN_PROTECTED_KEYS, channel_selected_values, validate_channel_pin
+
+    for key in _PIN_PROTECTED_KEYS:
+        with pytest.raises(LookupError):
+            validate_channel_pin(f"{key}=first\n{key}=second\n")
+    validate_channel_pin("OTHER='note\nINSTANCE_OWNERSHIP_HOST_STATE_DIR=ignored'\n"
+                         "INSTANCE_OWNERSHIP_HOST_STATE_DIR=synthetic\n")
 
     text = 'MVR03_PRINCIPAL_LOOPBACK_LISTENER:"\\0060"\n'
     assert channel_selected_values(text, {"MVR03_PRINCIPAL_LOOPBACK_LISTENER"}) == {}

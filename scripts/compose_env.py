@@ -322,6 +322,12 @@ def channel_selected_values(
 def validate_channel_pin(text: str, *, validate_revision: bool = True) -> None:
     """Validate protected declarations before any deployment or recovery effects."""
     records = channel_records(text)
+    seen: set[str] = set()
+    for key, _, _ in records:
+        if key is not None and key in _PIN_PROTECTED_KEYS:
+            if key in seen:
+                raise LookupError("duplicate channel setting")
+            seen.add(key)
     # Cutover opt-ins must retain their literal authorization semantics. New
     # dotenv escape decoding must never turn an old non-boolean into 1.
     for key, raw_value, raw in records:

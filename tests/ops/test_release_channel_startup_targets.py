@@ -26,10 +26,21 @@ import pytest
 from app.release_channels.prod_ref_fitness import (
     check_prod_head_matches_promotion_ref_and_clean,
 )
+from tests.helpers.runtime_start_harness import synthetic_startup_repo
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 MAKEFILE = REPO_ROOT / "Makefile"
+
+
+def _isolated_startup_environment(tmp_path: Path) -> tuple[Path, dict[str, str]]:
+    repo = synthetic_startup_repo(tmp_path, REPO_ROOT)
+    home = tmp_path / "home"
+    home.mkdir()
+    env = {key: os.environ[key] for key in ("PATH", "LANG", "TMPDIR", "PYTHONUSERBASE") if key in os.environ}
+    env.update(HOME=str(home), PYTHONPATH=str(repo), PYTHONDONTWRITEBYTECODE="1",
+               PYTEST_CURRENT_TEST="synthetic", VCS_REF="0" * 40)
+    return repo, env
 
 
 def _refusing_archive_python(path: Path) -> None:
@@ -396,7 +407,7 @@ def test_prod_archive_preflight_blocks_when_archive_is_configured_but_not_ready(
     report_path = tmp_path / "verification.md"
     host_state = tmp_path / "host-state"
 
-    env = os.environ.copy()
+    repo, env = _isolated_startup_environment(tmp_path)
     env.update(
         {
             "PATH": f"{fake_bin}:{env['PATH']}",
@@ -411,7 +422,7 @@ def test_prod_archive_preflight_blocks_when_archive_is_configured_but_not_ready(
     )
     result = subprocess.run(
         ["bash", entrypoint],
-        cwd=REPO_ROOT,
+        cwd=repo,
         env=env,
         check=False,
         capture_output=True,
@@ -546,7 +557,7 @@ def test_custom_compose_separator_prod_overlay_refuses_before_host_mutation(
     host_state = tmp_path / "host-state"
     log_path = tmp_path / "verification.log"
     report_path = tmp_path / "verification.md"
-    env = os.environ.copy()
+    repo, env = _isolated_startup_environment(tmp_path)
     env.update(
         {
             "PATH": f"{fake_bin}:{env['PATH']}",
@@ -564,7 +575,7 @@ def test_custom_compose_separator_prod_overlay_refuses_before_host_mutation(
 
     result = subprocess.run(
         ["bash", entrypoint],
-        cwd=REPO_ROOT,
+        cwd=repo,
         env=env,
         check=False,
         capture_output=True,
@@ -724,7 +735,7 @@ def test_direct_prod_entrypoints_refuse_before_host_mutation(
     python = tmp_path / "python-fixture"
     _refusing_archive_python(python)
 
-    env = os.environ.copy()
+    repo, env = _isolated_startup_environment(tmp_path)
     host_state = tmp_path / "host-state"
     env.update(selector_env)
     env.update(
@@ -743,7 +754,7 @@ def test_direct_prod_entrypoints_refuse_before_host_mutation(
 
     result = subprocess.run(
         command,
-        cwd=REPO_ROOT,
+        cwd=repo,
         env=env,
         check=False,
         capture_output=True,

@@ -24,7 +24,11 @@ from tests.helpers.runtime_archive_gate import (
     assert_archive_gate_preceded_host_mutation,
     configure_ready_archive_gate,
 )
-from tests.helpers.runtime_start_harness import RuntimeStartHarnessTimeout, run_runtime_start
+from tests.helpers.runtime_start_harness import (
+    RuntimeStartHarnessTimeout,
+    run_runtime_start,
+    synthetic_startup_repo,
+)
 from tests.helpers.instance_storage_capability import STORAGE_MUTATION_CAPABILITY
 
 
@@ -359,28 +363,6 @@ def _file_identity(path: Path) -> tuple[int, int, int, int] | None:
     return stat_result.st_dev, stat_result.st_ino, stat_result.st_size, stat_result.st_mtime_ns
 
 
-def _synthetic_startup_repo(root: Path) -> Path:
-    repo = root / "repo"
-    repo.mkdir()
-    for name in ("scripts", "app", "llm_contract", "Makefile"):
-        (repo / name).symlink_to(REPO_ROOT / name, target_is_directory=(REPO_ROOT / name).is_dir())
-    for path in REPO_ROOT.glob("docker-compose*"):
-        if path.is_file():
-            (repo / path.name).symlink_to(path)
-    config = repo / "config"
-    config.mkdir()
-    for path in (REPO_ROOT / "config").iterdir():
-        if path.name != "deploy":
-            (config / path.name).symlink_to(path, target_is_directory=path.is_dir())
-    pins = config / "deploy"
-    pins.mkdir()
-    for channel in ("dev", "test", "prod"):
-        (pins / f"{channel}.env").write_text(
-            f"APP_IMAGE_TAG={'0' * 40}\nMVR03_PRINCIPAL_LOOPBACK_LISTENER=0\n", encoding="utf-8"
-        )
-    return repo
-
-
 def _runtime_env(
     tmp_path: Path, health: dict[str, object], *, isolated_repo: Path | None = None,
 ) -> dict[str, str]:
@@ -401,7 +383,7 @@ def _runtime_env(
     (vault / "System" / "vault.layout.md").write_text("---\n---\n", encoding="utf-8")
     (vault / "Inbox" / "note.md").write_text("hello\n", encoding="utf-8")
     if isolated_repo is None:
-        isolated_repo = _synthetic_startup_repo(tmp_path)
+        isolated_repo = synthetic_startup_repo(tmp_path, REPO_ROOT)
         home = tmp_path / "home"
         home.mkdir()
         env = os.environ.copy()
@@ -1043,14 +1025,8 @@ def test_layout_inference_uses_selected_safe_fields(tmp_path: Path, case: str) -
 
 def _writer_env(root: Path, scope: str = "") -> dict[str, str]:
     root.mkdir()
-    repo = root / "repo"
-    repo.mkdir()
+    repo = synthetic_startup_repo(root, REPO_ROOT)
     (repo / "sitecustomize.py").write_text("", encoding="utf-8")
-    for path in [REPO_ROOT / name for name in ("scripts", "config", "app", "llm_contract")]:
-        (repo / path.name).symlink_to(path, target_is_directory=True)
-    for path in REPO_ROOT.glob("docker-compose*"):
-        if path.is_file():
-            (repo / path.name).symlink_to(path)
     health = _deferred_index_health()
     health.update(ok=True, required_ok=True, checks={}, suggested_actions=[])
     env = _runtime_env(root, health, isolated_repo=repo)
@@ -1621,10 +1597,7 @@ def test_idle_startup_reads_channel_pin_as_logical_records(tmp_path: Path, recor
     env = _prepare_idle_writer(tmp_path)
     repo = Path(env["STARTUP_HARNESS_REPO_ROOT"])
     config = repo / "config"
-    config.unlink()
-    (config / "deploy").mkdir(parents=True)
-    (config / "runtime.defaults.env").symlink_to(REPO_ROOT / "config/runtime.defaults.env")
-    pin = (REPO_ROOT / "config/deploy/dev.env").read_text(encoding="utf-8")
+    pin = (config / "deploy/dev.env").read_text(encoding="utf-8")
     extra = "DESIGN_HANDOFF_APP_LOCAL_SETTINGS=bad\nUNEXPECTED_FIELD=1\n" if record_key == "VAULT_INBOX_DIR_REL" else ""
     prefix = record_key if record_key.endswith((" ", "\u00a0")) else record_key + "="
     record = (f"{prefix}'unused\nMVR03_PRINCIPAL_LOOPBACK_LISTENER=1\n"
@@ -1747,6 +1720,21 @@ def test_startup_channel_refuses_duplicate_cutover_declarations(tmp_path: Path) 
     )
     assert result.returncode != 0
     assert b"MVR03_PRINCIPAL_CUTOVER" not in result.stdout + result.stderr
+
+
+def test_startup_refuses_duplicate_ownership_before_host_mutation(tmp_path: Path) -> None:
+    env = _prepare_idle_writer(tmp_path)
+    repo = Path(env["STARTUP_HARNESS_REPO_ROOT"])
+    first, second = tmp_path / "first", tmp_path / "second"
+    (repo / "config/deploy/dev.env").write_text(
+        "MVR03_PRINCIPAL_LOOPBACK_LISTENER=0\n"
+        f"INSTANCE_OWNERSHIP_HOST_STATE_DIR={first}\nINSTANCE_OWNERSHIP_HOST_STATE_DIR={second}\n",
+        encoding="utf-8",
+    )
+    observation = tmp_path / "docker-env.jsonl"
+    env["STARTUP_HARNESS_ENV_OBSERVATION"] = str(observation)
+    assert _wait_writer(_start_writer(env)) != 0
+    assert not first.exists() and not second.exists() and not observation.exists()
 
 
 def test_startup_channel_does_not_enable_cutover_from_new_assignment_syntax(tmp_path: Path) -> None:
@@ -1933,9 +1921,6 @@ def test_startup_preserves_legacy_listener_header_authority(tmp_path, locale, se
     env = _prepare_idle_writer(tmp_path)
     repo = Path(env["STARTUP_HARNESS_REPO_ROOT"])
     config = repo / "config"
-    config.unlink()
-    (config / "deploy").mkdir(parents=True)
-    (config / "runtime.defaults.env").symlink_to(REPO_ROOT / "config/runtime.defaults.env")
     pin = config / "deploy/dev.env"
     pin.write_text(f"MVR03_PRINCIPAL_LOOPBACK_LISTENER{separator}=1\n", encoding="utf-8")
     env["LC_ALL"] = locale
@@ -1965,9 +1950,6 @@ def test_startup_does_not_promote_unicode_whitespace_to_authority(tmp_path, key,
     env = _prepare_idle_writer(tmp_path)
     repo = Path(env["STARTUP_HARNESS_REPO_ROOT"])
     config = repo / "config"
-    config.unlink()
-    (config / "deploy").mkdir(parents=True)
-    (config / "runtime.defaults.env").symlink_to(REPO_ROOT / "config/runtime.defaults.env")
     pin = config / "deploy/dev.env"
     listener = "" if key == "MVR03_PRINCIPAL_LOOPBACK_LISTENER" else "MVR03_PRINCIPAL_LOOPBACK_LISTENER=0\n"
     pin.write_text(listener + f"{key}={value}\n", encoding="utf-8")
@@ -1983,9 +1965,6 @@ def test_startup_preserves_bom_before_channel_records(tmp_path: Path, first_reco
     env = _prepare_idle_writer(tmp_path)
     repo = Path(env["STARTUP_HARNESS_REPO_ROOT"])
     config = repo / "config"
-    config.unlink()
-    (config / "deploy").mkdir(parents=True)
-    (config / "runtime.defaults.env").symlink_to(REPO_ROOT / "config/runtime.defaults.env")
     (config / "deploy/dev.env").write_text(
         f"\ufeff{first_record}\nMVR03_PRINCIPAL_LOOPBACK_LISTENER=0\n", encoding="utf-8",
     )
@@ -2002,9 +1981,6 @@ def test_startup_keeps_compose_quoted_continuations_opaque(tmp_path, leading, qu
     env = _prepare_idle_writer(tmp_path)
     repo = Path(env["STARTUP_HARNESS_REPO_ROOT"])
     config = repo / "config"
-    config.unlink()
-    (config / "deploy").mkdir(parents=True)
-    (config / "runtime.defaults.env").symlink_to(REPO_ROOT / "config/runtime.defaults.env")
     record = (
         f"OTHER={leading}{quote}note\nMVR03_PRINCIPAL_LOOPBACK_LISTENER=1\n"
         "MVR03_PRINCIPAL_CUTOVER=1\nMVR06_BACKGROUND_CUTOVER=1\n"
