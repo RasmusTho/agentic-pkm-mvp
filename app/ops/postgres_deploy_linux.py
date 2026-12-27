@@ -899,6 +899,24 @@ class SourceIdentityRuntimeSnapshot:
     # Private observation only; ordinary deployments need not export the host
     # interpolation selector into their installed container environment.
     host_root: str | None = None
+    # Private source-installation evidence. The ordinary execution digest
+    # remains unchanged, including both Compose hashes.
+    installation_context_sha256: str = ''
+    installation_compose: tuple[tuple[str, str], ...] = ()
+    projected_outbox_census: str = ''
+
+
+def _project_outbox_command(compose: dict[str, Any]) -> dict[str, Any] | None:
+    """Predict only the worker module rename. Keep the whole preflight and every other input."""
+    services = compose['services']
+    worker = services['worker']
+    command = worker.get('command')
+    old = 'app.workers.outbox_worker'
+    if (not isinstance(command, list) or len(command) != 3 or command[:2] != ['/bin/bash', '-c']
+            or not isinstance(command[2], str) or not command[2].endswith('fi && exec python -m ' + old)):
+        return None
+    updated = [*command[:2], command[2].removesuffix(old) + 'app.cli.outbox_worker']
+    return {**compose, 'services': {**services, 'worker': {**worker, 'command': updated}}}
 
 
 _MAX_LEGACY_MOUNT_ORDER_CANDIDATES = 4096
@@ -2967,15 +2985,31 @@ class LinuxEffects:
         child_environment = _closed_source_helper_environment(
             api_environment, resolved_environment,
         )
+        files = [(str(path), stable_hash(path)) for path in input_paths]
         execution_payload = _source_identity_execution_payload(
-            files=[(str(path), stable_hash(path)) for path in input_paths],
+            files=files,
             child_environment=child_environment,
             resolved_environment=resolved_environment,
             container_root=container_root,
             vault_overlay=vault_overlay,
             unset_environment=api_unset_environment,
         )
-        census_fingerprint = retained_state_fingerprint = ''
+        installation_context = ''
+        installation_compose: tuple[tuple[str, str], ...] = ()
+        if source_installation:
+            # Bind the two managed digests separately from every other input.
+            # Both projections use the very same reads and resolved environment.
+            managed = {str(cfg.root / name): name for name in (
+                'docker-compose.yaml', f'docker-compose.{cfg.channel}.yml',
+            )}
+            installation_compose = tuple((managed[path], digest) for path, digest in files if path in managed)
+            context = {**execution_payload, 'files': [
+                (path, None if path in managed else digest) for path, digest in files
+            ]}
+            installation_context = hashlib.sha256(json.dumps(
+                context, sort_keys=True, separators=(',', ':'),
+            ).encode()).hexdigest()
+        census_fingerprint = retained_state_fingerprint = projected_outbox_census = ''
         if current_state:
             from app.ops.native_source_admission import strict_census
 
@@ -2983,6 +3017,13 @@ class LinuxEffects:
                 rows, ids=ids, compose=compose_payload, channel=cfg.channel,
                 transitioning_writers=transitioning_writers, source_installation=source_installation,
             )
+            # Compute the expected census from the same observation, before
+            # mutation. Only the pinned manifest pair may select this digest.
+            if source_installation and (projected := _project_outbox_command(compose_payload)) is not None:
+                projected_outbox_census, _ = strict_census(
+                    rows, ids=ids, compose=projected, channel=cfg.channel,
+                    transitioning_writers=transitioning_writers, source_installation=True,
+                )
             repeated = _command([
                 'docker', 'ps', '--all', '--no-trunc', '--filter',
                 'label=com.docker.compose.project=pkm-' + cfg.channel,
@@ -3006,6 +3047,9 @@ class LinuxEffects:
             census_fingerprint=census_fingerprint,
             retained_state_fingerprint=retained_state_fingerprint,
             host_root=selected_root,
+            installation_context_sha256=installation_context,
+            installation_compose=installation_compose,
+            projected_outbox_census=projected_outbox_census,
         )
 
     def channel_lock_owner(self) -> bytes | None:
