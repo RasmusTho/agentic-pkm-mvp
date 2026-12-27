@@ -48,6 +48,12 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 
+@pytest.fixture(autouse=True)
+def _isolate_legacy_settings_selector(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Tests that exercise an explicit override set it after this fixture runs.
+    monkeypatch.delenv("DESIGN_HANDOFF_APP_LOCAL_SETTINGS", raising=False)
+
+
 @dataclass
 class StoredObject:
     kind: str | None

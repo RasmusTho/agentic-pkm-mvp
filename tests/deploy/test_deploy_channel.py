@@ -25,7 +25,7 @@ _DEPLOY_CLEANUP_TIMEOUT_SECONDS = 5
 @pytest.fixture(autouse=True)
 def _isolate_channel_test_environment(monkeypatch):
     for key in tuple(os.environ):
-        if key.startswith("GIT_") or key == "FAKE_PIN_OBSERVATION":
+        if key.startswith("GIT_"):
             monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
@@ -697,6 +697,7 @@ exec {sys.executable!s} "$@"
     env = _without_macos_malloc_stack_logging()
     for name in (
         "DESIGN_HANDOFF_APP_LOCAL_SETTINGS",
+        "FAKE_PIN_OBSERVATION",
         "INSTANCE_LEGACY_OWNER_CONFIG_PATHS",
         "SIGNBOARD_ROOT",
         "VAULT_HOST_ROOT",

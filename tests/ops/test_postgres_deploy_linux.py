@@ -16,7 +16,7 @@ from app.ops.postgres_deploy_linux import LinuxEffects, PostgresDeployError, _co
 @pytest.fixture(autouse=True)
 def _isolate_native_deploy_environment(monkeypatch):
     for key in tuple(os.environ):
-        if key.startswith("GIT_") or key == "DESIGN_HANDOFF_APP_LOCAL_SETTINGS":
+        if key.startswith("GIT_"):
             monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
