@@ -157,6 +157,8 @@ def test_new_production_native_plan_requires_both_youtube_consumers(tmp_path, mo
     cfg = SimpleNamespace(channel="prod", root=tmp_path, uid=1000, gid=1000)
     effects = LinuxEffects(cfg)
     effects.operation_id = str(uuid4())
+    # This test isolates consumer parity; host admission has its own integration tests.
+    monkeypatch.setattr(effects, "require_native_host_configuration", lambda *_args: None)
     monkeypatch.setattr(linux, "database_input_files", lambda _cfg: [tmp_path / "pin", tmp_path / "runtime"])
     monkeypatch.setattr(linux, "validate_database_inputs", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(linux, "require_file_protocol", lambda *_args: None)
