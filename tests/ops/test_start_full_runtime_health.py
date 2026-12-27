@@ -370,10 +370,6 @@ def _runtime_env(
     (vault / "Inbox").mkdir(parents=True)
     (vault / "System" / "vault.layout.md").write_text("---\n---\n", encoding="utf-8")
     (vault / "Inbox" / "note.md").write_text("hello\n", encoding="utf-8")
-    repo = isolated_repo or REPO_ROOT
-    (repo / "tmp").mkdir(exist_ok=True)
-    (repo / "tmp" / "worker_heartbeat.json").write_text("{}", encoding="utf-8")
-
     if isolated_repo:
         home = tmp_path / "home"
         home.mkdir()
@@ -403,6 +399,7 @@ def _runtime_env(
             # Keep the inventory boundary synthetic even if the caller or a
             # local defaults file selects a different Python interpreter.
             "PYTHON": str(bin_dir / "python3"),
+            "INSTANCE_OWNERSHIP_HOST_STATE_DIR": str(ownership),
             # The fake engine is unmanaged; never load the operator's Colima profile.
             "COLIMA_RESOURCE_PROFILE_FILE": os.devnull,
             "COLIMA_RUNTIME_PROVIDER": "external",
@@ -629,7 +626,12 @@ def test_no_vault_rebind_rejects_existing_watcher_before_acknowledgement(
     assert watcher_stop_index < acknowledgement_index
 
 
-def test_prod_start_full_rejects_deferred_index_rebuild(tmp_path: Path) -> None:
+def test_prod_start_full_rejects_deferred_index_rebuild(tmp_path: Path, monkeypatch) -> None:
+    inherited_ownership = tmp_path / "inherited-ownership"
+    inherited_ownership.mkdir()
+    sentinel = inherited_ownership / "sentinel"
+    sentinel.write_text("untouched", encoding="utf-8")
+    monkeypatch.setenv("INSTANCE_OWNERSHIP_HOST_STATE_DIR", str(inherited_ownership))
     env = _runtime_env(tmp_path, _deferred_index_health())
     env["COMPOSE_FILE"] = "docker-compose.yaml:docker-compose.prod.yml"
     env["COMPOSE_PROJECT_NAME"] = "pkm-prod"
@@ -651,6 +653,9 @@ def test_prod_start_full_rejects_deferred_index_rebuild(tmp_path: Path) -> None:
         archive_marker,
         Path(env["STARTUP_HARNESS_PROGRESS_PATH"]),
     )
+    assert list(inherited_ownership.iterdir()) == [sentinel]
+    assert sentinel.read_text(encoding="utf-8") == "untouched"
+    assert (tmp_path / "ownership" / "settings-rebind-runtime-floor-prod.json").is_file()
 
 
 def test_runtime_verify_rejects_hard_health_failures(tmp_path: Path) -> None:
