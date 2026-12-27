@@ -130,7 +130,12 @@ def require_retained_channel_state(
 def configured_watcher_path(value: object, environment: Mapping[str, str]) -> Path:
     """Bind the worker and any explicit watcher selector to the same absolute file."""
     try:
-        path = Path(os.fspath(value))  # type: ignore[arg-type]
+        if not isinstance(value, (str, os.PathLike)):
+            raise ValueError
+        raw = os.fspath(value)
+        if not isinstance(raw, str):
+            raise ValueError
+        path = Path(raw)
         explicit = environment.get('WATCHER_RUNTIME_ENV_FILE')
         if (not path.is_absolute() or path.is_symlink() or not path.is_file()
                 or (explicit is not None and (not explicit or Path(explicit) != path))):
