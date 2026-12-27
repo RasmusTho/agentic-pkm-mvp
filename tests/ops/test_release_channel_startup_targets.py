@@ -16,7 +16,9 @@ from __future__ import annotations
 
 import os
 import re
+import shlex
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -28,6 +30,18 @@ from app.release_channels.prod_ref_fitness import (
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 MAKEFILE = REPO_ROOT / "Makefile"
+
+
+def _refusing_archive_python(path: Path) -> None:
+    # Channel parsing uses PYTHON too. Keep it real while refusing the archive
+    # boundary that these tests exercise.
+    path.write_text(
+        "#!/usr/bin/env bash\n"
+        f'case "${{1:-}}" in */compose_env.py) exec {shlex.quote(sys.executable)} "$@" ;; esac\n'
+        "exit 78\n",
+        encoding="utf-8",
+    )
+    path.chmod(0o755)
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -528,8 +542,7 @@ def test_custom_compose_separator_prod_overlay_refuses_before_host_mutation(
     )
     docker.chmod(0o755)
     python = tmp_path / "python-fixture"
-    python.write_text("#!/usr/bin/env bash\nexit 78\n", encoding="utf-8")
-    python.chmod(0o755)
+    _refusing_archive_python(python)
     host_state = tmp_path / "host-state"
     log_path = tmp_path / "verification.log"
     report_path = tmp_path / "verification.md"
@@ -709,8 +722,7 @@ def test_direct_prod_entrypoints_refuse_before_host_mutation(
     )
     docker.chmod(0o755)
     python = tmp_path / "python-fixture"
-    python.write_text("#!/usr/bin/env bash\nexit 78\n", encoding="utf-8")
-    python.chmod(0o755)
+    _refusing_archive_python(python)
 
     env = os.environ.copy()
     host_state = tmp_path / "host-state"

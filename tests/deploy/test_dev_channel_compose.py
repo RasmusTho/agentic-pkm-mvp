@@ -333,7 +333,9 @@ def _render_signboard_deploy_compose(
             "".join(f"{key}={value}\n" for key, value in model_access_bindings.items()),
             encoding="utf-8",
         )
-    wrapper = tmp_path / "deploy_channel_compose.sh"
+    wrapper = tmp_path / "scripts/lib/deploy_channel_compose.sh"
+    wrapper.parent.mkdir(parents=True)
+    shutil.copyfile(REPO_ROOT / "scripts/compose_env.py", wrapper.parent.parent / "compose_env.py")
     wrapper.write_text(
         DEPLOY_COMPOSE_WRAPPER.read_text(encoding="utf-8").replace(
             MODEL_ACCESS_ENV_FILE, str(model_env)
@@ -341,7 +343,7 @@ def _render_signboard_deploy_compose(
         encoding="utf-8",
     )
     for sibling in ("instance_ownership_host_state.sh", "signboard_root.sh"):
-        shutil.copyfile(DEPLOY_COMPOSE_WRAPPER.parent / sibling, tmp_path / sibling)
+        shutil.copyfile(DEPLOY_COMPOSE_WRAPPER.parent / sibling, wrapper.parent / sibling)
     command = """
 set -euo pipefail
 source "$1"

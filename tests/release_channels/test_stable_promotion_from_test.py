@@ -483,6 +483,12 @@ def test_supervised_bootstrap_admits_before_secrets_or_ready(admitted, monkeypat
         for secret, value in [('heimdal.raw-store-key', 'a' * 64),
                               ('github.token', 'synthetic-bootstrap-token')]
     }
+    synthetic.update({
+        contract.bws_identity(channel='prod', consumer='youtube-runtime-api', secret=secret): value
+        for secret, value in [('youtube.oauth-client-id', 'fixture-client-id'),
+                              ('youtube.oauth-client-secret', 'fixture-client-secret'),
+                              ('youtube.token-store-key', '0' * 64)]
+    })
 
     class Reader:
         def lookup(self, project, identity):
@@ -525,7 +531,7 @@ def test_supervised_bootstrap_admits_before_secrets_or_ready(admitted, monkeypat
 
     monkeypatch.setattr(effects, 'initialized', initialized)
     plan = DeployPlan('prod', a['sha'], tuple(DATABASE_CONSUMERS.values()),
-                      (*DATABASE_CONSUMERS, 'heimdal-api-ingress'),
+                      tuple(sorted(linux._full_deploy_consumers('prod'))),
                       image_digest=a['candidate'].digest, promotion_plan=str(a['plan']))
     if fault == 'missing_plan':
         plan = replace(plan, promotion_plan=None)
@@ -547,7 +553,7 @@ def test_supervised_bootstrap_admits_before_secrets_or_ready(admitted, monkeypat
     else:
         with pytest.raises(BeforeActivation):
             operation._run_locked()
-        assert events == ['reader', 'lookup', 'lookup', 'initialized']
+        assert events == ['reader', *(['lookup'] * 8), 'initialized']
         assert operation.result() == {'pending': True, 'empty': True, 'ready': True}
         assert journal.read().stage == 'prepared'
 
