@@ -1958,7 +1958,10 @@ def installation_admission(
         parent, parent_info = _open_runtime_directory(create=not cleanup)
         global_fd, global_info = _open_lock(parent, _GLOBAL_LOCK, create=not cleanup)
         operation = fcntl.LOCK_SH if mode == "shared" else fcntl.LOCK_EX
-        fcntl.flock(global_fd, operation | fcntl.LOCK_NB)
+        # A PROD stop hook must still exclude ordinary readers after its idle
+        # probe. Keep shared channel admission and never claim an install owner.
+        global_operation = fcntl.LOCK_EX if cleanup and channel == "prod" else operation
+        fcntl.flock(global_fd, global_operation | fcntl.LOCK_NB)
         name = f"{channel}.source-installation.lock"
         lock_fd, lock_info = _open_lock(parent, name, create=not cleanup)
         fcntl.flock(lock_fd, operation | fcntl.LOCK_NB)

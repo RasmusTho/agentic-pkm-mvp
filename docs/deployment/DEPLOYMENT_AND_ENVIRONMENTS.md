@@ -1619,15 +1619,19 @@ unsafe or wrong-mode readers before backup or service effects.
 All three channels take the global shared lock before importing replaceable code.
 Ordinary startup checks the persistent owners and keeps that lock until the listener
 is ready. Ordinary calls, including deployment recovery, hold shared reservations
-through their work. An exclusive installer or an unresolved owner blocks admission.
+through their work. Karakeep deploy and boot workers take their own reservation
+before starting and keep it through channel lock cleanup, even after a pending
+reply. An exclusive installer or an unresolved owner blocks admission.
 Only a DEV/TEST installer can grant a one-use start for its own operation. A nonempty
 PROD owner marker always fails admission.
 
 During source replacement, `ExecStopPost` exits before importing application code.
 For ordinary cleanup it releases the import lock, probes for other holders, then
-rechecks ownership under shared locks held through cleanup. A busy lock, missing
-or untrusted admission state, or an unresolved operation makes the hook skip
-cleanup without creating lock files. A later stop can clean up once the locks
+rechecks ownership under the caller reservation held through cleanup. PROD keeps
+the global lock exclusive during this check and cleanup so another reader cannot
+enter after the probe. Its channel lock stays shared and it cannot claim an
+installation. A busy lock, missing or untrusted state, or an unresolved operation
+makes the hook skip cleanup without creating lock files. A later stop can clean up once the locks
 and terminal evidence pass and the usual consumer and quiescence checks succeed.
 
 The source installation and installation reconciliation RPCs remain DEV/TEST-only.

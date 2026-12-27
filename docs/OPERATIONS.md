@@ -1439,7 +1439,9 @@ are evidence only and provide no reactivation or fallback authority.
   remains subsequent authorized operational work; Mimer receives no source token or endpoint.
 - Projects/volumes are isolated as `karakeep-dev`, `karakeep-test` and `karakeep-prod`. Separate root-owned
   mode-0600 handles under `/run/yggdrasil/karakeep/<channel>` deliver only each service's credentials;
-  boot/restart rehydrates through the existing reader and VM channel lock. The template is reference
+  boot/restart rehydrates through the existing reader and VM channel lock. The deploy and boot
+  workers hold a separate shared source reservation through channel lock cleanup, even after
+  the supervisor returns a pending response. The template is reference
   only; do not create persistent ordinary credential env files. Never print unfiltered Docker
   inspection or rendered Compose configuration.
 - The governed unit admits Docker-daemon/VM startup; containers use crash-only `on-failure`,

@@ -299,6 +299,13 @@ def test_prod_stop_hook_has_no_write_path_during_installation(tmp_path, monkeypa
         assert all_consumers_stopped
         _assert_reserved(lock)
         _assert_reserved(slot)
+        with lock.open("rb") as caller:
+            try:
+                fcntl.flock(caller, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                pass
+            else:
+                raise AssertionError("an ordinary caller entered during PROD cleanup")
         effects.append("cleanup")
 
     monkeypatch.setattr(linux.LinuxConfig, "load", load)
@@ -351,16 +358,17 @@ def test_prod_stop_hook_has_no_write_path_during_installation(tmp_path, monkeypa
     # Losing admission after the stop probe must not recreate state or run cleanup.
     probe = admission.cleanup_must_skip
 
-    with lock.open("rb") as writer:
-        def take_lock(channel):
-            assert not probe(channel)
-            fcntl.flock(writer, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            return False
+    for mode in (fcntl.LOCK_EX, fcntl.LOCK_SH):
+        with lock.open("rb") as writer:
+            def take_lock(channel):
+                assert not probe(channel)
+                fcntl.flock(writer, mode | fcntl.LOCK_NB)
+                return False
 
-        monkeypatch.setattr(admission, "cleanup_must_skip", take_lock)
-        effects.clear()
-        assert launcher._dispatch(root, "prod", ["cleanup", "prod"]) == 0
-        assert not effects
+            monkeypatch.setattr(admission, "cleanup_must_skip", take_lock)
+            effects.clear()
+            assert launcher._dispatch(root, "prod", ["cleanup", "prod"]) == 0
+            assert not effects
 
     def lose_slot(channel):
         assert not probe(channel)
