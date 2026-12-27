@@ -633,7 +633,7 @@ def _empty_control_manifest_case(monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 
     return SimpleNamespace(
         app_root=app_root, control_root=control_root, config=config, profile=profile,
-        roots=roots, invoke=invoke, candidate_tooling=candidate_tooling, backup=backup,
+        roots=roots, invoke=invoke, candidate_tooling=candidate_tooling, backup=backup, candidate_tree=candidate_tree,
     )
 
 
@@ -4343,3 +4343,115 @@ def test_idle_supervisor_profile_loads_every_lazy_journal_module():
     )
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == "[]"
+
+
+def _retirement_manifest_case(monkeypatch, tmp_path, channel, fault=None):
+    control = importlib.import_module("app.ops.bws_control_installation")
+    # Pin the path/digest pairs generated from 7efe12f4e (the parent of #6862).
+    assert len(control._RETIRED_6862) == 17
+    assert hashlib.sha256(repr(sorted(control._RETIRED_6862.items())).encode()).hexdigest() == (
+        "7a6d94392ffac7c0fefa064713648f8f3cdccf9fbf669145fc26d254265d51c8"
+    )
+    fixture = _empty_control_manifest_case(monkeypatch, tmp_path, channel=channel)
+    originals = {p: f"# synthetic {i}\n".encode() for i, p in enumerate(control._RETIRED_6862)}
+    monkeypatch.setattr(control, "_RETIRED_6862", {p: transaction._sha(v) for p, v in originals.items()})
+    first = next(iter(originals))
+    for name, data in originals.items():
+        if fault == "partial" and name == first:
+            continue
+        root = fixture.control_root if fault == "control" and name == first else fixture.app_root
+        path = root / name
+        _owned_dir(path.parent)
+        path.write_bytes(b"unexpected" if fault == "bytes" and name == first else data)
+        path.chmod(0o755 if fault == "mode" and name == first else 0o644)
+    if fault == "extra":
+        (fixture.app_root / "app/extra.py").write_bytes(b"extra")
+    if fault == "candidate":
+        fixture.candidate_tree[first] = (originals[first], 0o644)
+    request = {k: fixture.profile[k] for k in ("channel", "operation_id", "candidate_sha", "image_digest")}
+    fixture.profile.update(transaction._old_disk_state(fixture.config, request))
+    return fixture, originals
+
+
+@pytest.mark.parametrize("channel", ["dev", "test"])
+@pytest.mark.parametrize("fault", [None, "partial", "extra", "mode", "bytes", "control", "candidate"])
+def test_source_manifest_limits_retirement_to_6862(monkeypatch, tmp_path, channel, fault):
+    fixture, originals = _retirement_manifest_case(monkeypatch, tmp_path, channel, fault)
+    if fault:
+        with pytest.raises(RuntimeError, match="bws_installation_transaction_refused"):
+            fixture.invoke()
+        assert not list(Path(fixture.backup.path).iterdir())
+        return
+    changes, payloads, proof = fixture.invoke()
+    retired = {change.path: change for change in changes if change.after_sha256 is None}
+    assert set(retired) == set(originals)
+    for name, change in retired.items():
+        assert change.root == "application" and change.before_mode == 0o644
+        assert change.before_sha256 == transaction._sha(originals[name])
+        assert payloads[(change.root, name)] == b""
+    assert not set(originals).intersection(row["path"] for row in proof["candidate_files"])
+
+
+@pytest.mark.parametrize("channel", ["dev", "test"])
+@pytest.mark.parametrize("stop_error", [False, True])
+def test_retirement_follows_verified_supervisor_stop(monkeypatch, secure_tmp_path, channel, stop_error):
+    control = importlib.import_module("app.ops.bws_control_installation")
+    fixture, originals = _retirement_manifest_case(monkeypatch, secure_tmp_path, channel)
+    fixture.config.journal = object()
+    request, ports, admission, service, events, _, _ = _transaction_fixture(
+        channel=channel, config_override=fixture.config, stop_old_error=stop_error,
+    )
+    for key in ("candidate_sha", "image_digest", "operation_id"):
+        request[key] = fixture.profile[key]
+    admission.caller_identity = {"launcher_sha256": fixture.profile["launcher_sha256"]}
+    service.launcher_before = bws_installation_lifecycle._public_launcher_bytes()
+    transaction._LAUNCHER.write_bytes(service.launcher_before)
+    transaction._LAUNCHER.chmod(0o755)
+    changes, payloads, proof = fixture.invoke()
+    service.launcher_after = payloads[("launcher", "yggdrasil-bws-deploy")]
+    ports.old_state = lambda *_: fixture.profile
+    ports.roots = lambda *_: (fixture.roots, fixture.backup)
+    ports.source_manifest = lambda *_: (changes, payloads, proof)
+    monkeypatch.setattr(control, "_source_descriptor_capacity_snapshot", lambda: (0, 10000, 10000))
+
+    def prepare(roots, changes, payloads, backup, bundle, **kwargs):
+        return control._prepare_full_source_files(
+            roots=roots, changes=changes, payloads=payloads, backup_root=backup, bundle_name=bundle, **kwargs,
+        )
+
+    def apply(handle, keys):
+        assert admission.active
+        assert all((fixture.app_root / name).read_bytes() == data for name, data in originals.items())
+        if keys != (("launcher", "yggdrasil-bws-deploy"),):
+            assert service.phase == "stopped_checked"
+            events.append("retire_sources")
+        return control.apply_public_files(handle, target_keys=keys)
+
+    def profile(*_):
+        rows, _, _, _ = transaction._source_file_inventory(
+            {"application": fixture.app_root, "control": fixture.control_root},
+        )
+        assert rows == proof["candidate_files"]
+        assert not any((fixture.app_root / name).exists() for name in originals)
+        module = next(row for row in rows if row["path"] == "app/ops/postgres_deploy_linux.py")
+        entry = {k: module[k] for k in ("path", "root", "mode", "sha256")}
+        events.append("checked_disk_profile")
+        return transaction._candidate_profile(fixture.profile, payloads, {
+            **proof, "candidate_files": rows,
+            "candidate_modules": [dict(entry, module="app.ops.postgres_deploy_linux")],
+        })
+
+    ports.prepare = prepare
+    ports.apply_targets = apply
+    ports.compensate = control.compensate_public_files
+    ports.profile = profile
+    result = transaction._execute_source_installation(channel, request, ports)["source_installation"]
+    assert result["backup_manifest_sha256"], (result.get("prepare_refusal"), events[-12:])
+    if stop_error:
+        assert "retire_sources" not in events
+        assert result["status"] == "refused_before_stop"
+        assert all((fixture.app_root / name).read_bytes() == data for name, data in originals.items())
+    else:
+        assert result["status"] == "installed"
+        assert events.index("stop_old") < events.index("retire_sources") < events.index("start_new")
+        assert events.count("checked_disk_profile") >= 2

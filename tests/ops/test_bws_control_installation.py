@@ -1180,3 +1180,135 @@ def test_installation_retains_no_writable_descriptor_on_published_files(case):
         assert any((info.st_dev, info.st_ino) == (launcher.st_dev, launcher.st_ino) for info in held)
         for fd in handle._fds:
             assert fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE == os.O_RDONLY
+
+
+def _retirement_case(case, monkeypatch):
+    module, paths, args = case
+    originals = {}
+    for index, name in enumerate(module._RETIRED_6862):
+        data = b"" if index == 0 else f"# synthetic {index}\n".encode()
+        originals[name] = data
+        path = paths["application"] / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+        path.chmod(0o644)
+        args["changes"] += (module.Change("application", name, digest(data), 0o644, None, 0o644),)
+        args["payloads"][("application", name)] = b""
+    monkeypatch.setattr(module, "_RETIRED_6862", {k: digest(v) for k, v in originals.items()})
+    monkeypatch.setattr(module, "_source_descriptor_capacity_snapshot", lambda: (0, 10000, 10000))
+    return module, paths, args, originals
+
+
+def test_retired_sources_require_verified_backup(case, monkeypatch):
+    module, paths, args, originals = _retirement_case(case, monkeypatch)
+    unrelated = paths["application"] / "app/scripts/start_api.sh"
+    unrelated.write_bytes(b"untouched")
+    before = snapshot(paths)
+    with pytest.raises(module.InstallationRefused, match="manifest_refused"):
+        module.prepare_public_files(**args)
+    last = args["changes"][-1]
+    for invalid in (
+        replace(last, before_sha256="0" * 64), replace(last, before_mode=0o755),
+        replace(last, root="control"), replace(last, path="app/extra.py"),
+        replace(last, after_sha256=digest(b"")),
+    ):
+        payloads = dict(args["payloads"])
+        payloads.pop((last.root, last.path))
+        payloads[(invalid.root, invalid.path)] = b""
+        with pytest.raises(module.InstallationRefused, match="manifest_refused"):
+            module._source_manifest(args["roots"], args["changes"][:-1] + (invalid,),
+                                    payloads, args["backup_root"])
+    assert not list(paths["backups"].iterdir())
+    with module._prepare_full_source_files(**args) as handle:
+        assert snapshot(paths) == before
+        bundle = Path(handle.bundle_path)
+        rows = json.loads((bundle / "manifest.json").read_bytes())
+        retired = {row["path"]: row for row in rows if row["after_sha256"] is None}
+        assert set(retired) == set(originals) and len(retired) == 17
+        for name, data in originals.items():
+            row = retired[name]
+            assert row["root"] == "application" and row["before"]["mode"] == 0o644
+            saved = bundle / row["before"]["file"]
+            assert saved.read_bytes() == data and row["before"]["sha256"] == digest(data)
+            assert stat.S_IMODE(saved.stat().st_mode) == 0o600
+        module.apply_public_files(handle)
+        assert handle.state == "installed"
+        assert not any((paths["application"] / name).exists() for name in originals)
+        assert unrelated.read_bytes() == b"untouched"
+
+
+@pytest.mark.parametrize("fault", [
+    "partial", "restore", "foreign", "backup", "drift", "backup_before", "subset", "hardlink", "symlink",
+])
+def test_retired_sources_compensate_without_overwriting_drift(case, monkeypatch, fault):
+    module, paths, args, originals = _retirement_case(case, monkeypatch)
+    root = paths["application"]
+    first = root / next(iter(originals))
+    with module._prepare_full_source_files(**args) as handle:
+        bundle = Path(handle.bundle_path)
+        manifest = bundle / "manifest.json"
+        if fault == "subset":
+            with pytest.raises(module.InstallationRefused, match="target_selection_refused"):
+                module.apply_public_files(handle, target_keys=(("application", next(iter(originals))),))
+            assert all((root / name).read_bytes() == data for name, data in originals.items())
+            return
+        if fault in {"hardlink", "symlink"}:
+            sibling = first.with_suffix(".foreign")
+            if fault == "hardlink":
+                os.link(first, sibling)
+            else:
+                first.rename(sibling)
+                first.symlink_to(sibling)
+            with pytest.raises(module.InstallationRefused):
+                module.apply_public_files(handle)
+            assert all((root / name).read_bytes() == data for name, data in originals.items())
+            assert sibling.read_bytes() == b""
+            return
+        if fault in {"drift", "backup_before"}:
+            if fault == "drift":
+                first.write_bytes(b"foreign")
+            else:
+                manifest.write_bytes(b"corrupt")
+            with pytest.raises(module.InstallationRefused):
+                module.apply_public_files(handle)
+            assert all((root / name).is_file() for name in originals)
+            assert first.read_bytes() == (b"foreign" if fault == "drift" else b"")
+            return
+        if fault == "partial":
+            # Fail a directory sync immediately after the first real unlink.
+            sync = os.fsync
+            failed = False
+
+            def fail_sync(fd):
+                nonlocal failed
+                if not failed and not first.exists():
+                    failed = True
+                    raise OSError("synthetic sync failure")
+                sync(fd)
+
+            monkeypatch.setattr(module.os, "fsync", fail_sync)
+            with pytest.raises(module.InstallationRefused):
+                module.apply_public_files(handle)
+            assert failed and handle.compensation_complete
+        else:
+            module.apply_public_files(handle)
+            if fault == "restore":
+                module.compensate_public_files(handle)
+                assert handle.compensation_complete
+            else:
+                if fault == "foreign":
+                    first.write_bytes(b"foreign")
+                else:
+                    manifest.write_bytes(b"corrupt")
+                with pytest.raises(module.InstallationRefused, match="compensation_refused"):
+                    module.compensate_public_files(handle)
+                assert not handle.compensation_complete
+                if fault == "backup":
+                    assert not any((root / name).exists() for name in originals)
+                    return
+                assert first.read_bytes() == b"foreign"
+        for name, data in originals.items():
+            path = root / name
+            if fault != "foreign" or path != first:
+                assert path.read_bytes() == data
+                assert stat.S_IMODE(path.stat().st_mode) == 0o644
