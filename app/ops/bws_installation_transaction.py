@@ -1449,6 +1449,8 @@ def _old_disk_state(config: Any, request: dict[str, str]) -> dict[str, object]:
 
 def _git_source_files(root: Path, revision: str) -> dict[str, tuple[bytes, int]]:
     """Read the exact tracked app/scripts Python tree without importing candidate code."""
+    from app.ops.bws_control_installation import _RETIRED_6862
+
     if re.fullmatch(r"[0-9a-f]{40}", revision) is None:
         _refuse()
     environment = _git_environment()
@@ -1481,7 +1483,9 @@ def _git_source_files(root: Path, revision: str) -> dict[str, tuple[bytes, int]]
             if mode == "120000" or mode == "160000" or kind not in {"blob", "tree"}:
                 _refuse()
             if kind == "tree":
-                if mode != "040000":
+                # A directory at a retirement path is a conflict even when it
+                # contains no Python blobs and would disappear from the inventory.
+                if mode != "040000" or path in _RETIRED_6862:
                     _refuse()
                 continue
             if mode not in {"100644", "100755"}:

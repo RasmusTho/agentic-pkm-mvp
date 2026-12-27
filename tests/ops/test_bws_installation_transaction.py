@@ -4455,3 +4455,24 @@ def test_retirement_follows_verified_supervisor_stop(monkeypatch, secure_tmp_pat
         assert result["status"] == "installed"
         assert events.index("stop_old") < events.index("retire_sources") < events.index("start_new")
         assert events.count("checked_disk_profile") >= 2
+
+
+def test_retirement_refuses_directory_at_original_path(tmp_path):
+    # A non-Python child would otherwise hide the collision from the Python inventory.
+    def git(*args):
+        return subprocess.check_output(["git", "-C", str(tmp_path), *args], env=transaction._git_environment())
+
+    git("init", "-q")
+    for package in ("app", "scripts"):
+        (tmp_path / package).mkdir()
+        (tmp_path / package / "__init__.py").write_bytes(b"")
+    git("add", "app", "scripts")
+    tree = git("write-tree").decode().strip()
+    assert set(transaction._git_source_files(tmp_path, tree)) == {"app/__init__.py", "scripts/__init__.py"}
+    occupied = tmp_path / "app/capture/writer.py"
+    occupied.mkdir(parents=True)
+    (occupied / "data.txt").write_bytes(b"synthetic")
+    git("add", "app")
+    conflict = git("write-tree").decode().strip()
+    with pytest.raises(RuntimeError, match="bws_installation_transaction_refused"):
+        transaction._git_source_files(tmp_path, conflict)
