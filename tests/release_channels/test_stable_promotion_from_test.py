@@ -430,7 +430,7 @@ def test_changed_frontier_during_real_functional_validation_refuses(admitted, mo
             a['evidence']['execution'] = {'pull_request': 9000, 'stable_sha': a['merged']}
             _write_plan(a['tmp_path'], a['evidence'])
         else:
-            a['github'].refs[changed] = a['baseline']
+            a['github'].refs[changed] = a['baseline'] if changed == 'test' else a['merged']
         return result
 
     monkeypatch.setattr(receipts, 'prepare_prod_activation', concurrent_change)
