@@ -1449,6 +1449,8 @@ def _old_disk_state(config: Any, request: dict[str, str]) -> dict[str, object]:
 
 def _git_source_files(root: Path, revision: str) -> dict[str, tuple[bytes, int]]:
     """Read the exact tracked app/scripts Python tree without importing candidate code."""
+    from app.ops.bws_control_installation import _RETIRED_6862
+
     if re.fullmatch(r"[0-9a-f]{40}", revision) is None:
         _refuse()
     environment = _git_environment()
@@ -1481,7 +1483,9 @@ def _git_source_files(root: Path, revision: str) -> dict[str, tuple[bytes, int]]
             if mode == "120000" or mode == "160000" or kind not in {"blob", "tree"}:
                 _refuse()
             if kind == "tree":
-                if mode != "040000":
+                # A directory at a retirement path is a conflict even when it
+                # contains no Python blobs and would disappear from the inventory.
+                if mode != "040000" or path in _RETIRED_6862:
                     _refuse()
                 continue
             if mode not in {"100644", "100755"}:
@@ -1636,7 +1640,7 @@ def candidate_manifest(
     backup_root: Any, git_show: Any, git_source_files: Any = None, git_file_mode: Any = None,
 ) -> tuple[tuple[Any, ...], dict[tuple[str, str], bytes], dict[str, Any]]:
     """Build an exact candidate delta from an old disk snapshot and Git tree."""
-    from app.ops.bws_control_installation import Change
+    from app.ops.bws_control_installation import Change, _RETIRED_6862
     from app.ops.bws_installation_lifecycle import _LifecycleCloseUncertain
     from app.ops.host_secret_contract import load_host_secret_contract_bytes
 
@@ -1763,8 +1767,21 @@ def candidate_manifest(
                 continue
             candidate_paths = set().union(*(package_paths[package] for package in cast(list[str], package_list)))
             target_paths = candidate_paths if root_name == "application" else old_paths
-            if not old_paths <= target_paths or not target_paths:
+            if not target_paths:
                 _refuse()
+            missing = old_paths - candidate_paths
+            if missing:
+                if root_name != "application" or missing != set(_RETIRED_6862):
+                    _refuse()
+                for relative in sorted(missing):
+                    key = (root_name, relative)
+                    original = old_by_key[key]
+                    if original["mode"] != 0o644 or original["sha256"] != _RETIRED_6862[relative]:
+                        _refuse()
+                    # Keep retirement in the post-stop target group. An empty
+                    # payload alone is a normal file, only a null digest retires.
+                    payloads[key] = b""
+                    changes.append(Change(root_name, relative, _RETIRED_6862[relative], 0o644, None, 0o644))
             for relative in sorted(target_paths):
                 candidate_raw, candidate_mode = candidate_file_data[relative]
                 key = (root_name, relative)
@@ -1799,10 +1816,7 @@ def candidate_manifest(
                             ),
                         )
 
-        # The transaction only writes files into already-existing parents.
-        # Each newly admitted source path therefore adds exactly one directory
-        # entry to the post-install scan; updates add none and directory
-        # creation remains impossible in the lower file mechanic.
+        # Keep the existing new-file bound without crediting any retirements.
         prospective_source_entries = source_inventory_entry_count + sum(
             change.root in {"application", "control"} and change.before_sha256 is None
             for change in changes

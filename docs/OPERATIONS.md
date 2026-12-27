@@ -128,7 +128,14 @@ files, plus `docker-compose.yaml`, the channel's `docker-compose.<channel>.yml`,
 `scripts/deploy_channel.sh`, `scripts/lib/deploy_channel_compose.sh` and
 `scripts/lib/instance_state_deployment.sh`, replaced through the same prepared
 handle when changed. Both readers are existing application-root files at
-`0644`. The current RPC is DEV/TEST-only and cannot install to PROD. Success requires final exact-generation checks and
+`0644`. The full-source installer can also retire the exact 17 application Python files removed
+by #6862. All must match the pinned original paths, hashes, owner and `0644` mode and be absent
+from the candidate. A partial set or any other removal refuses the upgrade. The installer saves
+each original in the verified backup bundle before stopping the service. It removes the files only
+after verified stop. Compensation restores the originals only at vacant names. Preserve the
+backup and reconcile unresolved ownership if a name or the backup has changed.
+
+The current RPC is DEV/TEST-only and cannot install to PROD. Success requires final exact-generation checks and
 a redacted terminal receipt. If installation fails after stop and the old runtime cannot be
 qualified, the transaction leaves the service stopped and its owner unresolved. It never adopts or
 replays an earlier operation, retries an unknown outcome, or routes to PROD. This repository support
