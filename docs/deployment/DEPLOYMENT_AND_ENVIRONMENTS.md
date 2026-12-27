@@ -3051,6 +3051,16 @@ unavailable or persistently false proof remains pending. After worker loss, miss
 terminal/quiescence proof stays pending; a released kernel lock is not success and does not remove
 the channel admission directory.
 
+
+Before a native PROD operation is bound, the worker verifies the existing host-global
+ownership ledger and key at the configured path, the absolute watcher runtime file,
+credential-free database selectors, the pinned deploy runtime packages, and the
+current channel pin and matching pinned-image deployment receipt. It refuses missing
+or inconsistent host state without creating replacement authority. Preserve the
+current and previous pins, pending migration marker when present, and latest receipt
+when changing tooling roots. See [Native channel host configuration](../runbooks/RUNBOOK_TARS_PLATFORM.md#native-channel-host-configuration)
+for installation and recovery boundaries.
+
 For initialized data, the candidate must authenticate to the active PostgreSQL role with real
 password authentication. The probe and Compose share one effective credential-free connection snapshot:
 process overrides precede deploy-pin values, then generated runtime values; within each source

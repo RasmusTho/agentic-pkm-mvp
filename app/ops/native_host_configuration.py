@@ -1,0 +1,107 @@
+"""Read-only admission of the host state used by the native deploy worker."""
+from __future__ import annotations
+
+import importlib
+from importlib import metadata
+import json
+import os
+from pathlib import Path
+import re
+import stat
+from typing import Mapping
+
+from app.ops.postgres_deploy import PostgresDeployError
+
+
+# Keep the worker's runtime contract aligned with requirements-bws-deploy.txt.
+_RUNTIME_PACKAGES = {
+    'jsonschema': '4.23.0',
+    'referencing': '0.37.0',
+    'httpx': '0.27.2',
+    'requests': '2.33.0',
+}
+_REASONS = frozenset({
+    'ownership_ledger_missing', 'ownership_ledger_invalid', 'watcher_runtime_env_invalid',
+    'database_credentials_refused', 'runtime_dependency_missing', 'runtime_dependency_version_refused',
+    'channel_pin_receipt_refused',
+})
+
+
+class NativeHostConfigurationError(PostgresDeployError):
+    """A bounded reason safe for the native journal. Never includes host values."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__()
+        self.reason = reason if reason in _REASONS else 'channel_pin_receipt_refused'
+
+
+def require_deploy_runtime_dependencies() -> None:
+    for name, expected in _RUNTIME_PACKAGES.items():
+        try:
+            actual = metadata.version(name)
+            importlib.import_module(name)
+        except (ImportError, metadata.PackageNotFoundError):
+            raise NativeHostConfigurationError('runtime_dependency_missing') from None
+        if actual != expected:
+            raise NativeHostConfigurationError('runtime_dependency_version_refused')
+
+
+def require_ownership_ledger(root: Path, uid: int, gid: int) -> None:
+    """Check the existing authority without opening its key or creating a ledger."""
+    try:
+        if not root.is_absolute() or root.resolve(strict=True) != root:
+            raise NativeHostConfigurationError('ownership_ledger_invalid')
+        directory = root.lstat()
+        if (not stat.S_ISDIR(directory.st_mode) or directory.st_uid != uid
+                or directory.st_gid != gid or stat.S_IMODE(directory.st_mode) != 0o700):
+            raise NativeHostConfigurationError('ownership_ledger_invalid')
+        for name in ('ownership-ledger.json', 'ownership-key.json'):
+            info = (root / name).lstat()
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != uid or info.st_gid != gid
+                    or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1):
+                raise NativeHostConfigurationError('ownership_ledger_invalid')
+    except FileNotFoundError:
+        raise NativeHostConfigurationError('ownership_ledger_missing') from None
+    except (OSError, RuntimeError) as exc:
+        if isinstance(exc, NativeHostConfigurationError):
+            raise
+        raise NativeHostConfigurationError('ownership_ledger_invalid') from None
+
+
+def require_retained_channel_state(root: Path, channel: str) -> None:
+    """Refuse a new tooling root without the existing current pin and deploy receipt."""
+    from scripts.compose_env import channel_records, channel_value
+
+    try:
+        pin = root / 'config/deploy' / (channel + '.env')
+        receipt_path = root / 'ops/deployments' / (channel + '-latest.json')
+        if any(path.is_symlink() or not path.is_file() for path in (pin, receipt_path)):
+            raise ValueError
+        records = channel_records(pin.read_bytes().decode('utf-8'))
+        sha = channel_value(records, 'APP_IMAGE_TAG', syntax='image-tag')
+        digest = channel_value(records, 'APP_IMAGE_DIGEST_SUFFIX', syntax='image-digest')
+        receipt = json.loads(receipt_path.read_text(encoding='utf-8'))
+        fitness = receipt.get('fleet_model_fitness')
+        if (not isinstance(sha, str) or re.fullmatch(r'[0-9a-f]{40}', sha) is None
+                or not isinstance(digest, str) or re.fullmatch(r'@sha256:[0-9a-f]{64}', digest) is None
+                or receipt.get('channel') != channel or receipt.get('sha') != sha
+                or receipt.get('image_digest') != digest[1:]
+                or not isinstance(fitness, dict) or fitness.get('guard') != 'fleet_model_fitness.v1'
+                or fitness.get('channel') != channel or fitness.get('model') != 'pinned-image'
+                or fitness.get('ok') is not True):
+            raise ValueError
+    except (OSError, UnicodeError, ValueError, LookupError, TypeError, AttributeError):
+        raise NativeHostConfigurationError('channel_pin_receipt_refused') from None
+
+
+def configured_watcher_path(value: object, environment: Mapping[str, str]) -> Path:
+    """Bind the worker and any explicit watcher selector to the same absolute file."""
+    try:
+        path = Path(os.fspath(value))  # type: ignore[arg-type]
+        explicit = environment.get('WATCHER_RUNTIME_ENV_FILE')
+        if (not path.is_absolute() or path.is_symlink() or not path.is_file()
+                or (explicit is not None and (not explicit or Path(explicit) != path))):
+            raise ValueError
+        return path
+    except (OSError, TypeError, ValueError):
+        raise NativeHostConfigurationError('watcher_runtime_env_invalid') from None

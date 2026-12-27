@@ -108,3 +108,35 @@ Fixing the trigger is not enough to close an incident. Also answer, in the incid
 1. Which shared weakness above let it become an outage? Add a row if it is a new one.
 2. What should have alerted, and did it?
 3. What else depends on the thing that changed?
+
+## Native channel host configuration
+
+The BWS supervisor uses the root-owned `/etc/yggdrasil/bws-deploy/<channel>.json`
+configuration. Set `runtime_env_file` to the absolute, regular generated channel runtime
+environment file. The worker binds `WATCHER_RUNTIME_ENV_FILE` to this file and supplies
+credential-free `DATABASE_URL` and `DB_DSN`; the database password remains in the
+separate BWS file-credential path. Remove password-bearing connection strings and
+libpq credential overrides from both the runtime file and channel pin.
+
+For PROD, configure `INSTANCE_OWNERSHIP_HOST_STATE_DIR` in the channel service's
+systemd drop-in to the established host-global ownership directory. Use the existing
+runtime UID/GID and private directory and files. If the override is absent, the
+worker derives the existing canonical directory from the configured runtime UID and
+XDG state root. Admission requires the existing ledger and key and refuses a missing
+or unsafe path before binding a deployment operation. Never initialize a replacement
+ledger to resolve this refusal. Restore the original authority through the governed
+host recovery procedure.
+
+Install the supervisor runtime with `scripts/install_bws_deploy_runtime.sh`. Its
+`requirements-bws-deploy.txt` pins jsonschema, referencing, httpx and requests.
+The installer checks the installed versions and imports before publishing the launcher;
+the worker repeats the check before deployment effects. Provision the channel config
+and service drop-in through the authorized host configuration process. Restart the
+supervisor only in an authorized window with no deployment in flight.
+
+A new tooling root must retain the channel's current and previous deploy pins,
+any migration-pending marker, and the latest deployment receipt from the original
+root. Preserve their bytes and permissions using the authorized host transfer
+procedure. The PROD worker refuses a missing or inconsistent current pin and receipt.
+Never substitute the repository's initial pin or fabricate a receipt. A refusal is
+reported in the native journal with a bounded reason and no connection values.

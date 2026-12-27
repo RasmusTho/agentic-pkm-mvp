@@ -1784,8 +1784,44 @@ class LinuxEffects:
             '-f', str(cfg.root / 'docker-compose.yaml'), '-f', str(cfg.root / ('docker-compose.' + cfg.channel + '.yml')),
             *overlays, '-p', 'pkm-' + cfg.channel], env)
 
+    def require_native_host_configuration(self) -> None:
+        from app.ops.native_host_configuration import (
+            NativeHostConfigurationError, configured_watcher_path, require_deploy_runtime_dependencies,
+            require_ownership_ledger, require_retained_channel_state,
+        )
+
+        cfg = self.config
+        # The retained production ledger and receipt are existing authority.
+        # Fresh DEV/TEST bootstrap has a different, separately fenced lifecycle.
+        if cfg.channel != 'prod':
+            return
+        try:
+            runtime = configured_watcher_path(cfg.runtime_env_file, os.environ)
+            try:
+                validate_database_inputs(os.environ, [cfg.root / 'config/deploy' / (cfg.channel + '.env'), runtime],
+                                         channel_pin=True)
+            except (PostgresDeployError, DatabaseCredentialError):
+                raise NativeHostConfigurationError('database_credentials_refused') from None
+            configured = os.environ.get('INSTANCE_OWNERSHIP_HOST_STATE_DIR')
+            if configured is None:
+                root = _runtime_user_ownership_state_dir(cfg.uid, os.environ.get('XDG_STATE_HOME'))
+            else:
+                root = Path(configured)
+            require_ownership_ledger(root, cfg.uid, cfg.gid)
+            require_retained_channel_state(cfg.root, cfg.channel)
+            require_deploy_runtime_dependencies()
+        except NativeHostConfigurationError as exc:
+            # Only the finite reason is emitted. Paths and connection values remain private.
+            payload = (
+                'PRIORITY=3\nSYSLOG_IDENTIFIER=yggdrasil-bws-deploy\n'
+                f'MESSAGE=native host configuration refused: reason={exc.reason}\n'
+            ).encode('ascii')
+            _emit_native_diagnostic(payload)
+            raise
+
     def validate_plan(self, plan: DeployPlan) -> None:
         plan.validate()
+        self.require_native_host_configuration()
         consumer_set = set(plan.consumers)
         allowed_consumer_sets = {_full_deploy_consumers(plan.channel)}
         strict_admission = bool(self.operation_id) and not (
@@ -4555,6 +4591,8 @@ class SupervisedOperation:
             )
         ):
             raise PostgresDeployError()
+        # Refuse invalid host state before even binding a new operation journal.
+        self.effects.require_native_host_configuration()
         self.effects.config.journal.bind_request(self.operation_id, self.plan, self.bootstrap, create=True)
         worker = DeployWorker(self.effects.config.journal, self.effects)
         # Coordination only: no pins, writers, volumes or Docker mutation.
