@@ -377,6 +377,11 @@ The next promotion (#6938) recorded TEST source `9e543afcc` on `stable` as merge
 commit itself. The reconciliation in #7006 joined that history without changing the tree of
 its `main` parent. The resulting candidate still needs DEV and TEST qualification.
 
+The promotion in #7034 recorded TEST source `972020db1` on `stable` as merge commit
+`c5db013fe`. Its parents were already reachable from `main`, but the merge commit itself was
+missing. The #7037 reconciliation joins that history without changing the tree of its `main`
+parent. The resulting candidate still requires DEV and TEST qualification.
+
 **Reproducibility invariant.** A checkout must remain reconstructible from committed Git state,
 with a clean working tree. `prod_ref_fitness.py` retains that read-only guard, now defaulting to
 `stable`. This checkout fitness result does not qualify generated M or replace pinned C/D evidence:
