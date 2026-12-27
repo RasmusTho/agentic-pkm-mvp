@@ -400,6 +400,9 @@ def _runtime_env(
     env.update(
         {
             "PATH": f"{bin_dir}{os.pathsep}{env['PATH']}",
+            # Keep the inventory boundary synthetic even if the caller or a
+            # local defaults file selects a different Python interpreter.
+            "PYTHON": str(bin_dir / "python3"),
             # The fake engine is unmanaged; never load the operator's Colima profile.
             "COLIMA_RESOURCE_PROFILE_FILE": os.devnull,
             "COLIMA_RUNTIME_PROVIDER": "external",
@@ -631,7 +634,7 @@ def test_prod_start_full_rejects_deferred_index_rebuild(tmp_path: Path) -> None:
     env["COMPOSE_FILE"] = "docker-compose.yaml:docker-compose.prod.yml"
     env["COMPOSE_PROJECT_NAME"] = "pkm-prod"
     env["PKM_ENVIRONMENT"] = "prod"
-    archive_marker = configure_ready_archive_gate(env, tmp_path)
+    archive_marker = configure_ready_archive_gate(env, tmp_path, delegate_python=env["PYTHON"])
 
     result = run_runtime_start(
         ["bash", "scripts/start_full_system.sh"],
@@ -1305,7 +1308,7 @@ def test_launcher_tests_do_not_write_repo_runtime_env(tmp_path: Path) -> None:
     env["COMPOSE_FILE"] = "docker-compose.yaml:docker-compose.prod.yml"
     env["COMPOSE_PROJECT_NAME"] = "pkm-prod"
     env["PKM_ENVIRONMENT"] = "prod"
-    archive_marker = configure_ready_archive_gate(env, tmp_path)
+    archive_marker = configure_ready_archive_gate(env, tmp_path, delegate_python=env["PYTHON"])
 
     result = run_runtime_start(
         ["bash", "scripts/start_full_system.sh"],

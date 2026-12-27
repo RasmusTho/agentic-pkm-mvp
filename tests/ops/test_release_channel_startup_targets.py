@@ -596,7 +596,7 @@ def test_prod_launcher_fixture_census_declares_archive_gate_state() -> None:
         "archive_marker = configure_ready_archive_gate(env, tmp_path)"
     ) == 1
     assert health_fixture.count(
-        "archive_marker = configure_ready_archive_gate(env, tmp_path)"
+        'archive_marker = configure_ready_archive_gate(env, tmp_path, delegate_python=env["PYTHON"])'
     ) == 2
     assert "test_direct_prod_entrypoints_refuse_before_host_mutation" in release_fixture
     assert 'exit 78' in release_fixture
