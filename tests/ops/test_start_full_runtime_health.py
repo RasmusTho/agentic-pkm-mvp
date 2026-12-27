@@ -24,7 +24,11 @@ from tests.helpers.runtime_archive_gate import (
     assert_archive_gate_preceded_host_mutation,
     configure_ready_archive_gate,
 )
-from tests.helpers.runtime_start_harness import RuntimeStartHarnessTimeout, run_runtime_start
+from tests.helpers.runtime_start_harness import (
+    RuntimeStartHarnessTimeout,
+    run_runtime_start,
+    synthetic_startup_repo,
+)
 from tests.helpers.instance_storage_capability import STORAGE_MUTATION_CAPABILITY
 
 
@@ -351,6 +355,14 @@ def _read_optional_bytes(path: Path) -> bytes | None:
         return None
 
 
+def _file_identity(path: Path) -> tuple[int, int, int, int] | None:
+    try:
+        stat_result = path.stat()
+    except FileNotFoundError:
+        return None
+    return stat_result.st_dev, stat_result.st_ino, stat_result.st_size, stat_result.st_mtime_ns
+
+
 def _runtime_env(
     tmp_path: Path, health: dict[str, object], *, isolated_repo: Path | None = None,
 ) -> dict[str, str]:
@@ -370,11 +382,15 @@ def _runtime_env(
     (vault / "Inbox").mkdir(parents=True)
     (vault / "System" / "vault.layout.md").write_text("---\n---\n", encoding="utf-8")
     (vault / "Inbox" / "note.md").write_text("hello\n", encoding="utf-8")
-    repo = isolated_repo or REPO_ROOT
-    (repo / "tmp").mkdir(exist_ok=True)
-    (repo / "tmp" / "worker_heartbeat.json").write_text("{}", encoding="utf-8")
-
-    if isolated_repo:
+    if isolated_repo is None:
+        isolated_repo = synthetic_startup_repo(tmp_path, REPO_ROOT)
+        home = tmp_path / "home"
+        home.mkdir()
+        env = {key: os.environ[key] for key in ("PATH", "LANG", "LC_ALL", "TMPDIR", "PYTHONUSERBASE")
+               if key in os.environ}
+        env.update(HOME=str(home), PYTHONPATH=str(isolated_repo), PYTHONDONTWRITEBYTECODE="1",
+                   PYTEST_CURRENT_TEST="synthetic")
+    else:
         home = tmp_path / "home"
         home.mkdir()
         env = {
@@ -383,8 +399,6 @@ def _runtime_env(
             "PYTHONNOUSERSITE": "1",
             "PYTHONPATH": str(isolated_repo),
         }
-    else:
-        env = os.environ.copy()
     for name in (
         "DESIGN_HANDOFF_APP_LOCAL_SETTINGS",
         "INSTANCE_LEGACY_OWNER_CONFIG_PATHS",
@@ -400,6 +414,12 @@ def _runtime_env(
     env.update(
         {
             "PATH": f"{bin_dir}{os.pathsep}{env['PATH']}",
+            "STARTUP_HARNESS_REPO_ROOT": str(isolated_repo),
+            "VCS_REF": "0" * 40,
+            # Keep the inventory boundary synthetic even if the caller or a
+            # local defaults file selects a different Python interpreter.
+            "PYTHON": str(bin_dir / "python3"),
+            "INSTANCE_OWNERSHIP_HOST_STATE_DIR": str(ownership),
             # The fake engine is unmanaged; never load the operator's Colima profile.
             "COLIMA_RESOURCE_PROFILE_FILE": os.devnull,
             "COLIMA_RUNTIME_PROVIDER": "external",
@@ -441,7 +461,7 @@ def test_runtime_verify_tolerates_deferred_index_rebuild(tmp_path: Path) -> None
 
     result = subprocess.run(
         ["bash", "scripts/verify_runtime_stack.sh"],
-        cwd=REPO_ROOT,
+        cwd=Path(env["STARTUP_HARNESS_REPO_ROOT"]),
         env=env,
         capture_output=True,
         text=True,
@@ -458,7 +478,7 @@ def test_dev_start_full_returns_zero_with_deferred_index_rebuild(tmp_path: Path)
 
     result = run_runtime_start(
         ["make", "dev-start-full"],
-        cwd=REPO_ROOT,
+        cwd=Path(env["STARTUP_HARNESS_REPO_ROOT"]),
         env=env,
         progress_path=Path(env["STARTUP_HARNESS_PROGRESS_PATH"]),
         total_timeout=STARTUP_FIXTURE_TIMEOUT_SECONDS,
@@ -475,7 +495,7 @@ def test_dev_channel_alias_returns_zero_with_deferred_index_rebuild(tmp_path: Pa
 
     result = run_runtime_start(
         ["bash", "scripts/start_full_system.sh"],
-        cwd=REPO_ROOT,
+        cwd=Path(env["STARTUP_HARNESS_REPO_ROOT"]),
         env=env,
         progress_path=Path(env["STARTUP_HARNESS_PROGRESS_PATH"]),
         total_timeout=STARTUP_FIXTURE_TIMEOUT_SECONDS,
@@ -547,7 +567,7 @@ def test_no_vault_rebind_rejects_existing_watcher_before_acknowledgement(
 
     result = run_runtime_start(
         ["bash", "scripts/start_full_system.sh"],
-        cwd=REPO_ROOT,
+        cwd=Path(env["STARTUP_HARNESS_REPO_ROOT"]),
         env=env,
         progress_path=Path(env["STARTUP_HARNESS_PROGRESS_PATH"]),
         total_timeout=STARTUP_FIXTURE_TIMEOUT_SECONDS,
@@ -626,16 +646,23 @@ def test_no_vault_rebind_rejects_existing_watcher_before_acknowledgement(
     assert watcher_stop_index < acknowledgement_index
 
 
-def test_prod_start_full_rejects_deferred_index_rebuild(tmp_path: Path) -> None:
+def test_prod_start_full_rejects_deferred_index_rebuild(tmp_path: Path, monkeypatch) -> None:
+    checkout_evidence = [REPO_ROOT / "tmp" / name for name in ("startup_status.json", "latest_watcher_tick_log")]
+    before = [_file_identity(path) for path in checkout_evidence]
+    inherited_ownership = tmp_path / "inherited-ownership"
+    inherited_ownership.mkdir()
+    sentinel = inherited_ownership / "sentinel"
+    sentinel.write_text("untouched", encoding="utf-8")
+    monkeypatch.setenv("INSTANCE_OWNERSHIP_HOST_STATE_DIR", str(inherited_ownership))
     env = _runtime_env(tmp_path, _deferred_index_health())
     env["COMPOSE_FILE"] = "docker-compose.yaml:docker-compose.prod.yml"
     env["COMPOSE_PROJECT_NAME"] = "pkm-prod"
     env["PKM_ENVIRONMENT"] = "prod"
-    archive_marker = configure_ready_archive_gate(env, tmp_path)
+    archive_marker = configure_ready_archive_gate(env, tmp_path, delegate_python=env["PYTHON"])
 
     result = run_runtime_start(
         ["bash", "scripts/start_full_system.sh"],
-        cwd=REPO_ROOT,
+        cwd=Path(env["STARTUP_HARNESS_REPO_ROOT"]),
         env=env,
         progress_path=Path(env["STARTUP_HARNESS_PROGRESS_PATH"]),
         total_timeout=STARTUP_FIXTURE_TIMEOUT_SECONDS,
@@ -648,6 +675,12 @@ def test_prod_start_full_rejects_deferred_index_rebuild(tmp_path: Path) -> None:
         archive_marker,
         Path(env["STARTUP_HARNESS_PROGRESS_PATH"]),
     )
+    assert list(inherited_ownership.iterdir()) == [sentinel]
+    assert sentinel.read_text(encoding="utf-8") == "untouched"
+    assert (tmp_path / "ownership" / "settings-rebind-runtime-floor-prod.json").is_file()
+    repo = Path(env["STARTUP_HARNESS_REPO_ROOT"])
+    assert all((repo / "tmp" / path.name).is_file() for path in checkout_evidence)
+    assert [_file_identity(path) for path in checkout_evidence] == before
 
 
 def test_runtime_verify_rejects_hard_health_failures(tmp_path: Path) -> None:
@@ -656,7 +689,7 @@ def test_runtime_verify_rejects_hard_health_failures(tmp_path: Path) -> None:
 
     result = subprocess.run(
         ["bash", "scripts/verify_runtime_stack.sh"],
-        cwd=REPO_ROOT,
+        cwd=Path(env["STARTUP_HARNESS_REPO_ROOT"]),
         env=env,
         capture_output=True,
         text=True,
@@ -992,14 +1025,8 @@ def test_layout_inference_uses_selected_safe_fields(tmp_path: Path, case: str) -
 
 def _writer_env(root: Path, scope: str = "") -> dict[str, str]:
     root.mkdir()
-    repo = root / "repo"
-    repo.mkdir()
+    repo = synthetic_startup_repo(root, REPO_ROOT)
     (repo / "sitecustomize.py").write_text("", encoding="utf-8")
-    for path in [REPO_ROOT / name for name in ("scripts", "config", "app", "llm_contract")]:
-        (repo / path.name).symlink_to(path, target_is_directory=True)
-    for path in REPO_ROOT.glob("docker-compose*"):
-        if path.is_file():
-            (repo / path.name).symlink_to(path)
     health = _deferred_index_health()
     health.update(ok=True, required_ok=True, checks={}, suggested_actions=[])
     env = _runtime_env(root, health, isolated_repo=repo)
@@ -1289,27 +1316,25 @@ def _assert_writer_fencing(root: Path) -> None:
 
 
 def test_launcher_tests_do_not_write_repo_runtime_env(tmp_path: Path) -> None:
-    """#4519 enforcement: a real launcher run leaves the repo's runtime env alone.
-
-    Runs the same prod launcher invocation whose temp vault path was found in
-    the host's real ``tmp/runtime.env`` and asserts against the real repo paths
-    afterwards — no mocked writer. The launcher must instead write the
-    ``tmp_path``-scoped file selected via ``RUNTIME_ENV_PATH``.
-    """
-    repo_runtime_env = REPO_ROOT / "tmp" / "runtime.env"
-    repo_test_runtime_env = REPO_ROOT / "tmp-test" / "runtime.env"
+    """A launcher writes the scoped runtime env and leaves repo defaults alone."""
+    env = _runtime_env(tmp_path, _deferred_index_health())
+    repo = Path(env["STARTUP_HARNESS_REPO_ROOT"])
+    repo_runtime_env = repo / "tmp" / "runtime.env"
+    repo_test_runtime_env = repo / "tmp-test" / "runtime.env"
+    for path in (repo_runtime_env, repo_test_runtime_env):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("SYNTHETIC=unchanged\n", encoding="utf-8")
     before = _read_optional_bytes(repo_runtime_env)
     before_test = _read_optional_bytes(repo_test_runtime_env)
 
-    env = _runtime_env(tmp_path, _deferred_index_health())
     env["COMPOSE_FILE"] = "docker-compose.yaml:docker-compose.prod.yml"
     env["COMPOSE_PROJECT_NAME"] = "pkm-prod"
     env["PKM_ENVIRONMENT"] = "prod"
-    archive_marker = configure_ready_archive_gate(env, tmp_path)
+    archive_marker = configure_ready_archive_gate(env, tmp_path, delegate_python=env["PYTHON"])
 
     result = run_runtime_start(
         ["bash", "scripts/start_full_system.sh"],
-        cwd=REPO_ROOT,
+        cwd=repo,
         env=env,
         progress_path=Path(env["STARTUP_HARNESS_PROGRESS_PATH"]),
         total_timeout=STARTUP_FIXTURE_TIMEOUT_SECONDS,
@@ -1340,12 +1365,13 @@ def test_unscoped_runtime_env_write_is_refused_under_pytest(tmp_path: Path) -> N
     refused before any write to the repository's real ``tmp/runtime.env`` —
     not silently redirected.
     """
-    repo_runtime_env = REPO_ROOT / "tmp" / "runtime.env"
-    repo_test_runtime_env = REPO_ROOT / "tmp-test" / "runtime.env"
+    env = _runtime_env(tmp_path, _deferred_index_health())
+    repo = Path(env["STARTUP_HARNESS_REPO_ROOT"])
+    repo_runtime_env = repo / "tmp" / "runtime.env"
+    repo_test_runtime_env = repo / "tmp-test" / "runtime.env"
     before = _read_optional_bytes(repo_runtime_env)
     before_test = _read_optional_bytes(repo_test_runtime_env)
 
-    env = _runtime_env(tmp_path, _deferred_index_health())
     env.pop("RUNTIME_ENV_PATH", None)
     env.pop("COMPOSE_PROJECT_NAME", None)
     # The guard keys on the marker pytest itself exports to subprocesses; the
@@ -1354,7 +1380,7 @@ def test_unscoped_runtime_env_write_is_refused_under_pytest(tmp_path: Path) -> N
 
     result = subprocess.run(
         ["bash", "scripts/export_runtime_env.sh"],
-        cwd=REPO_ROOT,
+        cwd=repo,
         env=env,
         capture_output=True,
         text=True,
@@ -1566,17 +1592,15 @@ def test_missing_selected_vault_is_not_idle(tmp_path: Path) -> None:
     _assert_runtime_match("ERROR: Vault root is missing" in log, "missing vault refusal")
 
 
-@pytest.mark.parametrize("record_key", ["VAULT_INBOX_DIR_REL", "OTHER_SETTING"])
+@pytest.mark.parametrize("record_key", ["VAULT_INBOX_DIR_REL", "OTHER_SETTING", "other.setting: ", "OTHER_SETTING=\u00a0"])
 def test_idle_startup_reads_channel_pin_as_logical_records(tmp_path: Path, record_key: str) -> None:
     env = _prepare_idle_writer(tmp_path)
     repo = Path(env["STARTUP_HARNESS_REPO_ROOT"])
     config = repo / "config"
-    config.unlink()
-    (config / "deploy").mkdir(parents=True)
-    (config / "runtime.defaults.env").symlink_to(REPO_ROOT / "config/runtime.defaults.env")
-    pin = (REPO_ROOT / "config/deploy/dev.env").read_text(encoding="utf-8")
+    pin = (config / "deploy/dev.env").read_text(encoding="utf-8")
     extra = "DESIGN_HANDOFF_APP_LOCAL_SETTINGS=bad\nUNEXPECTED_FIELD=1\n" if record_key == "VAULT_INBOX_DIR_REL" else ""
-    record = (f"{record_key}='unused\nMVR03_PRINCIPAL_LOOPBACK_LISTENER=1\n"
+    prefix = record_key if record_key.endswith((" ", "\u00a0")) else record_key + "="
+    record = (f"{prefix}'unused\nMVR03_PRINCIPAL_LOOPBACK_LISTENER=1\n"
               f"MVR03_PRINCIPAL_CUTOVER=1\n{extra}'\n")
     (config / "deploy/dev.env").write_text(
         record + pin if record_key == "VAULT_INBOX_DIR_REL" else pin + record, encoding="utf-8",
@@ -1608,6 +1632,30 @@ def test_runtime_defaults_do_not_export_quoted_continuations(
         cwd=REPO_ROOT, env={"PATH": os.environ["PATH"], "HOME": str(tmp_path)}, capture_output=True, check=False,
     )
     assert result.returncode == 0, "quoted continuation changed the cutover directive"
+
+
+@pytest.mark.parametrize("mode", ["legacy", "logical"])
+def test_channel_reader_does_not_require_a_reopened_descriptor(tmp_path: Path, mode: str) -> None:
+    pin = tmp_path / "pin.env"
+    pin.write_text("DESIGN_HANDOFF_APP_LOCAL_SETTINGS=/app/tmp/agentic-pkm/app-local.md\n")
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    awk = fake_bin / "awk"
+    awk.write_text(
+        '#!/bin/sh\nfor argument do\n'
+        '  case "$argument" in /dev/fd/*|/proc/self/fd/*) exit 91 ;; esac\n'
+        'done\nexec /usr/bin/awk "$@"\n'
+    )
+    awk.chmod(0o755)
+    result = subprocess.run(
+        ["bash", "-c", 'source scripts/lib/instance_state_deployment.sh; '
+         '_instance_state_deployment_env_value "$1" DESIGN_HANDOFF_APP_LOCAL_SETTINGS "$2"',
+         "_", str(pin), mode],
+        cwd=REPO_ROOT, env={"PATH": f"{fake_bin}:{os.environ['PATH']}", "PYTHON": sys.executable},
+        capture_output=True, text=True, check=False,
+    )
+    assert result.returncode == 0
+    assert result.stdout.strip() == "/app/tmp/agentic-pkm/app-local.md"
 
 
 def test_startup_channel_reader_keeps_legacy_deploy_behavior(tmp_path: Path) -> None:
@@ -1660,6 +1708,68 @@ def test_startup_defaults_refuse_unterminated_record_with_assignments(tmp_path: 
         env={"PATH": os.environ["PATH"], "HOME": str(tmp_path)}, capture_output=True, check=False,
     )
     assert result.returncode != 0 and b"unterminated quoted value" in result.stderr
+
+
+def test_startup_channel_refuses_duplicate_cutover_declarations(tmp_path: Path) -> None:
+    defaults = tmp_path / "defaults.env"
+    defaults.write_text("MVR03_PRINCIPAL_CUTOVER=0\nMVR03_PRINCIPAL_CUTOVER: 1\n", encoding="utf-8")
+    result = subprocess.run(
+        ["bash", "-c", 'source scripts/lib/load_env_defaults.sh; load_env_defaults_file "$1" channel-runtime-launcher',
+         "_", str(defaults)], cwd=REPO_ROOT, env={"PATH": os.environ["PATH"], "HOME": str(tmp_path)},
+        capture_output=True, check=False,
+    )
+    assert result.returncode != 0
+    assert b"MVR03_PRINCIPAL_CUTOVER" not in result.stdout + result.stderr
+
+
+def test_startup_refuses_duplicate_ownership_before_host_mutation(tmp_path: Path) -> None:
+    env = _prepare_idle_writer(tmp_path)
+    repo = Path(env["STARTUP_HARNESS_REPO_ROOT"])
+    first, second = tmp_path / "first", tmp_path / "second"
+    (repo / "config/deploy/dev.env").write_text(
+        "MVR03_PRINCIPAL_LOOPBACK_LISTENER=0\n"
+        f"INSTANCE_OWNERSHIP_HOST_STATE_DIR={first}\nINSTANCE_OWNERSHIP_HOST_STATE_DIR={second}\n",
+        encoding="utf-8",
+    )
+    observation = tmp_path / "docker-env.jsonl"
+    env["STARTUP_HARNESS_ENV_OBSERVATION"] = str(observation)
+    assert _wait_writer(_start_writer(env)) != 0
+    assert not first.exists() and not second.exists() and not observation.exists()
+
+
+def test_startup_channel_does_not_enable_cutover_from_new_assignment_syntax(tmp_path: Path) -> None:
+    defaults = tmp_path / "defaults.env"
+    defaults.write_text("MVR03_PRINCIPAL_CUTOVER: 1\n", encoding="utf-8")
+    result = subprocess.run(
+        ["bash", "-c", 'source scripts/lib/load_env_defaults.sh; load_env_defaults_file "$1" channel-runtime-launcher; '
+         'test -z "${MVR03_PRINCIPAL_CUTOVER+x}"', "_", str(defaults)], cwd=REPO_ROOT,
+        env={"PATH": os.environ["PATH"], "HOME": str(tmp_path)}, capture_output=True, check=False,
+    )
+    assert result.returncode == 0
+
+
+@pytest.mark.parametrize("key", ["MVR03_PRINCIPAL_CUTOVER", "MVR06_BACKGROUND_CUTOVER"])
+def test_startup_channel_refuses_encoded_cutover_authority(tmp_path: Path, key: str) -> None:
+    defaults = tmp_path / "defaults.env"
+    defaults.write_text(f'{key}="\\0061"\n', encoding="utf-8")
+    result = subprocess.run(
+        ["bash", "-c", 'source scripts/lib/load_env_defaults.sh; load_env_defaults_file "$1" channel-runtime-launcher',
+         "_", str(defaults)], cwd=REPO_ROOT, env={"PATH": os.environ["PATH"], "HOME": str(tmp_path)},
+        capture_output=True, check=False,
+    )
+    assert result.returncode != 0
+    assert key.encode() not in result.stdout + result.stderr
+
+
+def test_nonchannel_defaults_keep_existing_escape_semantics(tmp_path: Path) -> None:
+    defaults = tmp_path / "defaults.env"
+    defaults.write_text('MVR03_PRINCIPAL_CUTOVER="\\0061"\n', encoding="utf-8")
+    result = subprocess.run(
+        ["bash", "-c", 'source scripts/lib/load_env_defaults.sh; load_env_defaults_file "$1" runtime-launcher; '
+         'printf %s "$MVR03_PRINCIPAL_CUTOVER"', "_", str(defaults)], cwd=REPO_ROOT,
+        env={"PATH": os.environ["PATH"], "HOME": str(tmp_path)}, capture_output=True, check=False,
+    )
+    assert result.returncode == 0 and result.stdout == b"\\0061"
 
 
 def _stub_prod_vault_name_check(bin_dir: Path) -> None:
@@ -1756,3 +1866,138 @@ def test_channel_wrappers_preserve_multiline_layout_records(tmp_path: Path, wrap
     assert observed["TTS_ENABLED"] is None and observed["UNEXPECTED_FIELD"] is None
     assert "\nTTS_ENABLED=1\n" in observed["VAULT_INBOX_DIR_REL"]
     assert observed["OLLAMA_MODEL"] is None and "\nmodel continuation\n" in observed["_PKM_STARTUP_OLLAMA_MODEL_DEFAULT"]
+
+
+@pytest.mark.parametrize("key", ["MVR03_PRINCIPAL_CUTOVER", "MVR06_BACKGROUND_CUTOVER"])
+def test_startup_channel_rejects_residual_carriage_return_before_cutover(tmp_path: Path, key: str) -> None:
+    defaults = tmp_path / "defaults.env"
+    defaults.write_bytes(f"{key}=1\r\r\n".encode())
+    result = subprocess.run(
+        ["bash", "-c", 'source scripts/lib/load_env_defaults.sh; load_env_defaults_file "$1" channel-runtime-launcher',
+         "_", str(defaults)], cwd=REPO_ROOT, env={"PATH": os.environ["PATH"], "HOME": str(tmp_path)},
+        capture_output=True, check=False,
+    )
+    assert result.returncode != 0
+    assert key.encode() not in result.stdout + result.stderr
+
+
+def test_startup_channel_accepts_crlf_record_terminators(tmp_path: Path) -> None:
+    defaults = tmp_path / "defaults.env"
+    defaults.write_bytes(b"MVR03_PRINCIPAL_CUTOVER=1\r\n")
+    result = subprocess.run(
+        ["bash", "-c", 'source scripts/lib/load_env_defaults.sh; load_env_defaults_file "$1" channel-runtime-launcher; '
+         'printf %s "$MVR03_PRINCIPAL_CUTOVER"', "_", str(defaults)], cwd=REPO_ROOT,
+        env={"PATH": os.environ["PATH"], "HOME": str(tmp_path)}, capture_output=True, check=False,
+    )
+    assert result.returncode == 0 and result.stdout == b"1"
+
+
+@pytest.mark.parametrize("key", ["MVR03_PRINCIPAL_CUTOVER", "MVR06_BACKGROUND_CUTOVER"])
+def test_startup_channel_ignores_backslashes_in_cutover_comments(tmp_path: Path, key: str) -> None:
+    defaults = tmp_path / "defaults.env"
+    defaults.write_text(f"{key}=0 # C:\\fixture\n")
+    result = subprocess.run(
+        ["bash", "-c", 'source scripts/lib/load_env_defaults.sh; load_env_defaults_file "$1" channel-runtime-launcher; '
+         'printf %s "${!2}"', "_", str(defaults), key], cwd=REPO_ROOT,
+        env={"PATH": os.environ["PATH"], "HOME": str(tmp_path)}, capture_output=True, check=False,
+    )
+    assert result.returncode == 0 and result.stdout == b"0"
+
+
+def test_startup_channel_refuses_encoded_listener_authority(tmp_path: Path) -> None:
+    defaults = tmp_path / "defaults.env"
+    defaults.write_text('MVR03_PRINCIPAL_LOOPBACK_LISTENER="\\0061"\n')
+    result = subprocess.run(
+        ["bash", "-c", 'source scripts/lib/load_env_defaults.sh; load_env_defaults_file "$1" channel-runtime-launcher',
+         "_", str(defaults)], cwd=REPO_ROOT, env={"PATH": os.environ["PATH"], "HOME": str(tmp_path)},
+        capture_output=True, check=False,
+    )
+    assert result.returncode != 0
+
+
+@pytest.mark.parametrize("locale", ["C", "en_US.UTF-8"])
+@pytest.mark.parametrize("separator", ["\u00a0", "\u2003"])
+def test_startup_preserves_legacy_listener_header_authority(tmp_path, locale, separator):
+    env = _prepare_idle_writer(tmp_path)
+    repo = Path(env["STARTUP_HARNESS_REPO_ROOT"])
+    config = repo / "config"
+    pin = config / "deploy/dev.env"
+    pin.write_text(f"MVR03_PRINCIPAL_LOOPBACK_LISTENER{separator}=1\n", encoding="utf-8")
+    env["LC_ALL"] = locale
+    observation = tmp_path / "docker-env.jsonl"
+    env["STARTUP_HARNESS_ENV_OBSERVATION"] = str(observation)
+    baseline = subprocess.run(
+        ["bash", "-c", 'source scripts/lib/instance_state_deployment.sh; '
+         '_instance_state_deployment_env_value "$1" MVR03_PRINCIPAL_LOOPBACK_LISTENER',
+         "_", str(pin)], cwd=REPO_ROOT, env=env, capture_output=True, check=False,
+    )
+    status = _wait_writer(_start_writer(env))
+    if baseline.stdout.strip() == b"1":
+        assert status == 0
+        observed = [json.loads(line) for line in observation.read_text().splitlines()]
+        assert observed and all(row["MVR03_PRINCIPAL_LOOPBACK_LISTENER"] == "1" for row in observed)
+    else:
+        assert status == 78
+        assert not observation.exists()
+
+
+@pytest.mark.parametrize(("key", "value", "message"), [
+    ("MVR03_PRINCIPAL_CUTOVER", '"1"\u00a0 # comment', "unterminated quoted value"),
+    ("MVR06_BACKGROUND_CUTOVER", '"1"\u00a0 # comment', "unterminated quoted value"),
+    ("MVR03_PRINCIPAL_LOOPBACK_LISTENER", "1\u2003 # comment", "MVR03_PRINCIPAL_LOOPBACK_LISTENER is missing"),
+])
+def test_startup_does_not_promote_unicode_whitespace_to_authority(tmp_path, key, value, message):
+    env = _prepare_idle_writer(tmp_path)
+    repo = Path(env["STARTUP_HARNESS_REPO_ROOT"])
+    config = repo / "config"
+    pin = config / "deploy/dev.env"
+    listener = "" if key == "MVR03_PRINCIPAL_LOOPBACK_LISTENER" else "MVR03_PRINCIPAL_LOOPBACK_LISTENER=0\n"
+    pin.write_text(listener + f"{key}={value}\n", encoding="utf-8")
+    observation = tmp_path / "docker-env.jsonl"
+    env["STARTUP_HARNESS_ENV_OBSERVATION"] = str(observation)
+    assert _wait_writer(_start_writer(env)) != 0
+    assert message in (Path(env["HOME"]).parent / "startup.log").read_text()
+    assert not observation.exists()
+
+
+@pytest.mark.parametrize("first_record", ["# metadata", 'OTHER="note"', ""])
+def test_startup_preserves_bom_before_channel_records(tmp_path: Path, first_record: str) -> None:
+    env = _prepare_idle_writer(tmp_path)
+    repo = Path(env["STARTUP_HARNESS_REPO_ROOT"])
+    config = repo / "config"
+    (config / "deploy/dev.env").write_text(
+        f"\ufeff{first_record}\nMVR03_PRINCIPAL_LOOPBACK_LISTENER=0\n", encoding="utf-8",
+    )
+    observation = tmp_path / "docker-env.jsonl"
+    env["STARTUP_HARNESS_ENV_OBSERVATION"] = str(observation)
+    assert _wait_writer(_start_writer(env)) == 0
+    assert observation.exists()
+
+
+@pytest.mark.parametrize("leading", ["\v", "\f", "\x85"])
+@pytest.mark.parametrize("quote", ["'", '"'])
+@pytest.mark.parametrize("listener_present", [False, True])
+def test_startup_keeps_compose_quoted_continuations_opaque(tmp_path, leading, quote, listener_present):
+    env = _prepare_idle_writer(tmp_path)
+    repo = Path(env["STARTUP_HARNESS_REPO_ROOT"])
+    config = repo / "config"
+    record = (
+        f"OTHER={leading}{quote}note\nMVR03_PRINCIPAL_LOOPBACK_LISTENER=1\n"
+        "MVR03_PRINCIPAL_CUTOVER=1\nMVR06_BACKGROUND_CUTOVER=1\n"
+        f"# end{quote}\n"
+    )
+    if listener_present:
+        record += "MVR03_PRINCIPAL_LOOPBACK_LISTENER=0\n"
+    (config / "deploy/dev.env").write_bytes(record.encode())
+    observation = tmp_path / "docker-env.jsonl"
+    env["STARTUP_HARNESS_ENV_OBSERVATION"] = str(observation)
+    status = _wait_writer(_start_writer(env))
+    if not listener_present:
+        assert status == 78, "quoted listener supplied missing authority"
+        assert not observation.exists()
+    else:
+        assert status == 0, "valid listener was refused"
+        observed = [json.loads(line) for line in observation.read_text().splitlines()]
+        assert observed
+        assert all(row["MVR03_PRINCIPAL_LOOPBACK_LISTENER"] == "0" and
+                   row["MVR03_PRINCIPAL_CUTOVER"] is None for row in observed)

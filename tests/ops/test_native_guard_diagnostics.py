@@ -194,7 +194,7 @@ def test_guard_diagnostic_preserves_success_and_original_failure(
     monkeypatch.setattr(linux.LinuxConfig, "load", lambda channel: cfg)
     monkeypatch.setattr(linux, "_capture_watch_configured", lambda config: False)
     monkeypatch.setattr(linux.PasswordSource, "verify", lambda self: None)
-    monkeypatch.setattr(linux, "validate_database_inputs", lambda *args: None)
+    monkeypatch.setattr(linux, "validate_database_inputs", lambda *args, **_kwargs: None)
 
     class Reader:
         def lookup(self, _project: str, identity: str) -> str:

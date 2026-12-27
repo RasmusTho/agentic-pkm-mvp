@@ -33,18 +33,38 @@ _deploy_channel_governed_failure_tail() {
 _deploy_channel_compose_lib_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "${_deploy_channel_compose_lib_dir}/instance_ownership_host_state.sh"
 source "${_deploy_channel_compose_lib_dir}/signboard_root.sh"
-unset _deploy_channel_compose_lib_dir
 
 _deploy_channel_env_value() {
   local file_path="${1:?env file required}"
   local key="${2:?env key required}"
-  [ -f "${file_path}" ] || return 0
-  awk -v key="${key}" '
-    index($0, key "=") == 1 {
-      print substr($0, length(key) + 2)
-      exit
-    }
-  ' "${file_path}"
+  local default="${3:-}"
+  if [ -L "${file_path}" ] || [ -e "${file_path}" ]; then
+    [ -f "${file_path}" ] || return 78
+  fi
+  if [ ! -f "${file_path}" ]; then
+    [ -z "${default}" ] || printf '%s\n' "${default}"
+    return 0
+  fi
+  # Preserve the syntax and decoding used by each selector before records
+  # were made logical. Continuations never become independent assignments.
+  local operation=channel-value
+  case "${key}" in
+    WATCHER_RUNTIME_ENV_FILE) operation=channel-plain-value ;;
+    APP_IMAGE_TAG) operation=channel-image-tag ;;
+    APP_IMAGE_DIGEST_SUFFIX) operation=channel-image-digest ;;
+    DEPLOY_ACTIVATION_SCOPE|MVR03_PRINCIPAL_LOOPBACK_LISTENER|LLM_PROVIDER|VAULT_HOST_ROOT|DEVUI_VM102_RECEIPT_HOST_DIR)
+      operation=channel-raw-value ;;
+    YOUTUBE_RUNTIME_ENV_FILE_API|YOUTUBE_RUNTIME_ENV_FILE_WATCHER) operation=channel-assignment-raw ;;
+  esac
+  "${PYTHON:-python3}" "${_deploy_channel_compose_lib_dir}/../compose_env.py" \
+    "${operation}" "${file_path}" "${key}" "${default}"
+}
+
+# The runtime exporter writes these governed selectors literally, including
+# spaces and # in host paths. Do not apply Compose inline-comment decoding.
+_deploy_channel_runtime_value() {
+  local file_path="${1:?runtime env file required}" key="${2:?env key required}"
+  awk -v key="${key}" 'index($0, key "=") == 1 { print substr($0, length(key) + 2); exit }' "${file_path}"
 }
 
 _deploy_channel_resolve_runtime_env_file() {
@@ -63,26 +83,10 @@ _deploy_channel_resolve_runtime_env_file() {
         ;;
     esac
   else
-    runtime_env_ref="$(
-      ROOT="${root}" CHANNEL_ENV_FILE="${channel_env_file}" "${PYTHON:-python3}" - 2>/dev/null <<'PY'
-import os
-import sys
-from pathlib import Path
-
-sys.path.insert(0, os.environ["ROOT"])
-from scripts.compose_env import compose_env_value
-
-channel_env_file = Path(os.environ["CHANNEL_ENV_FILE"])
-try:
-    channel_lines = channel_env_file.read_text(encoding="utf-8").splitlines()
-except FileNotFoundError:
-    channel_lines = []
-for line in channel_lines:
-    if line.startswith("WATCHER_RUNTIME_ENV_FILE="):
-        print(compose_env_value(line.split("=", 1)[1]))
-        break
-PY
-    )"
+    runtime_env_ref="$(_deploy_channel_env_value "${channel_env_file}" WATCHER_RUNTIME_ENV_FILE)" || {
+      echo "channel runtime env selection refused" >&2
+      return 78
+    }
   fi
   if [ -z "${runtime_env_ref}" ]; then
     case "${channel}" in
@@ -512,7 +516,7 @@ deploy_channel_tts_config_preflight() {
   local channel_env_file="${3:?channel env file required}"
   local runtime_env_file parse_status parse_field path_class host_root parse_output parser_rc
 
-  _deploy_channel_resolve_runtime_env_file "${root}" "${channel}" "${channel_env_file}"
+  _deploy_channel_resolve_runtime_env_file "${root}" "${channel}" "${channel_env_file}" || return $?
   runtime_env_file="${DEPLOY_CHANNEL_RUNTIME_ENV_FILE}"
   parse_status="blocked"
   parse_field="validation_failed"
@@ -776,12 +780,10 @@ PY
 
 _deploy_channel_pin_activation_scope() {
   local pin="$1" channel="$2" scope
-  scope=full
-  if [ -f "${pin}" ]; then
-    scope="$(awk 'BEGIN {value="full"} /^DEPLOY_ACTIVATION_SCOPE=/ {count++; value=substr($0, 25)} END {if (count>1) exit 78; print value}' "${pin}")" || {
-      echo 'active activation scope refused' >&2; return 78;
-    }
-  fi
+  scope="$(_deploy_channel_env_value "${pin}" DEPLOY_ACTIVATION_SCOPE full)" || {
+    echo 'active activation scope refused' >&2
+    return 78
+  }
   case "${scope}:${channel}" in
     full:dev|full:test|full:prod) printf 'full\n' ;;
     text-capture:dev|text-capture:test) printf 'text-capture\n' ;;
@@ -1062,27 +1064,53 @@ _deploy_channel_prod_youtube_handles() {
 
 _deploy_channel_reject_prod_youtube_aliases() {
   local channel_env_file="${1:?channel env file required}"
-  local key
+  local key value
   [ -f "${channel_env_file}" ] || return 0
   for key in YOUTUBE_RUNTIME_ENV_FILE_API YOUTUBE_RUNTIME_ENV_FILE_WATCHER; do
-    if awk -v key="${key}" '
-      {
-        line = $0
-        sub(/^[[:space:]]*export[[:space:]]+/, "", line)
-        if (line ~ ("^[[:space:]]*" key "[[:space:]]*=")) {
-          sub("^[[:space:]]*" key "[[:space:]]*=", "", line)
-          gsub(/^[[:space:]]+|[[:space:]]+$/, "", line)
-          if (line != "" && line != "/dev/null") {
-            found = 1
-          }
-        }
-      }
-      END { exit(found ? 0 : 1) }
-    ' "${channel_env_file}"; then
+    value="$(_deploy_channel_env_value "${channel_env_file}" "${key}")" || {
+      echo "deploy: PROD YouTube runtime alias declaration is not permitted" >&2
+      return 78
+    }
+    if [ -n "${value}" ] && [ "${value}" != /dev/null ]; then
       echo "deploy: PROD YouTube runtime alias declaration is not permitted" >&2
       return 78
     fi
   done
+}
+
+# Resolve the same literal selectors before pin mutation and at Compose use.
+# Bash's dynamic scope supplies the three output variables to the caller.
+_deploy_channel_resolve_compose_selectors() {
+  local channel_env_file="${1:?channel env file required}"
+  local runtime_env_file="${2:?runtime env file required}"
+  local runtime_llm_provider=""
+
+  if [ -f "${runtime_env_file}" ]; then
+    runtime_llm_provider="$(_deploy_channel_runtime_value "${runtime_env_file}" LLM_PROVIDER)" || return 78
+  fi
+  if [ -n "${runtime_llm_provider}" ]; then
+    llm_provider="${runtime_llm_provider}"
+  else
+    llm_provider="$(_deploy_channel_env_value "${channel_env_file}" LLM_PROVIDER)" || return 78
+  fi
+
+  vault_host_root="$(_deploy_channel_env_value "${channel_env_file}" VAULT_HOST_ROOT)" || return 78
+  if [ -z "${vault_host_root}" ] && [ -f "${runtime_env_file}" ]; then
+    vault_host_root="$(_deploy_channel_runtime_value "${runtime_env_file}" VAULT_HOST_ROOT)" || return 78
+  fi
+
+  receipt_host_dir=""
+  if [ "${action:-deploy}" != "rollback" ]; then
+    receipt_host_dir="$(_deploy_channel_env_value "${channel_env_file}" DEVUI_VM102_RECEIPT_HOST_DIR)" || return 78
+    if [ -z "${receipt_host_dir}" ] && [ -f "${runtime_env_file}" ]; then
+      receipt_host_dir="$(_deploy_channel_runtime_value "${runtime_env_file}" DEVUI_VM102_RECEIPT_HOST_DIR)" || return 78
+    fi
+  fi
+}
+
+deploy_channel_compose_selectors_preflight() {
+  local llm_provider vault_host_root receipt_host_dir
+  _deploy_channel_resolve_compose_selectors "$@"
 }
 
 _deploy_channel_principal_cutover_receipt_requested() {
@@ -1193,7 +1221,7 @@ deploy_channel_compose() {
   local channel_env_file="${5:?channel env file required}"
   shift 5
 
-  local runtime_env_ref runtime_env_file llm_provider runtime_llm_provider
+  local runtime_env_ref runtime_env_file llm_provider
   local vault_host_root vault_container_root receipt_host_dir guard_refusal_file="${DEPLOY_CHANNEL_COMPOSE_GUARD_REFUSAL_FILE:-}"
   local model_access_env_file="/etc/yggdrasil/model-access/runtime.env"
   local -a compose_args
@@ -1205,7 +1233,7 @@ deploy_channel_compose() {
   fi
   compose_args=(-f "${root}/docker-compose.yaml" -f "${root}/${compose_overlay}")
 
-  _deploy_channel_resolve_runtime_env_file "${root}" "${channel}" "${channel_env_file}"
+  _deploy_channel_resolve_runtime_env_file "${root}" "${channel}" "${channel_env_file}" || return $?
   runtime_env_ref="${DEPLOY_CHANNEL_RUNTIME_ENV_REF}"
   runtime_env_file="${DEPLOY_CHANNEL_RUNTIME_ENV_FILE}"
 
@@ -1221,24 +1249,7 @@ deploy_channel_compose() {
   # otherwise base Compose's service env_file chain would forward every MARR
   # entry and bypass the explicit four-key environment mapping.
 
-  llm_provider="$(_deploy_channel_env_value "${channel_env_file}" LLM_PROVIDER)"
-  runtime_llm_provider=""
-  if [ -n "${runtime_env_file}" ] && [ -f "${runtime_env_file}" ]; then
-    runtime_llm_provider="$(_deploy_channel_env_value "${runtime_env_file}" LLM_PROVIDER)"
-  fi
-  if [ -n "${runtime_llm_provider}" ]; then
-    llm_provider="${runtime_llm_provider}"
-  fi
-
-  vault_host_root="$(_deploy_channel_env_value "${channel_env_file}" VAULT_HOST_ROOT)"
-  if [ -z "${vault_host_root}" ] && [ -n "${runtime_env_file}" ] && [ -f "${runtime_env_file}" ]; then
-    vault_host_root="$(_deploy_channel_env_value "${runtime_env_file}" VAULT_HOST_ROOT)"
-  fi
-
-  receipt_host_dir="$(_deploy_channel_env_value "${channel_env_file}" DEVUI_VM102_RECEIPT_HOST_DIR)"
-  if [ -z "${receipt_host_dir}" ] && [ -n "${runtime_env_file}" ] && [ -f "${runtime_env_file}" ]; then
-    receipt_host_dir="$(_deploy_channel_env_value "${runtime_env_file}" DEVUI_VM102_RECEIPT_HOST_DIR)"
-  fi
+  _deploy_channel_resolve_compose_selectors "${channel_env_file}" "${runtime_env_file}" || return 78
   if [ "${action:-deploy}" != "rollback" ] && [ -n "${receipt_host_dir}" ]; then
     if [ ! -d "${receipt_host_dir}" ] || [ ! -r "${receipt_host_dir}" ] || [ ! -x "${receipt_host_dir}" ]; then
       echo "VM-102 receipt source preflight: blocked reason=unavailable" >&2

@@ -70,7 +70,7 @@ case "${_pkm_resolved_channel:-}" in
     # effective-value semantics before loading the file into the environment.
     preflight_instance_state_deployment_legacy_settings \
       "${_pkm_resolved_channel}" "${_pkm_deploy_pin_file}" logical || exit $?
-    load_env_defaults_file "${_pkm_deploy_pin_file}" runtime-launcher
+    load_env_defaults_file "${_pkm_deploy_pin_file}" channel-runtime-launcher
     # The channel file, not ambient shell state, owns whether this topology is
     # proven loopback-local. Pin it exactly as deploy_channel.sh does so both
     # native producers feed the stopped-window wrapper the same declaration.

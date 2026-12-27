@@ -343,17 +343,32 @@ DEPLOY_FAILURE_STAGE=preflight
 # The ordinary one-shot has no host-side mount/receipt handoff for this input,
 # so configured host paths and noncanonical container aliases fail closed.
 if [ "${action}" = "deploy" ]; then
-  preflight_instance_state_deployment_legacy_settings "${channel}" "${pin_file}" || exit $?
+  preflight_instance_state_deployment_legacy_settings "${channel}" "${pin_file}" logical || exit $?
 fi
+for channel_pin in "${pin_file}" "${previous_pin_file}"; do
+  if [ -L "${channel_pin}" ] || [ -e "${channel_pin}" ]; then
+    [ -f "${channel_pin}" ] && [ ! -L "${channel_pin}" ] || {
+      echo "channel pin configuration refused" >&2
+      exit 78
+    }
+  fi
+  [ -f "${channel_pin}" ] || continue
+  if ! "${PYTHON}" "${ROOT}/scripts/compose_env.py" channel-validate-pin "${channel_pin}"; then
+    echo "channel pin configuration refused" >&2
+    exit 78
+  fi
+done
+unset channel_pin
+deploy_channel_compose_selectors_preflight \
+  "${pin_file}" "${DEPLOY_CHANNEL_RUNTIME_ENV_FILE}" || exit $?
 
 # Pin the topology declaration from the governed channel file before the
 # shared deployment wrapper runs. Do not inherit an ambient shell value across
 # channels: Docker-published dev/test/prod API traffic is not proven loopback
 # inside the container, while a future channel may explicitly declare 1.
 if [ "${action}" = "deploy" ] && [ "${MVR03_PRINCIPAL_CUTOVER:-0}" = "1" ]; then
-  mvr03_principal_loopback_listener="$(
-    awk -F= '/^MVR03_PRINCIPAL_LOOPBACK_LISTENER=/{print $2; exit}' "${pin_file}"
-  )"
+  mvr03_principal_loopback_listener="$(_deploy_channel_env_value \
+    "${pin_file}" MVR03_PRINCIPAL_LOOPBACK_LISTENER)" || exit 78
   case "${mvr03_principal_loopback_listener}" in
     0|1)
       export MVR03_PRINCIPAL_LOOPBACK_LISTENER="${mvr03_principal_loopback_listener}"
@@ -369,7 +384,13 @@ fi
 read_pin() {
   local file="$1"
   [ -f "${file}" ] || return 1
-  awk -F= '/^APP_IMAGE_TAG=/{print $2; exit}' "${file}"
+  _deploy_channel_env_value "${file}" APP_IMAGE_TAG
+}
+
+read_pin_digest() {
+  local file="$1" digest
+  digest="$(_deploy_channel_env_value "${file}" APP_IMAGE_DIGEST_SUFFIX)" || return 78
+  printf '%s\n' "${digest#@}"
 }
 
 write_pin() {
@@ -377,7 +398,7 @@ write_pin() {
   local tmp_file rc
   tmp_file="$(mktemp "${file}.tmp.XXXXXX")" || return $?
   if [ -f "${file}" ]; then
-    awk -F= '$1 != "APP_IMAGE_REPOSITORY" && $1 != "APP_IMAGE_TAG" && $1 != "APP_IMAGE_DIGEST_SUFFIX" && $1 != "DEPLOY_ACTIVATION_SCOPE" { print }' "${file}" >"${tmp_file}" || {
+    "${PYTHON}" "${ROOT}/scripts/compose_env.py" channel-strip-pin "${file}" >"${tmp_file}" || {
       rc=$?
       rm -f -- "${tmp_file}" || true
       return "${rc}"
@@ -413,7 +434,13 @@ resolve_target_sha() {
     return 0
   fi
   if [ "${action}" = "rollback" ] && [ -f "${previous_pin_file}" ]; then
-    read_pin "${previous_pin_file}"
+    local previous_target
+    previous_target="$(read_pin "${previous_pin_file}")" || return 78
+    if ! [[ "${previous_target}" =~ ^[0-9a-f]{40}$ ]]; then
+      echo "previous channel pin image identity refused" >&2
+      return 78
+    fi
+    printf '%s\n' "${previous_target}"
     return 0
   fi
   if [ "${action}" = "rollback" ] && [ "${dry_run}" = "1" ]; then
@@ -468,12 +495,19 @@ acquire_channel_mutation_lock() {
 # invocation completes a deployment, then roll back that newer deployment.
 mkdir -p "$(dirname "${pin_file}")"
 acquire_channel_mutation_lock
-current_sha="$(read_pin "${pin_file}" 2>/dev/null || true)"
-current_digest="$(awk -F= '/^APP_IMAGE_DIGEST_SUFFIX=/{sub(/^@/, "", $2); print $2; exit}' "${pin_file}" 2>/dev/null || true)"
+current_sha=""
+if [ -f "${pin_file}" ]; then
+  current_sha="$(read_pin "${pin_file}")" || exit 78
+fi
+current_digest="$(read_pin_digest "${pin_file}")" || exit 78
 current_activation_scope="$(_deploy_channel_pin_activation_scope "${pin_file}" "${channel}")" || exit $?
 target_sha="$(resolve_target_sha "${target_sha}")"
-if [ "${action}" = "rollback" ] && [ "${target_sha}" = "$(read_pin "${previous_pin_file}" 2>/dev/null || true)" ]; then
-  image_digest="$(awk -F= '/^APP_IMAGE_DIGEST_SUFFIX=/{sub(/^@/, "", $2); print $2; exit}' "${previous_pin_file}" 2>/dev/null || true)"
+previous_sha=""
+if [ "${action}" = "rollback" ] && [ -f "${previous_pin_file}" ]; then
+  previous_sha="$(read_pin "${previous_pin_file}")" || exit 78
+fi
+if [ "${action}" = "rollback" ] && [ "${target_sha}" = "${previous_sha}" ]; then
+  image_digest="$(read_pin_digest "${previous_pin_file}")" || exit 78
   activation_scope="$(_deploy_channel_pin_activation_scope "${previous_pin_file}" "${channel}")" || exit $?
 fi
 # Compose must never inherit an unrelated caller digest, including on rollback.
@@ -2595,7 +2629,7 @@ if [ "${action}" = "deploy" ]; then
   run_postmutation_gate "remote MCP retirement failed" retire_remote_mcp_services || exit $?
   instance_prepare_rc=0
   run_postmutation_gate "instance-state deployment preparation failed" \
-    prepare_instance_state_deployment compose "${channel}" "${pin_file}" || instance_prepare_rc=$?
+    prepare_instance_state_deployment compose "${channel}" "${pin_file}" ordinary logical || instance_prepare_rc=$?
   if [ "${instance_prepare_rc}" -ne 0 ]; then
     deploy_failure_reason "${INSTANCE_STATE_DEPLOYMENT_STEP:-}"
     exit "${instance_prepare_rc}"

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+
 import pytest
 
 from app.ops.bws_secret_reader import BwsItemAbsent
@@ -9,6 +11,15 @@ from app.ops.host_secret_contract import DATABASE_CONSUMERS, youtube_runtime_con
 from app.ops.host_secret_controller import HostSecretController, TerminalEvidence
 from app.ops.postgres_deploy import DeployPlan, DeployReceipt, host_deploy_image_binding, vm_selected_values
 from app.ops.postgres_deploy_linux import LinuxEffects, PostgresDeployError, _compose_env_value
+
+
+@pytest.fixture(autouse=True)
+def _isolate_native_deploy_environment(monkeypatch):
+    for key in tuple(os.environ):
+        if key.startswith("GIT_"):
+            monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
 
 
 class _Reader:
@@ -147,7 +158,7 @@ def test_new_production_native_plan_requires_both_youtube_consumers(tmp_path, mo
     effects = LinuxEffects(cfg)
     effects.operation_id = str(uuid4())
     monkeypatch.setattr(linux, "database_input_files", lambda _cfg: [tmp_path / "pin", tmp_path / "runtime"])
-    monkeypatch.setattr(linux, "validate_database_inputs", lambda *_args: None)
+    monkeypatch.setattr(linux, "validate_database_inputs", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(linux, "require_file_protocol", lambda *_args: None)
     monkeypatch.setattr(effects, "qualify_authority_cutover", lambda _plan: None)
     plan = DeployPlan(
@@ -186,7 +197,7 @@ def test_retained_historical_nonproduction_plan_requires_exact_terminal_binding(
     effects = LinuxEffects(cfg)
     effects.operation_id = operation_id
     monkeypatch.setattr(linux, "database_input_files", lambda _cfg: [tmp_path / "pin", tmp_path / "runtime"])
-    monkeypatch.setattr(linux, "validate_database_inputs", lambda *_args: None)
+    monkeypatch.setattr(linux, "validate_database_inputs", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(linux, "require_file_protocol", lambda *_args: None)
     monkeypatch.setattr(effects, "qualify_authority_cutover", lambda _plan: None)
     effects.validate_plan(plan)
@@ -363,6 +374,114 @@ def test_compose_selected_revision_falls_back_to_pin_and_fails_closed(tmp_path) 
         compose_selected_revision(ambiguous, {})
 
 
+def test_native_deploy_uses_logical_channel_records(tmp_path) -> None:
+    from types import SimpleNamespace
+    from app.ops.postgres_deploy_linux import (
+        _migration_baseline, compose_selected_revision, database_input_files, effective_database_fields,
+    )
+
+    deploy = tmp_path / "config/deploy"
+    deploy.mkdir(parents=True)
+    pin = deploy / "dev.env"
+    pin.write_text(
+        "other-key: 'unused\n"
+        f"APP_IMAGE_TAG={_CANDIDATE_REVISION}\n"
+        "DATABASE_URL=postgresql://app@wrong:5432/app_dev\n"
+        "WATCHER_RUNTIME_ENV_FILE=./missing.env\n"
+        "end'\n"
+        f"APP_IMAGE_TAG={_LEGACY_PIN_REVISION}\n"
+        "DATABASE_URL=postgresql://app@db:5432/app_dev\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "tmp").mkdir()
+    (tmp_path / "tmp/runtime.env").write_text("", encoding="utf-8")
+    config = SimpleNamespace(root=tmp_path, channel="dev")
+    assert compose_selected_revision(pin, {}) == _LEGACY_PIN_REVISION
+    assert _migration_baseline(config, _CANDIDATE_REVISION) == _LEGACY_PIN_REVISION
+    assert database_input_files(config)[1] == tmp_path / "tmp/runtime.env"
+    assert effective_database_fields(config, {})["host"] == "db"
+
+
+@pytest.mark.parametrize(('slot', 'invalid'), [
+    ('dev.env', 'MVR03_PRINCIPAL_LOOPBACK_LISTENER=0\nMVR03_PRINCIPAL_LOOPBACK_LISTENER=1\n'),
+    ('dev.env', 'VAULT_ROOT=first\nVAULT_ROOT=second\n'),
+    ('dev.previous.env', 'APP_IMAGE_DIGEST_SUFFIX=@\n'),
+    ('dev.previous.env', "APP_IMAGE_TAG='HEAD'\n"),
+])
+def test_native_plan_refuses_invalid_channel_pins_before_effects(tmp_path, monkeypatch, slot, invalid):
+    from types import SimpleNamespace
+    from app.ops import postgres_deploy_linux as linux
+
+    deploy = tmp_path / 'config/deploy'
+    deploy.mkdir(parents=True)
+    (deploy / 'dev.env').write_text('APP_IMAGE_TAG=' + 'a' * 40 + '\n')
+    (deploy / slot).write_text(invalid)
+    config = SimpleNamespace(root=tmp_path, channel='dev')
+    effects = linux.LinuxEffects(config)
+    monkeypatch.setattr(linux, 'require_file_protocol', lambda *_: pytest.fail('passed pin preflight'))
+    monkeypatch.setattr(effects, 'compose', lambda *_a, **_kw: pytest.fail('compose effect'))
+    plan = DeployPlan('dev', 'b' * 40, tuple(DATABASE_CONSUMERS.values()),
+                      (*DATABASE_CONSUMERS, 'heimdal-api-ingress'), False)
+    with pytest.raises(PostgresDeployError):
+        effects.validate_plan(plan)
+
+
+@pytest.mark.parametrize(('pin_settings', 'cutover'), [
+    ('MVR03_PRINCIPAL_LOOPBACK_LISTENER=2\n', True),
+    ('', True),
+    ('DESIGN_HANDOFF_APP_LOCAL_SETTINGS=/app/alternate.md\n', False),
+    ('DEPLOY_ACTIVATION_SCOPE=unknown\n', False),
+])
+def test_native_plan_refuses_invalid_deploy_selections_before_effects(tmp_path, monkeypatch, pin_settings, cutover):
+    from types import SimpleNamespace
+    from app.ops import postgres_deploy_linux as linux
+
+    deploy = tmp_path / 'config/deploy'
+    deploy.mkdir(parents=True)
+    (deploy / 'dev.env').write_text('APP_IMAGE_TAG=' + 'a' * 40 + '\n' + pin_settings)
+    monkeypatch.delenv('DESIGN_HANDOFF_APP_LOCAL_SETTINGS', raising=False)
+    config = SimpleNamespace(root=tmp_path, channel='dev')
+    effects = linux.LinuxEffects(config)
+    monkeypatch.setattr(linux, 'require_file_protocol', lambda *_: pytest.fail('passed pin preflight'))
+    monkeypatch.setattr(effects, 'compose', lambda *_a, **_kw: pytest.fail('compose effect'))
+    plan = DeployPlan('dev', 'b' * 40, tuple(DATABASE_CONSUMERS.values()),
+                      (*DATABASE_CONSUMERS, 'heimdal-api-ingress'), False,
+                      image_digest='sha256:' + 'c' * 64, principal_cutover=cutover)
+    plan.validate()
+    check = linux._validate_deploy_channel_settings
+    observed = []
+
+    def observe(*args, **kwargs):
+        observed.append(True)
+        return check(*args, **kwargs)
+
+    monkeypatch.setattr(linux, '_validate_deploy_channel_settings', observe)
+    with pytest.raises(PostgresDeployError):
+        effects.validate_plan(plan)
+    assert observed == [True]
+
+
+def test_native_plan_keeps_explicit_legacy_override_and_valid_cutover(tmp_path, monkeypatch):
+    from pathlib import Path
+    from types import SimpleNamespace
+    from app.ops import postgres_deploy_linux as linux
+
+    (tmp_path / 'scripts').symlink_to(Path(__file__).resolve().parents[2] / 'scripts', target_is_directory=True)
+    deploy = tmp_path / 'config/deploy'
+    deploy.mkdir(parents=True)
+    (deploy / 'dev.env').write_text(
+        'APP_IMAGE_TAG=' + 'a' * 40 + '\nMVR03_PRINCIPAL_LOOPBACK_LISTENER=0\n'
+        'DESIGN_HANDOFF_APP_LOCAL_SETTINGS=/app/alternate.md\n'
+    )
+    monkeypatch.setenv('DESIGN_HANDOFF_APP_LOCAL_SETTINGS', '/app/tmp/agentic-pkm/app-local.md')
+    monkeypatch.setattr(linux, 'require_file_protocol', lambda *_: None)
+    effects = linux.LinuxEffects(SimpleNamespace(root=tmp_path, channel='dev'))
+    plan = DeployPlan('dev', 'b' * 40, tuple(DATABASE_CONSUMERS.values()),
+                      (*DATABASE_CONSUMERS, 'heimdal-api-ingress'), False,
+                      image_digest='sha256:' + 'c' * 64, principal_cutover=True)
+    effects.validate_plan(plan)
+
+
 def test_guard_checks_file_protocol_of_the_image_compose_selects() -> None:
     from pathlib import Path
 
@@ -372,3 +491,310 @@ def test_guard_checks_file_protocol_of_the_image_compose_selects() -> None:
     checkpoint = source.split("checkpoint['name'] = 'selected_image_file_protocol'", 1)[1]
     checkpoint = checkpoint.split("checkpoint['name'] = 'database_target_binding'", 1)[0]
     assert "require_file_protocol(cfg.root, compose_selected_revision(pin, os.environ))" in checkpoint
+
+
+@pytest.mark.parametrize("key", ["YOUTUBE_RUNTIME_ENV_FILE_API", "YOUTUBE_RUNTIME_ENV_FILE_WATCHER"])
+def test_native_prod_refuses_channel_alias_before_effects(tmp_path, key):
+    from types import SimpleNamespace
+    from app.ops import postgres_deploy_linux as linux
+
+    deploy = tmp_path / "config/deploy"
+    deploy.mkdir(parents=True)
+    (deploy / "prod.env").write_text(
+        "OTHER='unused\n" + key + "=/forged\nend'\n"
+        + f"export {key} = /fixture/wrong.env\n"
+    )
+    config = SimpleNamespace(root=tmp_path, channel="prod")
+    with pytest.raises(PostgresDeployError):
+        linux._validate_deploy_channel_settings(config, principal_cutover=False)
+    (deploy / "prod.env").write_text(f"{key}=/dev/null\n")
+    linux._validate_deploy_channel_settings(config, principal_cutover=False)
+
+
+def test_ordinary_runtime_database_validation_keeps_existing_input_rules(tmp_path):
+    from app.config.database import DatabaseCredentialError
+    from app.ops.postgres_deploy_linux import validate_database_inputs
+
+    defaults = tmp_path / ".env"
+    defaults.write_text("other.setting: 'unused\nDATABASE_URL=postgresql://app:synthetic@db/app\nend'\n")
+    with pytest.raises(DatabaseCredentialError):
+        validate_database_inputs({}, [defaults])
+    defaults.write_text("OTHER='literal leading quote\n")
+    validate_database_inputs({}, [defaults])
+
+
+@pytest.mark.parametrize("key", ["DATABASE_URL", "DB_DSN"])
+def test_native_channel_colon_database_selector_does_not_change_target(tmp_path, key):
+    from types import SimpleNamespace
+    from app.ops.postgres_deploy_linux import effective_database_fields
+
+    deploy = tmp_path / "config/deploy"
+    deploy.mkdir(parents=True)
+    (deploy / "dev.env").write_text(f"{key}: postgresql://app@other.invalid:5432/app_dev\n")
+    (tmp_path / "tmp").mkdir()
+    (tmp_path / "tmp/runtime.env").write_text("DATABASE_URL=postgresql://app@db:5432/app_dev\n")
+    assert effective_database_fields(SimpleNamespace(root=tmp_path, channel="dev"), {})["host"] == "db"
+
+
+@pytest.mark.parametrize("declaration", [
+    "export VAULT_HOST_ROOT=/fixture/A", "VAULT_HOST_ROOT: /fixture/A",
+])
+def test_native_cutover_does_not_promote_new_pin_root_syntax(tmp_path, declaration):
+    from types import SimpleNamespace
+    from app.ops.postgres_deploy_linux import require_cutover_target_config
+
+    deploy = tmp_path / "config/deploy"
+    deploy.mkdir(parents=True)
+    (deploy / "dev.env").write_text(declaration + "\n")
+    (tmp_path / "tmp").mkdir()
+    (tmp_path / "tmp/runtime.env").write_text("VAULT_HOST_ROOT=/fixture/B\n")
+    config = SimpleNamespace(root=tmp_path, channel="dev")
+    selected = SimpleNamespace(root="/fixture/A", ownership_root="/fixture/owner")
+    with pytest.raises(PostgresDeployError):
+        require_cutover_target_config(config, selected)
+
+
+@pytest.mark.parametrize("declaration", [
+    "export MVR03_PRINCIPAL_LOOPBACK_LISTENER=1",
+    "MVR03_PRINCIPAL_LOOPBACK_LISTENER: 1",
+    "MVR03_PRINCIPAL_LOOPBACK_LISTENER=1 # public",
+    "MVR03_PRINCIPAL_LOOPBACK_LISTENER=1\r",
+])
+def test_native_cutover_requires_original_literal_listener(tmp_path, declaration):
+    from types import SimpleNamespace
+    from app.ops.postgres_deploy_linux import _validate_deploy_channel_settings
+
+    deploy = tmp_path / "config/deploy"
+    deploy.mkdir(parents=True)
+    (deploy / "dev.env").write_bytes((declaration + "\n").encode())
+    config = SimpleNamespace(root=tmp_path, channel="dev")
+    _validate_deploy_channel_settings(config, principal_cutover=False)
+    with pytest.raises(PostgresDeployError):
+        _validate_deploy_channel_settings(config, principal_cutover=True)
+
+
+@pytest.mark.parametrize("channel", ["dev", "test"])
+@pytest.mark.parametrize("key", ["DATABASE_URL", "DB_DSN"])
+@pytest.mark.parametrize("separator", ["\u00a0", "\u2003"])
+def test_native_compose_keeps_unicode_separated_database_target(tmp_path, monkeypatch, channel, key, separator):
+    from types import SimpleNamespace
+    from app.ops.postgres_deploy_linux import LinuxEffects
+
+    deploy = tmp_path / "config/deploy"
+    deploy.mkdir(parents=True)
+    (deploy / f"{channel}.env").write_text(
+        f"OTHER='unused\n{key}=postgresql://app@forged.invalid:5432/app\nend'\n"
+        f"{key}{separator}=postgresql://app@other.invalid:5432/app\n"
+    )
+    runtime = tmp_path / ("tmp-test" if channel == "test" else "tmp")
+    runtime.mkdir()
+    (runtime / "runtime.env").write_text("DATABASE_URL=postgresql://app@db:5432/app\n")
+    for name in ("DATABASE_URL", "DB_DSN", "POSTGRES_PASSWORD", "PGPASSWORD", "PGPASSFILE",
+                 "PGSERVICE", "PGSERVICEFILE", "XDG_STATE_HOME"):
+        monkeypatch.delenv(name, raising=False)
+    cfg = SimpleNamespace(root=tmp_path, channel=channel, uid=1000, gid=1000,
+                          password_file=tmp_path / "synthetic-password")
+    argv, env = LinuxEffects(cfg).source_compose_invocation()
+    assert env["BWS_DATABASE_TARGET"] == "external"
+    assert "docker-compose.bws-external.yml" in " ".join(argv)
+
+
+@pytest.mark.parametrize("ending", [b"\n", b"\r\n"])
+def test_native_pin_baseline_removes_only_line_terminator(tmp_path, ending):
+    from types import SimpleNamespace
+    from app.ops.postgres_deploy_linux import _migration_baseline
+
+    deploy = tmp_path / "config/deploy"
+    deploy.mkdir(parents=True)
+    (deploy / "dev.env").write_bytes(
+        b"OTHER='unused\nAPP_IMAGE_TAG=" + b"b" * 40 + b"\nend'\nAPP_IMAGE_TAG=" + b"a" * 40 + ending
+    )
+    cfg = SimpleNamespace(root=tmp_path, channel="dev")
+    assert _migration_baseline(cfg, "b" * 40) == "a" * 40
+
+
+def test_native_channel_database_keeps_existing_value_decoding(tmp_path):
+    from app.ops.postgres_deploy_linux import _channel_values
+
+    pin = tmp_path / "dev.env"
+    pin.write_text("DATABASE_URL=\u2003postgresql://app@db:5432/app\n", encoding="utf-8")
+    assert _channel_values(pin, {"DATABASE_URL"})["DATABASE_URL"] == "postgresql://app@db:5432/app"
+
+
+@pytest.mark.parametrize("value", [
+    "\u2003/app/tmp/agentic-pkm/app-local.md",
+    "/app/tmp/agentic-pkm/app-local.md\u2003 # comment",
+])
+def test_native_legacy_path_does_not_trim_non_posix_whitespace(tmp_path, value):
+    from types import SimpleNamespace
+    from app.ops.postgres_deploy_linux import _validate_deploy_channel_settings
+
+    deploy = tmp_path / "config/deploy"
+    deploy.mkdir(parents=True)
+    (deploy / "dev.env").write_text(f"DESIGN_HANDOFF_APP_LOCAL_SETTINGS={value}\n", encoding="utf-8")
+    with pytest.raises(PostgresDeployError):
+        _validate_deploy_channel_settings(SimpleNamespace(root=tmp_path, channel="dev"), principal_cutover=False)
+
+
+def test_native_accepts_existing_quoted_comment_and_bom_in_previous_pin(tmp_path):
+    from types import SimpleNamespace
+    from app.ops.postgres_deploy_linux import database_input_files
+
+    deploy = tmp_path / "config/deploy"
+    deploy.mkdir(parents=True)
+    (deploy / "dev.env").write_text("APP_IMAGE_TAG=" + "a" * 40 + "\n")
+    (deploy / "dev.previous.env").write_text(
+        '\ufeff# metadata\nOTHER="note"\u00a0 # comment\nAPP_IMAGE_TAG=' + "b" * 40 + "\n", encoding="utf-8",
+    )
+    assert database_input_files(SimpleNamespace(root=tmp_path, channel="dev"))[0] == deploy / "dev.env"
+
+
+@pytest.mark.parametrize("channel", ["dev", "test"])
+@pytest.mark.parametrize("key", ["DATABASE_URL", "DB_DSN", "VAULT_HOST_ROOT"])
+def test_native_rejects_carriage_return_in_protected_header(tmp_path, channel, key):
+    from types import SimpleNamespace
+    from app.ops.postgres_deploy_linux import database_input_files
+
+    deploy = tmp_path / "config/deploy"
+    deploy.mkdir(parents=True)
+    (deploy / f"{channel}.env").write_bytes(f"{key}\r=/fixture/alternate\n".encode())
+    with pytest.raises(PostgresDeployError):
+        database_input_files(SimpleNamespace(root=tmp_path, channel=channel))
+
+
+@pytest.mark.parametrize("suffix", ["  ", ' # label="synthetic-detail"'])
+@pytest.mark.parametrize("ending", [b"\n", b"\r\n"])
+def test_native_migration_baseline_uses_validated_image_identity(tmp_path, monkeypatch, suffix, ending):
+    import subprocess
+    from types import SimpleNamespace
+    from app.ops import postgres_deploy_linux as linux
+
+    def git(*args):
+        return subprocess.check_output(
+            ["git", "-c", "user.name=Synthetic", "-c", "user.email=synthetic@example.invalid",
+             "-c", "commit.gpgsign=false", *args], cwd=tmp_path, text=True,
+        ).strip()
+
+    git("init", "-q")
+    (tmp_path / "source").write_text("baseline")
+    git("add", "source")
+    git("commit", "-qm", "baseline")
+    baseline = git("rev-parse", "HEAD")
+    (tmp_path / "source").write_text("target")
+    git("add", "source")
+    git("commit", "-qm", "target")
+    target = git("rev-parse", "HEAD")
+    deploy = tmp_path / "config/deploy"
+    deploy.mkdir(parents=True)
+    (deploy / "dev.env").write_bytes(f"APP_IMAGE_TAG={baseline}{suffix}".encode() + ending)
+    config = SimpleNamespace(root=tmp_path, channel="dev")
+    calls = []
+    original = linux._git_bytes
+
+    def observe(root, *args):
+        calls.append(args[0])
+        return original(root, *args)
+
+    monkeypatch.setattr(linux, "_git_bytes", observe)
+    assert linux._migration_baseline(config, target) == baseline
+    assert not linux._raw_representation_migration_pending(config, target)
+    assert "diff" in calls and "ls-tree" not in calls
+
+
+@pytest.mark.parametrize("channel", ["dev", "test"])
+@pytest.mark.parametrize("key", ["DATABASE_URL", "DB_DSN", "VAULT_HOST_ROOT"])
+def test_native_rejects_protected_declaration_after_bare_cr(tmp_path, channel, key):
+    from types import SimpleNamespace
+    from app.ops.postgres_deploy_linux import database_input_files
+
+    deploy = tmp_path / "config/deploy"
+    deploy.mkdir(parents=True)
+    (deploy / f"{channel}.env").write_bytes(f"# note\r{key}=/fixture/alternate\n".encode())
+    with pytest.raises(PostgresDeployError):
+        database_input_files(SimpleNamespace(root=tmp_path, channel=channel))
+
+
+@pytest.mark.parametrize("key", ["APP_IMAGE_TAG", "APP_IMAGE_DIGEST_SUFFIX"])
+def test_native_rejects_tab_before_image_comment(tmp_path, key):
+    from types import SimpleNamespace
+    from app.ops.postgres_deploy_linux import database_input_files
+
+    deploy = tmp_path / "config/deploy"
+    deploy.mkdir(parents=True)
+    identity = "a" * 40 if key == "APP_IMAGE_TAG" else "@sha256:" + "a" * 64
+    (deploy / "dev.env").write_text(f"{key}={identity}\t# label\n")
+    with pytest.raises(PostgresDeployError):
+        database_input_files(SimpleNamespace(root=tmp_path, channel="dev"))
+
+
+@pytest.mark.parametrize("quote", ["'", '"'])
+def test_native_ignores_protected_looking_cr_inside_quoted_record(tmp_path, quote):
+    from types import SimpleNamespace
+    from app.ops.postgres_deploy_linux import database_input_files
+
+    deploy = tmp_path / "config/deploy"
+    deploy.mkdir(parents=True)
+    (deploy / "dev.env").write_bytes((
+        f"OTHER={quote}copied\rMVR03_PRINCIPAL_LOOPBACK_LISTENER=1\nend{quote}\n"
+        "MVR03_PRINCIPAL_LOOPBACK_LISTENER=0\n"
+    ).encode())
+    assert database_input_files(SimpleNamespace(root=tmp_path, channel="dev"))[0] == deploy / "dev.env"
+
+
+@pytest.mark.parametrize("quote", ["'", '"'])
+@pytest.mark.parametrize("separator", ["\v", "\f", "\x1c", "\x1d", "\x1e", "\x1b", "\x85", "\u2028", "\u2029"])
+def test_native_ignores_control_data_inside_quoted_record(tmp_path, quote, separator):
+    from types import SimpleNamespace
+    from app.ops.postgres_deploy_linux import database_input_files
+
+    deploy = tmp_path / "config/deploy"
+    deploy.mkdir(parents=True)
+    (deploy / "dev.env").write_bytes((
+        f"OTHER={quote}copied{separator}DATABASE_URL=postgresql://app@other.invalid:5432/app\nend{quote}\n"
+        "DATABASE_URL=postgresql://app@db:5432/app\n"
+    ).encode())
+    assert database_input_files(SimpleNamespace(root=tmp_path, channel="dev"))[0] == deploy / "dev.env"
+
+
+@pytest.mark.parametrize("leading", ["\v", "\f", "\x85"])
+@pytest.mark.parametrize("quote", ["'", '"'])
+def test_native_keeps_compose_quoted_selectors_opaque(tmp_path, leading, quote):
+    from types import SimpleNamespace
+    from app.ops.postgres_deploy_linux import compose_selected_revision, database_input_files, effective_database_fields
+    from scripts.compose_env import channel_selected_values
+
+    deploy = tmp_path / "config/deploy"
+    deploy.mkdir(parents=True)
+    (tmp_path / "tmp").mkdir()
+    (tmp_path / "tmp/runtime.env").write_text("")
+    text = (
+        f"OTHER={leading}{quote}note\nAPP_IMAGE_TAG={_CANDIDATE_REVISION}\n"
+        "DATABASE_URL=postgresql://app@wrong:5432/app_dev\nWATCHER_RUNTIME_ENV_FILE=./missing.env\n"
+        f"VAULT_HOST_ROOT=/fixture/decoy\n# end{quote}\n"
+        f"APP_IMAGE_TAG={_LEGACY_PIN_REVISION}\nDATABASE_URL=postgresql://app@db:5432/app_dev\n"
+        "WATCHER_RUNTIME_ENV_FILE=./tmp/runtime.env\nVAULT_HOST_ROOT=/fixture/real\n"
+    )
+    pin = deploy / "dev.env"
+    pin.write_bytes(text.encode())
+    config = SimpleNamespace(root=tmp_path, channel="dev")
+    assert compose_selected_revision(pin, {}) == _LEGACY_PIN_REVISION
+    assert database_input_files(config)[1] == tmp_path / "tmp/runtime.env"
+    assert effective_database_fields(config, {})["host"] == "db"
+    assert channel_selected_values(text, {"VAULT_HOST_ROOT"})["VAULT_HOST_ROOT"] == "/fixture/real"
+
+
+@pytest.mark.parametrize("channel", ["dev", "test"])
+@pytest.mark.parametrize("quote", ["", "'", '"'])
+def test_native_listener_comment_only_requires_literal_for_cutover(tmp_path, channel, quote):
+    from types import SimpleNamespace
+    from app.ops.postgres_deploy_linux import _validate_deploy_channel_settings
+
+    deploy = tmp_path / "config/deploy"
+    deploy.mkdir(parents=True)
+    (deploy / f"{channel}.env").write_text(
+        f"MVR03_PRINCIPAL_LOOPBACK_LISTENER={quote}0{quote} # synthetic \x1b[0m\n"
+    )
+    config = SimpleNamespace(root=tmp_path, channel=channel)
+    _validate_deploy_channel_settings(config, principal_cutover=False)
+    with pytest.raises(PostgresDeployError):
+        _validate_deploy_channel_settings(config, principal_cutover=True)

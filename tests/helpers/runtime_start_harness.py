@@ -11,6 +11,29 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 
+def synthetic_startup_repo(root: Path, source: Path) -> Path:
+    """Create a writable test root with synthetic channel pins."""
+    repo = root / "repo"
+    repo.mkdir()
+    for name in ("scripts", "app", "llm_contract", "Makefile"):
+        (repo / name).symlink_to(source / name, target_is_directory=(source / name).is_dir())
+    for path in source.glob("docker-compose*"):
+        if path.is_file():
+            (repo / path.name).symlink_to(path)
+    config = repo / "config"
+    config.mkdir()
+    for path in (source / "config").iterdir():
+        if path.name != "deploy":
+            (config / path.name).symlink_to(path, target_is_directory=path.is_dir())
+    pins = config / "deploy"
+    pins.mkdir()
+    for channel in ("dev", "test", "prod"):
+        (pins / f"{channel}.env").write_text(
+            f"APP_IMAGE_TAG={'0' * 40}\nMVR03_PRINCIPAL_LOOPBACK_LISTENER=0\n", encoding="utf-8"
+        )
+    return repo
+
+
 class RuntimeStartHarnessTimeout(TimeoutError):
     """A runtime-start fixture exceeded one of its bounded deadlines."""
 

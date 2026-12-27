@@ -16,7 +16,9 @@ from __future__ import annotations
 
 import os
 import re
+import shlex
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -24,10 +26,33 @@ import pytest
 from app.release_channels.prod_ref_fitness import (
     check_prod_head_matches_promotion_ref_and_clean,
 )
+from tests.helpers.runtime_start_harness import synthetic_startup_repo
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 MAKEFILE = REPO_ROOT / "Makefile"
+
+
+def _isolated_startup_environment(tmp_path: Path) -> tuple[Path, dict[str, str]]:
+    repo = synthetic_startup_repo(tmp_path, REPO_ROOT)
+    home = tmp_path / "home"
+    home.mkdir()
+    env = {key: os.environ[key] for key in ("PATH", "LANG", "TMPDIR", "PYTHONUSERBASE") if key in os.environ}
+    env.update(HOME=str(home), PYTHONPATH=str(repo), PYTHONDONTWRITEBYTECODE="1",
+               PYTEST_CURRENT_TEST="synthetic", VCS_REF="0" * 40)
+    return repo, env
+
+
+def _refusing_archive_python(path: Path) -> None:
+    # Channel parsing uses PYTHON too. Keep it real while refusing the archive
+    # boundary that these tests exercise.
+    path.write_text(
+        "#!/usr/bin/env bash\n"
+        f'case "${{1:-}}" in */compose_env.py) exec {shlex.quote(sys.executable)} "$@" ;; esac\n'
+        "exit 78\n",
+        encoding="utf-8",
+    )
+    path.chmod(0o755)
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -382,7 +407,7 @@ def test_prod_archive_preflight_blocks_when_archive_is_configured_but_not_ready(
     report_path = tmp_path / "verification.md"
     host_state = tmp_path / "host-state"
 
-    env = os.environ.copy()
+    repo, env = _isolated_startup_environment(tmp_path)
     env.update(
         {
             "PATH": f"{fake_bin}:{env['PATH']}",
@@ -397,7 +422,7 @@ def test_prod_archive_preflight_blocks_when_archive_is_configured_but_not_ready(
     )
     result = subprocess.run(
         ["bash", entrypoint],
-        cwd=REPO_ROOT,
+        cwd=repo,
         env=env,
         check=False,
         capture_output=True,
@@ -528,12 +553,11 @@ def test_custom_compose_separator_prod_overlay_refuses_before_host_mutation(
     )
     docker.chmod(0o755)
     python = tmp_path / "python-fixture"
-    python.write_text("#!/usr/bin/env bash\nexit 78\n", encoding="utf-8")
-    python.chmod(0o755)
+    _refusing_archive_python(python)
     host_state = tmp_path / "host-state"
     log_path = tmp_path / "verification.log"
     report_path = tmp_path / "verification.md"
-    env = os.environ.copy()
+    repo, env = _isolated_startup_environment(tmp_path)
     env.update(
         {
             "PATH": f"{fake_bin}:{env['PATH']}",
@@ -551,7 +575,7 @@ def test_custom_compose_separator_prod_overlay_refuses_before_host_mutation(
 
     result = subprocess.run(
         ["bash", entrypoint],
-        cwd=REPO_ROOT,
+        cwd=repo,
         env=env,
         check=False,
         capture_output=True,
@@ -583,7 +607,7 @@ def test_prod_launcher_fixture_census_declares_archive_gate_state() -> None:
         "archive_marker = configure_ready_archive_gate(env, tmp_path)"
     ) == 1
     assert health_fixture.count(
-        "archive_marker = configure_ready_archive_gate(env, tmp_path)"
+        'archive_marker = configure_ready_archive_gate(env, tmp_path, delegate_python=env["PYTHON"])'
     ) == 2
     assert "test_direct_prod_entrypoints_refuse_before_host_mutation" in release_fixture
     assert 'exit 78' in release_fixture
@@ -709,10 +733,9 @@ def test_direct_prod_entrypoints_refuse_before_host_mutation(
     )
     docker.chmod(0o755)
     python = tmp_path / "python-fixture"
-    python.write_text("#!/usr/bin/env bash\nexit 78\n", encoding="utf-8")
-    python.chmod(0o755)
+    _refusing_archive_python(python)
 
-    env = os.environ.copy()
+    repo, env = _isolated_startup_environment(tmp_path)
     host_state = tmp_path / "host-state"
     env.update(selector_env)
     env.update(
@@ -731,7 +754,7 @@ def test_direct_prod_entrypoints_refuse_before_host_mutation(
 
     result = subprocess.run(
         command,
-        cwd=REPO_ROOT,
+        cwd=repo,
         env=env,
         check=False,
         capture_output=True,
