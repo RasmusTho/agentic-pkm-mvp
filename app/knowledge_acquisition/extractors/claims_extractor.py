@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Mapping
 
-from app.components.llm.constrained import CompletionFn, ConstrainedCompletionError, constrained_completion, register_schema
+from app.components.llm.constrained import CompletionFn, ConstrainedCompletionError, register_schema
 from app.components.llm.fabric import LLMTaskIntent
 from app.components.llm.router import LLMRouter
 from app.knowledge_acquisition.evidence_synthesis import (
@@ -13,6 +13,10 @@ from app.knowledge_acquisition.evidence_synthesis import (
     validate_resolvable_anchor,
 )
 from app.knowledge_acquisition.extraction_registry import ExtractionError, ExtractorSpec, register_extractor
+from app.knowledge_acquisition.extractors.segment_completion import (
+    register_segment_schema,
+    segment_completion,
+)
 
 EXTRACTOR_ID = "claims"
 EXTRACTOR_VERSION = 1
@@ -33,6 +37,7 @@ _CLAIMS_SCHEMA: dict[str, Any] = {
     "additionalProperties": False,
 }
 register_schema(CLAIMS_SCHEMA_REF, _CLAIMS_SCHEMA)
+register_segment_schema(CLAIMS_SCHEMA_REF, "claims")
 
 
 def _prompt(normalized: Mapping[str, Any]) -> tuple[str, str]:
@@ -48,7 +53,7 @@ def _prompt(normalized: Mapping[str, Any]) -> tuple[str, str]:
     system = (
         "Return only JSON. Extract source-bound claims. source_wording must preserve the original source language; "
         f"system_paraphrase must be in {language} and must not repeat source_wording verbatim. "
-        "Every claim requires one or more exact segment_index/start/end anchors."
+        "Every claim requires one or more exact segment anchors."
     )
     return system, "Transcript:\n" + "\n".join(lines)
 
@@ -56,7 +61,15 @@ def _prompt(normalized: Mapping[str, Any]) -> tuple[str, str]:
 def run(normalized: Mapping[str, Any], *, complete: CompletionFn | None = None) -> dict[str, Any]:
     system, user = _prompt(normalized)
     try:
-        payload = constrained_completion(CLAIMS_SCHEMA_REF, system=system, user=user, task_kind=TASK_KIND, complete=complete)
+        payload = segment_completion(
+            CLAIMS_SCHEMA_REF,
+            collection="claims",
+            segments=normalized["segments"],
+            system=system,
+            user=user,
+            task_kind=TASK_KIND,
+            complete=complete,
+        )
     except ConstrainedCompletionError as exc:
         raise ExtractionError(extractor_id=EXTRACTOR_ID, version=EXTRACTOR_VERSION, reason=exc.reason) from exc
     segments = normalized["segments"]
