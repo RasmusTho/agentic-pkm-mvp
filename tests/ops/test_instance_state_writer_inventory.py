@@ -78,7 +78,12 @@ def test_read_env_bytes_matches_compose_quoted_comment_rules() -> None:
     }
 
 
-def test_legacy_inventory_does_not_follow_quoted_channel_directives(tmp_path: Path) -> None:
+def test_legacy_inventory_does_not_follow_quoted_channel_directives(tmp_path: Path, monkeypatch) -> None:
+    native_settings = tmp_path / "native-app-local.md"
+    native_settings.write_bytes(EMPTY_NATIVE_APP_LOCAL_FRONTMATTER)
+    monkeypatch.setattr(writer_inventory, "_native_app_local_settings_path", lambda: (native_settings, False))
+    _clear_inventory_source_environment(monkeypatch)
+    _guard_config_source_reads(tmp_path, monkeypatch)
     deploy = tmp_path / "config/deploy"
     deploy.mkdir(parents=True)
     runtime = tmp_path / "runtime.env"

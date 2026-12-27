@@ -386,10 +386,10 @@ def _runtime_env(
         isolated_repo = synthetic_startup_repo(tmp_path, REPO_ROOT)
         home = tmp_path / "home"
         home.mkdir()
-        env = os.environ.copy()
-        env.update(HOME=str(home), PYTHONPATH=str(isolated_repo), PYTHONDONTWRITEBYTECODE="1")
-        env.pop("XDG_STATE_HOME", None)
-        env.pop("XDG_CONFIG_HOME", None)
+        env = {key: os.environ[key] for key in ("PATH", "LANG", "LC_ALL", "TMPDIR", "PYTHONUSERBASE")
+               if key in os.environ}
+        env.update(HOME=str(home), PYTHONPATH=str(isolated_repo), PYTHONDONTWRITEBYTECODE="1",
+                   PYTEST_CURRENT_TEST="synthetic")
     else:
         home = tmp_path / "home"
         home.mkdir()

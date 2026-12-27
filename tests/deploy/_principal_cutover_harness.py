@@ -60,6 +60,16 @@ raise SystemExit(response["code"])
 class NativeShellBoundary:
     def __init__(self, native, tmp_path, monkeypatch, fault):
         self.native, self.fault = native, fault
+        self.fixture_root = tmp_path
+        self.home = tmp_path / 'home'
+        self.home.mkdir()
+        monkeypatch.setenv('HOME', str(self.home))
+        monkeypatch.setenv('XDG_DATA_HOME', str(tmp_path / 'xdg-data'))
+        monkeypatch.setenv('XDG_STATE_HOME', str(tmp_path / 'xdg-state'))
+        monkeypatch.setenv('SIGNBOARD_ROOT', str(tmp_path / 'signboard'))
+        for key in ('DESIGN_HANDOFF_APP_LOCAL_SETTINGS', 'INSTANCE_VAULT_REGISTRY_PATH',
+                    'XDG_CONFIG_HOME', 'DISPATCHER_HOST_STATE_DIR'):
+            monkeypatch.delenv(key, raising=False)
         self.events, self.errors, self.results, self.messages = [], [], [], []
         self.output = ('', '')
         self.stopped = False
@@ -242,6 +252,12 @@ class NativeShellBoundary:
                        'PYTHON': str(self.bin / 'python-port'), 'FIXTURE_PYTHON': sys.executable,
                        'FIXTURE_SOCKET': self.socket_dir.name + '/port', 'PYTHONPATH': str(REPO),
                        'PYTHONDONTWRITEBYTECODE': '1'}
+        for key in ('DESIGN_HANDOFF_APP_LOCAL_SETTINGS', 'INSTANCE_VAULT_REGISTRY_PATH',
+                    'XDG_CONFIG_HOME', 'DISPATCHER_HOST_STATE_DIR'):
+            environment.pop(key, None)
+        environment.update(HOME=str(self.home), XDG_DATA_HOME=str(self.fixture_root / 'xdg-data'),
+                           XDG_STATE_HOME=str(self.fixture_root / 'xdg-state'),
+                           SIGNBOARD_ROOT=str(self.fixture_root / 'signboard'))
         result = self.native.real_run(argv, **{**kwargs, 'env': environment, 'timeout': 30})
         self.output = result.stdout, result.stderr
         return result
