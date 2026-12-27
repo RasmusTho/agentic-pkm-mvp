@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+
 import pytest
 
 from app.ops.bws_secret_reader import BwsItemAbsent
@@ -9,6 +11,15 @@ from app.ops.host_secret_contract import DATABASE_CONSUMERS, youtube_runtime_con
 from app.ops.host_secret_controller import HostSecretController, TerminalEvidence
 from app.ops.postgres_deploy import DeployPlan, DeployReceipt, host_deploy_image_binding, vm_selected_values
 from app.ops.postgres_deploy_linux import LinuxEffects, PostgresDeployError, _compose_env_value
+
+
+@pytest.fixture(autouse=True)
+def _isolate_native_deploy_environment(monkeypatch):
+    for key in tuple(os.environ):
+        if key.startswith("GIT_") or key == "DESIGN_HANDOFF_APP_LOCAL_SETTINGS":
+            monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
 
 
 class _Reader:

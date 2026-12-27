@@ -22,6 +22,15 @@ _DEPLOY_READINESS_TIMEOUT_SECONDS = 30
 _DEPLOY_CLEANUP_TIMEOUT_SECONDS = 5
 
 
+@pytest.fixture(autouse=True)
+def _isolate_channel_test_environment(monkeypatch):
+    for key in tuple(os.environ):
+        if key.startswith("GIT_") or key == "FAKE_PIN_OBSERVATION":
+            monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+
+
 def test_failed_reconciliation_remains_quiescent_and_non_replaying(tmp_path, monkeypatch) -> None:
     from types import SimpleNamespace
     from uuid import uuid4
