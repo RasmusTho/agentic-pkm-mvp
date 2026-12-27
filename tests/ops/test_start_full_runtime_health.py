@@ -351,6 +351,36 @@ def _read_optional_bytes(path: Path) -> bytes | None:
         return None
 
 
+def _file_identity(path: Path) -> tuple[int, int, int, int] | None:
+    try:
+        stat_result = path.stat()
+    except FileNotFoundError:
+        return None
+    return stat_result.st_dev, stat_result.st_ino, stat_result.st_size, stat_result.st_mtime_ns
+
+
+def _synthetic_startup_repo(root: Path) -> Path:
+    repo = root / "repo"
+    repo.mkdir()
+    for name in ("scripts", "app", "llm_contract", "Makefile"):
+        (repo / name).symlink_to(REPO_ROOT / name, target_is_directory=(REPO_ROOT / name).is_dir())
+    for path in REPO_ROOT.glob("docker-compose*"):
+        if path.is_file():
+            (repo / path.name).symlink_to(path)
+    config = repo / "config"
+    config.mkdir()
+    for path in (REPO_ROOT / "config").iterdir():
+        if path.name != "deploy":
+            (config / path.name).symlink_to(path, target_is_directory=path.is_dir())
+    pins = config / "deploy"
+    pins.mkdir()
+    for channel in ("dev", "test", "prod"):
+        (pins / f"{channel}.env").write_text(
+            f"APP_IMAGE_TAG={'0' * 40}\nMVR03_PRINCIPAL_LOOPBACK_LISTENER=0\n", encoding="utf-8"
+        )
+    return repo
+
+
 def _runtime_env(
     tmp_path: Path, health: dict[str, object], *, isolated_repo: Path | None = None,
 ) -> dict[str, str]:
@@ -370,7 +400,15 @@ def _runtime_env(
     (vault / "Inbox").mkdir(parents=True)
     (vault / "System" / "vault.layout.md").write_text("---\n---\n", encoding="utf-8")
     (vault / "Inbox" / "note.md").write_text("hello\n", encoding="utf-8")
-    if isolated_repo:
+    if isolated_repo is None:
+        isolated_repo = _synthetic_startup_repo(tmp_path)
+        home = tmp_path / "home"
+        home.mkdir()
+        env = os.environ.copy()
+        env.update(HOME=str(home), PYTHONPATH=str(isolated_repo), PYTHONDONTWRITEBYTECODE="1")
+        env.pop("XDG_STATE_HOME", None)
+        env.pop("XDG_CONFIG_HOME", None)
+    else:
         home = tmp_path / "home"
         home.mkdir()
         env = {
@@ -379,8 +417,6 @@ def _runtime_env(
             "PYTHONNOUSERSITE": "1",
             "PYTHONPATH": str(isolated_repo),
         }
-    else:
-        env = os.environ.copy()
     for name in (
         "DESIGN_HANDOFF_APP_LOCAL_SETTINGS",
         "INSTANCE_LEGACY_OWNER_CONFIG_PATHS",
@@ -396,6 +432,8 @@ def _runtime_env(
     env.update(
         {
             "PATH": f"{bin_dir}{os.pathsep}{env['PATH']}",
+            "STARTUP_HARNESS_REPO_ROOT": str(isolated_repo),
+            "VCS_REF": "0" * 40,
             # Keep the inventory boundary synthetic even if the caller or a
             # local defaults file selects a different Python interpreter.
             "PYTHON": str(bin_dir / "python3"),
@@ -441,7 +479,7 @@ def test_runtime_verify_tolerates_deferred_index_rebuild(tmp_path: Path) -> None
 
     result = subprocess.run(
         ["bash", "scripts/verify_runtime_stack.sh"],
-        cwd=REPO_ROOT,
+        cwd=Path(env["STARTUP_HARNESS_REPO_ROOT"]),
         env=env,
         capture_output=True,
         text=True,
@@ -458,7 +496,7 @@ def test_dev_start_full_returns_zero_with_deferred_index_rebuild(tmp_path: Path)
 
     result = run_runtime_start(
         ["make", "dev-start-full"],
-        cwd=REPO_ROOT,
+        cwd=Path(env["STARTUP_HARNESS_REPO_ROOT"]),
         env=env,
         progress_path=Path(env["STARTUP_HARNESS_PROGRESS_PATH"]),
         total_timeout=STARTUP_FIXTURE_TIMEOUT_SECONDS,
@@ -475,7 +513,7 @@ def test_dev_channel_alias_returns_zero_with_deferred_index_rebuild(tmp_path: Pa
 
     result = run_runtime_start(
         ["bash", "scripts/start_full_system.sh"],
-        cwd=REPO_ROOT,
+        cwd=Path(env["STARTUP_HARNESS_REPO_ROOT"]),
         env=env,
         progress_path=Path(env["STARTUP_HARNESS_PROGRESS_PATH"]),
         total_timeout=STARTUP_FIXTURE_TIMEOUT_SECONDS,
@@ -547,7 +585,7 @@ def test_no_vault_rebind_rejects_existing_watcher_before_acknowledgement(
 
     result = run_runtime_start(
         ["bash", "scripts/start_full_system.sh"],
-        cwd=REPO_ROOT,
+        cwd=Path(env["STARTUP_HARNESS_REPO_ROOT"]),
         env=env,
         progress_path=Path(env["STARTUP_HARNESS_PROGRESS_PATH"]),
         total_timeout=STARTUP_FIXTURE_TIMEOUT_SECONDS,
@@ -627,6 +665,8 @@ def test_no_vault_rebind_rejects_existing_watcher_before_acknowledgement(
 
 
 def test_prod_start_full_rejects_deferred_index_rebuild(tmp_path: Path, monkeypatch) -> None:
+    checkout_evidence = [REPO_ROOT / "tmp" / name for name in ("startup_status.json", "latest_watcher_tick_log")]
+    before = [_file_identity(path) for path in checkout_evidence]
     inherited_ownership = tmp_path / "inherited-ownership"
     inherited_ownership.mkdir()
     sentinel = inherited_ownership / "sentinel"
@@ -640,7 +680,7 @@ def test_prod_start_full_rejects_deferred_index_rebuild(tmp_path: Path, monkeypa
 
     result = run_runtime_start(
         ["bash", "scripts/start_full_system.sh"],
-        cwd=REPO_ROOT,
+        cwd=Path(env["STARTUP_HARNESS_REPO_ROOT"]),
         env=env,
         progress_path=Path(env["STARTUP_HARNESS_PROGRESS_PATH"]),
         total_timeout=STARTUP_FIXTURE_TIMEOUT_SECONDS,
@@ -656,6 +696,9 @@ def test_prod_start_full_rejects_deferred_index_rebuild(tmp_path: Path, monkeypa
     assert list(inherited_ownership.iterdir()) == [sentinel]
     assert sentinel.read_text(encoding="utf-8") == "untouched"
     assert (tmp_path / "ownership" / "settings-rebind-runtime-floor-prod.json").is_file()
+    repo = Path(env["STARTUP_HARNESS_REPO_ROOT"])
+    assert all((repo / "tmp" / path.name).is_file() for path in checkout_evidence)
+    assert [_file_identity(path) for path in checkout_evidence] == before
 
 
 def test_runtime_verify_rejects_hard_health_failures(tmp_path: Path) -> None:
@@ -664,7 +707,7 @@ def test_runtime_verify_rejects_hard_health_failures(tmp_path: Path) -> None:
 
     result = subprocess.run(
         ["bash", "scripts/verify_runtime_stack.sh"],
-        cwd=REPO_ROOT,
+        cwd=Path(env["STARTUP_HARNESS_REPO_ROOT"]),
         env=env,
         capture_output=True,
         text=True,
@@ -1297,19 +1340,17 @@ def _assert_writer_fencing(root: Path) -> None:
 
 
 def test_launcher_tests_do_not_write_repo_runtime_env(tmp_path: Path) -> None:
-    """#4519 enforcement: a real launcher run leaves the repo's runtime env alone.
-
-    Runs the same prod launcher invocation whose temp vault path was found in
-    the host's real ``tmp/runtime.env`` and asserts against the real repo paths
-    afterwards — no mocked writer. The launcher must instead write the
-    ``tmp_path``-scoped file selected via ``RUNTIME_ENV_PATH``.
-    """
-    repo_runtime_env = REPO_ROOT / "tmp" / "runtime.env"
-    repo_test_runtime_env = REPO_ROOT / "tmp-test" / "runtime.env"
+    """A launcher writes the scoped runtime env and leaves repo defaults alone."""
+    env = _runtime_env(tmp_path, _deferred_index_health())
+    repo = Path(env["STARTUP_HARNESS_REPO_ROOT"])
+    repo_runtime_env = repo / "tmp" / "runtime.env"
+    repo_test_runtime_env = repo / "tmp-test" / "runtime.env"
+    for path in (repo_runtime_env, repo_test_runtime_env):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("SYNTHETIC=unchanged\n", encoding="utf-8")
     before = _read_optional_bytes(repo_runtime_env)
     before_test = _read_optional_bytes(repo_test_runtime_env)
 
-    env = _runtime_env(tmp_path, _deferred_index_health())
     env["COMPOSE_FILE"] = "docker-compose.yaml:docker-compose.prod.yml"
     env["COMPOSE_PROJECT_NAME"] = "pkm-prod"
     env["PKM_ENVIRONMENT"] = "prod"
@@ -1317,7 +1358,7 @@ def test_launcher_tests_do_not_write_repo_runtime_env(tmp_path: Path) -> None:
 
     result = run_runtime_start(
         ["bash", "scripts/start_full_system.sh"],
-        cwd=REPO_ROOT,
+        cwd=repo,
         env=env,
         progress_path=Path(env["STARTUP_HARNESS_PROGRESS_PATH"]),
         total_timeout=STARTUP_FIXTURE_TIMEOUT_SECONDS,
@@ -1348,12 +1389,13 @@ def test_unscoped_runtime_env_write_is_refused_under_pytest(tmp_path: Path) -> N
     refused before any write to the repository's real ``tmp/runtime.env`` —
     not silently redirected.
     """
-    repo_runtime_env = REPO_ROOT / "tmp" / "runtime.env"
-    repo_test_runtime_env = REPO_ROOT / "tmp-test" / "runtime.env"
+    env = _runtime_env(tmp_path, _deferred_index_health())
+    repo = Path(env["STARTUP_HARNESS_REPO_ROOT"])
+    repo_runtime_env = repo / "tmp" / "runtime.env"
+    repo_test_runtime_env = repo / "tmp-test" / "runtime.env"
     before = _read_optional_bytes(repo_runtime_env)
     before_test = _read_optional_bytes(repo_test_runtime_env)
 
-    env = _runtime_env(tmp_path, _deferred_index_health())
     env.pop("RUNTIME_ENV_PATH", None)
     env.pop("COMPOSE_PROJECT_NAME", None)
     # The guard keys on the marker pytest itself exports to subprocesses; the
@@ -1362,7 +1404,7 @@ def test_unscoped_runtime_env_write_is_refused_under_pytest(tmp_path: Path) -> N
 
     result = subprocess.run(
         ["bash", "scripts/export_runtime_env.sh"],
-        cwd=REPO_ROOT,
+        cwd=repo,
         env=env,
         capture_output=True,
         text=True,
