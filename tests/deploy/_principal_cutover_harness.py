@@ -71,7 +71,7 @@ class NativeShellBoundary:
                     'XDG_CONFIG_HOME', 'DISPATCHER_HOST_STATE_DIR'):
             monkeypatch.delenv(key, raising=False)
         self.events, self.errors, self.results, self.messages = [], [], [], []
-        self.output = ('', '')
+        self.output = None
         self.stopped = False
         self.snapshot_count = 0
         self.runtime = new_runtime(tmp_path / 'product', channel=native.cfg.channel)
@@ -168,7 +168,9 @@ class NativeShellBoundary:
         kind, args = request['kind'], request['args']
         if kind == 'guard':
             self.events.append('native-guard')
-            info = os.fstat(self.native.supervisor.operation.effects.lock_fd)
+            lock_fd = self.native.supervisor.operation.effects.lock_fd
+            assert lock_fd is not None, 'native guard dispatched after lock release'
+            info = os.fstat(lock_fd)
             assert request['held'] == [info.st_dev, info.st_ino]
             return linux.main(args)
         elif kind == 'inventory':
@@ -252,6 +254,11 @@ class NativeShellBoundary:
                        'PYTHON': str(self.bin / 'python-port'), 'FIXTURE_PYTHON': sys.executable,
                        'FIXTURE_SOCKET': self.socket_dir.name + '/port', 'PYTHONPATH': str(REPO),
                        'PYTHONDONTWRITEBYTECODE': '1'}
+        # Docker is synthetic and never reports healthy containers. Check the
+        # rollback health gate once, then fail closed without polling for services
+        # that cannot become healthy. Otherwise the shell can outlive this
+        # fixture's timeout and dispatch against a released lock descriptor.
+        environment['DEPLOY_HEALTH_TIMEOUT_SECONDS'] = '0'
         for key in ('DESIGN_HANDOFF_APP_LOCAL_SETTINGS', 'INSTANCE_VAULT_REGISTRY_PATH',
                     'XDG_CONFIG_HOME', 'DISPATCHER_HOST_STATE_DIR'):
             environment.pop(key, None)
