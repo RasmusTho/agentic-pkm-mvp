@@ -18,7 +18,7 @@ import errno
 import importlib.util
 import subprocess
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 import re
 import socket
@@ -348,7 +348,8 @@ class _WriterSnapshot:
     terminal_operation_id: str
     terminal_stage: str
     installed_fingerprint: str
-    execution_fingerprint: str
+    execution_context_sha256: str
+    compose_files: tuple[tuple[str, str], ...]
     running_writers: tuple[str, ...]
     existing_writers: tuple[str, ...]
     census_fingerprint: str
@@ -2104,7 +2105,28 @@ def _require_writer_snapshot(value: object, request: dict[str, str]) -> _WriterS
             or type(value.terminal_image_digest) is not str
             or re.fullmatch(r"sha256:[0-9a-f]{64}", value.terminal_image_digest) is None):
         _refuse()
+    if (re.fullmatch(r"[0-9a-f]{64}", value.execution_context_sha256) is None
+            or tuple(name for name, _ in value.compose_files) != (
+                "docker-compose.yaml", f"docker-compose.{value.channel}.yml",
+            )
+            or any(re.fullmatch(r"[0-9a-f]{64}", digest) is None for _, digest in value.compose_files)):
+        _refuse()
     return value
+
+
+def _installed_writer_snapshot(
+    baseline: _WriterSnapshot, changes: tuple[Any, ...], payloads: dict[tuple[str, str], bytes],
+) -> _WriterSnapshot:
+    """Derive the exact success target before backup. All other checks use the original baseline."""
+    expected = dict(baseline.compose_files)
+    for change in changes:
+        if change.path not in expected:
+            continue
+        if (change.root != "application" or change.before_sha256 != expected[change.path]
+                or change.after_sha256 != _sha(payloads[(change.root, change.path)])):
+            _refuse()
+        expected[change.path] = change.after_sha256
+    return replace(baseline, compose_files=tuple(expected.items()))
 
 
 def _current_writer_snapshot(effects: Any, request: dict[str, str]) -> _WriterSnapshot:
@@ -2162,7 +2184,8 @@ def _current_writer_snapshot(effects: Any, request: dict[str, str]) -> _WriterSn
             terminal_operation_id=receipt.operation_id,
             terminal_stage=receipt.stage,
             installed_fingerprint=snapshot.installed_fingerprint,
-            execution_fingerprint=snapshot.execution_fingerprint,
+            execution_context_sha256=snapshot.installation_context_sha256,
+            compose_files=snapshot.installation_compose,
             running_writers=snapshot.running_writers,
             existing_writers=snapshot.existing_writers,
             census_fingerprint=snapshot.census_fingerprint,
@@ -3025,6 +3048,7 @@ def _execute_source_installation(channel: str, raw_request: object, ports: Any) 
                     changes, payloads, manifest_proof = ports.source_manifest(
                         old_state, config, request, roots, backup_root,
                     )
+                    installed_snapshot = _installed_writer_snapshot(baseline, changes, payloads)
                     roots = {name: root for name, root in roots.items()
                              if name in manifest_proof["changed_roots"]}
                     prebackup_gate = "descriptor_capacity"
@@ -3215,7 +3239,7 @@ def _execute_source_installation(channel: str, raw_request: object, ports: Any) 
                         final_snapshot = _require_writer_snapshot(
                             ports.preflight(effects, request), request,
                         )
-                        if final_snapshot != baseline:
+                        if final_snapshot != installed_snapshot:
                             try:
                                 service.stop_new()
                             except Exception:

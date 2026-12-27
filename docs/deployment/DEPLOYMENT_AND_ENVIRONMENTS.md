@@ -2104,9 +2104,16 @@ Before mutation, the transaction checks the exact candidate Git tree without imp
 candidate modules, compares it with the current no-follow disk inventory, validates candidate file
 modes and JSON separately, and refuses missing, untracked, duplicate, unexpectedly deleted, symlinked,
 unsupported, oversized, ambiguous, or drifting evidence. It prepares one backup handle for all
-changed public files. The existing terminal deployment and writer census are captured as
-before-state evidence and must remain identical at each recheck. Their revision and image may differ
-from the separately verified requested candidate. An ordinary existing-secrets terminal plan may
+changed public files. The terminal deployment, container census and retained state must remain
+identical at each recheck. The source installer binds the two managed Compose file hashes separately
+from the remaining execution inputs, using the same reads. Before backup it verifies the manifest
+against the original hashes and candidate payloads for `docker-compose.yaml` and the selected
+channel's `docker-compose.<channel>.yml`. Pre-stop checks and recovery still require the original
+snapshot. Only the successful installation's final check expects the exact planned hashes for
+changed files. Unchanged files, other overlays, resolved environment, mounts and all other protected
+inputs must still match. Unexpected drift stops the new generation and retains ownership evidence.
+Ordinary source operations retain the complete execution fingerprint. The terminal deployment's
+revision and image may differ from the separately verified requested candidate. An ordinary existing-secrets terminal plan may
 omit authority cutover. That path reloads and matches the existing native owner configuration,
 requires the explicit pin/runtime `VAULT_HOST_ROOT` to agree with the installed DEV/TEST channel,
 root selectors and mounts, and uses the same complete writer and retained-state census. It does

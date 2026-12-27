@@ -899,6 +899,10 @@ class SourceIdentityRuntimeSnapshot:
     # Private observation only; ordinary deployments need not export the host
     # interpolation selector into their installed container environment.
     host_root: str | None = None
+    # Private source-installation evidence. The ordinary execution digest
+    # remains unchanged, including both Compose hashes.
+    installation_context_sha256: str = ''
+    installation_compose: tuple[tuple[str, str], ...] = ()
 
 
 _MAX_LEGACY_MOUNT_ORDER_CANDIDATES = 4096
@@ -2967,14 +2971,30 @@ class LinuxEffects:
         child_environment = _closed_source_helper_environment(
             api_environment, resolved_environment,
         )
+        files = [(str(path), stable_hash(path)) for path in input_paths]
         execution_payload = _source_identity_execution_payload(
-            files=[(str(path), stable_hash(path)) for path in input_paths],
+            files=files,
             child_environment=child_environment,
             resolved_environment=resolved_environment,
             container_root=container_root,
             vault_overlay=vault_overlay,
             unset_environment=api_unset_environment,
         )
+        installation_context = ''
+        installation_compose: tuple[tuple[str, str], ...] = ()
+        if source_installation:
+            # Bind the two managed digests separately from every other input.
+            # Both projections use the very same reads and resolved environment.
+            managed = {str(cfg.root / name): name for name in (
+                'docker-compose.yaml', f'docker-compose.{cfg.channel}.yml',
+            )}
+            installation_compose = tuple((managed[path], digest) for path, digest in files if path in managed)
+            context = {**execution_payload, 'files': [
+                (path, None if path in managed else digest) for path, digest in files
+            ]}
+            installation_context = hashlib.sha256(json.dumps(
+                context, sort_keys=True, separators=(',', ':'),
+            ).encode()).hexdigest()
         census_fingerprint = retained_state_fingerprint = ''
         if current_state:
             from app.ops.native_source_admission import strict_census
@@ -3006,6 +3026,8 @@ class LinuxEffects:
             census_fingerprint=census_fingerprint,
             retained_state_fingerprint=retained_state_fingerprint,
             host_root=selected_root,
+            installation_context_sha256=installation_context,
+            installation_compose=installation_compose,
         )
 
     def channel_lock_owner(self) -> bytes | None:

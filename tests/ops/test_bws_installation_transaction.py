@@ -1986,6 +1986,8 @@ def test_live_preflight_keeps_existing_terminal_identity_separate_from_candidate
     journal = SimpleNamespace(read=lambda: receipt, bound_plan=lambda _operation_id: plan)
     runtime = SimpleNamespace(
         installed_fingerprint="1" * 64, execution_fingerprint="2" * 64,
+        installation_context_sha256="3" * 64,
+        installation_compose=(("docker-compose.yaml", "4" * 64), ("docker-compose.dev.yml", "5" * 64)),
         running_writers=("api", "worker", "watcher"),
         existing_writers=("api", "worker", "watcher"),
         census_fingerprint="3" * 64, retained_state_fingerprint="4" * 64,
@@ -2277,7 +2279,8 @@ def _transaction_fixture(
                 terminal_operation_id=terminal_operation_id,
                 terminal_stage="committed",
                 installed_fingerprint="1" * 64,
-                execution_fingerprint="2" * 64,
+                execution_context_sha256="2" * 64,
+                compose_files=(("docker-compose.yaml", "4" * 64), (f"docker-compose.{channel}.yml", "5" * 64)),
                 running_writers=("api", "worker", "watcher"),
                 existing_writers=("api", "worker", "watcher"),
                 census_fingerprint="3" * 64,
@@ -4476,3 +4479,124 @@ def test_retirement_refuses_directory_at_original_path(tmp_path):
     conflict = git("write-tree").decode().strip()
     with pytest.raises(RuntimeError, match="bws_installation_transaction_refused"):
         transaction._git_source_files(tmp_path, conflict)
+
+
+@pytest.mark.parametrize("channel", ["dev", "test"])
+@pytest.mark.parametrize("selection", ["none", "base", "overlay", "both"])
+@pytest.mark.parametrize("drift", [None, "foreign", "other_file", "resolved", "stale"])
+def test_installation_binds_final_compose_transition(tmp_path, monkeypatch, channel, selection, drift):
+    from app.ops import postgres_deploy_linux as linux
+    from app.ops.bws_control_installation import Change
+
+    fixture = _ordinary_terminal_installation_fixture(tmp_path, monkeypatch, channel)
+    root = fixture.pin.parents[2]
+    base, overlay = "docker-compose.yaml", f"docker-compose.{channel}.yml"
+    names = {"none": (), "base": (base,), "overlay": (overlay,), "both": (base, overlay)}[selection]
+    manifest = fixture.ports.source_manifest
+    apply = fixture.ports.apply_targets
+    command = linux._command
+    originals = {p: (root / p).read_bytes() for p in (base, overlay)}
+    replacements = {p: originals[p] + f"# candidate {p}\n".encode() for p in names}
+
+    def planned(*args):
+        changes, payloads, proof = manifest(*args)
+        for name, data in replacements.items():
+            changes += (Change("application", name, transaction._sha(originals[name]), 0o644,
+                               transaction._sha(data), 0o644),)
+            payloads[("application", name)] = data
+        return changes, payloads, proof
+
+    def install(handle, keys):
+        result = apply(handle, keys)
+        for name, data in replacements.items():
+            if ("application", name) in keys:
+                (root / name).write_bytes(data)
+        return result
+
+    def observe(argv, **kwargs):
+        raw = command(argv, **kwargs)
+        if drift == "resolved" and "runtime_close" in fixture.events and argv[-3:] == ["config", "--format", "json"]:
+            # The installed container still has this key. Only the resolved Compose projection changed.
+            config = json.loads(raw)
+            del config["services"]["api"]["environment"]["EMBED_PROVIDER"]
+            return json.dumps(config)
+        return raw
+
+    preflight = fixture.ports.preflight
+
+    def check(effects, request):
+        if "runtime_close" in fixture.events:
+            if drift == "foreign":
+                (root / base).write_bytes(b"# foreign\n")
+            elif drift == "other_file":
+                (root / "docker-compose.bws.yml").write_bytes(b"# unplanned overlay\n")
+            elif drift == "stale":
+                path = names[-1] if names else overlay
+                (root / path).write_bytes(originals[path] if names else b"# other\n")
+        return preflight(effects, request)
+
+    monkeypatch.setattr(linux, "_command", observe)
+    fixture.ports.source_manifest = planned
+    fixture.ports.apply_targets = install
+    fixture.ports.preflight = check
+    result = transaction._execute_source_installation(channel, fixture.request, fixture.ports)
+    receipt = result["source_installation"]
+    assert fixture.admission.receipt == receipt
+    if drift is None:
+        assert receipt["status"] == "installed"
+        assert "retire_channel_owner" in fixture.events
+        assert "stop_new" not in fixture.events
+        assert all((root / p).read_bytes() == replacements.get(p, originals[p]) for p in originals)
+    else:
+        assert receipt["status"] == "unknown"
+        assert fixture.events.index("runtime_close") < fixture.events.index("stop_new")
+        assert "retire_channel_owner" not in fixture.events
+
+
+@pytest.mark.parametrize("channel", ["dev", "test"])
+@pytest.mark.parametrize("fault", ["wrong_before", "wrong_after", "wrong_root", "early"])
+def test_source_installation_compose_evidence_is_exact(tmp_path, monkeypatch, channel, fault):
+    from app.ops.bws_control_installation import Change
+
+    fixture = _ordinary_terminal_installation_fixture(tmp_path, monkeypatch, channel)
+    effects = fixture.ports.effects(fixture.ports.configuration(channel))
+    name = "docker-compose.yaml"
+    path = fixture.pin.parents[2] / name
+    original = path.read_bytes()
+    target = b"services: {}\n# planned\n"
+
+    def snapshot(installation):
+        return effects.source_identity_runtime_snapshot(
+            None, require_running_capture=False, current_state=True, source_installation=installation,
+        )
+
+    ordinary = snapshot(False)
+    before = snapshot(True)
+    assert ordinary.execution_fingerprint == before.execution_fingerprint
+    assert ordinary.installation_compose == () and not ordinary.installation_context_sha256
+    assert dict(before.installation_compose)[name] == transaction._sha(original)
+    path.write_bytes(target)
+    after = snapshot(True)
+    assert after.execution_fingerprint == snapshot(False).execution_fingerprint != before.execution_fingerprint
+    assert dict(after.installation_compose)[name] == transaction._sha(target)
+    assert before.installation_context_sha256 == after.installation_context_sha256 != ""
+    path.write_bytes(original)
+
+    manifest = fixture.ports.source_manifest
+
+    def inconsistent(*args):
+        changes, payloads, proof = manifest(*args)
+        root = "control" if fault == "wrong_root" else "application"
+        old = b"wrong" if fault == "wrong_before" else original
+        changes += (Change(root, name, transaction._sha(old), 0o644, transaction._sha(target), 0o644),)
+        payloads[(root, name)] = b"wrong" if fault == "wrong_after" else target
+        if fault == "early":
+            path.write_bytes(target)
+        return changes, payloads, proof
+
+    fixture.ports.source_manifest = inconsistent
+    result = transaction._execute_source_installation(channel, fixture.request, fixture.ports)
+    assert result["source_installation"]["status"] == "refused_before_backup"
+    expected_gate = "qualified_writer_snapshot" if fault == "early" else "source_manifest"
+    assert result["source_installation"]["prebackup_gate"] == expected_gate
+    assert "prepare" not in fixture.events and "stop_old" not in fixture.events

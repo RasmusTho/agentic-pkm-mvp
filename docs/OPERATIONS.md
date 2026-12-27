@@ -128,7 +128,11 @@ files, plus `docker-compose.yaml`, the channel's `docker-compose.<channel>.yml`,
 `scripts/deploy_channel.sh`, `scripts/lib/deploy_channel_compose.sh` and
 `scripts/lib/instance_state_deployment.sh`, replaced through the same prepared
 handle when changed. Both readers are existing application-root files at
-`0644`. The full-source installer can also retire the exact 17 application Python files removed
+`0644`. The final writer check expects the exact manifest hashes of the base and channel Compose
+files after installation. All other execution inputs, including the resolved environment, must still
+match. Pre-stop checks and compensation require the original hashes.
+
+The full-source installer can also retire the exact 17 application Python files removed
 by #6862. All must match the pinned original paths, hashes, owner and `0644` mode and be absent
 from the candidate. A partial set or any other removal refuses the upgrade. The installer saves
 each original in the verified backup bundle before stopping the service. It removes the files only
