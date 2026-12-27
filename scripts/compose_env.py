@@ -300,8 +300,8 @@ def channel_value(
 def channel_interpolation_values(text: str) -> dict[str, str]:
     """Keep the preflight's existing key/value interpretation on logical records."""
     records = channel_records(text)
-    for key in _PIN_CONTROL_KEYS | _PIN_INVENTORY_KEYS:
-        channel_value(records, key)
+    for protected_key in _PIN_CONTROL_KEYS | _PIN_INVENTORY_KEYS:
+        channel_value(records, protected_key)
     result: dict[str, str] = {}
     for key, value, raw in records:
         if key is None or value is None:

@@ -220,10 +220,16 @@ _instance_state_deployment_env_value() {
     else
       headers=""
     fi
-    # Keep the existing awk value handling and locale for genuine headers.
-    env_file=<(printf '%s\n' "${headers}")
-    record_mode=legacy
+    # Feed awk directly. A process-substitution descriptor assigned to a
+    # variable can be closed before awk opens it on Linux.
+    printf '%s\n' "${headers}" | _instance_state_deployment_parse_env_value "${key}" "${expected_match}"
+    return $?
   fi
+  _instance_state_deployment_parse_env_value "${key}" "" < "${env_file}"
+}
+
+_instance_state_deployment_parse_env_value() {
+  local key="${1:?env key required}" expected_match="${2:-}"
   awk -v key="${key}" -v expected_match="${expected_match}" '
     {
       line = $0
@@ -264,7 +270,7 @@ _instance_state_deployment_env_value() {
       if (expected_match == "1" && matches == 0) exit 3
       if (matches == 1) print value
     }
-  ' "${env_file}"
+  '
 }
 
 _instance_state_deployment_default_legacy_path() {

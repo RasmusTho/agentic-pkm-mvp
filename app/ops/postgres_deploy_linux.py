@@ -420,7 +420,10 @@ def validate_database_inputs(environment: Any, paths: list[Path], *, channel_pin
     sources = [dict(environment)]
     for index, path in enumerate(paths):
         if path.exists():
-            sources.append((_channel_values if channel_pin and index == 0 else _runtime_values)(path, keys))
+            if channel_pin and index == 0:
+                sources.append(_channel_values(path, keys))
+            else:
+                sources.append(_runtime_values(path, keys))
     for source in sources:
         for key in ('POSTGRES_PASSWORD', 'PGPASSWORD', 'PGPASSFILE', 'PGSERVICE', 'PGSERVICEFILE'):
             if source.get(key):
@@ -544,8 +547,12 @@ def effective_database_fields(config: LinuxConfig, environment: Any) -> dict[str
     validate_database_inputs(environment, paths, channel_pin=True)
     sources = [dict(environment)]
     for index, path in enumerate(paths):
-        reader = _channel_values if index == 0 else _runtime_values
-        sources.append(reader(path, {'DATABASE_URL', 'DB_DSN'}) if path.exists() else {})
+        if not path.exists():
+            sources.append({})
+        elif index == 0:
+            sources.append(_channel_values(path, {'DATABASE_URL', 'DB_DSN'}))
+        else:
+            sources.append(_runtime_values(path, {'DATABASE_URL', 'DB_DSN'}))
     explicit = next((source.get('DATABASE_URL') or source.get('DB_DSN')
                      for source in sources if source.get('DATABASE_URL') or source.get('DB_DSN')), None)
     fields = credential_free_database_fields(explicit) if explicit else {}

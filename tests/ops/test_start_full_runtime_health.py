@@ -1611,6 +1611,30 @@ def test_runtime_defaults_do_not_export_quoted_continuations(
     assert result.returncode == 0, "quoted continuation changed the cutover directive"
 
 
+@pytest.mark.parametrize("mode", ["legacy", "logical"])
+def test_channel_reader_does_not_require_a_reopened_descriptor(tmp_path: Path, mode: str) -> None:
+    pin = tmp_path / "pin.env"
+    pin.write_text("DESIGN_HANDOFF_APP_LOCAL_SETTINGS=/app/tmp/agentic-pkm/app-local.md\n")
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    awk = fake_bin / "awk"
+    awk.write_text(
+        '#!/bin/sh\nfor argument do\n'
+        '  case "$argument" in /dev/fd/*|/proc/self/fd/*) exit 91 ;; esac\n'
+        'done\nexec /usr/bin/awk "$@"\n'
+    )
+    awk.chmod(0o755)
+    result = subprocess.run(
+        ["bash", "-c", 'source scripts/lib/instance_state_deployment.sh; '
+         '_instance_state_deployment_env_value "$1" DESIGN_HANDOFF_APP_LOCAL_SETTINGS "$2"',
+         "_", str(pin), mode],
+        cwd=REPO_ROOT, env={"PATH": f"{fake_bin}:{os.environ['PATH']}", "PYTHON": sys.executable},
+        capture_output=True, text=True, check=False,
+    )
+    assert result.returncode == 0
+    assert result.stdout.strip() == "/app/tmp/agentic-pkm/app-local.md"
+
+
 def test_startup_channel_reader_keeps_legacy_deploy_behavior(tmp_path: Path) -> None:
     pin = tmp_path / "pin.env"
     pin.write_text(
