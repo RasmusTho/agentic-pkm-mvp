@@ -1986,7 +1986,7 @@ def test_live_preflight_keeps_existing_terminal_identity_separate_from_candidate
     journal = SimpleNamespace(read=lambda: receipt, bound_plan=lambda _operation_id: plan)
     runtime = SimpleNamespace(
         installed_fingerprint="1" * 64, execution_fingerprint="2" * 64,
-        installation_context_sha256="3" * 64,
+        installation_context_sha256="3" * 64, projected_outbox_census="6" * 64,
         installation_compose=(("docker-compose.yaml", "4" * 64), ("docker-compose.dev.yml", "5" * 64)),
         running_writers=("api", "worker", "watcher"),
         existing_writers=("api", "worker", "watcher"),
@@ -2002,6 +2002,7 @@ def test_live_preflight_keeps_existing_terminal_identity_separate_from_candidate
 
     snapshot = transaction._current_writer_snapshot(effects, request)
 
+    assert snapshot.projected_outbox_census == runtime.projected_outbox_census
     assert snapshot.terminal_revision == "c" * 40
     assert snapshot.terminal_image_digest == "sha256:" + "d" * 64
     assert snapshot.terminal_revision != request["candidate_sha"]
