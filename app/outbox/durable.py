@@ -30,6 +30,10 @@ from app.instance.binding_ids import (
     OUTBOX_QUARANTINE_BINDING_ID,
 )
 from app.instance.scalar_binding_runtime import resolve_scalar_binding_runtime
+from app.outbox.dispatch_topics import (
+    INDEX_EFFECT_STARTED, INDEX_PREFLIGHT_FAILED, INDEX_SINGLETON_EFFECT_TOPIC,
+    SINGLETON_EFFECT_TOPICS, SINGLETON_GUARD_META, SINGLETON_GUARD_VERSION,
+)
 from app.outbox.producers import (
     CONTEXT_ACTIVE,
     CONTEXT_BINDING_RUNTIME,
@@ -218,6 +222,12 @@ def _self_owned_database_is_named() -> bool:
     stalling DNS lookup #4064 exists to avoid.
     """
     return explicit_runtime_database_url(os.environ) is not None
+
+
+def queue_configured() -> bool:
+    """Whether this process names a durable outbox backend without probing it."""
+
+    return _self_owned_database_is_named() or (os.getenv("STORE_BACKEND") or "").strip().lower() == "pg"
 
 
 def _self_owned_outbox_write_policy(
@@ -1121,6 +1131,13 @@ def write_outbox_event(
             )
         }
     )
+    # Only this canonical writer may stamp the reserved internal guard. Never
+    # inherit a producer-supplied value, including on unrelated topics.
+    meta = dict(envelope.meta or {})
+    meta.pop(SINGLETON_GUARD_META, None)
+    if envelope.event_type in SINGLETON_EFFECT_TOPICS:
+        meta[SINGLETON_GUARD_META] = SINGLETON_GUARD_VERSION
+    envelope = envelope.model_copy(update={"meta": meta})
     if is_registered_topic(envelope.event_type):
         envelope = _validate_and_stamp_schema(envelope, payload_schema)
     elif payload_schema is not None:
@@ -1388,7 +1405,6 @@ def poll_outbox_one(
             sql = (
                 "select id, topic, payload, vault_binding_id from outbox "
                 "where delivered_at is null and vault_binding_id <> %s "
-                "order by created_at asc limit 1"
             )
             params: tuple[object, ...] = (OUTBOX_QUARANTINE_BINDING_ID,)
         else:
@@ -1424,7 +1440,19 @@ def poll_outbox_one(
                     str(required_binding_stamp["vault_root"]),
                     *_COMPLETE_ENVELOPE_PARAMS,
                 )
-            sql += "order by created_at asc limit 1"
+        # Keep unresolved guarded rows visible without letting them starve
+        # unrelated work. If only blocked rows remain, the worker reports refusal.
+        topics = tuple(sorted(SINGLETON_EFFECT_TOPICS))
+        placeholders = ", ".join("%s" for _ in topics)
+        sql += (
+            f"order by case when topic in ({placeholders}) and "
+            "((attempts = 0 and payload #>> '{meta,legacy_singleton_effect_guard}' = %s) "
+            "or (topic = %s and attempts > 0 and "
+            "payload #>> '{meta,legacy_singleton_effect_guard}' = %s)) "
+            "is not true then 1 else 0 end, created_at asc limit 1"
+        )
+        params = (*params, *topics, SINGLETON_GUARD_VERSION,
+                  INDEX_SINGLETON_EFFECT_TOPIC, INDEX_PREFLIGHT_FAILED)
         cur = _exec(conn, sql, params)
         row = cur.fetchone()
         if not row:
@@ -1488,6 +1516,54 @@ def count_deferred_outbox_rows(
     finally:
         if close:
             conn.close()
+
+
+def _advance_index_singleton_guard(conn: Any, message_id: str, state: str) -> int:
+    """Advance only a provably pre-effect index row, under the row lock."""
+    cur = _exec(
+        conn,
+        "update outbox set attempts = attempts + 1, "
+        "payload = jsonb_set(payload, '{meta,legacy_singleton_effect_guard}', to_jsonb(%s::text), false) "
+        "where id = %s and topic = %s and delivered_at is null and "
+        "((attempts = 0 and payload #>> '{meta,legacy_singleton_effect_guard}' = %s) "
+        "or (attempts > 0 and payload #>> '{meta,legacy_singleton_effect_guard}' = %s)) "
+        "returning attempts",
+        (state, message_id, INDEX_SINGLETON_EFFECT_TOPIC, SINGLETON_GUARD_VERSION, INDEX_PREFLIGHT_FAILED),
+    )
+    row = cur.fetchone()
+    return int(_row_value(row, 0, "attempts")) if row else 0
+
+
+def bump_index_preflight_attempts(conn: Any, message_id: str) -> int:
+    """Count a proven pre-effect poison failure in the caller's transaction."""
+    return _advance_index_singleton_guard(conn, message_id, INDEX_PREFLIGHT_FAILED)
+
+
+def begin_singleton_effect_attempt(message_id: str, topic: str) -> bool:
+    """Durably count the first guarded attempt before a legacy external effect.
+
+    A single autocommit compare-and-set fences concurrent current workers.
+    Index rows can have proven pre-effect failures. Any started effect or
+    unrecognized history requires manual reconciliation.
+    A failed or ambiguous commit never authorizes the caller to run the effect.
+    This does not write MVR-06D claim or quarantine state.
+    """
+    if topic not in SINGLETON_EFFECT_TOPICS:
+        raise ValueError("topic has no legacy singleton effect guard")
+    conn = _open_conn()
+    try:
+        if topic == INDEX_SINGLETON_EFFECT_TOPIC:
+            return bool(_advance_index_singleton_guard(conn, message_id, INDEX_EFFECT_STARTED))
+        cur = _exec(
+            conn,
+            "update outbox set attempts = attempts + 1 "
+            "where id = %s and topic = %s and delivered_at is null and attempts = 0 "
+            "and payload #>> '{meta,legacy_singleton_effect_guard}' = %s returning attempts",
+            (message_id, topic, SINGLETON_GUARD_VERSION),
+        )
+        return cur.fetchone() is not None
+    finally:
+        conn.close()
 
 
 def bump_outbox_attempts(*args, **kwargs) -> int:
@@ -1612,6 +1688,7 @@ __all__ = [
     "serialize_outbox_record",
     "JsonlOutboxEventIdConflictError",
     "JsonlOutboxCorruptionError",
+    "queue_configured",
     "jsonl_outbox_append_lock",
     "read_jsonl_outbox_records",
     "iter_jsonl_outbox_records",

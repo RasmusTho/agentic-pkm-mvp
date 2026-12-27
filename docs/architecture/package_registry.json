@@ -456,12 +456,6 @@
   "baseline": [
     {
       "rule": "execution-forward-only",
-      "importer": "app.a2a.events",
-      "imported": "app.agents.base.audit",
-      "tracking": "#6846"
-    },
-    {
-      "rule": "execution-forward-only",
       "importer": "app.briefing.compose",
       "imported": "app.episodes.calendar_stream",
       "tracking": "#6846"
@@ -702,12 +696,6 @@
     },
     {
       "rule": "execution-forward-only",
-      "importer": "app.watcher.registry",
-      "imported": "app.episode_debrief.evidence",
-      "tracking": "#6846"
-    },
-    {
-      "rule": "execution-forward-only",
       "importer": "app.watcher.relevance_tick",
       "imported": "app.relevance.attention_loop",
       "tracking": "#6846"
@@ -764,36 +752,6 @@
       "rule": "execution-forward-only",
       "importer": "app.watcher.vault_watcher",
       "imported": "app.agents.panel_agent.policy",
-      "tracking": "#6846"
-    },
-    {
-      "rule": "execution-forward-only",
-      "importer": "app.watcher.vault_watcher",
-      "imported": "app.standing_questions.evidence_matching",
-      "tracking": "#6846"
-    },
-    {
-      "rule": "execution-forward-only",
-      "importer": "app.watcher.vault_watcher",
-      "imported": "app.standing_questions.projection",
-      "tracking": "#6846"
-    },
-    {
-      "rule": "execution-forward-only",
-      "importer": "app.watcher.vault_watcher",
-      "imported": "app.standing_questions.question_store",
-      "tracking": "#6846"
-    },
-    {
-      "rule": "execution-forward-only",
-      "importer": "app.workers.outbox_worker",
-      "imported": "app.agents.panel_agent.execution",
-      "tracking": "#6846"
-    },
-    {
-      "rule": "execution-forward-only",
-      "importer": "app.workers.outbox_worker",
-      "imported": "app.episode_debrief.synthesis",
       "tracking": "#6846"
     },
     {
@@ -864,18 +822,6 @@
     },
     {
       "rule": "foundation-leaf",
-      "importer": "app.domain.plan",
-      "imported": "app.objects",
-      "tracking": "#6846"
-    },
-    {
-      "rule": "foundation-leaf",
-      "importer": "app.llm.embed_queue",
-      "imported": "app.workers.outbox_worker",
-      "tracking": "#6846"
-    },
-    {
-      "rule": "foundation-leaf",
       "importer": "app.mcp.vault_tools",
       "imported": "app.instance.vault_carrier",
       "tracking": "#6846"
@@ -902,54 +848,6 @@
       "rule": "foundation-leaf",
       "importer": "app.mcp.vault_tools",
       "imported": "app.vault.paths",
-      "tracking": "#6846"
-    },
-    {
-      "rule": "foundation-leaf",
-      "importer": "app.model_access.ckm_judgment_executor",
-      "imported": "app.ops.bws_secret_reader",
-      "tracking": "#6846"
-    },
-    {
-      "rule": "foundation-leaf",
-      "importer": "app.model_access.ckm_judgment_executor",
-      "imported": "app.ops.host_secret_bootstrap",
-      "tracking": "#6846"
-    },
-    {
-      "rule": "foundation-leaf",
-      "importer": "app.model_access.ckm_judgment_executor",
-      "imported": "app.ops.host_secret_controller",
-      "tracking": "#6846"
-    },
-    {
-      "rule": "foundation-leaf",
-      "importer": "app.model_access.codex_executor_service",
-      "imported": "app.ops.host_secret_bootstrap",
-      "tracking": "#6846"
-    },
-    {
-      "rule": "foundation-leaf",
-      "importer": "app.model_access.typesafe_acceptance_marker",
-      "imported": "app.ops.host_secret_controller",
-      "tracking": "#6846"
-    },
-    {
-      "rule": "foundation-leaf",
-      "importer": "app.model_access.typesafe_judgment_executor",
-      "imported": "app.ops.bws_secret_reader",
-      "tracking": "#6846"
-    },
-    {
-      "rule": "foundation-leaf",
-      "importer": "app.model_access.typesafe_judgment_executor",
-      "imported": "app.ops.host_secret_bootstrap",
-      "tracking": "#6846"
-    },
-    {
-      "rule": "foundation-leaf",
-      "importer": "app.model_access.typesafe_judgment_executor",
-      "imported": "app.ops.host_secret_controller",
       "tracking": "#6846"
     },
     {
@@ -1230,50 +1128,8 @@
     },
     {
       "rule": "memory-forward-only",
-      "importer": "app.instance.background_supervisor",
-      "imported": "app.services.outbox_claims",
-      "tracking": "#6846"
-    },
-    {
-      "rule": "memory-forward-only",
-      "importer": "app.instance.background_supervisor",
-      "imported": "app.workers.many_binding_dispatch",
-      "tracking": "#6846"
-    },
-    {
-      "rule": "memory-forward-only",
-      "importer": "app.instance.binding_removal",
-      "imported": "app.jobs.episodes_projection",
-      "tracking": "#6846"
-    },
-    {
-      "rule": "memory-forward-only",
       "importer": "app.instance.binding_removal",
       "imported": "app.services.outbox",
-      "tracking": "#6846"
-    },
-    {
-      "rule": "memory-forward-only",
-      "importer": "app.instance.binding_removal",
-      "imported": "app.standing_questions.projection",
-      "tracking": "#6846"
-    },
-    {
-      "rule": "memory-forward-only",
-      "importer": "app.instance.binding_removal",
-      "imported": "app.watcher.registry",
-      "tracking": "#6846"
-    },
-    {
-      "rule": "memory-forward-only",
-      "importer": "app.instance.binding_removal",
-      "imported": "app.watcher.vault_watcher",
-      "tracking": "#6846"
-    },
-    {
-      "rule": "memory-forward-only",
-      "importer": "app.instance.binding_removal",
-      "imported": "app.workers.outbox_worker",
       "tracking": "#6846"
     },
     {
@@ -1286,42 +1142,6 @@
       "rule": "memory-forward-only",
       "importer": "app.instance.default_vault",
       "imported": "app.services.outbox",
-      "tracking": "#6846"
-    },
-    {
-      "rule": "memory-forward-only",
-      "importer": "app.instance.many_binding_activation",
-      "imported": "app.services.outbox",
-      "tracking": "#6846"
-    },
-    {
-      "rule": "memory-forward-only",
-      "importer": "app.instance.many_binding_activation",
-      "imported": "app.services.outbox_claims",
-      "tracking": "#6846"
-    },
-    {
-      "rule": "memory-forward-only",
-      "importer": "app.instance.many_binding_activation",
-      "imported": "app.workers.many_binding_dispatch",
-      "tracking": "#6846"
-    },
-    {
-      "rule": "memory-forward-only",
-      "importer": "app.instance.runtime",
-      "imported": "app.workers.many_binding_dispatch",
-      "tracking": "#6846"
-    },
-    {
-      "rule": "memory-forward-only",
-      "importer": "app.instance.runtime",
-      "imported": "app.workers.outbox_worker",
-      "tracking": "#6846"
-    },
-    {
-      "rule": "memory-forward-only",
-      "importer": "app.instance.settings_rebind",
-      "imported": "app.watcher.settings_rebind",
       "tracking": "#6846"
     },
     {
@@ -1382,18 +1202,6 @@
       "rule": "memory-forward-only",
       "importer": "app.receipts.youtube_sync_receipts",
       "imported": "app.knowledge_acquisition.source_registry",
-      "tracking": "#6846"
-    },
-    {
-      "rule": "memory-forward-only",
-      "importer": "app.stores.plan_store",
-      "imported": "app.planner.schema",
-      "tracking": "#6846"
-    },
-    {
-      "rule": "memory-forward-only",
-      "importer": "app.stores.relation_candidates",
-      "imported": "app.agents.base.audit",
       "tracking": "#6846"
     },
     {

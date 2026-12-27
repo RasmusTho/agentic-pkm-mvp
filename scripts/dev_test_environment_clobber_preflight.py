@@ -92,21 +92,16 @@ def _deploy_env_file_interpolation_environ(
     """
     # Imported lazily like main()'s checker import: sys.path gains the repo
     # root only once _repo_root() has run.
-    from app.release_channels.channel_isolation_preflight import (
-        _parse_env_file_text,
-    )
+    from scripts.compose_env import channel_interpolation_values, channel_selected_values
 
     merged: dict[str, str] = {}
     env_file = root / "config" / "deploy" / f"{channel}.env"
     try:
-        text = env_file.read_text(encoding="utf-8")
-    except OSError:
+        text = env_file.read_bytes().decode("utf-8")
+    except FileNotFoundError:
         text = ""
-    if text:
-        parsed = _parse_env_file_text(text)
-        merged.update(
-            {key: value for key, value in parsed.items() if value is not None}
-        )
+    pin_values = channel_interpolation_values(text) if text else {}
+    merged.update(pin_values)
     merged.update(os.environ)
 
     # ``deploy_channel_compose`` resolves this selector before calling
@@ -114,7 +109,14 @@ def _deploy_env_file_interpolation_environ(
     # may override it, but when it does not the test channel must still use
     # its wrapper-derived ``tmp-test`` default rather than the base-compose
     # expression's dev-shaped fallback.
-    merged.setdefault("WATCHER_RUNTIME_ENV_FILE", _RUNTIME_ENV_DEFAULTS[channel])
+    if os.environ.get("HOST_SECRET_PROVIDER") == "bws":
+        selected = os.environ.get("BWS_DEPLOY_RUNTIME_ENV_FILE", "")
+        if not selected.startswith("/"):
+            raise ValueError("invalid runtime selector")
+    else:
+        selected = channel_selected_values(text, {"WATCHER_RUNTIME_ENV_FILE"}, syntax="plain").get("WATCHER_RUNTIME_ENV_FILE") if text else None
+        selected = selected or _RUNTIME_ENV_DEFAULTS[channel]
+    merged["WATCHER_RUNTIME_ENV_FILE"] = selected
     return merged
 
 
@@ -153,10 +155,15 @@ def main(argv: list[str], root: Path | None = None) -> int:
     # selected `--env-file config/deploy/<channel>.env` under the invoking
     # shell, and no repo-root `.env` contribution at all (a `--env-file`
     # replaces it) — see the module docstring (#4613).
+    try:
+        environ = _deploy_env_file_interpolation_environ(root, channel)
+    except (OSError, UnicodeError, ValueError, LookupError):
+        print(json.dumps({"status": "blocked", "channel": channel, "reason": "invalid_channel_pin"}))
+        return 1
     result = check_environment_env_file_clobber(
         compose_path,
         channel,
-        environ=_deploy_env_file_interpolation_environ(root, channel),
+        environ=environ,
         load_dotenv=False,
     )
 

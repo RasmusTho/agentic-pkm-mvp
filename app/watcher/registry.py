@@ -24,7 +24,6 @@ import yaml
 from app.agents.panel.agent import handle_note_update
 from app.agents.panel.writeback import upsert_executed_ids
 from app.config.database import explicit_runtime_database_url
-from app.briefing.trigger import scheduled_briefing_tick
 from app.agents.panel_agent.policy import (
     watcher_panel_candidate_for_path,
     watcher_panel_writeback_allowed,
@@ -35,7 +34,6 @@ from app.knowledge.errors import KnowledgeWriteConflict
 from app.knowledge.multiwriter import is_conflict_artifact
 from app.knowledge.write_ops import read_note_text_with_version
 from app.knowledge.write_ops import write_note_from_absolute
-from app.journaling.review import process_journal_reviews_tick
 from app.objects import resolve_canonical_object_id
 from app.services.companion_note import is_companion_path
 from app.services.note_uuid import ensure_note_uuid
@@ -48,7 +46,7 @@ from app.services.outbox import (
     write_outbox_event,
 )
 from app.settings.env_defaults import env_str
-from app.settings.locations import LEGACY_COMPILED_DIR
+from app.config.locations import LEGACY_COMPILED_DIR
 from app.settings.panel_actions import PanelActionMapping, load_panel_action_mappings
 from app.settings.tiering import resolve_dev_lab_env_typed, resolve_dev_lab_env_value
 from app.settings.watcher_settings import load_watcher_settings, resolve_auto_exec_enabled
@@ -156,8 +154,11 @@ class RegistryIngestObservation:
 def ingest_vault_changed_payload(
     *, vault_root: Path, relative_path: Path, mtime: float,
     content_hash: str | None, watcher: str,
+    fingerprint: Callable[[bytes], str] | None = None,
 ) -> dict[str, object]:
     """Build the canonical registry watcher payload without emitting it."""
+    if fingerprint is None:
+        raise RuntimeError("Watcher commitment fingerprint interpretation is required.")
     payload: dict[str, object] = {
         "vault_path": str(vault_root / relative_path),
         "relative_path": str(relative_path),
@@ -170,10 +171,7 @@ def ingest_vault_changed_payload(
     try:
         data = (vault_root / relative_path).read_bytes()
         if content_hash and hashlib.sha256(data).hexdigest() == content_hash:
-            from app.episode_debrief.evidence import commitment_content_fingerprint
-            from scripts.yaml_roundtrip import load_frontmatter
-            fields, body = load_frontmatter(data.decode("utf-8"))
-            payload["extensions"] = {"episode_debrief_content_fingerprint": commitment_content_fingerprint(fields, body)}
+            payload["extensions"] = {"episode_debrief_content_fingerprint": fingerprint(data)}
     except (OSError, UnicodeError, ValueError):
         pass
     return payload
@@ -859,6 +857,15 @@ class RegistryConfig:
             watcher_run_log=watcher_run_log,
             idle_max_sleep_seconds=idle_max_sleep_seconds,
         )
+
+
+@dataclass(frozen=True)
+class ScheduledFeatureOperations:
+    """Feature-owned operations composed by the running watcher process."""
+
+    briefing_tick: Callable[..., Any]
+    youtube_sync_tick: Callable[..., Any]
+    journal_review_tick: Callable[..., Any]
 
 
 @dataclass
@@ -2138,6 +2145,7 @@ def _emit_changed_entry(
     action_mappings: Mapping[str, PanelActionMapping],
     process_panel_notes_inline: bool,
     allow_source_writeback: bool = True,
+    ingest_changed_payload: Callable[..., dict[str, object]] | None = None,
 ) -> str | None:
     rel_path = str(entry.rel_path)
     previous_file_state = state.file_entry(rel_path)
@@ -2193,6 +2201,8 @@ def _emit_changed_entry(
         if state.throttle_priority == rel_path:
             state.clear_throttle_priority()
         return None
+    if spec.emit_event != PANEL_SCAN_REQUESTED and ingest_changed_payload is None:
+        raise RuntimeError("Watcher ingest payload interpretation is required before delivery.")
     current_mtime = entry.mtime
     current_digest = entry.digest
     if spec.emit_event == INGEST_VAULT_CHANGED and allow_source_writeback:
@@ -2210,6 +2220,7 @@ def _emit_changed_entry(
             content_hash=current_digest,
             state=state,
             required_db=required_db,
+            ingest_changed_payload=ingest_changed_payload,
         )
     except Exception:
         # Delivery and its durable observation cursor are one state
@@ -2268,6 +2279,7 @@ def _emit_watch_event(
     content_hash: str | None,
     state: WatcherState,
     required_db: bool | None = None,
+    ingest_changed_payload: Callable[..., dict[str, object]] | None = None,
 ) -> str | None:
     if spec.emit_event == "panel.scan.requested":
         trace_id = uuid4().hex
@@ -2319,7 +2331,9 @@ def _emit_watch_event(
         return trace_id
 
     trace_id = uuid4().hex
-    payload = ingest_vault_changed_payload(
+    if ingest_changed_payload is None:
+        raise RuntimeError("Watcher ingest payload interpretation is required before delivery.")
+    payload = ingest_changed_payload(
         vault_root=vault_root,
         relative_path=rel_path,
         mtime=mtime,
@@ -2456,6 +2470,7 @@ def _run_spec_tick(
     observation_only: bool = False,
     legacy_screen_retention_reader: Callable[[VaultContext], tuple[bool, Any]] | None = None,
     screen_control_grant_revoker: Callable[..., None] | None = None,
+    ingest_changed_payload: Callable[..., dict[str, object]] | None = None,
 ) -> dict[str, object]:
     tick_start = now
     handled_settings_sources = handled_settings_sources if handled_settings_sources is not None else set()
@@ -2756,6 +2771,7 @@ def _run_spec_tick(
                 action_mappings=action_mappings,
                 process_panel_notes_inline=process_panel_notes_inline,
                 allow_source_writeback=allow_source_writeback,
+                ingest_changed_payload=ingest_changed_payload,
             )
             committed_observations[str(entry.rel_path)] = {
                 name: (
@@ -2973,6 +2989,8 @@ def _run_many_binding_watcher_cycle(
     process_panel_notes_inline: bool,
     legacy_screen_retention_reader: Callable[[VaultContext], tuple[bool, Any]] | None = None,
     screen_control_grant_revoker: Callable[..., None] | None = None,
+    scheduled_feature_operations: ScheduledFeatureOperations | None = None,
+    ingest_changed_payload: Callable[..., dict[str, object]] | None = None,
 ) -> dict[str, dict[str, object]]:
     """MVR-06D: one independent watcher cycle per running binding lifecycle.
 
@@ -3015,6 +3033,8 @@ def _run_many_binding_watcher_cycle(
                 sync_cadence=memory.sync.setdefault(binding, SyncTickCadence()),
                 legacy_screen_retention_reader=legacy_screen_retention_reader,
                 screen_control_grant_revoker=screen_control_grant_revoker,
+                scheduled_feature_operations=scheduled_feature_operations,
+                ingest_changed_payload=ingest_changed_payload,
             )
         finally:
             _MANY_BINDING_TARGET.reset(token)
@@ -3065,6 +3085,8 @@ def _run_registry_cycle(
     sync_cadence: SyncTickCadence | None = None,
     legacy_screen_retention_reader: Callable[[VaultContext], tuple[bool, Any]] | None = None,
     screen_control_grant_revoker: Callable[..., None] | None = None,
+    scheduled_feature_operations: ScheduledFeatureOperations | None = None,
+    ingest_changed_payload: Callable[..., dict[str, object]] | None = None,
 ) -> dict[str, dict[str, object]]:
     """Run one complete compatibility-aware watcher cycle under the ingress fence."""
 
@@ -3145,6 +3167,7 @@ def _run_registry_cycle(
                 retain_unemitted_observations=rebind_observation_revision,
                 legacy_screen_retention_reader=legacy_screen_retention_reader,
                 screen_control_grant_revoker=screen_control_grant_revoker,
+                ingest_changed_payload=ingest_changed_payload,
             )
             for spec in cfg.specs
         }
@@ -3182,13 +3205,30 @@ def _run_registry_cycle(
                 cfg,
                 now=now,
                 cadence=briefing_cadence,
+                operation=(
+                    scheduled_feature_operations.briefing_tick
+                    if scheduled_feature_operations is not None
+                    else None
+                ),
             )
             summaries["youtube_sync"] = _run_youtube_sync_tick(
                 cfg,
                 now=now,
                 cadence=sync_cadence,
+                operation=(
+                    scheduled_feature_operations.youtube_sync_tick
+                    if scheduled_feature_operations is not None
+                    else None
+                ),
             )
-            summaries["journal_review"] = _run_journal_review_tick(cfg)
+            summaries["journal_review"] = _run_journal_review_tick(
+                cfg,
+                operation=(
+                    scheduled_feature_operations.journal_review_tick
+                    if scheduled_feature_operations is not None
+                    else None
+                ),
+            )
         if reconciler is not None and rebind_cycle is not None:
             receipt = reconciler.finish_cycle(
                 rebind_cycle,
@@ -3213,6 +3253,8 @@ def run_registry_once(
     _loaded_config: RegistryConfig | None = None,
     legacy_screen_retention_reader: Callable[[VaultContext], tuple[bool, Any]] | None = None,
     screen_control_grant_revoker: Callable[..., None] | None = None,
+    scheduled_feature_operations: ScheduledFeatureOperations | None = None,
+    ingest_changed_payload: Callable[..., dict[str, object]] | None = None,
 ) -> dict[str, dict[str, object]]:
     cfg = _loaded_config or load_registry_config(config_path)
     many = _many_binding_watcher_supervisor()
@@ -3227,6 +3269,8 @@ def run_registry_once(
             process_panel_notes_inline=True,
             legacy_screen_retention_reader=legacy_screen_retention_reader,
             screen_control_grant_revoker=screen_control_grant_revoker,
+            scheduled_feature_operations=scheduled_feature_operations,
+            ingest_changed_payload=ingest_changed_payload,
         )
         _write_many_binding_heartbeat(cfg, memory, now=now)
         return many_summaries
@@ -3245,6 +3289,8 @@ def run_registry_once(
         process_panel_notes_inline=True,
         legacy_screen_retention_reader=legacy_screen_retention_reader,
         screen_control_grant_revoker=screen_control_grant_revoker,
+        scheduled_feature_operations=scheduled_feature_operations,
+        ingest_changed_payload=ingest_changed_payload,
     )
     enqueue_failures_total = sum(state.enqueue_failures_total for state in states.values())
     write_registry_heartbeat(
@@ -3303,6 +3349,8 @@ def run_registry_forever(
     _loaded_config: RegistryConfig | None = None,
     legacy_screen_retention_reader: Callable[[VaultContext], tuple[bool, Any]] | None = None,
     screen_control_grant_revoker: Callable[..., None] | None = None,
+    scheduled_feature_operations: ScheduledFeatureOperations | None = None,
+    ingest_changed_payload: Callable[..., dict[str, object]] | None = None,
 ) -> None:
     cfg = _loaded_config or load_registry_config(config_path)
     many = _many_binding_watcher_supervisor()
@@ -3323,6 +3371,8 @@ def run_registry_forever(
                 process_panel_notes_inline=False,
                 legacy_screen_retention_reader=legacy_screen_retention_reader,
                 screen_control_grant_revoker=screen_control_grant_revoker,
+                scheduled_feature_operations=scheduled_feature_operations,
+                ingest_changed_payload=ingest_changed_payload,
             )
             _write_many_binding_heartbeat(cfg, memory, now=now)
             tick += 1
@@ -3411,6 +3461,8 @@ def run_registry_forever(
             sync_cadence=sync_cadence,
             legacy_screen_retention_reader=legacy_screen_retention_reader,
             screen_control_grant_revoker=screen_control_grant_revoker,
+            scheduled_feature_operations=scheduled_feature_operations,
+            ingest_changed_payload=ingest_changed_payload,
         )
         enqueue_failures_total = sum(state.enqueue_failures_total for state in states.values())
         write_registry_heartbeat(
@@ -3459,6 +3511,7 @@ def _run_briefing_tick(
     *,
     now: float,
     cadence: BriefingTickCadence,
+    operation: Callable[..., Any] | None = None,
 ) -> dict[str, object]:
     """Run the sparse Daily Briefing hook once per registry cycle."""
 
@@ -3466,11 +3519,13 @@ def _run_briefing_tick(
         return {"triggered": False, "reason": "watcher_disabled"}
     if cfg.stop_file.exists():
         return {"triggered": False, "reason": "watcher_paused"}
+    if operation is None:
+        return {"triggered": False, "reason": "feature_not_composed"}
     if not cadence.claim_if_due(now=now):
         return {"triggered": False, "reason": "cadence_not_due"}
     try:
         context = VaultManager().validate_vault(cfg.vault_path)
-        result = scheduled_briefing_tick(
+        result = operation(
             vault_context=context,
             now=datetime.fromtimestamp(now, tz=timezone.utc),
         )
@@ -3489,6 +3544,7 @@ def _run_youtube_sync_tick(
     *,
     now: float,
     cadence: SyncTickCadence,
+    operation: Callable[..., Any] | None = None,
 ) -> dict[str, object]:
     """Run the sparse YouTube source-sync hook once per registry cycle (YSS-06).
 
@@ -3498,10 +3554,9 @@ def _run_youtube_sync_tick(
     false means zero work and zero egress — the gates are checked before the
     scheduler is even constructed, so a disabled runner never touches the lease.
 
-    This function reads neither key itself. Both are resolved one layer down in
-    `app.knowledge_acquisition.sync_runtime` through
-    `SettingsService.resolve_accepted_runtime_gating`, the governed accessor
-    that fails closed to the safe default on unreceipted disk input.
+    This function reads neither key itself. The supplied feature operation
+    resolves both through its governed settings accessor, which fails closed
+    to the safe default on unreceipted disk input.
 
     Exception-isolated like the relevance tick: a sync failure can never break
     vault watching, which is the tick host's actual job.
@@ -3511,6 +3566,8 @@ def _run_youtube_sync_tick(
         return {"triggered": False, "reason": "watcher_disabled"}
     if cfg.stop_file.exists():
         return {"triggered": False, "reason": "watcher_paused"}
+    if operation is None:
+        return {"triggered": False, "reason": "feature_not_composed"}
     if not cadence.claim_if_due(now=now):
         return {"triggered": False, "reason": "cadence_not_due"}
     try:
@@ -3518,24 +3575,28 @@ def _run_youtube_sync_tick(
         if context.status != "selected" or not context.active_vault_path:
             return {"triggered": False, "reason": "vault_not_selected"}
 
-        from app.knowledge_acquisition.sync_runtime import run_scheduled_sync_tick
-
         # `now` is the cycle's cadence timestamp, possibly old after scans or
         # briefing. Lease ownership must use the clock at actual tick entry.
-        outcome = run_scheduled_sync_tick(vault_context=context)
+        outcome = operation(vault_context=context)
         return {"triggered": outcome.reason == "ran", **outcome.as_dict()}
     except Exception as exc:
         logger.exception("youtube source sync tick failed")
         return {"triggered": False, "reason": "sync_failed", "error": str(exc)}
 
 
-def _run_journal_review_tick(cfg: RegistryConfig) -> dict[str, object]:
+def _run_journal_review_tick(
+    cfg: RegistryConfig,
+    *,
+    operation: Callable[..., Any] | None = None,
+) -> dict[str, object]:
     """Advance durable checked journal intent on every production watcher cycle."""
 
     if not cfg.enable:
         return {"scanned": 0, "reason": "watcher_disabled"}
     if cfg.stop_file.exists():
         return {"scanned": 0, "reason": "watcher_paused"}
+    if operation is None:
+        return {"scanned": 0, "reason": "feature_not_composed"}
     try:
         context = VaultManager().validate_vault(cfg.vault_path)
         if context.status != "selected" or not context.active_vault_path:
@@ -3546,7 +3607,7 @@ def _run_journal_review_tick(cfg: RegistryConfig) -> dict[str, object]:
             if override
             else cfg.state_dir / "journal-review-outbox.jsonl"
         )
-        result = process_journal_reviews_tick(
+        result = operation(
             vault_context=context,
             outbox_path=receipt_path,
         )

@@ -93,3 +93,68 @@ def test_live_smoke_asserts_runtime_channel_without_vault_marker() -> None:
     assert 'COMPANION_UI_EXPECTED_SHA="${target_sha}"' in deploy_script
     assert "workspace-vault-channel" not in live_test
     assert "connection refused" in live_test.lower() or "response is not None" in live_test
+
+
+_DATABASE_SELECTORS = {
+    "DATABASE_URL": "postgresql://app@db:5432/app",
+    "DB_DSN": "postgresql://app@db:5432/app",
+    "BUILDEROPS_DATABASE_URL": "postgresql://app@db:5432/app",
+    "DATABASE_PASSWORD_FILE": "/run/yggdrasil/postgres/prod/password",
+    "PKM_DB_HOST": "127.0.0.1",
+    "POSTGRES_DB": "app",
+    "PGHOST": "127.0.0.1",
+    "PGPORT": "15432",
+    "PGDATABASE": "app",
+}
+
+
+@pytest.mark.parametrize("target", ["preflight", "prod"])
+def test_smoke_pytest_runs_without_inherited_database_selectors(
+    tmp_path: Path, target: str
+) -> None:
+    """The native PROD worker exports the PROD DSN; the browser smoke must not inherit it.
+
+    tests/conftest.py refuses any pytest session whose database selectors look like
+    production, so an inherited PROD DSN made the pre-mutation preflight fail on every
+    native PROD deploy and would fail the post-deploy smoke the same way.
+    """
+    calls_path = tmp_path / "calls.jsonl"
+    fake_python = tmp_path / "python"
+    fake_python.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, sys\n"
+        "from pathlib import Path\n"
+        "with Path(os.environ['SMOKE_TEST_CALLS']).open('a') as calls:\n"
+        "    calls.write(json.dumps({'argv': sys.argv[1:], 'env': dict(os.environ)}) + '\\n')\n"
+        "if sys.argv[1:2] == ['-c']:\n"
+        "    raise SystemExit(0)\n"
+        "if '--collect-only' in sys.argv:\n"
+        "    print('SKIPPED [1] live smoke: Set COMPANION_UI_SMOKE_URL')\n"
+        "    raise SystemExit(5)\n"
+        "raise SystemExit(0)\n",
+        encoding="utf-8",
+    )
+    fake_python.chmod(0o755)
+    result = subprocess.run(
+        ["bash", str(REPO_ROOT / "scripts/companion_ui_postdeploy_smoke.sh"), target],
+        env={
+            **os.environ,
+            **_DATABASE_SELECTORS,
+            "PYTHON": str(fake_python),
+            "SMOKE_TEST_CALLS": str(calls_path),
+            "COMPANION_UI_EXPECTED_SHA": "0" * 40,
+        },
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert result.returncode == 0, result.stderr[-500:]
+    calls = [json.loads(line) for line in calls_path.read_text().splitlines()]
+    pytest_calls = [call for call in calls if call["argv"][:2] == ["-m", "pytest"]]
+    assert len(pytest_calls) == 1
+    inherited = sorted(set(_DATABASE_SELECTORS) & set(pytest_calls[0]["env"]))
+    assert inherited == []
+    assert pytest_calls[0]["env"]["SMOKE_TEST_CALLS"] == str(calls_path)
+    if target == "prod":
+        assert pytest_calls[0]["env"]["COMPANION_UI_EXPECTED_CHANNEL"] == "prod"
+        assert pytest_calls[0]["env"]["COMPANION_UI_SMOKE_URL"] == "http://127.0.0.1:8113/"

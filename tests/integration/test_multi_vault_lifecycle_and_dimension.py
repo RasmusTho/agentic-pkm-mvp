@@ -11,6 +11,8 @@ production watcher and worker.
 
 from __future__ import annotations
 
+from app.cli.watcher import observed_ingest_payload
+
 import json
 from pathlib import Path
 
@@ -138,7 +140,7 @@ def test_parent_dimension_background_acceptance(tmp_path, monkeypatch) -> None:
     monkeypatch.setattr(watcher_registry, "_emit_watch_event", emit)
     (Path(a.path) / "work-a.md").write_text("a\n", encoding="utf-8")
     (Path(b.path) / "work-b.md").write_text("b\n", encoding="utf-8")
-    assert set(watcher_registry.run_registry_once(config)) == set(pair)
+    assert set(watcher_registry.run_registry_once(config, ingest_changed_payload=observed_ingest_payload())) == set(pair)
     by_note = {note: binding for binding, note in stamped}
     assert by_note[str(Path(a.path) / "work-a.md")] == pair[0]
     assert by_note[str(Path(b.path) / "work-b.md")] == pair[1]

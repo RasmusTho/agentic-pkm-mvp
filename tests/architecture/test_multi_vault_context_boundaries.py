@@ -620,7 +620,7 @@ def test_background_consumers_use_lifecycle_seam() -> None:
     from app.instance.background_supervisor import BackgroundLifecycle
 
     assert BackgroundLifecycle.__annotations__["context"] == "ActiveContextSetV1 | None"
-    assert "from app.vault.active_context_v1 import ActiveContextSetV1" in (
+    assert "from app.domain.active_context_v1 import ActiveContextSetV1" in (
         Path(background_supervisor.__file__).read_text(encoding="utf-8")
     )
 

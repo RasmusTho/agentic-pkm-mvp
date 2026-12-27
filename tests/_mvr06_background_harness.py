@@ -14,6 +14,9 @@ from contextlib import redirect_stdout
 from io import StringIO
 from pathlib import Path
 
+from click.testing import CliRunner
+
+from app.cli import cli as application_cli
 from app.instance.mvr05_cutover import (
     discover_db_producer_fence,
     record_mvr05_runtime_floor,
@@ -27,6 +30,15 @@ from tests.helpers.instance_storage_capability import STORAGE_MUTATION_CAPABILIT
 
 
 def cli(*args: str) -> dict:
+    if args and args[0] in {
+        "binding-remove",
+        "binding-reactivate",
+        "binding-lifecycle-recover",
+    }:
+        result = CliRunner().invoke(application_cli, list(args))
+        payload = json.loads(result.output.strip().splitlines()[-1])
+        payload["_exit_code"] = result.exit_code
+        return payload
     buffer = StringIO()
     with redirect_stdout(buffer):
         code = instance_runtime_main(list(args))

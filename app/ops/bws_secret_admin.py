@@ -16,7 +16,7 @@ from uuid import UUID
 from app.ops.bws_secret_reader import _sdk_client
 from app.ops.host_secret_bootstrap import _security_framework_keychain_lookup
 from app.ops.host_secret_contract import (
-    BWS_IDENTITIES, CHANNEL_PROJECTS, KARAKEEP_SECRETS,
+    BWS_IDENTITIES, CHANNEL_PROJECTS,
 )
 
 DEVUI_TARGET = 'bob-1'
@@ -152,8 +152,6 @@ class BwsSecretAdmin:
             return self.config.projects()[project]
         prefix, _, logical = identity.partition('/')
         scope = BWS_IDENTITIES.get(logical)
-        if logical in KARAKEEP_SECRETS and prefix not in {'dev', 'test'}:
-            raise SecretAdminError()
         configured_projects = self.config.projects()
         if scope == 'shared':
             allowed = prefix == 'shared' and project in {'non-prod', 'prod'}

@@ -78,18 +78,6 @@ class ObservedSideEffect:
 # new direct side-effect call appears, this test fails until the call is either
 # routed through EXE or deliberately documented here.
 ALLOWED_DIRECT_SIDE_EFFECTS: dict[SideEffectCall, AllowedSideEffect] = {
-    SideEffectCall("app/agents/base/audit.py", "_cache_and_maybe_persist", "path.parent.mkdir"): AllowedSideEffect(
-        1,
-        "Legacy optional AUDIT_LOG_PATH file sink for local audit visibility.",
-    ),
-    SideEffectCall("app/agents/base/audit.py", "_cache_and_maybe_persist", "path.open"): AllowedSideEffect(
-        1,
-        "Legacy optional AUDIT_LOG_PATH append sink for local audit visibility.",
-    ),
-    SideEffectCall("app/agents/base/audit.py", "audit_log", "audit_event"): AllowedSideEffect(
-        1,
-        "Legacy agent audit service call; not an autonomous external tool execution.",
-    ),
     SideEffectCall("app/agents/chunker/agent.py", "chunk_object", "audit_event"): AllowedSideEffect(
         1,
         "Legacy pipeline audit hook for chunking.",

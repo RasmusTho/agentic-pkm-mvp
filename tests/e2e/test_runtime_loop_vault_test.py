@@ -1,3 +1,4 @@
+from app.cli.watcher import question_observation_operations
 import importlib
 import json
 from pathlib import Path
@@ -36,6 +37,7 @@ def test_runtime_loop_run_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
 
     snapshot_path = tmp_path / "snapshot.json"
     cfg = RuntimeLoopConfig(
+        question_operations=question_observation_operations(),
         snapshot_path=snapshot_path,
         max_notes=50,
         force=True,

@@ -35,6 +35,14 @@ append-only/provenance/read-gate discipline or risking silent loss.
    lock. The location ref carries an opaque digest of the producing archive identity, never a path;
    process or DB-fence loss must leave either no object or a durable, retryable cleanup ref.
 
+The CLI and operation runtime supply the platform archive-volume authority at composition.
+Heimdal requests channel metadata and readiness through `app.heimdal.archive_volume`.
+The platform issues and authenticates its process-local proofs, including archive identity,
+mountpoint and generation. The raw store retains the supplied verifier with the active
+binding and checks it before relocation or cold access. Unavailable or counterfeit authority
+fails closed before any archive write. The archive receipt and recovery protocol remain
+owned by Heimdal.
+
 ## Acceptance criteria
 
 - [x] Records are archive-eligible only after seven days and never after configured retention expiry.

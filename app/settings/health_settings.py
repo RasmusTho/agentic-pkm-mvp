@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from app.settings.source import SettingsSource, build_source
-from app.settings.locations import (
+from app.config.locations import (
     LEGACY_HEALTH_SETTINGS,
     contained_settings_path,
     resolve_settings_file,

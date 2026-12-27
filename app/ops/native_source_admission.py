@@ -17,6 +17,7 @@ from typing import Any, TYPE_CHECKING
 from uuid import UUID
 
 from app.ops.postgres_deploy import AuthorityCutover, PostgresDeployError
+from app.remote_mcp.compose_overlay import REMOTE_SERVICES
 
 if TYPE_CHECKING:
     from app.ops.postgres_deploy_linux import LinuxEffects, SourceIdentityRuntimeSnapshot
@@ -28,7 +29,7 @@ def _digest(value: Any) -> str:
 
 def strict_census(
     rows: Any, *, ids: list[str], compose: Any, channel: str,
-    transitioning_writers: tuple[str, ...],
+    transitioning_writers: tuple[str, ...], source_installation: bool = False,
 ) -> tuple[str, str]:
     """Classify every effective service and every installed container, closed-world."""
     from app.instance.mvr05_cutover import _service_role
@@ -55,13 +56,18 @@ def strict_census(
             if (not isinstance(service, dict) or _service_role(name, service) != roles[name]
                 or (name in one_shots and service.get('restart', 'no') not in {'', 'no'})):
                 raise ValueError
+        # A source install leaves the separately rendered ADR-0070 overlay in
+        # place. Its containers must pass the same checks and both fingerprints.
+        allowed = set(services)
+        if source_installation:
+            allowed.update(REMOTE_SERVICES)
         installed: dict[str, Any] = {}
         retained: dict[str, Any] = {}
         for row in rows:
             config, state = row['Config'], row['State']
             labels = config['Labels']
             service = labels['com.docker.compose.service']
-            if (service not in services or service in installed
+            if (service not in allowed or service in installed
                 or labels.get('com.docker.compose.project') != 'pkm-' + channel
                 or labels.get('com.docker.compose.oneoff', 'False') not in {'False', 'false', 'True', 'true'}
                 or (labels.get('com.docker.compose.oneoff', 'False').lower() == 'true'

@@ -19,7 +19,13 @@ def test_status_slice_wired_into_system_status(monkeypatch: pytest.MonkeyPatch) 
         queue={"depth": 2, "dead_letters": 0},
         quota={"spent_today": 2, "budget": 10000, "exhausted": False},
     )
-    monkeypatch.setattr(status_service, "_get_youtube_sync_status", lambda: expected)
+    from app.ops.host_secret_bootstrap import load_runtime_secret_values
+
+    def status_slice(runtime_secret_lookup):
+        assert runtime_secret_lookup is load_runtime_secret_values
+        return expected
+
+    monkeypatch.setattr(status_service, "_get_youtube_sync_status", status_slice)
 
     response = TestClient(app).get("/api/status")
 

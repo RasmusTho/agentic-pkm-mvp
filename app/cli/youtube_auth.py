@@ -1,4 +1,4 @@
-"""Read-only YouTube account status for operators."""
+"""YouTube account status and explicit device connection for operators."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ from app.cli.youtube_inbox_dev import (
     _safe_cli_failure,
     build_youtube_inbox_dev_services,
 )
-from app.config.environment import ENV_DEV, ENV_TEST, active_environment
+from app.config.environment import ENV_DEV, ENV_PROD, ENV_TEST, active_environment
 from app.knowledge_acquisition.youtube_account_binding import AccountBindingStore
 from app.knowledge_acquisition.youtube_oauth import (
     DeviceAuthorizationPending,
@@ -24,6 +24,7 @@ from app.knowledge_acquisition.youtube_oauth import (
 )
 from app.ops.host_secret_bootstrap import (
     HOST_SECRET_RUNTIME_ENV_FILE,
+    load_runtime_secret_values,
     materialize_consumer_environment,
 )
 from app.knowledge_acquisition.youtube_token_store import (
@@ -40,13 +41,13 @@ _YOUTUBE_RUNTIME_BINDINGS = (
 
 
 def _require_connect_environment(target: str) -> None:
-    if target not in {ENV_DEV, ENV_TEST}:
-        raise click.ClickException("YouTube OAuth connect is limited to dev or test")
+    if target not in {ENV_DEV, ENV_TEST, ENV_PROD} or not os.getenv("PKM_ENVIRONMENT", "").strip():
+        raise click.ClickException("youtube-auth connect requires explicit PKM_ENVIRONMENT")
     try:
         current = active_environment()
     except ValueError as exc:
         raise click.ClickException(
-            "youtube-auth connect requires PKM_ENVIRONMENT=dev or PKM_ENVIRONMENT=test"
+            "youtube-auth connect requires PKM_ENVIRONMENT set to dev, test or prod"
         ) from exc
     if current != target:
         raise click.ClickException(
@@ -66,11 +67,13 @@ def _youtube_runtime_secret_environment(
             raise click.ClickException(
                 "YouTube runtime secret handoff is incomplete; refusing to connect"
             )
-        # A running API/worker process already received the declared channel
+        # A running API process already received the declared channel
         # handoff from native/BWS delivery. Reuse that exact boundary instead
-        # of attempting a macOS Keychain lookup from a Linux TEST container.
+        # of attempting a macOS Keychain lookup from a Linux runtime.
         yield inherited
         return
+    if channel == ENV_PROD:
+        raise click.ClickException("PROD requires the native YouTube API runtime handoff")
     if inherited.get(HOST_SECRET_RUNTIME_ENV_FILE):
         # Native/Compose may provide the declared env-file pointer rather than
         # copying bindings into the process environment. The consumer loader
@@ -106,7 +109,7 @@ def _view() -> dict[str, object]:
             return {"status": "absent", "reason_code": "auth_missing", "scopes": [], "token_store": "encrypted"}
         if len(rows) != 1:
             return {**unavailable, "reason_code": "ambiguous_bindings"}
-        store = YouTubeTokenStore(read_only=True)
+        store = YouTubeTokenStore(read_only=True, runtime_secret_lookup=load_runtime_secret_values)
         result = youtube_account_status(rows[0].account_binding_id, binding_store=bindings, token_store=store)
         state = result.get("status")
         reason = result.get("reason_code")
@@ -140,13 +143,13 @@ def status(as_json: bool) -> None:
         raise click.exceptions.Exit(1)
 
 
-@youtube_auth.command(name="connect", help="Connect one non-production account with device OAuth.")
+@youtube_auth.command(name="connect", help="Connect one account with device OAuth.")
 @click.option(
     "--environment",
     "target_environment",
-    type=click.Choice([ENV_DEV, ENV_TEST], case_sensitive=True),
+    type=click.Choice([ENV_DEV, ENV_TEST, ENV_PROD], case_sensitive=True),
     required=True,
-    help="The isolated non-production channel whose OAuth state is being changed.",
+    help="The channel whose OAuth state is being changed.",
 )
 def connect(target_environment: str) -> None:
     """Run the existing device binder through the declared host-secret boundary."""
@@ -158,7 +161,7 @@ def connect(target_environment: str) -> None:
             # Fail before device consent when the delivered encryption boundary
             # is absent or malformed; otherwise the flow would only fail after
             # Google consent, when the account is first persisted.
-            resolve_token_store_key(environment)
+            resolve_token_store_key(environment, runtime_secret_lookup=load_runtime_secret_values)
             services = build_youtube_inbox_dev_services(environment=environment)
             connection = services.binder.start_device_connection()
             click.echo(json.dumps({"status": "authorization_required", **connection.public_view()}, sort_keys=True))

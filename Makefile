@@ -347,7 +347,7 @@ ci-smoke: smoke
 
 indexer-run:
 	@echo "indexer-run: app.indexer.runner has been removed (#2480)."
-	@echo "Use the DB outbox worker path instead: PYTHONPATH=\"$(PWD)\" $(PYTHON) -m app.workers.outbox_worker"
+	@echo "Use the DB outbox worker path instead: PYTHONPATH=\"$(PWD)\" $(PYTHON) -m app.cli.outbox_worker"
 
 setup-merge-driver:
 	git config merge.semanticmd.name "Semantic Markdown merge"

@@ -11,7 +11,7 @@ from app.promotion.consumer import consume_promotion_intents
 from app.settings.watcher_settings import DEFAULT_WATCHER_RUN_LOG, load_watcher_settings
 from app.watcher.events import emit_watcher_run_event
 from app.watcher.heartbeat import resolve_heartbeat_path, write_runtime_heartbeat
-from app.watcher.vault_watcher import VaultWatcher, run_watcher_tick
+from app.watcher.vault_watcher import QuestionObservationOperations, VaultWatcher, run_watcher_tick
 
 
 class OutboxPathError(ValueError):
@@ -74,6 +74,7 @@ class RuntimeLoopConfig:
     # Dedicated telemetry sink for watcher.run events (never index-outbox.jsonl).
     # If None, resolves via WATCHER_RUN_LOG_PATH env or watcher_settings.
     watcher_run_log_path: Path | None = None
+    question_operations: QuestionObservationOperations | None = None
 
 
 @dataclass
@@ -110,6 +111,7 @@ def run_once(vault_root: Path, cfg: RuntimeLoopConfig) -> RuntimeRunSummary:
         max_notes=cfg.max_notes,
         force=cfg.force,
         outbox_path=outbox_path,
+        question_operations=cfg.question_operations,
     )
 
     _emit_runtime_heartbeat(watcher_summary)

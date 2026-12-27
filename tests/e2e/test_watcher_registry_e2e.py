@@ -1,4 +1,6 @@
 
+from app.cli.watcher import observed_ingest_payload
+
 import json
 import subprocess
 import uuid
@@ -184,7 +186,7 @@ def test_watcher_registry_uses_env_paths_heals_uuid_and_applies_panel_policy(
     assert cfg.scope_glob == "*.md,**/*.md"
     assert all(spec.scope_glob == "*.md,**/*.md" for spec in cfg.specs)
 
-    registry.run_registry_forever(config_path, max_ticks=2)
+    registry.run_registry_forever(config_path, max_ticks=2, ingest_changed_payload=observed_ingest_payload())
 
     updated_frontmatter, _ = load_frontmatter(no_uuid_note.read_text(encoding="utf-8"))
     note_uuid = str((updated_frontmatter or {}).get("uuid") or "").strip()
@@ -298,7 +300,7 @@ def test_watcher_registry_uses_full_system_layout_scope_for_uat_seed(
     assert cfg.scope_glob == "capture/*.md,capture/**/*.md"
     assert all(spec.scope_glob == "capture/*.md,capture/**/*.md" for spec in cfg.specs)
 
-    registry.run_registry_forever(config_path, max_ticks=2)
+    registry.run_registry_forever(config_path, max_ticks=2, ingest_changed_payload=observed_ingest_payload())
 
     scoped_frontmatter, _ = load_frontmatter(scoped_no_uuid.read_text(encoding="utf-8"))
     scoped_uuid = str((scoped_frontmatter or {}).get("uuid") or "").strip()

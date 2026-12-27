@@ -34,6 +34,8 @@ Two ACs:
 
 from __future__ import annotations
 
+from app.cli.watcher import question_observation_operations
+
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -355,6 +357,7 @@ def test_run_watcher_tick_emits_deleted_tombstones(
     )
 
     summary_first, _ = vault_watcher.run_watcher_tick(
+        question_operations=question_observation_operations(),
         vault_root=vault,
         snapshot_path=snapshot_path,
         skip_panel=True,
@@ -373,6 +376,7 @@ def test_run_watcher_tick_emits_deleted_tombstones(
     note.unlink()
 
     summary_second, _ = vault_watcher.run_watcher_tick(
+        question_operations=question_observation_operations(),
         vault_root=vault,
         snapshot_path=snapshot_path,
         skip_panel=True,
@@ -396,6 +400,7 @@ def test_run_watcher_tick_emits_deleted_tombstones(
     # re-invoke the seam -- the watcher's own snapshot no longer tracks the
     # removed path.
     summary_third, _ = vault_watcher.run_watcher_tick(
+        question_operations=question_observation_operations(),
         vault_root=vault,
         snapshot_path=snapshot_path,
         skip_panel=True,
@@ -427,6 +432,7 @@ def test_run_watcher_tick_dry_run_never_purges(
     )
 
     vault_watcher.run_watcher_tick(
+        question_operations=question_observation_operations(),
         vault_root=vault,
         snapshot_path=snapshot_path,
         skip_panel=True,
@@ -440,6 +446,7 @@ def test_run_watcher_tick_dry_run_never_purges(
     note.unlink()
 
     summary, _ = vault_watcher.run_watcher_tick(
+        question_operations=question_observation_operations(),
         vault_root=vault,
         snapshot_path=snapshot_path,
         skip_panel=True,
@@ -494,6 +501,7 @@ def test_run_watcher_tick_falls_back_to_derived_identity(
     )
 
     vault_watcher.run_watcher_tick(
+        question_operations=question_observation_operations(),
         vault_root=vault,
         snapshot_path=snapshot_path,
         skip_panel=True,
@@ -508,6 +516,7 @@ def test_run_watcher_tick_falls_back_to_derived_identity(
     note.unlink()
 
     summary, _ = vault_watcher.run_watcher_tick(
+        question_operations=question_observation_operations(),
         vault_root=vault,
         snapshot_path=snapshot_path,
         skip_panel=True,
@@ -570,6 +579,7 @@ def test_run_watcher_tick_prefers_companion_identity(
     )
 
     vault_watcher.run_watcher_tick(
+        question_operations=question_observation_operations(),
         vault_root=vault,
         snapshot_path=snapshot_path,
         skip_panel=True,
@@ -581,6 +591,7 @@ def test_run_watcher_tick_prefers_companion_identity(
     time.sleep(0.01)
     note.unlink()
     vault_watcher.run_watcher_tick(
+        question_operations=question_observation_operations(),
         vault_root=vault,
         snapshot_path=snapshot_path,
         skip_panel=True,
@@ -639,6 +650,7 @@ def test_run_watcher_tick_rename_does_not_purge_live_identity(
     )
 
     vault_watcher.run_watcher_tick(
+        question_operations=question_observation_operations(),
         vault_root=vault,
         snapshot_path=snapshot_path,
         skip_panel=True,
@@ -655,6 +667,7 @@ def test_run_watcher_tick_rename_does_not_purge_live_identity(
     old_note.unlink()
 
     summary, _ = vault_watcher.run_watcher_tick(
+        question_operations=question_observation_operations(),
         vault_root=vault,
         snapshot_path=snapshot_path,
         skip_panel=True,

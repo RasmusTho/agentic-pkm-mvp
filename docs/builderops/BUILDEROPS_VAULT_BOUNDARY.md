@@ -63,13 +63,17 @@ work is handled by the separate promotion gateway, not by autonomous MCP/API cal
 
 ## Tool Execution
 
-Real `mcp.builderops.*` tool execution is disabled unless `mcp_builderops_enable` is true. When real
-execution is enabled, `allowed_mcp_tools` should name the exact BuilderOps tool IDs the agent may
-call. If `builderops_db_path` is set in tool settings, the tool boundary uses that database;
-otherwise normal BuilderOps path resolution applies.
+The CLI composes the orchestrator with `BuilderOpsMCPBinding`. Other consumers must supply the
+binding explicitly. Real `mcp.builderops.*` execution requires `mcp_builderops_enable` and an
+`allowed_mcp_tools` list containing the exact tool ID. If `builderops_db_path` is set in tool
+settings, the boundary uses that database. Otherwise normal BuilderOps path resolution applies.
 
-Disabled BuilderOps tools return deterministic mock payloads through the existing MCP tool provider,
-matching the repo's tool-policy posture.
+An unavailable binding, disabled tool, or missing or disallowed allowlist entry produces an
+`mcp_tool_error` before execution. BuilderOps validation errors retain their typed tool error.
+An uncertain Builder outcome is not automatically retried. On checkpoint resume, an uncompleted
+Builder mutation requires reconciliation before a new invocation. Read-only operations can resume.
+Existing compensation of completed predecessor steps remains governed by the orchestrator.
+Product-only orchestration can run without loading the BuilderOps implementation.
 
 ## Authority Boundary
 

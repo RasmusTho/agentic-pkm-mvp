@@ -78,13 +78,13 @@ def test_runtime_database_config_uses_password_file(monkeypatch, tmp_path):
     import os
     from psycopg.conninfo import conninfo_to_dict
     from app.config.database import resolve_runtime_database_url
-    from app.db.db import _psycopg_dsn
+    from app.db.dsn import resolve_runtime_dsn
 
     path = _file_env(monkeypatch, tmp_path)
     before = dict(os.environ)
     runtime = resolve_runtime_database_url(os.environ)
     assert conninfo_to_dict(resolve_dsn(runtime))['password'] == path.read_text()
-    assert conninfo_to_dict(_psycopg_dsn())['password'] == path.read_text()
+    assert conninfo_to_dict(resolve_runtime_dsn())['password'] == path.read_text()
     assert resolve_dsn(resolve_dsn(runtime)) == resolve_dsn(runtime)
     assert dict(os.environ) == before
 

@@ -352,6 +352,7 @@ def run_registry_persistence(
     from app.events.types import INGEST_VAULT_CHANGED
     from app.instance.scalar_binding_runtime import resolve_scalar_binding_runtime
     from app.watcher.registry import ingest_vault_changed_payload
+    from app.episode_debrief.evidence import commitment_fingerprint_from_bytes
     from app.workers.outbox_binding_gate import current_binding_effect_window
     from app.workers.outbox_worker import persist_registry_source_identity
 
@@ -392,6 +393,7 @@ def run_registry_persistence(
                     mtime=observation.mtime,
                     content_hash=observation.content_hash,
                     watcher=observation.watcher,
+                    fingerprint=commitment_fingerprint_from_bytes,
                 )
                 validate_topic_payload(INGEST_VAULT_CHANGED, payload)
                 persisted = persist_registry_source_identity(

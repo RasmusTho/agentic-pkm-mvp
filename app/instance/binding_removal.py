@@ -94,7 +94,7 @@ from app.instance.vault_registry import (
 
 
 if TYPE_CHECKING:
-    from app.instance.runtime import InstanceRegistryRuntime
+    from app.instance.runtime import BindingLifecycleOperations, InstanceRegistryRuntime
 
 
 def _configured_event_provenance() -> EventProvenance | None:
@@ -751,9 +751,7 @@ def _production_rebuild(
         derive_idempotency_key,
         write_outbox_event,
     )
-    from app.watcher.registry import ingest_vault_changed_payload
-    from app.watcher.vault_watcher import _scan_md_files
-    from app.workers.outbox_worker import drain_binding_outbox
+    operations = runtime.require_binding_lifecycle_operations()
 
     snapshot = runtime.registry.load()
     verdict = _authorize_binding(snapshot, binding_id, runtime.registry.path)
@@ -774,13 +772,13 @@ def _production_rebuild(
     )
     durable_queue = _self_owned_database_is_named()
     digest = hashlib.sha256()
-    observed = _scan_md_files(frozen.root)
+    observed = operations.scan_markdown_files(frozen.root)
     with lifecycle_reconciler_admission(binding_id), frozen_binding_effect(frozen):
         for relative in sorted(observed):
             data = (frozen.root / relative).read_bytes()
             content_hash = hashlib.sha256(data).hexdigest()
             digest.update(relative.encode() + b"\x00" + bytes.fromhex(content_hash))
-            payload = ingest_vault_changed_payload(
+            payload = operations.ingest_changed_payload(
                 vault_root=frozen.root,
                 relative_path=Path(relative),
                 mtime=observed[relative],
@@ -803,8 +801,8 @@ def _production_rebuild(
                 required_db=durable_queue,
                 producer="shared.instance.binding_reactivation",
             )
-        drain = drain_binding_outbox(vault_root=frozen.root, binding_id=binding_id)
-        projections = _rebuild_vault_projections(frozen.root, binding_id)
+        drain = operations.drain_outbox(vault_root=frozen.root, binding_id=binding_id)
+        projections = _rebuild_vault_projections(frozen.root, binding_id, operations)
     return {
         "files": len(observed),
         "manifest_sha256": digest.hexdigest(),
@@ -814,21 +812,16 @@ def _production_rebuild(
     }
 
 
-def _rebuild_vault_projections(root: Path, binding_id: str) -> list[str]:
+def _rebuild_vault_projections(
+    root: Path, binding_id: str, operations: BindingLifecycleOperations
+) -> list[str]:
     """Replace the binding-scoped projections whose source of truth is the vault itself."""
-
     if not _database_configured():
         return []
-    from app.jobs.episodes_projection import rebuild_episodes_projection
-    from app.standing_questions.projection import (
-        QuestionsDirectoryMissingError,
-        rebuild_standing_questions_projection,
-    )
-
-    rebuild_episodes_projection(root, vault_binding_id=binding_id)
+    operations.rebuild_episodes_projection(root, vault_binding_id=binding_id)
     try:
-        rebuild_standing_questions_projection(root, vault_binding_id=binding_id)
-    except QuestionsDirectoryMissingError:
+        operations.rebuild_standing_questions_projection(root, vault_binding_id=binding_id)
+    except operations.questions_directory_missing_error:
         # A vault without questions/ has no source rows; invalidation already emptied them.
         return ["episodes"]
     return ["episodes", "standing_questions"]
@@ -856,6 +849,7 @@ class BindingReactivationCoordinator:
                     identity,
                 ):
                     raise RegistryError("another binding reactivation requires recovery first")
+                self.runtime.require_binding_lifecycle_operations()
                 return self._run(existing)
             removal = BindingRemovalCoordinator(self.runtime).journal.load()
             if removal is not None and removal["phase"] != "complete":
@@ -873,6 +867,7 @@ class BindingReactivationCoordinator:
             if len(matches) != 1:
                 raise RegistryError("root does not match exactly one removal tombstone")
             tombstone = matches[0]
+            self.runtime.require_binding_lifecycle_operations()
             intent = {
                 "schema": REACTIVATION_SCHEMA,
                 "reactivation_id": f"reactivation-{uuid4()}",
@@ -889,6 +884,7 @@ class BindingReactivationCoordinator:
             intent = self.journal.load()
             if intent is None or intent["phase"] == "complete":
                 return None
+            self.runtime.require_binding_lifecycle_operations()
             return self._run(intent)
 
     def _run(self, intent: dict[str, Any]) -> VaultRegistration:

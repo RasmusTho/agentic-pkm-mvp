@@ -28,7 +28,7 @@ import sys
 import tempfile
 import threading
 import time
-from typing import Any, BinaryIO, Callable, Iterator, NoReturn, cast
+from typing import Any, BinaryIO, Callable, Iterator, Mapping, NoReturn, cast
 from uuid import UUID, uuid4
 from urllib.parse import urlencode, quote
 
@@ -238,7 +238,7 @@ _DEPLOY_NOTICES = frozenset({'remote_mcp_restore_failed'})
 
 
 def _emit_deploy_notice(stderr: str) -> None:
-    """Journal one fixed notice of a committed deploy (#6823); never captured text."""
+    """Journal one fixed notice of a deploy (#6823, #6879); never captured text."""
     prefix = 'YGGDRASIL_DEPLOY_NOTICE='
     markers = [line.removeprefix(prefix) for line in (stderr or '').splitlines() if prefix in line]
     if len(markers) != 1 or markers[0] not in _DEPLOY_NOTICES:
@@ -347,6 +347,7 @@ def _command(argv: list[str], *, cwd: Path | None = None, env: dict[str, str] | 
              timeout: int | None = None,
              retain_source_failure: Callable[[str], None] | None = None,
              retain_deploy_failure: Callable[[str, str], None] | None = None,
+             retain_deploy_output: Callable[[list[str]], None] | None = None,
              input_text: str | None = None, helper_image_pull: bool = False) -> str:
     try:
         result = subprocess.run(argv, cwd=cwd, env=env, pass_fds=pass_fds, capture_output=True,
@@ -354,7 +355,8 @@ def _command(argv: list[str], *, cwd: Path | None = None, env: dict[str, str] | 
                                 check=False, timeout=timeout, input=input_text)
     except subprocess.TimeoutExpired:
         raise PostgresDeployError() from None
-    if deploy_diagnostics and result.returncode == 0:
+    if deploy_diagnostics:
+        # Also on failure: a rolled-back deploy that left remote MCP down says so (#6879).
         _emit_deploy_notice(result.stderr)
     if result.returncode:
         if helper_image_pull:
@@ -370,6 +372,13 @@ def _command(argv: list[str], *, cwd: Path | None = None, env: dict[str, str] | 
                     # Advisory for this deploy. Without it, a later boot start
                     # treats the stage as unproven and stays down (#6784).
                     pass
+            if retain_deploy_output is not None:
+                try:
+                    from app.ops.deploy_output_evidence import redacted_tail
+                    retain_deploy_output(redacted_tail(result.stderr))
+                except Exception:
+                    # Evidence only (#6878): never replaces the failure itself.
+                    pass
             from app.ops.native_source_bootstrap import SOURCE_PROJECTION_FAILURE_REASONS
             if retain_source_failure is not None and reason in SOURCE_PROJECTION_FAILURE_REASONS:
                 retain_source_failure(reason)
@@ -377,21 +386,44 @@ def _command(argv: list[str], *, cwd: Path | None = None, env: dict[str, str] | 
     return result.stdout
 
 
-def validate_database_inputs(environment: Any, paths: list[Path]) -> None:
+def _channel_values(path: Path, keys: set[str], *, syntax: str = "assignment") -> dict[str, str]:
+    from scripts.compose_env import channel_selected_values
+
+    try:
+        return channel_selected_values(path.read_bytes().decode("utf-8"), keys, syntax=syntax)
+    except (OSError, UnicodeError, ValueError, LookupError):
+        raise PostgresDeployError() from None
+
+
+def _runtime_values(path: Path, keys: set[str]) -> dict[str, str]:
+    """Read generated runtime settings with the existing bounded decoder."""
     from scripts.compose_env import compose_env_value
+
+    values: dict[str, str] = {}
+    try:
+        lines = path.read_text(encoding='utf-8').splitlines()
+    except (OSError, UnicodeError):
+        raise PostgresDeployError() from None
+    for line in lines:
+        match = re.match(r'^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=(.*)$', line.strip())
+        if match and match.group(1) in keys:
+            key, raw = match.groups()
+            if key in values:
+                raise PostgresDeployError()
+            values[key] = compose_env_value(raw)
+    return values
+
+
+def validate_database_inputs(environment: Any, paths: list[Path], *, channel_pin: bool = False) -> None:
+    keys = {'DATABASE_URL', 'DB_DSN', 'POSTGRES_PASSWORD', 'PGPASSWORD',
+            'PGPASSFILE', 'PGSERVICE', 'PGSERVICEFILE'}
     sources = [dict(environment)]
-    for path in paths:
-        if not path.exists():
-            continue
-        values = {}
-        for line in path.read_text().splitlines():
-            match = re.match(r'^(?:export\s+)?(DATABASE_URL|DB_DSN|POSTGRES_PASSWORD|PGPASSWORD|PGPASSFILE|PGSERVICE|PGSERVICEFILE)\s*=(.*)$', line.strip())
-            if match:
-                key, raw = match.groups()
-                if key in values:
-                    raise PostgresDeployError()
-                values[key] = compose_env_value(raw)
-        sources.append(values)
+    for index, path in enumerate(paths):
+        if path.exists():
+            if channel_pin and index == 0:
+                sources.append(_channel_values(path, keys))
+            else:
+                sources.append(_runtime_values(path, keys))
     for source in sources:
         for key in ('POSTGRES_PASSWORD', 'PGPASSWORD', 'PGPASSFILE', 'PGSERVICE', 'PGSERVICEFILE'):
             if source.get(key):
@@ -426,29 +458,83 @@ def _runtime_env_file_path(value: Any) -> Path:
 
 
 def database_input_files(cfg: LinuxConfig) -> list[Path]:
-    from scripts.compose_env import compose_env_value
+    from scripts.compose_env import validate_channel_pin
+
     pin = cfg.root / 'config/deploy' / (cfg.channel + '.env')
+    previous_pin = cfg.root / 'config/deploy' / (cfg.channel + '.previous.env')
+    # Native preparation can start the database before the shell deploy preflight.
+    # Refuse the same protected declarations and rollback selectors at that boundary.
+    try:
+        for path in (pin, previous_pin):
+            if path.is_symlink() or path.exists():
+                if path.is_symlink() or not path.is_file():
+                    raise ValueError('invalid channel pin source')
+                validate_channel_pin(path.read_bytes().decode('utf-8'))
+    except (OSError, UnicodeError, ValueError, LookupError):
+        raise PostgresDeployError() from None
     configured_runtime = getattr(cfg, 'runtime_env_file', None)
     if configured_runtime is not None:
         return [pin, _runtime_env_file_path(configured_runtime)]
     runtime = './tmp-test/runtime.env' if cfg.channel == 'test' else './tmp/runtime.env'
-    try:
-        lines = pin.read_text(encoding='utf-8').splitlines()
-    except FileNotFoundError:
-        lines = []
-    except (OSError, UnicodeError):
-        raise PostgresDeployError() from None
-    for line in lines:
-        if line.startswith('WATCHER_RUNTIME_ENV_FILE='):
-            selected_runtime = compose_env_value(line.split('=', 1)[1])
-            if selected_runtime:
-                runtime = selected_runtime
-            # Match deploy_channel_compose.sh::_deploy_channel_env_value,
-            # which deliberately resolves the first declaration and falls
-            # back to the channel default when its value is empty.
-            break
+    if pin.exists():
+        runtime = _channel_values(pin, {'WATCHER_RUNTIME_ENV_FILE'}, syntax='plain').get('WATCHER_RUNTIME_ENV_FILE') or runtime
     path = Path(runtime)
     return [pin, path if path.is_absolute() else cfg.root / path]
+
+
+def _validate_deploy_channel_settings(config: LinuxConfig, *, principal_cutover: bool) -> None:
+    """Apply the shell's channel selections before native preparation has effects."""
+    from app.config.activation_scope import validate_activation_scope
+
+    pin = config.root / 'config/deploy' / (config.channel + '.env')
+    values = _channel_values(pin, {'DEPLOY_ACTIVATION_SCOPE'}, syntax='plain-raw') if pin.exists() else {}
+    if pin.exists():
+        # Match the shell's literal selector reads before the worker can
+        # materialize credentials or start PostgreSQL. Only the runtime
+        # provider takes precedence over its channel value.
+        runtime = database_input_files(config)[1]
+        runtime_provider = b''
+        if runtime.is_file():
+            try:
+                with runtime.open('rb') as stream:
+                    runtime_provider = next(
+                        (line[len(b'LLM_PROVIDER='):].removesuffix(b'\n')
+                         for line in stream if line.startswith(b'LLM_PROVIDER=')),
+                        b'',
+                    )
+            except OSError:
+                raise PostgresDeployError() from None
+        selectors = {'VAULT_HOST_ROOT', 'DEVUI_VM102_RECEIPT_HOST_DIR'}
+        if not runtime_provider:
+            selectors.add('LLM_PROVIDER')
+        _channel_values(pin, selectors, syntax='plain-raw')
+    if principal_cutover and pin.exists():
+        values.update(_channel_values(pin, {'MVR03_PRINCIPAL_LOOPBACK_LISTENER'}, syntax='plain-raw'))
+    if pin.exists():
+        values.update(_channel_values(pin, {'DESIGN_HANDOFF_APP_LOCAL_SETTINGS'}))
+    if config.channel == 'prod' and pin.exists():
+        aliases = _channel_values(pin, {'YOUTUBE_RUNTIME_ENV_FILE_API', 'YOUTUBE_RUNTIME_ENV_FILE_WATCHER'}, syntax='assignment-raw')
+        if any(value not in {'', '/dev/null'} for value in aliases.values()):
+            raise PostgresDeployError()
+    try:
+        validate_activation_scope(values.get('DEPLOY_ACTIVATION_SCOPE', 'full'), config.channel)
+    except ValueError:
+        raise PostgresDeployError() from None
+    canonical = '/app/tmp-test/agentic-pkm/app-local.md' if config.channel == 'test' else '/app/tmp/agentic-pkm/app-local.md'
+    legacy = os.environ.get('DESIGN_HANDOFF_APP_LOCAL_SETTINGS', values.get('DESIGN_HANDOFF_APP_LOCAL_SETTINGS', ''))
+    if (legacy or canonical) != canonical:
+        raise PostgresDeployError()
+    if 'DESIGN_HANDOFF_APP_LOCAL_SETTINGS' in values:
+        # The shell retains its locale-dependent legacy value handling. Run
+        # that same read-only preflight before native preparation has effects.
+        _command(
+            ['bash', '-c',
+             'source "$1"; preflight_instance_state_deployment_legacy_settings "$2" "$3" logical',
+             '_', str(config.root / 'scripts/lib/instance_state_deployment.sh'), config.channel, str(pin)],
+            cwd=config.root, env={**os.environ, 'PYTHON': sys.executable},
+        )
+    if principal_cutover and values.get('MVR03_PRINCIPAL_LOOPBACK_LISTENER') not in {'0', '1'}:
+        raise PostgresDeployError()
 
 
 def effective_database_fields(config: LinuxConfig, environment: Any) -> dict[str, str]:
@@ -457,18 +543,16 @@ def effective_database_fields(config: LinuxConfig, environment: Any) -> dict[str
     Explicit process overrides precede the pin and generated runtime file; within
     each source DATABASE_URL precedes DB_DSN. Both aliases are validated first.
     """
-    from scripts.compose_env import compose_env_value
     paths = database_input_files(config)
-    validate_database_inputs(environment, paths)
+    validate_database_inputs(environment, paths, channel_pin=True)
     sources = [dict(environment)]
-    for path in paths:
-        source = {}
-        if path.exists():
-            for line in path.read_text().splitlines():
-                match = re.match(r'^(?:export\s+)?(DATABASE_URL|DB_DSN)\s*=(.*)$', line.strip())
-                if match:
-                    source[match[1]] = compose_env_value(match[2])
-        sources.append(source)
+    for index, path in enumerate(paths):
+        if not path.exists():
+            sources.append({})
+        elif index == 0:
+            sources.append(_channel_values(path, {'DATABASE_URL', 'DB_DSN'}))
+        else:
+            sources.append(_runtime_values(path, {'DATABASE_URL', 'DB_DSN'}))
     explicit = next((source.get('DATABASE_URL') or source.get('DB_DSN')
                      for source in sources if source.get('DATABASE_URL') or source.get('DB_DSN')), None)
     fields = credential_free_database_fields(explicit) if explicit else {}
@@ -501,6 +585,25 @@ def require_file_protocol(root: Path, revision: str) -> None:
                and node.targets[0].id == 'DATABASE_FILE_CREDENTIAL_PROTOCOL'
                and isinstance(node.value, ast.Constant) and node.value.value == 1 for node in tree.body):
         raise PostgresDeployError()
+
+
+def compose_selected_revision(pin: Path, environ: Mapping[str, str]) -> str:
+    """Return the app image revision Compose will select for this invocation.
+
+    Compose gives the caller environment precedence over the pin's env-file, so a
+    caller ``APP_IMAGE_TAG`` (the migration token probe runs the candidate this way
+    before the pin is written) is the image that runs. A set override must be one
+    exact revision; without one the pin must carry exactly one tag.
+    """
+    if 'APP_IMAGE_TAG' in environ:
+        revision = environ['APP_IMAGE_TAG']
+        if not re.fullmatch(r'[0-9a-f]{40}', revision):
+            raise PostgresDeployError()
+        return revision
+    revision = _channel_values(pin, {'APP_IMAGE_TAG'}, syntax='plain').get('APP_IMAGE_TAG', '')
+    if not re.fullmatch(r'[0-9a-f]{40}', revision):
+        raise PostgresDeployError()
+    return revision
 
 
 def inherited_worker_guard(channel: str, compose_command: str | None = None) -> None:
@@ -573,13 +676,8 @@ def inherited_worker_guard(channel: str, compose_command: str | None = None) -> 
             checkpoint['name'] = 'selected_image_file_protocol'
             # Automatic rollback may restore an older pin. It cannot recreate clients
             # from a legacy image that bypasses the file-aware resolver.
-            from scripts.compose_env import compose_env_value
             pin = cfg.root / 'config/deploy' / (channel + '.env')
-            revisions = [compose_env_value(line.split('=', 1)[1]) for line in pin.read_text().splitlines()
-                         if line.startswith('APP_IMAGE_TAG=')]
-            if len(revisions) != 1:
-                raise PostgresDeployError()
-            require_file_protocol(cfg.root, revisions[0])
+            require_file_protocol(cfg.root, compose_selected_revision(pin, os.environ))
         checkpoint['name'] = 'database_target_binding'
         target = database_target(effective_database_fields(cfg, os.environ))
         if os.environ.get('BWS_DATABASE_TARGET') != target or (target == 'external' and os.environ.get('COMPOSE_PROFILES')):
@@ -587,7 +685,7 @@ def inherited_worker_guard(channel: str, compose_command: str | None = None) -> 
         checkpoint['name'] = 'password_source_read'
         PasswordSource(cfg).verify()
         checkpoint['name'] = 'credential_free_database_input'
-        validate_database_inputs(os.environ, database_input_files(cfg))
+        validate_database_inputs(os.environ, database_input_files(cfg), channel_pin=True)
         checkpoint['name'] = 'selected_bws_consumer_scope'
         # Recheck the same selected scope before every Compose call, including
         # calls made by the preserved migration/pin/rollback machinery.
@@ -1130,6 +1228,11 @@ def _compatible_retained_plan(
         return None
     if retained[0].get('bootstrap') is not bootstrap:
         return None
+    return _historical_consumer_profile(historical, requested)
+
+
+def _historical_consumer_profile(historical: DeployPlan, requested: DeployPlan) -> DeployPlan | None:
+    """Check the same consumer-only transition on the VM and on host readback."""
     # A retained legacy profile is read-only evidence. It can never be
     # adopted as the current requested plan for reconciliation or cleanup;
     # doing so would turn an old terminal ID into a new acceptance path.
@@ -1207,19 +1310,23 @@ def require_existing_authority_binding(data: dict[str, Any]) -> None:
 
 def require_cutover_target_config(config: LinuxConfig, selected: AuthorityCutover) -> None:
     """Match the shell's pin-before-runtime selected source, without selecting it."""
+    keys = {'VAULT_HOST_ROOT', 'VAULT_ROOT', 'VAULT_ROOT_' + config.channel.upper(),
+            'WATCHER_VAULT_PATH', 'INSTANCE_OWNERSHIP_HOST_STATE_DIR'}
     from scripts.compose_env import compose_env_value
 
-    sources = []
-    for path in database_input_files(config):
-        values: dict[str, str] = {}
-        for line in path.read_text(encoding='utf-8').splitlines():
-            key, separator, value = line.partition('=')
-            if separator and key in {'VAULT_HOST_ROOT', 'VAULT_ROOT', 'VAULT_ROOT_' + config.channel.upper(),
-                                     'WATCHER_VAULT_PATH', 'INSTANCE_OWNERSHIP_HOST_STATE_DIR'}:
-                if key in values:
-                    raise PostgresDeployError()
-                values[key] = compose_env_value(value)
-        sources.append(values)
+    pin, runtime = database_input_files(config)
+    runtime_values: dict[str, str] = {}
+    try:
+        lines = runtime.read_text(encoding='utf-8').splitlines()
+    except (OSError, UnicodeError):
+        raise PostgresDeployError() from None
+    for line in lines:
+        key, separator, value = line.partition('=')
+        if separator and key in keys:
+            if key in runtime_values:
+                raise PostgresDeployError()
+            runtime_values[key] = compose_env_value(value)
+    sources = [_channel_values(pin, keys, syntax='plain'), runtime_values]
     root = sources[0].get('VAULT_HOST_ROOT') or sources[1].get('VAULT_HOST_ROOT')
     if root != selected.root:
         raise PostgresDeployError()
@@ -1265,16 +1372,7 @@ def _capture_watch_configured(config: LinuxConfig) -> bool:
 
 def _pin_value(config: LinuxConfig, key: str) -> str:
     pin = config.root / 'config/deploy' / (config.channel + '.env')
-    try:
-        lines = pin.read_text(encoding='utf-8').splitlines()
-    except FileNotFoundError:
-        return ''
-    except (OSError, UnicodeError):
-        raise PostgresDeployError() from None
-    values = [line[len(key) + 1:] for line in lines if line.startswith(key + '=')]
-    if len(values) > 1:
-        raise PostgresDeployError()
-    return values[0] if values else ''
+    return _channel_values(pin, {key}, syntax='image-tag' if key == 'APP_IMAGE_TAG' else 'plain-line').get(key, '') if pin.exists() else ''
 
 
 def _migration_baseline(config: LinuxConfig, target_revision: str, *, automatic: bool = False) -> str:
@@ -1693,20 +1791,15 @@ class LinuxEffects:
         strict_admission = bool(self.operation_id) and not (
             plan.authority_cutover is not None or plan.principal_cutover
         )
-        if plan.channel == 'prod' or plan.authority_cutover is not None or plan.principal_cutover:
-            # Cutover/recovery helpers are authenticated existing-authority
-            # paths and do not acquire a new YouTube runtime group. A regular
-            # non-production request must always carry the complete parity set.
+        # Exact terminal history remains readable without admitting a new
+        # operation that omits an entire runtime consumer group.
+        if not strict_admission or _is_authenticated_historical_terminal_plan(self, plan):
             allowed_consumer_sets.add(_base_deploy_consumers(plan.channel))
-        elif _is_authenticated_historical_terminal_plan(self, plan) or not strict_admission:
-            allowed_consumer_sets.add(_base_deploy_consumers(plan.channel))
-        legacy_shape = consumer_set == _base_deploy_consumers(plan.channel)
         if (set(plan.services) != set(DATABASE_CONSUMERS.values())
-            or consumer_set not in allowed_consumer_sets
-            or (strict_admission and plan.channel != 'prod' and legacy_shape
-                and not _is_authenticated_historical_terminal_plan(self, plan))):
+            or consumer_set not in allowed_consumer_sets):
             raise PostgresDeployError()
-        validate_database_inputs(os.environ, database_input_files(self.config))
+        validate_database_inputs(os.environ, database_input_files(self.config), channel_pin=True)
+        _validate_deploy_channel_settings(self.config, principal_cutover=plan.principal_cutover)
         if plan.automatic:
             if self.lock_fd is None:
                 raise PostgresDeployError()
@@ -2550,6 +2643,7 @@ class LinuxEffects:
         allow_legacy_mount_order: bool = False,
         current_state: bool = False,
         transitioning_writers: tuple[str, ...] = (),
+        source_installation: bool = False,
     ) -> SourceIdentityRuntimeSnapshot:
         """Bind installed writers and the exact candidate-child configuration."""
         cfg = self.config
@@ -2561,6 +2655,9 @@ class LinuxEffects:
             raise PostgresDeployError()
 
         def env_values(path: Path) -> dict[str, str]:
+            if path == cfg.root / 'config/deploy' / (cfg.channel + '.env'):
+                return _channel_values(path, {'VAULT_HOST_ROOT', 'VAULT_ROOT', 'VAULT_ROOT_' + cfg.channel.upper(),
+                    'WATCHER_VAULT_PATH', 'LLM_PROVIDER', 'EMBED_PROVIDER', 'EMBED_MODEL', 'STORE_BACKEND'})
             from scripts.compose_env import compose_env_value
 
             values: dict[str, str] = {}
@@ -2848,7 +2945,7 @@ class LinuxEffects:
 
             census_fingerprint, retained_state_fingerprint = strict_census(
                 rows, ids=ids, compose=compose_payload, channel=cfg.channel,
-                transitioning_writers=transitioning_writers,
+                transitioning_writers=transitioning_writers, source_installation=source_installation,
             )
             repeated = _command([
                 'docker', 'ps', '--all', '--no-trunc', '--filter',
@@ -3220,7 +3317,7 @@ class LinuxEffects:
                    'heimdal-capture-watch': 'HOST_SECRET_RUNTIME_ENV_FILE',
                    'heimdal-raw-migrate': 'BWS_MIGRATE_SECRET_ENV_FILE'}
         if (
-            plan.channel in {'dev', 'test'}
+            youtube_runtime_consumers(plan.channel)
             and set(youtube_runtime_consumers(plan.channel)) <= set(self.active_consumers)
         ):
             handles.update({
@@ -3269,7 +3366,9 @@ class LinuxEffects:
                      retain_source_failure=lambda reason: self.config.journal.record_source_failure(
                          receipt.operation_id, plan.revision, reason),
                      retain_deploy_failure=lambda stage, step: self.config.journal.record_deploy_failure(
-                         receipt.operation_id, stage, step))
+                         receipt.operation_id, stage, step),
+                     retain_deploy_output=lambda lines: self.config.journal.record_deploy_output(
+                         receipt.operation_id, lines))
         finally:
             for path in paths:
                 path.unlink()
@@ -4313,7 +4412,8 @@ class LinuxEffects:
                 and re.fullmatch(r'sha256:[0-9a-f]{64}', owner_marker.get('image_digest', '')) is not None
             )
             if (journal is None or journal.channel != self.config.channel
-                or self.config.channel not in {'dev', 'test'}
+                or (self.config.channel not in {'dev', 'test'}
+                    and not (self.config.channel == 'prod' and karakeep))
                 or not (
                     qualification or karakeep or source_persistence or source_diagnostic
                     or operator_identity_restoration or bws_source_installation
@@ -4575,7 +4675,7 @@ class DeploymentSupervisor:
         if previous is None:
             raise PostgresDeployError()
         # A host upgrade may ask to read back a retained terminal operation
-        # using the current non-production consumer profile. Preserve the
+        # using the current channel consumer profile. Preserve the
         # journal-bound historical plan and fingerprint exactly; this branch is
         # read-only and must never bind, clean up, or replay an old operation.
         retained = self.config.journal.operation_request(operation_id)
@@ -6117,7 +6217,7 @@ class SshDeployRemote:
         historical_payload = response.get('historical_plan')
         if historical_payload is not None:
             profile = DeployPlan.from_payload(historical_payload)
-            if profile.channel not in {'dev', 'test'} or set(profile.consumers) != _base_deploy_consumers(profile.channel):
+            if _historical_consumer_profile(profile, plan) is None:
                 raise PostgresDeployError()
         receipt.require_profile(profile)
         if (receipt.operation_id != operation_id or receipt.channel != plan.channel

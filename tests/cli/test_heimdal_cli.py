@@ -21,6 +21,7 @@ from click.testing import CliRunner
 
 import app.cli.heimdal as heimdal_cli
 from app.cli import cli
+from app.ops import heimdal_cold_volume
 from app.heimdal import capture_runtime
 from app.heimdal.local_archive import ArchivePassReceipt
 from app.heimdal.consent_ledger import reset_memory_consent_ledger
@@ -180,6 +181,7 @@ def test_archive_eligible_cli_invokes_bounded_production_pass(
 
     assert result.exit_code == 0, result.output
     assert captured == {
+        "archive_volume": heimdal_cold_volume,
         "vault_root": tmp_path,
         "config_root": tmp_path,
         "channel": "test",

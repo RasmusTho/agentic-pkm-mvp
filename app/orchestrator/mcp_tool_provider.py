@@ -90,6 +90,7 @@ def _load_registry_descriptors() -> Dict[str, ToolDescriptor]:
             schema={"type": "object", "required": required},
             allowed_args=allowed_args,
             mock_result=mock_result,
+            requires_binding=canonical.requires_binding if canonical is not None else False,
         )
     return descriptors
 

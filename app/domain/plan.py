@@ -5,7 +5,23 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Literal, Optional
 from uuid import uuid4
 
-from app.objects import DomainObject
+from app.domain.object import DomainObject
+
+
+class _Unset:
+    pass
+
+
+_UNSET = _Unset()
+
+
+def _validated_episode_ref(value: Any) -> str | list[str]:
+    """Accept the episode_ref shapes in schemas/_defs.schema.json."""
+    if isinstance(value, str) and value in {"unbound", "pending"}:
+        return value
+    if isinstance(value, list) and value and all(isinstance(item, str) and item for item in value):
+        return list(value)
+    raise ValueError("invalid plan episode reference")
 
 
 PlanStatus = Literal["planned", "in_progress", "done", "failed"]
@@ -59,6 +75,12 @@ class Plan:
     max_replans: int = 0
     executed_steps: int = 0
     max_steps: int = 0
+    origin: str = "planner"
+    source_ref: Optional[str] = None
+    created_at: Optional[datetime] = None
+    updated_at: Optional[datetime] = None
+    trace_id: Optional[str] = None
+    episode_ref: str | list[str] = "unbound"
 
     def get_step(self, step_id: str) -> Optional[PlanStep]:
         for step in self.steps:
@@ -113,24 +135,51 @@ class Plan:
 
     @classmethod
     def from_object(cls, obj: DomainObject | Dict[str, Any]) -> "Plan":
-        # Accept either DomainObject or plain dict with payload.
+        # Read the serialized data without resolving a store or publishing an event.
         payload: Dict[str, Any]
-        uuid_value: Optional[str] = None
+        uuid_value: Optional[str]
         if isinstance(obj, DomainObject):
-            payload = obj.payload or {}
+            payload = obj.payload
             uuid_value = obj.uuid
-        else:
-            payload = obj.get("payload") or {}
+            source_ref = obj.source_ref
+            created_at: datetime | None = obj.created_at
+        elif isinstance(obj, dict):
+            payload = obj.get("payload", {})
             uuid_value = obj.get("uuid")
+            source_ref = obj.get("source_ref")
+            created_at = obj.get("created_at")
+        else:
+            raise TypeError("expected a domain object or object dictionary")
+        if not isinstance(payload, dict):
+            raise ValueError("plan object payload must be a dictionary")
+        plan_payload = payload.get("plan", payload)
+        frontmatter = payload.get("frontmatter", {})
+        if not isinstance(plan_payload, dict) or not isinstance(frontmatter, dict):
+            raise ValueError("plan and frontmatter must be dictionaries")
 
-        plan_payload = payload.get("plan") or payload
+        def timestamp(value: Any) -> datetime | None:
+            if value is None or isinstance(value, datetime):
+                return value
+            if isinstance(value, str):
+                return datetime.fromisoformat(value)
+            raise ValueError("invalid plan timestamp")
+
+        created_at = timestamp(frontmatter.get("created") if created_at is None else created_at)
+        updated_at = timestamp(frontmatter.get("updated")) or created_at
+        # Absent provenance on legacy objects is honestly unbound; an explicit
+        # invalid value must never be normalized into a valid binding.
+        episode_ref = _validated_episode_ref(payload.get("episode_ref", "unbound"))
         raw_steps = plan_payload.get("steps", [])
+        if not isinstance(raw_steps, list):
+            raise ValueError("plan steps must be a list")
         steps: List[PlanStep] = []
         for step in raw_steps:
             if isinstance(step, PlanStep):
                 steps.append(step)
+            elif isinstance(step, dict):
+                steps.append(PlanStep.from_dict(step))
             else:
-                steps.append(PlanStep.from_dict(step or {}))
+                raise ValueError("invalid plan step")
         return cls(
             uuid=plan_payload.get("uuid") or uuid_value or "",
             parent_plan=plan_payload.get("parent_plan"),
@@ -142,16 +191,24 @@ class Plan:
             max_replans=int(plan_payload.get("max_replans", 0)),
             executed_steps=int(plan_payload.get("executed_steps", 0)),
             max_steps=int(plan_payload.get("max_steps", 0)),
+            origin=frontmatter.get("origin", "planner"),
+            source_ref=source_ref,
+            created_at=created_at,
+            updated_at=updated_at,
+            trace_id=payload.get("trace_id", frontmatter.get("trace_id")),
+            episode_ref=episode_ref,
         )
 
     def to_object(
         self,
         *,
-        origin: str = "planner",
-        source_ref: Optional[str] = None,
+        origin: str | None = None,
+        source_ref: str | None | _Unset = _UNSET,
         created_at: Optional[datetime] = None,
     ) -> DomainObject:
-        created_at = created_at or datetime.now(timezone.utc)
+        created_at = created_at or self.created_at or datetime.now(timezone.utc)
+        updated_at = self.updated_at or created_at
+        resolved_source = self.source_ref if isinstance(source_ref, _Unset) else source_ref
         plan_payload = {
             "uuid": self.uuid,
             "parent_plan": self.parent_plan,
@@ -166,25 +223,25 @@ class Plan:
         }
         frontmatter = {
             "uuid": self.uuid,
-            "origin": origin,
+            "origin": origin if origin is not None else self.origin,
             "created": created_at.isoformat(),
-            "updated": created_at.isoformat(),
+            "updated": updated_at.isoformat(),
             "type": "plan",
             "parent_plan": self.parent_plan,
         }
         payload = {
             "frontmatter": frontmatter,
             "plan": plan_payload,
-            # A Plan is a machine artifact that never originates in a lived Episode, but it is
-            # written to store_objects via save_object, so it carries the honest 'unbound' sentinel
-            # to satisfy the invariant->producers store-payload census (ERE-03/ERE-05, #3180).
-            "episode_ref": "unbound",
+            # New plans have no lived Episode; preserve a binding when reading an existing one.
+            "episode_ref": _validated_episode_ref(self.episode_ref),
         }
+        if self.trace_id is not None:
+            payload["trace_id"] = self.trace_id
         return DomainObject(
             uuid=self.uuid,
             kind="plan",
             payload=payload,
-            source_ref=source_ref,
+            source_ref=resolved_source,
             created_at=created_at,
         )
 

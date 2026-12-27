@@ -8,12 +8,8 @@ from typing import Any, Iterable
 import yaml
 
 from app.settings.default_vault_layout import load_default_vault_layout
-from app.settings.locations import (
-    LEGACY_COMPILED_DIR,
-    LEGACY_SYSTEM_SETTINGS,
-    read_settings_mapping,
-    resolve_settings_file,
-)
+from app.settings.locations import read_settings_mapping
+from app.config.locations import LEGACY_COMPILED_DIR, LEGACY_SYSTEM_SETTINGS, resolve_settings_file
 from app.knowledge.write_ops import write_note_from_absolute
 
 

@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 
@@ -520,7 +521,8 @@ def test_test_overlay_selection_preserves_idle_and_explicit_vault_modes(
 def test_deploy_and_rollback_share_vault_overlay_selection() -> None:
     script = DEPLOY_SCRIPT.read_text(encoding="utf-8")
 
-    assert script.count("deploy_channel_compose") == 2  # source path + one wrapper call
+    # Match the wrapper invocation independently of the selector preflight.
+    assert len(re.findall(r"^\s*deploy_channel_compose\s*\\\s*$", script, re.MULTILINE)) == 1
     assert "pull_channel_images()" in script
     assert 'compose pull "${services[@]}"' in script
     assert 'runtime_services+=(heimdal-capture-watch)' in script

@@ -9,6 +9,8 @@ and returns to the base tick sleep as soon as a cycle detects a change.
 
 from __future__ import annotations
 
+from app.cli.watcher import observed_ingest_payload
+
 import json
 import os
 from collections.abc import Callable
@@ -101,7 +103,7 @@ def test_idle_watcher_blocks_between_polls(tmp_path: Path, monkeypatch: pytest.M
     # The independent daily briefing tick writes today's briefing after the
     # initial watcher scan; keep it outside this watcher-backoff scenario.
     monkeypatch.setattr(registry, "_run_briefing_tick", lambda *_a, **_k: {})
-    registry.run_registry_forever(config_path, max_ticks=10)
+    registry.run_registry_forever(config_path, max_ticks=10, ingest_changed_payload=observed_ingest_payload())
 
     # Every cycle blocks: no zero or sub-base sleep, the idle sleep grows and is
     # capped, and the edit returns the loop to the base tick sleep.
@@ -147,7 +149,7 @@ def test_many_binding_watcher_backs_off_while_idle(
     monkeypatch.setattr(registry, "_write_many_binding_heartbeat", lambda *_a, **_k: None)
     _patch_registry_sleep(monkeypatch, lambda seconds: sleeps.append(seconds))
 
-    registry.run_registry_forever(config_path, max_ticks=7)
+    registry.run_registry_forever(config_path, max_ticks=7, ingest_changed_payload=observed_ingest_payload())
 
     assert sleeps == [2.0, 4.0, 8.0, 8.0, 1.0, 2.0]
 

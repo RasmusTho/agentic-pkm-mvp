@@ -40,6 +40,7 @@ MCP_TOOL_DESCRIPTORS: Dict[str, ToolDescriptor] = {
         mock_result={"status": "ok", "results": []},
     ),
     "mcp.builderops.list_records": ToolDescriptor(
+        requires_binding=True,
         name="mcp.builderops.list_records",
         kind="mcp",
         schema={
@@ -51,6 +52,7 @@ MCP_TOOL_DESCRIPTORS: Dict[str, ToolDescriptor] = {
         mock_result={"status": "ok", "records": []},
     ),
     "mcp.builderops.read_record": ToolDescriptor(
+        requires_binding=True,
         name="mcp.builderops.read_record",
         kind="mcp",
         schema={
@@ -62,6 +64,7 @@ MCP_TOOL_DESCRIPTORS: Dict[str, ToolDescriptor] = {
         mock_result={"status": "ok", "record": {}},
     ),
     "mcp.builderops.create_worklog": ToolDescriptor(
+        requires_binding=True,
         name="mcp.builderops.create_worklog",
         kind="mcp",
         schema={
@@ -87,6 +90,7 @@ MCP_TOOL_DESCRIPTORS: Dict[str, ToolDescriptor] = {
         mock_result={"status": "ok", "record": {"object_type": "AgentWorklog"}},
     ),
     "mcp.builderops.create_learning_signal": ToolDescriptor(
+        requires_binding=True,
         name="mcp.builderops.create_learning_signal",
         kind="mcp",
         schema={
@@ -112,6 +116,7 @@ MCP_TOOL_DESCRIPTORS: Dict[str, ToolDescriptor] = {
         mock_result={"status": "ok", "record": {"object_type": "LearningSignal"}},
     ),
     "mcp.builderops.create_promotion_intent": ToolDescriptor(
+        requires_binding=True,
         name="mcp.builderops.create_promotion_intent",
         kind="mcp",
         schema={
@@ -151,6 +156,7 @@ MCP_TOOL_DESCRIPTORS: Dict[str, ToolDescriptor] = {
         mock_result={"status": "ok", "record": {"object_type": "PromotionIntent"}},
     ),
     "mcp.builderops.append_receipt": ToolDescriptor(
+        requires_binding=True,
         name="mcp.builderops.append_receipt",
         kind="mcp",
         schema={

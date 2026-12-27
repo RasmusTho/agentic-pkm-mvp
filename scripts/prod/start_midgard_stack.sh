@@ -12,7 +12,13 @@ if [ ! -f "$env_file" ]; then
 fi
 
 source "scripts/lib/load_env_defaults.sh"
-load_env_defaults_file "$env_file"
+_pkm_wrapper_ollama_model_set="${OLLAMA_MODEL+x}"
+load_env_defaults_file "$env_file" runtime-launcher
+if [ -z "${_pkm_wrapper_ollama_model_set}" ] && [ -n "${OLLAMA_MODEL+x}" ]; then
+  export _PKM_STARTUP_OLLAMA_MODEL_DEFAULT="${OLLAMA_MODEL}"
+  unset OLLAMA_MODEL
+fi
+unset _pkm_wrapper_ollama_model_set
 source "scripts/lib/heimdal_cold_volume_preflight.sh"
 
 if [ -z "${VAULT_ROOT:-}" ]; then

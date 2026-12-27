@@ -16,7 +16,7 @@ from typing import Literal
 
 from app.instance.context_bound_read import ContextBoundReadError, resolve_context_read_roots
 from app.instance.vault_registry import VaultRegistryStore
-from app.vault.active_context_v1 import ActiveContextSetV1
+from app.domain.active_context_v1 import ActiveContextSetV1
 
 CarrierSource = Literal[
     "active_context",

@@ -16,6 +16,23 @@ from app.release_channels.fleet_model_fitness import (
 PIN = "314632235404cae1c51dc92b5f37174aa02b5fb0"
 
 
+def test_fleet_pin_ignores_quoted_image_fields(tmp_path: Path) -> None:
+    root = _root_with_pin(tmp_path)
+    (root / "config/deploy/prod.env").write_text(
+        "other.setting: 'unused\n"
+        "APP_IMAGE_TAG=forged\n"
+        "APP_IMAGE_DIGEST_SUFFIX=@forged\n"
+        "APP_IMAGE_REPOSITORY=forged\n"
+        f"end'\nAPP_IMAGE_TAG={PIN}\n",
+        encoding="utf-8",
+    )
+    result = check_fleet_model_fitness(
+        "prod", root=root, require_pinned=True,
+        docker_runner=_docker_runner(_all_services()), http_get_json=_http_runner(),
+    )
+    assert result.ok, result.violations
+
+
 def test_digest_pin_checks_actual_container_image_id(tmp_path: Path) -> None:
     root = _root_with_pin(tmp_path)
     digest = 'sha256:' + 'b' * 64
@@ -374,3 +391,22 @@ def test_live_probe_outlasts_a_slow_but_correct_answer(
 
     assert fleet_model_fitness._default_http_get_json("http://127.0.0.1/x") == {"ok": True}
     assert limits and limits[0] >= 10
+
+
+@pytest.mark.parametrize("key", ["APP_IMAGE_TAG", "APP_IMAGE_DIGEST_SUFFIX"])
+def test_fleet_refuses_tab_before_image_comment(tmp_path: Path, key: str) -> None:
+    root = _root_with_pin(tmp_path)
+    identity = PIN if key == "APP_IMAGE_TAG" else "@sha256:" + "a" * 64
+    pin = root / "config/deploy/prod.env"
+    pin.write_text(
+        f"APP_IMAGE_TAG={PIN}\n" if key != "APP_IMAGE_TAG" else "",
+        encoding="utf-8",
+    )
+    with pin.open("a", encoding="utf-8") as handle:
+        handle.write(f"{key}={identity}\t# label\n")
+    with pytest.raises(FleetModelInspectionError):
+        check_fleet_model_fitness(
+            "prod", root=root, require_pinned=True,
+            docker_runner=lambda _: pytest.fail("invalid image reached Docker"),
+            http_get_json=lambda _: pytest.fail("invalid image reached HTTP"),
+        )

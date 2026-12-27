@@ -160,8 +160,6 @@ def qualify_raw_fixture(runtime, root, binding_id, tmp_path, monkeypatch):
         return volume._issue_archive_volume_ready(metadata.archive_id, cold, _issuer=volume._ARCHIVE_VOLUME_READY_ISSUER)
     monkeypatch.setattr(volume, "load_channel_archive_metadata", lambda **kwargs: metadata)
     monkeypatch.setattr(volume, "require_archive_volume_ready", ready)
-    monkeypatch.setattr(local_archive, "load_channel_archive_metadata", lambda **kwargs: metadata)
-    monkeypatch.setattr(local_archive, "require_archive_volume_ready", ready)
     write_settings_note(root, SettingsNote(spec=SETTINGS, values={"retention_window_days": 30}),
                         write_guard=WriteGuard(lambda: {"state": "healthy"}))
     principal = open_local_operator_principal_store(runtime.registry.path).require().local_operator_role_id

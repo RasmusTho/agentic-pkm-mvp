@@ -516,9 +516,10 @@ def test_schema_violation_dead_letter_and_ack_share_transaction(
     def _fail_handler(*_a: Any, **_k: Any) -> None:  # pragma: no cover - must never run
         raise AssertionError("real topic handler must not run on a schema violation")
 
-    monkeypatch.setattr(outbox_worker, "process_indexer_event", _fail_handler)
 
-    result = outbox_worker.run_once(vault_root=None)
+    result = outbox_worker.run_once(
+        vault_root=None, handlers=outbox_worker.WorkerHandlers(process_indexer_event=_fail_handler)
+    )
 
     assert result.state == "processed"
     assert conn.commits == 1

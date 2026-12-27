@@ -5,6 +5,8 @@ from importlib import import_module
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from app.config.database import DEFAULT_DATABASE_DSN
+
 
 _VALID_BOOL_ENV_VALUES = {"1", "true", "yes", "on", "0", "false", "no", "off"}
 
@@ -24,7 +26,7 @@ _normalize_bool_env("DEBUG")
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 
-    db_dsn: str = "postgresql+psycopg://app:app@postgres:5432/app"
+    db_dsn: str = DEFAULT_DATABASE_DSN
     vector_backend: str = "pgvector"
     embed_model: str = "nomic-embed-text:latest"
     # Matches app/embedding_config.py::DEFAULT_EMBED_DIM (768) — closes the

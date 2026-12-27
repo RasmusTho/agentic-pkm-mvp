@@ -25,6 +25,7 @@ from app.model_access.typesafe_judgment_executor import (
     ProductTypeSafeExecutor,
 )
 from app.ops.host_secret_bootstrap import create_marr_typesafe_bws_reader
+from app.ops.model_access_executor import ModelAccessHostSecretOperations
 
 
 FAKE_KEY = "synthetic-typesafe-test-credential-5766"
@@ -154,8 +155,10 @@ def _app(
         adapter=adapter or TypeSafeAdapter(
             transport_factory=lambda: httpx2.MockTransport(provider.handle)
         ),
-        bws_reader=Reader() if bws_reader is None else bws_reader,
-        secret_controller=_FakeSecretController(),
+        host_secret_operations=ModelAccessHostSecretOperations(
+            bws_reader=Reader() if bws_reader is None else bws_reader,
+            controller=_FakeSecretController(),
+        ),
         acceptance_state_directory=acceptance_state_directory,
     )
     root = Path(__file__).resolve().parents[2]
@@ -276,8 +279,10 @@ def test_exact_marr_reader_malformed_keychain_token_stops_product_adapter(
     )
     executor = ProductTypeSafeExecutor(
         mode="accepted_dev",
-        bws_reader=reader,
-        secret_controller=_FakeSecretController(),
+        host_secret_operations=ModelAccessHostSecretOperations(
+            bws_reader=reader,
+            controller=_FakeSecretController(),
+        ),
         acceptance_state_directory=tmp_path / "typesafe-acceptance",
         adapter=TypeSafeAdapter(
             transport_factory=lambda: httpx2.MockTransport(provider.handle)
@@ -601,15 +606,14 @@ def test_product_client_never_retries_ambiguous_remote_outcome(error, monkeypatc
     client.close()
 
 
-def test_host_factory_remains_unavailable_without_explicit_dev_server_acceptance(
-    monkeypatch,
-) -> None:
-    def forbidden(**kwargs):
-        pytest.fail("disabled factory must not read credentials")
+def test_host_factory_remains_unavailable_without_explicit_dev_server_acceptance() -> None:
+    class ForbiddenHostOperations:
+        def resolve_typesafe_provider_key(self):
+            pytest.fail("disabled factory must not read credentials")
 
-    monkeypatch.setattr(
-        "app.model_access.typesafe_judgment_executor.resolve_host_secret_values", forbidden
-    )
+        def consume_acceptance_once(self, _consumer, _directory):
+            pytest.fail("disabled factory must not consume an acceptance marker")
+
     for environment in (
         {},
         {"TYPESAFE_API_KEY": FAKE_KEY},
@@ -619,5 +623,8 @@ def test_host_factory_remains_unavailable_without_explicit_dev_server_acceptance
             "HOST_SECRET_BOOTSTRAP_CONSUMER": "marr-server-dev",
         },
     ):
-        executor = ProductTypeSafeExecutor.from_host_environment(environment)
+        executor = ProductTypeSafeExecutor.from_host_environment(
+            environment,
+            host_secret_operations=ForbiddenHostOperations(),
+        )
         assert executor.execute(product_intent_request(INTENT)).outcome == "unavailable_before_send"

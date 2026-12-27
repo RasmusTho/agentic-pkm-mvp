@@ -16,8 +16,73 @@ from scripts.select_pr_tests import select_tests
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
+@pytest.mark.parametrize("path", (
+    "app/a2a/events.py",
+    "app/agents/base/audit.py",
+    "app/services/audit.py",
+    "app/db/audit.py",
+    "app/db/store_backend_hint.py",
+    "app/stores/__init__.py",
+    "app/stores/relation_candidates.py",
+    "app/promotion/gates.py",
+    "tests/architecture/test_audit_emission.py",
+))
+def test_audit_emission_selects_exact_owner_regressions(path: str) -> None:
+    selection = select_tests([path])
+    if path.startswith("app/db/"):
+        # Shared DB sources retain the existing full-suite route.
+        assert selection.full_suite and not selection.unowned_paths
+        return
+    assert not selection.full_suite and not selection.unowned_paths
+    # Whole modules include both issue Verify nodes and the existing owner tests.
+    assert "tests/architecture/test_audit_emission.py" in selection.targets
+    if not path.startswith("tests/"):
+        assert "audit_emission" in selection.subsystems
+        assert {
+            "tests/architecture/test_exe_side_effect_routing.py",
+            "tests/a2a/test_events.py",
+            "tests/relations/test_index_contract.py",
+            "tests/promotion/test_relation_integration.py",
+            "tests/promotion/test_orphan_gate.py",
+            "tests/services/test_audit_event_timeout.py",
+            "tests/services/test_audit_writer.py",
+            "tests/architecture/test_deprecated_store_callers.py",
+            "tests/architecture/test_multi_vault_projection_inventory.py",
+            "tests/architecture/test_durable_table_ownership.py",
+            "tests/guard/test_no_direct_db_imports.py",
+            "tests/stores/test_backend_auto_detection.py",
+            "tests/orchestrator/test_orchestrator_a2a_errors.py",
+        } <= set(selection.targets)
+    assert select_tests([path, "requirements.txt"]).full_suite
+
+
+@pytest.mark.parametrize("path", (
+    "app/agents/base/unowned_audit.py",
+    "app/services/audit_other.py",
+))
+def test_audit_emission_does_not_claim_sibling_modules(path: str) -> None:
+    assert select_tests([path]).unowned_paths == (path,)
+
+
+@pytest.mark.parametrize("path", (
+    "app/cli/latency_harness.py", "app/runtime/runtime_loop.py", "app/cli/watcher.py",
+    "app/cli/uat.py", "app/cli/binding_lifecycle.py", "app/watcher/registry.py",
+    "app/watcher/vault_watcher.py",
+))
+def test_watcher_composition_selects_observation_contract(path: str) -> None:
+    selection = select_tests([path])
+    assert not selection.full_suite and not selection.unowned_paths
+    assert "tests/architecture/test_watcher_observations.py" in selection.targets
+    if path == "app/cli/latency_harness.py":
+        assert "tests/cli/test_latency_harness.py" in selection.targets
+    unknown = "app/runtime/unowned_runtime.py"
+    assert select_tests([unknown]).unowned_paths == (unknown,)
+
+
 def test_operations_preparation_entrypoints_select_real_operations_proof() -> None:
-    for path in ("app/cli/ops.py", "app/ops/native_operations_fixture.py"):
+    for path in ("app/cli/ops.py", "app/ops/native_operations_fixture.py",
+                 "tests/operations/module_boundary_split.py",
+                 "tests/operations/module_boundary_transport.py"):
         selection = select_tests([path])
 
         assert selection.full_suite is False
@@ -150,6 +215,21 @@ def test_companion_note_helper_selects_source_boundary_coverage() -> None:
     )
     assert result.returncode == 0, result.stdout + result.stderr
     assert "subsystems=watcher_sync,store_ingest,outbox_worker" in result.stdout
+
+
+def test_health_snapshot_and_write_policy_select_boundary_coverage() -> None:
+    paths = ["app/health_snapshot.py", "app/write_guard_policy.py"]
+    selection = select_tests(paths)
+    assert not selection.full_suite and not selection.unowned_paths
+    assert selection.subsystems == ("runtime_health", "store_ingest")
+    assert {
+        "tests/health",
+        "tests/test_write_guard.py",
+        "tests/architecture/test_write_guard_health_boundary.py",
+        "tests/services/test_write_guard.py",
+    } <= set(selection.targets)
+    for sibling in ("app/health_snapshot_extra.py", "app/write_guard_policy_extra.py"):
+        assert select_tests([*paths, sibling]).unowned_paths == (sibling,)
 
 
 @pytest.mark.parametrize(
@@ -918,6 +998,31 @@ def test_youtube_auth_cli_change_has_a_ci_owner() -> None:
     assert "tests/cli/test_youtube_auth_connect_cli.py" in selection.targets
 
 
+def test_binding_lifecycle_cli_selects_vault_owner_and_unknown_sibling_fails_closed() -> None:
+    selection = select_tests(["app/cli/binding_lifecycle.py"])
+
+    assert selection.full_suite is False
+    assert selection.subsystems == ("vault",)
+    assert selection.unowned_paths == ()
+    assert "tests/architecture/test_lifecycle_drain.py" in selection.targets
+    assert "tests/architecture/test_reactivation_projections.py" in selection.targets
+    assert any(
+        target.startswith(
+            "tests/integration/test_multi_vault_background_lifecycle.py::test_production_removal_and_reactivation_recover_after_every_durable_phase"
+        )
+        for target in selection.targets
+    )
+    assert any(
+        target.startswith(
+            "tests/integration/test_multi_vault_channel_transfer_lifecycle.py::test_production_transfer_recovers_after_every_durable_phase"
+        )
+        for target in selection.targets
+    )
+
+    unknown_sibling = "app/cli/binding_lifecycle_unowned.py"
+    assert select_tests([unknown_sibling]).unowned_paths == (unknown_sibling,)
+
+
 def test_watcher_change_defers_e2e_files_to_post_merge() -> None:
     selection = select_tests(["app/watcher/registry.py"])
 
@@ -948,6 +1053,10 @@ def test_runtime_health_change_has_a_ci_owner() -> None:
     assert "tests/health" in selection.targets
     assert "tests/invariants" in selection.targets
     assert "tests/api" in selection.targets
+    direct = select_tests(["tests/cli/test_health_contract_cli.py"])
+    assert "runtime_health" in direct.subsystems and not direct.unowned_paths
+    assert "tests/cli/test_health_contract_cli.py" in direct.targets
+    assert select_tests(["tests/cli/test_health_contract_cli_sibling.py"]).unowned_paths
 
 
 def test_relevance_runtime_and_regression_changes_select_relevance_coverage() -> None:
@@ -1224,6 +1333,41 @@ def test_app_change_to_censused_file_selects_properties_subsystem() -> None:
     assert "tests/properties" in selection.targets
 
 
+def test_governance_context_selects_both_owners() -> None:
+    paths = (
+        "app/domain/active_context_v1.py",
+        "app/governance/binding_authority.py",
+        "app/instance/gov_revocation_inventory.py",
+        "tests/architecture/test_governance_context.py",
+        "tests/architecture/test_multi_vault_projection_inventory.py",
+    )
+    for path in paths:
+        selection = select_tests([path])
+        assert not selection.unowned_paths
+        assert {"vault", "orchestration"} <= set(selection.subsystems)
+        if path.startswith("app/"):
+            assert "tests/architecture/test_governance_context.py" in selection.targets
+            assert "tests/architecture/test_multi_vault_projection_inventory.py" in selection.targets
+        else:
+            assert path in selection.targets  # Test-only selection runs the changed test.
+    combined = select_tests(paths)
+    assert not combined.unowned_paths
+    assert {"vault", "orchestration"} <= set(combined.subsystems)
+    for sibling in ("app/domain/unowned.py", "app/governance/unowned.py"):
+        assert select_tests([sibling]).unowned_paths == (sibling,)
+
+
+def test_plan_data_selects_store_and_orchestration_regressions() -> None:
+    plan = select_tests(["app/domain/plan.py"])
+    obj = select_tests(["app/domain/object.py"])
+    assert plan.unowned_paths == () and obj.unowned_paths == ()
+    assert {"store_ingest", "orchestration", "properties"} <= set(plan.subsystems)
+    assert "store_ingest" in obj.subsystems
+    assert "tests/stores" in plan.targets and "tests/orchestrator" in plan.targets
+    assert "tests/agents/planner" in plan.targets and "tests/properties" in plan.targets
+    assert select_tests(["app/domain/unowned.py"]).unowned_paths == ("app/domain/unowned.py",)
+
+
 def test_object_store_module_selects_store_ingest_regressions() -> None:
     """The shared object-store producer belongs to the store/ingest contracts."""
     selection = select_tests(["app/objects/__init__.py"])
@@ -1254,6 +1398,54 @@ def test_outbox_worker_change_selects_worker_regressions() -> None:
     assert "tests/services/test_outbox_idempotency.py" in selection.targets
     assert "tests/events" in selection.targets
     assert "tests/workers/test_outbox_worker.py" in selection.targets
+
+
+def test_outbox_dispatch_topic_leaf_selects_worker_and_admission_contracts() -> None:
+    """The shared topic leaf is owned by the queue/worker test lane."""
+    path = "app/outbox/dispatch_topics.py"
+    selection = select_tests([path])
+
+    assert selection.full_suite is False
+    assert selection.subsystems == ("outbox_worker",)
+    assert selection.unowned_paths == ()
+    assert "tests/workers" in selection.targets
+    assert "tests/events" in selection.targets
+    assert "tests/architecture/test_queue_admission.py" in selection.targets
+
+    result = subprocess.run(
+        [sys.executable, "scripts/select_pr_tests.py", "--changed-file", path],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "subsystems=outbox_worker" in result.stdout
+    assert "tests/architecture/test_queue_admission.py" in result.stdout
+    assert "unowned_paths=" not in result.stdout
+
+    for sibling in ("app/outbox/dispatch_topics.py.backup", "app/outbox/dispatch_topics_extra.py"):
+        assert select_tests([sibling]).unowned_paths == (sibling,)
+
+
+def test_outbox_panel_dispatch_module_selects_worker_coverage() -> None:
+    path = "tests/runtime/test_worker_dispatch_ingest_vault_changed.py"
+    selection = select_tests([path])
+    assert not selection.full_suite and not selection.unowned_paths
+    assert selection.subsystems == ("outbox_worker",)
+    assert path in selection.targets
+    assert set(selector.CI_INTEGRITY_TARGETS) <= set(selection.targets)
+    assert path in select_tests(["app/workers/outbox_worker.py"]).targets
+
+    result = subprocess.run(
+        [sys.executable, "scripts/select_pr_tests.py", "--changed-file", path],
+        cwd=REPO_ROOT, capture_output=True, text=True, check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "subsystems=outbox_worker" in result.stdout and path in result.stdout
+    sibling = "tests/runtime/test_worker_dispatch_ingest_vault_changed_extra.py"
+    assert select_tests([sibling]).unowned_paths == (sibling,)
+    assert select_tests([path, "app/alembic/versions/example.py"]).full_suite
 
 
 def test_outbox_preflight_module_selects_its_complete_regression_coverage() -> None:
@@ -4015,3 +4207,30 @@ def test_desktop_capture_paths_select_capture_tests(path: str) -> None:
     assert selection.unowned_paths == ()
     assert "tests/integration/test_desktop_audio_capture.py" in selection.targets
     assert "tests/governance/test_meeting_capture_start_gate.py" in selection.targets
+
+
+def test_outbox_composition_selects_worker_contract() -> None:
+    selection = select_tests([
+        "app/cli/outbox_worker.py",
+        "tests/architecture/test_worker_handlers.py",
+    ])
+    assert not selection.full_suite
+    assert selection.subsystems == ("outbox_worker",)
+    assert not selection.unowned_paths
+    assert "tests/workers" in selection.targets
+
+
+def test_dispatch_failure_selects_both_queue_owners_and_contract() -> None:
+    path = "app/components/dispatch_failure.py"
+    selection = select_tests([path])
+    assert not selection.full_suite and not selection.unowned_paths
+    assert {"llm_eval", "outbox_worker"} <= set(selection.subsystems)
+    assert "tests/architecture/test_dispatch_failure_policy.py" in selection.targets
+    assert "tests/llm" in selection.targets
+    assert "tests/workers" in selection.targets
+    result = subprocess.run(
+        [sys.executable, "scripts/select_pr_tests.py", "--changed-file", path],
+        cwd=REPO_ROOT, capture_output=True, text=True, check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "tests/architecture/test_dispatch_failure_policy.py" in result.stdout

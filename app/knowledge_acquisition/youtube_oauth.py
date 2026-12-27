@@ -58,6 +58,7 @@ from app.knowledge_acquisition.source_registry import SourceRegistry
 from app.knowledge_acquisition.youtube_account_binding import AccountBinding, AccountBindingStore
 from app.knowledge_acquisition.youtube_token_store import (
     OAuthWriterAdmission,
+    RuntimeSecretLookup,
     StoredToken,
     TokenStoreKeyMissingError,
     YouTubeTokenStore,
@@ -206,6 +207,8 @@ class ReconnectChannelMismatchError(RuntimeError):
 
 def resolve_oauth_client_credentials(
     environment: Mapping[str, str] | None = None,
+    *,
+    runtime_secret_lookup: RuntimeSecretLookup | None = None,
 ) -> tuple[str, str]:
     """Resolve ``(client_id, client_secret)`` from env; fail loud if absent.
 
@@ -215,13 +218,8 @@ def resolve_oauth_client_credentials(
     source = os.environ if environment is None else environment
     client_id = (source.get(CLIENT_ID_ENV) or "").strip()
     client_secret = (source.get(CLIENT_SECRET_ENV) or "").strip()
-    if not client_id or not client_secret:
-        # Runtime consumers receive a private, mode-0600 env-file pointer from
-        # the host-secret bootstrap. Ambient bindings remain a compatibility
-        # seam for the existing dev-only command and focused tests.
-        from app.ops.host_secret_bootstrap import load_runtime_secret_values
-
-        runtime = load_runtime_secret_values(source)
+    if (not client_id or not client_secret) and runtime_secret_lookup is not None:
+        runtime = runtime_secret_lookup(source)
         client_id = client_id or (runtime.get(CLIENT_ID_ENV) or "").strip()
         client_secret = client_secret or (runtime.get(CLIENT_SECRET_ENV) or "").strip()
     if not client_id or not client_secret:
@@ -445,8 +443,11 @@ class OAuthClient:
         http: httpx.Client,
         timeout: float = _DEFAULT_TIMEOUT_SECONDS,
         environment: Mapping[str, str] | None = None,
+        runtime_secret_lookup: RuntimeSecretLookup | None = None,
     ) -> "OAuthClient":
-        client_id, client_secret = resolve_oauth_client_credentials(environment)
+        client_id, client_secret = resolve_oauth_client_credentials(
+            environment, runtime_secret_lookup=runtime_secret_lookup
+        )
         return cls(client_id=client_id, client_secret=client_secret, http=http, timeout=timeout)
 
     def _guard_host(self, url: str) -> None:

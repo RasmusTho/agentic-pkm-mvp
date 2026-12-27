@@ -91,7 +91,7 @@ def test_projection_read_is_read_only_and_matches_canonical_notes(
         "created_at": datetime(2026, 10, 25, 10, 15, tzinfo=UTC),
         "source_path": "questions/sq-1.md",
     }
-    monkeypatch.setattr(routes, "iter_question_notes", lambda _root: [("questions/sq-1.md", note)])
+    monkeypatch.setattr(routes, "iter_question_notes", lambda _root, *, require_complete: [("questions/sq-1.md", note)])
     monkeypatch.setattr(routes, "_read_projection_rows", lambda _binding: [row])
 
     def forbidden_rebuild(*_args, **_kwargs):
@@ -122,7 +122,7 @@ def test_projection_read_fails_closed_when_canonical_note_differs(
         "created_at": datetime(2026, 10, 25, 10, 15, tzinfo=UTC),
         "source_path": "questions/sq-1.md",
     }
-    monkeypatch.setattr(routes, "iter_question_notes", lambda _root: [("questions/sq-1.md", note)])
+    monkeypatch.setattr(routes, "iter_question_notes", lambda _root, *, require_complete: [("questions/sq-1.md", note)])
     monkeypatch.setattr(routes, "_read_projection_rows", lambda _binding: [stale_row])
 
     with pytest.raises(HTTPException) as stale:

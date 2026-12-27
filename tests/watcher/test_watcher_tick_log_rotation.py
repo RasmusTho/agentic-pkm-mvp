@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from app.cli.watcher import observed_ingest_payload
+
 import json
 from pathlib import Path
 
@@ -120,7 +122,7 @@ def test_tripped_kill_switch_is_degraded_with_reason(
     )
     monkeypatch.setattr(registry.time, "sleep", lambda _seconds: None)
 
-    registry.run_registry_forever(config_path, max_ticks=2)
+    registry.run_registry_forever(config_path, max_ticks=2, ingest_changed_payload=observed_ingest_payload())
     healthy = _watcher_runtime_status()
     assert healthy["ok"] is True
     assert "stop_reason" not in healthy
@@ -131,7 +133,7 @@ def test_tripped_kill_switch_is_degraded_with_reason(
 
     monkeypatch.setattr(registry, "_emit_watch_event", _fail)
     note.write_text("# Note\n\nedited body\n", encoding="utf-8")
-    registry.run_registry_forever(config_path, max_ticks=3)
+    registry.run_registry_forever(config_path, max_ticks=3, ingest_changed_payload=observed_ingest_payload())
 
     reason = stop_file.read_text(encoding="utf-8").strip()
     assert reason.startswith("WATCHER_STOP_TRIPPED: scanned=")
@@ -150,7 +152,7 @@ def test_tripped_kill_switch_is_degraded_with_reason(
 
     # A stop file placed by hand carries no reason; the pause is still reported.
     stop_file.write_text("", encoding="utf-8")
-    registry.run_registry_forever(config_path, max_ticks=1)
+    registry.run_registry_forever(config_path, max_ticks=1, ingest_changed_payload=observed_ingest_payload())
     manual = _watcher_runtime_status()
     assert (manual["status"], manual["paused"]) == ("degraded", True)
     assert "stop_reason" not in manual

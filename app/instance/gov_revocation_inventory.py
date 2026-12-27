@@ -16,7 +16,7 @@ _CANONICAL_BOUNDARY_DEFINITION_DIGESTS = {
     "RegistryBindingAuthorizer.__setattr__": "fb8b9b77d47f3d463676fa1eb93e7cd0bacd114c09a403677c9db55cf99e2f93",
     "RegistryBindingAuthorizer.__init__": "8ceeab00291883c9a819ee7accc8ad404aa25764ce4ed057a5b773f3feed5be1",
     "RegistryBindingAuthorizer.set_binding": "993a6d3de3c4151030ede5b209373cbe693fe6708c8a927d8256521cc184ade6",
-    "RegistryBindingAuthorizer.authorize": "388fa8918d08304e157cfb6b772e109966cd30c3e7eeeb4e900edd4201a26ca0",
+    "RegistryBindingAuthorizer.authorize": "78fb27c16489dc65ad818c1a604b7e00790445c09a520876a1ff6923a5b7374d",
 }
 _AST_METADATA_FIELDS = frozenset({"kind", "type_comment"})
 

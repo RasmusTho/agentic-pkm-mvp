@@ -260,15 +260,14 @@ def test_pin_write_preserves_channel_runtime_env() -> None:
     write_pin = text.split("write_pin() {", 1)[1].split("\n}\n", 1)[0]
 
     assert "APP_IMAGE_REPOSITORY=%s\\nAPP_IMAGE_TAG=%s\\n" in write_pin
-    assert '$1 != "APP_IMAGE_REPOSITORY" && $1 != "APP_IMAGE_TAG"' in write_pin
     assert '>>"${tmp_file}"' in write_pin
     assert 'mv "${tmp_file}" "${file}"' in write_pin
     assert '"$(mktemp "${file}.tmp.XXXXXX")" || return $?' in write_pin
-    assert "awk -F=" in write_pin and "rc=$?" in write_pin
+    assert "channel-strip-pin" in write_pin and "rc=$?" in write_pin
     assert write_pin.count('>>"${tmp_file}" || {') == 2
 
 
-@pytest.mark.parametrize(("failing_command", "failure_status"), [("mktemp", 92), ("awk", 92), ("printf", 93)])
+@pytest.mark.parametrize(("failing_command", "failure_status"), [("mktemp", 92), ("parser", 92), ("printf", 93)])
 def test_pin_write_propagates_file_write_failures_inside_conditional_call(
     tmp_path: Path, failing_command: str, failure_status: int
 ) -> None:
@@ -279,7 +278,7 @@ def test_pin_write_propagates_file_write_failures_inside_conditional_call(
     pin_file.write_text(original_pin, encoding="utf-8")
     fake_bin = tmp_path / "bin"
     fake_bin.mkdir()
-    if failing_command != "printf":
+    if failing_command in {"mktemp", "parser"}:
         fake_command = fake_bin / failing_command
         fake_command.write_text(f"#!/usr/bin/env bash\nexit {failure_status}\n", encoding="utf-8")
         fake_command.chmod(0o755)
@@ -287,7 +286,10 @@ def test_pin_write_propagates_file_write_failures_inside_conditional_call(
     harness.write_text(
         "#!/usr/bin/env bash\n"
         "set -euo pipefail\n"
+        f"ROOT={str(REPO_ROOT)!r}\n"
+        f"PYTHON={sys.executable!r}\n"
         f"{write_pin}"
+        + (f"PYTHON={str(fake_bin / 'parser')!r}\n" if failing_command == "parser" else "")
         + (
             "printf() { builtin printf \"$@\"; return 93; }\n"
             if failing_command == "printf"
@@ -297,7 +299,7 @@ def test_pin_write_propagates_file_write_failures_inside_conditional_call(
         "image_repository=example.invalid/target\n"
         f"pin_file={str(pin_file)!r}\n"
         "if write_pin \"${pin_file}\" new; then\n"
-        "  echo 'write_pin reported success after awk failure' >&2\n"
+        "  echo 'write_pin reported success after failure' >&2\n"
         "  exit 99\n"
         "else\n"
         "  rc=$?\n"
@@ -3102,7 +3104,7 @@ def test_bws_deploy_selects_only_active_secret_consumers(tmp_path, monkeypatch):
     base = DeployPlan('test', 'a' * 40, tuple(DATABASE_CONSUMERS.values()),
                       (*DATABASE_CONSUMERS, 'heimdal-api-ingress'))
     monkeypatch.setattr(linux, 'database_input_files', lambda _cfg: [root / 'pin', root / 'runtime'])
-    monkeypatch.setattr(linux, 'validate_database_inputs', lambda *_args: None)
+    monkeypatch.setattr(linux, 'validate_database_inputs', lambda *_args, **_kwargs: None)
     monkeypatch.setattr(linux, 'require_file_protocol', lambda *_args: None)
     selected_state = {'capture': False, 'migration': False}
     monkeypatch.setattr(linux, '_capture_watch_configured', lambda _cfg: selected_state['capture'])
@@ -3220,7 +3222,7 @@ def test_missing_active_raw_key_stops_supervisor_before_activation(
     monkeypatch.setattr(
         linux, 'database_input_files', lambda _config: [root / 'pin', root / 'runtime']
     )
-    monkeypatch.setattr(linux, 'validate_database_inputs', lambda *_args: None)
+    monkeypatch.setattr(linux, 'validate_database_inputs', lambda *_args, **_kwargs: None)
     monkeypatch.setattr(linux, 'require_file_protocol', lambda *_args: None)
     monkeypatch.setattr(linux, '_capture_watch_configured', lambda _config: True)
     monkeypatch.setattr(
@@ -3286,7 +3288,7 @@ def test_bws_host_and_vm_preflight_use_active_secret_consumers(tmp_path, monkeyp
 
     cfg = SimpleNamespace(channel='test', root=tmp_path)
     monkeypatch.setattr(linux, 'database_input_files', lambda _cfg: [tmp_path / 'pin', tmp_path / 'runtime'])
-    monkeypatch.setattr(linux, 'validate_database_inputs', lambda *_args: None)
+    monkeypatch.setattr(linux, 'validate_database_inputs', lambda *_args, **_kwargs: None)
     monkeypatch.setattr(linux, 'require_file_protocol', lambda *_args: None)
     monkeypatch.setattr(linux, '_capture_watch_configured', lambda _cfg: False)
     migration_pending = {'value': False}
@@ -3341,7 +3343,8 @@ def test_vm_capture_watch_selection_uses_runtime_input_and_fails_on_ambiguity(tm
         'WATCHER_RUNTIME_ENV_FILE=./alternate.env\n',
         encoding='utf-8',
     )
-    assert linux._capture_watch_configured(cfg) is True
+    with pytest.raises(PostgresDeployError):
+        linux._capture_watch_configured(cfg)
     pin.write_text('WATCHER_RUNTIME_ENV_FILE=./runtime.env\n', encoding='utf-8')
     runtime.write_text('HEIMDAL_CAPTURE_WATCH_DIR=/first\nHEIMDAL_CAPTURE_WATCH_DIR=/second\n', encoding='utf-8')
     with pytest.raises(PostgresDeployError):
@@ -12010,3 +12013,340 @@ fi
         assert result.returncode == 78
         assert "model-access runtime env preflight: blocked" in result.stderr
         assert not any(event.startswith("tailnet-bindings ") for event in _deploy_events(env))
+
+
+def _remote_mcp_harness(tmp_path: Path, *, running: bool, restore_rc: int = 0) -> tuple[Path, dict[str, str], str, Path, Path]:
+    """Deploy harness where remote MCP may run and the redeploy helper is observable (#6879)."""
+    root, env, sha = _deploy_harness(tmp_path)
+    _seed_previous_pin(root, sha)
+    bin_dir = tmp_path / "remote-mcp-bin"
+    bin_dir.mkdir()
+    real_docker = Path(env["PATH"].split(os.pathsep)[0]) / "docker"
+    running_flag = tmp_path / "remote-mcp-running"
+    if running:
+        running_flag.touch()
+    rows = "\\n".join(json.dumps({"Service": service, "State": "running", "Health": "healthy",
+                                  "Command": "private-canary"})
+                      for service in ("api", "worker", "watcher"))
+    starting = rows.replace('"Health": "healthy"', '"Health": "starting"', 1)
+    docker = bin_dir / "docker"
+    docker.write_text(f"""#!/usr/bin/env bash
+case "$*" in
+  "ps -q "*"com.docker.compose.service=remote-"*"status=running"*)
+    printf 'docker %s\\n' "$*" >> "${{FAKE_DEPLOY_EVENT_LOG:?}}"
+    [ -f {str(running_flag)!r} ] && printf '%064d\\n' 7
+    exit 0
+    ;;
+  "ps -aq "*"com.docker.compose.service=remote-mcp"*)
+    printf 'docker %s\\n' "$*" >> "${{FAKE_DEPLOY_EVENT_LOG:?}}"
+    [ -f {str(running_flag)!r} ] && printf '%064d\\n' 7
+    exit 0
+    ;;
+  "rm -f "*)
+    printf 'docker %s\\n' "$*" >> "${{FAKE_DEPLOY_EVENT_LOG:?}}"
+    rm -f {str(running_flag)!r}
+    exit 0
+    ;;
+  compose*" ps --all --format json")
+    printf 'docker %s\\n' "$*" >> "${{FAKE_DEPLOY_EVENT_LOG:?}}"
+    if [ -n "${{FAKE_PS_STARTING_COUNT:-}}" ]; then
+      seen=0; [ ! -f {str(tmp_path / "ps-count")!r} ] || seen="$(cat {str(tmp_path / "ps-count")!r})"
+      printf '%s\\n' "$((seen + 1))" > {str(tmp_path / "ps-count")!r}
+      if [ "${{seen}}" -lt "${{FAKE_PS_STARTING_COUNT}}" ]; then
+        printf '{starting}\\n'
+        exit 0
+      fi
+    fi
+    printf '{rows}\\n'
+    exit 0
+    ;;
+esac
+exec {str(real_docker)!r} "$@"
+""", encoding="utf-8")
+    docker.chmod(0o755)
+    redeploy_log = tmp_path / "redeploy.log"
+    python = bin_dir / "python"
+    python.write_text(f"""#!/usr/bin/env bash
+if [ "${{1:-}}" = "-m" ] && [ "${{2:-}}" = "app.remote_mcp.redeploy" ]; then
+  printf '%s\\n' "$3" >> {str(redeploy_log)!r}
+  case "$3" in
+    capture) printf '{{"schema":"fixture-plan"}}\\n' > "$7" ;;
+    restore)
+      [ "${{FAKE_REMOTE_MCP_RESTORE_RC:-0}}" = 0 ] || exit "${{FAKE_REMOTE_MCP_RESTORE_RC}}"
+      touch {str(running_flag)!r}
+      ;;
+  esac
+  exit 0
+fi
+exec {env["PYTHON"]!r} "$@"
+""", encoding="utf-8")
+    python.chmod(0o755)
+    env["PATH"] = f"{bin_dir}{os.pathsep}{env['PATH']}"
+    env["PYTHON"] = str(python)
+    env["FAKE_REMOTE_MCP_RESTORE_RC"] = str(restore_rc)
+    env["REMOTE_MCP_RESTORE_STATE_DIR"] = str(tmp_path / "remote-mcp-restore")
+    return root, env, sha, redeploy_log, running_flag
+
+
+def _redeploy_calls(log: Path) -> list[str]:
+    return log.read_text(encoding="utf-8").split() if log.exists() else []
+
+
+def test_failed_deploy_rollback_restores_retired_remote_mcp(tmp_path: Path) -> None:
+    root, env, sha, redeploy_log, running = _remote_mcp_harness(tmp_path, running=True)
+    env["FAKE_POSTDEPLOY_SMOKE"] = "fail"
+
+    result = _run_deploy(root, env, sha)
+
+    assert result.returncode == 73
+    assert "rollback runtime incomplete" not in result.stderr
+    assert _redeploy_calls(redeploy_log) == ["capture", "restore"]
+    assert running.exists()
+    # Restored: nothing is carried to the next deploy, and no notice is raised.
+    assert not (tmp_path / "remote-mcp-restore/dev.json").exists()
+    assert "YGGDRASIL_DEPLOY_NOTICE" not in result.stderr
+    assert "private-canary" not in result.stdout + result.stderr
+
+
+def test_rollback_remote_mcp_restore_failure_is_recorded(tmp_path: Path) -> None:
+    root, env, sha, redeploy_log, running = _remote_mcp_harness(tmp_path, running=True, restore_rc=5)
+    env["FAKE_POSTDEPLOY_SMOKE"] = "fail"
+
+    result = _run_deploy(root, env, sha)
+
+    assert result.returncode == 73
+    assert _redeploy_calls(redeploy_log) == ["capture", "restore"]
+    assert not running.exists()
+    assert result.stderr.count("YGGDRASIL_DEPLOY_NOTICE=remote_mcp_restore_failed") == 1
+    assert "YGGDRASIL_DEPLOY_FAILURE_STAGE=ui_smoke" in result.stderr
+    assert (tmp_path / "remote-mcp-restore/dev.json").read_text(encoding="utf-8").startswith('{"schema"')
+
+
+def test_remote_mcp_plan_survives_consecutive_failed_deploys(tmp_path: Path) -> None:
+    """Several failed deploys in a row keep the record that remote MCP was running."""
+    root, env, sha, redeploy_log, running = _remote_mcp_harness(tmp_path, running=True, restore_rc=5)
+    env["FAKE_POSTDEPLOY_SMOKE"] = "fail"
+    pending = tmp_path / "remote-mcp-restore/dev.json"
+
+    for _ in range(2):
+        result = _run_deploy(root, env, sha)
+        assert result.returncode == 73
+        assert not running.exists()
+        assert pending.is_file()
+        assert "YGGDRASIL_DEPLOY_NOTICE=remote_mcp_restore_failed" in result.stderr
+    # The second deploy found nothing running and carried the first deploy's plan.
+    assert _redeploy_calls(redeploy_log) == ["capture", "restore", "restore"]
+    assert "carrying the plan of an earlier deploy" in result.stderr
+
+    env["FAKE_POSTDEPLOY_SMOKE"] = "pass"
+    env["FAKE_REMOTE_MCP_RESTORE_RC"] = "0"
+    result = _run_deploy(root, env, sha)
+
+    assert result.returncode == 0, result.stderr
+    assert _redeploy_calls(redeploy_log)[-1] == "restore"
+    assert running.exists()
+    assert not pending.exists()
+    assert "YGGDRASIL_DEPLOY_NOTICE" not in result.stderr
+
+
+def test_deploy_without_remote_mcp_keeps_no_plan(tmp_path: Path) -> None:
+    root, env, sha, redeploy_log, running = _remote_mcp_harness(tmp_path, running=False)
+    env["FAKE_POSTDEPLOY_SMOKE"] = "fail"
+
+    result = _run_deploy(root, env, sha)
+
+    assert result.returncode == 73
+    assert _redeploy_calls(redeploy_log) == []
+    assert not (tmp_path / "remote-mcp-restore").exists()
+    assert "YGGDRASIL_DEPLOY_NOTICE" not in result.stderr
+
+
+def test_rollback_waits_for_starting_services_before_restoring_remote_mcp(tmp_path: Path) -> None:
+    root, env, sha, redeploy_log, running = _remote_mcp_harness(tmp_path, running=True)
+    env["FAKE_POSTDEPLOY_SMOKE"] = "fail"
+    env["FAKE_PS_STARTING_COUNT"] = "1"
+    env["DEPLOY_HEALTH_TIMEOUT_SECONDS"] = "10"
+
+    result = _run_deploy(root, env, sha)
+
+    assert result.returncode == 73
+    assert "rollback runtime incomplete" not in result.stderr
+    assert _redeploy_calls(redeploy_log) == ["capture", "restore"]
+    assert running.exists()
+
+
+def test_unneeded_remote_mcp_plan_is_dropped_when_nothing_was_retired(tmp_path: Path) -> None:
+    """A deploy that stops before it retires anything leaves no plan to restart MCP later."""
+    root, env, sha, redeploy_log, running = _remote_mcp_harness(tmp_path, running=True)
+    # The pin write fails: no service, remote MCP included, has been touched yet.
+    env["FAKE_MV_FAIL_MATCH"] = "config/deploy/dev.env"
+    env["FAKE_MV_COUNTER_FILE"] = str(tmp_path / "mv-count")
+
+    result = _run_deploy(root, env, sha)
+
+    assert result.returncode != 0
+    assert not any("com.docker.compose.service=remote-mcp" in event and "ps -aq" in event
+                   for event in _deploy_events(env))
+    assert _redeploy_calls(redeploy_log) == ["capture"]
+    assert running.exists()
+    assert not (tmp_path / "remote-mcp-restore/dev.json").exists()
+    assert "YGGDRASIL_DEPLOY_NOTICE" not in result.stderr
+
+
+def test_remote_mcp_restore_works_without_a_state_root(tmp_path: Path) -> None:
+    """Without HOME or a state dir the plan is not kept, and the deploy still restores (#6879)."""
+    root, env, sha, redeploy_log, running = _remote_mcp_harness(tmp_path, running=True)
+    for key in ("REMOTE_MCP_RESTORE_STATE_DIR", "XDG_STATE_HOME", "HOME"):
+        env.pop(key, None)
+
+    result = _run_deploy(root, env, sha)
+
+    assert result.returncode == 0, result.stderr
+    assert "the plan is kept for this deploy only" in result.stderr
+    assert _redeploy_calls(redeploy_log) == ["capture", "restore"]
+    assert running.exists()
+
+
+def _failing_docker(tmp_path: Path, env: dict[str, str], *, fail: tuple[str, ...],
+                    fail_once: tuple[str, ...] = (), logs: str = "") -> None:
+    """Fail exact docker calls in front of the harness stub (#6878)."""
+    bin_dir = tmp_path / "failing-docker-bin"
+    bin_dir.mkdir()
+    real_docker = Path(env["PATH"].split(os.pathsep)[0]) / "docker"
+    cases = "".join(
+        f'  *{json.dumps(match)}*) printf "docker %s\\n" "$*" >> "$FAKE_DEPLOY_EVENT_LOG"; '
+        f'echo "fixture failure for {match}" >&2; exit 24 ;;\n' for match in fail)
+    once = "".join(
+        f'  *{json.dumps(match)}*) if [ ! -f "{tmp_path}/once-{index}" ]; then touch "{tmp_path}/once-{index}"; '
+        f'printf "docker %s\\n" "$*" >> "$FAKE_DEPLOY_EVENT_LOG"; exit 24; fi ;;\n'
+        for index, match in enumerate(fail_once))
+    docker = bin_dir / "docker"
+    docker.write_text(f"""#!/usr/bin/env bash
+case "$*" in
+{cases}{once}  "logs --tail "*) printf '%b\\n' {json.dumps(logs)}; exit 0 ;;
+esac
+exec {str(real_docker)!r} "$@"
+""", encoding="utf-8")
+    docker.chmod(0o755)
+    env["PATH"] = f"{bin_dir}{os.pathsep}{env['PATH']}"
+
+
+def test_instance_prepare_failure_retains_bounded_redacted_output(tmp_path: Path) -> None:
+    from app.ops.deploy_output_evidence import redacted_tail
+
+    root, env, sha = _deploy_harness(tmp_path)
+    _seed_previous_pin(root, sha)
+    _failing_docker(tmp_path, env, fail=("deployment-prove",),
+                    logs="worker exited: DB_PASSWORD=pw-canary\n" + "x" * 1990 + " " + "Q" * 40)
+    env["DEPLOY_SERVICE_LOG_TAIL_LINES"] = "5"
+    env["DEPLOY_GOVERNED_FAILURE_TAIL_LINES"] = "5"
+
+    result = _run_deploy(root, env, sha)
+
+    assert result.returncode == 24
+    assert "YGGDRASIL_DEPLOY_FAILURE_REASON=deployment_prove" in result.stderr
+    tail = redacted_tail(result.stderr)
+    text = "\n".join(tail)
+    # The failing command's own message and each service's last log lines are kept.
+    assert "fixture failure for deployment-prove" in text
+    assert "service log tail: worker" in text
+    assert "worker exited: DB_PASSWORD=[redacted]" in text
+    assert "pw-canary" not in text
+    # A line longer than the script's bound loses its last, partial word, not half a token.
+    assert "[cut]" in result.stderr and "QQQQ" not in result.stderr
+    assert tail[-1] == "YGGDRASIL_DEPLOY_FAILURE_REASON=deployment_prove"
+
+
+def test_instance_prepare_failure_after_begin_releases_lease(tmp_path: Path) -> None:
+    from app.ops.deploy_output_evidence import redacted_tail
+
+    root, env, sha = _deploy_harness(tmp_path)
+    _seed_previous_pin(root, sha)
+    _failing_docker(tmp_path, env, fail=("deployment-prove",))
+
+    result = _run_deploy(root, env, sha)
+
+    assert result.returncode == 24
+    assert any("deployment-release" in event for event in _deploy_events(env))
+    assert "failed to release the abandoned host-global deployment lease" not in result.stderr
+
+    # When the release itself fails, the retained output says why the lease stayed.
+    root, env, sha = _deploy_harness(tmp_path / "release-fails")
+    _seed_previous_pin(root, sha)
+    _failing_docker(tmp_path / "release-fails", env, fail=("deployment-prove", "deployment-release"))
+
+    result = _run_deploy(root, env, sha)
+
+    assert result.returncode == 24
+    assert "warning: failed to release the abandoned host-global deployment lease" in redacted_tail(result.stderr)
+
+
+def test_image_pull_is_retried_once(tmp_path: Path) -> None:
+    root, env, sha = _deploy_harness(tmp_path)
+    _failing_docker(tmp_path, env, fail=(), fail_once=(" pull api worker",))
+    env["DEPLOY_IMAGE_PULL_RETRY_DELAY_SECONDS"] = "0"
+
+    result = _run_deploy(root, env, sha)
+
+    assert result.returncode == 0, result.stderr
+    assert "image pull failed; retrying once" in result.stderr
+    assert sum(" pull api worker" in event for event in _deploy_events(env)) == 2
+
+
+def test_image_pull_fails_after_one_retry(tmp_path: Path) -> None:
+    root, env, sha = _deploy_harness(tmp_path)
+    _seed_previous_pin(root, sha)
+    _failing_docker(tmp_path, env, fail=(" pull api worker",))
+    env["DEPLOY_IMAGE_PULL_RETRY_DELAY_SECONDS"] = "0"
+
+    result = _run_deploy(root, env, sha)
+
+    assert result.returncode == 24
+    assert "YGGDRASIL_DEPLOY_FAILURE_STAGE=image_pull" in result.stderr
+    assert sum(" pull api worker" in event for event in _deploy_events(env)) == 2
+
+
+@pytest.mark.parametrize(
+    ("provider", "lock", "api", "watcher", "expected"),
+    [
+        ("", "", "", "", 0),
+        ("bws", "9", "api", "watcher", 0),
+        ("bws", "", "api", "watcher", 78),
+        ("", "9", "api", "watcher", 78),
+        ("bws", "9", "api", "", 78),
+        ("bws", "9", "watcher", "api", 78),
+        ("bws", "9", "api", "../test/youtube-runtime-watcher.env", 78),
+    ],
+)
+def test_prod_youtube_handles_are_exact_and_paired(provider, lock, api, watcher, expected):
+    def handle(name):
+        if name in {"api", "watcher"}:
+            return f"/run/yggdrasil/postgres/prod/youtube-runtime-{name}.env"
+        return name
+
+    result = subprocess.run(
+        ["bash", "-c", 'source "$1"; _deploy_channel_prod_youtube_handles || exit $?; '
+         'printf "%s %s" "$YOUTUBE_RUNTIME_ENV_FILE_API" "$YOUTUBE_RUNTIME_ENV_FILE_WATCHER"',
+         "_", str(REPO_ROOT / "scripts/lib/deploy_channel_compose.sh")],
+        env={"PATH": os.environ["PATH"], "HOST_SECRET_PROVIDER": provider, "BWS_DEPLOY_LOCK_FD": lock,
+             "YOUTUBE_RUNTIME_ENV_FILE_API": handle(api), "YOUTUBE_RUNTIME_ENV_FILE_WATCHER": handle(watcher)},
+        text=True, capture_output=True,
+    )
+    assert result.returncode == expected
+    if not expected:
+        assert result.stdout == f"{handle(api) or '/dev/null'} {handle(watcher) or '/dev/null'}"
+
+
+def test_prod_youtube_compose_override_keeps_service_boundaries():
+    services = yaml.safe_load(
+        (REPO_ROOT / "docker-compose.prod.yml").read_text().replace("!override", "").replace("!reset", "")
+    )["services"]
+    handles = {
+        service: [entry for entry in config.get("env_file", []) if "YOUTUBE_RUNTIME_ENV_FILE" in str(entry)]
+        for service, config in services.items()
+    }
+    assert {name for name, entries in handles.items() if entries} == {"api", "watcher"}
+    for service in ("api", "watcher"):
+        assert handles[service] == [
+            {"path": "${YOUTUBE_RUNTIME_ENV_FILE_" + service.upper() + ":-/dev/null}", "required": True}
+        ]

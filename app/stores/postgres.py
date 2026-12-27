@@ -3,7 +3,7 @@ from uuid import UUID, uuid4
 
 import psycopg
 
-from app.db.db import COMPATIBILITY_BINDING_ID
+from app.domain.binding_ids import COMPATIBILITY_BINDING_ID
 from app.db.decisions_schema import assert_decisions_schema
 
 from .pg import PgObjectStore

@@ -1046,6 +1046,9 @@ workflow receipts reject delayed red/green events. A terminal-evidence fingerpri
 metadata also rejects conflicting replays after a first green before any bug exists. Successful
 earlier reporting attempts remain authoritative after a failed or running rerun; unreadable or
 incomplete attempt history refuses Issue mutation.
+An edited rolling bug keeps working (#6837): when its body has no event block, the newest event in the
+bot's own comments is used, and with neither the new verdict restarts the history. A present but
+malformed block is still refused, and every refused run prints its fixed reason.
 Human-authored or other-channel Issues are not mutation targets. Generated bugs are failure intake;
 readiness requires a bounded repair contract. Actions failures remain visible in their workflow run
 and never gate main merges or replay deployment. This is repository support; live activation and
@@ -1534,6 +1537,14 @@ does not establish a usable answer path.
 
 The deploy procedure is the same shape for every channel; only the pin target and the migration-ack posture differ (`prod` is the strictest). It assumes the build-once/promote model above.
 
+Channel pins are read as logical dotenv records. Lines inside a quoted multiline
+value cannot declare a listener, legacy settings path, image, activation scope,
+or runtime file. Deployment rejects malformed quoted records and ambiguous
+protected declarations before changing the pin or invoking Compose. Pin updates
+preserve unrelated records, including their quoted continuations. The same
+record boundaries apply when resolving the channel file for deploy preflights.
+Explicit environment overrides retain their existing precedence.
+
 The DEV and TEST channel overlays configure Docker's `json-file` driver with a
 `50m` maximum file size and three files for each base Compose service. The
 post-merge PG and heavy acceptance runners apply the same policy to their own
@@ -1596,6 +1607,18 @@ admission. The existing MVR-03 rollback/floor authority below, release-channel p
 and security exposure boundaries remain in force.
 
 ### Native source preflight and recovery
+
+The authenticated DEV/TEST source transaction includes
+`scripts/lib/deploy_channel_compose.sh` and
+`scripts/lib/instance_state_deployment.sh` with `scripts/deploy_channel.sh`.
+The two readers are existing application-root targets at mode `0644`. Changed
+bytes are backed up, installed and read back through the same handle, with the
+same compensation rules. Unchanged readers are omitted. Missing, unsafe or
+wrong-mode readers refuse before service or backup effects. The installer uses
+the same fixed target list and permissions for its supported channels. The
+current DEV/TEST RPC lacks PROD shared-caller fencing and PROD stop-hook write
+prevention. It cannot authorize or install to PROD, which remains subject to
+the separate protected promotion and operator gates.
 
 The native deployment request supports an explicit DEV/TEST-only
 `--activation-scope text-capture` on the existing automatic, existing-secrets-only
@@ -2078,6 +2101,14 @@ its selected inputs. Missing or mismatched terminal requests, unproven owner/con
 transitioning writers, and changed configuration or census refuse before backup or service stop;
 later drift retains the existing exact-generation stop and unresolved-owner behavior. These
 repository checks do not qualify live installation or parent acceptance.
+
+The DEV/TEST source installer also counts the separately rendered ADR-0070 services
+(`remote-ingress`, `remote-mcp`, `remote-consent`) in the channel's Compose project.
+It leaves running and stopped containers in place and compares their identity, image,
+configuration, mounts and runtime state at every recheck. A changed or missing container
+fails the comparison. The installer still rejects duplicate services, the one-off
+`remote-admin` and any other service outside the app's Compose files.
+
 While holding the exclusive BWS reservation, it
 installs the candidate fixed launcher first through that handle. The new launcher's pre-import
 `ExecStopPost` path sees the
@@ -2943,7 +2974,21 @@ every other stage accepts the step names of `prepare_instance_state_deployment` 
 derives its trusted unit metadata; callers supply no trusted fields, raw output, arguments,
 environment, endpoints, paths, or secret values. Socket absence, refusal, or saturation remains
 best-effort diagnostic loss and never changes the original refusal, pending operation, lock, or
-same-ID reconciliation authority. Repository tests prove the null-stream/Unix-socket boundary;
+same-ID reconciliation authority. A stage and class say where a deploy failed, not why. A failed
+deploy child therefore also leaves `<operation>.deploy-output.json` in the channel journal
+directory (owner-only, like every journal file; #6878). It holds the last 200 non-empty stderr
+lines, each at most 240 characters and at most 24,000 characters in all, after
+`app.ops.deploy_output_evidence` has removed every `NAME=value` value, secret-like `key: value`
+pairs, URL user info, database DSNs, known token shapes and other long opaque strings. Fixed
+diagnostic codes, git SHAs and `sha256:` digests stay. That tail includes two kinds of evidence
+that are otherwise discarded. First, the last 20 stderr lines of a failed governed Compose
+command (`DEPLOY_GOVERNED_FAILURE_TAIL_LINES`). Second, before an automatic rollback recreates
+the services, the last 40 log lines of `api`, `worker`, `watcher` and `companion-ui`
+(`DEPLOY_SERVICE_LOG_TAIL_LINES`). Both default to on only for supervised operations
+(`BWS_DEPLOY_OPERATION_ID` set). A failed lease release after `deployment_begin` appears there as
+its warning line. `pull_channel_images` retries a failed pull once, after
+`DEPLOY_IMAGE_PULL_RETRY_DELAY_SECONDS` (15 s by default), before the deploy fails at `image_pull`.
+Repository tests prove the null-stream/Unix-socket boundary;
 Live qualification establishes visibility and unit attribution in the existing service namespace
 after an authorized host-tool update; code merge alone does not establish that proof.
 Managed deployment children receive `PYTHON` bound to the running supervisor's `sys.executable`,
@@ -3091,6 +3136,19 @@ back the app deploy: the deploy commits, journals the fixed notice
 `native deployment notice: class=remote_mcp_restore_failed`, and its receipt records
 `remote_mcp_restore: failed` (`restored` on success; absent where none was running). Exited remote containers are removed, not kept. When a deploy
 fails and keeps its target without a rollback, the services stay removed: use steps 1 and 5.
+
+The captured plan is also kept on the host, at
+`${REMOTE_MCP_RESTORE_STATE_DIR:-$XDG_STATE_HOME/agentic-pkm/remote-mcp-restore}/<channel>.json`
+(`~/.local/state` when `XDG_STATE_HOME` is unset), until a restore in the deploy or its rollback
+succeeds (#6879). It holds the same value-free fields. A later deploy that finds none of the
+services running uses that plan, so several failed deploys in a row do not lose the record that
+remote MCP ran. A failed deploy that removed the services and did not restore them journals the
+same notice next to its failure. A plan that a deploy captured but never needed, because it
+failed before it removed the services, is dropped when that deploy exits. To turn the profile off
+while a restore is pending, also delete that file, or the next deploy starts the services again.
+The automatic rollback's completeness check reads only service, state and health from
+`compose ps`, and waits within the deploy's health budget while a service is still `starting`;
+every other column stays private.
 
 **Enable (DEV/TEST qualification, after the owner go-ahead).** Run on the channel host, with the
 release tree of the running image for the renderer:

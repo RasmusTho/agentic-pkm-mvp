@@ -1,3 +1,5 @@
+
+from app.cli.watcher import observed_ingest_payload
 import ast
 from pathlib import Path
 
@@ -55,12 +57,12 @@ def test_registry_tick_reloads_screen_controls_once(screen_env, tmp_path, monkey
         "WATCHER_DEBOUNCE_MS": "0", "PKM_SETTINGS_PROFILE": "lab",
     }.items():
         monkeypatch.setenv(key, value)
-    registry.run_registry_once(config)
+    registry.run_registry_once(config, ingest_changed_payload=observed_ingest_payload())
     edit_controls(screen_env, screen_paused=False)
-    registry.run_registry_once(config)
+    registry.run_registry_once(config, ingest_changed_payload=observed_ingest_payload())
     assert screen_control_status(screen_env.context, app_id="com.editor")["capture_permitted"]
     assert len(screen_rows(screen_env)) == 1
-    registry.run_registry_once(config)
+    registry.run_registry_once(config, ingest_changed_payload=observed_ingest_payload())
     assert len(screen_rows(screen_env)) == 1
 
 

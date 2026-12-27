@@ -3,8 +3,8 @@
 This module provides ``embed_with_retry`` — the single-object embed call that wraps
 ``_embed_single`` (which already handles chunking + mean-pooling per #2110) with
 exponential backoff on transient failures.  Transient classification reuses the same
-predicate and sets as ``_is_transient_dispatch_error`` in
-``app/workers/outbox_worker.py`` — the logic is imported, not duplicated.
+failure classification contract in
+``app.components.dispatch_failure``.
 
 Env vars (identical in dev/test/prod — no environment-conditional branching):
     EMBED_RETRY_MAX          — max attempts per object (default 3)
@@ -30,51 +30,10 @@ import os
 import time
 from typing import Callable, List
 
+from app.components.dispatch_failure import DispatchFailure, classify_dispatch_failure
 from app.llm.embeddings import _embed_single, get_embed_dim, get_embed_model, _provider
 
 logger = logging.getLogger(__name__)
-
-
-def _is_transient_embed_error(exc: BaseException) -> bool:
-    """Classify an embed error as transient (retry-eligible) or not.
-
-    First honor an explicit ``is_transient = True`` marker on the exception (or its
-    cause/context). Provider adapters raise app-local transient errors — e.g.
-    ``GeminiTransientError`` for HTTP 429/5xx — that carry no httpx response or chain,
-    so the worker's httpx/status-based classifier would otherwise miss them and the
-    queue would dead-letter an advertised-transient provider response without retry.
-
-    Otherwise delegate to the worker's classifier (httpx/network/psycopg/5xx/EOF). The
-    import is deferred to avoid the circular dependency
-    embed_queue → outbox_worker → consumer → embed_queue; the logic is never duplicated.
-    """
-    if _has_indeterminate_embed_error(exc):
-        return False
-    for current in (exc, getattr(exc, "__cause__", None), getattr(exc, "__context__", None)):
-        if current is not None and getattr(current, "is_transient", None) is True:
-            return True
-    from app.workers.outbox_worker import _is_transient_dispatch_error  # noqa: PLC0415
-    return _is_transient_dispatch_error(exc)
-
-
-def _has_indeterminate_embed_error(exc: BaseException) -> bool:
-    """Find a sent-request uncertainty before transient causes can authorize replay."""
-    pending = [exc]
-    seen: set[int] = set()
-    while pending:
-        current = pending.pop()
-        if id(current) in seen:
-            continue
-        seen.add(id(current))
-        if getattr(current, "indeterminate", False) is True:
-            return True
-        cause = getattr(current, "__cause__", None)
-        context = getattr(current, "__context__", None)
-        if cause is not None:
-            pending.append(cause)
-        if context is not None:
-            pending.append(context)
-    return False
 
 
 # ---------------------------------------------------------------------------
@@ -211,13 +170,14 @@ def embed_with_retry(
         try:
             return _embed_once()
         except Exception as exc:
-            if _has_indeterminate_embed_error(exc):
+            failure = classify_dispatch_failure(exc)
+            if failure is DispatchFailure.INDETERMINATE:
                 # The request may already have reached a provider. Leave the except
                 # block before raising so its transient HTTP cause is not inherited
                 # by the terminal wrapper and rediscovered by the outbox classifier.
                 terminal_indeterminate = True
                 break
-            if not _is_transient_embed_error(exc):
+            if failure is not DispatchFailure.TRANSIENT:
                 # Non-transient: re-raise immediately, no retry, no sleep.
                 raise
 

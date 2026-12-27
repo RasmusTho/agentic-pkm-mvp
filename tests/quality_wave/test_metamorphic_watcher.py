@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from app.cli.watcher import observed_ingest_payload
+
 import os
 from pathlib import Path
 from uuid import uuid4
@@ -95,7 +97,7 @@ def _run_tick(
     now: float,
 ) -> dict[str, object]:
     monkeypatch.setattr(registry.time, "time", lambda: now)
-    return registry._run_spec_tick(cfg, spec, state, now=now)
+    return registry._run_spec_tick(cfg, spec, state, now=now, ingest_changed_payload=observed_ingest_payload())
 
 
 @pytest.mark.parametrize("note_count", [1, 3])

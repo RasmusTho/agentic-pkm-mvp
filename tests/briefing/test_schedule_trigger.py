@@ -6,7 +6,7 @@ import threading
 from datetime import date, datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -100,7 +100,7 @@ def test_duplicate_trigger_same_day_is_idempotent_at_call_site(tmp_path: Path) -
     assert calls == 1
     assert sum(result.triggered for result in results) == 1
     production_calls = {
-        ("app/watcher/registry.py", "_run_briefing_tick"): "scheduled_briefing_tick",
+        ("app/cli/watcher.py", "watcher_run"): "scheduled_briefing_tick",
         (
             "app/api/routes/companion.py",
             "trigger_first_contact_briefing",
@@ -113,12 +113,35 @@ def test_duplicate_trigger_same_day_is_idempotent_at_call_site(tmp_path: Path) -
             for node in ast.walk(tree)
             if isinstance(node, ast.FunctionDef) and node.name == function_name
         )
-        assert any(
-            isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Name)
-            and node.func.id == expected_call
-            for node in ast.walk(function)
-        )
+        if function_name == "watcher_run":
+            run_registry = next(
+                node
+                for node in ast.walk(function)
+                if isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id == "run_registry_forever"
+            )
+            operations = next(
+                keyword.value
+                for keyword in run_registry.keywords
+                if keyword.arg == "scheduled_feature_operations"
+            )
+            assert isinstance(operations, ast.Call)
+            assert isinstance(operations.func, ast.Name)
+            assert operations.func.id == "ScheduledFeatureOperations"
+            assert any(
+                keyword.arg == "briefing_tick"
+                and isinstance(keyword.value, ast.Name)
+                and keyword.value.id == expected_call
+                for keyword in operations.keywords
+            )
+        else:
+            assert any(
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id == expected_call
+                for node in ast.walk(function)
+            )
     ui_tree = ast.parse(
         Path(
             "companion-ui/companion-app/companion_ui/workspace/serve_dev_page.py"
@@ -206,17 +229,19 @@ def test_registry_briefing_tick_has_bounded_retry_cadence(tmp_path: Path) -> Non
         briefing_date=BRIEFING_DATE,
     )
     manager = SimpleNamespace(validate_vault=lambda _root: context)
+    scheduled = Mock(return_value=trigger_result)
     with (
         patch.object(registry, "VaultManager", return_value=manager),
-        patch.object(
-            registry,
-            "scheduled_briefing_tick",
-            return_value=trigger_result,
-        ) as scheduled,
     ):
-        first = registry._run_briefing_tick(cfg, now=1000, cadence=cadence)
-        second = registry._run_briefing_tick(cfg, now=1001, cadence=cadence)
-        third = registry._run_briefing_tick(cfg, now=1900, cadence=cadence)
+        first = registry._run_briefing_tick(
+            cfg, now=1000, cadence=cadence, operation=scheduled
+        )
+        second = registry._run_briefing_tick(
+            cfg, now=1001, cadence=cadence, operation=scheduled
+        )
+        third = registry._run_briefing_tick(
+            cfg, now=1900, cadence=cadence, operation=scheduled
+        )
     assert first["reason"] == "generation_failed"
     assert second == {"triggered": False, "reason": "cadence_not_due"}
     assert third["reason"] == "generation_failed"
@@ -229,8 +254,10 @@ def test_registry_briefing_tick_honors_watcher_stop_file(tmp_path: Path) -> None
     stop_file.write_text("paused", encoding="utf-8")
     cfg = SimpleNamespace(enable=True, vault_path=tmp_path, stop_file=stop_file)
     cadence = registry.BriefingTickCadence(interval_seconds=900)
-    with patch.object(registry, "scheduled_briefing_tick") as scheduled:
-        result = registry._run_briefing_tick(cfg, now=1000, cadence=cadence)
+    scheduled = Mock()
+    result = registry._run_briefing_tick(
+        cfg, now=1000, cadence=cadence, operation=scheduled
+    )
     assert result == {"triggered": False, "reason": "watcher_paused"}
     assert cadence.last_attempt_at is None
     scheduled.assert_not_called()

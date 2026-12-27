@@ -2,7 +2,6 @@
 
 _instance_state_deployment_lib_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "${_instance_state_deployment_lib_dir}/instance_ownership_host_state.sh"
-unset _instance_state_deployment_lib_dir
 
 # Best-effort self-release of the host-global deployment lease this producer
 # claimed when it began. Called only on a failure path after that successful
@@ -208,8 +207,30 @@ recover_lost_instance_state_lease() {
 _instance_state_deployment_env_value() {
   local env_file="${1:?env file required}"
   local key="${2:?env key required}"
+  local record_mode="${3:-legacy}"
   [ -f "${env_file}" ] || return 0
-  awk -v key="${key}" '
+  local expected_match=""
+  if [ "${record_mode}" = logical ]; then
+    local headers
+    headers="$("${PYTHON:-python3}" "${_instance_state_deployment_lib_dir}/../compose_env.py" \
+      channel-record-lines "${env_file}" "${key}")" || return $?
+    expected_match="${headers%%$'\n'*}"
+    if [[ "${headers}" == *$'\n'* ]]; then
+      headers="${headers#*$'\n'}"
+    else
+      headers=""
+    fi
+    # Feed awk directly. A process-substitution descriptor assigned to a
+    # variable can be closed before awk opens it on Linux.
+    printf '%s\n' "${headers}" | _instance_state_deployment_parse_env_value "${key}" "${expected_match}"
+    return $?
+  fi
+  _instance_state_deployment_parse_env_value "${key}" "" < "${env_file}"
+}
+
+_instance_state_deployment_parse_env_value() {
+  local key="${1:?env key required}" expected_match="${2:-}"
+  awk -v key="${key}" -v expected_match="${expected_match}" '
     {
       line = $0
       sub(/^[[:space:]]+/, "", line)
@@ -246,9 +267,10 @@ _instance_state_deployment_env_value() {
     }
     END {
       if (matches > 1) exit 2
+      if (expected_match == "1" && matches == 0) exit 3
       if (matches == 1) print value
     }
-  ' "${env_file}"
+  '
 }
 
 _instance_state_deployment_default_legacy_path() {
@@ -270,6 +292,7 @@ _instance_state_deployment_default_legacy_path() {
 _instance_state_deployment_effective_legacy_path() {
   local channel="${1:?channel required}"
   local channel_env_file="${2:-}"
+  local record_mode="${3:-legacy}"
   local configured_path=""
   local parser_rc=0
 
@@ -286,7 +309,7 @@ _instance_state_deployment_effective_legacy_path() {
   fi
   if [ -n "${channel_env_file}" ] && [ -f "${channel_env_file}" ]; then
     if configured_path="$(_instance_state_deployment_env_value \
-      "${channel_env_file}" DESIGN_HANDOFF_APP_LOCAL_SETTINGS)"; then
+      "${channel_env_file}" DESIGN_HANDOFF_APP_LOCAL_SETTINGS "${record_mode}")"; then
       :
     else
       parser_rc=$?
@@ -338,9 +361,26 @@ _instance_state_deployment_validate_legacy_path() {
 preflight_instance_state_deployment_legacy_settings() {
   local channel="${1:?channel required}"
   local channel_env_file="${2:-}"
+  local record_mode="${3:-legacy}"
   local legacy_path=""
+  local parser_rc=0
+  # Check the pin even when an environment override wins in logical mode.
+  if [ "${record_mode}" = logical ] && [ -f "${channel_env_file}" ]; then
+    if _instance_state_deployment_env_value \
+      "${channel_env_file}" DESIGN_HANDOFF_APP_LOCAL_SETTINGS logical >/dev/null; then
+      :
+    else
+      parser_rc=$?
+      if [ "${parser_rc}" -eq 2 ]; then
+        echo "instance state deployment: duplicate DESIGN_HANDOFF_APP_LOCAL_SETTINGS declarations; refusing before initialization" >&2
+      else
+        echo "instance state deployment: channel legacy settings configuration could not be read; refusing before initialization" >&2
+      fi
+      return 78
+    fi
+  fi
   if ! legacy_path="$(_instance_state_deployment_effective_legacy_path \
-    "${channel}" "${channel_env_file}")"; then
+    "${channel}" "${channel_env_file}" "${record_mode}")"; then
     return 78
   fi
   _instance_state_deployment_validate_legacy_path "${channel}" "${legacy_path}"
@@ -425,6 +465,7 @@ prepare_instance_state_deployment() {
   local channel="$2"
   local channel_env_file="${3:-}"
   local preparation_mode="${4:-ordinary}"
+  local record_mode="${5:-legacy}"
   local inventory_python="${PYTHON:-python3}"
   case "${preparation_mode}:${channel}" in
     ordinary:*) ;;
@@ -451,7 +492,7 @@ prepare_instance_state_deployment() {
   local mvr05_effective_compose_path mvr05_fence_plan_host_path mvr05_fence_plan_source_path
   local -a native_inventory_args=()
   if ! legacy_path="$(_instance_state_deployment_effective_legacy_path \
-    "${channel}" "${channel_env_file}")"; then
+    "${channel}" "${channel_env_file}" "${record_mode}")"; then
     return 78
   fi
   if [ "${preparation_mode}" = test-dormant-ownership ]; then

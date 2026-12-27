@@ -9,12 +9,8 @@ from typing import Any, Dict
 import yaml
 
 from app.config.paths import resolve_optional_vault_root
-from app.settings.locations import (
-    LEGACY_COMPILED_DIR,
-    LEGACY_SYSTEM_SETTINGS,
-    read_settings_mapping,
-    resolve_settings_file,
-)
+from app.settings.locations import read_settings_mapping
+from app.config.locations import LEGACY_COMPILED_DIR, LEGACY_SYSTEM_SETTINGS, resolve_settings_file
 from app.vault.layout import load_layout
 from app.vault.manager import VaultContext
 from app.path_utils import normalize_note_path

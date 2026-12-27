@@ -5,7 +5,8 @@ Owner: Runtime / operator playbook
 Temporal class: operational
 Review cadence: event-driven
 Source of truth: mixed
-Last reviewed: 2026-11-02 (#6549 Model Access source support and activation boundary; #6479 fixed operations acceptance entrypoint and pending deployed-proof boundary; source only; prior #6447/#6384/#5337 evidence retained)
+Last reviewed: 2026-12-26 (#7012 Karakeep service eligibility only, no live acceptance)
+Prior review: 2026-11-02 (#6549 Model Access source support and activation boundary; #6479 fixed operations acceptance entrypoint and pending deployed-proof boundary; source only; prior #6447/#6384/#5337 evidence retained)
 Current infrastructure observation reference: 2026-10-21, `yggdrasil-infra/CURRENT_STATUS.md`; this is not a new deployment, release or functional-acceptance receipt.
 Infrastructure reference review: 2026-10-21; other sections retain their individual verification dates.
 Local Colima startup entry reviewed 2026-10-24 against scripts/start_full_system.sh, tests/ops/test_colima_runtime_readiness.py and the isolated/default runtime receipts on Issue #4899; no TARS verification or placement change.
@@ -123,8 +124,11 @@ clean candidate checkout. It binds a fresh operation reservation, the complete c
 census, source roots, unit configuration, and old/new generations; it records old on-disk state but
 does not infer which source bytes a legacy service loaded. The fixed candidate launcher is installed
 first, the exact old process is stopped and verified, and only then are remaining source and JSON
-files, plus `docker-compose.yaml`, the channel's `docker-compose.<channel>.yml` and
-`scripts/deploy_channel.sh`, replaced through the same prepared handle. Success requires final exact-generation checks and
+files, plus `docker-compose.yaml`, the channel's `docker-compose.<channel>.yml`,
+`scripts/deploy_channel.sh`, `scripts/lib/deploy_channel_compose.sh` and
+`scripts/lib/instance_state_deployment.sh`, replaced through the same prepared
+handle when changed. Both readers are existing application-root files at
+`0644`. The current RPC is DEV/TEST-only and cannot install to PROD. Success requires final exact-generation checks and
 a redacted terminal receipt. If installation fails after stop and the old runtime cannot be
 qualified, the transaction leaves the service stopped and its owner unresolved. It never adopts or
 replays an earlier operation, retries an unknown outcome, or routes to PROD. This repository support
@@ -918,10 +922,10 @@ Available only after the opt-in `background-supervisor-handoff`; before it these
 python -m app.instance.runtime background-binding-list --registry-path <registry>
 python -m app.instance.runtime background-binding-add --registry-path <registry> --vault-binding-id <id>
 python -m app.instance.runtime background-binding-remove --registry-path <registry> --vault-binding-id <id>
-python -m app.instance.runtime binding-remove --channel <c> --registry-path <registry> --host-global-root <h> --watcher-posture <running|absent> [--watcher-state-dir <dir>] --vault-binding-id <id> [--replacement-default-binding-id <id>]
-python -m app.instance.runtime binding-reactivate --channel <c> --registry-path <registry> --host-global-root <h> --watcher-posture <running|absent> [--watcher-state-dir <dir>] --root <vault-root>
+python -m app.cli binding-remove --channel <c> --registry-path <registry> --host-global-root <h> --watcher-posture <running|absent> [--watcher-state-dir <dir>] --vault-binding-id <id> [--replacement-default-binding-id <id>]
+python -m app.cli binding-reactivate --channel <c> --registry-path <registry> --host-global-root <h> --watcher-posture <running|absent> [--watcher-state-dir <dir>] --root <vault-root>
 python -m app.instance.runtime binding-relocate --channel <c> --registry-path <registry> --host-global-root <h> --watcher-posture <running|absent> --vault-binding-id <id> --destination <new-vault-root>
-python -m app.instance.runtime binding-lifecycle-recover --channel <c> --registry-path <registry> --host-global-root <h> --watcher-posture <running|absent> [--watcher-state-dir <dir>]
+python -m app.cli binding-lifecycle-recover --channel <c> --registry-path <registry> --host-global-root <h> --watcher-posture <running|absent> [--watcher-state-dir <dir>]
 ```
 
 `--watcher-posture running` needs the watcher's `WATCHER_STATE_DIR`, so the removal waits for the
@@ -995,7 +999,19 @@ the [runtime receipt](https://github.com/RasmusTho/agentic-pkm-mvp/issues/6347#i
 - Ensure `.env` contains the desired secrets before running `docker compose up --build`.
 - Postgres data lives in the `postgres-data` volume; `docker compose down -v` wipes it.
 - The API container runs `scripts/start_api.sh` (migrations + `uvicorn`).
-- The worker runs `python -m app.workers.outbox_worker` (consumes DB outbox).
+- The worker runs `python -m app.cli.outbox_worker` (consumes DB outbox).
+  Pinned Compose deployments that still invoke `python -m app.workers.outbox_worker`
+  replace that process with the same CLI entrypoint. Retire this compatibility path
+  once all channel deployment roots and rollback configurations use the CLI directly.
+- DEV and TEST start every candidate under the Compose files of their installed deploy root,
+  not the candidate's own (#6992). `config/deploy/pinned_compose_entrypoints.json` lists the
+  entrypoints those roots run, and `tests/architecture/test_pinned_compose_entrypoints.py`
+  refuses a PR whose tree no longer provides one (`pinned_entrypoint_missing`,
+  `pinned_entrypoint_exits`, `pinned_entrypoint_not_runnable`,
+  `pinned_entrypoint_command_missing`, `pinned_entrypoint_script_missing`). When a deploy root
+  is reinstalled, regenerate the list with
+  `python -m app.ops.pinned_compose_entrypoints snapshot --root <sha>=dev,test` for every root
+  still in use; a compatibility shim can go only after no listed root runs it.
 - The watcher runs `python -m app.cli watcher run` (registry loop; emits `ingest.vault.changed` / `panel.scan.requested` DB outbox events and appends `watcher.run` audit rows to the JSONL event log).
 - Governed channel deploys run the `migrate` service as an explicit one-shot step before recreating
   long-lived services. When HAR-02's legacy raw-evidence backfill is present, that exact invocation
@@ -1013,6 +1029,10 @@ the [runtime receipt](https://github.com/RasmusTho/agentic-pkm-mvp/issues/6347#i
   control while host-global instance-ownership state stays owned by the configured runtime UID/GID;
   see [Deployment and environments](deployment/DEPLOYMENT_AND_ENVIRONMENTS.md#root-owned-image-bake-vs-host-uid-remapped-runtime-user-2991-3047)
   for the canonical path, ownership, and receipt contract.
+- Channel deployment reads quoted multiline pin values as single records. Apparent directives
+  inside those values cannot select a listener or override a real setting. See the
+  [Deploy procedure](deployment/DEPLOYMENT_AND_ENVIRONMENTS.md#deploy-procedure) for preflight
+  and pin preservation behavior.
 - Native Linux BWS activation runs a fixed source-only API one-shot after migrations and before
   normal service recreation, using the existing source-backed producer in the same target,
   selected vault, PostgreSQL credentials delivered through files and transient API consumer
@@ -1143,6 +1163,9 @@ the [runtime receipt](https://github.com/RasmusTho/agentic-pkm-mvp/issues/6347#i
   activation/qualification gates remain.
 - Legacy dev stacks may include agent/redis containers; they are not part of the runtime start-system path.
 - `scripts/start_full_system.sh` is the supported startup wrapper. It now auto-probes Ollama reachability from inside the containerized runtime and persists the selected Docker-reachable endpoint into `tmp/runtime.env` before declaring startup healthy.
+- When startup resolves to no-vault idle mode, unused vault layout selectors and
+  `WATCHER_SCOPE_GLOB` are ignored. A selected vault still requires single-line values; see the
+  [startup runbook](runbooks/RUNBOOK_STARTUP_FULL_SYSTEM.md#startup-command-semantics) for validation and recovery.
 - Local Colima startup verifies its explicit resource profile, context/socket binding, persistent
   substrate, containerd readiness and exact durable container inventory before BuilderOps helpers,
   flight recording or Compose can run. Disk refusal still runs first. Use the
@@ -1174,7 +1197,9 @@ the [runtime receipt](https://github.com/RasmusTho/agentic-pkm-mvp/issues/6347#i
   `scripts/start_model_access_executor.sh` as the dev-only `model-access-executor` Keychain consumer
   of `openai.api-key` (#6386). Switching the launchd job to that launcher and the owner's one-time
   Keychain store are separate operator steps; until both happen that transport reports
-  `credential_unavailable`.
+  `credential_unavailable`. The launcher keeps host bootstrap in front of executor composition via
+  `app.ops.model_access_executor`; launch the documented wrapper instead of the internal model-access
+  service module.
 - The repository resolves the MARR-only `typesafe.api-key` binding from the exact
   `dev/typesafe.api-key` identity in the existing `non-prod` BWS project through the existing
   read-only `non-prod-reader` account (#5801 / #5808). Its BWS reader token remains a
@@ -1378,18 +1403,21 @@ are evidence only and provide no reactivation or fallback authority.
   read-later source (Heimdal's external source dependency; ADR-0049 §1). It pins the
   `karakeep`/`meilisearch` images, declares the durable `karakeep-data` / `karakeep-meilisearch-data`
   volumes, health-checks both services, and binds to loopback only — there is no public ingress.
-- `scripts/karakeep-deploy <dev|test> --revision <installed-control-checkout-SHA>` operates the
-  exact existing `ygg-dev` or `ygg-test` role through authenticated SSH and the root-only encrypted
+- `scripts/karakeep-deploy <dev|test|prod> --revision <installed-control-checkout-SHA>` operates the
+  selected `ygg-dev`, `ygg-test` or `ygg-prod` role through authenticated SSH and the root-only encrypted
   BWS reader supervisor. The existing controller qualification and a current redacted #3367
   operations receipt bind private host/config inputs outside Git. Demerzel is the controller;
-  local Compose on the Mac mini is not TEST deployment. Production is refused before lookup/SSH.
-- Finite dev/test BWS consumers are `karakeep-service-web` (session/search tokens),
+  local Compose on the Mac mini is not TEST deployment. PROD activation is independent
+  of Mimer release. The service uses the `prod` BWS project on PROD and `non-prod` on DEV and TEST.
+- Channel-local BWS consumers are `karakeep-service-web` (session/search tokens),
   `karakeep-service-search` (search token), `heimdal-karakeep-fetch` (issuer-created API key), and
   `karakeep-account-setup` (account password only). `scripts/secrets prepare-karakeep <channel>`
   creates absent service keys through the normal writer and preserves existing credentials.
+  PROD preparation requires controller qualification. Recover missing keys for existing data
+  from that installation’s custody. Never copy credentials or data between databases.
   Service startup does not require the account password or API key. Account/API-key issuance
   remains subsequent authorized operational work; Mimer receives no source token or endpoint.
-- Projects/volumes are isolated as `karakeep-dev` and `karakeep-test`. Separate root-owned
+- Projects/volumes are isolated as `karakeep-dev`, `karakeep-test` and `karakeep-prod`. Separate root-owned
   mode-0600 handles under `/run/yggdrasil/karakeep/<channel>` deliver only each service's credentials;
   boot/restart rehydrates through the existing reader and VM channel lock. The template is reference
   only; do not create persistent ordinary credential env files. Never print unfiltered Docker
@@ -1404,7 +1432,7 @@ are evidence only and provide no reactivation or fallback authority.
   refusal is durable in the same DeployJournal's finite refusal namespace; exact-ID status returns
   `aborted` without replacing installation/boot proof, borrowing their lock, or replaying effects.
 - Backup / update / rollback steps (and their verification checks) live in
-  `docs/KARAKEEP_MIMER_ACQUISITION/DEPLOY_KARAKEEP_AS_A_MANAGED_SERVICE.md :: Restart / Durability Posture`.
+  `docs/KARAKEEP_MIMER_ACQUISITION/DEPLOY_KARAKEEP_AS_A_MANAGED_SERVICE.md :: Backup / update / rollback runbook`.
   They may be used only after the exact host/private route is qualified. Archive/restore and version
   upgrades require separate maintenance authority and remain outside this implementation slice.
 - `app.heimdal.karakeep_service.assert_fetch_ready` is the fail-loud gate: Heimdal acquisition is
@@ -1443,6 +1471,11 @@ Use the [operator runbook](YOUTUBE_SOURCE_SYNC/OPERATOR_RUNBOOK.md) for setup an
 [YSS-06 contract](YOUTUBE_SOURCE_SYNC/SCHEDULE_AND_OPERATE_CONTINUOUS_SYNC.md) for pause, lease,
 backoff, recovery, and cooperative deadline limits. This repository support is not live-provider
 acceptance and does not reopen the deferred subscription, backfill, or broad CLI/UI slices.
+
+The CLI and watcher supply the host runtime-file lookup to the OAuth client and encrypted
+token store. The host validates the private file and the store validates the key. See the
+[host provisioning contract](LOCAL_SECRET_PROVISIONING/README.md)
+for channel-scoped grants and refusal behavior.
 
 Detailed startup, local topology, and recovery procedures live in `docs/INFRASTRUCTURE.md`.
 Task-specific operator walkthroughs live in `docs/runbooks/`.

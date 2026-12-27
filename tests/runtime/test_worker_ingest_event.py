@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from app.cli.outbox_worker import production_outbox_handlers
 from app.services.companion_note import read_companion
 from app.objects import ObjectStore
 from app.workers import outbox_worker
@@ -279,7 +280,7 @@ def test_handle_panel_scan_requested_emits_panel_events(tmp_path: Path, monkeypa
         "mtime": 123.0,
     }
 
-    summary = outbox_worker.handle_panel_scan_requested(payload, vault_root=vault_root)
+    summary = outbox_worker.handle_panel_scan_requested(payload, vault_root=vault_root, handlers=production_outbox_handlers())
     events = _read_events(outbox_path)
     assert summary.emitted >= 3
     assert "panel.intent.created" in events
@@ -315,12 +316,13 @@ def test_handle_panel_scan_requested_uses_canonical_store_identity(
         seen["execution_vault_uuid"] = _kwargs.get("vault_uuid")
         return _Execution()
 
-    monkeypatch.setattr(outbox_worker, "refresh_panel_note_object", fake_refresh_panel_note_object)
-    monkeypatch.setattr(outbox_worker, "run_panel_note_execution", fake_run_panel_note_execution)
+    monkeypatch.setattr("app.agents.panel_agent.execution.refresh_panel_note_object", fake_refresh_panel_note_object)
+    monkeypatch.setattr("app.agents.panel_agent.execution.run_panel_note_execution", fake_run_panel_note_execution)
 
     summary = outbox_worker.handle_panel_scan_requested(
         {"vault_path": str(note_path), "relative_path": "panel.md"},
         vault_root=vault_root,
+        handlers=production_outbox_handlers(),
     )
 
     assert summary.emitted == 0
@@ -370,13 +372,13 @@ def test_handle_panel_scan_requested_emits_promotion_after_checked_transition(
         "trace_id": "trace-transition",
     }
 
-    seed_summary = outbox_worker.handle_panel_scan_requested(payload, vault_root=vault_root)
+    seed_summary = outbox_worker.handle_panel_scan_requested(payload, vault_root=vault_root, handlers=production_outbox_handlers())
     assert seed_summary.emitted >= 1
 
     checked = unchecked.replace("- [ ]", "- [x]")
     note_path.write_text(checked, encoding="utf-8")
 
-    summary = outbox_worker.handle_panel_scan_requested(payload, vault_root=vault_root)
+    summary = outbox_worker.handle_panel_scan_requested(payload, vault_root=vault_root, handlers=production_outbox_handlers())
     events = _read_events(outbox_path)
     assert summary.emitted >= 4
     assert "panel.intent.created" in events
@@ -404,7 +406,7 @@ def test_handle_panel_scan_requested_defers_unstable_file(tmp_path: Path, monkey
         "mtime": 123.0,
     }
 
-    summary = outbox_worker.handle_panel_scan_requested(payload, vault_root=vault_root)
+    summary = outbox_worker.handle_panel_scan_requested(payload, vault_root=vault_root, handlers=production_outbox_handlers())
     assert summary.emitted == 0
     assert summary.deferred is True
 
@@ -440,7 +442,7 @@ def test_handle_panel_scan_requested_queues_retry_for_unstable_file(
         "mtime": 123.0,
     }
 
-    summary = outbox_worker.handle_panel_scan_requested(payload, vault_root=vault_root, trace_id="trace-panel-envelope")
+    summary = outbox_worker.handle_panel_scan_requested(payload, vault_root=vault_root, trace_id="trace-panel-envelope", handlers=production_outbox_handlers())
     assert summary.emitted == 0
     assert summary.deferred is True
     assert len(queued) == 1
@@ -482,7 +484,7 @@ def test_handle_panel_scan_requested_aborts_when_retry_enqueue_fails(
     }
 
     with pytest.raises(outbox_worker.TransientRetryEnqueueError):
-        outbox_worker.handle_panel_scan_requested(payload, vault_root=vault_root, trace_id="trace-panel-envelope")
+        outbox_worker.handle_panel_scan_requested(payload, vault_root=vault_root, trace_id="trace-panel-envelope", handlers=production_outbox_handlers())
 
 
 def test_handle_panel_scan_requested_drops_missing_uuid_after_retry_budget_exhausted(
@@ -510,7 +512,7 @@ def test_handle_panel_scan_requested_drops_missing_uuid_after_retry_budget_exhau
         "_worker_retry_count": 3,
     }
 
-    summary = outbox_worker.handle_panel_scan_requested(payload, vault_root=vault_root, trace_id="trace-panel-envelope")
+    summary = outbox_worker.handle_panel_scan_requested(payload, vault_root=vault_root, trace_id="trace-panel-envelope", handlers=production_outbox_handlers())
     assert summary.emitted == 0
     assert summary.deferred is False
 

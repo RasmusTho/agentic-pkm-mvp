@@ -263,6 +263,11 @@ Connector/Watcher/Inbox decisions (architecture alternatives, watcher matrix, in
   `timestamp`, `payload`, `meta`, and version metadata for new/changed families) defined in
   `app/events/schema.py` and enforced by architecture tests; emitters should write via outbox
   helpers to preserve the contract.
+- The worker owns acknowledgement and dead-letter handling. Composition supplies the index
+  and evaluation operations, while a shared failure classifier gives an uncertain send priority
+  over transient causes. The existing singleton outbox guard prevents another index effect after
+  an uncertain send or lost acknowledgement. Safe pre-dispatch failures remain retryable.
+  The guard and cutover rules are specified in `docs/EVENTS.md :: Legacy singleton feature effects`.
 - Read-only Browser, promotion-receipt queries and materialized-memory recall traverse complete DB-before-JSONL receipt history incrementally with a read-only server cursor, bounded batches and LF-only JSONL records; consumer predicates precede retention while matching history, duplicate/order and source-failure semantics remain intact. This projection writes no receipt or source and adds no history tail or byte cap; its contract is owned by `docs/VAULT_BROWSER_CAPABILITY_CONTRACT.md` and `docs/CONCEPTS/RECEIPT_TRACE_ACCOUNTABILITY_CONTRACT.md`.
 
 ## System-of-systems view
@@ -312,6 +317,10 @@ or policy gate. See `docs/CONTEXT_BUNDLES_RUNTIME/` and `docs/CONCEPTS/CONTEXT_B
 - The map also marks:
   - Internal interface abstractions (`VaultPort`, `KnowledgePort`, store protocols).
   - Representative internal functions used as runtime seams between modules.
+- Shared audit emission and its existing cache, optional JSONL and database persistence are owned
+  by `app.db.audit`. The execution contract remains public through `app.services.audit`.
+  A2A and relation producers use its typed emitter contract. The relation
+  index retains ownership of linking, and governance retains authority over admissibility.
 
 ## Layered cognitive/runtime architecture
 
@@ -337,6 +346,8 @@ The architecture is read across four distinct layers. Collapsing these layers �
 **Infrastructure and runtime services layer**
 - Object store, vector index, DB outbox, companion API, and embedding providers form the infrastructure layer.
 - These services are rebuildable operational substrates that support the layers above.
+- Database connection inputs are resolved by the configuration and DSN owners. The shared
+  binding identifier lives in the domain contract, and database primitives consume it directly.
 - Their state is derived and transient relative to the human and system artifact surfaces.
 
 ## Layered reading model
@@ -381,6 +392,10 @@ See also:
 - Registry watcher is the runtime default; start-system flows and Docker compose use `python -m app.cli watcher run` with `configs/watchers.yaml`.
 - The registry watcher retains debounce- and rate-deferred changes for ordinary retry under current
   policy; the cursor and recovery boundaries are specified in [Watcher required-delivery cursor semantics](DB_SCHEMA.md#watcher-required-delivery-cursor-semantics).
+- The CLI composes the standing-question and debrief interpreters with the watcher. The watcher
+  supplies finite file observations; the feature owners determine question eligibility and source
+  maps and compute the commitment fingerprint. Observations do not assert new knowledge or change
+  the ingest payload contract. A failed question composition leaves the snapshot replayable.
 - Settings tiering enforcement: watcher dev/lab tuning env vars are ignored in normal runtime (`PKM_SETTINGS_PROFILE=operator`) and require explicit `PKM_SETTINGS_PROFILE=lab`. See `docs/ENVIRONMENTS.md`; this current settings-profile split is a partial control mechanism, not the full environment contract.
 - Legacy snapshot watchers (`vault-watcher-run`, `vault-watcher-daemon`, runtime-loop) are dev-only, require `PKM_SETTINGS_PROFILE=lab`, and are not used in runtime start-system flows or as production surfaces.
 - Store object table is canonicalized to `store_objects`; legacy `objects` rows are best-effort backfilled when `store_objects` is empty so runtime reads/writes stay on one table.
@@ -413,6 +428,16 @@ state authoritative for a scoped request. Scoped capture now requires an explici
 and exact-context GOV token under the shared binding effect lease. Other vault-bound mutations
 presented through a scoped carrier remain sealed with `capability_not_ready`; MVR-06 owns retirement
 of the remaining single-watcher and global-resolution adapters.
+
+The protected `settings_rebind.v1` transaction shares its durable receipt contract through
+`app.instance.rebind_contract`: instance activation consumes the contract directly, and the registry
+watcher remains the receipt producer. This boundary extraction preserves the existing receipt bytes
+and lifecycle authority.
+
+During tombstone reactivation, the instance coordinator keeps the binding sealed until the rescan
+and durable rebuild receipt complete. The CLI composes the episode and standing-question rebuild
+operations from their feature owners. Each replacement is scoped to the binding, and a missing
+questions directory is tolerated after invalidation.
 
 ### Architecture Statement: Bounded Agents on Shared Foundations
 - The architecture is expected to include multiple bounded agents with narrow responsibilities rather than one central general agent.
@@ -478,6 +503,9 @@ The shared runtime-state linkage contract is intentionally narrow: it standardiz
 Tests: `tests/architecture/test_architecture_tests_validation.py::test_import_boundary_tests_dont_allow_escape_hatches`
 
 ## Concurrency & Idempotency
+- TypeSafe acceptance consumption locks the owner-only state directory during
+  marker creation, validation and fsync. Product and Builder retain separate
+  markers; interrupted or invalid publication fails closed before provider contact.
 - DedupTaskQueue keeps watcher auto-run tasks keyed by note+hash, feeding the `skipped_dedup` telemetry and preventing duplicate panel executions.
 - Event idempotency plus an EventDedupStore in the promotion consumer ensure `promote.intent.created` replays are no-ops; consumers still emit diagnostics when skipping duplicates.
 - Optimistic write guard and `DEFAULT_WRITE_GUARD` combined with the per-note opt-out (`ai_panel_auto_run: never` / `ai_panel.auto_run: never`) keep note updates deterministic and fail safe on version mismatches.
@@ -512,7 +540,7 @@ refreshing them. An observation is not policy approval or a guarantee that later
 | List/read/search/related/discovery | Installed | `read_operation_owners` and the delivered read adapter; degraded reads retain typed owner outcomes. |
 | Capture/body edit | Installed for initialized selected bindings | `write_operations` over scoped capture and native HKA CAS; body-edit AuthorityReceipts carry the full selected context. |
 | Move/rename | Installed on Linux/macOS | `placement_operations` and `KnowledgePlacementOwner`; the owner qualifies the actual local POSIX filesystem and refuses unsupported namespace semantics before source effects. |
-| Archive/restore | Installed only with qualified host dependencies | `archival_operations`; existing channel archive metadata, verified volume, fixed reader allowlist, key and the explicit selected member's retention must resolve. Human-knowledge archival remains refused by the owner. |
+| Archive/restore | Installed only with qualified host dependencies | `archival_operations`; composition supplies the platform archive-volume authority through `app.heimdal.archive_volume`. Existing channel archive metadata, verified volume, fixed reader allowlist, key and the explicit selected member's retention must resolve. Human-knowledge archival remains refused by the owner. |
 | Create/proposal apply | Typed unavailable | The delivered EXE creation and Panel producers lack a context-bound scoped production input; their scalar compatibility path cannot borrow the operation token. |
 | Classification/tags/order | Typed unavailable | `KnowledgeSemanticOwner` requires an exact human approval owner and its held `semantic_authority_window`; no production approval producer is installed. HTTP intent cannot manufacture it. |
 | Finite batch lifecycle | Installed for qualified body edit and local POSIX move/rename | #6456 composes the delivered `BatchOperationCoordinator` through the shared production runtime and existing journal; unavailable semantic/lifecycle families remain excluded. No supervisor is installed. |
@@ -567,6 +595,11 @@ does not establish deployment, live acceptance, or full cross-surface parity.
 - Absence of `sphere_membership` data is a normal state and must preserve current runtime behavior.
 - Panel/UI sections are a control surface and MUST NOT be indexed as knowledge.
 - When writes are blocked (WriteGuard / `safe_mode`), reviewed notes MUST NOT be mutated without explicit intent/APPLY.
+- Write enforcement consumes a health snapshot provider through
+  `app.write_guard_policy`; `app.write_guard` composes the production health
+  evaluator. Injected Vault policies can run without loading health diagnostics.
+  The guard owns write admission and only the configured subset of the named
+  bootstrap actions bypasses evaluation. See [Health](HEALTH.md) for the contract.
 
 ## Reality-MVP Orientation
 - Primary focus: make ingestion of the real Obsidian vault stable, add a minimal external ingest path, expose a reliable ASK API, and ship observability plus an interim GUI so the system is usable end to end.
@@ -700,7 +733,7 @@ does not establish deployment, live acceptance, or full cross-surface parity.
 7) **Panel action catalog & watcher settings** — the canonical action catalog (`docs/settings/panel-actions.md`) + `vault/@Settings/watchers.md` describe allowed `watcher_allowed` actions, auto-run env (`WATCHER_AUTO_EXEC`), and outbox paths; `python -m app.cli settings-explain` and `python -m app.cli settings-validate` emit provenance + validation output for reviews.
 - Runtime-gating settings deltas from `settings/local.md` now route through the same governed seam and emit `SettingsWriteReceipt`s for watcher-detected file edits to `enableVaultWatcher` / `enableAutoIndexing` (#2512).
 - The first-vault authenticated bootstrap/initialize prerequisite (#5366) is delivered as an additive backend seam: it creates the first registry/default binding and returns a server-owned scoped selection, but does not activate the shipped client or claim full request-hot-path delivery; #3860 retains that integration authority.
-8) **Active-context selection and scoped reads (WSP seam, MVR-03/05B #3857/#3860)** — `POST/PUT/GET/DELETE /api/companion/active-context/selection` drive a TTL-bound, process-local `ContextSelectionStore` keyed by an expiring server-minted bearer used *in addition to* the #2223 gate. Scoped search, ASK, and vault-note routes resolve exactly one immutable, generation-stamped `ActiveContextSetV1` from `X-Active-Context-Session` or the higher-precedence `X-Active-Context-Override`; an explicit missing or stale carrier fails closed and cannot downgrade to a legacy read. Each scoped filesystem read revalidates registry binding revision/root and holds the existing shared binding-effect lease through I/O. Retrieval/cache provenance carries context generation and the non-reversible selection digest. Selection carries no operation authority: action, write class, and permission stay separate GOV inputs per call. Legacy scalar routes and the v0 `ActiveContextResolver` remain named compatibility adapters; scoped capture uses the context-bound governed-write protocol described below.
+8) **Active-context selection and scoped reads (WSP seam, MVR-03/05B #3857/#3860)** — `POST/PUT/GET/DELETE /api/companion/active-context/selection` drive a TTL-bound, process-local `ContextSelectionStore` keyed by an expiring server-minted bearer used *in addition to* the #2223 gate. Scoped search, ASK, and vault-note routes resolve exactly one immutable, generation-stamped `ActiveContextSetV1` from `X-Active-Context-Session` or the higher-precedence `X-Active-Context-Override`; an explicit missing or stale carrier fails closed and cannot downgrade to a legacy read. Each scoped filesystem read revalidates registry binding revision/root and holds the existing shared binding-effect lease through I/O. Retrieval/cache provenance carries context generation and the non-reversible selection digest. Selection carries no operation authority: action, write class, and permission stay separate GOV inputs per call. The immutable context and principal types have one passive definition in `app/domain/active_context_v1.py`; the public Vault module exports those same class identities. WSP resolves selection and GOV independently authorizes each binding. Governed writes require a revisioned principal and hold the existing principal fence through the effect; historical revisionless reads remain supported. Legacy scalar routes and the v0 `ActiveContextResolver` remain named compatibility adapters; scoped capture uses the context-bound governed-write protocol described below.
 9) **Governed capture and live-meeting client seam (CDLM)** — the Hub admits audio/image/video/document originals only on durable raw-write + event-commit receipts; persists meeting session/segment gaps; exposes revisable transcript/default-analysis projections; guards editor-owned `user_note` bytes from every derived writer; and finalizes transcript, analysis, and verbatim notes as three separate create-once artifacts. Bifrost retains originals and unacknowledged notes locally, renders the five durable transfer states, and keeps “your notes” separate from “AI keeps updating.” Hub remains the only entity-merge executor/journal authority. The shipped `main` capability is test-channel-proven by run `cdlm10-868e042e59`; this architecture claim does not imply prod activation or physical-device HCAP-09 acceptance.
 10) **Eval failure capture and draft review** — schema-violation dead letters and `UNKNOWN` classifications create companion-note-class drafts under the layout-aware vault system folder. A human promote/reject decision persists provenance through the guarded, observed-version write path; promotion changes the draft's review status only. The read-only reconciliation report resolves exact, kind-matched references to existing golden cases or schema-test fixtures. Golden-set or fixture integration remains a separate reviewed code change; the report and decision path do not write those targets. See `docs/eval.md :: Eval stack overview` and `docs/RUNTIME_CORRECTNESS_KERNEL/FAILURE_TO_EVAL_CAPTURE_LOOP.md :: Reviewer surfacing`.
 The MVR-05B compatibility mutation bridge is separately identified: legacy vault mutations carrying either scoped bearer fail `capability_not_ready`, while callable `/capture/compatibility` and `/note/save/compatibility` routes require an authenticated opaque binding/revision precondition and never downgrade to the legacy route. The shipped scoped picker sends capture to `/capture/scoped` with its bearer and rendered target binding; note edits and carrier-free capture retain the compatibility journey.
@@ -715,6 +748,10 @@ remaining named mutation adapters retain their bounded compatibility bridge. The
 transfer contract is owned by `docs/contracts/GOVERNED_WRITE_PROTOCOL.md`.
 
 All current runtime surfaces build on the same Store abstraction (ObjectStore, VectorIndex, RelationIndex), event envelope, and vault-first write boundary.
+The pure `DomainObject` data contract lives in `app.domain.object`; `app.objects`
+retains its public import and owns the persistence facade. The in-process plan store
+indexes only plan, source and event identifiers, independently of the planner model.
+Domain plan conversion preserves provenance without invoking the store or emitting events.
 
 ## Current vs Planned Status
 
@@ -728,9 +765,9 @@ All current runtime surfaces build on the same Store abstraction (ObjectStore, V
 | ASK | Active v5.x API/runtime surface over hybrid retrieval and answer composition. | Deprecated as the v6 architectural center; retrieval becomes a reusable capability. |
 | Reasoning/LangGraph | `ReasoningFacade` exists; ASK and PanelAgent use LangGraph in active runtime paths; reviewer and note-hygiene reasoning now route through the shared facade seam while preserving existing write-authority boundaries. Provider/model selection stays behind the shared registry/resolver seam: TCD chooses the lowest declared intelligence that adequately handles the task and spends deeper capability only when expected avoided cost justifies it, for both internal Yggdrasil reasoning and external harness invocations. | Broader Promotion/Hygiene graph adoption remains phased and gated; facade adoption does not imply full LangGraph baseline rollout or production Deep Agent expansion. |
 | Model Access | A provider-neutral `ModelAccessRouter` facade and strict route/receipt provenance contract sit above the LLM resolver. Product and Builder retain separate policy, registry, and credential authorities. The repository includes configurable VLAN-first executor paths with typed Tailscale fallback, no-inference catalog and route-preflight checks, and provider-neutral Product capability health. Non-mock Product chat/completion and embedding inference now route through the Mac Product API; clone-local profiles select registry-backed targets, while the caller preserves and validates embedding identity and dimensions. Product callers do not select host transport or credentials. This is repository support verified with an in-process ASGI boundary and mocked provider I/O; it does not establish live Mac host configuration, a satellite route, or deployment activation. A received non-200 status is preserved if its error body cannot be read or exceeds the configured bound; only a fully decoded explicit path-local code can select another network path. | Parent #5819 still requires live route acceptance; host configuration, actual provider access, satellite selection, and release-channel activation remain separate gates. Model Inquiry retains its single-target, no-fallback policy. See `docs/LLM_ROUTING.md` and ADR-0066. |
-| Orchestrator | V1 is default. V2 is flag-selected via `ORCHESTRATOR_VERSION=v2` and includes dependency-aware parallel scheduling, event/trace compatibility, compensation/rollback, retry metadata handling, retry/backoff observability, checkpoint/resume with configurable interval persistence, and the #456 timeout-discriminator fix for documented executor `tool_timeout` errors. Per-tool timeout via `tool_timeout_seconds` setting is supported on both V1 and V2 (see `docs/contracts/TIMEOUT_AND_SLA_CONTRACT.md`). | Broad V2 adoption is not baseline. Plan-level timeout budgets and repo-wide A2A/runtime delivery SLA remain non-baseline. |
+| Orchestrator | V1 is default. V2 is flag-selected via `ORCHESTRATOR_VERSION=v2` and includes dependency-aware parallel scheduling, event/trace compatibility, compensation/rollback, retry metadata handling, retry/backoff observability, checkpoint/resume with configurable interval persistence, and the #456 timeout-discriminator fix for documented executor `tool_timeout` errors. With a checkpoint store, V2 verifies a pre-effect checkpoint for admitted bound Builder mutations and requires reconciliation of uncompleted mutations on resume. Per-tool timeout via `tool_timeout_seconds` setting is supported on both V1 and V2 (see `docs/contracts/TIMEOUT_AND_SLA_CONTRACT.md`). | Broad V2 adoption is not baseline. Plan-level timeout budgets and repo-wide A2A/runtime delivery SLA remain non-baseline. |
 | A2A | Internal schema and audit helpers are current-state contracts (`agent.request.created`, `agent.response.created`, `agent.error.created`); routed in-process agent calls exist where handlers are registered. | No production A2A transport, retry queue, dead-letter queue, or repo-wide delivery SLA is claimed. |
-| MCP/tools | Descriptor registry, registry-backed internal ToolProvider boundary, validation, deterministic/mock execution, internal tools, and gated real `mcp.vault.append_note` exist. `MCPToolProvider` retains local descriptor discovery and optional remote descriptor merging, while direct provider execution fails closed with `admission_required`; the provider is dormant pending admission-derived execution wiring. The distinct producer-side `mimer-mcp` sidecar is shipped under ADR-0061 A2/B1/C1: it delegates only ask/governed-capture/retrieve-search/note-read/health to the governed HTTP API, uses stdio, and opens no listener or new auth surface. Its demonstrated support evidence is the hermetic JSON-RPC stdio client journey recorded on parent #3366; that evidence is not a claim of general third-party-client or production-runtime support. | Streamable HTTP, per-device auth, generic vault writes, receipt read-back, and support for any client not individually evidenced remain deferred, separately gated follow-ons. |
+| MCP/tools | Descriptor registry, registry-backed internal ToolProvider boundary, validation, deterministic/mock execution, internal tools, and gated real `mcp.vault.append_note` exist. The Builder CLI supplies an explicit BuilderOps tool binding, which requires enablement and an exact allowlist entry. Product-only orchestration can run without the BuilderOps implementation. `MCPToolProvider` retains local descriptor discovery and optional remote descriptor merging, while direct provider execution fails closed with `admission_required`; the provider is dormant pending admission-derived execution wiring. The distinct producer-side `mimer-mcp` sidecar is shipped under ADR-0061 A2/B1/C1: it delegates only ask/governed-capture/retrieve-search/note-read/health to the governed HTTP API, uses stdio, and opens no listener or new auth surface. Its demonstrated support evidence is the hermetic JSON-RPC stdio client journey recorded on parent #3366; that evidence is not a claim of general third-party-client or production-runtime support. | Streamable HTTP, per-device auth, generic vault writes, receipt read-back, and support for any client not individually evidenced remain deferred, separately gated follow-ons. |
 | Orientation / Resurfacing / Salience | Minimal read-only runtime seams delivered: orientation frame (`app/orientation/runtime.py`, returns `leave_point`/`open_items`/`notable_change` without a query), resurfacing candidates (`app/resurfacing/runtime.py`, emits "why now" signal provenance without mutation), and opt-in derived salience/staleness signal payload on retrieval (`include_signal_payload=True`). Contracts accepted per FINDING_AND_REORIENTING spec (#392); no durable salience field is stored on any artifact. | Full interaction-surface integration (Panel/Chat consumption), relation-aware signal fusion, and resurfacing-triggered mutations remain future work outside these capability seams. |
 | Decision-history admission | A read-only Pre-mortem admission adapter (`app/calibration/premortem_admission.py`) accepts exactly one explicit canonical `decision_record`, reuses `resolve_vault_uuid` plus CAL-01 `iter_outcome_receipts`, excludes governance/cross-scope/unresolvable material before rendering, and emits only citation-resolved evidence with content-free coverage counts. | Reflective/model packets, recommendations, outcome inference, scheduling, profiles, writeback, and a user-facing Pre-mortem surface remain unshipped. |
 | Temporal posture | Removed on 2026-12-19 by #6859. The read-only experiment delivered by #3549 (`app/temporal/posture.py` with the `config/temporal_posture.v1.json` allowlist) never gained a production caller, so its code, config and tests were deleted. No temporal review overlay ships. | Any temporal review overlay, revalidation or validity claim needs a new issue. |

@@ -76,7 +76,12 @@ def test_sub_tick_gated_and_exception_isolated(
                 "youtubeSync.enabled": SimpleNamespace(value=enabled),
                 "youtubeSync.runnerEnabled": SimpleNamespace(value=runner),
             })
-        result = _run_youtube_sync_tick(cfg, now=1000.0, cadence=SyncTickCadence())
+        result = _run_youtube_sync_tick(
+            cfg,
+            now=1000.0,
+            cadence=SyncTickCadence(),
+            operation=sync_runtime.run_scheduled_sync_tick,
+        )
         assert result["reason"] == reason
         assert result["triggered"] is False
 
@@ -89,12 +94,22 @@ def test_sub_tick_gated_and_exception_isolated(
 
     monkeypatch.setattr(sync_runtime, "run_scheduled_sync_tick", _fake_runtime)
 
-    first = _run_youtube_sync_tick(cfg, now=1000.0, cadence=cadence)
+    first = _run_youtube_sync_tick(
+        cfg,
+        now=1000.0,
+        cadence=cadence,
+        operation=sync_runtime.run_scheduled_sync_tick,
+    )
     assert first["reason"] == "disabled", "both gates closed means no work"
     assert calls == ["ran"]
 
     # Within the interval the scheduler is not called again at all.
-    second = _run_youtube_sync_tick(cfg, now=1001.0, cadence=cadence)
+    second = _run_youtube_sync_tick(
+        cfg,
+        now=1001.0,
+        cadence=cadence,
+        operation=sync_runtime.run_scheduled_sync_tick,
+    )
     assert second["reason"] == "cadence_not_due"
     assert calls == ["ran"]
 
@@ -103,7 +118,12 @@ def test_sub_tick_gated_and_exception_isolated(
         raise RuntimeError("provider exploded")
 
     monkeypatch.setattr(sync_runtime, "run_scheduled_sync_tick", _boom)
-    result = _run_youtube_sync_tick(cfg, now=9999.0, cadence=SyncTickCadence())
+    result = _run_youtube_sync_tick(
+        cfg,
+        now=9999.0,
+        cadence=SyncTickCadence(),
+        operation=sync_runtime.run_scheduled_sync_tick,
+    )
 
     assert result["triggered"] is False
     assert result["reason"] == "sync_failed"
@@ -126,6 +146,11 @@ def test_sub_tick_does_not_reuse_cycle_timestamp_for_lease(tmp_path, monkeypatch
         observed.append(kwargs)
         return _Outcome("ran")
     monkeypatch.setattr(sync_runtime, "run_scheduled_sync_tick", run)
-    _run_youtube_sync_tick(_Cfg(tmp_path), now=1.0, cadence=SyncTickCadence())
+    _run_youtube_sync_tick(
+        _Cfg(tmp_path),
+        now=1.0,
+        cadence=SyncTickCadence(),
+        operation=sync_runtime.run_scheduled_sync_tick,
+    )
     assert len(observed) == 1
     assert "now" not in observed[0], "cycle start predates scans; runtime must sample the current clock"

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from app.cli.watcher import observed_ingest_payload, question_observation_operations
+
 from dataclasses import replace
 import json
 from pathlib import Path
@@ -43,7 +45,7 @@ fake_conn = _fake_conn_fixture
 
 def _tick(cfg: registry.RegistryConfig, spec: registry.WatcherSpec, now: float) -> WatcherState:
     state = _load_state(cfg, spec)
-    summary = registry._run_spec_tick(cfg, spec, state, now=now)
+    summary = registry._run_spec_tick(cfg, spec, state, now=now, ingest_changed_payload=observed_ingest_payload())
     assert summary["errors_in_tick"] == 0
     assert summary["scan_complete"] is True
     return _load_state(cfg, spec)
@@ -219,6 +221,7 @@ def _runtime_fixture(
     dispatch(INGEST_VAULT_CHANGED, source_payload(vault, source))
     monkeypatch.setattr(search_service, "embed_query", lambda _: ([1.0, 0.0, 0.0, 0.0], index.get_identity()))
     cfg = runtime_loop.RuntimeLoopConfig(
+        question_operations=question_observation_operations(),
         snapshot_path=tmp_path / "snapshot.json", outbox_path=tmp_path / "runtime-outbox.jsonl",
         run_panels=False, run_promotion_consumer=False, watcher_run_log_path=tmp_path / "runtime-runs.jsonl",
     )

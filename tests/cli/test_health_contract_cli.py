@@ -149,3 +149,29 @@ def test_health_status_cli_environment_explicit_prod(monkeypatch, tmp_path: Path
     assert result.exit_code == 0
     payload = json.loads(result.output)
     assert payload["environment"] == "prod"
+
+def test_database_status_refuses_invalid_url_without_disclosure(monkeypatch) -> None:
+    from app.config.database import RUNTIME_DATABASE_ENV_KEYS
+    from app.db.dsn import ping_postgres
+
+    health_module = importlib.import_module("app.cli.health")
+    for key in (*RUNTIME_DATABASE_ENV_KEYS, "DATABASE_PASSWORD_FILE"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("DATABASE_URL", "postgresql://host:bad/db?password=SYNTHETIC_CANARY")
+
+    def unexpected_connect(*args, **kwargs):
+        raise AssertionError("invalid input must not reach the connection provider")
+
+    monkeypatch.setattr("psycopg.connect", unexpected_connect)
+    ping = ping_postgres()
+    assert ping == (False, "postgres unreachable (DatabaseUrlError)")
+    for backend in ("memory", "pg"):
+        monkeypatch.setenv("STORE_BACKEND", backend)
+        status = health_module._db_runtime_status()
+        assert status == {
+            "ok": False,
+            "detail": "database connection configuration refused",
+            "status": "fail",
+        }
+        assert "SYNTHETIC_CANARY" not in repr(status)
+    assert "SYNTHETIC_CANARY" not in repr(ping)

@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-from app.settings.locations import canonical_settings_root
+from app.config.locations import canonical_settings_root
 from app.settings.models import DEFAULT_ASK_SYSTEM_PROMPT
 
 

@@ -62,6 +62,11 @@ def _owned(row: dict[str, Any]) -> bool:
     return row.get('user', {}).get('login') == BOT and row.get('user', {}).get('type') == 'Bot'
 
 
+def _body(row: dict[str, Any]) -> str:
+    # The GitHub web editor stores CRLF; an ordinary edit must not hide a marker.
+    return (row.get('body') or '').replace('\r\n', '\n')
+
+
 def _pages(api: Callable[..., Any], path: str) -> list[dict[str, Any]]:
     rows = []
     for page in range(1, MAX_PAGES + 1):
@@ -248,7 +253,7 @@ def reconcile(evidence: dict[str, Any], *, channel: str, event: str, ref: str, r
     marker = f'<!-- postmerge-channel-bug:v1:{channel} -->'
     issues = _pages(api, f'repos/{REPOSITORY}/issues?state=all&creator=github-actions%5Bbot%5D&labels=type%3Abug')
     owned = [row for row in issues if _owned(row) and 'pull_request' not in row
-             and row.get('body', '').startswith(marker + '\n')]
+             and _body(row).startswith(marker + '\n')]
     if len(owned) > 1:
         raise AlertRefused('channel_issue_ambiguous')
     run_url = f'https://github.com/{REPOSITORY}/actions/runs/{run_id}'
@@ -266,23 +271,25 @@ def reconcile(evidence: dict[str, Any], *, channel: str, event: str, ref: str, r
     number = issue['number']
     if type(number) is not int or number < 1 or issue.get('state') not in {'open', 'closed'}:
         raise AlertRefused('channel_issue_refused')
-    latest = _event(issue['body'], channel)
-    if latest is None:
-        raise AlertRefused('owned_issue_evidence_refused')
+    # An edited body may have lost its event block. Bot comments still carry the
+    # newest verdict; with neither, this verdict restarts the history.
+    latest = _event(_body(issue), channel)
     for comment in _pages(api, f'repos/{REPOSITORY}/issues/{number}/comments?'):
         if _owned(comment):
-            receipt = _event(comment.get('body', ''), channel)
+            receipt = _event(_body(comment), channel)
             if receipt is not None:
                 latest = receipt
-    previous = Candidate(**latest['candidate'])
-    if _newer(api, previous, candidate):
-        return 'stale'
-    same = asdict(previous) == asdict(candidate)
-    if ((previous.sha, previous.run_id, previous.run_attempt) ==
-        (candidate.sha, candidate.run_id, candidate.run_attempt) and not same):
-        raise AlertRefused('conflicting_candidate_identity')
-    if same and (latest['verdict'] != evidence['verdict'] or latest['receipt'] != evidence['receipt']):
-        raise AlertRefused('conflicting_terminal_verdict')
+    same = False
+    if latest is not None:
+        previous = Candidate(**latest['candidate'])
+        if _newer(api, previous, candidate):
+            return 'stale'
+        same = asdict(previous) == asdict(candidate)
+        if ((previous.sha, previous.run_id, previous.run_attempt) ==
+            (candidate.sha, candidate.run_id, candidate.run_attempt) and not same):
+            raise AlertRefused('conflicting_candidate_identity')
+        if same and (latest['verdict'] != evidence['verdict'] or latest['receipt'] != evidence['receipt']):
+            raise AlertRefused('conflicting_terminal_verdict')
     if not same:
         api('POST', f'repos/{REPOSITORY}/issues/{number}/comments', {'body': _evidence_body(evidence, run_url)})
     state = 'closed' if evidence['verdict'] == 'passed' else 'open'
@@ -522,10 +529,7 @@ def main() -> int:
         # Never echo untrusted API bodies, inputs, credentials or child errors.
         key = 'channel_ref' if args.advance_ref else 'channel_bug'
         reason = str(error) if isinstance(error, AlertRefused) else 'consumer_failed'
-        failure = {key: 'refused'}
-        if args.advance_ref:
-            failure['reason'] = reason
-        print(json.dumps(failure))
+        print(json.dumps({key: 'refused', 'reason': reason}))
         return 1
 
 

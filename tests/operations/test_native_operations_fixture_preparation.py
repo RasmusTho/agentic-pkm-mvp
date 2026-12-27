@@ -115,9 +115,8 @@ def archive_authority(host, tmp_path, monkeypatch):
     metadata = SimpleNamespace(mountpoint=cold, archive_id="synthetic-operations", channel="test")
     def ready(*args, **kwargs):
         return volume._issue_archive_volume_ready(metadata.archive_id, cold, _issuer=volume._ARCHIVE_VOLUME_READY_ISSUER)
-    for module in (volume, local_archive):
-        monkeypatch.setattr(module, "load_channel_archive_metadata", lambda **kwargs: metadata)
-        monkeypatch.setattr(module, "require_archive_volume_ready", ready)
+    monkeypatch.setattr(volume, "load_channel_archive_metadata", lambda **kwargs: metadata)
+    monkeypatch.setattr(volume, "require_archive_volume_ready", ready)
     write_settings_note(host.root, SettingsNote(spec=SETTINGS, values={"retention_window_days": 30}))
     host.grant = consent_ledger.grant_consent(grant_ref=PROFILE + ":" + OPERATION, basis="self_record",
         scope=PROFILE + ":" + OPERATION, granted_by=host.principal_id,

@@ -152,7 +152,7 @@ def _handle_promotion_payload(
     emit,
 ) -> dict:
     summary = {"intents_seen": 1, "applied": 0, "errors": 0, "emitted": 0, "skipped_duplicates": 0}
-    if event_id and _PROMOTION_DEDUP.seen(event_id):
+    if event_id and _PROMOTION_DEDUP.contains(event_id):
         summary["skipped_duplicates"] += 1
         return summary
 
@@ -280,6 +280,9 @@ def _handle_promotion_payload(
         trace_id,
     )
     summary["emitted"] += 1
+    # The cache is only a successful fast path, never proof of a failed effect.
+    if event_id:
+        _PROMOTION_DEDUP.seen(event_id)
     return summary
 
 

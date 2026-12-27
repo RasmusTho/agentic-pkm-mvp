@@ -2,20 +2,24 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 import stat
 from typing import Final, Literal
 
-from app.ops.host_secret_controller import HostSecretController
+
+AcceptanceConsumer = Literal["product", "builder"]
 
 
 TYPESAFE_ACCEPTANCE_STATE_DIRECTORY: Final[str] = "TYPESAFE_ACCEPTANCE_STATE_DIRECTORY"
 PRODUCT_ACCEPTANCE_CONSUMER: Final[str] = "product"
 BUILDER_ACCEPTANCE_CONSUMER: Final[str] = "builder"
-_CONSUMERS = frozenset({PRODUCT_ACCEPTANCE_CONSUMER, BUILDER_ACCEPTANCE_CONSUMER})
+_CONSUMERS: Final[frozenset[str]] = frozenset(
+    {PRODUCT_ACCEPTANCE_CONSUMER, BUILDER_ACCEPTANCE_CONSUMER}
+)
 _MARKER_NAMES = {
     PRODUCT_ACCEPTANCE_CONSUMER: "product.acceptance.json",
     BUILDER_ACCEPTANCE_CONSUMER: "builder.acceptance.json",
@@ -61,7 +65,7 @@ def _validate_state_directory(path: Path) -> None:
             raise AcceptanceMarkerError()
 
 
-def _validate_marker_file(descriptor: int, consumer: Literal["product", "builder"]) -> None:
+def _validate_marker_file(descriptor: int, consumer: AcceptanceConsumer) -> None:
     info = os.fstat(descriptor)
     if (
         not stat.S_ISREG(info.st_mode)
@@ -108,8 +112,10 @@ def _write_all(descriptor: int, raw: bytes) -> None:
 
 
 def consume_acceptance_once(
-    consumer: Literal["product", "builder"],
+    consumer: AcceptanceConsumer,
     directory: Path | None,
+    *,
+    durable_directory: Callable[[Path], int],
 ) -> bool:
     """Atomically consume a durable Product or Builder allowance.
 
@@ -125,13 +131,17 @@ def consume_acceptance_once(
     directory_fd = None
     marker_fd = None
     try:
-        directory_fd = HostSecretController._durable_directory(directory)
+        directory_fd = durable_directory(directory)
         directory_info = os.fstat(directory_fd)
         if (
             directory_info.st_uid != os.geteuid()
             or stat.S_IMODE(directory_info.st_mode) != 0o700
         ):
             raise AcceptanceMarkerError()
+        # Serialize creation and validation on the existing directory inode.
+        # Closing this descriptor releases the lock, including on process exit.
+        # An interrupted publication remains on disk and fails closed on retry.
+        fcntl.flock(directory_fd, fcntl.LOCK_EX)
         name = _MARKER_NAMES[consumer]
         try:
             marker_fd = os.open(
@@ -183,6 +193,7 @@ def consume_acceptance_once(
 
 
 __all__ = [
+    "AcceptanceConsumer",
     "AcceptanceMarkerError",
     "BUILDER_ACCEPTANCE_CONSUMER",
     "PRODUCT_ACCEPTANCE_CONSUMER",

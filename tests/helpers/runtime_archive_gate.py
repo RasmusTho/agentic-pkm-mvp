@@ -10,6 +10,8 @@ import sys
 def configure_ready_archive_gate(
     env: dict[str, str],
     tmp_path: Path,
+    *,
+    delegate_python: str | None = None,
 ) -> Path:
     """Make one production-launcher fixture prove the archive gate ran first."""
     marker_path = tmp_path / "archive-gate-ready"
@@ -44,8 +46,8 @@ if (
             handle.write("archive-gate-ready\\n")
     raise SystemExit(0)
 
-os.execv({python!r}, [{python!r}, *sys.argv[1:]])
-""".format(python=sys.executable),
+os.execv({delegate!r}, [{delegate!r}, *sys.argv[1:]])
+""".format(python=sys.executable, delegate=delegate_python or sys.executable),
         encoding="utf-8",
     )
     python_path.chmod(python_path.stat().st_mode | stat.S_IXUSR)

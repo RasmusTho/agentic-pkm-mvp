@@ -7,6 +7,8 @@ add their supervisor tests to this module.
 
 from __future__ import annotations
 
+from app.cli.watcher import observed_ingest_payload
+
 import json
 import stat
 from pathlib import Path
@@ -276,7 +278,7 @@ def _watched_instance(tmp_path, monkeypatch, *, handoff: bool = True):
     bind_runtime_env(monkeypatch, runtime, watcher=True)
     config = configure_watcher(monkeypatch, tmp_path, runtime, Path(first.path))
     stub_settings_reload(monkeypatch)
-    watcher_registry.run_registry_once(config)
+    watcher_registry.run_registry_once(config, ingest_changed_payload=observed_ingest_payload())
     if handoff:
         assert handoff_through_cli(runtime)["_exit_code"] == 0
     return runtime, first, second, config
@@ -318,7 +320,7 @@ def test_settings_spine_bridge_handoff_is_atomic(tmp_path, monkeypatch, fault) -
     assert runtime.registry.load().settings_rebind == journal_before
     with pytest.raises(CapabilityNotReadyError):
         supervisor(runtime).start()
-    watcher_registry.run_registry_once(config)
+    watcher_registry.run_registry_once(config, ingest_changed_payload=observed_ingest_payload())
 
     # The retried handoff imports the live bridge binding and seats the supervisor.
     receipt = handoff_through_cli(runtime)
@@ -331,7 +333,7 @@ def test_settings_spine_bridge_handoff_is_atomic(tmp_path, monkeypatch, fault) -
     assert handoff_through_cli(runtime)["handed_off"] is False
     note = Path(first.path) / "after-handoff.md"
     note.write_text("still watched\n", encoding="utf-8")
-    watcher_registry.run_registry_once(config)
+    watcher_registry.run_registry_once(config, ingest_changed_payload=observed_ingest_payload())
     assert str(note) in outbox_paths(tmp_path)
 
 
@@ -901,10 +903,10 @@ def test_tombstone_reactivation_rebuilds_all_derived_state_before_healthy(
 
     rebuilt: list[tuple[str, str, str]] = []
     sealed_during_rebuild: list[bool] = []
-    real_drain = None
-    from app.workers import outbox_worker
+    from dataclasses import replace
 
-    real_drain = outbox_worker.drain_binding_outbox
+    operations = runtime.require_binding_lifecycle_operations()
+    real_drain = operations.drain_outbox
 
     def capture(event, conn=None, *, idempotency_key, vault_binding_id=None, required_db=False, producer=None):
         rebuilt.append((vault_binding_id, event.payload["relative_path"], producer))
@@ -928,7 +930,9 @@ def test_tombstone_reactivation_rebuilds_all_derived_state_before_healthy(
         )
 
     monkeypatch.setattr(outbox_module, "write_outbox_event", capture)
-    monkeypatch.setattr(outbox_worker, "drain_binding_outbox", drain)
+    monkeypatch.setattr(
+        runtime, "binding_lifecycle_operations", replace(operations, drain_outbox=drain)
+    )
 
     calls: list[str] = []
     families = list(binding_removal.DERIVED_PROJECTION_FAMILIES)
@@ -1098,13 +1102,13 @@ def test_direct_filesystem_write_during_removal_is_receipted_before_tombstone(
     runtime, first, second, config = _watched_default_on_second(tmp_path, monkeypatch)
     # Re-arm the watcher on the binding being removed (its live compatibility root).
     monkeypatch.setenv("WATCHER_VAULT_PATH", second.path)
-    watcher_registry.run_registry_once(config)
+    watcher_registry.run_registry_once(config, ingest_changed_payload=observed_ingest_payload())
     direct = Path(second.path) / "direct-during-removal.md"
     original = SettingsRebindActivation._wait_for_stage
 
     def wait(activation, record, *, required_stage):
         for _ in range(3):
-            watcher_registry.run_registry_once(config)
+            watcher_registry.run_registry_once(config, ingest_changed_payload=observed_ingest_payload())
         original(activation, record, required_stage=required_stage)
         if required_stage == "acknowledged":
             # Racing the drain: after the final pre-commit scan, before the commit.
@@ -1213,13 +1217,13 @@ def test_production_worker_and_watcher_are_blocked_by_gov_revocation(tmp_path, m
     from app.watcher import registry as watcher_registry
 
     runtime, first, second, config = _watched_instance(tmp_path, monkeypatch)
-    watcher_registry.run_registry_once(config)
+    watcher_registry.run_registry_once(config, ingest_changed_payload=observed_ingest_payload())
     worker = resolve_background_worker_runtime()
     assert worker is not None and worker.background_worker
     validate_frozen_binding_runtime(worker)
     before_note = Path(first.path) / "before-revocation.md"
     before_note.write_text("before\n", encoding="utf-8")
-    watcher_registry.run_registry_once(config)
+    watcher_registry.run_registry_once(config, ingest_changed_payload=observed_ingest_payload())
     assert str(before_note) in outbox_paths(tmp_path)
 
     open_background_role_store(runtime.layout.registry_path).revoke(
@@ -1231,7 +1235,7 @@ def test_production_worker_and_watcher_are_blocked_by_gov_revocation(tmp_path, m
         resolve_background_worker_runtime()
     after_note = Path(first.path) / "after-revocation.md"
     after_note.write_text("after\n", encoding="utf-8")
-    watcher_registry.run_registry_once(config)
+    watcher_registry.run_registry_once(config, ingest_changed_payload=observed_ingest_payload())
     assert str(after_note) not in outbox_paths(tmp_path)  # no vault effect this cycle
 
 
@@ -1399,10 +1403,10 @@ def test_empty_intent_to_a_different_binding_runs_under_an_enabled_watcher(
     runtime, first, second, config = _watched_instance(tmp_path, monkeypatch)
     drive_watcher_during_waits(monkeypatch, config)
     assert admin(runtime).remove(first.vault_binding_id)["explicit_empty"] is True
-    watcher_registry.run_registry_once(config)
+    watcher_registry.run_registry_once(config, ingest_changed_payload=observed_ingest_payload())
     silent = Path(first.path) / "while-explicit-empty.md"
     silent.write_text("nobody watches this\n", encoding="utf-8")
-    watcher_registry.run_registry_once(config)
+    watcher_registry.run_registry_once(config, ingest_changed_payload=observed_ingest_payload())
     assert str(silent) not in outbox_paths(tmp_path)
 
     # A governed add of a binding that is not the boot env root takes effect and survives
@@ -1411,11 +1415,11 @@ def test_empty_intent_to_a_different_binding_runs_under_an_enabled_watcher(
     assert added["background_vault_binding_ids"] == [second.vault_binding_id]
     note = Path(second.path) / "watched-after-add.md"
     note.write_text("adopted from durable intent\n", encoding="utf-8")
-    watcher_registry.run_registry_once(config)
+    watcher_registry.run_registry_once(config, ingest_changed_payload=observed_ingest_payload())
     assert str(note) in outbox_paths(tmp_path)
     restarted_note = Path(second.path) / "watched-after-restart.md"
     restarted_note.write_text("still durable\n", encoding="utf-8")
-    watcher_registry.run_registry_forever(config, max_ticks=1)
+    watcher_registry.run_registry_forever(config, max_ticks=1, ingest_changed_payload=observed_ingest_payload())
     assert str(restarted_note) in outbox_paths(tmp_path)
     assert str(silent) not in outbox_paths(tmp_path)
 
@@ -1432,7 +1436,7 @@ def test_empty_intent_to_a_different_binding_runs_under_an_enabled_watcher(
     assert background_ids(runtime2) == (second2.vault_binding_id,)
     note2 = Path(second2.path) / "watched-after-default.md"
     note2.write_text("default-driven\n", encoding="utf-8")
-    watcher_registry.run_registry_once(config2)
+    watcher_registry.run_registry_once(config2, ingest_changed_payload=observed_ingest_payload())
     assert str(note2) in outbox_paths(tmp_path / "compat")
 
 
@@ -1444,7 +1448,7 @@ def test_explicit_member_reactivation_resumes_its_watcher(tmp_path, monkeypatch)
     drive_watcher_during_waits(monkeypatch, config)
     admin(runtime).remove(first.vault_binding_id)
     admin(runtime).add(second.vault_binding_id)
-    watcher_registry.run_registry_once(config)
+    watcher_registry.run_registry_once(config, ingest_changed_payload=observed_ingest_payload())
     runtime.remove(second.vault_binding_id)
     # Loudly failed member: retained, never silently dropped.
     assert background_ids(runtime) == (second.vault_binding_id,)
@@ -1460,7 +1464,7 @@ def test_explicit_member_reactivation_resumes_its_watcher(tmp_path, monkeypatch)
     ) == 0
     note = Path(second.path) / "watched-after-reactivation.md"
     note.write_text("running again\n", encoding="utf-8")
-    watcher_registry.run_registry_once(config)
+    watcher_registry.run_registry_once(config, ingest_changed_payload=observed_ingest_payload())
     assert str(note) in outbox_paths(tmp_path)
 
 
@@ -1472,7 +1476,7 @@ def test_unbracketed_candidate_is_not_scanned_before_commit(tmp_path, monkeypatc
     runtime, first, second, config = _watched_instance(tmp_path, monkeypatch)
     drive_watcher_during_waits(monkeypatch, config)
     admin(runtime).remove(first.vault_binding_id)
-    watcher_registry.run_registry_once(config)
+    watcher_registry.run_registry_once(config, ingest_changed_payload=observed_ingest_payload())
     note = Path(first.path) / "written-while-empty.md"
     note.write_text("not bound yet\n", encoding="utf-8")
     original_store_ack = type(SettingsRebindActivation(runtime.registry).store).acknowledge_no_lifecycle
@@ -1480,7 +1484,7 @@ def test_unbracketed_candidate_is_not_scanned_before_commit(tmp_path, monkeypatc
 
     def tick_then_ack(self, *, desired_revision):
         # A watcher tick lands exactly inside the prepared window.
-        watcher_registry.run_registry_once(config)
+        watcher_registry.run_registry_once(config, ingest_changed_payload=observed_ingest_payload())
         observed_before_commit.append(str(note) in outbox_paths(tmp_path))
         return original_store_ack(self, desired_revision=desired_revision)
 
@@ -1491,7 +1495,7 @@ def test_unbracketed_candidate_is_not_scanned_before_commit(tmp_path, monkeypatc
     )
     admin(runtime).add(first.vault_binding_id)
     assert observed_before_commit == [False]
-    watcher_registry.run_registry_once(config)
+    watcher_registry.run_registry_once(config, ingest_changed_payload=observed_ingest_payload())
     assert str(note) in outbox_paths(tmp_path)  # adopted only after the durable commit
 
 
@@ -1567,7 +1571,7 @@ def test_watcher_rows_are_stamped_with_the_durable_binding_after_rebind_without_
     monkeypatch.setattr(watcher_registry, "_emit_watch_event", emit)
     note = Path(second.path) / "stamped-under-b.md"
     note.write_text("after rebind\n", encoding="utf-8")
-    watcher_registry.run_registry_once(config)
+    watcher_registry.run_registry_once(config, ingest_changed_payload=observed_ingest_payload())
     assert str(note) in outbox_paths(tmp_path)
     assert stamped and {item[0] for item in stamped} == {second.vault_binding_id}
     assert {item[1] for item in stamped} == {str(Path(second.path).resolve())}
@@ -2217,6 +2221,7 @@ def _drain(dispatcher, ticks: int = 4) -> None:
 @pytest.mark.pg
 def test_pending_rows_quarantine_across_removal_and_rebind(_pg_many, tmp_path, monkeypatch) -> None:
     from app.workers import many_binding_dispatch as dispatch
+    from app.outbox import claims as queue_admin
     from tests._mvr06c_relocation_harness import copy_vault
     from tests._mvr06d_many_binding_harness import emit_stage, ready_signals, supervisor_for
 
@@ -2231,15 +2236,28 @@ def test_pending_rows_quarantine_across_removal_and_rebind(_pg_many, tmp_path, m
     assert held["quarantined"] and not held["delivered"]
     assert held["reason"] == "lifecycle_not_enrolled" and held["binding"] == a.vault_binding_id
     assert ready_signals(dsn, "after-lifecycle-removal") == []
-    assert {item["id"] for item in dispatch.list_quarantined()} >= {removed_row}
+    queue_admin_supervisor = supervisor_for(runtime, "queue-admin")
+    assert {item["id"] for item in queue_admin.list_quarantined()} >= {removed_row}
 
     # -- governed reissue can never retarget, and needs the same re-authorized binding ----
-    with pytest.raises(dispatch.QueuedWorkAdminError, match="original binding"):
-        dispatch.reissue_quarantined_row(removed_row, vault_binding_id=b.vault_binding_id)
-    with pytest.raises(dispatch.QueuedWorkAdminError, match="not running"):
-        dispatch.reissue_quarantined_row(removed_row, vault_binding_id=a.vault_binding_id)
+    with pytest.raises(queue_admin.QueuedWorkAdminError, match="original binding"):
+        queue_admin.reissue_quarantined_row(
+            removed_row,
+            vault_binding_id=b.vault_binding_id,
+            supervisor=queue_admin_supervisor,
+        )
+    with pytest.raises(queue_admin.QueuedWorkAdminError, match="not running"):
+        queue_admin.reissue_quarantined_row(
+            removed_row,
+            vault_binding_id=a.vault_binding_id,
+            supervisor=queue_admin_supervisor,
+        )
     admin(runtime).add(a.vault_binding_id)
-    reissued = dispatch.reissue_quarantined_row(removed_row, vault_binding_id=a.vault_binding_id)
+    reissued = queue_admin.reissue_quarantined_row(
+        removed_row,
+        vault_binding_id=a.vault_binding_id,
+        supervisor=queue_admin_supervisor,
+    )
     assert reissued["state"] == "reissued"
     _drain(worker)
     settled = _queue_row(dsn, removed_row)
@@ -2479,7 +2497,7 @@ def test_two_bindings_run_isolated_lifecycles(tmp_path, monkeypatch) -> None:
     note_b.write_text("beta note\n", encoding="utf-8")
 
     # -- watcher: one independent production cycle per binding ---------------------------
-    summaries = watcher_registry.run_registry_once(config)
+    summaries = watcher_registry.run_registry_once(config, ingest_changed_payload=observed_ingest_payload())
     assert set(summaries) == {a.vault_binding_id, b.vault_binding_id}
     by_note = {item["note"]: item for item in stamped}
     assert by_note[str(note_a)]["binding"] == a.vault_binding_id
@@ -2552,7 +2570,7 @@ def test_two_bindings_run_isolated_lifecycles(tmp_path, monkeypatch) -> None:
     assert rotated[a.vault_binding_id].generation == before_b.generation + 1
     del stamped[:]
     (moved / "after-move.md").write_text("moved\n", encoding="utf-8")
-    watcher_registry.run_registry_once(config)
+    watcher_registry.run_registry_once(config, ingest_changed_payload=observed_ingest_payload())
     moved_stamps = [item for item in stamped if item["note"].endswith("after-move.md")]
     assert moved_stamps and {item["root"] for item in moved_stamps} == {str(moved.resolve())}
 
@@ -2592,7 +2610,7 @@ def test_zero_one_many_and_partial_failure_are_truthful(tmp_path, monkeypatch) -
     root_b.mkdir()
     (root_b / "impostor.md").write_text("not the vault\n", encoding="utf-8")
     (Path(a.path) / "still-alpha.md").write_text("alpha keeps running\n", encoding="utf-8")
-    summaries = watcher_registry.run_registry_once(config)
+    summaries = watcher_registry.run_registry_once(config, ingest_changed_payload=observed_ingest_payload())
     assert set(summaries) == {a.vault_binding_id}  # B performs no effect ...
     assert stamped and {item["binding"] for item in stamped} == {a.vault_binding_id}
     assert not any("impostor" in item["note"] for item in stamped)  # ... and is not redirected
@@ -2628,7 +2646,7 @@ def test_zero_one_many_and_partial_failure_are_truthful(tmp_path, monkeypatch) -
     assert outbox_worker.run_once().state == "no_vault"
     del stamped[:]
     (Path(a.path) / "while-empty.md").write_text("idle\n", encoding="utf-8")
-    assert watcher_registry.run_registry_once(config) == {}
+    assert watcher_registry.run_registry_once(config, ingest_changed_payload=observed_ingest_payload()) == {}
     assert stamped == []
     _reset_process_supervisors()
     assert aggregate_background_health()["status"] == "idle"  # survives a restart

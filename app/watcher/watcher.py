@@ -23,7 +23,7 @@ from app.watcher.settings_delta import (
     is_settings_source_path,
     settings_delta_state_values,
 )
-from app.settings.locations import CANONICAL_SETTINGS_DIR_NAME, LEGACY_COMPILED_DIR
+from app.config.locations import CANONICAL_SETTINGS_DIR_NAME, LEGACY_COMPILED_DIR
 from app.watcher.state import WatcherState
 from app.vault.manager import VaultContext, iter_vault_markdown_files
 from app.vault.paths import resolve_vault_system_dir_rel_or_default

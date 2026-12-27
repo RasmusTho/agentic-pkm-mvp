@@ -223,7 +223,7 @@ services:
       # sufficient; the plane performs GET requests only and persists nothing.
       - path: ${HOST_SECRET_RUNTIME_ENV_FILE_API:-/dev/null}
         required: false
-      # Optional non-production YouTube OAuth layer. The governed host
+      # Optional YouTube OAuth layer. The governed host
       # boundary supplies the file handle; values never enter tracked config.
       - path: ${YOUTUBE_RUNTIME_ENV_FILE_API:-/dev/null}
         required: false
@@ -428,7 +428,7 @@ services:
         else
           echo 'instance-state preflight module is unavailable outside an explicit rollback' >&2; exit 75;
         fi &&
-        exec python -m app.workers.outbox_worker
+        exec python -m app.cli.outbox_worker
     environment:
       INSTANCE_STATE_LEGACY_ROLLBACK: ${INSTANCE_STATE_LEGACY_ROLLBACK:-0}
       INSTANCE_VAULT_REGISTRY_PATH: /app/instance-state/agentic-pkm/vault-registry.md

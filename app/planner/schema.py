@@ -13,6 +13,7 @@ class ToolDescriptor(BaseModel):
     schema_: Dict[str, Any] = Field(default_factory=dict, alias="schema")
     allowed_args: Dict[str, str] = Field(default_factory=dict)
     mock_result: Dict[str, Any] = Field(default_factory=dict)
+    requires_binding: bool = False
 
     @property
     def schema(self) -> Dict[str, Any]:

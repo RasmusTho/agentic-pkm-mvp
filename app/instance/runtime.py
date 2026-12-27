@@ -12,7 +12,7 @@ import sys
 import tempfile
 import time
 from contextlib import contextmanager
-from dataclasses import asdict, replace
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Iterator, Mapping
 from uuid import uuid4
@@ -84,6 +84,28 @@ from app.instance.vault_registry import (
     VaultRegistration,
     VaultRegistryStore,
 )
+
+
+@dataclass(frozen=True)
+class BindingLifecycleOperations:
+    """Explicit execution effects needed by binding rebuild and transfer consumers."""
+
+    scan_markdown_files: Callable[[Path], Mapping[str, float]]
+    ingest_changed_payload: Callable[..., dict[str, object]]
+    drain_outbox: Callable[..., Mapping[str, Any]]
+    rebuild_episodes_projection: Callable[..., object]
+    rebuild_standing_questions_projection: Callable[..., object]
+    questions_directory_missing_error: type[FileNotFoundError]
+
+
+def _require_binding_lifecycle_operations(
+    operations: BindingLifecycleOperations | None,
+) -> BindingLifecycleOperations:
+    if operations is None:
+        raise CapabilityNotReadyError(
+            "binding lifecycle scan, payload and drain operations are not configured"
+        )
+    return operations
 
 
 @contextmanager
@@ -166,6 +188,7 @@ class InstanceRegistryRuntime:
         ledger: OwnershipLedger,
         *,
         legacy_path: Path | None = None,
+        binding_lifecycle_operations: BindingLifecycleOperations | None = None,
         initialize_layout: bool = True,
     ) -> None:
         self.layout = layout
@@ -176,6 +199,7 @@ class InstanceRegistryRuntime:
         self.registry = VaultRegistryStore(layout.registry_path)
         self.ledger = ledger
         self._legacy_path = legacy_path or (layout.root / "legacy-app-local.md")
+        self.binding_lifecycle_operations = binding_lifecycle_operations
         #: Headless removal/reactivation states its watcher posture explicitly (MVR-06B).
         self.lifecycle_watcher_posture: dict[str, Any] | None = None
 
@@ -185,13 +209,18 @@ class InstanceRegistryRuntime:
         layout: InstanceStateLayout,
         host_global_root: Path,
         *,
+        binding_lifecycle_operations: BindingLifecycleOperations | None = None,
         initialize_layout: bool = True,
     ) -> InstanceRegistryRuntime:
         return cls(
             layout,
             OwnershipLedger(Path(host_global_root).resolve(strict=False)),
+            binding_lifecycle_operations=binding_lifecycle_operations,
             initialize_layout=initialize_layout,
         )
+
+    def require_binding_lifecycle_operations(self) -> BindingLifecycleOperations:
+        return _require_binding_lifecycle_operations(self.binding_lifecycle_operations)
 
     def open_settings_rebind_store(self) -> SettingsRebindStore:
         """Open the dormant record only after this image passes its floor."""
@@ -762,7 +791,8 @@ class InstanceRegistryRuntime:
         """
 
         from app.instance._storage_boundary import _STORAGE_MUTATION_CAPABILITY
-        from app.settings.locations import read_settings_mapping, resolve_settings_file
+        from app.settings.locations import read_settings_mapping
+        from app.config.locations import resolve_settings_file
 
         if (
             registration.extensions.get("provenance")
@@ -1219,14 +1249,13 @@ class _TransferSourceChannelLifecycle:
         *,
         include_compatibility: bool = False,
     ) -> dict[str, Any]:
-        from app.workers.outbox_worker import drain_binding_outbox
-
+        operations = runtime.require_binding_lifecycle_operations()
         try:
-            return drain_binding_outbox(
+            return dict(operations.drain_outbox(
                 vault_root=Path(source.path),
                 binding_id=source.vault_binding_id,
                 include_compatibility=include_compatibility,
-            )
+            ))
         except Exception as exc:
             raise CapabilityNotReadyError(
                 "source queues are not drained; ownership is unchanged"
@@ -1393,6 +1422,7 @@ class _ChannelTransferCoordinator:
                 intent = self._load()
                 if intent["source_binding_id"] != binding_id:
                     raise RegistryError("another source transfer requires reconciliation")
+                self._require_operations_after_read_only_checks(intent)
             else:
                 if (
                     self.lifecycle.stop_and_prove is None
@@ -1414,6 +1444,9 @@ class _ChannelTransferCoordinator:
                 with self.source.ledger.active_binding_fence(
                     binding_id, channel_id=self.source.layout.channel_id, root=Path(source.path)
                 ):
+                    # Preserve the source channel/root lease guard before reporting
+                    # a missing provider, then fail before the first registry write.
+                    self.source.require_binding_lifecycle_operations()
                     if "bindingRevision" not in source.extensions:
                         source = replace(
                             source,
@@ -1445,7 +1478,22 @@ class _ChannelTransferCoordinator:
     def recover(self) -> str:
         self._validate_participants()
         with self._locked():
-            return self._resume(self._load())
+            intent = self._load()
+            self._require_operations_after_read_only_checks(intent)
+            return self._resume(intent)
+
+    def _require_operations_after_read_only_checks(self, intent: dict[str, Any]) -> None:
+        # `_resume` historically refused changed source identity before its first
+        # durable transition. Preserve that read-only error order when composition
+        # is missing, then fail closed before mutation or any drain effect.
+        if _channel_transfer.PHASES.index(intent["phase"]) < _channel_transfer.PHASES.index(
+            "ingress_closed"
+        ):
+            source = VaultRegistration(**intent["source"])
+            snapshot = self.source.registry.load()
+            if snapshot.registrations.get(source.vault_binding_id) != source:
+                raise RegistryError("source identity or provenance changed after transfer intent")
+        self.source.require_binding_lifecycle_operations()
 
     def _load(self) -> dict[str, Any]:
         from app.instance.instance_state import _read_private_json
@@ -1643,7 +1691,7 @@ def _first_vault_content_complete(path: Path, *, require_contained_paths: bool =
     if not settings.is_dir():
         return False
     if require_contained_paths:
-        from app.settings.locations import resolve_settings_file
+        from app.config.locations import resolve_settings_file
 
         return all(resolve_settings_file(path, filename).is_file() for filename in required)
     return all((settings / filename).is_file() for filename in required)
@@ -5348,7 +5396,7 @@ def _start_background_supervisor(runtime: InstanceRegistryRuntime, consumer: str
             # (retry or lifecycle recovery), some of which need these very consumers up.
             logging.getLogger(__name__).error(
                 "the settings rebind phase journal disagrees with durable background intent; "
-                "retry the interrupted command or run binding-lifecycle-recover"
+                "retry the interrupted command or run python -m app.cli binding-lifecycle-recover"
             )
     lifecycles = BackgroundLifecycleSupervisor.for_runtime(
         registry_path=runtime.layout.registry_path,
@@ -5374,17 +5422,12 @@ def _require_background_authority(registry_path: Path) -> object:
     )
 
 
-_BINDING_LIFECYCLE_COMMANDS = frozenset(
-    {"binding-remove", "binding-reactivate", "binding-relocate", "binding-lifecycle-recover"}
-)
+_BINDING_RELOCATION_COMMANDS = frozenset({"binding-relocate"})
 
 BACKGROUND_COMMANDS = (
     "background-authority-cutover",
     "background-supervisor-handoff",
-    "binding-remove",
-    "binding-reactivate",
     "binding-relocate",
-    "binding-lifecycle-recover",
     "background-authority-show",
     "background-role-revoke",
     "background-role-redelegate",
@@ -5399,10 +5442,10 @@ BACKGROUND_COMMANDS = (
 )
 
 
-def _binding_lifecycle_command(
+def _binding_relocation_command(
     args: argparse.Namespace, registry_path: Path
 ) -> dict[str, object]:
-    """Headless MVR-06B/06C removal/reactivation/relocation producers (no host path)."""
+    """Headless MVR-06C relocation producer (no host path)."""
 
     runtime = InstanceRegistryRuntime.for_paths(
         InstanceStateLayout(
@@ -5419,37 +5462,11 @@ def _binding_lifecycle_command(
         "enabled": args.watcher_posture == "running",
         "state_dir": args.watcher_state_dir,
     }
-    if args.command == "binding-remove":
-        tombstone = runtime.remove(
-            args.vault_binding_id,
-            replacement_default_binding_id=args.replacement_default_binding_id,
-        )
-        return {
-            "vault_binding_id": tombstone.vault_binding_id,
-            "content_epoch": tombstone.content_epoch,
-            "state": "removed",
-        }
-    if args.command == "binding-reactivate":
-        registration = runtime.reactivate_removed(Path(args.root))
-        return {
-            "vault_binding_id": registration.vault_binding_id,
-            "content_epoch": registration.extensions.get("contentEpoch"),
-            "state": "healthy",
-        }
-    if args.command == "binding-relocate":
-        relocated = runtime.relocate(args.vault_binding_id, Path(args.destination))
-        return {
-            "vault_binding_id": relocated.vault_binding_id,
-            "binding_revision": relocated.extensions.get("bindingRevision"),
-            "state": "relocated",
-        }
-    removal = runtime.recover_removal()
-    reactivation = runtime.recover_reactivation()
-    relocation = runtime.recover_relocation()
+    relocated = runtime.relocate(args.vault_binding_id, Path(args.destination))
     return {
-        "recovered_removal": None if removal is None else removal.vault_binding_id,
-        "recovered_reactivation": None if reactivation is None else reactivation.vault_binding_id,
-        "recovered_relocation": None if relocation is None else relocation.vault_binding_id,
+        "vault_binding_id": relocated.vault_binding_id,
+        "binding_revision": relocated.extensions.get("bindingRevision"),
+        "state": "relocated",
     }
 
 
@@ -5542,6 +5559,7 @@ def _background_command(args: argparse.Namespace) -> int:
             from app.instance.many_binding_activation import (
                 activate_many_binding_dispatch,
             )
+            from app.outbox.claims import OutboxQueueAdmission
 
             layout = InstanceStateLayout(
                 root=registry_path.parent,
@@ -5562,25 +5580,42 @@ def _background_command(args: argparse.Namespace) -> int:
                         nonce=proof.get("nonce"),
                     )
                     payload = activate_many_binding_dispatch(
-                        registry, _capability=local_operator_storage_capability()
+                        registry,
+                        queue_admission=OutboxQueueAdmission(),
+                        _capability=local_operator_storage_capability(),
                     )
         elif args.command in {
             "background-queue-list",
             "background-queue-reissue",
             "background-queue-drop",
         }:
-            from app.workers import many_binding_dispatch as queue_admin
+            from app.instance.background_supervisor import process_background_supervisor
+            from app.outbox import claims as queue_admin
+            from app.outbox.claims import OutboxQueueAdmission
+
+            queue_admission = OutboxQueueAdmission()
 
             if args.command == "background-queue-list":
-                payload = {"quarantined": queue_admin.list_quarantined()}
+                payload = {
+                    "quarantined": queue_admin.list_quarantined(
+                        queue_admission=queue_admission
+                    )
+                }
             elif args.command == "background-queue-reissue":
                 payload = queue_admin.reissue_quarantined_row(
-                    args.row_id, vault_binding_id=args.vault_binding_id
+                    args.row_id,
+                    vault_binding_id=args.vault_binding_id,
+                    supervisor=process_background_supervisor("queue-admin"),
+                    queue_admission=queue_admission,
                 )
             else:
-                payload = queue_admin.drop_quarantined_row(args.row_id, reason=args.reason)
-        elif args.command in _BINDING_LIFECYCLE_COMMANDS:
-            payload = _binding_lifecycle_command(args, registry_path)
+                payload = queue_admin.drop_quarantined_row(
+                    args.row_id,
+                    reason=args.reason,
+                    queue_admission=queue_admission,
+                )
+        elif args.command in _BINDING_RELOCATION_COMMANDS:
+            payload = _binding_relocation_command(args, registry_path)
         elif args.command == "background-authority-show":
             payload = role_store.require().receipt()
         elif args.command == "background-role-revoke":
@@ -6602,16 +6637,11 @@ def _main(argv: list[str] | None = None) -> int:
             command.add_argument("--host-global-root", type=Path, required=True)
             command.add_argument("--quiescence-proof-path", type=Path, required=True)
             command.add_argument("--legacy-bootstrap-root", default=None)
-        if name in _BINDING_LIFECYCLE_COMMANDS:
+        if name in _BINDING_RELOCATION_COMMANDS:
             command.add_argument("--channel", required=True)
             command.add_argument("--host-global-root", type=Path, required=True)
             command.add_argument("--watcher-posture", choices=("running", "absent"), required=True)
             command.add_argument("--watcher-state-dir", type=Path, default=None)
-        if name == "binding-remove":
-            command.add_argument("--vault-binding-id", required=True)
-            command.add_argument("--replacement-default-binding-id", default=None)
-        if name == "binding-reactivate":
-            command.add_argument("--root", required=True)
         if name == "binding-relocate":
             command.add_argument("--vault-binding-id", required=True)
             command.add_argument("--destination", required=True)

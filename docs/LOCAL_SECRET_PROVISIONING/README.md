@@ -70,28 +70,29 @@ is accepted; bootstrap still requires the existing local qualification receipt d
 deployment owner. The owner decision does not supply that local file or complete live deployment
 qualification. Explicit `--existing-secrets-only` deployment retains its read-only qualification exception.
 
-The non-production YouTube OAuth boundary uses the same BWS reader and channel project, with no
-new store or daemon. `youtube.oauth-client-id`, `youtube.oauth-client-secret`, and
-`youtube.token-store-key` are declared only for `youtube-runtime-api` and
-`youtube-runtime-watcher` on `dev` and `test`; the client id and client secret resolve the
-channel-scoped identities such as `dev/youtube.oauth-client-id` and
-`test/youtube.oauth-client-secret`; the same OAuth client may be provisioned into both channels,
-while the token-store key remains channel-scoped as `dev/youtube.token-store-key` or
-`test/youtube.token-store-key`. Missing all three leaves the YouTube runtime unconfigured; a
-partial or malformed set fails closed. Production has no YouTube grant. The native deploy writes
-only mode-0600 temporary env-file handles for the API and watcher runtime consumers, and Compose
-receives those handles through `YOUTUBE_RUNTIME_ENV_FILE_API` and
-`YOUTUBE_RUNTIME_ENV_FILE_WATCHER`. The outbox worker keeps its existing database grant but
-receives no YouTube OAuth or token-store secret because it emits downstream events rather than
-calling the YouTube API.
-The normal writer invocation is value-free in the command surface and reads the value from stdin
-on the approved writer host; repeat it for the three logical ids and selected channel only:
+The API and watcher in DEV, TEST and PROD use one owner-selected Google OAuth client.
+The normal BWS writer mirrors `shared/youtube.oauth-client-id` and
+`shared/youtube.oauth-client-secret` in the two projects. A client update uses one import
+per field, with either channel project selected. Consumers read only their selected project.
+The local encrypted store stays bound to `<channel>/youtube.token-store-key`. Run
+`scripts/secrets prepare-youtube-store <channel>` for a new store before importing the
+client. This command preserves existing keys. If a populated store loses its key, restore
+the original key through the recovery process before any new setup.
+
+Use the normal writer on the approved host with the value supplied on stdin.
 
 ```text
-scripts/secrets import <dev|test> youtube.oauth-client-id --stdin
-scripts/secrets import <dev|test> youtube.oauth-client-secret --stdin
-scripts/secrets import <dev|test> youtube.token-store-key --stdin
+scripts/secrets import dev youtube.oauth-client-id --stdin
+scripts/secrets import dev youtube.oauth-client-secret --stdin
+scripts/secrets check prod --consumer youtube-runtime-api --consumer youtube-runtime-watcher
 ```
+
+During transition keep the old channel client records available to pinned older releases.
+Check the full group on every channel before deploying. An entirely absent group is optional.
+Partial, malformed or divergent inputs fail checks. Each native deployment delivers dedicated
+temporary mode-0600 handles to the API and watcher. PROD rejects pin-file aliases, foreign
+paths and incomplete pairs. The outbox worker receives no YouTube credentials. See the
+[operator runbook](../YOUTUBE_SOURCE_SYNC/OPERATOR_RUNBOOK.md) for device consent.
 
 PostgreSQL alone uses file delivery: a root-owned `0440` source, group `LOCAL_GID`, under root-only
 `0700` tmpfs is mounted into the six authorized database services. Direct DSNs must be credential-free;
@@ -115,10 +116,9 @@ parent #5667 remains open for that gate.
    `test`, and `prod` secret values remain distinct except for the narrow, explicitly approved
    exceptions. The BWS exception in #5667 permits `openai.api-key`, `anthropic.api-key`,
    `github.token`, and `discord.webhook` to use one externally issued `shared/` value mirrored in
-   the prod and non-prod BWS projects. For the non-production YouTube connect route, the
-   owner-selected OAuth client id and client secret may be the same Google client in `dev` and
-   `test`; the token-store keys, account bindings, and token runtime state must remain distinct and
-   isolated by channel, with no YouTube grant in `prod`. These exceptions do not widen consumer
+   the prod and non-prod BWS projects. The owner also authorizes the same Google OAuth client ID and
+   client secret in all three channels. Existing token-store keys, account bindings and runtime
+   sessions remain local to each installation. These exceptions do not widen consumer
    grants or change the dev capture watcher's least-privilege grant.
 3. **Fail closed.** A missing, malformed, or inaccessible required secret prevents the named process
    from starting; it does not select a default, print the value, or silently weaken encryption. Since
@@ -153,15 +153,18 @@ declared for `dev`, `test`, and `prod` in
 ADR-0064 declared-API-key scope. It declares the credential boundary but does not authorize provider
 selection, calls, CKM access, or fallback.
 
-Karakeep's BWS-only declarations are channel-scoped under `non-prod` on `dev` and `test`:
+Karakeep's BWS-only declarations are channel-scoped under `non-prod` on `dev` and `test` and
+under `prod` on `prod`. For a new PROD database run `scripts/secrets prepare-karakeep prod`
+on the qualified controller to create missing service keys. Reruns preserve retained keys. Recover missing
+keys for existing data from that installation’s custody. Never copy another channel’s keys.
 `karakeep.session-token` goes only to `karakeep-service-web`, `karakeep.search-token` only to
 that web consumer and `karakeep-service-search`, `karakeep.api-key` only to
 `heimdal-karakeep-fetch`, and the password-kind `karakeep.account-pass` only to
-`karakeep-account-setup`. There is no production, Mimer, unrelated consumer or Keychain fallback
+`karakeep-account-setup`. There is no Mimer, unrelated consumer or Keychain fallback
 grant. Service startup selects only the web/search consumers; account/API-key issuance follows
 startup as separately authorized operational work. The finite preparation and ephemeral delivery
 procedure is owned by
-`docs/KARAKEEP_MIMER_ACQUISITION/DEPLOY_KARAKEEP_AS_A_MANAGED_SERVICE.md :: Test-channel placement and prerequisites`.
+`docs/KARAKEEP_MIMER_ACQUISITION/DEPLOY_KARAKEEP_AS_A_MANAGED_SERVICE.md :: Private channel placement and prerequisites`.
 These are repository bindings, not live installation or KMA-06 acceptance evidence.
 
 The MARR-only `typesafe.api-key` repository binding resolves the exact
@@ -205,6 +208,10 @@ provisions the item once, interactively, so the value never enters argv, shell h
 `MODEL_ACCESS_EXECUTOR_PYTHON` names the executor's interpreter. This repository support is not live
 activation: the running launchd job must separately be switched to this launcher from a release that
 contains it.
+
+The host bootstrap then starts `app.ops.model_access_executor`, which injects the runtime values and
+host-secret operations into the internal service. Do not start `app.model_access.codex_executor_service`
+directly; it cannot compose those host-owned operations and now refuses standalone startup.
 
 The Discord binding is granted only to the Heimdal-owned `heimdal-external-alerts` consumer on
 `dev`, `test`, and `prod`, and is one-way notification transport only. Creating, rotating, deleting,

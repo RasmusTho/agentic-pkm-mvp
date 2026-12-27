@@ -211,6 +211,9 @@ def _watcher_tick_worker(
     kwargs: Dict[str, Any],
 ) -> None:
     """Execute one watcher tick in a child process so hung providers can be terminated."""
+    from app.cli.watcher import question_observation_operations
+
+    kwargs["question_operations"] = question_observation_operations()
     try:
         result_queue.put(("ok", run_watcher_tick(**kwargs)))
     except Exception as exc:  # pragma: no cover - exercised through parent surface
@@ -220,7 +223,9 @@ def _watcher_tick_worker(
 def _run_watcher_tick_with_timeout(timeout_seconds: int, **kwargs: Any) -> tuple[Dict[str, Any], list[str]]:
     """Run watcher tick in a subprocess with a bounded timeout."""
     if timeout_seconds <= 0:
-        return run_watcher_tick(**kwargs)
+        from app.cli.watcher import question_observation_operations
+
+        return run_watcher_tick(question_operations=question_observation_operations(), **kwargs)
 
     ctx = mp.get_context("spawn")
     result_queue = ctx.Queue()

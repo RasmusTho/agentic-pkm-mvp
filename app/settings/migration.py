@@ -14,7 +14,7 @@ from pathlib import Path
 
 import yaml
 
-from app.settings.locations import (
+from app.config.locations import (
     LEGACY_COMPILED_DIR,
     LEGACY_HEALTH_SETTINGS,
     LEGACY_SYSTEM_SETTINGS,

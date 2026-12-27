@@ -21,6 +21,7 @@ from app.components.llm.fabric import (
 from app.components.llm.router import LLMRoute, LLMTaskIntent
 from app.services.companion_diagnostics import companion_diagnostics_summary
 from app.events.outbox import default_outbox_path
+from app.config.database import DatabaseUrlError
 from app.config.environment import active_environment
 from app.eval.llm_client import DEFAULT_MODE as DEFAULT_EVAL_MODE
 from app.knowledge.errors import KnowledgeConfigError
@@ -1061,7 +1062,10 @@ def _check_obsidian_dependencies() -> Dict[str, Any]:
 
 def _db_runtime_status() -> Dict[str, Any]:
     backend = (os.getenv("STORE_BACKEND") or "memory").strip().lower()
-    dsn_value = resolve_dsn()
+    try:
+        dsn_value = resolve_dsn()
+    except DatabaseUrlError:
+        return {"ok": False, "detail": "database connection configuration refused", "status": "fail"}
     if backend != "pg" and not dsn_value:
         return {"ok": True, "detail": "skipped (memory mode)", "status": "skipped"}
     if not dsn_value:
@@ -1185,7 +1189,16 @@ def _suggested_actions(checks: dict[str, dict[str, Any]], runtime: dict[str, dic
                 "id": "worker_background_lifecycle_failed",
                 "severity": "required",
                 "message": "The worker's durable background binding cannot run; it performs no effect",
-                "command_hint": "Inspect background-binding-list and run binding-lifecycle-recover if a removal, reactivation, or relocation was interrupted",
+                "command_hint": "Inspect background-binding-list and run python -m app.cli binding-lifecycle-recover if a removal, reactivation, or relocation was interrupted",
+            }
+        )
+    elif worker_status == "singleton_reconciliation_required":
+        actions.append(
+            {
+                "id": "worker_singleton_reconciliation_required",
+                "severity": "required",
+                "message": "A singleton effect needs governed reconciliation before redelivery",
+                "command_hint": "Follow docs/EVENTS.md singleton effect reconciliation and stopped cutover",
             }
         )
     elif worker_status == "blocked_pending_mvr06":
@@ -1278,7 +1291,11 @@ def _check_youtube_sync(*, vault_context: Any = None) -> Dict[str, Any]:
 
         if vault_context is None:
             vault_context = resolve_active_vault_context()
-        payload = collect_youtube_sync_status(vault_context=vault_context)
+        from app.ops.host_secret_bootstrap import load_runtime_secret_values
+
+        payload = collect_youtube_sync_status(
+            vault_context=vault_context, runtime_secret_lookup=load_runtime_secret_values
+        )
     except Exception as exc:
         return _result(
             True,

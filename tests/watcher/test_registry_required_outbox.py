@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from app.cli.watcher import observed_ingest_payload
+
 import hashlib
 import os
 from pathlib import Path
@@ -63,6 +65,7 @@ def test_required_db_intent_reaches_both_watcher_producers(
             mtime=1.0,
             content_hash="hash",
             state=state,
+            ingest_changed_payload=observed_ingest_payload(),
         )
 
     if fails:
@@ -157,6 +160,7 @@ def test_required_enqueue_failure_keeps_finalized_cursor_retryable(
         spec,
         WatcherState(),
         now=note_path.stat().st_mtime + 1,
+        ingest_changed_payload=observed_ingest_payload(),
     )
 
     assert first["emitted_in_tick"] == 0
@@ -170,6 +174,7 @@ def test_required_enqueue_failure_keeps_finalized_cursor_retryable(
         spec,
         after_failure,
         now=note_path.stat().st_mtime + 2,
+        ingest_changed_payload=observed_ingest_payload(),
     )
 
     assert second["emitted_in_tick"] == 1
@@ -184,6 +189,7 @@ def test_required_enqueue_failure_keeps_finalized_cursor_retryable(
         spec,
         after_success,
         now=note_path.stat().st_mtime + 3,
+        ingest_changed_payload=observed_ingest_payload(),
     )
 
     assert third["emitted_in_tick"] == 0
@@ -231,6 +237,7 @@ def test_non_required_emission_failure_also_keeps_the_cursor_retryable(
         spec,
         WatcherState(),
         now=note_path.stat().st_mtime + 1,
+        ingest_changed_payload=observed_ingest_payload(),
     )
 
     assert first["emitted_in_tick"] == 0
@@ -245,6 +252,7 @@ def test_non_required_emission_failure_also_keeps_the_cursor_retryable(
         spec,
         after_failure,
         now=note_path.stat().st_mtime + 2,
+        ingest_changed_payload=observed_ingest_payload(),
     )
 
     assert second["emitted_in_tick"] == 1, "the unchanged file must be re-detected and retried"
@@ -282,7 +290,7 @@ def test_failed_emission_restores_a_previously_seen_file_state(
     state_path = registry._state_path(cfg.state_dir, spec.name)
 
     # Tick 1: the file becomes a SEEN observation with a durable cursor entry.
-    registry._run_spec_tick(cfg, spec, WatcherState(), now=note_path.stat().st_mtime + 1)
+    registry._run_spec_tick(cfg, spec, WatcherState(), now=note_path.stat().st_mtime + 1, ingest_changed_payload=observed_ingest_payload())
     seen = WatcherState.load(state_path)
     first_mtime = seen.last_mtime(rel_path)
     first_hash = seen.last_hash(rel_path)
@@ -294,7 +302,7 @@ def test_failed_emission_restores_a_previously_seen_file_state(
         encoding="utf-8",
     )
     changed_mtime = note_path.stat().st_mtime
-    registry._run_spec_tick(cfg, spec, seen, now=changed_mtime + 1)
+    registry._run_spec_tick(cfg, spec, seen, now=changed_mtime + 1, ingest_changed_payload=observed_ingest_payload())
 
     restored = WatcherState.load(state_path)
     assert restored.last_mtime(rel_path) == first_mtime, (
@@ -303,7 +311,7 @@ def test_failed_emission_restores_a_previously_seen_file_state(
     assert restored.last_hash(rel_path) == first_hash
 
     # Tick 3: the unchanged-on-disk revision is re-detected and delivered.
-    third = registry._run_spec_tick(cfg, spec, restored, now=changed_mtime + 2)
+    third = registry._run_spec_tick(cfg, spec, restored, now=changed_mtime + 2, ingest_changed_payload=observed_ingest_payload())
 
     assert third["emitted_in_tick"] == 1
     assert WatcherState.load(state_path).last_mtime(rel_path) == changed_mtime
@@ -340,7 +348,7 @@ def _set_note(note: Path, contents: str, mtime: float) -> str:
 def _tick(cfg: registry.RegistryConfig, spec: registry.WatcherSpec, now: float):
     path = registry._state_path(cfg.state_dir, spec.name)
     state = registry._load_registry_state(path)
-    return registry._run_spec_tick(cfg, spec, state, now=now)
+    return registry._run_spec_tick(cfg, spec, state, now=now, ingest_changed_payload=observed_ingest_payload())
 
 
 @pytest.mark.parametrize("topic", [PANEL_SCAN_REQUESTED, INGEST_VAULT_CHANGED])
@@ -672,6 +680,7 @@ def test_priority_is_fenced_by_actual_rebind_authority(tmp_path, monkeypatch, au
         registry._run_registry_cycle(
             cfg, reconciler, states={spec.name: state}, now=now,
             briefing_cadence=registry.BriefingTickCadence(), process_panel_notes_inline=False,
+            ingest_changed_payload=observed_ingest_payload(),
         )
 
     run(base)

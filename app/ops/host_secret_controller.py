@@ -1023,8 +1023,11 @@ class HostSecretController:
             allow_bootstrap is not None and type(allow_bootstrap) is not bool
         )):
             raise HostSecretAdmissionError()
+        # PROD Karakeep may only observe an existing, unbound deployment ID.
+        prod_recovery = (target == 'prod' and operation_id is not None
+                         and reconciliation_only and deploy_image_binding is None)
         if operation_id is not None and (
-            target not in {'dev', 'test'} or allow_bootstrap is not False
+            (target not in {'dev', 'test'} and not prod_recovery) or allow_bootstrap is not False
             or str(UUID(operation_id)) != operation_id
         ):
             raise HostSecretAdmissionError()
@@ -1089,6 +1092,8 @@ class HostSecretController:
                         raise HostSecretAdmissionError()
                     completed = str(last['stage'])
                     completed_source = str(last['source'])
+            if prod_recovery and pending is None and completed is None:
+                raise HostSecretAdmissionError()
             stored_binding = (pending.get("deploy_image_binding") if pending else
                               last.get("deploy_image_binding") if completed is not None else deploy_image_binding)
             if stored_binding is not None and not isinstance(stored_binding, str):

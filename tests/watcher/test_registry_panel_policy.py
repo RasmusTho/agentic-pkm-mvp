@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from app.cli.watcher import observed_ingest_payload
+
 from pathlib import Path
 from textwrap import dedent
 
@@ -107,7 +109,7 @@ def test_registry_panel_policy_skips_never_and_counts_candidates(
 
     monkeypatch.setattr(registry, "_process_panel_note", spy_process)
 
-    summaries = registry.run_registry_once(config_path)
+    summaries = registry.run_registry_once(config_path, ingest_changed_payload=observed_ingest_payload())
     summary = summaries["panel"]
 
     assert "📥 Inbox/candidate.md" in processed
@@ -167,7 +169,7 @@ def test_registry_panel_policy_rejects_create_once_source_before_emit_or_process
         lambda **kwargs: processed.append(str(kwargs["rel_path"])),
     )
 
-    summaries = registry.run_registry_once(config_path)
+    summaries = registry.run_registry_once(config_path, ingest_changed_payload=observed_ingest_payload())
     summary = summaries["panel"]
 
     assert processed == []
@@ -231,7 +233,7 @@ def test_registry_panel_policy_rejects_symlinked_source_before_emit_or_processin
         lambda **kwargs: processed.append(str(kwargs["rel_path"])),
     )
 
-    summaries = registry.run_registry_once(config_path)
+    summaries = registry.run_registry_once(config_path, ingest_changed_payload=observed_ingest_payload())
     summary = summaries["panel"]
 
     assert processed == []
@@ -276,7 +278,7 @@ def test_registry_panel_auto_exec_disabled_skips_mutations(
     processed: list[str] = []
     monkeypatch.setattr(registry, "_process_panel_note", lambda **_: processed.append("called"))
 
-    summaries = registry.run_registry_once(config_path)
+    summaries = registry.run_registry_once(config_path, ingest_changed_payload=observed_ingest_payload())
     summary = summaries["panel"]
 
     assert processed == []
@@ -321,7 +323,7 @@ def test_registry_panel_auto_exec_defaults_enabled_when_unset(
     processed: list[str] = []
     monkeypatch.setattr(registry, "_process_panel_note", lambda **_: processed.append("called"))
 
-    summaries = registry.run_registry_once(config_path)
+    summaries = registry.run_registry_once(config_path, ingest_changed_payload=observed_ingest_payload())
     summary = summaries["panel"]
 
     assert processed == ["called"]
@@ -364,7 +366,7 @@ def test_registry_panel_settings_default_false_disables_when_env_unset(
     processed: list[str] = []
     monkeypatch.setattr(registry, "_process_panel_note", lambda **_: processed.append("called"))
 
-    summaries = registry.run_registry_once(config_path)
+    summaries = registry.run_registry_once(config_path, ingest_changed_payload=observed_ingest_payload())
     summary = summaries["panel"]
 
     assert processed == []

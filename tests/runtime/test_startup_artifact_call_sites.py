@@ -2376,11 +2376,16 @@ def test_promotion_test_rejects_stale_candidate_and_migration_reports(
 ) -> None:
     private_key, public_key = _promotion_test_signing_material()
     rendered_a, manifest_a = _promotion_test_candidate_inputs()
-    previous_source_sha = subprocess.check_output(
-        ["git", "rev-parse", "HEAD^"],
+    # HEAD^ is the base branch on a PR merge commit, and a base such as stable need
+    # not descend from the baseline. Pick another commit that does.
+    descendants = subprocess.check_output(
+        ["git", "rev-list", "--ancestry-path", f"{PROMOTION_BASELINE_SHA}..HEAD"],
         cwd=ROOT,
         text=True,
-    ).strip()
+    ).split()
+    previous_source_sha = next(
+        sha for sha in descendants if sha != PROMOTION_SOURCE_SHA
+    )
     rendered_b, manifest_b = _promotion_test_candidate_inputs(
         source_sha=previous_source_sha
     )

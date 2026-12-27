@@ -12,7 +12,7 @@ from app.config.database import default_database_name
 from app.config.environment import ENV_DEV, ENV_TEST, active_environment
 from app.health_contract import DEFAULT_CONTRACT
 from app.settings.panel_actions_settings import load_panel_actions_settings, panel_action_ids
-from app.settings.locations import LEGACY_COMPILED_DIR, resolve_settings_file
+from app.config.locations import LEGACY_COMPILED_DIR, resolve_settings_file
 from app.settings.watcher_settings import invalid_allowed_actions, load_watcher_settings, resolve_auto_exec_state
 from app.settings.runtime import get_settings_bundle
 from app.settings.ingestion import (

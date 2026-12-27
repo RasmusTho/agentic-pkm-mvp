@@ -3918,7 +3918,7 @@ class LinuxRuntimeReader:
         if (
             worker.start_identity != binding.worker_start
             or worker.uid != self.scope.worker_uid
-            or worker.argv != (self.scope.worker_python, "-m", "app.workers.outbox_worker")
+            or worker.argv != (self.scope.worker_python, "-m", "app.cli.outbox_worker")
         ):
             raise Refusal("unsupported_or_changed_normal_outbox_worker_process")
         worker_path = values.get("WORKER_HEARTBEAT_PATH", "")
@@ -5728,24 +5728,27 @@ def discover_fixed_test_producer(
             raise Refusal("worker_process_command_incomplete")
         return tuple(item.decode() for item in raw[:-1].split(b"\0"))
 
-    argv = worker_command(worker_pid)
-    if len(argv) != 3 or argv[1:] != ("-m", "app.workers.outbox_worker"):
-        group = read("/proc/" + worker_pid + "/cgroup", 4096).decode().strip()
-        if not group.startswith("0::/") or ".." in PurePosixPath(group[3:]).parts:
-            raise Refusal("worker_container_requires_supported_cgroup_v2")
-        candidates = (
-            read("/sys/fs/cgroup" + group[3:] + "/cgroup.procs", 16384).decode().splitlines()
-        )
-        if len(candidates) > 64 or any(not pid.isdigit() or int(pid) < 1 for pid in candidates):
-            raise Refusal("worker_producer_process_set_unbounded")
-        matches = []
-        for pid in candidates:
-            candidate = worker_command(pid)
-            if len(candidate) == 3 and candidate[1:] == ("-m", "app.workers.outbox_worker"):
+    # Inspect the complete container process set even when PID 1 already
+    # runs the new entrypoint. A legacy worker alongside it can bypass the guard.
+    group = read("/proc/" + worker_pid + "/cgroup", 4096).decode().strip()
+    if not group.startswith("0::/") or ".." in PurePosixPath(group[3:]).parts:
+        raise Refusal("worker_container_requires_supported_cgroup_v2")
+    candidates = (
+        read("/sys/fs/cgroup" + group[3:] + "/cgroup.procs", 16384).decode().splitlines()
+    )
+    if len(candidates) > 64 or any(not pid.isdigit() or int(pid) < 1 for pid in candidates):
+        raise Refusal("worker_producer_process_set_unbounded")
+    matches = []
+    for pid in candidates:
+        candidate = worker_command(pid)
+        if len(candidate) == 3 and candidate[1] == "-m":
+            if candidate[2] == "app.workers.outbox_worker":
+                raise Refusal("legacy_outbox_worker_process_observed")
+            if candidate[2] == "app.cli.outbox_worker":
                 matches.append((pid, candidate))
-        if len(matches) != 1:
-            raise Refusal("one_actual_outbox_worker_process_not_observed")
-        worker_pid, argv = matches[0]
+    if len(matches) != 1:
+        raise Refusal("one_actual_outbox_worker_process_not_observed")
+    worker_pid, argv = matches[0]
     published = api.get("ports")
     ports = published.get("8000/tcp") if isinstance(published, dict) else None
     if (

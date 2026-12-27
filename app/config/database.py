@@ -10,6 +10,33 @@ from urllib.parse import quote, urlencode
 from app.config.environment import ENV_DEV, ENV_PROD, ENV_TEST, active_environment
 
 
+# The historical Settings fallback, used only when no runtime URL resolves.
+DEFAULT_DATABASE_DSN = "postgresql+psycopg://app:app@postgres:5432/app"
+
+
+class DatabaseUrlError(RuntimeError):
+    def __init__(self) -> None:
+        super().__init__("database connection configuration refused")
+
+
+def validate_database_url(value: str) -> str:
+    """Reject malformed libpq input without exposing its contents."""
+    if not value:
+        return value
+    from psycopg.conninfo import conninfo_to_dict
+
+    try:
+        fields = conninfo_to_dict(normalize_database_url(value, sqlalchemy=False))
+        if not fields:
+            raise ValueError
+        for port in fields.get("port", "").split(","):
+            if port and (not port.isascii() or not port.isdecimal() or not 1 <= int(port) <= 65535):
+                raise ValueError
+    except Exception:
+        raise DatabaseUrlError() from None
+    return value
+
+
 # Image/producer compatibility marker for governed Linux channel deployment.
 DATABASE_FILE_CREDENTIAL_PROTOCOL = 1
 

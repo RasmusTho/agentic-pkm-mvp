@@ -10,8 +10,11 @@ if ! command -v docker >/dev/null 2>&1; then
 fi
 
 source "scripts/lib/load_env_defaults.sh"
-load_env_defaults_file ".env"
-load_env_defaults_file "config/runtime.defaults.env"
+load_env_defaults_file ".env" runtime
+load_env_defaults_file "config/runtime.defaults.env" runtime
+if [ "${NO_VAULT_MODE:-0}" = 1 ]; then
+  unset VAULT_LAYOUT_NOTE_REL VAULT_SYSTEM_DIR_REL VAULT_INBOX_DIR_REL VAULT_DESK_DIR_REL WATCHER_SCOPE_GLOB
+fi
 
 runtime_env_path="${RUNTIME_ENV_PATH:-${WATCHER_RUNTIME_ENV_FILE:-}}"
 if [ -z "$runtime_env_path" ]; then

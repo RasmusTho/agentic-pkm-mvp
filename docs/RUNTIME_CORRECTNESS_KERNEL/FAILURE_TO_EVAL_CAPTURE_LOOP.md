@@ -48,6 +48,9 @@ separately reviewed integration into regression coverage.
   integration is a separate reviewed code change.
   It does **not reuse `MemoryCandidateReviewQueue`** — see "Reviewer surfacing" below for why that
   queue is memory-candidate-specific and an eval-dataset case is a distinct artifact class.
+- The worker owns dead-letter auditing and acknowledgement. The process composition supplies
+  `draft_dead_letter_case` and the schema-reason predicate. A draft failure is logged and
+  cannot replace the original dead-letter outcome.
 - Drafting is **WriteGuard-gated** like all vault writes: call
   `app/write_guard.py::WriteGuard.assert_writes_allowed(action)` before the vault write, matching
   `materialize_promoted_memory`'s use of `DEFAULT_WRITE_GUARD`.

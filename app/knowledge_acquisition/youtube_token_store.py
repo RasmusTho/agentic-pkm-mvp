@@ -41,13 +41,15 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Any
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from app.config.environment import ENV_DEV, active_environment
 from app.config.paths import resolve_runtime_artifact_path
+
+RuntimeSecretLookup = Callable[[Mapping[str, str]], Mapping[str, str]]
 
 KEY_ENV_VAR = "YOUTUBE_TOKEN_STORE_KEY"
 PATH_ENV_VAR = "YOUTUBE_TOKEN_STORE_PATH"
@@ -84,7 +86,11 @@ class OAuthWriterAdmissionError(RuntimeError):
     """Another process owns the channel's one OAuth writer transition."""
 
 
-def resolve_token_store_key(environment: Mapping[str, str] | None = None) -> bytes:
+def resolve_token_store_key(
+    environment: Mapping[str, str] | None = None,
+    *,
+    runtime_secret_lookup: RuntimeSecretLookup | None = None,
+) -> bytes:
     """Resolve the AES-256-GCM key, fail-loud (mirrors ``resolve_raw_store_key``).
 
     The key is a 64-char hex string (32 bytes) in ``YOUTUBE_TOKEN_STORE_KEY``;
@@ -94,12 +100,8 @@ def resolve_token_store_key(environment: Mapping[str, str] | None = None) -> byt
     """
     source = os.environ if environment is None else environment
     raw = source.get(KEY_ENV_VAR)
-    if not raw:
-        # The host-secret bootstrap owns the temporary file; the consumer
-        # receives only its path and resolves the declared binding here.
-        from app.ops.host_secret_bootstrap import load_runtime_secret_values
-
-        raw = load_runtime_secret_values(source).get(KEY_ENV_VAR)
+    if not raw and runtime_secret_lookup is not None:
+        raw = runtime_secret_lookup(source).get(KEY_ENV_VAR)
     if not raw:
         raise TokenStoreKeyMissingError(
             f"{KEY_ENV_VAR} is not set: YouTube OAuth tokens are encrypted at rest and this "
@@ -386,9 +388,11 @@ class YouTubeTokenStore:
         *,
         read_only: bool = False,
         environment: Mapping[str, str] | None = None,
+        runtime_secret_lookup: RuntimeSecretLookup | None = None,
     ) -> None:
         self._read_only = read_only
         self._environment = environment
+        self._runtime_secret_lookup = runtime_secret_lookup
         if path is None:
             configured_path = (os.environ.get(PATH_ENV_VAR) or "").strip()
             state_root = canonical_oauth_state_root()
@@ -1134,7 +1138,7 @@ class YouTubeTokenStore:
 
     def put(self, binding_id: str, token: StoredToken) -> None:
         """Encrypt and persist ``token`` for ``binding_id`` (requires the key)."""
-        key = resolve_token_store_key(self._environment)
+        key = resolve_token_store_key(self._environment, runtime_secret_lookup=self._runtime_secret_lookup)
         plaintext = json.dumps(token._to_plain(), sort_keys=True).encode("utf-8")
         nonce = os.urandom(_NONCE_BYTES)
         ciphertext = AESGCM(key).encrypt(nonce, plaintext, None)
@@ -1158,7 +1162,7 @@ class YouTubeTokenStore:
             record = self._load_file()["records"].get(binding_id)
         if record is None:
             return None
-        key = resolve_token_store_key(self._environment)
+        key = resolve_token_store_key(self._environment, runtime_secret_lookup=self._runtime_secret_lookup)
         ciphertext = base64.b64decode(record["ciphertext"])
         nonce = base64.b64decode(record["nonce"])
         plaintext = AESGCM(key).decrypt(nonce, ciphertext, None)

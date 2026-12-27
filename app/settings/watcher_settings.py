@@ -14,7 +14,7 @@ from app.config.paths import (
     resolve_runtime_artifact_path,
 )
 from app.settings.source import SettingsSource, build_source
-from app.settings.locations import LEGACY_COMPILED_DIR, resolve_settings_file
+from app.config.locations import LEGACY_COMPILED_DIR, resolve_settings_file
 
 DEFAULT_INDEX_OUTBOX = Path("tmp/index-outbox.jsonl")
 DEFAULT_WATCHER_TICK_LOG = Path("tmp/watcher_tick.jsonl")

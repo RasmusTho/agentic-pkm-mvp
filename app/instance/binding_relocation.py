@@ -1,8 +1,8 @@
 """MVR-06C production binding relocation engine.
 
 Reached only through :meth:`app.instance.runtime.InstanceRegistryRuntime.relocate` (and
-``recover_relocation`` / the ``binding-relocate`` and ``binding-lifecycle-recover`` CLI
-commands). Sealed with ``capability_not_ready`` until the MVR-05 foreground and MVR-06B
+``recover_relocation`` / ``python -m app.instance.runtime binding-relocate`` and
+``python -m app.cli binding-lifecycle-recover``. Sealed with ``capability_not_ready`` until the MVR-05 foreground and MVR-06B
 background consumer floors are proven, i.e. until every foreground and background
 consumer holds the shared per-binding effect lease in the ownership-fence order
 (`docs/MULTI_VAULT_RUNTIME/BIND_BACKGROUND_LIFECYCLES.md`, MVR-06C production protocol

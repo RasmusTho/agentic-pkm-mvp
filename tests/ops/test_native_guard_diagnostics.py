@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import errno
+import json
 import os
 from pathlib import Path
 import socket
@@ -193,7 +194,7 @@ def test_guard_diagnostic_preserves_success_and_original_failure(
     monkeypatch.setattr(linux.LinuxConfig, "load", lambda channel: cfg)
     monkeypatch.setattr(linux, "_capture_watch_configured", lambda config: False)
     monkeypatch.setattr(linux.PasswordSource, "verify", lambda self: None)
-    monkeypatch.setattr(linux, "validate_database_inputs", lambda *args: None)
+    monkeypatch.setattr(linux, "validate_database_inputs", lambda *args, **_kwargs: None)
 
     class Reader:
         def lookup(self, _project: str, identity: str) -> str:
@@ -315,3 +316,67 @@ def test_committed_deploy_notice_is_allowlisted(
         "PRIORITY=4\nSYSLOG_IDENTIFIER=yggdrasil-bws-deploy\n"
         "MESSAGE=native deployment notice: class=" + code.decode() + "\n"
     ).encode("ascii") for code in expected]
+
+
+def test_failed_deploy_journals_remote_mcp_notice_with_its_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A rolled-back deploy that left remote MCP down says so next to its failure (#6879)."""
+    from app.ops import postgres_deploy_linux as linux
+
+    emitted: list[bytes] = []
+    monkeypatch.setattr(linux, "_emit_native_diagnostic", emitted.append)
+    monkeypatch.setattr(linux.subprocess, "run", lambda *args, **kwargs: subprocess.CompletedProcess(
+        args, 73, "", "secret-canary\nYGGDRASIL_DEPLOY_FAILURE_STAGE=ui_smoke\n"
+        "YGGDRASIL_DEPLOY_NOTICE=remote_mcp_restore_failed\n"))
+    with pytest.raises(linux.PostgresDeployError):
+        linux._command(["private-child"], deploy_diagnostics=True)
+    assert emitted == [
+        b"PRIORITY=4\nSYSLOG_IDENTIFIER=yggdrasil-bws-deploy\n"
+        b"MESSAGE=native deployment notice: class=remote_mcp_restore_failed\n",
+        b"PRIORITY=3\nSYSLOG_IDENTIFIER=yggdrasil-bws-deploy\n"
+        b"MESSAGE=native deployment failure: stage=ui_smoke class=command_failed\n",
+    ]
+
+
+def test_supervised_instance_prepare_failure_records_step(
+    monkeypatch: pytest.MonkeyPatch, tmp_path,
+) -> None:
+    """The real deploy script's instance_prepare failure reaches the record with its step (#6878)."""
+    from app.ops import postgres_deploy_linux as linux
+    from tests.deploy.test_deploy_channel_script import (
+        _deploy_harness, _failing_docker, _run_deploy, _seed_previous_pin,
+    )
+
+    root, env, sha = _deploy_harness(tmp_path)
+    _seed_previous_pin(root, sha)
+    _failing_docker(tmp_path, env, fail=("deployment-prove",))
+    env["DEPLOY_GOVERNED_FAILURE_TAIL_LINES"] = "5"
+    script = _run_deploy(root, env, sha)
+    assert script.returncode == 24
+
+    monkeypatch.setattr(linux, "_emit_native_diagnostic", lambda payload: None)
+    monkeypatch.setattr(linux.subprocess, "run", lambda *args, **kwargs: subprocess.CompletedProcess(
+        args, script.returncode, script.stdout, script.stderr))
+    failures: list[tuple[str, str]] = []
+    outputs: list[list[str]] = []
+    with pytest.raises(linux.PostgresDeployError):
+        linux._command(["deploy"], deploy_diagnostics=True,
+                       retain_deploy_failure=lambda stage, step: failures.append((stage, step)),
+                       retain_deploy_output=outputs.append)
+    assert failures == [("instance_prepare", "deployment_prove")]
+    assert len(outputs) == 1 and "fixture failure for deployment-prove" in "\n".join(outputs[0])
+
+
+def test_deploy_output_is_kept_privately_once_per_operation(tmp_path) -> None:
+    from app.ops.postgres_deploy import DeployJournal
+
+    journal = DeployJournal(tmp_path / "journal", "dev")
+    operation = "6f9619ff-8b86-4d01-b42d-00cf4fc964ff"
+    journal.record_deploy_output(operation, ["first"])
+    journal.record_deploy_output(operation, ["second"])
+    path = tmp_path / "journal" / f"{operation}.deploy-output.json"
+    assert json.loads(path.read_text())["lines"] == ["first"]
+    assert path.stat().st_mode & 0o777 == 0o600
+    with pytest.raises(Exception):
+        journal.record_deploy_output(operation, ["x" * 30_000])

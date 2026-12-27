@@ -142,7 +142,7 @@ Each divergence is classified **fix-code**, **fix-doc**, or **needs-owner-decisi
   worthless the moment the shopping trip happens, independent of age) — is a deliberate later
   direction, input to RESEARCH-02's GC dimension and RESEARCH-04's evolution graph, not scoped here.
 - **D-3 · The June observability audit's "dead audit writer" claim is no longer true.** The writer
-  is alive, best-effort, with FK-failure fallback (`app/services/audit.py:33-163`). The claim in the
+  is alive, best-effort, with FK-failure fallback (`app/db/audit.py`). The claim in the
   2026-06-27 observability audit doc is stale. **fix-doc** (mark the finding resolved/dated).
   Follow-up filed — see below.
 - **D-4 · Chat-session artifact had no identity/canonicality/GC classification or WriteGuard

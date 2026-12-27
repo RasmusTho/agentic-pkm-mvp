@@ -466,12 +466,12 @@ print(json.dumps({"modules": sorted(graph.modules), "edges": edges}))
 
 
 def cycle_report(registry: Registry, repo_root: Path = REPO_ROOT) -> dict[str, object]:
-    """Report package and registered-module cycles plus unregistered-module routes.
+    """Report package, registered-module and all-app cycles from one import graph.
 
     Package edges collapse each registered ``app/<name>`` package once and discard
     intra-package imports. The module projection keeps original module edges inside
-    registered packages. A separate diagnostic reports all-app cycles that pass
-    through modules outside the registry so a shim cannot hide a return path.
+    registered packages. The all-app projection includes every scanned module;
+    the separate diagnostic retains cycles that pass through unregistered modules.
     """
     repo_root = repo_root.resolve()
     graph_data = _grimp_import_data(repo_root)
@@ -526,7 +526,8 @@ def cycle_report(registry: Registry, repo_root: Path = REPO_ROOT) -> dict[str, o
         )
         for item in graph_data["edges"]
     }
-    all_module_components = _projection_report(all_modules, all_module_locations)["components"]
+    all_module_projection = _projection_report(all_modules, all_module_locations)
+    all_module_components = all_module_projection["components"]
     unregistered_modules = sorted(
         module for module in all_modules - registered_modules if module != "app"
     )
@@ -546,14 +547,42 @@ def cycle_report(registry: Registry, repo_root: Path = REPO_ROOT) -> dict[str, o
         "all_app_module_edge_count": len(all_module_edges),
         "package_graph": package_projection,
         "module_graph": module_projection,
+        "all_app_module_graph": all_module_projection,
         "all_app_module_edges": [list(edge) for edge in sorted(all_module_edges)],
         "unregistered_modules": unregistered_modules,
         "unregistered_module_cycles": unregistered_module_cycles,
     }
 
 
+def _projection_changes(
+    old_edges: set[tuple[str, str]], new_edges: set[tuple[str, str]]
+) -> dict[str, object]:
+    """Compare edges and cyclic component memberships independently."""
+
+    def memberships(edges: set[tuple[str, str]]) -> set[tuple[str, ...]]:
+        nodes = {node for edge in edges for node in edge}
+        return set(_strongly_connected_components(nodes, edges))
+
+    old_components = memberships(old_edges)
+    new_components = memberships(new_edges)
+    added_components = sorted(new_components - old_components)
+    removed_components = sorted(old_components - new_components)
+    return {
+        "added": [list(edge) for edge in sorted(new_edges - old_edges)],
+        "removed": [list(edge) for edge in sorted(old_edges - new_edges)],
+        "added_count": len(new_edges - old_edges),
+        "removed_count": len(old_edges - new_edges),
+        "component_changes": {
+            "added": [list(members) for members in added_components],
+            "removed": [list(members) for members in removed_components],
+            "added_count": len(added_components),
+            "removed_count": len(removed_components),
+        },
+    }
+
+
 def compare_cycle_reports(previous: dict[str, object], current: dict[str, object]) -> dict[str, object]:
-    """Reconcile edge additions and removals between two saved cycle reports."""
+    """Reconcile edges and cyclic component memberships between two v1 reports."""
     if previous.get("contract") != "package_cycle_report.v1" or current.get("contract") != "package_cycle_report.v1":
         raise ValueError("cycle report comparison requires package_cycle_report.v1 inputs")
     changes: dict[str, object] = {}
@@ -564,20 +593,26 @@ def compare_cycle_reports(previous: dict[str, object], current: dict[str, object
             raise ValueError(f"cycle report is missing {projection}")
         old_edges = {tuple(edge) for edge in old_graph.get("edges", [])}
         new_edges = {tuple(edge) for edge in new_graph.get("edges", [])}
-        changes[projection] = {
-            "added": [list(edge) for edge in sorted(new_edges - old_edges)],
-            "removed": [list(edge) for edge in sorted(old_edges - new_edges)],
-            "added_count": len(new_edges - old_edges),
-            "removed_count": len(old_edges - new_edges),
+        changes[projection] = _projection_changes(old_edges, new_edges)
+
+    def all_app_edges(report: dict[str, object]) -> set[tuple[str, str]] | None:
+        graph = report.get("all_app_module_graph")
+        if isinstance(graph, dict) and "edges" in graph:
+            return {tuple(edge) for edge in graph["edges"]}
+        # Older v1 reports retain these edges even without the full projection.
+        if "all_app_module_edges" in report:
+            return {tuple(edge) for edge in report["all_app_module_edges"]}
+        return None
+
+    old_all_edges = all_app_edges(previous)
+    new_all_edges = all_app_edges(current)
+    if old_all_edges is None or new_all_edges is None:
+        changes["all_app_module_graph"] = {
+            "available": False,
+            "reason": "all-app edges are absent from one or both reports",
         }
-    old_all_edges = {tuple(edge) for edge in previous.get("all_app_module_edges", [])}
-    new_all_edges = {tuple(edge) for edge in current.get("all_app_module_edges", [])}
-    changes["all_app_module_graph"] = {
-        "added": [list(edge) for edge in sorted(new_all_edges - old_all_edges)],
-        "removed": [list(edge) for edge in sorted(old_all_edges - new_all_edges)],
-        "added_count": len(new_all_edges - old_all_edges),
-        "removed_count": len(old_all_edges - new_all_edges),
-    }
+    else:
+        changes["all_app_module_graph"] = _projection_changes(old_all_edges, new_all_edges)
     return changes
 
 

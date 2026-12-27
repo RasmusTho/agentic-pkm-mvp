@@ -32,7 +32,7 @@ def test_extract_semantic_relations_parses_frontmatter_and_body() -> None:
     assert any(c.source == "body.see_also" and c.target == dst_body for c in candidates)
 
 
-def test_register_relation_candidates_audits_missing_targets(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_register_relation_candidates_audits_missing_targets() -> None:
     rel_index = MemoryRelationIndex()
     src = uuid4()
     valid_dst = uuid4()
@@ -41,7 +41,6 @@ def test_register_relation_candidates_audits_missing_targets(monkeypatch: pytest
     def fake_audit(**payload):
         events.append(payload)
 
-    monkeypatch.setattr("app.stores.relation_candidates.audit_log", fake_audit)
     added, missing = register_relation_candidates(
         src,
         [
@@ -49,6 +48,7 @@ def test_register_relation_candidates_audits_missing_targets(monkeypatch: pytest
             RelationCandidate(target="not-a-uuid", rel="extends", source="frontmatter.supports"),
         ],
         relation_index=rel_index,
+        audit=fake_audit,
     )
     assert added == 1
     assert missing == 1

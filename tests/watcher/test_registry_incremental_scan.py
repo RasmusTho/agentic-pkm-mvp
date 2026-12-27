@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from app.cli.watcher import observed_ingest_payload
+
 import os
 from pathlib import Path
 
@@ -80,6 +82,7 @@ def _run_until_drained(
             now=start + tick,
             states={spec.name: state},
             handled_settings_sources=set(),
+            ingest_changed_payload=observed_ingest_payload(),
         )
         summaries.append(summary)
         state = _load_state(cfg, spec)
@@ -124,6 +127,7 @@ def test_registry_scan_resumes_after_budget_without_restarting_from_root(
         now=1_700_000_000.0,
         states={spec.name: state},
         handled_settings_sources=set(),
+        ingest_changed_payload=observed_ingest_payload(),
     )
     assert first["scanned_files"] == 2
     assert first["observation_status"] == "catch-up"
@@ -175,6 +179,7 @@ def test_registry_scan_lists_each_directory_once_per_tick(
         now=1_700_000_500.0,
         states=None,
         handled_settings_sources=set(),
+        ingest_changed_payload=observed_ingest_payload(),
     )
 
     assert summary["scanned_files"] == 5
@@ -199,6 +204,7 @@ def test_budget_boundary_is_catch_up_and_real_failure_still_trips_stop(
             now=1_700_001_000.0 + tick,
             states={spec.name: state},
             handled_settings_sources=set(),
+            ingest_changed_payload=observed_ingest_payload(),
         )
         assert summary["observation_status"] == "catch-up"
         assert summary["bad_tick"] is False
@@ -256,6 +262,7 @@ def test_budget_boundary_is_catch_up_and_real_failure_still_trips_stop(
             now=1_700_002_000.0 + tick,
             states={failing_spec.name: failing_state},
             handled_settings_sources=set(),
+            ingest_changed_payload=observed_ingest_payload(),
         )
         failing_state = _load_state(failing_cfg, failing_spec)
 
@@ -382,6 +389,7 @@ def test_settings_source_reload_failure_keeps_observation_retryable(
         now=1_700_005_000.0,
         states={spec.name: first_state},
         handled_settings_sources=set(),
+        ingest_changed_payload=observed_ingest_payload(),
     )
     restarted = _load_state(cfg, spec)
 
@@ -395,6 +403,7 @@ def test_settings_source_reload_failure_keeps_observation_retryable(
         now=1_700_005_001.0,
         states={spec.name: restarted},
         handled_settings_sources=set(),
+        ingest_changed_payload=observed_ingest_payload(),
     )
     recovered = _load_state(cfg, spec)
 
@@ -444,6 +453,7 @@ def test_deleted_settings_source_reload_failure_preserves_observation_for_retry(
         now=1_700_006_100.0,
         states={spec.name: state},
         handled_settings_sources=set(),
+        ingest_changed_payload=observed_ingest_payload(),
     )
     failed_state = _load_state(cfg, spec)
 
@@ -457,6 +467,7 @@ def test_deleted_settings_source_reload_failure_preserves_observation_for_retry(
         now=1_700_006_101.0,
         states={spec.name: failed_state},
         handled_settings_sources=set(),
+        ingest_changed_payload=observed_ingest_payload(),
     )
     recovered_state = _load_state(cfg, spec)
 
@@ -496,6 +507,7 @@ def test_directory_listing_failure_blocks_generation_reconciliation(
         now=1_700_007_100.0,
         states={spec.name: state},
         handled_settings_sources=set(),
+        ingest_changed_payload=observed_ingest_payload(),
     )
     failed_state = _load_state(cfg, spec)
 
@@ -509,6 +521,7 @@ def test_directory_listing_failure_blocks_generation_reconciliation(
         now=1_700_007_101.0,
         states={spec.name: failed_state},
         handled_settings_sources=set(),
+        ingest_changed_payload=observed_ingest_payload(),
     )
     recovered_state = _load_state(cfg, spec)
 
@@ -670,6 +683,7 @@ def test_identity_replacement_during_tick_blocks_reconciliation(
         now=1_700_009_400.0,
         states={spec.name: state},
         handled_settings_sources=set(),
+        ingest_changed_payload=observed_ingest_payload(),
     )
 
     assert summary["scan_identity_changed_during_tick"] is True
@@ -703,6 +717,7 @@ def test_oversized_resumed_root_cursor_blocks_reconciliation(
         now=1_700_009_425.0,
         states={spec.name: state},
         handled_settings_sources=set(),
+        ingest_changed_payload=observed_ingest_payload(),
     )
 
     assert summary["observation_status"] == "degraded"
@@ -739,6 +754,7 @@ def test_identity_replacement_immediately_before_prune_blocks_reconciliation(
         now=1_700_009_450.0,
         states={spec.name: state},
         handled_settings_sources=set(),
+        ingest_changed_payload=observed_ingest_payload(),
     )
 
     assert summary["scan_identity_changed_before_prune"] is True
@@ -866,6 +882,7 @@ def test_partial_delivery_failure_preserves_successful_observation_for_retry(
         now=1_700_009_475.0,
         states={spec.name: state},
         handled_settings_sources=set(),
+        ingest_changed_payload=observed_ingest_payload(),
     )
     retried_state = _load_state(cfg, spec)
     recovered = registry._run_spec_tick(
@@ -875,6 +892,7 @@ def test_partial_delivery_failure_preserves_successful_observation_for_retry(
         now=1_700_009_476.0,
         states={spec.name: retried_state},
         handled_settings_sources=set(),
+        ingest_changed_payload=observed_ingest_payload(),
     )
 
     assert failed["observation_status"] == "degraded"
@@ -924,6 +942,7 @@ def test_identity_rollover_partial_delivery_keeps_identities_aligned(
         now=1_700_009_485.0,
         states={spec.name: state},
         handled_settings_sources=set(),
+        ingest_changed_payload=observed_ingest_payload(),
     )
     retried_state = _load_state(cfg, spec)
     recovered = registry._run_spec_tick(
@@ -933,6 +952,7 @@ def test_identity_rollover_partial_delivery_keeps_identities_aligned(
         now=1_700_009_486.0,
         states={spec.name: retried_state},
         handled_settings_sources=set(),
+        ingest_changed_payload=observed_ingest_payload(),
     )
 
     assert failed["observation_status"] == "degraded"
@@ -1027,6 +1047,7 @@ def test_vault_replacement_invalidates_sidecar_observations_even_with_same_path_
         now=1_700_009_201.0,
         states={spec.name: state},
         handled_settings_sources=set(),
+        ingest_changed_payload=observed_ingest_payload(),
     )
 
     assert replacement_summary["observation_status"] == "healthy-idle"
@@ -1150,6 +1171,7 @@ def test_resumed_scan_stack_revalidates_changed_boundary(
         now=1_700_009_100.0,
         states={spec.name: state},
         handled_settings_sources=set(),
+        ingest_changed_payload=observed_ingest_payload(),
     )
 
     assert summary["observation_status"] == "degraded"
@@ -1191,6 +1213,7 @@ def test_disabled_registry_tick_reports_degraded_instead_of_healthy_idle(
         now=1_700_009_000.0,
         states=None,
         handled_settings_sources=set(),
+        ingest_changed_payload=observed_ingest_payload(),
     )
 
     assert summary["disabled"] is True

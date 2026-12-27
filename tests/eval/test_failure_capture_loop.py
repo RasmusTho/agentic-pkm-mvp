@@ -26,6 +26,7 @@ from fastapi.testclient import TestClient
 import app.api.routes.canvas as canvas_module
 import app.eval.failure_capture as failure_capture_module
 import app.workers.outbox_worker as outbox_worker
+from app.cli.outbox_worker import production_outbox_handlers
 from app.api.app import app
 from app.eval.failure_capture import (
     DRAFT_KIND_CLASSIFICATION_CASE,
@@ -84,6 +85,7 @@ def test_dead_letter_drafts_case_with_provenance(
         attempts=5,
         trace_id="trace-schema-1",
         error="payload failed schema validation",
+        handlers=production_outbox_handlers(),
     )
 
     draft_id = _find_single_draft_id(vault)
@@ -117,6 +119,7 @@ def test_non_schema_violation_dead_letter_is_not_drafted(
         attempts=5,
         trace_id="trace-other",
         error="boom",
+        handlers=production_outbox_handlers(),
     )
 
     assert not _drafts_dir(vault).exists() or not list(_drafts_dir(vault).glob("*.md"))
@@ -165,6 +168,7 @@ def test_near_miss_reason_is_not_drafted(
         attempts=5,
         trace_id="trace-nearmiss",
         error="boom",
+        handlers=production_outbox_handlers(),
     )
 
     assert not _drafts_dir(vault).exists() or not list(_drafts_dir(vault).glob("*.md"))
@@ -322,6 +326,7 @@ def test_worker_dead_letter_draft_is_best_effort_on_write_guard_block(
         attempts=5,
         trace_id="trace-blocked-2",
         error="payload failed schema validation",
+        handlers=production_outbox_handlers(),
     )
 
     assert not (vault / get_vault_system_dir_rel(vault) / "eval_drafts").exists()
@@ -350,6 +355,7 @@ def test_no_auto_promotion(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> N
         attempts=5,
         trace_id="trace-promo",
         error="payload failed schema validation",
+        handlers=production_outbox_handlers(),
     )
 
     draft_id = _find_single_draft_id(vault)

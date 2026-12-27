@@ -41,6 +41,10 @@ ALWAYS_TARGETS = (
     # agents, MCP, CLI). Scoping it to its own files would skip exactly the PRs
     # that add a global vault lookup to a guarded entrypoint (#6136 review).
     "tests/architecture/test_multi_vault_context_boundaries.py",
+    # DEV and TEST start each candidate under older pinned Compose roots. The PR that renames or
+    # retires an entrypoint those roots run can live in any owned subsystem, and tests/deploy is
+    # deferred on the PR path, so this cheap census runs on every scoped PR (#6992).
+    "tests/architecture/test_pinned_compose_entrypoints.py",
 )
 
 PR_MARKER_EXPRESSION = (
@@ -65,7 +69,9 @@ FULL_SUITE_EXACT = {
     # broad non-PG lane rather than guessing one subsystem owner.
     "app/__init__.py",
     "app/config/paths.py",
-    # Canonical runtime DSN resolution. `app/db/db.py::_psycopg_dsn` (already a
+    "app/config/locations.py",
+    "app/domain/binding_ids.py",
+    # Canonical runtime DSN resolution. `app/db/dsn.py::resolve_runtime_dsn` (already a
     # FULL_SUITE_PREFIX via app/db/) resolves every connection through this
     # module, and the self-owned outbox skip predicate resolves the same
     # question with it (#4214 D1) — so a change here can move any DB-touching
@@ -505,6 +511,26 @@ SCOPED_EXECUTION_MAX_WORK_UNITS = 4
 SUBSYSTEMS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
     ("governance", (), CI_CONTRACT_TARGETS),
     (
+        "audit_emission",
+        (),
+        (
+            "tests/architecture/test_audit_emission.py",
+            "tests/architecture/test_exe_side_effect_routing.py",
+            "tests/a2a/test_events.py",
+            "tests/relations/test_index_contract.py",
+            "tests/promotion/test_relation_integration.py",
+            "tests/promotion/test_orphan_gate.py",
+            "tests/services/test_audit_event_timeout.py",
+            "tests/services/test_audit_writer.py",
+            "tests/architecture/test_deprecated_store_callers.py",
+            "tests/architecture/test_multi_vault_projection_inventory.py",
+            "tests/architecture/test_durable_table_ownership.py",
+            "tests/guard/test_no_direct_db_imports.py",
+            "tests/stores/test_backend_auto_detection.py",
+            "tests/orchestrator/test_orchestrator_a2a_errors.py",
+        ),
+    ),
+    (
         "builder_system",
         (
         "app/builderops/",
@@ -614,6 +640,7 @@ SUBSYSTEMS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
         "vault",
         (
             "app/instance/",
+            "app/cli/binding_lifecycle.py",
             "app/knowledge/",
             "app/vault/",
             # ProfileAgent persists and writes the canonical owner-vault
@@ -636,6 +663,8 @@ SUBSYSTEMS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
             # Vault-layout hardcoded-literal fitness guard. Keep this exact
             # file owned without widening vault to all architecture tests.
             "tests/architecture/test_no_hardcoded_vault_layout.py",
+            "tests/architecture/test_governance_context.py",
+            "tests/architecture/test_multi_vault_projection_inventory.py",
             # MVR-05 deployment finalization is a vault/ownership authority
             # boundary. Keep its focused architecture regression owned without
             # widening vault to all architecture tests.
@@ -654,6 +683,12 @@ SUBSYSTEMS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
         ),
         (
             "tests/instance",
+            "tests/architecture/test_lifecycle_drain.py",
+            "tests/architecture/test_reactivation_projections.py",
+            "tests/architecture/test_watcher_observations.py",
+            "tests/integration/test_multi_vault_background_lifecycle.py::test_binding_lifecycle_cli_removes_recovers_and_reactivates",
+            "tests/integration/test_multi_vault_background_lifecycle.py::test_production_removal_and_reactivation_recover_after_every_durable_phase",
+            "tests/integration/test_multi_vault_channel_transfer_lifecycle.py::test_production_transfer_recovers_after_every_durable_phase",
             "tests/vault",
             "tests/knowledge",
             "tests/governance/test_governed_vault_profile_contract.py",
@@ -666,6 +701,7 @@ SUBSYSTEMS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
             "tests/services/test_vault_sync_delete_note_policy.py",
             "tests/watcher/test_vault_watcher_delete_required_outbox.py",
             "tests/architecture/test_no_hardcoded_vault_layout.py",
+            "tests/architecture/test_governance_context.py",
             "tests/architecture/test_mvr05_authority_recovery.py",
             "tests/architecture/test_sources_zone_writers.py",
             "tests/agents/test_merge_resolver.py",
@@ -769,6 +805,8 @@ SUBSYSTEMS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
             # its CLI regressions live in tests/watcher (same single-file
             # granularity as runtime_health's app/cli/health.py).
             "app/cli/watcher.py",
+            "app/cli/latency_harness.py",
+            "app/runtime/runtime_loop.py",
             # The scripted vault UAT bootstrap mutates watcher ingest scope
             # and runs the watcher path; keep its CLI contract in the same
             # subsystem instead of failing closed as an unowned app module.
@@ -776,6 +814,8 @@ SUBSYSTEMS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
             "scripts/run_live_watcher.sh",
             "tests/watcher/",
             "tests/sync/",
+            "tests/architecture/test_watcher_observations.py",
+            "tests/cli/test_latency_harness.py",
             "tests/e2e/test_runtime_loop_vault_test.py",
             "tests/e2e/test_watcher_registry_e2e.py",
             "tests/e2e/test_panel_watcher_e2e.py",
@@ -784,6 +824,8 @@ SUBSYSTEMS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
             "tests/watcher",
             "tests/sync",
             "tests/cli/test_uat_seed_cli.py",
+            "tests/architecture/test_watcher_observations.py",
+            "tests/cli/test_latency_harness.py",
             *E2E_TARGETS["watcher_sync"],
         ),
     ),
@@ -797,6 +839,8 @@ SUBSYSTEMS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
             # (health-contract CLI + authority spine) and the health-focused
             # tests/observability modules listed in the targets below.
             "app/health_contract.py",
+            # Shared snapshot policy is consumed by health and write admission.
+            "app/health_snapshot.py",
             "docker-compose.yaml",
             "tests/health/",
             "tests/invariants/test_health_probe.py",
@@ -818,6 +862,8 @@ SUBSYSTEMS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
             "tests/observability/test_health_incidents.py",
             "tests/observability/test_health_state_machine.py",
             "tests/observability/test_status_bounded_reads.py",
+            "tests/test_write_guard.py",
+            "tests/architecture/test_write_guard_health_boundary.py",
         ),
     ),
     (
@@ -856,6 +902,8 @@ SUBSYSTEMS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
             # guard while readiness is unready; keep this exact producer on
             # the Product total-loss integration and guard contract.
             "app/write_guard.py",
+            "app/write_guard_policy.py",
+            "app/health_snapshot.py",
             "tests/stores/",
             "tests/ingest/",
             "tests/integration/test_product_total_loss.py",
@@ -869,6 +917,9 @@ SUBSYSTEMS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
             "tests/integration/test_product_total_loss.py",
             "tests/integration/test_projection_rebuild.py",
             "tests/services/test_write_guard.py",
+            "tests/test_write_guard.py",
+            "tests/architecture/test_write_guard_health_boundary.py",
+            "tests/store/test_membership_store.py",
             "tests/architecture",
             "tests/services/test_outbox_idempotency.py::test_save_object_content_change_emits_new_event",
         ),
@@ -977,9 +1028,12 @@ SUBSYSTEMS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
         (
             "tests/orchestrator",
             "tests/orchestration",
+            "tests/agents/planner",
             "tests/invariants/test_governed_effect_spine.py",
             "tests/execution/test_execution_request.py",
             "tests/governance/test_governed_write.py",
+            "tests/architecture/test_governance_context.py",
+            "tests/architecture/test_multi_vault_projection_inventory.py",
             "tests/planner/test_mock_planner.py",
             *E2E_TARGETS["orchestration"],
         ),
@@ -1122,6 +1176,7 @@ SUBSYSTEMS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
             "tests/episode_debrief",
             "tests/invariants",
             "tests/architecture/test_cross_scope_flow_schema.py",
+            "tests/architecture/test_watcher_observations.py",
         ),
     ),
     (
@@ -1164,6 +1219,7 @@ SUBSYSTEMS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
         (
             "tests/components/embeddings",
             "tests/components/llm",
+            "tests/architecture/test_dispatch_failure_policy.py",
             "tests/components/reasoning",
             "tests/index/test_identity_migration.py",
             "tests/agents/test_set_evaluator.py",
@@ -1196,7 +1252,7 @@ SUBSYSTEMS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
             "tests/standing_questions/",
             "docs/STANDING_QUESTIONS/",
         ),
-        ("tests/standing_questions",),
+        ("tests/standing_questions", "tests/architecture/test_watcher_observations.py"),
     ),
     (
         "media",
@@ -1262,9 +1318,13 @@ SUBSYSTEMS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
         (
             "tests/workers",
             "tests/worker",
+            "tests/architecture/test_dispatch_failure_policy.py",
+            "tests/runtime/test_worker_dispatch_ingest_vault_changed.py",
+            "tests/concurrency/test_event_dedup_store.py",
             "tests/services/test_outbox_idempotency.py",
             "tests/services/test_outbox_conn_binding.py",
             "tests/events",
+            "tests/architecture/test_queue_admission.py",
             "tests/services/test_outbox_envelope_preflight.py",
             "tests/services/test_companion_note.py",
             "tests/services/test_companion_note_write_guard.py",
@@ -1522,7 +1582,26 @@ SUBSYSTEMS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
 
 
 EXACT_SUBSYSTEM_FILES: dict[str, frozenset[str]] = {
+    "runtime_health": frozenset({"tests/cli/test_health_contract_cli.py"}),
     "governance": CI_CONTRACT_PATHS,
+    "settings": frozenset({
+        "tests/architecture/test_database_inputs.py",
+        "tests/architecture/test_settings_single_location.py",
+        "tests/db/test_dsn.py",
+    }),
+    # Audit ownership spans the shared sink, compatibility exports, and its
+    # direct producers. Keep these exact so unrelated siblings still fail closed.
+    "audit_emission": frozenset({
+        "app/a2a/events.py",
+        "app/agents/base/audit.py",
+        "app/services/audit.py",
+        "app/db/audit.py",
+        "app/db/store_backend_hint.py",
+        "app/stores/__init__.py",
+        "app/stores/relation_candidates.py",
+        "app/promotion/gates.py",
+        "tests/architecture/test_audit_emission.py",
+    }),
     # Native request admission and API assembly share this finite scope helper.
     # Unknown sibling config modules still fail closed. The two exact image
     # build inputs also retain deployment proof and normal runtime checks.
@@ -1532,10 +1611,28 @@ EXACT_SUBSYSTEM_FILES: dict[str, frozenset[str]] = {
     # workers and Alpha ingestion. A helper-only edit must execute all three
     # existing source-boundary owners without claiming sibling services.
     "watcher_sync": frozenset({"app/services/companion_note.py"}),
-    "store_ingest": frozenset({"app/services/companion_note.py"}),
+    # Plan conversion produces episode-bound object payloads.
+    "properties": frozenset({"app/domain/plan.py"}),
+    "store_ingest": frozenset({
+        "app/store/membership_store.py",
+        "app/services/companion_note.py",
+        "app/domain/object.py",
+        "app/domain/plan.py",
+    }),
     "outbox_worker": frozenset(
         {
             "app/services/companion_note.py",
+            "app/components/dispatch_failure.py",
+            "tests/architecture/test_dispatch_failure_policy.py",
+            "app/cli/outbox_worker.py",
+            # Promotion's success-only dedup uses this shared store.
+            "app/components/concurrency.py",
+            "tests/concurrency/test_event_dedup_store.py",
+            "tests/architecture/test_worker_handlers.py",
+            "tests/runtime/test_worker_dispatch_ingest_vault_changed.py",
+            # The dependency-free topic contract is shared by queue admission
+            # and worker execution; route only this exact leaf to both proofs.
+            "app/outbox/dispatch_topics.py",
             # The upgrade preflight protects worker activation; own only its
             # exact regression module, not unrelated service-test siblings.
             "tests/services/test_outbox_envelope_preflight.py",
@@ -1543,6 +1640,7 @@ EXACT_SUBSYSTEM_FILES: dict[str, frozenset[str]] = {
     ),
     "llm_eval": frozenset(
         {
+            "app/components/dispatch_failure.py",
             "app/components/reasoning/facade.py",
             # The Product embedding probe now resolves clients through the LLM
             # fabric; keep the CLI entrypoint on the same focused coverage.
@@ -1566,6 +1664,9 @@ EXACT_SUBSYSTEM_FILES: dict[str, frozenset[str]] = {
     "vault": frozenset(
         {
             "app/path_utils.py",
+            "app/domain/active_context_v1.py",
+            "app/governance/binding_authority.py",
+            "tests/architecture/test_governance_context.py",
             "tests/agents/test_reviewer.py",
             "tests/agents/test_reviewer_single_note.py",
         }
@@ -1573,8 +1674,16 @@ EXACT_SUBSYSTEM_FILES: dict[str, frozenset[str]] = {
     # These two planner producers are part of the orchestration admission
     # boundary. Keep their ownership exact while routing them through the
     # existing orchestration target set.
+    # Shared context identity and GOV binding decisions participate in
+    # workspace selection and governed effect admission.
     "orchestration": frozenset(
-        {"app/planner/provider.py", "app/planner/prompts.py"}
+        {
+            "app/planner/provider.py", "app/planner/prompts.py", "app/domain/plan.py",
+            "app/domain/active_context_v1.py", "app/governance/binding_authority.py",
+            "app/instance/gov_revocation_inventory.py",
+            "tests/architecture/test_governance_context.py",
+            "tests/architecture/test_multi_vault_projection_inventory.py",
+        }
     ),
     # The Panel CLI functional modules drive the panel runtime and promotion
     # consumer end to end. Own them exactly (#6504) so a direct edit runs them

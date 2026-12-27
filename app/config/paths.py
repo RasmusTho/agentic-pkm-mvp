@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Literal, Optional
 
 from app.config.environment import active_environment
-from app.settings.locations import (
+from app.config.locations import (
     LEGACY_COMPILED_DIR,
     LEGACY_SYSTEM_SETTINGS,
     LEGACY_SYSTEM_SETTINGS_DIR,

@@ -7,6 +7,8 @@ fresh runtime/supervisor over the same durable instance-state volume.
 
 from __future__ import annotations
 
+from app.cli.watcher import observed_ingest_payload
+
 import threading
 import time
 from pathlib import Path
@@ -166,7 +168,7 @@ def test_env_only_single_vault_upgrade_preserves_compatibility_watcher(
     config = configure_watcher(monkeypatch, tmp_path, restarted, Path(first.path))
     note = Path(first.path) / "still-watched-after-upgrade.md"
     note.write_text("env-only install\n", encoding="utf-8")
-    watcher_registry.run_registry_once(config)
+    watcher_registry.run_registry_once(config, ingest_changed_payload=observed_ingest_payload())
     assert str(note) in outbox_paths(tmp_path)
 
 

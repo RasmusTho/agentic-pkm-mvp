@@ -17,6 +17,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
+from app.cli.outbox_worker import production_outbox_handlers
 import app.panel.confirmation as confirm_module
 from app.agent_memory.candidate import MemoryCandidate, MemoryType
 from app.agent_memory.review_queue import MemoryCandidateReviewQueue
@@ -617,13 +618,14 @@ def test_panel_scan_dispatch_carries_its_producing_binding(
         seen.update(kwargs)
         return SimpleNamespace(emitted_count=0)
 
-    monkeypatch.setattr(outbox_worker, "run_panel_note_execution", run)
-    monkeypatch.setattr(outbox_worker, "refresh_panel_note_object", lambda **_k: None)
+    monkeypatch.setattr("app.agents.panel_agent.execution.run_panel_note_execution", run)
+    monkeypatch.setattr("app.agents.panel_agent.execution.refresh_panel_note_object", lambda **_k: None)
     monkeypatch.setattr(outbox_worker, "resolve_canonical_object_id", lambda value: value)
     monkeypatch.setattr(outbox_worker, "_outbox_audit_path", lambda: tmp_path / "audit.jsonl")
 
     outbox_worker.handle_panel_scan_requested(
-        payload, vault_root=vault_root, source_vault_binding_id=dispatch_binding
+        payload, vault_root=vault_root, source_vault_binding_id=dispatch_binding,
+        handlers=production_outbox_handlers(),
     )
 
     assert seen["producing_binding_id"] == expected

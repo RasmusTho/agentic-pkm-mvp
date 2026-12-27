@@ -22,11 +22,12 @@ from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 from app.heimdal import raw_liveness, raw_read_gate, raw_store
 from app.heimdal.raw_store import RawRecord, RawRepresentation
 from app.heimdal.retention import RetentionWindowMissingError, resolve_retention_window_days
-from app.ops.heimdal_cold_volume import (
-    ArchiveVolumeReady,
-    ArchiveVolumeRefusedError as _PlatformArchiveVolumeRefusedError,
-    load_channel_archive_metadata,
-    require_archive_volume_ready,
+from app.heimdal.archive_volume import (
+    ArchiveVolumeAuthority,
+    ArchiveVolumeProof,
+    ArchiveVolumePreEffectRefusal,
+    ArchiveVolumeUnavailable,
+    ArchiveVolumeVerifier,
 )
 
 ARCHIVE_SCHEMA = "heimdal_archive_receipt.v1"
@@ -43,6 +44,10 @@ class ArchiveDegradedError(RuntimeError):
     def __init__(self, reason: str) -> None:
         self.reason = reason
         super().__init__(f"Heimdal local archive degraded: {reason}")
+
+
+class _ArchiveVolumePreEffectRefusal(ArchiveDegradedError, ArchiveVolumePreEffectRefusal):
+    """A refused volume before this relocation has any durable effect."""
 
 
 class ArchiveVolumeRefusedError(ArchiveDegradedError):
@@ -422,27 +427,25 @@ def _require_verified_archive_volume(
     *,
     archive_root: Path,
     archive_ref: str,
-    volume_ready: Callable[[], ArchiveVolumeReady],
-) -> ArchiveVolumeReady:
+    volume_ready: Callable[[], ArchiveVolumeProof],
+    volume_verifier: ArchiveVolumeVerifier,
+) -> ArchiveVolumeProof:
     """Validate and bind the owner volume capability for this process."""
 
     try:
         proof = volume_ready()
-    except Exception as exc:
-        raise ArchiveDegradedError("archive_mount_unavailable") from exc
-    if (
-        not isinstance(proof, ArchiveVolumeReady)
-        or not proof.ready
-        or proof.archive_ref != archive_ref
-        or proof.mountpoint != archive_root
-    ):
-        raise ArchiveDegradedError("archive_mount_unavailable")
-    raw_store.configure_cold_archive_root(
-        archive_root,
-        verified_volume=proof,
-        expected_archive_ref=archive_ref,
-    )
-    return proof
+        raw_store.configure_cold_archive_root(
+            archive_root,
+            verified_volume=proof,
+            expected_archive_ref=archive_ref,
+            volume_verifier=volume_verifier,
+        )
+    except Exception:
+        pass
+    else:
+        return proof
+    # Raise outside the handler so platform errors cannot retain private paths.
+    raise _ArchiveVolumePreEffectRefusal("archive_mount_unavailable")
 
 
 def _bind_terminal_legacy_manifest(
@@ -451,7 +454,7 @@ def _bind_terminal_legacy_manifest(
     source: RawRepresentation,
     target: RawRepresentation,
     manifest_path: Path,
-    volume_proof: ArchiveVolumeReady,
+    volume_proof: ArchiveVolumeProof,
     operation_binding: Mapping[str, object],
     raw_generation: int,
     key: bytes | None,
@@ -544,7 +547,9 @@ def _relocate_raw_record_owner_native(
     retention_window_days: Optional[int] = None,
     vault_root: Optional[Path] = None,
     key: Optional[bytes] = None,
-    volume_ready: Callable[[], ArchiveVolumeReady],
+    volume_ready: Callable[[], ArchiveVolumeProof],
+    volume_verifier: ArchiveVolumeVerifier,
+    verified_volume_proof: ArchiveVolumeProof | None = None,
     requested_representation_id: str | None = None,
     requested_receipt_id: str | None = None,
     operation_binding: Mapping[str, object] | None = None,
@@ -552,11 +557,14 @@ def _relocate_raw_record_owner_native(
     effect_check: Callable[[], None] | None = None,
 ) -> ArchiveResult:
     """Copy, verify, receipt, then activate cold; fail closed on every error."""
-    volume_proof = _require_verified_archive_volume(
-        archive_root=archive_root,
-        archive_ref=archive_ref,
-        volume_ready=volume_ready,
-    )
+    volume_proof = verified_volume_proof
+    if volume_proof is None:
+        volume_proof = _require_verified_archive_volume(
+            archive_root=archive_root,
+            archive_ref=archive_ref,
+            volume_ready=volume_ready,
+            volume_verifier=volume_verifier,
+        )
 
     objects, manifests = _ensure_archive_dirs(archive_root, effect_check=effect_check)
     with raw_liveness.raw_relocation_fence(
@@ -786,6 +794,9 @@ def _relocate_raw_record_owner_native(
                     )
                     _relocation_stage_hook("after_activation")
                     return ArchiveResult(receipt, ArchiveHealth(True, "ok"), active)
+                except ArchiveVolumePreEffectRefusal:
+                    # An archive write has already been attempted in this block.
+                    failure = ArchiveDegradedError("archive_relocation_failed")
                 except ArchiveDegradedError as exc:
                     failure = exc
                 except Exception:
@@ -823,7 +834,8 @@ def relocate_raw_record(
     retention_window_days: Optional[int] = None,
     vault_root: Optional[Path] = None,
     key: Optional[bytes] = None,
-    volume_ready: Callable[[], ArchiveVolumeReady],
+    volume_ready: Callable[[], ArchiveVolumeProof],
+    volume_verifier: ArchiveVolumeVerifier,
     operation_idempotency_key: str | None = None,
     transition_result_sink: Callable[[object], None] | None = None,
     effect_check: Callable[[], None] | None = None,
@@ -878,23 +890,28 @@ def relocate_raw_record(
         else deterministic_target_id
     )
 
-    cached_volume_proof: ArchiveVolumeReady | None = None
+    cached_volume_proof: ArchiveVolumeProof | None = None
 
-    def resolved_volume_ready() -> ArchiveVolumeReady:
+    def resolved_volume_ready() -> ArchiveVolumeProof:
         nonlocal cached_volume_proof
         if cached_volume_proof is None:
             cached_volume_proof = _require_verified_archive_volume(
                 archive_root=archive_root,
                 archive_ref=archive_ref,
                 volume_ready=volume_ready,
+                volume_verifier=volume_verifier,
             )
         return cached_volume_proof
 
-    # A retry/replay may need to validate registered cold ciphertext before the
-    # owner action runs.  Re-establish the verified process binding first;
-    # owner-native mutation then reuses this exact capability proof.
-    if active_cold is not None or pending:
+    # Establish authority before entering the transition kernel. Existing cold
+    # reservations or terminal state may require recovery even if this check
+    # refuses, so preserve that uncertainty on a replay.
+    try:
         resolved_volume_ready()
+    except ArchiveVolumePreEffectRefusal:
+        if active_cold is not None or pending:
+            raise ArchiveDegradedError("archive_mount_unavailable") from None
+        raise
 
     def read_operation_manifest(representation_id: str) -> Mapping[str, object] | None:
         manifest_path = archive_root / "manifests" / f"{representation_id}.json"
@@ -911,21 +928,38 @@ def relocate_raw_record(
         operation_binding: Mapping[str, object],
         existing_manifest: Mapping[str, object] | None,
     ) -> ArchiveResult:
-        return _relocate_raw_record_owner_native(
-            record,
-            archive_root=archive_root,
-            archive_ref=archive_ref,
-            now=now,
-            retention_window_days=retention_window_days,
-            vault_root=vault_root,
-            key=key,
-            volume_ready=resolved_volume_ready,
-            requested_representation_id=representation_id,
-            requested_receipt_id=receipt_id,
-            operation_binding=operation_binding,
-            existing_manifest=existing_manifest,
-            effect_check=effect_check,
-        )
+        try:
+            proof = _require_verified_archive_volume(
+                archive_root=archive_root,
+                archive_ref=archive_ref,
+                volume_ready=resolved_volume_ready,
+                volume_verifier=volume_verifier,
+            )
+        except ArchiveVolumePreEffectRefusal:
+            if active_cold is not None or pending:
+                raise ArchiveDegradedError("archive_mount_unavailable") from None
+            raise
+        try:
+            return _relocate_raw_record_owner_native(
+                record,
+                archive_root=archive_root,
+                archive_ref=archive_ref,
+                now=now,
+                retention_window_days=retention_window_days,
+                vault_root=vault_root,
+                key=key,
+                volume_ready=resolved_volume_ready,
+                volume_verifier=volume_verifier,
+                verified_volume_proof=proof,
+                requested_representation_id=representation_id,
+                requested_receipt_id=receipt_id,
+                operation_binding=operation_binding,
+                existing_manifest=existing_manifest,
+                effect_check=effect_check,
+            )
+        except ArchiveVolumePreEffectRefusal:
+            # Once the owner action starts, a prior write may have occurred.
+            raise ArchiveDegradedError("archive_relocation_failed") from None
 
     adapter = HeimdalRawMediaAdapter(
         record,
@@ -993,6 +1027,7 @@ def run_single_record_archive_operation(
     channel: str,
     vault_root: Path,
     request_id: str,
+    archive_volume: ArchiveVolumeAuthority,
     effect_check: Callable[[], None] | None = None,
 ) -> HeimdalOperationResult:
     """Owner-held single-record archive operation for dormant operation adapters."""
@@ -1006,9 +1041,9 @@ def run_single_record_archive_operation(
         if record is None or len(active) != 1 or active[0].id != proof.representation_id or active[0].raw_generation != proof.generation:
             raise OperationTargetRefused("operation_target_changed")
         try:
-            metadata = load_channel_archive_metadata(config_root=config_root, channel=channel)
-            require_archive_volume_ready(metadata, expected_channel=channel)
-        except _PlatformArchiveVolumeRefusedError:
+            metadata = archive_volume.load_channel_archive_metadata(config_root=config_root, channel=channel)
+            archive_volume.require_archive_volume_ready(metadata, expected_channel=channel)
+        except ArchiveVolumeUnavailable:
             raise ArchiveVolumeRefusedError from None
         retention_window_days = resolve_retention_window_days(vault_root)
         transition: list[object] = []
@@ -1018,7 +1053,8 @@ def run_single_record_archive_operation(
             archive_ref=metadata.archive_id,
             retention_window_days=retention_window_days,
             vault_root=vault_root,
-            volume_ready=lambda: require_archive_volume_ready(metadata, expected_channel=channel),
+            volume_ready=lambda: archive_volume.require_archive_volume_ready(metadata, expected_channel=channel),
+            volume_verifier=archive_volume.is_verified_archive_volume_ready,
             operation_idempotency_key=request_id,
             transition_result_sink=transition.append,
             effect_check=effect_check,
@@ -1200,6 +1236,7 @@ def run_archive_pass(
     vault_root: Path,
     config_root: Path,
     channel: str,
+    archive_volume: ArchiveVolumeAuthority,
     now: Optional[datetime] = None,
     max_records: int = DEFAULT_ARCHIVE_PASS_LIMIT,
 ) -> ArchivePassReceipt:
@@ -1218,12 +1255,12 @@ def run_archive_pass(
     try:
         with raw_store.archive_relocation_lease():
             try:
-                metadata = load_channel_archive_metadata(
+                metadata = archive_volume.load_channel_archive_metadata(
                     config_root=config_root,
                     channel=channel,
                 )
-                require_archive_volume_ready(metadata, expected_channel=channel)
-            except _PlatformArchiveVolumeRefusedError:
+                archive_volume.require_archive_volume_ready(metadata, expected_channel=channel)
+            except ArchiveVolumeUnavailable:
                 return _pass_receipt(
                     ran=True,
                     healthy=False,
@@ -1270,7 +1307,8 @@ def run_archive_pass(
                         archive_ref=metadata.archive_id,
                         now=reference,
                         retention_window_days=retention_window_days,
-                        volume_ready=lambda: require_archive_volume_ready(
+                        volume_verifier=archive_volume.is_verified_archive_volume_ready,
+                        volume_ready=lambda: archive_volume.require_archive_volume_ready(
                             metadata,
                             expected_channel=channel,
                         ),

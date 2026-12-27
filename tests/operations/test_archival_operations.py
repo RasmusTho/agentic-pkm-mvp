@@ -5,6 +5,7 @@ from contextlib import nullcontext
 
 import pytest
 
+from app.ops import heimdal_cold_volume
 from app.archival.contracts import ArtifactClass, Liveness, LivenessState, OpaqueReference, PolicyProfile, TransitionStage
 from app.operations import InMemoryReceiptStore, OperationContext, OperationExecutionKernel, OperationRequest, OperationStatus, PolicyDecision
 from app.operations.archival_operations import ARCHIVE_OPERATION_ID, RESTORE_OPERATION_ID, ArchivalOperationServerConfig, build_archival_operation_handlers
@@ -34,17 +35,22 @@ def _owner_result(stage: TransitionStage) -> object:
 def test_operations_dispatch_to_governed_archival_providers(monkeypatch) -> None:
     calls: list[str] = []
     monkeypatch.setattr("app.operations.archival_operations.resolve_operation_restore_target", lambda raw_ref, *, service_reader: SimpleNamespace(raw_ref=raw_ref, artifact_id="raw-1", generation=7, representation_id="representation-1"))
-    monkeypatch.setattr("app.operations.archival_operations.run_single_record_archive_operation", lambda proof, **kwargs: calls.append(kwargs["request_id"]) or _owner_result(TransitionStage.RETIRED))
-    config = ArchivalOperationServerConfig(Path("/config"), "dev", Path("/vault"))
+    monkeypatch.setattr("app.operations.archival_operations.run_single_record_archive_operation", lambda proof, **kwargs: calls.append(kwargs) or _owner_result(TransitionStage.RETIRED))
+    config = ArchivalOperationServerConfig(Path("/config"), "dev", Path("/vault"), archive_volume=heimdal_cold_volume)
     outcome = _kernel(config).execute(_request(ARCHIVE_OPERATION_ID), _delegation(ARCHIVE_OPERATION_ID))
     assert outcome.status is OperationStatus.SUCCEEDED
-    assert calls == ["request-1"]
+    assert len(calls) == 1
+    assert calls[0]["archive_volume"] is heimdal_cold_volume
+    assert calls[0] == {
+        "config_root": config.config_root, "channel": "dev", "vault_root": config.vault_root,
+        "request_id": "request-1", "archive_volume": heimdal_cold_volume, "effect_check": None,
+    }
 
 
 def test_archival_outcomes_preserve_liveness_generation_policy_and_receipts(monkeypatch) -> None:
     monkeypatch.setattr("app.operations.archival_operations.resolve_operation_restore_target", lambda raw_ref, *, service_reader: SimpleNamespace(raw_ref=raw_ref, artifact_id="raw-1", generation=7, representation_id="representation-1"))
     monkeypatch.setattr("app.operations.archival_operations.run_single_record_restore_operation", lambda proof, **kwargs: _owner_result(TransitionStage.RESTORED))
-    config = ArchivalOperationServerConfig(Path("/config"), "dev", Path("/vault"))
+    config = ArchivalOperationServerConfig(Path("/config"), "dev", Path("/vault"), archive_volume=heimdal_cold_volume)
     outcome = _kernel(config).execute(_request(RESTORE_OPERATION_ID), _delegation(RESTORE_OPERATION_ID))
     assert outcome.status is OperationStatus.SUCCEEDED
     assert outcome.receipt is not None
@@ -63,7 +69,7 @@ def test_archival_outcomes_preserve_liveness_generation_policy_and_receipts(monk
 
 
 def test_archival_failures_are_typed_and_recoverable(monkeypatch) -> None:
-    config = ArchivalOperationServerConfig(Path("/config"), "dev", Path("/vault"))
+    config = ArchivalOperationServerConfig(Path("/config"), "dev", Path("/vault"), archive_volume=heimdal_cold_volume)
     kernel = _kernel(config)
     assert kernel.execute(_request(ARCHIVE_OPERATION_ID, request_id="human", artifact_class=ArtifactClass.HUMAN), _delegation(ARCHIVE_OPERATION_ID)).status is OperationStatus.NOT_SUPPORTED
     assert kernel.execute(_request(ARCHIVE_OPERATION_ID, request_id="derived", artifact_class=ArtifactClass.DERIVED), _delegation(ARCHIVE_OPERATION_ID)).status is OperationStatus.NOT_SUPPORTED
@@ -117,7 +123,7 @@ def test_metadata_refusal_is_rejected_before_archive_effects(
         lambda *args, **kwargs: pytest.fail("archive relocation started before metadata refusal"),
     )
 
-    config = ArchivalOperationServerConfig(config_root, "dev", tmp_path / "vault")
+    config = ArchivalOperationServerConfig(config_root, "dev", tmp_path / "vault", archive_volume=heimdal_cold_volume)
     outcome = _kernel(config).execute(
         _request(ARCHIVE_OPERATION_ID, request_id=f"metadata-{metadata_case}"),
         _delegation(ARCHIVE_OPERATION_ID),
@@ -139,7 +145,7 @@ def test_operation_target_proof_has_only_safe_metadata() -> None:
 def test_delegation_for_another_raw_ref_rejects_before_resolution(monkeypatch) -> None:
     calls: list[str] = []
     monkeypatch.setattr("app.operations.archival_operations.resolve_operation_restore_target", lambda raw_ref, *, service_reader: calls.append(raw_ref))
-    config = ArchivalOperationServerConfig(Path("/config"), "dev", Path("/vault"))
+    config = ArchivalOperationServerConfig(Path("/config"), "dev", Path("/vault"), archive_volume=heimdal_cold_volume)
     delegation = _delegation(ARCHIVE_OPERATION_ID)
     delegation["target_ids"] = ["raw-ref-other"]
     assert _kernel(config).execute(_request(ARCHIVE_OPERATION_ID, request_id="other"), delegation).status is OperationStatus.REJECTED
@@ -150,7 +156,7 @@ def test_substituted_owner_proof_never_reaches_an_owner_effect(monkeypatch) -> N
     calls: list[str] = []
     monkeypatch.setattr("app.operations.archival_operations.resolve_operation_restore_target", lambda raw_ref, *, service_reader: SimpleNamespace(raw_ref="raw-ref-other", artifact_id="raw-other", generation=7, representation_id="representation-1"))
     monkeypatch.setattr("app.operations.archival_operations.run_single_record_archive_operation", lambda proof, **kwargs: calls.append("effect"))
-    config = ArchivalOperationServerConfig(Path("/config"), "dev", Path("/vault"))
+    config = ArchivalOperationServerConfig(Path("/config"), "dev", Path("/vault"), archive_volume=heimdal_cold_volume)
     assert _kernel(config).execute(_request(ARCHIVE_OPERATION_ID, request_id="substitution"), _delegation(ARCHIVE_OPERATION_ID)).status is OperationStatus.CONFLICTED
     assert calls == []
 
@@ -158,7 +164,7 @@ def test_substituted_owner_proof_never_reaches_an_owner_effect(monkeypatch) -> N
 def test_definite_pre_effect_retention_refusal_is_rejected(monkeypatch) -> None:
     monkeypatch.setattr("app.operations.archival_operations.resolve_operation_restore_target", lambda raw_ref, *, service_reader: SimpleNamespace(raw_ref=raw_ref, artifact_id="raw-1", generation=7, representation_id="representation-1"))
     monkeypatch.setattr("app.operations.archival_operations.run_single_record_archive_operation", lambda proof, **kwargs: (_ for _ in ()).throw(ArchiveDegradedError("record_outside_archive_window")))
-    config = ArchivalOperationServerConfig(Path("/config"), "dev", Path("/vault"))
+    config = ArchivalOperationServerConfig(Path("/config"), "dev", Path("/vault"), archive_volume=heimdal_cold_volume)
     outcome = _kernel(config).execute(_request(ARCHIVE_OPERATION_ID, request_id="retention"), _delegation(ARCHIVE_OPERATION_ID))
     assert outcome.status is OperationStatus.REJECTED
     assert outcome.warnings == ("record_outside_archive_window",)
@@ -167,7 +173,7 @@ def test_definite_pre_effect_retention_refusal_is_rejected(monkeypatch) -> None:
 
 def test_pre_effect_provider_refusals_are_rejected_without_recovery(monkeypatch) -> None:
     monkeypatch.setattr("app.operations.archival_operations.resolve_operation_restore_target", lambda raw_ref, *, service_reader: SimpleNamespace(raw_ref=raw_ref, artifact_id="raw-1", generation=7, representation_id="representation-1"))
-    config = ArchivalOperationServerConfig(Path("/config"), "dev", Path("/vault"))
+    config = ArchivalOperationServerConfig(Path("/config"), "dev", Path("/vault"), archive_volume=heimdal_cold_volume)
     monkeypatch.setattr("app.operations.archival_operations.run_single_record_archive_operation", lambda proof, **kwargs: (_ for _ in ()).throw(ArchiveVolumeRefusedError()))
     archive_outcome = _kernel(config).execute(_request(ARCHIVE_OPERATION_ID, request_id="volume"), _delegation(ARCHIVE_OPERATION_ID))
     assert archive_outcome.status is OperationStatus.REJECTED

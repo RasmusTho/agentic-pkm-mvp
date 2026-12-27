@@ -613,7 +613,7 @@ def test_existing_consumer_environment_grants_are_unchanged() -> None:
         ("dev", "model-access-executor", "openai.api-key")
     } | {
         (channel, consumer, secret)
-        for channel in ("dev", "test")
+        for channel in ("dev", "test", "prod")
         for consumer, secrets in {
             "karakeep-service-web": {"karakeep.session-token", "karakeep.search-token"},
             "karakeep-service-search": {"karakeep.search-token"},
@@ -623,8 +623,9 @@ def test_existing_consumer_environment_grants_are_unchanged() -> None:
         for secret in secrets
     } | {
         (channel, consumer, secret)
-        for channel in ("dev", "test")
+        for channel in ("dev", "test", "prod")
         for consumer in ("youtube-runtime-api", "youtube-runtime-watcher", "youtube-auth-cli")
+        if channel != "prod" or consumer != "youtube-auth-cli"
         for secret in ("youtube.oauth-client-id", "youtube.oauth-client-secret", "youtube.token-store-key")
     }
     assert "POSTGRES_PASSWORD" not in contract.child_bindings

@@ -380,6 +380,9 @@ effort improved before adopting further changes.
 
 ## Current Protection Surface
 
+- Watcher observation, binding lifecycle, debrief and standing-question changes select
+  `tests/architecture/test_watcher_observations.py`. The watcher CLI, latency harness and runtime
+  loop retain their exact watcher test ownership; unrelated runtime files remain unowned by that route.
 - The exact CI contract target set includes `tests/architecture/test_module_layout.py` so changes
   to that source-tree import guard run it instead of failing as unowned. Unknown architecture
   siblings remain outside this exact route and mixed runtime changes retain their normal ownership.
@@ -670,6 +673,12 @@ effort improved before adopting further changes.
 - The `episodes` owner includes `app/episode_debrief/` and selects `tests/episode_debrief` alongside its existing episode and invariant targets. The selector CLI regression covers source-only trigger/store changes and the mixed runtime/test/spec shape; a similarly named sibling directory remains unowned and refused. PostgreSQL debrief acceptance still requires its explicit disposable-database proof; selecting the module does not claim that the `not pg` lane executed it.
 - Every `builder_system` match includes `tests/architecture/test_builderops_store_boundary.py` as an exact run target, not only as an ownership prefix. Ordinary `app/builderops/**` changes must execute the audited store-access guard so new direct-store sites cannot bypass it while their own subsystem tests remain green.
 - The `outbox_worker` owner includes `app/workers/outbox_binding_gate.py` alongside the worker implementation and `tests/workers/**`; changes to the binding admission/effect-window seam must select the worker regression lane instead of falling through to the fail-closed unowned-path result.
+- The shared `app/components/dispatch_failure.py` belongs to both `llm_eval` and
+  `outbox_worker`. Both owners select `tests/architecture/test_dispatch_failure_policy.py`
+  for the shared classifier and queue boundaries. The selector regression checks both routes
+  and the actual CLI, while unknown sibling paths remain unowned.
+- The `outbox_worker` owner selects the exact `tests/runtime/test_worker_dispatch_ingest_vault_changed.py` module for worker source changes and direct test edits. Its selector regression preserves unknown sibling refusal and full-suite routing.
+- The same owner selects the exact `app/cli/outbox_worker.py` composition, `app/outbox/dispatch_topics.py` contract and `app/components/concurrency.py` dedup store. The dedup store regression is `tests/concurrency/test_event_dedup_store.py`. Unknown sibling modules remain unowned.
   Its exact test ownership and target inventory also include
   `tests/services/test_outbox_envelope_preflight.py`, which covers the worker's
   upgrade preflight. Direct test edits run the complete module and common CI
@@ -682,7 +691,18 @@ effort improved before adopting further changes.
 - Product embedding seams are exact selector owners: `app/cli/embed_probe.py` selects `tests/cli/test_embed_probe.py` under `llm_eval`, and `app/components/retrieval.py` selects `tests/retrieval` under `memory_retrieval`. Issue #5820 routes these consumers through the Product model-access fabric; `tests/scripts/test_select_pr_tests.py::test_product_embedding_adapters_select_their_regression_coverage` proves each exact mapping and fail-closed selection.
 - Issue #6498 gives the two Product reviewer modules exact `vault` ownership, the set-evaluator module exact `llm_eval` ownership, and the domain-separation and panel-exclusion modules exact `memory_retrieval` ownership. Their modules are included in the existing owner target lists so runtime changes retain those regressions; direct module changes select the complete modules, static consumers and common CI integrity checks. Unrelated siblings such as `tests/agents/test_normalizer.py` remain unowned and fail closed. The mixed selector regression verifies the ordinary governance, vault, memory-retrieval and LLM/evaluation union with runtime checks enabled.
 - Issue #6504 gives the three Panel CLI functional modules (`tests/cli/test_panel_cli.py`, `tests/cli/test_panel_orchestrator_cli.py`, `tests/cli/test_panel_runtime_cli.py`) exact `promotion_panel` ownership and adds them to that owner's target list, so panel-runtime changes retain these end-to-end regressions and a direct module edit selects the complete module, its static consumers and the common CI integrity checks. Other `tests/cli` modules such as `tests/cli/test_external_ingest.py` remain unowned and fail closed; the mixed selector regression now includes the `promotion_panel` union.
+- The shared audit sink, its compatibility exports and direct A2A, relation and promotion
+  producers have exact `audit_emission` ownership. Each source-only change selects both audit
+  substitution/failure Verify cases and the existing producer, persistence and side-effect owner
+  regressions. The selector regression checks each path independently, keeps unrelated siblings
+  fail-closed and preserves broad selection for dependency changes.
+
+- The shared active-context identity, GOV binding authority and revocation inventory use the
+  existing `vault` and `orchestration` selector owners. Both select the governed context and
+  projection inventory regressions. `tests/scripts/test_select_pr_tests.py::test_governance_context_selects_both_owners`
+  checks each path and their union, while unknown domain and governance siblings remain unowned.
 - Every `vault` match includes `tests/architecture/test_no_hardcoded_vault_layout.py` as an exact run target, not only as an ownership prefix. Ordinary `app/vault/**` changes must execute the vault-layout guard without widening the subsystem to all architecture tests. The separator-only note-path helper at `app/path_utils.py` is also an exact `vault` owner: `app/vault/**` and `app/knowledge/**` already share this selector owner, so helper changes run both `tests/vault` and `tests/knowledge`. Its selector regression covers the helper together with its direct vault and knowledge consumers and proves a similarly named sibling remains unowned. The selector's `vault` ownership includes `app/agents/profile_agent/` and the `app/agents/reviewer/agent.py` path because they persist or read canonical vault-profile note content. These paths select the governed vault-profile contract/proposal tests and Reviewer tests; `tests/scripts/test_select_pr_tests.py::test_profile_authority_and_reviewer_paths_select_vault_regressions` guards that route and the no-unowned result.
+- The exact `app/cli/binding_lifecycle.py` composition module is owned by the existing `vault` selector. It selects the lifecycle drain architecture contract and production CLI/restart/transfer lifecycle regressions; `tests/scripts/test_select_pr_tests.py::test_binding_lifecycle_cli_selects_vault_owner_and_unknown_sibling_fails_closed` proves the exact mapping and keeps a same-prefix unknown module unowned.
 - The `properties` subsystem's trigger set is `tests/properties/` plus `PROPERTIES_CENSUSED_APP_SITES` in `scripts/select_pr_tests.py`: the exact `app/` files indexed by a (file, line)-keyed census registry in `tests/properties/_machinery.py` (`REGISTERED_MIRRORS`, `WRITE_FRONTMATTER_SITE_CLASSIFICATION`, `WRITE_MISSING_SITE_CLASSIFICATION`, `WRITE_NOTE_RELATIVE_SITE_CLASSIFICATION`, `STORE_PAYLOAD_SINK_CLASSIFICATION`). Without this, an ordinary edit to one of those files can shift a censused call site's line number without touching `tests/properties/` at all, so `tests/properties` would not run in that PR's affected-subsystem selection and the census would silently go stale until a later full-suite run caught it (#4269). This is additive: `properties` unions into whatever other subsystem already owns the same file (e.g. `store_ingest`, `promotion_panel`) rather than replacing it. Keep `PROPERTIES_CENSUSED_APP_SITES` in sync with those registries' key sets when either side changes.
 - A vault-file replacement may claim Linux ACL preservation only after the real named-user ACL
   fixture in `tests/knowledge/test_linux_acl_fixture.py` passes. The fixture compares the complete
@@ -698,6 +718,10 @@ effort improved before adopting further changes.
   intentionally excludes live-Postgres tests; a PR that changes a Postgres store or vault ingest
   path must record its explicit `pg`/integrated-runtime validation separately rather than treating
   the selected CI result as database-path evidence.
+- `app/health_snapshot.py` selects both `runtime_health` and `store_ingest`;
+  `app/write_guard_policy.py` selects `store_ingest`. Both owners run the write
+  guard and provider boundary regressions. The selector test verifies the exact
+  paths and refuses similarly named unowned modules.
 - The shared `app/cli.py` entrypoint is a full-suite trigger because command wiring and shared
   imports can affect every runtime subsystem. The event diagnostic CLI
   (`app/cli/events_doctor.py`) and legacy event producer (`app/outbox/legacy_events.py`) are
@@ -708,6 +732,10 @@ effort improved before adopting further changes.
   `memory_retrieval` owner alongside the emitted-bundle route. It selects
   `tests/orientation` and `tests/api/test_orientation_consumes_bundle.py`, so a public role-bucket
   boundary change runs its route and projection proofs instead of failing closed as unowned.
+- The exact `app/domain/object.py` and `app/domain/plan.py` paths select the existing
+  `store_ingest` contracts; plan conversion also selects `orchestration` and
+  `properties` for its planner and episode provenance checks. Other
+  domain files remain unowned until assigned. The selector regression checks these routes.
 - The exact shared producer `app/objects/__init__.py` uses the same `store_ingest` selection: its
   canonical object-store facade writes through the store provider seam and emits ingest lifecycle
   events, and its selection includes the exact ObjectStore outbox-emission regression. The exact
@@ -828,6 +856,9 @@ effort improved before adopting further changes.
 - Run level 1.
 - Run level 2 if the change affects skills or agent entrypoints.
 - Run level 4 for the touched runtime surface. In PR CI, the touched System of Interest is selected from changed paths and mapped to focused pytest targets; cross-subsystem paths union their owners' targets, while unknown runtime code fails selection until an owner is declared.
+- The vault selector includes the binding lifecycle and reactivation projection contract tests,
+  including the provider substitution and sealed-recovery failure cases in
+  `tests/architecture/test_reactivation_projections.py`.
 - Run level 5 after merge when the touched runtime surface is the thing smoke is meant to prove.
 - Use level 6 for promotion or release validation.
 
@@ -851,6 +882,15 @@ effort improved before adopting further changes.
 - Failing required checks must be classified, not ignored as out-of-scope.
 - A required check that is stale, missing, or unrelated to the current head SHA is a blocking classification problem, not a silent pass.
 
+## Pinned Compose entrypoints
+
+`tests/architecture/test_pinned_compose_entrypoints.py` is an always-run PR target
+(`scripts/select_pr_tests.py :: ALWAYS_TARGETS`). It checks the tree against the launch
+commands of the Compose roots that DEV and TEST pin, recorded in
+`config/deploy/pinned_compose_entrypoints.json` (#6992). It catches before merge the entrypoint
+rename that made eleven DEV deploys fail at the health stage on 2026-12-25. The census reads
+source and runs `--help` for the pinned `app.cli` command paths, so it takes a few seconds.
+
 ## Post-merge heavy tests
 
 Owner decision (verbal, 2026-10-16, recorded in #6154): heavy test sets do not run on the PR path. They run after merge on the ygg verification VM (option B, #6158), with the repository controller now qualifying `dev` before test promotion (#6227); a GitHub-hosted run remains only as the missing-verdict fallback.
@@ -859,6 +899,10 @@ Since #6815 (owner decision 2026-12-12), `tests/deploy/test_deploy_channel_scrip
 
 The PG acceptance source read of `app/config/database.py` is a deploy retention trigger: changes
 to this shared runtime source keep both full-suite selection and deploy coverage on the PR path.
+The shared settings location and binding identifier modules also trigger full-suite selection.
+Their focused database input and settings location tests remain selectable as individual modules.
+The legacy membership store is an exact store-ingest owner and retains its PostgreSQL
+membership regression in the selected targets.
 
 The pre-install candidate Source RPC proof copies and loads
 `app/ops/bws_installation_lifecycle.py`, `app/ops/bws_installation_transaction.py` and

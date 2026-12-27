@@ -8,7 +8,7 @@ import yaml
 
 from app.config.paths import resolve_system_settings_path
 from app.services import settings as settings_service
-from app.settings.locations import resolve_settings_file
+from app.config.locations import resolve_settings_file
 from app.vault.layout import VaultLayout, load_layout, load_or_create_layout, normalize_md_filename
 
 DEFAULT_VAULT_ROOT = Path("vault")

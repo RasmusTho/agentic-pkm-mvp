@@ -146,11 +146,37 @@ def execute_builderops_mcp_tool(
     raise BuilderOpsValidationError(f"unsupported BuilderOps MCP tool: {tool_name}")
 
 
+class BuilderOpsMCPBinding:
+    """Explicit composition adapter for the orchestrator's optional MCP binding."""
+
+    name = "BuilderOps"
+    enable_setting = "mcp_builderops_enable"
+    validation_error = BuilderOpsValidationError
+
+    def recognizes(self, tool_name: str) -> bool:
+        return is_builderops_mcp_tool(tool_name)
+
+    def is_read_only(self, tool_name: str) -> bool:
+        return tool_name in (
+            f"{BUILDEROPS_MCP_TOOL_PREFIX}list_records",
+            f"{BUILDEROPS_MCP_TOOL_PREFIX}read_record",
+        )
+
+    def execute_tool(
+        self, *, tool_name: str, tool_args: Mapping[str, Any] | None,
+        settings: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        return execute_builderops_mcp_tool(
+            tool_name=tool_name, tool_args=tool_args, settings=settings,
+        )
+
+
 __all__ = [
     "AUTONOMOUS_AGENT_SAFE_OPERATIONS",
     "BUILDEROPS_MCP_TOOL_NAMES",
     "BUILDEROPS_MCP_TOOL_PREFIX",
     "BuilderOpsBoundary",
+    "BuilderOpsMCPBinding",
     "REQUIRES_HUMAN_GOVERNANCE_REVIEW",
     "execute_builderops_mcp_tool",
     "is_builderops_mcp_tool",

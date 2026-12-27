@@ -1,21 +1,70 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+_deploy_channel_whole_word_lines() {
+  # Bound evidence lines without cutting inside a word (#6878): a cut token would be too
+  # short for the supervisor's redaction patterns to recognise, so its start could be kept.
+  awk '{
+    if (length($0) > 2000) {
+      line = substr($0, 1, 2000)
+      sub(/[^[:space:]]*$/, "", line)
+      print line "[cut]"
+    } else {
+      print
+    }
+  }'
+}
+
+_deploy_channel_governed_failure_tail() {
+  # #6878: a supervised deploy keeps the last stderr lines of a failed governed Compose
+  # command, so the failing step's own message is not lost. The supervisor redacts and
+  # bounds them before it keeps them for the operation; interactive runs print nothing.
+  local file="${1:-}" lines="${DEPLOY_GOVERNED_FAILURE_TAIL_LINES:-}"
+  if [ -z "${lines}" ]; then
+    lines=0
+    [ -z "${BWS_DEPLOY_OPERATION_ID:-}" ] || lines=20
+  fi
+  case "${lines}" in ''|*[!0-9]*) return 0 ;; esac
+  [ "${lines}" -gt 0 ] && [ -s "${file}" ] || return 0
+  [ "${lines}" -le 100 ] || lines=100
+  tail -n "${lines}" -- "${file}" | _deploy_channel_whole_word_lines | sed 's/^/  | /' >&2 || true
+}
+
 _deploy_channel_compose_lib_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "${_deploy_channel_compose_lib_dir}/instance_ownership_host_state.sh"
 source "${_deploy_channel_compose_lib_dir}/signboard_root.sh"
-unset _deploy_channel_compose_lib_dir
 
 _deploy_channel_env_value() {
   local file_path="${1:?env file required}"
   local key="${2:?env key required}"
-  [ -f "${file_path}" ] || return 0
-  awk -v key="${key}" '
-    index($0, key "=") == 1 {
-      print substr($0, length(key) + 2)
-      exit
-    }
-  ' "${file_path}"
+  local default="${3:-}"
+  if [ -L "${file_path}" ] || [ -e "${file_path}" ]; then
+    [ -f "${file_path}" ] || return 78
+  fi
+  if [ ! -f "${file_path}" ]; then
+    [ -z "${default}" ] || printf '%s\n' "${default}"
+    return 0
+  fi
+  # Preserve the syntax and decoding used by each selector before records
+  # were made logical. Continuations never become independent assignments.
+  local operation=channel-value
+  case "${key}" in
+    WATCHER_RUNTIME_ENV_FILE) operation=channel-plain-value ;;
+    APP_IMAGE_TAG) operation=channel-image-tag ;;
+    APP_IMAGE_DIGEST_SUFFIX) operation=channel-image-digest ;;
+    DEPLOY_ACTIVATION_SCOPE|MVR03_PRINCIPAL_LOOPBACK_LISTENER|LLM_PROVIDER|VAULT_HOST_ROOT|DEVUI_VM102_RECEIPT_HOST_DIR)
+      operation=channel-raw-value ;;
+    YOUTUBE_RUNTIME_ENV_FILE_API|YOUTUBE_RUNTIME_ENV_FILE_WATCHER) operation=channel-assignment-raw ;;
+  esac
+  "${PYTHON:-python3}" "${_deploy_channel_compose_lib_dir}/../compose_env.py" \
+    "${operation}" "${file_path}" "${key}" "${default}"
+}
+
+# The runtime exporter writes these governed selectors literally, including
+# spaces and # in host paths. Do not apply Compose inline-comment decoding.
+_deploy_channel_runtime_value() {
+  local file_path="${1:?runtime env file required}" key="${2:?env key required}"
+  awk -v key="${key}" 'index($0, key "=") == 1 { print substr($0, length(key) + 2); exit }' "${file_path}"
 }
 
 _deploy_channel_resolve_runtime_env_file() {
@@ -34,26 +83,10 @@ _deploy_channel_resolve_runtime_env_file() {
         ;;
     esac
   else
-    runtime_env_ref="$(
-      ROOT="${root}" CHANNEL_ENV_FILE="${channel_env_file}" "${PYTHON:-python3}" - 2>/dev/null <<'PY'
-import os
-import sys
-from pathlib import Path
-
-sys.path.insert(0, os.environ["ROOT"])
-from scripts.compose_env import compose_env_value
-
-channel_env_file = Path(os.environ["CHANNEL_ENV_FILE"])
-try:
-    channel_lines = channel_env_file.read_text(encoding="utf-8").splitlines()
-except FileNotFoundError:
-    channel_lines = []
-for line in channel_lines:
-    if line.startswith("WATCHER_RUNTIME_ENV_FILE="):
-        print(compose_env_value(line.split("=", 1)[1]))
-        break
-PY
-    )"
+    runtime_env_ref="$(_deploy_channel_env_value "${channel_env_file}" WATCHER_RUNTIME_ENV_FILE)" || {
+      echo "channel runtime env selection refused" >&2
+      return 78
+    }
   fi
   if [ -z "${runtime_env_ref}" ]; then
     case "${channel}" in
@@ -483,7 +516,7 @@ deploy_channel_tts_config_preflight() {
   local channel_env_file="${3:?channel env file required}"
   local runtime_env_file parse_status parse_field path_class host_root parse_output parser_rc
 
-  _deploy_channel_resolve_runtime_env_file "${root}" "${channel}" "${channel_env_file}"
+  _deploy_channel_resolve_runtime_env_file "${root}" "${channel}" "${channel_env_file}" || return $?
   runtime_env_file="${DEPLOY_CHANNEL_RUNTIME_ENV_FILE}"
   parse_status="blocked"
   parse_field="validation_failed"
@@ -747,12 +780,10 @@ PY
 
 _deploy_channel_pin_activation_scope() {
   local pin="$1" channel="$2" scope
-  scope=full
-  if [ -f "${pin}" ]; then
-    scope="$(awk 'BEGIN {value="full"} /^DEPLOY_ACTIVATION_SCOPE=/ {count++; value=substr($0, 25)} END {if (count>1) exit 78; print value}' "${pin}")" || {
-      echo 'active activation scope refused' >&2; return 78;
-    }
-  fi
+  scope="$(_deploy_channel_env_value "${pin}" DEPLOY_ACTIVATION_SCOPE full)" || {
+    echo 'active activation scope refused' >&2
+    return 78
+  }
   case "${scope}:${channel}" in
     full:dev|full:test|full:prod) printf 'full\n' ;;
     text-capture:dev|text-capture:test) printf 'text-capture\n' ;;
@@ -933,7 +964,7 @@ _deploy_channel_needs_api_ingress_secret() {
   return 1
 }
 
-# YouTube runtime consumers are deliberately non-production only. A bare
+# The local Keychain bootstrap is limited to DEV and TEST. A bare
 # Compose invocation remains valid when all three declarations are absent;
 # partial or malformed material is handed to the fail-closed bootstrap and
 # therefore aborts before any service starts.
@@ -1014,29 +1045,72 @@ PY
   return 1
 }
 
+# Only the native supervisor may supply the pair. Keep the existing BWS
+# inherited-lock guard below and refuse substitutions from channel files.
+_deploy_channel_prod_youtube_handles() {
+  local api="${YOUTUBE_RUNTIME_ENV_FILE_API:-/dev/null}"
+  local watcher="${YOUTUBE_RUNTIME_ENV_FILE_WATCHER:-/dev/null}"
+  if [ "${api}" != /dev/null ] || [ "${watcher}" != /dev/null ]; then
+    if [ "${HOST_SECRET_PROVIDER:-}" != bws ] || [ -z "${BWS_DEPLOY_LOCK_FD:-}" ] ||
+       [ "${api}" != /run/yggdrasil/postgres/prod/youtube-runtime-api.env ] ||
+       [ "${watcher}" != /run/yggdrasil/postgres/prod/youtube-runtime-watcher.env ]; then
+      echo "deploy: invalid native PROD YouTube handles" >&2
+      return 78
+    fi
+  fi
+  export YOUTUBE_RUNTIME_ENV_FILE_API="${api}"
+  export YOUTUBE_RUNTIME_ENV_FILE_WATCHER="${watcher}"
+}
+
 _deploy_channel_reject_prod_youtube_aliases() {
   local channel_env_file="${1:?channel env file required}"
-  local key
+  local key value
   [ -f "${channel_env_file}" ] || return 0
   for key in YOUTUBE_RUNTIME_ENV_FILE_API YOUTUBE_RUNTIME_ENV_FILE_WATCHER; do
-    if awk -v key="${key}" '
-      {
-        line = $0
-        sub(/^[[:space:]]*export[[:space:]]+/, "", line)
-        if (line ~ ("^[[:space:]]*" key "[[:space:]]*=")) {
-          sub("^[[:space:]]*" key "[[:space:]]*=", "", line)
-          gsub(/^[[:space:]]+|[[:space:]]+$/, "", line)
-          if (line != "" && line != "/dev/null") {
-            found = 1
-          }
-        }
-      }
-      END { exit(found ? 0 : 1) }
-    ' "${channel_env_file}"; then
+    value="$(_deploy_channel_env_value "${channel_env_file}" "${key}")" || {
+      echo "deploy: PROD YouTube runtime alias declaration is not permitted" >&2
+      return 78
+    }
+    if [ -n "${value}" ] && [ "${value}" != /dev/null ]; then
       echo "deploy: PROD YouTube runtime alias declaration is not permitted" >&2
       return 78
     fi
   done
+}
+
+# Resolve the same literal selectors before pin mutation and at Compose use.
+# Bash's dynamic scope supplies the three output variables to the caller.
+_deploy_channel_resolve_compose_selectors() {
+  local channel_env_file="${1:?channel env file required}"
+  local runtime_env_file="${2:?runtime env file required}"
+  local runtime_llm_provider=""
+
+  if [ -f "${runtime_env_file}" ]; then
+    runtime_llm_provider="$(_deploy_channel_runtime_value "${runtime_env_file}" LLM_PROVIDER)" || return 78
+  fi
+  if [ -n "${runtime_llm_provider}" ]; then
+    llm_provider="${runtime_llm_provider}"
+  else
+    llm_provider="$(_deploy_channel_env_value "${channel_env_file}" LLM_PROVIDER)" || return 78
+  fi
+
+  vault_host_root="$(_deploy_channel_env_value "${channel_env_file}" VAULT_HOST_ROOT)" || return 78
+  if [ -z "${vault_host_root}" ] && [ -f "${runtime_env_file}" ]; then
+    vault_host_root="$(_deploy_channel_runtime_value "${runtime_env_file}" VAULT_HOST_ROOT)" || return 78
+  fi
+
+  receipt_host_dir=""
+  if [ "${action:-deploy}" != "rollback" ]; then
+    receipt_host_dir="$(_deploy_channel_env_value "${channel_env_file}" DEVUI_VM102_RECEIPT_HOST_DIR)" || return 78
+    if [ -z "${receipt_host_dir}" ] && [ -f "${runtime_env_file}" ]; then
+      receipt_host_dir="$(_deploy_channel_runtime_value "${runtime_env_file}" DEVUI_VM102_RECEIPT_HOST_DIR)" || return 78
+    fi
+  fi
+}
+
+deploy_channel_compose_selectors_preflight() {
+  local llm_provider vault_host_root receipt_host_dir
+  _deploy_channel_resolve_compose_selectors "$@"
 }
 
 _deploy_channel_principal_cutover_receipt_requested() {
@@ -1147,25 +1221,19 @@ deploy_channel_compose() {
   local channel_env_file="${5:?channel env file required}"
   shift 5
 
-  local runtime_env_ref runtime_env_file llm_provider runtime_llm_provider
+  local runtime_env_ref runtime_env_file llm_provider
   local vault_host_root vault_container_root receipt_host_dir guard_refusal_file="${DEPLOY_CHANNEL_COMPOSE_GUARD_REFUSAL_FILE:-}"
   local model_access_env_file="/etc/yggdrasil/model-access/runtime.env"
   local -a compose_args
   DEPLOY_CHANNEL_COMPOSE_GUARD_REFUSED=0
   unset DEPLOY_CHANNEL_COMPOSE_GUARD_REFUSAL_FILE
-  # Secret-file aliases are authorized only for the non-production YouTube
-  # consumers. Never let a stale parent shell feed them into PROD Compose.
   if [ "${channel}" = "prod" ]; then
     _deploy_channel_reject_prod_youtube_aliases "${channel_env_file}" || return $?
-    # Force the interpolation source as well as the ambient shell to the
-    # inert file. Compose's --env-file has higher precedence than an unset
-    # variable, so merely unsetting inherited aliases is insufficient.
-    export YOUTUBE_RUNTIME_ENV_FILE_API=/dev/null
-    export YOUTUBE_RUNTIME_ENV_FILE_WATCHER=/dev/null
+    _deploy_channel_prod_youtube_handles || return $?
   fi
   compose_args=(-f "${root}/docker-compose.yaml" -f "${root}/${compose_overlay}")
 
-  _deploy_channel_resolve_runtime_env_file "${root}" "${channel}" "${channel_env_file}"
+  _deploy_channel_resolve_runtime_env_file "${root}" "${channel}" "${channel_env_file}" || return $?
   runtime_env_ref="${DEPLOY_CHANNEL_RUNTIME_ENV_REF}"
   runtime_env_file="${DEPLOY_CHANNEL_RUNTIME_ENV_FILE}"
 
@@ -1181,24 +1249,7 @@ deploy_channel_compose() {
   # otherwise base Compose's service env_file chain would forward every MARR
   # entry and bypass the explicit four-key environment mapping.
 
-  llm_provider="$(_deploy_channel_env_value "${channel_env_file}" LLM_PROVIDER)"
-  runtime_llm_provider=""
-  if [ -n "${runtime_env_file}" ] && [ -f "${runtime_env_file}" ]; then
-    runtime_llm_provider="$(_deploy_channel_env_value "${runtime_env_file}" LLM_PROVIDER)"
-  fi
-  if [ -n "${runtime_llm_provider}" ]; then
-    llm_provider="${runtime_llm_provider}"
-  fi
-
-  vault_host_root="$(_deploy_channel_env_value "${channel_env_file}" VAULT_HOST_ROOT)"
-  if [ -z "${vault_host_root}" ] && [ -n "${runtime_env_file}" ] && [ -f "${runtime_env_file}" ]; then
-    vault_host_root="$(_deploy_channel_env_value "${runtime_env_file}" VAULT_HOST_ROOT)"
-  fi
-
-  receipt_host_dir="$(_deploy_channel_env_value "${channel_env_file}" DEVUI_VM102_RECEIPT_HOST_DIR)"
-  if [ -z "${receipt_host_dir}" ] && [ -n "${runtime_env_file}" ] && [ -f "${runtime_env_file}" ]; then
-    receipt_host_dir="$(_deploy_channel_env_value "${runtime_env_file}" DEVUI_VM102_RECEIPT_HOST_DIR)"
-  fi
+  _deploy_channel_resolve_compose_selectors "${channel_env_file}" "${runtime_env_file}" || return 78
   if [ "${action:-deploy}" != "rollback" ] && [ -n "${receipt_host_dir}" ]; then
     if [ ! -d "${receipt_host_dir}" ] || [ ! -r "${receipt_host_dir}" ] || [ ! -x "${receipt_host_dir}" ]; then
       echo "VM-102 receipt source preflight: blocked reason=unavailable" >&2
@@ -1489,6 +1540,7 @@ deploy_channel_compose() {
       set -e
       if [ "${compose_rc}" -ne 0 ]; then
         echo "governed compose command failed: output=redacted" >&2
+        _deploy_channel_governed_failure_tail "${compose_stderr_file}"
         return "${compose_rc}"
       fi
       if ! "${PYTHON:-python3}" "${root}/scripts/instance_state_writer_inventory.py" \
@@ -1512,6 +1564,7 @@ deploy_channel_compose() {
       set -e
       if [ "${compose_rc}" -ne 0 ]; then
         echo "governed compose command failed: output=redacted" >&2
+        _deploy_channel_governed_failure_tail "${compose_stderr_file}"
         return "${compose_rc}"
       fi
       if ! _deploy_channel_redact_native_embedding_identity "${compose_stdout_file}"; then
@@ -1543,9 +1596,39 @@ raise SystemExit(wait_for_owned_child(sys.argv[1:], timeout=COMPOSE_TIMEOUT_SECO
       set -e
       if [ "${compose_rc}" -ne 0 ]; then
         echo "governed compose command failed: output=redacted" >&2
+        _deploy_channel_governed_failure_tail "${compose_stderr_file}"
         return "${compose_rc}"
       fi
-      if [ "${1:-}" = "ps" ]; then
+      if [ "${1:-}" = "ps" ] && [ "$#" -eq 4 ] && [ "${2:-}" = "--all" ] && \
+          [ "${3:-}" = "--format" ] && [ "${4:-}" = "json" ]; then
+        # The rollback completeness gate reads only service, state and health
+        # (#6879). Pass exactly those fields; every other column stays private.
+        if ! "${PYTHON:-python3}" - "${compose_stdout_file}" <<'PY'
+import json
+import sys
+
+raw = open(sys.argv[1], encoding="utf-8").read().strip()
+try:
+    rows = json.loads(raw) if raw.startswith("[") else [json.loads(line) for line in raw.splitlines() if line.strip()]
+except ValueError:
+    raise SystemExit(1)
+if not isinstance(rows, list):
+    raise SystemExit(1)
+kept = []
+for row in rows:
+    if not isinstance(row, dict):
+        raise SystemExit(1)
+    fields = {key: row.get(key, "") for key in ("Service", "State", "Health")}
+    if not all(isinstance(value, str) and len(value) <= 64 and value.isprintable() for value in fields.values()):
+        raise SystemExit(1)
+    kept.append(json.dumps(fields, sort_keys=True))
+print("\n".join(kept))
+PY
+        then
+          echo "governed compose output blocked: command=ps output=invalid" >&2
+          return 92
+        fi
+      elif [ "${1:-}" = "ps" ]; then
         if [ "${2:-}" != "-q" ] || ! awk '
           NF && $0 !~ /^[0-9a-f]{12,64}$/ { invalid = 1 }
           END { exit invalid }

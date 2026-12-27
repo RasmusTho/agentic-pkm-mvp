@@ -25,7 +25,7 @@ from contextlib import contextmanager
 import pytest
 
 import app.db.db as db_module
-import app.services.audit as audit_module
+import app.db.audit as audit_module
 from app.services.audit import audit_event
 from app.instance.binding_ids import COMPATIBILITY_BINDING_ID
 

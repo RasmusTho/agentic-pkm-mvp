@@ -2930,7 +2930,7 @@ def test_model_access_executor_launcher_uses_declared_consumer(tmp_path: Path) -
         "--consumer", "model-access-executor",
         "--run-on-credential-unavailable",
         "--",
-        str(recorder), "-m", "app.model_access.codex_executor_service",
+        str(recorder), "-m", "app.ops.model_access_executor",
     ]
 
     # The same consumer through the production bootstrap reaches the executor resolver.

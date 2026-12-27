@@ -23,7 +23,7 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Literal, Mapping, Protocol
 
-from app.vault.active_context_v1 import PrincipalContext
+from app.domain.active_context_v1 import PrincipalContext
 
 VerdictStatus = Literal["allow", "deny"]
 
@@ -31,6 +31,7 @@ VerdictStatus = Literal["allow", "deny"]
 DENY_BINDING_UNKNOWN = "binding_unknown"
 DENY_PRINCIPAL_UNRESOLVED = "principal_unresolved"
 DENY_REVOKED = "binding_revoked"
+DENY_PERMISSION_MISSING = "permission_missing"
 
 
 class BindingAuthorizationError(RuntimeError):
@@ -242,6 +243,8 @@ class RegistryBindingAuthorizer:
                 ),
             )
 
+        if not isinstance(request.required_permission, str) or not request.required_permission.strip():
+            return _verdict("deny", DENY_PERMISSION_MISSING)
         if not request.principal.principal_id:
             return _verdict("deny", DENY_PRINCIPAL_UNRESOLVED)
         if known is None:
@@ -254,6 +257,7 @@ __all__ = [
     "DENY_BINDING_UNKNOWN",
     "DENY_PRINCIPAL_UNRESOLVED",
     "DENY_REVOKED",
+    "DENY_PERMISSION_MISSING",
     "BindingAuthorizationError",
     "BindingAuthorizationRequest",
     "BindingAuthorizer",

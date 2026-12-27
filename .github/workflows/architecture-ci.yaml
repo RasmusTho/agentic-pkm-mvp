@@ -71,7 +71,7 @@ jobs:
           DATABASE_URL: ${{ env.DATABASE_URL }}
           TRACE_LOG_PATH: ${{ env.TRACE_LOG_PATH }}
       - name: Start worker
-        run: nohup python -m app.workers.outbox_worker >/tmp/worker.log 2>&1 &
+        run: nohup python -m app.cli.outbox_worker >/tmp/worker.log 2>&1 &
         env:
           DATABASE_URL: ${{ env.DATABASE_URL }}
           TRACE_LOG_PATH: ${{ env.TRACE_LOG_PATH }}

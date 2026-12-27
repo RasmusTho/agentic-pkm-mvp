@@ -37,9 +37,11 @@ to the draft, and the pending-review-not-clobbered discipline.
    The shipped composition entrypoint is
    `app.standing_questions.evidence_matching.run_standing_questions_tick`: it runs SQ-03 and then
    this refresh in that order, so a matching tick cannot return before the delta is evaluated. The
-   existing vault-ingest caller `app.watcher.vault_watcher.run_watcher_tick` supplies changed,
-   explicitly scoped notes and invokes that composition after ingest; it does not guess a scope or
-   add a new acquisition path. If the composition fails, the watcher retains the changed-note
+   vault-ingest caller `app.watcher.vault_watcher.run_watcher_tick` supplies finite changed-file
+   observations to the question owner after ingest. The CLI composes the owner operations;
+   the question owner determines eligibility and builds scoped candidates and source maps. A
+   non-dry run with changes and no operations fails before effects. The watcher does not guess a
+   scope or add a new acquisition path. If the composition fails, the watcher retains the changed-note
    observation at its pre-tick snapshot cursor so an unchanged next tick retries the same delivery
    rather than silently acknowledging the failed capability step.
 2. **Pending-review guard (INV-SQ-D, the seam this task exists to walk)**: before drafting, the

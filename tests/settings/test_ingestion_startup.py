@@ -10,6 +10,8 @@ Source: docs/SETTINGS_SPINE/WIRE_SETTINGS_INGESTION.md
 
 from __future__ import annotations
 
+from app.cli.watcher import observed_ingest_payload
+
 import os
 from pathlib import Path
 import time
@@ -373,13 +375,13 @@ def test_registry_watcher_routes_settings_sources_outside_note_scope(
     cfg = registry.load_registry_config(config_path)
     state = WatcherState()
 
-    summary = registry._run_spec_tick(cfg, cfg.specs[0], state, now=time.time())
+    summary = registry._run_spec_tick(cfg, cfg.specs[0], state, now=time.time(), ingest_changed_payload=observed_ingest_payload())
     assert summary.get("settings_source_reloads_in_tick") == 1
     assert runtime.get_settings_bundle().global_.log_level == "DEBUG"
 
     source.write_text(_source_md("WARNING"), encoding="utf-8")
     time.sleep(0.02)
-    registry._run_spec_tick(cfg, cfg.specs[0], state, now=time.time())
+    registry._run_spec_tick(cfg, cfg.specs[0], state, now=time.time(), ingest_changed_payload=observed_ingest_payload())
 
     assert runtime.get_settings_bundle().global_.log_level == "WARNING"
 
@@ -405,7 +407,7 @@ def test_registry_watcher_does_not_emit_settings_sources_as_vault_content(
     monkeypatch.setenv("INDEX_OUTBOX_PATH", str(tmp_path / "outbox.jsonl"))
 
     cfg = registry.load_registry_config(config_path)
-    summary = registry._run_spec_tick(cfg, cfg.specs[0], WatcherState(), now=time.time())
+    summary = registry._run_spec_tick(cfg, cfg.specs[0], WatcherState(), now=time.time(), ingest_changed_payload=observed_ingest_payload())
 
     assert summary.get("settings_source_reloads_in_tick") == 1
     assert summary["changed_in_tick"] == 0
@@ -454,14 +456,14 @@ def test_registry_watcher_coalesces_canonical_and_legacy_source_reload(
 
     monkeypatch.setattr(registry, "handle_settings_source_delta", reload_settings)
 
-    failed = registry._run_spec_tick(cfg, cfg.specs[0], state, now=time.time())
+    failed = registry._run_spec_tick(cfg, cfg.specs[0], state, now=time.time(), ingest_changed_payload=observed_ingest_payload())
 
     assert len(attempted_paths) == 1
     assert failed.get("settings_source_reloads_in_tick") is None
     assert state.file_entry("settings/global.md") is None
     assert state.file_entry("@Settings/global.md") is None
 
-    recovered = registry._run_spec_tick(cfg, cfg.specs[0], state, now=time.time())
+    recovered = registry._run_spec_tick(cfg, cfg.specs[0], state, now=time.time(), ingest_changed_payload=observed_ingest_payload())
 
     assert len(attempted_paths) == 2
     assert recovered.get("settings_source_reloads_in_tick") == 1
@@ -523,14 +525,14 @@ def test_registry_watcher_retries_source_changed_during_coalesced_reload(
 
     monkeypatch.setattr(registry, "handle_settings_source_delta", reload_settings)
 
-    first = registry._run_spec_tick(cfg, cfg.specs[0], state, now=0.0)
+    first = registry._run_spec_tick(cfg, cfg.specs[0], state, now=0.0, ingest_changed_payload=observed_ingest_payload())
 
     assert first.get("settings_source_reloads_in_tick") == 1
     assert changed_rel is not None
     assert state.file_entry(str(changed_rel)) is None
 
     reload_clock[0] = 200.0
-    second = registry._run_spec_tick(cfg, cfg.specs[0], state, now=1.0)
+    second = registry._run_spec_tick(cfg, cfg.specs[0], state, now=1.0, ingest_changed_payload=observed_ingest_payload())
 
     assert len(attempted_paths) == 2
     assert second.get("settings_source_reloads_in_tick") == 1

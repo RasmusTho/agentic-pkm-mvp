@@ -26,7 +26,7 @@ from app.ops.bws_secret_admin import (
 from app.ops.bws_token_push import TokenPushAdmin, load_token_push_targets
 from app.ops.host_secret_bootstrap import validate_secret_value
 from app.ops.host_secret_contract import (
-    BWS_IDENTITIES, CHANNEL_PROJECTS, DATABASE_CONSUMERS, KARAKEEP_SECRETS, SOURCE_WITNESS_CONSUMER,
+    BWS_IDENTITIES, CHANNEL_PROJECTS, DATABASE_CONSUMERS, SOURCE_WITNESS_CONSUMER,
     YOUTUBE_KEYCHAIN_CONSUMER, YOUTUBE_SECRET_IDS, HostSecretContract, load_host_secret_contract,
 )
 from app.ops.host_secret_controller import (
@@ -141,10 +141,6 @@ class SecretAdmin:
             raise SecretAdminError()
         if secret == 'typesafe.api-key' and channel != 'dev':
             raise SecretAdminError()
-        if secret in YOUTUBE_SECRET_IDS and channel not in {'dev', 'test'}:
-            raise SecretAdminError()
-        if secret in KARAKEEP_SECRETS and channel not in {'dev', 'test'}:
-            raise SecretAdminError()
         if BWS_IDENTITIES[secret] == 'shared':
             return 'shared/' + secret, ('non-prod', 'prod')
         return channel + '/' + secret, (CHANNEL_PROJECTS[channel],)
@@ -251,7 +247,7 @@ class SecretAdmin:
                     previous = {p: self.provider.read(p, identity) for p in projects}
                     # Service keys are first-init identities. Even an explicit
                     # import may not silently replace retained session/search keys.
-                    if secret in {'karakeep.session-token', 'karakeep.search-token'} and any(
+                    if secret in {'karakeep.session-token', 'karakeep.search-token', 'youtube.token-store-key'} and any(
                         copy is not None and copy.value != value for copy in previous.values()
                     ):
                         operation.finish(_evidence(operation, 'aborted'))
@@ -325,25 +321,42 @@ class SecretAdmin:
     rotate = generate
 
     def prepare_karakeep(self, channel: str) -> None:
-        """Create only missing non-prod service keys through the normal writer.
+        """Create only missing channel-local service keys through the normal writer.
 
         Each absence check and import has normal controller admission. The import
         rechecks under its own lock and refuses a changed retained key, so another
         cooperating writer between these calls cannot be overwritten.
         """
-        for secret in ('karakeep.session-token', 'karakeep.search-token'):
-            identity, projects = self._identity(channel, secret)
-            with self.controller.admit('check', channel) as operation:
-                try:
-                    copy = self.provider.read(projects[0], identity)
-                    if copy is not None and not validate_secret_value(self._kind(secret), copy.value):
-                        raise SecretAdminError()
-                except Exception:
-                    operation.finish(_evidence(operation, 'aborted'))
-                    raise SecretAdminError() from None
-                operation.finish(_evidence(operation, 'committed'))
-            if copy is None:
-                self.import_stdin(channel, secret, StringIO(secrets.token_urlsafe(48)))
+        if channel == 'prod':
+            from app.ops.postgres_deploy_host import require_qualification
+
+            require_qualification(self.controller)
+        # Validate both retained identities before creating either missing key.
+        statuses = self.check(channel, ('karakeep-service-web', 'karakeep-service-search'))
+        if any(row['status'] not in {'ok', 'missing'} for row in statuses):
+            raise SecretAdminError()
+        for row in statuses:
+            if row['status'] == 'missing':
+                self._prepare_local_key(channel, row['secret'])
+
+    def prepare_youtube_store(self, channel: str) -> None:
+        """Preserve an existing store key. Generate one for a new store only."""
+        self._prepare_local_key(channel, 'youtube.token-store-key')
+
+    def _prepare_local_key(self, channel: str, secret: str) -> None:
+        identity, projects = self._identity(channel, secret)
+        with self.controller.admit('check', channel) as operation:
+            try:
+                copy = self.provider.read(projects[0], identity)
+                if copy is not None and not validate_secret_value(self._kind(secret), copy.value):
+                    raise SecretAdminError()
+            except Exception:
+                operation.finish(_evidence(operation, 'aborted'))
+                raise SecretAdminError() from None
+            operation.finish(_evidence(operation, 'committed'))
+        if copy is None:
+            value = secrets.token_hex(32) if secret == 'youtube.token-store-key' else secrets.token_urlsafe(48)
+            self.import_stdin(channel, secret, StringIO(value))
 
 
 def route_metadata(contract: HostSecretContract, channel: str, consumer: str) -> dict[str, Any]:
@@ -423,8 +436,9 @@ def main(argv: Sequence[str] | None = None, *, admin: SecretAdmin | None = None,
         check.add_argument('--consumer', action='append', required=True)
         token_push = sub.add_parser('push-token')
         token_push.add_argument('vm')
+        sub.add_parser('prepare-youtube-store').add_argument('channel', choices=tuple(CHANNEL_PROJECTS))
         prepare = sub.add_parser('prepare-karakeep')
-        prepare.add_argument('channel', choices=('dev', 'test'))
+        prepare.add_argument('channel', choices=tuple(CHANNEL_PROJECTS))
         for command in ('import', 'generate', 'rotate'):
             cmd = sub.add_parser(command)
             cmd.add_argument('channel', choices=tuple(CHANNEL_PROJECTS))
@@ -457,6 +471,10 @@ def main(argv: Sequence[str] | None = None, *, admin: SecretAdmin | None = None,
             }, sort_keys=True))
             return 0
         selected = admin or SecretAdmin(configured_admin())
+        if args.command == 'prepare-youtube-store':
+            selected.prepare_youtube_store(args.channel)
+            print(json.dumps({'status': 'prepared'}))
+            return 0
         if args.command == 'prepare-karakeep':
             selected.prepare_karakeep(args.channel)
             print(json.dumps({'status': 'prepared'}))

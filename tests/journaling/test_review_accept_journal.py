@@ -607,13 +607,12 @@ def test_production_registry_retries_checked_intent_automatically(
             now=NOW,
         )
 
-    monkeypatch.setattr(registry, "process_journal_reviews_tick", governed_tick)
-    blocked = registry._run_journal_review_tick(cfg)
+    blocked = registry._run_journal_review_tick(cfg, operation=governed_tick)
     assert blocked["pending"] == 1
     assert candidate.exists()
 
     health["state"] = "healthy"
-    retried = registry._run_journal_review_tick(cfg)
+    retried = registry._run_journal_review_tick(cfg, operation=governed_tick)
     assert retried["materialized"] == 1
     assert not candidate.exists()
     assert (root / "1_Calendar/Daily/2026-07-15.md").exists()

@@ -21,6 +21,7 @@ from app.events.types import INGEST_VAULT_CHANGED, PANEL_SCAN_REQUESTED
 from app.outbox import durable as durable_outbox
 from app.services import outbox as outbox_service
 from app.services.outbox import write_outbox_event
+from app.cli.outbox_worker import production_outbox_handlers
 from app.workers import outbox_worker
 
 pytestmark = pytest.mark.not_pg
@@ -136,7 +137,7 @@ def _watch_payload(vault: Path, **extra: Any) -> dict[str, Any]:
 
 
 def _tick() -> None:
-    result = outbox_worker.run_once(vault_root=None)
+    result = outbox_worker.run_once(vault_root=None, handlers=production_outbox_handlers())
     assert result.state == "processed", result
 
 
@@ -149,6 +150,7 @@ def _daemon_tick(monkeypatch: pytest.MonkeyPatch) -> None:
         heartbeat_interval=9999,
         log_heartbeat_interval=None,
         stop_after_ticks=1,
+        handlers=production_outbox_handlers(),
     )
 
 

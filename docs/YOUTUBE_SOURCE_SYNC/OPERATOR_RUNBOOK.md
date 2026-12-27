@@ -18,18 +18,25 @@ scheduling when both accepted runtime gates are enabled; it does not automatical
 There is no end-to-end next-sync promise, UI setup wizard, multi-playlist configuration,
 Takeout/RSS import, backfill command, analytics view, or full-media route.
 
-## Dev command
+## Account connection
 
-Provision `YOUTUBE_OAUTH_CLIENT_ID`, `YOUTUBE_OAUTH_CLIENT_SECRET`, and
-`YOUTUBE_TOKEN_STORE_KEY` through the local host-secret boundary, then select the explicit `dev`
-or `test` environment. Do not place credential values in arguments, shell history, logs, or
-receipts. The supported connect entrypoint refuses `prod` and any environment mismatch before it
-constructs an OAuth or YouTube API client:
+Use the [normal secret writer](../LOCAL_SECRET_PROVISIONING/README.md) to provision the
+shared OAuth client and prepare each encrypted store. Run the command inside the matching
+API service with the delivered runtime bindings. A missing or mismatched explicit
+`PKM_ENVIRONMENT` fails before device consent. PROD requires the native handoff and
+has no Keychain fallback. Keep credential values and device codes out of logs and receipts.
 
 ```bash
-PKM_ENVIRONMENT=dev python -m app.cli youtube-auth connect --environment dev
-PKM_ENVIRONMENT=test python -m app.cli youtube-auth connect --environment test
+python -m app.cli youtube-auth connect --environment dev
+python -m app.cli youtube-auth connect --environment test
+python -m app.cli youtube-auth connect --environment prod
 ```
+
+Choose the command matching the active channel. Confirm the owner account with Google
+and check the sanitized account status in that channel. A connected account does not
+select a playlist or enable ingestion.
+
+## Dev command
 
 After connecting, use the dev-only Inbox route for the existing manual operations. Rematerialize
 the declared binding for each invocation; the connect command's temporary file is removed when it
@@ -59,7 +66,7 @@ This route uses OAuth with the minimal `youtube.readonly` scope for both consent
 API access. It has no public API-key
 authentication surface and exposes no scheduler, backfill, or multi-playlist operations.
 
-## One-time local OAuth setup
+## Optional DEV and TEST Keychain setup
 
 Use a user-owned Google Cloud OAuth client with the YouTube Data API v3 enabled and the minimal
 `youtube.readonly` scope. Provision the three declared bindings through the existing host-secret
@@ -79,11 +86,9 @@ channel-scoped declarations are delivered only to the API and watcher runtime co
 configured; the outbox worker receives no YouTube grant. Calling binder methods directly is an
 internal application route, not a supported operator invocation.
 
-For the two non-production channels, the owner-selected OAuth client id and client secret may be
-the same Google client in both `dev` and `test`. The token-store key must remain distinct per
-channel, and each channel must keep isolated account and token runtime state; neither channel may
-read or reuse the other channel's token state. This exception never creates a YouTube grant for
-`prod`.
+The API and watcher use one Google client across DEV, TEST and PROD. Token-store
+keys stay with the data they protect. A new installation generates its key through
+the normal writer. Never move an account session between channels.
 
 ## Manual Inbox route
 

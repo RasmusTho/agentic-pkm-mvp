@@ -108,6 +108,7 @@ from uuid import UUID
 
 import pytest
 
+from app.cli.outbox_worker import production_outbox_handlers
 import app.workers.outbox_worker as outbox_worker
 from app import objects as object_store_module
 from app.components.embeddings import EmbeddingIdentity
@@ -905,6 +906,7 @@ def test_dispatch_twice_is_idempotent(
             trace_id=trace_id,
             message=message,
             event_id=event_id,
+            handlers=production_outbox_handlers(),
         )
 
     _dispatch_once()

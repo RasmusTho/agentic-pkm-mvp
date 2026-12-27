@@ -24,6 +24,7 @@ import click
 import httpx
 
 from app.config.environment import ENV_DEV, active_environment
+from app.ops.host_secret_bootstrap import load_runtime_secret_values
 from app.knowledge_acquisition.acquisition_requests import AcquisitionRequests, drain_one
 from app.knowledge_acquisition.playlist_discovery import (
     V1InboxConfigurationError,
@@ -50,6 +51,7 @@ from app.knowledge_acquisition.youtube_oauth import (
 from app.knowledge_acquisition.youtube_token_store import (
     OAuthStateBoundaryError,
     OAuthWriterAdmissionError,
+    RuntimeSecretLookup,
     TokenStoreKeyMissingError,
     YouTubeTokenStore,
     resolve_token_store_key,
@@ -104,8 +106,8 @@ def _require_dev_and_secrets() -> None:
     # Resolve every credential before constructing stores or provider clients.
     # Only variable names and shape requirements may reach an error surface.
     try:
-        resolve_oauth_client_credentials()
-        resolve_token_store_key()
+        resolve_oauth_client_credentials(runtime_secret_lookup=load_runtime_secret_values)
+        resolve_token_store_key(runtime_secret_lookup=load_runtime_secret_values)
     except (OAuthClientCredentialsMissingError, TokenStoreKeyMissingError) as exc:
         raise click.ClickException(str(exc)) from None
 
@@ -119,12 +121,18 @@ def _identity_probe(access_token: str) -> ChannelIdentity:
 def _build_youtube_inbox_dev_services(
     account_binding_id: str | None = None,
     environment: Mapping[str, str] | None = None,
+    *,
+    runtime_secret_lookup: RuntimeSecretLookup = load_runtime_secret_values,
 ) -> YouTubeInboxDevServices:
     """Compose only already-delivered V1 services after the dev/secret preflight."""
 
     http = httpx.Client()
-    oauth_client = OAuthClient.from_env(http=http, environment=environment)
-    token_store = YouTubeTokenStore(environment=environment)
+    oauth_client = OAuthClient.from_env(
+        http=http, environment=environment, runtime_secret_lookup=runtime_secret_lookup
+    )
+    token_store = YouTubeTokenStore(
+        environment=environment, runtime_secret_lookup=runtime_secret_lookup
+    )
     binding_store = AccountBindingStore.for_runtime()
     registry = SourceRegistry.for_runtime()
     binder = YouTubeAccountBinder(

@@ -25,6 +25,7 @@ from app.model_access.product_judgment_contract import (
 )
 from app.model_access.typesafe_adapter import TypeSafeAdapter
 from app.model_access.typesafe_judgment_executor import ProductTypeSafeExecutor
+from app.ops.model_access_executor import ModelAccessHostSecretOperations
 from app.panel.confirmation import (
     ConfirmIdempotencyStore, ConfirmRequest, PanelConfirmationService, ProposalStore,
     SameTurnExecutionError,
@@ -114,9 +115,10 @@ def judgment_path(monkeypatch, tmp_path):
     executor = ProductTypeSafeExecutor(
         mode="accepted_dev", runtime_channel="dev", profile_path=profile,
         adapter=TypeSafeAdapter(transport_factory=lambda: httpx2.MockTransport(provider)),
-        keychain_lookup=lookup,
-        bws_reader=SyntheticBwsReader(),
-        secret_controller=_FakeSecretController(),
+        host_secret_operations=ModelAccessHostSecretOperations(
+            bws_reader=SyntheticBwsReader(),
+            controller=_FakeSecretController(),
+        ),
     )
     factory = ModelAccessAdapterFactory.from_declared_sources(
         adapters_path=Path("docs/settings/models/adapters.yaml"),

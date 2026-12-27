@@ -29,6 +29,10 @@ the external disk's filesystem.
 
 ## Delivered boundary
 
+The public `load_channel_archive_metadata`, `require_archive_volume_ready` and
+`is_verified_archive_volume_ready` operations supply the archive-volume contract to
+Heimdal at startup. The platform retains proof issuance and authenticity checks.
+
 `app/ops/heimdal_cold_volume.py` is the host-only enforcement boundary. It accepts one closed,
 mode-0600 metadata document that binds archive identity, the sparsebundle location, mountpoint,
 capacity ceiling, external-parent volume UUID, sparsebundle inode, bounded immutable image-metadata

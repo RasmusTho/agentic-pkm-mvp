@@ -8,6 +8,7 @@ from fastapi import APIRouter
 from starlette.concurrency import run_in_threadpool
 
 from app.cli.health import _safe_endpoint_origin, run_health
+from app.outbox.claims import OutboxQueueAdmission
 
 router = APIRouter()
 
@@ -148,7 +149,7 @@ def _background_lifecycle_health() -> dict[str, Any] | None:
     try:
         from app.instance.background_supervisor import aggregate_background_health
 
-        return aggregate_background_health()
+        return aggregate_background_health(queue_admission=OutboxQueueAdmission())
     except Exception:
         return {"readiness": "unavailable"}
 

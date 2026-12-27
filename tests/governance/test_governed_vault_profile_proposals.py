@@ -9,6 +9,7 @@ from uuid import UUID, uuid4
 
 import pytest
 
+from app.cli.outbox_worker import production_outbox_handlers
 from app.agents.panel.filters import strip_ai_panels
 from app.agents.panel_agent.execution import refresh_panel_note_object
 from app.agents.panel_agent.parser import find_panels, parse_panel
@@ -194,17 +195,18 @@ def test_pending_profile_proposal_is_excluded_from_standing_question_context(
     )
     note_path.write_text(note_text, encoding="utf-8")
 
-    from app.watcher.vault_watcher import _standing_question_tick_inputs
+    from app.standing_questions.watcher_observations import standing_question_tick_inputs
+    from app.watcher.vault_watcher import _observe_changed_files
 
-    candidates, sources = _standing_question_tick_inputs(root, [note_path])
+    candidates, sources = standing_question_tick_inputs(root, _observe_changed_files(root, [note_path]))
 
     assert candidates == []
     assert sources == {}
 
-    from app.standing_questions import projection
+    from app.standing_questions import watcher_observations
 
     monkeypatch.setattr(
-        projection,
+        watcher_observations,
         "iter_question_notes",
         lambda _root: [
             (
@@ -220,7 +222,7 @@ def test_pending_profile_proposal_is_excluded_from_standing_question_context(
             )
         ],
     )
-    replay_candidates, replay_sources = _standing_question_tick_inputs(root, [])
+    replay_candidates, replay_sources = standing_question_tick_inputs(root, [])
     assert replay_candidates == []
     assert replay_sources == {}
 
@@ -399,12 +401,13 @@ def test_moved_profile_note_with_legacy_identity_stays_out_of_standing_questions
     note_path.replace(moved_note)
 
     from app.knowledge.profile_authority_store import is_profile_note_source
-    from app.watcher.vault_watcher import _standing_question_tick_inputs
+    from app.standing_questions.watcher_observations import standing_question_tick_inputs
+    from app.watcher.vault_watcher import _observe_changed_files
 
     assert is_profile_note_source(
         root, "Moved/Profile.md", "legacy-profile-id"
     )
-    candidates, sources = _standing_question_tick_inputs(root, [moved_note])
+    candidates, sources = standing_question_tick_inputs(root, _observe_changed_files(root, [moved_note]))
 
     assert candidates == []
     assert sources == {}
@@ -1094,10 +1097,10 @@ def test_post_exchange_write_conflict_stays_indeterminate_and_blocks_ingestion(
         outbox_worker, "handle_ingest_object_created", unexpected_ingest_effect
     )
     monkeypatch.setattr(
-        outbox_worker, "refresh_panel_note_object", unexpected_ingest_effect
+        "app.agents.panel_agent.execution.refresh_panel_note_object", unexpected_ingest_effect
     )
     monkeypatch.setattr(
-        outbox_worker, "run_panel_note_execution", unexpected_ingest_effect
+        "app.agents.panel_agent.execution.run_panel_note_execution", unexpected_ingest_effect
     )
     moved_relative = moved_note.relative_to(root).as_posix()
     with pytest.raises(ProfileAuthorityConflict, match="vault ingestion is blocked"):
@@ -1106,8 +1109,9 @@ def test_post_exchange_write_conflict_stays_indeterminate_and_blocks_ingestion(
         )
     with pytest.raises(ProfileAuthorityConflict, match="vault ingestion is blocked"):
         outbox_worker.handle_panel_scan_requested(
-            {"relative_path": moved_relative}, vault_root=root
-        )
+            {"relative_path": moved_relative}, vault_root=root,
+        handlers=production_outbox_handlers(),
+    )
 
     from app.knowledge.profile_authority_store import (
         ProfileAuthorityStore,

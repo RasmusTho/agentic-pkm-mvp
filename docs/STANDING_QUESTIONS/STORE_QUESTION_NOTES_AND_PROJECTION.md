@@ -29,9 +29,9 @@ note-store+projection pattern (`docs/EPISODE_RESOLUTION_ENGINE/EPISODE_NOTE_STOR
    `evidence` (system-owned, bounded, **append-only** list: `{artifact_ref, source_stream, matched_at,
    confidence_class, provenance_ref, quoted_span, `content_hash` (SHA-256 of the exact judged source
    bytes)}`), `last_matched_at` / `last_refreshed_at` (system-owned bounded timestamps). A hashless
-   legacy evidence entry is rejected at the QuestionStore boundary until an explicit migration or
-   backfill can bind it to the exact historical bytes; the store never hashes whatever mutable path
-   happens to resolve today. Prose-mirror-of-schema section in this capability's README,
+   legacy evidence entry blocks normal QuestionStore reads and writes until
+   [explicit recovery](#recover-legacy-evidence-without-content_hash) binds it to the exact
+   historical bytes. Prose-mirror-of-schema section in this capability's README,
    consistent with `docs/architecture/*` contract style. `date-time` is the only `format` keyword in
    the schema. The production validation seam checks every non-null `format: date-time` value against
    a repo-local RFC 3339 grammar — four-digit proleptic Gregorian dates and numeric offsets through
@@ -92,6 +92,57 @@ note-store+projection pattern (`docs/EPISODE_RESOLUTION_ENGINE/EPISODE_NOTE_STOR
 5. **Id minting**: `question_id = sq-<uuid>`, distinct namespace from `ep-*` (episodes) and any other
    entity id space in the vault — the store rejects a caller-supplied id that does not match the
    `sq-` prefix.
+
+## Recover legacy evidence without content_hash
+
+Before upgrading a vault with older Question notes, run the read-only preflight
+`iter_question_notes(vault_root, require_complete=True)` from `app.standing_questions.projection`.
+When missing evidence hashes are the only schema errors, `LegacyQuestionEvidenceError.missing`
+maps each affected vault-relative path to its zero-based evidence indices. A rebuild performs the
+same check **before replacing any rows**. The list API returns HTTP 503 with
+`question_evidence_recovery_required`, even if an earlier rebuild already lost the rows.
+Matching and refresh log the affected paths and continue with healthy notes. Other malformed
+notes still appear in the rebuild's `skipped_invalid` report.
+
+1. Review the reported Question, its original evidence and its exact version. Confirm the selected
+   vault, binding and canonical path `questions/<question_id>.md`. Retain a backup. Recovery is an
+   explicit operator action, never a side effect of discovery, a GET or a rebuild.
+2. For each missing index, obtain the original bytes and independently recorded SHA-256 from
+   trusted, immutable history for that match. Verify the archive's origin and its association with
+   the scope, artifact, stream, provenance reference and match time. The caller establishes archive
+   authenticity. A mutable path, a matching quotation or a digest computed from today's file cannot
+   establish historical identity. If the history is unavailable or ambiguous, leave the note and
+   projection intact and keep the refusal visible until verified history is available.
+3. Use the Python store seam below for one confirmed note. Supply every missing index together.
+   The example assumes only index 1 needs recovery and `record` comes from the verified archive.
+
+```python
+from app.knowledge.write_ops import read_note_text_with_version
+from app.standing_questions.question_store import HistoricalEvidence, QuestionStore, question_note_path
+
+store = QuestionStore(vault_root)
+original, version = read_note_text_with_version(store.vault_root / question_note_path(question_id))
+# Review original and confirm this version before applying the recovery.
+observation = HistoricalEvidence(
+    scope=record.scope, artifact_ref=record.artifact_ref, source_stream=record.source_stream,
+    provenance_ref=record.provenance_ref, matched_at=record.matched_at,
+    content_hash=record.content_hash, raw_bytes=record.raw_bytes,
+)
+receipt = store.recover_legacy_evidence(
+    question_id, expected_version=version, observations={1: observation},
+)
+```
+
+The store checks identity, digest and verbatim quotation before a guarded, version-conditional
+write. Quote comparison accepts the older matcher's universal-newline view. SHA-256 always
+covers the unmodified bytes. Recovery fills only absent hashes and preserves the Markdown body, evidence order, provenance
+and existing values. YAML formatting may change. Retain the `WriteReceipt` (writer
+`standing_questions.legacy_evidence_recovery`) with the archive references and reviewed version.
+On a conflict or interrupted write, re-read the note and recheck admission before retrying.
+Never overwrite a newer version or replace a stored hash. After all affected notes pass preflight,
+run `rebuild_standing_questions_projection(vault_root, vault_binding_id=binding_id)` from the
+projection module. Check the inserted count, skipped paths and recovered questions in the list.
+A failed rebuild can be retried from the recovered notes without repeating the vault writes.
 
 ## Concretely
 

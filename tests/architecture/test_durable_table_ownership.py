@@ -919,6 +919,7 @@ def test_the_pr_path_pg_lane_is_triggered_by_the_sources_it_guards() -> None:
         "app/instance/binding_ids.py",
         "app/knowledge_acquisition/extraction_persistence.py",
         "app/knowledge_acquisition/raw_record.py",
+        "app/db/audit.py",
         "app/services/audit.py",
         "app/services/decisions.py",
         "app/store/membership_store.py",

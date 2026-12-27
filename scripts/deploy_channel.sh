@@ -20,6 +20,8 @@ DEPLOY_FAILURE_REASON=""
 DEPLOY_NOTICE=""
 REMOTE_MCP_PLAN_FILE=""
 REMOTE_MCP_RESTORE_RESULT=""
+REMOTE_MCP_RETIRED=0
+REMOTE_MCP_PLAN_FRESH=0
 deploy_failure_reason() {
   [ -n "${DEPLOY_FAILURE_REASON}" ] || DEPLOY_FAILURE_REASON="${1:-}"
 }
@@ -28,6 +30,12 @@ deploy_channel_failure_diagnostic() {
     printf 'YGGDRASIL_DEPLOY_FAILURE_STAGE=%s\n' "${DEPLOY_FAILURE_STAGE}" >&2
     if [ -n "${DEPLOY_FAILURE_REASON}" ] && [ "${DEPLOY_FAILURE_STAGE}" != source_projection ]; then
       printf 'YGGDRASIL_DEPLOY_FAILURE_REASON=%s\n' "${DEPLOY_FAILURE_REASON}" >&2
+    fi
+    # A failed deploy that retired remote MCP and never restored it says so (#6879): a
+    # successful restore, in the deploy or its rollback, removes the kept plan.
+    if [ "${REMOTE_MCP_RETIRED}" = 1 ] && [ -n "${channel:-}" ] && \
+        [ -s "$(remote_mcp_pending_plan_path 2>/dev/null)" ]; then
+      printf 'YGGDRASIL_DEPLOY_NOTICE=%s\n' remote_mcp_restore_failed >&2
     fi
   elif [ "${1}" -eq 0 ] && [ "${BASH_SUBSHELL}" -eq 0 ] && [ -n "${DEPLOY_NOTICE}" ]; then
     printf 'YGGDRASIL_DEPLOY_NOTICE=%s\n' "${DEPLOY_NOTICE}" >&2
@@ -45,6 +53,13 @@ deploy_channel_exit() {
   fi
   if [ -n "${REMOTE_MCP_PLAN_FILE:-}" ] && [ "${BASH_SUBSHELL}" -eq 0 ]; then
     rm -f -- "${REMOTE_MCP_PLAN_FILE}" >/dev/null 2>&1 || true
+  fi
+  # A plan this run captured while the services still ran, and never needed because nothing
+  # retired them, must not outlive the run: the owner may stop remote MCP before the next
+  # deploy, which must then leave it stopped (#6879).
+  if [ "${REMOTE_MCP_PLAN_FRESH}" = 1 ] && [ "${REMOTE_MCP_RETIRED}" != 1 ] && \
+      [ "${BASH_SUBSHELL}" -eq 0 ]; then
+    clear_remote_mcp_pending_plan >/dev/null 2>&1 || true
   fi
   deploy_channel_failure_diagnostic "${status}"
 }
@@ -328,17 +343,32 @@ DEPLOY_FAILURE_STAGE=preflight
 # The ordinary one-shot has no host-side mount/receipt handoff for this input,
 # so configured host paths and noncanonical container aliases fail closed.
 if [ "${action}" = "deploy" ]; then
-  preflight_instance_state_deployment_legacy_settings "${channel}" "${pin_file}" || exit $?
+  preflight_instance_state_deployment_legacy_settings "${channel}" "${pin_file}" logical || exit $?
 fi
+for channel_pin in "${pin_file}" "${previous_pin_file}"; do
+  if [ -L "${channel_pin}" ] || [ -e "${channel_pin}" ]; then
+    [ -f "${channel_pin}" ] && [ ! -L "${channel_pin}" ] || {
+      echo "channel pin configuration refused" >&2
+      exit 78
+    }
+  fi
+  [ -f "${channel_pin}" ] || continue
+  if ! "${PYTHON}" "${ROOT}/scripts/compose_env.py" channel-validate-pin "${channel_pin}"; then
+    echo "channel pin configuration refused" >&2
+    exit 78
+  fi
+done
+unset channel_pin
+deploy_channel_compose_selectors_preflight \
+  "${pin_file}" "${DEPLOY_CHANNEL_RUNTIME_ENV_FILE}" || exit $?
 
 # Pin the topology declaration from the governed channel file before the
 # shared deployment wrapper runs. Do not inherit an ambient shell value across
 # channels: Docker-published dev/test/prod API traffic is not proven loopback
 # inside the container, while a future channel may explicitly declare 1.
 if [ "${action}" = "deploy" ] && [ "${MVR03_PRINCIPAL_CUTOVER:-0}" = "1" ]; then
-  mvr03_principal_loopback_listener="$(
-    awk -F= '/^MVR03_PRINCIPAL_LOOPBACK_LISTENER=/{print $2; exit}' "${pin_file}"
-  )"
+  mvr03_principal_loopback_listener="$(_deploy_channel_env_value \
+    "${pin_file}" MVR03_PRINCIPAL_LOOPBACK_LISTENER)" || exit 78
   case "${mvr03_principal_loopback_listener}" in
     0|1)
       export MVR03_PRINCIPAL_LOOPBACK_LISTENER="${mvr03_principal_loopback_listener}"
@@ -354,7 +384,13 @@ fi
 read_pin() {
   local file="$1"
   [ -f "${file}" ] || return 1
-  awk -F= '/^APP_IMAGE_TAG=/{print $2; exit}' "${file}"
+  _deploy_channel_env_value "${file}" APP_IMAGE_TAG
+}
+
+read_pin_digest() {
+  local file="$1" digest
+  digest="$(_deploy_channel_env_value "${file}" APP_IMAGE_DIGEST_SUFFIX)" || return 78
+  printf '%s\n' "${digest#@}"
 }
 
 write_pin() {
@@ -362,7 +398,7 @@ write_pin() {
   local tmp_file rc
   tmp_file="$(mktemp "${file}.tmp.XXXXXX")" || return $?
   if [ -f "${file}" ]; then
-    awk -F= '$1 != "APP_IMAGE_REPOSITORY" && $1 != "APP_IMAGE_TAG" && $1 != "APP_IMAGE_DIGEST_SUFFIX" && $1 != "DEPLOY_ACTIVATION_SCOPE" { print }' "${file}" >"${tmp_file}" || {
+    "${PYTHON}" "${ROOT}/scripts/compose_env.py" channel-strip-pin "${file}" >"${tmp_file}" || {
       rc=$?
       rm -f -- "${tmp_file}" || true
       return "${rc}"
@@ -398,7 +434,13 @@ resolve_target_sha() {
     return 0
   fi
   if [ "${action}" = "rollback" ] && [ -f "${previous_pin_file}" ]; then
-    read_pin "${previous_pin_file}"
+    local previous_target
+    previous_target="$(read_pin "${previous_pin_file}")" || return 78
+    if ! [[ "${previous_target}" =~ ^[0-9a-f]{40}$ ]]; then
+      echo "previous channel pin image identity refused" >&2
+      return 78
+    fi
+    printf '%s\n' "${previous_target}"
     return 0
   fi
   if [ "${action}" = "rollback" ] && [ "${dry_run}" = "1" ]; then
@@ -453,12 +495,19 @@ acquire_channel_mutation_lock() {
 # invocation completes a deployment, then roll back that newer deployment.
 mkdir -p "$(dirname "${pin_file}")"
 acquire_channel_mutation_lock
-current_sha="$(read_pin "${pin_file}" 2>/dev/null || true)"
-current_digest="$(awk -F= '/^APP_IMAGE_DIGEST_SUFFIX=/{sub(/^@/, "", $2); print $2; exit}' "${pin_file}" 2>/dev/null || true)"
+current_sha=""
+if [ -f "${pin_file}" ]; then
+  current_sha="$(read_pin "${pin_file}")" || exit 78
+fi
+current_digest="$(read_pin_digest "${pin_file}")" || exit 78
 current_activation_scope="$(_deploy_channel_pin_activation_scope "${pin_file}" "${channel}")" || exit $?
 target_sha="$(resolve_target_sha "${target_sha}")"
-if [ "${action}" = "rollback" ] && [ "${target_sha}" = "$(read_pin "${previous_pin_file}" 2>/dev/null || true)" ]; then
-  image_digest="$(awk -F= '/^APP_IMAGE_DIGEST_SUFFIX=/{sub(/^@/, "", $2); print $2; exit}' "${previous_pin_file}" 2>/dev/null || true)"
+previous_sha=""
+if [ "${action}" = "rollback" ] && [ -f "${previous_pin_file}" ]; then
+  previous_sha="$(read_pin "${previous_pin_file}")" || exit 78
+fi
+if [ "${action}" = "rollback" ] && [ "${target_sha}" = "${previous_sha}" ]; then
+  image_digest="$(read_pin_digest "${previous_pin_file}")" || exit 78
   activation_scope="$(_deploy_channel_pin_activation_scope "${previous_pin_file}" "${channel}")" || exit $?
 fi
 # Compose must never inherit an unrelated caller digest, including on rollback.
@@ -1210,11 +1259,52 @@ retire_scalar_rollback_services() {
   done
 }
 
+remote_mcp_pending_plan_path() {
+  # #6879: the plan of a deploy that retired remote MCP stays on the host until a restore
+  # succeeds. A later deploy that finds nothing running then still knows what ran before,
+  # even after several failed deploys in a row. The plan names no secret values. Without a
+  # state root (no HOME) nothing is kept, and the deploy behaves as before #6879.
+  local dir="${REMOTE_MCP_RESTORE_STATE_DIR:-}"
+  if [ -z "${dir}" ]; then
+    if [ -n "${XDG_STATE_HOME:-}" ]; then
+      dir="${XDG_STATE_HOME}/agentic-pkm/remote-mcp-restore"
+    elif [ -n "${HOME:-}" ]; then
+      dir="${HOME}/.local/state/agentic-pkm/remote-mcp-restore"
+    else
+      return 0
+    fi
+  fi
+  printf '%s/%s.json\n' "${dir}" "${channel}"
+}
+
+persist_remote_mcp_pending_plan() {
+  local pending dir staged
+  pending="$(remote_mcp_pending_plan_path)" || return $?
+  if [ -z "${pending}" ]; then
+    echo "remote MCP capture: no state root; the plan is kept for this deploy only" >&2
+    return 0
+  fi
+  dir="$(dirname -- "${pending}")"
+  (umask 077 && mkdir -p -- "${dir}") || return $?
+  staged="$(mktemp "${dir}/.pending.XXXXXX")" || return $?
+  if ! cat -- "${REMOTE_MCP_PLAN_FILE}" >"${staged}" || ! mv -f -- "${staged}" "${pending}"; then
+    rm -f -- "${staged}" >/dev/null 2>&1 || true
+    return 1
+  fi
+}
+
+clear_remote_mcp_pending_plan() {
+  local pending
+  pending="$(remote_mcp_pending_plan_path)" || return $?
+  [ -z "${pending}" ] || rm -f -- "${pending}"
+}
+
 capture_remote_mcp_services() {
   # #6823: record which remote services are running before the deploy removes them, so the
   # deploy can start exactly those again on the new API. A channel where none runs gets an
-  # empty plan, and the restore does nothing there.
-  local service container_ids rc=0 running=0
+  # empty plan, and the restore does nothing there, unless an earlier deploy retired them and
+  # never restored them (#6879): then that deploy's plan is carried forward.
+  local service container_ids rc=0 running=0 pending
   [ -z "${REMOTE_MCP_PLAN_FILE}" ] || return 0
   for service in remote-ingress remote-mcp remote-consent; do
     container_ids="$(
@@ -1230,7 +1320,23 @@ capture_remote_mcp_services() {
     fi
     [ -z "${container_ids}" ] || running=1
   done
-  [ "${running}" = 1 ] || return 0
+  if [ "${running}" != 1 ]; then
+    pending="$(remote_mcp_pending_plan_path)" || {
+      rc=$?
+      deploy_failure_reason remote_mcp_capture_failed
+      return "${rc}"
+    }
+    [ -n "${pending}" ] && [ -s "${pending}" ] || return 0
+    REMOTE_MCP_PLAN_FILE="$(mktemp "${TMPDIR:-/tmp}/remote-mcp-plan.XXXXXX")" &&
+      cat -- "${pending}" >"${REMOTE_MCP_PLAN_FILE}" || {
+      rc=$?
+      echo "remote MCP capture: the earlier deploy's plan could not be read" >&2
+      deploy_failure_reason remote_mcp_capture_failed
+      return "${rc}"
+    }
+    echo "remote MCP capture: none running; carrying the plan of an earlier deploy that retired them" >&2
+    return 0
+  fi
   REMOTE_MCP_PLAN_FILE="$(mktemp "${TMPDIR:-/tmp}/remote-mcp-plan.XXXXXX")" || {
     rc=$?
     deploy_failure_reason remote_mcp_capture_failed
@@ -1243,6 +1349,13 @@ capture_remote_mcp_services() {
     deploy_failure_reason remote_mcp_capture_failed
     return "${rc}"
   }
+  persist_remote_mcp_pending_plan || {
+    rc=$?
+    echo "remote MCP capture: the plan could not be kept on the host; nothing was stopped" >&2
+    deploy_failure_reason remote_mcp_capture_failed
+    return "${rc}"
+  }
+  REMOTE_MCP_PLAN_FRESH=1
 }
 
 restore_remote_mcp_services() {
@@ -1257,6 +1370,9 @@ restore_remote_mcp_services() {
     REMOTE_MCP_RESTORE_RESULT=failed
   else
     REMOTE_MCP_RESTORE_RESULT=restored
+    # Restored: no later deploy needs this plan. A failed removal only means the next
+    # deploy restores the same services again, which is harmless.
+    clear_remote_mcp_pending_plan >/dev/null 2>&1 || true
   fi
   return "${rc}"
 }
@@ -1278,6 +1394,7 @@ retire_remote_mcp_services() {
   # deploy that captured them (capture_remote_mcp_services) starts the same ones again on the
   # new API before its receipt (#6823); otherwise the operator re-renders and restarts them.
   local service container_ids cid rc=0
+  REMOTE_MCP_RETIRED=1
   for service in remote-mcp remote-consent remote-ingress remote-admin; do
     container_ids="$(
       docker ps -aq \
@@ -1351,7 +1468,33 @@ pull_channel_images() {
     services+=(heimdal-capture-watch)
   fi
   services+=(companion-ui)
-  compose pull "${services[@]}"
+  # One retry (#6878): a registry or network hiccup should not fail a whole deploy.
+  if ! compose pull "${services[@]}"; then
+    echo "image pull failed; retrying once" >&2
+    sleep "${DEPLOY_IMAGE_PULL_RETRY_DELAY_SECONDS:-15}"
+    compose pull "${services[@]}"
+  fi
+}
+
+print_failed_service_log_tails() {
+  # #6878: before a rollback recreates them, print the last lines of each channel service's
+  # log, so the supervisor can keep them (bounded and redacted) as evidence for this
+  # operation. Supervised deploys only by default; this never changes the outcome.
+  local lines="${DEPLOY_SERVICE_LOG_TAIL_LINES:-}" service cid
+  if [ -z "${lines}" ]; then
+    lines=0
+    [ -z "${BWS_DEPLOY_OPERATION_ID:-}" ] || lines=40
+  fi
+  case "${lines}" in ''|*[!0-9]*) return 0 ;; esac
+  [ "${lines}" -gt 0 ] || return 0
+  [ "${lines}" -le 200 ] || lines=200
+  for service in api worker watcher companion-ui; do
+    # --all: a crashed, exited container is the one whose log matters most.
+    cid="$(compose ps -q --all "${service}" 2>/dev/null | head -n 1)" || cid=""
+    [ -n "${cid}" ] || continue
+    echo "service log tail: ${service}" >&2
+    docker logs --tail "${lines}" "${cid}" 2>&1 | _deploy_channel_whole_word_lines | sed 's/^/  | /' >&2 || true
+  done
 }
 
 scalar_rollback_gateway_auth_gate() {
@@ -1499,9 +1642,21 @@ assert not any(row.get("Service") in {"worker", "watcher", "heimdal-capture-watc
   fi
 }
 
+rollback_runtime_complete_wait() {
+  # Freshly recreated services report health "starting" until their first healthcheck.
+  # Poll within the deploy's health budget instead of judging one early snapshot (#6879).
+  local deadline=$((SECONDS + ${health_timeout:-60}))
+  while :; do
+    rollback_runtime_complete_gate && return 0
+    [ "${SECONDS}" -lt "${deadline}" ] || return 1
+    sleep 2
+  done
+}
+
 rollback_failed_startup() {
   local reason="$1" original_status="$2" forward_only_count="0"
   local current_floor_state="" inspection_rc=0 target_floor_state=""
+  print_failed_service_log_tails || true
   if [ "${NATIVE_SOURCE_QUIESCENT:-1}" != 1 ]; then
     echo 'native source producer quiescence is unproven; retaining target pin and pending operation without restarting runtime writers' >&2
     return 0
@@ -1590,6 +1745,8 @@ rollback_failed_startup() {
     fi
     # Use the same recovery rule as explicit rollback: keep valid references,
     # with legacy empty bindings only for missing/invalid optional input.
+    # The recreate below retires remote MCP in its subshell; record that here (#6879).
+    REMOTE_MCP_RETIRED=1
     if ! (
       action=rollback
       MVR01C_SCALAR_ROLLBACK=0 INSTANCE_STATE_LEGACY_ROLLBACK=1 \
@@ -1597,10 +1754,11 @@ rollback_failed_startup() {
     ); then
       echo "rollback recreate failed for previous pin ${current_sha}" >&2
     else
-      if ! rollback_runtime_complete_gate; then
+      if ! rollback_runtime_complete_wait; then
         echo "rollback runtime incomplete for previous pin ${current_sha}; retaining pending operation" >&2
       elif ! (restore_remote_mcp_services); then
-        # Subshell: the original failure keeps its own reason.
+        # Subshell: the original failure keeps its own reason. The kept plan lets the next
+        # deploy restore them, and the exit notice says they are down (#6879).
         echo "remote MCP services were not restored after rollback to ${current_sha}" >&2
       fi
     fi
@@ -2471,7 +2629,7 @@ if [ "${action}" = "deploy" ]; then
   run_postmutation_gate "remote MCP retirement failed" retire_remote_mcp_services || exit $?
   instance_prepare_rc=0
   run_postmutation_gate "instance-state deployment preparation failed" \
-    prepare_instance_state_deployment compose "${channel}" "${pin_file}" || instance_prepare_rc=$?
+    prepare_instance_state_deployment compose "${channel}" "${pin_file}" ordinary logical || instance_prepare_rc=$?
   if [ "${instance_prepare_rc}" -ne 0 ]; then
     deploy_failure_reason "${INSTANCE_STATE_DEPLOYMENT_STEP:-}"
     exit "${instance_prepare_rc}"

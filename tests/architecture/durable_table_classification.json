@@ -76,7 +76,7 @@
       "binding_column": "vault_binding_id",
       "producers": [
         {
-          "module": "app/services/audit.py",
+          "module": "app/db/audit.py",
           "operations": [
             "insert"
           ]

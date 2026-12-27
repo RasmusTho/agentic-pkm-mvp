@@ -97,7 +97,7 @@ def test_status_cli_prints_snapshot(monkeypatch):
             last_run_skipped_allowed_actions=0,
         ),
     )
-    monkeypatch.setattr("app.cli.get_system_status", lambda: snapshot)
+    monkeypatch.setattr("app.cli.get_system_status", lambda **_kwargs: snapshot)
 
     runner = CliRunner()
     result = runner.invoke(cli, ["status"])
@@ -161,7 +161,7 @@ def test_status_reports_last_panel_run_when_latest_tick_has_zero_candidates(monk
         watcher_automation=automation,
         watcher_lifecycle=lifecycle,
     )
-    monkeypatch.setattr("app.cli.get_system_status", lambda: snapshot)
+    monkeypatch.setattr("app.cli.get_system_status", lambda **_kwargs: snapshot)
 
     runner = CliRunner()
     result = runner.invoke(cli, ["status"])
@@ -184,7 +184,7 @@ def test_status_distinguishes_zero_action_panel_run_from_no_run(monkeypatch):
         last_panel_run_executed_count=0,
     )
     snapshot_zero = _minimal_system_status(watcher_lifecycle=lifecycle_zero)
-    monkeypatch.setattr("app.cli.get_system_status", lambda: snapshot_zero)
+    monkeypatch.setattr("app.cli.get_system_status", lambda **_kwargs: snapshot_zero)
 
     runner = CliRunner()
     result_zero = runner.invoke(cli, ["status"])
@@ -198,7 +198,7 @@ def test_status_distinguishes_zero_action_panel_run_from_no_run(monkeypatch):
         last_panel_run_at=None,
     )
     snapshot_no_run = _minimal_system_status(watcher_lifecycle=lifecycle_no_run)
-    monkeypatch.setattr("app.cli.get_system_status", lambda: snapshot_no_run)
+    monkeypatch.setattr("app.cli.get_system_status", lambda **_kwargs: snapshot_no_run)
 
     result_no_run = runner.invoke(cli, ["status"])
     assert result_no_run.exit_code == 0, result_no_run.output

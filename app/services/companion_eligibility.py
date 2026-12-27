@@ -23,7 +23,7 @@ import os
 import re
 import time
 from dataclasses import dataclass, field
-from app.settings.locations import LEGACY_COMPILED_DIR, resolve_settings_file
+from app.config.locations import LEGACY_COMPILED_DIR, resolve_settings_file
 from pathlib import Path
 
 # ---------------------------------------------------------------------------

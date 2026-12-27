@@ -32,55 +32,6 @@ _REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-try:
-    from scripts.compose_env import compose_env_value as _compose_env_value
-except ModuleNotFoundError:
-    try:
-        # Direct launcher invocations put scripts/, rather than the repo root,
-        # on sys.path; keep the shared parser usable without mutating it.
-        from compose_env import compose_env_value as _compose_env_value
-    except ModuleNotFoundError:
-        # Minimal synthetic launcher fixtures may copy only this entrypoint.
-        def _compose_env_value(raw_value: str) -> str:
-            value = raw_value.strip()
-            if value[:1] in {"'", '"'}:
-                quote = value[0]
-                escaped = False
-                for index in range(1, len(value)):
-                    character = value[index]
-                    if quote == '"' and escaped:
-                        escaped = False
-                        continue
-                    if quote == '"' and character == "\\":
-                        escaped = True
-                        continue
-                    if character != quote:
-                        continue
-                    suffix = value[index + 1 :].lstrip()
-                    if not suffix or suffix.startswith("#"):
-                        quoted = value[1:index]
-                        decoded: list[str] = []
-                        escaped = False
-                        for item in quoted:
-                            if escaped:
-                                if item in {'"', "\\"}:
-                                    decoded.append(item)
-                                else:
-                                    decoded.extend(("\\", item))
-                                escaped = False
-                            elif item == "\\":
-                                escaped = True
-                            else:
-                                decoded.append(item)
-                        if escaped:
-                            decoded.append("\\")
-                        return "".join(decoded)
-                    break
-                return value
-            comment = re.search(r"[ \t]+#", value)
-            if comment:
-                value = value[: comment.start()].rstrip()
-            return value
 
 INVENTORY_SCHEMA = "agentic-pkm.host-deployment-quiescence.v2"
 LEGACY_OWNER_INVENTORY_SCHEMA = "agentic-pkm.legacy-owner-inventory.v1"
@@ -89,7 +40,6 @@ COMPOSE_PROJECT_DOMAINS = {"pkm-dev": "dev", "pkm-prod": "prod", "pkm-test": "te
 LAUNCHER_SCRIPTS = {"deploy_channel.sh", "start_full_system.sh"}
 LAUNCHER_ROLES = {name.removesuffix(".sh") for name in LAUNCHER_SCRIPTS}
 TOKEN_RE = re.compile(r"^(?:linux|darwin|docker):[0-9a-f]{64}$")
-ENV_ASSIGNMENT_RE = re.compile(r"^(?:export[ \t]+)?([A-Za-z_][A-Za-z0-9_]*)[ \t]*=(.*)$")
 PYTHON_RE = re.compile(r"^python(?:3(?:\.\d+)*)?$")
 PF_KTHREAD = 0x00200000
 LINUX_PROCESS_READ_ATTEMPTS = 3
@@ -723,21 +673,28 @@ def _run_checked(command: Sequence[str], *, label: str, env: dict[str, str] | No
     return result.stdout
 
 
-def _read_env_bytes(raw: bytes) -> dict[str, str]:
-    values: dict[str, str] = {}
+def _read_env_bytes(raw: bytes, *, channel_pin: bool = False) -> dict[str, str]:
+    from scripts.compose_env import channel_records, channel_selected_values, compose_env_value
+
     try:
-        lines = raw.decode("utf-8").splitlines()
-    except UnicodeDecodeError as exc:
-        raise InventoryError("legacy owner config source is invalid") from exc
+        text = raw.decode("utf-8")
+        if channel_pin:
+            channel_selected_values(text, {"VAULT_HOST_ROOT", "VAULT_ROOT", "VAULT_ROOT_DEV", "VAULT_ROOT_TEST",
+                "VAULT_ROOT_PROD", "WATCHER_VAULT_PATH", "WATCHER_RUNTIME_ENV_FILE", "DESIGN_HANDOFF_APP_LOCAL_SETTINGS"})
+            lines = [raw.split("\n", 1)[0] for _, _, raw in channel_records(text)]
+        else:
+            lines = text.splitlines()
+    except (UnicodeError, ValueError, LookupError):
+        raise InventoryError("legacy owner config source is invalid") from None
+    # Other sources retain their existing value interpretation.
+    values: dict[str, str] = {}
     for raw_line in lines:
         line = raw_line.strip()
         if not line or line.startswith("#"):
             continue
-        match = ENV_ASSIGNMENT_RE.match(line)
-        if match is None:
-            continue
-        key, raw_value = match.groups()
-        values[key] = _compose_env_value(raw_value)
+        match = re.match(r"^(?:export[ \t]+)?([A-Za-z_][A-Za-z0-9_]*)[ \t]*=(.*)$", line)
+        if match:
+            values[match.group(1)] = compose_env_value(match.group(2))
     return values
 
 
@@ -1028,6 +985,13 @@ def _docker_legacy_owner_sources() -> tuple[list[LegacyOwnerRecord], list[str]]:
     fingerprints: list[str] = []
     stores: dict[tuple[str, str, str], bytes | None] = {}
     inspected_ids: set[str] = set()
+    # One app-local store is shared by every writer that mounts the same runtime
+    # tmp volume, but not every writer mounts the legacy /app/vault alias (the
+    # PROD watcher mounts the vault at its host path only). Such a writer cannot
+    # reach that root; it must still resolve through some writer reading the same
+    # store, so an alias no writer mounts stays fail-closed (#6964).
+    app_local_resolved: set[tuple[str, str, str]] = set()
+    app_local_unresolved: set[tuple[str, str, str]] = set()
     for item in payload:
         if not isinstance(item, dict):
             raise InventoryError("docker legacy owner source inventory is malformed")
@@ -1063,10 +1027,13 @@ def _docker_legacy_owner_sources() -> tuple[list[LegacyOwnerRecord], list[str]]:
             stores[store_key] = _docker_copy_file(container_id, store_path)
         raw_store = stores[store_key]
         if raw_store is not None:
+            store_digest = hashlib.sha256(raw_store).hexdigest()
             for root in _parse_app_local_roots(raw_store, domain=channel, source="docker_app_local"):
                 translated = _translate_container_root(root, mounts)
                 if translated is None:
-                    raise InventoryError("legacy app-local owner root has no host mount")
+                    app_local_unresolved.add((channel, store_digest, str(root)))
+                    continue
+                app_local_resolved.add((channel, store_digest, str(root)))
                 owners.append(LegacyOwnerRecord(channel, str(translated), source="docker_app_local"))
         fingerprints.append(
             hashlib.sha256(
@@ -1087,6 +1054,8 @@ def _docker_legacy_owner_sources() -> tuple[list[LegacyOwnerRecord], list[str]]:
         )
     if inspected_ids != set(ids):
         raise InventoryError("docker legacy owner source inventory is malformed")
+    if app_local_unresolved - app_local_resolved:
+        raise InventoryError("legacy app-local owner root has no host mount")
     return owners, sorted(fingerprints)
 
 
@@ -1196,7 +1165,7 @@ def _config_legacy_owner_sources(
         )
         if raw is None:
             continue
-        values = _read_env_bytes(raw)
+        values = _read_env_bytes(raw, channel_pin=path == root / "config/deploy" / f"{channel}.env")
         for owner_root in _roots_from_values(values, channel=channel):
             owners.append(LegacyOwnerRecord(channel, str(owner_root), source="config_env"))
         runtime_ref = values.get("WATCHER_RUNTIME_ENV_FILE", "").strip()
@@ -1760,7 +1729,8 @@ def _native_role(
     if executable == "celery":
         return "celery"
     if PYTHON_RE.fullmatch(executable) and len(argv) >= 3 and argv[1] == "-m":
-        if argv[2] == "app.workers.outbox_worker":
+        if argv[2] in {"app.cli.outbox_worker", "app.workers.outbox_worker"}:
+            # An older running image remains a writer during a process migration.
             return "outbox-worker"
         if argv[2] == "uvicorn":
             return "uvicorn"

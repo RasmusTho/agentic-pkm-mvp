@@ -63,7 +63,7 @@ from app.instance.vault_registry import (
     RegistrySnapshot,
     VaultRegistryStore,
 )
-from app.vault.active_context_v1 import DimensionFilter, PrincipalContext
+from app.domain.active_context_v1 import DimensionFilter, PrincipalContext
 
 #: Versioned durable schema for the registry's `dimensions` extension slot. MVR-01B
 #: reserved that slot as opaque mechanical state; MVR-04 promotes it to a validated

@@ -69,7 +69,7 @@ REGISTERED_MIRRORS: dict[tuple[str, int], str] = {
         "run_panel_note_execution, which emits panel.action.logged/blocked via the "
         "runtime's own outbox path (app/agents/panel_agent/runtime.py) for the same turn."
     ),
-    ("app/watcher/vault_watcher.py", 423): (
+    ("app/watcher/vault_watcher.py", 302): (
         "_hydrate_store_with_markdown: best-effort raw_text hydration for panel-scan "
         "note refresh; the mutating vault-sync path (T-sync) already emitted "
         "ingest.object.* for this note earlier in the same tick."
@@ -465,8 +465,8 @@ WRITE_FRONTMATTER_SITE_CLASSIFICATION: dict[tuple[str, int], str] = {
         "census's own directly-related-repair convention when #3451 bound "
         "write_frontmatter to the exact NoteRead version."
     ),
-    ("app/vault/manager.py", 1025): (
-        "guarded: _ensure_frontmatter_id asserts DEFAULT_WRITE_GUARD."
+    ("app/vault/manager.py", 1022): (
+        "guarded: _ensure_frontmatter_id asserts its configured write guard's "
         "assert_writes_allowed('vault.identity_heal') immediately before this "
         "call (#2910 identity-heal fix); a denying/raising guard raises before "
         "reaching this line. Line drifted 716 -> 841 -> 843 -> 924 -> 928 -> 934 -> 940 -> 944 (site unchanged) when "
@@ -474,7 +474,8 @@ WRITE_FRONTMATTER_SITE_CLASSIFICATION: dict[tuple[str, int], str] = {
         "Current main has the same site at line 959; #5996 adds fourteen lines "
         "above the method (including the dormant selection producer), moving it "
         "to 973. #3336 adds the process-local selection window above the "
-        "unchanged guarded site, moving it to 991."
+        "unchanged guarded site, moving it to 991. #6963 shortens the "
+        "composition comment, moving the same guarded call from 1025 to 1022."
     ),
     ("app/vault/settings_service.py", 761): (
         "guarded for runtime-gating definitions: SettingsService.update_setting asserts "
@@ -518,7 +519,7 @@ WRITE_FRONTMATTER_SITE_CLASSIFICATION: dict[tuple[str, int], str] = {
 # closed so moving a write from ``write_frontmatter`` cannot make it disappear
 # from the WriteGuard inventory.
 WRITE_MISSING_SITE_CLASSIFICATION: dict[tuple[str, int], str] = {
-    ("app/vault/manager.py", 805): (
+    ("app/vault/manager.py", 802): (
         "bootstrap: VaultManager.initialize_vault is the explicit human/operator "
         "pre-selection initialization transition; O_EXCL preserves existing owner files. "
         "Line drifted 496 -> 621 -> 623 -> 704 -> 714 -> 720 (site unchanged) when #3164 added the "
@@ -526,7 +527,8 @@ WRITE_MISSING_SITE_CLASSIFICATION: dict[tuple[str, int], str] = {
         "SETTINGS-05C added the activation seam above the manager. Current main has the same "
         "site at line 739; #5996 adds fourteen lines above it, moving it to 753. "
         "#3336 adds the process-local selection window above the unchanged "
-        "bootstrap site, moving it to 771."
+        "bootstrap site, moving it to 771. #6963 shortens the composition comment, "
+        "moving the same bootstrap call from 805 to 802."
     ),
     ("app/vault/settings_service.py", 889): (
         "guarded: _scaffold_missing_settings_file asserts DEFAULT_WRITE_GUARD."
@@ -1744,15 +1746,15 @@ STORE_PAYLOAD_SINK_CLASSIFICATION: dict[tuple[str, int], str] = {
         "-> store_vector_index. Line shifted 726 -> 727 when #5820 routed Product embedding "
         "through the portal client."
     ),
-    ("app/indexer/consumer.py", 92): (
-        "carries_via_indexed_unit_builder: legacy embedding-in-event path; payload = "
-        "build_indexed_unit_payload(...) -> idx.upsert -> store_vector_index. Line shifted "
-        "88 -> 92 when #5820 routed Product embedding through the portal client."
+    ("app/indexer/consumer.py", 102): (
+        "carries_via_indexed_unit_builder: legacy embedding-in-event payload is built "
+        "by build_indexed_unit_payload before idx.upsert. Line shifted 92 -> 102 "
+        "when #6916 added the pre-effect admission callback."
     ),
-    ("app/indexer/consumer.py", 199): (
-        "carries_via_indexed_unit_builder: INDEX_EMBEDDING_REQUESTED path; upsert_kwargs['payload'] "
-        "= build_indexed_unit_payload(payload=dict(obj.payload)) -> store_vector_index. Line shifted "
-        "180 -> 199 when #5820 routed Product embedding through the portal client."
+    ("app/indexer/consumer.py", 214): (
+        "carries_via_indexed_unit_builder: INDEX_EMBEDDING_REQUESTED upsert_kwargs['payload'] "
+        "is built by build_indexed_unit_payload. Line shifted 199 -> 214 "
+        "when #6916 moved admission to the first effect."
     ),
     ("app/search/service.py", 317): (
         "carries_via_indexed_unit_builder: ingest_object's internal idx.upsert; payload_out = "
@@ -1793,7 +1795,7 @@ STORE_PAYLOAD_SINK_CLASSIFICATION: dict[tuple[str, int], str] = {
         "store_objects; a new-note branch has no prior row and no binding (unbound correct via the "
         "build_indexed_unit_payload choke at index time)."
     ),
-    ("app/watcher/vault_watcher.py", 423): (
+    ("app/watcher/vault_watcher.py", 302): (
         "preserves_existing_payload: _hydrate_store_with_markdown updates raw_text on "
         "dict(obj.payload); save_object -> store_objects; episode_ref preserved."
     ),
@@ -1821,11 +1823,11 @@ STORE_PAYLOAD_SINK_CLASSIFICATION: dict[tuple[str, int], str] = {
         "unchanged to upsert with an atomic absent-only source snapshot; its only producer "
         "repair_missing_vectors uses build_indexed_unit_payload and is classified above."
     ),
-    ("app/objects/__init__.py", 132): (
+    ("app/objects/__init__.py", 124): (
         "transport_passthrough: ObjectStore.save_object facade forwards dict(obj.payload) to the "
         "backing store.put -> store_objects; the caller that builds obj.payload carries episode_ref "
-        "(every save_object caller is itself a classified producer above). Line drifted 124 -> 132 "
-        "when #3324 added binding-aware backend resolution; the sink behavior is unchanged."
+        "(every save_object caller is itself a classified producer above). The pure "
+        "DomainObject definition moved to app.domain.object; the sink behavior is unchanged."
     ),
     ("app/stores/memory.py", 98): (
         "transport_passthrough: MemoryObjectStore.put_if_absent delegates the caller-supplied "

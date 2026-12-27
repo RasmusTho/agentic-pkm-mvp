@@ -10,7 +10,7 @@ from typing import Literal, Protocol
 from uuid import uuid4
 
 from app.write_guard import WriteGuard
-from app.vault.active_context_v1 import ActiveContextSetV1
+from app.domain.active_context_v1 import ActiveContextSetV1
 
 CONTRACT_VERSION = "governed_write_protocol.v0"
 
@@ -162,6 +162,8 @@ class GovernedWriteAdapter:
         target_binding_id: str,
     ) -> GovernedWriteGrant:
         """Bind a producer's existing authority request to its complete frozen selection."""
+        if not isinstance(context, ActiveContextSetV1):
+            raise InvalidDecisionTokenError("active context must be an ActiveContextSetV1")
         context.require_effect_capable()
         if target_binding_id not in context.binding_ids:
             raise InvalidDecisionTokenError("write target is outside selected bindings")
@@ -173,6 +175,8 @@ class GovernedWriteAdapter:
         self, token: DecisionToken, *, context: ActiveContextSetV1,
         target_binding_id: str,
     ) -> None:
+        if not isinstance(context, ActiveContextSetV1):
+            raise InvalidDecisionTokenError("active context must be an ActiveContextSetV1")
         context.require_effect_capable()
         if (
             not isinstance(token.active_context, ActiveContextSetV1)
