@@ -118,6 +118,12 @@ reconcile only against retained exact hashes. Rollback is permitted only for a v
 member whose current bytes equal its admitted candidate and must run under the same pre/post fence.
 No raw path, UUID, content, or exception text belongs in its public count-only receipt.
 
+The BWS launcher and ordinary callers in DEV, TEST and PROD share the installation
+lock. A stop hook skips cleanup if it cannot prove the installation state safe.
+Do not clear an unresolved marker or repeat the operation. The
+[native source preflight and recovery rules](deployment/DEPLOYMENT_AND_ENVIRONMENTS.md#native-source-preflight-and-recovery)
+describe the common file modes and the separate PROD qualification and approval gates.
+
 The repository also supports one new, single-use DEV/TEST BWS source-installation transaction through
 `app.ops.bws_installation_transaction`. Its direct `rpc dev|test` caller must come from the exact
 clean candidate checkout. It binds a fresh operation reservation, the complete current writer/caller
@@ -1433,7 +1439,9 @@ are evidence only and provide no reactivation or fallback authority.
   remains subsequent authorized operational work; Mimer receives no source token or endpoint.
 - Projects/volumes are isolated as `karakeep-dev`, `karakeep-test` and `karakeep-prod`. Separate root-owned
   mode-0600 handles under `/run/yggdrasil/karakeep/<channel>` deliver only each service's credentials;
-  boot/restart rehydrates through the existing reader and VM channel lock. The template is reference
+  boot/restart rehydrates through the existing reader and VM channel lock. The deploy and boot
+  workers hold a separate shared source reservation through channel lock cleanup, even after
+  the supervisor returns a pending response. The template is reference
   only; do not create persistent ordinary credential env files. Never print unfiltered Docker
   inspection or rendered Compose configuration.
 - The governed unit admits Docker-daemon/VM startup; containers use crash-only `on-failure`,

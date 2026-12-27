@@ -14,6 +14,7 @@ from uuid import uuid4
 import pytest
 import yaml
 
+from app.ops import bws_installation_admission as admission
 from app.ops import karakeep_deploy as kd
 from app.ops.bws_secret_admin import BwsAdminConfig, BwsSecretAdmin, SecretAdminError, SecretCopy
 from app.ops.bws_secret_reader import BwsItemAbsent, BwsLookupError, BwsReaderConfig, BwsSecretReader
@@ -59,6 +60,18 @@ class Provider:
 @pytest.fixture
 def runtime(tmp_path, monkeypatch, request):
     channel = getattr(request, "param", "dev")
+    convergence = tmp_path / "convergence"
+    monkeypatch.setattr(admission, "_RUNTIME_DIRECTORY", convergence)
+    monkeypatch.setattr(admission, "_RECEIPT_DIRECTORY", convergence)
+    monkeypatch.setattr(admission, "_OWNER_UID", os.geteuid())
+    monkeypatch.setattr(admission, "_OWNER_GID", os.getegid())
+
+    def open_directory(path):
+        assert path in {tmp_path, convergence}
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        return fd, os.fstat(fd)
+
+    monkeypatch.setattr(admission, "_open_directory", open_directory)
     root = tmp_path / 'checkout'
     root.mkdir()
     (root / 'config/deploy').mkdir(parents=True)
@@ -953,3 +966,71 @@ def test_admitted_worker_rechecks_bound_configuration_before_channel_or_service_
     assert not runtime.effects.refused_journal.directory.exists()
     monkeypatch.setattr(LinuxConfig, 'load', lambda channel: cfg)
     assert deploy(runtime, operation_id=aborted.operation_id) == aborted
+
+
+@pytest.mark.parametrize('runtime', ['prod'], indirect=True)
+@pytest.mark.parametrize('boot', [False, True])
+def test_prod_karakeep_worker_retains_reservation_after_pending(runtime, monkeypatch, boot):
+    request = {'action': 'karakeep-boot' if boot else 'karakeep-deploy',
+               'operation_id': str(uuid4()), 'plan': runtime.plan.payload()}
+    if boot:
+        request['prior_operation_id'] = deploy(runtime).operation_id
+    entered, release = threading.Event(), threading.Event()
+    materialize = runtime.effects.materialize
+    lock = admission._RUNTIME_DIRECTORY / admission._GLOBAL_LOCK
+
+    retire = LinuxEffects.retire_reconciled_channel_lock
+    retired = []
+
+    def retire_under_reservation(handle, **options):
+        with lock.open('rb') as writer, pytest.raises(BlockingIOError):
+            fcntl.flock(writer, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        retire(handle, **options)
+        retired.append(True)
+
+    monkeypatch.setattr(LinuxEffects, 'retire_reconciled_channel_lock', staticmethod(retire_under_reservation))
+
+    def pause(values):
+        entered.set()
+        assert release.wait(5)
+        materialize(values)
+
+    def await_worker(_timeout):
+        assert entered.wait(3)
+        return False
+
+    monkeypatch.setattr(runtime.effects, 'materialize', pause)
+    monkeypatch.setattr(runtime.supervisor.finished, 'wait', await_worker)
+    try:
+        # The socket handler may return pending and drop its own reservation.
+        with admission.shared_caller_reservation('prod'):
+            assert runtime.owner.request(request) == {'pending': True}
+        assert runtime.supervisor.worker.is_alive()
+        with lock.open('rb') as writer, pytest.raises(BlockingIOError):
+            fcntl.flock(writer, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        assert admission.cleanup_must_skip('prod')
+    finally:
+        release.set()
+        if runtime.supervisor.worker:
+            runtime.supervisor.worker.join(5)
+    assert not runtime.supervisor.worker.is_alive()
+    journal = runtime.effects.boot_journal if boot else runtime.effects.journal
+    assert journal.read().terminal_result == 'committed'
+    assert not (runtime.effects.config.root / 'config/deploy/prod.env.lock').exists()
+    assert retired == [True]
+    assert not admission.cleanup_must_skip('prod')
+
+
+@pytest.mark.parametrize('runtime', ['prod'], indirect=True)
+def test_prod_worker_start_failure_releases_source_reservation_without_replay(runtime, monkeypatch):
+    def fail_start(_worker):
+        raise RuntimeError('synthetic thread refusal')
+
+    request = {'action': 'karakeep-deploy', 'operation_id': str(uuid4()), 'plan': runtime.plan.payload()}
+    monkeypatch.setattr(threading.Thread, 'start', fail_start)
+    with pytest.raises(RuntimeError, match='synthetic thread refusal'):
+        runtime.owner.request(request)
+    assert not admission.cleanup_must_skip('prod')
+    assert runtime.effects.journal.read().stage == 'prepared'
+    assert runtime.owner.request(request) == {'unknown': True}
+    assert not runtime.effects.runtime.exists()

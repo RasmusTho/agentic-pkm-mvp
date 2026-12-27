@@ -6503,7 +6503,7 @@ def main(argv: list[str] | None = None) -> int:
         elif args.action == 'cleanup':
             from app.ops.bws_installation_admission import cleanup_must_skip
 
-            if args.channel in {'dev', 'test'}:
+            if args.channel in {'dev', 'test', 'prod'}:
                 from app.ops.bws_installation_admission import shared_caller_reservation
 
                 # The no-write probe alone is racy: a source installer could
@@ -6513,7 +6513,7 @@ def main(argv: list[str] | None = None) -> int:
                 if cleanup_must_skip(args.channel):
                     return 0
                 try:
-                    admissions.enter_context(shared_caller_reservation(args.channel))
+                    admissions.enter_context(shared_caller_reservation(args.channel, cleanup=True))
                 except Exception:
                     # Contention or uncertain admission must never fall through
                     # to source cleanup during an owner transition.

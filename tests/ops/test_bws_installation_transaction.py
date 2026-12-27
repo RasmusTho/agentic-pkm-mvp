@@ -32,12 +32,12 @@ _DEPLOYMENT_SOURCE = (
     "            serve(args)\n"
     "        if args.action == 'cleanup':\n"
     "            from app.ops.bws_installation_admission import cleanup_must_skip\n"
-    "            if args.channel in {'dev', 'test'}:\n"
+    "            if args.channel in {'dev', 'test', 'prod'}:\n"
     "                from app.ops.bws_installation_admission import shared_caller_reservation\n"
     "                if cleanup_must_skip(args.channel):\n"
     "                    return 0\n"
     "                try:\n"
-    "                    admissions.enter_context(shared_caller_reservation(args.channel))\n"
+    "                    admissions.enter_context(shared_caller_reservation(args.channel, cleanup=True))\n"
     "                except Exception:\n"
     "                    return 0\n"
     "            return 1\n"
@@ -3545,8 +3545,14 @@ def test_cleanup_guards_validate_the_actual_deployment_entrypoint():
     assert altered_lock_opener != admission_source
     assert transaction._cleanup_skip_closure(altered_lock_opener) != cleanup_closure
 
+    for old, new in (
+        (b"if args.channel in {'dev', 'test', 'prod'}:", b"if args.channel in {'dev', 'test'}:"),
+        (b"shared_caller_reservation(args.channel, cleanup=True)", b"shared_caller_reservation(args.channel)"),
+    ):
+        with pytest.raises(RuntimeError, match="bws_installation_transaction_refused"):
+            transaction._require_cleanup_shared_reservation(source.replace(old, new))
     weakened = source.replace(
-        b"                    admissions.enter_context(shared_caller_reservation(args.channel))",
+        b"                    admissions.enter_context(shared_caller_reservation(args.channel, cleanup=True))",
         b"                    shared_caller_reservation(args.channel)",
         1,
     )

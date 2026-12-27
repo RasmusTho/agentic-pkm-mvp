@@ -1608,17 +1608,38 @@ and security exposure boundaries remain in force.
 
 ### Native source preflight and recovery
 
-The authenticated DEV/TEST source transaction includes
-`scripts/lib/deploy_channel_compose.sh` and
-`scripts/lib/instance_state_deployment.sh` with `scripts/deploy_channel.sh`.
-The two readers are existing application-root targets at mode `0644`. Changed
-bytes are backed up, installed and read back through the same handle, with the
-same compensation rules. Unchanged readers are omitted. Missing, unsafe or
-wrong-mode readers refuse before service or backup effects. The installer uses
-the same fixed target list and permissions for its supported channels. The
-current DEV/TEST RPC lacks PROD shared-caller fencing and PROD stop-hook write
-prevention. It cannot authorize or install to PROD, which remains subject to
-the separate protected promotion and operator gates.
+DEV, TEST and PROD use the same root-owned files and modes. The fixed BWS launcher
+and `scripts/deploy_channel.sh` are executable at `0755`. The two sourced readers,
+`scripts/lib/deploy_channel_compose.sh` and `scripts/lib/instance_state_deployment.sh`,
+are existing application-root files at `0644`. The authenticated DEV/TEST source
+transaction backs up, installs and verifies changed readers through the same handle
+with the same compensation rules. It omits unchanged readers and refuses missing,
+unsafe or wrong-mode readers before backup or service effects.
+
+All three channels take the global shared lock before importing replaceable code.
+Ordinary startup checks the persistent owners and keeps that lock until the listener
+is ready. Ordinary calls, including deployment recovery, hold shared reservations
+through their work. Karakeep deploy and boot workers take their own reservation
+before starting and keep it through channel lock cleanup, even after a pending
+reply. An exclusive installer or an unresolved owner blocks admission.
+Only a DEV/TEST installer can grant a one-use start for its own operation. A nonempty
+PROD owner marker always fails admission.
+
+During source replacement, `ExecStopPost` exits before importing application code.
+For ordinary cleanup it releases the import lock, probes for other holders, then
+rechecks ownership under the caller reservation held through cleanup. PROD keeps
+the global lock exclusive during this check and cleanup so another reader cannot
+enter after the probe. Its channel lock stays shared and it cannot claim an
+installation. A busy lock, missing or untrusted state, or an unresolved operation
+makes the hook skip cleanup without creating lock files. A later stop can clean up once the locks
+and terminal evidence pass and the usual consumer and quiescence checks succeed.
+
+The source installation and installation reconciliation RPCs remain DEV/TEST-only.
+Using this installer in PROD still requires independent qualification of the
+production host, supervisor replacement and recovery, plus explicit operator approval.
+The [production promotion gates](../RELEASE_CHANNELS/README.md#repository-promotion-support-and-live-acceptance)
+still require the TEST-qualified revision and immutable image, signed functional PASS,
+migration checks and human approval of the concrete plan.
 
 The native deployment request supports an explicit DEV/TEST-only
 `--activation-scope text-capture` on the existing automatic, existing-secrets-only

@@ -181,7 +181,8 @@ def test_exec_stop_post_holds_shared_reservation_through_cleanup(monkeypatch):
     state = {"active": False, "cleaned": False}
 
     @contextmanager
-    def shared_reservation(channel):
+    def shared_reservation(channel, *, cleanup):
+        assert cleanup is True
         assert channel == "dev"
         assert state["active"] is False
         state["active"] = True
@@ -221,7 +222,8 @@ def test_exec_stop_post_admission_contention_is_a_no_write_success(monkeypatch):
     state = {"loaded": False}
 
     @contextmanager
-    def contended_reservation(_channel):
+    def contended_reservation(_channel, *, cleanup):
+        assert cleanup is True
         raise RuntimeError("exclusive owner active")
         yield
 

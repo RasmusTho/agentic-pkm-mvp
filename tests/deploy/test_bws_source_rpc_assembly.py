@@ -1,4 +1,4 @@
-"""Diagnostic helpers retained for the source RPC diagnostic tests."""
+"""Source RPC diagnostics and synthetic launcher admission tests."""
 from __future__ import annotations
 
 import json
@@ -241,3 +241,268 @@ def test_rpc_failure_diagnostics_are_redacted_and_cycle_safe() -> None:
     except RuntimeError as error:
         suppressed = _rpc_failure_diagnostic(error, [])
     assert suppressed['context'][0]['class'] == 'OSError'
+
+
+def _prod_runtime(runtime: Path, patch):
+    from app.ops import bws_installation_admission as admission
+    from scripts import postgres_deploy_service as launcher
+
+    for module in (launcher, admission):
+        patch.setattr(module, "_OWNER_UID", os.geteuid())
+        patch.setattr(module, "_OWNER_GID", os.getegid())
+
+    def open_owned(path):
+        assert path in {runtime, runtime.parent}
+        return os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+
+    def open_directory(path):
+        fd = open_owned(path)
+        return fd, os.fstat(fd)
+
+    patch.setattr(launcher, "_RESERVATION_DIRECTORY", runtime)
+    patch.setattr(launcher, "_open_owned_directory", open_owned)
+    patch.setattr(admission, "_RUNTIME_DIRECTORY", runtime)
+    patch.setattr(admission, "_RECEIPT_DIRECTORY", runtime.parent / "receipts")
+    patch.setattr(admission, "_open_directory", open_directory)
+    return launcher, admission
+
+
+def _assert_reserved(lock: Path):
+    import fcntl
+
+    with lock.open("rb") as probe:
+        try:
+            fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
+        raise AssertionError("an exclusive writer could enter")
+
+
+def test_prod_stop_hook_has_no_write_path_during_installation(tmp_path, monkeypatch):
+    import fcntl
+    from types import SimpleNamespace
+    from app.ops import postgres_deploy_linux as linux
+
+    root = Path(__file__).resolve().parents[2]
+    runtime = tmp_path / "runtime"
+    launcher, admission = _prod_runtime(runtime, monkeypatch)
+    lock = runtime / admission._GLOBAL_LOCK
+    slot = runtime / "prod.source-installation.lock"
+    effects = []
+
+    def load(channel):
+        assert channel == "prod"
+        effects.append("load")
+        return SimpleNamespace(password_file=lock)
+
+    def cleanup(*, all_consumers_stopped):
+        assert all_consumers_stopped
+        _assert_reserved(lock)
+        _assert_reserved(slot)
+        with lock.open("rb") as caller:
+            try:
+                fcntl.flock(caller, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                pass
+            else:
+                raise AssertionError("an ordinary caller entered during PROD cleanup")
+        effects.append("cleanup")
+
+    monkeypatch.setattr(linux.LinuxConfig, "load", load)
+    monkeypatch.setattr(linux, "LinuxEffects", lambda config: SimpleNamespace(
+        config=config, compose=lambda *_args: "", quiescent=lambda: True,
+        source=SimpleNamespace(cleanup=cleanup),
+    ))
+
+    def snapshot():
+        return {p.name: (p.lstat().st_ino, p.lstat().st_mode, p.read_bytes() if p.is_file() else None)
+                for p in tmp_path.rglob("*")}
+
+    def check(*, safe=False):
+        before = snapshot()
+        for dispatch in (linux.main, lambda args: launcher._dispatch(root, "prod", args)):
+            effects.clear()
+            assert dispatch(["cleanup", "prod"]) == 0
+            assert effects == (["load", "cleanup"] if safe else [])
+            assert snapshot() == before
+
+    check()
+    runtime.mkdir(mode=0o700)
+    check()
+    lock.touch(mode=0o600)
+    check()
+    slot.touch(mode=0o600)
+    for path in (lock, slot):
+        path.chmod(0o644)
+        check()
+        path.chmod(0o600)
+        path.write_bytes(b"unknown")
+        check()
+        path.unlink()
+        path.symlink_to(tmp_path / "missing")
+        check()
+        path.unlink()
+        path.touch(mode=0o600)
+    for channel in ("dev", "test"):
+        owner = runtime / f"{channel}.source-installation.lock"
+        owner.touch(mode=0o600)
+        owner.write_bytes(b"unresolved")
+        check()
+        owner.unlink()
+    with lock.open("rb") as held:
+        for mode in (fcntl.LOCK_EX, fcntl.LOCK_SH):
+            fcntl.flock(held, mode | fcntl.LOCK_NB)
+            check()
+    check(safe=True)
+
+    # Losing admission after the stop probe must not recreate state or run cleanup.
+    probe = admission.cleanup_must_skip
+
+    for mode in (fcntl.LOCK_EX, fcntl.LOCK_SH):
+        with lock.open("rb") as writer:
+            def take_lock(channel):
+                assert not probe(channel)
+                fcntl.flock(writer, mode | fcntl.LOCK_NB)
+                return False
+
+            monkeypatch.setattr(admission, "cleanup_must_skip", take_lock)
+            effects.clear()
+            assert launcher._dispatch(root, "prod", ["cleanup", "prod"]) == 0
+            assert not effects
+
+    def lose_slot(channel):
+        assert not probe(channel)
+        slot.unlink()
+        return False
+
+    monkeypatch.setattr(admission, "cleanup_must_skip", lose_slot)
+    effects.clear()
+    assert launcher._dispatch(root, "prod", ["cleanup", "prod"]) == 0
+    assert not effects and not slot.exists()
+
+
+def test_prod_reservation_preserves_source_rpc_boundary(tmp_path):
+    # A fresh interpreter starts without cached app modules or any real host configuration.
+    subprocess.run(
+        [sys.executable, "-I", "-B", "-c",
+         "import runpy, sys; sys.path.insert(0, sys.argv[1]); "
+         "runpy.run_path(sys.argv[2])['_exercise_prod_launcher']()",
+         str(Path(__file__).resolve().parents[2]), str(Path(__file__).resolve())],
+        cwd=tmp_path, env={"PATH": os.defpath}, check=True, timeout=60,
+    )
+
+
+def _exercise_prod_launcher():
+    import fcntl
+    import io
+    from types import SimpleNamespace
+    from unittest.mock import patch
+    import pytest
+    from scripts import postgres_deploy_service as launcher
+
+    root = Path(__file__).resolve().parents[2]
+    runtime = Path.cwd() / "runtime"
+    runtime.mkdir(mode=0o700)
+    lock = runtime / launcher._GLOBAL_LOCK_NAME
+    lock.touch(mode=0o600)
+    launcher._RESERVATION_DIRECTORY = runtime
+    launcher._OWNER_UID, launcher._OWNER_GID = os.geteuid(), os.getegid()
+    launcher._open_owned_directory = lambda path: os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    events = []
+    loader = launcher._install_source_loader
+
+    def dispatch(action, rpc_action=None):
+        request = {"action": rpc_action}
+        if rpc_action in ("source-installation", "source-installation-reconcile"):
+            request.update(operation_id="11111111-2222-4333-8444-555555555555",
+                           candidate_sha="a" * 40, image_digest="sha256:" + "b" * 64,
+                           bundle_name="synthetic-prod")
+        with patch.object(sys, "stdin", io.StringIO(json.dumps(request))):
+            return launcher._dispatch(root, "prod", [action, "prod"])
+
+    class Listener:
+        def __init__(self, path, _handler):
+            self.path = Path(path)
+
+        def __enter__(self):
+            _assert_reserved(lock)
+            self.path.touch(mode=0o600)
+            return self
+
+        def __exit__(self, *_args):
+            self.path.unlink()
+
+        def serve_forever(self):
+            with lock.open("rb") as probe:
+                fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            events.append("listening")
+
+    refuse_recovery = False
+
+    def supervisor(channel, request):
+        assert channel == "prod"
+        _assert_reserved(lock)
+        _assert_reserved(runtime / "prod.source-installation.lock")
+        events.append(request["action"])
+        if refuse_recovery:
+            from app.ops.postgres_deploy_linux import UnknownDeployFenceRefused
+            raise UnknownDeployFenceRefused("supplied_plan_is_valid")
+        return {}
+
+    def install_loader(source_root):
+        _assert_reserved(lock)
+        finder = loader(source_root)
+        events.append("import")
+        _prod_runtime(runtime, patches)
+        from app.ops import postgres_deploy_linux as linux
+
+        assert getattr(linux, launcher._SOURCE_HASH_ATTRIBUTE)
+        patches.setattr(linux, "os", SimpleNamespace(**{**vars(os), "geteuid": lambda: 0}))
+        patches.setattr(linux.sys, "platform", "linux")
+        patches.setattr(linux.LinuxConfig, "load", lambda channel: SimpleNamespace(
+            channel=channel, socket_path=runtime / "prod.sock",
+        ))
+        patches.setattr(linux, "_root_directory", lambda path: None)
+        patches.setattr(linux, "DeploymentSupervisor", lambda _config: object())
+        patches.setattr(linux.socketserver, "ThreadingUnixStreamServer", Listener)
+        patches.setattr(linux, "_rpc_via_supervisor", supervisor)
+        return finder
+
+    launcher._candidate_checkout_root = lambda _sha: pytest.fail("PROD source checkout")
+    launcher._recovery_checkout_root = lambda _sha: pytest.fail("PROD source recovery")
+    launcher._consume_start_authorization = lambda *_args: pytest.fail("PROD start grant")
+    launcher._install_source_loader = lambda _root: pytest.fail("import during installation")
+    with lock.open("rb") as writer:
+        fcntl.flock(writer, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        for action in ("serve", "rpc"):
+            with pytest.raises(RuntimeError, match="bws_preimport_reservation_refused"):
+                dispatch(action, "reconcile-unknown")
+        assert dispatch("cleanup") == 0
+        assert not events and "app.ops.postgres_deploy_linux" not in sys.modules
+
+    launcher._install_source_loader = install_loader
+    with pytest.MonkeyPatch.context() as patches:
+        assert dispatch("serve") == 0
+        assert events == ["import", "listening"]
+        assert dispatch("rpc", "reconcile-unknown") == 0
+        assert events[-1] == "reconcile-unknown"
+        refuse_recovery = True
+        with patch.object(sys, "stdout", io.StringIO()) as reply:
+            assert dispatch("rpc", "reconcile-unknown") == 78
+            assert json.loads(reply.getvalue()) == {"refused": True, "missing_predicate": "supplied_plan_is_valid"}
+
+        from app.ops import bws_installation_transaction as transaction
+        for entrypoint in ("run_source_installation", "reconcile_source_installation"):
+            patches.setattr(transaction, entrypoint, lambda *_args: pytest.fail("PROD source transaction"))
+        for action in ("source-installation", "source-installation-reconcile"):
+            assert dispatch("rpc", action) == 78
+            assert events[-1] == "import"
+
+        from app.ops import bws_installation_admission as admission
+        owner = runtime / "dev.source-installation.lock"
+        owner.touch(mode=0o600)
+        owner.write_bytes(b"unresolved")
+        for action in ("serve", "rpc"):
+            with pytest.raises(admission.InstallationAdmissionRefused):
+                dispatch(action, "reconcile-unknown")
+            assert events[-1] == "import"

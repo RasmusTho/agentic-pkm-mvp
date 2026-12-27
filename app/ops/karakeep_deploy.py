@@ -6,6 +6,7 @@ authorizes replay. Boot only rehydrates an already committed installation.
 """
 from __future__ import annotations
 
+from contextlib import ExitStack
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
 import json
@@ -397,7 +398,33 @@ class KarakeepSupervisor:
             raise KarakeepDeployError()
         return previous
 
-    def _deploy(self, operation_id: str, plan: KarakeepPlan, boot: bool = False) -> None:
+    def _start_worker(self, operation_id: str, plan: KarakeepPlan, *, boot: bool) -> None:
+        from app.ops.bws_installation_admission import shared_caller_reservation
+
+        # Acquire before starting the thread. Even a delayed worker must keep
+        # its reservation when the RPC returns pending and the caller leaves.
+        reservation = ExitStack()
+
+        def run() -> None:
+            try:
+                with reservation:
+                    self._deploy(operation_id, plan, boot)
+            finally:
+                self.finished.set()
+
+        try:
+            reservation.enter_context(shared_caller_reservation(plan.channel))
+            journal = self.effects.boot_journal if boot else self.effects.journal
+            journal.bind_request(operation_id, plan, False, create=True)
+            journal.write(operation_id, 'prepared')
+            self.finished.clear()
+            self.worker = threading.Thread(target=run, daemon=True)
+            self.worker.start()
+        except BaseException:
+            reservation.close()
+            raise
+
+    def _deploy(self, operation_id: str, plan: KarakeepPlan, boot: bool) -> None:
         journal = self.effects.boot_journal if boot else self.effects.journal
         lock = LinuxEffects(self.effects.config)
         lock.operation_id = operation_id
@@ -429,8 +456,6 @@ class KarakeepSupervisor:
                 journal.write(operation_id, 'aborted')
             # Exceptions after activating stay pending, without compensation,
             # receipt fabrication, duplicate deploy, or blind restart.
-        finally:
-            self.finished.set()
 
     def request(self, data: dict[str, Any]) -> dict[str, Any]:
         operation_id, plan = _valid_request(data, self.effects.config.channel)
@@ -461,11 +486,7 @@ class KarakeepSupervisor:
                 self.effects.journal.bind_request(installed.operation_id, plan, False)
                 self.effects.preflight(plan, boot=True)
                 self.effects.reconcile_terminal_lock()
-                journal.bind_request(operation_id, plan, False, create=True)
-                journal.write(operation_id, 'prepared')
-                self.finished.clear()
-                self.worker = threading.Thread(target=self._deploy, args=(operation_id, plan, True), daemon=True)
-                self.worker.start()
+                self._start_worker(operation_id, plan, boot=True)
             elif previous and previous.operation_id == operation_id:
                 self.require_current_config()
                 journal.bind_request(operation_id, plan, False)
@@ -495,11 +516,7 @@ class KarakeepSupervisor:
                     if refused is None:
                         raise KarakeepDeployError()
                     return {'receipt': refused.payload()}
-                journal.bind_request(operation_id, plan, False, create=True)
-                journal.write(operation_id, 'prepared')
-                self.finished.clear()
-                self.worker = threading.Thread(target=self._deploy, args=(operation_id, plan), daemon=True)
-                self.worker.start()
+                self._start_worker(operation_id, plan, boot=False)
             else:
                 raise KarakeepDeployError()
         if self.worker and self.worker.is_alive():

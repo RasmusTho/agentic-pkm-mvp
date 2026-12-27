@@ -665,3 +665,43 @@ def test_proc_stat_identity_binds_comm_and_start_time_only():
     busy = b"7 (rpc) R 1 7 7 0 -1 0 99 0 0 0 9 4 0 0 20 0 3 0 5555 9 9\n"
     assert admission._proc_stat_identity(first) == admission._proc_stat_identity(busy)
     assert admission._proc_stat_identity(first) != admission._proc_stat_identity(first.replace(b"5555", b"5556"))
+
+
+@pytest.mark.parametrize("installer", ["dev", "test"])
+def test_prod_shared_caller_fences_source_installation(monkeypatch, tmp_path, installer):
+    runtime, _ = _patch_directories(monkeypatch, tmp_path)
+    request = {**_request(), "channel": installer}
+    assert admission.cleanup_must_skip("prod")
+    with admission.shared_caller_reservation("prod"):
+        with admission.shared_caller_reservation(installer):
+            assert admission.cleanup_must_skip("prod")
+        with pytest.raises(admission.InstallationAdmissionRefused):
+            with admission.installation_admission(**request):
+                pytest.fail("installation overlapped a PROD caller")
+
+    marker = runtime / "prod.source-installation.lock"
+    assert marker.read_bytes() == b""
+    assert stat.S_IMODE(marker.stat().st_mode) == 0o600
+    for image_pull in (False, True):
+        with pytest.raises(admission.InstallationAdmissionRefused):
+            with admission.installation_admission(**{**request, "channel": "prod"}, image_pull=image_pull):
+                pytest.fail("PROD must never own an installation")
+
+    with admission.installation_admission(**request) as owner:
+        with pytest.raises(admission.InstallationAdmissionRefused):
+            with admission.shared_caller_reservation("prod"):
+                pytest.fail("PROD overlapped an exclusive owner")
+        assert admission.cleanup_must_skip("prod")
+        owner.complete(_receipt(request))
+    with admission.shared_caller_reservation("prod"):
+        pass
+    assert not admission.cleanup_must_skip("prod")
+
+    # A crash releases both flocks but leaves an unresolved operation.
+    with pytest.raises(admission.InstallationAdmissionRefused):
+        with admission.installation_admission(**{**_request(), "channel": installer}):
+            pass
+    assert admission.cleanup_must_skip("prod")
+    with pytest.raises(admission.InstallationAdmissionRefused):
+        with admission.shared_caller_reservation("prod"):
+            pytest.fail("PROD adopted an unresolved owner")
