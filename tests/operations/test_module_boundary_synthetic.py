@@ -45,6 +45,8 @@ def _hash(data):
 
 def _instance(root, patch, channel):
     root.mkdir()
+    patch.setenv("INGEST_INVALID_REPORT_PATH", str(root / "ingest-invalid.jsonl"))
+    patch.setenv("LOCKED_FILES_LOG_PATH", str(root / "locked-files.jsonl"))
     runtime = new_runtime(root, channel=channel)
     vault = root / "synthetic-vault"
     vault.mkdir()
@@ -168,6 +170,52 @@ def _projections(vault, artifacts, binding):
             "links": digest({"memberships": row["memberships"], "neighbors": row["neighbors"]}),
             "source": _hash(path.read_bytes()), "locators_match": True}
     return digest({"sources": evidence, "doctor_status": doctor["status"]})
+
+
+def test_synthetic_ingest_reports_are_private(tmp_path, monkeypatch):
+    from app.ingest.vault_alpha import (
+        _append_locked_path,
+        _invalid_files_log_path,
+        _locked_files_log_path,
+        _reset_invalid_files_log,
+    )
+
+    invalid = tmp_path / "ambient-invalid.jsonl"
+    locked = tmp_path / "ambient-locked.jsonl"
+    original = {name: os.environ.get(name) for name in (
+        "INGEST_INVALID_REPORT_PATH", "LOCKED_FILES_LOG_PATH")}
+    with monkeypatch.context() as ambient:
+        ambient.setenv("INGEST_INVALID_REPORT_PATH", str(invalid))
+        ambient.setenv("LOCKED_FILES_LOG_PATH", str(locked))
+        # The previous fixture inherited these paths. The real report writers
+        # would delete or append to the caller's files.
+        invalid.write_text("invalid sentinel\n")
+        locked.write_text("locked sentinel\n")
+        _reset_invalid_files_log()
+        _append_locked_path("synthetic.md")
+        assert not invalid.exists()
+        assert locked.read_text() != "locked sentinel\n"
+        invalid.write_text("invalid sentinel\n")
+        locked.write_text("locked sentinel\n")
+
+        for channel in ("test", "dev"):
+            root = tmp_path / channel
+            with monkeypatch.context() as instance:
+                _client, _headers, base, _context, artifacts, vault = _instance(root, instance, channel)
+                private_invalid = _invalid_files_log_path()
+                private_locked = _locked_files_log_path()
+                assert private_invalid != private_locked
+                assert private_invalid.parent == private_locked.parent == root
+                private_invalid.write_text("private stale report\n")
+                _projections(vault, artifacts, base["target_binding_id"])
+                assert not private_invalid.exists()
+                _append_locked_path("synthetic.md")
+                assert "synthetic.md" in private_locked.read_text()
+                assert invalid.read_text() == "invalid sentinel\n"
+                assert locked.read_text() == "locked sentinel\n"
+            assert os.environ["INGEST_INVALID_REPORT_PATH"] == str(invalid)
+            assert os.environ["LOCKED_FILES_LOG_PATH"] == str(locked)
+    assert {name: os.environ.get(name) for name in original} == original
 
 
 def test_synthetic_product_journey(tmp_path, monkeypatch):
