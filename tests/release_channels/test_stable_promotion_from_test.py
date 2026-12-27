@@ -151,6 +151,14 @@ def admitted(tmp_path, monkeypatch):
             return pr
         if '/git/commits/' in path:
             return commits[path.rsplit('/', 1)[-1]]
+        if f'/compare/{sha}...' in path:
+            target = path.split('...')[1].split('?')[0]
+            def ancestor(left, right):
+                return subprocess.run(['git', 'merge-base', '--is-ancestor', left, right],
+                                      cwd=repo, capture_output=True).returncode == 0
+            status = ('identical' if target == sha else 'ahead' if ancestor(sha, target)
+                      else 'behind' if ancestor(target, sha) else 'diverged')
+            return {'status': status}
         if '/compare/' in path:
             return comparison
         return github.api(method, path, data)
@@ -189,12 +197,66 @@ def test_promotion_requires_test_passed_candidate(admitted):
     assert accepted['image_digest'] == a['candidate'].digest
     for value in (a['baseline'], 'f' * 40):
         a['github'].refs['test'] = value
-        with pytest.raises(promotion.PromotionRefused, match='candidate_is_not_current_test'):
+        with pytest.raises(promotion.PromotionRefused, match='candidate_is_not_test_ancestor'):
             a['authorize']()
     a['github'].refs.pop('test')
     with pytest.raises(promotion.PromotionRefused, match='current_channel_ref_missing'):
         a['authorize']()
 
+
+
+def test_accepted_candidate_admitted_after_test_advances(admitted):
+    a = admitted
+    # The protected merge is a real descendant of the qualified candidate.
+    a['github'].refs['test'] = a['merged']
+    for phase in ('promotion', 'deploy'):
+        if phase == 'deploy':
+            a['execute']()
+        accepted = a['authorize'](phase)
+        assert accepted['candidate'] == asdict(a['candidate'])
+        assert accepted['image_digest'] == a['candidate'].digest
+
+
+def test_unaccepted_or_diverged_candidate_refused(admitted):
+    a = admitted
+    unrelated = _git(a['repo'], 'commit-tree', a['tree'], input='unrelated root\n')
+    a['github'].refs['test'] = unrelated
+    for phase in ('promotion', 'deploy'):
+        if phase == 'deploy':
+            a['execute']()
+        with pytest.raises(promotion.PromotionRefused, match='candidate_is_not_test_ancestor'):
+            a['authorize'](phase)
+    a['github'].refs['test'] = a['merged']
+    for run in a['github'].runs:
+        if '/test/' in run.get('display_title', ''):
+            run['conclusion'] = 'failure'
+    with pytest.raises(promotion.PromotionRefused, match='current_candidate_green_evidence_required'):
+        a['authorize']('deploy')
+
+
+def test_changed_stable_ref_still_refused(admitted):
+    a = admitted
+    a['github'].refs['test'] = a['merged']
+    a['github'].refs['stable'] = a['sha']
+    with pytest.raises(promotion.PromotionRefused, match='stable_baseline_changed'):
+        a['authorize']()
+    a['execute']()
+    a['github'].refs['stable'] = a['baseline']
+    with pytest.raises(promotion.PromotionRefused, match='protected_promotion_receipt_required'):
+        a['authorize']('deploy')
+
+
+def test_test_advances_during_functional_verification(admitted, monkeypatch):
+    a = admitted
+    original = receipts.prepare_prod_activation
+
+    def advance(*args, **kwargs):
+        result = original(*args, **kwargs)
+        a['github'].refs['test'] = a['merged']
+        return result
+
+    monkeypatch.setattr(receipts, 'prepare_prod_activation', advance)
+    assert a['authorize']()['candidate'] == asdict(a['candidate'])
 
 def test_protected_merge_preserves_tested_image_and_signed_baseline(admitted):
     a = admitted
@@ -368,11 +430,11 @@ def test_changed_frontier_during_real_functional_validation_refuses(admitted, mo
             a['evidence']['execution'] = {'pull_request': 9000, 'stable_sha': a['merged']}
             _write_plan(a['tmp_path'], a['evidence'])
         else:
-            a['github'].refs[changed] = a['merged']
+            a['github'].refs[changed] = a['baseline']
         return result
 
     monkeypatch.setattr(receipts, 'prepare_prod_activation', concurrent_change)
-    with pytest.raises(promotion.PromotionRefused, match='promotion_plan_changed|promotion_ref_changed'):
+    with pytest.raises(promotion.PromotionRefused, match='promotion_plan_changed|promotion_ref_changed|candidate_is_not_test_ancestor'):
         a['authorize']()
 
 
@@ -455,7 +517,7 @@ def test_native_preflight_runs_real_admission_before_any_secret_read(admitted, m
     plan = DeployPlan('prod', a['sha'], tuple(DATABASE_CONSUMERS.values()), tuple(DATABASE_CONSUMERS),
                       image_digest=a['candidate'].digest, promotion_plan=str(a['plan']))
     a['github'].refs['test'] = a['baseline']
-    with pytest.raises(promotion.PromotionRefused, match='candidate_is_not_current_test'):
+    with pytest.raises(promotion.PromotionRefused, match='candidate_is_not_test_ancestor'):
         effects.preflight(plan)
     assert reads == []
     a['github'].refs['test'] = a['sha']

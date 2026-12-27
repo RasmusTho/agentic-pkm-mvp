@@ -66,7 +66,9 @@ contract (`docs/RELEASE_CHANNELS/DEFINE_ROLLBACK_CONTRACT.md`).
 - `test` — the last candidate promoted to `test` for UAT, advanced automatically after a green dev
   verdict.
 - `stable` — production. It advances only from a candidate that passed `test` UAT, through the
-  human-approved promotion path. This restores the gated `stable` ref of `docs/RELEASE_CHANNELS/README.md`
+  human-approved promotion path. A qualified C may be an ancestor of current `test` when its
+  signed functional PASS and trusted green DEV/TEST evidence still bind C/D. This restores the
+  gated `stable` ref of `docs/RELEASE_CHANNELS/README.md`
   and supersedes ADR-0040's `main`-tracking source policy through #6228. The protected merge records
   authority; production still executes the exact TEST-qualified source and immutable image from
   the approved plan. Repository adoption and live production acceptance remain separate.
