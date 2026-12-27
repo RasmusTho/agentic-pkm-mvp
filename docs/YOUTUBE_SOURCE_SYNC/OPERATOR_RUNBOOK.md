@@ -122,6 +122,18 @@ reason. The manual sync receipt contains only status, discovery/enqueue/dedup co
 
 ## Candidate outcome
 
+Before draining, check the effective Product routes for both `extract.synthesis` and
+`extract.claims`. A connected YouTube account does not verify model access. If an existing
+vault selects `mock`, use the task policies in `settings/llm_routing.md` described in
+[LLM routing](../LLM_ROUTING.md). Set each task's primary to the approved structured chat
+model ID and its fallback mode to `never`. Preserve existing policies and check the active
+clone profile after settings compilation. Verify both extractors on a sample before a batch.
+
+The Product client requests segment indices. The extractor reads timestamps from those
+normalized segments and checks the full result against the artifact schema before writing.
+A missing or invalid index fails extraction. A successful discovery poll alone gives no
+evidence that a draft exists.
+
 New Inbox videos enter the existing durable acquisition queue. `sync` fills that queue; nothing
 empties it on its own, so an operator runs `drain` to acquire the queued rows. When available
 material drains successfully, the result is a `youtube_source_note` candidate with:
