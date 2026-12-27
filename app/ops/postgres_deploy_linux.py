@@ -4592,7 +4592,8 @@ class SupervisedOperation:
         ):
             raise PostgresDeployError()
         # Refuse invalid host state before even binding a new operation journal.
-        self.effects.require_native_host_configuration(self.plan.revision, self.plan.image_digest, self.plan.activation_scope)
+        if self.plan.channel == 'prod':
+            self.effects.require_native_host_configuration(self.plan.revision, self.plan.image_digest, self.plan.activation_scope)
         self.effects.config.journal.bind_request(self.operation_id, self.plan, self.bootstrap, create=True)
         worker = DeployWorker(self.effects.config.journal, self.effects)
         # Coordination only: no pins, writers, volumes or Docker mutation.
