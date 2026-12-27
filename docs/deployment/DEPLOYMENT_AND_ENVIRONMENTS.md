@@ -2110,11 +2110,16 @@ from the remaining execution inputs, using the same reads. Before backup it veri
 against the original hashes and candidate payloads for `docker-compose.yaml` and the selected
 channel's `docker-compose.<channel>.yml`. Pre-stop checks and recovery still require the original
 snapshot. Only the successful installation's final check expects the exact planned hashes for
-changed files. Unchanged files, other overlays, resolved environment, mounts and all other protected
-inputs must still match. Unexpected drift stops the new generation and retains ownership evidence.
-Ordinary source operations retain the complete execution fingerprint. The terminal deployment's
-revision and image may differ from the separately verified requested candidate. An ordinary existing-secrets terminal plan may
-omit authority cutover. That path reloads and matches the existing native owner configuration,
+changed files. Only for the pinned base-file hashes from `5a4c647bb` to `a28247820` (#7045),
+the installer also predicts the complete final census from the original observations with
+`app.workers.outbox_worker` replaced by `app.cli.outbox_worker` at the end of the rendered worker
+command. It requires this exact change. Other hash pairs require an unchanged rendered configuration.
+The worker preflight, all other rendered fields, unchanged files, other overlays, resolved
+environment, mounts and all other protected inputs must still match. Unexpected drift stops the new
+generation and retains ownership evidence. Ordinary source operations retain the complete
+execution fingerprint. The terminal deployment's revision and image may differ from the separately
+verified requested candidate. An ordinary existing-secrets terminal plan may omit authority cutover.
+That path reloads and matches the existing native owner configuration,
 requires the explicit pin/runtime `VAULT_HOST_ROOT` to agree with the installed DEV/TEST channel,
 root selectors and mounts, and uses the same complete writer and retained-state census. It does
 not synthesize a binding or cutover selection. A plan carrying authority cutover still validates

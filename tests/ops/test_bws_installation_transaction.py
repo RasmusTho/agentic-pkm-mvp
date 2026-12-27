@@ -4482,21 +4482,42 @@ def test_retirement_refuses_directory_at_original_path(tmp_path):
 
 
 @pytest.mark.parametrize("channel", ["dev", "test"])
-@pytest.mark.parametrize("selection", ["none", "base", "overlay", "both"])
-@pytest.mark.parametrize("drift", [None, "foreign", "other_file", "resolved", "stale"])
+@pytest.mark.parametrize("selection", ["none", "base", "overlay", "both", "base_comment"])
+@pytest.mark.parametrize("drift", [
+    None, "foreign", "other_file", "resolved", "stale", "wrong_command", "wrong_prefix", "rendered",
+    "wrong_version", "unbound_command",
+])
 def test_installation_binds_final_compose_transition(tmp_path, monkeypatch, channel, selection, drift):
+    import yaml
+
     from app.ops import postgres_deploy_linux as linux
     from app.ops.bws_control_installation import Change
 
     fixture = _ordinary_terminal_installation_fixture(tmp_path, monkeypatch, channel)
     root = fixture.pin.parents[2]
     base, overlay = "docker-compose.yaml", f"docker-compose.{channel}.yml"
-    names = {"none": (), "base": (base,), "overlay": (overlay,), "both": (base, overlay)}[selection]
+    names = {
+        "none": (), "base": (base,), "overlay": (overlay,), "both": (base, overlay), "base_comment": (base,),
+    }[selection]
+    rename = selection in ("base", "both")
     manifest = fixture.ports.source_manifest
     apply = fixture.ports.apply_targets
     command = linux._command
+    # Render the actual worker entrypoint transition using a synthetic preflight.
+    old = "app.workers.outbox_worker"
+    new = "app.cli.outbox_worker"
+    original_base = (
+        "services:\n  worker:\n    command:\n      - /bin/bash\n      - -c\n      - >-\n"
+        f"        synthetic preflight\n        fi &&\n        exec python -m {old}\n"
+    ).encode()
+    candidate_base = original_base.replace(old.encode(), new.encode())
+    (root / base).write_bytes(original_base)
+    transition = (transaction._sha(original_base), transaction._sha(candidate_base))
+    monkeypatch.setattr(transaction, "_OUTBOX_COMPOSE_TRANSITION", transition)
     originals = {p: (root / p).read_bytes() for p in (base, overlay)}
     replacements = {p: originals[p] + f"# candidate {p}\n".encode() for p in names}
+    if rename:
+        replacements[base] = candidate_base + (b"# different version\n" if drift == "unbound_command" else b"")
 
     def planned(*args):
         changes, payloads, proof = manifest(*args)
@@ -4515,19 +4536,34 @@ def test_installation_binds_final_compose_transition(tmp_path, monkeypatch, chan
 
     def observe(argv, **kwargs):
         raw = command(argv, **kwargs)
-        if drift == "resolved" and "runtime_close" in fixture.events and argv[-3:] == ["config", "--format", "json"]:
-            # The installed container still has this key. Only the resolved Compose projection changed.
-            config = json.loads(raw)
-            del config["services"]["api"]["environment"]["EMBED_PROVIDER"]
-            return json.dumps(config)
-        return raw
+        if argv[-3:] != ["config", "--format", "json"]:
+            return raw
+        config = json.loads(raw)
+        services = config["services"]
+        worker = yaml.safe_load((root / base).read_bytes())["services"]["worker"]
+        prefix, module = worker["command"][2].rsplit(" ", 1)
+        if "runtime_close" in fixture.events:
+            if drift == "resolved":
+                del services["api"]["environment"]["EMBED_PROVIDER"]
+            elif drift == "wrong_command":
+                module = "app.cli.foreign_worker"
+            elif drift == "wrong_prefix":
+                prefix = "foreign preflight\nfi && exec python -m"
+            elif drift == "rendered":
+                services["watcher"]["restart"] = "no"
+            elif drift == "wrong_version":
+                module = old if rename else new
+            elif drift == "unbound_command":
+                module = new
+        services["worker"]["command"] = [*worker["command"][:2], f"{prefix} {module}"]
+        return json.dumps(config)
 
     preflight = fixture.ports.preflight
 
     def check(effects, request):
         if "runtime_close" in fixture.events:
             if drift == "foreign":
-                (root / base).write_bytes(b"# foreign\n")
+                (root / base).write_bytes((root / base).read_bytes() + b"# foreign\n")
             elif drift == "other_file":
                 (root / "docker-compose.bws.yml").write_bytes(b"# unplanned overlay\n")
             elif drift == "stale":

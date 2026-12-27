@@ -903,6 +903,20 @@ class SourceIdentityRuntimeSnapshot:
     # remains unchanged, including both Compose hashes.
     installation_context_sha256: str = ''
     installation_compose: tuple[tuple[str, str], ...] = ()
+    projected_outbox_census: str = ''
+
+
+def _project_outbox_command(compose: dict[str, Any]) -> dict[str, Any] | None:
+    """Predict only the worker module rename. Keep the whole preflight and every other input."""
+    services = compose['services']
+    worker = services['worker']
+    command = worker.get('command')
+    old = 'app.workers.outbox_worker'
+    if (not isinstance(command, list) or len(command) != 3 or command[:2] != ['/bin/bash', '-c']
+            or not isinstance(command[2], str) or not command[2].endswith('fi && exec python -m ' + old)):
+        return None
+    updated = [*command[:2], command[2].removesuffix(old) + 'app.cli.outbox_worker']
+    return {**compose, 'services': {**services, 'worker': {**worker, 'command': updated}}}
 
 
 _MAX_LEGACY_MOUNT_ORDER_CANDIDATES = 4096
@@ -2995,7 +3009,7 @@ class LinuxEffects:
             installation_context = hashlib.sha256(json.dumps(
                 context, sort_keys=True, separators=(',', ':'),
             ).encode()).hexdigest()
-        census_fingerprint = retained_state_fingerprint = ''
+        census_fingerprint = retained_state_fingerprint = projected_outbox_census = ''
         if current_state:
             from app.ops.native_source_admission import strict_census
 
@@ -3003,6 +3017,13 @@ class LinuxEffects:
                 rows, ids=ids, compose=compose_payload, channel=cfg.channel,
                 transitioning_writers=transitioning_writers, source_installation=source_installation,
             )
+            # Compute the expected census from the same observation, before
+            # mutation. Only the pinned manifest pair may select this digest.
+            if source_installation and (projected := _project_outbox_command(compose_payload)) is not None:
+                projected_outbox_census, _ = strict_census(
+                    rows, ids=ids, compose=projected, channel=cfg.channel,
+                    transitioning_writers=transitioning_writers, source_installation=True,
+                )
             repeated = _command([
                 'docker', 'ps', '--all', '--no-trunc', '--filter',
                 'label=com.docker.compose.project=pkm-' + cfg.channel,
@@ -3028,6 +3049,7 @@ class LinuxEffects:
             host_root=selected_root,
             installation_context_sha256=installation_context,
             installation_compose=installation_compose,
+            projected_outbox_census=projected_outbox_census,
         )
 
     def channel_lock_owner(self) -> bytes | None:

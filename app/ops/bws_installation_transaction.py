@@ -62,6 +62,12 @@ _DEPLOY_TOOLING_MODES = {
     "scripts/lib/deploy_channel_compose.sh": 0o644,
     "scripts/lib/instance_state_deployment.sh": 0o644,
 }
+# #7045: only this exact Git base-file transition (5a4c647bb -> a28247820)
+# changes the rendered worker command. Other revisions must preserve the census.
+_OUTBOX_COMPOSE_TRANSITION = (
+    "346b48a71809b4aca8d695d3cec7b243523e00bca89d666b6645ed374576131d",
+    "582ca48c4b0f310b067ff3db3dcbb602f3b7dc400c65b473b21ed26c45279c79",
+)
 _CANDIDATE_CLEAN_PATHS = ("app", "scripts", "docker-compose.yaml", "docker-compose.dev.yml",
                           "docker-compose.test.yml", _CONTRACT.as_posix())
 _BACKUP_DIRECTORY = Path("/var/lib/yggdrasil/bws-deploy-convergence")
@@ -356,6 +362,7 @@ class _WriterSnapshot:
     retained_state_fingerprint: str
     container_root: str
     vault_overlay: str
+    projected_outbox_census: str = ""
 
 
 def _refuse() -> NoReturn:
@@ -2126,7 +2133,15 @@ def _installed_writer_snapshot(
                 or change.after_sha256 != _sha(payloads[(change.root, change.path)])):
             _refuse()
         expected[change.path] = change.after_sha256
-    return replace(baseline, compose_files=tuple(expected.items()))
+    target = replace(baseline, compose_files=tuple(expected.items()))
+    if (dict(baseline.compose_files)["docker-compose.yaml"],
+            expected["docker-compose.yaml"]) == _OUTBOX_COMPOSE_TRANSITION:
+        if not re.fullmatch(r"[0-9a-f]{64}", baseline.projected_outbox_census):
+            _refuse()
+        # The new command cannot itself produce an old-to-new projection.
+        target = replace(target, census_fingerprint=baseline.projected_outbox_census,
+                         projected_outbox_census="")
+    return target
 
 
 def _current_writer_snapshot(effects: Any, request: dict[str, str]) -> _WriterSnapshot:
@@ -2186,6 +2201,7 @@ def _current_writer_snapshot(effects: Any, request: dict[str, str]) -> _WriterSn
             installed_fingerprint=snapshot.installed_fingerprint,
             execution_context_sha256=snapshot.installation_context_sha256,
             compose_files=snapshot.installation_compose,
+            projected_outbox_census=snapshot.projected_outbox_census,
             running_writers=snapshot.running_writers,
             existing_writers=snapshot.existing_writers,
             census_fingerprint=snapshot.census_fingerprint,

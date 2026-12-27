@@ -129,8 +129,10 @@ files, plus `docker-compose.yaml`, the channel's `docker-compose.<channel>.yml`,
 `scripts/lib/instance_state_deployment.sh`, replaced through the same prepared
 handle when changed. Both readers are existing application-root files at
 `0644`. The final writer check expects the exact manifest hashes of the base and channel Compose
-files after installation. All other execution inputs, including the resolved environment, must still
-match. Pre-stop checks and compensation require the original hashes.
+files after installation. Only the exact base-file pair in #7045 also requires the planned
+worker module rename in the rendered command. The rest of the rendered configuration, resolved
+environment and installed containers must still match. Pre-stop checks and compensation require
+the original snapshot.
 
 The full-source installer can also retire the exact 17 application Python files removed
 by #6862. All must match the pinned original paths, hashes, owner and `0644` mode and be absent
