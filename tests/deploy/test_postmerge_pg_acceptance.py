@@ -1032,10 +1032,13 @@ def test_legacy_terminal_profile_history_qualifies_source_preflight(tmp_path):
         with pytest.raises(PostgresDeployError):
             journal.read()
 
-        runtime = SimpleNamespace(
+        runtime = linux.SourceIdentityRuntimeSnapshot(
             installed_fingerprint='1' * 64, execution_fingerprint='2' * 64,
             running_writers=('api', 'worker', 'watcher'), existing_writers=('api', 'worker', 'watcher'),
             census_fingerprint='3' * 64, retained_state_fingerprint='4' * 64,
+            child_environment=(), installation_context_sha256='5' * 64,
+            installation_compose=(('docker-compose.yaml', '6' * 64), (f'docker-compose.{channel}.yml', '7' * 64)),
+            projected_outbox_census='8' * 64,
             container_root='/srv/app', vault_overlay='docker-compose.full-host-vault.yml',
         )
         effects = SimpleNamespace(
@@ -1048,6 +1051,9 @@ def test_legacy_terminal_profile_history_qualifies_source_preflight(tmp_path):
         })
         assert snapshot.terminal_revision == 'a' * 40
         assert snapshot.terminal_image_digest == DIGEST
+        assert snapshot.execution_context_sha256 == runtime.installation_context_sha256
+        assert snapshot.compose_files == runtime.installation_compose
+        assert snapshot.projected_outbox_census == runtime.projected_outbox_census
 
 
 def test_legacy_terminal_profile_history_refuses_invalid_or_replayed_pairs(tmp_path, monkeypatch):
