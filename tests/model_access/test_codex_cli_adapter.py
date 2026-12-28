@@ -2076,3 +2076,27 @@ with CodexCliExecutor()._preflight_snapshot(str(source), _executable_identity(so
         time.sleep(0.02)
     assert not snapshot.exists()
     assert binary.is_file()
+
+
+def test_preflight_holder_loss_fails_closed_and_cleans_up(tmp_path: Path, monkeypatch) -> None:
+    from app.model_access.codex_cli import _executable_identity
+
+    binary = _fake_cli(tmp_path / "codex", trace_path=tmp_path / "trace.json")
+    popen = subprocess.Popen
+    holders = []
+
+    def capture_holder(command, **kwargs):
+        assert "--hold-snapshot" in command
+        holder = popen(command, **kwargs)
+        holders.append(holder)
+        return holder
+
+    monkeypatch.setattr(subprocess, "Popen", capture_holder)
+    with pytest.raises(CodexCliError) as error:
+        with CodexCliExecutor()._preflight_snapshot(str(binary), _executable_identity(binary)) as snapshot:
+            assert Path(snapshot[0]).is_file()
+            holders[0].kill()
+            holders[0].wait(timeout=5)
+    assert error.value.failure_code == "unsupported_profile"
+    assert not list(tmp_path.glob(".codex.model-access-*"))
+    assert binary.is_file()

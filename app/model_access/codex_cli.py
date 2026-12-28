@@ -928,12 +928,16 @@ class CodexCliExecutor:
                 if message.get("kind") != "snapshot":
                     raise CodexCliError("unsupported_profile")
                 yield path, tuple(message["identity"])
+                if holder.poll() is not None:
+                    raise CodexCliError("unsupported_profile")
             finally:
                 holder.stdin.close()
                 try:
                     holder.wait(timeout=1)
                 except subprocess.TimeoutExpired:
                     self._terminate(holder)
+                finally:
+                    # The holder cannot clean up after an abrupt exit of its own.
                     self._remove_snapshot_path(path)
 
     def _preflight(
