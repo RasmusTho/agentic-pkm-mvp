@@ -2002,3 +2002,77 @@ def test_account_catalog_does_not_overstate_profile_structured_output(
     models = _executor(binary, home=home, profile=profile).list_catalog_models()
 
     assert models[0]["structuredOutputSupported"] is False
+
+
+def test_preflight_reuses_only_its_own_snapshot(tmp_path: Path) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from collections import Counter
+
+    home = tmp_path / "home"
+    home.mkdir()
+    trace = tmp_path / "calls"
+    binary = _fake_cli(tmp_path / "codex", trace_path=tmp_path / "trace.json")
+    original = binary.read_text()
+    binary.write_text(original.replace(
+        "args = sys.argv[1:]",
+        f"with open({str(trace)!r}, 'a') as log: print(__file__, file=log)\nargs = sys.argv[1:]",
+    ))
+    executor = _executor(binary, home=home)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        probes = [pool.submit(executor.preflight, model="gpt-5.6-luna") for _ in range(2)]
+        for probe in probes:
+            probe.result(timeout=20)
+    launches = Counter(trace.read_text().splitlines())
+    assert sorted(launches.values()) == [4, 4]
+    assert all(Path(path).parent == tmp_path and not Path(path).exists() for path in launches)
+    assert not list(tmp_path.glob(".codex.model-access-*"))
+
+
+@pytest.mark.parametrize("change", ["replace", "chmod", "symlink"])
+def test_changed_preflight_snapshot_refused_before_next_command(tmp_path: Path, change: str) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    binary = _fake_cli(tmp_path / "codex", trace_path=tmp_path / "trace.json")
+    edit = {
+        "replace": "replacement = Path(__file__).with_suffix('.other'); "
+                   "replacement.write_bytes(Path(__file__).read_bytes()); "
+                   "replacement.chmod(0o500); os.replace(replacement, __file__)",
+        "chmod": "Path(__file__).chmod(0o700)",
+        "symlink": f"Path(__file__).unlink(); Path(__file__).symlink_to({str(binary)!r})",
+    }[change]
+    binary.write_text(binary.read_text().replace(
+        'if args == ["--version"]:', 'if args == ["--version"]:\n    ' + edit,
+    ))
+    with pytest.raises(CodexCliError) as error:
+        _executor(binary, home=home).preflight(model="gpt-5.6-luna")
+    assert error.value.failure_code == "cli_version_unsupported"
+    assert not (tmp_path / "trace.auth.json").exists()
+    assert binary.is_file() and not list(tmp_path.glob(".codex.model-access-*"))
+
+
+def test_preflight_snapshot_cleanup_between_commands(tmp_path: Path) -> None:
+    binary = _fake_cli(tmp_path / "codex", trace_path=tmp_path / "trace.json")
+    script = """
+import sys, time
+from pathlib import Path
+from app.model_access.codex_cli import CodexCliExecutor, _executable_identity
+source = Path(sys.argv[1])
+with CodexCliExecutor()._preflight_snapshot(str(source), _executable_identity(source)) as snapshot:
+    print(snapshot[0], flush=True)
+    time.sleep(30)
+"""
+    with subprocess.Popen(
+        [sys.executable, "-c", script, str(binary)], stdout=subprocess.PIPE, text=True,
+    ) as client:
+        try:
+            assert client.stdout is not None and select.select([client.stdout], [], [], 10)[0]
+            snapshot = Path(client.stdout.readline().strip())
+            assert snapshot.parent == tmp_path and snapshot.is_file()
+        finally:
+            client.kill()
+            client.wait(timeout=5)
+    deadline = time.monotonic() + 5
+    while snapshot.exists() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert not snapshot.exists()
+    assert binary.is_file()

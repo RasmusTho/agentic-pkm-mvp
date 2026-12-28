@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 import json
 import math
@@ -25,6 +26,9 @@ from jsonschema.exceptions import SchemaError
 
 from llm_contract import validate_schema_payload
 
+
+_Identity = tuple[int, int, int, int, int]
+_Snapshot = tuple[str, _Identity]
 
 SAFE_PROFILE_REF = "profile.codex_cli_no_tools_v2"
 TOOL_SURFACE_CATALOG_VERSION = "codex_cli_tool_surfaces.v2"
@@ -868,6 +872,70 @@ class CodexCliExecutor:
                 safe[destination] = value
         return safe
 
+    def _check_supervisor(self) -> None:
+        if (
+            os.name != "posix"
+            or not hasattr(os, "fork")
+            or not _PROCESS_SUPERVISOR_PATH.is_file()
+        ):
+            raise CodexCliError("unsupported_profile")
+        if self._caller_liveness_fd is not None:
+            try:
+                os.fstat(self._caller_liveness_fd)
+            except OSError as exc:
+                raise CodexCliError("unsupported_profile") from exc
+
+    @contextmanager
+    def _preflight_snapshot(self, source: str, identity: _Identity) -> Iterator[_Snapshot]:
+        """Keep a single verified copy alive only for these four checks."""
+        self._check_supervisor()
+        binary = Path(source)
+        path = str(binary.with_name(f".{binary.name}.model-access-{uuid.uuid4().hex}"))
+        caller = self._caller_liveness_fd
+        timeout = self._preflight_timeout_seconds
+        # The holder cannot run a CLI command. Its stdin is the lifetime
+        # pipe. Each supervised child still has its own deadline and group.
+        command = [
+            sys.executable, "-I", str(_PROCESS_SUPERVISOR_PATH), "--hold-snapshot",
+            "--parent-fd", "0", "--status-fd", "1",
+            "--caller-liveness-fd", str(caller if caller is not None else -1),
+            "--timeout-ms", str(round((5 * timeout + 1) * 1000)),
+            "--staging-path", path, "--expected-identity", json.dumps(identity),
+            "--", source,
+        ]
+        try:
+            holder = subprocess.Popen(
+                command,
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                env=self._child_environment(temp_root=Path(tempfile.gettempdir())),
+                start_new_session=True, pass_fds=() if caller is None else (caller,),
+            )
+        except OSError as exc:
+            raise CodexCliError("unsupported_profile") from exc
+        with holder:
+            assert holder.stdin is not None and holder.stdout is not None
+            try:
+                with selectors.DefaultSelector() as selector:
+                    selector.register(holder.stdout, selectors.EVENT_READ)
+                    if not selector.select(timeout):
+                        raise CodexCliError("command_timeout")
+                    try:
+                        message = json.loads(os.read(holder.stdout.fileno(), 4096))
+                    except ValueError as exc:
+                        raise CodexCliError("unsupported_profile") from exc
+                if message.get("kind") == "identity_mismatch":
+                    raise CodexCliError("cli_version_unsupported")
+                if message.get("kind") != "snapshot":
+                    raise CodexCliError("unsupported_profile")
+                yield path, tuple(message["identity"])
+            finally:
+                holder.stdin.close()
+                try:
+                    holder.wait(timeout=1)
+                except subprocess.TimeoutExpired:
+                    self._terminate(holder)
+                    self._remove_snapshot_path(path)
+
     def _preflight(
         self, *, model: str, reasoning_effort: str | None = None
     ) -> tuple[CodexCliPreflight, bytes, str, tuple[int, int, int, int, int], str]:
@@ -885,12 +953,22 @@ class CodexCliExecutor:
         except OSError as exc:
             raise CodexCliError("cli_missing") from exc
 
+        with self._preflight_snapshot(cli_path, cli_identity) as snapshot:
+            return self._check_preflight(
+                model, reasoning_effort, profile, cli_path, cli_identity, credential_store, snapshot
+            )
+
+    def _check_preflight(
+        self, model: str, reasoning_effort: str | None, profile: CodexCliSafeProfile,
+        cli_path: str, cli_identity: _Identity, credential_store: str, snapshot: _Snapshot,
+    ) -> tuple[CodexCliPreflight, bytes, str, _Identity, str]:
         version_result = self._run_bounded(
             [cli_path, "--version"],
             cwd=None,
             input_text=None,
             timeout_seconds=self._preflight_timeout_seconds,
             expected_executable_identity=cli_identity,
+            snapshot=snapshot,
         )
         version_text = version_result.stdout.decode("utf-8", errors="replace").strip()
         if version_result.returncode != 0 or version_text != profile.cli_version:
@@ -902,6 +980,7 @@ class CodexCliExecutor:
             input_text=None,
             timeout_seconds=self._preflight_timeout_seconds,
             expected_executable_identity=cli_identity,
+            snapshot=snapshot,
         )
         help_text = (
             help_result.stdout + b"\n" + help_result.stderr
@@ -925,6 +1004,7 @@ class CodexCliExecutor:
             input_text=None,
             timeout_seconds=self._preflight_timeout_seconds,
             expected_executable_identity=cli_identity,
+            snapshot=snapshot,
         )
         auth_text = (auth_result.stdout + b"\n" + auth_result.stderr).decode(
             "utf-8", errors="replace"
@@ -948,6 +1028,7 @@ class CodexCliExecutor:
             timeout_seconds=self._preflight_timeout_seconds,
             max_output_bytes=_MAX_BUNDLED_CATALOG_BYTES,
             expected_executable_identity=cli_identity,
+            snapshot=snapshot,
         )
         if catalog_result.returncode != 0:
             raise CodexCliError("tool_surface_unknown")
@@ -1293,7 +1374,8 @@ class CodexCliExecutor:
         timeout_seconds: float,
         environment: Mapping[str, str] | None = None,
         max_output_bytes: int | None = None,
-        expected_executable_identity: tuple[int, int, int, int, int] | None = None,
+        expected_executable_identity: _Identity | None = None,
+        snapshot: _Snapshot | None = None,
         max_file_bytes: int | None = None,
         followup_input_text: str | None = None,
         followup_after_jsonrpc_response_id: int | None = None,
@@ -1329,20 +1411,9 @@ class CodexCliExecutor:
             raise CodexCliError("unsupported_profile")
         if followup_input_bytes is None and followup_after_jsonrpc_response_id is not None:
             raise CodexCliError("unsupported_profile")
-        if (
-            os.name != "posix"
-            or not hasattr(os, "fork")
-            or expected_executable_identity is None
-            or not _PROCESS_SUPERVISOR_PATH.is_file()
-        ):
+        self._check_supervisor()
+        if expected_executable_identity is None or (max_file_bytes is not None and max_file_bytes <= 0):
             raise CodexCliError("unsupported_profile")
-        if max_file_bytes is not None and max_file_bytes <= 0:
-            raise CodexCliError("unsupported_profile")
-        if self._caller_liveness_fd is not None:
-            try:
-                os.fstat(self._caller_liveness_fd)
-            except OSError as exc:
-                raise CodexCliError("unsupported_profile") from exc
         stdin_context = tempfile.TemporaryFile()
         process: subprocess.Popen[bytes] | None = None
         selector = selectors.DefaultSelector()
@@ -1384,7 +1455,7 @@ class CodexCliExecutor:
                 if current_identity != expected_executable_identity:
                     raise CodexCliError("cli_version_unsupported")
                 source_path = Path(argv[0])
-                snapshot_path = str(
+                snapshot_path = snapshot[0] if snapshot else str(
                     source_path.parent
                     / f".{source_path.name}.model-access-{uuid.uuid4().hex}"
                 )
@@ -1410,6 +1481,7 @@ class CodexCliExecutor:
                     snapshot_path,
                     "--expected-identity",
                     json.dumps(expected_executable_identity),
+                    *(["--snapshot-identity", json.dumps(snapshot[1])] if snapshot else []),
                     "--",
                     *argv,
                 ]
@@ -1681,7 +1753,7 @@ class CodexCliExecutor:
                     os.close(status_read_fd)
                 except OSError:
                     pass
-            if snapshot_path is not None:
+            if snapshot_path is not None and snapshot is None:
                 self._remove_snapshot_path(snapshot_path)
             stdin_context.close()
 

@@ -79,12 +79,14 @@ def _safe_endpoint_origin(value: str) -> str:
         return "[configured]"
 
 
-def _health_probe_timeout() -> float:
+def _health_probe_timeout(transport_id: str | None = None) -> float:
     """Return the short health-only timeout without coupling to generation."""
+    # The first verified Codex launch alone can exceed two seconds on macOS.
+    default = 5.0 if transport_id == "codex_cli_tailscale" else 2.0
     try:
-        return float(os.environ.get("HEALTH_PROBE_TIMEOUT", "2"))
+        return float(os.environ.get("HEALTH_PROBE_TIMEOUT", default))
     except (TypeError, ValueError):
-        return 2.0
+        return default
 
 
 def _annotate_required(payload: Dict[str, Any], *, required: bool, severity: str | None = None) -> Dict[str, Any]:
@@ -236,7 +238,7 @@ def _provider_env_check(
                 model=resolved_model,
                 mode="chat",
                 reason="health-preflight",
-                timeout_seconds=_health_probe_timeout(),
+                timeout_seconds=_health_probe_timeout(transport_id),
                 transport_id=transport_id,
                 reasoning_effort=reasoning_effort,
             ),
@@ -498,7 +500,7 @@ def _probe_selected_route(
                     timeout_seconds=(
                         timeout_seconds
                         if timeout_seconds is not None
-                        else _health_probe_timeout()
+                        else _health_probe_timeout(transport_id)
                     ),
                     transport_id=transport_id,
                     reasoning_effort=reasoning_effort,
@@ -878,6 +880,9 @@ def _check_llm_access(
     required: set[str] = set()
     observations: list[dict[str, Any]] = []
     transport_observations: list[dict[str, Any]] = []
+    # The synchronous CLI never borrows a previous request's readiness.
+    # Equivalent tasks in this one report can share the same exact observation.
+    inline_samples: dict[str, dict[str, Any]] = {}
     for task_kind, policy in active_text_policies:
         effective = policy.get("effective") or {}
         intent = policy.get("intent") or {}
@@ -887,11 +892,10 @@ def _check_llm_access(
         required.update(route_required)
         route = effective if isinstance(effective, dict) else {}
         provider = str(route.get("provider") or "").strip().lower()
+        key = _route_health_observation_key(route, intent)
         if model_access_sampling == "cache":
-            key = _route_health_observation_key(route, intent)
             probe = PRODUCT_HEALTH_OBSERVER.read(key) or _missing_cached_route_observation()
         elif model_access_sampling == "background" and provider not in {"", "mock", "deterministic"}:
-            key = _route_health_observation_key(route, intent)
             probe = PRODUCT_HEALTH_OBSERVER.observe(
                 key,
                 lambda task_kind=str(task_kind), route=route, intent=dict(intent): _probe_selected_route(
@@ -904,7 +908,13 @@ def _check_llm_access(
             if probe is None:
                 probe = _pending_route_observation()
         else:
-            probe = _probe_selected_route(str(task_kind), route, intent)
+            if key not in inline_samples:
+                inline_samples[key] = _probe_selected_route(str(task_kind), route, intent)
+                if model_access_sampling == "background":
+                    # Local routes never enter the asynchronous worker. Passive
+                    # reads still need their original timestamp and outcome.
+                    PRODUCT_HEALTH_OBSERVER.record_local(key, inline_samples[key])
+            probe = inline_samples[key]
         observations.extend(_route_capability_observations(route_required, probe))
         transport_observation = probe.get("transport_observation")
         if not isinstance(transport_observation, dict):
