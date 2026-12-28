@@ -382,6 +382,11 @@ The promotion in #7034 recorded TEST source `972020db1` on `stable` as merge com
 missing. The #7037 reconciliation joins that history without changing the tree of its `main`
 parent. The resulting candidate still requires DEV and TEST qualification.
 
+Promotion #7050 recorded TEST source `24ae5d7f7` as protected merge `3e8d75e05`.
+Although their trees match, the next candidate must include the merge itself. Reconciliation
+#7055 preserves both parents and leaves the application tree unchanged. The resulting
+`main` commit requires its own DEV and TEST qualification.
+
 **Reproducibility invariant.** A checkout must remain reconstructible from committed Git state,
 with a clean working tree. `prod_ref_fitness.py` retains that read-only guard, now defaulting to
 `stable`. This checkout fitness result does not qualify generated M or replace pinned C/D evidence:
