@@ -41,7 +41,7 @@ class Change:
     path: str
     before_sha256: str | None
     before_mode: int | None
-    after_sha256: str
+    after_sha256: str | None  # None denotes absence, distinct from an empty Python file.
     mode: int
 
 
@@ -83,6 +83,15 @@ class _Target:
     # deepest existing directory and ``pending`` the names apply must create.
     base: int | None = None
     pending: tuple[str, ...] = ()
+
+    @property
+    def retired(self) -> bool:
+        return self.applied and self.change.after_sha256 is None
+
+    def expected_file(self) -> _File | None:
+        if self.retired:
+            return None
+        return self.written if self.applied and self.written is not None else self.before
 
 
 @dataclass
@@ -152,6 +161,27 @@ _DEPLOY_TOOLING_MODES: Mapping[str, int] = {
     "scripts/lib/deploy_channel_compose.sh": 0o644,
     "scripts/lib/instance_state_deployment.sh": 0o644,
 }
+# The 17 Python blobs removed by #6862, read from parent 7efe12f4ea4dc79b10e1183cc243b58271141293.
+# Only this complete application-root set can be retired by the full-source installer.
+_RETIRED_6862: Mapping[str, str] = {
+    "app/capture/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "app/capture/writer.py": "7f37fba2e88b3ae7c7da10171ee7ae80478a1cb5e262ecb4725a941e53f94897",
+    "app/io/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "app/langgraph/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "app/langgraph/ws_graph.py": "5a7982b82994fb8fa7d4ab700d99bb5be8f0adfd3ba603359755a70ccbdf0bea",
+    "app/proxmox/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "app/proxmox/inventory.py": "0a17aeb693e82019793b8f9bfd0e09cd0549dc3a0f9508e5121f9551f964003e",
+    "app/schemas/__init__.py": "13c548e57fbbe42637b27ca74562ffc0f72ff50a7690911fec431534421324c7",
+    "app/schemas/ingest.py": "7e3314725fa586a886eaa4ba9a5be341d49e2bf9cbb7b0ce4eb9c73d4664bed0",
+    "app/schemas/interesting.py": "00a3bedb1c43a8ed5122d519d27b6aa30a06c4be34d59687cf30358f503d6010",
+    "app/schemas/search.py": "9779176e4c11aa435e5180589af5b730fad4e0041e8d4f7d44da56b78f885a18",
+    "app/scripts/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "app/temporal/__init__.py": "9be755c417b2996063841da49430e1124f78fd9b1af36f68bcb67758bfc2dbf7",
+    "app/temporal/posture.py": "cc919c1879c112324c5bb624929197d3b8ffbe0c1f949b7c6c568e6a8b62ef36",
+    "app/writeback/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "app/writeback/bundle_proposal.py": "6c555875ebc454af1610fb6bd81d01c38682464d655bee6693463e3588ddffa5",
+    "app/writeback/production_proposal.py": "4b7ff31eeb24005638544c9470ef2f2bb8959938d748d148c0e81c55225ce9bd",
+}
 # Reserve a conservative sum of transient descriptors in the fixed source
 # lifecycle: one retained runtime FD, all seven parent-side descriptors that
 # subprocess.Popen may hold while starting a DEV/TEST service command with
@@ -189,7 +219,8 @@ def _path(value: str, *, absolute: bool = False) -> tuple[str, ...]:
 
 def _validate_manifest(roots: Mapping[str, Root], changes: tuple[Change, ...],
                        payloads: Mapping[tuple[str, str], bytes], backup: Root, *,
-                       change_limit: int, total_payload_limit: int | None = None) -> None:
+                       change_limit: int, total_payload_limit: int | None = None,
+                       allow_retirement: bool = False) -> None:
     if any(not isinstance(c, Change) or not isinstance(c.root, str)
            or not isinstance(c.path, str) for c in changes):
         _refuse("manifest_refused")
@@ -199,6 +230,9 @@ def _validate_manifest(roots: Mapping[str, Root], changes: tuple[Change, ...],
         _refuse("manifest_refused")
     keys = [(c.root, c.path) for c in changes]
     if len(set(keys)) != len(keys) or set(payloads) != set(keys):
+        _refuse("manifest_refused")
+    retired = {(c.root, c.path) for c in changes if c.after_sha256 is None}
+    if retired and (not allow_retirement or retired != {("application", name) for name in _RETIRED_6862}):
         _refuse("manifest_refused")
     paths = []
     for root in (*roots.values(), backup):
@@ -242,8 +276,15 @@ def _validate_manifest(roots: Mapping[str, Root], changes: tuple[Change, ...],
                          and type(change.before_mode) is int
                          and change.before_mode in {0o600, 0o644, 0o700, 0o755}))
         data = payloads[(change.root, change.path)]
-        if (not allowed or type(change.mode) is not int or not mode_ok or not before_ok
-                or not isinstance(change.after_sha256, str)
+        if not allowed or type(change.mode) is not int or not mode_ok or not before_ok:
+            _refuse("manifest_refused")
+        if change.after_sha256 is None:
+            if (change.before_sha256 != _RETIRED_6862[change.path]
+                    or change.before_mode != 0o644 or change.mode != 0o644
+                    or type(data) is not bytes or data != b""):
+                _refuse("manifest_refused")
+            continue
+        if (not isinstance(change.after_sha256, str)
                 or re.fullmatch(r"[0-9a-f]{64}", change.after_sha256) is None
                 or not isinstance(data, bytes) or len(data) > _MAX_SOURCE_FILE_BYTES
                 or _hash(data) != change.after_sha256):
@@ -265,7 +306,7 @@ def _source_manifest(roots: Mapping[str, Root], changes: tuple[Change, ...],
     """Validate a full-source manifest selected only by its production caller."""
     _validate_manifest(roots, changes, payloads, backup,
                        change_limit=_MAX_SOURCE_MANIFEST_CHANGES,
-                       total_payload_limit=_MAX_TOTAL_SOURCE_BYTES)
+                       total_payload_limit=_MAX_TOTAL_SOURCE_BYTES, allow_retirement=True)
 
 
 def _source_descriptor_capacity_snapshot() -> tuple[int, int, int] | None:
@@ -720,7 +761,8 @@ def _compensate(handle: Installation) -> bool:
     try:
         _backup_valid(handle)
     except (OSError, InstallationRefused):
-        handle.compensation.extend((t.change.path, "refused") for t in handle._targets if t.written is not None)
+        handle.compensation.extend((t.change.path, "refused") for t in handle._targets
+                                   if t.written is not None or t.retired)
         return False
     complete = True
     for index in range(len(handle._targets) - 1, -1, -1):
@@ -729,7 +771,7 @@ def _compensate(handle: Installation) -> bool:
         try:
             _backup_valid(handle)
             name = PurePosixPath(target.change.path).name
-            if target.written is None:
+            if target.written is None and not target.retired:
                 # Already-matching and not-yet-written files are still part of
                 # the recovery proof. Do not start the old service if any one
                 # of these targets drifted after its preflight snapshot.
@@ -738,6 +780,8 @@ def _compensate(handle: Installation) -> bool:
             else:
                 if target.parent is None:
                     _refuse("directory_refused")
+                # A retired name must still be absent. _replace publishes the
+                # restored bytes with a no-clobber link in this case.
                 _same(target.parent, name, target.written)
                 if target.before is None:
                     os.unlink(name, dir_fd=target.parent)
@@ -755,7 +799,7 @@ def _compensate(handle: Installation) -> bool:
                     outcome = "restored"
         except (OSError, InstallationRefused):
             pass
-        if target.written is not None or outcome == "refused":
+        if target.written is not None or target.retired or outcome == "refused":
             handle.compensation.append((target.change.path, outcome))
         if outcome == "refused":
             complete = False
@@ -902,10 +946,12 @@ def apply_public_files(
             if (not target_keys or len(selected_keys) != len(target_keys)
                     or not selected_keys <= all_keys):
                 _refuse("target_selection_refused")
+        retirements = {(t.change.root, t.change.path) for t in handle._targets if t.change.after_sha256 is None}
+        if selected_keys & retirements and not retirements <= selected_keys:
+            _refuse("target_selection_refused")
         _backup_valid(handle)
         for target in handle._targets:
-            expected = target.written if target.applied and target.written is not None else target.before
-            _same_target(handle, target, expected)
+            _same_target(handle, target, target.expected_file())
         handle.state = "installing" if selected_keys == all_keys else "partially_installing"
         for target in handle._targets:
             key = (target.change.root, target.change.path)
@@ -914,6 +960,19 @@ def apply_public_files(
             _backup_valid(handle)
             _same_target(handle, target, target.before)
             _bind_target_parent(handle, target)
+            if target.change.after_sha256 is None:
+                # Caller holds exclusive writer admission. Bind the unlink to
+                # the checked parent and original, then record the effect before
+                # any fallible durability check so compensation can restore it.
+                if target.parent is None or target.before is None:
+                    _refuse("file_missing")
+                name = PurePosixPath(target.change.path).name
+                _same(target.parent, name, target.before)
+                os.unlink(name, dir_fd=target.parent)
+                target.applied = True
+                os.fsync(target.parent)
+                _same(target.parent, name, None)
+                continue
             if (target.before is not None and target.before.data == target.after
                     and stat.S_IMODE(target.before.info.st_mode) == target.change.mode):
                 target.applied = True
@@ -922,8 +981,7 @@ def apply_public_files(
             target.applied = True
         _backup_valid(handle)
         for target in handle._targets:
-            _same_target(handle, target,
-                         target.written if target.applied and target.written is not None else target.before)
+            _same_target(handle, target, target.expected_file())
         handle.state = ("installed" if all(target.applied for target in handle._targets)
                         else "partially_installed")
         return handle

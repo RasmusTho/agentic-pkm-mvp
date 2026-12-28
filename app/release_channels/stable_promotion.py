@@ -1,4 +1,4 @@
-"""Read-only admission for an approved current-TEST candidate and protected stable PR.
+"""Read-only admission for an approved TEST-qualified candidate and protected stable PR.
 
 The existing promotion plan carries the inputs and the execution receipt.  This
 module never moves a ref, deploys an image, or records an operator's approval.
@@ -136,6 +136,16 @@ def _ref(api: Api, name: str) -> str:
     return value
 
 
+def _require_test_ancestor(api: Api, candidate_sha: str) -> None:
+    """A qualified candidate may remain eligible as the controller advances TEST."""
+    current = _ref(api, "test")
+    if current == candidate_sha:
+        return
+    comparison = api("GET", f"repos/{REPOSITORY}/compare/{candidate_sha}...{current}?per_page=1")
+    if not isinstance(comparison, dict) or comparison.get("status") != "ahead":
+        raise PromotionRefused("candidate_is_not_test_ancestor")
+
+
 def _protection(api: Api) -> None:
     value = api("GET", f"repos/{REPOSITORY}/branches/stable/protection")
     if not isinstance(value, dict):
@@ -172,8 +182,7 @@ def _binding(evidence: dict[str, Any], *, phase: str, api: Api,
         # GitHub's generated merge SHA is not the TEST-qualified checkout SHA.
         # Refuse before moving stable, rather than discovering this after merge.
         raise PromotionRefused("checkout_merge_identity_unqualified")
-    if _ref(api, "test") != candidate.sha:
-        raise PromotionRefused("candidate_is_not_current_test")
+    _require_test_ancestor(api, candidate.sha)
 
     def read(path: str) -> bytes:
         return archive(path) if path.endswith("/zip") else json.dumps(api("GET", path)).encode()
@@ -222,7 +231,8 @@ def _binding(evidence: dict[str, Any], *, phase: str, api: Api,
             raise PromotionRefused("checkout_merge_identity_unqualified")
     else:
         raise PromotionRefused("promotion_phase_invalid")
-    if _ref(api, "test") != candidate.sha or _ref(api, "stable") != stable:
+    _require_test_ancestor(api, candidate.sha)
+    if _ref(api, "stable") != stable:
         raise PromotionRefused("promotion_ref_changed")
     return {"candidate": asdict(candidate), "stable_baseline": baseline, "stable_sha": stable}
 
@@ -258,7 +268,7 @@ def resolve_migration_baseline(plan: Path, *, expected_digest: str, expected_rec
     """Re-authenticate the approved S -> M transition for the existing v2 validator.
 
     This does not accept a caller-selected baseline: S must be M's first parent,
-    M the current protected stable PR merge, and C/D the current green TEST image.
+    M the current protected stable PR merge, and C/D the TEST-qualified image.
     """
     evidence = _load_plan(plan)
     _pinned_model(source_repo)
@@ -277,8 +287,8 @@ def resolve_migration_baseline(plan: Path, *, expected_digest: str, expected_rec
     source_tree, _ = _verified_commit(source_repo, binding["candidate"]["sha"])
     if parents != (binding["stable_baseline"], binding["candidate"]["sha"]) or merge_tree != source_tree:
         raise PromotionRefused("protected_merge_identity_mismatch")
-    if (_ref(channels._api, "test") != binding["candidate"]["sha"]
-            or _ref(channels._api, "stable") != expected_stable or _load_plan(plan) != evidence):
+    _require_test_ancestor(channels._api, binding["candidate"]["sha"])
+    if (_ref(channels._api, "stable") != expected_stable or _load_plan(plan) != evidence):
         raise PromotionRefused("promotion_ref_or_plan_changed")
     return str(binding["stable_baseline"])
 
@@ -304,8 +314,9 @@ def _authorize_promotion(plan: Path, *, phase: str, source_repo: Path,
         source_repo=source_repo, now=now or datetime.now(timezone.utc).replace(microsecond=0),
         promotion_plan=plan if phase == "deploy" else None,
     )
-    # Functional verification can take time. Refuse a changed frontier before the caller acts.
-    if _ref(api, "test") != candidate.sha or _ref(api, "stable") != binding["stable_sha"]:
+    # Functional verification can take time. Recheck ancestry and stable before acting.
+    _require_test_ancestor(api, candidate.sha)
+    if _ref(api, "stable") != binding["stable_sha"]:
         raise PromotionRefused("promotion_ref_changed")
     if _load_plan(plan) != evidence:
         raise PromotionRefused("promotion_plan_changed")

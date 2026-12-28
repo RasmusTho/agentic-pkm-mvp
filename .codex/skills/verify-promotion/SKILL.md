@@ -6,8 +6,8 @@ description: "Verify that prod is healthy and functionally correct after a promo
 # Verify Promotion
 
 > **Status: current source promotion policy (ADR-0068 D4, Issue #6228).**
-> `stable` is the production promotion authority. Normal advancement requires the exact current
-> `test` candidate C, trusted green TEST evidence, a durable functional PASS, and explicit approval
+> `stable` is the production promotion authority. Normal advancement requires TEST-qualified
+> candidate C ancestral to or equal to current `test`, trusted green TEST evidence, a durable functional PASS, and explicit approval
 > of the concrete plan. Protected merge M records stable authority; it does not qualify a new
 > source version or image. Production deploys the tested source C and immutable digest D.
 > Repository support does not establish a running-prod observation or physical cutover. Current

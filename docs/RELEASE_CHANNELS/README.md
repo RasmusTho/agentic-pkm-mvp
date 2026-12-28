@@ -78,7 +78,7 @@ Use `make prod-start-full` for the canonical prod startup that enforces all four
 
 ### Repository promotion support and live acceptance
 
-The staged skills and actual production entrypoints require exact current TEST source C, its
+The staged skills and actual production entrypoints require TEST-qualified source C, its
 qualified immutable image D, trusted green TEST evidence, a durable signed functional PASS, and
 explicit human approval of the concrete promotion plan. Existing migration classification and
 forward-only acknowledgement gates remain binding.
@@ -311,10 +311,10 @@ from physical running-prod observations, which remain in the infrastructure curr
 ### Current: protected `stable` authority
 
 Issue #6228 adopts `main` → `dev` → `test` → `stable` from ADR-0068 D4. Normal production
-advancement requires candidate C to equal the **exact current `test` ref**, trusted green TEST
-evidence and retained DEV acceptance, build-once image digest D, a fresh durable signed functional
-PASS from `promote-to-test`, and explicit human approval of the complete plan. An older PASS
-candidate, arbitrary `main` HEAD, smoke-only result or matching source tree is insufficient.
+advancement requires candidate C to be equal to or an ancestor of the current `test` ref, trusted
+green DEV and TEST evidence for C/D, a fresh durable signed functional PASS from `promote-to-test`,
+and explicit human approval of the complete plan. A descendant advancing `test` does not invalidate
+that evidence. An arbitrary `main` HEAD, smoke-only result or matching source tree is insufficient.
 
 The operator advances protected stable through a PR whose head is C. GitHub's generated merge M
 must have parents exactly `[S, C]` and the same tree as C, where S is the approved stable baseline.
@@ -376,6 +376,11 @@ The next promotion (#6938) recorded TEST source `9e543afcc` on `stable` as merge
 `01f1206b3`. Both parents were already on `main`, but candidate admission requires the merge
 commit itself. The reconciliation in #7006 joined that history without changing the tree of
 its `main` parent. The resulting candidate still needs DEV and TEST qualification.
+
+The promotion in #7034 recorded TEST source `972020db1` on `stable` as merge commit
+`c5db013fe`. Its parents were already reachable from `main`, but the merge commit itself was
+missing. The #7037 reconciliation joins that history without changing the tree of its `main`
+parent. The resulting candidate still requires DEV and TEST qualification.
 
 **Reproducibility invariant.** A checkout must remain reconstructible from committed Git state,
 with a clean working tree. `prod_ref_fitness.py` retains that read-only guard, now defaulting to
@@ -444,10 +449,10 @@ policy is not an approval gate for ordinary automatic dev/test candidates. Physi
 The production phases below are the current repository policy. Live execution still requires
 their actual evidence and operator authority; a source merge is not a promotion receipt.
 
-Promotion turns the exact current green TEST candidate into the authorized production version.
+Promotion turns the approved TEST-qualified candidate into the authorized production version.
 It has four explicit phases:
 
-1. **Prepare.** Diff exact current TEST source C against current protected stable baseline S. Bind
+1. **Prepare.** Diff TEST-qualified source C against current protected stable baseline S. Bind
    image D, trusted green TEST evidence and the signed functional PASS. Enumerate:
    - code delta (commits/PRs included);
    - migration delta (schema changes to apply to the current `app` DB under compose project `pkm-prod`);
@@ -503,7 +508,7 @@ If this check fails, promotion aborts fail-closed with a reconciliation-PR instr
 
 Read refs and ancestry freshly. Source adoption does not repair missing or divergent stable
 history. Reconciliation must be separately reviewed into `main` and complete the DEV/TEST path
-before the resulting exact current TEST candidate is eligible; no force update or tree-only
+before the resulting TEST-qualified candidate is eligible; no force update or tree-only
 qualification is allowed.
 
 ## Rollback posture

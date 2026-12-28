@@ -128,7 +128,20 @@ files, plus `docker-compose.yaml`, the channel's `docker-compose.<channel>.yml`,
 `scripts/deploy_channel.sh`, `scripts/lib/deploy_channel_compose.sh` and
 `scripts/lib/instance_state_deployment.sh`, replaced through the same prepared
 handle when changed. Both readers are existing application-root files at
-`0644`. The current RPC is DEV/TEST-only and cannot install to PROD. Success requires final exact-generation checks and
+`0644`. The final writer check expects the exact manifest hashes of the base and channel Compose
+files after installation. Only the exact base-file pair in #7045 also requires the planned
+worker module rename in the rendered command. The rest of the rendered configuration, resolved
+environment and installed containers must still match. Pre-stop checks and compensation require
+the original snapshot.
+
+The full-source installer can also retire the exact 17 application Python files removed
+by #6862. All must match the pinned original paths, hashes, owner and `0644` mode and be absent
+from the candidate. A partial set or any other removal refuses the upgrade. The installer saves
+each original in the verified backup bundle before stopping the service. It removes the files only
+after verified stop. Compensation restores the originals only at vacant names. Preserve the
+backup and reconcile unresolved ownership if a name or the backup has changed.
+
+The current RPC is DEV/TEST-only and cannot install to PROD. Success requires final exact-generation checks and
 a redacted terminal receipt. If installation fails after stop and the old runtime cannot be
 qualified, the transaction leaves the service stopped and its owner unresolved. It never adopts or
 replays an earlier operation, retries an unknown outcome, or routes to PROD. This repository support
@@ -577,9 +590,10 @@ See `docs/EPISODE_RESOLUTION_ENGINE/README.md` for the owner contract.
   `docs/runbooks/PROD_GO_LIVE_ACCEPTANCE.md`. Treat release channels as an operator-governed
   capability with outstanding feature acceptance, not as a fully accepted baseline workflow.
 
-  Normal production promotion uses protected `stable` authority (#6228): the exact current green
-  TEST source C and immutable image D, a signed functional PASS, and explicit approval of the
-  concrete plan. `make deploy-prod SHA=<C> IMAGE_DIGEST=<D> PROMOTION_PLAN=<absolute-path>` and the
+  Normal production promotion uses protected `stable` authority (#6228): TEST-qualified source C
+  and immutable image D, a fresh signed functional PASS, and explicit approval of the concrete plan.
+  C must be equal to or an ancestor of current `test`, so a later TEST advance can proceed during
+  promotion. Stable identity and the protected merge remain subject to the existing checks. `make deploy-prod SHA=<C> IMAGE_DIGEST=<D> PROMOTION_PLAN=<absolute-path>` and the
   native host adapter enforce admission before effects. Protected merge M is authority evidence;
   the running version remains C/D. The operator's read context must supply full required stable
   protection and Actions evidence on the execution host; controller credentials do not imply

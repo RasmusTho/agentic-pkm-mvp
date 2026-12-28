@@ -122,7 +122,7 @@ def generate_plan(
 
     Args:
         stable_ref: The current protected stable authority baseline.
-        target_ref: The exact current TEST-qualified source to promote.
+        target_ref: The TEST-qualified source to promote.
         output_dir: Directory where the markdown artifact is written.
                     Defaults to ops/promotions/.
 

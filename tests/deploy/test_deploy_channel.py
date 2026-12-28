@@ -4199,7 +4199,7 @@ def test_bws_supervisor_launcher_uses_declared_runtime_dependencies():
     launcher = (REPO_ROOT / 'scripts/postgres_deploy_service.py').read_text(encoding='utf-8')
     unit = (REPO_ROOT / 'config/systemd/yggdrasil-bws-deploy@.service').read_text(encoding='utf-8')
 
-    assert manifest.splitlines() == [
+    assert [line for line in manifest.splitlines() if line and not line.startswith('#')] == [
         'bitwarden-sdk==2.1.0',
         'psycopg[binary]==3.2.10',
         'PyYAML==6.0.3',
@@ -4223,6 +4223,10 @@ def test_bws_supervisor_launcher_uses_declared_runtime_dependencies():
         'cryptography==49.0.0',
         'cffi==2.0.0',
         'pycparser==3.0',
+        'jsonschema==4.23.0',
+        'referencing==0.37.0',
+        'httpx==0.27.2',
+        'requests==2.33.0',
     ]
     assert launcher.splitlines()[0] == f'#!{runtime_python}'
     assert 'ExecStart=/usr/local/libexec/yggdrasil-bws-deploy serve %i' in unit

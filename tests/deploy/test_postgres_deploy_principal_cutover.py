@@ -511,3 +511,37 @@ def test_native_cutover_reuses_existing_stopped_window_and_failure_fence(native,
         assert len(native.activations) == 1
     finally:
         boundary.close()
+
+
+def test_native_cutover_tampered_clean_dispatch_is_stable(native, tmp_path, monkeypatch):
+    from app.instance.principal_fence import principal_floor_recorded
+    from tests.deploy._principal_cutover_harness import NativeShellBoundary
+
+    boundary = NativeShellBoundary(native, tmp_path, monkeypatch, 'tampered-clean')
+    native.wrapper = boundary.run
+    try:
+        assert host.main(_cli(native)) == 78
+        # A pending worker can outlive the fixture and dispatch a guard after its
+        # lock descriptor has been released. Require the actual shell to finish.
+        assert native.supervisor.operation.finished.wait(2)
+        assert boundary.output is not None, 'native shell timed out before returning'
+        assert not boundary.errors, boundary.errors
+        assert 'role-write' in boundary.events
+        assert dict(boundary.results)['principal-verify-cutover-clean-failure'] != 0
+        assert 'deployment-release' not in boundary.events
+        assert not principal_floor_recorded(boundary.runtime.registry)
+        assert (boundary.runtime.ledger.root / (
+            'deployment-' + native.cfg.channel + '-restart-fence.json')).exists()
+    finally:
+        boundary.close()
+
+
+def test_native_guard_after_lock_release_reports_lifecycle_violation():
+    from tests.deploy._principal_cutover_harness import NativeShellBoundary
+
+    boundary = NativeShellBoundary.__new__(NativeShellBoundary)
+    boundary.events = []
+    boundary.native = SimpleNamespace(supervisor=SimpleNamespace(
+        operation=SimpleNamespace(effects=SimpleNamespace(lock_fd=None))))
+    with pytest.raises(AssertionError, match='native guard dispatched after lock release'):
+        boundary._dispatch({'kind': 'guard', 'args': [], 'held': None})

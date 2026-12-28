@@ -2012,11 +2012,9 @@ transaction also checks the prospective combined application/control Python inve
 same 4096-file and 64 MiB limits. Its maximum manifest size is derived from the two bounded source
 inventories plus the fixed contract and launcher entries: `2 * 4096 + 2 = 8194`. This counts at
 most one entry per old or candidate source path, covering create/update/delete accounting, plus the
-contract and launcher entries. Candidate verification still refuses deleted sources under its
-existing contract. Before backup it also adds the created application/control source files to the
-measured current 32,768 directory-entry count and refuses a prospective overflow. The file
-transaction never creates parent directories, so each new source file adds one entry and updates
-add none. The lower full-source validator repeats the manifest-entry and 64 MiB aggregate-payload
+contract and launcher entries. Before backup the transaction adds new source files to the
+measured current 32,768 directory-entry count. It takes no credit for planned removals.
+The file mechanic can create missing parents for new files under the #6751 rules. The lower full-source validator repeats the manifest-entry and 64 MiB aggregate-payload
 checks before backup; the generic public-file path retains its 192-entry limit, and loaded-module
 provenance retains its independent 190-module limit. These budgets do not change file/path,
 ownership, root identity, hash, mode, writer, caller, generation, admission, or compensation guards.
@@ -2086,14 +2084,42 @@ selected checkout and source/control roots, plus required in-root anchors, retai
 `0700`/`0755` checks. Sticky/shared or writable ancestors, symlinks, foreign owners, and a `0750`
 selected root still refuse; no-follow identity and file-mode checks are unchanged.
 
+The DEV/TEST full-source transaction permits one specific retirement (#7033). The files present
+only in the old application Python inventory must match all 17 Python files removed by #6862.
+The installer checks their exact paths and SHA-256 digests from Git parent
+`7efe12f4ea4dc79b10e1183cc243b58271141293`, single-link regular file identities, root ownership and
+mode `0644`. Partial sets, extra removals, candidate conflicts and any change to these originals
+refuse installation. A normal upgrade with no removals follows the existing path. The generic file
+installer, control root, other file types and directories receive no removal permission.
+
+The same durable backup bundle stores each original before service stop. A null
+`after_sha256` in its manifest denotes an absent target, distinct from an empty file. After the
+verified stop, the transaction rechecks the originals and backup, removes the files under the
+exclusive reservation, syncs their parent directories and verifies absence and the complete new
+inventory. If compensation is required, the live handle restores the saved contents and modes
+only into still-absent names. A foreign occupant or damaged backup prevents a successful restore
+claim. Retain the bundle and unresolved owner for reconciliation in that case.
+
 Before mutation, the transaction checks the exact candidate Git tree without importing or executing
 candidate modules, compares it with the current no-follow disk inventory, validates candidate file
-modes and JSON separately, and refuses missing, untracked, duplicate, deleted, symlinked,
+modes and JSON separately, and refuses missing, untracked, duplicate, unexpectedly deleted, symlinked,
 unsupported, oversized, ambiguous, or drifting evidence. It prepares one backup handle for all
-changed public files. The existing terminal deployment and writer census are captured as
-before-state evidence and must remain identical at each recheck. Their revision and image may differ
-from the separately verified requested candidate. An ordinary existing-secrets terminal plan may
-omit authority cutover. That path reloads and matches the existing native owner configuration,
+changed public files. The terminal deployment, container census and retained state must remain
+identical at each recheck. The source installer binds the two managed Compose file hashes separately
+from the remaining execution inputs, using the same reads. Before backup it verifies the manifest
+against the original hashes and candidate payloads for `docker-compose.yaml` and the selected
+channel's `docker-compose.<channel>.yml`. Pre-stop checks and recovery still require the original
+snapshot. Only the successful installation's final check expects the exact planned hashes for
+changed files. Only for the pinned base-file hashes from `5a4c647bb` to `a28247820` (#7045),
+the installer also predicts the complete final census from the original observations with
+`app.workers.outbox_worker` replaced by `app.cli.outbox_worker` at the end of the rendered worker
+command. It requires this exact change. Other hash pairs require an unchanged rendered configuration.
+The worker preflight, all other rendered fields, unchanged files, other overlays, resolved
+environment, mounts and all other protected inputs must still match. Unexpected drift stops the new
+generation and retains ownership evidence. Ordinary source operations retain the complete
+execution fingerprint. The terminal deployment's revision and image may differ from the separately
+verified requested candidate. An ordinary existing-secrets terminal plan may omit authority cutover.
+That path reloads and matches the existing native owner configuration,
 requires the explicit pin/runtime `VAULT_HOST_ROOT` to agree with the installed DEV/TEST channel,
 root selectors and mounts, and uses the same complete writer and retained-state census. It does
 not synthesize a binding or cutover selection. A plan carrying authority cutover still validates
@@ -3036,6 +3062,16 @@ startup-convergence window before starting automatic verification or writing `co
 unavailable or persistently false proof remains pending. After worker loss, missing
 terminal/quiescence proof stays pending; a released kernel lock is not success and does not remove
 the channel admission directory.
+
+
+Before a native PROD operation is bound, the worker verifies the existing host-global
+ownership ledger and key at the configured path, the absolute watcher runtime file,
+credential-free database selectors, the pinned deploy runtime packages, and the
+current channel pin and matching pinned-image deployment receipt. It refuses missing
+or inconsistent host state without creating replacement authority. Preserve the
+current and previous pins, pending migration marker when present, and latest receipt
+when changing tooling roots. See [Native channel host configuration](../runbooks/RUNBOOK_TARS_PLATFORM.md#native-channel-host-configuration)
+for installation and recovery boundaries.
 
 For initialized data, the candidate must authenticate to the active PostgreSQL role with real
 password authentication. The probe and Compose share one effective credential-free connection snapshot:

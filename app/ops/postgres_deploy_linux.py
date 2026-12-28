@@ -899,6 +899,24 @@ class SourceIdentityRuntimeSnapshot:
     # Private observation only; ordinary deployments need not export the host
     # interpolation selector into their installed container environment.
     host_root: str | None = None
+    # Private source-installation evidence. The ordinary execution digest
+    # remains unchanged, including both Compose hashes.
+    installation_context_sha256: str = ''
+    installation_compose: tuple[tuple[str, str], ...] = ()
+    projected_outbox_census: str = ''
+
+
+def _project_outbox_command(compose: dict[str, Any]) -> dict[str, Any] | None:
+    """Predict only the worker module rename. Keep the whole preflight and every other input."""
+    services = compose['services']
+    worker = services['worker']
+    command = worker.get('command')
+    old = 'app.workers.outbox_worker'
+    if (not isinstance(command, list) or len(command) != 3 or command[:2] != ['/bin/bash', '-c']
+            or not isinstance(command[2], str) or not command[2].endswith('fi && exec python -m ' + old)):
+        return None
+    updated = [*command[:2], command[2].removesuffix(old) + 'app.cli.outbox_worker']
+    return {**compose, 'services': {**services, 'worker': {**worker, 'command': updated}}}
 
 
 _MAX_LEGACY_MOUNT_ORDER_CANDIDATES = 4096
@@ -1784,8 +1802,44 @@ class LinuxEffects:
             '-f', str(cfg.root / 'docker-compose.yaml'), '-f', str(cfg.root / ('docker-compose.' + cfg.channel + '.yml')),
             *overlays, '-p', 'pkm-' + cfg.channel], env)
 
+    def require_native_host_configuration(self, target_revision: str, target_digest: str | None, target_scope: str) -> None:
+        from app.ops.native_host_configuration import (
+            NativeHostConfigurationError, configured_watcher_path, require_deploy_runtime_dependencies,
+            require_ownership_ledger, require_retained_channel_state,
+        )
+
+        cfg = self.config
+        # The retained production ledger and receipt are existing authority.
+        # Fresh DEV/TEST bootstrap has a different, separately fenced lifecycle.
+        if cfg.channel != 'prod':
+            return
+        try:
+            runtime = configured_watcher_path(cfg.runtime_env_file, os.environ)
+            try:
+                validate_database_inputs(os.environ, [cfg.root / 'config/deploy' / (cfg.channel + '.env'), runtime],
+                                         channel_pin=True)
+            except (PostgresDeployError, DatabaseCredentialError):
+                raise NativeHostConfigurationError('database_credentials_refused') from None
+            configured = os.environ.get('INSTANCE_OWNERSHIP_HOST_STATE_DIR')
+            if configured is None:
+                root = _runtime_user_ownership_state_dir(cfg.uid, os.environ.get('XDG_STATE_HOME'))
+            else:
+                root = Path(configured)
+            require_ownership_ledger(root, cfg.uid, cfg.gid)
+            require_retained_channel_state(cfg.root, cfg.channel, target_revision, target_digest, target_scope)
+            require_deploy_runtime_dependencies()
+        except NativeHostConfigurationError as exc:
+            # Only the finite reason is emitted. Paths and connection values remain private.
+            payload = (
+                'PRIORITY=3\nSYSLOG_IDENTIFIER=yggdrasil-bws-deploy\n'
+                f'MESSAGE=native host configuration refused: reason={exc.reason}\n'
+            ).encode('ascii')
+            _emit_native_diagnostic(payload)
+            raise
+
     def validate_plan(self, plan: DeployPlan) -> None:
         plan.validate()
+        self.require_native_host_configuration(plan.revision, plan.image_digest, plan.activation_scope)
         consumer_set = set(plan.consumers)
         allowed_consumer_sets = {_full_deploy_consumers(plan.channel)}
         strict_admission = bool(self.operation_id) and not (
@@ -2931,15 +2985,31 @@ class LinuxEffects:
         child_environment = _closed_source_helper_environment(
             api_environment, resolved_environment,
         )
+        files = [(str(path), stable_hash(path)) for path in input_paths]
         execution_payload = _source_identity_execution_payload(
-            files=[(str(path), stable_hash(path)) for path in input_paths],
+            files=files,
             child_environment=child_environment,
             resolved_environment=resolved_environment,
             container_root=container_root,
             vault_overlay=vault_overlay,
             unset_environment=api_unset_environment,
         )
-        census_fingerprint = retained_state_fingerprint = ''
+        installation_context = ''
+        installation_compose: tuple[tuple[str, str], ...] = ()
+        if source_installation:
+            # Bind the two managed digests separately from every other input.
+            # Both projections use the very same reads and resolved environment.
+            managed = {str(cfg.root / name): name for name in (
+                'docker-compose.yaml', f'docker-compose.{cfg.channel}.yml',
+            )}
+            installation_compose = tuple((managed[path], digest) for path, digest in files if path in managed)
+            context = {**execution_payload, 'files': [
+                (path, None if path in managed else digest) for path, digest in files
+            ]}
+            installation_context = hashlib.sha256(json.dumps(
+                context, sort_keys=True, separators=(',', ':'),
+            ).encode()).hexdigest()
+        census_fingerprint = retained_state_fingerprint = projected_outbox_census = ''
         if current_state:
             from app.ops.native_source_admission import strict_census
 
@@ -2947,6 +3017,13 @@ class LinuxEffects:
                 rows, ids=ids, compose=compose_payload, channel=cfg.channel,
                 transitioning_writers=transitioning_writers, source_installation=source_installation,
             )
+            # Compute the expected census from the same observation, before
+            # mutation. Only the pinned manifest pair may select this digest.
+            if source_installation and (projected := _project_outbox_command(compose_payload)) is not None:
+                projected_outbox_census, _ = strict_census(
+                    rows, ids=ids, compose=projected, channel=cfg.channel,
+                    transitioning_writers=transitioning_writers, source_installation=True,
+                )
             repeated = _command([
                 'docker', 'ps', '--all', '--no-trunc', '--filter',
                 'label=com.docker.compose.project=pkm-' + cfg.channel,
@@ -2970,6 +3047,9 @@ class LinuxEffects:
             census_fingerprint=census_fingerprint,
             retained_state_fingerprint=retained_state_fingerprint,
             host_root=selected_root,
+            installation_context_sha256=installation_context,
+            installation_compose=installation_compose,
+            projected_outbox_census=projected_outbox_census,
         )
 
     def channel_lock_owner(self) -> bytes | None:
@@ -4555,6 +4635,9 @@ class SupervisedOperation:
             )
         ):
             raise PostgresDeployError()
+        # Refuse invalid host state before even binding a new operation journal.
+        if self.plan.channel == 'prod':
+            self.effects.require_native_host_configuration(self.plan.revision, self.plan.image_digest, self.plan.activation_scope)
         self.effects.config.journal.bind_request(self.operation_id, self.plan, self.bootstrap, create=True)
         worker = DeployWorker(self.effects.config.journal, self.effects)
         # Coordination only: no pins, writers, volumes or Docker mutation.

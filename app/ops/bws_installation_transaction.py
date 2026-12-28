@@ -18,7 +18,7 @@ import errno
 import importlib.util
 import subprocess
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 import re
 import socket
@@ -62,6 +62,12 @@ _DEPLOY_TOOLING_MODES = {
     "scripts/lib/deploy_channel_compose.sh": 0o644,
     "scripts/lib/instance_state_deployment.sh": 0o644,
 }
+# #7045: only this exact Git base-file transition (5a4c647bb -> a28247820)
+# changes the rendered worker command. Other revisions must preserve the census.
+_OUTBOX_COMPOSE_TRANSITION = (
+    "346b48a71809b4aca8d695d3cec7b243523e00bca89d666b6645ed374576131d",
+    "582ca48c4b0f310b067ff3db3dcbb602f3b7dc400c65b473b21ed26c45279c79",
+)
 _CANDIDATE_CLEAN_PATHS = ("app", "scripts", "docker-compose.yaml", "docker-compose.dev.yml",
                           "docker-compose.test.yml", _CONTRACT.as_posix())
 _BACKUP_DIRECTORY = Path("/var/lib/yggdrasil/bws-deploy-convergence")
@@ -348,13 +354,15 @@ class _WriterSnapshot:
     terminal_operation_id: str
     terminal_stage: str
     installed_fingerprint: str
-    execution_fingerprint: str
+    execution_context_sha256: str
+    compose_files: tuple[tuple[str, str], ...]
     running_writers: tuple[str, ...]
     existing_writers: tuple[str, ...]
     census_fingerprint: str
     retained_state_fingerprint: str
     container_root: str
     vault_overlay: str
+    projected_outbox_census: str = ""
 
 
 def _refuse() -> NoReturn:
@@ -1449,6 +1457,8 @@ def _old_disk_state(config: Any, request: dict[str, str]) -> dict[str, object]:
 
 def _git_source_files(root: Path, revision: str) -> dict[str, tuple[bytes, int]]:
     """Read the exact tracked app/scripts Python tree without importing candidate code."""
+    from app.ops.bws_control_installation import _RETIRED_6862
+
     if re.fullmatch(r"[0-9a-f]{40}", revision) is None:
         _refuse()
     environment = _git_environment()
@@ -1481,7 +1491,9 @@ def _git_source_files(root: Path, revision: str) -> dict[str, tuple[bytes, int]]
             if mode == "120000" or mode == "160000" or kind not in {"blob", "tree"}:
                 _refuse()
             if kind == "tree":
-                if mode != "040000":
+                # A directory at a retirement path is a conflict even when it
+                # contains no Python blobs and would disappear from the inventory.
+                if mode != "040000" or path in _RETIRED_6862:
                     _refuse()
                 continue
             if mode not in {"100644", "100755"}:
@@ -1636,7 +1648,7 @@ def candidate_manifest(
     backup_root: Any, git_show: Any, git_source_files: Any = None, git_file_mode: Any = None,
 ) -> tuple[tuple[Any, ...], dict[tuple[str, str], bytes], dict[str, Any]]:
     """Build an exact candidate delta from an old disk snapshot and Git tree."""
-    from app.ops.bws_control_installation import Change
+    from app.ops.bws_control_installation import Change, _RETIRED_6862
     from app.ops.bws_installation_lifecycle import _LifecycleCloseUncertain
     from app.ops.host_secret_contract import load_host_secret_contract_bytes
 
@@ -1763,8 +1775,21 @@ def candidate_manifest(
                 continue
             candidate_paths = set().union(*(package_paths[package] for package in cast(list[str], package_list)))
             target_paths = candidate_paths if root_name == "application" else old_paths
-            if not old_paths <= target_paths or not target_paths:
+            if not target_paths:
                 _refuse()
+            missing = old_paths - candidate_paths
+            if missing:
+                if root_name != "application" or missing != set(_RETIRED_6862):
+                    _refuse()
+                for relative in sorted(missing):
+                    key = (root_name, relative)
+                    original = old_by_key[key]
+                    if original["mode"] != 0o644 or original["sha256"] != _RETIRED_6862[relative]:
+                        _refuse()
+                    # Keep retirement in the post-stop target group. An empty
+                    # payload alone is a normal file, only a null digest retires.
+                    payloads[key] = b""
+                    changes.append(Change(root_name, relative, _RETIRED_6862[relative], 0o644, None, 0o644))
             for relative in sorted(target_paths):
                 candidate_raw, candidate_mode = candidate_file_data[relative]
                 key = (root_name, relative)
@@ -1799,10 +1824,7 @@ def candidate_manifest(
                             ),
                         )
 
-        # The transaction only writes files into already-existing parents.
-        # Each newly admitted source path therefore adds exactly one directory
-        # entry to the post-install scan; updates add none and directory
-        # creation remains impossible in the lower file mechanic.
+        # Keep the existing new-file bound without crediting any retirements.
         prospective_source_entries = source_inventory_entry_count + sum(
             change.root in {"application", "control"} and change.before_sha256 is None
             for change in changes
@@ -2090,7 +2112,36 @@ def _require_writer_snapshot(value: object, request: dict[str, str]) -> _WriterS
             or type(value.terminal_image_digest) is not str
             or re.fullmatch(r"sha256:[0-9a-f]{64}", value.terminal_image_digest) is None):
         _refuse()
+    if (re.fullmatch(r"[0-9a-f]{64}", value.execution_context_sha256) is None
+            or tuple(name for name, _ in value.compose_files) != (
+                "docker-compose.yaml", f"docker-compose.{value.channel}.yml",
+            )
+            or any(re.fullmatch(r"[0-9a-f]{64}", digest) is None for _, digest in value.compose_files)):
+        _refuse()
     return value
+
+
+def _installed_writer_snapshot(
+    baseline: _WriterSnapshot, changes: tuple[Any, ...], payloads: dict[tuple[str, str], bytes],
+) -> _WriterSnapshot:
+    """Derive the exact success target before backup. All other checks use the original baseline."""
+    expected = dict(baseline.compose_files)
+    for change in changes:
+        if change.path not in expected:
+            continue
+        if (change.root != "application" or change.before_sha256 != expected[change.path]
+                or change.after_sha256 != _sha(payloads[(change.root, change.path)])):
+            _refuse()
+        expected[change.path] = change.after_sha256
+    target = replace(baseline, compose_files=tuple(expected.items()))
+    if (dict(baseline.compose_files)["docker-compose.yaml"],
+            expected["docker-compose.yaml"]) == _OUTBOX_COMPOSE_TRANSITION:
+        if not re.fullmatch(r"[0-9a-f]{64}", baseline.projected_outbox_census):
+            _refuse()
+        # The new command cannot itself produce an old-to-new projection.
+        target = replace(target, census_fingerprint=baseline.projected_outbox_census,
+                         projected_outbox_census="")
+    return target
 
 
 def _current_writer_snapshot(effects: Any, request: dict[str, str]) -> _WriterSnapshot:
@@ -2148,7 +2199,9 @@ def _current_writer_snapshot(effects: Any, request: dict[str, str]) -> _WriterSn
             terminal_operation_id=receipt.operation_id,
             terminal_stage=receipt.stage,
             installed_fingerprint=snapshot.installed_fingerprint,
-            execution_fingerprint=snapshot.execution_fingerprint,
+            execution_context_sha256=snapshot.installation_context_sha256,
+            compose_files=snapshot.installation_compose,
+            projected_outbox_census=snapshot.projected_outbox_census,
             running_writers=snapshot.running_writers,
             existing_writers=snapshot.existing_writers,
             census_fingerprint=snapshot.census_fingerprint,
@@ -3011,6 +3064,7 @@ def _execute_source_installation(channel: str, raw_request: object, ports: Any) 
                     changes, payloads, manifest_proof = ports.source_manifest(
                         old_state, config, request, roots, backup_root,
                     )
+                    installed_snapshot = _installed_writer_snapshot(baseline, changes, payloads)
                     roots = {name: root for name, root in roots.items()
                              if name in manifest_proof["changed_roots"]}
                     prebackup_gate = "descriptor_capacity"
@@ -3201,7 +3255,7 @@ def _execute_source_installation(channel: str, raw_request: object, ports: Any) 
                         final_snapshot = _require_writer_snapshot(
                             ports.preflight(effects, request), request,
                         )
-                        if final_snapshot != baseline:
+                        if final_snapshot != installed_snapshot:
                             try:
                                 service.stop_new()
                             except Exception:

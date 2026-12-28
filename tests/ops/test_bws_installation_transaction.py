@@ -633,7 +633,7 @@ def _empty_control_manifest_case(monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 
     return SimpleNamespace(
         app_root=app_root, control_root=control_root, config=config, profile=profile,
-        roots=roots, invoke=invoke, candidate_tooling=candidate_tooling, backup=backup,
+        roots=roots, invoke=invoke, candidate_tooling=candidate_tooling, backup=backup, candidate_tree=candidate_tree,
     )
 
 
@@ -1986,6 +1986,8 @@ def test_live_preflight_keeps_existing_terminal_identity_separate_from_candidate
     journal = SimpleNamespace(read=lambda: receipt, bound_plan=lambda _operation_id: plan)
     runtime = SimpleNamespace(
         installed_fingerprint="1" * 64, execution_fingerprint="2" * 64,
+        installation_context_sha256="3" * 64, projected_outbox_census="6" * 64,
+        installation_compose=(("docker-compose.yaml", "4" * 64), ("docker-compose.dev.yml", "5" * 64)),
         running_writers=("api", "worker", "watcher"),
         existing_writers=("api", "worker", "watcher"),
         census_fingerprint="3" * 64, retained_state_fingerprint="4" * 64,
@@ -2000,6 +2002,7 @@ def test_live_preflight_keeps_existing_terminal_identity_separate_from_candidate
 
     snapshot = transaction._current_writer_snapshot(effects, request)
 
+    assert snapshot.projected_outbox_census == runtime.projected_outbox_census
     assert snapshot.terminal_revision == "c" * 40
     assert snapshot.terminal_image_digest == "sha256:" + "d" * 64
     assert snapshot.terminal_revision != request["candidate_sha"]
@@ -2277,7 +2280,8 @@ def _transaction_fixture(
                 terminal_operation_id=terminal_operation_id,
                 terminal_stage="committed",
                 installed_fingerprint="1" * 64,
-                execution_fingerprint="2" * 64,
+                execution_context_sha256="2" * 64,
+                compose_files=(("docker-compose.yaml", "4" * 64), (f"docker-compose.{channel}.yml", "5" * 64)),
                 running_writers=("api", "worker", "watcher"),
                 existing_writers=("api", "worker", "watcher"),
                 census_fingerprint="3" * 64,
@@ -4343,3 +4347,293 @@ def test_idle_supervisor_profile_loads_every_lazy_journal_module():
     )
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == "[]"
+
+
+def _retirement_manifest_case(monkeypatch, tmp_path, channel, fault=None):
+    control = importlib.import_module("app.ops.bws_control_installation")
+    # Pin the path/digest pairs generated from 7efe12f4e (the parent of #6862).
+    assert len(control._RETIRED_6862) == 17
+    assert hashlib.sha256(repr(sorted(control._RETIRED_6862.items())).encode()).hexdigest() == (
+        "7a6d94392ffac7c0fefa064713648f8f3cdccf9fbf669145fc26d254265d51c8"
+    )
+    fixture = _empty_control_manifest_case(monkeypatch, tmp_path, channel=channel)
+    originals = {p: f"# synthetic {i}\n".encode() for i, p in enumerate(control._RETIRED_6862)}
+    monkeypatch.setattr(control, "_RETIRED_6862", {p: transaction._sha(v) for p, v in originals.items()})
+    first = next(iter(originals))
+    for name, data in originals.items():
+        if fault == "partial" and name == first:
+            continue
+        root = fixture.control_root if fault == "control" and name == first else fixture.app_root
+        path = root / name
+        _owned_dir(path.parent)
+        path.write_bytes(b"unexpected" if fault == "bytes" and name == first else data)
+        path.chmod(0o755 if fault == "mode" and name == first else 0o644)
+    if fault == "extra":
+        (fixture.app_root / "app/extra.py").write_bytes(b"extra")
+    if fault == "candidate":
+        fixture.candidate_tree[first] = (originals[first], 0o644)
+    request = {k: fixture.profile[k] for k in ("channel", "operation_id", "candidate_sha", "image_digest")}
+    fixture.profile.update(transaction._old_disk_state(fixture.config, request))
+    return fixture, originals
+
+
+@pytest.mark.parametrize("channel", ["dev", "test"])
+@pytest.mark.parametrize("fault", [None, "partial", "extra", "mode", "bytes", "control", "candidate"])
+def test_source_manifest_limits_retirement_to_6862(monkeypatch, tmp_path, channel, fault):
+    fixture, originals = _retirement_manifest_case(monkeypatch, tmp_path, channel, fault)
+    if fault:
+        with pytest.raises(RuntimeError, match="bws_installation_transaction_refused"):
+            fixture.invoke()
+        assert not list(Path(fixture.backup.path).iterdir())
+        return
+    changes, payloads, proof = fixture.invoke()
+    retired = {change.path: change for change in changes if change.after_sha256 is None}
+    assert set(retired) == set(originals)
+    for name, change in retired.items():
+        assert change.root == "application" and change.before_mode == 0o644
+        assert change.before_sha256 == transaction._sha(originals[name])
+        assert payloads[(change.root, name)] == b""
+    assert not set(originals).intersection(row["path"] for row in proof["candidate_files"])
+
+
+@pytest.mark.parametrize("channel", ["dev", "test"])
+@pytest.mark.parametrize("stop_error", [False, True])
+def test_retirement_follows_verified_supervisor_stop(monkeypatch, secure_tmp_path, channel, stop_error):
+    control = importlib.import_module("app.ops.bws_control_installation")
+    fixture, originals = _retirement_manifest_case(monkeypatch, secure_tmp_path, channel)
+    fixture.config.journal = object()
+    request, ports, admission, service, events, _, _ = _transaction_fixture(
+        channel=channel, config_override=fixture.config, stop_old_error=stop_error,
+    )
+    for key in ("candidate_sha", "image_digest", "operation_id"):
+        request[key] = fixture.profile[key]
+    admission.caller_identity = {"launcher_sha256": fixture.profile["launcher_sha256"]}
+    service.launcher_before = bws_installation_lifecycle._public_launcher_bytes()
+    transaction._LAUNCHER.write_bytes(service.launcher_before)
+    transaction._LAUNCHER.chmod(0o755)
+    changes, payloads, proof = fixture.invoke()
+    service.launcher_after = payloads[("launcher", "yggdrasil-bws-deploy")]
+    ports.old_state = lambda *_: fixture.profile
+    ports.roots = lambda *_: (fixture.roots, fixture.backup)
+    ports.source_manifest = lambda *_: (changes, payloads, proof)
+    monkeypatch.setattr(control, "_source_descriptor_capacity_snapshot", lambda: (0, 10000, 10000))
+
+    def prepare(roots, changes, payloads, backup, bundle, **kwargs):
+        return control._prepare_full_source_files(
+            roots=roots, changes=changes, payloads=payloads, backup_root=backup, bundle_name=bundle, **kwargs,
+        )
+
+    def apply(handle, keys):
+        assert admission.active
+        assert all((fixture.app_root / name).read_bytes() == data for name, data in originals.items())
+        if keys != (("launcher", "yggdrasil-bws-deploy"),):
+            assert service.phase == "stopped_checked"
+            events.append("retire_sources")
+        return control.apply_public_files(handle, target_keys=keys)
+
+    def profile(*_):
+        rows, _, _, _ = transaction._source_file_inventory(
+            {"application": fixture.app_root, "control": fixture.control_root},
+        )
+        assert rows == proof["candidate_files"]
+        assert not any((fixture.app_root / name).exists() for name in originals)
+        module = next(row for row in rows if row["path"] == "app/ops/postgres_deploy_linux.py")
+        entry = {k: module[k] for k in ("path", "root", "mode", "sha256")}
+        events.append("checked_disk_profile")
+        return transaction._candidate_profile(fixture.profile, payloads, {
+            **proof, "candidate_files": rows,
+            "candidate_modules": [dict(entry, module="app.ops.postgres_deploy_linux")],
+        })
+
+    ports.prepare = prepare
+    ports.apply_targets = apply
+    ports.compensate = control.compensate_public_files
+    ports.profile = profile
+    result = transaction._execute_source_installation(channel, request, ports)["source_installation"]
+    assert result["backup_manifest_sha256"], (result.get("prepare_refusal"), events[-12:])
+    if stop_error:
+        assert "retire_sources" not in events
+        assert result["status"] == "refused_before_stop"
+        assert all((fixture.app_root / name).read_bytes() == data for name, data in originals.items())
+    else:
+        assert result["status"] == "installed"
+        assert events.index("stop_old") < events.index("retire_sources") < events.index("start_new")
+        assert events.count("checked_disk_profile") >= 2
+
+
+def test_retirement_refuses_directory_at_original_path(tmp_path):
+    # A non-Python child would otherwise hide the collision from the Python inventory.
+    def git(*args):
+        return subprocess.check_output(["git", "-C", str(tmp_path), *args], env=transaction._git_environment())
+
+    git("init", "-q")
+    for package in ("app", "scripts"):
+        (tmp_path / package).mkdir()
+        (tmp_path / package / "__init__.py").write_bytes(b"")
+    git("add", "app", "scripts")
+    tree = git("write-tree").decode().strip()
+    assert set(transaction._git_source_files(tmp_path, tree)) == {"app/__init__.py", "scripts/__init__.py"}
+    occupied = tmp_path / "app/capture/writer.py"
+    occupied.mkdir(parents=True)
+    (occupied / "data.txt").write_bytes(b"synthetic")
+    git("add", "app")
+    conflict = git("write-tree").decode().strip()
+    with pytest.raises(RuntimeError, match="bws_installation_transaction_refused"):
+        transaction._git_source_files(tmp_path, conflict)
+
+
+@pytest.mark.parametrize("channel", ["dev", "test"])
+@pytest.mark.parametrize("selection", ["none", "base", "overlay", "both", "base_comment"])
+@pytest.mark.parametrize("drift", [
+    None, "foreign", "other_file", "resolved", "stale", "wrong_command", "wrong_prefix", "rendered",
+    "wrong_version", "unbound_command",
+])
+def test_installation_binds_final_compose_transition(tmp_path, monkeypatch, channel, selection, drift):
+    import yaml
+
+    from app.ops import postgres_deploy_linux as linux
+    from app.ops.bws_control_installation import Change
+
+    fixture = _ordinary_terminal_installation_fixture(tmp_path, monkeypatch, channel)
+    root = fixture.pin.parents[2]
+    base, overlay = "docker-compose.yaml", f"docker-compose.{channel}.yml"
+    names = {
+        "none": (), "base": (base,), "overlay": (overlay,), "both": (base, overlay), "base_comment": (base,),
+    }[selection]
+    rename = selection in ("base", "both")
+    manifest = fixture.ports.source_manifest
+    apply = fixture.ports.apply_targets
+    command = linux._command
+    # Render the actual worker entrypoint transition using a synthetic preflight.
+    old = "app.workers.outbox_worker"
+    new = "app.cli.outbox_worker"
+    original_base = (
+        "services:\n  worker:\n    command:\n      - /bin/bash\n      - -c\n      - >-\n"
+        f"        synthetic preflight\n        fi &&\n        exec python -m {old}\n"
+    ).encode()
+    candidate_base = original_base.replace(old.encode(), new.encode())
+    (root / base).write_bytes(original_base)
+    transition = (transaction._sha(original_base), transaction._sha(candidate_base))
+    monkeypatch.setattr(transaction, "_OUTBOX_COMPOSE_TRANSITION", transition)
+    originals = {p: (root / p).read_bytes() for p in (base, overlay)}
+    replacements = {p: originals[p] + f"# candidate {p}\n".encode() for p in names}
+    if rename:
+        replacements[base] = candidate_base + (b"# different version\n" if drift == "unbound_command" else b"")
+
+    def planned(*args):
+        changes, payloads, proof = manifest(*args)
+        for name, data in replacements.items():
+            changes += (Change("application", name, transaction._sha(originals[name]), 0o644,
+                               transaction._sha(data), 0o644),)
+            payloads[("application", name)] = data
+        return changes, payloads, proof
+
+    def install(handle, keys):
+        result = apply(handle, keys)
+        for name, data in replacements.items():
+            if ("application", name) in keys:
+                (root / name).write_bytes(data)
+        return result
+
+    def observe(argv, **kwargs):
+        raw = command(argv, **kwargs)
+        if argv[-3:] != ["config", "--format", "json"]:
+            return raw
+        config = json.loads(raw)
+        services = config["services"]
+        worker = yaml.safe_load((root / base).read_bytes())["services"]["worker"]
+        prefix, module = worker["command"][2].rsplit(" ", 1)
+        if "runtime_close" in fixture.events:
+            if drift == "resolved":
+                del services["api"]["environment"]["EMBED_PROVIDER"]
+            elif drift == "wrong_command":
+                module = "app.cli.foreign_worker"
+            elif drift == "wrong_prefix":
+                prefix = "foreign preflight\nfi && exec python -m"
+            elif drift == "rendered":
+                services["watcher"]["restart"] = "no"
+            elif drift == "wrong_version":
+                module = old if rename else new
+            elif drift == "unbound_command":
+                module = new
+        services["worker"]["command"] = [*worker["command"][:2], f"{prefix} {module}"]
+        return json.dumps(config)
+
+    preflight = fixture.ports.preflight
+
+    def check(effects, request):
+        if "runtime_close" in fixture.events:
+            if drift == "foreign":
+                (root / base).write_bytes((root / base).read_bytes() + b"# foreign\n")
+            elif drift == "other_file":
+                (root / "docker-compose.bws.yml").write_bytes(b"# unplanned overlay\n")
+            elif drift == "stale":
+                path = names[-1] if names else overlay
+                (root / path).write_bytes(originals[path] if names else b"# other\n")
+        return preflight(effects, request)
+
+    monkeypatch.setattr(linux, "_command", observe)
+    fixture.ports.source_manifest = planned
+    fixture.ports.apply_targets = install
+    fixture.ports.preflight = check
+    result = transaction._execute_source_installation(channel, fixture.request, fixture.ports)
+    receipt = result["source_installation"]
+    assert fixture.admission.receipt == receipt
+    if drift is None:
+        assert receipt["status"] == "installed"
+        assert "retire_channel_owner" in fixture.events
+        assert "stop_new" not in fixture.events
+        assert all((root / p).read_bytes() == replacements.get(p, originals[p]) for p in originals)
+    else:
+        assert receipt["status"] == "unknown"
+        assert fixture.events.index("runtime_close") < fixture.events.index("stop_new")
+        assert "retire_channel_owner" not in fixture.events
+
+
+@pytest.mark.parametrize("channel", ["dev", "test"])
+@pytest.mark.parametrize("fault", ["wrong_before", "wrong_after", "wrong_root", "early"])
+def test_source_installation_compose_evidence_is_exact(tmp_path, monkeypatch, channel, fault):
+    from app.ops.bws_control_installation import Change
+
+    fixture = _ordinary_terminal_installation_fixture(tmp_path, monkeypatch, channel)
+    effects = fixture.ports.effects(fixture.ports.configuration(channel))
+    name = "docker-compose.yaml"
+    path = fixture.pin.parents[2] / name
+    original = path.read_bytes()
+    target = b"services: {}\n# planned\n"
+
+    def snapshot(installation):
+        return effects.source_identity_runtime_snapshot(
+            None, require_running_capture=False, current_state=True, source_installation=installation,
+        )
+
+    ordinary = snapshot(False)
+    before = snapshot(True)
+    assert ordinary.execution_fingerprint == before.execution_fingerprint
+    assert ordinary.installation_compose == () and not ordinary.installation_context_sha256
+    assert dict(before.installation_compose)[name] == transaction._sha(original)
+    path.write_bytes(target)
+    after = snapshot(True)
+    assert after.execution_fingerprint == snapshot(False).execution_fingerprint != before.execution_fingerprint
+    assert dict(after.installation_compose)[name] == transaction._sha(target)
+    assert before.installation_context_sha256 == after.installation_context_sha256 != ""
+    path.write_bytes(original)
+
+    manifest = fixture.ports.source_manifest
+
+    def inconsistent(*args):
+        changes, payloads, proof = manifest(*args)
+        root = "control" if fault == "wrong_root" else "application"
+        old = b"wrong" if fault == "wrong_before" else original
+        changes += (Change(root, name, transaction._sha(old), 0o644, transaction._sha(target), 0o644),)
+        payloads[(root, name)] = b"wrong" if fault == "wrong_after" else target
+        if fault == "early":
+            path.write_bytes(target)
+        return changes, payloads, proof
+
+    fixture.ports.source_manifest = inconsistent
+    result = transaction._execute_source_installation(channel, fixture.request, fixture.ports)
+    assert result["source_installation"]["status"] == "refused_before_backup"
+    expected_gate = "qualified_writer_snapshot" if fault == "early" else "source_manifest"
+    assert result["source_installation"]["prebackup_gate"] == expected_gate
+    assert "prepare" not in fixture.events and "stop_old" not in fixture.events

@@ -151,6 +151,14 @@ def admitted(tmp_path, monkeypatch):
             return pr
         if '/git/commits/' in path:
             return commits[path.rsplit('/', 1)[-1]]
+        if f'/compare/{sha}...' in path:
+            target = path.split('...')[1].split('?')[0]
+            def ancestor(left, right):
+                return subprocess.run(['git', 'merge-base', '--is-ancestor', left, right],
+                                      cwd=repo, capture_output=True).returncode == 0
+            status = ('identical' if target == sha else 'ahead' if ancestor(sha, target)
+                      else 'behind' if ancestor(target, sha) else 'diverged')
+            return {'status': status}
         if '/compare/' in path:
             return comparison
         return github.api(method, path, data)
@@ -189,12 +197,66 @@ def test_promotion_requires_test_passed_candidate(admitted):
     assert accepted['image_digest'] == a['candidate'].digest
     for value in (a['baseline'], 'f' * 40):
         a['github'].refs['test'] = value
-        with pytest.raises(promotion.PromotionRefused, match='candidate_is_not_current_test'):
+        with pytest.raises(promotion.PromotionRefused, match='candidate_is_not_test_ancestor'):
             a['authorize']()
     a['github'].refs.pop('test')
     with pytest.raises(promotion.PromotionRefused, match='current_channel_ref_missing'):
         a['authorize']()
 
+
+
+def test_accepted_candidate_admitted_after_test_advances(admitted):
+    a = admitted
+    # The protected merge is a real descendant of the qualified candidate.
+    a['github'].refs['test'] = a['merged']
+    for phase in ('promotion', 'deploy'):
+        if phase == 'deploy':
+            a['execute']()
+        accepted = a['authorize'](phase)
+        assert accepted['candidate'] == asdict(a['candidate'])
+        assert accepted['image_digest'] == a['candidate'].digest
+
+
+def test_unaccepted_or_diverged_candidate_refused(admitted):
+    a = admitted
+    unrelated = _git(a['repo'], 'commit-tree', a['tree'], input='unrelated root\n')
+    a['github'].refs['test'] = unrelated
+    for phase in ('promotion', 'deploy'):
+        if phase == 'deploy':
+            a['execute']()
+        with pytest.raises(promotion.PromotionRefused, match='candidate_is_not_test_ancestor'):
+            a['authorize'](phase)
+    a['github'].refs['test'] = a['merged']
+    for run in a['github'].runs:
+        if '/test/' in run.get('display_title', ''):
+            run['conclusion'] = 'failure'
+    with pytest.raises(promotion.PromotionRefused, match='current_candidate_green_evidence_required'):
+        a['authorize']('deploy')
+
+
+def test_changed_stable_ref_still_refused(admitted):
+    a = admitted
+    a['github'].refs['test'] = a['merged']
+    a['github'].refs['stable'] = a['sha']
+    with pytest.raises(promotion.PromotionRefused, match='stable_baseline_changed'):
+        a['authorize']()
+    a['execute']()
+    a['github'].refs['stable'] = a['baseline']
+    with pytest.raises(promotion.PromotionRefused, match='protected_promotion_receipt_required'):
+        a['authorize']('deploy')
+
+
+def test_test_advances_during_functional_verification(admitted, monkeypatch):
+    a = admitted
+    original = receipts.prepare_prod_activation
+
+    def advance(*args, **kwargs):
+        result = original(*args, **kwargs)
+        a['github'].refs['test'] = a['merged']
+        return result
+
+    monkeypatch.setattr(receipts, 'prepare_prod_activation', advance)
+    assert a['authorize']()['candidate'] == asdict(a['candidate'])
 
 def test_protected_merge_preserves_tested_image_and_signed_baseline(admitted):
     a = admitted
@@ -368,11 +430,11 @@ def test_changed_frontier_during_real_functional_validation_refuses(admitted, mo
             a['evidence']['execution'] = {'pull_request': 9000, 'stable_sha': a['merged']}
             _write_plan(a['tmp_path'], a['evidence'])
         else:
-            a['github'].refs[changed] = a['merged']
+            a['github'].refs[changed] = a['baseline'] if changed == 'test' else a['merged']
         return result
 
     monkeypatch.setattr(receipts, 'prepare_prod_activation', concurrent_change)
-    with pytest.raises(promotion.PromotionRefused, match='promotion_plan_changed|promotion_ref_changed'):
+    with pytest.raises(promotion.PromotionRefused, match='promotion_plan_changed|promotion_ref_changed|candidate_is_not_test_ancestor'):
         a['authorize']()
 
 
@@ -455,7 +517,7 @@ def test_native_preflight_runs_real_admission_before_any_secret_read(admitted, m
     plan = DeployPlan('prod', a['sha'], tuple(DATABASE_CONSUMERS.values()), tuple(DATABASE_CONSUMERS),
                       image_digest=a['candidate'].digest, promotion_plan=str(a['plan']))
     a['github'].refs['test'] = a['baseline']
-    with pytest.raises(promotion.PromotionRefused, match='candidate_is_not_current_test'):
+    with pytest.raises(promotion.PromotionRefused, match='candidate_is_not_test_ancestor'):
         effects.preflight(plan)
     assert reads == []
     a['github'].refs['test'] = a['sha']
@@ -465,11 +527,12 @@ def test_native_preflight_runs_real_admission_before_any_secret_read(admitted, m
 
 
 
-@pytest.mark.parametrize('fault', ['missing_plan', 'stale_test', 'revoked', None])
+@pytest.mark.parametrize('fault', ['missing_plan', 'stale_test', 'revoked', 'missing_ledger', None])
 def test_supervised_bootstrap_admits_before_secrets_or_ready(admitted, monkeypatch, fault):
     from dataclasses import replace
     from types import SimpleNamespace
     from uuid import uuid4
+    from app.ops import native_host_configuration as native
     from app.ops import postgres_deploy_linux as linux
     from app.ops.host_secret_contract import load_host_secret_contract
     from app.ops.postgres_deploy import DATABASE_CONSUMERS, DeployJournal, DeployPlan, PostgresDeployError
@@ -515,15 +578,45 @@ def test_supervised_bootstrap_admits_before_secrets_or_ready(admitted, monkeypat
 
     monkeypatch.setattr(promotion, 'datetime', Clock)
     for key in ('DATABASE_URL', 'DB_DSN', 'POSTGRES_PASSWORD', 'PGPASSWORD',
-                'PGPASSFILE', 'PGSERVICE', 'PGSERVICEFILE'):
+                'PGPASSFILE', 'PGSERVICE', 'PGSERVICEFILE', 'BWS_ACCESS_TOKEN',
+                'WATCHER_RUNTIME_ENV_FILE', 'BWS_DEPLOY_RUNTIME_ENV_FILE', 'XDG_STATE_HOME'):
         monkeypatch.delenv(key, raising=False)
-    # External host discovery is isolated; source protocol validation and the
-    # promotion/signed/green/consumer readers run through their real paths.
+    # Use a private synthetic host state while keeping the actual preflight and
+    # promotion admission in the supervised path. Only package discovery is
+    # external to the test's temporary filesystem.
+    runtime = a['tmp_path'].resolve() / 'runtime.env'
+    runtime.write_text('')
+    ledger = a['tmp_path'].resolve() / 'ownership'
+    ledger.mkdir(mode=0o700)
+    for name in ('ownership-ledger.json', 'ownership-key.json'):
+        path = ledger / name
+        path.write_text('synthetic fixture')
+        path.chmod(0o600)
+    monkeypatch.setenv('INSTANCE_OWNERSHIP_HOST_STATE_DIR', str(ledger))
+    monkeypatch.setattr(native, 'require_deploy_runtime_dependencies', lambda: None)
+    pin = a['repo'] / 'config/deploy/prod.env'
+    pin.parent.mkdir(parents=True)
+    digest = 'sha256:' + 'c' * 64
+    pin.write_text(f"APP_IMAGE_TAG={a['baseline']}\nAPP_IMAGE_DIGEST_SUFFIX=@{digest}\n")
+    receipt = a['repo'] / 'ops/deployments/prod-latest.json'
+    retained = json.loads(receipt.read_text())
+    retained.update(sha=a['baseline'], image_digest=digest)
+    receipt.write_text(json.dumps(retained))
+    if fault == 'missing_ledger':
+        (ledger / 'ownership-ledger.json').unlink()
     monkeypatch.setattr(linux, '_capture_watch_configured', lambda _cfg: False)
     monkeypatch.setattr(linux, '_raw_representation_migration_pending', lambda *_a, **_kw: False)
     journal = DeployJournal(a['tmp_path'] / 'journal', 'prod')
-    config = SimpleNamespace(root=a['repo'], channel='prod', journal=journal, reader=reader)
+    config = SimpleNamespace(root=a['repo'], channel='prod', journal=journal, reader=reader,
+                             runtime_env_file=runtime, uid=os.getuid(), gid=os.getgid())
     effects = linux.LinuxEffects(config)
+    require_host = effects.require_native_host_configuration
+
+    def checked_host(*args):
+        require_host(*args)
+        events.append('host-preflight')
+
+    monkeypatch.setattr(effects, 'require_native_host_configuration', checked_host)
 
     def initialized():
         events.append('initialized')
@@ -544,16 +637,23 @@ def test_supervised_bootstrap_admits_before_secrets_or_ready(admitted, monkeypat
         path.write_text(json.dumps(registry))
     operation = linux.SupervisedOperation(effects, str(uuid4()), plan, bootstrap=True)
     operation.activation = ActivationBoundary()
-    if fault:
+    if fault == 'missing_ledger':
+        with pytest.raises(native.NativeHostConfigurationError) as error:
+            operation._run_locked()
+        assert error.value.reason == 'ownership_ledger_missing'
+        assert events == []
+        assert journal.read() is None
+        assert not operation.ready.is_set() and operation.empty is False
+    elif fault:
         with pytest.raises((promotion.PromotionRefused, PostgresDeployError)):
             operation._run_locked()
-        assert events == []
+        assert events == ['host-preflight']
         assert not operation.ready.is_set() and operation.empty is False
         assert journal.read().stage == 'aborted'
     else:
         with pytest.raises(BeforeActivation):
             operation._run_locked()
-        assert events == ['reader', *(['lookup'] * 8), 'initialized']
+        assert events == ['host-preflight', 'host-preflight', 'host-preflight', 'reader', *(['lookup'] * 8), 'initialized']
         assert operation.result() == {'pending': True, 'empty': True, 'ready': True}
         assert journal.read().stage == 'prepared'
 
