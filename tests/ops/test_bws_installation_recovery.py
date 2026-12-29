@@ -177,6 +177,7 @@ def test_launcher_without_start_permit_support_stays_stopped():
 
 @pytest.mark.parametrize("outcome", ["lost_response", "interrupted", "unknown", "compensated_stopped", "refused"])
 def test_prod_source_recovery_is_operation_bound(tmp_path, monkeypatch, outcome):
+    import json
     import os
     from pathlib import Path
     import sys
@@ -231,6 +232,25 @@ def test_prod_source_recovery_is_operation_bound(tmp_path, monkeypatch, outcome)
         case.grant.unlink()
         case.proof.unlink()
         monkeypatch.setattr(linux, "_command", lambda *_a, **_kw: pytest.fail("unexpected recovery effect"))
+        if outcome == "lost_response":
+            config = case.grant.parent / "prod.json"
+            original_config = config.read_bytes()
+            original_root = case.config.root
+            replacement = work / "other-root"
+            (replacement / "config/deploy").mkdir(parents=True)
+            case.config.root = replacement
+            config.write_text(json.dumps({"root": str(replacement)}))
+            assert reconcile()["status"] == "unresolved"
+            assert lock.read_bytes() == original_lock and case.owner.read_bytes() == original
+            case.config.root = original_root
+            config.write_bytes(original_config)
+            parent = lock.parent.parent
+            parent.rename(parent.with_name("saved"))
+            parent.mkdir()
+            assert reconcile()["status"] == "unresolved"
+            assert case.owner.read_bytes() == original
+            parent.rmdir()
+            parent.with_name("saved").rename(parent)
         if outcome == "interrupted":
             assert reconcile()["status"] == "unresolved" and not case.receipt.exists()
         else:

@@ -5017,3 +5017,69 @@ def test_approved_prod_source_installation_transaction(monkeypatch, secure_tmp_p
     with pytest.raises(owners.InstallationAdmissionRefused):
         with native.admission("prod", request):
             pytest.fail("replayed production approval")
+
+
+def test_prod_host_preflight_modules_match_fresh_supervisor(tmp_path):
+    """Neither process inherits pytest's already-loaded application packages."""
+    program = """
+import importlib.util
+import json
+import os
+from pathlib import Path
+import sys
+from types import SimpleNamespace
+root = Path(sys.argv[1])
+control = Path(sys.argv[2])
+sys.path.insert(0, str(root))
+sys.pycache_prefix = "/dev/null"
+sys.dont_write_bytecode = True
+spec = importlib.util.spec_from_file_location('bootstrap', root / 'scripts/postgres_deploy_service.py')
+launcher = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(launcher)
+launcher._install_source_loader(root)
+from app.ops import bws_installation_transaction as transaction
+from app.ops import postgres_deploy_linux as linux
+transaction._OWNER_UID, transaction._OWNER_GID = os.geteuid(), os.getegid()
+transaction._CONTROL_DIRECTORY = control
+def open_root(path, opened):
+    descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    opened.append(descriptor)
+    return descriptor
+transaction._open_absolute_directory = open_root
+class Boundary(Exception): pass
+def stop(*args, **kwargs): raise Boundary
+if sys.argv[3] == 'caller':
+    from app.release_channels import stable_promotion, promotion_receipt
+    from app.ops import heavy_acceptance, bws_installation_admission
+    class Host:
+        channel = 'prod'
+        runtime_env_file = property(stop)
+    try:
+        linux.LinuxEffects.require_native_host_configuration(
+            SimpleNamespace(config=Host()), 'a' * 40, None, 'full', source_installation=True)
+    except Boundary: pass
+    else: raise AssertionError('expected preflight to reach the synthetic host')
+    rows = transaction._source_modules(object(), {'application': root, 'control': control})
+    assert 'app.ops.native_host_configuration' in {row['module'] for row in rows}
+    print(json.dumps(rows))
+else:
+    transaction._source_file_inventory = stop
+    try:
+        transaction.loaded_source_profile(
+            SimpleNamespace(channel='prod', root=root),
+            operation_id='00000000-0000-4000-8000-000000000000', candidate_sha='a' * 40,
+            image_digest='sha256:' + 'b' * 64, caller_source_modules=json.load(sys.stdin))
+    except Boundary: pass
+    else: raise AssertionError('module matching must precede the inventory scan')
+"""
+    root = Path(__file__).resolve().parents[2]
+    control = tmp_path / "control"
+    control.mkdir(mode=0o700)
+    rows = ""
+    for role in ("caller", "supervisor"):
+        result = subprocess.run(
+            [sys.executable, "-I", "-B", "-c", program, str(root), str(control), role],
+            cwd=tmp_path, env={"PATH": os.defpath}, input=rows, capture_output=True, text=True, timeout=60,
+        )
+        assert result.returncode == 0, (role, result.stderr)
+        rows = result.stdout

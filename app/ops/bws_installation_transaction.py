@@ -1604,7 +1604,7 @@ def loaded_source_profile(
     if config.channel == "prod":
         # Match the verified installer's lazy promotion imports without re-running admission.
         for module_name in ("app.release_channels.stable_promotion", "app.release_channels.promotion_receipt",
-                            "app.ops.heavy_acceptance"):
+                            "app.ops.heavy_acceptance", "app.ops.native_host_configuration"):
             importlib.import_module(module_name)
 
     roots = {"application": config.root, "control": _CONTROL_DIRECTORY}
@@ -2632,17 +2632,37 @@ def _restart_restored_old(
     return "compensated_restored"
 
 
-def _require_prod_predecessor(root: Path) -> None:
-    """An older unfenced cleanup path cannot safely survive a crashed installer."""
+# SHA-256 of the fixed launcher and caller admission module shipped together
+# by #7032 (f0d060247) and #7059 (2f878c95b), before PROD could own a start.
+_PROD_FENCED_PREDECESSORS = frozenset({
+    ("89c3eb2ac70b0cf96e2826d0472c7bcb2a630ea911aac435f544b37e98c01dca",
+     "7e9be4b6772d76cedd3d7dfb66c755639a6875437350a889f6b4fc62c54813f4"),
+    ("7753dde4aedd9222cb87215f096e2f1b608ea3e034e59bd6362121159fc53691",
+     "3589c7dd2333e5a3d367b4b733c8a2a60e90d1936716f669258274effe5524d0"),
+})
+
+
+def _require_prod_predecessor(root: Path, checkout: Path, revision: str) -> None:
+    """An unfenced bootstrap component cannot safely survive a crashed installer."""
     from app.ops.bws_installation_lifecycle import _public_launcher_bytes
 
-    _require_source_only_launcher(_public_launcher_bytes(), require_preimport_reservation=True)
+    launcher = _public_launcher_bytes()
+    _require_source_only_launcher(launcher, require_preimport_reservation=True)
     opened: list[int] = []
     try:
         descriptor = _open_absolute_directory(root, opened)
         deployment, _ = _read_relative(descriptor, "app/ops/postgres_deploy_linux.py")
         _require_cleanup_shared_reservation(deployment)
         _require_startup_reservation_release(deployment)
+        reader_path = "app/ops/bws_installation_admission.py"
+        reader, _ = _read_relative(descriptor, reader_path)
+        if (_sha(launcher), _sha(reader)) not in _PROD_FENCED_PREDECESSORS:
+            # The common helper names also exist in the old DEV/TEST-only
+            # launcher. Match current behavior against the approved Git blobs.
+            candidate = _git_show(checkout, revision, "scripts/postgres_deploy_service.py")
+            if (_launcher_behavior(launcher) != _launcher_behavior(candidate)
+                    or reader != _git_show(checkout, revision, reader_path)):
+                _refuse()
     finally:
         for fd in reversed(opened):
             os.close(fd)
@@ -2685,7 +2705,7 @@ class _NativePorts:
         if channel == "prod":
             if self._config is None or self._config.channel != channel:
                 _refuse()
-            _require_prod_predecessor(self._config.root)
+            _require_prod_predecessor(self._config.root, self.caller_root, request["candidate_sha"])
         return installation_admission(
             channel, mode="exclusive", operation_id=request["operation_id"],
             candidate_sha=request["candidate_sha"], image_digest=request["image_digest"],
@@ -3418,13 +3438,15 @@ def reconcile_source_installation(channel: str, request: object) -> dict[str, ob
     receipts whose transaction was already terminal retire that second lock;
     unresolved outcomes retain the owner marker and all evidence.
     """
-    from app.ops.bws_installation_admission import reconcile_installation_operation
+    from app.ops.bws_installation_admission import reconcile_installation_operation, require_prod_installation_host
     from app.ops.postgres_deploy_linux import LinuxConfig, LinuxEffects
 
     def close_transaction_lock(owner: dict[str, object], receipt: dict[str, object]) -> None:
         config = LinuxConfig.load(channel)
         if config.channel != channel:
             raise RuntimeError("bws_source_installation_recovery_refused")
+        if channel == "prod":
+            require_prod_installation_host(owner, config.root)
         effects = LinuxEffects(config)
         expected_owner: dict[str, str] = {
             "kind": "bws-source-installation", "channel": channel,

@@ -472,7 +472,8 @@ def _owner_bytes(lease: InstallationAdmission) -> bytes:
         "image_digest": lease.image_digest,
         "bundle_name": lease.bundle_name,
         "caller": lease.caller_identity,
-        **({"approval_sha256": lease._approval_sha256} if lease.channel == "prod" else {}),
+        **({"approval_sha256": lease._approval_sha256, "host_sha256": lease._host_sha256}
+           if lease.channel == "prod" else {}),
     }, sort_keys=True, separators=(",", ":")) + "\n").encode("ascii")
 
 
@@ -870,8 +871,9 @@ def _owner_record(raw: bytes, channel: str) -> dict[str, object]:
     if (type(record) is not dict
             or set(record) != {
                 "schema", "operation_id", "channel", "candidate_sha", "image_digest", "bundle_name", "caller",
-            } | ({"approval_sha256"} if channel == "prod" else set())
-            or (channel == "prod" and not _sha256(record["approval_sha256"]))
+            } | ({"approval_sha256", "host_sha256"} if channel == "prod" else set())
+            or (channel == "prod" and (
+                not _sha256(record["approval_sha256"]) or not _sha256(record["host_sha256"])))
             or record["schema"] != _OWNER_SCHEMA or record["channel"] != channel
             or type(record["operation_id"]) is not str
             or type(record["candidate_sha"]) is not str
@@ -1180,15 +1182,37 @@ def _private_input(path: Path, limit: int = 4096) -> bytes:
         os.close(parent)
 
 
-def _prod_inputs(request: dict[str, str], launcher: str) -> tuple[bytes, Path, Path]:
+def _prod_host() -> tuple[bytes, Path, str]:
+    """Bind the no-follow transaction lock namespace even after the grant expires."""
+    config = _private_input(_HOST_CONFIGURATION / "prod.json", 65536)
+    installed = json.loads(config, object_pairs_hook=_unique)
+    if type(installed) is not dict or type(installed.get("root")) is not str:
+        _refuse()
+    root = Path(installed["root"])
+    if not root.is_absolute() or ".." in root.parts:
+        _refuse()
+    identities = []
+    for path in (root, root / "config/deploy"):
+        fd, info = _open_directory(path)
+        os.close(fd)
+        identities.append((info.st_dev, info.st_ino, info.st_uid, info.st_gid, info.st_mode))
+    binding = [os.uname().nodename, _sha(config), identities]
+    return config, root, _sha(json.dumps(binding, separators=(",", ":")).encode("ascii"))
+
+
+def require_prod_installation_host(owner: dict[str, object], root: Path) -> None:
+    _, configured, digest = _prod_host()
+    if configured != root or digest != owner.get("host_sha256"):
+        _refuse()
+
+
+def _prod_inputs(request: dict[str, str], launcher: str) -> tuple[bytes, Path, Path, str]:
     """The host operator supplies both records outside the candidate and RPC."""
     directory = _HOST_CONFIGURATION
     approval = _private_input(directory / "prod.source-installation.json")
     qualification = _private_input(directory / "prod.source-qualification.json")
-    config = _private_input(directory / "prod.json", 65536)
-    approved, qualified, installed = (
-        json.loads(raw, object_pairs_hook=_unique) for raw in (approval, qualification, config)
-    )
+    config, root, host_sha256 = _prod_host()
+    approved, qualified = (json.loads(raw, object_pairs_hook=_unique) for raw in (approval, qualification))
     for record in (approved, qualified):
         if (type(record) is not dict or type(record.get("operator")) is not str
                 or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 ._@-]{0,127}", record["operator"])
@@ -1210,24 +1234,22 @@ def _prod_inputs(request: dict[str, str], launcher: str) -> tuple[bytes, Path, P
     } or approved["schema"] != "bws-prod-source-installation.v1"
             or any(approved[key] != value for key, value in request.items())
             or approved["qualification_sha256"] != _sha(qualification)
-            or not isinstance(approved["promotion_plan"], str)
-            or not isinstance(installed, dict) or type(installed.get("root")) is not str):
+            or not isinstance(approved["promotion_plan"], str)):
         _refuse()
-    plan, root = Path(approved["promotion_plan"]), Path(installed["root"])
-    if (not root.is_absolute() or not plan.is_absolute() or str(plan) != approved["promotion_plan"]
-            or ".." in plan.parts or ".." in root.parts):
+    plan = Path(approved["promotion_plan"])
+    if not plan.is_absolute() or str(plan) != approved["promotion_plan"] or ".." in plan.parts:
         _refuse()
     if _sha(_private_input(plan, 262144)) != approved["plan_sha256"]:
         _refuse()
-    return approval, plan, root
+    return approval, plan, root, host_sha256
 
 
-def _authorize_prod_installation(request: dict[str, str], launcher: str) -> str:
+def _authorize_prod_installation(request: dict[str, str], launcher: str) -> tuple[str, str]:
     """Authenticate the protected transition independently of the local operation grant."""
     from app.release_channels.stable_promotion import authorize_promotion
 
     inputs = _prod_inputs(request, launcher)
-    approval, plan, root = inputs
+    approval, plan, root, host_sha256 = inputs
     approved = json.loads(approval, object_pairs_hook=_unique)
     release = authorize_promotion(plan, phase="deploy", source_repo=root,
                                   candidate_sha=request["candidate_sha"], image_digest=request["image_digest"])
@@ -1238,7 +1260,7 @@ def _authorize_prod_installation(request: dict[str, str], launcher: str) -> str:
                 "stable_sha", "approved_plan_digest", "functional_receipt_id"))
             or _prod_inputs(request, launcher) != inputs):
         _refuse()
-    return _sha(approval)
+    return _sha(approval), host_sha256
 
 
 def _source_pull_recovery_gate(
@@ -1321,7 +1343,8 @@ def _archive_prod_owner(parent: int, descriptor: int, owner_raw: bytes) -> None:
     stay blocked until the receipt is durable and the deployment lock is retired.
     """
     owner = _owner_record(owner_raw, "prod")
-    if _terminal_receipt(owner)["status"] not in _ADMISSION_TERMINAL_STATUSES:
+    if (_terminal_receipt(owner)["status"] not in _ADMISSION_TERMINAL_STATUSES
+            or _prod_host()[2] != owner["host_sha256"]):
         _refuse()
     name = f"bws-source-installation-{owner['operation_id']}.terminal-owner.json"
     if _read_private_record(parent, name) is None:
@@ -1715,6 +1738,7 @@ class InstallationAdmission:
     _image_binding_sha256: str | None = None
     _image_pull: bool = False
     _approval_sha256: str | None = None
+    _host_sha256: str | None = None
 
     def require_prod_owner(self, *, revalidate: bool = False, check_window: bool = False) -> None:
         if (self.channel != "prod" or self.mode != "exclusive" or self._completed
@@ -1727,9 +1751,12 @@ class InstallationAdmission:
                        "candidate_sha": cast(str, self.candidate_sha), "image_digest": cast(str, self.image_digest),
                        "bundle_name": cast(str, self.bundle_name)}
             launcher = cast(str, self.caller_identity["launcher_sha256"])
-            digest = (_authorize_prod_installation(request, launcher) if revalidate
-                      else _sha(_prod_inputs(request, launcher)[0]))
-            if digest != self._approval_sha256:
+            if revalidate:
+                digest, host = _authorize_prod_installation(request, launcher)
+            else:
+                approval, _, _, host = _prod_inputs(request, launcher)
+                digest = _sha(approval)
+            if digest != self._approval_sha256 or host != self._host_sha256:
                 _refuse()
             self._verify_lock(owner=True)
 
@@ -2111,7 +2138,7 @@ def installation_admission(
         _candidate_checkout_caller_identity(channel, caller_checkout, cast(str, candidate_sha))
     ) if mode == "exclusive" else None
     prod_request = None
-    approval_sha256 = None
+    approval_sha256 = host_sha256 = None
     if mode == "exclusive" and channel == "prod":
         if caller_identity is None:
             _refuse()
@@ -2119,7 +2146,7 @@ def installation_admission(
                         "operation_id": cast(str, operation_id), "candidate_sha": cast(str, candidate_sha),
                         "image_digest": cast(str, image_digest), "bundle_name": cast(str, bundle_name)}
         try:
-            approval_sha256 = _authorize_prod_installation(
+            approval_sha256, host_sha256 = _authorize_prod_installation(
                 prod_request, cast(str, caller_identity["launcher_sha256"]),
             )
         except Exception:
@@ -2142,7 +2169,7 @@ def installation_admission(
             channel, mode, operation_id, candidate_sha, image_digest, bundle_name,
             caller_identity, parent, global_fd, lock_fd, (parent_info.st_dev, parent_info.st_ino),
             (global_info.st_dev, global_info.st_ino), (lock_info.st_dev, lock_info.st_ino),
-            _image_pull=image_pull, _approval_sha256=approval_sha256,
+            _image_pull=image_pull, _approval_sha256=approval_sha256, _host_sha256=host_sha256,
         )
         parent = global_fd = lock_fd = None
         if mode == "shared":
@@ -2155,8 +2182,8 @@ def installation_admission(
                 if caller_identity is None:
                     _refuse()
                 launcher = cast(str, caller_identity["launcher_sha256"])
-                if (_launcher_sha256() != launcher
-                        or _sha(_prod_inputs(prod_request, launcher)[0]) != approval_sha256):
+                approval, _, _, current_host = _prod_inputs(prod_request, launcher)
+                if _launcher_sha256() != launcher or _sha(approval) != approval_sha256 or current_host != host_sha256:
                     _refuse()
                 try:
                     os.stat(_start_authorization_name(channel), dir_fd=lease._parent_fd, follow_symlinks=False)

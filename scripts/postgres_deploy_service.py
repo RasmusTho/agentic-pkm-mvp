@@ -132,9 +132,11 @@ def _read_installation_owner(parent: int, channel: str) -> bytes:
         checkout_fields = fixed_fields | {"candidate_sha", "source_checkout"}
         if (type(value) is not dict
                 or set(value) != {"schema", "operation_id", "channel", "candidate_sha", "image_digest",
-                                  "bundle_name", "caller"} | ({"approval_sha256"} if channel == "prod" else set())
-                or (channel == "prod" and (type(value["approval_sha256"]) is not str
-                    or re.fullmatch(r"[0-9a-f]{64}", value["approval_sha256"]) is None
+                                  "bundle_name", "caller"}
+                                  | ({"approval_sha256", "host_sha256"} if channel == "prod" else set())
+                or (channel == "prod" and (any(
+                    type(value[key]) is not str or re.fullmatch(r"[0-9a-f]{64}", value[key]) is None
+                    for key in ("approval_sha256", "host_sha256"))
                     or type(caller) is not dict or set(caller) != checkout_fields))
                 or value["schema"] != "bws-source-installation-owner.v2"
                 or value["channel"] != channel or type(value["operation_id"]) is not str

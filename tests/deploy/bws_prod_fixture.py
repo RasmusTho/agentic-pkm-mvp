@@ -36,6 +36,9 @@ def prod_case(tmp_path, monkeypatch):
         deployment.parent.mkdir()
         deployment.write_bytes(Path(linux.__file__).read_bytes())
         deployment.chmod(0o644)
+        reader = repo / "app/ops/bws_installation_admission.py"
+        reader.write_bytes(Path(admission.__file__).read_bytes())
+        reader.chmod(0o644)
         _git(repo, "add", "scripts", "app")
 
     release = synthetic_promotion(tmp_path, monkeypatch, prepare_candidate=candidate)

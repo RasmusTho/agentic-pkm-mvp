@@ -1654,7 +1654,11 @@ and terminal evidence pass and the usual consumer and quiescence checks succeed.
 The direct PROD `source-installation` RPC requires a verified launcher from the
 exact clean candidate checkout and an already cached, revision-matched image.
 The installed generation must already protect startup and stop-hook cleanup
-across all three channels (#7032). The caller checks the
+across all three channels (#7032). The installer checks the deployed startup and
+cleanup handlers. It recognizes the paired launcher and admission module from
+#7032 or #7059, or the approved candidate's launcher behavior and admission
+module bytes. An unmatched bootstrap requires independent qualification.
+The caller checks the
 [production promotion gates](../RELEASE_CHANNELS/README.md#repository-promotion-support-and-live-acceptance)
 through `authorize_promotion` in the deploy phase before creating an owner and
 again before backup. This verifies the approved plan, stable merge, TEST
@@ -1681,7 +1685,11 @@ these permissions.
   receipt ID. The installer rechecks the local records before staging, stopping,
   applying source and starting. Replacing an approval cannot extend an operation.
 
-The terminal receipt binds the exact PROD owner. After a successful installation,
+The terminal receipt binds the exact PROD owner, including the host name,
+configuration digest and identities of the application root and deployment lock
+parent. Recovery must verify that same location even after the operator records
+expire or are removed. A missing lock in a different root cannot release a hold.
+After a successful installation,
 verified restoration or proven pre-stop refusal, the installer retires the channel
 lock and saves the private owner alongside the receipt before emptying the active
 slot. Both launcher generations can then resume ordinary calls. An unproved stop or

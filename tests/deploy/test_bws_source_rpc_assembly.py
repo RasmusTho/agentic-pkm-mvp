@@ -589,6 +589,34 @@ def test_prod_source_installation_requires_bound_approval(tmp_path, monkeypatch,
                                                  b"if args.channel in {'dev', 'test'}:"))
         refused()
         deployment.write_bytes(installed)
+        key = "older launcher bypasses PROD reservation"
+        original_launcher = case.old.read_bytes()
+        unfenced = original_launcher.replace(
+            b'    if channel not in {"dev", "test", "prod"} or os.geteuid()',
+            b'    if channel == "prod":\n        return _PreimportReservation(None)\n'
+            b'    if channel not in {"dev", "test"} or os.geteuid()',
+        )
+        assert unfenced != original_launcher
+        case.old.write_bytes(unfenced)
+        case.approval["qualification_sha256"] = _write(
+            case.proof, {**case.qualification, "launcher_sha256": transaction._sha(unfenced)},
+        )
+        case.save_approval()
+        refused()
+        case.old.write_bytes(original_launcher)
+        case.approval["qualification_sha256"] = _write(case.proof, case.qualification)
+        case.save_approval()
+        key = "older admission skips PROD owners"
+        admission = case.config.root / "app/ops/bws_installation_admission.py"
+        trusted = admission.read_bytes()
+        admission.write_bytes(trusted.replace(
+            b'    with installation_admission(channel, mode="shared", cleanup=cleanup):',
+            b'    if channel == "prod":\n        yield\n        return\n'
+            b'    with installation_admission(channel, mode="shared", cleanup=cleanup):',
+        ))
+        assert admission.read_bytes() != trusted
+        refused()
+        admission.write_bytes(trusted)
         for key, wrong in (("operator", ""), ("valid_until", 1), ("procedure", "deploy"),
                            ("host", "foreign"), ("config_sha256", "d" * 64), ("launcher_sha256", "e" * 64)):
             case.approval["qualification_sha256"] = _write(case.proof, {**case.qualification, key: wrong})
