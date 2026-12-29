@@ -10,7 +10,8 @@ date: 2026-12-30
 
 Accepted by the owner on 2026-12-30 ([decision receipt](https://github.com/RasmusTho/agentic-pkm-mvp/issues/7074#issuecomment-8203287722),
 [family requirement](https://github.com/RasmusTho/agentic-pkm-mvp/issues/7074#issuecomment-8203354894),
-[no-lockout requirement](https://github.com/RasmusTho/agentic-pkm-mvp/issues/7074#issuecomment-8203376724)).
+[no-lockout requirement](https://github.com/RasmusTho/agentic-pkm-mvp/issues/7074#issuecomment-8203376724),
+[harmonize with the existing service](https://github.com/RasmusTho/agentic-pkm-mvp/issues/7074#issuecomment-8203451071)).
 
 The owner decided on 2026-12-29 that agents will use Glamdring SSO and that Yggdrasil should
 be harmonized with it. On 2026-12-30 the owner said they are very open to making the sign-in service
@@ -23,6 +24,24 @@ service.
 
 Glamdring is the owner's property and IT management system. Its sign-in service runs authentik and is
 maintained outside this repository. Today it is reachable only on the private network.
+
+### What already exists
+
+SSO is partly in use, and this decision builds on it. According to Glamdring's configuration and work log,
+read on 2026-12-30:
+
+- Family members have personal accounts, with separate groups for adults and children. They sign in with a
+  passkey or a password they chose. One family member has no device of their own and uses a password on a
+  borrowed one.
+- Home automation, the audiobook library, a shared family start page and the infrastructure
+  administration already use SSO. Local sign-in is kept beside it in each.
+- One address works at home without the private-network client, and remotely with it. Issuer and
+  passkeys are bound to that address.
+- A standby instance uses a replicated copy of the same accounts and signing keys. Automatic failover
+  and return were tested when the sign-in application stopped. If the whole primary host is lost,
+  switching the database and address is still manual.
+
+Agents, Yggdrasil's own surfaces and internet access are not connected yet.
 
 Yggdrasil surfaces identify callers in different ways today:
 
@@ -74,11 +93,15 @@ Yggdrasil owns. Groups and roles in SSO never grant vault, write, merge or appro
 People who sign in include children. Security must hold, but **ease for the children comes first when
 two safe designs compete**. This is a family's system, not a company's.
 
-- **Nothing to remember.** A child signs in with a passkey: face, fingerprint or the device's own code.
-  No password, code from another app, or CAPTCHA is part of a child's normal sign-in.
+- **Nothing to remember on their own device.** The normal way in is a passkey: face, fingerprint or the
+  device's own code. No code from another app or CAPTCHA is needed.
+- **No device of their own is fine.** At home, a self-chosen password keeps working, as it does today.
 - **Rarely asked.** A child stays signed in on their own device. Shared devices use a separate profile for
   each person, or a short session.
-- **A parent sets it up and fixes it.** A parent adds the child and enrols the device at home. A lost or
+- **One family sign-in.** Yggdrasil surfaces use the existing accounts and appear on the existing family
+  start page. No second account or new address to learn.
+- **A parent sets it up and fixes it.** A parent adds the child and enrols the device at home, with the
+  personal QR card already in use. A lost or
   replaced device is solved by a parent in a few minutes, without e-mail or a recovery code from the
   child.
 - **Limits come from what the account may do**, not from extra sign-in steps. A child's account has only
@@ -114,6 +137,8 @@ without help.
 - Yggdrasil accepts only asymmetric signatures from the configured issuer. It checks issuer,
   audience, expiry and signature, and identifies the agent by issuer and stable subject, never by
   display name or e-mail address.
+- Token times are checked with at most 60 seconds of tolerance. Hosts must have working time
+  synchronization; earlier drift on the infrastructure has already disturbed sign-in.
 - An unknown but correctly signed identity is refused. The surface keeps the list of admitted agents.
 
 ### 5. Revocation
@@ -128,7 +153,7 @@ The family must never be locked out because something does not work. This is a h
 surface that adopts SSO:
 
 - **There is always another way in.** From home, an adult can reach everything the family needs without
-  SSO and without the internet. The method is written down where an adult can find it when systems are
+  SSO and without the internet. The local sign-ins kept today are that way in and stay. The method is written down where an adult can find it when systems are
   down, and does not depend on one person, phone or passkey.
 - **The home itself never depends on SSO.** Door locks, lights, heating and alarms work when SSO is down.
   Glamdring owns this; Yggdrasil must not introduce such a dependency.
@@ -151,8 +176,9 @@ What this means in practice:
 - **Karakeep** keeps local sign-in as the other way in, so `DISABLE_PASSWORD_AUTH` stays off.
 - **Repairing SSO must not require SSO.** Yggdrasil's deployment and secret tools do not sign in
   through it.
-- A standby SSO instance helps only if it serves the same issuer and signing keys. Confirming this is a
-  precondition for enabling SSO on PROD, and belongs to the Glamdring project.
+- **The existing standby covers a stopped sign-in application.** Losing the whole primary host still
+  needs a manual switch. Until that is automatic or rehearsed, Yggdrasil treats it as an SSO outage and
+  relies on the other way in.
 
 ### 7. Remote MCP and ADR-0070
 
@@ -183,9 +209,13 @@ Exposing the service adds attack surface. The security gain comes from passkeys 
 place to block access, not from the exposure itself. The service therefore opens only when these
 conditions, owned and verified by the Glamdring project, are met:
 
-- **Passkeys are required for people**, with user verification. A password alone never signs anyone in,
-  and an account without a passkey is refused rather than offered enrolment on the public address.
-  Enrolment happens at home with a parent (section 2).
+- **The address does not change.** The public name is the one already in use. A new name would invalidate
+  every registered passkey and every connected service.
+- **From the internet, a passkey is required**, with user verification. A password alone works only on the
+  home and private networks, as today. The service must be able to tell these apart reliably, and refuses
+  password-only sign-in when it cannot. On a borrowed computer away from home, a passkey on one's
+  phone can be used instead of a password.
+- Enrolment happens at home with a parent (section 2), never on the public address.
 - **Only sign-in is public:** the login pages, discovery, keys and OAuth endpoints. The administration
   interface and management API stay on the private network.
 - **No back doors for people:** personal accounts have no app passwords, and recovery is not possible with
@@ -196,7 +226,8 @@ conditions, owned and verified by the Glamdring project, are met:
 - Failed sign-ins are rate-limited and raise an alert to an administrator. A child is never locked out for
   long by someone else's failed attempts.
 - Security updates are installed promptly.
-- Administrators' sign-in is tested both from outside and with the service's public address turned off.
+- Sign-in to every service already connected is tested before and after opening, from outside, and with the
+  public address turned off. Local sign-ins are left untouched.
 
 Only the sign-in service becomes public. This decision does not expose the Product API, Karakeep,
 BuilderOps or any other Yggdrasil surface. Agents and services on the private network can keep using it
