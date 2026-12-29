@@ -17,6 +17,9 @@ from typing import Any, Callable, Mapping, Sequence
 
 from app.verification_request import (
     VerificationRun as VerificationRun,
+    validate_supporting_authority,
+    validate_closing_authority,
+    _request_closing_authority as _request_closing_authority,
     MAX_CLOSING_ISSUES as MAX_CLOSING_ISSUES,
     verification_run_id_for_canary as verification_run_id_for_canary,
     LEGACY_CONTRACT_VERSION as LEGACY_CONTRACT_VERSION,
@@ -675,30 +678,7 @@ def _legacy_recovery_audit_snapshot(
 def _validated_supporting_authority(
     row: sqlite3.Row, request: Mapping[str, object]
 ) -> list[int]:
-    """Validate the durable cumulative supporting evidence for a run."""
-    loaded = _load(row["supporting_authority_json"])
-    requested = request.get("supporting_issues")
-    if (
-        not isinstance(loaded, list)
-        or any(not _positive_int(issue) for issue in loaded)
-        or len(set(loaded)) != len(loaded)
-        or not isinstance(requested, list)
-        or not set(requested).issubset(loaded)
-    ):
-        raise ValueError("verification canonical supporting authority is malformed")
-    return loaded
-
-
-def _request_closing_authority(request: Mapping[str, object]) -> list[int]:
-    if request.get("contract_version") not in {
-        PREVIOUS_CONTRACT_VERSION,
-        CONTRACT_VERSION,
-    }:
-        raise ValueError("verification closing authority requires a v2+ artifact")
-    closing = request.get("closing_issues")
-    if not isinstance(closing, list):
-        raise ValueError("verification closing authority is malformed")
-    return list(closing)
+    return validate_supporting_authority(_load(row["supporting_authority_json"]), request)
 
 
 def _request_final_review_rounds(request: Mapping[str, object]) -> int:
@@ -713,16 +693,7 @@ def _request_final_review_rounds(request: Mapping[str, object]) -> int:
 def _validated_closing_authority(
     row: sqlite3.Row, request: Mapping[str, object]
 ) -> list[int]:
-    loaded = _load(row["closing_authority_json"])
-    requested = _request_closing_authority(request)
-    if (
-        not isinstance(loaded, list)
-        or any(not _positive_int(issue) for issue in loaded)
-        or len(set(loaded)) != len(loaded)
-        or loaded != requested
-    ):
-        raise ValueError("verification canonical closing authority is malformed")
-    return loaded
+    return validate_closing_authority(_load(row["closing_authority_json"]), request)
 
 
 def _fingerprint_record(

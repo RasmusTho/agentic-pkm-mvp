@@ -394,6 +394,48 @@ def _validate_request(
     )
 
 
+def validate_supporting_authority(
+    loaded: object, request: Mapping[str, object]
+) -> list[int]:
+    """Validate the durable cumulative supporting evidence for a run."""
+    requested = request.get("supporting_issues")
+    if (
+        not isinstance(loaded, list)
+        or any(not _positive_int(issue) for issue in loaded)
+        or len(set(loaded)) != len(loaded)
+        or not isinstance(requested, list)
+        or not set(requested).issubset(loaded)
+    ):
+        raise ValueError("verification canonical supporting authority is malformed")
+    return loaded
+
+
+def _request_closing_authority(request: Mapping[str, object]) -> list[int]:
+    if request.get("contract_version") not in {
+        PREVIOUS_CONTRACT_VERSION,
+        CONTRACT_VERSION,
+    }:
+        raise ValueError("verification closing authority requires a v2+ artifact")
+    closing = request.get("closing_issues")
+    if not isinstance(closing, list):
+        raise ValueError("verification closing authority is malformed")
+    return list(closing)
+
+
+def validate_closing_authority(
+    loaded: object, request: Mapping[str, object]
+) -> list[int]:
+    requested = _request_closing_authority(request)
+    if (
+        not isinstance(loaded, list)
+        or any(not _positive_int(issue) for issue in loaded)
+        or len(set(loaded)) != len(loaded)
+        or loaded != requested
+    ):
+        raise ValueError("verification canonical closing authority is malformed")
+    return loaded
+
+
 @dataclass(frozen=True)
 class VerificationRun:
     run_id: str

@@ -1920,6 +1920,46 @@ def test_native_verification_observation_conflicts(managed_sources):
             assert missing["state"] == "unavailable" and "run_count" not in missing["transport"]
 
 
+def test_native_verification_run_authority(managed_sources):
+    source = managed_sources
+    _, native = _native_unprojected_tasks(source)
+    source.tasks.append(native)
+    run = native["payload"]["run"]
+    with source.client() as client:
+        def read():
+            payload = client.get("/api/devui/overview").json()
+            assert [item["display_label"] for item in payload["now"]] == ["Fixture work"]
+            return _managed_source(payload, "verification-runs")
+
+        def refused():
+            inventory = read()
+            assert inventory["state"] == "unavailable"
+            assert "run_count" not in inventory["transport"]
+
+        run["request"]["supporting_issues"] = [91]
+        run["supporting_authority"] = [91, 92]
+        run["current_head_sha"] = "e" * 40  # Legitimate takeover retains the original request.
+        assert read()["transport"]["run_count"] == 1
+        for key, wrong in (
+            ("closing_authority", [999999]),
+            ("closing_authority", [True]),
+            ("supporting_authority", [92]),
+            ("supporting_authority", [91, 91]),
+            ("supporting_authority", [91.0]),
+            ("verified_head_sha", run["current_head_sha"]),
+            ("repair_budget_policy", "unknown"),
+        ):
+            saved, run[key] = run[key], wrong
+            refused()
+            run[key] = saved
+        native["state"] = run["status"] = "completed"
+        refused()
+        run["verified_head_sha"] = run["requested_head_sha"]
+        refused()
+        run["verified_head_sha"] = run["current_head_sha"]
+        assert read()["transport"]["run_count"] == 1
+
+
 def _installed_component(source, monkeypatch):
     from app.builderops import devui_component_evidence as evidence
 

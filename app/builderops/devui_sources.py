@@ -22,6 +22,8 @@ from app.verification_request import (
     VerificationRun,
     _canonical_request_projection,
     _validate_request,
+    validate_supporting_authority,
+    validate_closing_authority,
     verification_run_id_for_canary,
 )
 from app.builderops import cockpit_docs_plane, cockpit_github_plane
@@ -355,15 +357,11 @@ def _verification_count(rows: list[dict[str, Any]], repository: str) -> int | No
                 or run.keys() != _RUN_FIELDS
                 or not isinstance(run.get("request"), dict)):
             return None
-        for key in ("supporting_authority", "closing_authority"):
-            ids = run[key]
-            if not isinstance(ids, list) or any(type(value) is not int or value < 1 for value in ids):
-                return None
-        if not run["closing_authority"]:
-            return None
         try:
             request = _canonical_request_projection(run["request"])
             _validate_request(request)
+            validate_closing_authority(run["closing_authority"], request)
+            validate_supporting_authority(run["supporting_authority"], request)
         except (ValueError, TypeError, KeyError):
             return None
         number = run.get("pr_number")
@@ -377,6 +375,10 @@ def _verification_count(rows: list[dict[str, Any]], repository: str) -> int | No
                 or request["current_head_sha"] != run.get("requested_head_sha")
                 or not isinstance(run.get("current_head_sha"), str)
                 or not re.fullmatch(r"[a-fA-F0-9]{40}", run["current_head_sha"])
+                or (run["verified_head_sha"] is not None
+                    and (run["verified_head_sha"] != run["current_head_sha"] or run["status"] != "completed"))
+                or (run["status"] == "completed") != (run["verified_head_sha"] is not None)
+                or run["repair_budget_policy"] not in ("v1", "v2")
                 or task_id != run.get("run_id")
                 or task_id != verification_run_id_for_canary(repo, number, stage)
                 or request["idempotency_key"] != run.get("idempotency_key")
