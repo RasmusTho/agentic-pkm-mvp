@@ -53,6 +53,9 @@ def test_panel_promotion_flow_consumes_and_applies(tmp_path: Path, monkeypatch: 
     monkeypatch.delenv("DATABASE_URL", raising=False)
     monkeypatch.delenv("DB_DSN", raising=False)
     monkeypatch.setenv("STORE_BACKEND", "memory")
+    monkeypatch.setenv("EMBED_PROFILE", "deterministic")
+    # Panel execution acknowledges only after a real vault-bound source write.
+    monkeypatch.setenv("VAULT_ROOT", str(tmp_path / "vault"))
 
     note_uuid = str(uuid4())
     markdown = _panel_markdown("Gör denna anteckning evergreen")

@@ -483,6 +483,7 @@ def _isolated_receipts(tmp_path, monkeypatch):
     from app.api.native_operations_acceptance import native_probe
     from tests.operations import _operations_acceptance_harness as harness
 
+    monkeypatch.setenv("EMBED_PROFILE", "deterministic")
     monkeypatch.setattr(harness, "identity", lambda channel: {
         **identity(channel), "execution_kind": "premerge", "operation_id": harness.OPERATION})
     instance = harness.host(tmp_path, monkeypatch, channel="dev")

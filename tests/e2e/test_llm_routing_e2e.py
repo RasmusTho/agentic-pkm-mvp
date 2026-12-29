@@ -36,7 +36,9 @@ def test_force_override_affects_ask_api(monkeypatch) -> None:
             }
         ]
     )
-    monkeypatch.setattr(ask_module, "_HYBRID_WARMED", False, raising=False)
+    # The seeded cache stands in for a ready index. Warming would replace it
+    # with the empty durable index and return before synthesis is routed.
+    monkeypatch.setattr(ask_module, "_HYBRID_WARMED", True)
 
     client = TestClient(app)
     try:
@@ -48,4 +50,3 @@ def test_force_override_affects_ask_api(monkeypatch) -> None:
         assert route.get("model") == "mock-forced-test"
     finally:
         hybrid.set_documents([])
-        monkeypatch.setattr(ask_module, "_HYBRID_WARMED", False, raising=False)
