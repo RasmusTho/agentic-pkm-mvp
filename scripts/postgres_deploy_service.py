@@ -16,7 +16,8 @@ from uuid import UUID
 _SOURCE_PROVENANCE_POLICY = "bws-source-bytes-v2"
 _SOURCE_HASH_ATTRIBUTE = "__yggdrasil_source_sha256__"
 _SOURCE_PACKAGES = ("app", "scripts")
-_CANDIDATE_CLEAN_PATHS = ("app", "scripts", "config/secrets/host_secret_contract.json")
+_CANDIDATE_CLEAN_PATHS = ("app", "scripts", "docker-compose.yaml", "docker-compose.dev.yml",
+                          "docker-compose.test.yml", "docker-compose.prod.yml", "config/secrets/host_secret_contract.json")
 _MAX_SOURCE_BYTES = 8 * 1024 * 1024
 _RESERVATION_DIRECTORY = Path("/var/lib/yggdrasil/bws-deploy-convergence")
 _GLOBAL_LOCK_NAME = "source-installation-global.lock"

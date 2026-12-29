@@ -70,6 +70,7 @@ def require_ownership_ledger(root: Path, uid: int, gid: int) -> None:
 
 def require_retained_channel_state(
     root: Path, channel: str, target_revision: str, target_digest: str | None, target_scope: str,
+    *, source_installation: bool = False,
 ) -> None:
     """Require the last good receipt and its pin, including a governed interrupted deploy."""
     from scripts.compose_env import channel_records, channel_value
@@ -97,7 +98,14 @@ def require_retained_channel_state(
                 or fitness.get('ok') is not True):
             raise ValueError
         retained = (receipt.get('sha'), '@' + str(receipt.get('image_digest')))
-        if (sha, digest) != retained:
+        if source_installation:
+            # Even a failed deployment needs the last good pin restored before
+            # source maintenance. A committed journal also binds that exact pair.
+            if (sha, digest) != retained or (
+                target_digest is not None and (sha, digest) != (target_revision, '@' + target_digest)
+            ):
+                raise ValueError
+        elif (sha, digest) != retained:
             # The shell advances the current pin before migrations and the receipt.
             # Only the exact failed target may resume against its last-good pin.
             if (sha != target_revision or not target_digest or digest != '@' + target_digest

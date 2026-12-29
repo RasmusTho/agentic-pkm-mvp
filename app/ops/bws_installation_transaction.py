@@ -58,6 +58,7 @@ _DEPLOY_TOOLING_MODES = {
     "docker-compose.yaml": 0o644,
     "docker-compose.dev.yml": 0o644,
     "docker-compose.test.yml": 0o644,
+    "docker-compose.prod.yml": 0o644,
     "scripts/deploy_channel.sh": 0o755,
     "scripts/lib/deploy_channel_compose.sh": 0o644,
     "scripts/lib/instance_state_deployment.sh": 0o644,
@@ -69,7 +70,7 @@ _OUTBOX_COMPOSE_TRANSITION = (
     "582ca48c4b0f310b067ff3db3dcbb602f3b7dc400c65b473b21ed26c45279c79",
 )
 _CANDIDATE_CLEAN_PATHS = ("app", "scripts", "docker-compose.yaml", "docker-compose.dev.yml",
-                          "docker-compose.test.yml", _CONTRACT.as_posix())
+                          "docker-compose.test.yml", "docker-compose.prod.yml", _CONTRACT.as_posix())
 _BACKUP_DIRECTORY = Path("/var/lib/yggdrasil/bws-deploy-convergence")
 _STARTUP_RELEASE_CALLABLE = "<fixed-bws-startup-release>"
 # Closed static contexts; no native values participate in these combinations.
@@ -1420,7 +1421,7 @@ def _old_disk_state(config: Any, request: dict[str, str]) -> dict[str, object]:
     """Capture bounded old on-disk state without asserting which bytes it loaded."""
     from app.ops.bws_installation_lifecycle import _public_launcher_bytes
 
-    if config.channel not in {"dev", "test"}:
+    if config.channel not in {"dev", "test", "prod"} or config.channel != request.get("channel"):
         _refuse()
     roots = {"application": Path(config.root), "control": _CONTROL_DIRECTORY}
     source_files, source_packages, _scan_fd_peak, _scan_entry_count = _source_file_inventory(roots)
@@ -1662,7 +1663,7 @@ def candidate_manifest(
     }
     if (type(profile) is not dict or set(profile) != required
             or profile["schema"] != _OLD_DISK_STATE_SCHEMA
-            or profile["candidate_sha"] != revision or profile["channel"] not in {"dev", "test"}
+            or profile["candidate_sha"] != revision or profile["channel"] not in {"dev", "test", "prod"}
             or type(profile["source_files"]) is not list or not profile["source_files"]
             or len(profile["source_files"]) > _MAX_SOURCE_FILES
             or type(profile["source_packages"]) is not dict
@@ -2154,7 +2155,9 @@ def _current_writer_snapshot(effects: Any, request: dict[str, str]) -> _WriterSn
     try:
         if (type(request) is not dict or effects.config.channel != request.get("channel")
                 or type(request.get("candidate_sha")) is not str
-                or type(request.get("image_digest")) is not str):
+                or re.fullmatch(r"[0-9a-f]{40}", request["candidate_sha"]) is None
+                or type(request.get("image_digest")) is not str
+                or re.fullmatch(r"sha256:[0-9a-f]{64}", request["image_digest"]) is None):
             _refuse()
         require_terminal_deployment(effects)
         try:
@@ -2185,6 +2188,15 @@ def _current_writer_snapshot(effects: Any, request: dict[str, str]) -> _WriterSn
                 or type(plan.image_digest) is not str
                 or re.fullmatch(r"sha256:[0-9a-f]{64}", plan.image_digest) is None):
             _refuse()
+        if effects.config.channel == "prod":
+            # A source change is not a deploy retry. Require the retained pin
+            # and last good receipt, never the separately verified candidate.
+            if plan.channel != "prod" or selected is not None:
+                _refuse()
+            effects.require_native_host_configuration(
+                plan.revision, plan.image_digest if receipt.terminal_result == "committed" else None,
+                plan.activation_scope, source_installation=True,
+            )
         if selected is not None:
             try:
                 selected.validate()
@@ -2721,7 +2733,8 @@ class _NativePorts:
 
     def source_manifest(self, profile: dict[str, object], config: Any, request: dict[str, str],
                         roots: dict[str, Any], backup_root: Any) -> tuple[tuple[Any, ...], dict[tuple[str, str], bytes], dict[str, Any]]:
-        if self.caller_root is None:
+        if (self.caller_root is None or config.channel != request.get("channel")
+                or profile.get("channel") != config.channel):
             _refuse()
         manifest = candidate_manifest(
             profile, revision=request["candidate_sha"], roots=roots, backup_root=backup_root,
@@ -2774,6 +2787,7 @@ class _NativePorts:
         self._descriptor_prepare_uncertain = True
         try:
             self._descriptor_handle = _prepare_full_source_files(
+                channel=getattr(self._config, "channel", None),
                 roots=roots, changes=changes, payloads=payloads,
                 backup_root=backup_root, bundle_name=bundle_name,
                 source_inventory_fd_peak=source_inventory_fd_peak,
