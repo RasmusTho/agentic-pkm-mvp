@@ -1854,6 +1854,11 @@ alerted state pending the one-time key setup and the prod restore (#4282).
 Operator triage order:
 1. Run `make verify-runtime`.
 2. If you need extra detail, run `docker compose exec -T api python -m app.cli health --json`.
+   Each CLI run takes a fresh synchronous sample per distinct route and capability requirement.
+   Allow five seconds per operation by default for `codex_cli_tailscale` and two for other transports.
+   An explicit `HEALTH_PROBE_TIMEOUT` takes precedence. For a passive check after background
+   sampling, use `GET /api/health?model_access_sampling=cache`. Missing or expired observations
+   remain unhealthy. See [health sampling](HEALTH.md#provider-neutral-capability-health).
 3. Run `docker compose exec -T api python -m app.cli settings-explain --json` to confirm watcher gate state, allowlist validity, provenance, and write-guard context.
 4. Run `docker compose exec -T api python -m app.cli status` to confirm watcher automation counters, last tick skips, last-run skip reasons, and panel-action/compiler provenance (source paths and combined digest).
 5. Check watcher and worker heartbeat files.

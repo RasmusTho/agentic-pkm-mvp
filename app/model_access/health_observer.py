@@ -92,6 +92,13 @@ class ProductHealthObserver:
                         self._queue_locked(key, sampler, cold=observation is None)
             return deepcopy(observation) if observation is not None else None
 
+    def record_local(self, key: str, observation: Mapping[str, Any]) -> None:
+        """Publish an inline background result without scheduling any work."""
+        with self._lock:
+            self._observations[key] = deepcopy(dict(observation))
+            self._observations.move_to_end(key)
+            self._trim_locked()
+
     def read(self, key: str) -> dict[str, Any] | None:
         """Return a cached observation without submitting or queueing a sampler."""
         with self._lock:
