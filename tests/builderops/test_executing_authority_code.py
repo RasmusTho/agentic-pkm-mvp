@@ -47,8 +47,8 @@ def test_shared_verification_request_is_bound_at_both_roots(workflow, monkeypatc
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(root / name, target)
     monkeypatch.setattr(executor, "__file__", str(executing / "app/builderops/issue_delivery_effect_executor.py"))
-    path = (root if drift == "trusted" else executing) / "app/verification_request.py"
-    assert executor._verify_executing_authority_code(approval, root)["app/verification_request.py"] == path.read_bytes()
+    path = (root if drift == "trusted" else executing) / "app/builderops/verification_request.py"
+    assert executor._verify_executing_authority_code(approval, root)["app/builderops/verification_request.py"] == path.read_bytes()
     path.write_text("# different request contract")
     with pytest.raises(ValueError, match="differs from approved immutable source"):
         executor._verify_executing_authority_code(approval, root)

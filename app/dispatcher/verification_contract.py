@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-from app.verification_request import (
+from app.builderops.verification_request import (
     MAX_CLOSING_ISSUES as MAX_CLOSING_ISSUES,
     verification_run_id_for_canary as verification_run_id_for_canary,
 )

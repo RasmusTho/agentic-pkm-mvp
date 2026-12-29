@@ -15,7 +15,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
-from app.verification_request import (
+from app.builderops.verification_request import (
     VerificationRun as VerificationRun,
     validate_supporting_authority,
     validate_closing_authority,

@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
-from app.verification_request import (
+from app.builderops.verification_request import (
     VerificationRun,
     _canonical_request_projection,
     _validate_request,
