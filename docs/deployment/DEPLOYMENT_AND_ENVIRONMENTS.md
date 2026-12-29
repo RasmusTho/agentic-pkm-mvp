@@ -1664,7 +1664,9 @@ through `authorize_promotion` in the deploy phase before creating an owner and
 again before backup. This verifies the approved plan, stable merge, TEST
 qualification and signed functional PASS for the exact revision and image.
 Deployment still runs its own promotion and migration checks. Release approval
-alone grants no permission to replace a service.
+alone grants no permission to replace a service. Under the exclusive global lock
+the installer checks that no earlier deployment still holds the channel. If it
+does, ordinary deployment recovery remains available and no source owner is created.
 
 The host operator supplies two separate private records under
 `/etc/yggdrasil/bws-deploy`. Both require `channel` set to `prod`, a named

@@ -647,6 +647,24 @@ def test_prod_source_installation_requires_bound_approval(tmp_path, monkeypatch,
         case.plan.write_bytes(original.replace(b"- [x]", b"- [ ]"))
         refused()
         case.plan.write_bytes(original)
+
+        # A previous ordinary deployment still needs recovery. Its empty
+        # channel marker must remain reachable without a competing source hold.
+        from app.ops import bws_installation_admission as owners
+        retained = case.config.root / "config/deploy/prod.env.lock"
+        retained.mkdir(mode=0o700)
+        marker = retained / "bws-owner"
+        marker.touch(mode=0o600)
+        identity = marker.stat().st_ino
+        code, reply = dispatch()
+        assert code == 78 and not reply.out and not calls
+        assert not case.receipt.exists() and not case.owner.exists()
+        assert marker.stat().st_ino == identity and marker.read_bytes() == b""
+        with owners.shared_caller_reservation("prod"):
+            pass
+        marker.unlink()
+        retained.rmdir()
+
         code, reply = dispatch()
         assert code == 0, reply.err
         result = json.loads(reply.out)["source_installation"]

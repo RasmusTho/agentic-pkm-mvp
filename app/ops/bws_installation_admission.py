@@ -1206,6 +1206,22 @@ def require_prod_installation_host(owner: dict[str, object], root: Path) -> None
         _refuse()
 
 
+def _require_prod_channel_idle(expected_host: str | None) -> None:
+    """A retained deployment needs its own recovery, which a source hold would block."""
+    _, root, host = _prod_host()
+    if host != expected_host:
+        _refuse()
+    parent, _ = _open_directory(root / "config/deploy")
+    try:
+        try:
+            os.stat("prod.env.lock", dir_fd=parent, follow_symlinks=False)
+        except FileNotFoundError:
+            return
+        _refuse()
+    finally:
+        os.close(parent)
+
+
 def _prod_inputs(request: dict[str, str], launcher: str) -> tuple[bytes, Path, Path, str]:
     """The host operator supplies both records outside the candidate and RPC."""
     directory = _HOST_CONFIGURATION
@@ -2162,6 +2178,8 @@ def installation_admission(
         # probe. Keep shared channel admission and never claim an install owner.
         global_operation = fcntl.LOCK_EX if cleanup and channel == "prod" else operation
         fcntl.flock(global_fd, global_operation | fcntl.LOCK_NB)
+        if prod_request is not None:
+            _require_prod_channel_idle(host_sha256)
         name = f"{channel}.source-installation.lock"
         lock_fd, lock_info = _open_lock(parent, name, create=not cleanup)
         fcntl.flock(lock_fd, operation | fcntl.LOCK_NB)
