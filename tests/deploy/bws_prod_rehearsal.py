@@ -12,6 +12,7 @@ import shutil
 import socket
 import stat
 import sys
+import tempfile
 from types import SimpleNamespace
 import zipfile
 
@@ -39,14 +40,18 @@ def _prepare_checkout(root):
     """Use a small real import closure instead of copying the entire repository."""
     from tests.deploy.bws_prod_fixture import _git
 
-    for name in (
-        "app.ops.bws_control_installation", "app.ops.native_host_configuration",
-        "app.ops.native_source_admission", "app.ops.native_source_bootstrap",
-        "app.ops.native_journaling_acceptance", "app.ops.pg_acceptance",
-        "app.ops.heavy_acceptance", "app.ops.karakeep_deploy", "app.instance.mvr05_cutover",
-        "app.config.activation_scope", "scripts.compose_env",
-    ):
-        importlib.import_module(name)
+    # Keep module names literal so the test selector can follow static consumers.
+    importlib.import_module("app.ops.bws_control_installation")
+    importlib.import_module("app.ops.native_host_configuration")
+    importlib.import_module("app.ops.native_source_admission")
+    importlib.import_module("app.ops.native_source_bootstrap")
+    importlib.import_module("app.ops.native_journaling_acceptance")
+    importlib.import_module("app.ops.pg_acceptance")
+    importlib.import_module("app.ops.heavy_acceptance")
+    importlib.import_module("app.ops.karakeep_deploy")
+    importlib.import_module("app.instance.mvr05_cutover")
+    importlib.import_module("app.config.activation_scope")
+    importlib.import_module("scripts.compose_env")
     for name, module in tuple(sys.modules.items()):
         if name.partition(".")[0] not in {"app", "scripts"} or not getattr(module, "__file__", None):
             continue
@@ -100,14 +105,17 @@ def _installed_ports(case, control):
     transaction._LAUNCHER = case.old
 
 
-def _setup_host(case, base, patch):
+def _setup_host(case, base, patch, journal_root):
     from app.ops import native_host_configuration as native, postgres_deploy_linux as linux
     from tests.ops.test_bws_installation_transaction import _ordinary_terminal_installation_fixture
     from tests.deploy import bws_prod_fixture as fixture
 
     root = case.config.root
     (root / "config/deploy").rmdir()  # Empty until the terminal journal is installed.
-    terminal = _ordinary_terminal_installation_fixture(base, patch, "prod", application_root=root)
+    terminal = _ordinary_terminal_installation_fixture(
+        base, patch, "prod", application_root=root, journal_root=journal_root,
+    )
+    assert not terminal.journal.directory.is_relative_to(base)
     config_path = case.proof.parent / "prod.json"
     case.qualification["config_sha256"] = fixture._write(config_path, terminal.native_config)
     def read_config(path):
@@ -169,7 +177,7 @@ def _verify_backup(bundle, originals, targets):
     return _digest(manifest)
 
 
-def _exercise(base, fault, legacy):
+def _exercise(base, fault, legacy, journal_root):
     from tests.deploy import bws_prod_fixture as fixture
     from app.release_channels import promotion_receipt
     from tests.deploy.bws_prod_fixture import launcher
@@ -212,7 +220,7 @@ def _exercise(base, fault, legacy):
         files._source_descriptor_capacity_snapshot = lambda: (10, 10000, 10000)
         files.os = SimpleNamespace(**{**vars(os), "listdir": lambda path:
             [str(os.getpid())] if path == "/proc/self/task" else os.listdir(path)})
-        host, ledger, receipt = _setup_host(case, base, patch)
+        host, ledger, receipt = _setup_host(case, base, patch, journal_root)
         case.approval["qualification_sha256"] = fixture._write(case.proof, case.qualification)
         case.save_approval()
         state = {"events": []}
@@ -459,4 +467,7 @@ def _exercise(base, fault, legacy):
 
 if __name__ == "__main__":
     sys.path.insert(0, str(REPOSITORY))
-    _exercise(Path.cwd(), sys.argv[1], sys.argv[2] == "legacy")
+    # Protected checkout fixtures can be inside Git on Linux. The durable
+    # journal must be outside any checkout even when the host files are there.
+    with tempfile.TemporaryDirectory(prefix="bws-journal-") as directory:
+        _exercise(Path.cwd(), sys.argv[1], sys.argv[2] == "legacy", Path(directory).resolve())
