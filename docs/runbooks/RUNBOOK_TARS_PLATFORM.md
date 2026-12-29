@@ -115,7 +115,10 @@ The BWS supervisor uses the root-owned `/etc/yggdrasil/bws-deploy/<channel>.json
 configuration. Set `runtime_env_file` to the absolute, regular generated channel runtime
 environment file. The worker binds `WATCHER_RUNTIME_ENV_FILE` to this file and supplies
 credential-free `DATABASE_URL` and `DB_DSN`; the database password remains in the
-separate BWS file-credential path. Remove password-bearing connection strings and
+separate BWS file-credential path. If the runtime file sets its own
+`WATCHER_RUNTIME_ENV_FILE`, write an absolute path without variables. PROD admission
+refuses a relative value (`watcher_runtime_env_invalid`), because the owner inventory
+would resolve it against the tooling root, not the checkout it was written for. Remove password-bearing connection strings and
 libpq credential overrides from both the runtime file and channel pin.
 
 For PROD, configure `INSTANCE_OWNERSHIP_HOST_STATE_DIR` in the channel service's
@@ -130,7 +133,9 @@ host recovery procedure.
 Install the supervisor runtime with `scripts/install_bws_deploy_runtime.sh`. Its
 `requirements-bws-deploy.txt` pins jsonschema, referencing, httpx and requests.
 The installer checks the installed versions and imports before publishing the launcher;
-the worker repeats the check before deployment effects. Provision the channel config
+the worker repeats the check before deployment effects. A unit test fails when code on
+the companion smoke path, including fixture setup, imports a distribution that this
+file does not pin. Provision the channel config
 and service drop-in through the authorized host configuration process. Restart the
 supervisor only in an authorized window with no deployment in flight.
 
